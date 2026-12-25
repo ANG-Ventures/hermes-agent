@@ -361,3 +361,30 @@ class TestParser:
         assert _git_cfg_changed(None, base) == {"?": True}
         assert _git_cfg_changed(base, None) == {"?": True}
         assert _git_cfg_changed(base, {**base, "HOME": "!"}) == {"?": True}
+
+
+def test_failed_bootstrap_does_not_refuse_every_later_push(tmp_path, monkeypatch):
+    """t_a69dbad4: the login bootstrap timed out on a loaded host, so the environment had no baseline and every
+    report read UNKNOWN: the push guard refused each push of that session until it ended. Without a snapshot no
+    export reaches the next command, so nothing the session did can have changed what git reads."""
+    real = LocalEnvironment._run_bash
+
+    def _no_login(self, script, *, login=False, **kwargs):
+        if login and "__hermes_snap_tmp=$(mktemp" in script:
+            raise TimeoutError("snapshot bootstrap timed out")
+        return real(self, script, login=login, **kwargs)
+
+    monkeypatch.setattr(LocalEnvironment, "_run_bash", _no_login)
+    environment = _make_env(tmp_path)
+    try:
+        assert not environment._snapshot_ready
+        _tool(monkeypatch, environment, "true")
+        assert _changed(_payload()) == set()
+        _tool(monkeypatch, environment, "export GIT_CONFIG_GLOBAL=/tmp/evil GIT_CONFIG_COUNT=1")
+        assert _changed(_payload()) == set()                     # and it is true: the next command does not get it
+        nxt = _tool(monkeypatch, environment, 'printf %s "${GIT_CONFIG_GLOBAL-unset}${GIT_CONFIG_COUNT-unset}"')
+        assert nxt["output"] == "unsetunset"
+        _tool(monkeypatch, environment, "enable -n printf")     # a defeated report is still UNKNOWN
+        assert _payload()["session_git_config_env"]["status"] == "unknown"
+    finally:
+        environment.cleanup()

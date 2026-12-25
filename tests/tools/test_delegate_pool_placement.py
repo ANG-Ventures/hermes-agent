@@ -793,3 +793,26 @@ def test_schema_says_the_pool_is_the_default_only_in_default_mode(monkeypatch):
     top, placement, reason = texts()
     assert "fleet pool host by default" in top and "studio_reason" in top
     assert "Omitted = 'pool', the default" in placement and "refused without" in placement and "never runs here" in placement and "Required" in reason
+
+
+def test_a_shell_hook_learns_the_childs_pool_host(pool, monkeypatch, tmp_path):
+    """t_a69dbad4: the push guard is a shell hook on this host. It finds the repository's host in TERMINAL_*; the
+    child's were only in a context scope, so the guard read this host and refused the child's `git push`."""
+    from agent.delegation_context import delegated_child_context
+    from agent.shell_hooks.spawn import spawn_hook
+    from agent.shell_hooks.spec import ShellHookSpec
+    for name in dpp._HOOK_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    script = tmp_path / "hook.sh"
+    script.write_text('#!/bin/sh\necho "$TERMINAL_ENV|$TERMINAL_SSH_USER@$TERMINAL_SSH_HOST:$TERMINAL_SSH_PORT|'
+                      '${HERMES_DELEGATED_CHILD_CONTEXT:+child}"\n')
+    script.chmod(0o755)
+    spec = ShellHookSpec(event="pre_tool_call", command=str(script), timeout=10)
+
+    def run():
+        return spawn_hook(spec, "{}")["stdout"].strip()
+
+    lease = dpp.acquire("sa-1", "pool")[0]
+    with delegated_child_context(), dpp.bound(lease):
+        assert run() == "ssh|kanbanw@192.0.2.16:22|child"
+    assert run() == "|@:|"

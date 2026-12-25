@@ -109,6 +109,21 @@ def bound_env_key() -> Optional[str]:
     return _env_key_var.get()
 
 
+_HOOK_ENV_NAMES = ("TERMINAL_ENV", "TERMINAL_SSH_HOST", "TERMINAL_SSH_USER", "TERMINAL_SSH_PORT", "TERMINAL_SSH_KEY")
+
+
+def hook_env() -> dict[str, str]:
+    """Where the pool-placed child of this context runs its commands, for a shell hook's process env; else ``{}``.
+
+    A hook runs on this host. A kanban worker's hooks find its pool host in ``TERMINAL_*`` of the process env; a
+    delegated child's placement is only a scope in this context, so the push guard looked for the child's
+    repository on this host and refused the push (t_a69dbad4)."""
+    if bound_env_key() is None:
+        return {}
+    from terminal_backends.terminal_scope import terminal_env
+    return {name: str(terminal_env(name) or "") for name in _HOOK_ENV_NAMES}
+
+
 def mode() -> str:
     """``delegation.pool_placement``; anything but ``opt_in`` or ``default`` is ``off``."""
     try:

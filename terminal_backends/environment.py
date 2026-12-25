@@ -705,8 +705,14 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
             result["git_env_seq"] = _split_git_seq(output, marker)
             # Config-selecting names (t_ad553a56): only ``{name: changed}`` vs the bootstrap's digests leaves here.
             result["git_cfg_digests"] = _split_git_cfg(output, marker)
-            result["git_cfg_changed"] = _git_cfg_changed(
-                getattr(self, "_git_cfg_baseline", None), result["git_cfg_digests"])
+            if result["git_cfg_digests"] and not self._snapshot_ready:
+                # The bootstrap failed, so there is no baseline and no snapshot either: every command starts
+                # from the login state and no export reaches the next one. Nothing can have changed; UNKNOWN
+                # here refused every git push for the life of the environment (t_a69dbad4).
+                result["git_cfg_changed"] = dict.fromkeys(sorted(result["git_cfg_digests"]), False)
+            else:
+                result["git_cfg_changed"] = _git_cfg_changed(
+                    getattr(self, "_git_cfg_baseline", None), result["git_cfg_digests"])
         cwd_path, cleaned = split
         if cwd_path:
             result["cwd_observed"] = True
