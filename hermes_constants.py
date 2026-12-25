@@ -164,6 +164,7 @@ def _profile_layout_home(env_path: Path) -> Path:
 
 
 _ENV_REFERENCE = re.compile(r"%([^%]+)%|\$\{([^}]+)\}|\$([A-Za-z0-9_-]+)")
+_POSIX_ENV_REFERENCE = re.compile(r"\$\{([^}]+)\}|\$([A-Za-z0-9_]+)")
 
 
 def hermes_root_for_environment(environ: Mapping[str, str]) -> Path | None:
@@ -378,21 +379,42 @@ def get_default_hermes_root(*, home: str | Path | None = None) -> Path:
 FLEET_HOME_ENV = "HERMES_FLEET_HOME"
 
 
-def fleet_home_for(home: str | Path) -> Path:
+def _expand_hermes_home_in(path: str, environ: Mapping[str, str]) -> Path:
+    """:func:`_expand_hermes_home` as a process started with *environ* does it. A name *environ* lacks stays
+    as written, like ``os.path.expandvars``."""
+    windows = sys.platform == "win32"
+    names = {key.upper(): value for key, value in environ.items()} if windows else environ
+    pattern = _ENV_REFERENCE if windows else _POSIX_ENV_REFERENCE
+
+    def value_of(match: re.Match[str]) -> str:
+        name = match.group(match.lastindex)
+        return names.get(name.upper() if windows else name, match.group())
+
+    expanded = pattern.sub(value_of, path)
+    user_home = names.get("USERPROFILE" if windows else "HOME", "")
+    if not windows and "HOME" not in names:  # the child's expanduser asks the password database then
+        user_home = str(_account_home())
+    if user_home and (expanded == "~" or expanded.startswith(("~/", "~\\") if windows else "~/")):
+        return Path(user_home + expanded[1:])
+    return Path(os.path.expanduser(expanded))
+
+
+def fleet_home_for(home: str | Path, environ: Mapping[str, str] | None = None) -> Path:
     """``<root>/profiles/<name>`` -> ``<root>``; any other home is its own root.
 
     Unlike :func:`get_default_hermes_root`, a throwaway home that merely sits under ``~/.hermes``
-    (``mktemp -d`` in a session's scratch dir) does not resolve to the live root.
+    (``mktemp -d`` in a session's scratch dir) does not resolve to the live root. *environ* is the env the
+    home's process starts with, when that is not this process's.
     """
-    path = _expand_hermes_home(str(home).strip())
-    return path.parent.parent if path.parent.name == "profiles" else path
+    raw = str(home).strip()
+    return profile_layout_root(_expand_hermes_home(raw) if environ is None else _expand_hermes_home_in(raw, environ))
 
 
 def apply_fleet_home_env(env: MutableMapping[str, str]) -> None:
     """Set ``HERMES_FLEET_HOME`` in *env* from its ``HERMES_HOME``; no-op when *env* names no home."""
     home = env.get("HERMES_HOME", "").strip()
     if home:
-        env[FLEET_HOME_ENV] = str(fleet_home_for(home))
+        env[FLEET_HOME_ENV] = str(fleet_home_for(home, env))
 
 
 def export_fleet_home_env() -> None:
@@ -1076,13 +1098,16 @@ def get_subprocess_home(env: dict[str, str] | None = None) -> str | None:
 def apply_subprocess_home_env(env: MutableMapping[str, str]) -> None:
     """Apply Hermes' subprocess HOME contract to *env* in-place: ``HOME``/``HERMES_REAL_HOME``
     per the home mode, ``HERMES_FLEET_HOME`` and the temp vars re-pointed from ``env["HERMES_HOME"]``."""
-    apply_fleet_home_env(env)
+    hermes_home = env.get("HERMES_HOME", "").strip()
+    if hermes_home:  # before HOME changes: ``~`` means the HOME this env came with
+        env["HERMES_HOME"] = str(_expand_hermes_home_in(hermes_home, env))
     real_home = get_real_home(env)
     if real_home:
         env["HERMES_REAL_HOME"] = real_home
     home = get_subprocess_home(env)
     if home:
         env["HOME"] = home
+    apply_fleet_home_env(env)
     apply_scratch_tmp_env(env)
 
 
@@ -1249,11 +1274,12 @@ def socket_safe_tmpdir() -> str:
 # turn reports on or point them somewhere else. ``HERMES_INSTALL_STATE_DIR`` names the folder a
 # launcher gave its process for install state (``pm.environments.named_install_state_dir``): a value
 # read from a file after start-up would move every later lock and marker somewhere else.
+# ``HERMES_FLEET_HOME`` is derived from ``HERMES_HOME`` at process start (``export_fleet_home_env``).
 # Skipped by ``hermes_cli.env_loader._load_dotenv_with_fallback``,
 # ``hermes_cli.config.reload_env``, ``agent.secret_sources.registry.apply_all`` (reported as
 # ``skipped_protected``) and ``onepassword.apply_onepassword_secrets``; refused by the ``.env``
 # writers (``validate_env_var_name_for_write``) and never mirrored by ``_publish_env_value``.
-LAUNCH_ONLY_ENV_KEYS = frozenset({"HERMES_MANAGED_DIR", "HERMES_HOME", "GATEWAY_STATUS_REPORT_URL",
+LAUNCH_ONLY_ENV_KEYS = frozenset({"HERMES_MANAGED_DIR", "HERMES_HOME", FLEET_HOME_ENV, "GATEWAY_STATUS_REPORT_URL",
                                   "HERMES_INSTALL_STATE_DIR", "HERMES_POOL_CLAIM_SECRET"})
 
 

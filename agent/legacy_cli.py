@@ -74,6 +74,8 @@ def main(argv: Optional[list[str]] = None, *, run: Optional[Callable[..., object
         print("\nNo query given: pass one with --query (or run `hermes` for the interactive CLI).")
         return 0
 
+    from hermes_constants import export_fleet_home_env
+    export_fleet_home_env()
     if run is None:
         from run_agent import main as run
 

@@ -780,7 +780,8 @@ class TestProjectVenvDirOutOfTree:
         assert hermes_constants.project_venv_dir(checkout) == checkout / ".venv"
 
 
-@pytest.mark.parametrize("name", ["HERMES_MANAGED_DIR", "hermes_managed_dir", "Hermes_Home", "HERMES_HOME"])
+@pytest.mark.parametrize("name", ["HERMES_MANAGED_DIR", "hermes_managed_dir", "Hermes_Home", "HERMES_HOME",
+                                  "HERMES_FLEET_HOME"])
 def test_is_launch_only_env_key_folds_case(name):
     """Windows env names are case-insensitive, so every guard must fold case (#135200)."""
     assert hermes_constants.is_launch_only_env_key(name)
@@ -983,3 +984,92 @@ def test_child_env_naming_no_home_is_left_alone():
     env = {"HERMES_FLEET_HOME": "/kept"}
     hermes_constants.apply_fleet_home_env(env)
     assert env == {"HERMES_FLEET_HOME": "/kept"}
+
+
+@pytest.mark.platforms("posix")
+def test_store_launcher_run_module_carries_both_roots(tmp_path):
+    """The installed launcher answers ``--run-module`` itself, before ``hermes_cli.main`` could export."""
+    from hermes_cli._launchers import _launcher_script
+
+    root, profile = _fleet_with_profile(tmp_path / "opt")
+    (tmp_path / "roots_probe.py").write_text(_PRINT_ROOTS + "\n", encoding="utf-8")
+    launcher = tmp_path / "launcher.py"
+    launcher.write_text(_launcher_script("hermes", _REPO_ROOT, None), encoding="utf-8")
+    # The launcher drops PYTHONPATH: put the probe module on sys.path ahead of it.
+    code = (f"import sys; sys.path.insert(0, {str(tmp_path)!r})\n"
+            f"exec(compile(open({str(launcher)!r}, encoding='utf-8').read(), 'launcher', 'exec'))")
+    got = _process_roots(tmp_path, code, "--run-module", "roots_probe", HERMES_HOME=profile,
+                         HERMES_FLEET_HOME=str(tmp_path / "elsewhere"))
+    assert got == [[profile, root]] * 2
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("boot", [
+    "from agent.legacy_cli import main; main(['q'], run=lambda **_kw: None); ",
+    # hermes-acp hands over to hermes_cli.main, whose import exports the root.
+    "import sys; sys.argv = ['hermes-acp', '--version']; from acp_adapter.entry import main\n"
+    "try: main()\nexcept SystemExit: pass\n",
+], ids=["hermes-agent", "hermes-acp"])
+def test_other_console_scripts_carry_both_roots(tmp_path, boot):
+    root, profile = _fleet_with_profile(tmp_path / "opt")
+    got = _process_roots(tmp_path, boot + _PRINT_ROOTS, HERMES_HOME=profile,
+                         HERMES_FLEET_HOME=str(tmp_path / "elsewhere"))
+    assert got == [[profile, root]] * 2
+
+
+@pytest.mark.platforms("posix")
+def test_profile_dotenv_cannot_repoint_the_fleet_root(tmp_path):
+    root, profile = _fleet_with_profile(tmp_path / "opt")
+    (Path(profile) / ".env").write_text("HERMES_FLEET_HOME=/srv/other\n", encoding="utf-8")
+    got = _process_roots(tmp_path, "import hermes_cli.main; " + _PRINT_ROOTS, HERMES_HOME=profile)
+    assert got == [[profile, root]] * 2
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("home", ["$DEPLOY_ROOT/profiles/coder", "${DEPLOY_ROOT}/profiles/coder", "~/profiles/coder"])
+def test_child_fleet_root_expands_in_the_child_env(monkeypatch, home):
+    """The child expands its HERMES_HOME from its own env, so the root beside it must not use the parent's."""
+    monkeypatch.setenv("DEPLOY_ROOT", "/srv/live")
+    monkeypatch.setenv("HOME", "/srv/live")
+    env = {"DEPLOY_ROOT": "/srv/drill", "HOME": "/srv/drill", "HERMES_HOME": home}
+    hermes_constants.apply_fleet_home_env(env)
+    assert env["HERMES_FLEET_HOME"] == "/srv/drill"
+
+
+@pytest.mark.platforms("posix")
+def test_child_fleet_root_leaves_a_name_the_child_lacks_unexpanded(monkeypatch):
+    monkeypatch.setenv("DEPLOY_ROOT", "/srv/live")
+    env = {"HERMES_HOME": "$DEPLOY_ROOT/profiles/coder"}
+    hermes_constants.apply_fleet_home_env(env)
+    assert env["HERMES_FLEET_HOME"] == "$DEPLOY_ROOT"
+
+
+@pytest.mark.platforms("posix")
+def test_child_fleet_root_of_a_tilde_home_ignores_the_rewritten_home(tmp_path, monkeypatch):
+    """``~`` in HERMES_HOME means the HOME the env came with, not the profile HOME the child is given."""
+    root, profile = _fleet_with_profile(tmp_path / ".hermes")
+    (Path(profile) / "home").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_REAL_HOME", raising=False)
+    env = {"HOME": str(tmp_path), "HERMES_HOME": "~/.hermes/profiles/coder", "TERMINAL_HOME_MODE": "profile"}
+    hermes_constants.apply_subprocess_home_env(env)
+    assert env["HOME"] == str(Path(profile) / "home")
+    assert (env["HERMES_HOME"], env["HERMES_FLEET_HOME"]) == (profile, root)
+
+
+@pytest.mark.platforms("posix")
+def test_child_fleet_root_without_home_expands_from_the_account(monkeypatch):
+    """A child started with no HOME expands ``~`` from the password database, not from its parent's HOME."""
+    import pwd
+
+    monkeypatch.setenv("HOME", "/srv/parent")
+    env = {"HERMES_HOME": "~/profiles/coder"}
+    hermes_constants.apply_fleet_home_env(env)
+    assert env["HERMES_FLEET_HOME"] == str(Path(pwd.getpwuid(os.getuid()).pw_dir))
+
+
+def test_fleet_root_of_a_profile_spelled_with_pardir(tmp_path):
+    root, profile = _fleet_with_profile(tmp_path / "opt")
+    spelled = Path(root) / "profiles" / "old" / ".." / "coder"
+    assert hermes_constants.fleet_home_for(spelled) == Path(root)
+    assert hermes_constants.fleet_home_for(Path(profile) / "sub" / "..") == Path(root)

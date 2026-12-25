@@ -892,6 +892,9 @@ def _run_job_script(
         apply_child_env(env)
         env.update(env_overlay)
         env.update(job_env or {})  # the job's own `env` field (t_dbfaea4d)
+        if job_env and "HERMES_HOME" in job_env and "HERMES_FLEET_HOME" not in job_env:
+            from hermes_constants import apply_fleet_home_env
+            apply_fleet_home_env(env)  # the job moved its home: the scheduler's fleet root is not its own
         run_token = uuid.uuid4().hex
         env[SCRIPT_RUN_TOKEN_ENV] = run_token  # finds setsid escapees (Prism 85c0395583d8)
         run_started = time.time()

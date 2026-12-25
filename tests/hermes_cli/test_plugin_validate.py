@@ -740,3 +740,12 @@ def test_oauth_in_a_plugin_keyed_custom_fails_admission(tmp_path):
     report = validate_plugin_dir(plugin)
 
     assert [ok for name, ok, _ in report.checks if name == "oauth"] == [False]
+
+
+def test_probe_does_not_see_the_live_fleet_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_FLEET_HOME", str(tmp_path / "live"))
+    d = _make_plugin(tmp_path, manifest=dict(BASE_MANIFEST), init_py=(
+        "import os\n\ndef register(ctx):\n"
+        "    assert os.environ['HERMES_FLEET_HOME'] == os.environ['HERMES_HOME']\n"))
+    report = validate_plugin_dir(d)
+    assert report.ok, report.failures
