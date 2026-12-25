@@ -454,6 +454,43 @@ async def test_a_room_name_with_a_line_separator_keeps_the_ledger_readable(fleet
 
 # ── is every way in watched? ────────────────────────────────────────────────────────────────────
 
+def _cut_row(cut):
+    return (json.dumps({"kind": "text", "ts": 0, "question": "café"}, ensure_ascii=False) + "\n").encode()[:cut]
+
+
+@pytest.mark.parametrize("cut", [1, 20, -4, -3, -2])  # -4 is inside the two bytes of the é
+@pytest.mark.parametrize("name", ["owner-reach", "ace-attention"])
+@pytest.mark.asyncio
+async def test_a_row_that_is_still_being_written_keeps_the_question(fleet, name, cut):
+    """Each ledger gets its rows while a gateway reads it, so the last row can be there in part."""
+    fleet.start()
+    await fleet.run(60)
+    fleet.door_row("text", "before the question")
+    fleet.clock.now += 1
+    await fleet.ask()
+    reach, path = fleet.gateways["default"], fleet.root / "state" / name / "ledger.jsonl"
+    whole = path.read_bytes()
+    path.write_bytes(whole + _cut_row(cut))
+    await fleet.run(60)
+    assert reach.questions
+    path.write_bytes(whole)
+    await fleet.run(TEXT_AFTER_S)
+    assert [kind for kind, *_ in fleet.sent] == ["text"]
+
+
+@pytest.mark.parametrize("raw, rows", [
+    (b'{"a": 1}\n{"a": 2}', [{"a": 1}, {"a": 2}]), (b'{"a": 1}\n{"a"', [{"a": 1}]), (b'{"a"', []), (b"", []),
+    (b'\xef\xbb\xbf{"a": 1}\n', [{"a": 1}]), (b'{"a"\n{"a": 2}\n', None), (b'{"a": 1}\n{"a"\n', None)])
+def test_only_a_last_row_without_its_line_end_may_be_torn(tmp_path, raw, rows):
+    path = tmp_path / "ledger.jsonl"
+    path.write_bytes(raw)
+    if rows is None:
+        with pytest.raises(ValueError):
+            owner_reach._rows(path)
+    else:
+        assert owner_reach._rows(path) == rows
+
+
 def _runner(adapters, states=None, profiles=None):
     states = states or {p.value: "connected" for p in adapters}
     return SimpleNamespace(
