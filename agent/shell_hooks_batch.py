@@ -257,6 +257,7 @@ def _start_dispatcher(python: str, items: List[Tuple[Any, str, List[str]]], slot
     in. A slot left empty when the run ends tells its callback to spawn the hook the old way."""
     from agent.secret_scope import is_multiplex_active
     from terminal_backends.local import build_subprocess_env
+    from tools.delegate_pool_placement import hook_env
     request = (json.dumps({"hooks": [{"script": os.path.expanduser(script), "args": args, "timeout": spec.timeout}
                                      for spec, script, args in items], "stdin": stdin_json}) + "\n").encode("utf-8")
     budget = max(spec.timeout for spec, _, _ in items) + _DISPATCH_SLACK_S
@@ -267,7 +268,7 @@ def _start_dispatcher(python: str, items: List[Tuple[Any, str, List[str]]], slot
             slot.done.set()
 
     try:
-        d = _take_dispatcher(python, build_subprocess_env(scrub_secrets=is_multiplex_active()))
+        d = _take_dispatcher(python, {**build_subprocess_env(scrub_secrets=is_multiplex_active()), **hook_env()})
     except Exception as exc:
         logger.warning("shell hook dispatcher could not start (%s): %s; spawning hooks one by one",
                        python, type(exc).__name__)
