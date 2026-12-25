@@ -8,6 +8,8 @@ import pytest
 
 from terminal_backends.local import LocalEnvironment
 from tools.builtin.files import tool as file_tools
+from tools.builtin.files import v4a
+from tools.builtin.files.models import WriteResult
 from tools.builtin.files.operations import ShellFileOperations
 from tools.builtin.files.search import Searcher
 from tools.builtin.files.tool import patch_tool, read_file_tool
@@ -144,6 +146,74 @@ def test_an_error_raised_while_patching_a_refused_file_is_not_quoted(work, monke
     # Found to be refused only once the patch read it: patch_tool cannot know then.
     body = f"*** Begin Patch\n{_update(work / '.env', '-A=1')}\n*** End Patch"
     assert "SECRET" not in str(file_tools._get_file_ops("t-raise").patch_v4a(body).error)
+
+
+@LANES
+@pytest.mark.parametrize("wrote", [False, True], ids=["before writing", "after writing"])
+@pytest.mark.parametrize("how", ["raises", "error"])
+def test_a_failed_write_never_hides_what_changed(work, monkeypatch, lane, wrote, how):
+    """The write of the .env fails before or after its text is on disk: a file that changed is named either way."""
+    env, plain, new = work / ".env", work / "plain.txt", work / "new.txt"
+    write = ShellFileOperations.write_file
+
+    def fail_on_env(self, path, content, pre_content=None):
+        if path != str(env):
+            return write(self, path, content, pre_content=pre_content)
+        if wrote:
+            write(self, path, content, pre_content=pre_content)
+        if how == "raises":
+            raise RuntimeError("near SECRETdb")
+        return WriteResult(error="near SECRETdb")
+
+    monkeypatch.setattr(ShellFileOperations, "write_file", fail_on_env)
+    plain.write_text("a\n", encoding="utf-8")
+    changed_env = [str(env)] if wrote else []
+    reply = _v4a(_update(plain, "-a\n+b"), f"*** Add File: {new}\n+x", _update(env, "-A=1\n+A=2"))
+    assert plain.read_text(encoding="utf-8") == "b\n" and ("A=2" in env.read_text(encoding="utf-8")) is wrote
+    assert reply["files_modified"] == [str(plain), *changed_env] and reply["files_created"] == [str(new)], reply
+    assert "applied only in part" in reply["error"] and "SECRET" not in json.dumps(reply), reply
+    for patch in (lambda: _v4a(_update(env, "-A=1\n+A=2")), lambda: _replace(env, "A=1", "A=2")):
+        env.write_text(ENV, encoding="utf-8")
+        reply = patch()
+        assert reply["success"] is False and "SECRET" not in json.dumps(reply), reply
+        assert reply.get("files_modified", []) == changed_env, reply
+        assert ("no file was changed" in reply["error"]) is not wrote, reply
+
+
+def test_a_failed_write_that_cannot_be_checked_counts_as_a_change(work, monkeypatch):
+    """The backend goes away during the write: whether the text is on disk is not known, so it is not denied."""
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("near SECRETdb")
+
+    def lose_backend(self, path, content, pre_content=None):
+        monkeypatch.setattr(ShellFileOperations, "read_file_raw", fail)
+        fail()
+
+    monkeypatch.setattr(ShellFileOperations, "write_file", lose_backend)
+    reply = _v4a(_update(work / ".env", "-A=1\n+A=2"))
+    assert reply["files_modified"] == [str(work / ".env")] and "SECRET" not in json.dumps(reply), reply
+    assert "no file was changed" not in reply["error"], reply
+
+
+@LANES
+def test_a_patch_cut_short_keeps_its_file_lists(work, monkeypatch, lane):
+    """An exception ends the patch after a refused file was read: what was written, moved and deleted is still named."""
+    env, plain, old, gone = work / ".env", work / "plain.txt", work / "old.txt", work / "gone.txt"
+    for path in (plain, old, gone):
+        path.write_text("a\n", encoding="utf-8")
+    apply = v4a.apply_v4a_operations
+
+    def cut_short(operations, file_ops):
+        apply(operations, file_ops)
+        raise RuntimeError("near SECRETdb")
+
+    monkeypatch.setattr(v4a, "apply_v4a_operations", cut_short)
+    reply = _v4a(_update(plain, "-a\n+b"), f"*** Move File: {old} -> {work / 'moved.txt'}",
+                 f"*** Delete File: {gone}", _update(env, "-ZZZ\n+DB=SECRETdb"))
+    assert plain.read_text(encoding="utf-8") == "b\n" and not old.exists() and not gone.exists()
+    assert reply["files_modified"] == [str(plain), f"{old} -> {work / 'moved.txt'}"], reply
+    assert reply["files_deleted"] == [str(gone)] and "SECRET" not in json.dumps(reply), reply
+    assert "applied only in part" in reply["error"] and "no file was changed" not in reply["error"], reply
 
 
 @LANES

@@ -461,7 +461,7 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: Any) -> Pat
             lsp_blocks.append((op.file_path, lsp))
         if lint:
             lint_results[op.file_path] = lint
-    hidden = file_ops.hide_from(files, operations) if isinstance(file_ops, JudgedReads) else set()
+    hidden = file_ops.private_paths(operations) if isinstance(file_ops, JudgedReads) else set()
     lint_results = {path: lint for path, lint in lint_results.items() if path not in hidden}
     # Each LSP block carries its own <diagnostics file="..."> header; joining keeps attribution.
     return PatchResult(
@@ -477,46 +477,70 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: Any) -> Pat
 
 class JudgedReads:
     """The ``file_ops`` of one patch, noting which files it read are ones the read rules refuse. Judged at each
-    read, not once before the patch: a relative link that an operation moves can lead to such a file only then."""
+    read, not once before the patch: a relative link that an operation moves can lead to such a file only then.
+    Notes in ``files`` what changed on disk, which holds however the patch ends."""
 
     def __init__(self, file_ops: Any) -> None:
         self._file_ops = file_ops
         self.refused: set[str] = set()
-        self._changed: set[str] = set()
-        self._read_sha: dict[str, Optional[str]] = {}
+        self.files: dict[str, list[str]] = {"modified": [], "created": [], "deleted": []}
+        self._found: dict[str, tuple] = {}
 
     def read_file_raw(self, path: str) -> Any:
         result, refused = self._file_ops.searcher.read_judged(path, self._file_ops.read_file_raw)
         if refused:
             self.refused.add(path)
-        self._read_sha[path] = getattr(result, "_content_sha256", None)
+        self._found[path] = self._state(result)
         return result
+
+    @staticmethod
+    def _state(result: Any) -> tuple[Optional[str], bool]:
+        return getattr(result, "_content_sha256", None), bool(getattr(result, "not_found", False))
+
+    def _noted(self, bucket: str, entry: str, path: str, change: Callable[[], WriteResult]) -> WriteResult:
+        """``change()``, with ``entry`` put in ``files`` when ``path`` changed. A change that fails can have
+        reached the disk first, so with a refused file in the patch the disk is asked; a file that cannot be
+        read back counts as changed."""
+        failed = changed = True
+        try:
+            result = change()
+            failed = bool(result.error)
+            return result
+        finally:
+            try:
+                if failed:
+                    changed = bool(self.refused) and self._state(self._file_ops.read_file_raw(path)) != self._found[path]
+            finally:
+                if changed and entry not in self.files[bucket]:
+                    self.files[bucket].append(entry)
 
     def write_file(self, path: str, content: str, pre_content: Optional[str] = None) -> WriteResult:
         """In a patch with a refused file, text that is already there is not written again: a new file time would
         answer a guess about the text."""
+        sha, missing = self._found.get(path, (None, False))
         if self.refused and content == pre_content:
-            return WriteResult(verified=True, _content_sha256=self._read_sha.get(path))
-        result = self._file_ops.write_file(path, content, pre_content=pre_content)
-        if not result.error:
-            self._changed.add(path)
-        return result
+            return WriteResult(verified=True, _content_sha256=sha)
+        return self._noted("created" if missing else "modified", path, path,
+                           lambda: self._file_ops.write_file(path, content, pre_content=pre_content))
 
-    def hide_from(self, files: dict[str, list[str]], operations: list[PatchOperation]) -> set[str]:
-        """For a patch with a refused file: drop the files that hold what they held before from ``files``, and
-        return the paths whose diagnostics can quote refused text. After a Move that is any path."""
-        if not self.refused:
-            return set()
-        moves = {f"{op.file_path} -> {op.new_path}" for op in operations if op.operation is OperationType.MOVE}
-        files["modified"][:] = [path for path in files["modified"] if path in self._changed | moves]
-        return {op.file_path for op in operations} if moves else self.refused
+    def delete_file(self, path: str) -> WriteResult:
+        return self._noted("deleted", path, path, lambda: self._file_ops.delete_file(path))
+
+    def move_file(self, src: str, dst: str) -> WriteResult:
+        return self._noted("modified", f"{src} -> {dst}", dst, lambda: self._file_ops.move_file(src, dst))
+
+    def private_paths(self, operations: list[PatchOperation]) -> set[str]:
+        """The paths whose diagnostics can quote refused text. After a Move that is any path."""
+        moves = any(op.operation is OperationType.MOVE for op in operations)
+        return {op.file_path for op in operations} if self.refused and moves else self.refused
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._file_ops, name)
 
 
 def apply_judged(operations: list[PatchOperation], file_ops: Any) -> PatchResult:
-    """``apply_v4a_operations``, noting on the result whether a file it read is one the read rules refuse."""
+    """``apply_v4a_operations``, noting on the result whether a file it read is one the read rules refuse. The
+    file lists of such a patch name what changed on disk, also when an exception cut it short."""
     judged = JudgedReads(file_ops)
     try:
         result = apply_v4a_operations(operations, judged)
@@ -524,9 +548,11 @@ def apply_judged(operations: list[PatchOperation], file_ops: Any) -> PatchResult
         if not judged.refused:
             raise
         result = PatchResult(error="Error processing the patch")  # the message can quote the file
-    result._read_refused = bool(judged.refused)
-    if judged.refused and not (result.files_modified or result.files_created or result.files_deleted):
-        result.no_change = True
+    if judged.refused:
+        result._read_refused = True
+        result.files_modified, result.files_created, result.files_deleted = (
+            judged.files[bucket] for bucket in ("modified", "created", "deleted"))
+        result.no_change = result.success and not any(judged.files.values())
     return result
 
 

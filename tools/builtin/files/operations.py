@@ -1883,9 +1883,8 @@ class ShellFileOperations(FileOperations):
     def _verify_patch_persisted(self, path: str, new_content: str) -> Optional[PatchResult]:
         """Re-read ``path`` and confirm the intended bytes landed; error result or None.
         Catches silent persistence failures (FS oddities, races, truncated pipe).
-        Line endings are normalized first (Windows text-mode ``open()`` writes LF as
-        CRLF) and the re-read's BOM stripped (``new_content`` is the BOM-less
-        string we matched against)."""
+        Line endings are normalized first (Windows text-mode ``open()`` writes LF as CRLF) and
+        the re-read's BOM stripped (``new_content`` is the BOM-less string we matched against)."""
         data, _failed = self._read_exact_bytes(path)
         if data is None:
             return PatchResult(error=f"Post-write verification failed: could not re-read {path}")
@@ -1901,21 +1900,24 @@ class ShellFileOperations(FileOperations):
                 "The patch did not persist. Re-read the file and try again."))
         return None
 
-    def patch_replace(self, path: str, old_string: str, new_string: str,
-                      replace_all: bool = False) -> PatchResult:
-        """Replace text in a file using fuzzy matching (``old_string`` must be
-        unique unless ``replace_all``). Returns a PatchResult with diff + lint."""
+    def patch_replace(self, path: str, old_string: str, new_string: str, replace_all: bool = False) -> PatchResult:
+        """Replace text using fuzzy matching (``old_string`` must be unique unless ``replace_all``)."""
         path = self._expand_path(path)
-        denied = get_write_denied_error(path)
-        if denied:
+        if denied := get_write_denied_error(path):
             return PatchResult(error=denied, _unread=True)
         (data, failed), refused = self.searcher.read_judged(path, self._read_exact_bytes)
         if data is None:
             return PatchResult(error=(failed and failed.cwd_error) or f"Failed to read file: {path}", _unread=True)
-        result = self._replace_in(path, data, old_string, new_string, replace_all, refused)
-        result._read_refused = refused
+        try:
+            result = self._replace_in(path, data, old_string, new_string, replace_all, refused)
+        except Exception:
+            if not refused:
+                raise
+            result = PatchResult(error="Error processing the patch")  # the message can quote the file
         if refused:
-            result.lint = result.lsp_diagnostics = None
+            result._read_refused, result.lint, result.lsp_diagnostics = True, None, None
+            if result.error and self._read_exact_bytes(path)[0] != data:  # it failed after the text was on disk
+                result.files_modified = [path]
         return result
 
     def _replace_in(self, path: str, data: bytes, old_string: str, new_string: str, replace_all: bool,
