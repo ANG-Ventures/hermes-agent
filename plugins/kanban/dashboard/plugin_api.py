@@ -1810,15 +1810,13 @@ def _project_names() -> Callable[[Optional[str], Optional[str]], tuple[Optional[
 
 
 def _board_counts(slug: str) -> dict[str, int]:
-    """``{status: count}`` for a board; ``{}`` on a missing/empty DB."""
+    """``{status: count}`` for a board; ``{}`` on a missing/empty DB. Reads the board's own file,
+    never the ``HERMES_KANBAN_DB`` pin, which would give every board the pinned board's counts."""
     try:
-        # Called once per board by the /boards handler — enumeration, not addressing. The extent
-        # covers ``connect`` too, which re-resolves the path internally.
-        with kanban_db.enumerating_boards():
-            if not kanban_db.kanban_db_path(board=slug).exists():
-                return {}
-            conn = kbc.connect(board=slug)
-        with closing(conn):
+        path = kanban_db._board_db_path_ignoring_pin(slug)
+        if not path.exists():
+            return {}
+        with closing(kbc.connect(path, readonly=True)) as conn:
             rows = conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()
             return {r["status"]: int(r["n"]) for r in rows}
     except Exception:
