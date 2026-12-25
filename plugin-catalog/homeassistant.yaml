@@ -1,6 +1,7 @@
 name: homeassistant
-repo: https://github.com/NousResearch/hermes-official-plugins
-sha: 29d4315d151fed9cd4c8c4e196f3dc5007ad4167
+# Our fork: upstream's plugin plus the intake report that owner reach needs. Back to upstream's repo once it ships there.
+repo: https://github.com/ANG-Ventures/hermes-official-plugins
+sha: 061e2d7db249fee4f104a5c79621cf2231adadc6
 subdir: homeassistant
 description: 'Home Assistant gateway platform (state-change events in, persistent notifications and cron notify
   delivery out) plus the homeassistant toolset (ha_list_entities, ha_get_state, ha_list_services, ha_call_service).
