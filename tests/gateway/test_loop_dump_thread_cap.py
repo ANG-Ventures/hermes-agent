@@ -13,10 +13,19 @@ import io
 import threading
 from unittest.mock import patch
 
+import pytest
 
 from gateway.shutdown_watchdog import get_shutdown_watchdog_dump_path, start_loop_liveness_watchdog
 
 _FILLER_THREADS = 110
+
+
+@pytest.fixture(autouse=True)
+def _pin_host_as_unstarved(monkeypatch):
+    """The watchdog holds instead of firing while load1 is above twice the core count, so on a busy host
+    (load1 72 on 32 cores) these tests waited for a fire that never came."""
+    monkeypatch.setattr("gateway.shutdown_watchdog.os.getloadavg", lambda: (0.5, 0.5, 0.5), raising=False)
+    monkeypatch.setattr("gateway.shutdown_watchdog.os.cpu_count", lambda: 8)
 
 
 def _wedge_loop_behind_fillers(tmp_path, monkeypatch, secret=None):
