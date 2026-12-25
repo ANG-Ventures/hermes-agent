@@ -1,0 +1,419 @@
+"""The central store: one SQLite file that holds a copy of every conversation, and the rules for what is written to it.
+
+A push is checked in this order: its shape and its grant's signature, its epoch against the session's, its
+``prev_hash`` against the head of that epoch's chain. Only a batch that passes all three is applied, in one
+transaction. A batch that is stale (an older epoch), a rival (a second batch after the same one) or from a second
+host under one epoch is filed as a tail: rows kept beside the conversation and never merged into it.
+
+A conversation row is named by the session and the source store's row id. The conversation's rows all come from one
+host and epoch, the ones on its session row; a tail's from the host and epoch on its tail row. A ``message_uid``
+names a message, not a row, so it is never the key alone. In a tail (``tail_id`` above 0) a row is named by its row
+id, its ``message_uid`` and its version together: a source store that went back in time gives one row id to several
+messages, a message is written more than once, and a tail holds every one of them. Nothing replaces a row in a tail
+but the same write of the same message, sent again.
+
+Nothing applied is dropped unfiled. Rows that a whole-session batch no longer holds move to the tail of the host and
+epoch that wrote them. So do, when a new epoch starts, the rows its history does not carry and the rows the old host
+wrote after the version the new history was built on (``base_version``), whether or not the new history holds an
+older copy of the same message. A history built on an epoch this copy never held names no version of it, and then
+every row of the copy is filed.
+
+A batch may carry the session's LCM summary tree (``session_export.lcm``). Its rows are kept with the numbers of the
+computer that sent them and returned on a pull as one whole tree; nothing is renumbered here. Rows are only added to
+a tree of the same epoch, since another computer's numbers name other rows. A tail's tree is not kept.
+
+An epoch starts on the history the copy holds. The first batch of a new epoch says which epoch's copy its history
+was built on (``base_epoch``); when that is below the epoch held, a computer came back with an old copy, and the
+answer is ``resend`` with the position: it pulls, then pushes. Epochs are compared, not rows: a new host may rightly
+lack the last rows the old host pushed late, and those go to the old host's tail.
+
+The grant's expiry is not read. The epoch is the fence: a host that still holds the current epoch may push late, and
+one that lost it is a tail whatever the clocks say.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, NamedTuple, Optional
+
+from fabric.contracts import wire
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS copy_sessions (
+    session_id TEXT PRIMARY KEY,
+    host TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    export TEXT NOT NULL,
+    lcm_epoch INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS copy_lcm (
+    session_id TEXT NOT NULL,
+    part TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (session_id, part, seq, name)
+);
+CREATE TABLE IF NOT EXISTS copy_rows (
+    session_id TEXT NOT NULL,
+    tail_id INTEGER NOT NULL,
+    row_id INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    message_uid TEXT NOT NULL,
+    row TEXT NOT NULL,
+    PRIMARY KEY (session_id, tail_id, row_id, message_uid, version)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS copy_conversation_row ON copy_rows (session_id, row_id) WHERE tail_id = 0;
+CREATE TABLE IF NOT EXISTS copy_chain (
+    session_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    batch_hash TEXT NOT NULL,
+    PRIMARY KEY (session_id, seq),
+    UNIQUE (session_id, batch_hash)
+);
+CREATE TABLE IF NOT EXISTS copy_manifests (
+    session_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    host TEXT NOT NULL,
+    manifest TEXT NOT NULL,
+    PRIMARY KEY (session_id, epoch)
+);
+CREATE TABLE IF NOT EXISTS copy_tails (
+    tail_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    host TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    filed_at_ms INTEGER NOT NULL,
+    kept INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (session_id, host, epoch)
+);
+"""
+#: A conversation row is overwritten only by the same message: a row id that names another message means the source
+#: store went back in time, and that is a second history (no row is written). In a tail another message or another
+#: version under one row id is one more row; only the same version of the same message is written over.
+_PUT_ROW = ("INSERT INTO copy_rows VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (session_id, row_id) WHERE tail_id = 0 DO UPDATE SET version = excluded.version, "
+            "row = excluded.row WHERE copy_rows.message_uid = excluded.message_uid "
+            "ON CONFLICT (session_id, tail_id, row_id, message_uid, version) DO UPDATE SET row = excluded.row")
+_GAP = "prev_hash names a batch this epoch's chain does not hold"
+#: No purge reaches a tail filed within the last day, whoever asks.
+MIN_PURGE_AGE_MS = 86_400_000
+
+
+class StoreLocked(RuntimeError):
+    """Another process is the central store's writer."""
+
+
+class _Resend(Exception):
+    """The batch cannot be applied to what is held; nothing of it is kept."""
+
+
+class _Held(NamedTuple):
+    host: str
+    epoch: int
+    version: int
+    export: str
+    lcm_epoch: int
+
+
+class _Chain(Sequence):
+    """The batch hashes accepted for a session's epoch, oldest first, as ``wire.chain_verdict`` reads them. Each
+    read is one indexed lookup, so a long chain is never loaded."""
+
+    def __init__(self, conn: sqlite3.Connection, session_id: str) -> None:
+        self._conn, self._session_id = conn, session_id
+
+    def __len__(self) -> int:
+        return self._conn.execute("SELECT COALESCE(MAX(seq), 0) FROM copy_chain WHERE session_id = ?",
+                                  (self._session_id,)).fetchone()[0]
+
+    def __getitem__(self, index: Any) -> Any:
+        seq = index + 1 if index >= 0 else len(self) + 1 + index
+        row = self._conn.execute("SELECT batch_hash FROM copy_chain WHERE session_id = ? AND seq = ?",
+                                 (self._session_id, seq)).fetchone()
+        if row is None:
+            raise IndexError(index)
+        return row[0]
+
+    def __contains__(self, batch_hash: object) -> bool:
+        return self._conn.execute("SELECT 1 FROM copy_chain WHERE session_id = ? AND batch_hash = ?",
+                                  (self._session_id, batch_hash)).fetchone() is not None
+
+
+def _now_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
+class CentralStore:
+    """The one writer of the central store at *path*. A second one, in this process or another, gets
+    ``StoreLocked``. *keys* is the keyring lease grants are checked against (key id -> key bytes)."""
+
+    def __init__(self, path: Path, keys: Mapping[str, bytes], *, now_ms: Callable[[], int] = _now_ms) -> None:
+        self._keys, self._now_ms = dict(keys), now_ms
+        # The lock is a transaction held open on a file beside the store: it ends with the process, however it
+        # ends, and it leaves the store itself free for readers and page-level copies.
+        self._lock = sqlite3.connect(f"{path}.lock", timeout=0, isolation_level=None, check_same_thread=False)
+        try:
+            self._lock.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as error:
+            self._lock.close()
+            if error.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                raise
+            raise StoreLocked(f"{path} already has a writer") from error
+        # One thread at a time uses the connection: the service answers one call at a time.
+        self._conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.executescript(_SCHEMA)
+
+    def close(self) -> None:
+        self._conn.close()
+        self._lock.close()
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn
+        except BaseException:
+            if self._conn.in_transaction:   # SQLite ends the transaction itself on some errors (a full disk)
+                self._conn.execute("ROLLBACK")
+            raise
+        self._conn.execute("COMMIT")
+
+    # ---- the push
+
+    def push(self, batch: Any) -> dict[str, Any]:
+        """Apply *batch*, file it as a tail, or say what to send instead: a ``push_answer``."""
+        errors = wire.validate("push_batch", batch) or wire.verify_grant(batch["grant"], self._keys)
+        if errors:
+            return {"v": wire.VERSION, "result": "refused", "reason": "; ".join(errors)[:2000], "position": None}
+        session_id = batch["session_id"]
+        try:
+            with self._write() as conn:
+                result, reason = self._decide(conn, batch)
+        except _Resend as resend:
+            result, reason = "resend", str(resend)
+        return {"v": wire.VERSION, "result": result, "reason": reason, "position": self.position(session_id)}
+
+    def _decide(self, conn: sqlite3.Connection, batch: Mapping[str, Any]) -> tuple[str, str]:
+        session_id, host, epoch = batch["session_id"], batch["host"], batch["epoch"]
+        row = conn.execute("SELECT host, epoch, version, export, lcm_epoch FROM copy_sessions WHERE session_id = ?",
+                           (session_id,)).fetchone()
+        held = _Held(*row) if row else None
+        if held and epoch < held.epoch:
+            return self._tail(conn, batch, f"epoch {epoch} is below the current epoch {held.epoch}")
+        if held and epoch == held.epoch and host != held.host:
+            return self._tail(conn, batch, f"epoch {epoch} is held by {held.host}")
+        current = held if held and epoch == held.epoch else None
+        if held and current is None and batch["base_epoch"] < held.epoch:
+            raise _Resend(f"epoch {epoch}'s history was built on epoch {batch['base_epoch']}, the copy is at epoch "
+                          f"{held.epoch}: pull it, then push")
+        verdict = wire.chain_verdict(_Chain(conn, session_id) if current else (), batch)
+        if verdict == "fork":
+            return self._tail(conn, batch, "a second batch after " + (batch["prev_hash"] or "the start of the chain"))
+        if verdict != "next":
+            return verdict, _GAP if verdict == "gap" else ""
+        if batch["after_version"]:
+            if current is None:
+                raise _Resend(f"epoch {epoch} starts with the whole session")
+            if batch["after_version"] != current.version:
+                raise _Resend(f"the copy is at version {current.version}, the batch follows {batch['after_version']}")
+        self._apply(conn, held, batch)
+        return "applied", ""
+
+    def _apply(self, conn: sqlite3.Connection, held: Optional[_Held], batch: Mapping[str, Any]) -> None:
+        session_id, host, epoch = batch["session_id"], batch["host"], batch["epoch"]
+        if held and batch["after_version"] == 0:
+            self._set_aside(conn, held, batch)
+        if held is None or held.epoch != epoch:
+            conn.execute("DELETE FROM copy_chain WHERE session_id = ?", (session_id,))
+        for entry in batch["rows"]:
+            self._put_row(conn, session_id, 0, entry)
+        count = conn.execute("SELECT COUNT(*) FROM copy_rows WHERE session_id = ? AND tail_id = 0",
+                             (session_id,)).fetchone()[0]
+        if count != batch["row_count"]:
+            raise _Resend(f"the copy would hold {count} rows, the session holds {batch['row_count']}")
+        export = dict(json.loads(held.export) if held else {}, **batch["session_export"])
+        lcm_epoch = self._put_tree(conn, session_id, epoch, held.lcm_epoch if held else 0, export.pop("lcm", None))
+        conn.execute("INSERT OR REPLACE INTO copy_sessions VALUES (?, ?, ?, ?, ?, ?)",
+                     (session_id, host, epoch, batch["through_version"], json.dumps(export), lcm_epoch))
+        conn.execute("INSERT OR REPLACE INTO copy_manifests VALUES (?, ?, ?, ?)",
+                     (session_id, epoch, host, json.dumps(batch["manifest"])))
+        conn.execute("INSERT INTO copy_chain SELECT ?, COALESCE(MAX(seq), 0) + 1, ? FROM copy_chain "
+                     "WHERE session_id = ?", (session_id, wire.batch_hash(batch), session_id))
+
+    def _put_tree(self, conn: sqlite3.Connection, session_id: str, epoch: int, held_epoch: int,
+                  lcm: Optional[Mapping[str, Any]]) -> int:
+        """Store a batch's summary tree; the epoch of the tree the copy then holds (0: none)."""
+        if lcm is None:
+            return held_epoch
+        if lcm["whole"]:
+            conn.execute("DELETE FROM copy_lcm WHERE session_id = ?", (session_id,))
+        elif held_epoch != epoch:
+            raise _Resend(f"the copy holds no summary tree of epoch {epoch} to add rows to")
+        for part in ("messages", "nodes"):
+            last = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM copy_lcm WHERE session_id = ? AND part = ?",
+                                (session_id, part)).fetchone()[0]
+            conn.executemany("INSERT INTO copy_lcm VALUES (?, ?, ?, '', ?)",
+                             [(session_id, part, seq, json.dumps(row)) for seq, row in enumerate(lcm[part], last + 1)])
+        named = list(lcm["files"].items()) + ([("", lcm["lifecycle"])] if lcm["lifecycle"] is not None else [])
+        conn.executemany("INSERT OR REPLACE INTO copy_lcm VALUES (?, ?, 0, ?, ?)",
+                         [(session_id, "files" if name else "lifecycle", name, json.dumps(value))
+                          for name, value in named])
+        return epoch
+
+    def _tree(self, session_id: str) -> dict[str, Any]:
+        """The summary tree held for *session_id*, as one whole ``lcm`` value."""
+        tree: dict[str, Any] = {"whole": True, "messages": [], "nodes": [], "lifecycle": None, "files": {}}
+        for part, name, value in self._conn.execute(
+                "SELECT part, name, value FROM copy_lcm WHERE session_id = ? ORDER BY part, seq, name", (session_id,)):
+            if part == "files":
+                tree["files"][name] = json.loads(value)
+            elif part == "lifecycle":
+                tree["lifecycle"] = json.loads(value)
+            else:
+                tree[part].append(json.loads(value))
+        return tree
+
+    def _put_row(self, conn: sqlite3.Connection, session_id: str, tail_id: int, entry: Mapping[str, Any]) -> None:
+        written = conn.execute(_PUT_ROW, (session_id, tail_id, entry["row_id"], entry["version"],
+                                          entry["row"]["message_uid"], json.dumps(entry["row"]))).rowcount
+        if written != 1:
+            raise _Resend(f"row {entry['row_id']} is another message in the copy")
+
+    def _set_aside(self, conn: sqlite3.Connection, held: _Held, batch: Mapping[str, Any]) -> None:
+        """A whole-session batch replaces the conversation. What it no longer holds goes to the tail of the host and
+        epoch that wrote it: under the same epoch, a row the batch does not carry under its row id; under a new
+        epoch, where row ids are another store's, a message the new history does not carry, and every row written
+        after the version of this copy the new history was built on (the new host never saw that write): every
+        row, when it was built on an epoch this copy never held."""
+        session_id, same_epoch = batch["session_id"], held.epoch == batch["epoch"]
+        rows = {(entry["row_id"], entry["row"]["message_uid"]) for entry in batch["rows"]}
+        uids = {uid for _, uid in rows}
+        # A history built on an epoch this copy never held names no version of this copy: none of it counts as seen.
+        built_here = batch["base_epoch"] == held.epoch
+        seen = batch["base_version"] if built_here else 0
+        gone = [row_id for row_id, uid, version in conn.execute(
+            "SELECT row_id, message_uid, version FROM copy_rows WHERE session_id = ? AND tail_id = 0", (session_id,))
+            if ((row_id, uid) not in rows if same_epoch else uid not in uids or version > seen)]
+        if gone:
+            why = "a whole-session batch no longer holds these rows" if same_epoch \
+                else f"epoch {batch['epoch']}'s history does not carry these rows" if built_here \
+                else f"epoch {batch['epoch']}'s history was built on epoch {batch['base_epoch']}, not on this copy"
+            tail_id = self._tail_id(conn, session_id, held.host, held.epoch, why)
+            conn.executemany("UPDATE OR REPLACE copy_rows SET tail_id = ? WHERE session_id = ? AND tail_id = 0 "
+                             "AND row_id = ?", [(tail_id, session_id, row_id) for row_id in gone])
+        if not same_epoch:
+            conn.execute("DELETE FROM copy_rows WHERE session_id = ? AND tail_id = 0", (session_id,))
+
+    # ---- tails
+
+    def _tail_id(self, conn: sqlite3.Connection, session_id: str, host: str, epoch: int, reason: str) -> int:
+        conn.execute("INSERT INTO copy_tails (session_id, host, epoch, reason, filed_at_ms) VALUES (?, ?, ?, ?, ?) "
+                     "ON CONFLICT (session_id, host, epoch) DO UPDATE SET reason = excluded.reason, "
+                     "filed_at_ms = excluded.filed_at_ms", (session_id, host, epoch, reason, self._now_ms()))
+        return conn.execute("SELECT tail_id FROM copy_tails WHERE session_id = ? AND host = ? AND epoch = ?",
+                            (session_id, host, epoch)).fetchone()[0]
+
+    def _tail(self, conn: sqlite3.Connection, batch: Mapping[str, Any], reason: str) -> tuple[str, str]:
+        """File *batch* under "tail from <host>, epoch N". The carry manifest of an older epoch is kept as that
+        epoch's: it says what the computer that held it carried off."""
+        session_id, host, epoch = batch["session_id"], batch["host"], batch["epoch"]
+        tail_id = self._tail_id(conn, session_id, host, epoch, reason)
+        for entry in batch["rows"]:
+            self._put_row(conn, session_id, tail_id, entry)
+        conn.execute("INSERT OR REPLACE INTO copy_manifests SELECT ?, ?, ?, ? WHERE ? < "
+                     "(SELECT epoch FROM copy_sessions WHERE session_id = ?)",
+                     (session_id, epoch, host, json.dumps(batch["manifest"]), epoch, session_id))
+        return "tail", f"filed as tail {tail_id}: {reason}"
+
+    def tails(self) -> list[dict[str, Any]]:
+        """Every tail, oldest id first, with its age and whether it is marked kept."""
+        now = self._now_ms()
+        return [{"tail_id": tail_id, "session_id": session_id, "host": host, "epoch": epoch, "reason": reason,
+                 "filed_at_ms": filed, "age_ms": now - filed, "kept": bool(kept), "rows": rows}
+                for tail_id, session_id, host, epoch, reason, filed, kept, rows in self._conn.execute(
+                    "SELECT t.tail_id, t.session_id, t.host, t.epoch, t.reason, t.filed_at_ms, t.kept, "
+                    "(SELECT COUNT(*) FROM copy_rows r WHERE r.session_id = t.session_id AND r.tail_id = t.tail_id) "
+                    "FROM copy_tails t ORDER BY t.tail_id")]
+
+    def tail_rows(self, tail_id: int) -> list[dict[str, Any]]:
+        """The rows of one tail, in the order of their source row ids; under one row id, the order they arrived in."""
+        return [json.loads(row) for (row,) in self._conn.execute(
+            "SELECT r.row FROM copy_rows r JOIN copy_tails t ON t.session_id = r.session_id AND t.tail_id = r.tail_id "
+            "WHERE t.tail_id = ? ORDER BY r.row_id, r.rowid", (tail_id,))]
+
+    def keep_tail(self, tail_id: int) -> bool:
+        """Mark a tail kept, so no purge deletes it. False when there is no such tail."""
+        with self._write() as conn:
+            return conn.execute("UPDATE copy_tails SET kept = 1 WHERE tail_id = ?", (tail_id,)).rowcount == 1
+
+    def purge_tails(self, older_than_ms: int) -> int:
+        """Delete every tail last filed more than *older_than_ms* ago and not marked kept; how many went.
+        ValueError for an age under ``MIN_PURGE_AGE_MS``."""
+        if type(older_than_ms) is not int or older_than_ms < MIN_PURGE_AGE_MS:
+            raise ValueError(f"older_than_ms: must be a whole number of at least {MIN_PURGE_AGE_MS} (one day)")
+        with self._write() as conn:
+            old = conn.execute("SELECT tail_id, session_id FROM copy_tails WHERE kept = 0 AND filed_at_ms < ?",
+                               (self._now_ms() - older_than_ms,)).fetchall()
+            conn.executemany("DELETE FROM copy_rows WHERE tail_id = ? AND session_id = ?", old)
+            conn.executemany("DELETE FROM copy_tails WHERE tail_id = ?", [(tail_id,) for tail_id, _ in old])
+        return len(old)
+
+    # ---- the door's credential
+
+    def refuses_call(self, credential: Any, name: str, body: bytes) -> list[str]:
+        """Why the door does not let call *name* in: ``[]`` when *credential* is ``wire.sign_call``'s for this
+        name and *body*, made with a key of the keyring and fresh by this store's clock."""
+        return wire.verify_call(credential, name, body, self._keys, self._now_ms())
+
+    @property
+    def keyed(self) -> bool:
+        """Whether the keyring holds a key: without one no call verifies."""
+        return bool(self._keys)
+
+    # ---- reads
+
+    def position(self, session_id: str) -> Optional[dict[str, Any]]:
+        """What is held for *session_id*, as a ``copy_position``; None when nothing is."""
+        row = self._conn.execute(
+            "SELECT s.host, s.epoch, s.version, "
+            "(SELECT batch_hash FROM copy_chain c WHERE c.session_id = s.session_id ORDER BY seq DESC LIMIT 1), "
+            "(SELECT COUNT(*) FROM copy_rows r WHERE r.session_id = s.session_id AND r.tail_id = 0) "
+            "FROM copy_sessions s WHERE s.session_id = ?", (session_id,)).fetchone()
+        if row is None:
+            return None
+        host, epoch, version, head, row_count = row
+        return {"v": wire.VERSION, "session_id": session_id, "host": host, "epoch": epoch, "head": head or "",
+                "version": version, "row_count": row_count}
+
+    def export_session(self, session_id: str) -> Optional[dict[str, Any]]:
+        """The conversation in the shape ``import_moved_session`` takes: what the pushes carried of the session's
+        export, and every message row in the order of its source row id; with ``lcm``, its summary tree, when one is
+        held. Each message is as a batch carried it: pass it through ``wire.row_from_wire`` before the import, or a
+        bytes column arrives there as ``{"bytes_hex": ...}``. ``position`` is the ``copy_position`` these rows were
+        read at: a host that continues from them names its epoch and version as ``base_epoch`` and ``base_version``.
+        None when nothing is held."""
+        row = self._conn.execute("SELECT export, lcm_epoch FROM copy_sessions WHERE session_id = ?",
+                                 (session_id,)).fetchone()
+        if row is None:
+            return None
+        messages = [json.loads(message) for (message,) in self._conn.execute(
+            "SELECT row FROM copy_rows WHERE session_id = ? AND tail_id = 0 ORDER BY row_id", (session_id,))]
+        return dict(json.loads(row[0]), messages=messages, position=self.position(session_id),
+                    **({"lcm": self._tree(session_id)} if row[1] else {}))
+
+    def manifest(self, session_id: str, epoch: Optional[int] = None) -> Optional[dict[str, Any]]:
+        """The last carry manifest pushed for *session_id* under *epoch* (default: its highest epoch with one)."""
+        row = self._conn.execute(
+            "SELECT epoch, host, manifest FROM copy_manifests WHERE session_id = ? AND epoch = COALESCE(?, epoch) "
+            "ORDER BY epoch DESC LIMIT 1", (session_id, epoch)).fetchone()
+        if row is None:
+            return None
+        return {"session_id": session_id, "epoch": row[0], "host": row[1], "manifest": json.loads(row[2])}
