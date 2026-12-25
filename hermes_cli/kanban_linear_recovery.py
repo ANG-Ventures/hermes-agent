@@ -359,6 +359,10 @@ def rebuild(path, enrollment, transport=None, *, bind=None, board=None, settings
                 _checked(cp.digest(witness, rows) == witness["digest"], "inventory does not match checkpoint")
                 for detail in details.values():
                     detail.pop("checkpoint_stored_description", None)   # a stub has none
+                past = witness.get(cp.PAST_CAP, {}).get("cards", {})   # t_e4777f23: the rebuilt card says so itself
+                for binding in bindings:
+                    if binding.task_id in past:
+                        details[binding.issue_id][cp.PAST_CAP] = past[binding.task_id]
             # t_d94d416c: attribution provenance is the checkpoint comparison above, nothing else: certified only when
             # the witness digest (which binds author and created_at) matched; otherwise only an uncertified record.
             for detail in details.values():
@@ -383,4 +387,5 @@ def rebuild(path, enrollment, transport=None, *, bind=None, board=None, settings
             sum(len(d["removed_links"]) for d in details.values()), unscoped,
             "matched-to-checkpoint" if witness is not None else "unknown", len(excluded),
             cp.withheld_count(witness) if witness is not None else "unknown",
-            witness.get(cp.TEXTS) if witness is not None else "unknown")
+            witness.get(cp.TEXTS) if witness is not None else "unknown",
+            (witness or {}).get(cp.PAST_CAP, {}).get("cards", {}))
