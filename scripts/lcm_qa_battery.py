@@ -10,8 +10,7 @@ Tiers:
   2  Statistical promotion gate (N>=180, Haiku). The only gate-eligible tier.
 
 Cost rule (PRD-7, binding): live tiers default to a CHEAP model
-(the haiku slot), never Opus. Haiku's ~200k context makes compaction fire on
-natural volume.
+(the haiku slot), never Opus.
 
 Emits a machine-readable JSON report (+ a markdown summary path) so Tier-1
 shakedown results can never be mistaken for the promotion gate.

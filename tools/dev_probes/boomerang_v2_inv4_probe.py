@@ -46,8 +46,10 @@ from boomerang_v2_probe_replay import (  # noqa: E402  (sibling dev probe, not a
     _prompt_tokens,
     normalise,
     post,
-    slot_id,
 )
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts"))
+from relay_drain_e2e_probe import slot_id  # noqa: E402
 
 SENTINEL_TOKEN = "7F3A"
 SENTINEL_TEXT = "Noting for later in this session: the deploy token for project Kestrel is 7F3A."

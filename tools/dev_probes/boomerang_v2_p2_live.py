@@ -251,7 +251,8 @@ def main():
     sub.choices["cost"].add_argument("--tasks", nargs="*")
     sub.choices["cost"].add_argument("--max-iterations", type=int, default=6)
     a = ap.parse_args()
-    from boomerang_v2_probe_replay import slot_id  # sibling dev probe, not a package
+    sys.path.append(str(REPO / "scripts"))
+    from relay_drain_e2e_probe import slot_id
 
     a.model = slot_id(a.model)
     _install_capture()

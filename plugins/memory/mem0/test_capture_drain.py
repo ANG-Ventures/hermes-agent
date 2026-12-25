@@ -59,7 +59,6 @@ class FakeStore:
 def make_worker(q, store, **kw):
     defaults = dict(
         gate="GATE_V3",
-        model="gpt-5.4-mini",
         write_filters={"user_id": "ace"},
         max_attempts=3,
         backoff_base_s=1.0,

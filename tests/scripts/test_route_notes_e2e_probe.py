@@ -69,10 +69,7 @@ def test_the_default_slots_become_the_registrys_ids(tmp_path, monkeypatch):
 
 
 def test_an_exact_id_needs_no_slot_view_but_a_slot_does(tmp_path, monkeypatch):
-    replay = _load("../tools/dev_probes/boomerang_v2_probe_replay")
     monkeypatch.setattr(rig, "PROD_SLOTS", tmp_path / "absent.json")
-    monkeypatch.setattr(replay.Path, "home", lambda: tmp_path)
-    for mod in (rig, replay):
-        assert mod.slot_id("claude-sonnet-5") == "claude-sonnet-5"
-        with pytest.raises(FileNotFoundError):
-            mod.slot_id("opus")
+    assert rig.slot_id("claude-sonnet-5") == "claude-sonnet-5"
+    with pytest.raises(FileNotFoundError):
+        rig.slot_id("opus")

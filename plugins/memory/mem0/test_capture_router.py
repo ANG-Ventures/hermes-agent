@@ -517,7 +517,7 @@ def _worker(q, store, router=None):
         q, add_fn=store.add, recall_idem_fn=store.recall_idem,
         scrub_fn=lambda facts: scrub.filter_facts(facts),
         forget_fn=store.forget, get_written_fn=store.get_written,
-        gate="GATE_V3", model="gpt-5.4-mini", write_filters={"user_id": "ace"},
+        gate="GATE_V3", write_filters={"user_id": "ace"},
         max_attempts=3, backoff_base_s=1.0, router=router)
 
 
@@ -802,7 +802,7 @@ def test_profile_missing_router_key_queues_nothing_on_a_shared_drain(tmp_path, c
         p._capture_pipeline = cp.CapturePipeline(
             capture_on_fn=lambda: True, add_fn=lambda m, kw: 0, recall_idem_fn=lambda k: 1,
             scrub_fn=lambda f: (f, []), forget_fn=lambda mid: None, get_written_fn=lambda k: [],
-            write_filters={"user_id": "t"}, model="m", queue_path=qpath, router=router)
+            write_filters={"user_id": "t"}, queue_path=qpath, router=router)
         return p
 
     a_block = {**RK, "enabled": True}

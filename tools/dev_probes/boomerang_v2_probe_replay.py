@@ -35,7 +35,6 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from pathlib import Path
 
 DEFAULT_URL = "http://127.0.0.1:18810/anthropic/v1/messages"
 PIN_HEADER = "x-hermes-pin-sub"
@@ -71,15 +70,6 @@ def _set_ttl(node, ttl: str) -> int:
         for v in node:
             n += _set_ttl(v, ttl)
     return n
-
-
-def slot_id(model: str) -> str:
-    """A slot name (``opus``) as the id the fleet registry gives it today, so result rows name the model
-    that ran. Read from the real home: a scratch HERMES_HOME has no slot view. Any other value unchanged."""
-    if model.startswith("claude-"):  # an exact id needs no slot view
-        return model
-    view = json.loads((Path.home() / ".hermes/config/model-slots.json").read_text(encoding="utf-8-sig"))
-    return view.get("slots", view).get(model, model)
 
 
 def normalise(body: dict, *, model, max_tokens, ttl, nonce, drop_thinking):

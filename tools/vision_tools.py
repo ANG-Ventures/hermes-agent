@@ -1180,10 +1180,10 @@ _VIDEO_CAPABLE_MAIN_PROVIDERS = {
     "gemini", "google", "google-gemini", "google-ai-studio",
 }
 _VIDEO_PROVIDER_DEFAULT_MODELS = {
-    "openrouter": "google/gemini-4-hydrogen",
-    "nous": "google/gemini-4-hydrogen",
-    "gemini": "gemini-4-hydrogen",
-    "google": "gemini-4-hydrogen",
+    "openrouter": "google/gemini-3-flash-preview",
+    "nous": "google/gemini-3-flash-preview",
+    "gemini": "gemini-3-flash-preview",
+    "google": "gemini-3-flash-preview",
 }
 
 
