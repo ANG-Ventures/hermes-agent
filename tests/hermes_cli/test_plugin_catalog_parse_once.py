@@ -98,13 +98,15 @@ def test_a_same_size_edit_inside_one_timestamp_tick_is_read_again(tmp_path, monk
     assert [e.description for e in catalog.load_catalog(tmp_path)] == ["two"]
 
 
-def test_a_category_read_finds_every_shipped_entry_of_it_without_parsing_the_others(monkeypatch):
-    """A gateway start with installs off waits on this read: it needs the platform entries only."""
+def test_a_gateway_start_with_installs_off_parses_only_the_shipped_platform_entries(monkeypatch):
+    """The start waits on this read, and its callers use platform entries only."""
+    from hermes_cli.catalog_platforms import _catalog_entries
+
     parsed: list[str] = []
     real = catalog.yaml.safe_load
     monkeypatch.setattr(catalog, "_YAML_CACHE", {})
     monkeypatch.setattr(catalog.yaml, "safe_load", lambda text: parsed.append(text) or real(text))
-    platforms = catalog.load_catalog(category="platform")
+    platforms = _catalog_entries(allow_network=False)
     platform_parses = len(parsed)
     everything = catalog.load_catalog()
 
