@@ -19,3 +19,11 @@ def test_a_catalog_default_is_no_default_on_the_fork(monkeypatch):
 
     assert default_plugins.default_entries() == []
     assert default_plugins._cached_default_entries() == []
+
+
+def test_the_live_catalog_is_not_loaded_for_an_empty_answer(monkeypatch):
+    """t_b3762cd4: with a stale cache that load is a network read."""
+    loads = []
+    monkeypatch.setattr(plugin_catalog, "load_catalog_live", lambda: loads.append(1) or [])
+    assert default_plugins.default_entries() == []
+    assert loads == []
