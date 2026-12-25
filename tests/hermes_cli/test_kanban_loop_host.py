@@ -376,11 +376,11 @@ def test_every_board_call_works_after_the_studios_tree_was_redeployed(card, stud
 def test_a_card_is_not_done_while_a_file_it_could_not_attach_is_still_on_the_host(card, tmp_path, monkeypatch):
     import tools.kanban_tools  # (registers the toolset)
     from tools.registry import registry
-    report, packed, other = (tmp_path / n for n in ("report.csv", "report.csv.gz", "reporting.gz"))
+    report, packed, other = (tmp_path / n for n in ("report.csv", "report.csv.gz", "report.md"))
     report.write_text("a,b", encoding="utf-8")
     packed.write_text("packed", encoding="utf-8")
     monkeypatch.setattr(registry.get_entry("kanban_attach"), "handler", lambda args, **kw: json.dumps(
-        {"ok": True} if args["path"].endswith(".gz") else {"error": "kanban_attach: cannot read path"}))
+        {"ok": True} if args["path"].endswith((".gz", ".md")) else {"error": "kanban_attach: cannot read path"}))
     blocked = []
     monkeypatch.setattr(registry.get_entry("kanban_block"), "handler",
                         lambda args, **kw: blocked.append(args["reason"]) or json.dumps({"ok": True}))
@@ -389,8 +389,8 @@ def test_a_card_is_not_done_while_a_file_it_could_not_attach_is_still_on_the_hos
         r.forward_board(link)
         call("kanban_attach", {{"path": {str(tmp_path / "no-such-file")!r}}})     # a wrong path is no lost file
         call("kanban_attach", {{"path": {str(report)!r}}})
-        seen["refused"] = [call(n, {{"summary": "done"}}) for n in ("kanban_complete", "kanban_request_review")]
         call("kanban_attach", {{"path": {str(other)!r}}})
+        seen["refused"] = [call(n, {{"summary": "done"}}) for n in ("kanban_complete", "kanban_request_review")]
         call("kanban_block", {{"reason": "the board does not take the report"}})
         call("kanban_attach", {{"path": {str(packed)!r}}})
         seen["after"] = call("kanban_complete", {{"summary": "done"}})
@@ -400,6 +400,56 @@ def test_a_card_is_not_done_while_a_file_it_could_not_attach_is_still_on_the_hos
     assert all(where in json.loads(a)["error"] and "no-such-file" not in a for a in seen["refused"])
     assert blocked == [f"the board does not take the report\nNot attached, still on the host: {where}"]
     assert json.loads(seen["after"])["ok"] is True
+
+
+@pytest.mark.parametrize("failed, attached, cleared", [
+    ({"path": "a/report.csv"}, {"path": "a/report.md"}, False),             # the loss of 2026-12-25: one stem, two files
+    ({"path": "a/report.csv"}, {"path": "a/report-notes.csv"}, False),
+    ({"path": "a/report.csv"}, {"path": "a/report12.csv"}, False),
+    ({"path": "a/report.csv"}, {"path": "b/report.csv"}, False),            # one name in two folders: two files
+    ({"path": "a/report.csv"}, {"path": "b/report.csv.gz"}, False),
+    ({"path": "a/report.csv"}, {"path": "b/x.csv", "filename": "report.csv"}, False),
+    ({"path": "a/report.csv"}, {"filename": "report.csv", "expected_sha256": "0" * 64}, False),
+    ({"path": "a/report.csv"}, {"path": "a/report.csv"}, True),
+    ({"path": "a/report.csv"}, {"path": "a/report.csv", "filename": "final.csv"}, True),
+    ({"path": "a/report.csv"}, {"path": "a/report.csv.gz"}, True),
+    ({"path": "a/report.csv"}, {"path": "a/report.csv.zip"}, True),
+    ({"path": "a/report.csv"}, {"path": "a/report-1.csv"}, True),
+    ({"path": "a/report.csv"}, {"path": "a/report-1.csv.gz"}, True),
+    ({"path": "a/report.csv"}, {"path": "a/x.gz", "filename": "report.csv.gz"}, True),
+    ({"path": "a/out.csv", "filename": "report.csv"}, {"path": "a/out.csv.gz", "filename": "report.csv.gz"}, True),
+    ({"path": "a/out.csv", "filename": "report.csv"}, {"path": "a/out.csv.gz"}, True),
+    ({"path": "a/report.csv"}, {"filename": "r.csv", "expected_sha256": hashlib.sha256(b"a,b").hexdigest()}, True),
+])
+def test_only_the_file_itself_or_a_packed_or_split_copy_of_it_clears_a_failed_attach(tmp_path, failed, attached, cleared):
+    from hermes_cli.kanban_loop_remote import Unattached
+
+    def on_disk(args):
+        if "path" not in args:
+            return args
+        file = tmp_path / args["path"]
+        file.parent.mkdir(exist_ok=True)
+        file.write_text("a,b", encoding="utf-8")
+        return {**args, "path": str(file)}
+
+    unattached = Unattached()
+    unattached.note(on_disk(failed), json.dumps({"error": "too large"}))
+    where = f"{os.uname().nodename}:{tmp_path / failed['path']}"
+    assert unattached.left() == where
+    unattached.note(on_disk(attached), json.dumps({"ok": True}))
+    assert unattached.left() == ("" if cleared else where)
+
+
+def test_two_failed_files_with_one_name_in_two_folders_are_tracked_apart(tmp_path):
+    from hermes_cli.kanban_loop_remote import Unattached
+    one, two = (tmp_path / d / "report.csv" for d in "ab")
+    unattached = Unattached()
+    for file in (one, two):
+        file.parent.mkdir()
+        file.write_text("a,b", encoding="utf-8")
+        unattached.note({"path": str(file)}, json.dumps({"error": "too large"}))
+    unattached.note({"path": f"{one}.gz"}, json.dumps({"ok": True}))
+    assert unattached.left() == f"{os.uname().nodename}:{two}"
 
 
 # -- group 1b: the transcript comes home at exit ----------------------------------------------------------------------

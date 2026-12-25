@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -39,19 +40,40 @@ class Unattached:
     handback waits for them: refused as done, and named in the reason when the card is blocked."""
 
     def __init__(self):
-        self._paths: list[str] = []
+        self._failed: dict[str, set[str]] = {}      # path -> its own name and the names it was to be attached under
 
     def note(self, args: dict, answer: str) -> None:
-        path = os.path.expanduser(str(args.get("path") or ""))
-        if json.loads(answer).get("ok"):        # the file itself, or it packed or split: report.csv.gz, report-1.csv
-            name = str(args.get("filename") or os.path.basename(path))
-            self._paths = [p for p in self._paths
-                           if p != path and not re.match(re.escape(Path(p).stem) + r"(?![A-Za-z0-9])", name)]
-        elif path and path not in self._paths:
-            self._paths.append(path)
+        raw = str(args.get("path") or "").strip()
+        path = os.path.normpath(os.path.expanduser(raw)) if raw else ""
+        names = {n for n in (os.path.basename(path), str(args.get("filename") or "")) if n}
+        if json.loads(answer).get("ok"):
+            self._failed = {p: known for p, known in self._failed.items()
+                            if not (self._is_copy(p, known, path, names) if path else self._has_digest(p, args))}
+        elif path:
+            self._failed.setdefault(path, set()).update(names)
+
+    @staticmethod
+    def _is_copy(failed: str, known: set[str], path: str, names: set[str]) -> bool:
+        """The file itself, or beside it report.csv.gz, report.csv.zip or a part, report-1.csv, of report.csv."""
+        if path == failed:
+            return True
+        copies = []
+        for stem, ext in map(os.path.splitext, known):
+            part = re.escape(stem) + r"[-_.]\d{1,3}" + re.escape(ext)
+            copies.append(rf"{re.escape(stem + ext)}\.(gz|zip)|{part}(\.(gz|zip))?")
+        return os.path.dirname(path) == os.path.dirname(failed) and any(
+            re.fullmatch(copy, name) for copy in copies for name in names)
+
+    @staticmethod
+    def _has_digest(failed: str, args: dict) -> bool:
+        """An attach as base64 names no path; the board checked its digest, so equal bytes are the same file."""
+        with contextlib.suppress(OSError):
+            digest = hashlib.sha256(Path(failed).read_bytes()).hexdigest()
+            return digest == str(args.get("expected_sha256")).strip().lower()
+        return False
 
     def left(self) -> str:
-        return ", ".join(f"{os.uname().nodename}:{p}" for p in self._paths if os.path.isfile(p))
+        return ", ".join(f"{os.uname().nodename}:{p}" for p in self._failed if os.path.isfile(p))
 
 
 class Link:
@@ -117,7 +139,8 @@ def forward_board(link: Link) -> None:
             left = unattached.left()
             if left and name in ("kanban_complete", "kanban_request_review"):
                 return tool_error(f"{name} refused, the card is unchanged: kanban_attach failed for {left}. Attach each "
-                                  "file again (a file over the size limit compressed, under the same name), or call "
+                                  "file again. Over the size limit: put report.csv.gz, report.csv.zip or parts "
+                                  "report-1.csv, report-2.csv beside report.csv and attach those. Or call "
                                   "kanban_block: the operator gets these paths with the reason.")
             if left and name == "kanban_block" and args.get("reason"):
                 args = {**args, "reason": f"{args['reason']}\nNot attached, still on the host: {left}"}
