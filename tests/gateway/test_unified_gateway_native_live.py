@@ -426,6 +426,9 @@ def test_native_gateway_runtime_live(harness):
     print(json.dumps(receipt))
 
 
+# Every wait below is on an event with its own named bound (ready 180 s, terminal 60 s, stop 90 s). The
+# cap only has to outlast two healthy loaded boots plus one stuck one, so daemon() reports the stall.
+@pytest.mark.slow_test(300, reason="three real gateway boots, 12-15 s CPU each: median 50 s over 24 CI runs, 3 past 60 s")
 def test_native_owner_hard_kill_recovers_queued_admission_once(harness):
     """Kill the owner (terminate_pid, never SIGKILL) with a committed queued admission held
     behind execution scheduling; every ordinary restart executes it exactly once."""
