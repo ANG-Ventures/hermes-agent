@@ -752,9 +752,18 @@ jobs:
     # Blacksmith: the class runs with seccomp/AppArmor unconfined on hosts we live on.
     # The core suites spawn real serve / gateway / tui_gateway / MCP / SQLite
     # writer processes per test; HERMES_TEST_WORKERS below bounds the trees.
-    # One job, not upstream's five slices: the overflow plan and its spend ledger place and
-    # budget exactly one `e2e` job (scripts/ci_overflow_ledger.py), so slices would each
-    # take the reserved runner.
+    # Shards (t_11aa1d99): one 4-vCPU machine took 42-59 min for ~7,500 s of file walls, 3 trees
+    # at a time, and set the length of the whole run. Each I/N shard partitions the suite by the
+    # committed weights (scripts/run_tests_slice_weights.json) through HERMES_TEST_SLICE, so the
+    # split needs no planner job; "messaging" runs the messaging-gated gateway cases alone.
+    # SWITCH: repo var CI_E2E_SHARDS='["1/1"]' restores the single job (1/1 runs everything).
+    # The managed overflow plan and the VM-class lane place and budget exactly ONE e2e job
+    # (scripts/ci_overflow_ledger.py), so those two routes keep the single job.
+    name: e2e (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON((github.event_name == 'merge_group' && vars.CI_OVERFLOW_PLACEMENT_ENABLED == 'true' || vars.CI_E2E_VM_ENABLED == 'true' && vars.CI_E2E_VM_ROUTE == 'open') && '["1/1"]' || vars.CI_E2E_SHARDS || '["messaging","1/14","2/14","3/14","4/14","5/14","6/14","7/14","8/14","9/14","10/14","11/14","12/14","13/14","14/14"]') }}
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && (fromJSON(github.event_name == 'merge_group' && vars.CI_OVERFLOW_PLACEMENT_ENABLED == 'true' && needs.placement.result == 'success' && needs.placement.outputs.plan_valid == 'true' && needs.placement.outputs.plan_attempt == format('{0}', github.run_attempt) && needs.placement.outputs.e2e_runs_on || vars.CI_E2E_VM_ENABLED == 'true' && vars.CI_E2E_VM_ROUTE == 'open' && (github.event_name == 'push' || github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","Linux","X64","ace-e2e-vm"]' || (contains(fromJSON(vars.CI_RUNNER_LABELS || '["ubuntu-latest"]'), 'self-hosted') && format('["{0}","X64"]', join(fromJSON(vars.CI_RUNNER_LABELS), '","')) || '["ubuntu-latest"]'))) || 'ubuntu-latest' }}
     # 45, not 30: e2e measured 26 min on GitHub-hosted (#1624 rounds 4-7).
     timeout-minutes: 360  # R1: ceiling, overrun pages (t_48fd37d3)
@@ -816,6 +825,7 @@ jobs:
         # `messaging` extra is absent, which it is in the ordinary `test` slices; this is
         # the only job that installs it. Whole files (run_tests.sh drops ::node selectors),
         # and a skip here is a coverage hole, not a pass: fail on any.
+        if: matrix.shard == 'messaging' || matrix.shard == '1/1'
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/messaging-gateway.log"
@@ -840,14 +850,16 @@ jobs:
         # processes (serve, gateway, tui_gateway, MCP servers, SQLite writers)
         # and must not share interpreter state.
         # tests/e2e/core/upgrade runs in its own job (e2e-upgrade) below.
+        if: matrix.shard != 'messaging'
         run: |
           mapfile -t files < <(find tests/e2e -name 'test_*.py' -not -path 'tests/e2e/core/upgrade/*' | sort)
           # -o faulthandler_timeout=120 (fork, #792): a stalled e2e test dumps
           # every thread's stack to stderr after 120 s, so the per-file
           # SIGKILL and the job timeout below leave evidence instead of a bare
           # "process tree SIGKILL'd". Bare pytest flags pass through the runner.
-          scripts/run_tests.sh --include-integration --split-over 300 "${files[@]}" -o faulthandler_timeout=120
+          scripts/run_tests.sh --include-integration --split-over 120 "${files[@]}" -o faulthandler_timeout=120
         env:
+          HERMES_TEST_SLICE: ${{ matrix.shard }}
           HERMES_E2E_STRICT_ACCEPTANCE: ${{ inputs.strict_acceptance }}
           # An e2e file is a process tree, not one CPU-bound pytest worker. With
           # 32 files at once the hosted run starved live children before their
