@@ -38,7 +38,7 @@ from tools.builtin.files.fuzzy import (
     boundary_note, format_no_match_hint, fuzzy_find_and_replace, is_already_applied)
 from tools.builtin.files.lint import (
     LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS, _refuse_introduced_json_constant)
-from tools.builtin.files.refused import SearchCall
+from tools.builtin.files.refused import SearchCall, read_judged
 from tools.builtin.files.search import Searcher, _bundled_rg
 from tools.builtin.files.v4a import OperationType, apply_judged, parse_v4a_patch
 from tools.builtin.files import native as _native_io
@@ -1870,7 +1870,7 @@ class ShellFileOperations(FileOperations):
         path = self._expand_path(path)
         if denied := get_write_denied_error(path):
             return PatchResult(error=denied, _unread=True)
-        (data, failed), refused = self.searcher.read_judged(path, self._read_exact_bytes)
+        (data, failed), refused = read_judged(self.searcher, path, self._read_exact_bytes)
         if data is None:
             return PatchResult(error=(failed and failed.cwd_error) or f"Failed to read file: {path}", _unread=True)
         try:

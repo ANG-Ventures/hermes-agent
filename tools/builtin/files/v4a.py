@@ -19,6 +19,7 @@ if TYPE_CHECKING:  # annotations only; the real import is per-call in apply_v4a_
 
 from tools.builtin.files.lint import _refuse_introduced_json_constant
 from tools.builtin.files.models import PatchResult, ReadResult, WriteResult, _ending_of_line_at
+from tools.builtin.files.refused import read_judged
 
 _NO_CHANGES = "Patch contains no changes (only context lines were provided)"
 
@@ -495,7 +496,7 @@ class JudgedReads:
         self._first: dict[str, Any] = {}  # what each file held before the patch: validation reads them all
 
     def read_file_raw(self, path: str) -> Any:
-        result, refused = self._file_ops.searcher.read_judged(path, self._file_ops.read_file_raw)
+        result, refused = read_judged(self._file_ops.searcher, path, self._file_ops.read_file_raw)
         if refused:
             self.refused.add(path)
         self._found[path] = self._state(result)
