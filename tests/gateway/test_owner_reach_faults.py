@@ -389,6 +389,102 @@ def test_a_full_disk_does_not_cost_the_agent_his_answer(fleet, loop, monkeypatch
     assert reach.questions == {}
 
 
+def _disk_full_after(monkeypatch, room):
+    """The disk takes ``room`` more bytes: a write gets there in part, and the next one fails."""
+    left = [room]
+
+    def write(fd, data):
+        if not left[0]:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        done = os.write(fd, data[:left[0]])
+        left[0] -= done
+        return done
+
+    monkeypatch.setattr(owner_reach, "os", SimpleNamespace(**{**vars(os), "write": write}))
+
+
+@pytest.mark.asyncio
+async def test_a_row_cut_short_by_a_full_disk_is_taken_back(fleet, monkeypatch):
+    reach = fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    before = reach.ledger.read_bytes()
+    with monkeypatch.context() as full:
+        _disk_full_after(full, 30)
+        with pytest.raises(OSError, match="No space left"):
+            reach._append("cancelled", "other", why="x")
+    assert reach.ledger.read_bytes() == before
+    await fleet.run(TEXT_AFTER_S + CALL_AFTER_TEXT_S + 120)
+    assert [kind for kind, *_ in fleet.sent] == ["text", "call"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cut,kept", [(1, 0), (30, 0), (-2, 0), (-1, 1)])  # -1: only the line end is missing
+async def test_a_row_whose_writer_died_does_not_spoil_the_next_one(fleet, cut, kept):
+    reach = fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    row = (json.dumps({"at": 1, "local": "2020-01-01 00:00:00", "event": "asked", "id": "dead"}) + "\n").encode()
+    with reach.ledger.open("ab") as fh:
+        fh.write(row[:cut])
+    await fleet.ask(key="k2", text="Pay?")
+    assert [r["id"] for r in fleet.ledger()] == ["k1", *["dead"] * kept, "k2"]
+    await fleet.run(TEXT_AFTER_S + CALL_AFTER_TEXT_S + 120)
+    assert sorted(kind for kind, *_ in fleet.sent) == ["call", "call", "text", "text"]
+
+
+def test_a_row_waits_for_the_ledger_lock(fleet):
+    """Taking a row back may not cut off one that another gateway wrote meanwhile."""
+    from pm.filesystem import lock_path
+    reach = fleet.start()
+    fd = lock_path(reach.dir / "lock", timeout=0, create_dir=True)
+    writer = threading.Thread(target=reach._append, args=("asked", "k1"))
+    writer.start()
+    writer.join(0.3)
+    waited = not reach.ledger.exists()
+    os.close(fd)
+    writer.join(10)
+    assert waited and [r["id"] for r in fleet.ledger()] == ["k1"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_beat_keeps_the_questions(fleet, monkeypatch):
+    """Raised out of ``tick``, it would end ``watch``; the supervisor's next one starts without questions."""
+    write, failed = owner_reach.atomic_json_write, []
+
+    def full_once(*args, **kwargs):
+        if fleet.sent == [] and reach.questions and not failed:
+            failed.append(True)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        write(*args, **kwargs)
+
+    watchers = Watchers(fleet, monkeypatch)
+    try:
+        reach = await watchers.start(_gateway({}))
+        monkeypatch.setattr(owner_reach, "atomic_json_write", full_once)
+        await fleet.ask()
+        for _ in range((TEXT_AFTER_S + CALL_AFTER_TEXT_S) // TICK_S + 8):
+            fleet.clock.now += TICK_S
+            await watchers.tick()
+        assert failed and [kind for kind, *_ in fleet.sent] == ["text", "call"]
+    finally:
+        watchers.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_beat_after_his_answer_still_records_the_answer(fleet, monkeypatch):
+    def full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    reach = fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    monkeypatch.setattr(owner_reach, "atomic_json_write", full)
+    reach.saw("discord", "message")
+    await fleet.settle()
+    assert reach.questions == {} and fleet.why() == ["owner event: discord message on default"]
+
+
 def test_no_hook_raises_into_its_caller_and_each_logs_once(monkeypatch, caplog):
     from gateway.platforms.base_owner_intake import OwnerIntakeMixin
 

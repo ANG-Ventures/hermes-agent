@@ -278,7 +278,7 @@ class OwnerReach:
             events = [r["event"] for r in _rows(self.ledger) if r["local"].startswith(today)]
             if kind == "text" and events.count("would_text") - events.count("text_refused") >= TEXTS_A_DAY:
                 return f"cap of {TEXTS_A_DAY} texts a day"
-            self._append(f"would_{kind}", q.key, question=text, where=q.where, send=send)
+            self._write(f"would_{kind}", q.key, question=text, where=q.where, send=send)
             return ""
         finally:
             os.close(fd)
@@ -350,7 +350,10 @@ class OwnerReach:
         self._beats += 1
         beat = {"pid": os.getpid(), "n": self._beats, "at": self.clock(), "heard_until": self._heard_until,
                 "listening_since": self.listening_since, "deaf": self.deaf, "owner": self.last_event}
-        await asyncio.to_thread(self._write_beat, beat)
+        try:
+            await asyncio.to_thread(self._write_beat, beat)
+        except OSError:  # raised out of ``tick``, it would restart the watcher, which forgets every question
+            logger.exception("owner reach: beat not written; nothing is sent on an old one")
 
     def _write_beat(self, beat: dict) -> None:
         with self._beat_lock:
@@ -381,13 +384,38 @@ class OwnerReach:
             logger.exception("owner reach: the %s row of question %s is not in the ledger", event, key)
 
     def _append(self, event: str, key: str, **fields: Any) -> None:
+        from pm.filesystem import lock_path
+        lock = lock_path(self.dir / "lock", timeout=5, create_dir=True)
+        if lock is None:
+            raise TimeoutError("owner reach: ledger lock busy")
+        try:
+            self._write(event, key, **fields)
+        finally:
+            os.close(lock)
+
+    def _write(self, event: str, key: str, **fields: Any) -> None:
+        """Add a whole row or none. The caller holds the ledger lock, so an unfinished last row has lost its writer."""
         now = self.clock()
         row = {"at": now, "local": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)), "event": event,
                "id": key, "gateway": self.profile, **fields}
-        self.dir.mkdir(parents=True, exist_ok=True)
+        data = (json.dumps(row, ensure_ascii=False) + "\n").encode()
         fd = os.open(self.ledger, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
         try:
-            os.write(fd, (json.dumps(row, ensure_ascii=False) + "\n").encode())
+            ledger = self.ledger.read_bytes()
+            size, last = len(ledger), ledger.rpartition(b"\n")[2]
+            if last:
+                try:
+                    json.loads(last)
+                    data = b"\n" + data  # only its line end is missing
+                except ValueError:
+                    size -= len(last)
+                    os.ftruncate(fd, size)
+            try:
+                while data:  # a disk that fills up takes a part first, and fails the next write
+                    data = data[os.write(fd, data):]
+            except OSError:
+                os.ftruncate(fd, size)
+                raise
         finally:
             os.close(fd)
 
