@@ -1,0 +1,224 @@
+"""Text held back by a live stream goes through the card mask on every way out (t_c3cec45d).
+
+The settled head of the buffer already has its card masked, so masking the buffer again at a cancel found no card
+and let the held ``CVC: 417`` beside it out. Every number here is made up.
+"""
+
+import asyncio
+import random
+from types import SimpleNamespace
+
+import pytest
+
+from gateway import stream_consumer
+from tests.gateway.test_stream_consumer_card_before_scrub import (
+    _CARD, _CVC, _EXPIRY, _FORMS, _VALUE_SHOWN, _VISA, _consumer as _base_consumer)
+from tests.waiting import async_wait_until
+
+_TRANSPORTS = ("edit", "draft", "append_only", "native")
+
+
+def _consumer(frames: list, transport: str = "edit"):
+    """The consumer of the card tests, plus ``native`` (WeCom: every frame goes through send_stream_frame)."""
+    consumer = _base_consumer(frames, "edit" if transport == "native" else transport)
+    adapter = consumer.adapter
+
+    async def send(*args, **kw):  # the boundary fallback passes chat and content by position
+        frames.append(kw["content"] if "content" in kw else args[1])
+        return SimpleNamespace(success=True, message_id=f"m{len(frames)}")
+
+    async def send_stream_frame(text, **kw):
+        frames.append(text)
+        return True
+
+    async def abandon_open_draft(self, chat_id, text, metadata=None):
+        frames.append(text)
+
+    adapter.send = send
+    if transport == "native":
+        type(adapter).SUPPORTS_NATIVE_STREAMING = True
+        adapter.supports_native_streaming = lambda chat_type=None, metadata=None: True
+        adapter.send_stream_frame = send_stream_frame
+    elif transport != "edit":
+        type(adapter).abandon_open_draft = abandon_open_draft
+    return consumer
+
+
+async def _feed(consumer, deltas) -> asyncio.Task:
+    """Run the real consumer over ``deltas``, one full tick each, and leave it running."""
+    drains, drain = [], consumer._drain_queue
+    consumer._drain_queue = lambda: (drains.append(None), drain())[1]
+    task = asyncio.create_task(consumer.run())
+    for delta in deltas:
+        consumer.on_delta(delta)
+        await async_wait_until(consumer._queue.empty, timeout=5, what="delta drained")
+        seen = len(drains)
+        await async_wait_until(lambda: len(drains) > seen + 1, timeout=5, what="tick done")
+    return task
+
+
+def _shown(frames: list) -> list:
+    return [m[0] for f in frames for m in _VALUE_SHOWN.finditer(f)]
+
+
+async def _cancel(consumer, task):
+    task.cancel()
+    await task
+
+
+async def _finish(consumer, task):
+    consumer.finish()
+    await task
+
+
+async def _finish_edits_refused(consumer, task):
+    async def refuse(**kw):
+        return SimpleNamespace(success=False, message_id=None, error="bad request")
+    consumer.adapter.edit_message = refuse
+    await _finish(consumer, task)
+
+
+async def _segment_break(consumer, task):
+    consumer.on_segment_break()
+    await _finish(consumer, task)
+
+
+async def _segment_break_edits_refused(consumer, task):
+    consumer.on_segment_break()
+    await _finish_edits_refused(consumer, task)
+
+
+async def _commentary(consumer, task):
+    consumer.on_commentary("working on it")
+    await _finish(consumer, task)
+
+
+async def _flush(consumer, task):
+    assert await asyncio.to_thread(consumer.flush_pending_sync)
+    await _finish(consumer, task)
+
+
+async def _approval(consumer, task):
+    consumer.close_for_approval_prompt()
+    await _finish(consumer, task)
+
+
+async def _approval_frame_refused(consumer, task):
+    async def refuse(text, **kw):
+        return False
+    consumer.adapter.send_stream_frame = refuse
+    await _approval(consumer, task)
+
+
+async def _turn_reset(consumer, task):
+    consumer._run_still_current = lambda: False
+    await task
+
+
+async def _turn_reset_nothing_acked(consumer, task):
+    consumer._last_sent_text = ""  # every draft so far was deferred by the platform
+    await _turn_reset(consumer, task)
+
+
+async def _cancel_nothing_acked(consumer, task):
+    consumer._last_sent_text = ""
+    await _cancel(consumer, task)
+
+
+async def _loop_error(consumer, task):
+    def boom():
+        raise RuntimeError("boom")
+    consumer._drain_queue = boom
+    await task
+
+
+async def _withdraw(consumer, task):
+    consumer.withdraw()
+    await task
+
+
+_EXITS = (_cancel, _cancel_nothing_acked, _finish, _finish_edits_refused, _segment_break,
+          _segment_break_edits_refused, _commentary, _flush, _approval, _approval_frame_refused, _turn_reset,
+          _turn_reset_nothing_acked, _loop_error, _withdraw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+@pytest.mark.parametrize("leave", _EXITS, ids=lambda f: f.__name__.strip("_"))
+async def test_no_way_out_shows_a_held_cvc(leave, transport):
+    for card in _FORMS:
+        for held in ("CVC: 417", "Expiry: 08/29", "token=\"x CVC: 417"):
+            frames = []
+            consumer = _consumer(frames, transport)
+            task = await _feed(consumer, ["hello there\n", f"Card: {card}\n", held])
+            assert not _shown(frames)  # held back while it streams
+            assert consumer._accumulated.endswith(held[-3:])
+            await leave(consumer, task)
+            assert not _shown(frames), (card, held, frames[-1])
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_shows_the_held_line_masked_and_records_it():
+    frames = []
+    consumer = _consumer(frames)
+    text = f"hello there\nCard: {_VISA}\nCVC: 417"
+    task = await _feed(consumer, text.splitlines(keepends=True))
+    await _cancel(consumer, task)
+    assert frames[-1] == f"hello there\nCard: XXXXXXXXXXXX{_VISA[-4:]}\nCVC: XXX"
+    assert consumer.delivered_final_matches(text) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+@pytest.mark.parametrize("block", range(4))
+async def test_a_cancel_after_any_chunk_never_shows_a_cvc_or_expiry(transport, block):
+    """Property: a card block near the split point, cut anywhere, cancelled after any delta."""
+    async def one(seed: int) -> None:
+        rng = random.Random(seed)
+        text = "note\n" * rng.choice([2, rng.randint(780, 810)])
+        at = len(text)
+        text += f"Card: {rng.choice(_FORMS)}\n{_CVC}{_EXPIRY}"
+        # Cut between the two values or after them: a value cut mid-digits is not a whole CVC yet.
+        ends = [text.index(_CVC) + len("CVC: 417"), len(text) - 1, len(text)]
+        text = text[:rng.choice(ends)]
+        deltas, i = [], 0
+        while i < len(text):
+            size = rng.choice([1, 3, 7, 16, 40]) if i >= at - 5 else at - rng.randint(0, 5) - i
+            deltas.append(text[i:i + size])
+            i += size
+        frames = []
+        consumer = _consumer(frames, transport)
+        task = await _feed(consumer, deltas)
+        await _cancel(consumer, task)
+        assert not _shown(frames), f"seed {seed} {transport}: {deltas[1:]}"
+
+    await asyncio.gather(*(one(seed) for seed in range(block * 25, block * 25 + 25)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leave", [_cancel, _finish], ids=["cancel", "finish"])
+async def test_a_card_is_found_across_separators_that_are_not_line_breaks(leave):
+    """``str.splitlines`` also cuts at a form feed; the card mask does not, so the CVC is still beside its card."""
+    frames = []
+    consumer = _consumer(frames)
+    task = await _feed(consumer, ["hello there\n", f"Card: {_VISA} \f \f \f ", "CVC: 417"])
+    await leave(consumer, task)
+    assert not _shown(frames)
+
+
+@pytest.mark.asyncio
+async def test_masking_work_at_a_cancel_grows_in_step_with_the_reply(monkeypatch):
+    """Counted characters, not a clock: four times the reply is about four times the masking, held text included."""
+    mask, work = stream_consumer.mask_reply_text, {}
+    for size in (20_000, 80_000, 320_000):
+        scanned = []
+        monkeypatch.setattr(stream_consumer, "mask_reply_text",
+                            lambda text, scanned=scanned: (scanned.append(len(text)), mask(text))[1])
+        consumer = _consumer([])
+        consumer.adapter.MAX_MESSAGE_LENGTH = 1_000_000  # one message, so the whole reply is one buffer
+        body = f"note\nCard: +{_CARD}\n{_CVC}" * (size // 40)
+        task = await _feed(consumer, [body[i:i + size // 20] for i in range(0, len(body), size // 20)])
+        await _cancel(consumer, task)
+        work[size] = sum(scanned)
+    assert work[80_000] < 5 * work[20_000]
+    assert work[320_000] < 5 * work[80_000]
