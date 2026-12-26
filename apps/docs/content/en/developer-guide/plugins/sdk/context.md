@@ -112,10 +112,10 @@ See [`ContextEngine`](./providers.md#context-engine).
 
 ### EngineHost.with_other_computers [#engine-host-with-other-computers]
 
-Add what the fleet's central copy holds to an `lcm_grep` answer about this computer's own store. Returns None when the answer stands as it is: the profile does not search other computers, or the engine is isolated.
+Add what the fleet's central copy holds to an `lcm_grep` answer about this computer's own store. `own_last` says when a session was last active in that store, None for one it does not have. Returns None when the answer stands as it is: the profile does not search other computers, or the engine is isolated.
 
 ```python
-EngineHost.with_other_computers(answer: dict[str, Any]) -> dict[str, Any] | None
+EngineHost.with_other_computers(answer: dict[str, Any], own_last: Callable[[str], float | None]) -> dict[str, Any] | None
 ```
 
 ## MessageView [#message-view]

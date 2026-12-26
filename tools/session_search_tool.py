@@ -1227,7 +1227,7 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
             persistence = _quiet(_open_own, None, "session store unavailable for session_search")
             if persistence is None:
                 return tool_error(format_session_db_unavailable(), success=False)
-        central = central_for(config, persistence.sessions.last_active)
+        central = central_for(config, lambda sid: persistence.sessions.last_active(sid))
         if central is not None and profile_store is not None:
             central.close("it does not say which profile a session is of, and one profile was asked for")
         return _dispatch(query, role_filter, limit, persistence, current_session_id, session_id,
