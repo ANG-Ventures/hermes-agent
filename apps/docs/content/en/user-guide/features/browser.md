@@ -538,7 +538,7 @@ browser:
 
 `browser_navigate` then takes a `browser` argument with one of those names. The choice belongs to the chat that made it: every later built-in `browser_*` and `browser_vault_*` call in that chat uses the same browser, also after a gateway restart, and other chats keep their own. `browser: default` returns the chat to the ordinary browser. A subagent starts on its chat's browser, and a choice it makes does not move the chat.
 
-- An unknown name, an unusable address or a closed browser is an error that names the browser. Hermes never uses another one in its place.
+- An unknown name, an unusable address or a closed browser is an error that names the browser. Hermes never uses another one in its place. That includes a chosen name you later remove from the map: the chat gets the error until it navigates with `browser: default` or another name.
 - Addresses must be a loopback host and port. Leave out the `/devtools/browser/<id>` part, which changes at every start.
 - Hermes attaches to these browsers but does not start or stop them. Two chats on the same name share that browser and its tab.
 - As with any attached browser, private and LAN pages are refused unless `security.allow_private_urls` is on.
