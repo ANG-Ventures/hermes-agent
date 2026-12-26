@@ -106,6 +106,21 @@ def request_identity(message: Mapping[str, Any]) -> dict[str, Any]:
     return {**kept, "kind": row_kind(message), "call_id": reply_call_id(message)}
 
 
+def attach_identity(agent: Any, copied: dict[str, Any], message: Mapping[str, Any]) -> None:
+    """Put *message*'s ids on its request copy. A row they cannot be read from costs the envelope, not the request."""
+    try:
+        copied[REQUEST_IDENTITY] = request_identity(message)
+    except Exception as exc:  # health: allow BLE001 -- the ids are advice to the bridge; the request goes out without them
+        _identity_failed(agent, exc)
+
+
+def _identity_failed(agent: Any, exc: Exception) -> None:
+    """Mark the request being built (``prepare_rows`` clears the mark), so that it is counted once as ``error``."""
+    if getattr(agent, "_bridge_identity_failed", False) is not True:
+        agent._bridge_identity_failed = True
+        logger.warning("bridge envelope: a row's ids could not be read", exc_info=exc)
+
+
 def _call_uids(value: Any) -> dict[str, Any]:
     """The stored ``{provider call id: uid or uids}`` map without holes (an occurrence stored before uids existed)."""
     out: dict[str, Any] = {}
@@ -168,7 +183,15 @@ def _uid_before(agent: Any, messages: list, user_idx: Any) -> Optional[str]:
 def prepare_rows(agent: Any, messages: list, user_idx: Any) -> None:
     """Before the request copy is made: fix a fork's branch point, and give the rows of a fork that never saves
     (``_persist_disabled``) the uid a save would have minted. The branch point comes first, so that a uid minted
-    here is never reported as one of the parent's."""
+    here is never reported as one of the parent's. A failure costs the envelope, not the request."""
+    agent._bridge_identity_failed = False
+    try:
+        _prepare_rows(agent, messages, user_idx)
+    except Exception as exc:  # health: allow BLE001 -- the ids are advice to the bridge; the request goes out without them
+        _identity_failed(agent, exc)
+
+
+def _prepare_rows(agent: Any, messages: list, user_idx: Any) -> None:
     if inherited_conversation_id(agent) and not isinstance(getattr(agent, "_bridge_fork_point", None), _ForkPoint):
         agent._bridge_fork_point = _ForkPoint(secrets.token_hex(6), _uid_before(agent, messages, user_idx))
     if getattr(agent, "_persist_disabled", False) is True and provider_owns_transcript(getattr(agent, "provider", None)):
@@ -241,6 +264,8 @@ def _owner() -> Optional[str]:
 
 
 def _build(agent: Any, messages: list) -> dict[str, Any]:
+    if getattr(agent, "_bridge_identity_failed", False) is True:
+        raise _NoEnvelope("error")
     rows = [_row(i, messages[i]) for i in _rows_needed(messages)]
     conversation_id, branch = _branch(agent)
     if not _is(_CONVERSATION_ID_RE, conversation_id):

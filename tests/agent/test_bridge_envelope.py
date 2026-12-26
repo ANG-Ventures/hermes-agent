@@ -18,7 +18,7 @@ import pytest
 
 import providers
 from agent.background_review import build_cache_parity_fork
-from agent.fork_ext import relay_headers
+from agent.fork_ext import bridge_envelope, relay_headers
 from agent.fork_ext.bridge_envelope import ENVELOPE_KEY, row_kind, skipped_envelopes
 from agent.message_metadata import REQUEST_IDENTITY, reply_call_id, stamp_reply_call_id
 from agent.plugin_session_fork import PLUGIN_FORK_TASK
@@ -239,6 +239,46 @@ def test_rows_folded_on_the_request_copy_keep_every_uid_or_lose_the_envelope(lan
 ])
 def test_a_rows_kind_comes_from_its_fields(fields, kind):
     assert row_kind({"role": "user", "content": "x", **fields}) == kind
+
+
+def _raise_for_uid_2(monkeypatch):
+    real = bridge_envelope.row_kind
+
+    def row_kind_of(message):
+        if message.get("message_uid") in (uid(2), uid(3)):
+            raise ValueError("odd stored row")
+        return real(message)
+
+    monkeypatch.setattr(bridge_envelope, "row_kind", row_kind_of)
+
+
+def _raise_on_the_fork_point(monkeypatch):
+    monkeypatch.setattr(bridge_envelope, "_uid_before", MagicMock(side_effect=ValueError("odd fork")))
+
+
+@pytest.mark.parametrize("break_ids", [_raise_for_uid_2, _raise_on_the_fork_point])
+def test_ids_that_cannot_be_read_never_fail_the_turn(lanes, provider, monkeypatch, break_ids):
+    """The request goes out as a lane without the feature sends it, and is counted once however many rows failed."""
+    provider.replies = [_reply("plain"), _reply("without ids"), _reply("with ids again")]
+
+    def turn(provider_name):
+        fork = _agent(provider_name, session_id="C")
+        fork._inherited_conversation_id, fork._delegate_depth = "P", 1
+        return fork, fork.run_conversation("go on", conversation_history=copy.deepcopy(HISTORY))["final_response"]
+
+    assert turn(PLAIN)[1] == "plain"
+    before = skipped_envelopes()
+    with monkeypatch.context() as broken:
+        break_ids(broken)
+        fork, answer = turn(BRIDGE)
+    assert answer == "without ids"
+    plain, bridge = ({k: v for k, v in r.items() if k != "extra_headers"} for r in provider.requests)
+    assert json.dumps(plain, default=str) == json.dumps(bridge, default=str)
+    assert ENVELOPE_KEY not in lanes[BRIDGE].seen[-1]
+    assert _skips_since(before) == {"error": 1}
+
+    fork.run_conversation("and now", conversation_history=copy.deepcopy(HISTORY))
+    assert ENVELOPE_KEY in lanes[BRIDGE].seen[-1]  # one failed request does not cost the next one its envelope
 
 
 # ── branches ─────────────────────────────────────────────────────────────────────────────────

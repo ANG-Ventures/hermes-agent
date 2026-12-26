@@ -35,11 +35,11 @@ from agent.stream_diag import turn_trace_mark
 from agent.prompt_refresh import refresh_warm_prompt
 from agent.review_signals import prior_counted_turns, tick_memory_nudge
 from agent.prompt_cache_lifecycle.tier import maybe_upgrade_cache_tier
-from agent.fork_ext.bridge_envelope import request_identity
+from agent.fork_ext.bridge_envelope import attach_identity
 from agent.message_metadata import (
     PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, begin_turn_token, recorded_route_note_prefix,
     stamp_message_timestamp, TYPED_ASK, stamp_typed_ask, typed_ask_fields, typed_ask_text, REQUEST_REASONING_TOKENS,
-    stamped_reasoning_tokens, data_use_requirement, MERGED_TURN_PREFIX, REQUEST_IDENTITY,
+    stamped_reasoning_tokens, data_use_requirement, MERGED_TURN_PREFIX,
 )
 from agent.message_sanitization import is_interrupt_close_row, provider_owns_transcript
 from agent.model_metadata import (
@@ -2230,7 +2230,7 @@ def build_api_messages(
         if isinstance(api_msg, dict) and (_replay_tokens := stamped_reasoning_tokens(msg)):
             api_msg[REQUEST_REASONING_TOKENS] = _replay_tokens
         if _owns_transcript:
-            api_msg[REQUEST_IDENTITY] = request_identity(msg)
+            attach_identity(agent, api_msg, msg)
 
         # Inject ephemeral context (memory prefetch + pre_llm_call user hooks)
         # at API time only; `messages` is untouched beyond the api_content stamp.
