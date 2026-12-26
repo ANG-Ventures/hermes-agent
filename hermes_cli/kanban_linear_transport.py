@@ -2270,8 +2270,7 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived, DriftRead):
                 out.append(it)
         page = conn_.get("pageInfo") or {}
         more = bool(page.get("hasNextPage")) and bool(page.get("endCursor"))
-        nxt = ({"since": c["since"], "after": page["endCursor"], "max": top} if more
-               else {"since": top, "after": None, "max": top})
+        nxt = {"since": c["since"] if more else top, "after": page["endCursor"] if more else None, "max": top}
         return li.Page(tuple(out), json.dumps(nxt, sort_keys=True), more)
 
     def _remote(self, n: dict) -> Optional[li.RemoteIssue]:

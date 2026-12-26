@@ -833,30 +833,6 @@ def drop_status_hold(conn: sqlite3.Connection, card: str) -> None:
                  "AND instr(reason, 'status_request ') = 1", (card,))
 
 
-def reconcile_status_requests(conn, transport):
-    """The cursor cannot signal local convergence. Recheck just the held cards under the sync lock."""
-    from hermes_cli.kanban_linear_transport import TransportRefused, linear_id
-    with board_sync_lock(conn):
-        rows = conn.execute(
-            "SELECT c.key, s.remote_id FROM kanban_linear_out_conflict c "
-            "JOIN kanban_linear_out_sent s ON s.kind=c.kind AND s.key=c.key "
-            "WHERE c.kind='card' AND instr(c.reason, 'status_request ') = 1"
-        ).fetchall()
-        for card, rid in rows:
-            try:
-                live = transport.workflow_state(card, linear_id(rid))
-            except TransportRefused:   # in another team by now: its state there says nothing about this board
-                if transport.drift is None:
-                    raise
-                continue
-            if not live:
-                continue
-            with _txn(conn):
-                state = cap._state(conn, "card", card)
-                if state and state["status"].capitalize() == live:
-                    drop_status_hold(conn, card)
-
-
 def hold_rejected_text(conn: sqlite3.Connection, card: str, reason: str) -> None:
     """Keep the first text refusal, replacing only workflow holds. Caller owns the transaction."""
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_conflict'"
