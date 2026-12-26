@@ -830,7 +830,7 @@ class LinearTransport(SplitWire, WriteBatch, MaskWire, RestoreArchived):
         return failed, alias_error
 
     def _collect_revisions(self, revs: list) -> tuple[dict, list]:
-        failed, owners = {}, []
+        failed, owners, self.turned_away = {}, [], set()
         for i, rev in enumerate(revs):
             start = len(self._collect)
             owned = self.owned.copy() if self.large else None
@@ -850,6 +850,7 @@ class LinearTransport(SplitWire, WriteBatch, MaskWire, RestoreArchived):
                         self._sim_issues, self._sim_comments = {}, {}
                         for op, variables in self._collect:
                             self._simulate(op, variables)
+                self._note_turned_away(i, rev, exc, start)
             owners += [i] * (len(self._collect) - start)
         return failed, owners
 
@@ -1279,14 +1280,13 @@ class LinearTransport(SplitWire, WriteBatch, MaskWire, RestoreArchived):
                 raise TransportRefused(f"native_card_unsent:{card}")
             self._require_card_record(issue, card)
             return issue
-        state = cap._state(self.conn, "card", card)
-        if state is None:
+        if (state := cap._state(self.conn, "card", card)) is None:
             raise TransportRefused(f"card_missing:{card}")
         rid = rid or lo._remote_id(self.conn, cap.enrollment(self.conn).enrollment_id, "card", card)
         rev = lo.Revision("card", card, 0, rid, lo._payload("card", card, state))
-        refused = lo._refusal(self.conn, self, rev)   # E1: the board's remembered refusals hold here too
-        if refused:
+        if refused := lo._refusal(self.conn, self, rev):   # E1: the board's remembered refusals hold here too
             raise TransportRefused(refused.partition(": ")[2])
+        lo.note_first_send(self.conn, rev)
         self._send_card(rev)
         issue = self._read_retry(lambda: self._issue(linear_id(rid)))
         if issue is None:

@@ -265,8 +265,6 @@ def assignee_default_model(assignee: Optional[str]) -> Optional[str]:
 def _resolve_profile_default_model(profile_home: str) -> Optional[str]:
     from pathlib import Path
 
-    from hermes_cli.model_switch import _load_direct_aliases
-
     cfg = _profile_effective_config(Path(profile_home) / "config.yaml")
     section = cfg.get("model")
     if isinstance(section, str):
@@ -278,6 +276,10 @@ def _resolve_profile_default_model(profile_home: str) -> Optional[str]:
     model = str(model or "").strip()
     provider = section.get("provider") if isinstance(section, dict) else None
     provider = str(provider or "").strip()
+    hit = _alias_hit(cfg, model, profile_home) if model else None
+    if hit is not None and hit.from_plugin:
+        # Startup asks the plugins before it reads the default as a provider's name.
+        return hit.model
     if not model or _names_the_provider(cfg, model, provider):
         # Worker startup adopts the named provider's default_model when
         # model.default is empty (cli_agent_setup_mixin), so that IS the route
@@ -294,7 +296,7 @@ def _resolve_profile_default_model(profile_home: str) -> Optional[str]:
         # Startup adopts default_model literally, never through model aliases
         # (Prism r9 00f1687144ac).
         return model
-    return _alias_target(cfg, model)
+    return _alias_model(hit, model)
 
 
 def _names_the_provider(cfg: Mapping[str, Any], model: str, provider: str) -> bool:
@@ -317,13 +319,23 @@ def _names_the_provider(cfg: Mapping[str, Any], model: str, provider: str) -> bo
         str(entry.get("name") or ""), str(entry.get("provider_key") or ""))
 
 
-def _alias_target(cfg: Mapping[str, Any], model: str) -> str:
-    """``model`` after the profile's ``model_aliases`` / ``model.aliases``
-    (the DIRECT_ALIASES table worker startup resolves ``-m`` through)."""
-    from hermes_cli.model_switch import _load_direct_aliases
+def _alias_hit(cfg: Mapping[str, Any], model: str, profile_home: str) -> Any:
+    """The ``DirectAlias`` that ``model`` names in the profile's
+    ``model_aliases`` / ``model.aliases`` or its provider plugins' alias hooks,
+    else ``None``: ``startup_alias_for``, the lookup worker startup resolves
+    ``-m`` through. The callers' scope leaves the CALLER's home bound, so the
+    assignee's is bound here: the hooks that count are the ones the worker
+    will load."""
+    from agent.runtime_scope import bind_profile_scope
+    from hermes_cli.model_switch import startup_alias_for
+    from hermes_cli.providers import custom_provider_ids
 
-    aliases, _ok = _load_direct_aliases(cfg)
-    hit = aliases.get(model.lower())
+    with bind_profile_scope(profile_home, hydrate_secrets=False):
+        return startup_alias_for(
+            model, dict(cfg), custom_provider_ids(cfg.get("providers"), cfg.get("custom_providers")))
+
+
+def _alias_model(hit: Any, model: str) -> str:
     if hit is not None and str(hit.model or "").strip():
         return str(hit.model).strip()
     return model
@@ -359,7 +371,7 @@ def assignee_pinned_model(assignee: Optional[str], model: Optional[str]) -> Opti
         from hermes_cli.kanban_db_dispatch import _worker_profile_scope
 
         with _worker_profile_scope(home, bind_home=False):
-            return _alias_target(_profile_effective_config(Path(home) / "config.yaml"), pin)
+            return _alias_model(_alias_hit(_profile_effective_config(Path(home) / "config.yaml"), pin, home), pin)
     except Exception as exc:
         return f"{UNRESOLVED_ROUTE_PREFIX} {type(exc).__name__} reading {name} config>"
 
