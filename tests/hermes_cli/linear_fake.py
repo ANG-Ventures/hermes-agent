@@ -88,6 +88,7 @@ class FakeLinear:
         self.comment_page = 100
         self.issue_queries = []
         self.moves: dict = {}   # issue id -> its state changes as Linear's history rows (t_4ddd96ba), oldest first
+        self.team_settings: dict = {}   # auto-archive and auto-close, as the drift check reads them
         self.late_moves = 0     # how many StatusMoves reads do not show the newest one yet
         self.issue_comments, self.comment_rate = ISSUE_COMMENTS, COMMENT_RATE   # None: that limit is not modelled
         # What a refusal by one of the two does to its batch. True, as read live: nothing of it lands and only the first
@@ -344,8 +345,25 @@ class FakeLinear:
         nodes = [self._node(i) for i in page]
         if "me" in v:
             nodes = [{**node, "comments": self._comment_page(node["id"], None, v["me"])} for node in nodes]
-        return {**team, "issues": {"nodes": nodes,
-                                   "pageInfo": {"hasNextPage": more, "endCursor": str(start + len(page))}}}, None
+        return {**team, **self._drift(v), "issues": {"nodes": nodes,
+                                                     "pageInfo": {"hasNextPage": more, "endCursor": str(start + len(page))}}}, None
+
+    def _drift(self, v) -> dict:
+        """The sweep's part of an ``Issues`` request (kanban_linear_drift): by id, whatever team or archive holds it."""
+        if "driftIssues" not in v:
+            return {}
+        return {"driftIssues": {"nodes": [{"id": i["id"], "archivedAt": i.get("archivedAt"),
+                                           "trashed": i.get("trashed"), "team": {"id": i["team"]}}
+                                          for iid in v["driftIssues"] for i in [self.issues.get(iid)] if i]},
+                "driftComments": {"nodes": self._comment_marks(v["driftComments"])}, "driftTeam": self.team_settings}
+
+    def _comment_marks(self, ids: list) -> list:
+        return [{"id": cid, "archivedAt": self.comments[cid].get("archivedAt")} for cid in ids if cid in self.comments]
+
+    def _DriftRead(self, v):
+        nodes = [self._node(self.issues[iid]) for iid in v["issues"] if iid in self.issues]
+        return {"issues": {"nodes": nodes},
+                "comments": {"nodes": self._comment_marks(v["comments"])}}, None
 
     def _touch(self, iid: str, who: str = ME) -> None:
         self._old[iid] = self._node(self.issues[iid])
@@ -370,7 +388,7 @@ class FakeLinear:
             return {"issueUpdate": None}, LONG_TITLE
         if v["input"].get("stateId", self.issues[v["id"]]["state"]) != self.issues[v["id"]]["state"]:
             self._moved(v["id"], v["input"]["stateId"], ME)
-        self.issues[v["id"]].update({k if k != "stateId" else "state": x for k, x in v["input"].items()})
+        self.issues[v["id"]].update({{"stateId": "state", "teamId": "team"}.get(k, k): x for k, x in v["input"].items()})
         self._touch(v["id"])
         return {"issueUpdate": {"success": True, "issue": self._stored(v["id"])}}, None
 
@@ -426,6 +444,12 @@ class FakeLinear:
     def person_comment(self, iid: str, cid: str, body: str) -> None:
         self.comments[cid] = {"id": cid, "body": body, "issue": iid, "user": PERSON}
         self.issues[iid]["updatedAt"] = self._now()  # a comment moves updatedAt but writes no issue history
+
+    def purge(self, iid: str) -> None:
+        """The issue is gone for good, with its comments and records."""
+        for c in self._comments_of(iid)[:]:
+            self._undo_comment(self.comments.pop(c["id"]))
+        del self.issues[iid]
 
 
 class RecoveryLinear(FakeLinear):

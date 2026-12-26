@@ -1147,7 +1147,8 @@ _SPECS = [
     _cmd("admit", [
         _TASK_ID,
         _arg("--host", required=True,
-             help="The ONE host to spawn this card on (must be in the card's eligible set)"),
+             help="The ONE host to spawn this card on (must be in the card's eligible set), or 'any': the "
+                  "allocator picks among the card's eligible pool hosts in one ask, every admission gate kept"),
         _arg("--reason", required=True,
              help="Why (required; quote the ruling). Recorded on the admission_override event"),
     ], help="Operator-only: spawn ONE ready card on ONE host now, skipping the load gate "
@@ -1218,7 +1219,7 @@ _SPECS = [
     ], help="Linear backend: clear a card's recorded conflict once its Linear text reads stable (exit 2: refused)"),
     _cmd("linear-secrets", [_json_flag()],
          help="Linear backend: list every text of the migration set held back as a secret (card, field, pattern rules, "
-              "classes of known secret values, length, released or refused, releasable or not), never the text. Local "
+              "classes of known secret values, length, released, refused or masked, releasable or not), never the text. Local "
               "and read-only; the board need not be enrolled"),
     _cmd("linear-release-secret", [
         _arg("task_id", metavar="CARD"),

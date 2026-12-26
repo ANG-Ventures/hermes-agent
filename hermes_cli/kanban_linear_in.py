@@ -45,6 +45,7 @@ from hermes_cli.kanban_linear_rebuild import board_sync_lock   # the one per-boa
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_intake as intake
+from hermes_cli import kanban_linear_mask as km
 from hermes_cli.kanban_backend_setting import LIVE_PANEL_KEY
 
 _DDL = (
@@ -267,6 +268,15 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
                 lo.hold_rejected_text(conn, task.id, lo.ORIGIN_LINE)
         report.rejected.append((task.id, lo.ORIGIN_LINE))
         return
+    restored = km.imported(conn, task.id, given, task.body)
+    if restored is None:   # t_1e895c38: which local line ends the person's text keeps is not known: nothing is imported
+        with kb.write_txn(conn):
+            if _pending(conn, task.id):
+                raise _Pending()
+            lo.hold_rejected_text(conn, task.id, km.CHANGED)
+        report.rejected.append((task.id, km.CHANGED))
+        return
+    given = restored
     # Native priority on the local bucket can still be a move from the bound provider baseline. Schedule a
     # metadata refresh inside the same guarded transaction even if capture sees no changed card fields.
     changes = {k: v for k, v in given.items() if getattr(task, k) != v or (it.native_record and k == "priority")}

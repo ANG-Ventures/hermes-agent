@@ -2452,13 +2452,13 @@ class SpilloverPlan:
     band: Optional[str] = None           # the Studio gate band this tick
     spill_reason: Optional[str] = None
     pins_only: bool = False              # admitting band, worker_pool.overflow off: remote PINS only
-    # kanban.placement.default == remote this tick (spec v0.3 §3.1): every
-    # portable row is offered to take() before a local slot.
+    # kanban.placement.default == remote this tick (spec v0.3 §3.1): every portable row asks take() before a local slot.
     default_remote: bool = False
     signal: Optional[TargetSignal] = None  # None = KWLB v0.1 (read_signal false)
     taken: Dict[str, int] = field(default_factory=dict)  # this tick's takes, per host
     last_pick: Optional[str] = None      # hysteresis for placement.choose()
     last_decision: Any = None            # the placement.Decision behind the last take()
+    class_ask: Tuple[Sequence[str], Mapping[str, str]] = ((), {})  # last unified_filter(): (asked, {host: refusal})
     last_reservation: Optional[str] = None  # the headroom reservation the last take() wrote
     dry_run: bool = False                # True = choose() only, never write the ledger
     # Per pool host, one entry per take, newest last: the reservation id that

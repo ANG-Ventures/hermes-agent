@@ -165,8 +165,7 @@ _cls("admin", "hermes_cli.kanban_placement_view.", "task_block")
 _cls("admin", "hermes_cli.kanban_create_placement.", "preview_line")
 # linear-sync (t_54d540be): board-wide Linear backend sync, under the board sync lock
 _cls("admin", "hermes_cli.kanban_linear_in.", "ack_from_linear", "poll", "rebuild")
-_cls("admin", "hermes_cli.kanban_linear_out.", "card_state", "enroll", "flush", "flush_cards",
-     "reconcile_status_requests")
+_cls("admin", "hermes_cli.kanban_linear_out.", "card_state", "enroll", "flush", "flush_cards")
 # the one local send decision linear-sync filters its cards through, read only (t_c373b737 round 1)
 _cls("admin", "hermes_cli.kanban_linear_out.", "conflict_hold", "sendable")
 # the in-scope cards whose id cold recovery refuses, board-wide, read only (t_7cf15b0c)
@@ -176,7 +175,7 @@ _cls("admin", "hermes_cli.kanban_linear_rebuild.", "unconfirmed")
 # of one inbound poll, moved out of kanban.py into kanban_linear_say (read only)
 _cls("admin", "hermes_cli.kanban_linear_out.", "enrolling")
 _cls("admin", "hermes_cli.kanban_linear_say.", "intake_report")
-_cls("admin", "hermes_cli.kanban_linear_moves.", "settle")   # a person's status moves, in linear-sync (t_4ddd96ba)
+_cls("admin", "hermes_cli.kanban_linear_moves.", "settle", "reconcile_status_requests")   # a person's status moves, in linear-sync (t_4ddd96ba)
 _cls("admin", "hermes_cli.kanban_linear_out.", "status_hold")
 # linear-sync builds its transport the gate's way: kanban_linear_transport.build(...).bind(conn) (t_c373b737)
 _cls("admin", "hermes_cli.kanban.", "<dynamic:unbound.bind>")
@@ -186,7 +185,7 @@ _cls("admin", "hermes_cli.kanban_linear_in.", "_run")
 _cls("admin", "hermes_cli.kanban_linear_out.", "clear_conflict")
 _cls("admin", "hermes_cli.kanban_linear_rebuild.", "unenrol")
 # linear-sync P2 (t_a5c7df35): the enrolment's active-card disposition, refreshed in one write txn and printed
-_cls("admin", "hermes_cli.kanban_linear_out.", "disposition", "disposition_text", "past_cap_text",
+_cls("admin", "hermes_cli.kanban_linear_out.", "disposition", "disposition_text", "left_behind_text", "past_cap_text",
      "refresh_excluded")
 _cls("admin", _KB, "write_txn")
 # linear-sync --dry-run: read the source into a disposable board, then detach checkpoint wiring only on the copy.
@@ -203,6 +202,11 @@ _cls("admin", "hermes_cli.kanban_linear_checkpoint.", "invalidate", "forget", "c
 # linear-secrets / linear-release-secret (t_a8b33652): the texts the secret redactor refuses, listed on a scratch copy,
 # and the operator's release of one of them (its own table, no card record written)
 _cls("admin", "hermes_cli.kanban_linear_secret_release.", "release")
+# linear-sync: what somebody did in Linear to the board's issues and comments, board-wide (t_45676716)
+_cls("admin", "hermes_cli.kanban_linear_drift.", "window", "check", "settle")
+_cls("admin", "hermes_cli.kanban_linear_out.", "drift_stop")
+# linear-sync's last step: attachments for links to finished cards, no kanban record read or written (t_d904a88a)
+_cls("admin", "hermes_cli.kanban_linear_history.", "report")
 # the live panel (t_3fe03113): reads the cards linear-sync confirmed, writes only its own card -> hash table
 _cls("admin", "hermes_cli.kanban_linear_panel.", "sync")
 
