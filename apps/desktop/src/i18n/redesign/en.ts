@@ -327,10 +327,12 @@ export const enRedesign: RedesignOverlay = {
           'If the sign-in tab ended on an address that would not load (this browser is not on the machine running Hermes), paste that address here.'
       },
       webAccess: {
-        pendingOn: 'Saved. The web app will be available after Hermes restarts.',
-        pendingOff: 'Turned off. The web app stays available until Hermes restarts.',
+        notRunningDetail: 'Start it to open Hermes from another device. This restarts Hermes.',
+        pendingOn: 'Saved. The web app will be available after Hermes is idle and restarts.',
+        pendingOff: 'Turned off. The web app stays available until Hermes is idle and restarts.',
         unavailableDetail: reason => `Hermes couldn't start the web app: ${reason}`,
-        restartBusy: "Saved. A chat is running, so Hermes didn't restart. Choose Restart Hermes once it ends.",
+        restartBusy:
+          'Saved. A chat is running, so the change waits for Hermes to be idle. Choose Restart Hermes once the chat ends.',
         restartFailed: "Saved, but Hermes couldn't restart. Choose Restart Hermes to try again.",
         restartFailedBecause: reason => `Hermes couldn't restart: ${reason}`,
         startTimedOut: "Hermes didn't start the web app within 90 seconds.",
@@ -338,6 +340,8 @@ export const enRedesign: RedesignOverlay = {
         startStages: {
           restarting: 'Restarting Hermes to start the web app.'
         },
+        start: 'Start and restart Hermes',
+        stop: 'Stop and restart Hermes',
         restartGateway: 'Restart Hermes',
         multiAccount: providers =>
           `Sign-in through ${providers} can let in more than one account. Everyone who signs in acts as you, with the same chats, memory, agents and terminal. Give each person their own agent or Hermes install.`
