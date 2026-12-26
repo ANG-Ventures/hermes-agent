@@ -1478,14 +1478,15 @@ def append_terminal(
     ``spill.TERMINAL_BUDGET_SECONDS``) is spent; ``spill.ResultSpilled`` then names the file, which the gateway's
     drain delivers. ``budget_seconds=0``: one attempt and no spill, for a caller that comes back.
     ``from_spill``: the unit finished before the shutdown that marked it ``recoverable``, so that state takes it.
-    ``hand_to_drain`` (a unit runner, often a deprioritised process): a live gateway writes the result from the
-    file at its own priority; None then. This process takes the lock only if no gateway picks the file up."""
+    ``hand_to_drain`` (a unit runner, often deprioritised): a live gateway writes the result from the file, at its
+    own priority; None then. This process writes only if no gateway takes the file, or if the result cannot be
+    archived (its file lacks the accounting)."""
     result = unwrap_parent_copies(result)
     # Everything that depends only on the result happens before the lock (see _redacted_output).
     output = _redacted_output(result)
     # The full runner result is optional archival data, not the delivery
     # envelope. Unsupported extras must not discard a valid flattened answer.
-    archived_result = spill.archive_of(result)
+    archived_result = exact_json_archive(result)
     redacted_archive = redact_child_result(archived_result) if type(archived_result) is dict else None
     budget = spill.TERMINAL_BUDGET_SECONDS if budget_seconds is None else budget_seconds
     path = registry_path(profile_home)
@@ -1497,11 +1498,11 @@ def append_terminal(
             open_states=("running", "recoverable") if from_spill else ("running",))
 
     kept = {"delegation_id": delegation_id, "attempt_id": attempt_id, "status": _envelope_safe(status),
-            "result": redacted_archive if redacted_archive is not None else spill.unarchivable(result, output)}
+            "result": redacted_archive if redacted_archive is not None else output}
     return spill.write_or_spill(write, spill.spill_path(path, attempt_id), kept,
                                 lock_timeout=LOCK_TIMEOUT_SECONDS, budget=budget,
                                 prepare=lambda: shrink_registry(path),
-                                hand_to_drain_of=path if hand_to_drain else None)
+                                hand_to_drain_of=path if hand_to_drain and redacted_archive is not None else None)
 
 
 def _append_terminal_once(
