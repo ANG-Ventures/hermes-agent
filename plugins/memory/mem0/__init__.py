@@ -480,13 +480,14 @@ def _write_failure_text(exc: Exception) -> str:
         return "The change was applied to a PART of the memory. Re-issue it to finish, or do the opposite (forget, restore) to undo it."
     if getattr(exc, "not_applied", False):
         return "The change was NOT applied. Re-issue it in a few minutes."
+    if getattr(exc, "which_facts", {}).get("facts_unknown"):   # a restore that names them; a status guessed from the text may be wrong
+        return "The change may NOT have been applied. Re-issue it when the store is back."
     code = _status_from_msg(f"{type(exc).__name__} {exc}".lower())
     why = f"HTTP {code}" if code else "no answer from the store"
     kind = _classify_add_error(exc)
     if kind == "deterministic_client_error":
         return f"The change was NOT applied: the store rejected it ({why})."
-    unknown = getattr(exc, "which_facts", {}).get("facts_unknown")   # a restore that names them must not deny them here
-    was = "was NOT applied" if not unknown and (code == 503 or kind == "not_sent") else "may NOT have been applied"
+    was = "was NOT applied" if code == 503 or kind == "not_sent" else "may NOT have been applied"
     return f"The change {was} ({why}). Re-issue it when the store is back."
 
 

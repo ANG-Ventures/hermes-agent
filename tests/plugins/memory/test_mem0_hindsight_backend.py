@@ -56,7 +56,7 @@ class _Fake:
                     self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                     self.connection.close()
                     return
-                raw = json.dumps(out).encode()
+                raw = out if isinstance(out, bytes) else json.dumps(out).encode()
                 self.send_response(code)
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
@@ -679,7 +679,7 @@ def test_a_restore_that_stops_halfway_names_the_facts_that_are_back(stores, make
 
 
 @pytest.mark.parametrize("fails_at", [1, 2])
-@pytest.mark.parametrize("answer, known", [("reset", False), ((503, {}), False), ((422, {}), True), ("refused", True)])
+@pytest.mark.parametrize("answer, known", [("reset", False), ("http422", False), ((503, {}), False), ((422, {}), True), ("refused", True)])
 def test_a_restore_calls_a_fact_not_restored_only_with_proof(stores, make, monkeypatch, answer, known, fails_at):
     """A reset or a 503 may follow the commit: the fact is live then, and "not restored" would hide that from the agent."""
     _, hs, home = stores
@@ -688,6 +688,8 @@ def test_a_restore_calls_a_fact_not_restored_only_with_proof(stores, make, monke
     ids = [f"fact:{k}" for k in hs.facts]
     _call(p, "mem0_forget", memory_id="turn")
     client = p._get_client()
+    if answer == "http422":   # done, but the answer is cut off, and the error text only looks like a refusal
+        client._LABEL, answer = "http422", (200, b"{")
     send = client._set_state
 
     def store_down(fact, change):
@@ -715,7 +717,8 @@ def test_a_restore_calls_a_fact_not_restored_only_with_proof(stores, make, monke
     for said in (out, row):
         assert {k: said.get(k, []) for k in want} == want
     assert "was NOT applied" not in out["error"] and len(hs.live("turn")) == len(back) + (not known)
-    monkeypatch.undo()
+    monkeypatch.setattr(hs, "handle", real)   # not undo(): the fixture's own home stays
+    monkeypatch.setattr(client, "_set_state", send)
     if answer == "refused":
         hs.start()
     again = _call(p, "mem0_forget", memory_id="turn", restore=True)
