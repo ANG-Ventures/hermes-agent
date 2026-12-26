@@ -527,6 +527,7 @@ def _log_turn_exit(agent, messages, final_response, api_call_count, _turn_exit_r
 def render_exit_explanation(agent, turn_exit_reason) -> str:
     """The turn-completion explainer text for ``turn_exit_reason`` from the agent's turn state."""
     from agent.agent_init_session import agent_interface
+    from agent.storage_busy import last_lock_wait
     from agent.turn_tool_tally import unsaved_after_run
     from persistence_assembly import store_location
     store = agent_interface(agent)
@@ -539,7 +540,7 @@ def render_exit_explanation(agent, turn_exit_reason) -> str:
         db_path=(store_location(store.scope) if store is not None
                  else getattr(getattr(agent, "_session_db", None), "db_path", None)),
         model=str(getattr(agent, "model", "") or ""),
-        tools_may_have_run=unsaved_after_run(agent),
+        tools_may_have_run=unsaved_after_run(agent), lock_wait=last_lock_wait(agent),
     )
 
 
@@ -924,8 +925,10 @@ def finalize_turn(
             with _tail.step("micro_compact"):
                 _micro_compact_after_turn(agent, messages, final_response, logger, effective_task_id)
         # A closing save that fails for another reason (a full disk after a lock) must show that cause's steps.
-        explained = _turn_exit_reason == "session_persistence_failed" and bool(final_response)
-        cause = agent._last_persistence_error_cause if explained else None
+        stopped = _turn_exit_reason == "session_persistence_failed"
+        explained = stopped and bool(final_response)
+        cause = agent._last_persistence_error_cause if stopped else None
+        stopped_by = getattr(agent, "_last_lock_wait", None)
         from agent.turn_usage import flush_pending_moa_usage
         with _tail.step("persist"):
             flush_pending_moa_usage(agent)
@@ -934,6 +937,9 @@ def finalize_turn(
             # The tail close already stored the old cause's text; a reopened chat must match the reply.
             stale, final_response = final_response, render_exit_explanation(agent, _turn_exit_reason)
             _store_rewrite_on_tail(agent, messages, stale, final_response)
+        elif stopped and agent._last_persistence_error_cause == cause:
+            # This closing save may have been refused too; the turn ended on the write before it.
+            agent._last_lock_wait = stopped_by
 
     _guarded("persist_session", _persist_step)
 
@@ -1059,6 +1065,9 @@ def finalize_turn(
         )
         _cause = getattr(agent, "_last_persistence_error_cause", None)
         result["failure_reason"] = "session_persistence_failed:" + (_cause or "unknown")
+        if _cause == "locked":
+            from agent.storage_busy import count_busy_turn
+            count_busy_turn(agent)
     elif _exit_failure is not None:
         if failed:
             result["error"] = final_response or str(_turn_exit_reason)

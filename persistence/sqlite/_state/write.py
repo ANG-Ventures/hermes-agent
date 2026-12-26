@@ -23,8 +23,9 @@ class WriterMutexTimeout(sqlite3.OperationalError):
     way; the type and the ``in-process`` wording tell it apart from a foreign SQLite writer, which
     surfaces as the ``another Hermes process held the state.db write lock`` error instead."""
 
-    def __init__(self, message: str):
+    def __init__(self, message: str, holder: str = ""):
         super().__init__(message)
+        self.holder = holder  # who held the mutex when this waiter gave up
         self.sqlite_errorcode = sqlite3.SQLITE_BUSY
         self.sqlite_errorname = "SQLITE_BUSY"
 
@@ -92,10 +93,11 @@ def writer_mutex_until(lock, deadline, *, db=None, site=None):
     ``db._writer_owner`` while held, so a refused waiter can name it. Only code locations are
     recorded: no SQL, parameters or frame locals."""
     if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        holder = _describe_writer_owner(db) if db is not None else ""
         if db is not None:
-            _log_writer_owner(db, site)
+            _log_writer_owner(db, site, holder)
         raise WriterMutexTimeout(
-            "database is locked (in-process state.db writer mutex exceeded write patience)"
+            "database is locked (in-process state.db writer mutex exceeded write patience)", holder
         )
     if db is not None:
         db._writer_owner = (threading.current_thread().name, site, time.monotonic())
@@ -107,7 +109,15 @@ def writer_mutex_until(lock, deadline, *, db=None, site=None):
         lock.release()
 
 
-def _log_writer_owner(db, waiter_site) -> None:
+def _describe_writer_owner(db) -> str:
+    owner = getattr(db, "_writer_owner", None)
+    if owner is None:
+        return "an untracked holder (a read served on the writer connection, a checkpoint or maintenance)"
+    name, site, since = owner
+    return f"thread {name!r} in {describe_site(site)} (held for {time.monotonic() - since:.1f}s)"
+
+
+def _log_writer_owner(db, waiter_site, holder: str) -> None:
     """One rate-limited WARNING naming who holds the writer mutex a waiter just gave up on."""
     key = str(getattr(db, "db_path", "?"))
     now = time.monotonic()
@@ -115,12 +125,6 @@ def _log_writer_owner(db, waiter_site) -> None:
         if now - _owner_logged_at.get(key, -_OWNER_LOG_INTERVAL_S) < _OWNER_LOG_INTERVAL_S:
             return
         _owner_logged_at[key] = now
-    owner = getattr(db, "_writer_owner", None)
-    if owner is None:
-        holder = "an untracked holder (a read served on the writer connection, a checkpoint or maintenance)"
-    else:
-        name, site, since = owner
-        holder = f"thread {name!r} in {describe_site(site)} (held for {now - since:.1f}s)"
     logger.warning(
         "%s: in-process writer mutex unavailable within write patience for %s on thread %r; held by %s. "
         "Not a foreign SQLite writer; the refused write is retried or deferred by its caller. "

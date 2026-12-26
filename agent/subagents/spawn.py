@@ -67,6 +67,7 @@ from tools.delegate_tool_tasks import (
     _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _normalize_task_images, _normalize_task_list,
 )
 from agent.subagents.resumable import refused_start
+from agent.subagents.storage_retry import run_child_turn
 from agent.subagents.tuning import pin_child_service_tier
 from agent.subagents.redaction import redact_child_result, redact_child_text, redact_summary
 from agent.subagents.toolsets import (
@@ -1457,11 +1458,9 @@ def _apply_output_schema(
                 with _inline_turn(child), child_profile_scope(child), delegated_child_context(
                     str(getattr(child, "session_id", "") or ""), delegation_id=_kernel_owner_session_id(child),
                 ), bound(getattr(child, "_pool_lease", None)):
-                    retry_result = child.run_conversation(
-                        user_message=retry_prompt,
-                        task_id=child_task_id,
-                        stream_callback=stream_callback,
-                        conversation_history=history,
+                    retry_result = run_child_turn(
+                        child, retry_prompt, conversation_history=history,
+                        task_id=child_task_id, stream_callback=stream_callback,
                     )
         except _LateTurnStalled:
             raise
@@ -3068,12 +3067,9 @@ def _run_single_child(
                         delegated_child_context(str(getattr(child, "session_id", "") or ""),
                                                 delegation_id=_kernel_owner_session_id(child)), \
                         _dpp.bound(getattr(child, "_pool_lease", None)):
-                    return child.run_conversation(
-                        user_message=user_message,
-                        task_id=child_task_id,
-                        stream_callback=_relay_child_text,
-                        **({"conversation_history": conversation_history}
-                           if conversation_history is not None else {}),
+                    return run_child_turn(
+                        child, user_message, conversation_history=conversation_history,
+                        task_id=child_task_id, stream_callback=_relay_child_text,
                     )
             finally:
                 _clear_child_send_origin(_origin_tokens)

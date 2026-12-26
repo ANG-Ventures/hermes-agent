@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from agent import turn_tool_tally
 from agent.agent_init_session import agent_interface
+from agent.storage_busy import last_lock_wait, note_persistence_error, set_persistence_error
 from session_rules.turns import TOOL_CALL_UIDS, coalesce_tool_call_id, message_uid_or_none
 from tools.context import CallIds, ToolNotStarted, before_tool_handler, is_interrupted
 
@@ -40,6 +41,7 @@ def record_tool_attempts(agent, request):
     lock = Lock()
     closed = False
     failure = None
+    lock_wait = None
 
     def check_active() -> None:
         with lock:
@@ -49,7 +51,7 @@ def record_tool_attempts(agent, request):
             raise ToolNotStarted("Tool not started: interrupted")
 
     def write(call_id: str) -> None:
-        nonlocal failure
+        nonlocal failure, lock_wait
         check_active()
         try:
             uid = calls.get(call_id)
@@ -59,12 +61,11 @@ def record_tool_attempts(agent, request):
             )):
                 raise RuntimeError("Tool request no longer matches the transcript")
         except Exception as exc:
-            from storage_errors import classify_persistence_error
             # Stop later segments now, but never publish a timed-out worker's error to a new turn.
             with lock:
                 if not closed and failure is None:
-                    failure = classify_persistence_error(exc)
-                    agent._last_persistence_error_cause = failure
+                    failure = note_persistence_error(agent, exc)
+                    lock_wait = last_lock_wait(agent)
                     agent._incremental_persistence_failed = True
             raise ToolNotStarted("Tool not started: could not record dispatch") from exc
         check_active()
@@ -87,5 +88,5 @@ def record_tool_attempts(agent, request):
         with lock:
             closed = True
             if failure is not None:
-                agent._last_persistence_error_cause = failure
+                set_persistence_error(agent, failure, lock_wait)
         before_tool_handler.reset(token)

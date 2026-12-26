@@ -9,6 +9,7 @@ No backend-specific exception (sqlite3.Error, driver timeouts) ever crosses the 
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import Enum
 from typing import Literal, Optional
 
@@ -34,6 +35,7 @@ __all__ = [
     "FenceStale",
     "HandoffUnsettled",
     "HeldRowRewritten",
+    "LockWait",
     "MalformedSchema",
     "NotFound",
     "PermanentStoreError",
@@ -43,8 +45,8 @@ __all__ = [
     "PruneRowUnresolved",
     "RetiredSessionError",
     "RewindRefusalReason",
-    "RewindWouldOrphanError",
     "RewindRefused",
+    "RewindWouldOrphanError",
     "SearchIndexCorrupt",
     "SessionLedgered",
     "SessionRowMissing",
@@ -227,16 +229,28 @@ class TransientStoreError(PersistenceError):
         self.reason = reason
 
 
+@dataclass(frozen=True)
+class LockWait:
+    """One write that gave up waiting for the store's lock: which write, for how long, and behind whom (raw
+    diagnostic text that can hold another process's command line: redact it before showing it)."""
+
+    write: str
+    waited_s: float
+    holder: str
+
+
 class StoreContention(TransientStoreError):
     """Another writer holds the store or a lock on it; retrying after a wait may succeed.
 
     The one transient condition a waiter polls through (the turn-lease wait); every other ``TransientStoreError`` propagates to the caller at once.
+    ``lock_wait`` names the refused write and its holder when a write waited its whole patience.
     """
 
     cause = "locked"
 
-    def __init__(self, *args: object, reason: Optional[str] = "busy") -> None:
+    def __init__(self, *args: object, reason: Optional[str] = "busy", lock_wait: Optional[LockWait] = None) -> None:
         super().__init__(*args, reason=reason)
+        self.lock_wait = lock_wait
 
 
 class DiskFull(TransientStoreError):

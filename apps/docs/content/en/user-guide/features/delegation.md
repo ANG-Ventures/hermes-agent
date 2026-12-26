@@ -631,7 +631,7 @@ Control actions run synchronously in-turn (never backgrounded), are scoped to th
 
 | `resume_mode` | Typical cause | What continuing needs |
 |---|---|---|
-| `AUTO_AT` | usage/rate limit with a reset time, transient provider errors | wait until `failure_resets_at` |
+| `AUTO_AT` | usage/rate limit with a reset time, transient provider errors, a session database still busy after three retries in place | wait until `failure_resets_at`, or a few minutes when there is none |
 | `AUTO_ON_BOOT` | gateway shutdown, crash or hard kill | nothing; check git state and the last tool before re-running side effects |
 | `ON_FIX` | credits, auth, model access, account policy, request-shape errors | you fix the cause first |
 | `REPAIR_THEN_CONTINUE` | the conversation no longer fits, or an image/reasoning part is rejected | the transcript needs repairing first |

@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
+from agent.kanban_turn_recovery import STORAGE_BUSY_REASON
 from utils.git import run_git
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
@@ -39,7 +40,7 @@ _DEFAULT_TTL_HOURS, _DEFAULT_MAX_RESUMABLE = 48.0, 32
 _MODE_BY_REASON: dict[str, tuple[str, Optional[float]]] = {
     "rate_limit": (AUTO_AT, 15 * 60.0), "upstream_rate_limit": (AUTO_AT, 15 * 60.0),
     "timeout": (AUTO_AT, 5 * 60.0), "overloaded": (AUTO_AT, 5 * 60.0), "server_error": (AUTO_AT, 5 * 60.0),
-    "session_busy": (AUTO_AT, 30.0), "interpreter_shutdown": (AUTO_ON_BOOT, None),
+    "session_busy": (AUTO_AT, 30.0), STORAGE_BUSY_REASON: (AUTO_AT, 5 * 60.0), "interpreter_shutdown": (AUTO_ON_BOOT, None),
     "content_policy_blocked": (HANDOFF, None),
     **dict.fromkeys(("context_overflow", "payload_too_large", "image_too_large", "image_corrupt",
                      "thinking_signature", "invalid_encrypted_content"), (REPAIR_THEN_CONTINUE, None)),
