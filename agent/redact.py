@@ -38,7 +38,10 @@ from agent.redact_headers import (
     json_header_value_is_credential, redact_escaped_authorization_fields,
     redact_authorization_headers, redact_cookie_assignments, redact_header_credentials,
 )
-from agent.redact_partial_keys import _redact_partial_private_keys
+from agent.redact_partial_keys import (
+    _PGP_PRIVATE_KEY_BEGIN_RE, _PGP_PRIVATE_KEY_END_RE, _PRIVATE_KEY_BEGIN_RE, _PRIVATE_KEY_END_RE,
+    _redact_partial_private_keys, _sub_armor_blocks,
+)
 from agent.redact_hermes_home import _is_under_hermes_home
 from agent.redact_pattern_shape import _pattern_structure
 from agent.redact_secret_lists import (
@@ -814,8 +817,6 @@ _PEM_CUT_BODY = (
     rf"(?:{_PEM_NL}(?:(?:Proc-Type|DEK-Info):[^\r\n\\]*|[ \t]*)(?={_PEM_NL}|\Z))*"
     rf"(?:{_PEM_CUT_LINE})+(?:{_PEM_NL}[ \t]*[A-Za-z0-9+/]{{0,15}}={{1,2}}{_PEM_LINE_END})?"
 )
-_PRIVATE_KEY_BEGIN_RE = re.compile(r"-----BEGIN[A-Z ]*PRIVATE KEY-----")
-_PRIVATE_KEY_END_RE = re.compile(r"-----END[A-Z ]*PRIVATE KEY-----")
 _PRIVATE_KEY_CUT_RE = re.compile(rf"-----BEGIN[A-Z ]*PRIVATE KEY-----{_PEM_CUT_BODY}")
 # A base64-encoded PEM private key: kubeconfig's ``client-key-data`` and the ``*_b64``
 # fields around it (``kubectl config view --raw``, cloud-init, CI secrets). The name is
@@ -827,8 +828,6 @@ _B64_PEM_RE = re.compile(r"LS0tLS1CRUdJTi[A-Za-z0-9+/=]{60,}")
 # armour carries a \` BLOCK\` suffix so the PEM pattern never matched it, PuTTY's .ppk is
 # base64 under a \`Private-Lines:\` header (the usual SSH key format on Windows), and age
 # writes a bech32 AGE-SECRET-KEY-1… string.
-_PGP_PRIVATE_KEY_BEGIN_RE = re.compile(r"-----BEGIN PGP PRIVATE KEY BLOCK-----")
-_PGP_PRIVATE_KEY_END_RE = re.compile(r"-----END PGP PRIVATE KEY BLOCK-----")
 # Line ends may be CRLF (Windows writes .ppk that way) or JSON-escaped, once or more.
 _PPK_EOL = r"(?:\r?\n|(?:\\++r)?\\++n)"
 # Body lines may carry read_file's ``  4|`` line-number gutter; its tab may be JSON-escaped like the line end.
@@ -1271,15 +1270,6 @@ def _redact_cli_secrets(text: str, mask=None) -> str:
     if _CONNSTR_GATE.search(text):
         text = _CONNSTR_SECRET_KEY_RE.sub(sub, text)
     return text
-
-
-def _sub_armor_blocks(begin: "re.Pattern[str]", end: "re.Pattern[str]", mask: str, text: str) -> str:
-    """``re.sub`` of ``begin[\\s\\S]*?end`` in linear time: once a BEGIN has no END after it, no later one has."""
-    parts, pos = [], 0
-    while (head := begin.search(text, pos)) and (tail := end.search(text, head.end())):
-        parts += text[pos:head.start()], mask
-        pos = tail.end()
-    return "".join(parts) + text[pos:]
 
 
 def _redact_private_key_blocks(text: str) -> str:
