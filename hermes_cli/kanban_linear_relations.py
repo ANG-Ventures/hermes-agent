@@ -166,14 +166,21 @@ def _leave_reserve(tr: Any) -> None:
 
 def card_relations(tr: Any, issues: list) -> dict:
     """``{issue id: CardRelations}``, one request per :data:`RELATIONS_BATCH` issues. An issue that is gone or outside
-    the team is left out. None for an issue whose part does not read (a blocker this app may not see is a null in it);
-    an answer that does not read at all raises. Neither is ever "no relations"."""
+    the team is left out. None for an issue whose part does not read (a blocker this app may not see is a null in it, or
+    an error); an answer that does not read at all raises. Neither is ever "no relations"."""
     from hermes_cli.kanban_linear_transport import LinearError
     found: dict = {}
-    for at in range(0, len(issues), RELATIONS_BATCH):
-        part = issues[at:at + RELATIONS_BATCH]
+    parts = [issues[at:at + RELATIONS_BATCH] for at in range(0, len(issues), RELATIONS_BATCH)]
+    while parts:
+        part = parts.pop(0)
         _leave_reserve(tr)
-        data, err, _ = tr._request("CardRelations", _CARD_RELATIONS, {"issues": part, "n": len(part)})
+        data, err, paths = tr._request("CardRelations", _CARD_RELATIONS, {"issues": part, "n": len(part)})
+        if err and paths == {"issues"}:   # inside the answer: one issue's error leaves no data for any, nor says whose
+            if len(part) == 1:
+                found[part[0]] = None
+            else:
+                parts[:0] = [part[:len(part) // 2], part[len(part) // 2:]]
+            continue
         try:
             if err:
                 raise ValueError(err)
@@ -303,14 +310,20 @@ class _Run:
         self._read(cards, found)
         # A relation turned round, or a chain reordered: the poll delivers the issue that is blocked now, but the old link
         # goes first. It is on one of the cards the new blocker itself waits on, or on the blocker.
-        above = {self.cards[b] for card, got in found.items() for b in got.blocks
-                 if b in self.cards and not ((card, b) in self.rows and self.rows[card, b].linked)}
-        walk = list(above)
-        while walk:
-            new = set(kb.parent_ids(conn, walk.pop())) - above
-            above |= new
-            walk += new
-        self._read({r.child for r in self.rows.values() if r.child in above} - set(found), found)
+        asked = set(cards)
+        while True:   # a card read here may itself have a new blocker: until no card is left to read
+            above = {self.cards[b] for card, got in found.items() for b in got.blocks
+                     if b in self.cards and not ((card, b) in self.rows and self.rows[card, b].linked)}
+            walk = list(above)
+            while walk:
+                new = set(kb.parent_ids(conn, walk.pop())) - above
+                above |= new
+                walk += new
+            more = {r.child for r in self.rows.values() if r.child in above} - asked
+            if not more:
+                break
+            asked |= more
+            self._read(more, found)
         for card, got in sorted(found.items()):
             for row in [r for r in self.rows.values() if r.child == card]:
                 if got.blocks.get(row.blocker, ("",))[0] != row.relation and (got.whole or row.blocker in got.blocks):

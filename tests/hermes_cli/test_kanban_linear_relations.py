@@ -289,6 +289,28 @@ def test_the_first_card_of_a_chain_can_be_made_the_last(board):
     assert board.links() == {c: {b: "blocks"}, a: {c: "blocks"}} and len(fake.relations) == 2
 
 
+def test_a_chain_turned_round_across_two_batches_is_turned_round(board, monkeypatch):
+    """The first batch has only the chain's end: each card read above it has a new blocker of its own."""
+    fake = board.fake
+    _third_card(board)
+    board.cards.sort()          # the order they are read in
+    with contextlib.closing(kb.connect()) as conn:
+        x, y, z = [lt.linear_id(_rid(conn, "card", c)) for c in board.cards]
+    fake.person_blocks(z, y)
+    fake.person_blocks(y, x)
+    _sync()
+    a, b, c = board.cards
+    assert board.links() == {c: {b: "blocks"}, b: {a: "blocks"}}
+    monkeypatch.setattr(rel, "RELATIONS_BATCH", 1)
+    fake.person_unblocks(z, y)
+    fake.person_unblocks(y, x)
+    fake.person_blocks(x, y)
+    fake.person_blocks(y, z)
+    assert "circle" not in _sync()
+    assert board.links() == {a: {b: "blocks"}, b: {c: "blocks"}} and len(fake.relations) == 2
+    assert "IssueRelationDelete" not in fake.ops()
+
+
 def test_a_history_entry_that_comes_late_is_waited_for(board):
     fake, (a, b), (ia, ib) = board.fake, board.cards, board.issues
     fake.person_blocks(ia, ib)
@@ -600,12 +622,16 @@ def test_why_the_flush_stopped_is_still_said_after_a_removal(board, monkeypatch)
     assert "quota paused until " in _sync() and fake.relations == {}
 
 
-def _unreadable(monkeypatch, fake, iid: str) -> None:
-    """As Linear answers for a blocker the app may not see: the relation is there, its issue is null."""
+def _unreadable(monkeypatch, fake, iid: str, error: bool = False) -> None:
+    """A blocker the app may not see: the relation is there, its issue is null. ``error``: as Linear's schema has it, where
+    that issue is never null: the error leaves no data at all, and names no issue by its id."""
     real = fake._CardRelations
 
     def answer(v):
         data, err = real(v)
+        if error and iid in v["issues"]:
+            return None, {"message": "Entity not found: Issue", "path": [
+                "issues", "nodes", v["issues"].index(iid), "inverseRelations", "nodes", 0, "issue"]}
         for node in data["issues"]["nodes"]:
             if node["id"] == iid:
                 node["inverseRelations"]["nodes"].append(
@@ -614,19 +640,30 @@ def _unreadable(monkeypatch, fake, iid: str) -> None:
     monkeypatch.setattr(fake, "_CardRelations", answer)
 
 
-def test_an_issue_that_does_not_read_holds_no_other_card(board, monkeypatch):
+@pytest.mark.parametrize("error", [False, True])
+def test_an_issue_that_does_not_read_holds_no_other_card(board, monkeypatch, error):
     fake, (a, b), (ia, ib) = board.fake, board.cards, board.issues
     c, ic = _third_card(board)
     fake.person_blocks(ia, ic)
     fake.person_blocks(ib, ic)
     with monkeypatch.context() as m:
-        _unreadable(m, fake, ia)
+        _unreadable(m, fake, ia, error)
         for _ in range(2):
             out = _sync()       # a failed run would hold the checkpoint of the whole board
             assert out.count("does not read") == 1 and f"relation: {a}: skipped" in out
             assert board.links() == {b: {c: "blocks"}} and len(fake.relations) == 2
     _sync()
     assert board.links() == {a: {c: "blocks"}, b: {c: "blocks"}}
+
+
+def test_an_answer_that_is_an_error_as_a_whole_fails_the_run(board, monkeypatch):
+    fake, (ia, ib) = board.fake, board.issues
+    fake.person_blocks(ia, ib)
+    with monkeypatch.context() as m:
+        m.setattr(fake, "_CardRelations", lambda v: (None, {"message": "Internal server error"}))
+        assert "relations: failed: LinearError" in _sync(3) and board.links() == {}
+    _sync()
+    assert board.links()
 
 
 def test_an_answered_relation_whose_issue_does_not_read_is_not_answered_again(board, monkeypatch):
