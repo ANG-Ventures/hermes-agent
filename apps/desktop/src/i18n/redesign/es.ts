@@ -253,11 +253,12 @@ export const esRedesign: RedesignOverlay = {
           'Si la pestaña de inicio de sesión terminó en una dirección que no carga (este navegador no está en la máquina que ejecuta Hermes), pega esa dirección aquí.'
       },
       webAccess: {
-        pendingOn: 'Guardado. Hermes servirá la aplicación web cuando se reinicie.',
-        pendingOff: 'Desactivado, pero Hermes sigue sirviendo la aplicación web hasta que se reinicie.',
+        notRunningDetail: 'Inícialo para abrir Hermes desde otro dispositivo. Esto reinicia Hermes.',
+        pendingOn: 'Guardado. Hermes servirá la aplicación web cuando esté inactivo y se reinicie.',
+        pendingOff: 'Desactivado, pero Hermes sigue sirviendo la aplicación web hasta que esté inactivo y se reinicie.',
         unavailableDetail: reason => `Hermes no pudo servir la aplicación web: ${reason}`,
         restartBusy:
-          'Guardado. Hay un chat en curso, así que Hermes no se reinició. Elige «Reiniciar Hermes» cuando termine.',
+          'Guardado. Hay un chat en curso, así que el cambio espera a que Hermes esté inactivo. Elige «Reiniciar Hermes» cuando termine el chat.',
         restartFailed: 'Guardado, pero Hermes no pudo reiniciarse. Elige «Reiniciar Hermes» para volver a intentarlo.',
         restartFailedBecause: reason => `Hermes no pudo reiniciarse: ${reason}`,
         startTimedOut: 'Hermes no sirvió la aplicación web en 90 segundos.',
@@ -265,6 +266,8 @@ export const esRedesign: RedesignOverlay = {
         startStages: {
           restarting: 'Reiniciando Hermes para servir la aplicación web.'
         },
+        start: 'Iniciar y reiniciar Hermes',
+        stop: 'Detener y reiniciar Hermes',
         restartGateway: 'Reiniciar Hermes'
       },
       title: 'Conexión de la máquina',

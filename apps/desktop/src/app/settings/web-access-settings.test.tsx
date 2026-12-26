@@ -37,6 +37,7 @@ import { $shellChoice } from '@/store/shell-variant'
 import { WebAccessSettings } from './web-access-settings'
 
 const mocked = vi.mocked(hermes)
+const { start: START, stop: STOP } = en.settings.gateway.webAccess
 
 const OFF: WebAccessStatus = {
   enabled: false,
@@ -111,12 +112,12 @@ describe('WebAccessSettings', () => {
   it('offers Start only with a Nous account to sign in with', async () => {
     const signedOut = renderPane({ ...OFF, nous_signed_in: false })
 
-    expect((await screen.findByRole('button', { name: 'Start' })).hasAttribute('disabled')).toBe(true)
+    expect((await screen.findByRole('button', { name: START })).hasAttribute('disabled')).toBe(true)
     signedOut.unmount()
     queryClient.clear()
     renderPane(OFF)
 
-    expect((await screen.findByRole('button', { name: 'Start' })).hasAttribute('disabled')).toBe(false)
+    expect((await screen.findByRole('button', { name: START })).hasAttribute('disabled')).toBe(false)
   })
 
   it('warns that everyone a multi-account sign-in admits acts as you, and links the docs', async () => {
@@ -173,7 +174,7 @@ describe('WebAccessSettings', () => {
     expect(screen.getByText(/Only this computer can open it/)).toBeTruthy()
     expect(screen.queryByText('My own URL')).toBeNull()
     expect(screen.queryByText(/192\.168\.1\.50/)).toBeNull()
-    expect(screen.getByRole('button', { name: 'Stop' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: STOP })).toBeTruthy()
   })
 
   it('restarts the gateway for a saved change without starting web access again', async () => {
@@ -204,7 +205,7 @@ describe('WebAccessSettings', () => {
     })
     renderPane(OFF)
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Start' }))
+    fireEvent.click(await screen.findByRole('button', { name: START }))
 
     await waitFor(() => expect($notifications.get()).toHaveLength(1))
     const [toast] = $notifications.get()
@@ -273,7 +274,7 @@ describe('WebAccessSettings', () => {
 
     await new Promise(resolve => setTimeout(resolve, 50))
     expect(mocked.getWebAccessStatus).not.toHaveBeenCalled()
-    expect(screen.queryByRole('button', { name: 'Start' })).toBeNull()
+    expect(screen.queryByRole('button', { name: START })).toBeNull()
   })
 
   it('treats a gateway address it cannot parse as not serving this config', async () => {
@@ -288,7 +289,7 @@ describe('WebAccessSettings', () => {
     // the web app; while it restarts nothing answers. The pane waits through both for the new one.
     mocked.stopWebAccess.mockResolvedValue({ ...OLD_GATEWAY, restart_started: true })
     renderPane(SERVING)
-    const stop = await screen.findByRole('button', { name: 'Stop' })
+    const stop = await screen.findByRole('button', { name: STOP })
     mocked.getWebAccessStatus
       .mockResolvedValueOnce(OLD_GATEWAY)
       .mockRejectedValueOnce(new Error('gateway restarting'))
@@ -304,7 +305,7 @@ describe('WebAccessSettings', () => {
   it('shows the web app stopping, not waiting for a restart, while the restart runs', async () => {
     mocked.stopWebAccess.mockResolvedValue({ ...OLD_GATEWAY, restart_started: true })
     renderPane(SERVING)
-    const stop = await screen.findByRole('button', { name: 'Stop' })
+    const stop = await screen.findByRole('button', { name: STOP })
     // The restarting gateway has not answered yet.
     mocked.getWebAccessStatus.mockReturnValue(new Promise<WebAccessStatus>(() => {}))
 
@@ -330,7 +331,7 @@ describe('WebAccessSettings', () => {
   it('says when the gateway still serves the web app 90 seconds after Stop', async () => {
     mocked.stopWebAccess.mockResolvedValue({ ...OLD_GATEWAY, restart_started: true })
     renderPane(SERVING)
-    const stop = await screen.findByRole('button', { name: 'Stop' })
+    const stop = await screen.findByRole('button', { name: STOP })
     mocked.getWebAccessStatus.mockResolvedValue(OLD_GATEWAY)
     vi.useFakeTimers()
 
@@ -357,7 +358,7 @@ describe('WebAccessSettings', () => {
       start_progress: { started_at: Date.now() / 1000, step: 'restarting' }
     })
     renderPane(OFF)
-    const start = await screen.findByRole('button', { name: 'Start' })
+    const start = await screen.findByRole('button', { name: START })
     mocked.getWebAccessStatus.mockRejectedValue(new Error('gateway restarting'))
     vi.useFakeTimers()
 
@@ -383,7 +384,7 @@ describe('WebAccessSettings', () => {
     const failure = (pid: number, reason: string) => ({ exit_code: 1, pid, reason })
     mocked.startWebAccess.mockResolvedValue({ ...pending, restart_pid: 4242, restart_started: true })
     renderPane(OFF)
-    const start = await screen.findByRole('button', { name: 'Start' })
+    const start = await screen.findByRole('button', { name: START })
     mocked.getWebAccessStatus
       .mockResolvedValueOnce({ ...pending, restart_failure: failure(1111, 'an older restart') })
       .mockResolvedValue({ ...pending, restart_failure: failure(4242, 'run `hermes pm repair`') })
@@ -406,7 +407,7 @@ describe('WebAccessSettings', () => {
 
     mocked.stopWebAccess.mockResolvedValue({ ...unavailable, restart_pid: 7, restart_started: true })
     renderPane({ ...unavailable, enabled: true, mode: 'lan' })
-    const stop = await screen.findByRole('button', { name: 'Stop' })
+    const stop = await screen.findByRole('button', { name: STOP })
     mocked.getWebAccessStatus.mockResolvedValue({
       ...unavailable,
       restart_failure: { exit_code: 1, pid: 7, reason: 'run `hermes pm repair`' }
@@ -467,7 +468,7 @@ describe('WebAccessSettings while Start runs', () => {
     // The build can take minutes: Start's request answers only when it is done.
     mocked.startWebAccess.mockReturnValue(new Promise(() => {}))
     renderPane(IDLE)
-    const start = await screen.findByRole('button', { name: 'Start' })
+    const start = await screen.findByRole('button', { name: START })
     mocked.getWebAccessStatus.mockResolvedValue(building())
 
     fireEvent.click(start)
@@ -492,12 +493,12 @@ describe('WebAccessSettings while Start runs', () => {
     expect(await screen.findByText('Building the web app. This can take a few minutes.')).toBeTruthy()
     expect(screen.getByText('2:05 elapsed')).toBeTruthy()
     expect(screen.getByText('Starting')).toBeTruthy()
-    expect(screen.getByRole('button', { name: 'Start' }).hasAttribute('disabled')).toBe(true)
+    expect(screen.getByRole('button', { name: START }).hasAttribute('disabled')).toBe(true)
 
     mocked.getWebAccessStatus.mockResolvedValue({ ...SERVING, start_progress: null })
     vi.advanceTimersByTime(1000)
 
-    expect(await screen.findByRole('button', { name: 'Stop' })).toBeTruthy()
+    expect(await screen.findByRole('button', { name: STOP })).toBeTruthy()
     expect(screen.queryByText(/elapsed/)).toBeNull()
     expect(mocked.startWebAccess).not.toHaveBeenCalled()
   })
@@ -519,21 +520,21 @@ describe('WebAccessSettings while Start runs', () => {
     mocked.getWebAccessStatus.mockResolvedValue({ ...SERVING, start_progress: null })
     vi.advanceTimersByTime(1000)
 
-    expect(await screen.findByRole('button', { name: 'Stop' })).toBeTruthy()
+    expect(await screen.findByRole('button', { name: STOP })).toBeTruthy()
   })
 
   it('says a Start is getting ready while another Web Access change goes first', async () => {
     renderPane({ ...IDLE, start_progress: { started_at: Date.now() / 1000, step: 'preparing' } })
 
     expect(await screen.findByText('Getting the web app ready. Building it can take a few minutes.')).toBeTruthy()
-    expect(screen.getByRole('button', { name: 'Start' }).hasAttribute('disabled')).toBe(true)
+    expect(screen.getByRole('button', { name: START }).hasAttribute('disabled')).toBe(true)
   })
 
   it('describes the Start of a backend that reports no step without polling it for one', async () => {
     // A backend older than `start_progress`: its status never carries the field.
     mocked.startWebAccess.mockReturnValue(new Promise(() => {}))
     renderPane(OFF)
-    fireEvent.click(await screen.findByRole('button', { name: 'Start' }))
+    fireEvent.click(await screen.findByRole('button', { name: START }))
 
     expect(await screen.findByText('Getting the web app ready. Building it can take a few minutes.')).toBeTruthy()
     const calls = mocked.getWebAccessStatus.mock.calls.length
