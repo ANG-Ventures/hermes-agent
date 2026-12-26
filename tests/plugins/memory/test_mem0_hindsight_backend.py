@@ -123,6 +123,8 @@ class _Hindsight(_Fake):
         self.closed = set()   # documents that lost a fact
         self.links = {}   # memory id -> what /ext/fleet/linked answers
         self.version = {}   # memory id -> its version there
+        self.whole = set()   # documents that a search shows as their own text (fleet_saved_text)
+        self.waiting = set()   # documents that are only in the store's own queue
         super().__init__()
 
     def retain(self, item):
@@ -143,6 +145,9 @@ class _Hindsight(_Fake):
         """hindsight/ext/fleet_curate.py: one fact, or the whole document. One that lost a fact stays, and takes no text."""
         fact = self.facts.get(mid[5:]) if mid.startswith("fact:") else None
         doc = fact["document_id"] if fact else mid
+        if doc in self.waiting:
+            self.waiting.discard(doc)
+            return 200, {"deleted": "queued", "facts_left": 0, "queued_dropped": 1}
         if doc not in self.docs:
             return 404, {"detail": "Memory unit not found" if mid.startswith("fact:") else "Document not found"}
         if doc in self.writing:
@@ -163,8 +168,14 @@ class _Hindsight(_Fake):
 
     def handle(self, method, path, body, params):
         if (method, path) == ("POST", "/ext/fleet/recall"):
-            return 200, {"results": [{**f, "scores": {"final": 0.5}} for f in self.facts.values()
-                                     if f["state"] == "valid"]}
+            live, shown = [{**f, "scores": {"final": 0.5}} for f in self.facts.values() if f["state"] == "valid"], {}
+            for f in live:   # hindsight/ext/fleet_recall.py, with_saved_text: once, under the id of its first fact
+                if f["document_id"] in self.whole:
+                    f = {**f, "text": self.docs[f["document_id"]]["content"], "saved_text": True}
+                    shown.setdefault(f["document_id"], f)
+                else:
+                    shown[f["id"]] = f
+            return 200, {"results": list(shown.values())}
         if (method, path) == ("POST", "/ext/fleet/select"):
             hits = sorted(f"fact:{k}" for k, f in self.facts.items() if body["text"].lower() in f["text"].lower())
             return 200, {"total": len(self.facts), "count": len(hits), "ids": hits[:body["limit"]],
@@ -694,7 +705,8 @@ def test_a_fact_whose_document_was_written_anew_meanwhile_is_not_found_and_never
     out = _call(p, tool, memory_ids=[ids["the NAS is at .10"], "nobody"])
     assert out["results"][0]["outcome"] == "not_found" and "search again" in out["results"][0]["error"]
     assert out["results"][1]["outcome"] == "not_found" and "error" not in out and len(hs.live("turn")) == 2
-    assert [r["outcome"] for r in _ledger(stores[2])] == ["pending", "not_found"] and p._velocity_count(tool[5:]) == 0
+    assert [r["outcome"] for r in _ledger(stores[2]) if r["id"] != "nobody"] == ["pending", "not_found"]
+    assert p._velocity_count(tool[5:]) == 0
 
 
 def test_forgetting_a_turn_that_was_written_anew_meanwhile_is_an_error(turn, stores, monkeypatch):
@@ -834,6 +846,100 @@ def test_a_queued_turn_that_is_not_stored_yet_is_not_found_as_before_without_the
     left = _waiting(on._get_client()._target, kind="turn")
     assert _call(off, "mem0_forget", memory_id="turn")["results"] == [{"id": "turn", "outcome": "not_found"}]
     assert "still being written" in _call(on, "mem0_forget", memory_id="turn")["results"][0]["error"] and left() == 1
+
+
+@pytest.mark.parametrize("curate", [True, False])
+def test_the_id_of_a_saved_text_is_that_of_the_whole_save(stores, make, curate):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=curate)
+    _call(p, "mem0_conclude", conclusion="one\ntwo\nthree")
+    (doc,) = hs.docs
+    hs.whole.add(doc)
+    hs.retain({"document_id": "other", "content": "four"})
+
+    def found():
+        return {r["memory"]: r for r in _call(p, "mem0_search", query="what is there")["results"]}
+    row = found()["one\ntwo\nthree"]
+    assert row["id"] == doc and "same_document" not in row and found()["four"]["id"].startswith("fact:") == curate
+    assert _call(p, "mem0_forget", memory_id=row["id"])["forgotten"] == 1 and hs.live(doc) == [] and set(found()) == {"four"}
+    assert _call(p, "mem0_forget", memory_id=row["id"], restore=True)["result"] == "restored"
+    assert hs.live(doc) == ["one", "two", "three"] and set(found()) == {"one\ntwo\nthree", "four"}
+    assert _call(p, "mem0_delete", memory_id=row["id"])["deleted"] == 1
+    assert set(hs.docs) == {"other"} and hs.live("other") == ["four"] and len(hs.facts) == 1
+
+
+@pytest.mark.parametrize("curate", [True, False])
+def test_a_delete_drops_a_queued_save_that_is_not_stored_yet_and_says_so(stores, make, curate):
+    _, hs, home = stores
+    p = make("hindsight", hindsight_curate=curate)
+    hs.stop()
+    assert _call(p, "mem0_conclude", conclusion="the NAS is at .10")["queued"] is True
+    hs.start()
+    pipe = p._get_capture_pipeline()
+    doc = pipe._queue._connect().execute("SELECT idem_key FROM capture_queue").fetchone()[0]
+    out = _call(p, "mem0_delete", memory_id=doc)
+    row, last = out["results"][0], _ledger(home)[-1]
+    assert (out["deleted"], row["outcome"], row["queued_save_dropped"]) == (1, "deleted", True) and "not stored yet" in row["note"]
+    assert (last["outcome"], last["queued_save_dropped"], p._velocity_count("delete")) == ("ok", True, 1)
+    _drain(pipe)
+    assert hs.docs == {}
+    again = _call(p, "mem0_delete", memory_id=doc)   # now it is nowhere
+    assert again["deleted"] == 0 and again["results"] == [{"id": doc, "outcome": "not_found"}] and p._velocity_count("delete") == 1
+
+
+@pytest.mark.parametrize("curate", [True, False])
+def test_a_delete_leaves_a_queued_save_for_another_bank_or_host(stores, make, curate):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=curate)
+    for other in (f"{hs.url}#someone", "http://elsewhere#ace"):
+        left = _waiting(other)
+        assert _call(p, "mem0_delete", memory_id="turn")["results"] == [{"id": "turn", "outcome": "not_found"}] and left() == 1
+        CaptureQueue(cp.default_queue_path())._connect().execute("DELETE FROM capture_queue")
+
+
+def test_a_delete_takes_a_save_out_of_the_stores_own_queue(stores, make):
+    _, hs, _ = stores
+    hs.waiting.add("new")
+    row, = _call(make("hindsight", hindsight_curate=True), "mem0_delete", memory_id="new")["results"]
+    assert (row["outcome"], row["queued_dropped"]) == ("deleted", 1) and "not stored yet" in row["note"] and not hs.waiting
+
+
+@pytest.mark.parametrize("curate", [True, False])
+def test_a_save_that_is_being_sent_is_not_said_to_be_not_found(stores, make, quick, curate):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=curate)
+    _waiting(p._get_client()._target)
+    queue = p._get_capture_pipeline()._queue
+    assert queue.lease_one()["idem_key"] == "turn"
+    out = _call(p, "mem0_delete", memory_id="turn")
+    assert out["results"][0]["outcome"] == "fail" and "still being written" in out["results"][0]["error"]
+    assert queue.counts()["inflight"] == 1
+
+
+@pytest.mark.parametrize("curate", [True, False])
+@pytest.mark.parametrize("asked", [True, False])
+def test_a_delete_in_an_outage_drops_the_waiting_save_and_says_what_is_left(stores, make, curate, asked):
+    _, hs, home = stores
+    p = make("hindsight", hindsight_curate=curate)
+    left = _waiting(p._get_client()._target)
+    hs.stop()
+    for _ in range(0 if asked else 9):
+        p._record_failure()
+    assert p._is_breaker_open() == (not asked)
+    with pytest.raises(Exception):   # one that delete_linked found, or that was confirmed in another version: not that save
+        p._read_or_drop(p._get_client(), "turn", named=False)
+    assert left() == 1
+    out = _call(p, "mem0_delete", memory_id="turn")
+    row, = out["results"]
+    assert (out["deleted"], row["outcome"], row["queued_save_dropped"], left()) == (0, "fail", True, 0)
+    assert row["error"].startswith("queued save dropped; a stored copy, if there is one, was NOT deleted, re-issue")
+    assert [r["outcome"] for r in _ledger(home)] == ["pending", "ok", "fail"] and p._velocity_count("delete") == 1
+    assert p._is_breaker_open() == (not asked)
+    if not asked:   # nothing waits now
+        assert "DOWN" in _call(p, "mem0_delete", memory_id="turn")["error"]
+    hs.start()
+    _drain(p._get_capture_pipeline())
+    assert hs.docs == {}
 
 
 def test_a_delete_repeats_what_the_store_did_besides(turn, stores):

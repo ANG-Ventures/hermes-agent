@@ -841,7 +841,8 @@ SEARCH_SCHEMA = {
 # Added to both descriptions while mem0.json ``hindsight_curate`` is on (backend hindsight).
 _FACT_IDS_NOTE = (
     "\nIDS: a search result's `id` (fact:...) names that one fact. Its `document_id` names everything "
-    "remembered from the same conversation turn; pass that only to take all of it."
+    "remembered from the same conversation turn; pass that only to take all of it. An `id` without fact: "
+    "names a whole saved text, as shown."
 )
 
 FORGET_SCHEMA = {
@@ -2936,7 +2937,7 @@ class Mem0MemoryProvider(MemoryProvider):
 
         side = self._recall_side() if tool_name == "mem0_search" else self
         if side._is_breaker_open() and not (tool_name in ("mem0_forget", "mem0_delete") and self._window_open()) and not (
-                tool_name == "mem0_forget" and self._save_waits(args)):
+                tool_name in ("mem0_forget", "mem0_delete") and self._save_waits(args)):
             if tool_name == "mem0_conclude" and args.get("conclusion"):
                 queued = self._queue_conclude(args["conclusion"], "circuit breaker open")
                 if queued is not None:
@@ -3117,7 +3118,7 @@ class Mem0MemoryProvider(MemoryProvider):
         return self._backend == "hindsight" and self._truthy((self._config or {}).get("hindsight_curate", False))
 
     def _save_waits(self, args: dict) -> bool:
-        """A forget by id has something to do here though the store is down: a save of that memory waits."""
+        """A forget or delete by id has something to do here though the store is down: a save of that memory waits."""
         if self._backend != "hindsight" or not self._destructive_enabled or args.get("restore"):
             return False
         try:
@@ -3157,7 +3158,7 @@ class Mem0MemoryProvider(MemoryProvider):
         """What Hindsight's delete of one fact did besides, or left undone, for the reply and the ledger: waiting writes
         of its document that were dropped, a vector that could not be made, edges left in the graph (None: not known)."""
         said = answer if self._backend == "hindsight" and isinstance(answer, dict) else {}
-        return {**{k: said[k] for k in ("queued_dropped", "graph_edges_held", "graph_skipped") if said.get(k)},
+        return {**{k: said[k] for k in ("queued_save_dropped", "queued_dropped", "graph_edges_held", "graph_skipped") if said.get(k)},
                 **({"reembedded": False} if said.get("reembedded") is False else {}),
                 **({"graph_edges_removed": None} if said.get("graph_edges_removed", 0) is None else {})}
 
@@ -3574,6 +3575,25 @@ class Mem0MemoryProvider(MemoryProvider):
 
     # --- delete handler ------------------------------------------------------
 
+    def _read_or_drop(self, client, mid: str, named: bool) -> Optional[dict]:
+        """_read_before for a delete by id. In an outage a deliberate save that waits here is dropped, as a forget does: it would
+        land first when the store is back. ``named``: by the caller, and not as one version of it, which that save may not be."""
+        try:
+            return self._read_before(client, mid)
+        except Exception as e:
+            if self._backend == "hindsight" and named and client.save_waits(mid):
+                entry = {"op": "delete", "mode": "id", "id": mid, "queued_save_dropped": True}
+                self._ledger_append({**entry, "outcome": "pending"})
+                if client.drop_waiting_save(mid):
+                    self._ledger_append({**entry, "rows": 1, "outcome": "ok"})
+                    e.queued_save_dropped = e.only_queued = True
+            raise
+
+    def _asks_anyway(self, client, mid: str) -> bool:
+        """A memory that is not stored may still be on its way, in this machine's queue or in the store's own; only the delete
+        with ``hindsight_curate`` looks into that one."""
+        return self._backend == "hindsight" and not str(mid).startswith("fact:") and (self._curates() or client.has_queued(mid))
+
     def _handle_delete(self, client, args: dict) -> str:
         ids = self._collect_ids(args)
         if ids:
@@ -3636,16 +3656,24 @@ class Mem0MemoryProvider(MemoryProvider):
         limits = self._delete_limits(client)
         for mid in ids:
             try:
-                m = self._read_before(client, mid)
-                if not m:
+                m = self._read_or_drop(client, mid, named=mid not in linked_to and not confirmed.get(mid))
+                if not m and not self._asks_anyway(client, mid):
                     results.append({"id": mid, "outcome": "not_found"})
                     continue
+                stored, m = bool(m), m or {}
                 original = m.get("memory", "")
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid, **self._part_of(m),
                                      **self._was(original), "delete_linked": delete_linked,
                                      **({"linked_to": linked_to[mid]} if mid in linked_to else {}), **forced,
                                      "outcome": "pending"})
-                said = self._also_done(client.delete(mid, delete_linked=delete_linked, **self._terms(mid, confirmed, linked_to), **limits))
+                answer = client.delete(mid, delete_linked=delete_linked, **self._terms(mid, confirmed, linked_to), **limits)
+                if not stored and not answer:   # nothing of it was anywhere
+                    self._ledger_append({"op": "delete", "mode": "id", "id": mid, "rows": 0, "outcome": "not_found"})
+                    results.append({"id": mid, "outcome": "not_found"})
+                    continue
+                said = self._also_done(answer)
+                if not stored and answer.get("deleted") != "document":
+                    said["note"] = "it was not stored yet: the save that was still waiting is dropped"
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid,
                                      "rows": 1, **said, "outcome": "ok"})
                 results.append({"id": mid, "outcome": "deleted", **self._was(original), **said,
@@ -3661,15 +3689,18 @@ class Mem0MemoryProvider(MemoryProvider):
                     continue
                 failure = e
                 # abort-on-first-error for irreversible delete (ladder the rest)
-                lost = {"queued_save_dropped": True} if getattr(e, "queued_save_dropped", False) else {}
+                lost, why = {"queued_save_dropped": True} if getattr(e, "queued_save_dropped", False) else {}, str(e)[:120]
+                if getattr(e, "only_queued", False):
+                    why = f"queued save dropped; a stored copy, if there is one, was NOT deleted, re-issue: {why}"
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid, **lost,
-                                     "outcome": "fail", "error": str(e)[:120]})
-                results.append({"id": mid, "outcome": "fail", "error": str(e)[:120], **lost})
+                                     "outcome": "fail", "error": why})
+                results.append({"id": mid, "outcome": "fail", "error": why, **lost})
                 remaining = ids[ids.index(mid) + 1:]
                 for r in remaining:
                     results.append({"id": r, "outcome": "skipped"})
                 break
-        self._record_success()
+        if failure is None or not getattr(failure, "only_queued", False):   # else the store did not answer
+            self._record_success()
         return json.dumps({"tool": "mem0_delete",
                            "results": results, **self._failed_ids(results, failure),
                            "deleted": sum(1 for r in results if r["outcome"] == "deleted"),

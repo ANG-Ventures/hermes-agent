@@ -158,7 +158,9 @@ On `backend: hindsight` (`hindsight_backend.py`):
 - **One fact of a turn** (`hindsight_curate: true`, default off; needs an app with `HINDSIGHT_API_FLEET_CURATE: "on"`,
   so switch that on in mem0-selfhost-deploy first). A `mem0_search` result is then named by its best fact, `id: "fact:<uuid>"`, with the
   `document_id` beside it and the document's other matching facts under `same_document`; count, order and the automatic
-  recall do not change. Forget, restore and delete take either id. The ledger row of a fact has the `fact:` id and the
+  recall do not change. Forget, restore and delete take either id. A save that the store shows as its whole saved text
+  (`fleet_saved_text`; the result says `saved_text`) has its document's id as `id`, so forget, restore and delete by the shown
+  id take every fact of it. An app that does not say `saved_text` yet gives the id of one fact there. The ledger row of a fact has the `fact:` id and the
   `document_id`. Deleting a fact replaces the turn's raw text in the store by the remaining facts. **Limits:** a forgotten
   (not deleted) fact's words stay in that raw text, which the store still ranks the turn by and sends to its reranker; a
   fact's id changes when its document is written anew (an old one is then "not_found": search again); a remaining fact that
@@ -208,6 +210,10 @@ On `backend: hindsight` (`hindsight_backend.py`):
   the same call again finishes it, `restore: true` undoes it, and it counts once. A captured turn that waits and is
   not stored yet is "not_found" without `hindsight_curate`, "still being written" with it. They return ids and counts, never
   stored text (the by-filter preview too).
+  A delete by document id also takes a save that is not stored yet: from this machine's queue (`queued_save_dropped`), with
+  `hindsight_curate` also from the store's own (`queued_dropped`), where a save waits some seconds after it is acknowledged. In
+  an outage it drops a waiting save as a forget does, says that a stored copy was not deleted, and counts it; not for a
+  memory that `delete_linked` added or that was confirmed in one version. "not_found" means that it is in none of these places.
   A delete also takes the document's forgotten and superseded facts, which Hindsight's own document delete leaves
   in its archive.
 - **Credentials.** A turn whose extracted facts carry a secret has its document deleted. Hindsight also keeps the turn's
