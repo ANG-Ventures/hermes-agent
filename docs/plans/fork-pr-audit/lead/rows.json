@@ -27705,8 +27705,8 @@
   "auditor": "DROP",
   "adv": "stands",
   "adv_new": "DROP",
-  "final": "KEEP",
-  "why": "ACE RULING 2026-09-27 (DROP -> KEEP, premise falsified by the slice worker): PR #1200 (the revert) went CI-red: af43fd64ff test_cron_auto_model relies on the gpt-5.5 -> openai-codex alias (4 failures). Close #1200 unmerged; branch audit/hermes_cli/revert-36134d8944 must not merge. (slice card t_b865b149)",
+  "final": "DROP",
+  "why": "REVERSED 2026-12-25 (KEEP -> DROP, owner ruling, Discord 1586156432460480665): the /model gpt-5.5 alias is deleted by #1596 (af8afe413450); do not restore it at a parity sync. The 2026-09-27 KEEP (#1200 went CI-red on test_cron_auto_model) no longer applies. (slice card t_b865b149)",
   "x": {
    "verdict": "DROP",
    "problem": "fix(model): route bare gpt-5.5 to Codex OAuth \u2014 Ace expects '/model gpt-5.5' to mean the subscription-backed OpenAI Codex route, not OpenAI API or an aggregator slug. Add a built-in direct alias for bare 'gpt-5.5' -> provider 'openai-codex', model 'gpt-5.5', while preserving explicit '/model openai-api:gpt-5.5' for the API rou",

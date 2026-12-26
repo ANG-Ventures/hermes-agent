@@ -186,7 +186,7 @@ _cls("admin", "hermes_cli.kanban_linear_in.", "_run")
 _cls("admin", "hermes_cli.kanban_linear_out.", "clear_conflict")
 _cls("admin", "hermes_cli.kanban_linear_rebuild.", "unenrol")
 # linear-sync P2 (t_a5c7df35): the enrolment's active-card disposition, refreshed in one write txn and printed
-_cls("admin", "hermes_cli.kanban_linear_out.", "disposition", "disposition_text", "past_cap_text",
+_cls("admin", "hermes_cli.kanban_linear_out.", "disposition", "disposition_text", "left_behind_text", "past_cap_text",
      "refresh_excluded")
 _cls("admin", _KB, "write_txn")
 # linear-sync --dry-run: read the source into a disposable board, then detach checkpoint wiring only on the copy.

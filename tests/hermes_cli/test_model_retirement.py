@@ -40,11 +40,7 @@ def test_no_shipped_moa_slot_names_a_retired_model():
     presets = [*DEFAULT_CONFIG["moa"]["presets"].values(), *normalize_moa_config({})["presets"].values()]
     slots = [slot for preset in presets for slot in (*preset["reference_models"], preset["aggregator"])]
     assert slots
-    # Fork ruling R6 keeps the default reference slot on Codex gpt-5.5 (upstream: gpt-6.1-sol), which
-    # the table retires. Drop this exception when that default moves; any other retired slot still fails.
-    kept = ("openai-codex", "gpt-5.5")
-    assert [s for s in slots if model_retirement(s["provider"], s["model"])
-            and (s["provider"], s["model"]) != kept] == []
+    assert [s for s in slots if model_retirement(s["provider"], s["model"])] == []
 
 
 def test_migration_moves_a_saved_retired_moa_codex_advisor_only():
