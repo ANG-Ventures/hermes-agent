@@ -139,7 +139,8 @@ def forward_board(link: Link) -> None:
             left = unattached.left()
             if left and name in ("kanban_complete", "kanban_request_review"):
                 return tool_error(f"{name} refused, the card is unchanged: kanban_attach failed for {left}. Attach each "
-                                  "file again. Over the size limit: put report.csv.gz, report.csv.zip or parts "
+                                  "file again, by path or, if that keeps failing, its same bytes as content_base64 with "
+                                  "expected_sha256. Over the size limit: put report.csv.gz, report.csv.zip or parts "
                                   "report-1.csv, report-2.csv beside report.csv and attach those. Or call "
                                   "kanban_block: the operator gets these paths with the reason.")
             if left and name == "kanban_block" and args.get("reason"):
