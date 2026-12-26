@@ -10233,9 +10233,9 @@ def _exit_after_graceful_shutdown(exit_code: int) -> None:
         from hermes_cli.cpu_profile import write_cpu_profile
         write_cpu_profile()
 
-    def _wait_for_turn_records() -> None:  # late: the row thread writes on while the steps above run
-        from gateway.run_exit_backstop import wait_for_turn_records
-        wait_for_turn_records()
+    def _wait_for_shutdown_writes() -> None:  # late: their threads write on while the steps above run
+        from gateway.run_exit_backstop import wait_for_shutdown_writes
+        wait_for_shutdown_writes()
 
     def _drain_logs() -> None:  # os._exit bypasses the listener's atexit drain. Bounded, no restart, NOT
         # flush_log_queue(): a listener wedged on the rotation lock would re-freeze shutdown in an unbounded stop() join.
@@ -10243,7 +10243,7 @@ def _exit_after_graceful_shutdown(exit_code: int) -> None:
         drain_log_queue(timeout=1.0)
 
     for _step in (_stop_shell_hooks, _release_locks, _fence_lanes, _mark_exited, _flush_metrics, _write_cpu_profile,
-                  _wait_for_turn_records, _drain_logs):
+                  _wait_for_shutdown_writes, _drain_logs):
         _best_effort(_step)
     os._exit(exit_code)
 

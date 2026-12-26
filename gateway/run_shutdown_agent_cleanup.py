@@ -124,7 +124,10 @@ class GatewayAgentCleanupMixin:
         """Flush what is not in ``flushed`` yet or changed since: an interrupted turn can still record a tool round
         while the stop is busy with another agent. Off the loop, so a write that stalls costs no more than
         ``deadline`` allows, and each on a thread of its own, so it (or its recovery snapshot) holds back no other.
+        The exit waits for one still running then (``run_exit_backstop.wait_for_shutdown_writes``).
         False when they could not be handed to threads."""
+        from gateway.run_exit_backstop import exit_after_transcripts
+
         def _changed(agent: Any) -> bool:
             messages = getattr(agent, "_session_messages", None)
             seen = flushed.get(id(agent))
@@ -141,9 +144,9 @@ class GatewayAgentCleanupMixin:
             bound = min(bound, max(_TURN_RECORD_MIN_S, deadline - time.monotonic()))
         try:
             pool = self._get_or_create_pool("_transcript_flush_executor")  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
-            writes = [asyncio.wrap_future(pool.submit(copy_context().run, self._flush_and_note, agent, flushed))
-                      for agent in changed]
-            await asyncio.wait(writes, timeout=bound)
+            writes = [pool.submit(copy_context().run, self._flush_and_note, agent, flushed) for agent in changed]
+            exit_after_transcripts(writes, deadline)
+            await asyncio.wait([asyncio.wrap_future(write) for write in writes], timeout=bound)
         except Exception:  # e.g. the process can start no more threads
             logger.warning("Shutdown: flushing the transcripts off the loop failed", exc_info=True)
             return False
@@ -177,7 +180,7 @@ class GatewayAgentCleanupMixin:
 
     def _start_turn_records(self, active_agents: dict[str, Any]) -> Optional[Future]:
         """Start writing the rows of the turns still in flight, on the thread kept for it. The exit waits for
-        that thread too (``run_exit_backstop.wait_for_turn_records``), so a slow write outlives the stop."""
+        that thread too (``run_exit_backstop.wait_for_shutdown_writes``), so a slow write outlives the stop."""
         agents = self._abandonable_agents(active_agents)  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
         if not agents:
             return None

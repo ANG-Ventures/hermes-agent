@@ -22,8 +22,8 @@ GATEWAY_POOLS = {
     # would cancel it unstarted.
     "_turn_record_executor": partial(ThreadPoolExecutor, 1, thread_name_prefix="hermes-gateway-turn-record"),
     # At a stop: the transcripts, one job each. Turns that outlived the drain hold the turn pool, and one
-    # stalled write must not keep the others waiting.
-    "_transcript_flush_executor": partial(ThreadPoolExecutor, 32, thread_name_prefix="hermes-gateway-transcript"),
+    # stalled write must not keep the others waiting (the stop cancels a queued one). Threads start on demand.
+    "_transcript_flush_executor": partial(ThreadPoolExecutor, 256, thread_name_prefix="hermes-gateway-transcript"),
 }
 
 # Keep lock reads separate: a cancelled decision may still occupy

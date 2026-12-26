@@ -34,7 +34,8 @@ CHILD = textwrap.dedent(
 
     TURNS = int(sys.argv[1])
     OPTS = {"exit_timeout_s": 30.0, "drain_s": 30.0, "api_grace_s": 60, "memory_s": 30.0, "row_s": 0.0,
-            "record_wait_s": 10.0, "sweep_hangs": True, "reserve_s": None, "busy": None, **json.loads(sys.argv[2])}
+            "record_wait_s": 10.0, "sweep_hangs": True, "reserve_s": None, "busy": None, "snapshot_s": None,
+            "wall": True, **json.loads(sys.argv[2])}
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(name)s %(message)s")
     home = Path(os.environ["HERMES_HOME"])
 
@@ -85,6 +86,18 @@ CHILD = textwrap.dedent(
         def close(self): pass
 
 
+    if OPTS["snapshot_s"] is not None:  # the store refuses every transcript, and its snapshot is slow to publish
+        from gateway import shutdown_flush
+        BusyAgent._flush_messages_to_session_db = lambda _self, _messages: False
+        publish = shutdown_flush._write_payload
+
+        def slow_publish(*args):
+            time.sleep(OPTS["snapshot_s"])
+            return publish(*args)
+
+        shutdown_flush._write_payload = slow_publish
+
+
     async def hanging_app(scope, receive, send):
         await asyncio.Event().wait()
 
@@ -96,7 +109,7 @@ CHILD = textwrap.dedent(
         runner._restart_drain_timeout = OPTS["drain_s"]
         if OPTS["busy"]:
             runner._busy_drain_turns, runner._busy_drain_timeout = OPTS["busy"]
-        runner._launchd_exit_timeout_s = OPTS["exit_timeout_s"]
+        runner._launchd_exit_timeout_s = OPTS["exit_timeout_s"] if OPTS["wall"] else None
         runner._stop_requested_by_signal = runner._signal_initiated_shutdown = True
         runner._notify_active_sessions_of_shutdown = _noop
 
@@ -119,6 +132,8 @@ CHILD = textwrap.dedent(
             entry = store.get_or_create_session(SessionSource(
                 platform=Platform.TELEGRAM, chat_id=str(100 + n), chat_type="dm", user_id=str(100 + n)))
             agent = BusyAgent(entry.session_id)
+            if OPTS["snapshot_s"] is not None:
+                agent._session_messages = [{"role": "tool", "content": entry.session_id}]
             turn_ids.append(agent._current_turn_id)
             blackbox._on_session_start(session_id=entry.session_id)
             blackbox.record_api_call(
@@ -205,6 +220,21 @@ def test_the_exit_waits_for_turn_rows_the_stop_left_behind(tmp_path):
 
 
 @pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("wall", [True, False], ids=["launchd", "foreground"])
+def test_the_exit_waits_for_the_recovery_snapshots_the_stop_left_behind(tmp_path, wall):
+    """Prism on 1665: the store refuses every transcript and each snapshot, then its only copy, takes 12 s. The stop
+    goes on after 1 s."""
+    log, code, marks = _stop_in_child(
+        tmp_path, exit_timeout_s=60.0, drain_s=1.0, api_grace_s=1, memory_s=0.0, sweep_hangs=False,
+        record_wait_s=1.0, snapshot_s=12.0, wall=wall)
+
+    assert code == 0, log
+    assert f"{TURNS} of {TURNS} transcript(s) may miss" in log, "precondition: the stop went on without them\n" + log
+    kept = [json.loads(p.read_text(encoding="utf-8")) for p in (tmp_path / "pending_messages").glob("pending-*.json")]
+    assert {k["session_id"] for k in kept} == {turn_id.split(":")[0] for turn_id in marks["stop_turn_ids"]}, log
+
+
+@pytest.mark.platforms("linux", "macos")
 def test_a_stop_with_many_turns_cuts_its_drain(tmp_path):
     """12-25 14:42: 13 turns at the drain's start, none finished in its last 16 s, 2 s left before the watchdog."""
     log, code, marks = _stop_in_child(
@@ -284,7 +314,7 @@ def test_the_exit_says_how_many_turns_it_leaves_unacknowledged(monkeypatch, capl
         writing.set_result(0)
     elif ending == "failed":
         writing.set_exception(OSError("ledger is gone"))
-    backstop.wait_for_turn_records()
+    backstop.wait_for_shutdown_writes()
     assert "Exiting with 2 in-flight turn(s) still unacknowledged" in caplog.text
     assert f"(write {ending}): s1:t:a s2:t:b" in caplog.text
     assert ("ledger is gone" in caplog.text) == (ending == "failed")
@@ -299,8 +329,27 @@ def test_the_exit_is_quiet_when_every_turn_has_its_row(monkeypatch, caplog):
     written: Future = Future()
     written.set_result(2)
     backstop.exit_after_turn_records(written, list)
-    backstop.wait_for_turn_records()
+    backstop.wait_for_shutdown_writes()
     assert not caplog.records
+
+
+def test_the_exit_names_the_transcripts_it_leaves_unwritten(monkeypatch, caplog):
+    from concurrent.futures import Future
+
+    from gateway import run_exit_backstop as backstop
+
+    for name, value in (("_kill_deadline", None), ("_turn_records", None), ("_transcript_writes", []),
+                        ("_transcript_deadline", 0.0)):
+        monkeypatch.setattr(backstop, name, value)
+    written, writing = Future(), Future()
+    written.set_result(None)
+    backstop.exit_after_transcripts([written], backstop.time.monotonic() + 30.0)
+    assert backstop._default_cleanup_timeout() == backstop.POST_TEARDOWN_CLEANUP_TIMEOUT_S, "nothing to wait for"
+    backstop.exit_after_transcripts([writing], None)
+    assert 20.0 < backstop._default_cleanup_timeout() <= 30.0
+    monkeypatch.setattr(backstop, "_AFTER_TURN_RECORDS_S", 60.0)  # no wait
+    backstop.wait_for_shutdown_writes()
+    assert "Exiting with 1 transcript write(s) still running" in caplog.text
 
 
 def test_a_turn_that_wrote_its_own_row_is_not_reported_missing(monkeypatch):
