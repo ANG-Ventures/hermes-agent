@@ -220,7 +220,7 @@ class Watchers:
 
         module = SimpleNamespace(**{**vars(asyncio), "sleep": sleep})
         monkeypatch.setattr(owner_reach, "asyncio", module)
-        monkeypatch.setattr(owner_reach, "OwnerReach", lambda *args: reaches[-1])
+        monkeypatch.setattr(owner_reach, "OwnerReach", lambda *args, **kwargs: reaches[-1])
         monkeypatch.setattr(owner_reach, "configured_owner_ids", lambda: ALL_IDS)
 
     async def start(self, runner, name="default"):
