@@ -100,6 +100,7 @@ def test_invalid_admission_holds(kanban_home, block):
 
 
 def test_admission_snapshot_per_tick(kanban_home, monkeypatch):
+    from hermes_cli import kanban_pause_hold as pause
     from hermes_cli.kanban_tick_steps import scope
     _cfg(kanban_home, True, ["studio-state"])
     path = _hosts(kanban_home)
@@ -124,10 +125,16 @@ def test_admission_snapshot_per_tick(kanban_home, monkeypatch):
                 for _ in range(2):
                     route, reason = _route(conn, tid)
                     assert route == "wait" and "fleet-hosts.json" in reason
-                assert len(reads) <= 1
-        _hosts(kanban_home)
-        with scope():
-            assert _route(conn, tid)[0] == "local"
+                assert pause._host_names("operator", {}) == {"operator"}
+                assert len(reads) == 1
+        for alias in ("first", "second"):
+            doc = {"hosts": {"operator": {"aliases": [alias], "lifecycle": {"profile": "dispatcher"}}}}
+            path.write_text(json.dumps(doc))
+            with scope():
+                reads.clear()
+                assert _route(conn, tid)[0] == "local"
+                assert pause._host_names("operator", {}) == {"operator", alias}
+                assert len(reads) == 1
 
 
 def test_on_and_allowlisted_runs_local(kanban_home):

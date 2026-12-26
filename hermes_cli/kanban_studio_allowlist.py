@@ -84,8 +84,9 @@ _logged_conflict = False
 
 def _dispatcher_allow(path: Path):
     """None only for a readable dispatcher row awaiting migration."""
+    from hermes_cli.kanban_pause_hold import registry_document
     try:
-        hosts = json.loads(path.read_text(encoding="utf-8-sig"))["hosts"]
+        hosts = registry_document(path)["hosts"]
         lifecycle, = (row["lifecycle"] for row in hosts.values()
                       if row.get("lifecycle", {}).get("profile") == "dispatcher")
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
