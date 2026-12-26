@@ -1,0 +1,12 @@
+first line, off      n=50 p50=10.82 p90=20.16 min=3.01 max=47.54 s
+first line, on       n=50 p50=7.53 p90=14.46 min=2.11 max=23.80 s
+gain per turn        n=50 p50=2.70 p90=8.13 min=0.29 max=23.74 s
+reply complete, off  n=50 p50=10.40 p90=20.03 min=2.66 max=47.16 s
+reply complete, on   n=50 p50=10.22 p90=19.82 min=2.67 max=47.18 s
+same parsed tool calls off/on: 60 of 60
+same final chat off/on: 60 of 60
+full line on screen 2.5 s after the reply, turn still running (on): 50 of 50
+never two lines at once (on): 60 of 60
+fault turns: final chat names only the call that ran (on): 10 of 10
+fault turn frames: ['💻 terminal...', '💻 terminal...', '💻 terminal...', '💻 terminal...', '📖 read_file...', '📖 Reading a.py', '📖 Reading a.py']
+a turn's frames: ['💻 terminal...', '💻 Running echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...', '💻 Running echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...']
