@@ -38,6 +38,9 @@ class Layer(str, enum.Enum):
     ALLOW_ALL_BRIDGE = "allow_all_bridge"
     """The process's own profile's ``config.yaml`` ``allow_all_users`` grant, which lives only in
     ``os.environ`` (bridged by ``gateway.config_loader``)."""
+    INHERITED_DOTENV = "inherited_dotenv"
+    """The root profile's ``.env`` values whose names the profile's ``secrets.inherit_env`` lists and nothing of its
+    own sets (``env_loader.inherited_env``), resolved within the root file. Empty without that setting."""
     SOURCE_FILL = "source_fill"
     """A name a secret source supplied but did not apply over the ``.env`` (``override_existing`` off, or the
     name in ``preserve_existing``): it fills a name the ``.env`` lacks or leaves empty once expanded and cleaned
@@ -153,6 +156,7 @@ def _layers(home: Path, *, process_home: Optional[bool], launch_env: Optional[Ma
     layer keeps its process-global names only if in *process_globals*: a scope's ``.env`` (whatever the file
     says), the readers' both files for the process's own home (as the load applies them) and neither for another."""
     from gateway.config_loader import bridged_allow_all_users
+    from hermes_cli.env_loader import inherited_env, without_inherited
     from hermes_cli.managed_scope import load_managed_env  # fail-open: {} when no managed scope
     from hermes_constants import is_launch_only_env_key
 
@@ -177,8 +181,10 @@ def _layers(home: Path, *, process_home: Optional[bool], launch_env: Optional[Ma
     # A secondary never inherits the process's own profile's grant (#80099 class).
     owned_grant = bridged is not None and _owns(home, process_home)
     return {
-        Layer.LAUNCH_ENV: dict(launch_env or {}),
+        # What the launch process itself inherited is the next layer's to supply, from the root file as it is now.
+        Layer.LAUNCH_ENV: without_inherited(launch_env or {}, frozen=True),
         Layer.ALLOW_ALL_BRIDGE: {"GATEWAY_ALLOW_ALL_USERS": bridged} if owned_grant else {},
+        Layer.INHERITED_DOTENV: inherited_env(home),
         Layer.SOURCE_FILL: {k: v for k, v in sources.items() if k not in overrides},
         Layer.PROFILE_DOTENV: dotenv,
         Layer.SECRET_SOURCES: {k: v for k, v in sources.items() if k in overrides},

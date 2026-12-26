@@ -3,8 +3,11 @@
 A delegated child's terminal commands start under ``/usr/sbin/taskpolicy -b``: darwin
 background policy (priority 4, efficiency cores only, throttled I/O). The policy is
 inherited by every descendant, so ``nohup``, ``sandbox-exec``, ``env -i``, an absolute
-interpreter path or a script that runs the load itself all stay under it; only an
-explicit ``taskpolicy -B`` on the process lifts it. On a Mac Studio (24 P + 8 E cores)
+interpreter path or a script that runs the load itself all stay under it. Only the
+process itself lifts it, with ``setpriority(PRIO_DARWIN_PROCESS=4, 0, 0)``:
+``taskpolicy -B -p <pid>`` answers rc 0 and leaves an inherited ``-b`` in place (measured
+on macOS 27.3; hermes-home ``scripts/lib/prepush-lift.sh`` is the working example).
+On a Mac Studio (24 P + 8 E cores)
 that caps a child's whole tree at the 8 E-cores, under load-fence's kill line
 (more than ncpu/2 descendants each over 60% CPU).
 

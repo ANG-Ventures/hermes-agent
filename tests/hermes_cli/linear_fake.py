@@ -24,6 +24,12 @@ TOO_FAST = {"message": "ratelimit exceeded", "extensions": {
     "userPresentableMessage": "Too many comments are being created on this issue. Please wait a moment and try again.",
     "meta": {"rateLimitResult": {"allowed": False, "requested": 1, "remaining": 0, "duration": 60000, "limit": 200}}}}
 
+# t_8d98a80b: the longest issue title. The sentence is Linear's as two third parties quote it, in the envelope Linear
+# used for a bad id; not yet read live by us. How Linear counts an emoji is not known: one character here.
+MAX_TITLE = 512
+LONG_TITLE = {"message": "Argument Validation Error", "extensions": {
+    "code": "INVALID_INPUT", "userPresentableMessage": f"title must be shorter than or equal to {MAX_TITLE} characters."}}
+
 
 class Clock:
     """Time that only passes when somebody sleeps: the fake's comment budget and the transport's waits."""
@@ -286,6 +292,8 @@ class FakeLinear:
 
     def _IssueCreate(self, v):
         inp = v["input"]
+        if len(inp["title"]) > MAX_TITLE:
+            return {"issueCreate": None}, LONG_TITLE
         if inp["id"] in self.issues:
             return {"issueCreate": None}, "conflict on insert of Issue"
         self.issues[inp["id"]] = {"id": inp["id"], "title": inp["title"], "description": inp["description"],
@@ -295,6 +303,8 @@ class FakeLinear:
         return {"issueCreate": {"success": True, "issue": self._stored(inp["id"])}}, None
 
     def _IssueUpdate(self, v):
+        if len(v["input"].get("title", "")) > MAX_TITLE:
+            return {"issueUpdate": None}, LONG_TITLE
         self.issues[v["id"]].update({k if k != "stateId" else "state": x for k, x in v["input"].items()})
         self._touch(v["id"])
         return {"issueUpdate": {"success": True, "issue": self._stored(v["id"])}}, None

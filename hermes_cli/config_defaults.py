@@ -1182,10 +1182,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "turn_summary": True,
         # CLI-only: cumulative turn output tokens on the live spinner ("· ↓ 1.2k tok").
         "spinner_token_flow": True,
-        # Gateway tool-progress grouping where edits are supported: "accumulate" edits one bubble |
-        # "separate" one message per tool (noisier). Needs tool_progress enabled. Per-platform:
-        # display.platforms.<platform>.tool_progress_grouping.
+        # Gateway tool lines (need tool_progress; per-platform: display.platforms.<platform>.<key>). Grouping: "accumulate"
+        # edits one bubble | "separate" one message per tool. Early: post the line when the call starts (claude-pool relays).
         "tool_progress_grouping": "accumulate",
+        "tool_progress_early": False,
         # Custom long-running status phrases. Defaults: gateway/assets/status_phrases.yaml.
         # `path`/`paths` = HERMES_HOME-relative YAML files/dirs (or conventional status_phrases.yaml
         # / status_phrases/*.yaml). Keys: status, generic. mode: "append" (default) | "replace".
@@ -3115,7 +3115,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # host 127.0.0.1:7890"). Per-platform vars (DISCORD_PROXY, TELEGRAM_PROXY, ...) are still
         # honored.
         "trust_env": True,
-        **OPERATOR_DEFAULTS,  # page_on_turn_error, owner_reach
+        **OPERATOR_DEFAULTS,  # page_on_turn_error, owner_reach, owner_inbox
         # Media delivery. False: any emitted file path is delivered natively unless under the
         # credential/system denylist (/etc, /proc, ~/.ssh, ~/.aws, ~/.hermes/.env, auth.json). True:
         # files must be under the Hermes cache, media_delivery_allow_dirs, or fresher than
@@ -3378,6 +3378,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
     },
     "secrets": {
+        "inherit_env": [],  # Name patterns a named profile reads from the root .env; its own value wins.
         # Optional ordering of enabled sources (e.g. [onepassword, bitwarden]); default registration
         # order. Mapped sources (explicit VAR→ref) always beat bulk sources (BSM project dumps);
         # first claim on a var wins, later ones warn. "sources": [],
@@ -3387,8 +3388,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             # ~/.hermes/.env (or the shell), never in config.yaml.
             "access_token_env": "BWS_ACCESS_TOKEN",
             "project_id": "",  # UUID of the BSM project to sync from.
-            # Seconds to reuse a fresh disk/memory cache entry before contacting Bitwarden again. 0
-            # disables fresh-cache reuse.
+            # Seconds to reuse a fresh disk/memory cache entry before asking Bitwarden again; 0 disables.
             "cache_ttl_seconds": 300,
             # Last-good fallback for NETWORK/TIMEOUT outages: AES-GCM cache under ~/.hermes/cache/,
             # reused up to max_stale_seconds. Auth failures never fall back.
