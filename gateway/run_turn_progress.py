@@ -974,8 +974,9 @@ class GatewayTurnProgressMixin:
             if st.owed_fresh and not result.success and _owed_send_failed(st):
                 st.progress_msg_id, st.progress_lines = None, [line for g in groups[i:] for line in g]
                 return True
-            if result.success and result.message_id:
-                st.progress_msg_id = result.message_id
+            # The bubble above is closed: without a message of its own this group starts a fresh one.
+            st.progress_msg_id = result.message_id if result.success and result.message_id else None
+            if st.progress_msg_id:
                 st.owed_send_failures = 0
         st.flood_pending = st.owed_fresh = False
         # The newest continuation is the only mutable bubble: keep just its lines so later
@@ -1042,6 +1043,7 @@ class GatewayTurnProgressMixin:
                 if self._is_reset_marker(raw):
                     # Content-bubble marker during drain: close the current progress bubble
                     # and start a fresh one for tool lines that arrived after.
+                    await early_tool_line.withdraw(self, st)
                     await self._roll_progress_overflow_if_needed(st)
                     await self._flush_progress_edit(st)
                     self._reset_progress_bubble(st)

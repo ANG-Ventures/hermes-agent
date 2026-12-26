@@ -132,6 +132,39 @@ async def test_turn_end_new_text_and_a_superseded_run_remove_a_call_that_never_c
                 _run_still_current=lambda: bool(current))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["withdrawn", "real line"])
+async def test_an_early_line_that_overflows_into_a_failed_send_costs_no_earlier_line(monkeypatch, then):
+    """The bubble is full, the early line needs a new message and that send fails: message 1 is history now."""
+    earlier = "e" * 38
+    monkeypatch.setattr(_Screen, "MAX_MESSAGE_LENGTH", 40, raising=False)
+    failed, send = [], _Screen.send
+
+    async def flaky(self, chat_id, content, **kw):
+        if "terminal..." in content:
+            failed.append(content)
+            return SendResult(success=False, error="Not connected")
+        return await send(self, chat_id, content, **kw)
+
+    async def send_failed(screen):
+        await async_wait_until(lambda: failed, what="the refused send")
+
+    monkeypatch.setattr(_Screen, "send", flaky)
+    follow = [start(None)] if then == "withdrawn" else [
+        lambda runner, early: runner._ctx.progress_queue.put("ran ls"), shows("ran ls")]
+    screen = await _play(lambda runner, early: runner._ctx.progress_queue.put(earlier), shows(earlier),
+                         start("terminal"), send_failed, *follow)
+    assert list(screen.now.values()) == ([earlier] if then == "withdrawn" else [earlier, "ran ls"])
+
+
+@pytest.mark.asyncio
+async def test_text_that_lands_as_the_turn_ends_leaves_no_early_line_in_the_bubble_it_closes():
+    """The reset is still queued when the loop is cancelled, so the end-of-turn drain handles it."""
+    screen = await _play(real("read_file", "/a.py"), shows("a.py"), start("terminal"), shows("terminal..."),
+                         lambda runner, early: runner._ctx.progress_queue.put(("__reset__",)))
+    assert len(screen.now) == 1 and "a.py" in screen.now["1"] and "terminal" not in screen.now["1"]
+
+
 def test_calls_without_a_line_of_their_own_get_no_early_line():
     runner, early = _turn(_Screen(), progress_mode="new")
     early("clarify")
