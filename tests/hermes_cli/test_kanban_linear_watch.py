@@ -18,6 +18,7 @@ import pytest
 from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_linear_out as lo
+from hermes_cli import kanban_linear_quota as lq
 from hermes_cli import kanban_linear_transport as lt
 from hermes_cli import kanban_linear_watch as watch
 from hermes_cli import kanban_mirror_egress as eg
@@ -81,8 +82,8 @@ class Rig:
             assert _cli("--board", board, "linear-sync") == 0   # enrols
         self.syncing, self.sync_requests = False, 0
         (home / "state").mkdir(exist_ok=True)
-        self.watch = watch.Watch(spawn=self.spawn, clock=lambda: self.now,
-                                 wall=lambda: 1_800_000_000 + self.now)
+        monkeypatch.setattr(lq, "now", lambda: 1_800_000_000 + self.now)
+        self.watch = watch.Watch(spawn=self.spawn, clock=lambda: self.now, wall=lambda: lq.now())
 
     def post(self, url, body, headers, timeout):
         if self.syncing:
@@ -248,18 +249,18 @@ def test_a_first_failure_waits_10_s_and_the_next_ones_double_up_to_60_s(rig):
     assert gaps[:3] == [10, 20, 40] and set(gaps[3:]) <= {60, 61}, gaps
 
 
-def test_the_wait_another_process_stored_in_the_quota_file_is_kept(rig):
+def test_a_refusal_is_shared_with_every_process_both_ways(rig):
     r = rig()
     r.run(1)
     r.watch.token_source = type("Token", (), {"key": "k" * 64, "__call__": lambda self: "token-synthetic"})()
-    path = kb.kanban_home() / "cache" / "linear-quota" / f"{'k' * 32}.json"
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"wait_until": r.watch.wall() + 200}), encoding="utf-8")
+    others = lq.Quota(r.watch.token_source)
+    others.refused({"retry-after": "200"})
     r.asked.clear()
     r.run(195)
     assert r.asked == []
+    r.down = _refused
     r.run(70)
-    assert r.asked
+    assert len(r.asked) == 1 and 140 <= others.wait_until() - r.asked[0] - 1_800_000_000 <= 151
 
 
 def test_seven_idle_boards_ask_360_times_an_hour_and_start_no_sync(rig):

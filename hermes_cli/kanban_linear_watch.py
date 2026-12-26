@@ -37,6 +37,7 @@ from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_linear_out as lo
+from hermes_cli import kanban_linear_quota as lq
 from hermes_cli import kanban_linear_rebuild as klr
 from hermes_cli import kanban_linear_transport as lt
 from hermes_cli import linear_client as lc
@@ -259,9 +260,10 @@ class Watch:
 
     def changed(self, teams: list[str]) -> tuple[list[dict], bool]:
         """The one request; every failure is :class:`NotAnswered`, whose text names no token and no card."""
-        wait = self.shared_wait()
-        if wait > 0:
-            raise NotAnswered("quota: another process was refused", wait)
+        quota = lq.Quota(self.token_source)   # shared by every process with these credentials
+        until = quota.wait_until()
+        if until:
+            raise NotAnswered("quota: Linear takes no request now", until - lq.now())
         try:
             token = self.token_source()
             reply = lc.graphql(self.post, lt.LINEAR_API_URL, token, "IssuesChanged", CHANGED,
@@ -270,30 +272,22 @@ class Watch:
             raise NotAnswered("token paced", exc.wait) from None
         except Exception as exc:   # health: allow BLE001 -- whatever the network raised, there is no reply
             raise NotAnswered(f"no reply ({type(exc).__name__})") from None
+        quota.note(reply.headers)
         if reply.auth_failed:
             drop = getattr(self.token_source, "invalidate", None)
             if drop is not None:
                 drop(token)
             raise NotAnswered("auth failed")
         if reply.limited:
-            raise NotAnswered("rate limited", lc.retry_after(reply.headers, 0.0))
+            whole = "x-ratelimit-endpoint-name" not in reply.headers and not reply.paths   # else this query's own limit
+            raise NotAnswered("rate limited", quota.refused(reply.headers) - lq.now() if whole
+                              else lc.retry_after(reply.headers, 0.0))
         issues = (reply.data or {}).get("issues")
         if reply.error or not isinstance(issues, dict) or not isinstance(issues.get("nodes"), list):
             raise NotAnswered(f"no answer (HTTP {reply.status})")
         nodes = [n for n in issues["nodes"] if isinstance(n, dict) and isinstance(n.get("id"), str)
                  and isinstance(n.get("updatedAt"), str) and isinstance(n.get("team"), dict)]
         return nodes, bool((issues.get("pageInfo") or {}).get("hasNextPage"))
-
-    def shared_wait(self) -> float:
-        """Seconds until the ``wait_until`` (epoch) another process stored in the shared quota file of t_bffe6909
-        when Linear refused it; 0 when that file is missing, unreadable or names none."""
-        key = getattr(self.token_source, "key", "")
-        try:
-            quota = json.loads((self.home / "cache" / "linear-quota" / f"{key[:32]}.json")
-                               .read_text(encoding="utf-8-sig"))
-            return max(0.0, float(quota["wait_until"]) - self.wall())
-        except (OSError, ValueError, KeyError, TypeError):
-            return 0.0
 
     def ring(self, issue: str, team: str) -> None:
         mates = [b for b in self.boards.values() if b.team == team]
