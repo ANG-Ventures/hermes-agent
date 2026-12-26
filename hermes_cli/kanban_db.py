@@ -12658,8 +12658,8 @@ def complete_task(
             # read decides: it routes (and is OWN) only when still open on a branch naming this card.
             from hermes_cli import kanban_pr_freshness as _fresh_probe
             _gh = _fresh_probe._default_gh()
-            for ref in pending_prs if _gh is not None else ():
-                pr = _fresh_probe._lookup_pr(_gh, ref)
+            for ref in pending_prs:
+                pr = _gh and _fresh_probe.lookup_as(_card_ident(), _gh, ref)
                 if (isinstance(pr, dict) and str(pr.get("state") or "open").lower() == "open"
                         and _open_pr.branch_names_card(str((pr.get("head") or {}).get("ref") or ""), task_id)):
                     still_open.append(ref)

@@ -223,6 +223,36 @@ def test_a_late_tick_does_not_hold_the_turn_and_its_note_is_delivered_later(card
     assert seen["longest"] < 4.5
 
 
+def test_a_tick_skipped_behind_a_late_one_stays_due(card, tmp_path):
+    """Prism 36fe7cca96ce: the skipped tick counted as made, so an operator's note waited one more interval."""
+    _, seen = _serve(tmp_path, """
+        import threading, time, types
+        r.forward_board(link)
+        clock, asked, answer, send = [100.0], [], threading.Event(), link.request
+        def late(op, **kw):
+            asked.append(clock[0])
+            answer.wait(30)
+            return []
+        link.request = late
+        r.time = types.SimpleNamespace(monotonic=lambda: clock[0])
+        class Agent:
+            def steer(self, text): return True
+        kt.inject_new_comments_from_env(Agent())
+        clock[0] += r.TICK_SECONDS
+        kt.inject_new_comments_from_env(Agent())            # due, but the first is still being asked
+        answer.set()
+        end = time.monotonic() + 20
+        while len(asked) < 2 and time.monotonic() < end:
+            kt.inject_new_comments_from_env(Agent())        # the clock stands still: only a tick left due is asked
+            threading.Event().wait(0.02)
+        r.time, link.request = time, send
+        seen["waited"] = [t - 100.0 for t in asked]
+        seen["interval"] = r.TICK_SECONDS
+        save()
+    """)
+    assert seen["waited"] == [0.0, seen["interval"]]
+
+
 def test_an_exit_receipt_the_stub_did_not_answer_is_reported_again(card, tmp_path, monkeypatch):
     receipt = tmp_path / "exit.json"
     monkeypatch.setenv("HERMES_KANBAN_EXIT_FILE", str(receipt))

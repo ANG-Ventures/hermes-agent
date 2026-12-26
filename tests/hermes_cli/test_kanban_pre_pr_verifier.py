@@ -554,6 +554,51 @@ def test_a_candidate_read_that_timed_out_is_not_read_again(kanban_home, monkeypa
     assert asked == [op.STATE_TIMEOUT_SECONDS] and op.STATE_TIMEOUT_SECONDS <= 5
 
 
+@pytest.mark.parametrize("sees_it, branch, status", [
+    ("daedalus-token", "daedalus/{tid}-follow-up", "review"),     # RED before: done
+    ("launch-token", "daedalus/{tid}-follow-up", "review"),
+    ("daedalus-token", "daedalus/t_0ther000-fix", "done"),        # another card's PR stays a mention
+])
+def test_a_slow_read_of_an_undeclared_pr_is_settled_as_the_assignee(kanban_home, monkeypatch, sees_it, branch, status):
+    """Prism 7b0a5caed65d: the handoff declares a merged PR and names an open one in prose. That read runs out of time,
+    and the head-branch read that then decides whose PR it is used the ambient login, which cannot see the private repo."""
+    from types import SimpleNamespace
+
+    from hermes_cli import kanban_pr_freshness as fr
+    clock, real_run = [1000.0], op.subprocess.run
+
+    def gh(argv, timeout=None, env=None, **kw):
+        if argv[0] != "gh":
+            return real_run(argv, timeout=timeout, env=env, **kw)
+
+        def answer(rc, out="", err=""):
+            return op.subprocess.CompletedProcess(argv, rc, out, err)
+
+        if argv[-1].endswith("/pulls/1"):
+            return answer(0, json.dumps({"state": "closed", "merged_at": "x", "head": {"ref": "main-work"}}))
+        if not argv[-1].endswith("/pulls/7"):
+            return answer(1, err="gh: HTTP 500")
+        if timeout == op.STATE_TIMEOUT_SECONDS:                    # GitHub needs 6 s for this one
+            clock[0] += timeout
+            raise op.subprocess.TimeoutExpired(argv, timeout)
+        if (env or os.environ).get("GH_TOKEN") != sees_it:
+            return answer(1, err="gh: Not Found (HTTP 404)")
+        return answer(0, json.dumps({"state": "open", "head": {"ref": branch.format(tid=tid), "sha": "a" * 40}}))
+
+    monkeypatch.setenv("GH_TOKEN", "launch-token")
+    monkeypatch.setattr(op, "time", SimpleNamespace(monotonic=lambda: clock[0], time=op.time.time))
+    monkeypatch.setattr(op.subprocess, "run", gh)
+    monkeypatch.setattr(op, "_default_query", lambda: op.query_pr_state)
+    monkeypatch.setattr(fr, "_default_gh", lambda: fr.gh_api)
+    monkeypatch.setattr(fr, "LOOKUP_RETRY_DELAY_S", 0)
+    monkeypatch.setattr(kb, "_assignee_gh_env", lambda who: (True, {"GH_TOKEN": "daedalus-token"}))
+    monkeypatch.setattr("hermes_cli.kanban_survivor.preserve", lambda *a, **k: None)
+    with kb.connect() as conn:
+        tid = _card(conn)
+        assert kb.complete_task(conn, tid, summary="shipped. Follow-up: o/r#7", metadata={"pr_url": "o/r#1"}) is True
+        assert conn.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()["status"] == status
+
+
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("answers_for", ["daedalus-token", "launch-token"])
 def test_candidate_query_runs_as_the_assignee(kanban_home, tmp_path, monkeypatch, answers_for):

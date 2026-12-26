@@ -60,6 +60,7 @@ import os
 import subprocess
 import sys
 import time
+from functools import partial
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -133,13 +134,14 @@ def _one_line(text: str) -> str:
     return lines[-1][:200] if lines else "no error text"
 
 
-def gh_api(*args: str, errors: Optional[list] = None) -> Optional[dict]:
-    """``gh api <args>`` parsed as JSON, or None on any failure (fail-open); ``errors`` collects why."""
+def gh_api(*args: str, errors: Optional[list] = None, env: Optional[dict] = None) -> Optional[dict]:
+    """``gh api <args>`` parsed as JSON, or None on any failure (fail-open); ``errors`` collects why, ``env`` = the
+    child env (None inherits)."""
     errors = [] if errors is None else errors
     try:
         proc = subprocess.run(
             ["gh", "api", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace", timeout=_TIMEOUT_S, check=False,
+            text=True, encoding="utf-8", errors="replace", timeout=_TIMEOUT_S, check=False, env=env,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         errors.append(f"gh: {_one_line(str(exc))}")
@@ -393,6 +395,17 @@ def _lookup_pr(gh: GhFn, ref) -> Optional[dict]:
     time.sleep(LOOKUP_RETRY_DELAY_S)
     pr = gh(path)
     return pr if isinstance(pr, dict) else None
+
+
+def lookup_as(ident: tuple, gh: GhFn, ref) -> Optional[dict]:
+    """:func:`_lookup_pr` as the card's profile (``ident`` = ``(resolved, gh env)``), then as the ambient login: a private
+    repo only the profile can see must not read as "no such PR" (Prism 7b0a5caed65d). Pinned to github.com, since a
+    profile env may carry GH_HOST."""
+    resolved, env = ident
+    mine = None
+    if resolved and env is not None:
+        mine = _lookup_pr(partial(gh, "--hostname", "github.com", env=env), ref)
+    return mine or _lookup_pr(gh, ref)
 
 
 def _unread_refuses(ref, key: str, armable_keys) -> bool:

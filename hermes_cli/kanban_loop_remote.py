@@ -177,7 +177,7 @@ def forward_board(link: Link) -> None:
         if not hasattr(agent, "steer") or not kt._is_dispatcher_owned_worker():
             return False
         now = time.monotonic()
-        if now >= state["due"]:
+        if now >= state["due"] and not off_turn.busy:    # still asking: stays due, asked again once that one is back
             state["due"] = now + TICK_SECONDS
             off_turn.run(ask)                            # a late answer is steered in at a later activity
         fresh = list(notes)                              # a late answer may add more while these are steered
