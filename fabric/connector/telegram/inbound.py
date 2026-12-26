@@ -21,15 +21,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import tempfile
-from pathlib import Path
+import math
 from typing import Any, Callable, Iterable, Mapping, Optional
+from weakref import WeakValueDictionary
 
 from agent.i18n import t
 from fabric.connector.buffer import Buffer
 from fabric.connector.core.contract import CONTRACT_VERSION, FrameTooLarge, encode_frame, event_to_wire
 from fabric.connector.discord.inbound import InboundEvent
 from fabric.connector.ownership import ChatOwnership
+from fabric.connector.telegram import offsets as offsets_module
 from fabric.connector.telegram.offsets import UpdateOffsets
 from gateway.authz_mixin import GatewayAuthorizationMixin
 from gateway.config import GatewayConfig, Platform
@@ -46,10 +47,14 @@ logger = logging.getLogger(__name__)
 ID_MARK = "~"
 #: The waits before a message whose file could not be shared is tried again.
 SHARE_AGAIN_S = (0.5, 2.0)
+#: The longest flood wait an answer is held for. Its update is kept at Telegram meanwhile, and all after it.
+FLOOD_WAIT_MAX_S = 60.0
 NOT_SHARED_LINE = "The file in this message could not be passed on, so the message was not read. Please send it again."
 TOO_LARGE_LINE = "This message is too large to pass on, so it was not read. Send it in smaller parts, or as a file."
 #: For what the adapter's own rules call too old to act on (``pending_command_max_age_seconds`` and its like).
-TOO_LATE_LINE = "This was sent before I was connected and is too old to act on now, so it was not read. Please send it again."
+#: An earlier holder may have passed it on: Telegram gives out again all that came after the oldest update still owed.
+TOO_LATE_LINE = ("This was sent before I was connected and is too old to act on now. It may already have been carried out: "
+                 "check before you send it again.")
 
 
 def telegram_descriptor(max_message_length: int, supported_ops: Iterable[str]) -> CapabilityDescriptor:
@@ -121,6 +126,19 @@ class _Buffer(Buffer):
             self._acknowledged(entry.event)
         return super().ack(buffer_id)
 
+    def holds(self, event: Mapping[str, Any]) -> bool:
+        return any(entry.event is event for entry in self._entries.values())
+
+
+class _NoReceipts(set):
+    """The bots whose update receipts the adapter has read, and those it has yet to write: none to read or write."""
+
+    def __contains__(self, _bot_id: object) -> bool:
+        return True
+
+    def add(self, _bot_id: object) -> None:
+        pass
+
 
 class TelegramInbound:
     """Redirects *adapter* (a ``TelegramAdapter`` built from the bot's own platform config) to *ownership*, whose
@@ -130,7 +148,8 @@ class TelegramInbound:
         self._adapter, self._share_file, self._ownership = adapter, share_file, ownership
         self.offsets = UpdateOffsets(self._batching)
         self._handed: dict[int, int] = {}  # by id() of a wire event, which the buffer keeps alive
-        ownership.buffer = _Buffer(lambda wire: self.offsets.acknowledged(self._handed.pop(id(wire))))
+        self._turns: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()  # by session key
+        self._buffer = ownership.buffer = _Buffer(lambda wire: self.offsets.acknowledged(self._handed.pop(id(wire))))
         self._senders = _Senders(adapter)
         adapter.set_authorization_check(self._senders.check)
         self._native_tap, self._app = adapter._handle_callback_query, None
@@ -138,8 +157,9 @@ class TelegramInbound:
         adapter._start_webhook_mode = self._refuse_webhook
         adapter._drop_pending_on_cold_boot = False  # what waits at Telegram is what nobody has acknowledged
         # The adapter notes an update as done when it hands it over, and drops it when it comes again. That must not
-        # outlive this process: the next holder has to take what was handed over and never acknowledged.
-        adapter._update_receipt_dir = Path(tempfile.mkdtemp(prefix="connector-telegram-"))
+        # outlive this process: the next holder has to take what was handed over and never acknowledged. Its other
+        # files (flood windows, the bot's own description) stay in the profile home.
+        adapter._update_receipts_loaded, adapter._update_receipts_dirty = _NoReceipts(), _NoReceipts()
         self._hold_offset()
         self._answer_skipped()
         self._follow_updates()
@@ -183,6 +203,10 @@ class TelegramInbound:
                     offsets.begin(update.update_id)
                     try:
                         await super().process_update(update)
+                    except Exception:  # outside the adapter's claim on the update, whose release would call ``failed``
+                        offsets.failed(update.update_id)
+                        offsets.end(update.update_id)
+                        raise
                     except BaseException:
                         offsets.interrupted(update.update_id)
                         raise
@@ -231,7 +255,6 @@ class TelegramInbound:
     async def _take(self, event: MessageEvent) -> None:
         adapter = self._adapter
         event._gateway_accepted = False
-        adapter._accept_update()
         if adapter._drop_unresolved(event):
             return
         if not self._senders._is_user_authorized(event.source):
@@ -240,21 +263,56 @@ class TelegramInbound:
             return
         key = adapter._event_session_key(event)
         handed = self.offsets.hand(_update_ids(event))  # before any wait: from here on Telegram keeps it
+        wire = None
         try:
-            wire = await self._share(event)
+            async with self._turns.setdefault(key, asyncio.Lock()):  # what came later waits for what is tried again
+                wire = await self._share(event)
+                if isinstance(wire, str):
+                    await self._say(event, wire)
+                    return self.offsets.acknowledged(handed)
+                self._handed[id(wire)] = handed
+                event._gateway_accepted = await self._hand_over(InboundEvent(key, event, wire))
+                if event._gateway_accepted:
+                    adapter._accept_update()
         except asyncio.CancelledError:
-            self.offsets.acknowledged(handed)  # the adapter holds the event, and brings it again
+            if isinstance(wire, dict) and self._has(wire):
+                adapter._accept_update()
+            else:  # the adapter holds the event, or Telegram gives it again
+                self._handed.pop(id(wire), None)
+                self.offsets.acknowledged(handed)
+                self._forget_position(event)
             raise
-        if isinstance(wire, str):
-            await self._say(event, wire)
-            return self.offsets.acknowledged(handed)
-        self._handed[id(wire)] = handed
-        try:
-            await self._ownership.take(InboundEvent(key, event, wire))
-        except Exception:
-            logger.error("connector: Telegram message %s was not handed over", event.message_id)
-            raise
-        event._gateway_accepted = True
+
+    def _forget_position(self, event: MessageEvent) -> None:
+        """The adapter noted a live location's position before any host had it, and would drop the same edit when it is
+        read again as no news. Noted as infinitely old, the next edit passes. Without a note it would not: the adapter
+        takes the edit of a share it does not know for one that was passed on before a restart."""
+        shares = self._adapter.__dict__.get("_telegram_live_location_shares", {})
+        share = (event.source.chat_id, event.message_id)
+        if share in shares:
+            shares[share] = (-math.inf, *shares[share][1:])
+
+    def _has(self, wire: dict[str, Any]) -> bool:
+        """Did the buffer get *wire*, which a host may have acknowledged since?"""
+        return id(wire) not in self._handed or self._buffer.holds(wire)
+
+    async def _hand_over(self, inbound: InboundEvent) -> bool:
+        """Give *inbound* to its chat's owner. It is tried again here and not read from Telegram again: the adapter has
+        noted what it says (a live location's last position), and later messages would overtake it."""
+        message_id = inbound.event.message_id
+        for wait_s in (*offsets_module.FAILED_AGAIN_S, None):
+            try:
+                await self._ownership.take(inbound)
+                return True
+            except Exception:  # not raised: the adapter would hold the event as well, and with it every chat's offset
+                logger.exception("connector: handing over Telegram message %s failed", message_id)
+                if self._has(inbound.wire):
+                    return True
+            if wait_s is not None:
+                await asyncio.sleep(wait_s)
+        logger.error("connector: Telegram message %s is given up", message_id)
+        self.offsets.acknowledged(self._handed.pop(id(inbound.wire)))
+        return False
 
     async def _share(self, event: MessageEvent) -> dict[str, Any] | str:
         """*event*'s wire form, or what to tell its sender when no host can have it."""
@@ -275,10 +333,21 @@ class TelegramInbound:
         return NOT_SHARED_LINE
 
     async def _say(self, event: MessageEvent, line: str) -> None:
-        said = await self._adapter.send(event.source.chat_id, line, reply_to=event.message_id,
-                                        metadata=_thread_metadata_for_source(event.source, event.message_id))
-        if not said.success:
-            logger.error("connector: the sender of %s was not told: %s", event.message_id, said.error)
+        """Answer *event* in its chat. Not said again when Telegram may have it already."""
+        for wait_s in (*offsets_module.FAILED_AGAIN_S, None):
+            flood_s = 0.0
+            try:
+                said = await self._adapter.send(event.source.chat_id, line, reply_to=event.message_id,
+                                                metadata=_thread_metadata_for_source(event.source, event.message_id))
+                if said.success or self._adapter._send_retry_is_final(said):
+                    return
+                error, flood_s = said.error, said.retry_after or 0.0
+            except Exception as exc:  # health: allow BLE001 -- logged below, once it is given up
+                error = exc
+            if wait_s is None or flood_s > FLOOD_WAIT_MAX_S:
+                break
+            await asyncio.sleep(max(wait_s, flood_s))
+        logger.error("connector: the sender of Telegram message %s was not told %r: %s", event.message_id, line, error)
 
     # -- buttons ------------------------------------------------------------------------------------------------------
     async def _on_tap(self, update: Any, context: Any) -> None:
