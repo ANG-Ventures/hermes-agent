@@ -295,6 +295,10 @@ def _tick_admitted(
         # (at-most-once). Re-advancing running jobs keeps the grace window alive; mark_job_run
         # overwrites it on completion. Composes with the claim-time advance in claim_job_for_fire.
         due_jobs = _advance_or_drop_recurring(_sched, due_jobs)
+        # Recording mode (t_f906ef9e): a job on its list skips this slot. After the advance, so nothing is caught up later.
+        _held = studio_agent_pause.held_cron_jobs()
+        if _held:
+            due_jobs = [j for j in due_jobs if not (is_recurring(j) and j["id"] in _held)]
         if not due_jobs:
             if agent_chores:
                 _sched._sweep_mcp_orphans()

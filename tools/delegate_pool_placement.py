@@ -639,7 +639,9 @@ def _wait_while_paused(child_task_id: str, placement, cancelled: Callable[[], bo
             if cancelled():
                 return None, f"{NOTE_PREFIX} cancelled while the Studio was paused.", Outcome(
                     _unplaced_host(), requested, "cancelled")
-            if placement == PLACEMENT_STUDIO:
+            if sap.recording() is not None:     # its loop would run here wherever its commands run
+                why = "waiting: the Studio is recording"
+            elif placement == PLACEMENT_STUDIO:
                 why = "waiting: Studio paused, this child runs only there"
             else:
                 got = _try_place(child_task_id, cancelled)

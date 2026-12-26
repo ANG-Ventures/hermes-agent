@@ -160,6 +160,64 @@ def test_a_recurring_agent_cron_job_waits_and_fires_on_release(cron_home, vclock
     assert started() == ["a", "s"]
 
 
+# -- recording mode (t_f906ef9e) ----------------------------------------------------
+
+def _record(root, **extra):
+    p = root / "state" / sap.MARKER_NAME
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"reason": "filming", "by": "ace", "at": 0, "until": None, "mode": "recording", **extra}))
+    return p
+
+
+def test_a_recording_holds_a_pool_placed_card_at_any_load_until_its_end_time(home, load):
+    import time
+    from gateway import kanban_watchers as kw
+    with kb.connect_closing() as conn:
+        tid, = _cards(conn, 1)
+        _record(home, until=time.time() + 3600)
+        res, spawned = _dispatch(conn)
+        assert spawned == [] and sap.is_wait(res.placement_waits[tid]) and _starts(home) == 0
+        assert not sap.is_load_wait(res.placement_waits[tid])   # no "start it now with admit" wake while he films
+        assert kw._held_by_start_line(res)
+        _record(home, until=time.time() - 1)                    # nobody removed the file: the time ends it
+        _res, spawned = _dispatch(conn)
+        assert [t for t, _h in spawned] == [tid] and spawned[0][1] != "studio"
+
+
+def test_a_manual_pause_still_lets_a_pool_placed_card_start(home, load):
+    with kb.connect_closing() as conn:
+        tid, = _cards(conn, 1)
+        _record(home, mode="manual", cron_hold=["x"])
+        assert sap.held_cron_jobs() == frozenset()
+        _res, spawned = _dispatch(conn)
+        assert [t for t, _h in spawned] == [tid]
+
+
+def test_a_listed_cron_job_skips_its_slots_and_is_not_caught_up(cron_home, vclock):
+    from cron.jobs import load_jobs
+    from cron.scheduler import tick
+    clock, control = vclock
+    held, other = _script_job("held"), _script_job("other")
+
+    def started():
+        if not control.runs.exists():
+            return []
+        return sorted(r["name"] for r in map(json.loads, control.runs.read_text(encoding="utf-8-sig").splitlines())
+                      if r["event"] == "start")
+
+    marker = _record(cron_home, cron_hold=[held["id"]])
+    clock.advance(301)
+    tick(verbose=False, sync=True)
+    assert started() == ["other"]
+    marker.unlink()
+    tick(verbose=False, sync=True)
+    assert started() == ["other"]                               # the skipped slot is gone
+    clock.advance(301)
+    tick(verbose=False, sync=True)
+    assert started() == ["held", "other", "other"]
+    assert other["id"] in {j["id"] for j in load_jobs()}
+
+
 def test_a_start_without_a_durable_queue_is_never_held(home, load, monkeypatch):
     """Operator ruling 12-23: a gateway restart would lose a held child, wake or review for good."""
     import run_agent

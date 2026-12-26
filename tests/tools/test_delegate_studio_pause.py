@@ -58,6 +58,15 @@ def test_child_waits_past_a_full_pool_then_takes_its_lease(paused, monkeypatch, 
     assert not list(paused.parent.glob(f"{sap.WAITING_DIR_NAME}/*.json"))
 
 
+def test_a_recording_holds_a_child_the_pool_would_take(paused, pool):
+    paused.write_text(json.dumps({"reason": "filming", "by": "ace", "at": 0, "until": None, "mode": "recording"}))
+    said = []
+    t, out = _start("pool", on_wait=lambda text, _r: (said.append(text), len(said) == 3 and paused.unlink()))
+    t.join(10)
+    assert set(said) == {"waiting: the Studio is recording"} and len(said) == 3
+    assert out["r"][0] is not None and len(pool["admit"]) == 1      # placed once the recording ended
+
+
 def test_studio_child_queues_until_the_file_is_removed(paused, pool):
     t, out = _start(dpp.PLACEMENT_STUDIO)
     deadline = time.monotonic() + 10
