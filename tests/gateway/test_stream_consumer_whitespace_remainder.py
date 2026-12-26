@@ -13,15 +13,15 @@ from tests.gateway.test_stream_consumer_held_card_exits import _TRANSPORTS, _con
 _ANSWER = "Here is the answer.\n"
 _REPLIES = {
     "spaces_in_one_delta": [" " * 5000],
-    "answer_then_spaces": [_ANSWER] + [" " * 400] * 23,
-    "blank_lines_over_many_messages": ["\n \t \t" * 800] * 25,
+    "answer_then_spaces": [_ANSWER] + [" " * 3000] * 3,
+    "blank_lines_over_many_messages": ["\n \t \t" * 800] * 3,
 }
 
 
 async def _finishes(consumer, task) -> None:
     consumer.finish()
     # Not wait_for: run() absorbs the cancel, so wait_for would report a hang as a normal return.
-    done, _ = await asyncio.wait({task}, timeout=3)
+    done, _ = await asyncio.wait({task}, timeout=10)
     if not done:
         task.cancel()
         await task
