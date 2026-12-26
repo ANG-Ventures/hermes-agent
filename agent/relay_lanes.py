@@ -16,7 +16,7 @@ relay door (no ``-N``); an ``x`` face with ``-N`` is a pin onto one seat.
 from __future__ import annotations
 
 import re
-from typing import Optional, Tuple
+from typing import Optional
 
 _LANE_RE = re.compile(r"^claude-([abcd])([thsa]?)([pl])([xr])([fs]?)(?:-(\d+))?$")
 # The pins whose -N names the sub that serves them, so the name alone attributes a call (modes per
@@ -47,7 +47,7 @@ def is_relay_pinned(provider: Optional[str]) -> bool:
     return bool(m) and m.group(4) == "x" and m.group(6) is not None
 
 
-def box_pin(provider: Optional[str]) -> Optional[Tuple[str, int]]:
+def box_pin(provider: Optional[str]) -> Optional[tuple[str, int]]:
     """``("b", 16)`` for ``claude-bpx-16``: a plain apx / bpx / cpx pin, served by box N itself.
     None for every other pin (``claude-alx-26``, ``claude-dtlx-7``) and for pooled doors."""
     m = _parse(provider)
@@ -85,6 +85,32 @@ def _lane_table() -> Optional[dict]:
     return _TABLE_MEMO["table"]
 
 
+def unalias(table: dict, name: str, *, floor: bool = False) -> str:
+    """``name`` with the table's ``aliases`` / ``alias_templates`` applied (one step, as the table is
+    written). ``floor`` honours a template's ``min_n``: ``claude-bridge-f0`` is then no alias."""
+    for alias in table.get("aliases") or ():
+        if alias.get("old") == name:
+            return str(alias.get("new") or "")
+    for alias in table.get("alias_templates") or ():
+        head, sep, tail = str(alias.get("old") or "").partition("{n}")
+        m = re.fullmatch(re.escape(head) + r"(\d+)" + re.escape(tail), name) if sep else None
+        if m and not (floor and int(m.group(1)) < int(alias.get("min_n") or 0)):
+            return str(alias.get("new") or "").replace("{n}", m.group(1))
+    return name
+
+
+def grammar_pattern(table: dict) -> str:
+    """The table's name grammar up to the harness letter, without the ``-N`` tail. Named groups:
+    family, mode, host, face, harness."""
+    def cls(letters):
+        return "[" + "".join(sorted(letters)) + "]" if letters else "(?!)"
+
+    return (re.escape(str(table.get("prefix") or ""))
+            + f"(?P<family>{cls(table.get('families'))})(?P<mode>{cls(table.get('modes'))})?"
+            + f"(?P<host>{cls(table.get('hosts'))})(?P<face>{cls(table.get('faces'))})"
+            + f"(?P<harness>{cls(table.get('harnesses'))})?")
+
+
 def is_subscription_lane(provider: Optional[str]) -> bool:
     """A lane-name-table lane billed by a subscription seat: its family has no ``kind: api``.
 
@@ -97,25 +123,9 @@ def is_subscription_lane(provider: Optional[str]) -> bool:
     if not table or not name:
         return False
     try:
-        for alias in table.get("aliases") or ():
-            if alias.get("old") == name:
-                name = str(alias.get("new") or "")
-                break
-        else:
-            for alias in table.get("alias_templates") or ():
-                head, sep, tail = str(alias.get("old") or "").partition("{n}")
-                m = re.fullmatch(re.escape(head) + r"(\d+)" + re.escape(tail), name) if sep else None
-                if m:
-                    name = str(alias.get("new") or "").replace("{n}", m.group(1))
-                    break
-        families = table.get("families") or {}
-        cls = lambda d: "[" + "".join(sorted(d)) + "]" if d else "(?!)"  # noqa: E731
-        m = re.fullmatch(
-            re.escape(str(table.get("prefix") or "")) + f"({cls(families)}){cls(table.get('modes') or {})}?"
-            + f"{cls(table.get('hosts') or {})}{cls(table.get('faces') or {})}"
-            + f"{cls(table.get('harnesses') or {})}?(?:-\\d+)?", name)
+        m = re.fullmatch(grammar_pattern(table) + r"(?:-\d+)?", unalias(table, name))
         if not m:
             return False
-        return (families.get(m.group(1)) or {}).get("kind") != "api"
+        return ((table.get("families") or {}).get(m.group("family")) or {}).get("kind") != "api"
     except Exception:
         return False
