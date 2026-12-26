@@ -1880,15 +1880,15 @@ def _blocker_refusal(conn, blockers) -> Optional[str]:
 
 def _observe_claim(conn, task_id, gate):
     """Read outside the write txn; recheck the local binding and generation in the atomic claim."""
+    from hermes_cli import kanban_linear_relations as relations, kanban_linear_unarchive as unarchive
     from hermes_cli.kanban_linear_transport import linear_id
-    from hermes_cli.kanban_linear_unarchive import ISSUE_ARCHIVED
     snapshot = _claim_snapshot(conn, task_id)
     if not snapshot or snapshot[0] != gate.enrollment_id:
         raise LinearOutRefused(REFUSE_PENDING, f"cannot claim {task_id}: {REFUSE_PENDING}")
     try:
         tr = gate.transport.bind(conn)
         obs = tr.observe_native(linear_id(snapshot[2]))
-        if not obs.complete and obs.reason == ISSUE_ARCHIVED:   # t_f80c0382: restored when ours, then read again
+        if not obs.complete and obs.reason == unarchive.ISSUE_ARCHIVED:   # t_f80c0382: restored when ours, then read again
             stays = tr.restore_archived([task_id])
             if stays:
                 raise LinearOutRefused("linear_native_unknown", stays[task_id])
@@ -1903,12 +1903,12 @@ def _observe_claim(conn, task_id, gate):
         raise LinearOutRefused("linear_native_unknown", "linear_native_unknown", detail) from exc
     if not obs.complete or obs.blocked_by is None:
         raise LinearOutRefused("linear_native_unknown", "linear_native_unknown")
-    if any(not block.completed for block in obs.blocked_by):
-        raise LinearOutRefused("linear_native_blocked", "linear_native_blocked")
+    if waits := relations.stops_claim(conn, task_id, linear_id(snapshot[2]), obs.blocked_by):   # t_51c4e13b
+        raise LinearOutRefused("linear_native_blocked", "linear_native_blocked", waits)
     local = cap._state(conn, "card", task_id)
     if not local or obs.state_name != local["status"].capitalize():
         raise LinearOutRefused("linear_status_request", "linear_status_request")
-    return replace(gate, claim_snapshot=snapshot, completed_blockers=tuple(b.blocker_id for b in obs.blocked_by))
+    return replace(gate, claim_snapshot=snapshot, completed_blockers=tuple(b.blocker_id for b in obs.blocked_by if b.completed))
 
 
 def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Any, *, build: Any = None, **kw) -> Any:

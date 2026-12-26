@@ -5,6 +5,7 @@ import sys
 import time
 
 from hermes_cli import kanban_db as kb, kanban_linear_intake as kli, kanban_linear_out as lo, kanban_linear_quota as lq
+from hermes_cli.kanban_linear_checkpoint import TEXTS
 
 
 def utc(at: int) -> str:
@@ -80,6 +81,16 @@ def flush_report(outs: dict, cards: list) -> tuple[str, int, int]:
     if waiting:
         lines += f"quota: {waiting} card(s) wait for a later run\n"
     return lines, failed, unsent
+
+
+def bootstrapped(got: dict) -> str:
+    """The line of a ``--checkpoint-bootstrap`` that went through."""
+    if got["already_clean"]:
+        return f"checkpoint: confirmed generation={got['generation']}; already clean, nothing read"
+    return (f"checkpoint: bootstrapped generation={got['generation']} cards={got['cards']} "
+            f"comments={got['comments']} links={got['links']} receipts={got['receipts']} "
+            f"excluded={got['excluded']} withheld={got['withheld']} unscoped_issues={got['unscoped']}"
+            f"{withheld_texts_note(got[TEXTS])}; projected records only")
 
 
 def intake_report(conn, rep, skipped) -> tuple[str, int]:

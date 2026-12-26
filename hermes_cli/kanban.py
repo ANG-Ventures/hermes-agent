@@ -5880,7 +5880,8 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
                               - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set())
-                              - {kbs.PERSON_MOVES_KEY, kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY})
+                              - {kbs.PERSON_MOVES_KEY, kbs.PERSON_RELATIONS_KEY}
+                              - {kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
                     or (intake_on and kbs.intake_creators(enr) is None)
@@ -5892,9 +5893,9 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
             enr = kbs._linear_entry(section, board)
             if enr is None:
                 return _err(f"kanban: refused: kanban.linear.boards.{board} requires non-empty {', '.join(keys)}", 2)
-        refused = kbs.person_moves_refusal(board)   # an enrolled board too: never read as an empty or absent list
+        refused = kbs.person_lists_refusal(board)   # an enrolled board too: never read as an empty or absent list
         if refused:
-            return _err(f"kanban: refused: kanban.linear.boards.{board}.{kbs.PERSON_MOVES_KEY} {refused}", 2)
+            return _err(f"kanban: refused: kanban.linear.boards.{board}.{refused}", 2)
         try:   # every poll, enrol and flush below takes the board sync lock
             if dry_run:
                 return _linear_dry_run(conn, board, enr, args, post=post, token_source=token_source)
@@ -5979,6 +5980,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
     from hermes_cli import kanban_linear_moves as moves, kanban_linear_quota as lq, kanban_linear_say as say
+    from hermes_cli import kanban_linear_relations as relations
     from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
     from hermes_cli.kanban_linear_request import QuotaPaced
 
@@ -6027,14 +6029,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
             if "local changes" in str(exc):
                 print("checkpoint: bootstrap never syncs; run an ordinary linear-sync first, then bootstrap again")
             return 3, tr
-        if got["already_clean"]:
-            print(f"checkpoint: confirmed generation={got['generation']}; already clean, nothing read")
-        else:
-            print(f"checkpoint: bootstrapped generation={got['generation']} cards={got['cards']} "
-                  f"comments={got['comments']} links={got['links']} receipts={got['receipts']} "
-                  f"excluded={got['excluded']} withheld={got['withheld']} unscoped_issues={got['unscoped']}"
-                  f"{say.withheld_texts_note(got[checkpoint.TEXTS])}; "
-                  "projected records only")
+        print(say.bootstrapped(got))
         return 0, tr
     if getattr(args, "attribution_upgrade", False):
         return _linear_attribution_upgrade(conn, board, enr, capture, tr, checkpoint_on), tr
@@ -6065,6 +6060,9 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     lines, failed = say.intake_report(conn, rep, tr.native_skipped)
     held += failed
     sys.stdout.write(lines)
+    lines, failed = relations.settle(conn, tr, enr, polled, dry_run=dry_run)   # t_51c4e13b: before the links go out
+    held += failed
+    sys.stdout.write(lines)
     with kb.write_txn(conn):   # P2: reopened or newly linked cards are in before the cards to send are listed
         lo.refresh_excluded(conn)
     print(lo.disposition_text(conn))
@@ -6088,10 +6086,12 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
     lines, failed, unsent = say.flush_report(outs, todo)
     held += failed
+    gone, failed = relations.remove(conn, tr, enr, polled, dry_run=dry_run)   # the answered ones: their comment is there
+    held += failed
     quota_lines, failed = say.quota_report(tr.quota, enr["namespace"], tr.quota_paced or paced,
                                            any(o.sent for o in outs.values()))
     held += failed or (dry_run and bool(tr.quota_paced or paced))
-    sys.stdout.write(lines + lo.past_cap_text(conn) + say.secret_texts_note(tr.secret_texts))
+    sys.stdout.write(lines + gone + lo.past_cap_text(conn) + say.secret_texts_note(tr.secret_texts))
     # publish refuses for ``refused`` and drops an older clean witness. With withheld_texts on it also decides whether
     # what is unsent is only refused texts, and with checkpoint_as_of on it names whatever is, at the time of the poll:
     # without one it can only end the older witness.

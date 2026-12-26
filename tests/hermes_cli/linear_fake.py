@@ -89,6 +89,9 @@ class FakeLinear:
         self.issue_queries = []
         self.moves: dict = {}   # issue id -> its state changes as Linear's history rows (t_4ddd96ba), oldest first
         self.late_moves = 0     # how many StatusMoves reads do not show the newest one yet
+        self.relations: dict = {}   # relation id -> {"type", "issue", "related", "at"}: ``issue`` blocks ``related``
+        self.relation_log: list = []   # the related issue's history rows (t_51c4e13b), oldest first
+        self.late_relations = 0     # how many CardRelations reads do not show the newest one yet
         self.issue_comments, self.comment_rate = ISSUE_COMMENTS, COMMENT_RATE   # None: that limit is not modelled
         # What a refusal by one of the two does to its batch. True, as read live: nothing of it lands and only the first
         # refused alias is named. False: an error on that alias alone, the others apply.
@@ -301,8 +304,40 @@ class FakeLinear:
         node = result["issue"]
         if node is not None:
             node["state"]["id"] = self.issues[v["id"]]["state"]
-            node["inverseRelations"] = {"nodes": [], "pageInfo": {"hasNextPage": False}}
+            node["inverseRelations"] = self._inverse(v["id"])
         return result, error
+
+    def key(self, iid: str) -> str:
+        return f"KAN-{list(self.issues).index(iid) + 1}"
+
+    def _inverse(self, iid: str) -> dict:
+        def end(i):
+            node = self._node(self.issues[i])
+            return {"id": i, "identifier": self.key(i), "team": node["team"], "state": node["state"]}
+        return {"nodes": [{"id": rid, "type": r["type"], "createdAt": r["at"], "issue": end(r["issue"]), "relatedIssue": end(iid)}
+                          for rid, r in self.relations.items() if r["related"] == iid],
+                "pageInfo": {"hasNextPage": False}}
+
+    def _CardRelations(self, v):
+        rows = self.relation_log[:-1] if self.late_relations else self.relation_log
+        self.late_relations = max(0, self.late_relations - 1)
+        return {"issues": {"nodes": [
+            {"id": i, "updatedAt": self.issues[i]["updatedAt"], "team": {"id": self.issues[i]["team"]},
+             "inverseRelations": self._inverse(i),
+             "history": {"nodes": [{k: x for k, x in r.items() if k != "of"} for r in reversed(rows) if r["of"] == i][:50]}}
+            for i in v["issues"] if i in self.issues][:v["n"]]}}, None
+
+    def _relation_changed(self, blocked: str, blocker: str, code: str, who, bot=None) -> None:
+        self.relation_log.append({"of": blocked, "createdAt": self._now(), "actorId": who,
+                                  "botActor": {"id": bot} if bot else None,
+                                  "relationChanges": [{"identifier": self.key(blocker), "type": code}]})
+
+    def _IssueRelationDelete(self, v):
+        gone = self.relations.pop(v["id"], None)
+        if gone is None:
+            return {"issueRelationDelete": None}, "Entity not found: IssueRelation"
+        self._relation_changed(gone["related"], gone["issue"], "rb", ME)
+        return {"issueRelationDelete": {"success": True}}, None
 
     def _Issue(self, v):
         iid = v["id"]
@@ -416,6 +451,20 @@ class FakeLinear:
             self._moved(iid, fields["state"], who, bot)
         self.issues[iid].update(fields)
         self._touch(iid, who)
+
+    def person_blocks(self, blocked: str, blocker: str, *, who: str = PERSON, bot=None, kind: str = "blocks") -> str:
+        """As read live earlier (t_0b2f6fd8, option C): this moves ``updatedAt`` of the blocked issue only."""
+        rid = str(uuid.uuid4())
+        self.relations[rid] = {"type": kind, "issue": blocker, "related": blocked, "at": self._now()}
+        if kind == "blocks":
+            self._relation_changed(blocked, blocker, "ab", who, bot)
+        self.issues[blocked]["updatedAt"] = self._now()
+        return rid
+
+    def person_unblocks(self, blocked: str, blocker: str, *, who: str = PERSON) -> None:
+        """It is not known that this moves ``updatedAt``, so here it does not."""
+        self.relations = {k: r for k, r in self.relations.items() if (r["related"], r["issue"]) != (blocked, blocker)}
+        self._relation_changed(blocked, blocker, "rb", who)
 
     def person_comment(self, iid: str, cid: str, body: str) -> None:
         self.comments[cid] = {"id": cid, "body": body, "issue": iid, "user": PERSON}

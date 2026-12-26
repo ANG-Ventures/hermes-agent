@@ -33,6 +33,8 @@
    "hermes_cli.kanban_linear_out.unrecoverable_cards",
    "hermes_cli.kanban_linear_rebuild.unconfirmed",
    "hermes_cli.kanban_linear_rebuild.unenrol",
+   "hermes_cli.kanban_linear_relations.remove",
+   "hermes_cli.kanban_linear_relations.settle",
    "hermes_cli.kanban_linear_say.intake_report",
    "hermes_cli.kanban_linear_secret_release.release",
    "hermes_cli.kanban_open_pr.find_done_with_open_pr",
@@ -343,6 +345,8 @@
   "hermes_cli.kanban_linear_out.unrecoverable_cards": "admin",
   "hermes_cli.kanban_linear_rebuild.unconfirmed": "admin",
   "hermes_cli.kanban_linear_rebuild.unenrol": "admin",
+  "hermes_cli.kanban_linear_relations.remove": "admin",
+  "hermes_cli.kanban_linear_relations.settle": "admin",
   "hermes_cli.kanban_linear_say.intake_report": "admin",
   "hermes_cli.kanban_linear_secret_release.release": "admin",
   "hermes_cli.kanban_live_comments.handback_refusal": "local_policy",
@@ -2329,6 +2333,18 @@
     },
     {
      "callee": "hermes_cli.kanban_linear_rebuild.unconfirmed",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_relations.remove",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_relations.settle",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
