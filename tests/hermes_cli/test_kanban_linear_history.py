@@ -11,11 +11,13 @@ import time
 
 import pytest
 
+from agent import redact, secret_served as ss
 from hermes_cli import kanban_db as kb, kanban_linear_history as hist, kanban_linear_out as lo
 from hermes_cli import kanban_linear_transport as lt
-from tests.hermes_cli.linear_fake import ME, NS, PERSON, RecoveryLinear
+from tests.hermes_cli.linear_fake import ME, NS, PERSON, TEAM, TOO_FAST, RecoveryLinear
 from tests.hermes_cli.test_kanban_linear_checkpoint import cold, matched
 from tests.hermes_cli.test_kanban_linear_real_board import APPROVED, FAKE_SECRET, _board
+from tests.hermes_cli.test_kanban_linear_secret_release import _vault
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
@@ -34,29 +36,26 @@ class HistoryLinear(RecoveryLinear):
     def __init__(self):
         super().__init__()
         self.atomic = True   # as live: one refused alias undoes its request
-        self.refuse = ()     # parts of the attachment URLs Linear refuses
+        self.refuse, self.refusal = (), "synthetic refused attachment"   # parts of the attachment URLs Linear refuses
+        self.keep = False    # refuse to delete an attachment
 
     def _node(self, issue):
         node = super()._node(issue)
         node["attachments"] = self._attachment_page(node["attachments"]["nodes"], 0)
         return node
 
-    def _HistoryAttachments(self, v):
-        nodes = [self._node(self.issues[i]) for i in v["ids"] if i in self.issues][:v["n"]]
-        return {"issues": {"nodes": [{"id": n["id"], "team": n["team"], "attachments": {
-            "nodes": [{"id": a["id"], "link": a["url"], "creator": a["creator"]} for a in n["attachments"]["nodes"]],
-            "pageInfo": n["attachments"]["pageInfo"]}} for n in nodes]}}, None
-
     def _AttachmentCreate(self, v):
         inp = v["input"]
         if any(part in inp["url"] for part in self.refuse):
-            return {"attachmentCreate": None}, "synthetic refused attachment"
+            return {"attachmentCreate": None}, self.refusal
         super()._AttachmentCreate(v)
         row = self.issues[inp["issueId"]]["attachments"][inp["url"]]
         row.update(title=inp["title"], subtitle=inp.get("subtitle"))
         return {"attachmentCreate": {"success": True, "attachment": {"id": row["id"]}}}, None
 
     def _AttachmentDelete(self, v):
+        if self.keep:
+            return {"attachmentDelete": None}, "synthetic refused delete"
         for issue in self.issues.values():
             for url, row in list(issue["attachments"].items()):
                 if row["id"] == v["id"]:
@@ -153,7 +152,7 @@ def test_one_attachment_then_nothing_more(tmp_path, monkeypatch, all_assignees_s
     for _ in range(2):
         start = len(fake.requests)
         assert "history:" not in _sync()
-        assert _writes(fake, start) == [] and "HistoryAttachments" not in [op for op, _ in fake.requests[start:]]
+        assert [op for op, _ in fake.requests[start:]] == ["Issues"]
 
 
 def test_relations_and_an_odd_id(tmp_path, monkeypatch, all_assignees_spawnable):
@@ -331,6 +330,98 @@ def test_unreadable_secret_stores_rewrite_nothing(tmp_path, monkeypatch, all_ass
     assert _history(fake, live) == before
 
 
+def test_a_secret_stored_during_the_run_is_known_to_its_next_chunk(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake, conn = _setup(tmp_path, monkeypatch, ON + OUTCOME)
+    (kb.kanban_home() / "config" / "secret-classes.json").write_text('{"never_print_names": {"password": "password"}}')
+    monkeypatch.setattr(redact, "known_needles", ss.known_needles)   # the real stores, not conftest's
+    monkeypatch.setattr(ss, "_STORES_FILES_S", 0.0)
+    value = "Quiet9Harbor7Lantern"   # no pattern matches it: only the store says that it is one
+    with contextlib.closing(conn):
+        pairs = [_pair(conn, title=f"Old {value}", result=f"it was {value}") for _ in range(2)]
+    monkeypatch.setattr(hist, "WRITES", 1)   # one card per chunk
+    real = fake._AttachmentCreate
+
+    def stored_after_the_first(v):
+        if "kanban_history" in v["input"]["metadata"] and not any(_history(fake, live) for live, _ in pairs):
+            _vault(value)
+        return real(v)
+    monkeypatch.setattr(fake, "_AttachmentCreate", stored_after_the_first)
+    assert "history: sent=2 " in _sync()
+    first, second = sorted(pairs)
+    assert _history(fake, first[0])[0]["title"] == f"Came from: Old {value}"
+    assert _history(fake, second[0])[0]["title"] == f"Came from: finished card {second[1]}"
+    assert "messages" not in _history(fake, second[0])[0]["metadata"]
+
+
+def test_a_status_no_card_may_leave_with_is_not_named(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake, conn = _setup(tmp_path, monkeypatch, ON + OUTCOME)
+    with contextlib.closing(conn):
+        live, old = _pair(conn)
+        _close(conn, old, status="cancelled")
+    assert "history: sent=1 " in _sync()
+    (shown,) = _history(fake, live)
+    assert shown["subtitle"] == f"finished {DAY}" and "cancelled" not in fake.sent_text()
+
+
+# --- a person's edit after this run's poll -----------------------------------------------------------------------------
+def _edit_after_poll(monkeypatch, fake, card, **fields):
+    """The person's edit lands when everything but the history step is done."""
+    real = hist.report
+
+    def report(*args, **kwargs):
+        fake.person_edit(_issue(fake, card)["id"], **fields)
+        monkeypatch.setattr(hist, "report", real)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(hist, "report", report)
+
+
+@pytest.mark.parametrize("profile", ["", SPLIT])
+@pytest.mark.parametrize("field,column", [("title", "title"), ("description", "body")])
+def test_a_persons_text_edit_is_imported_and_not_hidden(tmp_path, monkeypatch, all_assignees_spawnable, field, column, profile):
+    fake, conn = _setup(tmp_path, monkeypatch, ON + profile)
+    with contextlib.closing(conn):
+        live, _ = _pair(conn)
+    _edit_after_poll(monkeypatch, fake, live, **{field: "A person wrote this"})
+    assert "history:" not in _sync() and _history(fake, live) == []
+    assert "history: sent=1 " in _sync()
+    with contextlib.closing(kb.connect()) as conn:
+        assert getattr(kb.get_task(conn, live), column).endswith("A person wrote this")   # a body keeps its origin line
+    assert len(_history(fake, live)) == 1
+    cold(tmp_path, monkeypatch)
+    matched()
+
+
+@pytest.mark.parametrize("fields", [{"priority": 1}, {"state": "state-done"}])
+def test_an_issue_a_person_moved_is_left_for_the_next_poll(tmp_path, monkeypatch, all_assignees_spawnable, fields):
+    fake, conn = _setup(tmp_path, monkeypatch)
+    with contextlib.closing(conn):
+        live, old = _pair(conn)
+    _sync()
+    with contextlib.closing(kb.connect()) as conn:   # a delete makes us the newest editor as well
+        assert kb.unlink_tasks(conn, old, live)
+    _edit_after_poll(monkeypatch, fake, live, **fields)
+    start = len(fake.requests)
+    assert "history:" not in _sync()
+    assert _writes(fake, start) == [] and len(_history(fake, live)) == 1
+
+
+def test_a_card_taken_in_from_linear_keeps_its_state_and_shows_links(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake, conn = _setup(tmp_path, monkeypatch, ON + KEY.format("intake_creators", f'["{PERSON}"]')
+                        + KEY.format("intake_scope", "dedicated-team"))
+    with contextlib.closing(conn):
+        old = kb.create_task(conn, title="Router re-pin red")
+        _close(conn, old)
+    iid = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+    fake.issues[iid] = {"id": iid, "title": "A person's issue", "description": "with text", "priority": 2, "team": TEAM,
+                        "state": "state-todo", "creator": PERSON, "attachments": {}, "history": [], "updatedAt": fake._now()}
+    assert "intake: created" in _sync()
+    with contextlib.closing(kb.connect()) as conn:
+        (live,) = [r[0] for r in conn.execute("SELECT id FROM tasks WHERE id != ?", (old,))]
+        kb.link_tasks(conn, old, live, kind="derived-from")
+    assert "history: sent=1 deleted=0 refused=0\n" in _sync()
+    assert (fake.issues[iid]["state"], fake.issues[iid]["priority"]) == ("state-todo", 2) and len(_history(fake, live)) == 1
+
+
 # --- 6. the rest of the board does not notice ------------------------------------------------------------------------------
 @pytest.mark.parametrize("profile", ["", SPLIT])
 def test_claim_checkpoint_and_cold_rebuild(tmp_path, monkeypatch, all_assignees_spawnable, profile):
@@ -383,9 +474,68 @@ def test_a_refused_attachment_is_named_and_holds_nothing(tmp_path, monkeypatch, 
     assert len(_history(fake, live)) == 4   # the refused one undid a request; the others went again without it
     with contextlib.closing(kb.connect()) as conn:
         assert lo.card_state(conn, live) == lo.CONFIRMED and lo.linear_gate(conn).claim_refusal(conn, live) is None
+    start = len(fake.requests)
+    assert "history:" not in _sync()   # refused for what it is: the same content is not tried again
+    assert [op for op, _ in fake.requests[start:]] == ["Issues"]
     fake.refuse = ()
+    with _write() as conn:
+        conn.execute("UPDATE tasks SET title = 'Another title' WHERE id = ?", (old,))
     assert "history: sent=1 deleted=0 refused=0\n" in _sync()
     assert len(_history(fake, live)) == 5
+
+
+def test_a_rate_limit_is_not_remembered_as_a_refusal(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake, conn = _setup(tmp_path, monkeypatch)
+    with contextlib.closing(conn):
+        live, _ = _pair(conn)
+    fake.refuse, fake.refusal = ("/t/",), TOO_FAST
+    assert "history: sent=0 deleted=0 refused=0; stopped: rate limited\n" in _sync()
+    fake.refuse = ()
+    assert "history: sent=1 deleted=0 refused=0\n" in _sync()
+    assert len(_history(fake, live)) == 1
+
+
+def test_history_leaves_the_quota_that_claims_need(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake, conn = _setup(tmp_path, monkeypatch, "")
+    with contextlib.closing(conn):
+        live, _ = _pair(conn)
+    _sync()
+    _config(BASE, BASE + ON)
+    fake.drain(505)   # the sync's own reserve is a tenth of 5000
+    start = len(fake.requests)
+    assert "stopped: linear_quota_paced: until" in _sync()
+    assert [op for op, _ in fake.requests[start:]] == ["Issues"] and _history(fake, live) == []
+
+
+def test_a_refused_delete_is_tried_once(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake, conn = _setup(tmp_path, monkeypatch)
+    with contextlib.closing(conn):
+        live, old = _pair(conn)
+    _sync()
+    fake.keep = True
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.unlink_tasks(conn, old, live)
+    assert "history: sent=0 deleted=0 refused=1\n" in _sync()
+    start = len(fake.requests)
+    assert "history:" not in _sync() and [op for op, _ in fake.requests[start:]] == ["Issues"]
+
+
+def test_a_new_address_waits_until_the_old_link_is_gone(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake, conn = _setup(tmp_path, monkeypatch)
+    with contextlib.closing(conn):
+        live, old = _pair(conn)
+    _sync()
+    fake.keep = True
+    _config(ON, ON + KEY.format("history_base", "http://10.0.0.5:9119"))
+    assert "history: sent=0 deleted=0 refused=1\n" in _sync()
+    start = len(fake.requests)
+    assert "history:" not in _sync() and [op for op, _ in fake.requests[start:]] == ["Issues"]
+    assert [a["url"] for a in _history(fake, live)] == [f"https://kanban.ace/t/{old}"]
+    fake.keep = False
+    with _write() as conn:
+        conn.execute("UPDATE tasks SET title = 'Another title' WHERE id = ?", (old,))
+    assert "history: sent=1 deleted=1 refused=0\n" in _sync()
+    assert [a["url"] for a in _history(fake, live)] == [f"http://10.0.0.5:9119/kanban?task={old}"]
 
 
 def test_a_run_gives_up_after_three_refusals(tmp_path, monkeypatch, all_assignees_spawnable):
@@ -400,6 +550,9 @@ def test_a_run_gives_up_after_three_refusals(tmp_path, monkeypatch, all_assignee
     out = _sync()
     assert "refused=3; stopped: too many refused writes\n" in out
     assert fake.http.count("WriteBatch") < 12
+    _sync()
+    assert "history: sent=0 deleted=0 refused=1\n" in _sync()   # 3, 3 and the last one: each run gets further
+    assert "history:" not in _sync()
 
 
 @pytest.mark.parametrize("applied", [True, False])
@@ -467,7 +620,7 @@ def test_a_persons_own_link_to_that_card_is_left_alone(tmp_path, monkeypatch, al
     _sync()
     _sync()
     assert at[url] == theirs and _writes(fake, start) == []
-    assert [op for op, _ in fake.requests[start:]].count("HistoryAttachments") == 1
+    assert [op for op, _ in fake.requests[start:]].count("ReadBatch") == 1
     with contextlib.closing(kb.connect()) as conn:
         assert kb.unlink_tasks(conn, old, live)
     _sync()

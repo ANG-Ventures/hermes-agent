@@ -24,6 +24,7 @@
    "hermes_cli.kanban_linear_out.conflict_hold",
    "hermes_cli.kanban_linear_out.disposition_text",
    "hermes_cli.kanban_linear_out.enroll",
+   "hermes_cli.kanban_linear_out.enrolling",
    "hermes_cli.kanban_linear_out.flush_cards",
    "hermes_cli.kanban_linear_out.past_cap_text",
    "hermes_cli.kanban_linear_out.reconcile_status_requests",
@@ -33,6 +34,7 @@
    "hermes_cli.kanban_linear_out.unrecoverable_cards",
    "hermes_cli.kanban_linear_rebuild.unconfirmed",
    "hermes_cli.kanban_linear_rebuild.unenrol",
+   "hermes_cli.kanban_linear_say.intake_report",
    "hermes_cli.kanban_linear_secret_release.release",
    "hermes_cli.kanban_open_pr.find_done_with_open_pr",
    "hermes_cli.kanban_placement_view.task_block",
@@ -332,6 +334,7 @@
   "hermes_cli.kanban_linear_out.conflict_hold": "admin",
   "hermes_cli.kanban_linear_out.disposition_text": "admin",
   "hermes_cli.kanban_linear_out.enroll": "admin",
+  "hermes_cli.kanban_linear_out.enrolling": "admin",
   "hermes_cli.kanban_linear_out.flush_cards": "admin",
   "hermes_cli.kanban_linear_out.linear_settings": "local_policy",
   "hermes_cli.kanban_linear_out.past_cap_text": "admin",
@@ -342,6 +345,7 @@
   "hermes_cli.kanban_linear_out.unrecoverable_cards": "admin",
   "hermes_cli.kanban_linear_rebuild.unconfirmed": "admin",
   "hermes_cli.kanban_linear_rebuild.unenrol": "admin",
+  "hermes_cli.kanban_linear_say.intake_report": "admin",
   "hermes_cli.kanban_linear_secret_release.release": "admin",
   "hermes_cli.kanban_live_comments.handback_refusal": "local_policy",
   "hermes_cli.kanban_live_comments.poster_receipt": "local_policy",
@@ -2212,12 +2216,6 @@
      "mode": "positional"
     },
     {
-     "callee": "hermes_cli.kanban_db.get_task",
-     "count": 2,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
      "callee": "hermes_cli.kanban_db.write_txn",
      "count": 1,
      "kind": "handle",
@@ -2284,6 +2282,12 @@
      "mode": "positional"
     },
     {
+     "callee": "hermes_cli.kanban_linear_out.enrolling",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
      "callee": "hermes_cli.kanban_linear_out.flush_cards",
      "count": 1,
      "kind": "handle",
@@ -2333,6 +2337,12 @@
     },
     {
      "callee": "hermes_cli.kanban_linear_rebuild.unconfirmed",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_say.intake_report",
      "count": 1,
      "kind": "handle",
      "mode": "positional"

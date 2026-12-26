@@ -311,6 +311,8 @@ def test_a_stop_during_a_submission_waits_for_it_and_then_reaches_the_child(rig,
     monkeypatch.setattr(ChildStarter, "future", stop_while_submitting)
     monkeypatch.setattr(r.dt, "_build_child_agent", build_last_after_the_stop)
     out = r.call(background=True)
+    stop.join(30)  # a stop can also end the call before the last build, whose join then never runs
+    assert not stop.is_alive(), "the stop did not finish"
     assert lock.stop_waited is True, "the stop did not wait for the submission"
     assert stopped_before_submit == []
     assert (out["status"], out["reason"], out["started"]) == ("rejected", "stopped", True)
