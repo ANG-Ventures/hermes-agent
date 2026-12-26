@@ -109,7 +109,9 @@ def test_composed_sendback_preserves_nonworker_hold(board, target):
 def test_stranded_flag_is_stale_and_once_per_episode(board):
     tid = kb.create_task(board, title="stranded", assignee="builder")
     assert kb.set_no_worker(board, tid, True)
-    now = board.execute("SELECT created_at FROM tasks WHERE id = ?", (tid,)).fetchone()[0]
+    # The age counts from the later of card and flag, and the flag's own second can be the next one.
+    now = board.execute("SELECT created_at FROM task_events WHERE task_id = ? AND kind = 'no_worker_set'",
+                        (tid,)).fetchone()[0]
     from hermes_cli.kanban_no_worker import record_stranded
 
     assert record_stranded(board, now=now + 1800) == []

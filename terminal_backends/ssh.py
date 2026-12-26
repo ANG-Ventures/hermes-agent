@@ -278,9 +278,12 @@ def _remote_group_kill_command(token: str, *, grace: bool = True, await_start: b
 # ``$1`` s, sends SIGHUP to its process group (sshd gives every command its own session), which is
 # what a terminal hangup does: nohup'd jobs ignore it, setsid / detached-run.py jobs are in another
 # group. POSIX sh + ps only: macOS has no setsid(1) and dash has no job control without a tty.
+# KILL for the watchdog's sleep, never TERM: a TERM sent between dash's fork and the exec of sleep is lost, and
+# ``$!`` rather than a variable set after the fork, which the trap could still find empty. Either left a sleep of
+# ``$1`` s behind a command that ended at once.
 _DEADLINE_SH = (
     't=$1 c=$2; g=$(ps -o pgid= -p $$ | tr -d " "); '
-    '(trap "kill \\$p 2>/dev/null; exit 0" TERM; sleep "$t" & p=$!; wait $p && [ -n "$g" ] && kill -HUP -"$g") '
+    '(trap "kill -9 \\$! 2>/dev/null; exit 0" TERM; sleep "$t" & wait $! && [ -n "$g" ] && kill -HUP -"$g") '
     '</dev/null >/dev/null 2>&1 & w=$!; '
     '"${SHELL:-/bin/sh}" -c "$c"; s=$?; kill $w 2>/dev/null; exit $s')
 
