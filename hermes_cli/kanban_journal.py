@@ -50,7 +50,6 @@ import json
 import os
 import threading
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
 
@@ -58,7 +57,7 @@ __all__ = [
     "journal_dir",
     "journal_path",
     "append",
-    "Sync",
+    "OpenJournal",
     "read_entries",
     "journal_health",
     "JOURNAL_DISABLED_ENV",
@@ -108,6 +107,53 @@ def disabled() -> bool:
     return (os.environ.get(JOURNAL_DISABLED_ENV) or "").strip().lower() == "off"
 
 
+class OpenJournal:
+    """A board's journal file, open from the first line written to it until its fsync, so the fsync reaches the file
+    that got the lines even when the name has moved to another one.
+
+    A board write appends its lines under the write lock, so their order is the commit order, and calls this once the
+    lock is free: an fsync takes seconds on a busy disk, and every other board writer waited for it (t_5f2a0f7b).
+    Dropping it without the call, as a rollback does, closes the file without an fsync."""
+
+    def __init__(self, board: Optional[str]) -> None:
+        self.board = board
+        self._fd: Optional[int] = None
+
+    def write(self, data: bytes) -> None:
+        if self._fd is None:
+            path = journal_path(self.board)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # O_APPEND: concurrent writers from separate processes interleave
+            # whole lines rather than overwriting each other. The kanban CLI,
+            # the gateway and the dispatcher are all separate processes.
+            self._fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.write(self._fd, data)
+
+    def sync_and_close(self) -> None:
+        # fsync, not just flush: the incident's failure mode was an
+        # abrupt loss of the whole directory tree, and a write sitting
+        # in the page cache is a write that did not happen.
+        try:
+            if self._fd is not None:
+                os.fsync(self._fd)
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            os.close(fd)
+
+    def __call__(self) -> None:
+        """The fsync owed for the lines. Never raises."""
+        try:
+            self.sync_and_close()
+        except (OSError, ValueError) as exc:
+            _note_failure(exc)
+
+    __del__ = close
+
+
 def append(
     board: Optional[str],
     task_id: Optional[str],
@@ -117,10 +163,10 @@ def append(
     actor: Optional[str] = None,
     run_id: Optional[int] = None,
     ts: Optional[float] = None,
-    sync: bool = True,
+    into: Optional[OpenJournal] = None,
 ) -> bool:
-    """Append one mutation record. Returns True when it reached the disk (``sync=False``: the file, and the
-    caller owes a :class:`Sync`).
+    """Append one mutation record. Returns True when it reached the disk (with ``into``: the file, and the
+    caller owes the fsync, by calling ``into``).
 
     NEVER raises. A journal failure must not fail the board write that
     triggered it -- the journal is a safety net, and a safety net that can
@@ -147,24 +193,13 @@ def append(
         _note_failure(exc)
         return False
 
-    path = journal_path(board)
     data = (line + "\n").encode("utf-8")
     try:
         with _write_lock:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            # O_APPEND: concurrent writers from separate processes interleave
-            # whole lines rather than overwriting each other. The kanban CLI,
-            # the gateway and the dispatcher are all separate processes.
-            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            try:
-                os.write(fd, data)
-                # fsync, not just flush: the incident's failure mode was an
-                # abrupt loss of the whole directory tree, and a write sitting
-                # in the page cache is a write that did not happen.
-                if sync:
-                    os.fsync(fd)
-            finally:
-                os.close(fd)
+            journal = into or OpenJournal(board)
+            journal.write(data)
+            if into is None:
+                journal.sync_and_close()
     except (OSError, ValueError) as exc:
         _note_failure(exc)
         return False
@@ -173,27 +208,6 @@ def append(
         _stats["written"] += 1
         _stats["last_write"] = record["ts"]
     return True
-
-
-@dataclass(frozen=True)
-class Sync:
-    """The fsync owed for lines appended with ``sync=False``, whoever wrote them. A board write appends its lines
-    under the write lock, so their order is the commit order, and runs this once the lock is free: an fsync takes
-    seconds on a busy disk, and every other board writer waited for it (t_5f2a0f7b). Never raises."""
-
-    board: Optional[str]
-
-    def __call__(self) -> None:
-        if disabled():
-            return
-        try:
-            fd = os.open(str(journal_path(self.board)), os.O_WRONLY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-        except (OSError, ValueError) as exc:
-            _note_failure(exc)
 
 
 def _note_failure(exc: BaseException) -> None:

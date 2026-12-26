@@ -1468,7 +1468,7 @@ def heartbeat_worker(
     """
     from hermes_cli.kanban_lock_time import heartbeat_txn
     now = int(time.time())
-    with heartbeat_txn(conn):
+    with (_kb.write_txn if note else heartbeat_txn)(conn):      # a note is content: durable like any card write
         sql = "UPDATE tasks SET last_heartbeat_at = ? WHERE id = ? AND status = 'running'"
         params: tuple = (now, task_id)
         if expected_run_id is not None:

@@ -96,6 +96,22 @@ def test_a_heartbeat_commits_without_an_fsync_and_the_next_write_has_one_again(b
     assert _settings(conn) == before
 
 
+@pytest.mark.requires_wal
+@pytest.mark.parametrize("note, at_commit", [(None, [1, 0]), ("checkpoint reached", [2, 100])])
+def test_only_a_heartbeat_without_a_note_skips_the_commit_fsync(board, monkeypatch, note, at_commit):
+    conn, tid = board
+    seen, boundary = [], kbc._execute_boundary_with_retry
+
+    def at_boundary(own, sql):
+        if sql == "COMMIT":
+            seen.append(_settings(own))
+        boundary(own, sql)
+
+    monkeypatch.setattr(kbc, "_execute_boundary_with_retry", at_boundary)
+    assert kbd.heartbeat_worker(conn, tid, note=note)
+    assert seen == [at_commit]
+
+
 class _Faulty(sqlite3.Connection):
     """Raises ``fault[1]`` once, right after running a statement equal to ``fault[0]`` (before it, for a sqlite error)."""
     fault = None
@@ -130,7 +146,7 @@ def test_an_interrupted_heartbeat_leaves_the_connection_as_it_was(wal_conn, sql)
     assert not wal_conn.in_transaction and _settings(wal_conn) == [2, 100]
 
 
-@pytest.mark.parametrize("sql", ["PRAGMA synchronous=FULL", "PRAGMA wal_autocheckpoint=100"])
+@pytest.mark.parametrize("sql", ["PRAGMA synchronous=2", "PRAGMA wal_autocheckpoint=100"])
 @pytest.mark.parametrize("exc", [sqlite3.OperationalError("disk I/O error"), KeyboardInterrupt()])
 def test_a_connection_that_cannot_be_restored_is_closed(wal_conn, sql, exc):
     wal_conn.fault = (sql, exc)
@@ -139,6 +155,14 @@ def test_a_connection_that_cannot_be_restored_is_closed(wal_conn, sql, exc):
             wal_conn.execute("INSERT INTO beats VALUES (1)")
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         wal_conn.execute("SELECT 1")
+
+
+def test_a_heartbeat_gives_back_the_settings_it_found(wal_conn):
+    wal_conn.execute("PRAGMA synchronous=EXTRA")
+    wal_conn.execute("PRAGMA wal_autocheckpoint=7")
+    with heartbeat_txn(wal_conn):
+        assert _settings(wal_conn) == [1, 0]
+    assert _settings(wal_conn) == [3, 7]
 
 
 def test_a_rollback_journal_board_keeps_its_fsync(tmp_path):
@@ -183,6 +207,73 @@ def test_a_comment_is_journaled_under_the_lock_and_synced_by_journal_mode(
     assert slow_disk == synced_under_lock
     assert [e["kind"] for e in kanban_journal.read_entries(kb._journal_board_slug(conn))][-2:] == [
         "commented", "comment_body"]
+
+
+@pytest.fixture
+def journal_fds(board, monkeypatch):
+    """``(name, inode)`` of every open, fsync and close of a journal file."""
+    calls, fds = [], {}
+    real_open, real_fsync, real_close = os.open, os.fsync, os.close
+
+    def opened(path, *args, **kw):
+        fd = real_open(path, *args, **kw)
+        if str(path).endswith(".jsonl"):
+            fds[fd] = os.fstat(fd).st_ino
+            calls.append(("open", fds[fd]))
+        return fd
+
+    def synced(fd):
+        if fd in fds:
+            calls.append(("fsync", fds[fd]))
+        real_fsync(fd)
+
+    def closed(fd):
+        if fd in fds:
+            calls.append(("close", fds.pop(fd)))
+        real_close(fd)
+
+    monkeypatch.setattr(os, "open", opened)
+    monkeypatch.setattr(os, "fsync", synced)
+    monkeypatch.setattr(os, "close", closed)
+    return calls
+
+
+@pytest.mark.requires_wal
+@pytest.mark.platforms("posix")
+def test_the_fsync_reaches_the_file_that_got_the_lines_after_a_rename(board, journal_fds):
+    conn, tid = board
+    path = kanban_journal.journal_path(kb._journal_board_slug(conn))
+    with kb.write_txn(conn):
+        kb._journal_append(conn, tid, "one", {})
+        written = path.stat().st_ino
+        path.rename(path.with_suffix(".old"))
+        path.write_text("")
+        kb._journal_append(conn, tid, "two", {})
+        assert journal_fds == [("open", written)]
+    assert journal_fds == [("open", written), ("fsync", written), ("close", written)]
+    assert [line.split('"kind": "')[1][:3] for line in path.with_suffix(".old").read_text().splitlines()[-2:]] == [
+        "one", "two"]
+
+
+@pytest.mark.requires_wal
+@pytest.mark.parametrize("nested", [False, True])
+def test_a_rollback_closes_the_journal_without_an_fsync(board, journal_fds, nested):
+    conn, tid = board
+
+    def refused():
+        with pytest.raises(KeyError):
+            with kb.write_txn(conn, allow_nested=nested):
+                kb._journal_append(conn, tid, "undone", {})
+                raise KeyError(tid)
+        assert [name for name, _ in journal_fds] == ["open", "close"]
+
+    if not nested:
+        refused()
+        return
+    with kb.write_txn(conn):
+        refused()
+        kb._journal_append(conn, tid, "kept", {})
+    assert [name for name, _ in journal_fds] == ["open", "close", "open", "fsync", "close"]
 
 
 def test_a_line_outside_write_txn_is_synced_at_once(board, slow_disk):
