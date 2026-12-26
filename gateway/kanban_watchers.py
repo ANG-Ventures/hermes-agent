@@ -4579,9 +4579,9 @@ class GatewayKanbanWatchersMixin:
                     reconcile_orphans=reconcile_orphans,
                     budget_cache=budget_cache,
                     spillover=spillover,
-                    # The long-lived gateway tick runs pool-host clones in the background (t_915b8d2d).
+                    lock_wait_s=_kbd.TICK_LOCK_WAIT_S,
+                    # The gateway runs pool-host clones (t_915b8d2d) and the orphan sweep (t_97a78e19) off the tick.
                     defer_pool_clone=True,
-                    # ...and the orphan sweep (t_97a78e19).
                     defer_maintenance=True,
                 )
             except sqlite3.DatabaseError as exc:

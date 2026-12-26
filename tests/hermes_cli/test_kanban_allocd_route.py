@@ -37,6 +37,7 @@ from hermes_cli.fleet_placement import alloc_client
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_headroom as kh
+from hermes_cli import kanban_placement_reasons as _pr
 from hermes_cli import kanban_worker_pool as kwp
 from hermes_cli.fleet_placement import placement
 from hermes_cli import allocation_policy as pp
@@ -440,8 +441,63 @@ def test_on_refusal_is_final_and_named(home, allocd):
     plan = _plan(home, f, now=time.time())
     plan.signal.allocd = kh.ALLOCD_ON
     assert plan.take("alpha", job_id="t_on2") is None
-    assert plan.refusal == "pool_unavailable (allocd: no_headroom)"
+    code, detail = _pr.split_reason(plan.refusal)
+    assert code == "pool_unavailable"
+    word, *hosts = detail.split("; ")
+    assert word == "allocd: no_headroom"
+    assert [h.split(": ")[0] for h in hosts] == ["ace-ai", "ace-media", "ci-box"]
+    assert all(h.split(": ")[1].startswith("no_headroom:mem") for h in hosts)
     assert not placement._read_ledger(home / placement.RESERVATIONS_REL)["rows"]
+
+
+QUEUED = "excluded:queued_behind door:ci unit waiting since 1798307682 (cpu)"
+
+
+def _refuse(allocd, monkeypatch, hosts):
+    monkeypatch.setattr(allocd, "admit", lambda req: (409, {
+        "refused": True, "reason": "all_closed",
+        "hosts": {h: {"eligible": False, "reason": why} for h, why in hosts.items()}}))
+
+
+def test_the_wait_event_carries_each_hosts_own_reason(request, allocd, monkeypatch):
+    """t_3e5a3881: the board said ``all_closed`` for hosts that were queued behind CI, not full. A later tick
+    with other hosts in the answer is the same hold, so it writes no second row."""
+    root, f = request.getfixturevalue("home"), Fleet()
+    _pressure_from_fleet(root, f)
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha")
+        for hosts in ({"ci-box": QUEUED, "ace-ai": "saturated:mem_gb -1.54"}, {"ace-media": QUEUED}):
+            _refuse(allocd, monkeypatch, hosts)
+            plan = _plan(root, f, now=time.time())
+            plan.signal.allocd = kh.ALLOCD_ON
+            kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: FAKE_PID, max_spawn=4, spawn_paused="gate",
+                              spawn_limit=0, spillover=plan, reconcile_orphans=False)
+        [payload] = [json.loads(r[0]) for r in conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'allocation_wait'", (tid,))]
+    assert payload["code"] == "pool_unavailable" and payload["host"] == "allocd"
+    assert payload["detail"] == f"allocd: all_closed; ace-ai: saturated:mem_gb -1.54; ci-box: {QUEUED}"
+
+
+def test_host_reasons_are_bounded_to_whole_hosts():
+    text = _pr.allocd_refusal("all_closed", {"hosts": {f"host-{i:02d}": {"reason": "x; y" * 100} for i in range(40)}})
+    assert len(text) <= _pr.HOST_REASONS_MAX + len("allocd: all_closed; ")
+    *rows, more = text.split("; ")[1:]
+    assert more == f"+{40 - len(rows)} more"
+    assert {len(r) for r in rows} == {len("host-00: ") + _pr.HOST_REASON_MAX}
+    assert _pr.allocd_refusal("allocd_slow", None) == "allocd: allocd_slow"
+
+
+def test_a_host_dropped_before_the_ask_is_logged_once_per_tick(request, allocd, monkeypatch, caplog):
+    root, f = request.getfixturevalue("home"), Fleet()
+    _pressure_from_fleet(root, f)
+    plan = _plan(root, f, now=time.time())
+    plan.signal.allocd = kh.ALLOCD_ON
+    monkeypatch.setattr(kh, "unified_filter", lambda plan, names, job: (
+        [n for n in names if n != "ci-box"], {"ci-box": "saturated:mem_gb -2.57"}))
+    with caplog.at_level("INFO", logger=kwp.__name__):
+        assert plan.take("alpha", job_id="t_a") and plan.take("alpha", job_id="t_b")
+    assert [m for m in caplog.messages if "hosts not asked" in m] == [
+        "kanban pool: t_a: hosts not asked: ci-box: saturated:mem_gb -2.57"]
 
 
 def test_on_candidates_are_filtered_before_allocd(home, allocd):

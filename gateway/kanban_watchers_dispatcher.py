@@ -307,7 +307,7 @@ class _KanbanDispatcher:
             # dispatch_once runs off-turn, where get_secret fails closed (#151126).
             with _default_profile_secret_scope(), _kb.pin_first_board_resolution():
                 conn = _kbc().connect(board=slug)
-                return _kbd().dispatch_once(conn, board=slug, **kwargs)
+                return _kbd().dispatch_once(conn, board=slug, lock_wait_s=_kbd().TICK_LOCK_WAIT_S, **kwargs)
         except Exception as exc:
             if self.is_corrupt_board_db_error(exc):
                 self.disabled_corrupt_boards[slug] = (fingerprint, time.monotonic())
