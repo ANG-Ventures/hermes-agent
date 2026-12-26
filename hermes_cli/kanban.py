@@ -6056,11 +6056,9 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         rep = li.PollReport()
     if found.unread:   # what the board holds as confirmed was not checked: no checkpoint is certified from it
         held, polled = held + 1, None
-    lines, waiting = say.intake_report(conn, rep)
-    held += waiting
+    lines, failed = say.intake_report(conn, rep, tr.native_skipped)
+    held += failed
     sys.stdout.write(lines + drift.report(found))
-    if tr.native_skipped:  # issues without a kanban record that this board does not take in
-        print(f"native: skipped {len(tr.native_skipped)} issue(s) without a kanban record")
     with kb.write_txn(conn):   # P2: reopened or newly linked cards are in before the cards to send are listed
         lo.refresh_excluded(conn)
     print(lo.disposition_text(conn))
