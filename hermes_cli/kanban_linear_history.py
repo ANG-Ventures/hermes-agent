@@ -10,9 +10,10 @@ Turning the setting off stops the updates and leaves what is shown.
 * **Egress.** A title or result passes the transport's own projection whole, before anything is cut. A refused title
   reads ``finished card <id>``; a refused result (sent only with ``history_outcome: true``) is left out. An operator's
   release of a text is not honoured here.
-* **A person's edit is never lost to one.** Linear records us as an issue's newest editor when we write an attachment,
-  and the next poll then passes over a person's title or text. So a chunk of cards is read right before its writes, and
-  an issue that is not as our record on it says (:func:`_untouched`) is left to a later run, which has polled the edit.
+* **A person's edit comes first.** Linear records us as an issue's newest editor when we write an attachment, and the
+  next poll then passes over a person's title or text. So a chunk of cards is read right before its writes, and an
+  issue that is not as our record on it says (:func:`_untouched`) is left to a later run, which has polled the edit.
+  Linear has no conditional write: an edit between that read and the write can still be passed over.
 * **Room.** The transport can prove an issue's record only while its attachments fit one page of 50. An issue gets at
   most :data:`MAX_LINKS` of these, and none that would take it past :data:`MAX_ATTACHMENTS`.
 * **Which are ours.** The table has one row per link shown, written before the first send, so an attachment whose reply
@@ -230,7 +231,7 @@ def _untouched(tr: Any, issue: dict, card: str) -> bool:
 def _read(conn: sqlite3.Connection, tr: Any, cards: Iterable[str]) -> dict:
     """``{card: issue}`` from one request, without those of another team and those a person may have edited."""
     found = {}
-    tr.prefetch([lo.Revision("card", card, 0, _remote_id(conn, card), {}) for card in cards])
+    tr.prefetch([lo.Revision("card", card, 0, rid, {}) for card in cards if (rid := _remote_id(conn, card))])
     try:
         for card in cards:
             try:
