@@ -258,10 +258,13 @@ async def test_only_a_busy_stop_cuts_its_drain(monkeypatch, tmp_path, caplog, li
     teardown is not kept as what the next stop must reserve: that would shorten every later drain."""
     from unittest.mock import AsyncMock, MagicMock
 
+    from gateway import run_exit_backstop as backstop
     from gateway.lifecycle_ledger import get_teardown_timing_path
     from gateway.run import GatewayRunner
     from tests.gateway.restart_test_helpers import make_restart_runner
 
+    for name in ("_exit_deadline", "_kill_deadline"):  # the real stop sets them for the whole process
+        monkeypatch.setattr(backstop, name, None)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     runner, adapter = make_restart_runner()
     adapter.disconnect = AsyncMock()
