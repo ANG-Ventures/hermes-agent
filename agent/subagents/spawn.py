@@ -5399,7 +5399,7 @@ def _delegate_task_impl(
         # headroom (split across the batch) before they enter the parent's
         # conversation. Full text is spilled to disk so nothing is lost.
         # Covers both the single-task and batch paths. See PR #9126.
-        _finalize_child_results(results, task_list, children, parent_agent)
+        answers = _finalize_child_results(results, task_list, children, parent_agent)
 
         total_duration = round(time.monotonic() - overall_start, 2)
 
@@ -5427,7 +5427,7 @@ def _delegate_task_impl(
                 if _show_paths and _idx < len(live_paths):
                     entry["live_transcript"] = live_paths[_idx]
         if any(writer is not None for writer in live_writers):  # else the directory is another call's
-            update_manifest_statuses(live_deleg_id, results, home=_live_home)
+            update_manifest_statuses(live_deleg_id, results, home=_live_home, answers=answers)
         finish_delegation_unit(task_list, results, background=not honor_parent_interrupt)
 
         from tools.delegate_pool_placement import batch_summary

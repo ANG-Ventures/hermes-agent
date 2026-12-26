@@ -311,13 +311,19 @@ def test_a_unit_run_by_another_process_settles_the_folder_its_dispatch_made(tmp_
     from agent.subagents import routes, spawn
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    # The parent's copy is cut to 2,000 characters and not redacted; its tail starts right after the field name.
+    monkeypatch.setattr("agent.redact._redact_enabled", lambda: False)
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {"max_summary_chars": 2000})
+    opaque = "q7Zr2Lm9" * 3
+    tail = f"{opaque} " + "z" * (499 - len(opaque))
+    answer = f"Finding 1: wrong press.\nFinding 2: {_ENV_KEY}\n" + "detail\n" * 700 + "MY_SERVICE_TOKEN=" + tail
     deleg_id, _writers, (log,) = create_live_transcripts([{"goal": "review it"}], model_requested="old-id")
     dispatched = Path(log).read_text(encoding="utf-8")
 
     def run_child(_index, _goal, child, _parent, **_kw):
         child.tool_progress_callback("tool.started", "read_file", "src/parser.py", None)
         return {"task_index": 0, "status": "completed", "exit_reason": "completed", "api_calls": 1,
-                "duration_seconds": 1.0, "summary": f"Finding 1: wrong press.\nFinding 2: {_ENV_KEY}"}
+                "duration_seconds": 1.0, "summary": answer}
 
     child = MagicMock(tool_progress_callback=lambda *_a, **_kw: None, _delegate_role="leaf", _subagent_id="sa-0")
     monkeypatch.setattr(spawn, "_build_child_agent", lambda **_kw: child)
@@ -331,6 +337,7 @@ def test_a_unit_run_by_another_process_settles_the_folder_its_dispatch_made(tmp_
               "execution": {"fallback_chain": []}}
     out = json.loads(spawn.delegate_task(tasks=[{"goal": "review it"}], parent_agent=parent, _recovery_spec=record))
     assert out["results"][0]["status"] == "completed", out
+    assert out["results"][0]["summary_truncated"] and opaque in out["results"][0]["summary"]
 
     directory = Path(log).parent
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
@@ -344,7 +351,8 @@ def test_a_unit_run_by_another_process_settles_the_folder_its_dispatch_made(tmp_
     assert result.parent == directory
     text = result.read_text(encoding="utf-8")
     assert "status: completed" in text and "Finding 1: wrong press.\nFinding 2: " in text
-    assert _ENV_KEY not in text
+    assert text.count("detail\n") == 700, "the whole answer, not the parent's excerpt"
+    assert _ENV_KEY not in text and opaque not in text
 
 
 def test_a_child_still_running_past_its_wait_has_no_result_file(tmp_path):

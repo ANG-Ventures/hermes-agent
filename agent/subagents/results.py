@@ -450,8 +450,10 @@ def _rollup_children_cost(parent_agent, children_cost_total: float) -> None:
 def _finalize_child_results(
     results: list[dict[str, Any]], task_list: list[dict[str, Any]], children: list[tuple[int, dict[str, Any], Any]],
     parent_agent,
-) -> None:
-    """Apply host-owned summary, memory, hook, and cost contracts once."""
+) -> dict[int, str]:
+    """Apply host-owned summary, memory, hook, and cost contracts once. Returns each task's whole answer, redacted:
+    the entries keep only what fits the parent's budget."""
+    answers: dict[int, str] = {}
     with _parent_finalization_lock(parent_agent):
         mark_shared_workspace(results)
         child_by_index = {index: child for index, _task, child in children}
@@ -462,12 +464,15 @@ def _finalize_child_results(
             # security.redact_secrets=false.
             summary = entry.get("summary")
             forced = redact_summary(summary, isinstance(schema, dict) or "schema_valid" in entry, True)
+            if isinstance(forced, str):
+                answers[entry.get("task_index", -1)] = forced
             entry.update(redact_child_result(entry, schema, force=False))
             if isinstance(summary, str) and isinstance(entry.get("summary"), str):
                 entry["summary"] = parent_copy(entry["summary"], forced)
         _apply_summary_budget(results, parent_agent)
         _notify_memory_manager(results, task_list, child_by_index, parent_agent)
         _rollup_children_cost(parent_agent, _fire_subagent_stop_hooks(results, child_by_index, parent_agent))
+    return answers
 
 def _run_child_lifecycle(task_index: int, goal: str, child=None, parent_agent=None) -> dict[str, Any]:
     """Run one child and apply the same host lifecycle used by delegate_task."""

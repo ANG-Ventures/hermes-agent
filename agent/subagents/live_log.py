@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from agent.subagents import results_folder
+from agent.subagents.redaction import redact_summary
 
 logger = logging.getLogger(__name__)
 
@@ -275,7 +276,7 @@ def create_live_transcripts(
         deleg_id = delegation_id or f"deleg_{uuid.uuid4().hex[:8]}"
         root = live_transcript_root(home)
         try:
-            (root / deleg_id).mkdir(parents=True, exist_ok=adopt and bool(delegation_id))
+            (root / deleg_id).mkdir(parents=True, exist_ok=adopt)
         except FileExistsError:
             # The ID stays for the admission check; the files stay with the call that created them.
             return deleg_id, [None] * n, []
@@ -318,22 +319,28 @@ def _write_manifest(delegation_id: str, task_list: list[dict[str, Any]],
                 "status": "running"} for i, t in enumerate(task_list)]})
 
 
-def _write_result(directory: Path, entry: dict[str, Any]) -> str:
+def _write_result(directory: Path, entry: dict[str, Any], answer: Optional[str]) -> str:
     """The finished task's answer in full, readable before its completion message is delivered; returns the path."""
     path = directory / f"task-{entry['task_index']}.result.md"
     head = [f"{key}: {entry[key]}" for key in ("status", "exit_reason", "schema_valid", "error")
             if entry.get(key) is not None]
-    text = "\n".join([*head, *results_folder.lines(entry), "", str(entry.get("summary") or "(no summary)")])
-    path.write_text(_redact(text) + "\n", encoding="utf-8")  # same mounted dir as the .log files
+    if answer is None:  # never went through the parent's budget: the entry holds the whole text
+        answer = redact_summary(entry.get("summary"), "schema_valid" in entry, True)
+    # Redacted like the .log files, which share this mounted dir. ``answer`` is redacted already, and a second pass
+    # over the whole text can break a structured answer.
+    path.write_text("\n".join([_redact("\n".join([*head, *results_folder.lines(entry)])), "",
+                               str(answer or "(no summary)"), ""]), encoding="utf-8")
     return str(path)
 
 
 def update_manifest_statuses(delegation_id: Optional[str],
                              results: list[dict[str, Any]],
-                             home: Optional[Path] = None, *, completed: bool = True) -> None:
+                             home: Optional[Path] = None, *, completed: bool = True,
+                             answers: Optional[dict[int, str]] = None) -> None:
     """Best-effort per-task status update once the batch has aggregated (``completed=False``: tasks settled
     before the batch ran, e.g. ones their backend refused, while the rest still run). A task that ended also gets
-    its result file, named by the manifest's ``result``."""
+    its result file, named by the manifest's ``result``. ``answers``: whole answers by task index, for entries whose
+    summary was cut to the parent's budget."""
     if not delegation_id:
         return
     with _best_effort("manifest update"):
@@ -346,7 +353,7 @@ def update_manifest_statuses(delegation_id: Optional[str],
                 task["status"] = r.get("status", task.get("status"))
                 if task["status"] != "timed_out_running":  # that child still works; its late completion settles it
                     with _best_effort("result write"):  # the status is written with or without it
-                        task["result"] = _write_result(mp.parent, r)
+                        task["result"] = _write_result(mp.parent, r, (answers or {}).get(task["index"]))
                 if r.get("exit_reason"):
                     task["exit_reason"] = r["exit_reason"]
                 if r.get("model"):

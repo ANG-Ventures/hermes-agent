@@ -255,7 +255,7 @@ def _execute_and_aggregate(batch: _Batch, *, honor_parent_interrupt: bool = True
         sid = getattr(children_by_index.get(entry.get("task_index")), "_subagent_id", None)
         if isinstance(sid, str) and sid:
             entry["subagent_id"] = sid
-    _finalize_child_results(results, batch.task_list, batch.children, batch.parent_agent)
+    answers = _finalize_child_results(results, batch.task_list, batch.children, batch.parent_agent)
     total_duration = round(time.monotonic() - batch.overall_start, 2)
     for entry in results:
         _idx = entry.get("task_index", -1)
@@ -268,7 +268,7 @@ def _execute_and_aggregate(batch: _Batch, *, honor_parent_interrupt: bool = True
         results.extend(batch.refused)
         results.sort(key=lambda r: r["task_index"])
     if any(writer is not None for writer in batch.live_writers):  # else the directory is another call's
-        update_manifest_statuses(batch.live_deleg_id, results, home=batch.live_home)
+        update_manifest_statuses(batch.live_deleg_id, results, home=batch.live_home, answers=answers)
     finish_delegation_unit(batch.task_list, results, background=not honor_parent_interrupt)
 
     combined: dict[str, Any] = {"results": results, "total_duration_seconds": total_duration}
