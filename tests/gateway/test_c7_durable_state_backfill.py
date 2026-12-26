@@ -144,8 +144,10 @@ def test_k94_window_match_written_after_this_boot_or_for_another_pid_is_rejected
     # Same row with no pid_before, still after this boot (+ slack): rejected.
     _ledger(tmp_path, [_row(epoch=_epoch(_THIS_BOOT) + 90)])
     assert read_planned_restart_for_sentinel(sentinel, tmp_path) is None
-    # Control: a window row before the death with no pid still counts.
+    # Even just before death a row without a target proves nothing.
     _ledger(tmp_path, [_row(epoch=_epoch(_DEATH) - 30)])
+    assert read_planned_restart_for_sentinel(sentinel, tmp_path) is None
+    _ledger(tmp_path, [_row(pid_before=4242, epoch=_epoch(_DEATH) - 30)])
     assert read_planned_restart_for_sentinel(sentinel, tmp_path) is not None
 
 

@@ -322,6 +322,15 @@ def request_restart(runner, *, detached: bool, via_service: bool, requester: str
         session_key = get_session_env("HERMES_SESSION_KEY", "")
         if session_key:
             runner._session_initiated_restart[session_key] = True
+    # Snapshot before yielding: even a cancellation in the same second must
+    # not change the accepted request. Only publish after successful drain.
+    try:
+        from gateway.fork_ext.unclean_restart_notice import in_band_restart_id
+        restart_id = in_band_restart_id(requester)
+    except Exception:
+        logger.debug("restart identity lookup failed", exc_info=True)
+        import uuid
+        restart_id = uuid.uuid4().hex
     runner._restart_requester = requester
     with contextlib.suppress(Exception):
         logger.warning(
@@ -368,12 +377,12 @@ def request_restart(runner, *, detached: bool, via_service: bool, requester: str
                 if settled and getattr(runner, "_stop_task", None) is None:
                     await _resume_settled(runner, settled)
                 raise RuntimeError("detached restart helper could not be started")
-        # Written HERE (not at request time) so the row lands inside the boot notice's planned-restart
-        # window of the death it explains.
+        # Only commit the restart once the wait and detached launch have succeeded.
         try:
             from gateway.fork_ext.unclean_restart_notice import record_in_band_restart
             await asyncio.to_thread(
-                record_in_band_restart, requester, detail=f"detached={detached} via_service={via_service}")
+                record_in_band_restart, requester, restart_id=restart_id,
+                detail=f"detached={detached} via_service={via_service}")
         except Exception:
             logger.debug("in-band restart ledger row failed", exc_info=True)
         await asyncio.sleep(0.05)

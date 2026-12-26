@@ -38,8 +38,8 @@ import json
 import logging
 import math
 import os
-import re
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -67,14 +67,6 @@ UNCLEAN_NOTICE_RESUME_REASONS = frozenset(
 _WATCHDOG_EXIT_REASONS = frozenset({"loop_liveness_watchdog", "shutdown_watchdog"})
 
 _NOTICE_LEDGER_RELATIVE = ("state", "gateway.restart-notice.json")
-_GATEWAY_LOG_RELATIVE = ("logs", "gateway.log")
-
-# `PHASE=event_loop_blocked platform=discord seconds=30 site=utils.py:230 ...`
-_BLOCKED_SITE_RE = re.compile(r"PHASE=event_loop_blocked\b.*?\bsite=(.+?)\s*$")
-
-# Bound the log tail read: the site line, if present, is from the seconds
-# before death and lives at the very end of the previous generation.
-_LOG_TAIL_BYTES = 256 * 1024
 
 
 @dataclass(frozen=True)
@@ -315,8 +307,6 @@ def claim_restart_notice(
 
 _RESTART_LEDGER_RELATIVE = ("logs", "gateway-restart-ledger.jsonl")
 _LEDGER_TAIL_BYTES = 64 * 1024
-# A kickstart row this close BEFORE the prior life's end is the cause of it.
-PLANNED_RESTART_WINDOW_S = 180.0
 
 
 def _restart_ledger_path(home: Optional[Path] = None) -> Path:
@@ -423,21 +413,40 @@ def interrupt_drain_cap(row: Optional[Dict[str, Any]]) -> float:
     return min(cap, INTERRUPT_DRAIN_CAP_MAX_S)
 
 
+def in_band_restart_id(requester: str, home: Optional[Path] = None) -> str:
+    """Bind once at admission: ledger timestamps can tie across the drain."""
+    if requester == "signal" or requester.startswith("restart_signal_handler@run.py:"):
+        from gateway.lifecycle_ledger import get_lifecycle_sentinel_path, _read_json
+
+        current = _read_json(get_lifecycle_sentinel_path(home)) or {}
+        if current.get("pid") == os.getpid() and current.get("started_at"):
+            intent = read_planned_restart(
+                datetime.now(timezone.utc).isoformat(), home,
+                prior_pid=os.getpid(), prior_started_at=current["started_at"],
+                signal_intent=True)
+            if intent:
+                return intent["token"]
+    return uuid.uuid4().hex
+
+
 def record_in_band_restart(
     requester: str,
     *,
     detail: str = "",
     home: Optional[Path] = None,
+    restart_id: Optional[str] = None,
 ) -> bool:
     """Append an ``in_band`` row so the next boot reads the restart as planned."""
     try:
         from datetime import datetime as _dt
 
+        token = restart_id or in_band_restart_id(requester, home)
+
         rec = {
             "ts": _dt.now().isoformat(timespec="seconds"),
-            "epoch": round(time.time(), 3),
+            "epoch": time.time(),
             "event": "in_band",
-            "token": "",
+            "token": token,
             "target_profile": _current_profile(home),
             "initiator_profile": f"self:{requester or 'unknown'}",
             "origin_mode": "in_band",
@@ -455,19 +464,25 @@ def record_in_band_restart(
         return False
 
 
-def _cancelled_reboot_tokens(tail: str) -> set:
-    """Tokens of reboots whose shutdown was refused after the ``reboot`` row was written."""
-    tokens = set()
-    for line in tail.splitlines():
-        if REBOOT_CANCELLED_EVENT not in line:
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(row, dict) and row.get("event") == REBOOT_CANCELLED_EVENT:
-            tokens.add(str(row.get("token")))
-    return tokens
+def shutdown_restart_id(current: dict, home: Optional[Path]) -> Optional[str]:
+    """Join an external request (including SIGUSR1) or our own committed restart."""
+    if not current.get("started_at"):
+        return None
+    now = datetime.now(timezone.utc).isoformat()
+    row = read_planned_restart(now, home, prior_pid=os.getpid(),
+                               prior_started_at=current["started_at"], prefer_commit=True)
+    return _as_str((row or {}).get("token"))
+
+
+def _legacy_stop(row: dict) -> bool:
+    # These writers can lose the PID probe. Only an actual stop command
+    # qualifies, never a bare intent or the wrapper's --no-k start.
+    mode = row.get("origin_mode")
+    detail = _as_str(row.get("detail")) or ""
+    if mode == "wrapper":
+        return detail.startswith("gateway-kickstart label=")
+    return mode in ("self", "external") and detail in (
+        "kickstart -k", "full-reload", "fleet-gateway-restart idle direct kickstart")
 
 
 def read_planned_restart(
@@ -477,102 +492,107 @@ def read_planned_restart(
     prior_pid: Any = None,
     boot_at: Optional[str] = None,
     prior_started_at: Optional[str] = None,
+    restart_id: Optional[str] = None,
+    signal_intent: bool = False,
+    prefer_commit: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """The safe-restart ``kickstart``/``intent`` row that explains ``ended_at``.
+    """Match an exact restart, or the newest request aimed at the prior PID in that life.
 
-    2026-09-21/22: Apollo posted "I was restarted at 20:48 (exit 1: shutdown
-    watchdog fired) and am resuming" into FOUR Discord channels per bounce,
-    and Ace read it as a crash loop. Every one of those bounces was a
-    safe-restart the fleet had REQUESTED (deploy lane / --interrupt-busy /
-    his own /restart): with 5-12 live turns the 30 s drain always times out,
-    the 50 s shutdown watchdog fires, and ``mark_exited(1, "shutdown_watchdog")``
-    makes the prior life look unclean. The watcher's ledger is the only
-    machine-readable record that the SIGTERM was ours. Read it; if a
-    ``kickstart`` (or ``intent``) row for this profile landed within
-    PLANNED_RESTART_WINDOW_S before the death, the restart was planned.
-
-    PID identity beats the time window: a row whose ``pid_before`` equals the
-    previous life's pid (``prior_pid``) was aimed at exactly that process, so it
-    explains the death however long the drain took -- provided it falls inside
-    that life (after ``prior_started_at``, before ``boot_at``). Among pid matches the ``kickstart`` row wins (it carries
-    the mechanism, e.g. ``full-reload``), then ``in_band``, then ``intent``;
-    a ``reboot`` row (issued with the shutdown itself) outranks them all.
-
-    Returns the ledger row (dict) or ``None``. Fail-OPEN on any read error:
-    a missing/corrupt ledger must not silence a genuine unexplained death.
+    A heartbeat is not an upper bound: the request can arrive after the loop froze.
+    Old exited sentinels lack started_at; enforce every available life boundary.
     """
-    ended_epoch = _iso_epoch(ended_at)
-    boot_epoch = _iso_epoch(boot_at)
-    start_epoch = _iso_epoch(prior_started_at)
-    pid_key = _as_pid(prior_pid)
-    if ended_epoch is None and pid_key is None:
+    pid = _as_pid(prior_pid)
+    start = _iso_epoch(prior_started_at)
+    end = _iso_epoch(boot_at or ended_at)
+    if end is None or (prior_started_at is not None and start is None):
         return None
-    tail = _read_ledger_tail(home)
-    if tail is None:
+    if restart_id is None and pid is None:
         return None
     profile = _current_profile(home)
-    best: Optional[Dict[str, Any]] = None
-    pid_best: Optional[Dict[str, Any]] = None
-    reasons: Dict[str, str] = {}
-    cancelled = _cancelled_reboot_tokens(tail)
-    for line in tail.splitlines():
+    cancelled = set()
+    finished = set()
+    stopped = set()
+    reasons = {}
+    candidates = []
+    legacy = []
+    reference = _iso_epoch(ended_at)
+    for line in (_read_ledger_tail(home) or "").splitlines():
         try:
             row = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or (row.get("target_profile") or "default") != profile:
             continue
-        if row.get("event") not in PLANNED_RESTART_EVENTS:
+        token = _as_str(row.get("token"))
+        event = row.get("event")
+        # A launchctl wait can time out while the target is still draining.
+        # Close admission, but retain the actual kickstart as boot evidence.
+        if (token and event == "kickstart_failed" and _as_pid(row.get("pid_before")) == pid
+                and (_as_str(row.get("detail")) or "").startswith("TimeoutExpired:")
+                and isinstance(row.get("epoch"), (int, float)) and 0 <= end - row["epoch"] <= 180):
+            finished.add(token)
             continue
-        if row["event"] == "reboot" and str(row.get("token")) in cancelled:
+        if token and event in (REBOOT_CANCELLED_EVENT, "aborted_quiesce_timeout", "kickstart_failed",
+                               "approval_prepare_failed", "reload_prepare_failed",
+                               "refused_now_no_consent", "refused_interrupt_no_consent"):
+            cancelled.add(token)
+        if token and event in ("reconnected", "kickstart_timeout_restarted", "restore_failed",
+                               "handoff_gateway_committed"):
+            finished.add(token)
+        if event not in PLANNED_RESTART_EVENTS and event != "stop":
             continue
-        if (row.get("target_profile") or "default") != profile:
-            continue
-        if _as_str(row.get("token")) and _as_str(row.get("reason")):
-            reasons[row["token"]] = row["reason"]
+        if restart_id is not None:
+            if not _as_str(restart_id) or token != restart_id:
+                continue
         try:
-            epoch = float(row.get("epoch"))
-        except (TypeError, ValueError):
+            epoch = float(row["epoch"])
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
-        row_pid = _as_pid(row.get("pid_before"))
-        if pid_key is not None and row_pid == pid_key:
-            # Bounded to the prior life: a row older than its start was aimed
-            # at an earlier process that happened to have the same pid (C7 k93).
-            if (boot_epoch is None or epoch <= boot_epoch + _PID_MATCH_BOOT_SLACK_S) and (
-                start_epoch is None or epoch >= start_epoch - _PID_MATCH_BOOT_SLACK_S
-            ):
-                if pid_best is None or _pid_rank(row, epoch) > _pid_rank(
-                    pid_best, float(pid_best["epoch"])
-                ):
-                    pid_best = row
-            # Outside the prior life the row belongs to another process with a
-            # reused pid; it must not reach the window fallback either.
+        if not math.isfinite(epoch) or epoch > end or (start is not None and epoch < start):
             continue
-        if ended_epoch is None:
+        if restart_id is None and _as_pid(row.get("pid_before")) != pid:
+            if (not prefer_commit and not signal_intent and event == "kickstart"
+                    and row.get("pid_before") is None and reference is not None
+                    and abs(reference - epoch) <= 180 and _legacy_stop(row)):
+                legacy.append((epoch, token, row))
             continue
-        # The window fallback may not match a row written after this boot, or
-        # one explicitly aimed at a different process (C7 k94).
-        if boot_epoch is not None and epoch > boot_epoch + _PID_MATCH_BOOT_SLACK_S:
+        if event == "stop":
+            if token:
+                stopped.add(token)
             continue
-        if pid_key is not None and row_pid is not None and row_pid != pid_key:
-            continue
-        delta = ended_epoch - epoch
-        if -PLANNED_RESTART_WINDOW_S <= delta <= PLANNED_RESTART_WINDOW_S:
-            if best is None or abs(delta) < abs(ended_epoch - float(best["epoch"])):
-                best = row
-    chosen = pid_best if pid_best is not None else best
-    # The requester's reason usually rides the ``intent`` row; the ``kickstart``
-    # row of the same token carries the mechanism. Show both.
-    if chosen is not None and not _as_str(chosen.get("reason")):
-        borrowed = reasons.get(chosen.get("token") or "")
-        if borrowed:
-            chosen = dict(chosen, reason=borrowed)
-    return chosen
+        if event == "intent" and token and _as_str(row.get("reason")):
+            reasons[token] = row["reason"]
+        candidates.append((epoch, token, row))
 
+    # Bind to the actual commit, not a newer request that arrived during
+    # teardown. Keep the identity even if cancelled: boot must reject that
+    # exact token rather than fall back to an unrelated pending request.
+    for _, token, row in reversed(candidates):
+        if prefer_commit and row["event"] == "in_band" and token:
+            return row
 
-# A pid-matched row must predate this boot; allow clock skew between writers.
-_PID_MATCH_BOOT_SLACK_S = 60.0
-_EVENT_PREFERENCE = {"reboot": 3, "kickstart": 2, "in_band": 1, "intent": 0}
+    # Later lines win ties (external writers may use whole seconds).
+    best = None
+    best_epoch = -math.inf
+    for epoch, token, row in candidates or legacy:
+        # Completion closes the intent, not the evidence of an actual
+        # kickstart or in-band commit that boot still needs to explain.
+        if token in finished and (prefer_commit or signal_intent or
+                                  (row["event"] == "intent" and token not in stopped)):
+            continue
+        if signal_intent and (row["event"] != "intent" or not token):
+            continue
+        if token not in cancelled and epoch >= best_epoch:
+            best, best_epoch = row, epoch
+    # Recovery commits carry an ID for the exit stamp above, not evidence
+    # of a requested stop. Do not fall through to an older pending intent.
+    if best and best["event"] == "in_band" and best.get("initiator_profile") == "self:loop_liveness_watchdog":
+        return None
+    if best and not _as_str(best.get("reason")):
+        reason = reasons.get(_as_str(best.get("token")))
+        if reason:
+            best["reason"] = reason
+    return best
 
 
 def _iso_epoch(value: Optional[str]) -> Optional[float]:
@@ -588,17 +608,13 @@ def _iso_epoch(value: Optional[str]) -> Optional[float]:
 
 
 def _as_pid(value: Any) -> Optional[int]:
-    if value is None or isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
         return None
     try:
         pid = int(value)
     except (TypeError, ValueError):
         return None
     return pid if pid > 0 else None
-
-
-def _pid_rank(row: Dict[str, Any], epoch: float):
-    return (_EVENT_PREFERENCE.get(row.get("event"), -1), epoch)
 
 
 def planned_restart_detail(row: Optional[Dict[str, Any]]) -> Optional[str]:
@@ -638,8 +654,9 @@ def read_planned_restart_for_sentinel(
             prior_life_reference_at(data),
             home,
             prior_pid=data.get("prior_pid"),
-            boot_at=_as_str(data.get("started_at")),
-            prior_started_at=_as_str(data.get("prior_started_at")),
+            restart_id=data.get("prior_restart_id"),
+            boot_at=data.get("prior_exited_at") or data.get("started_at"),
+            prior_started_at=data.get("prior_started_at"),
         )
     except Exception:
         logger.debug("Planned-restart lookup failed", exc_info=True)
@@ -652,31 +669,12 @@ def read_planned_restart_for_sentinel(
 
 
 def read_last_event_loop_blocked_site(home: Optional[Path] = None) -> Optional[str]:
-    """Last ``PHASE=event_loop_blocked ... site=<site>`` from the gateway log.
+    """Only use the previous life’s watchdog stamp, never unrelated log text."""
+    from gateway.lifecycle_ledger import get_lifecycle_sentinel_path, _read_json
 
-    Cheap (bounded tail read) and entirely optional -- the notice is still
-    useful without it. ``None`` on any miss; never raises.
-    """
-    base = home if home is not None else _process_home()
-    path = base.joinpath(*_GATEWAY_LOG_RELATIVE)
     try:
-        with path.open("rb") as fh:
-            try:
-                fh.seek(-_LOG_TAIL_BYTES, os.SEEK_END)
-            except OSError:
-                fh.seek(0)
-            tail = fh.read().decode("utf-8", errors="replace")
-    except (OSError, ValueError):
+        claim = _read_json(get_lifecycle_sentinel_path(home)) or {}
+        return _as_str(claim.get("prior_blocked_site"))
+    except Exception:
+        logger.debug("Watchdog site lookup failed", exc_info=True)
         return None
-    except Exception:  # pragma: no cover
-        logger.debug("event_loop_blocked site read failed", exc_info=True)
-        return None
-
-    site: Optional[str] = None
-    for line in tail.splitlines():
-        match = _BLOCKED_SITE_RE.search(line)
-        if match:
-            candidate = match.group(1).strip()
-            if candidate:
-                site = candidate
-    return site
