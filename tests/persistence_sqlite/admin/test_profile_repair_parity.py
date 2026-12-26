@@ -138,4 +138,5 @@ def test_a_read_only_handle_on_a_missing_store_reads_empty_and_creates_nothing(t
     assert admin.key_profiles_for_chat("telegram", "1") == _EMPTY_STORE.key_profiles_for_chat("telegram", "1")
     assert admin.count_messages_all("x") == 0
     assert admin.export_session_for_move("x") is None
+    assert admin.export_session_row("x") is None
     assert list(path.parent.iterdir()) == []
