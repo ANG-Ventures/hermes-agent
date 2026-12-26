@@ -9,8 +9,11 @@ after that one comes to it twice, and its relay adapter drops it by message id. 
 the second time, and an edit has its message's id, so such an event gets an id of its own (:func:`_wire_id`).
 
 Not carried: group messages the bot was not addressed in, which the native adapter can keep in the session's store
-(``observe_unmentioned_group_messages``). The holder has no such store. And without a gateway's pairing list, a tap is
-taken only from users the bot's own allowlists name, unless the holder sets ``adapter.set_authorization_check``.
+(``observe_unmentioned_group_messages``). The holder has no such store.
+
+A session host takes what comes over the relay as already checked, so who may talk to the bot is decided here, by the
+gateway's own rules read from the holder's profile (:class:`_Senders`). Anyone else is dropped without an answer: the
+holder gives out no pairing codes.
 """
 
 from __future__ import annotations
@@ -28,11 +31,14 @@ from fabric.connector.core.contract import CONTRACT_VERSION, FrameTooLarge, enco
 from fabric.connector.discord.inbound import InboundEvent
 from fabric.connector.ownership import ChatOwnership
 from fabric.connector.telegram.offsets import UpdateOffsets
-from gateway.config import Platform
+from gateway.authz_mixin import GatewayAuthorizationMixin
+from gateway.config import GatewayConfig, Platform
+from gateway.pairing import PairingStore
 from gateway.platforms.base import _thread_metadata_for_source, unauthorized_action_notice
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.relay.adapter_discord_interaction import RelayDiscordInteractionMixin
 from gateway.relay.descriptor import CapabilityDescriptor
+from gateway.session import SessionSource
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +48,8 @@ ID_MARK = "~"
 SHARE_AGAIN_S = (0.5, 2.0)
 NOT_SHARED_LINE = "The file in this message could not be passed on, so the message was not read. Please send it again."
 TOO_LARGE_LINE = "This message is too large to pass on, so it was not read. Send it in smaller parts, or as a file."
+#: For what the adapter's own rules call too old to act on (``pending_command_max_age_seconds`` and its like).
+TOO_LATE_LINE = "This was sent before I was connected and is too old to act on now, so it was not read. Please send it again."
 
 
 def telegram_descriptor(max_message_length: int, supported_ops: Iterable[str]) -> CapabilityDescriptor:
@@ -83,6 +91,22 @@ def _wire_id(event: MessageEvent) -> Optional[str]:
     return f"{event.message_id}{ID_MARK}{mark}"
 
 
+class _Senders(GatewayAuthorizationMixin):
+    """The gateway's answer to who may talk to the bot, for a process that has no gateway."""
+
+    def __init__(self, adapter: Any) -> None:
+        self.adapters = {Platform.TELEGRAM: adapter}
+        self.config = GatewayConfig(platforms={Platform.TELEGRAM: adapter.config})
+        self.pairing_store = PairingStore()
+
+    def check(self, user_id: str, chat_type: Optional[str] = None, chat_id: Optional[str] = None, *,
+              is_bot: bool = False, thread_id: Optional[str] = None) -> bool:
+        """For ``set_authorization_check``: the adapter asks before it downloads anything, and for its buttons."""
+        return self._is_user_authorized(SessionSource(
+            platform=Platform.TELEGRAM, chat_id=chat_id or "", chat_type=chat_type or "group", user_id=user_id,
+            thread_id=thread_id, is_bot=is_bot))
+
+
 class _Buffer(Buffer):
     """The holder's buffer, telling *acknowledged* which event a session host has taken. It never overflows: Telegram
     hands out no more than a window of updates past the oldest one here."""
@@ -107,6 +131,8 @@ class TelegramInbound:
         self.offsets = UpdateOffsets(self._batching)
         self._handed: dict[int, int] = {}  # by id() of a wire event, which the buffer keeps alive
         ownership.buffer = _Buffer(lambda wire: self.offsets.acknowledged(self._handed.pop(id(wire))))
+        self._senders = _Senders(adapter)
+        adapter.set_authorization_check(self._senders.check)
         self._native_tap, self._app = adapter._handle_callback_query, None
         adapter.handle_message, adapter._handle_callback_query = self._take, self._on_tap
         adapter._start_webhook_mode = self._refuse_webhook
@@ -115,6 +141,7 @@ class TelegramInbound:
         # outlive this process: the next holder has to take what was handed over and never acknowledged.
         adapter._update_receipt_dir = Path(tempfile.mkdtemp(prefix="connector-telegram-"))
         self._hold_offset()
+        self._answer_skipped()
         self._follow_updates()
         self._follow_joins()
 
@@ -161,8 +188,30 @@ class TelegramInbound:
                         raise
                     offsets.end(update.update_id)
 
+                def _release_claim(self, claim: Any, task: Any = None) -> None:
+                    super()._release_claim(claim, task)
+                    if not claim.owners and claim.failed and not claim.accepted:
+                        offsets.failed(claim.update.update_id)
+
             app.__class__ = FollowedApplication
         self._adapter._wire_plugin_handlers = wire_and_follow
+
+    def _answer_skipped(self) -> None:
+        """The adapter does not act on a command sent before it connected, nor on a message half a day old. Here an
+        earlier holder may have read it, so its sender is told."""
+        adapter = self._adapter
+        skip = adapter._skip_stale_backlog_update
+
+        async def skip_and_say(update: Any) -> bool:
+            if not await skip(update):
+                return False
+            message = adapter._effective_update_message(update)
+            if message is not None and adapter._should_process_message(message, is_command=True) \
+                    and self._senders._is_user_authorized(adapter._source_from_message_for_auth(message)):
+                await self._say(adapter._build_message_event(message, MessageType.TEXT, update_id=update.update_id),
+                                TOO_LATE_LINE)
+            return True
+        adapter._skip_stale_backlog_update = skip_and_say
 
     def _follow_joins(self) -> None:
         build = self._adapter._build_message_event
@@ -184,6 +233,10 @@ class TelegramInbound:
         event._gateway_accepted = False
         adapter._accept_update()
         if adapter._drop_unresolved(event):
+            return
+        if not self._senders._is_user_authorized(event.source):
+            logger.warning("connector: Telegram message %s is dropped: user %s may not talk to this bot",
+                           event.message_id, event.source.user_id)
             return
         key = adapter._event_session_key(event)
         handed = self.offsets.hand(_update_ids(event))  # before any wait: from here on Telegram keeps it

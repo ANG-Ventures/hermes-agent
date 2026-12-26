@@ -25,6 +25,7 @@ from fabric.connector.telegram import offsets as offsets_module
 from fabric.connector.telegram.inbound import (
     NOT_SHARED_LINE,
     TOO_LARGE_LINE,
+    TOO_LATE_LINE,
     TelegramInbound,
     _update_ids,
     telegram_descriptor,
@@ -323,12 +324,126 @@ def test_an_update_lost_with_its_connection_is_read_again():
     offsets = UpdateOffsets(lambda: False)
     offsets.read(None, [5, 6])
     offsets.begin(5)  # 6 was still queued when the connection was replaced; the new one asks from the start
-    assert offsets.offset(0) == 0
-    assert offsets.read(0, [5, 6]) == {6}
+    assert offsets.offset(0) == 5
+    assert offsets.offset(0) == 5, "the first call may have failed"
+    assert offsets.read(5, [5, 6]) == {6}
     offsets.interrupted(5)  # the application stopped while it was handled
     assert offsets.offset(7) == 5
-    assert offsets.offset(0) == 0
-    assert offsets.read(0, [5, 6]) == {5, 6}
+    assert offsets.read(5, [5, 6]) == set(), "not by the same connection"
+    assert offsets.offset(0) == 5
+    assert offsets.read(5, [5, 6]) == {5, 6}
+
+
+def test_an_answer_the_library_never_got_is_read_again():
+    offsets = UpdateOffsets(lambda: False)
+    offsets.read(None, [5])
+    offsets.read(5, [5, 6, 7])
+    assert offsets.offset(6) == 5, "it asks for 6 again"
+    assert offsets.read(5, [5, 6, 7]) == {6, 7}
+
+
+def test_a_new_connection_gets_past_a_full_window_it_already_has():
+    """The library asks from 0 until it is given something, and all of Telegram's first 100 are known here."""
+    offsets, waiting = UpdateOffsets(lambda: False), list(range(1, 102))
+
+    def poll(asked):
+        offset = offsets.offset(asked)
+        waiting[:] = [i for i in waiting if i >= (offset or 0)]
+        return offsets.read(offset, waiting[:100])
+    assert poll(0) == set(range(1, 101))
+    events = []
+    for number in range(1, 101):
+        offsets.begin(number)
+        events.append(offsets.hand([number]))
+        offsets.end(number)
+    assert poll(0) == set()
+    for event in events:
+        offsets.acknowledged(event)
+    assert poll(0) == {101}
+
+
+@pytest.mark.asyncio
+async def test_a_new_connection_of_the_same_holder_asks_from_the_oldest_owed_update(bot_api, holders):
+    holder = await holders()
+    host = await holder.host()
+    owed = bot_api.dm(USER, "never acknowledged")
+    await async_wait_until(lambda: host.inbound, what="the message")
+    await holder.adapter.disconnect()
+    bot_api.calls.clear()
+    assert await holder.adapter.connect(is_reconnect=True)
+    await async_wait_until(lambda: len(bot_api.calls_of("getUpdates")) > 1, what="reading")
+    assert {int(call.params["offset"]) for call in bot_api.calls_of("getUpdates")} == {owed["update_id"]}
+    assert len(host.inbound) == 1
+    await host.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [1, 9])
+async def test_an_update_the_adapter_fails_on_is_read_again(bot_api, holders, monkeypatch, caplog, fails):
+    """The library catches what a handler raises. The update is in no event yet, so Telegram keeps it for a while."""
+    monkeypatch.setattr(offsets_module, "FAILED_AGAIN_S", (0.01, 0.01))
+    holder = await holders()
+    host = await holder.host()
+    native, tries = holder.adapter._build_triggered_event, []
+
+    async def build_event(*args):
+        tries.append(bot_api.kept())
+        if len(tries) <= fails:
+            raise OSError("no space left")
+        return await native(*args)
+    holder.adapter._build_triggered_event = build_event
+    sent = bot_api.dm(USER, "hello")
+    if fails == 1:
+        await async_wait_until(lambda: host.inbound, what="the message")
+        assert host.messages() == [str(sent["message"]["message_id"])]
+        await host.ack(host.inbound[0][1])
+    await async_wait_until(lambda: not bot_api.kept(), what="Telegram to be told")
+    assert tries == [[sent["update_id"]]] * (2 if fails == 1 else 3), "Telegram was told to forget it"
+    assert (f"update {sent['update_id']} is given up" in caplog.text) == (fails == 9)
+    await host.close()
+
+
+@pytest.mark.asyncio
+async def test_a_command_too_old_to_run_is_answered(bot_api, holders):
+    """The adapter runs no command sent before it connected: an old /stop must not stop what runs now."""
+    holder = await holders()
+    holder.adapter._backlog_cutoff -= 60  # it has been connected for a while
+    command = bot_api.dm(USER, "/new")
+    await async_wait_until(lambda: holder.inbound._handed, what="the command")
+    await holder.stop()
+    assert bot_api.kept() == [command["update_id"]], "no host had it"
+    host = await (await holders()).host()
+    await async_wait_until(lambda: bot_api.visible(USER), what="the notice")
+    [params] = [params for method, params in bot_api.did() if method == "sendMessage"]
+    assert params["text"].replace("\\", "") == TOO_LATE_LINE
+    assert params["reply_parameters"]["message_id"] == command["message"]["message_id"]
+    await async_wait_until(lambda: not bot_api.kept(), what="Telegram to be told")
+    assert host.inbound == []
+    await host.close()
+
+
+# ---- who may talk to the bot ----------------------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env, extra, reach", [
+    ({}, {}, []),
+    ({"GATEWAY_ALLOWED_USERS": "42"}, {}, [USER]),
+    ({"TELEGRAM_ALLOWED_USERS": "42"}, {}, [USER]),
+    ({"TELEGRAM_GROUP_ALLOWED_CHATS": "-1005"}, {}, [USER, 43]),
+    ({}, {"group_allow_from": ["43"]}, [43]),
+], ids=["nobody-named", "gateway-list", "telegram-list", "chat-list", "config-list"])
+async def test_only_senders_the_gateway_would_serve_reach_a_host(monkeypatch, env, extra, reach):
+    """The host takes a relayed message as already checked, so the holder has to have checked it."""
+    monkeypatch.delenv("GATEWAY_ALLOW_ALL_USERS")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    one = build(**extra)
+    taken = wrap(one)
+    for number, user in enumerate((USER, 43), 1):
+        raw = update(number, {"id": -1005, "type": "supergroup", "title": "g"}, user, text="hello")
+        message = telegram.Update.de_json(raw, None).message
+        await one.handle_message(one._build_message_event(message, MessageType.TEXT, update_id=number))
+    assert [int(event.wire["source"]["user_id"]) for event in taken] == reach
 
 
 @pytest.mark.asyncio

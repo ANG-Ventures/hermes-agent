@@ -6,6 +6,7 @@ Telegram keeps that one, and all after it, for whoever reads next: this holder o
 
 Telegram answers such a call at once with everything from that offset on. What this process already has is taken out
 of the answer, and an answer with nothing new in it is held back for a moment, or until something is acknowledged.
+An update the adapter failed on before it became an event is let through again, twice at most.
 
 Limit: Telegram hands out at most 100 updates from the offset. When 100 wait behind one nobody acknowledges, newer
 ones stay on Telegram's servers (for up to 24 hours); that is logged.
@@ -27,6 +28,8 @@ logger = logging.getLogger(__name__)
 WINDOW = 100
 #: The wait before asking again when Telegram had only updates this process already has.
 ASK_AGAIN_S = 1.0
+#: The waits before the adapter gets an update again that it failed on.
+FAILED_AGAIN_S = (1.0, 10.0)
 
 
 @dataclass(eq=False)
@@ -34,6 +37,9 @@ class _Update:
     begun: bool = False
     over: bool = False
     owed: set[int] = field(default_factory=set)  # the handed events that carry it and are not acknowledged
+    fails: int = 0
+    failed: bool = False  # it waits to be read again
+    again: bool = False  # the next copy Telegram gives is taken as new
 
 
 class UpdateOffsets:
@@ -46,6 +52,7 @@ class UpdateOffsets:
     def __init__(self, batching: Callable[[], bool]) -> None:
         self._batching = batching
         self._known: dict[int, _Update] = {}
+        self._last_new: set[int] = set()  # what the library was given last
         self._events = itertools.count(1)
         self._changed = asyncio.Event()
         self._refused = self._full = False
@@ -62,6 +69,21 @@ class UpdateOffsets:
         """Its handling was cut short, as when the application stops: Telegram keeps it for the next connection."""
         self._known[update_id].begun = False
 
+    def failed(self, update_id: int) -> None:
+        """The adapter failed on it before it was in an event."""
+        update = self._known[update_id]
+        if update.fails == len(FAILED_AGAIN_S):
+            logger.error("connector: Telegram update %s is given up: the adapter failed on it %d times", update_id,
+                         update.fails + 1)
+            return
+        wait_s, update.failed = FAILED_AGAIN_S[update.fails], True
+        update.fails += 1
+
+        def let_through() -> None:
+            update.again = True
+            self._changed.set()
+        asyncio.get_running_loop().call_later(wait_s, let_through)
+
     def hand(self, update_ids: Iterable[int]) -> int:
         """An event made of *update_ids* goes to a session host. Returns what to give :meth:`acknowledged`."""
         event = next(self._events)
@@ -77,15 +99,19 @@ class UpdateOffsets:
 
     # -- Telegram's side ----------------------------------------------------------------------------------------------
     def offset(self, asked: Optional[int]) -> Optional[int]:
-        """The offset to send where the library *asked* for one. It asks for nothing below what it has queued, so
-        an update from there on that nobody began was lost with an earlier connection, and may be read again."""
-        for update_id in [i for i, update in self._known.items() if not update.begun and i >= (asked or 0)]:
-            del self._known[update_id]
-        return min([asked, *self._owed()]) if asked else asked
+        """The offset to send where the library *asked* for one: the oldest update still owed, else the one after
+        all that were read. A new connection asks from 0, and one that did not get its last answer asks for that
+        again; what nobody began of it is lost, and is let through once more."""
+        lost = set(self._known) if not asked else self._last_new if asked <= max(self._last_new, default=0) else ()
+        for update_id in lost:
+            if update_id in self._known and not self._known[update_id].begun:
+                self._known[update_id].again = True
+        return min(self._owed(), default=max(self._known) + 1) if self._known else asked
 
     def _owed(self) -> list[int]:
         batching = self._batching()
-        return [i for i, update in self._known.items() if batching or update.owed or not update.over]
+        return [i for i, update in self._known.items()
+                if batching or update.owed or update.failed or not update.over]
 
     @property
     def holding(self) -> bool:
@@ -96,8 +122,9 @@ class UpdateOffsets:
         """Telegram answered a call for *offset* with *update_ids*. Which of them are new here?"""
         for update_id in [i for i in self._known if i < (offset or 0)]:
             del self._known[update_id]
-        new = {i for i in update_ids if i not in self._known}
-        self._known.update((i, _Update()) for i in new)
+        new = {i for i in update_ids if i not in self._known or self._known[i].again}
+        self._known.update((i, _Update(fails=self._known[i].fails if i in self._known else 0)) for i in new)
+        self._last_new = new or self._last_new
         return new
 
     def hold(self, request: Any) -> Any:
