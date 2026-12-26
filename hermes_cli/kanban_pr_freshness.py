@@ -53,6 +53,7 @@ vehicle from the open-PR route. The default refusal is unchanged.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -101,10 +102,10 @@ class DraftLookupError(DraftPrError):
     through fail-open sent hermes-home#8231 to review still draft. Subclass of
     :class:`DraftPrError` so every caller's draft refusal handling applies unchanged."""
 
-    def __init__(self, task_id: str, prs: list, flipped: Optional[dict] = None):
+    def __init__(self, task_id: str, prs: list, flipped: Optional[dict] = None, why: str = ""):
         ValueError.__init__(
             self,
-            f"handoff refused: GitHub lookup of {', '.join(prs)} failed twice, so the gate cannot "
+            f"handoff refused: GitHub lookup of {', '.join(prs)} failed twice{f' ({why})' if why else ''}, so the gate cannot "
             f"tell whether {'it is' if len(prs) == 1 else 'they are'} still a worker DRAFT. Retry "
             f"the handoff; if the PR is INTENTIONALLY left draft, complete with "
             f"--draft-ok/draft_ok \"<reason>\" (audited). {task_id} is still in-flight (no state change).",
@@ -122,24 +123,37 @@ def automerge_enabled() -> bool:
     return os.environ.get("KANBAN_HANDOFF_AUTOMERGE", "1").strip() != "0"
 
 
-def gh_api(*args: str) -> Optional[dict]:
-    """``gh api <args>`` parsed as JSON, or None on any failure (fail-open)."""
+def _one_line(text: str) -> str:
+    """The last non-empty line of a gh error, redacted and cut to 200 characters."""
+    from agent.redact import redact_sensitive_text
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    return redact_sensitive_text(lines[-1], force=True, redact_url_credentials=True)[:200] if lines else "no error text"
+
+
+def gh_api(*args: str, errors: Optional[list] = None) -> Optional[dict]:
+    """``gh api <args>`` parsed as JSON, or None on any failure (fail-open); ``errors`` collects why."""
+    errors = [] if errors is None else errors
     try:
         proc = subprocess.run(
             ["gh", "api", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", timeout=_TIMEOUT_S, check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        errors.append(f"gh: {_one_line(str(exc))}")
         return None
     if proc.returncode != 0:
+        errors.append(f"gh rc={proc.returncode}: {_one_line(proc.stderr)}")
         _log.warning("handoff freshness: gh api %s rc=%s: %s", args[:3], proc.returncode,
                      (proc.stderr or "").strip()[:200])
         return None
     try:
         out = json.loads(proc.stdout or "{}")
     except ValueError:
+        out = None
+    if not isinstance(out, dict):
+        errors.append("gh answered, but not with a JSON object")
         return None
-    return out if isinstance(out, dict) else None
+    return out
 
 
 def _default_gh() -> Optional[GhFn]:
@@ -439,8 +453,11 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
             unread = [f"{r.repo}#{r.number}" for r in refs
                       if not draft_ok and _unread_refuses(r, f"{r.repo}#{r.number}", armable_keys)]
             if unread:
-                raise DraftLookupError(task_id, unread)
+                raise DraftLookupError(task_id, unread, why="no GitHub client")
             return report
+    lookup_errors: list = []
+    if gh is gh_api:
+        gh = functools.partial(gh_api, errors=lookup_errors)
     evaluate = evaluate or spawn_evaluate
     ev_on = event_land_enabled() if event_land is None else event_land
     flip_records = {str(k).lower(): v for k, v in (flipped or {}).items() if isinstance(v, dict)}
@@ -448,6 +465,7 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
     views = []
     drafts = []
     unreadable = []
+    unread_why = []
     own_drafts: dict = {}
     intent_targets = []
     for ref in refs:
@@ -461,6 +479,7 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
             if not draft_ok and _unread_refuses(ref, key, armable_keys):
                 entry["lookup"] = "failed after retry (refused)"
                 unreadable.append(key)
+                unread_why += lookup_errors[-1:]
             else:
                 entry["lookup"] = "failed (fail-open)"
             continue
@@ -488,7 +507,7 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
     if unreadable:
         # t_5c6c67c5 (hermes-home#8231): an own PR in a worker-draft repo that GitHub would not return
         # twice may still be a draft; refuse before any mutation rather than pass it through.
-        raise DraftLookupError(task_id, unreadable)
+        raise DraftLookupError(task_id, unreadable, why="; ".join(dict.fromkeys(unread_why)))
     if drafts and not draft_ok:
         # t_c1ee61ae: the worker's OWN draft (head branch names this card, repo listed in
         # config/worker-pr-draft.json) is flipped ready through ace_gate.py instead of refused.

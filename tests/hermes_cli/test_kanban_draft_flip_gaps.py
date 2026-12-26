@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -82,6 +83,55 @@ def test_lookup_failing_twice_refuses_own_pr_in_worker_draft_repo():
     assert isinstance(exc.value, fr.DraftPrError)
     assert "failed twice" in str(exc.value) and "draft_ok" in str(exc.value)
     assert len(_pr_reads(gh)) == 2
+
+
+SHIM_REFUSAL = ("gh-shim: REFUSED (lane=-): profile 'cc-worker' has no lane in "
+                "config/github-apps.json#profile_map")
+
+
+@pytest.mark.parametrize("result, why", [
+    (subprocess.CompletedProcess([], 3, "", f"note\n{SHIM_REFUSAL}\n\n"), f"gh rc=3: {SHIM_REFUSAL}"),
+    (subprocess.CompletedProcess([], 1, "", ""), "gh rc=1: no error text"),
+    (subprocess.CompletedProcess([], 0, "[]", ""), "gh answered, but not with a JSON object"),
+    (subprocess.TimeoutExpired("gh", 8), "gh: Command 'gh' timed out after 8 seconds"),
+    (FileNotFoundError("no gh"), "gh: no gh"),
+])
+def test_lookup_refusal_names_the_lookups_own_error(monkeypatch, result, why):
+    """t_b3018814: the refusal said only "failed twice"; the shim's reason was in the run log."""
+    def run(*_a, **_k):
+        if isinstance(result, Exception):
+            raise result
+        return result
+    monkeypatch.setattr(fr.subprocess, "run", run)
+    monkeypatch.setattr(fr, "_default_gh", lambda: fr.gh_api)
+    with pytest.raises(fr.DraftLookupError) as exc:
+        fr.check(op.extract_pr_refs(PR_URL), task_id="t_b3018814", allow_arm=False, armable={"o/r#5"})
+    assert f"failed twice ({why}), so the gate" in str(exc.value)
+
+
+@pytest.mark.parametrize("secret, text", [
+    ("ghs_" + "A1b2" * 9, "bad credentials {}"),
+    ("hunter2pw", "proxyconnect tcp http://user:{}@proxy:80: refused"),
+    ("hunter2pw", "Get https://api.github.com/x?access_token={} failed"),
+])
+def test_lookup_refusal_carries_no_credential(monkeypatch, secret, text):
+    monkeypatch.setattr(fr.subprocess, "run",
+                        lambda *a, **k: subprocess.CompletedProcess([], 1, "", text.format(secret)))
+    monkeypatch.setattr(fr, "_default_gh", lambda: fr.gh_api)
+    with pytest.raises(fr.DraftLookupError) as exc:
+        fr.check(op.extract_pr_refs(PR_URL), task_id="t_b3018814", allow_arm=False, armable={"o/r#5"})
+    assert f"gh rc=1: {text.split()[0]}" in str(exc.value) and secret not in str(exc.value)
+
+
+def test_lookup_refusal_names_each_distinct_error(monkeypatch):
+    def run(cmd, **_k):
+        return subprocess.CompletedProcess([], 1, "", "HTTP 404" if cmd[-1].endswith("/5") else "HTTP 502")
+    monkeypatch.setattr(fr.subprocess, "run", run)
+    monkeypatch.setattr(fr, "_default_gh", lambda: fr.gh_api)
+    refs = op.extract_pr_refs(f"{PR_URL} {PR_URL[:-1]}6 {PR_URL[:-1]}7")
+    with pytest.raises(fr.DraftLookupError) as exc:
+        fr.check(refs, task_id="t_b3018814", allow_arm=False, armable={"o/r#5", "o/r#6", "o/r#7"})
+    assert "failed twice (gh rc=1: HTTP 404; gh rc=1: HTTP 502), so" in str(exc.value)
 
 
 def test_lookup_failure_on_unlisted_repo_still_fails_open():
