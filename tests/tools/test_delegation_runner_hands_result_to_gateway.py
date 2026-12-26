@@ -171,14 +171,23 @@ def test_a_pending_event_is_claimed(unit, home):
     assert ad.claim_completion_delivery(unit.did, "consumer", event=_finished(unit, home)) is True
 
 
-def test_a_handed_off_result_that_cannot_be_archived_keeps_its_accounting(unit, home, completions, monkeypatch):
+@pytest.mark.parametrize("killed_before_unlink", [False, True])
+def test_a_handed_off_result_that_cannot_be_archived_keeps_its_accounting(
+        unit, home, completions, monkeypatch, killed_before_unlink):
     monkeypatch.setattr(spill, "_taken_by_drain", lambda *args: True)
     result = {"status": "completed", "summary": "answer", "api_calls": 7, "duration_seconds": 3.5,
               "exit_reason": "completed", "extra": Path("metadata")}
     assert store.append_terminal(unit.did, unit.attempt, result, "completed", hand_to_drain=True) is None
-    for _ in range(2):
-        akb._deliver_spilled(home, "200:2.0", {"queued": 0})
+    if killed_before_unlink:
+        with monkeypatch.context() as patch:
+            patch.setattr(spill.Path, "unlink", lambda *a, **k: None)
+            akb._deliver_spilled(home, "200:2.0", {"queued": 0})
+        assert len(kept._undelivered()) == 1
+    akb._deliver_spilled(home, "200:2.0", {"queued": 0})
     payload = completions.get_nowait()
+    assert spill.PARTIAL_KEY not in payload
+    # As when the runner writes it itself: a reduced result is never recorded as the execution's archive.
+    assert "result" not in _record(unit.did)["terminal"]
     assert (payload["summary"], payload["api_calls"], payload["duration_seconds"], payload["exit_reason"]) == (
         "answer", 7, 3.5, "completed")
     assert completions.empty() and kept._undelivered() == [] and kept._unclaimed() == []

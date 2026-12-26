@@ -1485,7 +1485,7 @@ def append_terminal(
     output = _redacted_output(result)
     # The full runner result is optional archival data, not the delivery
     # envelope. Unsupported extras must not discard a valid flattened answer.
-    archived_result = exact_json_archive(result)
+    archived_result = spill.archive_of(result)
     redacted_archive = redact_child_result(archived_result) if type(archived_result) is dict else None
     budget = spill.TERMINAL_BUDGET_SECONDS if budget_seconds is None else budget_seconds
     path = registry_path(profile_home)
