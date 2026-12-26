@@ -226,6 +226,74 @@ def test_many_archived_closed_cards_do_not_crowd_out_the_others(board, monkeypat
     assert seen == [f"pending {board.card}: {drift.DELETED}"]
 
 
+def test_every_held_card_gets_its_turn(board, monkeypatch):
+    monkeypatch.setattr(drift, "WINDOW", 2)   # one place for a held card in a run
+    issues = [board.issue(card) for card in sorted(board.cards)[-2:]]
+    for issue in issues:
+        board.fake.person_edit(issue["id"], team=OTHER_TEAM)
+        issue["creator"] = PERSON
+    for _ in range(4):
+        board.sync()
+    with board.open() as conn:
+        assert len(drift._known(conn)) == 2
+        board.fake.person_edit(issues[1]["id"], team=TEAM)   # a person moves the last one back
+        issues[1]["creator"] = ME
+        for _ in range(3):
+            board.sync()
+        assert list(drift._known(conn)) == [sorted(board.cards)[-2]]
+        assert lo.card_state(conn, max(board.cards)) == lo.CONFIRMED
+
+
+def _closed_and_archived(b: Board) -> dict:
+    b.status(b.others[0], "done")
+    assert b.sync()["exit"] == 0
+    issue = b.issue(b.others[0])
+    assert b.fake._IssueArchive({"id": issue["id"]})[1] is None
+    return issue
+
+
+@pytest.mark.parametrize("seen", [False, True])
+def test_a_deleted_comment_of_an_archived_closed_card_is_sent_again(board, seen):
+    issue, card = _closed_and_archived(board), board.others[0]
+    if seen:   # the archive was noted by an earlier run
+        assert board.sync()["exit"] == 0
+    lost = board.comment(card)
+    del board.fake.comments[lost]
+    step = board.sync()
+    assert step["exit"] == 3 and _lines(step) == [f"pending {card}: {drift.COMMENT_DELETED}"], step
+    assert lost in board.fake.comments and issue["archivedAt"]
+    assert board.sync()["exit"] == 0
+    step = board.rebuild()
+    assert step["exit"] == 0 and "staged=4 comments=4" in step["stdout"], step
+
+
+@pytest.mark.parametrize("trash", [False, True])
+def test_a_deleted_comment_that_cannot_be_sent_again_is_named_and_not_certified(board, monkeypatch, trash):
+    issue, card = _closed_and_archived(board), board.others[0]
+    issue["trashed"] = trash or None
+    monkeypatch.setattr(RecoveryLinear, "_CommentCreate", lambda self, v: ({"commentCreate": None}, "Issue is archived"))
+    del board.fake.comments[board.comment(card)]
+    for _ in range(2):
+        step = board.sync()
+        assert step["exit"] == 3 and any(card in line for line in _lines(step)), step
+        assert "checkpoint: confirmed" not in step["stdout"]
+    step = board.rebuild()
+    assert step["exit"] == 3 and "checkpoint is" in step["stderr"], step
+
+
+def test_comments_that_are_archived_with_their_issue_are_no_finding(board):
+    _closed_and_archived(board)
+    board.fake.comments[board.comment(board.others[0])]["archivedAt"] = "2026-12-16T10:00:00.000Z"
+    assert board.sync()["exit"] == 0
+    n = len(board.fake.http)
+    assert board.sync()["exit"] == 0 and board.ops(n) == ["Viewer", "Issues"]   # known by now: no second read
+
+
+def test_a_comment_archived_by_itself_is_a_finding(board):
+    board.fake.comments[board.comment(board.card)]["archivedAt"] = "2026-12-16T10:00:00.000Z"
+    assert f"pending {board.card}: {drift.COMMENT_DELETED}" in _lines(board.sync())
+
+
 def test_a_board_bigger_than_the_window_is_walked_in_turns(board, monkeypatch):
     monkeypatch.setattr(drift, "WINDOW", 1)
     last = max(board.cards)
@@ -251,6 +319,7 @@ def test_an_issue_moved_away_that_is_not_provably_ours_is_held_and_never_written
 @pytest.mark.parametrize("change, code", [
     (lambda fake: fake.purge(NATIVE), drift.DELETED),
     (lambda fake: fake.person_edit(NATIVE, team=OTHER_TEAM), drift.MOVED),
+    (lambda fake: fake._IssueArchive({"id": NATIVE}), drift.ARCHIVED),
     (lambda fake: fake._IssueArchive({"id": NATIVE, "trash": True}), drift.TRASHED)])
 def test_a_persons_own_issue_is_named_and_never_made_moved_or_written(
         tmp_path, monkeypatch, all_assignees_spawnable, change, code):
@@ -287,7 +356,10 @@ def test_an_untouched_board_costs_no_request_more(board):
 
 
 @pytest.mark.parametrize("answer", ["error", "http400"])
-def test_a_check_linear_refuses_does_not_stop_the_poll_and_is_said(board, monkeypatch, answer):
+@pytest.mark.parametrize("as_of", [False, True])
+def test_a_check_linear_refuses_does_not_stop_the_poll_and_is_said(
+        tmp_path, monkeypatch, all_assignees_spawnable, answer, as_of):
+    board = Board(tmp_path, monkeypatch, extra="        checkpoint_as_of: true\n" * as_of)
     post = RecoveryLinear.post
 
     def refuse(self, url, body, headers, timeout):
@@ -300,11 +372,12 @@ def test_a_check_linear_refuses_does_not_stop_the_poll_and_is_said(board, monkey
         return post(self, url, body, headers, timeout)
 
     monkeypatch.setattr(RecoveryLinear, "post", refuse)
+    del board.fake.comments[board.comment(board.parent)]   # what this run cannot know
     board.fake.person_edit(board.issue(board.card)["id"], title="a person's title")
     n = len(board.fake.http)
     step = board.sync()
     assert step["exit"] == 3 and "drift: not checked: request refused" in step["stdout"], step
-    assert board.ops(n)[:3] == ["Viewer", "refused", "Issues"]
+    assert board.ops(n)[:3] == ["Viewer", "refused", "Issues"] and "checkpoint: confirmed" not in step["stdout"]
     with board.open() as conn:
         assert kb.get_task(conn, board.card).title == "a person's title"
 
@@ -328,6 +401,35 @@ def test_a_removed_link_does_not_come_back_with_its_issue(board):
     assert board.sync()["exit"] == 0
     step = board.rebuild()
     assert step["exit"] == 0 and "staged=4 comments=4 active_links=0" in step["stdout"], step
+
+
+@pytest.mark.parametrize("as_of", [False, True])
+def test_a_link_removed_before_its_issue_was_deleted_does_not_wait_for_ever(
+        tmp_path, monkeypatch, all_assignees_spawnable, as_of):
+    board = Board(tmp_path, monkeypatch, extra="        checkpoint_as_of: true\n" * as_of)
+    with board.open() as conn:
+        assert kb.unlink_tasks(conn, board.parent, board.card)
+    _delete_issue(board)   # before the removal was sent
+    assert board.sync()["exit"] == 3
+    step = board.sync()
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
+    step = board.rebuild()
+    assert step["exit"] == 0 and "staged=4 comments=4 active_links=0" in step["stdout"], step
+
+
+def test_an_edited_comment_of_a_deleted_issue_is_not_sent_under_its_old_id(board):
+    lost = board.comment(board.card)
+    with board.open() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE task_comments SET body = 'changed here' WHERE task_id = ?", (board.card,))
+        conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'lane-a', 'a later note', 1)",
+                     (board.card,))
+    _delete_issue(board)
+    for _ in range(2):
+        step = board.sync()
+        assert step["exit"] == 3 and any("comment_edit_append_only" in line for line in _lines(step)), step
+    assert board.issue(board.card)["creator"] == ME and lost not in board.fake.comments   # the rest is back
+    assert "a later note" in [c["body"] for c in board.fake.comments.values()]
+    assert "changed here" not in board.fake.sent_text()
 
 
 def test_an_edited_comment_that_is_also_deleted_stays_the_refusal_it_was(board):

@@ -291,12 +291,15 @@ class FakeLinear:
         return {"driftIssues": {"nodes": [{"id": i["id"], "archivedAt": i.get("archivedAt"),
                                            "trashed": i.get("trashed"), "team": {"id": i["team"]}}
                                           for iid in v["driftIssues"] for i in [self.issues.get(iid)] if i]},
-                "driftComments": {"nodes": [{"id": cid} for cid in v["driftComments"] if cid in self.comments]}}
+                "driftComments": {"nodes": self._comment_marks(v["driftComments"])}}
+
+    def _comment_marks(self, ids: list) -> list:
+        return [{"id": cid, "archivedAt": self.comments[cid].get("archivedAt")} for cid in ids if cid in self.comments]
 
     def _DriftRead(self, v):
         nodes = [self._node(self.issues[iid]) for iid in v["issues"] if iid in self.issues]
         return {"issues": {"nodes": nodes},
-                "comments": {"nodes": [{"id": cid} for cid in v["comments"] if cid in self.comments]}}, None
+                "comments": {"nodes": self._comment_marks(v["comments"])}}, None
 
     def _touch(self, iid: str, who: str = ME) -> None:
         self._old[iid] = self._node(self.issues[iid])

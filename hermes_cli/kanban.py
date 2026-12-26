@@ -6053,6 +6053,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         held, polled = held + 1, None
         print(f"poll: failed: {type(exc).__name__}: {exc}")
         rep = li.PollReport()
+    if found.unread:   # what the board holds as confirmed was not checked: no checkpoint is certified from it
+        held, polled = held + 1, None
     lines, waiting = say.intake_report(conn, rep)
     held += waiting
     sys.stdout.write(lines + drift.report(found, tr.team_settings))
@@ -6095,7 +6097,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                   f"{say.withheld_texts_note(witness.get(checkpoint.TEXTS))}; projected records only")
         except (checkpoint.CheckpointError, OSError) as exc:
             print(f"checkpoint: unavailable: {exc}")
-    return (3 if held or found.lines or found.unread else 0), tr
+    return (3 if held or found.lines else 0), tr
 
 
 def _linear_dry_run(conn, board: str, settings: dict, args: argparse.Namespace, *, post=None,
