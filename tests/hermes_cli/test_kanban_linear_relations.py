@@ -258,6 +258,7 @@ def test_the_first_card_of_a_chain_can_be_made_the_last(board):
     fake.person_blocks(ic, ib)
     _sync()
     assert board.links() == {b: {a: "blocks"}, c: {b: "blocks"}}
+    _sync()                     # our own writes moved the issues: from here on only the one a person changes is read
     fake.person_unblocks(ib, ia)
     fake.person_blocks(ia, ic)
     _sync()
