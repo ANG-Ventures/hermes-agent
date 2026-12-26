@@ -74,6 +74,7 @@ from hermes_cli.kanban_review_schema import validate_v2_fields as _validate_revi
 from hermes_cli import kanban_review_schema as _review_schema
 from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli import kanban_event_status as _kes
+from hermes_cli import kanban_orphan_scan
 from hermes_cli import kanban_records_schema as _krs
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
 _log = logging.getLogger(__name__)
@@ -21086,37 +21087,17 @@ def sweep_terminal_workspace_orphans(
         base_real = os.path.realpath(str(base))
     except Exception:
         return {}
-    me, uid = os.getpid(), os.getuid()  # windows-footgun: ok (hasattr-gated above)
-    orphans: list = []
-    for proc in psutil.process_iter(["pid", "ppid", "uids"]):
-        info = proc.info
-        pid = info.get("pid") or 0
-        uids = info.get("uids")
-        # uid before _init_parented: on Linux that reads the PARENT's name per process
-        # (a 12.8k-process shared host spent seconds per tick on other users' parents).
-        if pid <= 1 or pid == me or uids is None or uids.real != uid:
-            continue
-        if _init_parented(proc, info.get("ppid")):
-            orphans.append(proc)
-    if not orphans:
-        return {}
-    # Out of process: a cwd on a dead NFS mount blocks psutil's cwd() with the GIL held.
-    from hermes_proc_cwd import probe_cwds
-
-    cwds = probe_cwds(p.pid for p in orphans)
+    me = os.getpid()
     candidates: dict[str, list] = {}
-    for proc in orphans:
-        cwd = cwds.get(proc.pid)
-        if not cwd:
-            continue
+    for orphan in kanban_orphan_scan.orphans():
         try:
-            rel = os.path.relpath(os.path.realpath(cwd), base_real)
+            rel = os.path.relpath(orphan.real_cwd, base_real)
         except ValueError:
             continue
         card = rel.split(os.sep, 1)[0]
         if rel.startswith(os.pardir) or not _ORPHAN_SWEEP_CARD_RE.fullmatch(card):
             continue
-        candidates.setdefault(card, []).append((proc, cwd))
+        candidates.setdefault(card, []).append(orphan)
     if not candidates:
         return {}
 
@@ -21133,7 +21114,11 @@ def sweep_terminal_workspace_orphans(
     for card, procs in candidates.items():
         if not _is_terminal(card):
             continue
-        for proc, cwd in procs:
+        confirmed = kanban_orphan_scan.confirm(procs)
+        del terminal[card]  # the re-check took time: the card may have been reopened meanwhile
+        if not _is_terminal(card):
+            continue
+        for proc, cwd, _real in confirmed:
             try:
                 env_card = proc.environ().get("HERMES_KANBAN_TASK")
             except (psutil.Error, OSError):

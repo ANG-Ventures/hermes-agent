@@ -25,6 +25,7 @@ from typing import Iterable
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
+from hermes_cli import kanban_orphan_scan
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 if TYPE_CHECKING:
@@ -763,11 +764,9 @@ _ORPHAN_SWEEP_JOBS: dict = {}
 
 
 def _orphan_sweep_job(board: Optional[str]) -> dict:
-    conn = _kb.connect(board=board)
-    try:
+    with (contextlib.closing(_kb.connect(board=board)) as conn,
+          kanban_orphan_scan.shared(_root_kanban_cfg())):
         return _kb.sweep_terminal_workspace_orphans(conn, board=board)
-    finally:
-        conn.close()
 
 
 def _orphan_sweep_off_tick(board: Optional[str]) -> dict:
