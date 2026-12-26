@@ -344,12 +344,14 @@ class SessionHosts:
                   session_id: str, message: Any, context_prompt: str = "", platform: str = "",
                   chat: Optional[Mapping[str, str]] = None, token: str = "", has_history: bool = False,
                   cancelled: Callable[[], bool] = lambda: False, wait_s: float = host_pin.PIN_WAIT_S,
-                  ) -> Optional[dict[str, Any]]:
+                  pin: Optional[str] = None) -> Optional[dict[str, Any]]:
         """Run one turn on the session's pinned computer. None when the turn is not placed (the switch is off, or no
         pin is in force): the caller runs it here, as today. Raises ``host_pin.PinnedHostUnavailable`` or
-        ``HostUnavailable`` when the pinned computer cannot take it; nothing ran then."""
+        ``HostUnavailable`` when the pinned computer cannot take it; nothing ran then. *pin* is the pin the caller
+        already read and checked the profile against ("" for none); without it the pin is read here."""
         on = host_pin.sessions_mode(config) == host_pin.FABRIC
-        pin = on and await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host)
+        if pin is None:
+            pin = await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host) if on else ""
         if not pin:
             # The pin was cleared or the switch is off: the turn runs here, so the computer the session ran on stops
             # it first, and the messages from now on are in no copy.

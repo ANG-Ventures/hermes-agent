@@ -620,17 +620,124 @@ def home_store(here):
     return open_persistence(profile_scope(home=here.home))
 
 
-@pytest.mark.parametrize("config, named", [
-    ({"terminal": {"backend": "docker"}}, "terminal.backend: docker"),
-    ({"hooks": {"pre_tool_call": [{"command": "/usr/local/bin/guard", "fail_closed": True}]}}, "`hooks`")])
-def test_a_profile_with_a_terminal_sandbox_or_hooks_of_its_own_is_refused(tmp_path, monkeypatch, config, named):
-    """f06bf3a95349, e40193ab0855: the session process runs its shell as the pool login, behind the pool host's gate
-    only."""
+def test_a_profile_with_hooks_of_its_own_is_refused(tmp_path, monkeypatch):
+    """e40193ab0855: the session process runs behind the pool host's gate only."""
     placed = Placed({"final_response": "ok"})
-    _key, result = off_host(tmp_path, monkeypatch, placed, config=config)
-    assert placed.asked == [] and named in result["final_response"] and "`/host clear`" in result["final_response"]
+    hooks = {"hooks": {"pre_tool_call": [{"command": "/usr/local/bin/guard", "fail_closed": True}]}}
+    _key, result = off_host(tmp_path, monkeypatch, placed, config=hooks)
+    assert placed.asked == [] and "`hooks`" in result["final_response"] and "`/host clear`" in result["final_response"]
     _key, result = off_host(tmp_path, monkeypatch, placed, config={"terminal": {"backend": "local"}, "hooks": {}})
     assert len(placed.asked) == 1 and result["final_response"] == "ok"
+
+
+@pytest.mark.parametrize("terminal, named", [
+    ({"backend": "docker"}, "`docker`"),
+    ({"env_type": "docker"}, "`docker`"),           # the legacy key, read when `backend` is absent
+    ({"backend": "LOCAL "}, None),                  # the tool lowers and strips it too
+    ({"backend": "podmanx"}, "`podmanx`"),          # a name no backend has is not the local shell
+    ({"backend": ""}, "``"),
+    ({"backend": ["docker"]}, "['docker']")])
+def test_a_backend_named_in_the_profiles_config_is_refused_unless_it_is_local(tmp_path, monkeypatch, terminal, named):
+    """f06bf3a95349, 9ac40c68f9a5: the session process runs its shell as the pool login, in no sandbox."""
+    monkeypatch.delenv("TERMINAL_ENV", raising=False)
+    placed = Placed({"final_response": "ok"})
+    _key, result = off_host(tmp_path, monkeypatch, placed, config={"terminal": terminal})
+    if named is None:
+        assert len(placed.asked) == 1 and result["final_response"] == "ok"
+    else:
+        assert placed.asked == [] and named in result["final_response"] and "`/host clear`" in result["final_response"]
+
+
+def test_a_backend_named_only_in_the_gateways_environment_is_refused(tmp_path, monkeypatch):
+    """9ac40c68f9a5: with no terminal scope bound the tool reads TERMINAL_ENV of the process (the profile's `.env`,
+    systemd, a launcher), and the config names nothing."""
+    monkeypatch.setenv("TERMINAL_ENV", "ssh")
+    placed = Placed({"final_response": "ok"})
+    _key, result = off_host(tmp_path, monkeypatch, placed)
+    assert placed.asked == [] and "`ssh`" in result["final_response"]
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    assert off_host(tmp_path, monkeypatch, placed)[1]["final_response"] == "ok"
+
+
+def scoped_profile(tmp_path, config_yaml="", dotenv=""):
+    home = tmp_path / "profiles" / "work"
+    home.mkdir(parents=True)
+    if config_yaml:
+        (home / "config.yaml").write_text(config_yaml, encoding="utf-8")
+    if dotenv:
+        (home / ".env").write_text(dotenv, encoding="utf-8")
+    return home
+
+
+@pytest.mark.parametrize("way, named", [
+    ("nothing", None),
+    ("dotenv", "`docker`"), ("launch_env", "`ssh`"), ("config_backend", "`modal`"), ("config_env_type", "`daytona`"),
+    ("managed", "`docker`"), ("unreadable", "cannot be read")])
+def test_each_way_a_bound_terminal_policy_gets_its_backend_is_refused(tmp_path, monkeypatch, way, named):
+    """9ac40c68f9a5: a gateway that serves several profiles binds each turn's terminal policy
+    (``build_profile_terminal_scope``): the code default, the profile's `.env`, the launch environment, the profile's
+    config (`backend`, else `env_type`), then the managed config. A policy that cannot be read is no local shell."""
+    from terminal_backends import terminal_scope
+    from hermes_cli import managed_scope
+    monkeypatch.setenv("TERMINAL_ENV", "local")     # a bound policy never reads the process's
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(tmp_path / "managed"))
+    (tmp_path / "managed").mkdir()
+    if way == "managed":
+        (tmp_path / "managed" / "config.yaml").write_text("terminal:\n  backend: docker\n", encoding="utf-8")
+    managed_scope.invalidate_managed_cache()
+    home = scoped_profile(
+        tmp_path, dotenv="TERMINAL_ENV=docker\n" if way == "dotenv" else "",
+        config_yaml={"config_backend": "terminal:\n  backend: modal\n", "config_env_type": "terminal:\n  env_type: daytona\n",
+                     "unreadable": "terminal: [unclosed\n"}.get(way, ""))
+    policy = terminal_scope.prepare_profile_terminal_scope(
+        home, env_overlay={"TERMINAL_ENV": "ssh"} if way == "launch_env" else None)
+    token = terminal_scope.set_terminal_scope(policy)
+    placed = Placed({"final_response": "ok"})
+    try:
+        _key, result = off_host(tmp_path, monkeypatch, placed)
+    finally:
+        terminal_scope.reset_terminal_scope(token)
+        managed_scope.invalidate_managed_cache()
+    if named is None:
+        assert len(placed.asked) == 1 and result["final_response"] == "ok"
+    else:
+        assert placed.asked == [] and named in result["final_response"] and "`/host clear`" in result["final_response"]
+
+
+def test_a_pin_set_after_the_gateway_looked_does_not_place_the_turn_unchecked(tmp_path, monkeypatch):
+    """b363e8b41d78: the gateway checked the profile against its own reading of the pin and the stub read the pin
+    again; a pin set between the two placed a turn that no check had seen."""
+    import gateway.run
+    monkeypatch.setattr(gateway.run, "_load_gateway_config", lambda: {"placement": {"sessions": "fabric"}})
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    async def run():
+        store = SessionStore(config=GatewayConfig(), sessions_dir=tmp_path)
+        store._db = None
+        key = store.get_or_create_session(ALICE).session_key
+        hosts = holder(tmp_path)
+        real = host_pin.resolve
+
+        def resolve(*found):
+            answer = real(*found)
+            host_pin.set_session_pin(store, key, "host-a")      # `/host host-a` lands right after the gateway looked
+            return answer
+        monkeypatch.setattr(host_pin, "resolve", resolve)
+        monkeypatch.setattr(host_pin, "place", lambda *_a, **_k: pytest.fail("the turn was placed"))
+        return await fabric_turn.run_off_host(
+            Runner(store, hosts), history=[], event_message_id=None, scheduled_heartbeat=False, message="hello",
+            source=ALICE, session_id=SID, session_key=key, run_generation=1, context_prompt="")
+    assert asyncio.run(run()) is None
+
+
+def test_a_refusal_by_the_provider_on_the_pool_computer_is_a_refusal_here_too(tmp_path, monkeypatch):
+    """9a3c55174287: the gateway's own record of the turn is written by what the result says; without the reason
+    the refused message became an active row here, replayed to the model after `/host clear`."""
+    placed = Placed({"final_response": "I can't help with that.", "failed": True, "completed": False,
+                     "failure_reason": "content_policy_blocked"})
+    _key, result = off_host(tmp_path, monkeypatch, placed)
+    assert result["failure_reason"] == "content_policy_blocked" and result["agent_persisted"] is False
+    assert "failure_reason" not in off_host(tmp_path, monkeypatch, Placed({"final_response": "ok"}))[1]
 
 
 class NotPlaced:
@@ -820,4 +927,26 @@ def test_a_turn_the_provider_refused_is_taken_out_of_what_the_next_turn_sends(tm
     here.turn({"session_id": SID, "grant": grant("host-a", 1), "turn": "t1", "message": "the refused message"})
     asked = dict(here.link.asked)
     assert asked["frame"]["action"]["content"] == "I can't help with that." and asked["done"]["result"]["failed"] is True
+    assert [row["content"] for row in here._history(SID)] == ["u1", "a1"]
+    assert asked["done"]["result"]["failure_reason"] == "content_policy_blocked"     # 9a3c55174287
+
+
+@pytest.mark.parametrize("boundary", [None, 10 ** 9])
+def test_a_refused_turn_whose_row_was_never_written_takes_no_earlier_turn_out(tmp_path, monkeypatch, boundary):
+    """6cb9a31469d7, 8c7099803ad2: the turn's first write can fail and the model is still asked. With no row of
+    the refused turn the newest user turn is an earlier, answered one, and it was rewound."""
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+    here = process(tmp_path)
+    store = home_store(here)
+    seed_session(store, SID, "cli")
+    seed_messages(store, SID, {"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"})
+
+    class Refused:
+        def run_conversation(self, user_message, conversation_history):
+            return {"final_response": "I can't help with that.", "failed": True, "completed": False,
+                    "failure_reason": "content_policy_blocked", "refused_turn_boundary_row_id": boundary}
+    monkeypatch.setattr(session_host, "arrive", lambda *_a, **_k: False)
+    monkeypatch.setattr(here, "_agent", lambda *_a: Refused())
+    here.link.request = lambda op, **fields: here.link.asked.append((op, fields)) or {"success": True, "held": {SID: ""}}
+    here.turn({"session_id": SID, "grant": grant("host-a", 1), "turn": "t1", "message": "the refused message"})
     assert [row["content"] for row in here._history(SID)] == ["u1", "a1"]

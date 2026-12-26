@@ -354,11 +354,23 @@ class SessionHost:
     def _retain_refused(self, session_id: str, boundary_row_id: Optional[int]) -> None:
         """The provider refused the turn. The agent wrote its user row before that, and the owner of the transcript
         takes the turn out of what the model is sent (kept for display), as the gateway does for a turn it runs: a
-        filter judges the whole thread, so every later turn here would be refused with it."""
+        filter judges the whole thread, so every later turn here would be refused with it.
+
+        Only the row the agent names, and only while the model is still sent it: the turn's first write can fail
+        and the model is asked all the same, and the store takes the newest user turn for a row it is not given or
+        cannot find, which is then an earlier, answered one."""
         from agent.turn_failure_copy import CONTENT_REFUSED_NOTICE
+        from persistence.conversation.messages import ConversationRequest
         from persistence_assembly import open_persistence, profile_scope
         try:
-            open_persistence(profile_scope(home=self.home)).messages.retain_refused_turn_for_display(
+            messages = open_persistence(profile_scope(home=self.home)).messages
+            sent = {row.row_id for row in messages.read_conversation(
+                session_id, ConversationRequest(include_row_ids=True)) if row.role == "user"}
+            if boundary_row_id is None or boundary_row_id not in sent:
+                logger.warning("fabric session %s: the refused turn has no row here (%r); nothing is taken out",
+                               session_id, boundary_row_id)
+                return
+            messages.retain_refused_turn_for_display(
                 session_id, notice=CONTENT_REFUSED_NOTICE, boundary_row_id=boundary_row_id)
         except Exception:   # health: allow BLE001 -- the refusal's text still goes to the user
             logger.warning("fabric session %s: the refused turn stays in the transcript", session_id, exc_info=True)
@@ -396,7 +408,8 @@ class SessionHost:
                 self.fence.agents.pop(session_id, None)
             if ran.get("failure_reason") == "content_policy_blocked":
                 self._retain_refused(session_id, ran.get("refused_turn_boundary_row_id"))
-            result = {name: ran.get(name) for name in ("api_calls", "completed", "interrupted", "failed", "error")}
+            result = {name: ran.get(name) for name in ("api_calls", "completed", "interrupted", "failed", "error",
+                                                       "failure_reason")}
             result.update(pulled=pulled, stopped=self.fence.stopped.pop(session_id, None))
             reply = ran.get("final_response") or ""
             if reply and not ran.get("interrupted") and self.lease.may_work(session_id):

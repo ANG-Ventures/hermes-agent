@@ -41,6 +41,25 @@ def _has_model_choice(runner: Any, session_key: str, source: Any) -> bool:
     return runner._persisted_session_route_identity(session_key).state != "absent"
 
 
+def _terminal_backend(config: Any) -> str:
+    """The backend this profile's shell runs on in the gateway: ``local``, or the first other answer of the two the
+    terminal tool can get. The config's own ``terminal.backend`` (``env_type`` in an old config) comes first, since
+    a gateway that never bound a policy may not have carried it into its environment; then the ``TERMINAL_ENV`` the
+    tool reads: the bound policy of a gateway that serves several profiles (the profile's `.env`, the launch
+    environment, its config, the managed config), else the process's. A policy that cannot be read is not local."""
+    from terminal_backends.terminal_scope import TerminalPolicyUnavailable, terminal_env
+    from hermes_cli.terminal_env import normalize_terminal_mapping
+    try:
+        named = [terminal_env("TERMINAL_ENV", "local")]
+    except TerminalPolicyUnavailable:
+        return "one that cannot be read"
+    terminal = normalize_terminal_mapping(config.get("terminal"))
+    if terminal.get("backend") is not None:
+        named.insert(0, terminal["backend"])
+    backends = [str(name).strip().lower() for name in named]
+    return next((backend for backend in backends if backend != "local"), "local")
+
+
 def _refusal(config: Any) -> str:
     """Why no chat of this profile can run on a pool computer, or "". The session process runs the profile's shell
     as the pool login on the local terminal, behind the pool host's gate and no other hook
@@ -49,10 +68,12 @@ def _refusal(config: Any) -> str:
     if not is_truthy_value((config.get("compression") or {}).get("in_place"), default=True):
         return ("This profile has `compression.in_place: false`: a compaction would give the chat a new session id, "
                 "which the lease on the pool computer does not cover. Nothing ran. `/host clear` runs the chat here.")
-    backend = str((config.get("terminal") or {}).get("backend") or "local").strip().lower()
+    backend = _terminal_backend(config)
     if backend != "local":
-        return (f"This profile has `terminal.backend: {backend}`, and a chat on a pool computer runs its commands "
-                "there as the pool's login, outside that sandbox. Nothing ran. `/host clear` runs the chat here.")
+        named = f"`{backend}`" if backend != "one that cannot be read" else backend
+        return (f"This profile's terminal backend is {named}, not `local`, and a chat on a pool computer runs its "
+                "commands there as the pool's login, outside that sandbox. Nothing ran. `/host clear` runs the chat "
+                "here.")
     if config.get("hooks"):
         return ("This profile has `hooks` of its own, and a chat on a pool computer runs behind the pool computer's "
                 "gate only. Nothing ran. `/host clear` runs the chat here.")
@@ -91,7 +112,8 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             session_id=session_id, message=message,
             context_prompt=ephemeral_prompt_for_turn(runner, source, context_prompt, channel_prompt) if pinned else "",
             platform=platform_value(getattr(source.platform, "value", source.platform)), chat=chat,
-            token=get_secret_str(TOKEN_NAME), cancelled=lambda: not still_current(), has_history=has_history)
+            token=get_secret_str(TOKEN_NAME), cancelled=lambda: not still_current(), has_history=has_history,
+            pin=pinned or "")     # the pin the checks above saw: one set since then waits for the next turn
     except (host_pin.PinnedHostUnavailable, HostUnavailable) as unavailable:
         return runner._proxy_error_result(str(unavailable))
     except host_pin.PinWaitCancelled:
@@ -119,12 +141,13 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
         reply = (f"({result['left_silent']} did not answer when this chat left it: its last messages may be missing "
                  f"from what {result['host']} read.)\n\n" + reply)
     # The conversation's rows are on the host and in the central copy; these two are this gateway's own record. What
-    # the far agent said of the turn (failed, not completed) stays with it: a failure's text is not a normal answer.
+    # the far agent said of the turn (failed, not completed) stays with it: a failure's text is not a normal answer,
+    # and a turn the provider refused is not written here as a message the model is sent again.
     return {"final_response": reply, "messages": [{"role": "user", "content": message},
                                                   {"role": "assistant", "content": reply}],
             "api_calls": result.get("api_calls") or 0, "tools": [], "history_offset": 0, "agent_persisted": False,
             "session_id": session_id, "response_previewed": False, "interrupted": bool(result.get("interrupted")),
-            **{name: result[name] for name in ("failed", "completed", "error") if result.get(name) is not None}}
+            **{name: result[name] for name in ("failed", "completed", "error", "failure_reason") if result.get(name) is not None}}
 
 
 async def run_off_host(runner: Any, *, history: list, event_message_id: Optional[str], scheduled_heartbeat: bool,

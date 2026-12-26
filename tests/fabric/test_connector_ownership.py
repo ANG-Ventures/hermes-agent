@@ -289,6 +289,25 @@ async def test_a_computer_the_holder_has_not_heard_for_45_s_no_longer_keeps_its_
     assert a.inbound == []
 
 
+@pytest.mark.asyncio
+async def test_a_computer_that_lost_its_chat_to_another_cannot_speak_until_it_holds_a_chat_again(rig, dial):
+    """cbbc07cf5ac3: the silent computer's session kept its host and epoch, so a late frame of it still went out
+    into the chat the other computer now holds."""
+    a, b = await dial(A), await dial(B)
+    assert await a.hold(rig.grant("s1", A, 1)) == {"s1": ""}
+    assert (await a.say("s1", 1, row="before"))["success"]
+    rig.clock += 45
+    assert await b.hold(rig.grant("s2", B, 1)) == {"s2": ""}
+    late = await a.say("s1", 1, row="late")
+    assert not late["success"] and late["code"] == "fenced" and len(rig.sent) == 1
+    assert await a.hold(rig.grant("s1", A, 1), chat=None) == {"s1": ""}    # a hold that names no chat gives none back
+    assert not (await a.say("s1", 1, row="late"))["success"]
+    assert (await b.say("s2", 1))["success"]
+    rig.clock += 45                                                         # B goes silent in turn: A takes it back
+    assert await a.hold(rig.grant("s1", A, 1)) == {"s1": ""}
+    assert (await a.say("s1", 1, row="again"))["success"]
+
+
 # ---- the buffer and its acknowledgements ----------------------------------------------------------------------------
 
 @pytest.mark.asyncio
