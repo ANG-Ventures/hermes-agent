@@ -35,7 +35,7 @@ READINESS_RETRY = 60.0          # least time between two asks: a failed one, or 
 READINESS_TIMEOUT = 180.0       # one ask of every host; 11 s for 17 hosts on 2026-12-26
 BOOKED = "loop_host_booked"         # on the run, written right before its stub starts
 MAX_STUBS_DEFAULT = 40
-_LOOP_LINE = re.compile(r"^loop: (host|studio)[ \t]*$", re.MULTILINE)
+_LOOP_LINE = re.compile(r"^loop: (host|studio)[ \t\r]*$", re.MULTILINE)
 _GREEN = re.compile(r"^Green in every column: (.*) \(\d+ of \d+\)$", re.MULTILINE)
 _GENERATION = re.compile(r"^Generation looked for: (\S+)$", re.MULTILINE)
 _DOOR = re.compile(r"^Relay door asked: (\d+)\b", re.MULTILINE)
@@ -101,7 +101,8 @@ def _ask_readiness(script: Path, path: Path, generation: str) -> None:
     from utils import atomic_write_text
     try:
         done = subprocess.run([sys.executable, str(script), "--generation", generation], stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=READINESS_TIMEOUT, check=True)
+                              capture_output=True, text=True, encoding="utf-8", timeout=READINESS_TIMEOUT,
+                              check=True)
         if not _GREEN.search(done.stdout):
             raise ValueError("no table in its output")
         atomic_write_text(path, done.stdout)
