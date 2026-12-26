@@ -49,6 +49,27 @@ def _id(step: dict) -> str:
 
 # --- P1: deferred send ----------------------------------------------------------------------------------------------
 
+def test_a_refused_verbs_last_line_is_its_refusal_not_the_deferred_receipt(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    """t_329ebc48: `kanban admit <blocked card> 2>&1 | tail -1` printed `linear: pending (deferred)`: another writer had
+    moved the board during the verb, so the receipt followed the refusal. The refused verb wrote nothing."""
+    from hermes_cli import kanban as kc
+    fake = FakeLinear()
+    _linear_home(tmp_path, monkeypatch, fake, send="deferred")
+    card = _id(cli("create", eg.synthetic_text(1, 3), "--assignee", "lane-a", "--json"))
+
+    def verb(rc):
+        def run(args):   # another process's write lands while this verb runs
+            with contextlib.closing(kb.connect()) as conn:
+                kb.add_comment(conn, card, "someone", f"note {rc}")
+            print("the verb's own line")
+            return rc
+        monkeypatch.setitem(kc._HANDLERS, "admit", run)
+        return cli("admit", card, "--host", "studio", "--reason", "r")
+    refused, ok = verb(1), verb(0)
+    assert refused["exit"] == 1 and refused["stdout"].splitlines()[-1] == "the verb's own line", refused
+    assert ok["exit"] == 0 and ok["stdout"].splitlines()[-1] == DEFERRED_LINE, ok   # a write still says so
+
 def test_p1_fifty_deferred_verbs_make_no_requests_then_sync_in_two_batches(
         tmp_path, monkeypatch, all_assignees_spawnable):
     fake = FakeLinear()
