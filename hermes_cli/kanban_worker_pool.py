@@ -2466,6 +2466,7 @@ class SpilloverPlan:
     _rids: Dict[str, List[Optional[str]]] = field(default_factory=dict)
     # Dry-run takes per host: never in the ledger, so choose() adds them.
     _simulated: Dict[str, int] = field(default_factory=dict)
+    _drops_logged: set[str] = field(default_factory=set)
     # Dry-run takes per host under the ONE rule: each take's OWN lease (its estimate and class), newest last, so a
     # later verdict replays what was granted, never the current job's footprint times k (Prism fd6bd8070eee).
     _sim_leases: Dict[str, List[Any]] = field(default_factory=dict)
@@ -2691,39 +2692,20 @@ class SpilloverPlan:
                 return None
         else:
             allowed = set(self.hosts)
-        # t_62763de9: a host whose last spawn could not reach it is skipped for the backoff, so an
-        # unpinned card falls through to the next host instead of failing there again.
+        # t_62763de9: a host whose last spawn could not reach it is skipped for the backoff.
         holds = {n: h for n in allowed if n in self.hosts for h in [structural_hold(self, n)] if h}
-        faulted = {n: w for n, (kind, w) in holds.items() if kind == "fault"}
-        if faulted:
-            allowed = allowed - set(faulted)
-            if not allowed:
-                self.refusal = f"{_reasons.POOL_UNAVAILABLE} (" + "; ".join(
-                    f"{n}: spawn unreachable, backoff: {w}" for n, w in sorted(faulted.items())) + ")"
-                return None
-        # t_c2702888: a host the kanban door holds (its kanban@<host> pair token is bad) is skipped BEFORE selection
-        # on every path (legacy, no-signal, unified), so the next host takes the card instead of a refund loop.
-        door_held = {n: w for n, (kind, w) in holds.items() if kind == "door"}
-        if door_held:
-            allowed = allowed - set(door_held)
-            if not allowed:
-                self.refusal = f"{_reasons.POOL_UNAVAILABLE} (" + "; ".join(
-                    f"{n}: {w}" for n, w in sorted(door_held.items())) + ")"
-                return None
-        excluded = self.excluded(n for n in sorted(allowed) if n in self.hosts)   # FAB-X1: skipped before the pick
-        if excluded:
-            allowed = allowed - set(excluded)
-            if not allowed:
-                self.refusal = f"{_reasons.POOL_UNAVAILABLE} (" + "; ".join(excluded.values()) + ")"
-                return None
-        unhostable = {n: w for n in allowed if n in self.hosts
-                      for w in [self.board_refusal(n, board)] if w is not None}
-        if unhostable:
-            allowed = allowed - set(unhostable)
-            if not allowed:
-                self.refusal = "board_unhostable (" + "; ".join(
-                    f"{n}: {board} {w}" for n, w in sorted(unhostable.items())) + ")"
-                return None
+        allowed = self._leave_out(allowed, {n: f"{n}: spawn unreachable, backoff: {w}" for n, (kind, w)
+                                            in sorted(holds.items()) if kind == "fault"}, job_id)
+        # t_c2702888: a host whose kanban@<host> pair token is bad is skipped too, never picked and refunded.
+        allowed = allowed and self._leave_out(allowed, {n: f"{n}: {w}" for n, (kind, w)
+                                                        in sorted(holds.items()) if kind == "door"}, job_id)
+        allowed = allowed and self._leave_out(   # FAB-X1: skipped before the pick
+            allowed, self.excluded(n for n in sorted(allowed) if n in self.hosts), job_id)
+        allowed = allowed and self._leave_out(allowed, {
+            n: f"{n}: {board} {w}" for n in sorted(allowed) if n in self.hosts
+            for w in [self.board_refusal(n, board)] if w is not None}, job_id, code=_reasons.BOARD_UNHOSTABLE)
+        if self.refusal is not None:
+            return None
         if self.signal is not None and self.signal.placement_table is not None:
             from hermes_cli import kanban_headroom as _kh
             names = [n for n, h in self.hosts.items() if n in allowed and assignee in h.profiles]
@@ -2731,9 +2713,8 @@ class SpilloverPlan:
                 self.refusal = "pool_full"
                 return None
             names, held = _kh.unified_filter(self, names, job)
-            if not names:
-                self.refusal = f"{_reasons.UNIFIED_ADMISSION} (" + "; ".join(
-                    f"{n}: {w}" for n, w in sorted(held.items())) + ")"
+            if not self._leave_out({*names, *held}, {n: f"{n}: {w}" for n, w in sorted(held.items())}, job_id,
+                                   code=_reasons.UNIFIED_ADMISSION):
                 return None
             mode = _kh.plan_allocd_mode(self)
             if mode == _kh.ALLOCD_ON:
@@ -2764,6 +2745,24 @@ class SpilloverPlan:
                 return host
         self.refusal = "pool_full"
         return None
+
+    def _leave_out(self, allowed: set[str], dropped: Mapping[str, str], job_id: Optional[str],
+                   code: str = _reasons.POOL_UNAVAILABLE) -> set[str]:
+        """``allowed`` without the ``dropped`` hosts (``{host: line}``); none left = the refusal is set."""
+        left = allowed - set(dropped)
+        if left:
+            self._note_dropped(dropped.values(), job_id)
+        elif dropped:
+            self.refusal = f"{code} (" + "; ".join(dropped.values()) + ")"
+        return left
+
+    def _note_dropped(self, lines: Iterable[str], job_id: Optional[str]) -> None:
+        """Log the hosts a take left out while others remain: a refusal names only the hosts it asked
+        (t_3e5a3881). Once per plan (one tick) per line, for the first card it held for."""
+        why = "; ".join(lines)[:_reasons.HOST_REASONS_MAX]
+        if why and not self.dry_run and why not in self._drops_logged:
+            self._drops_logged.add(why)
+            _log.info("kanban pool: %s: hosts not asked: %s", job_id or "take", why)
 
     def _take_scored(self, names: List[str], job: Any, job_id: Optional[str]) -> Optional[PoolHost]:
         """The in-process scorer take (kanban.placement.allocd off / shadow): one
@@ -2808,6 +2807,7 @@ class SpilloverPlan:
         if not cands:
             self.refusal = "pool_full"
             return None
+        self._note_dropped([f"{n}: no pool slot" for n in names if n not in cands], job_id)
         try:
             r = _kh.allocd_admit(self, cands, job, job_id)
         except Exception as exc:  # alloc_client.Refused, or the fallback's PlacementError: fail closed
@@ -2815,7 +2815,7 @@ class SpilloverPlan:
             return None
         self.last_decision = r
         if not r.host or not r.reservation_id:
-            self.refusal = f"pool_unavailable (allocd: {r.reason or 'refused'})"
+            self.refusal = f"pool_unavailable ({_reasons.allocd_refusal(r.reason, r.detail)})"
             return None
         key = _kh.pool_key(self.signal.placement_table, cands, r.host)
         if key is None:

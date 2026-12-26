@@ -411,9 +411,11 @@ class DispatchResult:
     lock_holder: dict = field(default_factory=dict)
     """Best-effort pid, age_seconds and acquire_site snapshot on a skipped tick.
     Empty for legacy holders or racing/failed stamp reads; not a liveness probe."""
+    lock_waited_s: float = 0.0
+    """Seconds this tick waited for the board's dispatch lock (t_3e5a3881)."""
     skipped_locked: bool = False
-    """True when this tick was skipped because another process already held
-    the board's dispatch lock (issue #35240). A losing dispatcher does no
+    """True when this tick was skipped because another process still held the board's dispatch lock
+    when its wait ended (#35240), or a pause came during it (``spawn_paused``). A losing dispatcher does no
     DB writes this tick — the lock holder is making progress on the same
     board. This is the steady-state signal that a single-writer guard is
     actively preventing two dispatchers from racing on ``kanban.db``."""
@@ -4190,21 +4192,18 @@ def _dispatch_once_steps(
     entry: str = "gateway",
     defer_pool_clone: bool = False,
     defer_maintenance: bool = False,
+    lock_wait_s: float = 0.0,
+    may_dispatch: Optional[Callable[[], bool]] = None,
 ) -> DispatchResult:
-    """Run one dispatcher tick under the board's single-writer lock.
+    """Run one dispatcher tick under the board's single-writer lock (#35240).
 
-    Thin wrapper around :func:`_dispatch_once_locked`. It acquires a
-    non-blocking, board-scoped dispatch lock (issue #35240) so that two
-    dispatchers pointed at the same ``kanban.db`` — e.g. the service-
-    managed gateway and a shell-spawned orphan that escaped the service
-    cgroup — can never run a reclaim/spawn/write tick concurrently and
-    race on WAL frames. The losing dispatcher returns an empty
-    ``DispatchResult`` with ``skipped_locked=True`` and does no DB writes;
-    the holder is already making progress on the same board.
-
-    The lock is keyed off the board's resolved DB path, so unrelated
-    boards tick in parallel. See :func:`_dispatch_tick_lock` for the
-    cross-process / cross-platform mechanics.
+    Two dispatchers on one ``kanban.db`` (the managed gateway and an orphan
+    that escaped its cgroup) must never race on WAL frames. A tick that has
+    not got the lock after ``lock_wait_s`` (0 = one try; the dispatcher loops
+    pass ``kanban_dispatch_turn.TICK_LOCK_WAIT_S``) returns an empty
+    ``DispatchResult`` with ``skipped_locked=True`` and does no DB writes.
+    The lock is per board DB path: unrelated boards never wait for each other.
+    ``may_dispatch``: the caller's pause gate (``kanban_dispatch_turn.tick_lock``).
     """
     from hermes_cli import kanban_tick_steps as _kts
     _prefetch_t0 = time.monotonic()
@@ -4259,13 +4258,10 @@ def _dispatch_once_steps(
         )
         _kb._fire_dispatch_tick_hook(result, board=board, dry_run=dry_run)
         return result
-    with _kbc._dispatch_tick_lock(db_path) as held:
+    with tick_lock(db_path, lock_wait_s, may_dispatch) as lock:
         _kts.add("lock", (time.monotonic() - _lock_t0) * 1000.0)
-        if not held:
-            result = DispatchResult(
-                skipped_locked=True, lock_holder=_kb._read_dispatch_lock_holder(db_path),
-            )
-            _kb._log.warning("%s (board=%s)", _kb.format_dispatch_lock_skip(result.lock_holder), db_path)
+        if not lock.held:
+            result = skipped_tick(lock, db_path)
         else:
             window = _kbc.TickLockWindow(db_path, enabled=narrow_lock_enabled())
             window.phases["pr_gate_prefetch.unlocked"] = _prefetch_s   # before the lock was taken
@@ -4304,10 +4300,11 @@ def _dispatch_once_steps(
             for _phase, _s in window.phases.items():
                 if _phase != "pr_gate_prefetch.unlocked":   # booked above as pr_gate_prefetch + after_merge_release
                     _kts.add(_phase, _s * 1000.0)
+    result.lock_waited_s = round(lock.waited_s, 3)
     # Outside the dispatch lock: stop resources (VM/container/unit) whose card finished
     # (t_2df204e5). Only the tick that held the lock sweeps; release_finished claims each resource in a
     # write txn before stopping it, so an overlapping sweep never stops the same one twice.
-    if held and not dry_run:
+    if lock.held and not dry_run:
         with _kts.step("release_resources"):
             _release_finished_resources(conn, board)
         # t_3c3b1975: close the held:<card> page of every hold that has ended. Here, not at the tick's tail, so a
@@ -6796,8 +6793,11 @@ def admit_once(
     db_path = _kb.kanban_db_path(board=board)
     deadline = time.monotonic() + lock_wait_s
     while True:
-        with _kbc._dispatch_tick_lock(db_path) as held:
-            if held:
+        # A waiting tick has the next gap (t_3e5a3881); the turn is bounded, so this never starves admit.
+        with (contextlib.nullcontext(False) if tick_is_waiting(db_path)
+              else _kbc._dispatch_tick_lock(db_path, who=f"admit {task_id}")) as held:
+            # Asked again under the lock: a tick may have taken its turn since the first look.
+            if held and not tick_is_waiting(db_path):
                 window = _kbc.TickLockWindow(db_path, enabled=narrow_lock_enabled())
                 result = _dispatch_once_locked(
                     conn, spawn_fn=spawn_fn, board=board, max_spawn=max_spawn,
@@ -10643,8 +10643,6 @@ def run_daemon(
     dispatcher uses; ``hermes kanban daemon`` builds it from
     ``kanban.dispatch_load_gate``. ``None`` = ungated (test hook default).
     """
-    import threading
-
     if stop_event is None:
         stop_event = threading.Event()
 
@@ -10702,7 +10700,8 @@ def run_daemon(
                             _rconn, note=f"kanban daemon load gate {load_gate.state}",
                         )
             with contextlib.closing(_kbc.connect()) as conn:
-                res = dispatch_once(conn, failure_limit=failure_limit, **caps, **gate_kwargs)
+                res = dispatch_once(conn, lock_wait_s=TICK_LOCK_WAIT_S,
+                                    failure_limit=failure_limit, **caps, **gate_kwargs)
             if gate_ticks is not None:
                 # Placement 1b: publish kanban's reservations (no-op when
                 # kanban.placement.read_signal is false).
@@ -10728,6 +10727,7 @@ from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_default_assignee as _kbda
 from hermes_cli import kanban_db_workspace as _kbw
 from hermes_cli import kanban_delegations_board as _kdb
+from hermes_cli.kanban_dispatch_turn import TICK_LOCK_WAIT_S, skipped_tick, tick_is_waiting, tick_lock
 # Sibling import is last too: ``kanban_db_respawn_guard`` defers its own
 # ``_kb`` import, so this binds even while ``kanban_db`` is mid-import, and it
 # keeps ``kanban_db_dispatch.check_respawn_guard`` patchable for tests. The window
