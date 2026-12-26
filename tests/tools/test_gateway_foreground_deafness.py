@@ -123,8 +123,9 @@ _CI_SLEEP = 'sleep 240; gh api "repos/ANG-Ventures/hermes-home/actions/runs/123/
 def worker(monkeypatch, cli_turn, tmp_path):
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_12345678")
     monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)
-    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda **kw: tmp_path)
-    return tmp_path / "worker-ci-wait.off"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".hermes").mkdir()
+    return tmp_path / ".hermes" / "worker-ci-wait.off"
 
 
 @pytest.mark.parametrize("command", [
@@ -159,7 +160,11 @@ def test_worker_other_commands(worker, command):
     env.execute.assert_called_once()
 
 
-def test_worker_ci_wait_switch_is_live(worker, monkeypatch):
+@pytest.mark.parametrize("root", [".hermes", ".hermes-worker/runs/t_123"])
+def test_worker_ci_wait_switch_is_live(worker, monkeypatch, tmp_path, root):
+    profile = tmp_path / root / "profiles" / "daedalus"
+    profile.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(profile))
     worker.touch()
     _, env = _run_terminal(command=_CI_SLEEP)
     env.execute.assert_called_once()

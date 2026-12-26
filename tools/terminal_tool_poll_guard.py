@@ -444,14 +444,15 @@ def _worker_ci_wait(command: str) -> bool:
 def _worker_ci_wait_guidance(command: str) -> str | None:
     """Disable immediately with `touch ~/.hermes/worker-ci-wait.off` on the worker host.
 
-    The shared Hermes root covers all profiles; remove the marker to re-enable.
+    Use the account home: pool workers get a disposable HERMES_HOME per run.
     """
+    from pathlib import Path
+
     from agent.delegation_context import owns_kanban_worker_authority
-    from hermes_constants import get_default_hermes_root
 
     if not owns_kanban_worker_authority() or not _worker_ci_wait(command):
         return None
-    if (get_default_hermes_root() / "worker-ci-wait.off").exists():
+    if (Path.home() / ".hermes" / "worker-ci-wait.off").exists():
         return None
     return ("Refused: Kanban worker waiting on CI; push, post the run id in your handback, "
             "hand back; the pipeline lands it on green CI")
