@@ -297,11 +297,13 @@ export const frRedesign: RedesignOverlay = {
           'Si l’onglet de connexion s’est arrêté sur une adresse qui ne charge pas (ce navigateur n’est pas sur la machine qui exécute Hermes), collez cette adresse ici.'
       },
       webAccess: {
-        pendingOn: "Enregistré. Hermes servira l'application web après son redémarrage.",
-        pendingOff: "Désactivé, mais Hermes continue de servir l'application web jusqu'à son redémarrage.",
+        notRunningDetail: 'Démarrez-le pour ouvrir Hermes depuis un autre appareil. Cela redémarre Hermes.',
+        pendingOn: "Enregistré. Hermes servira l'application web une fois inactif et redémarré.",
+        pendingOff:
+          "Désactivé, mais Hermes continue de servir l'application web jusqu'à ce qu'il soit inactif et redémarre.",
         unavailableDetail: reason => `Hermes n'a pas pu servir l'application web : ${reason}`,
         restartBusy:
-          'Enregistré. Une discussion est en cours, Hermes n’a donc pas redémarré. Choisissez « Redémarrer Hermes » une fois qu’elle est terminée.',
+          'Enregistré. Une discussion est en cours, la modification attend donc que Hermes soit inactif. Choisissez « Redémarrer Hermes » une fois la discussion terminée.',
         restartFailed:
           "Enregistré, mais Hermes n'a pas pu redémarrer. Choisissez « Redémarrer Hermes » pour réessayer.",
         restartFailedBecause: reason => `Hermes n'a pas pu redémarrer : ${reason}`,
@@ -310,6 +312,8 @@ export const frRedesign: RedesignOverlay = {
         startStages: {
           restarting: "Redémarrage de Hermes pour servir l'application web."
         },
+        start: 'Démarrer et redémarrer Hermes',
+        stop: 'Arrêter et redémarrer Hermes',
         restartGateway: 'Redémarrer Hermes'
       },
       title: 'Connexion à une machine',

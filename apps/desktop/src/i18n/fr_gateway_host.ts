@@ -26,17 +26,18 @@ export const frGatewayHost: GatewayHostTranslations = {
     stopping: 'Arrêt en cours',
     restartNeeded: 'Redémarrage requis',
     unavailable: 'Indisponible',
-    notRunningDetail: 'Démarrez-le pour ouvrir Hermes depuis un autre appareil.',
+    notRunningDetail: 'Démarrez-le pour ouvrir Hermes depuis un autre appareil. Cela redémarre la passerelle.',
     needsNous: "Connectez-vous d'abord à votre compte Nous dans Fournisseurs.",
     runningLan: 'Ouvrez cette adresse sur un appareil du même réseau.',
     runningPublic: 'Servi via votre URL.',
     runningLocal:
       "Seul cet ordinateur peut ouvrir l'application web. Arrêtez-la, puis relancez-la pour l'ouvrir depuis d'autres appareils.",
-    pendingOn: "Enregistré. La passerelle servira l'application web après son redémarrage.",
-    pendingOff: "Désactivé, mais la passerelle continue de servir l'application web jusqu'à son redémarrage.",
+    pendingOn: "Enregistré. La passerelle servira l'application web une fois inactive et redémarrée.",
+    pendingOff:
+      "Désactivé, mais la passerelle continue de servir l'application web jusqu'à ce qu'elle soit inactive et redémarre.",
     unavailableDetail: reason => `La passerelle n'a pas pu servir l'application web : ${reason}`,
     restartBusy:
-      "Enregistré. Une conversation est en cours, la passerelle n'a donc pas redémarré. Choisissez « Redémarrer la passerelle » une fois qu'elle est terminée.",
+      'Enregistré. Une conversation est en cours, la modification attend donc que la passerelle soit inactive. Choisissez « Redémarrer la passerelle » une fois la conversation terminée.',
     restartFailed: "Enregistré, mais la passerelle n'a pas pu redémarrer. Choisissez « Redémarrer la passerelle » pour réessayer.",
     restartFailedBecause: reason => `La passerelle n'a pas pu redémarrer : ${reason}`,
     startTimedOut: "La passerelle n'a pas servi l'application web en 90 secondes.",
@@ -48,8 +49,8 @@ export const frGatewayHost: GatewayHostTranslations = {
       restarting: "Redémarrage de la passerelle pour servir l'application web."
     },
     startElapsed: time => `Temps écoulé : ${time}`,
-    start: 'Démarrer',
-    stop: 'Arrêter',
+    start: 'Démarrer et redémarrer la passerelle',
+    stop: 'Arrêter et redémarrer la passerelle',
     restartGateway: 'Redémarrer la passerelle',
     modeLan: 'Ce réseau',
     modeLanDetail: url =>
