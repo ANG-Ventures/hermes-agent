@@ -83,6 +83,9 @@ class FakeLinear:
         self.org = ORG
         self.comment_page = 100
         self.issue_queries = []
+        self.moves: dict = {}   # issue id -> its state changes as Linear's history rows (t_4ddd96ba), oldest first
+        self.team_settings: dict = {}   # auto-archive and auto-close, as the drift check reads them
+        self.late_moves = 0     # how many StatusMoves reads do not show the newest one yet
         self.issue_comments, self.comment_rate = ISSUE_COMMENTS, COMMENT_RATE   # None: that limit is not modelled
         # What a refusal by one of the two does to its batch. True, as read live: nothing of it lands and only the first
         # refused alias is named. False: an error on that alias alone, the others apply.
@@ -193,6 +196,23 @@ class FakeLinear:
     def _undo_comment(self, comment) -> None:
         """A subclass that keeps its own list of comments forgets ``comment`` (None: it never landed)."""
 
+    def _StatusMoves(self, v):
+        nodes = []
+        for iid in v["issues"]:
+            if iid not in self.issues:
+                continue
+            node, rows = self._node(self.issues[iid]), self.moves.get(iid, [])
+            node["state"]["id"] = self.issues[iid]["state"]
+            node["history"] = {"nodes": list(reversed(rows[:-1] if self.late_moves else rows))[:10]}
+            nodes.append(node)
+        self.late_moves = max(0, self.late_moves - 1)
+        return {"issues": {"nodes": nodes[:v["n"]]}}, None
+
+    def _moved(self, iid: str, state: str, actor, bot=None) -> None:
+        rows = self.moves.setdefault(iid, [])
+        rows.append({"id": f"move-{iid}-{len(rows)}", "createdAt": self._now(), "actorId": actor,
+                     "botActor": {"id": bot} if bot else None, "toStateId": state})
+
     def _ReadBatch(self, v):
         """B1: issues and comments by id; an id that does not exist is simply absent."""
         issues = []
@@ -291,7 +311,7 @@ class FakeLinear:
         return {"driftIssues": {"nodes": [{"id": i["id"], "archivedAt": i.get("archivedAt"),
                                            "trashed": i.get("trashed"), "team": {"id": i["team"]}}
                                           for iid in v["driftIssues"] for i in [self.issues.get(iid)] if i]},
-                "driftComments": {"nodes": self._comment_marks(v["driftComments"])}}
+                "driftComments": {"nodes": self._comment_marks(v["driftComments"])}, "driftTeam": self.team_settings}
 
     def _comment_marks(self, ids: list) -> list:
         return [{"id": cid, "archivedAt": self.comments[cid].get("archivedAt")} for cid in ids if cid in self.comments]
@@ -322,6 +342,8 @@ class FakeLinear:
     def _IssueUpdate(self, v):
         if len(v["input"].get("title", "")) > MAX_TITLE:
             return {"issueUpdate": None}, LONG_TITLE
+        if v["input"].get("stateId", self.issues[v["id"]]["state"]) != self.issues[v["id"]]["state"]:
+            self._moved(v["id"], v["input"]["stateId"], ME)
         self.issues[v["id"]].update({{"stateId": "state", "teamId": "team"}.get(k, k): x for k, x in v["input"].items()})
         self._touch(v["id"])
         return {"issueUpdate": {"success": True, "issue": self._stored(v["id"])}}, None
@@ -368,9 +390,11 @@ class FakeLinear:
         return {"attachmentCreate": {"success": True}}, None
 
     # --- a person in Linear -----------------------------------------------------------------------------------
-    def person_edit(self, iid: str, **fields) -> None:
+    def person_edit(self, iid: str, *, who: str = PERSON, bot=None, **fields) -> None:
+        if fields.get("state", self.issues[iid]["state"]) != self.issues[iid]["state"]:
+            self._moved(iid, fields["state"], who, bot)
         self.issues[iid].update(fields)
-        self._touch(iid, PERSON)
+        self._touch(iid, who)
 
     def person_comment(self, iid: str, cid: str, body: str) -> None:
         self.comments[cid] = {"id": cid, "body": body, "issue": iid, "user": PERSON}

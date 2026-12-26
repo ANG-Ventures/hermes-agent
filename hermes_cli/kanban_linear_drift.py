@@ -4,6 +4,9 @@ The poll lists the team's changed issues. An issue that was deleted, trashed, ar
 that list, and a deleted comment is no change of the board's. Without this check the sync stays green while the card
 cannot be claimed and a cold rebuild refuses the whole board.
 
+Off unless the board's config says ``drift_check: true``. Turned off again, a card it held stays held (:func:`hold`,
+``kanban_linear_out.drift_stop``) until it is on and finds the issue in order.
+
 ``linear-sync`` asks for up to :data:`WINDOW` of the board's issues and as many of its comments by id, inside its first
 ``Issues`` request: no request more than without it. A bigger board is walked a window a run. Only when something is
 missing or in another team does it read once more (``DriftRead``), because a read can lag a write.
@@ -22,12 +25,12 @@ missing or in another team does it read once more (``DriftRead``), because a rea
 """
 from __future__ import annotations
 
-import json
 import sqlite3
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_out as lo, linear_client as lc
+from hermes_cli import kanban_db_capture as cap, kanban_linear_checkpoint as cp, kanban_linear_out as lo
+from hermes_cli import linear_client as lc
 
 WINDOW = 250   # the most ids of one kind in a request (Linear's page limit)
 DELETED, TRASHED = "linear_issue_deleted", "linear_issue_trashed"
@@ -50,8 +53,10 @@ SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_drift (card TEXT PRIMARY
 _ASK = (" driftIssues: issues(first: $ni, includeArchived: true, filter: { id: { in: $driftIssues } })"
         " { nodes { id archivedAt trashed team { id } } }"
         " driftComments: comments(first: $nc, includeArchived: true, filter: { id: { in: $driftComments } })"
-        " { nodes { id archivedAt } } }")
-_ASK_VARS = "$driftIssues: [ID!], $driftComments: [ID!], $ni: Int!, $nc: Int!, "
+        " { nodes { id archivedAt } }"
+        # what Linear does to the team's issues by itself (:func:`report`)
+        " driftTeam: team(id: $driftTeam) { autoArchivePeriod autoClosePeriod autoCloseParentIssues autoCloseChildIssues } }")
+_ASK_VARS = "$driftIssues: [ID!], $driftComments: [ID!], $ni: Int!, $nc: Int!, $driftTeam: String!, "
 _READ = ("query DriftRead($issues: [ID!], $comments: [ID!], $ni: Int!, $nc: Int!) {"
          " issues(first: $ni, includeArchived: true, filter: { id: { in: $issues } }) {"
          " nodes { id archivedAt trashed team { id } creator { id }"
@@ -68,12 +73,14 @@ class Window:
     after: dict      # card | comment | held -> the key the next run starts behind ('' = from the start)
     reply: Optional[tuple] = None   # ({issue id: node}, {comment id: archivedAt}) as read
     unread: str = ""   # why Linear did not answer this part of the request
+    team: dict = field(default_factory=dict)   # the team's settings, as read
 
 
 @dataclass
 class Found:
     lines: dict = field(default_factory=dict)   # card -> (pending | conflict, code)
     unread: str = ""
+    team: dict = field(default_factory=dict)
 
 
 def _known(conn: sqlite3.Connection) -> dict:
@@ -141,42 +148,9 @@ def window(conn: sqlite3.Connection) -> Optional[Window]:
 
 
 class DriftRead:
-    """Mixed into ``LinearTransport``: the inbound page, and in the first one of a run the :class:`Window`."""
+    """Mixed into ``LinearTransport``: the request of an inbound page, with the :class:`Window` in the first of a run."""
 
-    drift: Optional[Window] = None   # set by linear-sync before its poll
-
-    def list_issues(self: Any, cursor: Optional[str]) -> li.Page:
-        """One page of the team's issues updated at or after the cursor's ``since``; the next cursor moves
-        ``since`` to the newest ``updatedAt`` seen only once the last page is read (watermarks make replays no-ops)."""
-        from hermes_cli import kanban_linear_transport as lt
-        c = json.loads(cursor) if cursor else {"since": lt.EPOCH, "after": None, "max": lt.EPOCH}
-        variables = {"team": self.team_id, "since": c["since"], "first": lt.PAGE, "after": c["after"]}
-        if self._states or (self.post, self.token, f"team:{self.team_id}") in lt._MEMO:
-            self.setup()
-            data, err = self._first_page(lt.DOCS["Issues"], variables)
-        else:   # B2: the team's states come in the same request; an idle tick is Viewer + this
-            data, err = self._first_page(lt.ISSUES_WITH_TEAM, {**variables, "teamId": self.team_id})
-            if not err:
-                self.setup(data)
-        conn_ = data.get("issues")
-        if err or not isinstance(conn_, dict) or not isinstance(conn_.get("nodes"), list):
-            raise lt.LinearError("Issues: read failed")
-        top, out = c["max"], []
-        for n in conn_["nodes"]:
-            revision = n.get("updatedAt")
-            if isinstance(revision, str) and (not self.intake or lt.intake.valid_revision(revision)):
-                top = max(top, revision)
-            try:
-                it = self._remote(self._scoped(n))
-            except lt.TransportRefused:
-                continue  # outside the pinned team (now or on a continuation page): skipped
-            if it is not None:
-                out.append(it)
-        page = conn_.get("pageInfo") or {}
-        more = bool(page.get("hasNextPage")) and bool(page.get("endCursor"))
-        nxt = ({"since": c["since"], "after": page["endCursor"], "max": top} if more
-               else {"since": top, "after": None, "max": top})
-        return li.Page(tuple(out), json.dumps(nxt, sort_keys=True), more)
+    drift: Optional[Window] = None   # set by linear-sync before its poll, on a board with ``drift_check``
 
     def _first_page(self: Any, doc: str, variables: dict) -> tuple[dict, str]:
         """The page, with the window's question in the same request the first time. When Linear refuses that request (it
@@ -185,7 +159,7 @@ class DriftRead:
         w = self.drift
         if w is not None and w.reply is None and not w.unread:
             asked = {"driftIssues": sorted(w.issues.values()), "driftComments": sorted(w.comments.values()),
-                     "ni": max(1, len(w.issues)), "nc": max(1, len(w.comments))}
+                     "ni": max(1, len(w.issues)), "nc": max(1, len(w.comments)), "driftTeam": self.team_id}
             try:
                 data, err, _ = self._request("Issues", doc.replace("query Issues(", f"query Issues({_ASK_VARS}", 1)
                                              .rstrip().removesuffix("}") + _ASK, {**variables, **asked})
@@ -195,7 +169,7 @@ class DriftRead:
                 data, err = {}, "refused"
             if not err:
                 try:
-                    w.reply = _nodes(data, "driftIssues", "driftComments")
+                    w.reply, w.team = _nodes(data, "driftIssues", "driftComments"), data.get("driftTeam") or {}
                 except LinearError:
                     w.unread = "no answer to the check"
                 return data, err
@@ -260,7 +234,7 @@ def _send_again(conn: sqlite3.Connection, keys: list) -> None:
     """Take back the confirmation of ``keys`` and capture them as new, in this order: the flush after this sends what
     Linear does not hold, under the ids they have. One that is not confirmed is on its way already. A comment edited here
     since keeps its confirmation, by which the flush refuses the new text under the old id; that stops its card, so it
-    goes last."""
+    goes last. Its checkpoint receipt goes all the same: Linear no longer holds what that proved."""
     def has(table: str, key: tuple) -> bool:
         return conn.execute(f"SELECT 1 FROM {table} WHERE kind = ? AND key = ?", key).fetchone() is not None
 
@@ -268,6 +242,7 @@ def _send_again(conn: sqlite3.Connection, keys: list) -> None:
         keys = [k for k in keys if has("kanban_linear_out_confirmed", k)]
         edited = [k for k in keys if k[0] == "comment" and has("kanban_capture_dirty", k)]
         again = [k for k in keys if k not in edited]
+        cp.forget(conn, "comment", [key for _, key in edited])
         conn.executemany("DELETE FROM kanban_linear_out_confirmed WHERE kind = ? AND key = ?", again)
         for kind, key in again and again + edited:
             conn.execute("UPDATE kanban_capture_meta SET revision = revision + 1")
@@ -338,9 +313,11 @@ def _handle(conn: sqlite3.Connection, tr: Any, card: str, iid: str, node: Option
 def check(conn: sqlite3.Connection, tr: Any) -> Found:
     """After the poll, before the flush: compare the :class:`Window` with the board, repair or hold, and say which."""
     from hermes_cli import kanban_linear_transport as lt
-    w, found = tr.drift, Found()
-    if w is None or w.reply is None:
-        found.unread = w.unread if w is not None else ""
+    w = tr.drift
+    if w is None:
+        return Found()
+    found = Found(unread=w.unread, team=w.team)
+    if w.reply is None:
         return found
     with lo.board_sync_lock(conn):
         try:
@@ -348,8 +325,10 @@ def check(conn: sqlite3.Connection, tr: Any) -> Found:
         except (lt.LinearError, lt.TransportRefused, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
             found.unread = f"{type(exc).__name__}: {exc}"
             return found
-        known = _known(conn)
-        for card, iid in sorted(w.issues.items()):
+        known, out = _known(conn), lo.excluded_cards(conn)
+        # with the issue of a missing comment, which another run's window may hold
+        parents = {card: iid for card in lost.values() if card not in out and (iid := tr._card_iid(card))}
+        for card, iid in sorted({**parents, **w.issues}.items()):
             if cap._state(conn, "card", card) is None:
                 continue
             code = _code(nodes.get(iid), tr.team_id)
@@ -398,7 +377,7 @@ def settle(conn: sqlite3.Connection, tr: Any) -> None:
             _note(conn, card)
 
 
-def report(found: Found, team: Optional[dict]) -> str:
+def report(found: Found) -> str:
     """What ``linear-sync`` prints: per card one ``pending|conflict <card>: <code>`` line, which the scheduled job reads,
     and what it means; whether the check was not answered; what the team's settings change by themselves."""
     lines = []
@@ -406,7 +385,7 @@ def report(found: Found, team: Optional[dict]) -> str:
         lines += [f"{status} {card}: {code}", f"drift: {card}: {SENTENCES[code]}"]
     if found.unread:
         lines.append(f"drift: not checked: {found.unread}")
-    team = team or {}
+    team = found.team
     by_itself = [text for on, text in (
         (team.get("autoArchivePeriod"), f"archives closed issues after {team.get('autoArchivePeriod')} month(s)"),
         (team.get("autoClosePeriod"), f"closes idle issues after {team.get('autoClosePeriod')} month(s)"),

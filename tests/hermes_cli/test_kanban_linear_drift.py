@@ -22,10 +22,13 @@ from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
 
 
+SWITCH = "        drift_check: true\n"
+
+
 class Board:
     """An enrolled board with a parent, its child and two more cards, each with a comment, all of it in Linear."""
 
-    def __init__(self, tmp_path, monkeypatch, *, extra: str = "", checkpoint: bool = True) -> None:
+    def __init__(self, tmp_path, monkeypatch, *, extra: str = "", checkpoint: bool = True, on: bool = True) -> None:
         self.fake, home = RecoveryLinear(), tmp_path / "home"
         (home / "secrets" / "op-cache").mkdir(parents=True)
         (home / "config").mkdir()
@@ -37,7 +40,7 @@ class Board:
             "kanban:\n  backend:\n    boards:\n      default: linear\n  linear:\n    boards:\n      default:\n"
             f"        namespace: {NS}\n        team_id: {TEAM}\n        workspace_id: {ORG}\n"
             "        real_text: {approved_ref: \"1583258346365124713\"}\n        send: deferred\n"
-            + "        recovery_checkpoint: true\n" * checkpoint + extra, encoding="utf-8")
+            + "        recovery_checkpoint: true\n" * checkpoint + SWITCH * on + extra, encoding="utf-8")
         _inject(monkeypatch, self.fake)
         kb.init_db()
         with self.open() as conn:
@@ -161,6 +164,20 @@ def test_a_trashed_issue_holds_its_card_by_name_and_is_not_made_again(board):
     step = board.sync()
     assert step["exit"] == 0, step
     assert "a later note" in [c["body"] for c in board.fake.comments.values()]
+
+
+def test_show_and_list_print_the_hold_until_the_issue_is_back(board):
+    said = f"{drift.TRASHED}: {drift.SENTENCES[drift.TRASHED]}"
+    iid = board.issue(board.card)["id"]
+    assert board.fake._IssueArchive({"id": iid, "trash": True})[1] is None
+    board.sync()
+    assert said in cli("show", board.card)["stdout"]
+    assert [ln.split()[1] for ln in cli("list")["stdout"].splitlines() if f"[HELD {said}]" in ln] == [board.card]
+    held = {"code": drift.TRASHED, "detail": "", "text": drift.SENTENCES[drift.TRASHED]}
+    assert json.loads(cli("show", board.card, "--json")["stdout"])["linear_hold"] == held
+    assert board.fake._IssueUnarchive({"id": iid})[1] is None
+    board.sync()
+    assert "HELD" not in cli("list")["stdout"] and "linear_hold" not in cli("show", board.card, "--json")["stdout"]
 
 
 def test_a_board_with_a_trashed_issue_can_still_be_rebuilt(board):
@@ -294,6 +311,20 @@ def test_a_comment_archived_by_itself_is_a_finding(board):
     assert f"pending {board.card}: {drift.COMMENT_DELETED}" in _lines(board.sync())
 
 
+def test_an_issue_found_gone_by_its_comment_alone_is_repaired_in_that_run(board, monkeypatch):
+    """The window holds the last card's comment and not the card."""
+    last = max(board.cards)
+    with board.open() as conn:
+        key = next(k for k, in conn.execute("SELECT CAST(id AS TEXT) FROM task_comments WHERE task_id = ?", (last,)))
+        asked = drift.Window({}, {key: board.comment(last)}, {"card": "", "comment": "", "held": ""})
+    monkeypatch.setattr(drift, "window", lambda conn: asked)
+    board.fake.purge(board.issue(last)["id"])
+    step = board.sync()
+    assert _lines(step) == [f"pending {last}: {drift.DELETED}"] and board.issue(last)["creator"] == ME, step
+    step = board.rebuild()
+    assert step["exit"] == 0 and "staged=4 comments=4 active_links=1" in step["stdout"], step
+
+
 def test_a_board_bigger_than_the_window_is_walked_in_turns(board, monkeypatch):
     monkeypatch.setattr(drift, "WINDOW", 1)
     last = max(board.cards)
@@ -326,6 +357,8 @@ def test_a_persons_own_issue_is_named_and_never_made_moved_or_written(
     fake = RecoveryLinear()
     _inject(monkeypatch, fake)
     _intake_board(tmp_path, monkeypatch, creators=[PERSON])
+    config = kb.kanban_home() / "config.yaml"
+    config.write_text(config.read_text(encoding="utf-8") + SWITCH, encoding="utf-8")
     _native(fake)
     assert Board.sync()["exit"] == 0
     with Board.open() as conn:
@@ -342,7 +375,7 @@ def test_a_persons_own_issue_is_named_and_never_made_moved_or_written(
 def test_a_reply_that_lags_is_no_finding(board, monkeypatch):
     real = RecoveryLinear._drift
     monkeypatch.setattr(RecoveryLinear, "_drift", lambda self, v: {
-        "driftIssues": {"nodes": []}, "driftComments": {"nodes": []}} if real(self, v) else {})
+        "driftIssues": {"nodes": []}, "driftComments": {"nodes": []}, "driftTeam": None} if real(self, v) else {})
     n = len(board.fake.http)
     step = board.sync()
     assert step["exit"] == 0 and not _lines(step), step
@@ -432,22 +465,27 @@ def test_an_edited_comment_of_a_deleted_issue_is_not_sent_under_its_old_id(board
     assert "changed here" not in board.fake.sent_text()
 
 
-def test_an_edited_comment_that_is_also_deleted_stays_the_refusal_it_was(board):
+@pytest.mark.parametrize("as_of", [False, True])
+def test_an_edited_comment_that_is_also_deleted_stays_the_refusal_it_was(
+        tmp_path, monkeypatch, all_assignees_spawnable, as_of):
+    board = Board(tmp_path, monkeypatch, extra="        checkpoint_as_of: true\n" * as_of)
     with board.open() as conn, kb.write_txn(conn):
         conn.execute("UPDATE task_comments SET body = 'changed here' WHERE task_id = ?", (board.card,))
     _delete_comment(board)
     step = board.sync()
     assert step["exit"] == 3 and any("comment_edit_append_only" in line for line in _lines(step)), step
+    assert ("checkpoint: confirmed" in step["stdout"]) == as_of   # such a checkpoint names what Linear lacks
+    step = board.rebuild()
+    assert step["exit"] == (0 if as_of else 3), step
+    assert (f"{board.card}: 1 comment(s)" in step["stdout"]) if as_of else ("checkpoint is" in step["stderr"]), step
 
 
 SETTINGS = {"autoArchivePeriod": 6, "autoClosePeriod": 3, "autoCloseParentIssues": True, "autoCloseChildIssues": False}
 
 
-def test_team_settings_that_move_issues_are_said_in_one_line_at_no_request(board, monkeypatch):
+def test_team_settings_that_move_issues_are_said_in_one_line_at_no_request(board):
     assert "team settings:" not in board.sync()["stdout"]
-    team = RecoveryLinear._Team
-    monkeypatch.setattr(RecoveryLinear, "_Team",
-                        lambda self, v: ({"team": {**team(self, v)[0]["team"], **SETTINGS}}, None))
+    board.fake.team_settings = SETTINGS
     n = len(board.fake.http)
     step = board.sync()
     assert step["exit"] == 0 and board.ops(n) == ["Viewer", "Issues"]
@@ -455,3 +493,69 @@ def test_team_settings_that_move_issues_are_said_in_one_line_at_no_request(board
         "team settings: Linear by itself archives closed issues after 6 month(s); closes idle issues after 3 month(s); "
         "closes a parent with its last sub-issue"]
     assert all(name in board.fake.issue_queries[-1] for name in SETTINGS)
+
+
+# --- the switch: kanban.linear.boards.<slug>.drift_check -------------------------------------------------------------
+
+def _trash(b: Board) -> None:
+    assert b.fake._IssueArchive({"id": b.issue(b.card)["id"], "trash": True})[1] is None
+
+
+@pytest.mark.parametrize("change", [_delete_comment, _delete_issue, _archive, _trash, _move])
+def test_without_the_switch_nothing_is_asked_said_or_written(tmp_path, monkeypatch, all_assignees_spawnable, change):
+    board = Board(tmp_path, monkeypatch, on=False)
+    board.fake.team_settings = SETTINGS
+    change(board)
+    before, n = json.dumps([board.fake.issues, board.fake.comments], sort_keys=True), len(board.fake.http)
+    step = board.sync()
+    assert step["exit"] == 0 and not _lines(step) and "drift" not in step["stdout"], step
+    assert "team settings:" not in step["stdout"] and board.ops(n) == ["Viewer", "Issues"]
+    assert json.dumps([board.fake.issues, board.fake.comments], sort_keys=True) == before
+    assert not any("drift" in query for query in board.fake.issue_queries)
+    assert all(set(v) <= {"team", "teamId", "since", "first", "after"} for op, v in board.fake.requests if op == "Issues")
+    with board.open() as conn:
+        assert not conn.execute("SELECT name FROM sqlite_master WHERE name LIKE 'kanban_linear_out_drift%'").fetchall()
+
+
+def test_a_card_held_while_the_switch_was_on_stays_held_after_it_is_off(board):
+    _trash(board)
+    assert board.sync()["exit"] == 3
+    config = kb.kanban_home() / "config.yaml"
+    config.write_text(config.read_text(encoding="utf-8").replace(SWITCH, ""), encoding="utf-8")
+    with board.open() as conn:
+        kb.add_comment(conn, board.card, "lane-a", "a later note")
+    n = len(board.fake.http)
+    step = board.sync()
+    assert step["exit"] == 3 and _lines(step) == [f"conflict {board.card}: {drift.TRASHED}"], step
+    assert board.ops(n) == ["Viewer", "Issues"] and f"[HELD {drift.TRASHED}" in cli("list")["stdout"]
+
+
+@pytest.mark.parametrize("value", ["yes please", "1", "[]"])
+def test_a_switch_that_is_no_boolean_refuses_the_sync(board, value):
+    config = kb.kanban_home() / "config.yaml"
+    config.write_text(config.read_text(encoding="utf-8").replace("drift_check: true", f"drift_check: {value}"),
+                      encoding="utf-8")
+    n = len(board.fake.http)
+    step = board.sync()
+    assert step["exit"] == 2 and "default.drift_check must be a boolean" in step["stderr"], step
+    assert not board.ops(n)
+
+
+@pytest.mark.parametrize("status", [400, 429])
+def test_a_refusal_for_quota_is_the_polls_own_and_is_not_asked_again_without_the_check(board, monkeypatch, status):
+    """Linear answers HTTP 400 with the code RATELIMITED when the hour's requests are used up."""
+    asked, body = [], {"errors": [{"message": "Rate limit exceeded", "extensions": {"code": "RATELIMITED"}}]}
+    post = RecoveryLinear.post
+
+    def limited(self, url, raw, headers, timeout):
+        request = json.loads(raw)
+        if request["operationName"] != "Issues":
+            return post(self, url, raw, headers, timeout)
+        asked.append("driftIssues" in request["variables"])
+        return status, {"retry-after": "0"}, json.dumps(body).encode()
+
+    monkeypatch.setattr(RecoveryLinear, "post", limited)
+    step = board.sync()
+    assert asked and all(asked), asked
+    assert step["exit"] == 3 and "poll: failed: LinearError" in step["stdout"] and "drift:" not in step["stdout"], step
+    assert "checkpoint: confirmed" not in step["stdout"]

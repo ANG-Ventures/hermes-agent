@@ -263,7 +263,8 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
     ``ARCHIVE`` / ``DELETE`` / ``FAILED``, or ``REFUSED`` for the liveness
     gate) to a log outside the affected tree.
 
-    The ``default`` board cannot be removed — raises :class:`ValueError`.
+    The ``default`` board cannot be removed — raises :class:`ValueError`; nor
+    can a board still enrolled in Linear (``linear-unenrol`` it first).
     Returns a summary dict describing what happened (``{"slug", "action",
     "new_path"}``).
     """
@@ -306,6 +307,8 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
             f"{verb} its directory, which contains their workspaces. "
             "Wait for the cards to finish, or stop them first."
         )
+    from hermes_cli.kanban_linear_holds import refuse_board_removal
+    refuse_board_removal(normed, _kb._board_db_path_ignoring_pin(normed))   # after the gate above: the DB is readable
 
     # A concurrent connect(board=normed) after the rename/delete recreates
     # an empty sqlite file via mkdir(exist_ok=True); the cache entry must be

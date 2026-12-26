@@ -207,6 +207,22 @@ def checkpoint_as_of(entry: Any) -> bool:
     return _switch(entry, AS_OF_KEY)
 
 
+DRIFT_CHECK_KEY = "drift_check"
+
+
+def drift_check(entry: Any) -> bool:
+    """t_45676716: ``linear-sync`` looks for issues and comments of ours that somebody deleted, trashed, archived or moved
+    in Linear, and repairs or holds them (:mod:`hermes_cli.kanban_linear_drift`). Off: nothing is asked or written for
+    it; a card held while it was on stays held until it is on again."""
+    return _switch(entry, DRIFT_CHECK_KEY)
+
+
+def check_linear_switches(entry: Any) -> None:
+    """ValueError for a board switch that is not a boolean, whatever the verb goes on to read."""
+    for switch in (large_enrollment, recovery_checkpoint, withheld_texts, checkpoint_as_of, drift_check):
+        switch(entry)
+
+
 def large_enrollment(entry: Any) -> bool:
     """Validate the board owner's explicit opt-in; never fall back to stock on a malformed opt-in."""
     if not isinstance(entry, dict) or ENROLLMENT_PROFILE_KEY not in entry:
@@ -235,15 +251,41 @@ INTAKE_KEY = "intake_creators"
 _LINEAR_USER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 
 
+def _linear_users(entry: Any, key: str) -> Optional[tuple]:
+    value = entry.get(key) if isinstance(entry, dict) else None
+    if not isinstance(value, list) or not all(isinstance(v, str) and _LINEAR_USER.fullmatch(v) for v in value):
+        return None
+    return tuple(sorted(set(value)))
+
+
+PERSON_MOVES_KEY = "person_moves"
+
+
+def person_moves(entry: Any) -> Optional[tuple]:
+    """t_4ddd96ba: ``kanban.linear.boards.<slug>.person_moves``, the Linear user ids whose status moves in Linear
+    ``linear-sync`` applies through the dashboard's rules, as a sorted tuple. Present (possibly empty): every other move
+    is answered with a comment and undone in Linear. Absent: None, a move is held as before. Malformed: None too, and
+    ``linear-sync`` refuses to run (:func:`person_moves_refusal`)."""
+    return _linear_users(entry, PERSON_MOVES_KEY)
+
+
+def person_moves_refusal(board: str) -> str:
+    """Why ``person_moves`` in the board owner's config for ``board`` cannot be used; '' = absent or usable."""
+    entry = linear_board_entry(_board_owner_kanban_section(), board)
+    if not isinstance(entry, dict) or PERSON_MOVES_KEY not in entry:
+        return ""
+    if person_moves(entry) is None:
+        return "must be a list of Linear user ids"
+    # the send filter of a synthetic-text board keeps every answer local: the move would be undone without a word
+    return "" if real_text_approved(entry) else "requires an approved real_text"
+
+
 def intake_creators(entry: Any) -> Optional[tuple]:
     """t_4cc00b6b: ``kanban.linear.boards.<slug>.intake_creators``, the Linear user ids whose issues ``linear-sync``
     admits to ``triage``, as a sorted tuple. Present (a list of user-id strings, possibly empty) turns native intake
     on: every issue a person creates in the team becomes one card, staged unless its creator is listed. Absent or
     malformed: None, native intake off (``linear-sync`` refuses a malformed list when it enrols)."""
-    value = entry.get(INTAKE_KEY) if isinstance(entry, dict) else None
-    if not isinstance(value, list) or not all(isinstance(v, str) and _LINEAR_USER.fullmatch(v) for v in value):
-        return None
-    return tuple(sorted(set(value)))
+    return _linear_users(entry, INTAKE_KEY)
 
 
 INTAKE_SCOPE_KEY, DEDICATED_TEAM = "intake_scope", "dedicated-team"
@@ -297,13 +339,14 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
         checkpoint = recovery_checkpoint(entry)
         texts = withheld_texts(entry)
         as_of = checkpoint_as_of(entry)
+        drift = drift_check(entry)
     except ValueError:
         if strict:
             raise
         return None
     if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) and entry[k] for k in LINEAR_KEYS):
         return None
-    creators = intake_creators(entry)
+    creators, movers = intake_creators(entry), person_moves(entry)
     pinned = moratorium_intake_creator(board, entry, section) if creators is not None else None
     if (MORATORIUM_INTAKE_KEY in entry and pinned is None
             and moratorium_intake_creator(board, entry, {}) is not None):
@@ -320,8 +363,10 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({CHECKPOINT_KEY: True} if checkpoint else {})
             | ({WITHHELD_TEXTS_KEY: True} if texts else {})
             | ({AS_OF_KEY: True} if as_of else {})
+            | ({DRIFT_CHECK_KEY: True} if drift else {})
             | ({ENROLLMENT_PROFILE_KEY: entry[ENROLLMENT_PROFILE_KEY]} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
+            | ({PERSON_MOVES_KEY: movers} if movers is not None else {})
             | ({MORATORIUM_INTAKE_KEY: pinned} if MORATORIUM_INTAKE_KEY in entry else {})
             | ({INTAKE_SCOPE_KEY: DEDICATED_TEAM} if entry.get(INTAKE_SCOPE_KEY) == DEDICATED_TEAM else {}))
 

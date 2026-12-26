@@ -89,9 +89,6 @@ _ISSUE = ("id title description priority updatedAt team { id } creator { id } st
 _ISSUE_CREATOR, _ISSUE_CREATOR_VERIFIED = "creator { id } state {", "creator { id app active } state {"
 # t_f80c0382: a read by id also finds an archived issue (in the trash or not); the poll's listing leaves them out
 _ISSUE_WITH_LINK_SOURCE = _ISSUE.replace("id url metadata", "id url metadata creator { id }") + " archivedAt trashed"
-# The last four: what Linear does to issues by itself (kanban_linear_drift.report).
-_TEAM = ("id states(first: 100) { nodes { id name } }"
-         " autoArchivePeriod autoClosePeriod autoCloseParentIssues autoCloseChildIssues")
 _COMMENTS = "nodes { id body user { id } } pageInfo { hasNextPage endCursor }"
 _ATTACHMENTS = "nodes { id url metadata creator { id } } pageInfo { hasNextPage endCursor }"
 _RECOVERY_ISSUES = ("query RecoveryIssues($team: ID!, $first: Int!, $after: String) { issues(first: $first,"
@@ -114,7 +111,7 @@ NATIVE_BLOCKS = "blocks"
 NATIVE_NON_BLOCK_TYPES = frozenset({"duplicate", "related", "similar"})   # never read as a block
 DOCS = {
     "Viewer": "query Viewer { viewer { id organization { id } } }",
-    "Team": f"query Team($id: String!) {{ team(id: $id) {{ {_TEAM} }} }}",
+    "Team": "query Team($id: String!) { team(id: $id) { id states(first: 100) { nodes { id name } } } }",
     "Issue": f"query Issue($id: String!) {{ issue(id: $id) {{ {_ISSUE_WITH_LINK_SOURCE} }} }}",
     "Comment": ("query Comment($id: String!) { comment(id: $id) { id body user { id } "
                 f"issue {{ {_ISSUE_WITH_LINK_SOURCE} }} }} }}"),
@@ -137,13 +134,18 @@ DOCS = {
 # tick costs two requests (Viewer, this), not three. Same operation name: the reply is Issues' plus ``team``.
 ISSUES_WITH_TEAM = DOCS["Issues"].replace(
     "query Issues($team: ID!, ", "query Issues($team: ID!, $teamId: String!, ").replace(
-    ") { issues(first:", f") {{ team(id: $teamId) {{ {_TEAM} }} issues(first:", 1)
+    ") { issues(first:", ") { team(id: $teamId) { id states(first: 100) { nodes { id name } } } issues(first:", 1)
 # One aliased read of many issues and comments by id: a missing id is simply absent (a by-id field would error).
 READ_BATCH = ("query ReadBatch($issues: [ID!], $comments: [ID!], $ni: Int!, $nc: Int!) {"
               " issues(first: $ni, includeArchived: true, filter: { id: { in: $issues } }) {"
               f" nodes {{ {_ISSUE_WITH_LINK_SOURCE} }} }}"
               " comments(first: $nc, includeArchived: true, filter: { id: { in: $comments } }) {"
               " nodes { id body user { id } issue { id team { id } } } } }")
+# t_4ddd96ba: who moved the held cards' issues. The issue as every read has it, with its state's id and its history.
+STATUS_MOVES = ("query StatusMoves($issues: [ID!], $n: Int!) { issues(first: $n, includeArchived: true,"
+                " filter: { id: { in: $issues } }) { nodes { "
+                + _ISSUE_WITH_LINK_SOURCE.replace("state { name type }", "state { id name type }")
+                + " history(first: 10) { nodes { id createdAt actorId botActor { id } toStateId } } } } }")
 _WIRE_BODY = "src"   # the card body's key in the metadata record as Linear holds it (see _put_meta)
 _MUTATION = re.compile(r"\s*(?:#[^\n]*\n\s*)*mutation\b")
 # W7: what a mutation answers with (the stored form of the text it wrote); a batch alias asks for the same
@@ -493,6 +495,19 @@ class NativeObservation:
     blocked_by: Optional[tuple] = None
 
 
+@dataclass(frozen=True)
+class StatusMove:
+    """What :meth:`LinearTransport.status_moves` read of one held card, nothing decided."""
+    state: Optional[str]    # Linear's state now
+    request: Optional[str]  # that state when it is a person's to ask for (:meth:`LinearTransport._status_request`)
+    sent: str               # the local status Linear was last sent
+    was: str                # Linear's state before the request, as last recorded: ``sent``, or the one an issue created
+                            # in Linear was taken in with
+    entry: Optional[str]    # the history entry of the move to ``state``; None: not visible (yet)
+    actor: Optional[str]    # its Linear user id
+    automated: bool         # made by this app or by an integration
+
+
 class _CheckpointReadback(dict):
     """Local-only proof alongside normal matching fields, not part of the wire payload."""
 
@@ -531,7 +546,6 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived, DriftRead):
         self.last_refusal = ""  # why the last send raised: the caller's pending reason
         self._expect: dict = {}  # (kind, remote id) -> (payload sent, loose fields): read() waits for it
         self._states: dict = {}
-        self.team_settings: dict = {}
         self.native_skipped: set = set()  # issue ids seen without our metadata record: not taken in
         self._pre: Optional[dict] = None   # B1: {"issue": {id: node | None}, "comment": {id: node | None}} read now
         self._collect: Optional[list] = None   # B1: mutations queued, not sent, while a batch is put together
@@ -766,6 +780,45 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived, DriftRead):
             if isinstance(node, dict) and node.get("id") in comments:
                 comments[node["id"]] = node
         self._pre = {"issue": issues, "comment": comments}
+
+    def status_moves(self, cards: dict) -> dict:
+        """t_4ddd96ba: ``{card: StatusMove}`` for ``{card: issue id}``, one read per :meth:`batch_size` cards: the live
+        state, our record and the newest history entry that changed the state, all from one answer. A card whose issue or
+        record does not read is left out. The entry counts only when it leads to the live state: an older one says who
+        made an earlier move, and Linear may show the newest late."""
+        found: dict = {}
+        order = sorted(cards)
+        for at in range(0, len(order), self.batch_size()):
+            part = order[at:at + self.batch_size()]
+            data, err, _paths = self._request("StatusMoves", STATUS_MOVES,
+                                              {"issues": [cards[c] for c in part], "n": len(part)})
+            nodes = (data.get("issues") or {}).get("nodes")
+            if err or not isinstance(nodes, list):
+                raise LinearError("StatusMoves: read failed")
+            by_id = {n["id"]: n for n in nodes if isinstance(n, dict) and n.get("id")}
+            for card in part:
+                node, local = by_id.get(cards[card]), cap._state(self.conn, "card", card)
+                try:
+                    meta = self._card_record(self._scoped(node), card) if node and local else None
+                except TransportRefused:
+                    continue   # moved out of the team
+                if meta is None:
+                    continue
+                state = node.get("state") or {}
+                entries = [h for h in (node.get("history") or {}).get("nodes") or []
+                           if isinstance(h, dict) and h.get("toStateId")]
+                last = max(entries, key=lambda h: h.get("createdAt") or "", default={})
+                seen = bool(last.get("id")) and "botActor" in last and last["toStateId"] == state.get("id")
+                ack = self._issue_ack(node["id"])   # our state write landed and the record did not
+                sent = ack[2].lower() if ack and "stateId" in ack[4].split() else meta["card"]["status"]
+                kept = meta.get("native_kept") if meta.get("native") == node["id"] else None
+                found[card] = StatusMove(
+                    state=state.get("name"), request=self._status_request(node, meta, local["status"]), sent=sent,
+                    was=str((kept or {}).get("status", sent)).lower(),
+                    entry=str(last["id"]) if seen else None,
+                    actor=last.get("actorId") if seen else None,
+                    automated=seen and (last["botActor"] is not None or last.get("actorId") == self.me))
+        return found
 
     def end_batch(self) -> None:
         """Reads go to Linear again."""
@@ -1071,7 +1124,6 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived, DriftRead):
                 _MEMO.setdefault((self.post, self.token, f"team:{self.team_id}"), {"team": data["team"]})
             team = (data if data is not None else self._memo(f"team:{self.team_id}", "Team", {"id": self.team_id})
                     ).get("team") or {}
-            self.team_settings = team
             self._states = {s["name"]: s["id"] for s in ((team.get("states") or {}).get("nodes") or [])}
             if not self._states:
                 raise LinearError("Team: pinned team not readable")
@@ -1426,11 +1478,9 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived, DriftRead):
         """A native state off both the last projection and the local target is a request."""
         live = self._native_values(issue)[0]
         prior = (meta.get("card") or {}).get("status")
+        # Native intake retains the person's workflow: the state it was taken in with is no request, a later one is.
+        # The claim door still requires the actual state to match local execution.
         kept = meta.get("native_kept") if meta.get("native") == issue.get("id") else None
-        if kept and "status" in kept and local == prior:
-            # Native intake retains the person's workflow. Text-only updates omit stateId;
-            # the claim door still requires the actual state to match local execution.
-            return None
         baseline = (kept or {}).get("status", str(prior).capitalize())
         if not isinstance(live, str) or not live.strip():
             return "unknown"
@@ -1535,6 +1585,12 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived, DriftRead):
                     ("status", "priority"), ("stateId", "priority"), self._native_values(issue),
                     (str(st["status"]).capitalize(), fields["priority"])):
                 if field not in kept:
+                    continue
+                if field == "status" and live is not None and live == lo.write_back(self.conn, rev.key):
+                    # t_4ddd96ba: a person's move that was answered: the local status goes over it
+                    if fields[wire] is None:
+                        raise TransportRefused(f"workflow_state_missing:{st['status']}")
+                    del kept[field]
                     continue
                 if st[field] == previous["card"][field] or (
                         field == "priority" and out_priority(st[field]) == out_priority(previous["card"][field])):
@@ -2186,6 +2242,38 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived, DriftRead):
         return NativeObservation(issue_id, True, "", node["team"]["id"], state["id"], state["name"], tuple(blocks))
 
     # --- kanban_linear_in.Transport --------------------------------------------------------------------------
+    def list_issues(self, cursor: Optional[str]) -> li.Page:
+        """One page of the team's issues updated at or after the cursor's ``since``; the next cursor moves
+        ``since`` to the newest ``updatedAt`` seen only once the last page is read (watermarks make replays no-ops)."""
+        c = json.loads(cursor) if cursor else {"since": EPOCH, "after": None, "max": EPOCH}
+        variables = {"team": self.team_id, "since": c["since"], "first": PAGE, "after": c["after"]}
+        if self._states or (self.post, self.token, f"team:{self.team_id}") in _MEMO:
+            self.setup()
+            data, err = self._first_page(DOCS["Issues"], variables)
+        else:   # B2: the team's states come in the same request; an idle tick is Viewer + this
+            data, err = self._first_page(ISSUES_WITH_TEAM, {**variables, "teamId": self.team_id})
+            if not err:
+                self.setup(data)
+        conn_ = data.get("issues")
+        if err or not isinstance(conn_, dict) or not isinstance(conn_.get("nodes"), list):
+            raise LinearError("Issues: read failed")
+        top, out = c["max"], []
+        for n in conn_["nodes"]:
+            revision = n.get("updatedAt")
+            if isinstance(revision, str) and (not self.intake or intake.valid_revision(revision)):
+                top = max(top, revision)
+            try:
+                it = self._remote(self._scoped(n))
+            except TransportRefused:
+                continue  # outside the pinned team (now or on a continuation page): skipped
+            if it is not None:
+                out.append(it)
+        page = conn_.get("pageInfo") or {}
+        more = bool(page.get("hasNextPage")) and bool(page.get("endCursor"))
+        nxt = ({"since": c["since"], "after": page["endCursor"], "max": top} if more
+               else {"since": top, "after": None, "max": top})
+        return li.Page(tuple(out), json.dumps(nxt, sort_keys=True), more)
+
     def _remote(self, n: dict) -> Optional[li.RemoteIssue]:
         state = n.get("state") if isinstance(n.get("state"), dict) else {}
         user = n.get("creator") if isinstance(n.get("creator"), dict) else {}
