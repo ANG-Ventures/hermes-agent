@@ -339,7 +339,7 @@ class Unbound:
             large=large, attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
             verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact, split_index=split,
             as_of=bool(e.get(settings.AS_OF_KEY)), person_edits=bool(e.get(settings.PERSON_EDITS_KEY)), waits=self.waits,
-            masking=bool(e.get(settings.MASKED_TEXTS_KEY)))
+            live_panel=li.goes_by_text(conn, e), masking=bool(e.get(settings.MASKED_TEXTS_KEY)))
 
     def _large(self) -> bool:
         e = self.enrollment
@@ -532,7 +532,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, RestoreArchived
                  real_text: bool = False, intake: bool = False, large: bool = False,
                  attribution: bool = False, verify_creator: bool = False, compact_index: bool = False,
                  split_index: bool = False, as_of: bool = False, person_edits: bool = False, waits: bool = True,
-                 masking: bool = False) -> None:
+                 live_panel: bool = False, masking: bool = False) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
@@ -560,7 +560,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, RestoreArchived
         self.secret_texts: dict = {}   # t_a8b33652: (kind, key, field) -> released | refused | masked, in this run
         self.last_refusal = ""  # why the last send raised: the caller's pending reason
         self._expect: dict = {}  # (kind, remote id) -> (payload sent, loose fields): read() waits for it
-        self._states: dict = {}
+        self._states, self.live_panel = {}, live_panel   # t_3fe03113: this app writes panels, so it is often the last editor
         self.native_skipped: set = set()  # issue ids seen without our metadata record: not taken in
         self._pre: Optional[dict] = None   # B1: {"issue": {id: node | None}, "comment": {id: node | None}} read now
         self._collect: Optional[list] = None   # B1: mutations queued, not sent, while a batch is put together
@@ -2289,22 +2289,22 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, RestoreArchived
                  and (type(initial_priority) is int or lin != out_priority((local or {}).get("priority"))))
         kept = moved and not by_other
         request = self._status_request(n, meta, local.get("status")) if rid and local else None
-        if (not native and not by_other and not comments and not kept and not request
-                and not (changes and (changes.withdrawn or changes.ours))):
-            return None  # a native record also rechecks its staged admission and local identity
-        title = description = priority = None
-        if kept:
-            priority = _PRIORITY_IN.get(lin)
-            actor = next((h["actor"]["id"] for h in sorted(history, key=lambda h: h.get("createdAt") or "",
-                                                            reverse=True)
-                          if (h.get("actor") or {}).get("id") not in (None, self.me)), None)
-        if by_other or (native and (n.get("title") != card.get("title") or not self._ours(
-                "card", n["id"], n.get("description") or "", card.get("body")))):
+        title, description, priority = None, None, _PRIORITY_IN.get(lin) if moved else None
+        edited = by_other or (native and (n.get("title") != card.get("title") or not self._ours(
+            "card", n["id"], n.get("description") or "", card.get("body"))))
+        if edited or (self.live_panel and not native):
             title = self._unwire(task, local or {}, "title", self._live_title(n, card, native))
             desc = (self._body(n, card, (local or {}).get("body")) if card else (n.get("description") or ""))
             description = self._unwire(task, local or {}, "body", desc)
-            if moved:
-                priority = _PRIORITY_IN.get(lin)
+        if not edited and not li.text_moved(self.conn, task, title, description, (local or {}).get("body")):
+            title = description = None
+        if (not native and not edited and title is None and not comments and not kept and not request
+                and not (changes and (changes.withdrawn or changes.ours))):
+            return None  # a native record also rechecks its staged admission and local identity
+        if kept or (self.live_panel and not by_other):
+            actor = next((h["actor"]["id"] for h in sorted(history, key=lambda h: h.get("createdAt") or "",
+                                                            reverse=True)
+                          if (h.get("actor") or {}).get("id") not in (None, self.me)), None)
         revision = n.get("updatedAt")
         return li.RemoteIssue(issue_id=n["id"], workspace_id=self.workspace or "", team_id=self.team_id,
                               updated_at=(revision or "") if native else (revision or EPOCH),

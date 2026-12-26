@@ -16,6 +16,7 @@ from tests.hermes_cli.test_kanban_linear_comment_attribution import ATTR
 from tests.hermes_cli.test_kanban_linear_large_enrollment import LARGE_SOURCE
 from tests.hermes_cli.test_kanban_linear_masked_texts import BODY as SECRET_BODY, VALUE
 from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE, _board as _native_board, _candidate, _native
+from tests.hermes_cli.test_kanban_linear_panel import PANEL
 from tests.hermes_cli.test_kanban_linear_split_index import _board as _split_board, _cold
 from tests.hermes_cli.test_kanban_linear_transport import FakeLinear, _rid
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
@@ -620,6 +621,31 @@ def test_a_write_whose_record_did_not_land_still_merges(tmp_path, monkeypatch, a
     fake.person_edit(b.iid, description="bravo step")
     assert b.sync()["exit"] == 3 and b.held == ["person_edit body"] and len(b.said()) == 1
     assert (b.local[1], b.issue[1]) == (LARGE_SOURCE + " two", "bravo step")
+
+
+def test_a_persons_edits_are_seen_behind_a_live_panel_of_ours(tmp_path, monkeypatch, all_assignees_spawnable):
+    """A panel makes this app the last editor of the issue (t_3fe03113)."""
+    b = Board(tmp_path, monkeypatch, split=True)
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + PANEL)
+    assert b.sync()["exit"] == 0 and any("hermes-live" in url for url in b.fake.issues[b.iid]["attachments"])
+    ours = _our_comment(b)
+    b.fake.person_comment_edit(ours, "their plan")                 # nothing else changed: the poll still hands it over
+    b.fake._touch(b.iid)
+    assert b.sync()["exit"] == 0 and b.fake.comments[ours]["body"] == "alpha comment"
+    b.fake.person_comment(b.iid, CID, "bravo note")
+    assert b.sync()["exit"] == 0
+    b.fake.person_comment_edit(CID, "bravo note two")
+    b.fake._touch(b.iid)
+    assert b.sync()["exit"] == 0 and b.notes()[-1][1] == "Edited in Linear: bravo note two"
+    b.edit("--body", "alpha step")
+    b.fake.person_edit(b.iid, title=HUMAN)
+    b.fake._touch(b.iid)
+    assert b.sync()["exit"] == 0 and b.held == [] and b.local[:2] == b.issue[:2] == (HUMAN, "alpha step")
+    b.edit("--title", AGENT)
+    b.fake.person_edit(b.iid, title=OLD)
+    b.fake._touch(b.iid)
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] and len(b.said()) == 1
 
 
 def _masked(tmp_path, monkeypatch):

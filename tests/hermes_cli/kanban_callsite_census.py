@@ -208,6 +208,8 @@ _cls("admin", "hermes_cli.kanban_linear_drift.", "window", "check", "settle")
 _cls("admin", "hermes_cli.kanban_linear_out.", "drift_stop")
 # linear-sync's last step: attachments for links to finished cards, no kanban record read or written (t_d904a88a)
 _cls("admin", "hermes_cli.kanban_linear_history.", "report")
+# the live panel (t_3fe03113): reads the cards linear-sync confirmed, writes only its own card -> hash table
+_cls("admin", "hermes_cli.kanban_linear_panel.", "sync")
 
 
 def classify(callee: str) -> str:
