@@ -142,7 +142,7 @@ class _Reader:
             return self._withheld(card, unsent) or Hold(
                 lo.REFUSE_PENDING, "The newest change to this card is not confirmed in Linear yet, and the card cannot "
                                    "be claimed before linear-sync or the claim itself confirms it.")
-        if late := [p for p in parents if self.unsent(p)]:
+        if late := [p for p in parents if self.unsent(p) and lo._holds_claim(self.conn, p)]:
             return Hold(lo.REFUSE_PARENT_PENDING, "A parent card's newest change is not confirmed in Linear yet, so this "
                                                   "card cannot be claimed.", ", ".join(late))
         return self._last_claim(card) if status in CLAIMABLE else None
@@ -161,7 +161,7 @@ class _Reader:
                 return Hold(lo.ORIGIN_LINE_EGRESS, "The card's text begins with an 'origin:' line of its own, which is "
                                                    "never sent to Linear, so the card waits until that line is changed.")
             digest = lo.text_hash(text)
-            if sr.known(self.conn, digest) or (lo.remembered_secret(self.conn, kind, key, name, digest)
+            if sr.known(self.conn, digest) or (sr.remembered_secret(self.conn, kind, key, name, digest)
                                                and not self._released(kind, key, name, digest)):
                 return Hold(f"{lo.SECRET_PATTERN_EGRESS}{label}", "This text looks like it holds a secret, so it is kept "
                             "out of Linear until it is edited or the operator releases a false match.")
