@@ -50,6 +50,7 @@ import json
 import os
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
 
@@ -57,6 +58,7 @@ __all__ = [
     "journal_dir",
     "journal_path",
     "append",
+    "Sync",
     "read_entries",
     "journal_health",
     "JOURNAL_DISABLED_ENV",
@@ -115,8 +117,10 @@ def append(
     actor: Optional[str] = None,
     run_id: Optional[int] = None,
     ts: Optional[float] = None,
+    sync: bool = True,
 ) -> bool:
-    """Append one mutation record. Returns True when it reached the disk.
+    """Append one mutation record. Returns True when it reached the disk (``sync=False``: the file, and the
+    caller owes a :class:`Sync`).
 
     NEVER raises. A journal failure must not fail the board write that
     triggered it -- the journal is a safety net, and a safety net that can
@@ -157,7 +161,8 @@ def append(
                 # fsync, not just flush: the incident's failure mode was an
                 # abrupt loss of the whole directory tree, and a write sitting
                 # in the page cache is a write that did not happen.
-                os.fsync(fd)
+                if sync:
+                    os.fsync(fd)
             finally:
                 os.close(fd)
     except (OSError, ValueError) as exc:
@@ -168,6 +173,27 @@ def append(
         _stats["written"] += 1
         _stats["last_write"] = record["ts"]
     return True
+
+
+@dataclass(frozen=True)
+class Sync:
+    """The fsync owed for lines appended with ``sync=False``, whoever wrote them. A board write appends its lines
+    under the write lock, so their order is the commit order, and runs this once the lock is free: an fsync takes
+    seconds on a busy disk, and every other board writer waited for it (t_5f2a0f7b). Never raises."""
+
+    board: Optional[str]
+
+    def __call__(self) -> None:
+        if disabled():
+            return
+        try:
+            fd = os.open(str(journal_path(self.board)), os.O_WRONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except (OSError, ValueError) as exc:
+            _note_failure(exc)
 
 
 def _note_failure(exc: BaseException) -> None:
