@@ -148,6 +148,24 @@ def test_build_argv_substitutes_per_argument():
         build_argv("run_lane.py --task-id {task_id}", task_id="t", workspace="/w", tests_cmd=None)
 
 
+def test_a_home_path_in_the_test_command_is_left_to_the_host_that_runs_it(monkeypatch, tmp_path):
+    from hermes_cli.kanban_native_worker import build_argv
+
+    monkeypatch.setenv("HOME", "/Users/dispatcher")
+    monkeypatch.setenv("USERPROFILE", "/Users/dispatcher")
+    cmd = "~/venv/bin/python -m pytest -q x"
+    argv = build_argv(["~/lane.py", "--tests-cmd", "{tests_cmd}"], task_id="t_1", workspace="/w", tests_cmd=cmd)
+    assert argv[1:] == ["--tests-cmd", cmd]
+    assert argv[0].startswith("/Users/dispatcher")  # the lane's own path is still the dispatcher's
+    if sys.platform != "win32":  # the lane runs the line through sh, as here, with the pool host's own home
+        python = tmp_path / "venv" / "bin" / "python"
+        python.parent.mkdir(parents=True)
+        python.write_text('#!/bin/sh\necho "ran $0 $*"\n', encoding="utf-8")
+        python.chmod(0o755)
+        ran = subprocess.run(argv[2], shell=True, env={"HOME": str(tmp_path)}, capture_output=True, text=True, check=True)
+        assert ran.stdout.strip() == f"ran {python} -m pytest -q x"
+
+
 # --------------------------------------------------------------------------
 # Runner: the handback path against a real (isolated) board
 # --------------------------------------------------------------------------

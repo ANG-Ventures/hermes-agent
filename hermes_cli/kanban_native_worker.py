@@ -98,12 +98,13 @@ def tests_command(body: str) -> tuple[Optional[str], str]:
 def build_argv(template: Any, *, task_id: str, workspace: str, tests_cmd: Optional[str]) -> list[str]:
     if not isinstance(template, list) or not template or not all(isinstance(a, str) for a in template):
         raise ValueError("foreign_lane.worker_command must be a non-empty list of strings")
-    values = {"{task_id}": task_id, "{workspace}": workspace, "{tests_cmd}": tests_cmd or ""}
+    values = {"{task_id}": task_id, "{workspace}": workspace}
     argv = []
     for arg in template:
         for key, val in values.items():
             arg = arg.replace(key, val)
-        argv.append(os.path.expanduser(arg))
+        # The test command goes in after the expansion: its `~` belongs to the host that runs it, not to this one.
+        argv.append(os.path.expanduser(arg).replace("{tests_cmd}", tests_cmd or ""))
     return argv
 
 
