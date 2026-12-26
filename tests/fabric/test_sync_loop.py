@@ -18,8 +18,8 @@ import pytest
 
 from fabric.contracts import wire
 from fabric.receiver import CentralStore, call, listen
-from fabric.sync import Source, StateLocked, SyncLoop, SyncState, sender, single_writer
-from fabric.sync.__main__ import _source, main
+from fabric.sync import Source, StateLocked, SyncLoop, SyncState, granted, pull_session, pulled, sender, single_writer
+from fabric.sync.__main__ import _loop, _source, main
 from fabric.sync.tree import next_piece
 from persistence import PermanentStoreError, ProfileScope
 from persistence.conversation.messages import NewMessage
@@ -518,6 +518,94 @@ def test_a_session_that_moved_away_is_filed_as_a_tail_and_one_that_came_back_is_
     seed_messages(rig.host.store, SID, said("user", "granted again, but g1 was never imported here"))
     rig.run(20)
     assert rig.central.position(SID) == before and rig.loop.counts()[0]["behind"] == 1
+
+
+def _pulled_copy(rig, session=SID):
+    return json.loads(json.dumps(rig.central.export_session(session)))
+
+
+def test_a_pulled_session_goes_on_under_the_new_epoch_and_comes_back_whole(rig):
+    _begin(rig)
+    rig.run(1)
+    there = Computer(rig.tmp / "there")
+    state = SyncState(rig.tmp / "there.db")
+    source = Source("there", SQLiteProfileRepairAdmin(there.db), pulled=lambda sid: pulled(there.home, sid))
+    loop = SyncLoop([source], state, rig.send, _granted("gpu-box", 2), clock=lambda: rig.now)
+    try:
+        position = pull_session(there.home, _pulled_copy(rig), profile_name="default")
+        assert position == rig.central.position(SID) and there.rows() == rig.host.rows()
+        seed_messages(there.store, SID, said("user", "written on the new computer"))
+        for _ in range(20):
+            loop.tick()
+            rig.now += 1
+        held = rig.central.position(SID)
+        assert (held["host"], held["epoch"]) == ("gpu-box", 2) and rig.central.tails() == []
+        assert rig.copy() == there.rows() and len(rig.copy()) == 3
+
+        seed_messages(rig.host.store, SID, said("user", "the old computer wrote this after the move"))
+        rig.loop._leases, rig.source.pulled = _granted("ci-box", 3), lambda sid: pulled(rig.host.home, sid)
+        seed_session(rig.host.store, "a-child", "cli", parent_session_id=SID)
+        seed_session(rig.host.store, "a-parent", "cli")
+        rig.host.sql("UPDATE sessions SET parent_session_id = 'a-parent' WHERE id = ?", SID)   # "there" has no such row
+        with closing(sqlite3.connect(rig.host.home / "lcm.db")) as conn, conn:   # the tree its earlier stay left
+            conn.executescript(
+                "CREATE TABLE messages (store_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, content TEXT);"
+                "CREATE TABLE summary_nodes (node_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, summary TEXT,"
+                " source_ids TEXT, source_type TEXT);"
+                f"INSERT INTO summary_nodes VALUES (7, '{SID}', 'node 7', '[]', 'messages');")
+        nodes = lambda: [n for n, in sqlite3.connect(rig.host.home / "lcm.db").execute("SELECT node_id FROM summary_nodes")]
+        with pytest.raises(PermanentStoreError):     # a pull that fails leaves no note for the loop to start the epoch on
+            pull_session(rig.host.home, {**_pulled_copy(rig), "messages": [{}]}, profile_name="default")
+        assert pulled(rig.host.home, SID) is None and nodes() == [7]     # and the old rows keep their tree
+        pull_session(rig.host.home, {**_pulled_copy(rig), "session": {
+            **_pulled_copy(rig)["session"], "parent_session_id": "b-parent"}}, profile_name="default")
+        with closing(sqlite3.connect(f"file:{rig.host.db}?mode=ro", uri=True)) as conn:  # a parent that is not here
+            assert conn.execute("SELECT parent_session_id FROM sessions WHERE id = ?", (SID,)).fetchone() == (None,)
+        rig.host.sql("UPDATE sessions SET parent_session_id = 'a-parent' WHERE id = ?", SID)
+        pull_session(rig.host.home, _pulled_copy(rig), profile_name="default")
+        assert nodes() == []
+        assert [row["content"] for row in rig.host.rows()] == [row["content"] for row in there.rows()]
+        with closing(sqlite3.connect(f"file:{rig.host.db}?mode=ro", uri=True)) as conn:     # the row was not deleted
+            assert conn.execute("SELECT parent_session_id FROM sessions WHERE id = 'a-child'").fetchone() == (SID,)
+            assert conn.execute("SELECT parent_session_id FROM sessions WHERE id = ?", (SID,)).fetchone() == ("a-parent",)
+        seed_messages(rig.host.store, SID, said("user", "back on the first computer"))
+        rig.run(20)
+        held = rig.central.position(SID)
+        assert (held["host"], held["epoch"]) == ("ci-box", 3) and rig.same() and len(rig.copy()) == 4
+        assert rig.central.tails() == []
+    finally:
+        loop.close()
+        state.close()
+        there.backend.close()
+
+
+def test_a_session_with_no_grant_waits_and_the_lease_clients_file_gives_one(rig):
+    grants = rig.tmp / "grants.json"
+    rig.loop._leases = granted(grants)
+    _begin(rig)
+    rig.run(20)
+    assert rig.pushes() == []
+    grants.write_text(json.dumps({SID: _granted("ci-box", 4)(SID)}))
+    rig.run(400)                        # the next sweep offers it again
+    assert rig.central.position(SID)["epoch"] == 4 and rig.same()
+    other = granted(grants, single_writer("ci-box", "test-1", KEYS["test-1"]))("a-session-with-no-lease")
+    assert other is not None and other["epoch"] == 1
+
+
+def test_the_loop_process_takes_the_grants_file_in_place_of_single_writer(rig):
+    for wrong in ({"single_writer": False}, {"single_writer": False, "grants": ""}):
+        with pytest.raises(ValueError, match="single_writer"):
+            _loop(json.loads(_config(rig.tmp, "http://127.0.0.1:9", [rig.host.home], **wrong).read_text()), [rig.host.home])
+    grants = rig.tmp / "grants.json"
+    grants.write_text(json.dumps({SID: _granted("ci-box", 7)(SID)}))
+    config = json.loads(_config(rig.tmp, "http://127.0.0.1:9", [rig.host.home], single_writer=False,
+                                grants=str(grants)).read_text())
+    loop, state = _loop(config, [rig.host.home])
+    try:
+        assert loop._leases(SID)["epoch"] == 7 and loop._leases("another") is None
+    finally:
+        loop.close()
+        state.close()
 
 
 # ---- the summary tree and the carry hook

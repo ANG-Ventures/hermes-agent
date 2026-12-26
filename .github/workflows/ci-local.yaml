@@ -221,8 +221,6 @@ jobs:
       # placement's INPUT artifact only, never a fallback: on 2026-09-25 it put all 9 slices on
       # a drained/capped pool and merged nothing for 3h20m.
       matrix: ${{ steps.matrix.outputs.matrix }}
-      # A pull request's slices for our runners; empty = none. They are not in `matrix`.
-      own_matrix: ${{ steps.matrix.outputs.own_matrix }}
       request_digest: ${{ steps.request.outputs.artifact-digest }}
     steps:
       # TRUSTED REF, never the PR tree (Prism P1 ac6c31b59f61): the classifier
@@ -437,16 +435,6 @@ jobs:
           # The planner and runs-on expressions independently reject fork PRs.
           CI_SELF_HOSTED_LAST_N: ${{ vars.CI_SELF_HOSTED_LAST_N }}
           CI_SELF_HOSTED_SLOTS: ${{ vars.CI_SELF_HOSTED_SLOTS }}
-          # Same-repo pull requests: the last N slices run on our runners through
-          # pr-slices-own-runners.yml@main (t_799f973b). Unset or 0 = all on GitHub's.
-          # Set it only while runner group 15 admits that file at refs/heads/main:
-          # otherwise those slices wait for a runner that never comes.
-          CI_PR_SELF_HOSTED_SLICES: ${{ vars.CI_PR_SELF_HOSTED_SLICES }}
-          # Which of our machines may take them: comma-separated host labels, used in turn.
-          # Unset = none, so both variables must be set. Leave out a host that is slower than
-          # GitHub's machines: its slices fail on test time limits (t_459e5e20).
-          CI_PR_OWN_RUNNER_HOSTS: ${{ vars.CI_PR_OWN_RUNNER_HOSTS }}
-          CI_FREE_SLOTS: ${{ vars.CI_FREE_SLOTS }}
           CI_RUNNER_LABELS: ${{ vars.CI_RUNNER_LABELS }}
           # Optional trial: overrides routing for the N lightest non-core slices.
           CI_ARM_HOSTED_SLICES: ${{ vars.CI_ARM_HOSTED_SLICES }}
@@ -490,8 +478,6 @@ jobs:
               IMPACT_ARGS=(--files-from ci-impact-files.txt)
             fi
           fi
-          # Our-runner slices use main's workflow file, so a workflow change is tested on GitHub's machines only.
-          case "$CHANGED_FILES" in *'".github/'*) CI_PR_SELF_HOSTED_SLICES=0 ;; esac
           MATRIX=$(python3 scripts/run_tests_parallel.py \
             --generate-slices "$SLICES" \
             --full-slices "$slice_count" \
@@ -499,9 +485,6 @@ jobs:
             --test-scope "$TEST_SCOPE" \
             --self-hosted-last-n="$CI_SELF_HOSTED_LAST_N" \
             --self-hosted-slots "$CI_SELF_HOSTED_SLOTS" \
-            --pr-own-slices="$CI_PR_SELF_HOSTED_SLICES" \
-            --pr-own-hosts="$CI_PR_OWN_RUNNER_HOSTS" \
-            --free-slots="$CI_FREE_SLOTS" \
             --self-hosted-labels "$CI_RUNNER_LABELS" \
             --arm-hosted-slices="$CI_ARM_HOSTED_SLICES" \
             --x64-hosted-min="$CI_X64_HOSTED_MIN" \
@@ -509,13 +492,7 @@ jobs:
             --event="$EVENT_NAME" \
             --same-repo="$SAME_REPO" \
             --ref="$GH_REF")
-          # `matrix` (GitHub's machines) and, on a pull request, `own_matrix` (ours).
-          printf '%s' "$MATRIX" | python3 -c '
-          import json, os, sys
-          rows = json.load(sys.stdin)["slice"]
-          own = [r for r in rows if os.environ["EVENT_NAME"] == "pull_request" and "universal-ci" in json.loads(r["runs_on"])]
-          print("matrix=" + json.dumps({"slice": [r for r in rows if r not in own]}))
-          print("own_matrix=" + (json.dumps({"slice": own}) if own else ""))' >> "$GITHUB_OUTPUT"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
           # A full matrix (~180 KB packed) exceeds Linux's 128 KB per-env-string limit
           # (E2BIG), so overflow tooling reads it from a file, never env/argv.
           mkdir -p ci-overflow
@@ -611,7 +588,6 @@ jobs:
     with:
       commit: ${{ inputs.commit }}
       matrix: ${{ needs.detect.outputs.matrix }}
-      own_matrix: ${{ needs.detect.outputs.own_matrix }}
       request_digest: ${{ needs.detect.outputs.request_digest }}
       e2e: ${{ needs.detect.outputs.e2e == 'true' }}
       e2e_upgrade: ${{ needs.detect.outputs.e2e_upgrade == 'true' }}

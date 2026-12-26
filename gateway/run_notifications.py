@@ -1920,7 +1920,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         boot_id = self._current_boot_id()
         for profile_name, profile_home in self._kanban_drain_homes():
             try:
-                with _profile_runtime_scope(Path(profile_home), {}):
+                with _profile_runtime_scope(Path(profile_home), hydrate_secrets=False):  # {} breaks ${env:} refs
                     counts = drain_profile(Path(profile_home), boot_id)
             except Exception:
                 logger.warning("Kanban delegation drain failed for profile %r", profile_name, exc_info=True)

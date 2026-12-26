@@ -390,10 +390,14 @@ class SQLiteProfileRepairAdmin(AdminFile):
             holder.close()
 
     def import_moved_session(
-        self, payload: Mapping[str, Any], *, profile_name: str,
-    ) -> Literal["present", "imported"]:
+        self, payload: Mapping[str, Any], *, profile_name: str, replace: bool = False,
+    ) -> Literal["present", "imported", "replaced"]:
         """Insert a moved session into THIS store as *profile_name*'s. ``present`` when the id already
-        exists (an earlier run copied but did not delete), else ``imported``. The parent link survives
+        exists (an earlier run copied but did not delete), else ``imported``. With *replace* (a session
+        that comes back to a store it was in) an existing row is kept and takes the payload's values, and
+        its messages and usage become the payload's: ``replaced``. The row is never deleted, so its
+        children, its topic bindings and its plugins' data stay, and so does its parent link here when the
+        payload names none (a parent it names that is not here clears the link). The parent link survives
         only when the parent is already here: a moved row must never point across stores or at a
         row of another profile. Columns the target schema lacks are dropped, never invented. Titles
         are unique per store only, so a title an unrelated row here already holds gets the moved
@@ -402,26 +406,41 @@ class SQLiteProfileRepairAdmin(AdminFile):
         session = dict(payload["session"])
         session_id = session["id"]
 
-        def _do(conn) -> Literal["present", "imported"]:
-            if conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone():
+        def _do(conn) -> Literal["present", "imported", "replaced"]:
+            present = conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            if present and not replace:
                 return "present"
             session["profile_name"] = profile_name
             parent_id = session.get("parent_session_id")
             if parent_id and conn.execute("SELECT 1 FROM sessions WHERE id = ?", (parent_id,)).fetchone() is None:
                 session["parent_session_id"] = None
+            if present and not parent_id:
+                # The store it comes back from may not have held the parent, and dropped the link for that reason.
+                session.pop("parent_session_id", None)
             title = session.get("title")
-            if title is not None and conn.execute("SELECT 1 FROM sessions WHERE title = ?", (title,)).fetchone():
+            if title is not None and conn.execute(
+                    "SELECT 1 FROM sessions WHERE title = ? AND id != ?", (title, session_id)).fetchone():
                 suffix = f" ({session_id[-12:]})"
                 session["title"] = title[:MAX_TITLE_LENGTH - len(suffix)] + suffix
             session["system_prompt_hash"] = StoreHolder._store_system_prompt(conn, payload.get("system_prompt"))
             if payload.get("tool_pin") is not None or len(session.get("tool_names") or "") == 64:
                 # A pin hash means nothing in this store: re-store the pin, or drop an unresolvable ref.
                 session["tool_names"] = StoreHolder._store_system_prompt(conn, payload.get("tool_pin"))
-            _insert_row(conn, "sessions", session, skip=frozenset())
+            if present:
+                conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM session_model_usage WHERE session_id = ?", (session_id,))
+                columns = [c for c in _table_columns(conn, "sessions") if c in session and c != "id"]
+                conn.execute(f"UPDATE sessions SET {', '.join(f'{c} = ?' for c in columns)} WHERE id = ?",
+                             [*(session[c] for c in columns), session_id])
+            else:
+                _insert_row(conn, "sessions", session, skip=frozenset())
             for message in payload.get("messages") or []:
                 _insert_row(conn, "messages", {**message, "session_id": session_id}, skip=_MESSAGE_MOVE_SKIP)
             for usage in payload.get("usage") or []:
                 _insert_row(conn, "session_model_usage", {**usage, "session_id": session_id}, skip=frozenset())
+            if present:
+                _delete_unreferenced_system_prompts(conn)
+                return "replaced"
             return "imported"
         with self._writer("import_moved_session") as holder:
             return holder._execute_write(_do)

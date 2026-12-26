@@ -1744,15 +1744,15 @@ def require_writable_config(config_path: Path) -> dict[str, Any]:
     return require_readable_config_before_write(config_path)
 
 
-def read_host_root_config() -> dict[str, Any]:
-    """The host's ROOT ``config.yaml`` (``get_default_hermes_root()``), never a profile's, for
+def read_host_root_config(root: Optional[Path] = None) -> dict[str, Any]:
+    """The host's ROOT ``config.yaml`` (*root*, else ``get_default_hermes_root()``), never a profile's, for
     host-wide switches a profile-scoped worker must still see (``worktree_cache``,
     ``kanban.workspaces_root``). Env-expanded, no defaults merged, no cache; ``{}`` when the
     file is missing, unreadable, unparseable or not a mapping."""
     from hermes_constants import get_default_hermes_root
 
     try:
-        with open(get_default_hermes_root() / "config.yaml", encoding="utf-8-sig") as f:
+        with open((root or get_default_hermes_root()) / "config.yaml", encoding="utf-8-sig") as f:
             data = fast_safe_load(f) or {}
     except Exception:  # noqa: BLE001 - an unreadable host config reads as empty
         return {}

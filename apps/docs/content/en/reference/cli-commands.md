@@ -861,10 +861,10 @@ Multi-agent, multi-project collaboration board. Each install can host many board
 | `boards set-default-workdir` | Set the default workspace path for tasks on a board. |
 | `boards export [<slug>]` | Export a board to a portable `.tar.gz` (default `./<slug>.tar.gz`; `-o` sets the path). `--no-attachments` skips attachment files; `--include-logs` adds per-task worker logs. |
 | `boards import <archive>` | Import a board archive as a **new** board (it never merges into an existing one). `--as <slug>` renames it. |
-| `boards rm <slug>` | Archive (default) or hard-delete a board. `--delete` skips the archive step. Archived boards move to `boards/_archived/<slug>-<ts>/`. Refused for `default`. |
+| `boards rm <slug>` | Archive (default) or hard-delete a board. `--delete` skips the archive step. Archived boards move to `boards/_archived/<slug>-<ts>/`. Refused for `default`, and for a board enrolled in Linear until `linear-unenrol` has run on it. |
 | `create "<title>"` | Create a new task on the `--board` board (or the `--parent` card's board). Flags: `--body` or `--body-file <path>` (read the opening post from a file, `-` for stdin; mutually exclusive with `--body`), `--assignee`, `--parent` (repeatable), `--workspace scratch\|worktree\|dir:<path>`, `--project <id-or-slug>` (link to a project; defaults to a worktree + branch under its primary folder, when it has one), `--tenant`, `--priority`, `--triage`, `--idempotency-key`, `--max-runtime`, `--max-retries`, `--skill` (repeatable). |
-| `list` / `ls` | List tasks on the `--board` board. Filter with `--mine`, `--assignee`, `--status`, `--tenant`, `--archived`, `--json`. |
-| `show <id>` | Show a task with comments and events. `--json` for machine output. |
+| `list` / `ls` | List tasks on the `--board` board. Filter with `--mine`, `--assignee`, `--status`, `--tenant`, `--archived`, `--json`. On a board enrolled in Linear a held card ends with `[HELD <code>: <why>]` (`linear_hold` in the JSON). |
+| `show <id>` | Show a task with comments and events. `--json` for machine output. On a board enrolled in Linear, `held:` (`linear_hold` in the JSON) says why the card cannot be claimed or sent. |
 | `locate <id>` | Print `<slug><TAB><db path>` for the board that holds the card. Exit 2 when the card is on no board, on several, or a board is unreadable. |
 | `assign <id> <profile>` | Assign or reassign. Use `none` to unassign. Refused while task is running. |
 | `link <parent> <child>` | Add a dependency. Cycle-detected. Both tasks must be on the same board. |

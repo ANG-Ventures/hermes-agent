@@ -153,6 +153,8 @@ def _placed_block(conn, body, reason, boomerang=False):
     run_id = conn.execute("SELECT current_run_id FROM tasks WHERE id=?", (tid,)).fetchone()[0]
     with kb.write_txn(conn):
         kb._append_event(conn, tid, "worker_allocated", {"host": "ace-ai", "reason": "band_spilling"}, run_id=run_id)
+        kb._append_event(conn, tid, "spawned", {"pid": 1}, run_id=run_id)
+        conn.execute("UPDATE task_runs SET host='ace-ai' WHERE id=?", (run_id,))
     assert kb.block_task(conn, tid, reason=reason, kind="capability")
     return tid
 
