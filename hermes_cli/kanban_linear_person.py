@@ -18,7 +18,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_out as lo
+from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_out as lo
 from hermes_cli import linear_client as lc
 from hermes_cli.kanban_linear_unarchive import ISSUE_ID_OPS
 
@@ -40,8 +40,16 @@ class CommentChanges:
 
 # --- fields -----------------------------------------------------------------------------------------------------------
 
-def _guards(values: dict) -> dict:
-    return {f: lo._guard(f, values[f]) for f in lo.GUARDED}
+def _guards(conn: sqlite3.Connection, card: str, values: dict) -> dict:
+    """Two texts that differ only in what a mask hides are the same text in Linear (``kanban_linear_mask.as_sent``)."""
+    return km.as_sent(conn, card, {f: lo._guard(f, values[f]) for f in lo.GUARDED})
+
+
+def _stored(conn: sqlite3.Connection, card: str) -> tuple[dict, dict]:
+    """The guards of the confirmed fields and of our last send, comparable with :func:`_guards`."""
+    rows = lo._rows(conn, card)
+    conf, sent = (km.as_sent(conn, card, {f: rows.get(f, (None, None))[i] for f in lo.GUARDED}) for i in (0, 1))
+    return conf, sent
 
 
 def edits(conn: sqlite3.Connection, rev: lo.Revision, remote: Optional[dict]) -> list:
@@ -56,13 +64,11 @@ def edits(conn: sqlite3.Connection, rev: lo.Revision, remote: Optional[dict]) ->
     found = lo._guarded(remote)
     if found is None or rev.kind != "card":
         return []
-    rows = lo._rows(conn, rev.key)
-    conf = {f: rows.get(f, (None, None))[0] for f in lo.GUARDED}
-    sent = {f: rows.get(f, (None, None))[1] for f in lo.GUARDED}
+    conf, sent = _stored(conn, rev.key)
     if None in (conf[f] for f in lo.TEXT_FIELDS):
         return []
     # H1: Linear's text, without exactly the local header put on it by this side; never a line of Linear's own
-    live = {f: lo._guard(f, v) for f, v in lo._text_values(found, rev.payload["state"].get("body"), remote=True).items()}
+    live = _guards(conn, rev.key, lo._text_values(found, rev.payload["state"].get("body"), remote=True))
     mine = lo._guard("priority", rev.payload["state"].get("priority"))
     pair = tuple(live[f] for f in lo.TEXT_FIELDS)
     text = pair not in (tuple(conf[f] for f in lo.TEXT_FIELDS), tuple(sent[f] for f in lo.TEXT_FIELDS))
@@ -85,9 +91,7 @@ def _priority_base(conf: dict, remote: dict) -> Optional[str]:
 def _sides(conn: sqlite3.Connection, card: str, remote: dict, theirs: dict, ours: dict) -> tuple[set, set]:
     """The guarded fields a person changed in Linear and the ones the board changed, since both last held the same. Each
     field on its own: one that holds what an unproven send carried says nothing of the others (:func:`_landed`)."""
-    rows = lo._rows(conn, card)
-    conf = {f: rows.get(f, (None, None))[0] for f in lo.GUARDED}
-    sent = {f: rows.get(f, (None, None))[1] for f in lo.GUARDED}
+    conf, sent = _stored(conn, card)
     base = {f: sent[f] if theirs[f] == sent[f] else conf[f] for f in lo.GUARDED}
     # Also one the board moved off its own last send: that send may have landed, so its older text is an edit again.
     agent = {f for f in lo.GUARDED if ours[f] != base[f] or sent[f] not in (None, ours[f])}
@@ -126,9 +130,9 @@ def _adopt_first_send(conn: sqlite3.Connection, transport: Any, rev: lo.Revision
     """A card that was never confirmed, but its issue is there: our own create wrote what we last sent, so that is the
     baseline. Linear rewrites Markdown, and without the reply to that create only a ``body`` equal to ours under
     ``normalize`` is known to be ours. False: any other one, which is held and never taken into the card."""
-    conf, sent = lo._rows(conn, rev.key).get("body", (None, None))
-    known, ours = True, lo._text_values(lo._guarded(rev.payload) or {})["body"]
-    values = {}
+    conf, sent = (guards["body"] for guards in _stored(conn, rev.key))
+    ours = km.sent_form(conn, "card", rev.key, "body", lo._text_values(lo._guarded(rev.payload) or {})["body"])
+    body, known, values = km.sent_form(conn, "card", rev.key, "body", body), True, {}
     if conf is None and sent not in (None, lo.text_hash(body)) and not remote.get("ack_issue"):   # a receipt knows better
         texts = [t for t in (ours, transport.recorded_body(rev)) if lo.text_hash(t) == sent]
         if texts and lo.normalize(body) == lo.normalize(texts[0]):
@@ -194,13 +198,17 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
     named = edits(conn, rev, remote)
     if not set(named) <= set(lo.GUARDED) or lo.origin_in_linear(found["body"], state["body"]):
         return same
-    theirs, ours = _guards(live), _guards(lo._text_values(mine))
+    theirs, ours = _guards(conn, rev.key, live), _guards(conn, rev.key, lo._text_values(mine))
     person, agent = _sides(conn, rev.key, remote, theirs, ours)
     if not person and not named:
         return same
     clash = {f for f in lo.TEXT_FIELDS if f in person & agent and theirs[f] != ours[f]}
     take = {f: found[f] for f in lo.GUARDED if f in person - clash and theirs[f] != ours[f]}
     if take:
+        take = km.imported(conn, rev.key, take, state["body"])
+        if take is None:
+            return same   # a mark was changed: which hidden line ends the person's text keeps is not known, so it is held
+        live = {**live, **lo._text_values({f: take.get(f, found[f]) for f in lo.GUARDED}, state["body"], remote=True)}
         try:
             if not _take(conn, rev.key, state, take, getattr(transport, "editors", {}).get(rev.remote_id, "unknown")):
                 return rev, remote, (lo.PENDING, MOVED)
@@ -236,7 +244,7 @@ def edited_during_send(conn: sqlite3.Connection, rev: lo.Revision, remote: Optio
     if rev.kind != "card" or not remote or found is None or mine is None \
             or not set(remote.get("ack_changes") or ()) <= set(lo.GUARDED):
         return False
-    theirs, ours, loose = _guards(found), _guards(mine), lo._loose(conn, rev)
+    theirs, ours, loose = _guards(conn, rev.key, found), _guards(conn, rev.key, mine), lo._loose(conn, rev)
     edited = any(theirs[f] != ours[f] for f in lo.GUARDED if f not in loose)
     if edited and not raised:
         _landed(conn, rev)
@@ -506,9 +514,9 @@ class PersonEdits:
     def sent_as_it_is(self: Any, rev: lo.Revision) -> bool:
         """Our comment ``rev`` was on its issue once with exactly the body the board has now. False: not known, also
         when the issue has left the team."""
-        from hermes_cli.kanban_linear_transport import TransportRefused, _project, linear_id
+        from hermes_cli.kanban_linear_transport import TransportRefused, linear_id
         st = rev.payload["state"]
-        body = _project("comment", st["body"], self.real_text, released=self._released("comment", rev.key))
+        body = self._comment_body(rev.key, st["body"])
         try:
             issue = self._issue(self._card_iid(st["task_id"]))
         except TransportRefused:

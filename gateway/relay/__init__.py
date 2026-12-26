@@ -24,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Callable, Optional
+from gateway.relay.holder_switch import discord_holder, platform_blocks
 from hermes_cli.urllib_security import open_tls_or_loopback_url
 
 logger = logging.getLogger("gateway.relay")
@@ -134,23 +135,15 @@ def relay_explicitly_disabled() -> bool:
     authoritative — a legacy ``gateway.json`` block is advisory for relay exactly as it
     is for every other platform, and an absent key keeps URL-only activation.
     """
-    from gateway.config import Platform, PlatformConfig
-    from gateway.config_loader import (
-        bridge_platform_shared_keys, merge_platform_sections, read_yaml_layers, with_yaml_fallback,
-    )
+    from gateway.config import PlatformConfig
+    from gateway.config_loader import with_yaml_fallback
     from hermes_constants import get_hermes_home
 
     home = get_hermes_home()
 
     def explicitly_disabled() -> bool:
-        cfg = read_yaml_layers(home)
-        if not isinstance(cfg, dict):
-            return False
-        gateway = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
-        platforms = merge_platform_sections(cfg, gateway, {})
-        bridge_platform_shared_keys(cfg, gateway.get("platforms"), {}, platforms, [Platform.RELAY])
-        block = platforms.get("relay")
-        if not isinstance(block, dict) or not block.get("extra", {}).get("_enabled_explicit"):
+        _cfg, block = platform_blocks(home, "relay")
+        if not block.get("extra", {}).get("_enabled_explicit"):
             return False
         return not PlatformConfig.from_dict(block).enabled
 
@@ -162,7 +155,8 @@ def relay_url() -> Optional[str]:
     """Effective connector URL; an explicit platform disable vetoes even an env URL."""
     if relay_explicitly_disabled():
         return None
-    return _env_or_cfg_url("GATEWAY_RELAY_URL", "relay_url")
+    holder = discord_holder()
+    return holder.url if holder else _env_or_cfg_url("GATEWAY_RELAY_URL", "relay_url")
 
 
 def relay_platform_identities() -> list[tuple[str, str]]:
@@ -170,7 +164,10 @@ def relay_platform_identities() -> list[tuple[str, str]]:
     from ``GATEWAY_RELAY_PLATFORMS`` (comma-sep) and ``GATEWAY_RELAY_BOT_IDS`` (JSON
     ``{"discord": {"botId": "..."}}``). The FIRST pair is the handshake/descriptor
     default; a platform absent from the ids map gets an empty bot_id (the connector
-    rejects it with a structured failure). ``[("relay", "")]`` when nothing is set."""
+    rejects it with a structured failure). ``[("relay", "")]`` when nothing is set.
+    With ``platforms.discord.connection: holder`` it is that one bot."""
+    if holder := discord_holder():
+        return [("discord", holder.bot_id)]
     platforms = [p.strip() for p in os.environ.get("GATEWAY_RELAY_PLATFORMS", "").split(",") if p.strip()]
     if not platforms:
         return [("relay", "")]
@@ -215,7 +212,8 @@ def relay_connection_auth() -> tuple[Optional[str], Optional[str]]:
     """The (gateway_id, upgrade_secret) from enrollment (``GATEWAY_RELAY_ID`` /
     ``GATEWAY_RELAY_SECRET``, then ``gateway.relay_id`` / ``gateway.relay_secret``).
     Either absent -> ``(None, None)`` and the transport dials unauthenticated."""
-    gateway_id = _env_or_cfg("GATEWAY_RELAY_ID", "relay_id")
+    holder = discord_holder()
+    gateway_id = holder.gateway_id if holder else _env_or_cfg("GATEWAY_RELAY_ID", "relay_id")
     secret = _env_or_cfg("GATEWAY_RELAY_SECRET", "relay_secret")
     return (gateway_id or None, secret or None)
 
@@ -787,7 +785,7 @@ def send_relay_policy() -> bool:
     authorization gate, so a failure just leaves the connector's prior policy.
     Returns True iff the connector accepted at least one policy (HTTP 200)."""
     dial_url = relay_url()
-    if not dial_url:
+    if not dial_url or discord_holder():  # a holder runs our own adapter, which reads the same settings itself
         return False
 
     gateway_id, secret = relay_connection_auth()

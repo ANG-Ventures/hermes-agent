@@ -141,6 +141,47 @@ unencrypted. A connector redirect to such a plaintext URL is refused the same wa
 | `GATEWAY_RELAY_BOT_IDS` | env | JSON map of per-platform bot identities, e.g. `{"discord": {"botId": "…"}}`. Paired with `GATEWAY_RELAY_PLATFORMS`. |
 | `gateway.idp.token_url` | `config.yaml` | When set, enrollment/provisioning authenticates against your own IdP instead of Nous Portal: OAuth2 client-credentials when `gateway.idp.client_id`/`client_secret` are also set; otherwise an ambient token endpoint (plain GET returning the token, raw or `{"access_token": …}`). |
 
+## Your own Discord connection holder
+
+With `platforms.discord.connection: holder` a process of yours on another computer keeps the bot's Discord
+connection, and this gateway talks to Discord through it. A gateway restart then loses no message: the holder keeps
+what arrives until the gateway has taken it. The default is `local`, the gateway's own connection.
+
+```yaml
+platforms:
+  discord:
+    connection: holder            # local (default) | holder
+    holder:
+      url: http://127.0.0.1:18840 # the gateway's end of an ssh forward to the same port on the holder's computer
+      bot_id: "1234567890"        # the bot's Discord user id
+      gateway_id: my-gateway      # any name; both sides must use the same one
+```
+
+On the holder's computer, make a directory with a `config.yaml` that has the gateway's `discord:` and
+`platforms.discord` settings, and a `.env` with `DISCORD_BOT_TOKEN`, the gateway's other `DISCORD_*` and
+`GATEWAY_ALLOW*` lines (the holder decides who may talk to the bot) and `GATEWAY_RELAY_SECRET`. The secret is any long random string, the
+same in the gateway's `.env`. `group_sessions_per_user`, `thread_sessions_per_user` and `gateway.multiplex_profiles`
+must be the gateway's too: both sides derive a chat's session key from them. Then run, under a supervisor that
+restarts it:
+
+```bash
+HERMES_HOME=/path/to/that/directory python -m fabric.connector
+```
+
+It listens on the port of `url`, on its own loopback only, and speaks plain HTTP: the ssh forward is what encrypts
+the link. An `https://` address works only with a TLS proxy of yours in front of it. `curl http://127.0.0.1:18840/fabric/holder` there says
+whether Discord and the gateway are connected and how many messages wait.
+
+To switch over, start the holder, wait for `"discord_ready": true`, set `connection` and restart the gateway at once.
+No message is lost; one sent while both are connected is answered twice. To go back, first see
+that `/fabric/holder` says `"held": 0`, then set `local`, restart the gateway and stop the holder. Move its
+`connector/holder-<bot_id>.db` away, or what it holds is answered at the next switch-over. Delete the file only if
+`held` was still 0 just before the stop: otherwise it has messages the gateway never got.
+
+A `connection` that cannot work (a missing value, no secret, a relay URL already in use) is logged as an error and
+the gateway connects to Discord itself. Voice channels, new slash commands and reading a channel's history need
+`local`. A message over 1 MiB with its context is not handed on, and its sender is told.
+
 ## Supported capabilities
 
 What actually works over a relay connection is negotiated at handshake: the

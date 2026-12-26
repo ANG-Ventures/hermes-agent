@@ -122,7 +122,7 @@ class TestTruncatedScopeRefuses:
     def test_capped_page_refuses_even_with_a_token(self, monkeypatch, tmp_path):
         c = _ListClient(n=25, honors_offset=False)
         p = _provider(monkeypatch, tmp_path, c)
-        token = p._mint_token(["m0024"])
+        token = p._mint_token("delete", ["m0024"])
         out = json.loads(p.handle_tool_call("mem0_delete", {"filter": "needle-24",
                                                             "confirm_token": token}))
         assert "truncated" in out["error"]

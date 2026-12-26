@@ -85,6 +85,16 @@ def held_ids(tool: str, agent_id: str) -> int:
     return n
 
 
+def held_names() -> set:
+    """Every memory id that a held call names."""
+    out: set = set()
+    for line in held():
+        with contextlib.suppress(ValueError, KeyError, AttributeError):
+            args = json.loads(line)["args"]
+            out.update([*(args.get("memory_ids") or []), *filter(None, [args.get("memory_id")])])
+    return out
+
+
 # ---- hold -----------------------------------------------------------------------------------------
 def hold(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """The tool reply when the window is open, else None (the caller writes to the store)."""

@@ -13,6 +13,40 @@ from agent.duet_receipt import PROVIDER as DUET_PROVIDER   # one spelling of the
 from agent.duet_receipt import note_shim
 
 
+# t_7a8dead1: CLIProxyAPI answers a model call with ``X-Cpa-Trace-Id: <UTC time>-<login index>-<request id>``;
+# the request id (a UUID) is the primary key of the proxy's own usage row (``external_calls.request_id``).
+CPA_TRACE_HEADER = "x-cpa-trace-id"
+_CPA_TRACE_RE = re.compile(r"[0-9]{14}-[^-\s,]+-([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
+
+
+def cpa_trace_fields(headers) -> dict:
+    """The two ledger fields of one call's kept headers: the raw ``X-Cpa-Trace-Id`` and the request id in
+    it. Both None without the header; a value of another shape keeps the raw and has no request id."""
+    raw = (headers or {}).get(CPA_TRACE_HEADER) or None
+    match = _CPA_TRACE_RE.fullmatch(raw) if raw else None
+    return {"cpa_trace_id": raw, "cpa_request_id": match.group(1) if match else None}
+
+
+# The response headers one call's Blackbox row is attributed from; nothing else is kept.
+POOL_HEADER_NAMES = (
+    "x-pool-served-by",
+    "x-pool-route-id",
+    "x-pool-unreachable",
+    # claude-pool #193: "gave_up" = the relay already retried an empty-content
+    # 200 on the same seat AND one other seat (t_9d411670).
+    "x-pool-empty-content-retried",
+    # t_6eddafcd: the seats the relay's empty-content ladder tried, in order.
+    "x-pool-empty-content-attempts",
+    # t_9783560a: the ladder rung of each attempt (none / drop_fgts /
+    # drop_fgts+rotate), same order as the attempts header. Optional.
+    "x-pool-empty-content-perturbations",
+    # t_c706fd1e / t_a782a840: upstream request id of each billed empty
+    # attempt; feeds fallback_events.request_ids. Optional.
+    "x-pool-empty-content-request-ids",
+    CPA_TRACE_HEADER,
+)
+
+
 def _pool_lane(agent, aux_task=None) -> str:
     """Classify a pool request into the interactive vs background lane (Phase 2,
     spec 2026-07-05 claude-relay-lanes). The relay reserves headroom / de-prioritizes
@@ -759,7 +793,7 @@ class _AuxRoute:
     relay answer with its own ``x-pool-route-id``.
     """
 
-    __slots__ = ("route_id", "offered_to", "wire", "served_by", "origin")
+    __slots__ = ("route_id", "offered_to", "wire", "served_by", "origin", "cpa_trace_id")
 
     def __init__(self):
         self.route_id = mint_harness_route_id()
@@ -770,6 +804,7 @@ class _AuxRoute:
         self.served_by = None
         # t_0f6922db: the origin the served request was SENT to (request URL), same rule.
         self.origin = None
+        self.cpa_trace_id = None   # X-Cpa-Trace-Id of the served response, same rule
 
     def _trusted_relay(self, provider):
         p = str(provider or "").strip().lower()
@@ -801,16 +836,17 @@ class _AuxRoute:
         return self.route_id if sent else None
 
     def pool_headers(self, provider):
-        """``{x-pool-served-by: <sub>}`` the served response carried, else ``{}``.
+        """``x-pool-served-by`` and ``x-cpa-trace-id``, each only if the served response carried it.
 
         Evidence only: a relay that served nothing identifiable, or a
         non-relay provider, carries no header and the aux row stays NULL.
         """
+        trace = {CPA_TRACE_HEADER: self.cpa_trace_id} if self.cpa_trace_id else {}
         if not self.served_by or not self.origin:
-            return {}
+            return trace
         if not (self._trusted_relay(provider) or direct_pinned_face(provider, self.origin)):
-            return {}
-        return {_POOL_SERVED_BY_HEADER: self.served_by}
+            return trace
+        return {_POOL_SERVED_BY_HEADER: self.served_by, **trace}
 
 
 _AUX_ROUTE: "ContextVar[_AuxRoute | None]" = ContextVar("aux_route_id", default=None)
@@ -846,6 +882,7 @@ def aux_route_headers(provider, base_url=None) -> dict:
         route.wire = None
         route.served_by = None
         route.origin = None
+        route.cpa_trace_id = None
         p = provider.strip().lower() if isinstance(provider, str) else ""
         if not (_AUX_ROUTE_PROVIDER_RE.fullmatch(p) or direct_pinned_face(p, base_url)):
             return {}
@@ -876,6 +913,7 @@ def note_aux_http_response(response) -> None:
         route.wire = (sent, relay_id)
         route.origin = _relay_origin(getattr(request, "url", None)) if request is not None else None
         route.served_by = (getattr(response, "headers", None) or {}).get(_POOL_SERVED_BY_HEADER) or None
+        route.cpa_trace_id = (getattr(response, "headers", None) or {}).get(CPA_TRACE_HEADER) or None
     except Exception:
         return
 

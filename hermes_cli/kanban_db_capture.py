@@ -291,6 +291,12 @@ def linear_crossing_links(conn: sqlite3.Connection) -> list[tuple]:
                                            f"child_id, kind FROM task_links WHERE {ends[0]} != {ends[1]}")]
 
 
+def linear_history_cards(conn: sqlite3.Connection, cards: Iterable[str]) -> dict[str, tuple]:
+    """``{card: (title, status, completed_at, created_at, result)}`` of those of ``cards`` that are stored."""
+    return {card: tuple(row) for card in cards for row in conn.execute(
+        "SELECT title, status, completed_at, created_at, result FROM tasks WHERE id = ?", (card,))}
+
+
 def linear_purged_parent_removal(conn: sqlite3.Connection, parent: str, child: str) -> bool:
     """A mapped link to a purged parent, with the child present and no local edge row."""
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "

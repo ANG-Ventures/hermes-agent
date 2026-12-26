@@ -14,6 +14,7 @@ import sys
 
 from hermes_cli import kanban_constants as kc
 from hermes_cli.kanban_lazy import Module
+from hermes_cli.kanban_started_by import FLAG_HELP, NOTICE_HELP
 
 kb = Module("hermes_cli.kanban_db")  # calls only: building the parser must not import the DB stack
 
@@ -350,6 +351,10 @@ _RETIRED_REPO_OK = _arg(
          "fleet/repo-registry.json (normally refused; t_40cfe0c3), e.g. a deliberate upstream-fork card. "
          "The reason is recorded as a retired_repo_override event.",
 )
+_CARD_ORIGIN = (
+    _arg("--started-by", dest="started_by", metavar="CLASS[:MESSAGE_ID]", help=FLAG_HELP),
+    _arg("--owner-notices", dest="owner_notices", metavar="TEXT", help=NOTICE_HELP),
+)
 _ALLOW_FLAGSHIP = _arg(
     "--allow-flagship", "--firepower", dest="allow_flagship", metavar="REASON",
     help="Allow an orchestrator-only flagship model for this task. Requires a non-empty "
@@ -523,6 +528,7 @@ _SPECS = [
                   "card with the same title created in the last 24h, or an OPEN card with "
                   "a >=0.6 similar title head or the same 'Momus pass N' + spec. The reason "
                   "is recorded as a near_duplicate_forced event."),
+        *_CARD_ORIGIN,
         _REQUIRES_UNKNOWN_OK,
         _STUDIO_PIN_OK,
         _RETIRED_REPO_OK,
@@ -931,6 +937,7 @@ _SPECS = [
         _arg("--body-file", metavar="PATH",
              help="Read the replacement body from a file ('-' = stdin), so backticks, $(...), "
                   "quotes and newlines survive shell quoting. Mutually exclusive with --body."),
+        *_CARD_ORIGIN,
         _REQUIRES_UNKNOWN_OK,
         _STUDIO_PIN_OK,
         _RETIRED_REPO_OK,
@@ -1219,7 +1226,7 @@ _SPECS = [
     ], help="Linear backend: clear a card's recorded conflict once its Linear text reads stable (exit 2: refused)"),
     _cmd("linear-secrets", [_json_flag()],
          help="Linear backend: list every text of the migration set held back as a secret (card, field, pattern rules, "
-              "classes of known secret values, length, released or refused, releasable or not), never the text. Local "
+              "classes of known secret values, length, released, refused or masked, releasable or not), never the text. Local "
               "and read-only; the board need not be enrolled"),
     _cmd("linear-release-secret", [
         _arg("task_id", metavar="CARD"),

@@ -322,7 +322,7 @@ def test_a_run_killed_half_way_is_finished_by_the_next(tmp_path, monkeypatch, ds
         if where == "_save":     # after the verb, before anything is recorded or the hold is cleared
             crash.setattr(moves, "_save", die)
         else:                    # after the answer is committed, before the flush
-            crash.setattr(lo, "reconcile_status_requests", die)
+            crash.setattr(moves, "reconcile_status_requests", die)
         with pytest.raises(Killed):
             _sync()
     if dst == "blocked":
@@ -347,7 +347,7 @@ def test_an_unsent_answer_does_not_write_over_a_newer_move_to_the_same_state(tmp
     def die(*_a, **_k):
         raise Killed
     with monkeypatch.context() as crash:
-        crash.setattr(lo, "reconcile_status_requests", die)
+        crash.setattr(moves, "reconcile_status_requests", die)
         with pytest.raises(Killed):
             _sync()
     assert len(_look(card)["answers"]) == 1

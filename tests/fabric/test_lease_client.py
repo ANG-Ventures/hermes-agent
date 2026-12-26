@@ -370,6 +370,28 @@ def test_the_grants_file_keeps_the_grant_of_a_session_that_moved_away_for_its_la
     assert old["epoch"] == 1 and json.loads(held.read_text()) == {"s1": old}
 
 
+def test_a_grants_file_that_cannot_be_written_does_not_end_the_renewals(world, coordinator, tmp_path):
+    """Card t_8ce58cd5 (Prism da54ce3c2560 on #1645): the renewal thread dies of an exception that leaves ``tick``."""
+    folder = tmp_path / "state"
+    folder.mkdir()
+    a = Computer("ace-ai", world, coordinator, grants_file=folder / "grants.json")
+    first = a.ask("s1")
+    (folder / "grants.json").unlink()
+    folder.rmdir()                          # the folder is gone: every write of the file fails
+    for world.real in range(1, 61):
+        a.second()                          # raises nothing
+    renewed = a.client.grant("s1")
+    assert a.client.may_work("s1") and renewed["expires_at_ms"] > first["expires_at_ms"] and a.stops == []
+    folder.mkdir()
+    for world.real in range(61, 77):
+        a.second()
+    assert json.loads((folder / "grants.json").read_text()) == {"s1": a.client.grant("s1")}
+    (folder / "grants.json").unlink()
+    folder.rmdir()
+    with pytest.raises(OSError):            # a session is not taken on while its grant cannot be given to the loop
+        a.ask("s2")
+
+
 def test_a_session_whose_loop_has_ended_is_not_renewed(world, coordinator):
     a = Computer("ace-ai", world, coordinator)
     a.ask("s1")

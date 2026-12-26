@@ -14,6 +14,7 @@ from tests.hermes_cli.linear_fake import ME, OTHER_TEAM, PERSON, TOO_MANY, Clock
 from tests.hermes_cli.test_kanban_linear_b2 import _id, _linear_home
 from tests.hermes_cli.test_kanban_linear_comment_attribution import ATTR
 from tests.hermes_cli.test_kanban_linear_large_enrollment import LARGE_SOURCE
+from tests.hermes_cli.test_kanban_linear_masked_texts import BODY as SECRET_BODY, VALUE
 from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE, _board as _native_board, _candidate, _native
 from tests.hermes_cli.test_kanban_linear_split_index import _board as _split_board, _cold
 from tests.hermes_cli.test_kanban_linear_transport import FakeLinear, _rid
@@ -621,6 +622,77 @@ def test_a_write_whose_record_did_not_land_still_merges(tmp_path, monkeypatch, a
     assert (b.local[1], b.issue[1]) == (LARGE_SOURCE + " two", "bravo step")
 
 
+def _masked(tmp_path, monkeypatch):
+    """A split board with ``masked_texts``: the card's second line is a mark in Linear, and in full on the board."""
+    b = Board(tmp_path, monkeypatch, split=True)
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + "        withheld_texts: true\n        masked_texts: true\n")
+    b.edit("--body", SECRET_BODY)
+    assert b.sync()["exit"] == 0 and b.state == lo.CONFIRMED and "withheld 1 of 1" in b.issue[1]
+    return b
+
+
+def test_a_persons_edit_beside_a_mask_merges_and_the_hidden_line_stays(tmp_path, monkeypatch, all_assignees_spawnable):
+    b = _masked(tmp_path, monkeypatch)
+    b.edit("--title", AGENT)
+    b.fake.person_edit(b.iid, description=b.issue[1].replace("Then restart it.", "Then call Dana."))
+    step = b.sync()
+    assert step["exit"] == 0 and b.held == [], step
+    assert b.local[:2] == (AGENT, SECRET_BODY.replace("Then restart it.", "Then call Dana.")) and b.issue[0] == AGENT
+    assert "Then call Dana." in b.issue[1] and b.state == lo.CONFIRMED and VALUE not in b.fake.sent_text()
+    assert b.sync()["exit"] == 0 and b.held == []
+
+
+@pytest.mark.parametrize("mine", [("--title", AGENT), ("--body", SECRET_BODY + "\nalpha step")], ids=["merge", "collide"])
+def test_a_persons_title_merges_beside_a_masked_body(tmp_path, monkeypatch, all_assignees_spawnable, mine):
+    b = _masked(tmp_path, monkeypatch)
+    b.edit(*mine)
+    b.fake.person_edit(b.iid, title=HUMAN)
+    held = mine[0] == "--title"
+    assert b.sync()["exit"] == (3 if held else 0) and b.held == (["person_edit title"] if held else [])
+    assert b.local[1] == (SECRET_BODY if held else mine[1]) and VALUE not in b.fake.sent_text()
+    assert held or b.local[0] == b.issue[0] == HUMAN
+
+
+def test_a_second_edit_beside_a_mask_while_the_title_is_held_keeps_the_hidden_line(tmp_path, monkeypatch,
+                                                                                  all_assignees_spawnable):
+    b = _masked(tmp_path, monkeypatch)
+    b.edit("--title", AGENT)
+    for old, new in (("Then restart it.", "Then call Dana."), ("Then call Dana.", "Then call Eve.")):
+        b.fake.person_edit(b.iid, title=HUMAN, description=b.issue[1].replace(old, new))
+        assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
+    assert b.run("linear-release", b.card, "--stands", "person")["exit"] == 0 and b.sync()["exit"] == 0
+    assert b.local[:2] == (HUMAN, SECRET_BODY.replace("Then restart it.", "Then call Eve."))
+    assert VALUE not in b.fake.sent_text() and b.state == lo.CONFIRMED
+
+
+def test_a_changed_mask_is_held_and_a_masked_body_both_changed_is_said_masked(tmp_path, monkeypatch, all_assignees_spawnable):
+    b = _masked(tmp_path, monkeypatch)
+    b.edit("--title", AGENT)
+    b.fake.person_edit(b.iid, description="bravo step")            # the mark is gone: what it hid cannot be put back
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit body"]
+    assert b.local[:2] == (AGENT, SECRET_BODY) and b.issue[1] == "bravo step"
+    (said,) = b.said()
+    assert "withheld 1 of 1" in said and VALUE not in b.fake.sent_text()
+    step = b.run("linear-release", b.card, "--stands", "person")
+    assert step["exit"] != 0 and "mark" in step["stderr"] and b.local[1] == SECRET_BODY, step
+    assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0 and b.sync()["exit"] == 0
+    assert b.local[:2] == (AGENT, SECRET_BODY) and "withheld 1 of 1" in b.issue[1] and b.state == lo.CONFIRMED
+
+
+def test_our_masked_comment_is_put_back_masked(tmp_path, monkeypatch, all_assignees_spawnable):
+    b = _masked(tmp_path, monkeypatch)
+    assert b.run("comment", b.card, SECRET_BODY)["exit"] == 0 and b.sync()["exit"] == 0
+    cid, sent = next((c["id"], c["body"]) for c in b.fake.comments.values() if "withheld 1 of 1" in c["body"])
+    b.fake.person_comment_edit(cid, "their plan")
+    assert b.sync()["exit"] == 0 and b.fake.comments[cid]["body"] == sent and VALUE not in b.fake.sent_text()
+    b.fake.person_comment_edit(cid, "their plan B")
+    b.fake.fail_alias["CommentUpdate"] = "Rate limit exceeded"
+    assert b.sync()["exit"] == 3
+    b.fake.person_comment_delete(cid)
+    assert b.sync()["exit"] == 0 and b.state == lo.CONFIRMED       # deleted before it was put back
+
+
 def test_a_board_write_while_a_persons_edit_is_taken_is_not_overwritten(b):
     b.edit("--body", "alpha step")
     b.fake.person_edit(b.iid, title=HUMAN)
@@ -1073,6 +1145,18 @@ def test_a_deleted_comment_of_ours_is_left_to_its_own_check(b):
     cid = _our_comment(b)
     b.fake.person_comment_delete(cid)
     assert b.sync()["exit"] == 0 and cid not in b.fake.comments and b.notes() == []
+
+
+def test_a_comment_deleted_before_it_was_put_back_is_sent_again_by_the_drift_check(b):
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + "        drift_check: true\n")
+    cid = _our_comment(b)
+    b.fake.person_comment_edit(cid, "their plan")
+    b.fake.fail_alias["CommentUpdate"] = "Rate limit exceeded"
+    assert b.sync()["exit"] == 3
+    b.fake.person_comment_delete(cid)
+    assert [b.sync()["exit"] for _ in range(3)][-1] == 0            # the run that finds it says so, and exits 3
+    assert b.fake.comments[cid]["body"] == "alpha comment" and b.state == lo.CONFIRMED
 
 
 # --- the board's checkpoint and rebuild ---------------------------------------------------------------------------------

@@ -30,6 +30,7 @@ from hermes_cli.kanban_db_project_link import same_dir_workspace
 from hermes_cli import kanban_coordinator
 from hermes_cli.kanban_lazy import Module
 from hermes_cli.kanban_off_turn import OffTurn
+from hermes_cli import kanban_records_schema as _krs, kanban_started_by as _ksb
 from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA, KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENT_READ_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
     KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA, KANBAN_LINK_SCHEMA,
@@ -1856,21 +1857,17 @@ def _handle_create(args: dict, **kw) -> str:
     parents_kind = args.get("parents_kind")
     force_reason = args.get("force_reason")
     _check(force_reason is None or isinstance(force_reason, str), "force_reason must be a string")
-    not_a_duplicate = args.get("not_a_duplicate")
-    _check(not_a_duplicate is None or isinstance(not_a_duplicate, str),
-           "not_a_duplicate must be a reason string")
-    force_reason = force_reason or not_a_duplicate
+    for name in ("not_a_duplicate", "force_model", "allow_flagship"):
+        _check(args.get(name) is None or isinstance(args[name], str), f"{name} must be a reason string")
+    force_reason = force_reason or args.get("not_a_duplicate")
     i_mean_blocks = _parse_bool_arg(args, "i_mean_blocks")
     until_raw = args.get("until")
     force_model = args.get("force_model")
-    _check(force_model is None or isinstance(force_model, str), "force_model must be a reason string")
     model_rewritten = None  # G7 (t_1e1450d1): a RETIRED id becomes its successor unless forced
     if model_override and not (force_model or "").strip():
         from hermes_cli.model_registry import retired_rewrite
         model_override, model_rewritten = retired_rewrite(model_override)
     allow_flagship = args.get("allow_flagship")
-    _check(allow_flagship is None or isinstance(allow_flagship, str),
-           "allow_flagship must be a reason string")
     # The board's create code sees every caller's REAL body; the hook sees one agent's call (t_4743853f).
     body = args.get("body")
     body = body if isinstance(body, str) else None
@@ -1962,7 +1959,8 @@ def _handle_create(args: dict, **kw) -> str:
                 # to the caller above (Prism e4bda5926881).
                 home_named=bool(_persisted_session_id(args.get("session_id"))),
                 duplicate_guard=True, force_reason=force_reason,
-                until=until, time_gate_guard=True, i_mean_blocks=i_mean_blocks)
+                until=until, time_gate_guard=True, i_mean_blocks=i_mean_blocks,
+                **(origin := _ksb.tool_facts(args, _redact)))
         except kb.OrchestratorHomeRequired as exc:
             # t_043d310e: name the tool's parameter, and say plainly when the named
             # home is a session this profile cannot see (another profile's).
@@ -2003,11 +2001,13 @@ def _handle_create(args: dict, **kw) -> str:
         placement = preview_line(conn, new_tid)  # t_0a5740f3: where it will run, which line decided it
         from hermes_cli.kanban_requires_inherit import not_inherited_note
         not_inherited = not_inherited_note(conn, new_tid)  # t_41763e36: the caller sees it here
+        origin_ask = _ksb.ask_line(_krs.card_origin(conn, new_tid), new_tid, *origin.values())
         # ``wake_route``: whether any chat will actually be woken (never assumed).
         return _ok(task_id=new_tid, **landed, **gate, subscribed=subscribed,
                    wake_route=wake_route(conn, new_tid),
                    **({"placement": placement} if placement else {}),
                    **({"requires_not_inherited": not_inherited} if not_inherited else {}),
+                   **({"card_origin_ask": origin_ask} if origin_ask else {}),
                    **({"assignee_remapped": assignee_remap} if assignee_remap else {}),
                    **({"model_rewritten": model_rewritten}
                       if model_rewritten and store.get_task(new_tid).model_override
