@@ -367,7 +367,7 @@ class ProfileRepairAdmin(Protocol):
 
     def import_moved_session(self, payload: Mapping[str, Any], *, profile_name: str,
                              replace: bool = False) -> Literal["present", "imported", "replaced"]:
-        """Import a moved session; ``present`` when it is already here, or with ``replace`` its row, messages and usage become the payload's (``replaced``)."""
+        """Import a moved session; ``present`` when it is already here, or with ``replace`` its row, messages and usage become the payload's (``replaced``); ``ValueError`` for ``replace`` with a payload that carries no ``messages``."""
         ...
 
     def delete_moved_session(self, session_id: str) -> bool:

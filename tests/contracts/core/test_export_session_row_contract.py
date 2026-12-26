@@ -49,6 +49,25 @@ def test_a_ledgered_session_is_served_where_the_move_refuses_it(backend, scope_a
     assert admin.export_session_row("parent")["session"]["id"] == "parent"
 
 
+def test_a_row_alone_never_replaces_a_resident_transcript(backend, scope_a):
+    store = backend.open(scope_a)
+    seed_session(store, "parent", "telegram")
+    seed_messages(store, "parent", {"role": "user", "content": "one"})
+    seed_usage(store, "parent", model="m", input_tokens=7)
+    admin = _repair(backend, scope_a, read_only=False)
+    if admin is None:
+        return
+    before = admin.export_session_for_move("parent")
+    # CONTRACT: replacing needs the messages it puts in place; the refusal leaves every resident row.
+    with pytest.raises(ValueError, match="messages"):
+        admin.import_moved_session(admin.export_session_row("parent"), profile_name=scope_a.name, replace=True)
+    assert admin.export_session_for_move("parent") == before
+    # CONTRACT: a payload that says it has none still replaces.
+    empty = {**before, "messages": [], "usage": []}
+    assert admin.import_moved_session(empty, profile_name=scope_a.name, replace=True) == "replaced"
+    assert admin.count_messages_all("parent") == 0
+
+
 def test_a_child_written_beside_the_seeded_parent_lands_linked_in_the_first_store(backend, scope_a, scope_b):
     home, unit = backend.open(scope_a), backend.open(scope_b)
     seed_session(home, "parent", "telegram", title="Parent", system_prompt="the prompt")

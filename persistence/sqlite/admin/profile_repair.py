@@ -378,8 +378,9 @@ class SQLiteProfileRepairAdmin(AdminFile):
 
     def export_session_row(self, session_id: str) -> dict[str, Any] | None:
         """The payload of :meth:`export_session_for_move` without ``messages`` and ``usage``, neither of which is
-        read. The source keeps the session, so one the gateway's ledger references is served too. Import it only
-        into a store that lacks the session: with ``replace`` its missing messages would empty the resident one."""
+        read. The source keeps the session, so one the gateway's ledger references is served too.
+        :meth:`import_moved_session` refuses it with ``replace``: it has no transcript to put in place of one. The
+        row is the source's as it stands, its message counters included."""
         if self._absent():
             return None
         with self._reader() as holder:
@@ -420,6 +421,9 @@ class SQLiteProfileRepairAdmin(AdminFile):
         are unique per store only, so a title an unrelated row here already holds gets the moved
         row's id tail; the resident row keeps its name, since it is the one this profile's clients
         resolve by title."""
+        if replace and "messages" not in payload:
+            # A row alone (export_session_row) would replace the resident transcript with nothing.
+            raise ValueError("replace needs a payload with its messages")
         session = dict(payload["session"])
         session_id = session["id"]
 
