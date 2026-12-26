@@ -266,7 +266,9 @@ by `_default_spawn` with the standard worker env (owner grant pending, board pin
    old): it leaves the file of step 8 for the 5 s drain and waits up to 30 s for it to go. Runners may run at
    nice 19 with a QoS clamp (`kanban.worker_cpu_priority: background`), where the same rewrite held the lock
    18-68 s against 1.2 s in the gateway. Nobody took it: step 8, with a `async_delegation_handoff_not_taken`
-   line. Registry reads (`write=False`) take no lock.
+   line. The drain shrinks an oversized registry before it writes.
+   Snapshot reads (`locked_registry(write=False, snapshot=True)`, the runner's start-up read among them) take no
+   lock; a delivery claim and the drain's check of a refused result keep it.
 
 ### 5.4 Delivery (gateway)
 

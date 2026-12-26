@@ -513,20 +513,20 @@ def locked_registry(
     write: bool = True,
     path: Path | None = None,
     shared: bool = False,
+    snapshot: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Lock, load, and optionally atomically persist one profile registry.
 
-    Both modes yield a private copy (``_load``); ``write=False`` drops the caller's changes and takes NO
-    lock: the file is only ever replaced atomically, so one open reads one whole committed version, and a
-    descheduled reader (22 s in a nice-19 unit runner, t_c72cb596) must not keep every dispatch out. Windows
-    keeps the lock: an open file cannot be replaced there. ``shared`` skips the copy of a ``write=False`` read, for
-    a periodic reader: nothing in it may be changed (t_281d31ff). ``path``: an already-resolved registry path.
+    Both modes yield a private copy (``_load``); ``write=False`` drops the caller's changes. ``snapshot`` (reads
+    only) takes NO lock, so a descheduled reader keeps no dispatch out (t_c72cb596): the last committed version, for
+    a caller that may miss a write in progress; a delivery claim may not. (Windows locks: an open file cannot be
+    replaced.) ``shared`` skips the copy of a read: nothing in it may be changed (t_281d31ff). ``path``: resolved.
     """
     if path is None:
         path = registry_path(profile_home)
     elif profile_home is not None:
         raise ValueError("pass profile_home or path, not both")
-    if not write and os.name != "nt":
+    if snapshot and not write and os.name != "nt":
         yield _load(path, allow_invalid_records=True, shared=shared)
         return
     lpath = path.with_suffix(".lock")  # Same captured home, even if cwd/symlink changes.
@@ -1497,7 +1497,7 @@ def append_terminal(
             open_states=("running", "recoverable") if from_spill else ("running",))
 
     kept = {"delegation_id": delegation_id, "attempt_id": attempt_id, "status": _envelope_safe(status),
-            "result": redacted_archive if redacted_archive is not None else output}
+            "result": redacted_archive if redacted_archive is not None else spill.unarchivable(result, output)}
     return spill.write_or_spill(write, spill.spill_path(path, attempt_id), kept,
                                 lock_timeout=LOCK_TIMEOUT_SECONDS, budget=budget,
                                 prepare=lambda: shrink_registry(path),
@@ -2221,7 +2221,7 @@ def claim_detached_adoptions(
         return adopted, kill
     home = registry_path(profile_home).parent.parent
     unfenced = stand_down_unknown(home) if stand_down_unknown else []
-    with locked_registry(profile_home, write=False) as snapshot:
+    with locked_registry(profile_home, write=False, snapshot=True) as snapshot:
         any_detached = any(isinstance(r, dict) and isinstance(r.get("execution"), dict)
                            and r["execution"].get("detached") for r in snapshot["records"].values())
     if not any_detached and not unfenced:
@@ -2635,7 +2635,7 @@ def admit(
 def admitted_events(profile_home: Path | None = None) -> list[dict[str, Any]]:
     """Copies of every ``admitted`` outbox event (the consumption sweeper's work list)."""
     out: list[dict[str, Any]] = []
-    with locked_registry(profile_home, write=False, shared=True) as registry:
+    with locked_registry(profile_home, write=False, shared=True, snapshot=True) as registry:
         invalid_record_ids = set(registry.get("_invalid_record_ids", []))
         for delegation_id, record in registry["records"].items():
             if str(delegation_id) in invalid_record_ids or not isinstance(record, dict):

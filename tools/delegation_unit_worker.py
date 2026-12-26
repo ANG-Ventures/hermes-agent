@@ -121,7 +121,7 @@ class _Beat(threading.Thread):
 
 
 def read_unit(task_id: str):
-    """Step 2: the card body, then the record (a read takes no lock). ``(body, record)``; ``record`` is
+    """Step 2: the card body, then the record (a snapshot, no lock). ``(body, record)``; ``record`` is
     None when the unit is not ``running`` on the card's attempt."""
     from tools import async_delegation_kanban as akb
     from tools import async_delegation_store as store
@@ -133,7 +133,7 @@ def read_unit(task_id: str):
     if not body.get("delegation_id") or not body.get("attempt_id"):
         raise RuntimeError(f"card {task_id} carries no delegation unit")
     home = Path(body.get("profile_home") or os.environ.get("HERMES_HOME") or "")
-    with store.locked_registry(home, write=False) as registry:
+    with store.locked_registry(home, write=False, snapshot=True) as registry:
         record = registry["records"].get(body["delegation_id"])
         record = json.loads(json.dumps(record)) if isinstance(record, dict) else None
     current = (record is not None and record.get("state") == "running"

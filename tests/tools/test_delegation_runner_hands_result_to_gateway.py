@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -132,3 +133,65 @@ def test_a_unit_starts_while_the_lock_is_held(unit):
     body, record = duw.read_unit(unit.task_id)
     assert record["delegation_id"] == body["delegation_id"] == unit.did
     assert holder.is_alive(), "the read waited for the holder"
+
+
+def _finished(unit, home, **extra):
+    payload = store.append_terminal(unit.did, unit.attempt, {"status": "completed", "summary": "x", **extra},
+                                    "completed", queued_boot_id=None)
+    event = {**payload, "_registry_profile_home": str(home)}
+    ad._persist_dispatch({"delegation_id": unit.did, "session_key": event["session_key"], "origin_ui_session_id": "",
+                          "parent_session_id": None, "dispatched_at": event["dispatched_at"]})
+    ad._persist_completion(event, {"status": "completed", "summary": "x"})
+    with ad._ledger() as ledger:
+        assert ledger.delegation_mirror.get_delegation_receipt(delegation_id=unit.did).delivery_state == "pending"
+    return event
+
+
+def test_a_claim_waits_for_a_writer_that_is_dropping_the_event(unit, home, monkeypatch):
+    """The writer holds the lock and has not replaced the file yet: the old file still says pending."""
+    event = _finished(unit, home)
+    real, writing, go_on = store._write, threading.Event(), threading.Event()
+
+    def paused(*args, **kwargs):
+        writing.set()
+        assert go_on.wait(30)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_write", paused)
+    dropper = threading.Thread(target=store.acknowledge, args=(event["event_id"],),
+                               kwargs={"outcome": "dropped", "reason": "gone", "profile_home": home}, daemon=True)
+    dropper.start()
+    assert writing.wait(10)
+    threading.Timer(0.5, go_on.set).start()
+    assert ad.claim_completion_delivery(unit.did, "consumer", event=event) is False
+    dropper.join(10)
+
+
+def test_a_pending_event_is_claimed(unit, home):
+    assert ad.claim_completion_delivery(unit.did, "consumer", event=_finished(unit, home)) is True
+
+
+def test_a_handed_off_result_that_cannot_be_archived_keeps_its_accounting(unit, home, completions, monkeypatch):
+    monkeypatch.setattr(spill, "_taken_by_drain", lambda *args: True)
+    result = {"status": "completed", "summary": "answer", "api_calls": 7, "duration_seconds": 3.5,
+              "exit_reason": "completed", "extra": Path("metadata")}
+    assert store.append_terminal(unit.did, unit.attempt, result, "completed", hand_to_drain=True) is None
+    for _ in range(2):
+        akb._deliver_spilled(home, "200:2.0", {"queued": 0})
+    payload = completions.get_nowait()
+    assert (payload["summary"], payload["api_calls"], payload["duration_seconds"], payload["exit_reason"]) == (
+        "answer", 7, 3.5, "completed")
+    assert completions.empty() and kept._undelivered() == [] and kept._unclaimed() == []
+
+
+def test_the_drain_shrinks_before_it_writes_and_only_when_a_result_waits(unit, home, completions, monkeypatch):
+    calls, real = [], store._append_terminal_once
+    monkeypatch.setattr(store, "shrink_registry", lambda path: calls.append("shrink"))
+    monkeypatch.setattr(store, "_append_terminal_once", lambda *a, **k: calls.append("write") or real(*a, **k))
+    akb._deliver_spilled(home, "200:2.0", {"queued": 0})
+    assert calls == []
+    monkeypatch.setattr(spill, "_taken_by_drain", lambda *args: True)
+    store.append_terminal(unit.did, unit.attempt, {"status": "completed", "summary": "x"}, "completed",
+                          hand_to_drain=True)
+    akb._deliver_spilled(home, "200:2.0", {"queued": 0})
+    assert calls == ["shrink", "write"]

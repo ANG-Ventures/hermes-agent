@@ -354,7 +354,7 @@ def _execution_route(delegation_id: str, profile_home: Path) -> Tuple[Optional[s
     else ``execution.provider``, so a ``lane/model`` id is never re-split onto an inferred lane. A
     provider the card-pin policy refuses as-is (a single-sub pin or pre-rename alias, which would need
     ``--pin-sub``) is left off: the pin only feeds the flagship guard, it never routes the runner."""
-    with _store.locked_registry(profile_home, write=False) as registry:
+    with _store.locked_registry(profile_home, write=False, snapshot=True) as registry:
         record = registry["records"].get(delegation_id)
     execution = record.get("execution") if isinstance(record, dict) else None
     execution = execution if isinstance(execution, dict) else {}
@@ -500,7 +500,7 @@ def cancel_unit(delegation_id: str, profile_home: Optional[Path]) -> None:
     retried); after a restart, boot re-marks a cancelled record whose card is still live."""
     _mark_cancel(delegation_id)
     try:
-        with _store.locked_registry(profile_home, write=False) as registry:
+        with _store.locked_registry(profile_home, write=False, snapshot=True) as registry:
             record = registry["records"].get(delegation_id)
             task_id = ((record or {}).get("kanban") or {}).get("task_id") if isinstance(record, dict) else None
     except Exception:
@@ -610,7 +610,7 @@ def _mark_drained(conn, task_id: str, delegation_id: str, status: str) -> int:
 
 
 def _records_of(profile_home: Path) -> Dict[str, Dict[str, Any]]:
-    with _store.locked_registry(profile_home, write=False) as registry:
+    with _store.locked_registry(profile_home, write=False, snapshot=True) as registry:
         return {k: v for k, v in registry["records"].items() if isinstance(v, dict)}
 
 
@@ -743,13 +743,17 @@ def _deliver_spilled(profile_home: Path, boot_id: str, out: dict[str, int]) -> N
     A file goes only once the registry holds its result; one it refuses for good is set aside."""
     path = _store.registry_path(profile_home)
     prune_unclaimed(path)
-    for spill, spilled in spilled_results(path):
+    waiting = spilled_results(path)
+    if waiting:
+        _store.shrink_registry(path)  # less to rewrite under the lock; the units that left these did not
+    for spill, spilled in waiting:
         delegation_id = spilled["delegation_id"]
         try:
             payload = _store.append_terminal(
                 delegation_id, spilled["attempt_id"], spilled["result"], spilled["status"],
                 profile_home=profile_home, queued_boot_id=boot_id, budget_seconds=0, from_spill=True)
             if payload is None:
+                # Locked: what it reads (a sidecar, too) decides whether the only other copy is deleted.
                 with _store.locked_registry(profile_home, write=False) as registry:
                     why = refusal(registry, path, spilled)
                 if why is None:

@@ -16,7 +16,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
-from tools.delegation_store.sidecars import SIDECAR_ID_UNSAFE, read_offloaded_record
+from agent.subagents.redaction import redact_child_result
+from agent.subagents.runner_output import _MISSING, _envelope_safe, _safe_get
+from tools.delegation_store.sidecars import PLACEMENT_KEYS, SIDECAR_ID_UNSAFE, read_offloaded_record
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -126,6 +128,15 @@ def prune_unclaimed(registry: Path) -> None:
             with contextlib.suppress(OSError):
                 if time.time() - kept.stat().st_mtime > keep_seconds:
                     kept.unlink()
+
+
+def unarchivable(result: Any, output: dict[str, Any]) -> dict[str, Any]:
+    """The result to keep when JSON cannot hold all of it: ``output`` (its redacted text) plus the other fields a
+    completion is built from (``_terminal_payload``), or the wake would report 0 API calls."""
+    fields = {key: _safe_get(result, key, _MISSING) for key in (
+        "model", "api_calls", "duration_seconds", "exit_reason", "total_duration_seconds", *PLACEMENT_KEYS)}
+    return redact_child_result(
+        {**{key: _envelope_safe(value) for key, value in fields.items() if value is not _MISSING}, **output})
 
 
 def _keep(spill: Path, content: dict[str, Any]) -> bool:
