@@ -206,6 +206,8 @@ _cls("admin", "hermes_cli.kanban_linear_secret_release.", "release")
 # linear-sync: what somebody did in Linear to the board's issues and comments, board-wide (t_45676716)
 _cls("admin", "hermes_cli.kanban_linear_drift.", "window", "check", "settle")
 _cls("admin", "hermes_cli.kanban_linear_out.", "drift_stop")
+# linear-sync's last step: attachments for links to finished cards, no kanban record read or written (t_d904a88a)
+_cls("admin", "hermes_cli.kanban_linear_history.", "report")
 
 
 def classify(callee: str) -> str:

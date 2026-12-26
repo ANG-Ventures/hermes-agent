@@ -18,6 +18,7 @@
    "hermes_cli.kanban_linear_drift.check",
    "hermes_cli.kanban_linear_drift.settle",
    "hermes_cli.kanban_linear_drift.window",
+   "hermes_cli.kanban_linear_history.report",
    "hermes_cli.kanban_linear_in._run",
    "hermes_cli.kanban_linear_in.poll",
    "hermes_cli.kanban_linear_moves.reconcile_status_requests",
@@ -333,6 +334,7 @@
   "hermes_cli.kanban_linear_drift.check": "admin",
   "hermes_cli.kanban_linear_drift.settle": "admin",
   "hermes_cli.kanban_linear_drift.window": "admin",
+  "hermes_cli.kanban_linear_history.report": "admin",
   "hermes_cli.kanban_linear_holds.holds": "local_only",
   "hermes_cli.kanban_linear_in._run": "admin",
   "hermes_cli.kanban_linear_in.poll": "admin",
@@ -2295,6 +2297,12 @@
     },
     {
      "callee": "hermes_cli.kanban_linear_drift.window",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_history.report",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
