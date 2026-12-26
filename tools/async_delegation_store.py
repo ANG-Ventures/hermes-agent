@@ -1478,9 +1478,8 @@ def append_terminal(
     ``spill.TERMINAL_BUDGET_SECONDS``) is spent; ``spill.ResultSpilled`` then names the file, which the gateway's
     drain delivers. ``budget_seconds=0``: one attempt and no spill, for a caller that comes back.
     ``from_spill``: the unit finished before the shutdown that marked it ``recoverable``, so that state takes it.
-    ``hand_to_drain`` (a unit runner, often deprioritised): a live gateway writes the result from the file, at its
-    own priority; None then. This process writes only if no gateway takes the file, or if the result cannot be
-    archived (its file lacks the accounting)."""
+    ``hand_to_drain`` (a unit runner, often deprioritised): a live gateway writes the result from the file; None
+    then. This process writes only if none takes it, or if the result has no archive (its file lacks accounting)."""
     result = unwrap_parent_copies(result)
     # Everything that depends only on the result happens before the lock (see _redacted_output).
     output = _redacted_output(result)
