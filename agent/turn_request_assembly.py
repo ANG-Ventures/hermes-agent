@@ -14,6 +14,7 @@ import logging
 from typing import Any
 
 from agent.delegation_context import is_delegated_child_context
+from agent.fork_ext.bridge_envelope import prepare_rows
 from agent.image_replay import shorten_attachment_notes
 from agent.message_sanitization import _sanitize_messages_surrogates
 from agent.usage_anchor import anchored_context_tokens
@@ -108,6 +109,7 @@ def assemble_api_request(
         estimate_tokens_rough,
     )
 
+    prepare_rows(agent, messages, current_turn_user_idx)
     api_messages, effective_system = build_api_messages(
         agent, messages, current_turn_user_idx=current_turn_user_idx,
         ext_prefetch_cache=_ext_prefetch_cache, plugin_user_context=_plugin_user_context,

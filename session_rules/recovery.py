@@ -743,7 +743,7 @@ def alias_duplicate_occurrence_wire_ids(messages: list[dict]) -> list[dict]:
     Runs on the outbound per-request copy before positional pairing and deduplication so neither
     occurrence (nor its UNKNOWN warning / genuine receipt) is dropped. Durable history is never mutated.
     """
-    from session_rules.turns import TOOL_CALL_UIDS, ordered_tool_call_uids
+    from session_rules.turns import TOOL_CALL_UIDS, ordered_tool_call_uids, pack_tool_call_uids
 
     active_calls: tuple[
         list[frozenset[str]], list[str | None], list[str], list[frozenset[str]],
@@ -773,7 +773,9 @@ def alias_duplicate_occurrence_wire_ids(messages: list[dict]) -> list[dict]:
                 (g_vars, g_uids, g_pids, g_names, group_final_wire_ids, retagged_groups, msg_idx + 1, proj_assign)
                 if run else None
             )
-            out.append({**msg, "tool_calls": new_tcs} if msg_changed else msg)
+            # The uid map is keyed by call id, so it follows the rename.
+            uid_map = {TOOL_CALL_UIDS: pack_tool_call_uids(new_tcs, tcs_uids)} if TOOL_CALL_UIDS in msg else {}
+            out.append({**msg, **uid_map, "tool_calls": new_tcs} if msg_changed else msg)
         elif role == "tool" and active_calls is not None:
             g_vars, g_uids, g_pids, g_names, final_wire_ids, retagged_groups, run_start, proj_assign = active_calls
             if is_projected_orphan(msg):

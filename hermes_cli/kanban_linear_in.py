@@ -446,8 +446,13 @@ def _verified_human(enr: InEnrollment, it: RemoteIssue, iid: str) -> Optional[st
 def _apply_seen(conn, it: RemoteIssue, task) -> None:
     """What a read of the issue says besides its fields, also of a pending or held card."""
     from hermes_cli import kanban_linear_out as lo
-    if it.observed_status and it.status_request and lo.included(conn, task.id):
-        lo.status_request(conn, task.id, task.status, it.status_request)
+    if it.observed_status and lo.included(conn, task.id):
+        if it.status_request:
+            lo.status_request(conn, task.id, task.status, it.status_request)
+        elif it.native_record and lo.status_hold(conn, task.id):
+            # back on the state the card was taken in with, which is not the local one: reconcile cannot see that
+            with kb.write_txn(conn):
+                lo.drop_status_hold(conn, task.id)
     if it.comment_changes is not None:
         from hermes_cli import kanban_linear_person as person
         person.put_back(conn, task.id, it.comment_changes.ours)

@@ -163,11 +163,10 @@ def test_once_override_releases_one_run_then_asks_again(operator):
 
 
 def _spawn_run(conn, tid, host=None):
-    """One run's start events: ``worker_placed`` naming ``host`` (None = a Studio start, no event), then ``spawned``."""
-    run_id = conn.execute("SELECT COALESCE(MAX(run_id), 0) + 1 FROM task_events").fetchone()[0]
+    """One run on ``host`` (None = a Studio start) and its ``spawned`` event."""
     with kb.write_txn(conn):
-        if host is not None:
-            kb._append_event(conn, tid, "worker_allocated", {"host": host, "pid": 1}, run_id=run_id)
+        run_id = conn.execute("INSERT INTO task_runs (task_id, status, started_at, host) VALUES (?, 'running', 1, ?)",
+                              (tid, host or "studio")).lastrowid
         kb._append_event(conn, tid, "spawned", {"pid": 1}, run_id=run_id)
 
 
@@ -196,7 +195,7 @@ def test_once_override_spent_by_a_studio_run_and_refuses_the_second(operator):
         assert ksa.unspent_override_note(conn, tid) is None
 
 
-def test_worker_placed_with_studio_host_name_spends_it(operator):
+def test_run_with_studio_host_name_spends_it(operator):
     with kb.connect_closing() as conn:
         tid = _card(conn)
         ksa.override(conn, tid, "studio-state", "reads the live board db", actor="apollo")

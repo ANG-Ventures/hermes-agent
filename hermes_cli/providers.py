@@ -590,6 +590,16 @@ def custom_provider_aliases(display_name: str, provider_key: str = "") -> frozen
     return frozenset(aliases)
 
 
+def custom_provider_ids(user_providers: Any, custom_providers: Any) -> set[str]:
+    """The ``custom:<name>`` ids a config's ``providers:`` and ``custom_providers:`` blocks declare."""
+    keyed = user_providers.items() if isinstance(user_providers, dict) else ()
+    ids = {custom_provider_slug(str(entry.get("name") or key), str(key))
+           for key, entry in keyed if isinstance(entry, dict)}
+    ids.update(custom_provider_slug(str(entry["name"])) for entry in (custom_providers or [])
+               if isinstance(entry, dict) and str(entry.get("name") or "").strip())
+    return ids
+
+
 def resolve_custom_provider(name: str, custom_providers: Optional[list[dict[str, Any]]]) -> Optional[ProviderDef]:
     """Resolve a provider from the user's config.yaml ``custom_providers`` list. A stored bare
     ``"custom"`` (corrupt state from a prior model-switch bug) falls back to the first valid entry

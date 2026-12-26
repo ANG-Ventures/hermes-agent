@@ -584,7 +584,7 @@ class CaptureDrainWorker:
         return True
 
     def _drain_conclude(self, row) -> bool:
-        """Land one queued foreground mem0_conclude verbatim (infer=false, no gate, no extraction).
+        """Land one queued foreground mem0_conclude (infer=false, no gate; Hindsight still extracts facts from it).
 
         The row exists because the store was unreachable, so nothing about the fact is in doubt:
         it never dead-letters on a connection/5xx/timeout failure (that would recreate the loss

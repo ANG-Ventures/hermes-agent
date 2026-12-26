@@ -75,6 +75,8 @@ from hermes_cli import kanban_review_schema as _review_schema
 from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli import kanban_event_status as _kes
 from hermes_cli import kanban_orphan_scan
+from hermes_cli import kanban_records as _krec
+from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_schema as _krs
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
 _log = logging.getLogger(__name__)
@@ -9183,6 +9185,7 @@ def _add_comment_txn(
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (task_id, author.strip(), body.strip(), run_id, session_ref, now),
             )
+        _krp.record_comment(conn, task_id, body, run_id=run_id)  # may refuse: before the journal, which keeps its lines
         receipt = None
         if grant_id is None and not _is_delegated_child():
             receipt = _persist_cron_receipt(
@@ -9524,6 +9527,7 @@ def _insert_comment(
         "INSERT INTO task_comments (task_id, author, body, run_id, session_ref, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)", (task_id, author, body, run_id, session_ref, created_at),
     )
+    _krp.record_comment(conn, task_id, body, run_id=run_id)
 
 
 _NO_JOURNAL_BOARD = object()
@@ -9555,7 +9559,7 @@ def _journal_append(conn: sqlite3.Connection, task_id, kind, payload, **kw) -> N
             return
         from hermes_cli import kanban_journal
 
-        kanban_journal.append(board, task_id, kind, payload, **kw)
+        _krec.journal(conn, lambda: kanban_journal.append(board, task_id, kind, payload, **kw))
     except Exception:  # pragma: no cover - the journal is a net, never a gate
         pass
 
@@ -13142,7 +13146,7 @@ def complete_task(
                                     routed=routed_own, abandoned=bind_abandoned, query_fn=_closed_query)
     if acceptance is False:
         return False
-    with write_txn(conn):
+    with _krec.journal_at_commit(conn), write_txn(conn):
         # Parent completion is a hard invariant even for direct human review
         # approval. A parent may have been reopened after this task entered
         # ``review`` or ``running``.
@@ -13210,6 +13214,7 @@ def complete_task(
             _hold_in_txn(conn, task_id, f"survivor_unavailable: superseded_by_card {sup_card} is an "
                                         "unbound cover, not a copy of this workspace; recover or "
                                         "remove it by hand")
+        _krp.record_handback(conn, task_id, metadata, run_id=_current_run_id(conn, task_id), survivor_pr=survivor_pr)
         if routed_abandon:
             _append_event(conn, task_id, "routed_pr_abandoned", routed_abandon)
         if acceptance is not None and len(acceptance) > 2:
@@ -15956,7 +15961,7 @@ def _request_review_txn(
     inside the txn; the caller discards staged copies on rollback).
     ``negative_result`` ({policy, match}) is recorded in the same txn so a
     failed audit write rolls the transition back instead of orphaning it."""
-    with write_txn(conn):
+    with _krec.journal_at_commit(conn), write_txn(conn):
         if not _parents_satisfied(conn, task_id):
             return _ret(False, "parent dependencies are not satisfied")
         trow = conn.execute(
@@ -16062,6 +16067,7 @@ def _request_review_txn(
             summary=summary, metadata=metadata, synthesize=bool(summary or metadata),
             profile=implementer,
         )
+        _krp.record_handback(conn, task_id, metadata, run_id=run_id)
         payload: dict = {
             "summary": _first_line(summary, 400) or None,
             "implementer": implementer,
@@ -16639,6 +16645,7 @@ def request_changes(
                 "VALUES (?, ?, ?, ?, NULL, ?)",
                 (task_id, comment_author, coverage_body, int(current_run_id), now),
             )
+            _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))
             _append_event(
                 conn, task_id, "commented",
                 {"author": comment_author, "len": len(coverage_body)},
@@ -16714,7 +16721,7 @@ def request_changes(
         return True, implementer
 
     try:
-        with write_txn(conn, allow_nested=nested):
+        with _krec.journal_at_commit(conn), write_txn(conn, allow_nested=nested):
             ok, detail = _in_txn()
             # A refusal rolls back everything this call wrote: the opened
             # claim AND a posted coverage comment the gate just rejected
@@ -17834,6 +17841,7 @@ def triage_resolve_task(
                     _run_id, _sess_ref, now,
                 ),
             )
+            _krp.record_comment(conn, task_id, reason, run_id=_run_id)
         _append_event(
             conn, task_id, "triage_resolved",
             {"to": to, "reason": reason, "actor": actor},
@@ -18080,12 +18088,12 @@ def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> None:
     _krs.delete_card_rows(conn, task_id)
 
 
-def delete_archived_task(conn: sqlite3.Connection, task_id: str, *, linear_out=None) -> bool:
+def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
     """Hard-delete an ARCHIVED task (+ related rows); anything else must be
-    archived first so data loss takes two deliberate actions. ``linear_out``
-    (enrolled board): refused, cards there are never hard-deleted."""
-    if linear_out is not None:
-        linear_out.refuse_hard_delete(task_id)
+    archived first. Refused on a board enrolled in Linear, as in :func:`delete_task`."""
+    if linear_board_file(conn):
+        from hermes_cli.kanban_linear_holds import refuse_hard_delete
+        refuse_hard_delete(conn, task_id)
     with write_txn(conn):
         if _task_status(conn, task_id) != "archived":
             return False
@@ -18134,7 +18142,6 @@ def delete_task(
     task_id: str,
     *,
     force: bool = False,
-    linear_out=None,
 ) -> bool:
     """Hard-delete a task and cascade to all related rows.
 
@@ -18159,11 +18166,11 @@ def delete_task(
 
     Returns ``True`` if the task existed and was deleted, ``False``
     if the task was not found. Raises :class:`TaskRunningError` when the
-    live-claim guard trips. ``linear_out`` (enrolled board): refused, cards
-    there are never hard-deleted.
+    live-claim guard trips, ``LinearOutRefused`` on a board enrolled in Linear.
     """
-    if linear_out is not None:
-        linear_out.refuse_hard_delete(task_id)
+    if linear_board_file(conn):
+        from hermes_cli.kanban_linear_holds import refuse_hard_delete
+        refuse_hard_delete(conn, task_id)
     with write_txn(conn):
         if not force:
             row = conn.execute(

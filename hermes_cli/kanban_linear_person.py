@@ -308,6 +308,15 @@ class PersonEdits:
         lc.check_team_pin(op, self._wire_variables(variables, sizing=True) if self.split_index else variables,
                           self.team_id, self.owned, ISSUE_ID_OPS)   # it walks every value: not a whole index
 
+    @staticmethod
+    def _own_comments_too(doc: str, variables: dict) -> tuple[str, dict]:
+        """The inbound poll as this board needs it: with this app's own comments, which a person may have edited."""
+        from hermes_cli.kanban_linear_transport import _NOT_MINE
+        if _NOT_MINE not in doc:
+            return doc, variables
+        doc = doc.replace(f", {_NOT_MINE}", "").replace(", $me: ID!", "")
+        return doc, {k: v for k, v in variables.items() if k != "me"}
+
     def say(self: Any, remote_id: str, cid: str, body: str) -> bool:
         """One comment on an issue, under ``cid``. False: the issue is not there."""
         from hermes_cli.kanban_linear_transport import linear_id
@@ -352,18 +361,3 @@ class PersonEdits:
         self._verify_comment({**node, "body": body}, cid, iid, body)   # ours, on this card's issue, in the team
         self._comment_on[cid] = iid
         self._mutate("CommentUpdate", {"id": cid, "input": {"body": body}})
-
-    def _all_comments(self: Any, n: dict) -> list:
-        """The issue's comments paged to the end: an issue counts as read only with every comment read."""
-        from hermes_cli.kanban_linear_transport import LinearError
-        conn_ = n.get("comments") or {}
-        nodes = list(conn_.get("nodes") or [])
-        while (conn_.get("pageInfo") or {}).get("hasNextPage"):
-            data, err = self._call("Comments", {"id": n["id"], "after": conn_["pageInfo"].get("endCursor")})
-            if err or not isinstance(data.get("issue"), dict):
-                raise LinearError("Comments: read failed")  # an error is never read as a team move
-            conn_ = self._scoped(data["issue"]).get("comments")  # the issue may have moved team meanwhile
-            if not isinstance(conn_, dict) or not isinstance(conn_.get("nodes"), list):
-                raise LinearError("Comments: read failed")
-            nodes += conn_["nodes"]
-        return nodes

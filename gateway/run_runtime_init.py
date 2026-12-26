@@ -46,6 +46,7 @@ class GatewayRuntimeInitMixin:
             self._last_shutdown_teardown_s = None
         self._restart_after_turn_timeout = self._load_restart_after_turn_timeout()
         self._cron_drain_timeout = self._load_cron_drain_timeout()
+        self._busy_drain_turns, self._busy_drain_timeout = self._load_busy_drain()  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         self._signal_interrupt_grace_timeout = self._load_signal_interrupt_grace_timeout()
         self._provider_routing = self._load_provider_routing()
         # A read error is not "no filters": the cold boomerang parent refuses on it (t_a9bbc4ad).
