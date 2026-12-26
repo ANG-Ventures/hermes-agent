@@ -54,7 +54,7 @@ class SplitWire:
             out.append(n)
         return queued, owners, out
 
-    def _join(self, nodes: list) -> list:
+    def _join(self: Any, nodes: list) -> list:
         """An issue's attachments with this board's split record made whole and its parts left out. As they are when a
         part the record names is not among them (a later page, or somebody removed it): the index is then no dict, and
         every reader refuses that card, and only it."""

@@ -96,7 +96,7 @@ def _complete(fake, sizes, card=HOT):
     for n, issue in parts.items():
         if n == 1:
             continue
-        ((url, record),) = issue["attachments"].items()
+        (record,) = issue["attachments"].values()
         meta = record["metadata"]
         assert (meta["schema"], meta["task_id"], meta["part"]) == (pw.PART_SCHEMA, card, n)
         index = ci.decode(meta["comments"], max_labels=ci.MAX_ENTRIES)
@@ -414,6 +414,21 @@ def test_the_rebuild_joins_parts_in_any_order(tmp_path, monkeypatch, all_assigne
         issue["updatedAt"] = fake._now()
     rebuilt, (view,), _ = _cold(tmp_path, monkeypatch, HOT)
     assert "staged=2 comments=13" in rebuilt["stdout"] and _shown(view) == _local(), rebuilt
+
+
+def test_the_parts_of_an_excluded_card_are_skipped_with_it(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    fake = _board(tmp_path, monkeypatch, [12, 7])
+    assert cli("linear-sync")["exit"] == 0
+    _complete(fake, {1: 5, 2: 5, 3: 2})
+    assert cli("linear-unenrol")["exit"] == 0                                 # an enrolment decides what is excluded
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", (HOT,))
+    assert "checkpoint: unavailable" in cli("linear-sync")["stdout"]
+    step = cli("linear-sync", "--checkpoint-bootstrap")
+    assert step["exit"] == 0 and "excluded=1" in step["stdout"], step
+    rebuilt, (view,), _ = _cold(tmp_path, monkeypatch, "t_00000001")
+    assert "staged=1 comments=7" in rebuilt["stdout"] and "excluded=1" in rebuilt["stdout"], rebuilt
+    assert _shown(view) == _local("t_00000001")
 
 
 # --- the board's own rows -----------------------------------------------------------------------------------------

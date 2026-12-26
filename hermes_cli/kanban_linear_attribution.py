@@ -1,13 +1,13 @@
 """``linear-sync --attribution-upgrade``: the transport's half (t_d94d416c). Mixed into ``LinearTransport``."""
 from __future__ import annotations
 
-from typing import Callable
+from typing import Any, Callable
 
 from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo, kanban_linear_parts as pt
 
 
 class AttributionUpgrade:
-    def attribution_cards(self) -> list:
+    def attribution_cards(self: Any) -> list:
         """t_d94d416c: ``[(card, [comment keys])]``, every mapped comment of every included card, grouped so the
         upgrade writes each card's record once (sorted; an excluded card's comments are neither read nor attributed).
         The comments of a card's further part (kanban_linear_parts) are a group of their own."""
@@ -18,7 +18,7 @@ class AttributionUpgrade:
                 cards.setdefault((local["task_id"], pt.part_of(self.conn, key)), []).append(key)
         return [(card, sorted(keys, key=int)) for (card, _), keys in sorted(cards.items())]
 
-    def _issue_comments(self, iid: str) -> dict:
+    def _issue_comments(self: Any, iid: str) -> dict:
         """Every comment of the issue ``iid``, paged (100 a request) through the scoped ``Comments`` read: id -> node."""
         from hermes_cli import kanban_linear_transport as lt
         def fetch(after):
@@ -30,7 +30,7 @@ class AttributionUpgrade:
 
         return {n.get("id"): n for n in self._recovery_page(fetch)}
 
-    def _attribution_secret(self, key: str, local: dict) -> str:
+    def _attribution_secret(self: Any, key: str, local: dict) -> str:
         """E1 for the upgrade: the remembered or fresh secret_pattern refusal of the comment's body or author label
         ('' when none). A fresh one is written down, so a process whose redactor does not know the value still
         refuses it. Only the code is returned, never the label."""
@@ -49,7 +49,27 @@ class AttributionUpgrade:
             return exc.code
         return ""
 
-    def upgrade_attribution(self, card: str, keys: list, before_write: Callable[[list], None]) -> tuple:
+    def _upgrade_wanted(self: Any, card: str, keys: list, refused: dict) -> dict:
+        """``{key: (comment id, body, attribution)}`` of the comments the board vouches for; the others go to ``refused``."""
+        from hermes_cli import kanban_linear_transport as lt
+        want = {}
+        for key in keys:
+            local = cap._state(self.conn, "comment", key)
+            rid = self._sent("comment", key=key)
+            if local is None or local["task_id"] != card or rid is None or not self.conn.execute(
+                    "SELECT 1 FROM kanban_linear_out_confirmed WHERE kind='comment' AND key=?", (key,)).fetchone():
+                refused[key] = "comment_unconfirmed"
+                continue
+            code = self._attribution_secret(key, local)
+            if code:
+                refused[key] = code
+                continue
+            released = self._released("comment", key)
+            want[key] = (lt.linear_id(rid), lt._project("comment", local["body"], self.real_text, released=released),
+                         lt.attribution(local["author"], local["created_at"], released))
+        return want
+
+    def upgrade_attribution(self: Any, card: str, keys: list, before_write: Callable[[list], None]) -> tuple:
         """t_d94d416c: explicit, idempotent upgrade of ONE card's confirmed comments: each index entry gets its
         stored author label and created_at. ``(done, refused)``: ``done`` key -> (``upgraded`` | ``already``, checkpoint
         record), ``refused`` key -> code. One record write for the whole card.
@@ -72,21 +92,8 @@ class AttributionUpgrade:
         if card_rid is None:
             raise lt.TransportRefused("card_unmapped")
         home, iid = self._comment_home(card, keys[0])
-        done, refused, want = {}, {}, {}
-        for key in keys:
-            local = cap._state(self.conn, "comment", key)
-            rid = self._sent("comment", key=key)
-            if local is None or local["task_id"] != card or rid is None or not self.conn.execute(
-                    "SELECT 1 FROM kanban_linear_out_confirmed WHERE kind='comment' AND key=?", (key,)).fetchone():
-                refused[key] = "comment_unconfirmed"
-                continue
-            code = self._attribution_secret(key, local)
-            if code:
-                refused[key] = code
-                continue
-            released = self._released("comment", key)
-            want[key] = (lt.linear_id(rid), lt._project("comment", local["body"], self.real_text, released=released),
-                         lt.attribution(local["author"], local["created_at"], released))
+        done, refused = {}, {}
+        want = self._upgrade_wanted(card, keys, refused)
         if not want:
             return done, refused
         issue = self._read_retry(lambda: self._issue(iid))

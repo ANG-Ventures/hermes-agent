@@ -80,7 +80,8 @@ class PartWire:
             url, meta = (node.get("url"), node.get("metadata")) if isinstance(node, dict) else (None, None)
             if not isinstance(url, str) or named_by(url, f"{lt.URL_ROOT}{self.namespace}/") is None:
                 continue
-            text = meta.get("comments") if isinstance(meta, dict) else None
+            meta = meta if isinstance(meta, dict) else {}
+            text = meta.get("comments")
             if isinstance(text, si.Index):
                 continue
             try:
@@ -121,7 +122,7 @@ class PartWire:
     def _home_proven(self: Any, issue: dict, home: str) -> bool:
         return self._comment_attachment(issue, home) if "/" not in home else self._part_record(issue, home) is not None
 
-    def _put_home(self: Any, iid: str, home: str, meta: dict, *, check_only: bool = False) -> None:
+    def _put_home(self: Any, iid: Optional[str], home: str, meta: dict, *, check_only: bool = False) -> None:
         """:meth:`_put_meta` for the record of any home."""
         from hermes_cli.kanban_linear_transport import TransportRefused
         if "/" not in home:
@@ -175,9 +176,9 @@ class PartWire:
         return issue
 
     @staticmethod
-    def _lists(meta: Optional[dict], part: int, iid: str) -> bool:
+    def _lists(meta: Optional[dict], part: int, iid: Optional[str]) -> bool:
         parts = (meta or {}).get("parts")
-        return isinstance(parts, dict) and parts.get(str(part)) == iid
+        return iid is not None and isinstance(parts, dict) and parts.get(str(part)) == iid
 
     def _part_listed(self: Any, card: str, key: str) -> bool:
         """Does the card's record name the part comment ``key`` is in? Until it does, the comment is not confirmed."""
@@ -193,8 +194,8 @@ class PartWire:
     def _remote_part(self: Any, n: dict, card: str) -> Any:
         """A changed issue that is a part of ``card``: the comments people wrote there, and nothing else of it."""
         from hermes_cli import kanban_linear_in as li, kanban_linear_transport as lt
-        comments = tuple(li.RemoteComment(c["id"], (c.get("user") or {}).get("id"), c.get("body") or "")
-                         for c in self._all_comments(n) if (c.get("user") or {}).get("id") not in (None, self.me))
+        comments = tuple(li.RemoteComment(c["id"], str(user), c.get("body") or "") for c in self._all_comments(n)
+                         if (user := (c.get("user") or {}).get("id")) not in (None, self.me))
         return li.RemoteIssue(issue_id=n["id"], workspace_id=self.workspace or "", team_id=self.team_id,
                               updated_at=n.get("updatedAt") or lt.EPOCH, actor="unknown", task_id=card,
                               comments=comments) if comments and cap._state(self.conn, "card", card) else None

@@ -180,7 +180,8 @@ class _Parts:
     def take(self, iid, attachment, skipped, read):
         """True when the issue is a part. Not read when its card is in ``skipped``."""
         named, raw = pw.named_by(attachment["url"], self.prefix), attachment["metadata"]
-        if named is None and not pw.is_record(raw):
+        if named is None:
+            _checked(not pw.is_record(raw), f"issue {iid}: inconsistent or duplicate comment part")
             return False
         _checked(pw.is_record(raw) and named == (raw.get("task_id"), raw.get("part")) and type(raw["part"]) is int
                  and isinstance(raw.get("comments"), dict) and named not in self.found,
