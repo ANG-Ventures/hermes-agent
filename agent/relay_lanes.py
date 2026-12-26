@@ -61,7 +61,7 @@ def is_relay_backed(provider: Optional[str]) -> bool:
     return is_relay_pooled(provider) or is_relay_pinned(provider)
 
 
-_TABLE_MEMO: dict = {}
+_TABLE_MEMO: dict = {}      # path -> (mtime, table): one process serves several profile homes
 
 
 def _lane_table() -> Optional[dict]:
@@ -73,16 +73,17 @@ def _lane_table() -> Optional[dict]:
         from hermes_constants import get_hermes_home
 
         path = get_hermes_home() / "plugins" / "model-providers" / "lane-names.json"
-        stamp = (str(path), path.stat().st_mtime_ns)
+        stamp = path.stat().st_mtime_ns
     except Exception:
         return None
-    if _TABLE_MEMO.get("stamp") != stamp:
+    memo = _TABLE_MEMO.get(str(path))
+    if memo is None or memo[0] != stamp:
         try:
             table = json.loads(path.read_text(encoding="utf-8-sig"))
         except Exception:
             table = None
-        _TABLE_MEMO.update(stamp=stamp, table=table if isinstance(table, dict) else None)
-    return _TABLE_MEMO["table"]
+        memo = _TABLE_MEMO[str(path)] = (stamp, table if isinstance(table, dict) else None)
+    return memo[1]
 
 
 def unalias(table: dict, name: str, *, floor: bool = False) -> str:

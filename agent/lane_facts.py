@@ -2,7 +2,8 @@
 
 Writer: the pin factory in hermes-home calls :func:`register` for every pool and pin it mints. Until
 it has, :func:`lane_of` reads the name with the grammar of ``lane-names.json`` through the reader in
-``agent.relay_lanes``. Design: docs/ontology/a1-providers-messages-cron.md, section 7.
+``agent.relay_lanes``. One process serves several profile homes, each with its own plugins and table, so
+records and the last good table are kept per home, as ``providers`` keeps its own. Design: docs/ontology/a1-providers-messages-cron.md, section 7.
 """
 
 from __future__ import annotations
@@ -10,10 +11,11 @@ from __future__ import annotations
 import logging
 import re
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Mapping, Optional
 
 from agent.relay_lanes import _lane_table, grammar_pattern, unalias
+from hermes_constants import hermes_home_key
 
 logger = logging.getLogger(__name__)
 
@@ -84,15 +86,40 @@ _HOSTS: dict[str, Host] = {"p": "box", "l": "local"}
 _TAIL = r"(?:-(?:(?P<n>0|[1-9][0-9]*)|(?P<word>[a-z]+)))?"
 _MALFORMED = (AttributeError, KeyError, TypeError, ValueError, re.error)
 
+
+@dataclass
+class _Home:
+    """What one profile home has published and last read."""
+    key: str
+    generation: int
+    published: dict[str, LaneFacts] = field(default_factory=dict)
+    aliases: dict[str, str] = field(default_factory=dict)
+    grammar: Optional[_Grammar] = None         # the last good one
+    table_read: Optional[dict[str, Any]] = None  # the table last compiled, good or bad
+    seats: Optional[dict[str, str]] = None     # the seat names ``generation`` last counted
+
+
 _lock = threading.Lock()
-_published: dict[str, LaneFacts] = {}
-_published_aliases: dict[str, str] = {}
-_generation = 0
-_grammar: Optional[_Grammar] = None            # the last good one
-_table_read: Optional[dict[str, Any]] = None   # the table last compiled, good or bad
+_homes: dict[str, _Home] = {}
+_generation = 0                                # the last number given out, to any home
+# The usage registry is one file for every home.
 _seats: Optional[dict[str, str]] = None        # letter seat name -> registry key, the last good map
 _seats_stamp: Optional[tuple[str, int]] = None
 _warned: set[str] = set()
+
+
+def _next_generation() -> int:
+    global _generation
+    _generation += 1
+    return _generation
+
+
+def _bound_home() -> _Home:
+    key = hermes_home_key()
+    with _lock:
+        if key not in _homes:
+            _homes[key] = _Home(key, _next_generation())
+        return _homes[key]
 
 
 def _warn_once(what: str, why: str) -> None:
@@ -123,7 +150,9 @@ def _compile(table: dict[str, Any]) -> _Grammar:
     """Raises one of ``_MALFORMED`` for a table that cannot answer every name it admits."""
     if set(table["hosts"]) - set(_HOSTS):
         raise ValueError(f"unknown host letter in {sorted(table['hosts'])}")
-    unalias(table, "", floor=True)             # walks every alias row
+    unalias(table, "", floor=True)             # walks every alias row, but reads no min_n
+    for row in table.get("alias_templates") or ():
+        int(row.get("min_n") or 0)
     grammar = _Grammar(
         table=table, prefix=table["prefix"],
         pattern=re.compile(grammar_pattern(table) + _TAIL),
@@ -146,29 +175,28 @@ def _compile(table: dict[str, Any]) -> _Grammar:
     return replace(grammar, pools=pools)
 
 
-def _current_grammar() -> Optional[_Grammar]:
-    global _generation, _grammar, _table_read
-    table = _lane_table()
+def _current_grammar(home: _Home) -> Optional[_Grammar]:
+    table, what = _lane_table(), f"lane-names.json of {home.key}"
     with _lock:
         if table is None:
-            _table_read = None
-            _warn_once("lane-names.json", "missing or not a JSON object")
-        elif table != _table_read:             # by value: two profile homes read one file by two paths
-            _table_read = table
+            home.table_read = None
+            _warn_once(what, "missing or not a JSON object")
+        elif table != home.table_read:
+            home.table_read = table
             try:
                 fresh = _compile(table)
             except _MALFORMED as exc:
-                _warn_once("lane-names.json", f"malformed: {exc!r}")
+                _warn_once(what, f"malformed: {exc!r}")
             else:
-                _generation += fresh != _grammar
-                _grammar = fresh
-                _warned.discard("lane-names.json")
-        return _grammar
+                if fresh != home.grammar:
+                    home.grammar, home.generation = fresh, _next_generation()
+                _warned.discard(what)
+        return home.grammar
 
 
 def _current_seats() -> dict[str, str]:
     """``{"s": "sub-vps-26"}``: the usage registry's letter seat names. Two seats with one name name none."""
-    global _generation, _seats, _seats_stamp
+    global _seats, _seats_stamp
     from hermes_cli.kanban_provider_health import _usage_registry_path
     from hermes_cli.model_policy import _usage_registry_subs
 
@@ -184,12 +212,10 @@ def _current_seats() -> dict[str, str]:
             if subs is None:
                 _warn_once("usage registry", "not a JSON object with subs[]")
                 return _seats or {}
-            named = [(r["seat_name"], str(r.get("key"))) for r in subs
-                     if isinstance(r, dict) and isinstance(r.get("seat_name"), str)]
+            named = [(r["seat_name"], r["key"]) for r in subs if isinstance(r, dict)
+                     and isinstance(r.get("seat_name"), str) and r.get("key") and isinstance(r["key"], str)]
             words = [word for word, _ in named]
-            seats = {word: key for word, key in named if words.count(word) == 1}
-            _generation += seats != _seats
-            _seats, _seats_stamp = seats, stamp
+            _seats, _seats_stamp = {word: key for word, key in named if words.count(word) == 1}, stamp
         _warned.discard("usage registry")
         return _seats or {}
 
@@ -222,40 +248,44 @@ def _parse(grammar: _Grammar, name: str) -> Optional[LaneFacts]:
 
 
 def register(facts: LaneFacts, aliases: tuple[str, ...] = ()) -> None:
-    """Publish ``facts`` under its name and ``aliases``; the same name again replaces both."""
-    global _generation
+    """Publish ``facts`` under its name and ``aliases`` for the bound home; the same name again replaces both."""
+    home = _bound_home()
     with _lock:
-        kept = {a: name for a, name in _published_aliases.items() if name != facts.name}
+        kept = {a: name for a, name in home.aliases.items() if name != facts.name}
         new_aliases = {**kept, **{a.strip().lower(): facts.name for a in aliases}}
-        if _published.get(facts.name) == facts and new_aliases == _published_aliases:
+        if home.published.get(facts.name) == facts and new_aliases == home.aliases:
             return
-        _published[facts.name] = facts
-        _published_aliases.clear()
-        _published_aliases.update(new_aliases)
-        _generation += 1
+        home.published[facts.name] = facts
+        home.aliases = new_aliases
+        home.generation = _next_generation()
 
 
-def _published_facts(name: str) -> Optional[LaneFacts]:
+def _published_facts(home: _Home, name: str) -> Optional[LaneFacts]:
     with _lock:
-        return _published.get(name) or _published.get(_published_aliases.get(name, ""))
+        return home.published.get(name) or home.published.get(home.aliases.get(name, ""))
 
 
 def lane_of(provider: Optional[str]) -> Optional[LaneFacts]:
-    """The lane ``provider`` names, or None when it names none."""
+    """The lane ``provider`` names in the bound home, or None when it names none."""
     name = str(provider or "").strip().lower()
     if not name:
         return None
-    published = _published_facts(name)
+    home = _bound_home()
+    published = _published_facts(home, name)
     if published is not None:
         return published
-    grammar = _current_grammar()
+    grammar = _current_grammar(home)
     parsed = _parse(grammar, name) if grammar else None
-    return (_published_facts(parsed.name) or parsed) if parsed else None
+    return (_published_facts(home, parsed.name) or parsed) if parsed else None
 
 
 def generation() -> int:
-    """Changes whenever an answer of :func:`lane_of` may have changed. For caches."""
-    _current_grammar()
-    _current_seats()
+    """Changes whenever an answer of :func:`lane_of` may have changed. For caches: no two homes share a
+    number, so one cache may serve them all."""
+    home = _bound_home()
+    _current_grammar(home)
+    seats = _current_seats()
     with _lock:
-        return _generation
+        if seats != home.seats:
+            home.seats, home.generation = seats, _next_generation()
+        return home.generation

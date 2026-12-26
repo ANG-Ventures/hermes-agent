@@ -7,12 +7,14 @@ a reader onto the record edits the answers it means to change, one by one, and s
 import json
 import logging
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import agent.relay_lanes as rl
+from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
 _FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "lane_answers.json").read_text(encoding="utf-8"))
 _TABLE, _FACTS, _ANSWERS = _FIXTURE["table"], _FIXTURE["facts"], _FIXTURE["answers"]
@@ -58,8 +60,7 @@ def home(tmp_path, monkeypatch):
 def lf(home, monkeypatch):
     import agent.lane_facts as module
 
-    for name, empty in (("_published", {}), ("_published_aliases", {}), ("_warned", set()), ("_grammar", None),
-                        ("_table_read", None), ("_seats", None), ("_seats_stamp", None)):
+    for name, empty in (("_homes", {}), ("_warned", set()), ("_seats", None), ("_seats_stamp", None)):
         monkeypatch.setattr(module, name, empty)
     return module
 
@@ -126,7 +127,11 @@ def test_published_facts_win_and_the_same_name_replaces(lf):
     assert lf.lane_of("claude-old") is None
 
 
-@pytest.mark.parametrize("broken", ["{", "[]", '{"prefix": "claude-"}', None])
+@pytest.mark.parametrize("broken", [
+    "{", "[]", '{"prefix": "claude-"}', None,
+    pytest.param(json.dumps({**_TABLE, "alias_templates": [
+        {"old": "claude-bridge-f{n}", "new": "claude-bpx-{n}", "min_n": "x"}]}), id="min_n is no number"),
+])
 def test_unreadable_table_keeps_the_last_good_facts(lf, home, caplog, broken):
     good, generation = lf.lane_of("claude-elr"), lf.generation()
     if broken is None:
@@ -136,6 +141,7 @@ def test_unreadable_table_keeps_the_last_good_facts(lf, home, caplog, broken):
     with caplog.at_level(logging.WARNING, logger=lf.__name__):
         assert lf.lane_of("claude-elr") == good
         assert lf.lane_of("claude-alx-7").seat == "sub-vps-7"   # asked for the first time
+        assert lf.lane_of("claude-bridge-f3").name == "claude-bpx-3"
         assert lf.generation() == generation
     assert len(caplog.records) == 1
     home.write_table(aliases=[{"old": "claude-new-alias", "new": "claude-elr"}])
@@ -149,6 +155,52 @@ def test_a_table_that_was_never_readable_gives_none_and_one_warning(lf, home, ca
         assert lf.lane_of("claude-alr") is None
         assert lf.lane_of("claude-elr") is None
     assert len(caplog.records) == 1
+
+
+@contextmanager
+def _bound(root):
+    token = set_hermes_home_override(root)
+    try:
+        yield
+    finally:
+        reset_hermes_home_override(token)
+
+
+def test_a_home_never_answers_with_another_homes_facts(lf, tmp_path, caplog):
+    """One process serves several profiles; each has its own plugins, so its own table and records."""
+    a, b = _Home(tmp_path / "a"), _Home(tmp_path / "b")
+    a.write_table(aliases=[{"old": "claude-mine", "new": "claude-elr"}])
+    with _bound(tmp_path / "a"):
+        parsed = lf.lane_of("claude-mine")
+        published = lf.LaneFacts(**{**vars(lf.lane_of("claude-alr")), "capabilities": frozenset({"lane_header"})})
+        lf.register(published, aliases=("claude-old",))
+        generation_a = lf.generation()
+    with caplog.at_level(logging.WARNING, logger=lf.__name__), _bound(tmp_path / "b"):
+        for name in ("claude-elr", "claude-mine", "claude-alr", "claude-old"):   # b never had a table
+            assert lf.lane_of(name) is None
+        assert len(caplog.records) == 1
+        b.write_table()
+        assert lf.lane_of("claude-mine") is None
+        assert lf.lane_of("claude-alr").capabilities == frozenset()
+        assert lf.generation() != generation_a
+    a.table.unlink()
+    with caplog.at_level(logging.WARNING, logger=lf.__name__), _bound(tmp_path / "a"):
+        assert lf.lane_of("claude-mine") == parsed           # a's own last good table, not b's
+        assert lf.lane_of("claude-old") is published
+        assert lf.generation() == generation_a
+    assert len(caplog.records) == 2                          # b's outage did not use up a's warning
+
+
+def test_the_table_reader_keeps_one_table_per_home(tmp_path):
+    """One shared slot could hand a turn the table another home's turn had just read."""
+    _Home(tmp_path / "a").write_table()
+    _Home(tmp_path / "b").write_table(aliases=[])
+    with _bound(tmp_path / "a"):
+        table = rl._lane_table()
+    with _bound(tmp_path / "b"):
+        assert rl._lane_table()["aliases"] == []
+    with _bound(tmp_path / "a"):
+        assert rl._lane_table() is table
 
 
 def test_seat_names_follow_the_registry_and_survive_its_loss(lf, home, caplog):
@@ -165,6 +217,9 @@ def test_seat_names_follow_the_registry_and_survive_its_loss(lf, home, caplog):
     # Two seats with one name: neither is meant.
     home.write(home.registry, json.dumps({"subs": [{"key": "sub-vps-7", "seat_name": "s"},
                                                    {"key": "sub-vps-26", "seat_name": "s"}]}))
+    assert lf.lane_of("claude-alx-s") is None
+    # A row without a key is no seat.
+    home.write(home.registry, json.dumps({"subs": [{"seat_name": "s"}]}))
     assert lf.lane_of("claude-alx-s") is None
 
 
