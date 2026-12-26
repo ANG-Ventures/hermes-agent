@@ -7,6 +7,7 @@ real store under a temp HERMES_HOME. ``tests/cron/test_store_pair_lint.py`` is t
 """
 
 import json
+import os
 import sqlite3
 import tarfile
 import threading
@@ -1046,3 +1047,72 @@ def test_override_records_are_in_the_backup_and_the_restore(home, tmp_path, monk
     assert {j["id"]: j["enabled"] for j in cj.load_jobs()} == {a: True, c: True}
     after = _records(home / "cron")
     assert after["job_override"] == [] and after["job_retired"] == want["job_retired"]
+    assert [r[0] for r in after["job_local"]] == [b], "a clear can still bring the retired job back"
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", "0")
+    doc = {"jobs": [j for j in json.loads((home / "cron" / "jobs.json").read_text())["jobs"] if j["id"] != b]}
+    (tmp_path / "snap" / "jobs.json").write_text(json.dumps(doc))
+    store_pair.restore(tmp_path / "snap", home)
+    assert cj.get_job(b) is None
+    assert cj.clear_retired_job(b, by="ace", why="w") and cj.get_job(b)["name"] == "b"
+
+
+@pytest.mark.parametrize("env", ["HERMES_CRON_DEFINITIONS_ONLY=1\nHERMES_CRON_OVERRIDES=only\n", ""])
+@pytest.mark.parametrize("leg", ["capture", "capture_definitions", "dashboard"])
+def test_another_profiles_process_leaves_its_records_alone(tmp_path, monkeypatch, env, leg):
+    """t_a2471a11: profile p runs in ``only``; this process belongs to the default profile, switch unset."""
+    from cron import jobs as cj
+    from cron import store_pair
+
+    if leg == "dashboard" and not env:
+        pytest.skip("a store whose profile does not set the switch is in mode 0")
+    _, pdir = _profile(tmp_path, monkeypatch)
+    launch = os.environ["HERMES_HOME"]
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
+    monkeypatch.setenv("HERMES_HOME", str(pdir))
+    with cj.use_cron_store(pdir):
+        jid = _job(cj, "a", 1)
+        monkeypatch.setenv("HERMES_CRON_OVERRIDES", "only")
+        cj.pause_job(jid, reason="r")
+        cj.maybe_flush_runtime_mirror(force=True)
+    monkeypatch.setenv("HERMES_HOME", launch)
+    monkeypatch.delenv("HERMES_CRON_OVERRIDES")
+    monkeypatch.delenv("HERMES_CRON_DEFINITIONS_ONLY")
+    (pdir / ".env").write_text(env)
+    files = {n: (pdir / "cron" / n).read_bytes() for n in ("jobs.json", "jobs.runtime.json")}
+    want = _records(pdir / "cron")
+    assert want["job_override"]
+
+    if leg == "dashboard":
+        with cj.use_cron_store(pdir):
+            assert [j["enabled"] for j in cj.load_jobs()] == [False]
+    else:
+        getattr(store_pair, leg)(pdir, tmp_path / "snap")
+    assert _records(pdir / "cron") == want
+    assert {n: (pdir / "cron" / n).read_bytes() for n in files} == files
+
+
+def test_a_profile_export_carries_which_retirements_were_cleared(tmp_path, monkeypatch):
+    from cron import jobs as cj
+
+    profiles, pdir = _profile(tmp_path, monkeypatch)
+    (pdir / ".env").write_text("HERMES_CRON_DEFINITIONS_ONLY=1\nHERMES_CRON_OVERRIDES=only\n")
+    with cj.use_cron_store(pdir):
+        back, gone, live = (_job(cj, n, 1) for n in ("back", "gone", "live"))
+        (pdir / "cron" / "retired.json").write_text(json.dumps([
+            {"id": jid, "name": "n", "retired_at": "2026-12-25T10:00:00Z", "card": "t_x"} for jid in (back, gone)]))
+        assert {j["id"] for j in cj.load_jobs()} == {live}
+        cj.clear_retired_job(back, by="ace", why="needed")
+        cj.remove_job(live)
+        cj.clear_retired_job(live, by="ace", why="needed")
+        listed = (pdir / "cron" / "retired.json").read_bytes()
+        out = profiles.export_profile("p", str(tmp_path / "export.tar.gz"))
+        assert (pdir / "cron" / "retired.json").read_bytes() == listed, "only the staged copy is written"
+    monkeypatch.setattr(profiles, "get_profile_dir", lambda n: tmp_path / "profiles" / n)
+    new = profiles.import_profile(str(out), "copy")
+    entries = json.loads((new / "cron" / "retired.json").read_text())
+    assert {e["id"]: e.get("cleared_by") for e in entries} == {back: "ace", gone: None, live: "ace"}
+    assert len(entries) == 3 and entries[0]["card"] == "t_x"
+    (new / ".env").write_text("HERMES_CRON_DEFINITIONS_ONLY=1\nHERMES_CRON_OVERRIDES=only\n")
+    with cj.use_cron_store(new):
+        assert {j["id"] for j in cj.load_jobs()} == {back, live}
+        assert {r[0]: r[6] for r in _records(new / "cron")["job_retired"]} == {back: "ace", gone: None, live: "ace"}

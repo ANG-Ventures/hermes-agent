@@ -78,13 +78,15 @@ def pair_home(parts: Tuple[str, ...]) -> Optional[Tuple[str, ...]]:
 
 
 @contextlib.contextmanager
-def lock(home: Path) -> Iterator[None]:
+def lock(home: Path, *, read_only: bool = False) -> Iterator[None]:
     """Hold *home*'s cron jobs lock (cross-process flock + in-process RLock), routed to *home*'s
     store. Refuses (``CronLockDegraded``, nothing done) when the cross-process lock could not be
-    taken (ruling R4): the holder may be mid-write across the two files."""
-    from cron.jobs import CronLockDegraded, _jobs_lock, _write_refused_by_r4, use_cron_store
+    taken (ruling R4): the holder may be mid-write across the two files. *read_only* (a capture): leaving
+    the section does not flush *home*'s mirror, so a backup writes nothing into the store it copies."""
+    from cron.jobs import CronLockDegraded, _jobs_lock, _no_mirror_flush, _write_refused_by_r4, use_cron_store
 
-    with use_cron_store(home), _jobs_lock():
+    quiet = _no_mirror_flush() if read_only else contextlib.nullcontext()
+    with use_cron_store(home), quiet, _jobs_lock():
         if _write_refused_by_r4():
             raise CronLockDegraded(
                 f"the cron jobs lock is degraded (another process holds "
@@ -179,7 +181,7 @@ def capture(home: Path, dest: Path, *, fold: bool = False,
     live = home / CRON_DIR
     if dest.is_dir():
         _discard(dest)  # a staging dir: never leave a pair member from another moment in it
-    with lock(home):
+    with lock(home, read_only=True):
         read_from = _dir_identity(live)
         jobs_src, db_src = live / JOBS_NAME, live / DB_NAME
         # The backup walkers never follow a link; the pair path must not reopen one (Prism
@@ -223,7 +225,7 @@ def capture_definitions(home: Path, dest: Path) -> bool:
     home, dest = Path(home), Path(dest)
     if dest.is_dir():
         _discard(dest)
-    with lock(home):
+    with lock(home, read_only=True):
         jobs_src = home / CRON_DIR / JOBS_NAME
         if not _regular_member(jobs_src):
             return False
@@ -328,8 +330,9 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
     * ``src/runtime_state.db`` present: it replaces the live db (page-level restore, so a live
       connection sees it), rows AND pending generations; ``jobs.json`` then replaces the file.
     * no db in *src* (json-only snapshot or archive): the live rows, pending generations, mirror
-      bookkeeping, overrides and local jobs are cleared (retirements stay), then the file replaces jobs.json; its runtime fields are
-      adopted on the next load. The file's db-bound keys are dropped (they named another db).
+      bookkeeping, overrides and local jobs are cleared, then the file replaces jobs.json; its
+      runtime fields are adopted on the next load. Retirements stay, with the saved definition and
+      overrides a clear needs. The file's db-bound keys are dropped (they named another db).
     * no db in *src* because its capture FAILED or was skipped (``db_failed=True``, from the
       snapshot manifest's ``failed_dbs`` / ``oversized_skipped``; Prism 72fe227c70de): that is not
       a json-only snapshot. Only jobs.json is restored; the live db and its rows are kept (a row
@@ -386,8 +389,8 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                             conn.execute("DELETE FROM mirror_state")
                             # Same for the override records of the replaced file. Retirements stay:
                             # an older jobs.json never brings a retired job back.
-                            conn.execute("DELETE FROM job_override")
-                            conn.execute("DELETE FROM job_local")
+                            for table in ("job_override", "job_local"):
+                                conn.execute(f"DELETE FROM {table} WHERE job_id NOT IN {_rs.STANDING}")
                     _publish_jobs(cj, jobs_file, raw)
                 except BaseException:
                     _roll_back(cj, jobs_file, old_jobs, db_file, rollback if had_db and touches_db

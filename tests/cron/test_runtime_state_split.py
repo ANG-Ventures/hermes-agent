@@ -3495,3 +3495,114 @@ def test_mode_0_writes_the_same_bytes_as_an_unset_switch(records_home, monkeypat
         assert not any(_table(home, t) for t in ("job_override", "job_local", "job_retired"))
         seen.append(_jobs_file(home).read_bytes())
     assert len(set(seen)) == 1
+
+
+@pytest.mark.parametrize("back", ["file", "json_only_restore"])
+def test_a_retirement_stands_in_mode_0_after_the_fold(records_home, tmp_path, back):
+    from cron import runtime_state as rs
+    from cron import store_pair
+
+    home, mode = records_home
+    old = _jobs_file(home).read_bytes()
+    cj = mode("only")
+    cj.remove_job(J)
+    cj = mode("0")
+    cj.load_jobs()  # the fold
+    if back == "file":
+        _jobs_file(home).write_bytes(old)
+    else:
+        (tmp_path / "snap").mkdir()
+        (tmp_path / "snap" / "jobs.json").write_bytes(old)
+        store_pair.restore(tmp_path / "snap", home)
+    if back == "file":
+        assert [j["id"] for j in rs.merged_jobs(_jobs_file(home))] == [K]
+    assert cj.get_job(J) is None and cj.claim_job_for_fire(J) is False
+    assert _due_ids(cj, home) == {K}
+    assert set(_file_jobs(home)) == {K}
+    # steady state: a standing retirement neither rewrites the file nor hides a later clear
+    before = _snapshot(_jobs_file(home))
+    cj.load_jobs()
+    assert _snapshot(_jobs_file(home)) == before
+    assert cj.clear_retired_job(J, by="ace", why="w") and cj.get_job(J) is not None
+
+
+@pytest.mark.parametrize("bad", ["orphan_row", "unreadable_row", "orphan_override"])
+def test_a_refused_export_changes_neither_the_file_nor_a_record(records_home, bad):
+    from cron import runtime_state as rs
+
+    home, mode = records_home
+    cj = mode("only")
+    cj.pause_job(J, reason="r")
+    if bad == "orphan_override":
+        cj.pause_job(K, reason="r")
+        _write_definitions(home, [_definition(J)])
+    with rs.transaction(home / "cron") as conn:
+        conn.execute("DELETE FROM job_runtime WHERE job_id=?", (K,))
+        if bad != "orphan_override":
+            conn.execute("INSERT INTO job_runtime(job_id, fields, updated_at) VALUES (?, ?, 0)",
+                         ("gone", "{}" if bad == "orphan_row" else "[]"))
+    before, records = _snapshot(_jobs_file(home)), _table(home, "job_override")
+    with pytest.raises(RuntimeError, match="refusing to retire"):
+        cj.export_runtime_to_json(retire=True)
+    assert _snapshot(_jobs_file(home)) == before
+    assert _table(home, "job_override") == records != []
+
+
+def test_the_fold_keeps_an_override_until_its_definition_is_back(records_home):
+    home, mode = records_home
+    cj = mode("only")
+    cj.pause_job(J, reason="r")
+    cj.pause_job(K, reason="r")
+    _write_definitions(home, [_definition(K)])
+    cj = mode("0")
+    cj.load_jobs()
+    assert _file_jobs(home)[K]["enabled"] is False
+    assert [r["job_id"] for r in _table(home, "job_override")] == [J]
+    before = _snapshot(_jobs_file(home))
+    revs = [r for r in _table(home, "mirror_state") if r["k"] == "overrides_rev"]
+    cj.load_jobs()
+    assert _snapshot(_jobs_file(home)) == before, "nothing to fold: no rewrite"
+    assert [r for r in _table(home, "mirror_state") if r["k"] == "overrides_rev"] == revs
+
+    _write_definitions(home, [_definition(J), _definition(K, enabled=False)])
+    assert cj.get_job(J)["enabled"] is False
+    cj.load_jobs()
+    assert _file_jobs(home)[J]["enabled"] is False and _table(home, "job_override") == []
+
+
+def test_a_replayed_cleared_retirement_keeps_the_runtime_row(records_home):
+    from cron import runtime_state as rs
+
+    home, mode = records_home
+    cj = mode("only")
+    at = "2026-12-25T10:00:00+00:00"
+    _retired_json(home, (J, at))
+    cj.load_jobs()
+    cj.clear_retired_job(J, by="ace", why="w")
+    cj.mark_job_run(J, True)
+    row = rs.read_all(home / "cron")[J]
+    with rs.transaction(home / "cron") as conn:
+        rs.import_retirements(conn, [{"id": J, "retired_at": at}], {})
+    assert rs.read_all(home / "cron")[J] == row
+
+
+@pytest.mark.parametrize("then", ["only", "both", "0"])
+def test_a_job_made_in_a_home_without_jobs_json_is_listed_and_fires(records_home, then):
+    home, mode = records_home
+    _jobs_file(home).unlink()
+    cj = mode("only")
+    made = []
+    for name in ("one", "two"):
+        made.append(cj.create_job(prompt="x", schedule="every 5m", name=name, provider="prov-a", model="model-a")["id"])
+        mirror = json.loads((home / "cron" / cj._rs.RUNTIME_MIRROR_NAME).read_text())
+        assert [j["id"] for j in mirror["jobs"]] == made, "a host that reads the mirror sees it at once"
+    assert _file_jobs(home) == {}, "the definitions file exists and holds no live-made job"
+    cj = mode(then)
+    assert {j["id"] for j in cj.load_jobs()} == set(made) and cj.get_job(made[0])
+    assert _due_ids(cj, home) == set(made)
+
+
+def test_a_retired_at_out_of_range_skips_that_entry_only(records_home):
+    home, mode = records_home
+    _retired_json(home, (K, "0001-01-01T00:00:00+14:00"), (J, "2026-12-25T10:00:00Z"))
+    assert {j["id"] for j in mode("only").load_jobs()} == {K}

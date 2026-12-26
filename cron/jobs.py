@@ -1877,7 +1877,8 @@ def load_jobs() -> list[dict[str, Any]]:
         if records is not None:
             jobs, unshown = _rs.effective_jobs(jobs, records)
             # Mode 0 folds the records of another mode back; ``both`` shows each one in the file.
-            persist_records = overrides_mode == "0" or (overrides_mode == "both" and unshown)
+            persist_records = (overrides_mode != "only" and unshown) or (
+                overrides_mode == "0" and _rs.foldable(records, jobs))
             relock = relock or persist_records
         if relock and not locked:
             with _jobs_lock():
@@ -1982,14 +1983,13 @@ def _retired_entries() -> list[dict[str, Any]]:
         data = []
     for entry in data:
         try:
-            at = datetime.fromisoformat(entry["retired_at"])
-            at = at.replace(tzinfo=UTC) if at.tzinfo is None else at.astimezone(UTC)
+            at = _rs.retirement_at(entry)
             if not (isinstance(entry["id"], str) and entry["id"]):
                 raise ValueError("no id")
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
             logger.error("cron: skipped an entry of %s without a usable id and retired_at (%r)", path, exc)
             continue
-        entries.append({**entry, "retired_at": at.isoformat()})
+        entries.append({**entry, "retired_at": at})
     _RETIRED_FILE_CACHE[str(path)] = (stamp, entries)
     return entries
 
@@ -2008,8 +2008,8 @@ def _read_records(conn) -> _rs.Records:
 
 def _records_for_load(mode: str, file_jobs: list[dict[str, Any]],
                       locked: bool) -> tuple[Optional[_rs.Records], bool]:
-    """``(records, needs the jobs lock)``. ``None`` = nothing to apply: mode ``0`` and no record left from
-    another mode. In ``both``/``only`` new ``retired.json`` entries become records here, under the lock.
+    """``(records, needs the jobs lock)``. ``None`` = nothing to apply: mode ``0``, no record left from
+    another mode and no standing retirement. In ``both``/``only`` new ``retired.json`` entries become records here, under the lock.
     Raises RuntimeError when the store cannot be read: without its records a paused job would run."""
     cron_dir = _current_cron_store().cron_dir
     try:
@@ -2035,12 +2035,12 @@ def _records_for_load(mode: str, file_jobs: list[dict[str, Any]],
         except OSError as exc:  # not recorded yet, but it must not run either
             if entries:
                 logger.warning("cron: %d retirement(s) applied but not recorded yet: %s", len(entries), exc)
-            records.retired |= {e["id"] for e in entries}
+            records.retired |= {e["id"] for e in entries if not e.get("cleared_at")}
             return records, False
     except (sqlite3.Error, ValueError) as exc:
         raise RuntimeError(f"cron override records in {_runtime_db_path()} cannot be read: {exc}") from exc
     for entry in entries:
-        if entry["id"] in present and entry["id"] not in records.retired:
+        if entry["id"] in present and entry["id"] in imported.retired - records.retired:
             _journal_removed({entry["id"]}, reason=f"{_rs.RETIRED_NAME}: {entry.get('reason')}",
                              actor=entry.get("by"))
     return imported, False
@@ -2049,7 +2049,7 @@ def _records_for_load(mode: str, file_jobs: list[dict[str, Any]],
 def _persist_records(jobs: list[dict[str, Any]], file_jobs: list[dict[str, Any]], records: _rs.Records,
                      unshown: bool, mode: str) -> bool:
     """Write the effective *jobs* to jobs.json when it does not show every record (*unshown*); in mode
-    ``0`` then retire the records it shows. True when the file was written. A section that may not write
+    ``0`` then drop the records it shows. True when the file was written. A section that may not write
     changes nothing: the caller already has the effective jobs, and the next locked load tries again.
     A retired job leaves the file (*file_jobs*) here, so its definition is kept for a clear."""
     if not _runtime_write_allowed() or not _destructive_ok():
@@ -2066,8 +2066,8 @@ def _persist_records(jobs: list[dict[str, Any]], file_jobs: list[dict[str, Any]]
             _save_split_unlocked(jobs, removed_ids=records.retired)
         if mode == "0" and _destructive_ok():
             with _runtime_txn() as conn:
-                _rs.fold_records(conn)
-            logger.warning("cron: %s=0, override records folded back into jobs.json", _rs.ENV_OVERRIDES)
+                _rs.fold_records(conn, [str(j["id"]) for j in jobs if isinstance(j, dict) and j.get("id")])
+            logger.warning("cron: override records folded back into jobs.json")
     except OSError as exc:
         store_health.note_unwritable(exc, "cron override records not written to jobs.json", "load")
         return False
@@ -2096,6 +2096,8 @@ def _save_with_records(jobs: list[dict[str, Any]], mode: str, *, removed_ids: Op
         [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in jobs],
         None if baseline is None else {jid: _rs.strip_runtime(j) for jid, j in baseline.items()},
         removed=removed_ids or (), replace=replace)
+    if plan.local and not _current_cron_store().jobs_file.exists():
+        plan.file_changed = True  # no jobs.json reads as "no store": a local job needs one, if empty
     before = None
     if plan.ids():
         from cron.lifecycle_journal import _default_actor
@@ -2131,6 +2133,8 @@ def _effective_for_cache(jobs: list[Any], mode: str) -> tuple[list[Any], bool]:
     except (sqlite3.Error, ValueError):
         return jobs, False  # load_jobs raises the readable error
     jobs, unshown = _rs.effective_jobs(jobs, records)
+    if mode == "0":
+        return jobs, not unshown and not _rs.foldable(records, jobs)
     return jobs, records.live and not _new_retirements(records) and not (unshown and mode == "both")
 
 
@@ -2810,6 +2814,17 @@ def _mirror_after_section() -> None:
         _jobs_lock_state.mirror_flushing = False
 
 
+@contextlib.contextmanager
+def _no_mirror_flush():
+    """No mirror flush when a ``_jobs_lock`` section inside this block exits."""
+    prior = getattr(_jobs_lock_state, "mirror_flushing", False)
+    _jobs_lock_state.mirror_flushing = True
+    try:
+        yield
+    finally:
+        _jobs_lock_state.mirror_flushing = prior
+
+
 def _write_definitions_file(defs: list[dict[str, Any]], *,
                             authoritative_rows: Optional[dict[str, dict[str, Any]]] = None) -> None:
     """Atomic temp+rename of *defs* as jobs.json. Used by the migration and the export only.
@@ -2872,7 +2887,7 @@ class RuntimeOrphansRefused(RuntimeRetireRefused):
     def __init__(self, ids: list[str]):
         self.ids = ids
         super().__init__(
-            f"{len(ids)} runtime row(s) have no definition in jobs.json ({', '.join(ids)}); "
+            f"{len(ids)} runtime row(s) or override(s) have no definition in jobs.json ({', '.join(ids)}); "
             f"refusing to retire {_rs.DB_NAME} (rows kept). Re-add the definitions, or pass "
             "--drop-orphans to discard them")
 
@@ -2931,35 +2946,31 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
             _record_load_baseline(jobs)
         _guard_against_test_write_to_live_store(jobs_file)
         _recover_pending_now()  # a generation the file names is part of the rows to export
+        # Count what we could NOT read (Prism 61ba1c33f294): a row that is not a JSON object has
+        # no record to fold into, and dropping the database would delete it unread.
         with _rs.connect(cron_dir) as conn:
+            conn.execute("BEGIN")  # one snapshot: the records, the parsed rows AND the texts retire compares
             retirements = conn.execute("SELECT count(*) FROM job_retired").fetchone()[0]
-            records = _read_records(conn) if _rs.overrides_state(conn)[0] else None
+            records = _rs.read_records(conn) if _rs.overrides_state(conn)[0] else None
+            rows, unreadable = _rs._rows_and_unreadable(conn)
+            texts = _rs.row_texts(conn)
+            conn.execute("COMMIT")
         if retire and retirements and not (drop_orphans or keep_orphans):
             raise RuntimeRetireRefused(
                 f"{retirements} retirement record(s) in {_rs.DB_NAME} keep removed jobs from running again; "
                 "refusing to drop it (nothing written). Pass --drop-orphans to discard them")
+        file_jobs, unshown = jobs, False
         if records is not None:
-            # The file first shows every record (t_a2471a11); only then may the rows be folded into it.
-            file_jobs = jobs
             jobs, unshown = _rs.effective_jobs(file_jobs, records)
             jobs = [_rs.drop_marks(j) for j in jobs]
-            if not _persist_records(jobs, file_jobs, records, unshown,
-                                    "0" if retire else "both") and unshown:
-                raise RuntimeExportNotWritten(jobs)
-            _record_load_baseline(jobs)
-        # Count what we could NOT read (Prism 61ba1c33f294): a row that is not a JSON object has
-        # no record to fold into, and dropping the database would delete it unread.
-        with _rs.connect(cron_dir) as conn:
-            conn.execute("BEGIN")  # one snapshot: the parsed rows AND the texts retire compares
-            rows, unreadable = _rs._rows_and_unreadable(conn)
-            texts = _rs.row_texts(conn)
-            conn.execute("COMMIT")
+            rows = {jid: row for jid, row in rows.items() if jid not in records.retired}
         if unreadable and retire and not keep_orphans:
             raise RuntimeError(
                 f"{len(unreadable)} runtime row(s) in {_rs.DB_NAME} are not readable JSON objects "
                 f"({', '.join(unreadable)}); refusing to retire it (nothing written, rows kept)")
         file_ids = {str(j.get("id")) for j in jobs if isinstance(j, dict)}
-        orphans = sorted(jid for jid in rows if jid not in file_ids)
+        overridden = set(records.overrides) - records.retired if records is not None else set()
+        orphans = sorted((set(rows) | overridden) - file_ids)
         if orphans:
             if retire and not (drop_orphans or keep_orphans):
                 raise RuntimeOrphansRefused(orphans)
@@ -2972,6 +2983,17 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
         if unreadable:
             logger.error("cron runtime-state: %d unreadable runtime row(s) kept in %s: %s",
                          len(unreadable), _rs.DB_NAME, ", ".join(unreadable))
+        if records is not None:
+            # Nothing refuses any more: the file first shows every record (t_a2471a11), then takes the rows.
+            if not _persist_records(jobs, file_jobs, records, unshown,
+                                    "0" if retire else "both") and unshown:
+                raise RuntimeExportNotWritten(jobs)
+            _record_load_baseline(jobs)
+            with _rs.connect(cron_dir) as conn:  # that save may have rewritten a row we read
+                conn.execute("BEGIN")
+                now, texts = _rs._rows_of(conn), _rs.row_texts(conn)
+                conn.execute("COMMIT")
+            rows = {jid: now[jid] for jid in rows if jid in now}
         applied = 0
         merged: list[Any] = []
         for job in jobs:
@@ -3068,7 +3090,7 @@ def _cached_definition(job_id: Any) -> tuple[bool, Optional[dict[str, Any]], boo
         retired_file = _current_cron_store().cron_dir / _rs.RETIRED_NAME
         token = (token, overrides_mode, rev, _jobs_file_stamp(retired_file))
     elif live:
-        return False, None, False  # records of another mode: load_jobs folds them back first
+        token = (token, overrides_mode, rev)
     stamp = (stamp, token)
     key = str(jobs_file)
     with _defs_cache_lock:
@@ -3088,7 +3110,7 @@ def _cached_definition(job_id: Any) -> tuple[bool, Optional[dict[str, Any]], boo
                 by_id: dict[str, dict[str, Any]] = {}
                 # A pending two-phase generation needs the full load_jobs() recovery first.
                 usable = not strict_retry and isinstance(jobs, list) and not _runtime_pending()
-                if usable and overrides_mode != "0":
+                if usable and (live or overrides_mode != "0"):
                     jobs, usable = _effective_for_cache(jobs, overrides_mode)
                 for job in jobs if isinstance(jobs, list) else ():
                     if not isinstance(job, dict) or not job.get("id") or str(job["id"]) in by_id:
