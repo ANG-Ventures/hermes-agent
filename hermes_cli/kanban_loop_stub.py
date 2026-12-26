@@ -56,7 +56,7 @@ _SPAWN_NAMES = (
 _NEVER_SENT = frozenset({
     "KANBAN_OPERATOR_TOKEN", "KANBAN_WORKER_PLACEMENT", "HERMES_HOME", "HOME", "PATH", "PYTHONPATH", "TMPDIR",
     "MEM0_CA_BUNDLE"})      # a file of the Studio's
-_SKILLS = re.compile(r"^(?:~|\$HOME|\$\{HOME\}|/Users/[^/]+)/\.hermes/skills-shared(?=/|$)")
+_SKILLS = re.compile(r"^(?:~|\$HOME|\$\{HOME\}|/(?:Users|home)/[^/]+)/\.hermes/skills-shared(?=/|$)")
 _HOST_SKILLS = "${HOME}/.hermes-worker/skills-shared"     # the hosts' existing one-way mirror
 MEMORY = "mem0.json"
 # A key in that file -> the variable the provider also reads it from.
