@@ -41,6 +41,7 @@ from tools.registry import tool_error
 from .temporal_parse import created_at_in_window, parse_temporal_window
 from . import gbrain_recall
 from . import history_hint
+from . import save_text
 from .rerank_guard import (
     RERANK_BUILTIN,
     RERANK_OFF,
@@ -828,36 +829,6 @@ SEARCH_SCHEMA = {
             "top_k": {"type": "integer", "description": "Max results (default: 10, max: 50)."},
         },
         "required": ["query"],
-    },
-}
-
-# Not "verbatim": on ``backend: hindsight`` a save is rewritten into facts (README "Saves"). Card t_93ecfcc0 changes that
-# behaviour; when it is live, this text and mem0_remember's can promise it again.
-CONCLUDE_SCHEMA = {
-    "name": "mem0_conclude",
-    "description": (
-        "Deliberately store ONE durable fact about the user or their stable environment. The store may "
-        "rewrite it into one or more facts, so it can come back in other words and an exact id, path "
-        "or number can be lost. This is the PRIMARY way memories get saved — auto-capture may be off "
-        "and keeps only part of a conversation, so do not count on it. Save proactively "
-        "the moment you learn something durable; do not wait to be asked.\n"
-        "SAVE when you learn: a preference or taste; a standing decision or directive; a correction "
-        "to something previously believed; an account / device / service / credential pointer "
-        "(not the secret itself); durable environment or topology (hosts, IPs, paths, tools, how "
-        "things are wired); a long-lived plan, goal, or constraint. One fact per call; phrase it as "
-        "a standalone declarative fact that will still make sense months from now.\n"
-        "Do NOT save: work-narration or what you did this turn (built, ran, tested, committed, "
-        "pushed, deployed, verified, reviewed); status / progress / ETA / cost / token counts; "
-        "PR / issue / commit / SHA / phase-done / task-state; transient state that will be stale in "
-        "a week; anything already obvious from a stable doc. When in doubt between a durable user "
-        "fact and session exhaust, save the fact and skip the exhaust."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "conclusion": {"type": "string", "description": "The single durable fact to store, as a standalone declarative sentence."},
-        },
-        "required": ["conclusion"],
     },
 }
 
@@ -2211,23 +2182,7 @@ class Mem0MemoryProvider(MemoryProvider):
             return self._temporal_executor
 
     def system_prompt_block(self) -> str:
-        if self._read_only:
-            return (
-                "# Mem0 Memory\n"
-                f"Active, read-only. User: {self._user_id}.\n"
-                "Recall with mem0_search; mem0_profile for an overview. This profile cannot save memories: "
-                "put a durable fact the user should keep in your reply or handoff instead."
-            )
-        return (
-            "# Mem0 Memory\n"
-            f"Active. User: {self._user_id}.\n"
-            "Recall with mem0_search; mem0_profile for an overview. Auto-capture may be off and "
-            "keeps only part of a conversation: what must persist across sessions, save "
-            "deliberately with mem0_conclude. When you learn something durable about the user or "
-            "their environment — a preference, a standing decision or correction, an account/device/topology fact, a "
-            "long-lived plan or constraint — save it with mem0_conclude in that turn, proactively, "
-            "without being asked. Do NOT save work-narration, status, or transient state."
-        )
+        return save_text.prompt_block(self._user_id, read_only=self._read_only, capturing=self._captures_turns())
 
     def _gbrain_pointers(self, query: str, *, limit: int, deadline_s: float) -> list:
         """Run the read-only gbrain document leg (Phase 2b). Returns
@@ -2673,6 +2628,12 @@ class Mem0MemoryProvider(MemoryProvider):
         except Exception:
             return self._capture
 
+    def _captures_turns(self) -> bool:
+        """Whether sync_turn queues a turn now; the prompt block and mem0_conclude's description say the same."""
+        if self._read_only or not capture_is_on(self._live_capture()):
+            return False
+        return self._capture_router_config_error() is None  # router enabled but unconfigured: queues nothing
+
     def _build_capture_router(self):
         """Build the Arm-B two-pass capture router from the `mem0_capture_router` sub-block of
         mem0.json, or return None if the flag is absent/off (default OFF -> byte-identical to today).
@@ -2880,10 +2841,8 @@ class Mem0MemoryProvider(MemoryProvider):
         Reads the LIVE capture flag (self._live_capture) so an off->on/on->off flip takes effect
         without a restart (flip-lag footgun).
         """
-        if self._read_only or not capture_is_on(self._live_capture()):
+        if not self._captures_turns():
             return
-        if self._capture_router_config_error() is not None:
-            return  # router enabled but unconfigured: queue nothing (see the method's docstring)
         # SIZE CAP (Greptile P1: don't drop a user fact just because the ASSISTANT side is large).
         # The poison case the provider rejects (HTTP 502 "provider rejected as malformed") is a giant
         # *input* — a pasted multi-KB review/system/tool-dump prompt with no durable user facts. That
@@ -2941,7 +2900,7 @@ class Mem0MemoryProvider(MemoryProvider):
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
         if self._read_only:
             return [PROFILE_SCHEMA, SEARCH_SCHEMA]
-        schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, CONCLUDE_SCHEMA]
+        schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, save_text.conclude_schema(self._captures_turns())]
         if self._destructive_enabled:
             schemas += [FORGET_SCHEMA, DELETE_SCHEMA]
         return schemas
