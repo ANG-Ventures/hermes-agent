@@ -125,7 +125,8 @@ class RecallBreaker:
 
 def _fact_rows(facts: Iterable[dict], limit: int = 0, per_row: int = 0, named: bool = False) -> List[dict]:
     """Facts -> one mem0-shaped row per document, in fact order; a document's facts are joined, and
-    ``named`` also lists them one by one with their own ids."""
+    ``named`` also lists them one by one with their own ids. A fact with ``saved_text`` is shown as the text of its whole
+    document (fleet_saved_text), so what the reader sees has the document's id."""
     rows: Dict[str, dict] = {}
     for f in facts:
         doc = f.get("document_id") or f.get("id")
@@ -137,7 +138,7 @@ def _fact_rows(facts: Iterable[dict], limit: int = 0, per_row: int = 0, named: b
                 "id": doc, "created_at": f.get("mentioned_at"), "metadata": f.get("metadata") or {},
                 "score": (f.get("scores") or {}).get("final") or 0, "_facts": []}
         if not per_row or len(row["_facts"]) < per_row:
-            row["_facts"].append({"id": f"{_FACT}{f.get('id')}", "memory": f.get("text") or ""})
+            row["_facts"].append({"id": doc if f.get("saved_text") else f"{_FACT}{f.get('id')}", "memory": f.get("text") or ""})
     for row in rows.values():
         kept = row.pop("_facts")
         row["memory"] = " ".join(f["memory"] for f in kept if f["memory"])
@@ -508,9 +509,9 @@ class HindsightClient(_DirectRestMem0Client):
                     raise NotApplied("not applied, retry: this memory is still being written")
                 time.sleep(_DELETE_POLL_S)
                 limits["wait"] -= time.monotonic() - began
-        self._drop_queued(memory_id, erase=True)
+        dropped = self._drop_queued(memory_id, erase=True)
         self._delete_document(memory_id)
-        return {}
+        return {"queued_save_dropped": True} if dropped else {}
 
     def _delete_now(self, memory_id: str, doc: str, *, erase: bool, terms: Dict[str, Any]) -> Any:
         """One try: the memory, and the writes of its document that are queued here; the store's answer. False: a write
@@ -542,7 +543,8 @@ class HindsightClient(_DirectRestMem0Client):
             raise FactGone
         if done is False:
             self._put_back(queued)
-        return {} if done is None else done
+            return False
+        return {**(done or {}), **({"queued_save_dropped": True} if queued else {})}
 
     @staticmethod
     def _put_back(queued: List[dict]) -> None:

@@ -123,6 +123,8 @@ class _Hindsight(_Fake):
         self.closed = set()   # documents that lost a fact
         self.links = {}   # memory id -> what /ext/fleet/linked answers
         self.version = {}   # memory id -> its version there
+        self.whole = set()   # documents that a search shows as their own text (fleet_saved_text)
+        self.waiting = set()   # documents that are only in the store's own queue
         super().__init__()
 
     def retain(self, item):
@@ -143,6 +145,9 @@ class _Hindsight(_Fake):
         """hindsight/ext/fleet_curate.py: one fact, or the whole document. One that lost a fact stays, and takes no text."""
         fact = self.facts.get(mid[5:]) if mid.startswith("fact:") else None
         doc = fact["document_id"] if fact else mid
+        if doc in self.waiting:
+            self.waiting.discard(doc)
+            return 200, {"deleted": "queued", "facts_left": 0, "queued_dropped": 1}
         if doc not in self.docs:
             return 404, {"detail": "Memory unit not found" if mid.startswith("fact:") else "Document not found"}
         if doc in self.writing:
@@ -163,8 +168,14 @@ class _Hindsight(_Fake):
 
     def handle(self, method, path, body, params):
         if (method, path) == ("POST", "/ext/fleet/recall"):
-            return 200, {"results": [{**f, "scores": {"final": 0.5}} for f in self.facts.values()
-                                     if f["state"] == "valid"]}
+            live, shown = [{**f, "scores": {"final": 0.5}} for f in self.facts.values() if f["state"] == "valid"], {}
+            for f in live:   # hindsight/ext/fleet_recall.py, with_saved_text: once, under the id of its first fact
+                if f["document_id"] in self.whole:
+                    f = {**f, "text": self.docs[f["document_id"]]["content"], "saved_text": True}
+                    shown.setdefault(f["document_id"], f)
+                else:
+                    shown[f["id"]] = f
+            return 200, {"results": list(shown.values())}
         if (method, path) == ("POST", "/ext/fleet/select"):
             hits = sorted(f"fact:{k}" for k, f in self.facts.items() if body["text"].lower() in f["text"].lower())
             return 200, {"total": len(self.facts), "count": len(hits), "ids": hits[:body["limit"]],
@@ -694,7 +705,8 @@ def test_a_fact_whose_document_was_written_anew_meanwhile_is_not_found_and_never
     out = _call(p, tool, memory_ids=[ids["the NAS is at .10"], "nobody"])
     assert out["results"][0]["outcome"] == "not_found" and "search again" in out["results"][0]["error"]
     assert out["results"][1]["outcome"] == "not_found" and "error" not in out and len(hs.live("turn")) == 2
-    assert [r["outcome"] for r in _ledger(stores[2])] == ["pending", "not_found"] and p._velocity_count(tool[5:]) == 0
+    assert [r["outcome"] for r in _ledger(stores[2]) if r["id"] != "nobody"] == ["pending", "not_found"]
+    assert p._velocity_count(tool[5:]) == 0
 
 
 def test_forgetting_a_turn_that_was_written_anew_meanwhile_is_an_error(turn, stores, monkeypatch):

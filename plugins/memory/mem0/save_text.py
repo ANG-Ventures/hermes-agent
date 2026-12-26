@@ -1,4 +1,5 @@
-"""What the model is told about saving: the prompt block and mem0_conclude's schema, by the live capture mode."""
+"""What the model is told about saving (the prompt block and mem0_conclude's schema, by the live capture mode), forgetting and
+deleting."""
 
 from __future__ import annotations
 
@@ -67,3 +68,70 @@ def conclude_schema(capturing: bool) -> dict[str, Any]:
             "required": ["conclusion"],
         },
     }
+
+
+# --- Destructive tools (gated; appended only when destructive_tools_enabled) ---
+
+# Added to both descriptions while mem0.json ``hindsight_curate`` is on (backend hindsight).
+_FACT_IDS_NOTE = (
+    "\nIDS: a search result's `id` (fact:...) names that one fact. Its `document_id` names everything "
+    "remembered from the same conversation turn; pass that only to take all of it. An `id` without fact: "
+    "names a whole saved text, as shown."
+)
+
+_FORGET_SCHEMA: dict[str, Any] = {
+    "name": "mem0_forget",
+    "description": (
+        "SOFT, REVERSIBLE REDACTION. Mark a memory obsolete so it stops surfacing in recall, "
+        "WITHOUT destroying it (it can be restored). This is the SAFE DEFAULT for "
+        "'this is no longer true / superseded'. Prefer this over mem0_delete unless "
+        "data must genuinely not exist. By-id (read-before-forget); a gated by-filter "
+        "path requires a dry-run then a confirm_token. restore=true un-forgets.\n"
+        "CAVEAT (self-host): forget = reversible REDACTION, not erasure. The original "
+        "content stays in the shared store as plaintext. For anything that must "
+        "genuinely NOT EXIST (secrets, wrong/sensitive data), use mem0_delete — it is the "
+        "only true removal."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "memory_id": {"type": "string", "description": "Single memory id to forget (or restore)."},
+            "memory_ids": {"type": "array", "items": {"type": "string"}, "description": "Batch of memory ids to forget."},
+            "filter": {"type": "string", "description": "Natural-language/structured filter for bulk forget (dry-run first, returns a confirm_token)."},
+            "confirm_token": {"type": "string", "description": "Token from a prior dry-run; required to execute a by-filter forget."},
+            "reason": {"type": "string", "description": "Short, NON-sensitive reason (shown in the tombstone). Do not echo sensitive content."},
+            "restore": {"type": "boolean", "description": "Un-forget: restore a previously-forgotten memory_id to its original text."},
+            "force": {"type": "boolean", "description": "Override the soft review cap (still bounded by hard ceilings/floors)."},
+        },
+        "required": [],
+    },
+}
+
+_DELETE_SCHEMA: dict[str, Any] = {
+    "name": "mem0_delete",
+    "description": (
+        "HARD, IRREVERSIBLE. Physically remove a memory from the shared store — it "
+        "CANNOT be restored. Use ONLY for wrong/sensitive data that must not exist; "
+        "for 'no longer true' prefer mem0_forget (reversible). By-id (read-before-"
+        "delete); a gated by-filter path requires a dry-run then a confirm_token and "
+        "is capped. delete_linked also removes the superseded chain (counted); when "
+        "there is one, a dry-run and a confirm_token come first."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "memory_id": {"type": "string", "description": "Single memory id to hard-delete."},
+            "memory_ids": {"type": "array", "items": {"type": "string"}, "description": "Batch of memory ids to hard-delete."},
+            "filter": {"type": "string", "description": "Natural-language/structured filter for bulk delete (dry-run first, returns a confirm_token)."},
+            "confirm_token": {"type": "string", "description": "Token from a prior dry-run; required to execute a by-filter delete, or one with linked memories."},
+            "delete_linked": {"type": "boolean", "description": "Also delete the superseded/linked chain (default false; full chain counted against caps)."},
+            "force": {"type": "boolean", "description": "Override the soft review cap up to the hard ceiling (never beyond)."},
+        },
+        "required": [],
+    },
+}
+
+
+def destructive_schemas(by_fact: bool) -> list[dict[str, Any]]:
+    note = _FACT_IDS_NOTE if by_fact else ""
+    return [{**s, "description": s["description"] + note} for s in (_FORGET_SCHEMA, _DELETE_SCHEMA)]
