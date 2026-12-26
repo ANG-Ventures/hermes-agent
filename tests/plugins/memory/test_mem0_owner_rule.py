@@ -124,7 +124,7 @@ def test_a_correction_may_copy_the_labelled_line(stores, make, label):
     assert out["retired"] == {"id": "old", "facts": 1}
 
 
-# hermes-home's self-test cases at f3849e9d5c80, less the mem0 id one: a card and a memory judge a sentence alike.
+# hermes-home's self-test cases as of hermes-home#20782, less the mem0 id one: a card and a memory judge a sentence alike.
 @pytest.mark.parametrize("text, uncited", [
     ("Ace said ship it", 1),
     ("Ace said ship it (Discord msg 1568681380928295105)", 0),
@@ -155,6 +155,13 @@ def test_a_correction_may_copy_the_labelled_line(stores, make, label):
     ("Ace said ship it (`1568681380928295105`)", 0),
     ("Ace said ship it.\nsource: `1568681380928295105`", 0),
     ("Ace said ship it (sr_no_such_rule_here)", 1),
+    ("Ace said ship it, https://t.me/somechat", 1),
+    ("Ace said ship it, https://t.me/c/1234567890", 1),
+    ("Ace said ship it, https://t.me/somechat/4184", 0),
+    ("Ace said ship it, https://t.me/c/1234567890/4184", 0),
+    ("Ace said Dr. Lee signs it (Discord 1568681380928295105)", 0),
+    ("Ace wants a cache, e.g. Redis vs. Valkey, as No. 1 (Discord 1568681380928295105)", 0),
+    ("Ace said no. Seen in Discord 1568681380928295105", 1),
 ])
 def test_the_matcher_judges_as_the_card_check_does(tmp_path, text, uncited):
     assert len(ruling_citation.unsourced(text, str(tmp_path))) == uncited

@@ -1,6 +1,6 @@
 """Which sentences say the owner ruled something, and which of them name their source.
 
-The text matcher of hermes-home's ``scripts/lints/ruling-citation-lint.py`` at f3849e9d5c80, which checks kanban cards,
+The text matcher of hermes-home's ``scripts/lints/ruling-citation-lint.py`` as of hermes-home#20782, which checks kanban cards,
 without that file's board, git and command-line parts. Change a pattern there first, then here: a card and a memory must
 judge the same sentence alike. One difference: a card may cite a mem0 id, a memory may not, because a memory does not
 prove another one. ``tests/plugins/memory/test_mem0_owner_rule.py`` holds its self-test cases.
@@ -32,8 +32,9 @@ CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 MSG_ID_RE = re.compile(r"(?<!\d)\d{17,20}(?!\d)")
-LINK_RE = re.compile(r"https?://(?:[\w.-]*\.)?(?:discord(?:app)?\.com/channels/|t\.me/|[\w-]+\.slack\.com/archives/)\S+",
-                     re.IGNORECASE)
+# A t.me link names a message only with its number: t.me/<chat>/<n> or t.me/c/<id>/<n>, not a bare t.me/<chat>.
+LINK_RE = re.compile(r"https?://(?:[\w.-]*\.)?(?:discord(?:app)?\.com/channels/\S|t\.me/(?:c/\d+|(?!c/)\w+)/\d+\b"
+                     r"|[\w-]+\.slack\.com/archives/\S)\S*", re.IGNORECASE)
 # Telegram numbers messages per chat from 1, so a bare short number proves nothing: require the platform word and
 # "msg"/"message" beside it (Agora 2026-12-13: every card citing an owner ruling given in a Telegram DM was refused).
 TELEGRAM_MSG_RE = re.compile(r"\btelegram\b[^\n]{0,24}?\b(?:msg|message)[ \t]*#?[ \t]*\d{1,12}\b", re.IGNORECASE)
@@ -42,6 +43,8 @@ REGISTER = os.path.join("config", "owner-rules.jsonl")  # written by scripts/set
 _FENCE_RE = re.compile(r"^\s*(```|~~~)")
 _INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 _QUOTES = "\"'“”‘’"
+# Group 1 is a full stop that ends a sentence; an abbreviation's ("Dr.", "e.g.", "vs.", "No. 5") is consumed before it.
+_SENTENCE_END_RE = re.compile(r"\b(?:Dr|Mrs?|Ms|Prof|[Vv]s|[Cc]f|[Ee]\.g|[Ii]\.e)\.|\bNo\.(?=\s*\d)|([.!?])(?=\s|$)")
 
 
 def _strip_code(text: str, inline: bool = True) -> list:
@@ -120,7 +123,7 @@ def claims(text: str) -> list:
                 continue
             # Only this sentence or the immediately following line can cite a claim.
             # URL hostname dots are not followed by whitespace, so do not split them.
-            boundaries = [x.end() for x in re.finditer(r"[.!?](?=\s|$)", line)]
+            boundaries = [x.end() for x in _SENTENCE_END_RE.finditer(line) if x.group(1)]
             start = max([0] + [b for b in boundaries if b <= m.start()])
             end = min([len(line)] + [b for b in boundaries if b >= m.end()])
             nxt = cited[i + 1] if i + 1 < len(cited) else ""
