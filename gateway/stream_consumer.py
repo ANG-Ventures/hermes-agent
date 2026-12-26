@@ -673,11 +673,12 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         elif text is None:
             self.on_segment_break()
 
-    def finish(self, final_text: Optional[str] = None) -> None:
+    def finish(self, final_text: Optional[str] = None, *, completed: bool = False) -> None:
         """Signal stream completion.  ``final_text`` is the AUTHORITATIVE completed
         final_response (incl. post-stream augmentation the accumulator never saw); the drain
-        loop adopts it as the finalize payload.  Interrupt/error paths call ``finish()`` bare."""
-        if final_text is not None:
+        loop adopts it as the finalize payload.  ``completed``: the deltas already hold the whole
+        reply.  Interrupt/error paths call ``finish()`` bare: the reply was stopped."""
+        if final_text is not None or completed:
             self._queue.put((_FINAL_TEXT, final_text))
         self._done_queued = True  # before the put: the drain that takes _DONE clears it
         self._queue.put(_DONE)
@@ -912,9 +913,10 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                 return tick
             kind = item[0] if isinstance(item, tuple) and item else None
             if kind is _FINAL_TEXT:
-                self._internal_final_text = item[1]
                 self._final_text_known = True
-                self._adopt_final_text(item[1])
+                if item[1] is not None:
+                    self._internal_final_text = item[1]
+                    self._adopt_final_text(item[1])
             elif kind is _TOOL_PROGRESS:  # keep draining to batch simultaneous lines
                 if self._use_native_streaming:
                     self._tool_progress_lines.append(item[1])
@@ -1456,9 +1458,9 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
     async def _publish_held_text(self, *, seal_follows: bool = False) -> bool:
         """The stream stopped while text was held back (_text_held): put it on screen, masked as at a segment's end.
         ``seal_follows``: the caller seals the draft with that text, so no frame is needed. True when all of it
-        landed in real messages. Never raises."""
+        landed in real messages. A withdrawn turn publishes nothing. Never raises."""
         self._stopped = not self._final_text_known
-        if not (self._text_held() and self._accumulated):
+        if self._withdraw_requested or not (self._text_held() and self._accumulated):
             return False
         self._value_held, self._publishing_held = False, True
         tick = _Tick(got_segment_break=True)

@@ -226,14 +226,15 @@ class ManualCompressionOutcome:
 
 
 async def _compress_codex_app_server_outcome(
-    runner, session_key: str, session_id: str, trigger: Optional[str] = None
+    runner, session_key: str, session_id: str, trigger: Optional[str] = None, session_agent=None
 ) -> ManualCompressionOutcome:
     """Codex /compress: compact the LIVE cached agent's app-server thread (``force=True`` bypasses
     the ``codex_app_server_auto`` gate), keeping it cached; a temporary agent cannot shrink the
-    server-side thread (#73503). ``trigger`` keeps background compaction off durable recency."""
+    server-side thread (#73503). ``trigger`` keeps background compaction off durable recency.
+    ``session_agent``: the agent an eviction already took out of the cache and releases after this."""
     from gateway.run import _AGENT_PENDING_SENTINEL
 
-    agent = runner._cached_agent_for(session_key, lockless_fallback=True)
+    agent = runner._cached_agent_for(session_key, lockless_fallback=True) or session_agent
     if agent is None or agent is _AGENT_PENDING_SENTINEL or getattr(agent, "_codex_session", None) is None:
         return ManualCompressionOutcome(t("gateway.compress.codex_nothing"), "noop")
     compressor = getattr(agent, "context_compressor", None)
@@ -920,7 +921,7 @@ class GatewaySessionCommandsMixin:
             # Context lives in the server-side thread of the LIVE cached agent; a temporary agent
             # has none (and finally-eviction would destroy the real context).
             return await _compress_codex_app_server_outcome(
-                self, session_key, session_entry.session_id, trigger=trigger)
+                self, session_key, session_entry.session_id, trigger=trigger, session_agent=session_agent)
         if not runtime_kwargs.get("api_key"):
             return ManualCompressionOutcome(t("gateway.compress.no_provider"), "no_provider")
         # FULL transcript (tool results included), like auto-compress: user/assistant-only starves

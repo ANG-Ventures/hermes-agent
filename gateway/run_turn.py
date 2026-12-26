@@ -23,12 +23,12 @@ from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, FAILED_TURN_NOTICE
 from contextlib import nullcontext, suppress
 from contextvars import Context, copy_context
 from agent.async_utils import consume_detached_task_result
-from gateway import inbound_record
-from gateway import inbox_log
+from gateway import inbound_record, inbox_log
 from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
 from gateway.goal_chain import droppable_goal_turn, mark_goal_chain, shed_goal_prompt
 from gateway.platform_registry import registered_trait
+from gateway.platforms.base_asks import reply_reached_turn
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome, describe_proxy_error, safe_proxy_url_for_log
 from gateway.platforms.event import MessageEvent, MessageType, abandon_processing, closing_turn
 from gateway.run_turn_followup_ack import _cancel_abandoned_tasks, _close_superseded_followup, _followup_cancel_outcome, _run_followup_processing_hook
@@ -230,7 +230,7 @@ class _DeliveryStageClock:
         )
 
 
-from gateway.run_turn_prepare import GatewayTurnPrepareMixin, RouteOrigin  # noqa: F401 -- RouteOrigin is imported from here
+from gateway.run_turn_prepare import GatewayTurnPrepareMixin, RouteOrigin  # RouteOrigin is imported from here
 from gateway.run_background import GatewayBackgroundMixin
 from gateway.run_turn_hygiene import GatewayTurnHygieneMixin
 from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
@@ -238,7 +238,6 @@ from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
 
 class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, GatewayTurnPersistenceMixin):
     """Agent-turn execution for GatewayRunner (see module docstring)."""
-
 
     def _event_thread_metadata(self, event, source):
         """Thread metadata for a send that replies to ``event`` on ``source``."""
@@ -315,8 +314,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             _turn_channel_prompt, _turn_source = channel
             event._goal_execution_started = True
             event._goal_event_started_at = time.time()
-            inbox_log.log_disposition("became-next-turn", session_key, event, path="turn_start",
-                                      entered_at=_msg_start_time)
+            inbox_log.log_disposition("became-next-turn", session_key, event, path="turn_start", entered_at=_msg_start_time)
+            reply_reached_turn(self, event)
             agent_result = await self._run_agent(
                 message=message_text, context_prompt=prepared.context_prompt, history=history, source=_turn_source,
                 session_id=_run_start_session_id, session_key=session_key,
@@ -897,13 +896,14 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         full_response = ""
         _start = time.time()
         saw_done = False
+        finish_reason: Any = None
 
         def _consume_sse_line(line: str) -> bool:
             """Parse one SSE line into full_response; True when the terminal ``[DONE]`` was seen.
 
             Malformed frames (bad JSON, ``choices: [null]``, non-dict deltas) are skipped —
             one bad chunk must not abort the whole stream."""
-            nonlocal full_response
+            nonlocal full_response, finish_reason
             line = line.strip()
             if not line.startswith("data: "):
                 return False
@@ -912,6 +912,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 return True
             try:
                 choices = json.loads(data).get("choices") or []
+                finish_reason = (choices[0].get("finish_reason") if choices else None) or finish_reason
                 content = choices[0].get("delta", {}).get("content", "") if choices else ""
             except (json.JSONDecodeError, TypeError, AttributeError, IndexError):
                 return False
@@ -973,7 +974,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # Partial response — return what we got
         finally:
             if _stream_consumer:
-                _stream_consumer.finish()
+                # The remote also ends a failed or cut-off turn with [DONE], after another finish_reason.
+                _stream_consumer.finish(completed=saw_done and finish_reason in (None, "stop"))
             if stream_task:
                 try:
                     await asyncio.wait_for(stream_task, timeout=5.0)
@@ -2297,6 +2299,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 # A /stop or other invalidation put it back into held meanwhile: never run it twice.
                 return await _close_superseded_followup(_hook_adapter, _turn_event, result)
             inbox_log.log_disposition("became-next-turn", next_session_key, pending_event, path="followup")
+            reply_reached_turn(self, pending_event)
             _followup_started_at = time.time()
             # The follow-up is its own sender's turn: approvals it raises name that sender, not the opener.
             with self._follow_up_turn_scope(session_key, source, _turn_event, pending, private=_private):

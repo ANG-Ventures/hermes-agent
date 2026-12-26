@@ -6988,25 +6988,34 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         return await self._send_prompt(chat_id, metadata, _build, fail_log="send_clarify")
 
     async def send_ask(
-        self, chat_id: str, questions: List[dict], *, source, session_key: str,
-        metadata: Optional[Dict[str, Any]] = None,
+        self, chat_id: str, questions: list[dict], *, source, session_key: str,
+        metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
-        """``clarify(wait=false)``: buttons that never expire (``ask_buttons.py``). Irreversible
-        questions, and every question when buttons cannot be used, get the typed form."""
-        typed = [q for q in questions if q["irreversible"]]
-        tappable = [q for q in questions if not q["irreversible"]]
-        result = SendResult(success=True)
-        if tappable:
-            sent = await ask_buttons.send(
-                self, chat_id, tappable, source=source, session_key=session_key, metadata=metadata)
+        """``clarify(wait=false)``: one message per question, with buttons that never expire
+        (``ask_buttons.py``). Irreversible questions, and every question whose buttons cannot be used,
+        share one typed message. Returns the first failure, else the first message."""
+        typed, results = [], []
+        for question in questions:
+            sent = None if question["irreversible"] else await ask_buttons.send(
+                self, chat_id, question, source=source, session_key=session_key, metadata=metadata)
             if sent is None:
-                typed = questions
+                typed.append(question)
             else:
-                result = sent
+                results.append(sent)
         if typed:
-            result = await super().send_ask(
-                chat_id, typed, source=source, session_key=session_key, metadata=metadata)
-        return result
+            results.append(await super().send_ask(
+                chat_id, typed, source=source, session_key=session_key, metadata=metadata))
+        return next((r for r in results if not r.success), results[0])
+
+    @property
+    def asks_have_buttons(self) -> bool:
+        return ask_buttons.enabled(self)
+
+    def close_replied_ask(self, event: MessageEvent) -> None:
+        ask_buttons.close_replied(self, event)
+
+    async def redraw_asks(self, records: list[dict]) -> None:
+        await ask_buttons.redraw(self, records)
 
     async def send_update_prompt(
         self, chat_id: str, prompt: str, default: str = "", session_key: str = "",
@@ -7587,6 +7596,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             media_text_inlined=media_text_inlined,
             reply_to_message_id=reply_to_id, reply_to_text=reply_to_text,
             reply_to_author_id=reply_to_author_id, reply_to_is_own_message=reply_to_is_own,
+            native_reply=getattr(message, "type", None) == discord.MessageType.reply or None,  # ty: ignore[missing-attribute]  # SDK
             timestamp=message.created_at, auto_skill=_skills, channel_prompt=_channel_prompt,
             channel_context=_channel_context,
         )

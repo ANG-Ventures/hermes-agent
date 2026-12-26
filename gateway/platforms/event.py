@@ -266,6 +266,9 @@ class MessageEvent:
     # What its sender said in this message, for session_model's consent (``inbound_record.Said``, t_73b5f25b). An
     # init field, so every copy (``dataclasses.replace``, a restart replay) keeps it.
     _said: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
+    # The sender used the platform's own reply on ``reply_to_message_id`` (a Discord forward names its message too).
+    # Set only by an adapter whose questions such a reply closes (``base_asks.reply_reached_turn``).
+    native_reply: Optional[bool] = field(default=None, kw_only=True, repr=False, compare=False)
     # Restart recovery skips this turn (``GatewayBusySessionMixin._rotate_durable_active_turn``).
     _no_restart_resume: bool = field(default=False, init=False, repr=False, compare=False)
     _interrupt_accepted: bool = field(default=False, init=False, repr=False, compare=False)
@@ -395,7 +398,7 @@ class MessageEvent:
 
     def reply_context(self) -> tuple:
         return (self.reply_to_message_id, self.reply_to_text, self.reply_to_author_id,
-                self.reply_to_author_name, bool(self.reply_to_is_own_message))
+                self.reply_to_author_name, bool(self.reply_to_is_own_message), self.native_reply)
 
     def reply_context_conflicts(self, other: "MessageEvent") -> bool:
         """True when both events reply to a message and their reply contexts differ. A merged
@@ -408,7 +411,7 @@ class MessageEvent:
         if self._replies_to_message() or not other._replies_to_message():
             return
         (self.reply_to_message_id, self.reply_to_text, self.reply_to_author_id,
-         self.reply_to_author_name, self.reply_to_is_own_message) = other.reply_context()
+         self.reply_to_author_name, self.reply_to_is_own_message, self.native_reply) = other.reply_context()
 
     def absorb_debounced_text(self, other: "MessageEvent") -> None:
         """This held (debounced) turn now carries *other*'s text as well."""

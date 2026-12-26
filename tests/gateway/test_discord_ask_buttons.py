@@ -5,14 +5,18 @@ the tap to the question. The tap goes through the adapter's real ``_build_slash_
 """
 
 import asyncio
+import json
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import plugins.platforms.discord.adapter as discord_adapter
 import pytest
 from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.platforms.base import MessageEvent, MessageType
 from gateway.session import SessionSource
 from plugins.platforms.discord import ask_buttons
+from tests.waiting import async_wait_until
 
 OWNER, OTHER, THREAD = "42", "77", 555
 
@@ -45,9 +49,7 @@ async def _ask(adapter, *questions, source=None):
     source = source or _source()
     await adapter.send_ask(str(THREAD), list(questions), source=source,
                            session_key=adapter._source_session_key(source), metadata=None)
-    if not adapter.channel.send.await_args:
-        return []
-    return adapter.channel.send.await_args.kwargs["view"].children
+    return [button for call in adapter.channel.send.await_args_list for button in call.kwargs["view"].children]
 
 
 def _tap(button, user_id=OWNER):
@@ -315,16 +317,319 @@ async def test_tap_does_not_answer_a_newer_prompt_the_session_waits_on(monkeypat
     adapter._busy_session_handler.assert_awaited_once()
 
 
+def _posts(adapter):
+    return [call.kwargs for call in adapter.channel.send.await_args_list]
+
+
 @pytest.mark.asyncio
-async def test_five_questions_are_answered_one_by_one():
+async def test_each_question_is_posted_with_its_own_choices_under_it():
+    """Discord draws a message's text above all of its buttons, so a shared message splits them (t_a2163c53)."""
     adapter = _adapter()
-    buttons = await _ask(adapter, *(_question(f"Q{i}?", prefix=f"{i}. ") for i in range(1, 6)))
-    assert sorted({b.row for b in buttons}) == [0, 1, 2, 3, 4]
-    tap = _tap(next(b for b in buttons if b.row == 3))
+    await _ask(adapter, *(_question(f"Q{i}?", prefix=f"{i}. ") for i in range(1, 6)))
+    posts = _posts(adapter)
+    assert [post["content"] for post in posts] == [f"❓ {i}. Q{i}?" for i in range(1, 6)]
+    for post in posts:
+        assert [(b.label, b.row, b.disabled) for b in post["view"].children] == [
+            ("Yes, ship it", 0, False), ("Wait", 0, False)]
+
+    tap = _tap(posts[3]["view"].children[1])
     await ask_buttons.handle_interaction(adapter, tap)
     assert "Q4?" in adapter.handle_message.await_args.args[0].text
-    after = tap.message.edit.await_args.kwargs["view"].children
-    assert {b.row for b in after if b.disabled} == {3}
+    shown = tap.message.edit.await_args.kwargs
+    assert shown["content"] == "❓ 4. Q4?\n✅ answered: Wait"
+    await ask_buttons.handle_interaction(adapter, _tap(posts[0]["view"].children[0]))
+    assert adapter.handle_message.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_form_saved_before_each_question_had_its_own_message_still_takes_taps():
+    from gateway import ask_store
+
+    adapter = _adapter()
+    record = ask_store.new_record([_question("Q1?", prefix="1. "), _question("Q2?", prefix="2. ")], user_id=OWNER,
+                                  session_key=adapter._source_session_key(_source()))
+    ask_store.write(adapter._asks_dir / f"{record['id']}.json", record)
+    tap = _tap(SimpleNamespace(custom_id=f"ask:{record['id']}:1:0"))
+    await ask_buttons.handle_interaction(adapter, tap)
+    shown = tap.message.edit.await_args.kwargs
+    assert [(b.label[:2], b.row, b.disabled) for b in shown["view"].children] == [
+        ("1:", 0, False), ("1:", 0, False), ("2:", 1, True), ("2:", 1, True)]
+
+
+@pytest.mark.asyncio
+async def test_a_question_whose_buttons_fail_is_typed_and_the_others_keep_theirs():
+    adapter = _adapter()
+    adapter.channel.send.side_effect = [RuntimeError("boom"), SimpleNamespace(id=9002)]
+    await _ask(adapter, _question("Q1?", prefix="1. "), _question("Q2?", prefix="2. "))
+    typed = adapter.send.await_args.kwargs["content"]
+    assert "Q1?" in typed and "Q2?" not in typed
+    assert len(list(adapter._asks_dir.glob("*.json"))) == 1
+
+
+# ── answered in words: the buttons go ─────────────────────────────────────────────────────────
+
+def _edits(adapter):
+    """The edits the question messages get, by message id."""
+    edits = {}
+    adapter.channel.get_partial_message = lambda message_id: SimpleNamespace(
+        edit=AsyncMock(side_effect=lambda **kw: edits.__setitem__(message_id, kw)))
+    return edits
+
+
+def _live(adapter, monkeypatch, tmp_path):
+    """The adapter's own intake in front of the real runner; only the agent run is a mock."""
+    from tests.gateway.test_gateway_silence_tokens import _runner
+
+    runner = _runner(monkeypatch, tmp_path)
+    runner.adapters = {Platform.DISCORD: adapter}
+    entry = runner.session_store.get_or_create_session.return_value
+    entry.session_key, entry.platform, entry.chat_type = adapter._source_session_key(_source()), Platform.DISCORD, "thread"
+    runner._run_agent = AsyncMock(return_value={
+        "final_response": "ok", "messages": [{"role": "assistant", "content": "ok"}], "tools": [], "history_offset": 0,
+        "last_prompt_tokens": 0, "api_calls": 1, "failed": False})
+    del adapter.handle_message
+    adapter._client.get_channel.return_value = None
+    adapter._keep_typing = AsyncMock()
+    adapter.set_message_handler(runner._handle_message)
+    return runner
+
+
+async def _say(adapter, event):
+    """Hand ``event`` to the adapter and wait until the gateway is done with it."""
+    await adapter.handle_message(event)
+    await _settled(adapter)
+
+
+async def _settled(adapter):
+    while pending := [task for task in adapter._background_tasks if not task.done()]:
+        await asyncio.wait_for(asyncio.gather(*pending), timeout=30)
+
+
+def _words(*, forward=False, **fields):
+    """A typed or spoken message as intake builds it; a reply and a forward both name the message they are about."""
+    return MessageEvent(**{"source": _source(), "native_reply": bool(fields.get("reply_to_message_id")) and not forward,
+                           "message_id": "7001", **fields})
+
+
+async def _two_messages(adapter):
+    adapter.channel.send.side_effect = [SimpleNamespace(id=9001), SimpleNamespace(id=9002)]
+    return await _ask(adapter, _question("Q1?", prefix="1. "), _question("Q2?", prefix="2. "))
+
+
+def _open(adapter):
+    return len(list(adapter._asks_dir.glob("*.json")))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", [
+    {"text": "Yes restart now"}, {"text": "", "message_type": MessageType.VOICE, "media_urls": ["/a.ogg"]}])
+async def test_a_reply_to_the_question_closes_its_buttons_only(words, monkeypatch, tmp_path):
+    adapter = _adapter()
+    buttons = await _two_messages(adapter)
+    edits = _edits(adapter)
+    runner = _live(adapter, monkeypatch, tmp_path)
+    await _say(adapter, _words(reply_to_message_id="9001", **words))
+    runner._run_agent.assert_awaited_once()
+    assert list(edits) == [9001]
+    assert edits[9001]["content"] == "❓ 1. Q1?\n☑️ Closed: settled in the chat."
+    assert all(b.disabled for b in edits[9001]["view"].children)
+
+    adapter.handle_message = AsyncMock(side_effect=_accept)
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    adapter.handle_message.assert_not_awaited()
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[2]))
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", [
+    dict(text="something else"),                                          # no reply: may be about anything
+    dict(text="yes", reply_to_message_id="1234"),                         # a reply to another message
+    dict(text="yes", reply_to_message_id="9001", source=_source(OTHER)),  # somebody else
+    dict(text="look at this", reply_to_message_id="9001", forward=True),  # the question, forwarded
+])
+async def test_a_turn_on_another_message_leaves_the_buttons_live(event, monkeypatch, tmp_path):
+    adapter = _adapter()
+    await _two_messages(adapter)
+    edits = _edits(adapter)
+    runner = _live(adapter, monkeypatch, tmp_path)
+    await _say(adapter, _words(**event))
+    runner._run_agent.assert_awaited_once()
+    assert edits == {} and _open(adapter) == 2
+
+
+def _refuse_paused(runner, monkeypatch):
+    monkeypatch.setattr("agent.estop.paused_reply", lambda: "paused")
+
+
+def _refuse_muted(runner, monkeypatch):
+    muted = {runner._voice_key_for_source(_source()): {"intervals": [[0, None]]}}
+    monkeypatch.setattr("gateway.chat_mute._load_store", lambda: muted)
+
+
+def _refuse_draining(runner, monkeypatch):
+    runner._external_drain_active = True
+
+
+def _refuse_session_limit(runner, monkeypatch):
+    monkeypatch.setattr(runner, "_active_session_limit_message", lambda _key: "too many sessions")
+
+
+def _refuse_in_setup(runner, monkeypatch):
+    monkeypatch.setattr("gateway.run_turn_setup_guard.run_preagent_setup", AsyncMock(return_value=(None, "not now")))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refuse", [
+    _refuse_paused, _refuse_muted, _refuse_draining, _refuse_session_limit, _refuse_in_setup])
+async def test_a_reply_the_runner_refuses_leaves_the_buttons_live(refuse, monkeypatch, tmp_path):
+    """The adapter accepts each of these; the runner then starts no turn, so the answer went nowhere."""
+    adapter = _adapter()
+    await _two_messages(adapter)
+    edits = _edits(adapter)
+    runner = _live(adapter, monkeypatch, tmp_path)
+    with monkeypatch.context() as refusal:
+        refuse(runner, refusal)
+        await _say(adapter, _words(text="yes", reply_to_message_id="9001"))
+    runner._run_agent.assert_not_awaited()
+    assert edits == {} and _open(adapter) == 2
+
+    runner._external_drain_active = False
+    await _say(adapter, _words(text="yes", reply_to_message_id="9001"))
+    runner._run_agent.assert_awaited_once()
+    assert list(edits) == [9001]
+
+
+@pytest.mark.asyncio
+async def test_the_question_closes_between_the_last_setup_step_and_the_agent_run(monkeypatch, tmp_path):
+    """The admit point. Setup is the last code that can end a turn before the agent runs, so a gate added
+    anywhere up to its end still leaves the question open."""
+    from gateway import run_turn_setup_guard
+
+    adapter = _adapter()
+    await _two_messages(adapter)
+    _edits(adapter)
+    runner = _live(adapter, monkeypatch, tmp_path)
+    steps = []
+
+    def noted(name, call):
+        async def run(*args, **kwargs):
+            if name == "agent run":
+                steps.append(name)
+            result = await call(*args, **kwargs)
+            if name == "setup done":
+                steps.append(name)
+            return result
+        return run
+
+    monkeypatch.setattr(run_turn_setup_guard, "run_preagent_setup",
+                        noted("setup done", run_turn_setup_guard.run_preagent_setup))
+    runner._run_agent = noted("agent run", runner._run_agent)
+    close = adapter.close_replied_ask
+    adapter.close_replied_ask = lambda event: (steps.append("close"), close(event))
+    await _say(adapter, _words(text="yes", reply_to_message_id="9001"))
+    assert steps == ["setup done", "close", "agent run"]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_steered_into_the_running_turn_closes_the_question():
+    """It never starts a turn of its own: the running one takes it in."""
+    from gateway.run import GatewayRunner
+    from tests.gateway.test_steer_order_behind_queue import _Agent
+
+    adapter = _adapter()
+    await _two_messages(adapter)
+    edits = _edits(adapter)
+    runner = GatewayRunner(config=GatewayConfig())
+    runner.adapters = {Platform.DISCORD: adapter}
+    key, agent = adapter._source_session_key(_source()), _Agent()
+    runner._session_state(key).turn.agent = agent
+    outcome = await runner._resolve_busy_steer_or_redirect(
+        _words(text="yes", reply_to_message_id="9001"), key, "steer", agent)
+    await _settled(adapter)
+    assert outcome.steered and list(edits) == [9001]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_queued_behind_a_turn_closes_the_question_when_its_own_turn_starts(monkeypatch, tmp_path):
+    from tests.gateway import test_queued_followup_turn_clock_and_leftover_steer as followup
+
+    adapter = _adapter()
+    await _two_messages(adapter)
+    edits = _edits(adapter)
+    open_at_run = []
+    monkeypatch.setattr(followup, "MessageEvent", partial(MessageEvent, native_reply=True, reply_to_message_id="9001"))
+
+    def script(index, queue_followup):
+        open_at_run.append(_open(adapter))
+        if index == 0:
+            queue_followup("yes")
+        return {"final_response": "ok", "messages": [], "api_calls": 1}
+
+    await followup._drive(monkeypatch, tmp_path, script, followup_source=_source(),
+                          prepare=lambda runner: runner.adapters.update({Platform.DISCORD: adapter}))
+    await _settled(adapter)
+    assert len(open_at_run) == 2 and open_at_run[0] == 2 and list(edits) == [9001]
+
+
+def test_the_reply_mark_survives_a_merge_and_a_restart():
+    from gateway.fork_ext import restart_followups
+
+    reply = _words(text="yes", reply_to_message_id="9001", reply_to_text="Q1?")
+    merged = _words(text="and one more thing")
+    merged.absorb_reply_context(reply)
+    assert merged.native_reply is True
+    fields, unsaved = restart_followups.event_fields(reply)
+    assert unsaved is None and restart_followups.event_kwargs(fields)["native_reply"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_posted_question_whose_message_id_cannot_be_saved_still_takes_taps(monkeypatch):
+    """The next question is posted too; only closing by a reply is lost."""
+    adapter = _adapter()
+    monkeypatch.setattr(ask_buttons, "_save_message", MagicMock(side_effect=OSError("disk full")))
+    buttons = await _two_messages(adapter)
+    assert len(buttons) == 4
+    adapter.send.assert_not_awaited()  # not asked a second time as text
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_the_agent_closes_what_was_answered_in_another_message():
+    """With the "Needs you" list off (the default): the tool result names the ids, the schema is untouched."""
+    from agent.inline_tool_executors import INLINE_TOOL_EXECUTORS
+    from gateway.run_turn_runner import TurnRunner
+    from gateway.run_turn_runner_clarify_delivery import close_asks
+    from tools.arg_validation import check_tool_args
+    from tools.registry import registry
+
+    adapter = _adapter()
+    runner = TurnRunner.__new__(TurnRunner)
+    runner._ctx = SimpleNamespace(
+        session_key=adapter._source_session_key(_source()), run_generation=3, _status_chat_id=str(THREAD),
+        _status_thread_metadata=None, _status_adapter=adapter, source=_source(), _loop_for_step=asyncio.get_running_loop())
+    agent = SimpleNamespace(clarify_callback=None, ask_callback=runner._ask_callback,
+                            ask_close_callback=lambda refs: close_asks(runner, refs))
+
+    def call(args):
+        assert check_tool_args(registry.get_entry("clarify"), args)[:2] == (None, [])
+        return json.loads(INLINE_TOOL_EXECUTORS["clarify"](agent, args, None))
+
+    asked = [{k: v for k, v in _question(text, irreversible=irreversible).items() if k != "prefix"}
+             for text, irreversible in (("Q1?", False), ("Q2?", False), ("Pay?", True))]
+    result = call({"wait": False, "questions": asked})
+    first, second, pay = result["ids"]
+    assert pay is None and "close=[its id]" in result["notice"]
+    adapter.channel.send.side_effect = [SimpleNamespace(id=9001), SimpleNamespace(id=9002)]
+    await adapter.pop_post_delivery_callback(runner._ctx.session_key, generation=3)()
+    del adapter.handle_message
+    edits = _edits(adapter)
+
+    closed = await asyncio.to_thread(call, {"close": [first]})  # the agent runs on its own thread
+    assert closed == {"closed": [first], "open": [{"id": second, "question": "Q2?"}]}
+    await async_wait_until(lambda: 9001 in edits)
+    assert list(edits) == [9001] and all(b.disabled for b in edits[9001]["view"].children)
 
 
 @pytest.mark.asyncio

@@ -9,6 +9,7 @@ Hermetic: no gh; the PR reader is a stub.
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -132,7 +133,43 @@ def test_gh_unreadable_passes_with_event(kanban_home, monkeypatch):
             conn, tid, summary=f"{repo}#{number} head {cited}", reviewer="argus",
             expected_run_id=run, with_reason=True)
         assert ok, reason
-        assert _events(conn, tid, "head_check_unavailable") == [{"prs": [f"{repo}#{number}"]}]
+        assert _events(conn, tid, "head_check_unavailable") == [
+            {"prs": [f"{repo}#{number}"], "why": {f"{repo}#{number}": "the PR reader returned nothing"}}]
+
+
+def test_unreadable_pr_event_says_why_per_pr(kanban_home, monkeypatch):
+    """The real reader: each PR's gh failure reaches the event as one redacted line (t_4bbb5a3b)."""
+    body = "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+    repo = "ANG-Ventures/hermes-agent"
+
+    def gh(argv, **_kw):
+        number = argv[-1].rsplit("/", 1)[-1]
+        if number == "4":
+            raise subprocess.TimeoutExpired("gh", 10)
+        rc, out, err = {
+            "1": (3, "", "usage noise\ngh-shim: REFUSED: profile has no lane\n"),
+            "2": (1, "", f"bad credentials for ghp_{body}"),
+            "3": (0, "[]", ""),
+            "5": (1, "", f"bad credentials for ghp_\n{body}\n"),  # wrapped after the prefix
+        }[number]
+        return subprocess.CompletedProcess(argv, rc, out, err)
+
+    monkeypatch.setattr(hh.subprocess, "run", gh)
+    with kb.connect() as conn:
+        tid, run = _handoff(conn, monkeypatch, hh.read_pr, "")
+        prs = [f"{repo}#{n}" for n in (1, 2, 3, 4, 5)]
+        ok, reason = kb.request_review(
+            conn, tid, summary=f"{' '.join(prs)} head b78653d4", reviewer="argus",
+            expected_run_id=run, with_reason=True)
+        assert ok, reason
+        [event] = _events(conn, tid, "head_check_unavailable")
+    assert event["prs"] == prs == list(event["why"])
+    why = [event["why"][pr] for pr in prs]
+    assert why[0] == "gh rc=3: gh-shim: REFUSED: profile has no lane"
+    assert why[1].startswith("gh rc=1: bad credentials for")
+    assert body not in json.dumps(event)
+    assert "not with a PR" in why[2]
+    assert "timed out" in why[3]
 
 
 def test_sha_not_on_pr_branch_and_run_ids_are_ignored(kanban_home, monkeypatch):

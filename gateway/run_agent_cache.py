@@ -21,6 +21,7 @@ from gateway.run_turn_setup_guard import (
     DurableCleanupKey, await_bounded_durable_cleanup, cancel_preagent_setup,
     drop_turn_marker_attrs, schedule_durable_cleanup, signal_turn_marker_cancel,
 )
+from gateway.run_watchers_idle import agent_idle_ttl
 from gateway.session import (
     BRANCH_INHERITED_PIN_KEY, SessionSource, branch_pin_routing_matches, branch_thread_context_note,
     build_session_context_prompt,
@@ -1599,16 +1600,6 @@ class GatewayAgentCacheMixin:
         from gateway.run import _AGENT_CACHE_MAX_SIZE
         return self._agent_cache_bounds().max_size or _AGENT_CACHE_MAX_SIZE
 
-    def _agent_cache_idle_ttl(self) -> float:
-        """Effective idle TTL in seconds — configured override, else default."""
-        from gateway.run import _AGENT_CACHE_IDLE_TTL_SECS
-        return self._agent_cache_bounds().idle_ttl_secs or _AGENT_CACHE_IDLE_TTL_SECS
-
-    def _idle_compacts_in_background(self, idle_after: int) -> bool:
-        """Whether a chat's idle compaction runs in the background, never in front of its reply. False when
-        the cache drops the agent before the chat is due: the background run never sees it, so turn start does."""
-        return idle_after <= self._agent_cache_idle_ttl()
-
     def _sweep_agent_cache_under_pressure(self) -> int:
         """Shed cached transcripts once the gateway heap nears its budget; returns count evicted.
 
@@ -1733,23 +1724,27 @@ class GatewayAgentCacheMixin:
                                            inline_fallback=False, session_key=key)
 
     def _sweep_idle_cached_agents(self) -> int:
-        """Evict cached agents idle past the idle TTL (lock acquired internally; cleanup on daemon
-        threads; mid-turn agents SKIPPED); returns the number evicted."""
+        """Evict cached agents idle past their own idle TTL (``stamp_idle_policy``; lock acquired internally;
+        cleanup on daemon threads); returns the number evicted. SKIPPED, for a later sweep: agents mid-turn, with
+        a compaction queued or running (it needs the live agent), or with rows not yet on disk (the only copy)."""
+        from gateway.agent_cache_pressure import transcript_persistence_caught_up
         _cache = getattr(self, "_agent_cache", None)
         _lock = getattr(self, "_agent_cache_lock", None)
         if _cache is None or _lock is None:
             return 0
         now = time.time()
-        idle_ttl = self._agent_cache_idle_ttl()
         to_evict: list[tuple] = []
         running_ids = self._running_agent_ids()
+        compacting = self.__dict__.get("_cache_expiry_jobs", {})
         with _lock:
             for key, entry in list(_cache.items()):
                 agent = _tuple_agent(entry)
-                if agent is None or id(agent) in running_ids:
-                    continue  # mid-turn — don't tear it down
+                if agent is None or id(agent) in running_ids or key in compacting:
+                    continue  # in use — don't tear it down
                 last_activity = getattr(agent, "_last_activity_ts", None)
-                if last_activity is None or (now - last_activity) <= idle_ttl:
+                if last_activity is None or (now - last_activity) <= agent_idle_ttl(agent):
+                    continue
+                if not transcript_persistence_caught_up(agent):
                     continue
                 to_evict.append((key, agent))
             for key, _ in to_evict:

@@ -48,7 +48,7 @@ jobs:
         # file; ptb = ids that need real python-telegram-bot, in the same environment as tests.yml ptb-tests
         lane: [dir, files 1/6, files 2/6, files 3/6, files 4/6, files 5/6, files 6/6, ptb]
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: ${{ matrix.lane == 'ptb' && 2 || 1 }}  # the registry lint diffs the merge commit against its base
       - name: Install ripgrep (prebuilt binary)
@@ -132,7 +132,7 @@ jobs:
     outputs:
       parity: ${{ steps.classify.outputs.parity }}
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: parity classification
         id: classify
         env:
@@ -158,7 +158,7 @@ jobs:
     runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: every fork fix/restore commit on the sync branch adds or updates a registry row naming its test

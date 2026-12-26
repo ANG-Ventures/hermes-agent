@@ -789,6 +789,7 @@ gateway:
     question: "❓ {question}"
     answered: "✅ válasz: {response}"
     cancelled: "↩️ Pontosítás megszakítva — az üzenetedet folytatásként kezelem."
+    closed: "☑️ Lezárva: a csevegésben eldőlt."
     expired: "⏳ Ez a kérdés lejárt — küldj új kérést."
     native_stream_placeholder: "💬 Várom a választásodat..."
     skip_hint: 'Válaszolj „skip” szóval a kérdés kihagyásához.'

@@ -467,7 +467,8 @@ async def stop_gateway_api(handle: GatewayAPIHandle, grace: float | None = None)
     for requests still running, after which uvicorn cancels them."""
     if grace is not None:
         config = handle.server.config
-        config.timeout_graceful_shutdown = min(grace, config.timeout_graceful_shutdown or grace)
+        configured = config.timeout_graceful_shutdown  # 0 is a setting: cancel them at once
+        config.timeout_graceful_shutdown = grace if configured is None else min(grace, configured)
     handle.server.should_exit = True
     # The bootstrap supervisor reports listener failure. Cleanup must still
     # reach adapter/worker settlement when that listener raised or was cancelled.

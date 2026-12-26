@@ -124,10 +124,13 @@ def automerge_enabled() -> bool:
 
 
 def _one_line(text: str) -> str:
-    """The last non-empty line of a gh error, redacted and cut to 200 characters."""
+    """The last non-empty line of a gh error, redacted and cut to 200 characters.
+
+    Redacts the whole text first: a token wrapped after its prefix is unrecognisable on its own line."""
     from agent.redact import redact_sensitive_text
-    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
-    return redact_sensitive_text(lines[-1], force=True, redact_url_credentials=True)[:200] if lines else "no error text"
+    safe = redact_sensitive_text(text or "", force=True, redact_url_credentials=True)
+    lines = [ln.strip() for ln in safe.splitlines() if ln.strip()]
+    return lines[-1][:200] if lines else "no error text"
 
 
 def gh_api(*args: str, errors: Optional[list] = None) -> Optional[dict]:

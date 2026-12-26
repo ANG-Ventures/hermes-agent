@@ -4,6 +4,7 @@ the search root or a file name is spelled, and nothing else (t_ed480ab5)."""
 import json
 import os
 import random
+import shlex
 import shutil
 import subprocess
 import sys
@@ -442,15 +443,34 @@ def _full_home(home: Path, profiles: int) -> None:
         _write(place / "mine.txt")
 
 
-def test_a_home_with_many_profiles_can_be_searched(tmp_path, monkeypatch, refused_rows, ops):
-    """The exclusions went into one argument of bash, and Linux takes 128 KiB in one: ``Argument list too long``."""
+@pytest.mark.parametrize("options", [
+    {"output_mode": "files_only"}, {"pattern": "*.txt", "target": "files"}, {"pattern": "NEEDLE"}], ids=["content", "names", "hint"])
+def test_a_home_with_many_profiles_can_be_searched(tmp_path, monkeypatch, refused_rows, ops, options):
+    """Linux takes 128 KiB in one argument of bash: ``Argument list too long``. On macOS rg ended with ``error
+    building NFA``, and with grep the hint, which asks rg, went missing."""
     home = tmp_path / ("h" * 60) / "home"
     monkeypatch.setenv("HERMES_HOME", str(home))
+    _full_home(home, 100)
+    mine = sorted(map(str, home.rglob("mine.txt")))
+    reply = _search(home, limit=200, **options)
+    assert "error" not in reply and not refused_rows
+    if options.get("pattern") == "NEEDLE":
+        assert reply["total_count"] == 0 and "casing" in reply.get("warning", ""), reply
+    else:
+        assert reply["files"] == mine and len(mine) == 101
+
+
+@pytest.mark.parametrize("lane", ["native"], indirect=True)
+def test_the_exclusions_of_many_profiles_stay_few_where_case_is_ignored(tmp_path, monkeypatch, ops):
+    """7,900 words for this home before paths were put together, and rg gave up at some 5,000; 52 since."""
+    monkeypatch.setattr(refused, "_FOLDS_CASE", True)
+    home = tmp_path / "home"
     _full_home(home, 40)
-    for options in ({"output_mode": "files_only"}, {"pattern": "*.txt", "target": "files"}, {"pattern": "NEEDLE"}):
-        reply = _search(home, limit=100, **options)
-        assert "error" not in reply and reply["total_count"] == (0 if options.get("pattern") == "NEEDLE" else 41), options
-    assert "casing" in reply["warning"] and not refused_rows
+    places = refused.refused_below(ops.shell, str(home), read_rules())
+    assert len(places) > 1000
+    for cwd in (tmp_path, home, home / "profiles"):
+        words = shlex.split(" ".join(refused.rg_refused_args(ops.shell, {str(home): places}, None, cwd=str(cwd))))
+        assert len(words) <= 100, (cwd, len(words))
 
 
 @pytest.mark.parametrize("lane", ["native", "shell"], indirect=True)

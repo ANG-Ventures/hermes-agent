@@ -110,7 +110,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "gateway_stale_lease_wait": 90,
         "agent_cache": {
             "max_size": 128,  # LRU entry cap
-            "idle_ttl_secs": 3600,  # evict agents idle this long
+            "idle_ttl_secs": 3600,  # evict idle agents; unset: at compression.idle_compact_after_seconds, if on
             # Anonymous-RSS budget (MB) above which LRU transcripts are shed (reloaded from disk
             # next turn). "auto" = derive from cgroup memory limit (or total RAM); number =
             # explicit; 0/off = disable the pass.
@@ -821,8 +821,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # global value). The <512K floor (0.75) still applies raise-only on top.
         "model_thresholds": {},
         # Opt-in idle compaction (0 = off): a session resuming after this many idle seconds compacts up
-        # front, before the reply (gateway: in the background, unless above agent_cache.idle_ttl_secs). Skipped when
-        # at/below threshold × target_ratio; honors the same cooldown/anti-thrash/lock guards. Example: 1800 = 30 min.
+        # front, before the reply (gateway: in the background, then frees the idle agent; see agent_cache.idle_ttl_secs).
+        # Skipped at/below threshold × target_ratio; same cooldown/anti-thrash/lock guards. Example: 1800 = 30 min.
         "idle_compact_after_seconds": 0,
         # -- Context-engine plugin knobs -------------------------------
         # Read by the LCM plugin's own config loader

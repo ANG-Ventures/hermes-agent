@@ -15932,7 +15932,7 @@ def _enforce_handback_head(conn, task_id, *, summary, metadata, result=None, sur
 
     Raises :class:`kanban_handback_head.StaleHandbackHeadError` (nothing else
     mutated) after a ``completion_blocked_stale_head`` event. An unreadable PR
-    is fail-open: ``head_check_unavailable`` is logged and the handoff proceeds.
+    is fail-open: ``head_check_unavailable`` is logged with why, and the handoff proceeds.
     """
     from hermes_cli import kanban_handback_head as _hh
 
@@ -15943,9 +15943,9 @@ def _enforce_handback_head(conn, task_id, *, summary, metadata, result=None, sur
         with write_txn(conn):
             _append_event(conn, task_id, "completion_blocked_stale_head", {"stale": err.stale})
         raise
-    if report["unavailable"]:
+    if why := report["unavailable"]:
         with write_txn(conn):
-            _append_event(conn, task_id, "head_check_unavailable", {"prs": report["unavailable"]})
+            _append_event(conn, task_id, "head_check_unavailable", {"prs": list(why), "why": why})
 
 
 def _request_review_txn(

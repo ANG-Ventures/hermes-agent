@@ -779,6 +779,7 @@ gateway:
     question: "❓ {question}"
     answered: "✅ 回答済み: {response}"
     cancelled: "↩️ 確認をキャンセルしました — あなたのメッセージは続きの指示として処理されます。"
+    closed: "☑️ 終了：チャットで解決済みです。"
     expired: "⏳ このプロンプトは期限切れです — 新しいリクエストを送信してください。"
     native_stream_placeholder: "💬 選択をお待ちしています..."
     skip_hint: 'この質問をスキップするには「skip」と返信してください。'
