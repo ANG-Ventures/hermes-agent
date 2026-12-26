@@ -544,6 +544,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, RestoreArchived
         self.real_text = real_text   # the board's real_text approval: egress judges text by caps + secret patterns
         self.as_of = as_of   # t_721ce4c3: checkpoint_as_of approved: a card's receipt covers its status and priority too
         self.masking = masking and real_text   # t_1e895c38: masked_texts approved: new masks are made
+        self._masked_ahead: set = set()   # the cards :meth:`_mask_ahead` has been through
         self.attribution = attribution   # t_d94d416c: comment_attribution approval (index entries carry a/t)
         self.intake = intake   # t_4cc00b6b: the board owner set intake_creators: a person's issue is handed to inbound
         self.verify_creator = verify_creator   # t_b4f6da79: moratorium_intake approved: read the creator's app/active
@@ -1318,6 +1319,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, RestoreArchived
             return egress_refusal(self._wired(rev), texts=texts, real_text=self.real_text, large=self.large,
                                   attribution_on=self.attribution, released=self._released(rev.kind, rev.key)) \
                 or (self._carried(rev) if texts else "")
+        self._mask_ahead(rev)
         self.last_refusal = judge()
         while self.last_refusal and self._make_masks(rev):   # a mask of one text can call for one of another
             self.last_refusal = judge()

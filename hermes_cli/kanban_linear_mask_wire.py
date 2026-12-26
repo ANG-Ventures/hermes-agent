@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from hermes_cli import kanban_linear_mask as km, kanban_linear_out as lo
+from hermes_cli import kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_out as lo
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_linear_transport import LinearTransport
@@ -71,6 +71,21 @@ class MaskWire:
         else:
             return False
         return any([km.make(self.conn, rev.kind, rev.key, f, text) for f, text in texts.items()])
+
+    def _mask_ahead(self: LinearTransport, rev: lo.Revision) -> None:
+        """Before the first text of a card is judged in this run, each unsent one that needs a mask gets it: a value
+        hidden in a later comment must not leave in the title before it."""
+        conn = self.conn
+        if conn is None or not self.masking or rev.kind == "link":
+            return
+        card = rev.key if rev.kind == "card" else str(rev.payload["state"]["task_id"])
+        if card in self._masked_ahead:
+            return
+        self._masked_ahead.add(card)
+        for kind, key, _ in lo.unconfirmed(conn, card):
+            state = cap._state(conn, kind, key) if kind != "link" else None
+            if state:
+                self._make_masks(lo.Revision(kind, key, 0, "", lo._payload(kind, key, state)))
 
     def _carried(self: LinearTransport, rev: lo.Revision) -> str:
         """t_1e895c38: the refusal of a text of ``rev`` that shows a value hidden elsewhere on its card, '' when none."""

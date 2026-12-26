@@ -765,12 +765,12 @@ def _person_edits(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict
     if found is None or rev.kind != "card":
         return []
     rows = _rows(conn, rev.key)
-    conf = {f: rows.get(f, (None, None))[0] for f in GUARDED}
-    sent = {f: rows.get(f, (None, None))[1] for f in GUARDED}
+    conf, sent = (km.as_sent(conn, rev.key, {f: rows.get(f, (None, None))[i] for f in GUARDED}) for i in (0, 1))
     if None in (conf[f] for f in TEXT_FIELDS):
         return []
     # H1: Linear's text, without exactly the local header put on it by this side; never a line of Linear's own
-    live = {f: _guard(f, v) for f, v in _text_values(found, rev.payload["state"].get("body"), remote=True).items()}
+    live = km.as_sent(conn, rev.key, {
+        f: _guard(f, v) for f, v in _text_values(found, rev.payload["state"].get("body"), remote=True).items()})
     mine = _guard("priority", rev.payload["state"].get("priority"))
     pair = tuple(live[f] for f in TEXT_FIELDS)
     text = pair not in (tuple(conf[f] for f in TEXT_FIELDS), tuple(sent[f] for f in TEXT_FIELDS))

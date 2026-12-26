@@ -7,8 +7,8 @@ numbered :data:`MARK`; the local text never changes. A text that holds a known s
 * **One record per text.** :data:`TABLE` keeps, per (kind, key, field, sha256 of the full text), the exact form that is
   sent. Every send, read, comparison and checkpoint row takes the form from there (:func:`sent_form`,
   :func:`local_form`), so a changed rule cannot make our own text look like a person's edit.
-* **Made at a refusal only** (:func:`make`), for a text Linear does not hold. One that is there in full stays compared
-  in full.
+* **Made for a text the filter refuses** (:func:`make`) and Linear does not hold, those of one card before the first of
+  them is sent. One that is there in full stays compared in full.
 * **A value once hidden stays hidden.** The values the rules found are kept with the record. Every line that repeats one
   is marked too, and so is every line of a later text of the field, or of another text of the card, that holds one,
   though no rule matches it there (:func:`carried`). Where no mask can be made, that text is refused.
@@ -171,7 +171,8 @@ def _record(conn: sqlite3.Connection, kind: str, key: str, field: str, text: str
     from hermes_cli.kanban_linear_out import text_hash
     with kb.write_txn(conn):
         conn.execute(SCHEMA)
-        conn.execute(f"INSERT INTO {TABLE} (kind, key, field, hash, sent, hidden, found) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        conn.execute(f"INSERT OR REPLACE INTO {TABLE} (kind, key, field, hash, sent, hidden, found)"
+                     " VALUES (?, ?, ?, ?, ?, ?, ?)",
                      (kind, key, field, text_hash(text), sent, json.dumps(hidden if kind == "card" else []),
                       json.dumps(found)))
 
@@ -184,23 +185,34 @@ def sent_form(conn: Optional[sqlite3.Connection], kind: str, key: str, field: st
     return _records(conn, kind, key, field).get(text_hash(text), (text,))[0]
 
 
+def as_sent(conn: sqlite3.Connection, card: str, hashes: dict) -> dict:
+    """``hashes`` of ``card``'s full texts by field, that of a masked one replaced by its form's: texts that differ in
+    their hidden line ends only are the same text in Linear."""
+    from hermes_cli.kanban_linear_out import text_hash
+    out = dict(hashes)
+    for field, digest in hashes.items():
+        record = _records(conn, "card", card, field).get(digest)
+        if record is not None:
+            out[field] = text_hash(record[0])
+    return out
+
+
 def carried(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str, text: Any) -> list:
-    """The hidden values that ``text`` holds, of an older text of the field or of another text of its card. [] when it
-    has a masked form of its own, Linear holds it or the operator released it. Else it may not leave as it is, though no
-    rule matches."""
+    """The hidden values that ``text`` shows as it is sent, in its masked form if it has one: of an older text of the
+    field or of another text of its card. [] when Linear holds it or the operator released it. Else it may not leave
+    like that, though no rule matches."""
     from hermes_cli.kanban_linear_out import text_hash
     if conn is None or not isinstance(text, str) or not text or not sr._has(conn, TABLE):
         return []
     records, digest = _records(conn, kind, key, field), text_hash(text)
-    if digest in records:
-        return []
+    form = records.get(digest, (text,))[0]
 
     def card(kind: str, key: str) -> Any:
         return key if kind == "card" else (cap._state(conn, kind, key) or {}).get("task_id")
 
-    held = {v for *_, found in records.values() for v in found if _without(text, (v,)) != text}
+    held = {v for *_, found in records.values() for v in found if _without(form, (v,)) != form}
     for other, its_key, found in conn.execute(f"SELECT kind, key, found FROM {TABLE}").fetchall():
-        shown = [v for v in json.loads(found) if len(v) >= _SHORT and v in text]
+        shown = [v for v in json.loads(found) if len(v) >= _SHORT and v in form]
         if shown and card(other, its_key) == card(kind, key):
             held.update(shown)
     return [] if held and (_in_linear(conn, kind, key, field, digest)
@@ -240,17 +252,23 @@ def _in_linear(conn: sqlite3.Connection, kind: str, key: str, field: str, digest
 
 
 def make(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str, text: Any) -> bool:
-    """Record a masked form of the refused ``text``; False when it may not have one, or has it."""
+    """Record a masked form of the refused ``text``; False when it may not have one, or has it. A recorded form that
+    shows a value hidden elsewhere since is made again without it, or dropped."""
     from hermes_cli.kanban_linear_out import text_hash
     if conn is None or not isinstance(text, str) or not text:
         return False
     digest = text_hash(text)
-    if (digest in _records(conn, kind, key, field) or sr.known(conn, digest)
+    own, shown = _records(conn, kind, key, field).get(digest), carried(conn, kind, key, field, text)
+    if (own and not shown or sr.known(conn, digest)
             or _in_linear(conn, kind, key, field, digest) or sr.released(conn, kind, key, field, text)):
         return False
-    made = mask(text, carried(conn, kind, key, field, text))
+    made = mask(text, [*shown, *(own[2] if own else ())])
     if made is not None:
         _record(conn, kind, key, field, text, *made)
+    elif own:
+        with kb.write_txn(conn):
+            conn.execute(f"DELETE FROM {TABLE} WHERE kind = ? AND key = ? AND field = ? AND hash = ?",
+                         (kind, key, field, digest))
     return made is not None
 
 

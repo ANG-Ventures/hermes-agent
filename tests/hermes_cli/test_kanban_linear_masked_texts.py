@@ -195,6 +195,34 @@ def test_a_change_of_the_hidden_part_alone_confirms_with_nothing_new_in_linear(f
     assert _witness()["masked_texts"] == [[card, "body", lo.text_hash(BODY.replace(VALUE, OTHER)), 1]]
 
 
+@pytest.mark.parametrize("profile", [None, "large", "split"])
+@pytest.mark.parametrize("change", ["title", "priority"])
+def test_a_change_of_the_hidden_part_together_with_another_is_no_persons_edit(fake, profile, change):
+    if profile:
+        _config(f"enrollment_profile: {profile}", drop="enrollment_profile")
+    card = _card("job", BODY)
+    _sync()
+    sent = fake.issues[_iid(fake, card)]["description"]
+    _edit(card, body=BODY.replace(VALUE, OTHER))
+    _edit(card, title="new title") if change == "title" else _priority(card, 90)
+    _sync()
+    _no_secret(fake)
+    issue = fake.issues[_iid(fake, card)]
+    assert (_state(card), _gate(card), issue["description"]) == (lo.CONFIRMED, None, sent)
+    assert issue["title"] == ("new title" if change == "title" else "job")
+
+
+def test_a_persons_title_is_still_held_when_the_hidden_part_changed_too(fake):
+    card = _card("job", BODY)
+    _sync()
+    fake.person_edit(_iid(fake, card), title="a person's title")
+    _edit(card, body=BODY.replace(VALUE, OTHER))
+    with contextlib.closing(kb.connect()) as conn:
+        out = lo.flush(conn, card, lo.linear_gate(conn).transport.bind(conn))
+        reason = conn.execute("SELECT reason FROM kanban_linear_out_conflict WHERE key = ?", (card,)).fetchone()[0]
+    assert (out.reason, reason) == ("person_edit", "person_edit title")   # the body is as it was sent
+
+
 def test_size_caps_apply_after_masking(fake):
     cap = lt.REAL_TEXT_MAX_TITLE
     card = _card("T" * (cap - 100) + f" DB_PASSWORD={VALUE} " + "x" * 100, "plain")
@@ -302,6 +330,46 @@ def test_a_value_hidden_in_one_text_of_a_card_is_hidden_in_the_others(fake):
         f"I tried {_mark()}", "ab1 is short", f"and {_mark()}", f"first {_mark(1, 2)}\nthen {_mark(2, 2)}",
         f"now {_mark()}"]
     assert VALUE in fake.issues[_iid(fake, full)]["description"]
+
+
+def test_a_mask_made_first_is_made_again_when_it_shows_a_value_hidden_after_it(fake):
+    card = _card(f"{VALUE} rotate API_TOKEN={OTHER}", BODY)       # the title is masked first, the body hides VALUE
+    _sync()
+    _no_secret(fake)
+    assert fake.issues[_iid(fake, card)]["title"] == _mark() and _state(card) == lo.CONFIRMED
+    third = "Bw6nXe4tKq9sUv2z"
+    _comment(card, f"{third} rotate\nfirst {VALUE}\nthen API_TOKEN={OTHER}")   # hidden there: the title's and the body's
+    _comment(card, f"DB_PASSWORD={third}")
+    _sync()
+    _no_secret(fake)
+    assert third not in fake.sent_text() and sorted(c["body"] for c in fake.comments.values()) == [
+        _mark(), f"{_mark(1, 3)}\nfirst {_mark(2, 3)}\nthen {_mark(3, 3)}"]
+
+
+def test_a_value_hidden_in_a_later_comment_leaves_in_no_text_before_it(fake):
+    card = _card(f"rotate {VALUE}", f"I tried {VALUE}")            # no rule matches these two
+    _comment(card, f"and {VALUE} again")
+    _comment(card, f"DB_PASSWORD={VALUE}")
+    _sync()
+    _no_secret(fake)
+    issue = fake.issues[_iid(fake, card)]
+    assert (issue["title"], issue["description"]) == (f"rotate {_mark()}", f"I tried {_mark()}")
+    assert _state(card) == lo.CONFIRMED and _gate(card) is None
+
+
+def test_a_mask_that_cannot_be_made_again_is_dropped_and_its_text_refused(fake):
+    text = f"{VALUE} is \"open\nAPI_TOKEN={OTHER}"                 # the first line may go on: it can have no mark
+    card = _card("job", text)
+    _comment(card, f"DB_PASSWORD={VALUE}")
+    for _ in range(2):
+        _sync(code=3)
+        _no_secret(fake)
+        assert _gate(card) == lo.REFUSE_PENDING
+    rows = json.loads(cli("linear-secrets", "--json")["stdout"])["texts"]
+    assert [(r["field"], r["state"], r["releasable"]) for r in rows if r["field"] == "body"] == [("body", "refused", True)]
+    assert _release(card)["exit"] == 0
+    _sync()
+    assert fake.issues[_iid(fake, card)]["description"] == text and _state(card) == lo.CONFIRMED
 
 
 def test_a_text_linear_holds_in_full_is_left_alone_when_its_value_is_hidden_later(fake):
