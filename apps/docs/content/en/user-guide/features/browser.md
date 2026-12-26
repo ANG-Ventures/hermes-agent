@@ -525,6 +525,27 @@ A dedicated profile starts out signed out of everything. If you want the agent t
 
 When connected, `browser_exec`, `browser_cdp`, `browser_dialog` and `browser_vault` all drive your live browser instead of launching their own. The endpoint can also be set persistently with `browser.cdp_url` in `config.yaml` or the `BROWSER_CDP_URL` environment variable.
 
+### Named local browsers
+
+`browser.cdp_url` attaches a whole profile to one browser. To give the agent several signed-in browsers on the same machine, one per account, start each with its own `--user-data-dir` and a fixed `--remote-debugging-port`, then name them:
+
+```yaml
+browser:
+  named_browsers:
+    work: http://127.0.0.1:9401
+    shop: http://127.0.0.1:9402
+```
+
+`browser_navigate` then takes a `browser` argument with one of those names. The choice belongs to the chat that made it: every later built-in `browser_*` and `browser_vault_*` call in that chat uses the same browser, also after a gateway restart, and other chats keep their own. `browser: default` returns the chat to the ordinary browser. A subagent starts on its chat's browser, and a choice it makes does not move the chat.
+
+- An unknown name, an unusable address or a closed browser is an error that names the browser. Hermes never uses another one in its place.
+- Addresses must be a loopback host and port. Leave out the `/devtools/browser/<id>` part, which changes at every start.
+- Hermes attaches to these browsers but does not start or stop them. Two chats on the same name share that browser and its tab.
+- As with any attached browser, private and LAN pages are refused unless `security.allow_private_urls` is on.
+- The argument belongs to the built-in browser tools; with `browser.backend: browser-use` there is no way to pick a name.
+
+Address changes apply to the next call. The `browser` argument itself appears in new sessions.
+
 ### WSL2 + Windows Chrome: prefer MCP over `/browser connect`
 
 If Hermes runs inside WSL2 but the Chrome window you want to control runs on the Windows host, `/browser connect` is often not the best path.

@@ -557,6 +557,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_local_for_private_urls": True,
         "refuse_identity_sites": True,  # refuse sites browser_route.py marks refuse-builtin (tools/browser_identity_route.py)
         "cdp_url": "",  # persistent CDP endpoint for attaching to an existing Chromium/Chrome
+        "named_browsers": {},  # {name: "http://127.0.0.1:<port>"} a chat picks from by name (browser/named.py)
         # Consent to browse with the user's REAL logins locally: runs on a Hermes-managed SNAPSHOT
         # of the ACTIVE default-Chromium profile (Local State -> profile.last_used; cookies, logins,
         # prefs copied and re-synced per fresh session) driven by Hermes' packaged Chromium. The
@@ -582,9 +583,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # is the legacy override that bypasses that denylist entirely.
         "allow_unsafe_evaluate": False,
         "restrict_evaluate": False,
-        # CDP supervisor: dialog + frame detection over a persistent WebSocket; active only with a
-        # CDP-capable backend (Browserbase, or local Chrome via /browser connect). See
-        # apps/docs/content/en/developer-guide/browser-supervisor.md.
+        # CDP supervisor: dialog + frame detection over a persistent WebSocket, with a CDP-capable
+        # backend only. See apps/docs/content/en/developer-guide/browser-supervisor.md.
         "dialog_policy": "must_respond",  # must_respond | auto_dismiss | auto_accept
         "dialog_timeout_s": 300,  # safety auto-dismiss after N seconds under must_respond
         # Also read by upstream's `camofox` catalog plugin.

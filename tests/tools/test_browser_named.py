@@ -1,0 +1,233 @@
+"""``browser.named_browsers``: each chat stays on the local browser it chose by name, and nothing stands in for it.
+
+Real registry dispatch against fake DevTools endpoints; only the agent-browser spawn and the CDP supervisor are faked.
+"""
+from __future__ import annotations
+
+import contextvars
+import http.server
+import json
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from agent.delegation_context import delegated_child_context
+from browser import named
+from browser.supervisor import SUPERVISOR_REGISTRY
+from gateway.session_context import set_session_vars
+from hermes_constants import get_hermes_home
+from tools import browser_tool as bt, browser_tool_cdp, browser_tool_lifecycle, browser_tool_session as bts
+from tools import browser_cdp_tool, browser_use_cli, browser_vault_tool, rail_preflight
+from tools.registry import registry
+
+PAGE = "https://93.184.216.34/"  # an address literal: the URL guard needs no DNS
+
+
+class DevTools:
+    """One browser's ``/json/version``; ``restart`` gives it a new browser id, as Chrome does."""
+
+    def __init__(self):
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"webSocketDebuggerUrl": outer.ws}).encode())
+
+            def log_message(self, *_args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_port
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.restart("1")
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def restart(self, browser_id: str) -> None:
+        self.ws = f"ws://127.0.0.1:{self.port}/devtools/browser/{browser_id}"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _configure(browser: dict) -> None:
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"browser": browser}), encoding="utf-8")
+
+
+@pytest.fixture
+def rig(monkeypatch):
+    """``commands``: (task id, command, ``--cdp`` target or None) of every agent-browser start."""
+    commands: list = []
+    supervised: list = []
+
+    def spawn(task_id, _session, argv, command, *_a, **_k):
+        commands.append((task_id, command, argv[argv.index("--cdp") + 1] if "--cdp" in argv else None))
+        return {"success": True, "data": {"url": PAGE, "title": "t", "snapshot": "- x", "refs": {"e1": {}}}}
+
+    monkeypatch.setattr(bts, "_spawn_and_collect", spawn)
+    monkeypatch.setattr(bts, "_browser_command_preflight", lambda: {"browser_cmd": "agent-browser"})
+    monkeypatch.setattr(bts, "_browser_daemon_absent", lambda _session: False)
+    monkeypatch.setattr(browser_tool_lifecycle, "_start_browser_cleanup_thread", lambda: None)
+    monkeypatch.setattr(SUPERVISOR_REGISTRY, "get_or_start", lambda **kw: supervised.append((kw["task_id"], kw["cdp_url"])))
+    monkeypatch.setattr(bt, "_active_sessions", {})
+    monkeypatch.setattr(bt, "_last_active_session_key", {})
+    browsers = {"work": DevTools(), "shop": DevTools()}
+    _configure({"named_browsers": {name: b.url for name, b in browsers.items()}, "cloud_provider": "local"})
+    yield SimpleNamespace(commands=commands, supervised=supervised, **browsers)
+    for browser in browsers.values():
+        browser.close()
+
+
+def _call(chat: str, tool: str, *, child: str = "", **args) -> dict:
+    def run():
+        set_session_vars(session_key=chat, session_id=f"sid-{chat}")
+        if child:
+            with delegated_child_context(child):
+                return registry.dispatch(tool, args, task_id=child)
+        return registry.dispatch(tool, args, task_id=f"sid-{chat}")
+    return json.loads(contextvars.Context().run(run))
+
+
+def _targets(rig, chat: str) -> set:
+    return {cdp for task, _command, cdp in rig.commands if task == f"sid-{chat}"}
+
+
+def test_two_concurrent_chats_stay_on_their_own_browser(rig):
+    both = threading.Barrier(2, timeout=30)
+    results: dict = {}
+
+    def chat(key: str, name: str) -> None:
+        both.wait()
+        results[key] = [_call(key, "browser_navigate", url=PAGE, browser=name)]
+        for tool, args in (("browser_click", {"ref": "@e1"}), ("browser_navigate", {"url": PAGE}), ("browser_snapshot", {})):
+            both.wait()  # both chats have chosen before either calls again without a name
+            results[key].append(_call(key, tool, **args))
+
+    threads = [threading.Thread(target=chat, args=pair) for pair in (("A", "work"), ("B", "shop"))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+
+    assert all(r["success"] for r in results["A"] + results["B"]), results
+    assert _targets(rig, "A") == {rig.work.ws} and _targets(rig, "B") == {rig.shop.ws}
+    assert (results["A"][2]["browser"], results["B"][2]["browser"]) == ("work", "shop")
+    # The vault types only over this supervisor: it must be on the chat's own browser.
+    assert set(rig.supervised) == {("sid-A", rig.work.ws), ("sid-B", rig.shop.ws)}
+
+
+def test_unknown_name_is_an_error_naming_it(rig):
+    out = _call("A", "browser_navigate", url=PAGE, browser="wrok")
+    assert out["success"] is False and "'wrok'" in out["error"] and "shop, work" in out["error"]
+    assert rig.commands == []
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("browser_navigate", {"url": PAGE}), ("browser_navigate", {"url": PAGE, "browser": "work"}),
+    ("browser_click", {"ref": "@e1"}), ("browser_snapshot", {}),
+    ("browser_vault_fill", {"handle": "h"}), ("browser_vault_enter_code", {}), ("browser_cdp", {"method": "Browser.getVersion"}),
+])
+def test_closed_browser_is_an_error_naming_it_for_every_tool(rig, tool, args):
+    assert _call("A", "browser_navigate", url=PAGE, browser="work")["success"]
+    rig.commands.clear()
+    rig.work.close()
+    out = _call("A", tool, **args)
+    assert "'work' is closed" in out["error"] and not out.get("success")
+    assert rig.commands == []
+    assert _call("B", "browser_navigate", url=PAGE, browser="shop")["success"]
+
+
+def test_browser_exec_route_is_refused_on_a_closed_browser(rig):
+    _call("A", "browser_navigate", url=PAGE, browser="work")
+
+    def route() -> tuple:
+        set_session_vars(session_key="A", session_id="sid-A")
+        env: dict = {}
+        return browser_use_cli._resolve_backend_cdp(env, "sid-A"), env
+    assert contextvars.Context().run(route) == (None, {"BU_CDP_WS": rig.work.ws})
+    rig.work.close()
+    error, env = contextvars.Context().run(route)
+    assert "'work' is closed" in error and env == {}
+
+
+def test_choosing_a_closed_browser_leaves_the_previous_account(rig):
+    """The model asked for ``shop``; its next call without a name must not act on ``work``."""
+    _call("A", "browser_navigate", url=PAGE, browser="work")
+    rig.shop.close()
+    assert "'shop' is closed" in _call("A", "browser_navigate", url=PAGE, browser="shop")["error"]
+    assert "'shop' is closed" in _call("A", "browser_click", ref="@e1")["error"]
+
+
+def test_browser_that_closes_after_the_check_never_falls_back(rig, monkeypatch):
+    _call("A", "browser_navigate", url=PAGE, browser="work")
+    browser_tool_lifecycle.cleanup_browser("sid-A")
+    rig.commands.clear()
+    rig.work.close()
+    monkeypatch.setattr(rail_preflight, "browser_rail_error", lambda *_a, **_k: None)
+    assert "'work' is closed" in str(_call("A", "browser_snapshot"))
+    assert rig.commands == []
+
+
+def test_choice_survives_a_process_restart_and_follows_a_restarted_browser(rig):
+    _call("A", "browser_navigate", url=PAGE, browser="work")
+    rig.work.restart("2")
+    rig.commands.clear()
+    assert _call("A", "browser_navigate", url=PAGE)["browser"] == "work"
+    assert [c for c in rig.commands if c[1] == "open"] == [("sid-A", "open", rig.work.ws)]
+    bt._active_sessions.clear()  # a new process has no sessions; the choice is on disk
+    assert _call("A", "browser_navigate", url=PAGE)["browser"] == "work"
+
+
+def test_switching_and_returning_to_the_ordinary_browser(rig):
+    for name, target in (("work", rig.work.ws), ("shop", rig.shop.ws), ("default", None)):
+        rig.commands.clear()
+        assert _call("A", "browser_navigate", url=PAGE, browser=name)["success"]
+        assert [cdp for _task, command, cdp in rig.commands if command == "open"] == [target]
+
+
+def test_subagent_starts_on_the_chats_browser_and_cannot_move_it(rig):
+    _call("A", "browser_navigate", url=PAGE, browser="work")
+    assert _call("A", "browser_navigate", child="kid", url=PAGE)["browser"] == "work"
+    assert _call("A", "browser_navigate", child="kid", url=PAGE, browser="shop")["browser"] == "shop"
+    assert _call("A", "browser_navigate", url=PAGE)["browser"] == "work"
+
+
+def test_compression_keeps_the_browser(rig):
+    def cli_chat(session_id: str, **args) -> dict:
+        def run():
+            set_session_vars(session_id=session_id)
+            return registry.dispatch("browser_navigate", {"url": PAGE, **args}, task_id=session_id)
+        return json.loads(contextvars.Context().run(run))
+    cli_chat("old", browser="work")
+    named.carry_choice("old", "new")
+    assert cli_chat("new")["browser"] == "work"
+
+
+@pytest.mark.parametrize("address", [
+    "http://192.168.1.5:9401", "http://127.0.0.1", "ws://127.0.0.1:9401/devtools/browser/x", "", "http://127.0.0.1:x",
+])
+def test_only_a_loopback_host_and_port_is_usable(rig, address):
+    _configure({"named_browsers": {"work": address}})
+    out = _call("A", "browser_navigate", url=PAGE, browser="work")
+    assert "'work'" in out["error"] and "loopback" in out["error"]
+    assert rig.commands == []
+
+
+def test_empty_map_changes_nothing(rig):
+    _call("A", "browser_navigate", url=PAGE, browser="work")
+    rig.commands.clear()
+    _configure({"cdp_url": rig.shop.url})
+    assert bt._navigate_schema_overrides() == {}
+    assert browser_tool_cdp._get_cdp_override_raw() == rig.shop.url
+    out = _call("A", "browser_navigate", url=PAGE)
+    assert out["success"] and "browser" not in out
+    assert ("sid-A", "open", rig.shop.ws) in rig.commands
+    assert "'work'" in _call("A", "browser_navigate", url=PAGE, browser="work")["error"]
+
+
+def test_the_argument_lists_the_configured_names(rig):
+    spec = bt._navigate_schema_overrides()["parameters"]["properties"]["browser"]
+    assert spec["enum"] == ["shop", "work", "default"]

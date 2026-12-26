@@ -48,6 +48,7 @@ from inspect import signature
 from typing import TYPE_CHECKING, Any, Generator, NamedTuple, Optional
 
 from agent.browser_page_backend import BrowserBackend, PageValue, is_page_value
+from browser import named
 from tools.browser_vault_context import plugin_errors_as_refusal, saved_origins, snapshot_refusal, write_backend_code
 
 if TYPE_CHECKING:
@@ -1749,8 +1750,11 @@ def _fenced_page_op(task_id: Optional[str], fn) -> str:
     from tools.rail_preflight import browser_capability_error
     if rail := browser_capability_error(identity=True):   # a credential is identity work (t_f935cb6f)
         return json.dumps({"success": False, "error": rail})
+    if closed := named.unavailable_error():
+        return json.dumps({"success": False, "error_type": "browser_unavailable", "error": closed})
     from tools.browser_tool import _active_sessions, _last_session_key
-    from tools.browser_tool_session import run_fenced
+    from tools.browser_tool_session import run_fenced, sync_named_browser  # health: allow PLC0415 -- existing cycle: the session module imports browser_tool
+    sync_named_browser(task_id)
 
     from tools.browser_use_target import begin, browser_use_owns, end, route_for_task
 

@@ -15,6 +15,7 @@ import traceback
 from typing import Any, Callable, Dict, Optional
 
 from agent.redaction.cdp_path import redact_cdp_url
+from browser import named
 from tools.registry import registry, tool_error
 
 logger = logging.getLogger(__name__)
@@ -501,14 +502,14 @@ BROWSER_CDP_SCHEMA: dict[str, Any] = {
 
 
 def _browser_cdp_check() -> bool:
-    """Availability check: offered only when a static CDP URL is set (a launched or cloud per-session
+    """Availability check: offered only when a static CDP URL or a named browser is set (a launched or cloud per-session
     ``cdp_url`` isn't surfaced) and a browser surface exists (the built-in tools, or browser_exec). Raw (no-I/O)
     gate: check_fns run at every startup, and resolving the endpoint over HTTP here would block launch on
     a stale endpoint."""
     from browser.session_cdp import get_cdp_override_raw
     from tools.browser_tool_install import check_browser_requirements
     from tools.browser_use_cli import browser_exec_offered
-    return bool(get_cdp_override_raw() and (check_browser_requirements() or browser_exec_offered()))
+    return bool((named.named_browsers() or get_cdp_override_raw()) and (check_browser_requirements() or browser_exec_offered()))
 
 
 registry.register(

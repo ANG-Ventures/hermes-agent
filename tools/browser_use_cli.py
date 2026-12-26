@@ -35,7 +35,7 @@ from tools.browser_harness_dirs import (
     daemon_env, daemon_identity, harness_current_target, harness_owner, harness_pid_file,
     namespace_harness_dirs, sidecar_daemon_name)
 from browser.lightpanda import merge_sane_path
-from browser import session_lifecycle
+from browser import named, session_lifecycle
 from browser.session import REAL_PROFILE_SUFFIX, register_real_profile_session
 from browser.session_lifecycle import record_session_created_targets
 from terminal_backends.local import served_profile_child_env
@@ -494,6 +494,8 @@ def _resolve_backend_cdp(env: dict, task_id: Optional[str], session_name: str = 
     from browser.session import get_session_info
     from browser.session_cdp import get_cdp_override
     from browser.session_cloud import get_cloud_provider
+    if closed := named.unavailable_error():
+        return closed
     override = _quiet(get_cdp_override, "")
     if override:
         _set_cdp_env(env, override)
