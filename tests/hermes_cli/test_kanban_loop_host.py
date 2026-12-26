@@ -6,6 +6,7 @@ protocol are exercised; only ssh and the agent are missing.
 from __future__ import annotations
 
 import ast
+import base64
 import contextlib
 import hashlib
 import inspect
@@ -26,6 +27,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_loop_host as loop_host
+from hermes_cli import kanban_loop_remote as loop_remote
 from hermes_cli import kanban_loop_stub as stub_mod
 from hermes_cli.kanban_worker_pool import PoolHost
 
@@ -946,6 +948,64 @@ def _sent(profile):
     import tarfile
     with tarfile.open(fileobj=io.BytesIO(stub_mod.home_tar(profile))) as tar:
         return {m.name: tar.extractfile(m).read() for m in tar if m.isfile()}
+
+
+_MEMORY = {"backend": "hindsight", "recall_backend": "hindsight", "hindsight_host": "https://store.test",
+           "hindsight_api_key": "hs-key", "host": "https://old.test", "admin_api_key": "old-key", "pin_user_id": True}
+
+
+def test_a_host_loop_can_read_the_memory_store_and_only_read(card, home, tmp_path, monkeypatch):
+    """The profile's store settings reach the host's home, read-only whatever the profile says and with no path of the
+    Studio's; the key of the store that answers recall goes with the secrets, in no file."""
+    from plugins.memory.mem0 import _load_config, is_read_only
+    from plugins.memory.mem0.hindsight_backend import HindsightClient
+    profile = home / "profiles" / "alpha"
+    (profile / "mem0.json").write_text(json.dumps({**_MEMORY, "ca_bundle": "/srv/studio/ca.crt"}), encoding="utf-8")
+    env, secrets = stub_mod.loop_env(profile)
+    assert env["MEM0_HINDSIGHT_API_KEY"] == "hs-key" and "MEM0_HINDSIGHT_API_KEY" in secrets
+    assert "old-key" not in env.values()
+    packed = stub_mod.home_tar(profile)
+    assert not any(b"hs-key" in v or b"old-key" in v for v in _sent(profile).values())
+    at = loop_remote.make_home({"task": card, "profile": "alpha", "slots": {}, "registry": "",
+                                "home": base64.b64encode(packed).decode()}, tmp_path / "runs")
+    monkeypatch.setenv("HERMES_HOME", str(at))
+    monkeypatch.setenv("MEM0_HINDSIGHT_API_KEY", env["MEM0_HINDSIGHT_API_KEY"])
+    cfg = _load_config()
+    assert not cfg["ca_bundle"] and is_read_only(cfg)
+    client = HindsightClient(cfg, user_id="u", agent_id="a")
+    assert client._key == "hs-key" and client.read_only
+
+
+def test_no_other_secret_of_the_memory_settings_reaches_the_host(card, home):
+    """Not a key of another service, not the login file under this name, and not the store's key in a child's
+    environment; settings that are empty are still read-only there."""
+    from terminal_backends.local import hermes_subprocess_env
+    profile = home / "profiles" / "alpha"
+    settings = profile / "mem0.json"
+    settings.write_text(json.dumps({**_MEMORY, "backend": " Hindsight", "recall_backend": None, "openai_api_key": "sk-other"}), encoding="utf-8")
+    assert not any(b"sk-other" in v for v in _sent(profile).values())
+    env = stub_mod.loop_env(profile)[0]
+    assert env["MEM0_HINDSIGHT_API_KEY"] == "hs-key"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("MEM0_HINDSIGHT_API_KEY", "hs-key")
+        for inherit in (False, True):
+            assert "hs-key" not in hermes_subprocess_env(inherit_credentials=inherit).values()
+    settings.write_text("{}", encoding="utf-8")
+    assert json.loads(_sent(profile)["mem0.json"]) == {"read_only": True}
+    settings.unlink()
+    (profile / "auth.json").write_text(json.dumps({"providers": {"x": "login-secret"}}), encoding="utf-8")
+    settings.symlink_to(profile / "auth.json")
+    assert "mem0.json" not in _sent(profile)
+
+
+@pytest.mark.parametrize("text", [None, "{not json", "[]"])
+def test_a_profile_with_no_usable_memory_settings_still_loops(card, home, capsys, text):
+    profile = home / "profiles" / "alpha"
+    if text is not None:
+        (profile / "mem0.json").write_text(text, encoding="utf-8")
+    assert "mem0.json" not in _sent(profile)
+    assert "MEM0_HINDSIGHT_API_KEY" not in stub_mod.loop_env(profile)[0]
+    assert ("not sent: mem0.json" in capsys.readouterr().out) is (text is not None)
 
 
 def test_a_dangling_link_is_skipped_and_named(card, home, tmp_path, capsys):
