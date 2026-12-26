@@ -57,6 +57,9 @@ class Sent:
     moved_tree: bool = False
     #: another computer holds the session now: what is sent is filed beside the conversation
     tail: bool = False
+    #: the epoch and version of the copy this epoch's history was built on (a pull); 0 for one that began here
+    base_epoch: int = 0
+    base_version: int = 0
 
     def start_over(self, head: str) -> None:
         self.head, self.version, self.rows, self.reach = head, 0, 0, 0

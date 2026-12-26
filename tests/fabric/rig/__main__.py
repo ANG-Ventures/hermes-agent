@@ -14,10 +14,9 @@ Every text is made up. The receiver, the coordinator and the
 fallback copy listen on loopback; what listens on ``--address`` is a TLS front with a certificate made for the run.
 The front is also what cuts a push in the middle.
 
-It prints one line per step, one GAP line per place where two parts do not fit, and then PASS with the numbers or FAIL
-with the first difference. A GAP the run needs closed has a stand-in here (``host.TakeoverLoop``), so a PASS with gaps
-does not say that the parts as shipped can move a session. When a gap is gone the rig fails and says so, and its
-stand-in goes.
+It prints one line per step, and then PASS with the numbers or FAIL with the first difference. The move has no
+stand-in: the lease client's grants reach the shipped loop process through its file, the pull is ``fabric.sync.pull``,
+and the session goes from A to B and back to A.
 """
 from __future__ import annotations
 
@@ -77,8 +76,8 @@ def _summaries(copy: dict[str, Any]) -> list[str]:
     return [node["summary"] for node in copy.get("lcm", {}).get("nodes", [])]
 
 
-def _move(a: Any, b: Any, say: Callable[[str], None], gap: Callable[[str, Any], None]) -> dict[str, Any]:
-    """MOVED and PROBE go from A to B; what A held of MOVED before."""
+def _move(a: Any, b: Any, say: Callable[[str], None]) -> dict[str, Any]:
+    """MOVED and PROBE go from A to B, with the parts as they ship; what A held of MOVED before."""
     for session in (MOVED, PROBE):
         refused = b.grant(session)
         expect(refused.get("refused"), f"B was granted {session} while A holds it: {refused}")
@@ -90,26 +89,18 @@ def _move(a: Any, b: Any, say: Callable[[str], None], gap: Callable[[str, Any], 
         expect(a.give_back(session), f"the coordinator did not take {session} back")
         epoch = b.grant(session).get("epoch")
         expect(epoch == 2, f"B holds {session} at epoch {epoch}, not 2")
-    say(f"lease moved: A's grant was renewed, B was refused while A held it ({refused['reason']}), and holds epoch 2 after A gave it back")
-    b.pull("home-1", PROBE)
-    gap("the live rows name summary nodes by A's numbers; import_session_tree gives them new ones and answers with the "
-        "map, import_moved_session takes no map, and lcm_expand on B says", b.gap_node_numbers("home-1", PROBE))
-    gap("a moved session is pushed under the lease's epoch; fabric/sync/__main__.py run signs epoch 1 itself, and the "
-        "receiver files all that B writes as", b.gap_run_files_a_tail())
-    b.sync_down()
-    gap("fabric/lease gives each session's grant; fabric/sync/__main__.py _loop takes none", b.gap_grants())
-    gap("fabric/receiver/store.py _decide wants base_epoch and base_version of the copy a moved session was built on; "
-        "fabric/sync/loop.py _batch says 0 and _locate holds the session back", b.gap_held_back())
-    b.pull("home-1", MOVED)
-    b.takeover_up()
+        nodes = b.pull("home-1", session)
+        expect(nodes and not any(nodes.values()), f"lcm_expand on B, by the numbers {session}'s live text names: {nodes}")
+    say(f"lease moved: A's grant was renewed, B was refused while A held it ({refused['reason']}), and holds epoch 2 "
+        f"after A gave it back; B pulled both, and lcm_expand answers for the {len(nodes)} node(s) the live text names")
     b.talk("home-1", MOVED, "continued")
     b.compact("home-1", MOVED)
     b.talk("home-1", MOVED, "afterwards", turns=1)
     return before
 
 
-def _after(a: Any, b: Any, before: dict[str, Any], say: Callable[[str], None], gap: Callable[[str, Any], None]) -> None:
-    """MOVED is one conversation, B's; and nothing A still has of it counts."""
+def _after(a: Any, b: Any, before: dict[str, Any], say: Callable[[str], None]) -> None:
+    """MOVED is one conversation, B's; nothing A still has of it counts; and it goes back to A whole."""
     b.settled([])
     copy = b.ask("session", session_id=MOVED)
     rows, old = b.history("home-1", MOVED), before["history"]
@@ -122,30 +113,42 @@ def _after(a: Any, b: Any, before: dict[str, Any], say: Callable[[str], None], g
     expect((copy["position"]["host"], copy["position"]["epoch"]) == (b.name, 2), f"the copy is at {copy['position']}")
     tails = [tail for tail in b.ask("tails") if tail["session_id"] == MOVED]
     expect(tails == [], f"the moved session has a tail: {tails}")
+    expect(set(push[1] for push in b.pushes(MOVED) + b.pushes(PROBE)) == {"applied"},
+           f"B's shipped loop did not apply every push of the moved sessions: {b.pushes(MOVED) + b.pushes(PROBE)}")
     found = a.find("topic-continued")
     expect(all(MOVED in answer["sessions"] and not answer["note"].startswith("No central")
                for answer in found.values()), f"A does not find what B wrote in the moved session: {found}")
-    say(f"moved session: {len(old)} rows from A and {len(rows) - len(old)} from B in one conversation, no tail")
-    gap("a session may come back to a computer that held it; persistence/sqlite/admin/profile_repair.py "
-        "import_moved_session leaves the old rows there", a.gap_present("home-1", MOVED))
+    say(f"moved session: {len(old)} rows from A and {len(rows) - len(old)} from B in one conversation at epoch 2, "
+        "pushed by the loop as it ships, no tail")
     a.talk("home-1", MOVED, "toolate", turns=1)
     seen = a.old_grant(MOVED, before["grant"])
     expect((seen["renew"], seen["release"], seen["may_work"]) == ("moved", [], False), f"A's old grant was honoured: {seen}")
     expect(seen["pushes"] and set(seen["pushes"]) == {"tail"}, f"a push under A's old grant was not set aside: {seen}")
     expect(b.ask("session", session_id=MOVED) == copy, "a push under A's old grant changed the moved session")
     say(f"A's old grant: renew says {seen['renew']}, release is refused, its pushes are {sorted(set(seen['pushes']))}")
+    expect(b.give_back(MOVED), "the coordinator did not take the moved session back from B")
+    epoch = a.grant(MOVED).get("epoch")
+    expect(epoch == 3, f"A holds the returned session at epoch {epoch}, not 3")
+    nodes = a.pull("home-1", MOVED)
+    expect(nodes and not any(nodes.values()), f"lcm_expand on A after the return: {nodes}")
+    expect(a.history("home-1", MOVED) == rows, "the session came back to A with other rows than B had")
+    a.talk("home-1", MOVED, "returned", turns=1)
+    a.settled([PROBE])
+    copy = a.ask("session", session_id=MOVED)
+    expect((copy["position"]["host"], copy["position"]["epoch"]) == (a.name, 3), f"the copy is at {copy['position']}")
+    expect(len(copy["messages"]) == len(rows) + 4, f"the copy holds {len(copy['messages'])} rows, B had {len(rows)}")
+    tails = sorted((tail["host"], tail["epoch"]) for tail in a.ask("tails") if tail["session_id"] == MOVED)
+    expect(tails == [(a.name, 1)], f"the tails of the moved session are {tails}, not A's late rows of epoch 1 alone")
+    say(f"the session went back to A: its {len(rows)} rows replaced the {len(before['history']) + 4} A still had, "
+        "A continued it at epoch 3, and the copy is A's store again")
 
 
 def drive(args: argparse.Namespace) -> int:
-    started, gaps, links = time.monotonic(), [], []
+    started, links = time.monotonic(), []
 
     def say(text: str) -> None:
         print(f"[{time.monotonic() - started:6.1f} s] {text}", flush=True)
 
-    def gap(what: str, saw: Any) -> None:
-        expect(saw, f"this gap is closed, take its stand-in out of the rig: {what}")
-        gaps.append(what)
-        print(f"GAP {len(gaps)}: {what}: {saw}", flush=True)
     try:
         for kind, where in (("central", args.central), ("host", ""), ("host", args.b)):
             links.append(Link(kind, where, args.scratch))
@@ -167,14 +170,14 @@ def drive(args: argparse.Namespace) -> int:
         say("session_search and lcm_grep on B find the text only A wrote, from the receiver")
         _cuts(central, a, b, say)
         wait_until(lambda: a.held(MOVED)["expires_at_ms"] > first["expires_at_ms"], 60, 1.0, "a renewal")
-        before = _move(a, b, say, gap)
-        _after(a, b, before, say, gap)
-        totals = [a.settled([MOVED, PROBE]), b.settled([])]
+        before = _move(a, b, say)
+        _after(a, b, before, say)
+        totals = [a.settled([PROBE]), b.settled([MOVED])]
         pushes = a.pushes() + b.pushes()
         print("PASS {} rows, {} sessions, {} summary nodes equal in the central copy | {} pushes, {} bytes, {:.2f} s in "
-              "pushes | {:.0f} s | {} gaps, with the rig's stand-ins for the move | A {}, B {}, central {}".format(
+              "pushes | {:.0f} s | no stand-in: the move is the parts as they ship | A {}, B {}, central {}".format(
                   *(sum(total[name] for total in totals) for name in ("rows", "sessions", "nodes")), len(pushes),
-                  sum(push[3] for push in pushes), sum(push[4] for push in pushes), time.monotonic() - started, len(gaps),
+                  sum(push[3] for push in pushes), sum(push[4] for push in pushes), time.monotonic() - started,
                   a.computer, b.computer, central.computer), flush=True)
         return 0
     except (Difference, AssertionError) as error:

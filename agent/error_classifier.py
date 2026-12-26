@@ -2466,7 +2466,7 @@ def _is_safeguard_refusal(error_code: str, body) -> bool:
 
 
 def is_safeguard_refusal(classified) -> bool:
-    """Whether a ClassifiedError is a bridge safeguard refusal (never switch model)."""
+    """Whether a ClassifiedError is a bridge safeguard refusal (never falls back on its own)."""
     ctx = getattr(classified, "error_context", None) or {}
     return ctx.get("error_code") == SAFEGUARD_REFUSAL_ERROR_CODE
 

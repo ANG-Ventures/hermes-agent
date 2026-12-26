@@ -140,6 +140,11 @@ READ_BATCH = ("query ReadBatch($issues: [ID!], $comments: [ID!], $ni: Int!, $nc:
               f" nodes {{ {_ISSUE_WITH_LINK_SOURCE} }} }}"
               " comments(first: $nc, includeArchived: true, filter: { id: { in: $comments } }) {"
               " nodes { id body user { id } issue { id team { id } } } } }")
+# t_4ddd96ba: who moved the held cards' issues. The issue as every read has it, with its state's id and its history.
+STATUS_MOVES = ("query StatusMoves($issues: [ID!], $n: Int!) { issues(first: $n, includeArchived: true,"
+                " filter: { id: { in: $issues } }) { nodes { "
+                + _ISSUE_WITH_LINK_SOURCE.replace("state { name type }", "state { id name type }")
+                + " history(first: 10) { nodes { id createdAt actorId botActor { id } toStateId } } } } }")
 _WIRE_BODY = "src"   # the card body's key in the metadata record as Linear holds it (see _put_meta)
 _MUTATION = re.compile(r"\s*(?:#[^\n]*\n\s*)*mutation\b")
 # W7: what a mutation answers with (the stored form of the text it wrote); a batch alias asks for the same
@@ -489,6 +494,19 @@ class NativeObservation:
     blocked_by: Optional[tuple] = None
 
 
+@dataclass(frozen=True)
+class StatusMove:
+    """What :meth:`LinearTransport.status_moves` read of one held card, nothing decided."""
+    state: Optional[str]    # Linear's state now
+    request: Optional[str]  # that state when it is a person's to ask for (:meth:`LinearTransport._status_request`)
+    sent: str               # the local status Linear was last sent
+    was: str                # Linear's state before the request, as last recorded: ``sent``, or the one an issue created
+                            # in Linear was taken in with
+    entry: Optional[str]    # the history entry of the move to ``state``; None: not visible (yet)
+    actor: Optional[str]    # its Linear user id
+    automated: bool         # made by this app or by an integration
+
+
 class _CheckpointReadback(dict):
     """Local-only proof alongside normal matching fields, not part of the wire payload."""
 
@@ -762,6 +780,45 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
                 comments[node["id"]] = node
         self._pre = {"issue": issues, "comment": comments}
 
+    def status_moves(self, cards: dict) -> dict:
+        """t_4ddd96ba: ``{card: StatusMove}`` for ``{card: issue id}``, one read per :meth:`batch_size` cards: the live
+        state, our record and the newest history entry that changed the state, all from one answer. A card whose issue or
+        record does not read is left out. The entry counts only when it leads to the live state: an older one says who
+        made an earlier move, and Linear may show the newest late."""
+        found: dict = {}
+        order = sorted(cards)
+        for at in range(0, len(order), self.batch_size()):
+            part = order[at:at + self.batch_size()]
+            data, err, _paths = self._request("StatusMoves", STATUS_MOVES,
+                                              {"issues": [cards[c] for c in part], "n": len(part)})
+            nodes = (data.get("issues") or {}).get("nodes")
+            if err or not isinstance(nodes, list):
+                raise LinearError("StatusMoves: read failed")
+            by_id = {n["id"]: n for n in nodes if isinstance(n, dict) and n.get("id")}
+            for card in part:
+                node, local = by_id.get(cards[card]), cap._state(self.conn, "card", card)
+                try:
+                    meta = self._card_record(self._scoped(node), card) if node and local else None
+                except TransportRefused:
+                    continue   # moved out of the team
+                if meta is None:
+                    continue
+                state = node.get("state") or {}
+                entries = [h for h in (node.get("history") or {}).get("nodes") or []
+                           if isinstance(h, dict) and h.get("toStateId")]
+                last = max(entries, key=lambda h: h.get("createdAt") or "", default={})
+                seen = bool(last.get("id")) and "botActor" in last and last["toStateId"] == state.get("id")
+                ack = self._issue_ack(node["id"])   # our state write landed and the record did not
+                sent = ack[2].lower() if ack and "stateId" in ack[4].split() else meta["card"]["status"]
+                kept = meta.get("native_kept") if meta.get("native") == node["id"] else None
+                found[card] = StatusMove(
+                    state=state.get("name"), request=self._status_request(node, meta, local["status"]), sent=sent,
+                    was=str((kept or {}).get("status", sent)).lower(),
+                    entry=str(last["id"]) if seen else None,
+                    actor=last.get("actorId") if seen else None,
+                    automated=seen and (last["botActor"] is not None or last.get("actorId") == self.me))
+        return found
+
     def end_batch(self) -> None:
         """Reads go to Linear again."""
         self._pre = None
@@ -828,7 +885,7 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
         return failed, alias_error
 
     def _collect_revisions(self, revs: list) -> tuple[dict, list]:
-        failed, owners = {}, []
+        failed, owners, self.turned_away = {}, [], set()
         for i, rev in enumerate(revs):
             start = len(self._collect)
             owned = self.owned.copy() if self.large else None
@@ -848,6 +905,7 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
                         self._sim_issues, self._sim_comments = {}, {}
                         for op, variables in self._collect:
                             self._simulate(op, variables)
+                self._note_turned_away(i, rev, exc, start)
             owners += [i] * (len(self._collect) - start)
         return failed, owners
 
@@ -1301,14 +1359,13 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
                 raise TransportRefused(f"native_card_unsent:{card}")
             self._require_card_record(issue, card)
             return issue
-        state = cap._state(self.conn, "card", card)
-        if state is None:
+        if (state := cap._state(self.conn, "card", card)) is None:
             raise TransportRefused(f"card_missing:{card}")
         rid = rid or lo._remote_id(self.conn, cap.enrollment(self.conn).enrollment_id, "card", card)
         rev = lo.Revision("card", card, 0, rid, lo._payload("card", card, state))
-        refused = lo._refusal(self.conn, self, rev)   # E1: the board's remembered refusals hold here too
-        if refused:
+        if refused := lo._refusal(self.conn, self, rev):   # E1: the board's remembered refusals hold here too
             raise TransportRefused(refused.partition(": ")[2])
+        lo.note_first_send(self.conn, rev)
         self._send_card(rev)
         issue = self._read_retry(lambda: self._issue(linear_id(rid)))
         if issue is None:
@@ -1420,11 +1477,9 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
         """A native state off both the last projection and the local target is a request."""
         live = self._native_values(issue)[0]
         prior = (meta.get("card") or {}).get("status")
+        # Native intake retains the person's workflow: the state it was taken in with is no request, a later one is.
+        # The claim door still requires the actual state to match local execution.
         kept = meta.get("native_kept") if meta.get("native") == issue.get("id") else None
-        if kept and "status" in kept and local == prior:
-            # Native intake retains the person's workflow. Text-only updates omit stateId;
-            # the claim door still requires the actual state to match local execution.
-            return None
         baseline = (kept or {}).get("status", str(prior).capitalize())
         if not isinstance(live, str) or not live.strip():
             return "unknown"
@@ -1529,6 +1584,12 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
                     ("status", "priority"), ("stateId", "priority"), self._native_values(issue),
                     (str(st["status"]).capitalize(), fields["priority"])):
                 if field not in kept:
+                    continue
+                if field == "status" and live is not None and live == lo.write_back(self.conn, rev.key):
+                    # t_4ddd96ba: a person's move that was answered: the local status goes over it
+                    if fields[wire] is None:
+                        raise TransportRefused(f"workflow_state_missing:{st['status']}")
+                    del kept[field]
                     continue
                 if st[field] == previous["card"][field] or (
                         field == "priority" and out_priority(st[field]) == out_priority(previous["card"][field])):

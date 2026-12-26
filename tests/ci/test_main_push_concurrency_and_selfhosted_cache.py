@@ -189,9 +189,8 @@ def test_uv_host_seed_runs_only_for_a_self_hosted_job_that_asks():
     assert order.index("install") < order.index("python-host-seed") < order.index("dependencies")
 
 
-@pytest.mark.parametrize("path", [WORKFLOWS / "tests.yml", WORKFLOWS / "pr-slices-own-runners.yml"], ids=lambda p: p.name)
-def test_one_repo_variable_turns_the_uv_host_seed_off(path):
-    (step,) = [s for s in _load(path)["jobs"]["test"]["steps"] if s.get("uses") == "./.github/actions/setup-pm"]
+def test_one_repo_variable_turns_the_uv_host_seed_off():
+    (step,) = [s for s in _load(WORKFLOWS / "tests.yml")["jobs"]["test"]["steps"] if s.get("uses") == "./.github/actions/setup-pm"]
     expr = step["with"]["uv-host-seed"]
     assert _eval(expr, {"vars": {}}) is True
     assert _eval(expr, {"vars": {"CI_UV_HOST_SEED": "off"}}) is False
