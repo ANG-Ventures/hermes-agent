@@ -772,6 +772,7 @@
     "agent/chat_completion_helpers.py plugins.blackbox.fork_floor": 1,
     "agent/fallback_events.py plugins.blackbox": 1,
     "agent/fallback_events.py plugins.context_engine.lcm.ingest_protection": 1,
+    "fabric/sync/__main__.py plugins.context_engine.lcm.session_move": 1,
     "gateway/outbound/senders.py plugins.platforms.matrix.adapter": 1,
     "gateway/platforms/api_server.py plugins.cron_providers.chronos.verify": 1,
     "gateway/session_a2a.py plugins.platforms.a2a.adapter": 1,

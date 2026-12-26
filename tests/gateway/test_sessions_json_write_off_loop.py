@@ -41,9 +41,11 @@ it does not stall at all.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -463,6 +465,154 @@ def test_flush_waits_for_the_deferred_write(tmp_path, monkeypatch):
     asyncio.run(main())
     assert written.is_set(), "flush() returned before the deferred write landed"
     assert (store.sessions_dir / "sessions.json").exists()
+
+
+@contextlib.contextmanager
+def _held_writer(store, key):
+    """Save index "older" on a loop and hold the writer thread inside that write until the block ends."""
+    entered, release = threading.Event(), threading.Event()
+    real = store._save_sessions_json
+
+    def save(data, **kwargs):
+        if threading.current_thread().name == "sessions-json-writer" and not entered.is_set():
+            entered.set()
+            assert release.wait(timeout=60)
+        return real(data, **kwargs)
+
+    async def loop_save():
+        store._entries[key].session_id = "older"
+        store._save_index()
+
+    store._save_sessions_json = save
+    try:
+        asyncio.run(loop_save())
+        assert entered.wait(timeout=30)
+        yield
+    finally:
+        release.set()
+
+
+def _finishes(work) -> bool:
+    """Whether *work*, on its own thread, returns while the mirror write is held."""
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(timeout=20)
+    return not thread.is_alive()
+
+
+def _mirror(store) -> dict:
+    assert store.drain_sessions_json_writes(timeout=30)
+    return json.loads((store.sessions_dir / "sessions.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("queue_second", [False, True], ids=["older-in-the-writer", "older-in-the-queue-too"])
+def test_an_older_deferred_write_never_lands_after_a_newer_inline_one(tmp_path, monkeypatch, queue_second):
+    """The mirror went stale until the next full save: scripts that wake a chat then found its previous session."""
+    store = _make_store(tmp_path, monkeypatch)
+    key = _seed_entries(store, keys=3)
+
+    async def queue():
+        store._entries[key].session_id = "queued"
+        store._save_index()
+
+    with _held_writer(store, key):
+        if queue_second:
+            asyncio.run(queue())
+        store._entries[key].session_id = "newer"
+        assert _finishes(store._save_index)
+    assert _mirror(store)[key]["session_id"] == "newer"
+
+
+@pytest.mark.timeout(120)
+def test_a_stalled_mirror_write_delays_no_state_db_write(tmp_path, monkeypatch):
+    """Any routing save, another chat's /stop marker included, needs ``save_lock``: a full save that waited for the
+    stalled mirror while holding it held them all."""
+    store = _make_store(tmp_path, monkeypatch)
+    key = _seed_entries(store, keys=3)
+    other = "agent:main:discord:chan1"
+    with _held_writer(store, key):
+        store._entries[key].session_id = "newer"
+        assert _finishes(store._save_index), "a save state.db has taken waited for the stalled mirror"
+        assert _finishes(lambda: store.mark_user_stopped(other)), "a /stop waited for the stalled mirror"
+        rows = store._routing_persistence.routing.load_routing_entries(routing_scope=store._routing_scope())
+        assert json.loads(rows[key])["session_id"] == "newer" and json.loads(rows[other])["user_stopped_at"]
+    assert _mirror(store)[key]["session_id"] == "newer"
+
+
+@pytest.mark.timeout(120)
+def test_a_primary_mirror_write_gives_up_on_a_stalled_one(tmp_path, monkeypatch):
+    """Without state.db the file is the only copy, so the save cannot be queued: it fails after a bounded wait."""
+    monkeypatch.setattr("gateway.session_persistence._PRIMARY_MIRROR_WAIT_S", 0.05)
+    store = _make_store(tmp_path, monkeypatch)
+    key = _seed_entries(store, keys=3)
+    raised = []
+
+    def save():
+        try:
+            store._save_index()
+        except OSError as exc:
+            raised.append(exc)
+
+    with _held_writer(store, key):
+        store._db = None
+        assert _finishes(save) and raised
+
+
+_ALIAS, _CANONICAL = "agent:main:discord:channel:123", "agent:main:discord:group:123"
+
+
+def _store_with_an_alias_in_the_mirror(tmp_path, monkeypatch):
+    """A store whose sessions.json still names the chat by its alias, and whose index was just migrated off it."""
+    store = _make_store(tmp_path, monkeypatch)
+    entry = store._entries[_seed_entries(store, keys=1)]
+    store._entries.clear()
+    store._save_sessions_json({_ALIAS: replace(entry, session_key=_ALIAS).to_dict()})
+    store._entries[_CANONICAL] = replace(entry, session_key=_CANONICAL)
+    return store
+
+
+async def _migrate_on_a_loop(store):
+    store._save_index(retired_keys={_ALIAS})
+
+
+@pytest.mark.timeout(60)
+def test_an_inline_write_takes_over_the_queued_snapshots_retired_keys(tmp_path, monkeypatch):
+    """The queued snapshot is dropped, so the alias it was allowed to retire must ride on the newer write: without
+    it the uniqueness check refuses that write. The writer thread never starts, so nothing races the takeover."""
+    store = _store_with_an_alias_in_the_mirror(tmp_path, monkeypatch)
+    monkeypatch.setattr(store, "_ensure_sessions_json_writer_locked", lambda: None)
+    asyncio.run(_migrate_on_a_loop(store))
+    assert store._sessions_json_pending is not None
+    store._entries[_CANONICAL].session_id = "newer"
+    store._save_index()
+    mirror = _mirror(store)
+    assert mirror[_CANONICAL]["session_id"] == "newer" and _ALIAS not in mirror
+
+
+@pytest.mark.timeout(60)
+def test_a_failed_deferred_write_keeps_its_retired_keys_for_the_next_one(tmp_path, monkeypatch):
+    """state.db took the migration but the rename failed, so the file still names the alias: the next save must be
+    allowed to drop it."""
+    import utils.files as utils_mod
+
+    store = _store_with_an_alias_in_the_mirror(tmp_path, monkeypatch)
+    real, failed = utils_mod.atomic_replace, []
+
+    def fail_once(tmp_p, target):
+        if Path(target).name == "sessions.json" and not failed:
+            failed.append(target)
+            raise OSError("rename failed")
+        return real(tmp_p, target)
+
+    monkeypatch.setattr(utils_mod, "atomic_replace", fail_once)
+    asyncio.run(_migrate_on_a_loop(store))
+    assert _ALIAS in _mirror(store) and failed
+    store._entries[_CANONICAL].session_id = "newer"
+    store._save_index()
+    mirror = _mirror(store)
+    assert mirror[_CANONICAL]["session_id"] == "newer" and _ALIAS not in mirror
+    assert not store._state.mirror_retirements
 
 
 @pytest.mark.timeout(60)

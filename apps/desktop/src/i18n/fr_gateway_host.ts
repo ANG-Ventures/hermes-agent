@@ -32,9 +32,10 @@ export const frGatewayHost: GatewayHostTranslations = {
     runningPublic: 'Servi via votre URL.',
     runningLocal:
       "Seul cet ordinateur peut ouvrir l'application web. Arrêtez-la, puis relancez-la pour l'ouvrir depuis d'autres appareils.",
-    pendingOn: "Enregistré. La passerelle servira l'application web une fois inactive et redémarrée.",
+    pendingOn:
+      "Enregistré. La passerelle servira l'application web une fois que vous aurez choisi « Redémarrer la passerelle ».",
     pendingOff:
-      "Désactivé, mais la passerelle continue de servir l'application web jusqu'à ce qu'elle soit inactive et redémarre.",
+      "Désactivé, mais la passerelle continue de servir l'application web tant que vous n'avez pas choisi « Redémarrer la passerelle ».",
     unavailableDetail: reason => `La passerelle n'a pas pu servir l'application web : ${reason}`,
     restartBusy:
       'Enregistré. Une conversation est en cours, la modification attend donc que la passerelle soit inactive. Choisissez « Redémarrer la passerelle » une fois la conversation terminée.',

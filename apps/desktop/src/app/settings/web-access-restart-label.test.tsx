@@ -92,7 +92,7 @@ describe.each([
     expect(await screen.findByRole('button', { name: `Stop and restart ${noun}` })).toBeTruthy()
   })
 
-  it('and that a change a running chat held off waits for the gateway to be idle', async () => {
+  it('and that a change a running chat held off waits for the user to restart it', async () => {
     const held: WebAccessStatus = { ...OFF, enabled: true, mode: 'lan' }
     mocked.startWebAccess.mockResolvedValue({
       ...held,
@@ -108,7 +108,14 @@ describe.each([
 
     await waitFor(() => expect($notifications.get()).toHaveLength(1))
     expect($notifications.get()[0].message).toMatch(/A chat is running, so the change waits for .+ to be idle/)
-    expect(screen.getByText(/is idle and restarts\./)).toBeTruthy()
+    expect(screen.getByText(new RegExp(`after you choose Restart ${noun}\\.`))).toBeTruthy()
+    expect(screen.getByRole('button', { name: `Restart ${noun}` })).toBeTruthy()
+  })
+
+  it('and that a held-off Stop keeps serving until the user restarts it', async () => {
+    renderPane({ ...SERVING, enabled: false })
+
+    expect(await screen.findByText(new RegExp(`until you choose Restart ${noun}\\.`))).toBeTruthy()
     expect(screen.getByRole('button', { name: `Restart ${noun}` })).toBeTruthy()
   })
 })

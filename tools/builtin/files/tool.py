@@ -19,6 +19,7 @@ import re
 import stat
 import threading
 import time
+from collections.abc import Iterable
 from contextlib import ExitStack
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Callable, Optional
@@ -31,13 +32,13 @@ from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, OperationType, PatchShape
 from tools.builtin.files.binary import has_binary_extension, is_sqlite_database
 from tools.skill_provenance import is_background_review
 from tools.builtin.files.held_cwd import hold_cwd, unknown_cwd_error
-from tools.builtin.files.operations import ShellFileOperations
+from tools.builtin.files.operations import Shell, ShellFileOperations
 from tools.builtin.files.models import (
-    DEFAULT_READ_LIMIT, PatchResult, cell_read_fields, count_conflict_blocks, directory_listing,
+    DEFAULT_READ_LIMIT, PatchResult, cell_read_fields, count_conflict_blocks, directory_listing, named_files,
     normalize_read_pagination, normalize_search_pagination, settle_tail, tail_offset,
     tail_request, tail_start)
+from tools.builtin.files.links import lead_to
 from tools.builtin.files.refused import SearchCall
-from tools.builtin.files.search import named_files
 from tools.builtin.files import state as file_state
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
@@ -50,7 +51,7 @@ from tools.builtin.files.guards import (
     _READ_DEDUP_STATUS_MESSAGE, _check_approval_required_write, _check_binary_document_write,
     _check_cross_profile_path, _check_pkill_argorder_script, _check_protected_instruction_write,
     _check_sensitive_path,
-    _is_internal_file_tool_content, _stale_overwrite_blocker, _stale_write_refusal)
+    _is_internal_file_tool_content, _stale_overwrite_blocker, _stale_write_refusal, _writes_host_filesystem)
 from tools.builtin.files.tracking import (
     _bump_consecutive, _cap_read_tracker_data,
     _check_not_found_cache, _dedup_lookup,
@@ -659,10 +660,21 @@ def _read_target(path: str, task_id: str) -> str:
     return target
 
 
+def _followed(targets: Iterable[str], task_id: str) -> dict[str, str]:
+    """Where links lead from the *targets* of one call that the backend has elsewhere (``lead_to``). On this host
+    resolving a path follows its links already."""
+    paths = [target for target in dict.fromkeys(targets) if posixpath.isabs(target)]
+    if not paths or _writes_host_filesystem(task_id):
+        return {}
+    ops = _get_file_ops(task_id)
+    return {} if _file_ops_uses_host_paths(ops) else lead_to(ops.shell, paths)
+
+
 def _denied_or_directory_listing(resolved, task_id: str) -> str | None:
-    """The denylist refusal for a read, else a host directory's listing (``ls -la``), else None.
-    The denylist runs first so a protected directory is never listed."""
-    block_error = get_read_block_error(str(resolved))
+    """The denylist refusal for a read (of the path or of where a link leads from it), else a host directory's
+    listing (``ls -la``), else None. The denylist runs first so a protected directory is never listed."""
+    block_error = get_read_block_error(str(resolved)) or next(
+        filter(None, map(get_read_block_error, _followed([str(resolved)], task_id).values())), None)
     if block_error:
         return tool_error(block_error)
     if _file_ops_uses_host_paths(_get_file_ops(task_id)) and os.path.isdir(resolved):
@@ -854,20 +866,37 @@ def _home_write_refusal(path: str, target: str, task_id: str, cross_profile: boo
         None if cross_profile else _check_cross_profile_path(path, task_id))
 
 
+def _link_write_refusal(leads: dict[str, str], task_id: str, cross_profile: bool) -> str | None:
+    """The hard refusal for a place a link of the call leads to (``_followed``). Not the safe root: it can itself be
+    named through a link of the backend, which this host cannot follow."""
+    for real in leads.values():
+        err = _check_sensitive_path(real, task_id) or (
+            None if cross_profile else _check_cross_profile_path(real, task_id))
+        if not err and _classify_write_denial(real) not in (None, "safe_root"):
+            err = get_write_denied_error(real)
+        if err:
+            return err
+    return None
+
+
 def _write_targets(paths: list[str], content_paths: list[str], task_id: str,
-                   cross_profile: bool) -> tuple[dict[str, str], str | None]:
-    """Each path of the call mapped to the one it opens, and the first refusal of the write guards for those."""
+                   cross_profile: bool) -> tuple[dict[str, str], dict[str, str], str | None]:
+    """Each path of the call mapped to the one it opens, where links lead from those, and the first refusal of the
+    write guards for both."""
+    leads: dict[str, str] = {}
     try:
         targets = {p: backend_path(p, task_id) for p in paths}
+        err = _write_precheck_error(targets, [targets[p] for p in content_paths], task_id, cross_profile, leads)
     except Exception as e:  # health: allow BLE001 -- any backend's connect failure; the caller returns it to the model
-        return {}, str(e)
-    return targets, _write_precheck_error(targets, [targets[p] for p in content_paths], task_id, cross_profile)
+        return {}, {}, str(e)
+    return targets, leads, err
 
 
 def _write_precheck_error(targets: dict[str, str], content_paths: list[str], task_id: str,
-                          cross_profile: bool) -> str | None:
+                          cross_profile: bool, leads: dict[str, str]) -> str | None:
     """Run the shared write/patch guards in order; return the first error string.
-    *targets* maps each path of the call to the one it opens (``backend_path``).
+    *targets* maps each path of the call to the one it opens (``backend_path``); *leads* is filled with where links
+    lead from those.
 
     Order matters: hard denies (sensitive path, mirror) and the corruption
     guard run before anything that could prompt the user, and ONE approval
@@ -879,8 +908,11 @@ def _write_precheck_error(targets: dict[str, str], content_paths: list[str], tas
         ) or _home_write_refusal(path, p, task_id, cross_profile)
         if err:
             return err
-    paths = [*targets.values(), *(path for path, p in targets.items() if _also_a_host_name(path, p))]
-    for p in content_paths:
+    leads.update(_followed(targets.values(), task_id))
+    if err := _link_write_refusal(leads, task_id, cross_profile):
+        return err
+    paths = [*targets.values(), *leads.values(), *(path for path, p in targets.items() if _also_a_host_name(path, p))]
+    for p in [*content_paths, *(leads[p] for p in content_paths if p in leads)]:
         err = _check_binary_document_write(p, task_id)
         if err:
             return err
@@ -1056,9 +1088,17 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
     except Exception as e:  # health: allow BLE001 -- any backend's connect failure; returned to the model
         return tool_error(str(e))
     judged = [target, path] if _also_a_host_name(path, target) else [target]
+    err = _check_sensitive_path(target, task_id) or _home_write_refusal(path, target, task_id, cross_profile)
+    if not err:
+        try:
+            leads = _followed([target], task_id)
+        except Exception as e:  # health: allow BLE001 -- any backend's connect failure; returned to the model
+            return tool_error(str(e))
+        judged += leads.values()
+        err = _link_write_refusal(leads, task_id, cross_profile) or next(
+            filter(None, (_check_binary_document_write(real, task_id) for real in leads.values())), None)
     # write_file checks the binary-document guard before the mirror guard.
-    err = (_check_sensitive_path(target, task_id)
-           or _home_write_refusal(path, target, task_id, cross_profile)
+    err = (err
            or _check_binary_document_write(target, task_id)
            or _check_protected_instruction_write(judged, task_id)
            or _check_approval_required_write(judged, task_id)
@@ -1225,7 +1265,7 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
         _content_write_paths += collected[1]
         _entry_paths = collected[2]
     # Judged and opened: _target's values. Its keys stay the model's spelling.
-    _target, precheck_err = _write_targets(_paths_to_check, _content_write_paths, task_id, cross_profile)
+    _target, _leads, precheck_err = _write_targets(_paths_to_check, _content_write_paths, task_id, cross_profile)
     if precheck_err:
         return tool_error(precheck_err)
     _read_refused = False
@@ -1241,6 +1281,7 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
         # A ``~`` path also under this host's home, as ``_read_target`` does.
         _read_refused = _any_read_refused({
             **{_target[_p]: _r for _p, _r in _path_to_resolved.items()},
+            **{_real: _real for _real in _leads.values()},
             **{_p: _resolve_or_none(_p, task_id) for _p, _t in _target.items() if _also_a_host_name(_p, _t)}})
         with ExitStack() as _locks:
             for _r in sorted({_r for _r in (*_path_to_resolved.values(), *_path_to_entry.values()) if _r}):
@@ -1379,6 +1420,26 @@ def _absolute_search_cwd(ops: ShellFileOperations, task_id: str) -> str | None:
     return found + cwd[1:] if in_home else found
 
 
+def _search_root(path: str, task_id: str, piece_in: Shell | None = None) -> str:
+    """The root a search on a remote backend opens for one *path*, judged under the read rules (``PermissionError``).
+    One of several paths is judged as a row found there would be (``Shell.judged_paths``). A ``~`` path is absolute, as
+    for ``read_file``: ``~name`` is an entry of the task's own folder."""
+    root = _read_target(path, task_id) if path.startswith("~") else path
+    for spelling in piece_in.judged_paths(root) if piece_in else (_resolved_match_path(root, task_id),):
+        if block_error := get_read_block_error(spelling):
+            raise PermissionError(block_error)
+    return root
+
+
+def _remote_roots(ops: ShellFileOperations, path: str, asked: str, task_id: str) -> tuple[str, dict]:
+    """The root to search and, for a remote backend, what ``Searcher.search`` needs to judge each path when *asked*
+    turns out to name several."""
+    if _file_ops_uses_host_paths(ops):
+        return path, {}
+    root_of = functools.partial(_search_root, task_id=task_id, piece_in=ops.shell)
+    return _search_root(path, task_id), {"asked": asked, "root_of": root_of}
+
+
 def search_tool(pattern: str, target: str = "content", path: str = ".",
                 file_glob: str | None = None, limit: int = 50, offset: int = 0,
                 output_mode: str = "content", context: int = 0,
@@ -1413,7 +1474,7 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
         nt_err = get_nt_namespace_error(path, verb="Search")
         if nt_err:
             return tool_error(nt_err)
-        path = _hosted_tilde(path, task_id)
+        asked, path = path, _hosted_tilde(path, task_id)
         try:
             resolved_search_path = str(_resolve_path_for_task(path, task_id))
         except (OSError, ValueError, RuntimeError) as exc:
@@ -1444,10 +1505,11 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             task_path=None if _file_ops_uses_host_paths(ops) else functools.partial(_resolved_match_path, task_id=task_id))
         call = _search_call(task_id, ran_in)
         with in_search_cwd():
+            path, several = _remote_roots(ops, path, asked, task_id)
             result = ops.search(
                 pattern=pattern, path=path, target=target, file_glob=file_glob,
                 limit=limit, offset=offset, output_mode=output_mode, context=context, order=order,
-                call=call)
+                call=call, **several)
         call.new_rows()  # long lines were read again since the rows were checked
         _filter_read_blocked_search_results(result, call.refuses)
         for m in getattr(result, "matches", None) or ():
@@ -1684,7 +1746,7 @@ SEARCH_FILES_SCHEMA = {
             "file_glob": {"type": "string", "description": "Content search only: filter files by pattern (e.g. '*.py')."},
             "limit": {"type": "integer", "description": "Maximum number of results.", "default": 50},
             "offset": {"type": "integer", "description": "Skip first N results for pagination.", "default": 0},
-            "order": {"type": "string", "enum": ["discovery", "modified"], "description": "File search only: 'discovery' is fast bounded traversal order; 'modified' is exact global newest-first and may scan the full tree.", "default": "discovery"},
+            "order": {"type": "string", "enum": ["discovery", "modified"], "description": "File search only: 'discovery' is by path, fast and bounded; 'modified' is exact global newest-first and may scan the full tree.", "default": "discovery"},
             "output_mode": {"type": "string", "enum": ["content", "files_only", "count"], "description": "Content search only: 'content' shows matching lines with line numbers, 'files_only' lists file paths, 'count' shows match counts per file.", "default": "content"},
             "context": {"type": "integer", "description": "Content search only: lines of context before and after each match.", "default": 0}
         },

@@ -298,9 +298,9 @@ export const frRedesign: RedesignOverlay = {
       },
       webAccess: {
         notRunningDetail: 'Démarrez-le pour ouvrir Hermes depuis un autre appareil. Cela redémarre Hermes.',
-        pendingOn: "Enregistré. Hermes servira l'application web une fois inactif et redémarré.",
+        pendingOn: "Enregistré. Hermes servira l'application web une fois que vous aurez choisi « Redémarrer Hermes ».",
         pendingOff:
-          "Désactivé, mais Hermes continue de servir l'application web jusqu'à ce qu'il soit inactif et redémarre.",
+          "Désactivé, mais Hermes continue de servir l'application web tant que vous n'avez pas choisi « Redémarrer Hermes ».",
         unavailableDetail: reason => `Hermes n'a pas pu servir l'application web : ${reason}`,
         restartBusy:
           'Enregistré. Une discussion est en cours, la modification attend donc que Hermes soit inactif. Choisissez « Redémarrer Hermes » une fois la discussion terminée.',

@@ -975,6 +975,48 @@ def admit_start(root, *, book: bool, load1: Optional[float] = None, now: Optiona
         return None
 
 
+# ── the Studio agent pause, set and cleared by load (t_e48a3549) ─────────────────────────────────────────────────────
+# While the pause is on, no new agent starts on the Studio. scripts/studio-agent-pause-watch.py calls this once a minute
+# and writes the pause file. The lines are the start line's own `hold` and `release` (one source: raising the start line
+# raises these too); `pause_set` / `pause_clear` in the same host row override them. Checked here and not in
+# start_line_errors(): a bad override stops the automatic pause, never the start line.
+AGENT_PAUSE_READS = 3            # reads in a row above the set line
+AGENT_PAUSE_CLEAR_AFTER_S = 600  # seconds below the clear line
+
+
+def agent_pause_lines(root, hostname: Optional[str] = None) -> Optional[tuple]:
+    """(set above, clear below) for this machine, or None when it has no start line row. ValueError on a bad row."""
+    import socket
+    row = _start_line(Path(root), hostname or socket.gethostname())
+    if row is None:
+        return None
+    lines = (row.get("pause_set", row["hold"]), row.get("pause_clear", row["release"]))
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0 for v in lines):
+        raise ValueError("agent_start_line: pause_set and pause_clear must be numbers > 0")
+    if lines[1] >= lines[0]:
+        raise ValueError(f"agent_start_line: the pause clears at {lines[1]:g}, which is not below its set line {lines[0]:g}")
+    return lines
+
+
+def read_load5() -> float:
+    """This host's 5-minute load average, for agent_pause_step()."""
+    return os.getloadavg()[1]
+
+
+def agent_pause_step(load5: float, paused: bool, state: Mapping, now: float, lines: tuple) -> tuple:
+    """(action, next state) of one read: action is "set", "clear" or None. ``state`` is the previous call's next state:
+    {"above": reads in a row} or {"below_since": epoch}. ``lines`` is agent_pause_lines(). A load between the lines holds
+    a pause and restarts its wait."""
+    set_above, clear_below = lines
+    if not paused:
+        above = int(state.get("above") or 0) + 1 if load5 > set_above else 0
+        return ("set", {}) if above >= AGENT_PAUSE_READS else (None, {"above": above})
+    if load5 >= clear_below:
+        return None, {}
+    since = float(state.get("below_since") or now)
+    return ("clear", {}) if now - since >= AGENT_PAUSE_CLEAR_AFTER_S else (None, {"below_since": since})
+
+
 _GB = float(1 << 30)
 
 

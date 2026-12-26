@@ -399,7 +399,8 @@ def test_a_pull_request_with_an_unlisted_manifest_fails_and_names_the_line(tmp_p
 
 
 def test_canary_directory_runs_as_one_process_including_unregistered_files(tmp_path):
-    # test_b passes alone and fails after test_a in the same interpreter: only the shared process sees it
+    # test_b passes alone and fails after test_a in the same interpreter: only the shared process sees it, so its
+    # rerun passes and it stays on show as a flake
     repo = _lane_repo(tmp_path, ["tests/test_canary_x.py::test_holds"])
     d = repo / "tests/fork_canaries"
     (d / "test_a.py").write_text("import sys\n\ndef test_a():\n    sys.leaked = 1\n", encoding="utf-8")
@@ -408,7 +409,8 @@ def test_canary_directory_runs_as_one_process_including_unregistered_files(tmp_p
     (d / "test_modskip.py").write_text("import pytest\npytest.importorskip('no_such_module_x')\n", encoding="utf-8")
     result = _run(repo)
     assert "tests/fork_canaries/test_dir.py::test_d" in result.executed
-    assert result.failed_ids == {"tests/fork_canaries/test_b.py::test_b", "tests/fork_canaries/test_modskip.py"}
+    assert result.failed_ids == {"tests/fork_canaries/test_modskip.py"}
+    assert set(result.flakes) == {"tests/fork_canaries/test_b.py::test_b"}
     assert result.not_collected == {"tests/fork_canaries/test_broken.py"}
 
 
@@ -423,7 +425,139 @@ def test_json_record_counts_and_exit_code(tmp_path, capsys):
     got = json.loads(out.read_text(encoding="utf-8"))
     assert got.pop("seconds") >= 0
     assert got == {"sha": _git(repo, "rev-parse", "HEAD"), "group": "all", "passed": 2, "failed": 1,
-                   "skipped_allowed": 1, "failed_allowed": 0, "not_collected": 1, "failed_ids": [f"{f}::test_gone", f"{f}::test_red"]}
+                   "skipped_allowed": 1, "failed_allowed": 0, "not_collected": 1, "failed_ids": [f"{f}::test_gone", f"{f}::test_red"],
+                   "flakes": []}
+
+
+# Every body appends its name to runs.txt: the ledger of what ran, in which process.
+RERUN_SRC = '''
+import os
+import pathlib
+import pytest
+
+def ran(name):
+    path = pathlib.Path("runs.txt")
+    before = path.read_text() if path.exists() else ""
+    path.write_text(before + f"{name} {os.getpid()}\\n")
+    return before.count(name + " ") + 1
+
+def test_holds():
+    ran("holds")
+
+def test_red():
+    ran("red")
+    assert False, "the fork behavior is gone"
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_flaky(n):
+    assert ran(f"flaky{n}") > 1 or n == 2, "first run only"
+
+@pytest.fixture
+def broken_once():
+    assert ran("setup") > 1
+
+def test_setup(broken_once):
+    pass
+
+def test_skipped():
+    ran("skipped")
+    pytest.skip("not here")
+
+def test_skips_when_rerun():
+    if ran("then-skips") > 1:
+        pytest.skip("not twice")
+    assert False
+
+@pytest.mark.xfail(strict=True, raises=AssertionError)
+def test_xfails_when_rerun():
+    if ran("then-xfails") == 1:
+        raise RuntimeError("not the declared failure")
+    assert False
+'''
+
+
+def _rerun(tmp_path, capsys, names: list[str], *argv: str):
+    """main() over the planted file -> (exit code, record, printed lines, name -> pids that ran it)."""
+    f = "tests/test_rerun.py"
+    repo = _lane_repo(tmp_path, [f"{f}::{name}" for name in names])
+    (repo / f).write_text(RERUN_SRC, encoding="utf-8")
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "x")
+    out = tmp_path / "record.json"
+    rc = cli.main(["canary-lane", "--worktree", str(repo), "--python", sys.executable, "--json", str(out), *argv])
+    pids: dict[str, list[str]] = {}
+    for line in (repo / "runs.txt").read_text(encoding="utf-8").splitlines():
+        name, pid = line.split()
+        pids.setdefault(name, []).append(pid)
+    return rc, json.loads(out.read_text(encoding="utf-8")), capsys.readouterr().out.splitlines(), pids
+
+
+def test_red_then_green_is_a_flake_on_show_and_the_group_is_green(tmp_path, capsys):
+    f = "tests/test_rerun.py"
+    rc, got, lines, pids = _rerun(tmp_path, capsys, ["test_holds", "test_flaky", "test_setup"], "--group", "files")
+    assert (rc, got["failed"], got["failed_ids"], lines[-1]) == (0, 0, [], "canary-lane: GREEN")
+    assert [line for line in lines if "FLAKE" in line] == [f"canary-lane: FLAKE {f}::test_flaky[1]",
+                                                           f"canary-lane: FLAKE {f}::test_setup"]
+    assert [(e["id"], e["first"].split(":")[0], e["rerun"]) for e in got["flakes"]] == [
+        (f"{f}::test_flaky[1]", "failed", "passed"), (f"{f}::test_setup", "error in setup", "passed")]
+    assert "first run only" in got["flakes"][0]["first"]
+    # only the red items ran again, once, in one other process
+    assert {name: len(runs) for name, runs in pids.items()} == {"holds": 1, "flaky1": 2, "flaky2": 1, "setup": 2}
+    assert pids["flaky1"] == pids["setup"] and len(set(pids["flaky1"])) == 2
+
+
+def test_red_twice_stays_red_beside_a_flake_and_there_is_no_third_run(tmp_path, capsys):
+    f = "tests/test_rerun.py"
+    rc, got, lines, pids = _rerun(tmp_path, capsys, ["test_red", "test_flaky"], "--group", "files")
+    assert (rc, got["failed_ids"], lines[-1]) == (1, [f"{f}::test_red"], "canary-lane: RED")
+    assert [e["id"] for e in got["flakes"]] == [f"{f}::test_flaky[1]"]
+    assert any(line.startswith(f"RED {f}::test_red: failed: ") for line in lines)
+    assert len(pids["red"]) == 2
+
+
+def test_a_rotten_neighbour_id_does_not_cost_the_red_one_its_rerun(tmp_path, capsys):
+    f = "tests/test_rerun.py"   # one uncollectable id sends the file down the one-process-per-id path
+    rc, got, _, pids = _rerun(tmp_path, capsys, ["test_red", "test_flaky", "test_gone"], "--group", "files")
+    assert (rc, got["failed_ids"]) == (1, [f"{f}::test_gone", f"{f}::test_red"])
+    assert [e["id"] for e in got["flakes"]] == [f"{f}::test_flaky[1]"] and len(pids["red"]) == 2
+
+
+def test_a_skip_is_never_rerun_and_never_a_way_out_of_red(tmp_path, capsys):
+    f = "tests/test_rerun.py"
+    rc, got, _, pids = _rerun(tmp_path, capsys, ["test_skipped", "test_skips_when_rerun"], "--group", "files")
+    assert (rc, got["flakes"]) == (1, [])
+    assert got["failed_ids"] == [f"{f}::test_skipped", f"{f}::test_skips_when_rerun"]
+    assert {name: len(runs) for name, runs in pids.items()} == {"skipped": 1, "then-skips": 2}
+
+
+def test_a_rerun_that_fails_as_a_strict_xfail_is_no_pass(tmp_path, capsys):
+    f = "tests/test_rerun.py"
+    rc, got, _, pids = _rerun(tmp_path, capsys, ["test_xfails_when_rerun"], "--group", "files")
+    assert (rc, got["failed_ids"], got["flakes"]) == (1, [f"{f}::test_xfails_when_rerun"], [])
+    assert len(pids["then-xfails"]) == 2
+
+
+@pytest.mark.parametrize("run,code", [(1, 3), (2, 1), (2, 3)])
+def test_a_session_that_does_not_end_well_makes_no_flake(tmp_path, run, code):
+    # run 1: the red item's own process broke off (exit 3), so it gets no rerun; run 2: the item passes, its session not
+    f = "tests/test_rerun.py"
+    hook = ("import pathlib\n\ndef pytest_sessionfinish(session):\n"
+            f"    if pathlib.Path('runs.txt').read_text().count('flaky1') == {run}:\n"
+            f"        session.exitstatus = {code}\n")
+    repo = _lane_repo(tmp_path, [f"{f}::test_flaky"])
+    (repo / f).write_text(RERUN_SRC, encoding="utf-8")
+    (repo / "tests/conftest.py").write_text(hook, encoding="utf-8")
+    result = canary_lane.run_lane(repo, python=sys.executable, ptb_python=None, group="files", timeout_s=120)
+    assert result.failed_ids == {f"{f}::test_flaky[1]"} and not result.flakes
+
+
+def test_the_deploy_gate_run_of_the_allow_list_has_no_rerun(tmp_path):
+    f = "tests/test_rerun.py"
+    repo = _lane_repo(tmp_path, [f"{f}::test_setup"])
+    (repo / f).write_text(RERUN_SRC, encoding="utf-8")
+    _allow(repo, f"{f}::test_setup | fleet-host | only runs there\n")
+    result = canary_lane.run_platforms(repo, ["fleet-host"], python=sys.executable)
+    assert result.failed_ids == {f"{f}::test_setup"} and not result.flakes
 
 
 def test_renamed_or_deleted_nodeid_is_red_with_repoint_remedy(tmp_path):

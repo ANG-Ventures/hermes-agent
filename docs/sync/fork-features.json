@@ -9361,7 +9361,7 @@
     "proposed_canary": "tests/fork_canaries/test_fork_canary_mem0_dedup_door.py (RED-proven t_aca4c736: 5 of 8 fail with the product change reverted)"
   },
   {
-    "feature": "Desktop's Web Access Start and Stop buttons say that they restart the gateway, and a change a running chat held off says it waits for the gateway to be idle",
+    "feature": "Desktop's Web Access Start and Stop buttons say that they restart the gateway, and a change a running chat held off says it waits until the user chooses Restart gateway",
     "tests": [
       "tests/fork_canaries/test_fork_canary_web_access_restart_label.py"
     ],
@@ -9372,14 +9372,14 @@
       "apps/desktop/src/i18n/zh-hant_settings.ts",
       "apps/desktop/src/i18n/redesign/*.ts"
     ],
-    "why": "Ace 2026-12-25 (Discord 1586158684738818058): the buttons keep restarting the gateway and must say so. Upstream owns the pane and its strings and labels them Start and Stop, so a merge that takes its i18n files drops the word. On a parity merge keep start, stop, notRunningDetail, pendingOn, pendingOff and restartBusy in every locale, classic and redesign, and keep web-access-settings.test.tsx finding the buttons by the catalog's label. Card t_b5cb207a.",
+    "why": "Ace 2026-12-25 (Discord 1586158684738818058): the buttons keep restarting the gateway and must say so. Upstream owns the pane and its strings and labels them Start and Stop, so a merge that takes its i18n files drops the word. On a parity merge keep start, stop, notRunningDetail, pendingOn, pendingOff and restartBusy in every locale, classic and redesign, and keep web-access-settings.test.tsx finding the buttons by the catalog's label. pendingOn and pendingOff name the restartGateway button, because nothing restarts the gateway by itself. Cards t_b5cb207a, t_6bceea32.",
     "lifecycle": "fork-permanent",
     "upstream_ref": null,
     "absorbed_date": null,
     "surfaces": [
       "desktop"
     ],
-    "proposed_canary": "tests/fork_canaries/test_fork_canary_web_access_restart_label.py (RED-proven t_b5cb207a: 36 of 36 fail with the strings reverted)",
+    "proposed_canary": "tests/fork_canaries/test_fork_canary_web_access_restart_label.py (RED-proven t_b5cb207a: 36 of 36 button cases fail with the strings reverted; t_6bceea32: 36 of 36 pending cases)",
     "native_tests": [
       "apps/desktop/src/app/settings/web-access-restart-label.test.tsx"
     ]

@@ -357,7 +357,8 @@ def admit(task_id: str, host_word: str, reason: str, *, kanban_cfg: Optional[dic
         if task.status == "running" or (task.current_run_id is not None and task.claim_lock):
             raise AdmitRefused(f"{task_id}: already running on {_running_host(conn, task, canon)}")
         if task.status != "ready" or task.claim_lock:
-            raise AdmitRefused(f"{task_id}: status is {task.status}, admit takes a ready card only")
+            fix = f"; run first: hermes kanban unblock {task_id}" if task.status in ("blocked", "scheduled") else ""
+            raise AdmitRefused(f"{task_id}: status is {task.status}, admit takes a ready card only{fix}")
         payload = {"source": "cli admit", "actor": _actor(), "host": host, "reason": reason.strip()}
         floor = _floor(measure_local_fn or measure_local, measure_remote_fn, payload)
         try:

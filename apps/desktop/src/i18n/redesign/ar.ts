@@ -184,8 +184,8 @@ export const arRedesign: RedesignOverlay = {
       },
       webAccess: {
         notRunningDetail: 'شغّله لفتح Hermes من جهاز آخر. يؤدي هذا إلى إعادة تشغيل Hermes.',
-        pendingOn: 'تم الحفظ. سيقدّم Hermes تطبيق الويب بعد أن يصبح خاملًا ويُعاد تشغيله.',
-        pendingOff: 'تم الإيقاف، لكن Hermes يواصل تقديم تطبيق الويب حتى يصبح خاملًا ويُعاد تشغيله.',
+        pendingOn: 'تم الحفظ. سيقدّم Hermes تطبيق الويب بعد أن تختار «إعادة تشغيل Hermes».',
+        pendingOff: 'تم الإيقاف، لكن Hermes يواصل تقديم تطبيق الويب حتى تختار «إعادة تشغيل Hermes».',
         unavailableDetail: reason => `تعذّر على Hermes تقديم تطبيق الويب: ${reason}`,
         restartBusy:
           'تم الحفظ. توجد محادثة قيد التشغيل، لذا ينتظر التغيير حتى يصبح Hermes خاملًا. اختر «إعادة تشغيل Hermes» عند انتهاء المحادثة.',

@@ -567,7 +567,7 @@ def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
     With no linear board configured this is the handler alone (``linear_backend_configured`` is the only cost)."""
     if not kb.linear_backend_configured() or (action == "linear-sync" and getattr(args, "dry_run", False)):
         return int(handler(args) or 0)   # a dry run opens no board writable and flushes nothing
-    from hermes_cli.kanban_linear_out import after_verb, verb_marks
+    from hermes_cli.kanban_linear_out import DEFERRED, PENDING, after_verb, verb_marks
     try:   # the board file the verb targets: marked even when unconfigured (an enrolled copy reports repair)
         target = str(kb.kanban_db_path())
     except Exception:
@@ -593,6 +593,8 @@ def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
                               ensure_ascii=False) + "\n"
             receipt = None
     sys.stdout.write(text)
+    if rc and receipt and (receipt["status"], receipt["reason"]) == (PENDING, DEFERRED):
+        receipt = None   # t_329ebc48: a refusal is the verb's last line; it wrote nothing, another writer moved the board
     if receipt:
         left = f"; {receipt['left']} card(s) left for linear-sync" if receipt.get("left") else ""
         print(f"linear: {receipt['status']} ({receipt['reason']}{left})", file=sys.stderr if want_json else sys.stdout)

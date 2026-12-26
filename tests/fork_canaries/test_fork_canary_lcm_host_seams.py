@@ -89,6 +89,16 @@ def test_the_model_can_search_the_conversation_with_lcm_grep(db, monkeypatch):
     assert "heliotrope" in hit["snippet"]
 
 
+def test_lcm_grep_in_a_turn_asks_the_central_copy_when_the_profile_is_on_the_fabric(db, tmp_path, monkeypatch):
+    # RED if the agent stops handing the engine its host, or the engine stops keeping it: the search is local, unsaid.
+    (tmp_path / "hermes-home" / "config.yaml").write_text(
+        "context:\n  engine: lcm\nplacement:\n  sessions: fabric\n", encoding="utf-8")
+    answer = _search_in_a_turn(
+        db, monkeypatch, [{"role": "user", "content": FACT}, {"role": "assistant", "content": "Noted."}],
+        search={"session_scope": "all"})
+    assert len(answer["results"]) == 1 and "fabric.central_copy is not set" in answer["central_copy"]
+
+
 def test_a_discord_message_is_found_by_its_platform_and_chat(db, monkeypatch):
     # RED if agent_init stops calling the engine's on_session_start: rows are stored as source "unknown", no chat.
     chat = "agent:main:discord:group:1"
