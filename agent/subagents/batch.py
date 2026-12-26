@@ -421,7 +421,9 @@ _BACKGROUND_NOTES = {
     ),
     "live_transcripts_hint": (
         "Each subagent streams a human-readable transcript of its operations to the file listed above (append-only, "
-        "one per task). Read or `tail -f` these paths at any time to watch a child work while it runs."
+        "one per task). Read or `tail -f` these paths at any time to watch a child work while it runs. Once a task has "
+        "ended, manifest.json in the same folder gives its status and the file with its full result, also before the "
+        "result is delivered."
     ),
 }
 

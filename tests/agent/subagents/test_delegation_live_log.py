@@ -16,6 +16,8 @@ import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 from agent.subagents import live_log as dll
 from agent.subagents.live_log import (
     LiveTranscriptWriter,
@@ -300,6 +302,63 @@ def test_a_reused_id_keeps_the_id_but_not_the_other_calls_files(tmp_path):
     assert create_live_transcripts([{"goal": "duplicate"}], delegation_id=deleg_id, home=tmp_path) == (
         deleg_id, [None], [])
     assert {p.name: p.read_bytes() for p in directory.iterdir()} == before
+
+
+@pytest.mark.parametrize("handed_over", [True, False], ids=["own process", "re-run after a restart"])
+def test_a_unit_run_by_another_process_settles_the_folder_its_dispatch_made(tmp_path, monkeypatch, handed_over):
+    """A background unit runs in its own process, after its dispatch made the live folder. It must stream into that
+    folder and settle it there: the parent can read the outcome before its own turn ends."""
+    from agent.subagents import routes, spawn
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    deleg_id, _writers, (log,) = create_live_transcripts([{"goal": "review it"}], model_requested="old-id")
+    dispatched = Path(log).read_text(encoding="utf-8")
+
+    def run_child(_index, _goal, child, _parent, **_kw):
+        child.tool_progress_callback("tool.started", "read_file", "src/parser.py", None)
+        return {"task_index": 0, "status": "completed", "exit_reason": "completed", "api_calls": 1,
+                "duration_seconds": 1.0, "summary": f"Finding 1: wrong press.\nFinding 2: {_ENV_KEY}"}
+
+    child = MagicMock(tool_progress_callback=lambda *_a, **_kw: None, _delegate_role="leaf", _subagent_id="sa-0")
+    monkeypatch.setattr(spawn, "_build_child_agent", lambda **_kw: child)
+    monkeypatch.setattr(spawn, "_run_single_child", run_child)
+    creds = dict.fromkeys(("provider", "base_url", "api_key", "api_mode", "command", "args"), None) | {"model": "m"}
+    for owner in (routes, spawn):
+        monkeypatch.setattr(owner, "_resolve_delegation_credentials", lambda *_a, **_kw: creds)
+    parent = MagicMock(_delegate_depth=0, session_id="parent", _interrupt_requested=False, _active_children=[],
+                       _active_children_lock=None)
+    record = {"delegation_id": deleg_id, "live_delegation_id": deleg_id if handed_over else None,
+              "execution": {"fallback_chain": []}}
+    out = json.loads(spawn.delegate_task(tasks=[{"goal": "review it"}], parent_agent=parent, _recovery_spec=record))
+    assert out["results"][0]["status"] == "completed", out
+
+    directory = Path(log).parent
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    (task,) = manifest["tasks"]
+    assert task["status"] == "completed" and manifest["completed"]
+    assert manifest["model_requested"] == "old-id"
+    transcript = Path(log).read_text(encoding="utf-8")
+    assert transcript.startswith(dispatched), "what the dispatch (or an earlier attempt) wrote is kept"
+    assert "-> read_file(src/parser.py)" in transcript and "end status=completed" in transcript
+    result = Path(task["result"])
+    assert result.parent == directory
+    text = result.read_text(encoding="utf-8")
+    assert "status: completed" in text and "Finding 1: wrong press.\nFinding 2: " in text
+    assert _ENV_KEY not in text
+
+
+def test_a_child_still_running_past_its_wait_has_no_result_file(tmp_path):
+    """``timed_out_running`` is not an end: only the child's late completion writes the result."""
+    deleg_id, _writers, (log,) = create_live_transcripts([{"goal": "slow"}], home=tmp_path)
+
+    def task():
+        return json.loads((Path(log).parent / "manifest.json").read_text(encoding="utf-8"))["tasks"][0]
+
+    update_manifest_statuses(deleg_id, [{"task_index": 0, "status": "timed_out_running", "error": "still working"}],
+                             home=tmp_path)
+    assert "result" not in task()
+    update_manifest_statuses(deleg_id, [{"task_index": 0, "status": "completed", "summary": "late answer"}], home=tmp_path)
+    assert "late answer" in Path(task()["result"]).read_text(encoding="utf-8")
 
 
 def test_manifest_records_inherited_child_model(tmp_path):

@@ -106,7 +106,7 @@ class LiveTranscriptWriter:
     failure flips ``_ok`` off and later calls become debug-logged no-ops."""
 
     def __init__(self, delegation_id: str, task_index: int, goal: str,
-                 context: Optional[str] = None, root: Optional[Path] = None):
+                 context: Optional[str] = None, root: Optional[Path] = None, adopt: bool = False):
         self.delegation_id = delegation_id
         self.task_index = task_index
         self._ok = False
@@ -119,6 +119,10 @@ class LiveTranscriptWriter:
             d = (root if root is not None else live_transcript_root()) / delegation_id
             d.mkdir(parents=True, exist_ok=True)
             path = d / f"task-{task_index}.log"
+            if adopt and path.exists():
+                self.path, self._ok = path, True
+                self.event("start", "the unit's own process took over this transcript")
+                return
             path.write_text(
                 "=== Hermes subagent live transcript ===\n"
                 f"delegation: {delegation_id}   task: {task_index}\n"
@@ -249,7 +253,7 @@ def create_live_transcripts(
     task_list: list[dict[str, Any]], context: Optional[str] = None,
     delegation_id: Optional[str] = None, model: Optional[str] = None,
     provider: Optional[str] = None, model_requested: Optional[str] = None,
-    home: Optional[Path] = None,
+    home: Optional[Path] = None, adopt: bool = False,
 ) -> tuple[Optional[str], list[Optional[LiveTranscriptWriter]], list[str]]:
     """One pre-headered writer per task + a manifest.json; prunes stale dirs.
     Returns ``(delegation_id, writers, paths)``; on any top-level failure
@@ -259,6 +263,9 @@ def create_live_transcripts(
     home instead of an ambient resolve that raw thread boundaries can strip
     of its ContextVar override (#91996). Retention pruning runs against the
     same resolved root, so pinned homes clean their own stale dirs.
+
+    ``adopt``: ``delegation_id`` is this unit's own, given to it by the dispatch that made its folder. The unit
+    appends to the logs there and settles that manifest. Without it an existing folder belongs to another call.
     """
     n = len(task_list)
     prune_stale_live_dirs(root=live_transcript_root(home))  # best-effort; never raises
@@ -268,12 +275,12 @@ def create_live_transcripts(
         deleg_id = delegation_id or f"deleg_{uuid.uuid4().hex[:8]}"
         root = live_transcript_root(home)
         try:
-            (root / deleg_id).mkdir(parents=True, exist_ok=False)
+            (root / deleg_id).mkdir(parents=True, exist_ok=adopt and bool(delegation_id))
         except FileExistsError:
             # The ID stays for the admission check; the files stay with the call that created them.
             return deleg_id, [None] * n, []
         made = [LiveTranscriptWriter(deleg_id, i, str(t.get("goal", "")),
-                                     context=t.get("context") or context, root=root)
+                                     context=t.get("context") or context, root=root, adopt=adopt)
                 for i, t in enumerate(task_list)]
         writers: list[Optional[LiveTranscriptWriter]] = [w if w.path is not None else None for w in made]
         paths: list[str] = [str(w.path) for w in made if w.path is not None]
@@ -311,11 +318,22 @@ def _write_manifest(delegation_id: str, task_list: list[dict[str, Any]],
                 "status": "running"} for i, t in enumerate(task_list)]})
 
 
+def _write_result(directory: Path, entry: dict[str, Any]) -> str:
+    """The finished task's answer in full, readable before its completion message is delivered; returns the path."""
+    path = directory / f"task-{entry['task_index']}.result.md"
+    head = [f"{key}: {entry[key]}" for key in ("status", "exit_reason", "schema_valid", "error")
+            if entry.get(key) is not None]
+    text = "\n".join([*head, *results_folder.lines(entry), "", str(entry.get("summary") or "(no summary)")])
+    path.write_text(_redact(text) + "\n", encoding="utf-8")  # same mounted dir as the .log files
+    return str(path)
+
+
 def update_manifest_statuses(delegation_id: Optional[str],
                              results: list[dict[str, Any]],
                              home: Optional[Path] = None, *, completed: bool = True) -> None:
     """Best-effort per-task status update once the batch has aggregated (``completed=False``: tasks settled
-    before the batch ran, e.g. ones their backend refused, while the rest still run)."""
+    before the batch ran, e.g. ones their backend refused, while the rest still run). A task that ended also gets
+    its result file, named by the manifest's ``result``."""
     if not delegation_id:
         return
     with _best_effort("manifest update"):
@@ -326,6 +344,9 @@ def update_manifest_statuses(delegation_id: Optional[str],
             r = by_index.get(task.get("index"))
             if r is not None:
                 task["status"] = r.get("status", task.get("status"))
+                if task["status"] != "timed_out_running":  # that child still works; its late completion settles it
+                    with _best_effort("result write"):  # the status is written with or without it
+                        task["result"] = _write_result(mp.parent, r)
                 if r.get("exit_reason"):
                     task["exit_reason"] = r["exit_reason"]
                 if r.get("model"):

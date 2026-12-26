@@ -4945,9 +4945,9 @@ def _delegate_task_impl(
     live_deleg_id, live_writers, live_paths = live_log.create_live_transcripts(
         task_list, context, model=creds.get("model"), provider=creds.get("provider"),
         model_requested=_model_requested,
-        # A detached child writes the transcripts its dispatch advertised.
-        delegation_id=(_recovery_spec or {}).get("live_delegation_id") or None,
-        home=_live_home,
+        # A unit run from its record (its own process, or a restart's) continues the folder its dispatch advertised.
+        delegation_id=(_recovery_spec or {}).get("live_delegation_id") or (_recovery_spec or {}).get("delegation_id"),
+        home=_live_home, adopt=_recovery_spec is not None,
     )
     if route_refused:  # settled before anything runs: transcripts and manifest show the refusal
         _settle_refused_transcripts(route_refused, live_deleg_id, live_writers, _live_home)
@@ -5795,12 +5795,7 @@ def _delegate_task_impl(
                 )
             if live_paths and _show_paths:
                 payload["live_transcripts"] = list(live_paths)
-                payload["live_transcripts_hint"] = (
-                    "Each subagent streams a human-readable transcript of its "
-                    "operations to the file listed above (append-only, one per "
-                    "task). Read or `tail -f` these paths at any time to watch "
-                    "a child work while it runs."
-                )
+                payload["live_transcripts_hint"] = _batch_mod._BACKGROUND_NOTES["live_transcripts_hint"]
             return json.dumps(payload, ensure_ascii=False)
 
         return _reject_admission(dispatch.get("reason") or "admission_unavailable", dispatch)
