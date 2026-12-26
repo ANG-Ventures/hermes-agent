@@ -11,7 +11,8 @@ import sys
 import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_linear_comment_index as ci
-from hermes_cli import kanban_linear_out as lo, kanban_linear_part_wire as pw, kanban_linear_parts as pt
+from hermes_cli import kanban_linear_mask as km, kanban_linear_out as lo, kanban_linear_part_wire as pw
+from hermes_cli import kanban_linear_parts as pt
 from hermes_cli import kanban_linear_transport as lt, linear_client as lc
 from tests.hermes_cli import linear_fake as lf
 from tests.hermes_cli.test_kanban_linear_comment_attribution import ATTR
@@ -23,6 +24,8 @@ from tests.hermes_cli.test_kanban_linear_w5 import cli
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
 PARTS = "        comment_parts: true\n"
+MASKS = "        withheld_texts: true\n        masked_texts: true\n"
+DRIFT = "        drift_check: true\n"
 CAP = 5
 
 
@@ -592,6 +595,94 @@ def test_an_excluded_card_gets_no_pointer(tmp_path, monkeypatch, all_assignees_s
     step = cli("linear-sync")
     assert "excluded=1" in step["stdout"], step
     assert not _pointers(fake) and "PartPointer" not in [op for op, _ in fake.requests[start:]]
+
+
+def test_a_masked_comment_on_a_part_is_confirmed_and_comes_back(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    fake = _board(tmp_path, monkeypatch, [8], extra=ATTR + CHECKPOINT + PARTS + MASKS)
+    value = "Zq8vTn3kLw5xRb7p"
+    ((last,),) = _sql("SELECT max(id) FROM task_comments WHERE task_id = ?", HOT)
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE task_comments SET body = ? WHERE id = ?", (f"moved\nDB_PASSWORD={value} was old\nok", last))
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "masked=1" in step["stdout"] and "checkpoint: confirmed" in step["stdout"], step
+    masked = f"moved\n{km.MARK.format(1, 1)}\nok"
+    assert [c["body"] for c in _ours(fake, _parts(fake)[2])][-1] == masked and value not in fake.sent_text()
+    with contextlib.closing(kb.connect()) as conn:
+        assert pt.part_of(conn, str(last)) == 2 and lo.card_state(conn, HOT) == lo.CONFIRMED
+    before = set(fake.comments)
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"] and set(fake.comments) == before, step
+    rebuilt, (view,), _ = _cold(tmp_path, monkeypatch, HOT)
+    want = {k: (masked if k == last else body, *rest) for k, (body, *rest) in _local().items()}
+    assert "matched-to-checkpoint" in rebuilt["stdout"] and _shown(view) == want, rebuilt
+
+
+# --- the drift check ----------------------------------------------------------------------------------------------
+def _drift_board(tmp_path, monkeypatch, n):
+    fake = _board(tmp_path, monkeypatch, [n], extra=ATTR + CHECKPOINT + PARTS + DRIFT)
+    assert _quiet() and _quiet()
+    return fake
+
+
+def _run():
+    lt._MEMO.clear()   # each run is a process of its own
+    return cli("linear-sync")
+
+
+def _quiet():
+    step = _run()
+    assert step["exit"] == 0 and "drift:" not in step["stdout"] and "checkpoint: confirmed" in step["stdout"], step
+    return True
+
+
+def test_a_comment_deleted_on_a_part_is_sent_there_again(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    fake = _drift_board(tmp_path, monkeypatch, 8)
+    before = set(fake.comments)
+    del fake.comments[_ours(fake, _parts(fake)[2])[0]["id"]]
+    step = _run()
+    assert step["exit"] == 3 and f"pending {HOT}: linear_comment_deleted" in step["stdout"], step
+    assert "checkpoint: confirmed" in step["stdout"] and set(fake.comments) == before
+    _complete(fake, {1: 5, 2: 3})
+    assert _quiet()
+
+
+def test_the_drift_check_finds_a_deleted_part_by_its_comments(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    fake = _drift_board(tmp_path, monkeypatch, 8)
+    _delete(fake, _parts(fake)[2])
+    for _ in range(2):   # named in every run until the operator acts, and never made again empty
+        step = _run()
+        assert step["exit"] == 3 and f"comment_part_missing:{HOT}/part-2" in step["stdout"], step
+        assert "checkpoint: confirmed" not in step["stdout"] and set(_parts(fake)) == {1}
+    names = [arg for key, _ in sorted(_local().items())[5:] for arg in ("--name", f"comment:{key}")]
+    assert cli("linear-unenrol", *names)["exit"] == 0
+    assert _quiet()
+    _complete(fake, {1: 5, 2: 3})
+
+
+def test_a_deleted_card_issue_is_made_again_and_keeps_its_parts(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    fake = _drift_board(tmp_path, monkeypatch, 8)
+    before = set(fake.issues), {c["id"] for c in _ours(fake, _parts(fake)[2])}
+    _delete(fake, _parts(fake)[1])
+    step = _run()
+    assert step["exit"] == 3 and f"pending {HOT}: linear_issue_deleted" in step["stdout"], step
+    assert (set(fake.issues), {c["id"] for c in _ours(fake, _parts(fake)[2])}) == before
+    _complete(fake, {1: 5, 2: 3})
+    assert not _pointers(fake)   # the limit: the new issue's sub-issue list is the only way to part 2
+    assert _quiet()
+
+
+@pytest.mark.parametrize("trash", [False, True])
+def test_a_part_archived_with_its_comments_is_no_finding(tmp_path, monkeypatch, all_assignees_spawnable, small, trash):
+    """Linear archives done issues by itself; whether it marks their comments too is not known."""
+    fake = _drift_board(tmp_path, monkeypatch, 8)
+    part = _parts(fake)[2]
+    assert fake._IssueArchive({"id": part["id"], "trash": trash})[1] is None
+    for comment in _ours(fake, part):
+        fake.comments[comment["id"]]["archivedAt"] = "2026-01-01T00:00:00Z"
+    writes = len(fake.comments)
+    assert _quiet() and _quiet() and len(fake.comments) == writes
+    rebuilt, (view,), _ = _cold(tmp_path, monkeypatch, HOT)
+    assert "matched-to-checkpoint" in rebuilt["stdout"] and _shown(view) == _local(), rebuilt
 
 
 # --- the board's own rows -----------------------------------------------------------------------------------------

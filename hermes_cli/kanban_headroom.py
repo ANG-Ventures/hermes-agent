@@ -533,6 +533,7 @@ def unified_filter(plan, names, job: Optional[placement.Job]) -> Tuple[List[str]
     probe row need not carry, so ``legacy`` keeps today's scorer unchanged.
     A pre-check only: a take is admitted by the same verdict UNDER the ledger lock (book_pin(check=True) for a pin,
     confirm_class() after the old rule books), never on this read (Prism c8d0343d7fb6)."""
+    plan.class_ask = (tuple(names), {})
     if not unified_active(plan):
         return list(names), {}
     now = plan.signal.clock()
@@ -544,6 +545,7 @@ def unified_filter(plan, names, job: Optional[placement.Job]) -> Tuple[List[str]
             keep.append(n)
         else:
             refused[n] = why
+    plan.class_ask = (tuple(names), refused)
     return keep, refused
 
 

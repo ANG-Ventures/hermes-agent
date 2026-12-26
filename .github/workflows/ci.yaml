@@ -189,8 +189,12 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    # Unblock all lanes without waiting for a self-hosted test slot.
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
+    # Ask for the less busy hosted label on same-repo PRs (t_1dd50111).
+    # This shares the plan's concurrency cap; CI_DETECT_LEGACY=1 restores latest.
+    runs-on: >-
+      ${{ (github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER)
+          || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_DETECT_LEGACY != '1' && 'ubuntu-24.04')
+          || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
       python: ${{ steps.gate-lanes.outputs.python }}

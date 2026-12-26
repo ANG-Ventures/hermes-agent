@@ -46,7 +46,9 @@ def withheld_texts_note(texts) -> str:
 def secret_texts_note(decisions: dict) -> str:
     """t_a8b33652: this run's decisions; a refused card counts its first refused text."""
     states = list(decisions.values())
-    return f"secret texts: released={states.count('released')} refused={states.count('refused')}\n" if states else ""
+    masked = f" masked={states.count('masked')}" if "masked" in states else ""
+    return (f"secret texts: released={states.count('released')} refused={states.count('refused')}{masked}\n"
+            if states else "")
 
 
 def not_recovered(as_of, past: dict, texts) -> str:

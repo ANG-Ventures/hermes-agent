@@ -145,7 +145,7 @@ class FakeAllocd:
             if req.get("unified") is True:
                 out["unified"] = True
             return 200, out
-        return 409, {"refused": True, "reason": d.reason}
+        return 409, {"refused": True, "reason": d.reason, "hosts": d.as_row()["hosts"]}
 
     def authorize(self, req):
         """allocd's door authorize with an existing capacity lease: the SAME row is retagged to the pair identity

@@ -175,6 +175,39 @@ def linear_included_cards(conn: sqlite3.Connection) -> set[str]:
     return {r[0] for r in conn.execute("SELECT id FROM tasks" + out)}
 
 
+LINEAR_PANEL_TABLE = "kanban_linear_out_panel"   # t_3fe03113: created by the first live panel (kanban_linear_panel)
+
+
+def linear_panels_written(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                        (LINEAR_PANEL_TABLE,)).fetchone() is not None
+
+
+def linear_panel_cards(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """The cards Linear is confirmed to hold: id, status, assignee, current run and remote id, by id."""
+    return conn.execute("SELECT t.id, t.status, t.assignee, t.current_run_id, s.remote_id FROM tasks t"
+                        " JOIN kanban_linear_out_sent s ON s.kind = 'card' AND s.key = t.id"
+                        " JOIN kanban_linear_out_confirmed c ON c.kind = 'card' AND c.key = t.id ORDER BY t.id").fetchall()
+
+
+def linear_panel_run(conn: sqlite3.Connection, card: str, open_run: Optional[int],
+                     nobody: tuple[str, str, str]) -> Optional[sqlite3.Row]:
+    """Who holds ``card`` (its ``open_run``), else who had it last: profile, host, and when that run started or ended.
+    ``nobody``: the ``no_worker_class`` values of a run that never had a worker."""
+    if open_run is not None:
+        return conn.execute("SELECT profile, host, started_at AS at FROM task_runs WHERE id = ?", (open_run,)).fetchone()
+    return conn.execute("SELECT profile, host, ended_at AS at FROM task_runs WHERE task_id = ? AND ended_at IS NOT NULL"
+                        " AND COALESCE(no_worker_class, '') NOT IN (?, ?, ?) ORDER BY id DESC LIMIT 1",
+                        (card, *nobody)).fetchone()
+
+
+def linear_panel_block(conn: sqlite3.Connection, card: str) -> Optional[sqlite3.Row]:
+    """The newest event (kind, payload) that blocked ``card``, lifted its block or gave up on its worker."""
+    return conn.execute("SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN ('blocked',"
+                        " 'block_loop_detected', 'unblocked', 'triage_resolved', 'gave_up') ORDER BY id DESC LIMIT 1",
+                        (card,)).fetchone()
+
+
 def refresh_linear_exclusions(conn: sqlite3.Connection) -> None:
     """Drop from the excluded table every card that is active again or a required parent, at any distance, of an
     included card (a reopen, a new prerequisite). Inside the caller's write transaction."""
@@ -182,12 +215,35 @@ def refresh_linear_exclusions(conn: sqlite3.Connection) -> None:
         conn.execute(f"DELETE FROM kanban_linear_out_excluded WHERE card NOT IN ({LINEAR_EXCLUDED_SELECT})")
 
 
-def seed_linear_exclusions(conn: sqlite3.Connection) -> None:
+def seed_linear_exclusions(conn: sqlite3.Connection, *, keep_sent: bool = False) -> None:
     """A fresh enrollment's disposition: every card starts excluded, then the active ones and, recursively, their
-    required parents are taken back in. Inside the caller's write transaction."""
+    required parents are taken back in. ``keep_sent`` (t_3d8f660f): a card an earlier enrollment gave a Linear id counts
+    as active, closed or not. Inside the caller's write transaction."""
     conn.execute("DELETE FROM kanban_linear_out_excluded")
-    conn.execute("INSERT INTO kanban_linear_out_excluded (card) SELECT id FROM tasks")
+    sent = " WHERE id NOT IN (SELECT key FROM kanban_linear_out_sent WHERE kind = 'card')"
+    conn.execute("INSERT INTO kanban_linear_out_excluded (card) SELECT id FROM tasks" + (sent if keep_sent else ""))
     refresh_linear_exclusions(conn)
+
+
+def linear_left_behind(conn: sqlite3.Connection) -> dict[str, str]:
+    """t_3d8f660f: ``{card: its status, or "deleted"}`` of the cards an earlier enrollment put in Linear that are out of
+    this one's scope: their issues stay as they are."""
+    return {card: status or "deleted" for card, status in conn.execute(
+        "SELECT s.key, t.status FROM kanban_linear_out_sent s LEFT JOIN tasks t ON t.id = s.key WHERE s.kind = 'card' "
+        f"AND (t.id IS NULL OR s.key IN ({LINEAR_EXCLUDED_SELECT})) ORDER BY s.key")}
+
+
+def linear_requeue_removed_links(conn: sqlite3.Connection, stamps: dict[str, str]) -> None:
+    """t_3d8f660f: a fresh enrollment's snapshot has the links there are. One that Linear holds (``stamps``:
+    ``{key: "active:<kind>"}``) and that was removed since goes out as a removal of its kind."""
+    for key, stamp in stamps.items():
+        mode, _, kind = stamp.partition(":")
+        parent, _, child = key.partition(">")
+        if mode == "active" and kind in kb.VALID_LINK_KINDS:
+            conn.execute(
+                "INSERT OR IGNORE INTO kanban_capture_dirty (kind, key, generation, removed_kind) SELECT 'link', ?, revision, "
+                "? FROM kanban_capture_meta WHERE EXISTS (SELECT 1 FROM tasks WHERE id = ?) AND NOT EXISTS (SELECT 1 FROM "
+                "task_links WHERE parent_id = ? AND child_id = ?)", (key, kind, child, parent, child))
 
 
 def linear_disposition(conn: sqlite3.Connection) -> tuple[int, dict[str, int], dict[str, int], dict[str, int]]:
@@ -266,6 +322,12 @@ def linear_crossing_links(conn: sqlite3.Connection) -> list[tuple]:
     ends = [f"({end} IN (SELECT card FROM out))" for end in ("parent_id", "child_id")]
     return [tuple(r) for r in conn.execute(f"WITH out(card) AS MATERIALIZED ({LINEAR_EXCLUDED_SELECT}) SELECT parent_id, "
                                            f"child_id, kind FROM task_links WHERE {ends[0]} != {ends[1]}")]
+
+
+def linear_history_cards(conn: sqlite3.Connection, cards: Iterable[str]) -> dict[str, tuple]:
+    """``{card: (title, status, completed_at, created_at, result)}`` of those of ``cards`` that are stored."""
+    return {card: tuple(row) for card in cards for row in conn.execute(
+        "SELECT title, status, completed_at, created_at, result FROM tasks WHERE id = ?", (card,))}
 
 
 def linear_purged_parent_removal(conn: sqlite3.Connection, parent: str, child: str) -> bool:

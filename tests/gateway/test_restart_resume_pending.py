@@ -1682,9 +1682,9 @@ async def test_restart_home_channel_notification_not_deduped_across_threads():
 
     await runner._notify_active_sessions_of_shutdown()
 
-    assert len(adapter.sent) == 2
-    assert adapter.sent_calls[0][2] == {"thread_id": "topic-7", "_interim_send": True}
-    assert adapter.sent_calls[1][2] == {"_interim_send": True}
+    assert len(adapter.sent) == 2  # sent at once, so in either order
+    assert sorted((meta for _chat, _text, meta in adapter.sent_calls), key=len) == [
+        {"_interim_send": True}, {"thread_id": "topic-7", "_interim_send": True}]
 
 
 # ---------------------------------------------------------------------------

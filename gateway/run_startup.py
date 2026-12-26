@@ -1256,12 +1256,12 @@ class GatewayStartupMixin:
         # SIGUSR2 stack dump to file for service managers that drop stderr; POSIX-only.
         # chain=False: SIGUSR2's default disposition is "terminate", so chaining to it
         # dumps the stacks and then kills the gateway the operator was trying to inspect.
+        # all_threads=False: an all-threads dump reads frames that running threads free, and can segfault the
+        # gateway (python/cpython#116008). The thread that takes the signal is normally the loop's, and is stopped.
         _sigusr2 = getattr(signal, "SIGUSR2", None)
         if _sigusr2 is not None and hasattr(faulthandler, "register"):
             with _log_suppressed(logging.DEBUG, "Could not set up faulthandler file logging", exc_info=True):
-                faulthandler.register(
-                    _sigusr2, file=self._open_faulthandler_log(), all_threads=True, chain=False,
-                )
+                faulthandler.register(_sigusr2, file=self._open_faulthandler_log(), all_threads=False, chain=False)
 
     async def _start_log_startup_environment(self) -> None:
         """Bind the gateway loop, disarm the startup watchdog, and log the startup environment."""

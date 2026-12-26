@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo, kanban_linear_parts as pt
+from hermes_cli import kanban_linear_secret_release as sr
 
 
 class AttributionUpgrade:
@@ -37,15 +38,15 @@ class AttributionUpgrade:
         from hermes_cli import kanban_linear_transport as lt
         rev = lo.Revision("comment", key, 0, "", lo._payload("comment", key, local))
         texts = {"comment": local.get("body"), "author": local.get("author")}
-        held = lo._secret_remembered(self.conn, rev, texts)
+        held = sr._secret_remembered(self.conn, rev, texts)
         if held:
             return held.rpartition(": ")[2]
         try:
             released = self._released("comment", key)
-            lt._project("comment", local.get("body"), self.real_text, released=released)
+            self._comment_body(key, local.get("body"))
             lt.attribution(local.get("author"), local.get("created_at"), released)
         except lt.TransportRefused as exc:
-            lo._secret_remember(self.conn, rev, texts, f"comment {key}: {exc.code}")
+            sr._secret_remember(self.conn, rev, texts, f"comment {key}: {exc.code}")
             return exc.code
         return ""
 
@@ -65,7 +66,7 @@ class AttributionUpgrade:
                 refused[key] = code
                 continue
             released = self._released("comment", key)
-            want[key] = (lt.linear_id(rid), lt._project("comment", local["body"], self.real_text, released=released),
+            want[key] = (lt.linear_id(rid), self._comment_body(key, local["body"]),
                          lt.attribution(local["author"], local["created_at"], released))
         return want
 
