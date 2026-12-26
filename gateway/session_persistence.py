@@ -44,6 +44,8 @@ _SESSIONS_JSON_README = (
     "file with `gateway.write_sessions_json: false` in config.yaml."
 )
 
+_PRIMARY_MIRROR_WAIT_S = 5.0  # a save without state.db, for the mirror write in progress
+
 
 def authority_persistence(authority):
     """*authority*'s storage interface handle, the one it was built with."""
@@ -1136,32 +1138,46 @@ class SessionPersistenceMixin(SessionStoreHost):
 
         An inline write replaces a queued snapshot that is not newer: left in
         the queue, it would land afterwards and put the older index back.
+
+        The caller holds ``save_lock``, which every state.db routing write of
+        every chat needs.  So a save state.db has taken never waits here for a
+        mirror write in progress: it queues behind it.  Only a primary write
+        waits, for ``_PRIMARY_MIRROR_WAIT_S`` at most, and then fails.
         """
+        write_lock = self._state.mirror_write_lock
         if must_be_synchronous or not self._loop_is_running():
-            with self._state.mirror_write_lock:
-                queued = getattr(self, "_sessions_json_pending", None)
-                if queued is not None and queued[1] > generation:
-                    queued = None
-                if queued is not None:
-                    retired_keys = frozenset(retired_keys) | queued[3]
-                self._save_sessions_json(
-                    data, **({"retired_keys": tuple(retired_keys)} if retired_keys else {})
-                )
-                if queued is not None:
-                    with self._sessions_json_cv:
-                        if self._sessions_json_pending is queued:
-                            self._sessions_json_pending = None
-                            self._sessions_json_written_seq = max(self._sessions_json_written_seq, queued[0])
-                            self._sessions_json_cv.notify_all()
-            return
+            if write_lock.acquire(timeout=_PRIMARY_MIRROR_WAIT_S if must_be_synchronous else 0):
+                try:
+                    queued = getattr(self, "_sessions_json_pending", None)
+                    if queued is not None and queued[1] > generation:
+                        queued = None
+                    if queued is not None:
+                        retired_keys = frozenset(retired_keys) | queued[3]
+                    self._save_sessions_json(
+                        data, **({"retired_keys": tuple(retired_keys)} if retired_keys else {})
+                    )
+                    if queued is not None:
+                        with self._sessions_json_cv:
+                            if self._sessions_json_pending is queued:
+                                self._sessions_json_pending = None
+                                self._sessions_json_written_seq = max(self._sessions_json_written_seq, queued[0])
+                                self._sessions_json_cv.notify_all()
+                finally:
+                    write_lock.release()
+                return
+            if must_be_synchronous:
+                raise OSError("sessions.json: an earlier write has not finished")
         self._queue_sessions_json_save(data, generation, retired_keys=retired_keys)
 
     def _save_sessions_json(self, data: dict[str, Any], *, retired_keys=()) -> None:
         """Write the legacy sessions.json mirror of the routing index (atomic + fsync), guarded
-        by a cross-process lock and the routing-identity uniqueness check before replace."""
+        by a cross-process lock and the routing-identity uniqueness check before replace. *retired_keys*
+        stay excused until a write lands: after a failed one the file still names them."""
         from gateway.status import _try_acquire_file_lock, _release_file_lock
         from gateway.routing_identity import assert_unique_routing_entries
 
+        owed = self._state.mirror_retirements
+        owed.update(retired_keys)
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         with (self.sessions_dir / ".sessions.lock").open("a+b") as lock:
             if not _try_acquire_file_lock(lock):
@@ -1169,8 +1185,9 @@ class SessionPersistenceMixin(SessionStoreHost):
             try:
                 path = self.sessions_dir / "sessions.json"
                 existing = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
-                assert_unique_routing_entries(data, existing, retired_keys=retired_keys)
+                assert_unique_routing_entries(data, existing, retired_keys=owed)
                 atomic_json_write(path, {"_README": _SESSIONS_JSON_README, **data}, mode=0o600)
+                owed.clear()
             finally:
                 _release_file_lock(lock)
 

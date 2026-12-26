@@ -43,6 +43,7 @@ class RoutingIndexState:
     # Held around each sessions.json index write, inline or by the writer thread, and taken before that thread pops
     # its queued snapshot: an inline write finds an older one on disk or still queued, never in between.
     mirror_write_lock: threading.Lock = field(default_factory=threading.Lock)
+    mirror_retirements: set[str] = field(default_factory=set)  # alias keys no landed mirror write dropped yet; same lock
     entry_write_stripes: tuple[threading.Lock, ...] = field(
         default_factory=lambda: tuple(threading.Lock() for _ in range(32)))
     entries: dict[str, SessionEntry] = field(default_factory=dict)
