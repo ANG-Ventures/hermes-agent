@@ -6385,12 +6385,15 @@ def _insert_task_row(conn, fields):
     """
     if not conn.in_transaction:
         raise RuntimeError('task insert requires write transaction')
+    from hermes_cli import kanban_started_by as _ksb
+    fields, stated_origin = _ksb.split(fields)
     columns = tuple(fields)
     allowed = {r[1] for r in conn.execute('PRAGMA table_info(tasks)')}
     if not columns or not set(columns) <= allowed:
         raise ValueError('unknown task column')
     conn.execute('INSERT INTO tasks (' + ','.join(columns) + ') VALUES (' +
                  ','.join('?' for _ in columns) + ')', tuple(fields.values()))
+    _krs.record_card_origin(conn, fields, stated_origin)
 
 
 def create_task(
@@ -6447,6 +6450,8 @@ def create_task(
     no_worker: bool = False,
     signature: Optional[str] = None,
     signature_reuse: bool = True,
+    started_by: Optional[str] = None,
+    owner_notices: Optional[str] = None,
     _fixed_id: Optional[_FixedTaskId] = None,
     _native_intake_grant: Optional[object] = None,
 ) -> str:
@@ -6656,13 +6661,8 @@ def create_task(
         _scratch = mint_scratch_rewrite(workspace_kind, workspace_path, branch_name, body, project_id=project_id,
                                         workspace_of=workspace_of, continues=continues, board=board)
         if _scratch is not None:
-            # The rewrite may ADD a `Repo:` line from the checkout's push remote: refuse a retired alias here,
-            # since the callers checked the body before this line existed (t_40cfe0c3, Prism aa03bd7bacac).
             from hermes_cli import kanban_retired_repo as _krr
-            _had = {s for s, _ in _krr.hits(body)}
-            if any(s not in _had for s, _ in _krr.hits(_scratch[0])):
-                raise ValueError(f"kanban create: worktree:{workspace_path} pushes to a retired repo; "
-                                 f"{_krr.refusal(_scratch[0])}")
+            _krr.refuse_added(body, _scratch[0], workspace_path)
             body, _notice = _scratch
             workspace_kind, workspace_path, branch_name = "scratch", None, None
             print(_notice, file=sys.stderr)
@@ -6730,7 +6730,6 @@ def create_task(
     if _inherited_line:
         body = (body or '') + '\n' + _inherited_line
 
-
     # Inherit the board's scoped project when the caller didn't name one, so a
     # project-scoped board anchors every new task to that project's repo
     # (deterministic worktree + branch) without each surface repeating it.
@@ -6759,7 +6758,6 @@ def create_task(
     if is_milestone_qa_title(title) and MILESTONE_QA_SKILL not in (skills_list or []):
         skills_list = [*(skills_list or []), MILESTONE_QA_SKILL]
         skills_auto_added.append(MILESTONE_QA_SKILL)
-
 
     pr_owner_forced: Optional[dict] = None
     # Idempotency check — return the existing task instead of creating a
@@ -7111,6 +7109,8 @@ def create_task(
                     'workspace_of': workspace_of,
                     'boomerang_wake': 1 if boomerang_wake else 0,
                     'signature': signature,
+                    'started_by': started_by,
+                    'owner_notices': owner_notices,
                     'next_eligible_at': int(until) if until is not None else None,
                 })
                 for pid in parents:

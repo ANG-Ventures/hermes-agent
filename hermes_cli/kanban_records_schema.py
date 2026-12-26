@@ -3,6 +3,7 @@
 One block, one order: D1 (PRs, reviews, holds, rulings), D2 (waits, attributes, actors, landing), D3 (run
 workers, workspaces, owed wakes, board identity). ``kanban_db.SCHEMA_SQL`` ends with :data:`TABLES_SQL`;
 :func:`migrate` adds the columns to boards that already exist. Leaf module: it imports nothing of the store.
+The ``*card_origin`` functions at the end own the ``task_attrs`` rows of :mod:`hermes_cli.kanban_started_by`.
 
 Older processes keep opening these boards after a deploy, so everything here is additive, every added column is
 nullable, and two tables that older code reads or writes by position are NOT widened:
@@ -26,7 +27,10 @@ import secrets
 import sqlite3
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Mapping, Optional
+
+from hermes_cli import kanban_started_by as origin
+from hermes_cli.sqlite_util import write_txn
 
 
 D1_SQL = """
@@ -397,3 +401,65 @@ def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional
     conn.execute("DELETE FROM board_identity")
     ensure_identity(conn, slug)
     conn.execute("UPDATE board_identity SET source_board_id = ?", (source_board_id,))
+
+
+def _set_origin(conn: sqlite3.Connection, task_id: str, name: str, value: str, *, source: str,
+                message: Optional[str] = None, by: Optional[str] = None) -> None:
+    now = int(time.time())
+    conn.execute("UPDATE task_attrs SET removed_at = ? WHERE task_id = ? AND name = ? AND removed_at IS NULL",
+                 (now, task_id, name))
+    conn.execute("INSERT INTO task_attrs (task_id, name, value, strength, source, reason, set_by, set_at) "
+                 "VALUES (?, ?, ?, 'soft', ?, ?, ?, ?)", (task_id, name, value, source, message, by, now))
+
+
+def record_card_origin(conn: sqlite3.Connection, card: Mapping[str, Any],
+                       stated: tuple[Optional[str], Optional[str]]) -> None:
+    """Store what started a new card and what the owner will notice (t_959718ee; caller's transaction). What the minter said wins over what is derived."""
+    said, by = origin.parse(stated[0]), card.get("created_by")
+    if said:
+        cited = origin.owner_message_id(card.get("body")) if said[0].startswith("owner-") else None
+        known = (said[0], said[1] or cited, "flag")
+    else:
+        known = origin.derive(card)
+    if known:
+        _set_origin(conn, card["id"], origin.STARTED_BY, known[0], source=known[2], message=known[1], by=by)
+    line = origin.notice(stated[1])
+    if line:
+        _set_origin(conn, card["id"], origin.OWNER_NOTICES, line, source="flag", by=by)
+
+
+def inherit_card_origin(conn: sqlite3.Connection, root_id: str, child_id: str) -> None:
+    """A decomposition child was started by what started its root. What a minter said about the root wins over what
+    the child's own text suggests; a root whose class was itself derived does not."""
+    root = card_origin(conn, root_id)
+    started = root[origin.STARTED_BY]
+    if started and (root["started_by_source"] == "flag" or not card_origin(conn, child_id)[origin.STARTED_BY]):
+        _set_origin(conn, child_id, origin.STARTED_BY, started, source="inherited", message=root["message_id"])
+
+
+def card_origin(conn: sqlite3.Connection, task_id: str) -> dict[str, Optional[str]]:
+    """``{started_by, message_id, started_by_source, owner_notices}``, None for what is not recorded."""
+    if not _columns(conn, "task_attrs"):  # an older board file
+        return dict.fromkeys((origin.STARTED_BY, "message_id", "started_by_source", origin.OWNER_NOTICES))
+    rows = {name: (value, source, reason) for name, value, source, reason in conn.execute(
+        "SELECT name, value, source, reason FROM task_attrs WHERE task_id = ? AND name IN (?, ?) "
+        "AND removed_at IS NULL ORDER BY id", (task_id, origin.STARTED_BY, origin.OWNER_NOTICES))}
+    value, source, message = rows.get(origin.STARTED_BY, (None, None, None))
+    return {origin.STARTED_BY: value, "message_id": message, "started_by_source": source,
+            origin.OWNER_NOTICES: rows.get(origin.OWNER_NOTICES, (None,))[0]}
+
+
+def edit_card_origin(conn: sqlite3.Connection, task_id: str, started_by: Optional[str], owner_notices: Optional[str],
+                     by: Optional[str]) -> bool:
+    """Set the given facts (:func:`kanban_started_by.check_edit` passed them) on a card. False: unknown id."""
+    said, line = origin.parse(started_by), origin.notice(owner_notices)
+    with write_txn(conn):
+        if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is None:
+            return False
+        if said:
+            had = card_origin(conn, task_id)
+            message = said[1] or (had["message_id"] if had[origin.STARTED_BY] == said[0] else None)
+            _set_origin(conn, task_id, origin.STARTED_BY, said[0], source="flag", message=message, by=by)
+        if line:
+            _set_origin(conn, task_id, origin.OWNER_NOTICES, line, source="flag", by=by)
+    return True

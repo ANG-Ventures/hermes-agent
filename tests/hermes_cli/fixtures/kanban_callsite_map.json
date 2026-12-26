@@ -89,6 +89,8 @@
    "hermes_cli.kanban_pause_hold.clear_card",
    "hermes_cli.kanban_pause_hold.holds",
    "hermes_cli.kanban_pause_hold.record_refusal",
+   "hermes_cli.kanban_records_schema.card_origin",
+   "hermes_cli.kanban_records_schema.edit_card_origin",
    "hermes_cli.kanban_requires_words.record_override",
    "hermes_cli.kanban_resources.kanban_run_resource",
    "hermes_cli.kanban_resources.list_resources",
@@ -358,6 +360,8 @@
   "hermes_cli.kanban_placement_view.task_block": "admin",
   "hermes_cli.kanban_pr_owner.pr_card_map": "admin",
   "hermes_cli.kanban_priority.set_asap": "record",
+  "hermes_cli.kanban_records_schema.card_origin": "local_only",
+  "hermes_cli.kanban_records_schema.edit_card_origin": "local_only",
   "hermes_cli.kanban_requires_inherit.not_inherited_note": "local_policy",
   "hermes_cli.kanban_requires_words.record_override": "local_only",
   "hermes_cli.kanban_resources.kanban_run_resource": "local_only",
@@ -785,6 +789,12 @@
      "mode": "positional"
     },
     {
+     "callee": "hermes_cli.kanban_records_schema.card_origin",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
      "callee": "hermes_cli.kanban_requires_words.record_override",
      "count": 1,
      "kind": "handle",
@@ -953,6 +963,18 @@
     },
     {
      "callee": "hermes_cli.kanban_db_notify.rehome_card",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_records_schema.card_origin",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_records_schema.edit_card_origin",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -1846,6 +1868,12 @@
      "mode": "positional"
     },
     {
+     "callee": "hermes_cli.kanban_records_schema.card_origin",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
      "callee": "hermes_cli.kanban_db_connect.connect_closing",
      "count": 1,
      "kind": "open"
@@ -2703,6 +2731,12 @@
     },
     {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_records_schema.card_origin",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
