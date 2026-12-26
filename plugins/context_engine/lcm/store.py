@@ -8,7 +8,6 @@ rows may be rewritten to compact GC tombstones while preserving the original
 row identity (`store_id`) for DAG/source lookup.
 """
 
-
 import functools
 import json
 import logging
@@ -31,6 +30,7 @@ from .db_bootstrap import (
     run_versioned_migrations,
 )
 from .config import LCMConfig
+from .host_uid_columns import ensure_host_uid_columns, host_uid_values
 from .tail_check import maybe_check_store_tail
 from .ingest_protection import (
     protect_message_for_ingest,
@@ -103,7 +103,6 @@ def _coerce_ts(value: Any) -> float:
     if ts > 0 and ts == ts and ts != float("inf"):
         return ts
     return time.time()
-
 
 
 _MESSAGE_ROLE_BIAS_SQL = "CASE m.role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1 WHEN 'tool' THEN 2 ELSE 1 END"
@@ -459,6 +458,8 @@ class MessageStore:
         self._ensure_source_column()
         self._ensure_conversation_id_column()
         self._ensure_time_contract_columns()
+        assert self._conn is not None
+        ensure_host_uid_columns(self._conn)
         self._conn.commit()
         ensure_lcm_file_permissions(self.db_path)
 
@@ -691,8 +692,8 @@ class MessageStore:
                 """INSERT INTO messages
                    (session_id, source, conversation_id, role, content, search_content, tool_call_id, tool_calls,
                     tool_name, timestamp, token_estimate, pinned, ingested_at,
-                    observed_at, observed_at_source)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    observed_at, observed_at_source, host_uid, host_absorbed_uids)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     session_id,
                     _normalize_source_value(source),
@@ -708,7 +709,7 @@ class MessageStore:
                     0,
                     ingested_at,
                     observed_at,
-                    "host_message_timestamp" if observed_at is not None else None,
+                    "host_message_timestamp" if observed_at is not None else None, *host_uid_values(msg),
                 ),
             )
             self._conn.commit()
@@ -782,8 +783,8 @@ class MessageStore:
                     """INSERT INTO messages
                        (session_id, source, conversation_id, role, content, search_content, tool_call_id, tool_calls,
                         tool_name, timestamp, token_estimate, pinned, ingested_at,
-                        observed_at, observed_at_source)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        observed_at, observed_at_source, host_uid, host_absorbed_uids)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         session_id,
                         _normalize_source_value(source),
@@ -799,7 +800,7 @@ class MessageStore:
                         0,
                         ts,
                         observed_at,
-                        "host_message_timestamp" if observed_at is not None else None,
+                        "host_message_timestamp" if observed_at is not None else None, *host_uid_values(msg),
                     ),
                 )
                 ids.append(cur.lastrowid)
@@ -886,7 +887,6 @@ class MessageStore:
 
     @_open_conn
     def pin(self, store_id: int) -> None:
-
         """Mark a message as pinned (protected from pruning)."""
         with self._write_lock:
             self._conn.execute(
