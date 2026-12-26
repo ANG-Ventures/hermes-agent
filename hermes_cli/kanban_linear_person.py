@@ -24,6 +24,7 @@ from hermes_cli.kanban_linear_unarchive import ISSUE_ID_OPS
 
 MOVED = "newer_write"                     # the card changed on the board while a person's edit was being taken
 DURING_SEND = "person_edit_during_send"   # the next flush merges it
+REFUSED = "linear_comment_put_back_refused"   # the event of :func:`give_up`
 _UNSAID = "unsaid:"                       # + the id of a hold's comment that Linear has not confirmed
 _SHOWN = 6000                             # characters of a board text shown in a hold's comment
 _ACK = {"title": ("title_hash", 0), "body": ("body_hash", 1), "status": ("status", 2), "priority": ("priority", 3)}
@@ -33,7 +34,7 @@ _ACK = {"title": ("title_hash", 0), "body": ("body_hash", 1), "status": ("status
 class CommentChanges:
     """What a read of an issue shows of its known comments."""
     withdrawn: tuple = ()   # Linear ids of people's comments that are gone
-    ours: tuple = ()        # local ids of comments of ours that no longer hold what we sent
+    ours: tuple = ()        # (local id, what Linear holds) of comments of ours that no longer hold what we sent
 
 
 # --- fields -----------------------------------------------------------------------------------------------------------
@@ -75,6 +76,25 @@ def settle_ack(conn: sqlite3.Connection, remote: dict, fields: Any) -> None:
                      (remote["ack_observed"][at], remote["ack_issue"]))
 
 
+def _adopt_first_send(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: dict, body: str) -> bool:
+    """A card that was never confirmed, but its issue is there: our own create wrote what we last sent, so that is the
+    baseline. Linear rewrites Markdown, and without the reply to that create only a ``body`` equal to ours under
+    ``normalize`` is known to be ours. False: any other one, which is held and never taken into the card."""
+    conf, sent = lo._rows(conn, rev.key).get("body", (None, None))
+    known, ours = True, lo._text_values(lo._guarded(rev.payload) or {})["body"]
+    values = {}
+    if conf is None and sent not in (None, lo.text_hash(body)) and not remote.get("ack_issue"):   # a receipt knows better
+        texts = [t for t in (ours, transport.recorded_body(rev)) if lo.text_hash(t) == sent]
+        if texts and lo.normalize(body) == lo.normalize(texts[0]):
+            values = {"body": body}
+        else:
+            known = body == ours
+    with lo._txn(conn):
+        conn.execute("UPDATE kanban_linear_out_text SET hash = sent_hash WHERE card = ? AND hash IS NULL", (rev.key,))
+        lo._set_texts(conn, rev.key, values, "hash")
+    return known
+
+
 def _take(conn: sqlite3.Connection, card: str, seen: dict, values: dict, actor: str) -> bool:
     """Write a person's ``values`` to ``card`` by the verb an import uses, if the card still is as ``seen``. False: it
     changed since. ValueError: a rule of the board refuses the text."""
@@ -106,12 +126,12 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
             or lo._matches(remote, rev.payload):
         return same
     state = rev.payload["state"]
-    with lo._txn(conn):   # never confirmed, but the issue is there: our own create wrote what we last sent
-        conn.execute("UPDATE kanban_linear_out_text SET hash = sent_hash WHERE card = ? AND hash IS NULL", (rev.key,))
+    live = lo._text_values(found, state["body"], remote=True)
+    if not _adopt_first_send(conn, transport, rev, remote, live["body"]):
+        return same
     edits = lo._person_edits(conn, rev, remote)
     if not set(edits) <= set(lo.GUARDED) or lo.origin_in_linear(found["body"], state["body"]):
         return same
-    live = lo._text_values(found, state["body"], remote=True)
     theirs, ours = _guards(live), _guards(lo._text_values(mine))
     person, agent = _sides(conn, rev.key, remote, theirs, ours)
     if not person and not edits:
@@ -161,7 +181,9 @@ def release(conn: sqlite3.Connection, card: str, reason: str, found: dict, local
             stands: str) -> tuple[dict, dict]:
     """``linear-release`` by field: ``(texts of the card, baseline)``. ``person`` takes Linear's text of a held field and
     of one a person changed; what only an agent changed stays. ``agent`` settles the held fields only, so what a person
-    changed besides them is merged by the next flush."""
+    changed besides them is merged by the next flush. A read-back mismatch names no field: all of it is decided."""
+    if reason == "readback_mismatch":
+        return found, baseline
     held = set(reason.split()) & set(lo.GUARDED)
     if stands == "agent":
         return found, {f: v for f, v in baseline.items() if f in held} if held else baseline
@@ -266,13 +288,15 @@ def note_changes(conn: sqlite3.Connection, enr: Any, it: Any, card: str, report:
 
 
 def put_back(conn: sqlite3.Connection, card: str, ours: tuple) -> None:
-    """Our confirmed comments that a person edited are unsent again, so the next flush writes their text back."""
+    """Our confirmed comments that a person edited are unsent again, so the next flush writes their text back. Not over
+    a text Linear refused to let go once (:func:`give_up`)."""
     if not ours or not lo.included(conn, card):
         return
     from hermes_cli import kanban_linear_checkpoint as cp
+    refused = {(e.payload["comment_id"], e.payload["found"]) for e in kb.list_events(conn, card) if e.kind == REFUSED}
     with kb.write_txn(conn):
-        for key in ours:
-            if not conn.execute("SELECT 1 FROM kanban_linear_out_confirmed WHERE kind = 'comment' AND key = ?", (key,)).fetchone() \
+        for key, found in ours:
+            if (int(key), found) in refused or not conn.execute("SELECT 1 FROM kanban_linear_out_confirmed WHERE kind = 'comment' AND key = ?", (key,)).fetchone() \
                     or conn.execute("SELECT 1 FROM kanban_capture_dirty WHERE kind = 'comment' AND key = ?", (key,)).fetchone():
                 continue
             conn.execute("UPDATE kanban_capture_meta SET revision = revision + 1")
@@ -291,6 +315,15 @@ def keep_overwritten(conn: sqlite3.Connection, rev: lo.Revision, found: str) -> 
             kb._append_event(conn, card, "linear_comment_put_back", event)
 
 
+def give_up(conn: sqlite3.Connection, rev: lo.Revision, found: str) -> None:
+    """Linear refused to put our comment ``rev`` back over ``found``: the event says so, and the comment is confirmed
+    as it was, so its card is not pending for good. Its checkpoint receipt stays away: Linear does not hold our text."""
+    with kb.write_txn(conn):
+        kb._append_event(conn, rev.payload["state"]["task_id"], REFUSED, {"comment_id": int(rev.key), "found": found})
+        conn.execute("DELETE FROM kanban_capture_dirty WHERE kind = 'comment' AND key = ? AND generation = ?",
+                     (rev.key, rev.generation))
+
+
 class PersonEdits:
     """Mixed into ``LinearTransport``: the reads and writes the above needs."""
 
@@ -300,6 +333,13 @@ class PersonEdits:
         self.person_edits = on
         self.editors: dict = {}      # a card's remote id -> the person who last changed its issue, from this run's poll
         self._comment_on: dict = {}  # comment id -> the issue a scoped read found it on
+
+    def _sim_CommentUpdate(self: Any, v: dict) -> tuple[dict, str]:
+        node = self._call("Comment", {"id": v["id"]})[0].get("comment")
+        if node is None:
+            return {"commentUpdate": None}, "entity not found: comment"
+        self._sim_comments[v["id"]] = {"id": v["id"], "body": v["input"]["body"], "issue": node["issue"]["id"]}
+        return {"commentUpdate": {"success": True}}, ""
 
     def _pin(self: Any, op: str, variables: dict) -> None:
         """Refuse a mutation outside the team. A comment update names only the comment, so its issue is checked."""
@@ -341,7 +381,7 @@ class PersonEdits:
         for c in listed:
             key, digest = sent.get(c["id"], (None, None))
             if digest and (c.get("user") or {}).get("id") == self.me and digest != _comment_digest(c.get("body") or ""):
-                ours.append(key)
+                ours.append((key, c.get("body") or ""))
         there = {c["id"] for c in listed}
         gone = tuple(cid for cid, (*_, last, _n) in _last_seen(self.conn, card).items()
                      if cid not in there and last != "withdrawn")
@@ -357,7 +397,22 @@ class PersonEdits:
         entry = index.get(key) if isinstance(index, dict) else None
         return isinstance(entry, dict) and (entry.get("id"), entry.get(COMMENT_EXACT_V1)) == (cid, _comment_digest(body))
 
-    def _put_comment_back(self: Any, node: dict, cid: str, iid: str, body: str) -> None:
+    def recorded_body(self: Any, rev: lo.Revision) -> Optional[str]:
+        """The description our record on the issue of card ``rev`` says we sent."""
+        from hermes_cli.kanban_linear_transport import linear_id
+        meta = self._card_record(self._issue(linear_id(rev.remote_id)) or {}, rev.key)
+        return meta["card"]["body"] if meta else None
+
+    def _put_comment_back(self: Any, rev: lo.Revision, cid: str, iid: str, body: str) -> None:
+        """Read once more, not from the batch's pre-read: what is overwritten is what goes into the event."""
+        from hermes_cli.kanban_linear_transport import DOCS, LinearError
+        data, err, _ = self._request("Comment", DOCS["Comment"], {"id": cid})
+        node = data.get("comment")
+        if err or node is None:
+            raise LinearError("Comment: read failed")
         self._verify_comment({**node, "body": body}, cid, iid, body)   # ours, on this card's issue, in the team
+        if node.get("body") == body:
+            return   # the person put it back
+        keep_overwritten(self.conn, rev, node.get("body") or "")
         self._comment_on[cid] = iid
         self._mutate("CommentUpdate", {"id": cid, "input": {"body": body}})

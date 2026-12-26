@@ -845,7 +845,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived, PersonEd
         return failed, alias_error
 
     def _collect_revisions(self, revs: list) -> tuple[dict, list]:
-        failed, owners, self.turned_away = {}, [], set()
+        failed, owners, self.turned_away, self.put_back_refused = {}, [], set(), set()
         for i, rev in enumerate(revs):
             start = len(self._collect)
             owned = self.owned.copy() if self.large else None
@@ -1613,7 +1613,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived, PersonEd
             raise TransportRefused("comment_index_mismatch")  # legacy entries are never upgraded
         node = self._comment(cid)
         if self.person_edits and node is not None and node.get("body") != body and index.get(rev.key) == expected:
-            return self._put_comment_back(node, cid, iid, body)
+            return self._put_comment_back(rev, cid, iid, body)
         if node is not None:
             self._verify_comment(node, cid, iid, body)
         if self._planned_comments is not None:

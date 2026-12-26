@@ -932,7 +932,6 @@ def _decide(conn: sqlite3.Connection, transport: Any, rev: Revision, remote: Opt
     if getattr(transport, "person_edits", False):
         from hermes_cli import kanban_linear_person as person
         if rev.kind == "comment" and remote and "comment_edited" in remote:
-            person.keep_overwritten(conn, rev, remote["comment_edited"])
             return rev, remote, None
         rev, remote, stop = person.merge(conn, transport, rev, remote)
         if stop is not None:
@@ -1005,10 +1004,10 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
         return CONFIRMED, ""
     if rev.kind == "comment" and remote and remote.get("comment_refusal"):
         return PENDING, f"comment {rev.key}: {remote['comment_refusal']}"
-    if merges and not (raised and remote == before):
+    if merges and remote != before:   # equal: a stale read or a person's exact undo, held below, or not sent at all
         from hermes_cli import kanban_linear_person as person
         if person.edited_during_send(rev, remote, _loose(conn, rev)):
-            if not raised and remote != before:   # equal: a stale read, which must not look like a person's undo later
+            if not raised:
                 person.landed(conn, rev)
             return PENDING, person.DURING_SEND
     if remote and remote.get("ack_changes"):
@@ -1574,6 +1573,10 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
                 _landed(conn, transport, rev, i in raised or alias_error)
                 stop(card, PENDING, "read_failed")
                 continue
+            if i in getattr(transport, "put_back_refused", ()) and "comment_edited" in (after[i] or {}):
+                from hermes_cli import kanban_linear_person as person
+                person.give_up(conn, rev, after[i]["comment_edited"])
+                continue
             # a reply naming another alias's error may have applied none of this one (live Linear rolls the whole
             # request back; a serial server stops at the failed alias): an unchanged read-back is an unapplied write
             status, reason = _after_send(conn, rev, before, after[i], i in raised or alias_error, comments,
@@ -1632,13 +1635,13 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             prior is not None and prior != _guard("priority", live["priority"]))
         # H1: the read put the card's current local header on Linear's text; only that comes off for the baseline,
         # and ``person`` keeps it on the local body. A Linear text led by ``origin:`` is never applied.
-        state = cap._state(conn, "card", card) or {}
-        local = state.get("body")
-        origin = origin_in_linear(found["body"], local)
-        if stands == "person" and origin:
-            raise LinearOutRefused(REFUSE_ORIGIN_LINE, f"refused: {card}'s Linear description begins with an "
-                                   "'origin:' line; change that first line in Linear, then release again")
         with _txn(conn):
+            state = cap._state(conn, "card", card) or {}   # in here: an agent's edit until now is in it
+            local = state.get("body")
+            origin = origin_in_linear(found["body"], local)
+            if stands == "person" and origin:
+                raise LinearOutRefused(REFUSE_ORIGIN_LINE, f"refused: {card}'s Linear description begins with an "
+                                       "'origin:' line; change that first line in Linear, then release again")
             if first.get("ack_issue") and not first.get("ack_observed"):
                 raise LinearOutRefused("linear_conflict_unstable", "missing issue state at release")
             baseline = _text_values(live, local, remote=True)

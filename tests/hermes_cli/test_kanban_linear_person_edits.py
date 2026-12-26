@@ -158,6 +158,35 @@ def test_a_person_release_keeps_what_only_the_agent_changed(b):
     assert b.local[:2] == b.issue[:2] == (HUMAN, "alpha step") and b.state == lo.CONFIRMED
 
 
+def test_an_agents_edit_during_a_person_release_stands(b):
+    b.edit("--title", AGENT)
+    b.fake.person_edit(b.iid, title=HUMAN)
+    assert b.sync()["exit"] == 3
+    real = lo._txn
+
+    def raced(conn):
+        b.monkeypatch.setattr(lo, "_txn", real)
+        with contextlib.closing(kb.connect()) as other:
+            head = lo.split_body(kb.get_task(other, b.card).body)[0]
+            kb.edit_task(other, b.card, body=head + "alpha step")
+        return real(conn)
+    texts = lo._guarded
+
+    def armed(payload):                                            # the first thing after Linear's two reads
+        b.monkeypatch.setattr(lo, "_guarded", texts)
+        b.monkeypatch.setattr(lo, "_txn", raced)
+        return texts(payload)
+    release = lo.clear_conflict
+
+    def clear(*a, **kw):
+        b.monkeypatch.setattr(lo, "_guarded", armed)
+        return release(*a, **kw)
+    b.monkeypatch.setattr(lo, "clear_conflict", clear)
+    step = b.run("linear-release", b.card, "--stands", "person")
+    assert step["exit"] == 0 and b.sync()["exit"] == 0, step
+    assert b.local[:2] == b.issue[:2] == (HUMAN, "alpha step") and b.state == lo.CONFIRMED
+
+
 def test_an_edit_between_our_write_and_its_read_back_is_merged_by_the_next_sync(b):
     b.edit("--body", "alpha step")
     real = b.fake._write_batch
@@ -284,6 +313,89 @@ def test_a_person_who_edits_a_new_card_we_never_confirmed_is_not_overwritten(b, 
     assert b.local[:2] == local and b.issue[0] == HUMAN
 
 
+def _bullets(b):
+    """Linear stores ``* one`` as ``- one`` and a bare link as a Markdown one."""
+    def stored(text):
+        return text.replace("* ", "- ").replace("see https://x.test", "see [https://x.test](<https://x.test>)")
+    for name in ("_IssueCreate", "_IssueUpdate"):
+        def rewrite(v, real=getattr(b.fake, name)):
+            text = v["input"].get("description")
+            return real(v if text is None else {**v, "input": {**v["input"], "description": stored(text)}})
+        b.monkeypatch.setattr(b.fake, name, rewrite)
+
+
+def _new_card_unread(b, body):
+    """A card whose first send landed, its reply and its read-back did not."""
+    write, read = b.fake._write_batch, b.fake._ReadBatch
+
+    def lost(v):
+        raise OSError("synthetic outage")
+
+    def then_down(query, v):
+        write(query, v)
+        b.monkeypatch.setattr(b.fake, "_ReadBatch", lost)
+        raise TimeoutError("synthetic lost reply")
+    b.monkeypatch.setattr(b.fake, "_write_batch", then_down)
+    b.card = _id(b.run("create", OLD, "--body", body, "--assignee", "lane-a", "--priority", "75", "--json"))
+    assert b.sync()["exit"] == 3
+    b.monkeypatch.setattr(b.fake, "_write_batch", write)
+    b.monkeypatch.setattr(b.fake, "_ReadBatch", read)
+    with contextlib.closing(kb.connect()) as conn:
+        b.iid = _rid(conn, "card", b.card)
+
+
+@pytest.mark.parametrize("mine,theirs,local", [
+    ((), {}, (OLD, "* one")),
+    ((), {"title": HUMAN}, (HUMAN, "* one")),
+    (("--body", "* two"), {}, (OLD, "* two")),                     # our record on the issue says what was sent
+    (("--body", "* two"), {"title": HUMAN}, (HUMAN, "* two")),
+])
+def test_linears_own_form_of_a_first_send_is_not_a_persons_edit(
+        tmp_path, monkeypatch, all_assignees_spawnable, mine, theirs, local):
+    b = Board(tmp_path, monkeypatch, split=True)                   # a board of synthetic words sends no Markdown
+    _bullets(b)
+    _new_card_unread(b, "* one")
+    assert b.issue[1] == "- one"
+    if theirs:
+        b.fake.person_edit(b.iid, **theirs)
+    if mine:
+        b.edit(*mine)
+    step = b.sync()
+    assert step["exit"] == 0 and b.held == [] and b.said() == [], step
+    assert b.local[:2] == local and b.issue[:2] == (local[0], local[1].replace("* ", "- ")) and b.state == lo.CONFIRMED
+
+
+def test_a_form_we_cannot_tell_from_a_persons_edit_is_held_with_both_texts(tmp_path, monkeypatch, all_assignees_spawnable):
+    b = Board(tmp_path, monkeypatch, split=True)
+    _bullets(b)
+    _new_card_unread(b, "see https://x.test")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit body"] and len(b.said()) == 1
+    assert b.local[1] == "see https://x.test" and b.issue[1].startswith("see [https")
+    assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0 and b.sync()["exit"] == 0
+    assert b.local[1] == "see https://x.test" and b.state == lo.CONFIRMED
+
+
+@pytest.mark.parametrize("read_back", [True, False])
+def test_a_write_linear_answers_with_success_false_is_no_baseline(b, read_back):
+    """Nothing was written, so what a person writes next to the same field collides with the agent's text."""
+    update, read = b.fake._IssueUpdate, b.fake._ReadBatch
+
+    def lost(v):
+        raise OSError("synthetic outage")
+
+    def refused(v):
+        if not read_back:
+            b.monkeypatch.setattr(b.fake, "_ReadBatch", lost)
+        return {"issueUpdate": {"success": False}}, None
+    b.monkeypatch.setattr(b.fake, "_IssueUpdate", refused)
+    b.edit("--title", AGENT)
+    assert b.sync()["exit"] == 3 and b.issue[0] == OLD and b.held == []
+    b.monkeypatch.setattr(b.fake, "_IssueUpdate", update)
+    b.monkeypatch.setattr(b.fake, "_ReadBatch", read)
+    assert b.sync()["exit"] == 0 and b.held == []
+    assert b.local[0] == b.issue[0] == AGENT and b.state == lo.CONFIRMED
+
+
 def test_an_inline_send_that_was_not_read_back_is_a_baseline_too(tmp_path, monkeypatch, all_assignees_spawnable):
     b = Board(tmp_path, monkeypatch, send="inline")
     update, read = b.fake._IssueUpdate, b.fake._Issue
@@ -349,7 +461,30 @@ def test_a_priority_the_person_restores_over_a_split_receipt_is_followed(tmp_pat
     assert b.local == (OLD, LARGE_SOURCE, 70) and b.issue == (OLD, LARGE_SOURCE, 2) and b.state == lo.CONFIRMED
 
 
-def test_a_stale_read_back_is_not_taken_for_a_person_who_undid_our_write(b):
+@pytest.mark.parametrize("stands,title", [("agent", AGENT), ("person", OLD)])
+def test_a_person_who_undoes_our_write_exactly_is_held_not_overwritten(b, stands, title):
+    """Linear reads as it did before our write: a person's undo, or a read that lags. Nobody can tell, so it is held."""
+    b.edit("--title", AGENT)
+    write = b.fake._write_batch
+
+    def then_undo(query, v):
+        b.monkeypatch.setattr(b.fake, "_write_batch", write)
+        reply = write(query, v)
+        assert b.issue[0] == AGENT
+        b.fake.person_edit(b.iid, title=OLD)
+        for a in b.fake.issues[b.iid]["attachments"].values():     # the record reads as before too
+            if "card" in a["metadata"]:
+                a["metadata"]["card"]["title"] = OLD
+        return reply
+    b.monkeypatch.setattr(b.fake, "_write_batch", then_undo)
+    for _ in range(2):
+        assert b.sync()["exit"] == 3 and b.held == ["readback_mismatch"]
+        assert (b.local[0], b.issue[0]) == (AGENT, OLD) and len(b.said()) == 1
+    assert b.run("linear-release", b.card, "--stands", stands)["exit"] == 0 and b.sync()["exit"] == 0
+    assert b.local[0] == b.issue[0] == title and b.held == [] and b.state == lo.CONFIRMED
+
+
+def test_a_stale_read_back_loses_neither_text(b):
     b.edit("--title", AGENT, "--priority", "40")
     before, write, read = b.fake._node(b.fake.issues[b.iid]), b.fake._write_batch, b.fake._Issue
 
@@ -357,10 +492,10 @@ def test_a_stale_read_back_is_not_taken_for_a_person_who_undid_our_write(b):
         b.monkeypatch.setattr(b.fake, "_Issue", lambda v: ({"issue": before}, None))
         return write(query, v)
     b.monkeypatch.setattr(b.fake, "_write_batch", then_stale)
-    for _ in range(2):   # the next sync still reads the old row first
-        assert b.sync()["exit"] == 3 and b.held == [] and b.local == (AGENT, "alpha note", 40)
+    assert b.sync()["exit"] == 3 and b.held == ["readback_mismatch"] and b.local == (AGENT, "alpha note", 40)
     b.monkeypatch.setattr(b.fake, "_write_batch", write)
     b.monkeypatch.setattr(b.fake, "_Issue", read)
+    assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
     assert b.sync()["exit"] == 0 and b.held == []
     assert b.local == (AGENT, "alpha note", 40) and b.issue == (AGENT, "alpha note", 3) and b.state == lo.CONFIRMED
 
@@ -614,19 +749,67 @@ def test_our_comment_edited_by_a_person_is_put_back(b):
     assert b.sync()["exit"] == 0 and len(b.sent("CommentUpdate")) == 1 and b.notes() == []
 
 
-def test_a_put_back_that_fails_is_tried_again(b):
+@pytest.mark.parametrize("how", ["error", "success false"])
+def test_a_put_back_linear_refuses_does_not_hold_the_card(b, how):
+    """The person's text stays in Linear and in an event, the card stays claimable, and the same text is not tried again."""
     cid = _our_comment(b)
     b.fake.person_comment_edit(cid, "their plan")
-    b.fake.fail_alias["CommentUpdate"] = "synthetic failure"
-    step = b.sync()
-    assert step["exit"] == 3 and b.card in step["stdout"] and b.fake.comments[cid]["body"] == "their plan", step
+    b.monkeypatch.setattr(b.fake, "_CommentUpdate", lambda v: (
+        ({"commentUpdate": None}, "synthetic refusal") if how == "error" else ({"commentUpdate": {"success": False}}, None)))
+    for _ in range(3):
+        b.sync()
+        assert b.state == lo.CONFIRMED and b.fake.comments[cid]["body"] == "their plan"
+    assert len(b.sent("CommentUpdate")) == 1
+    assert [e["found"] for e, _ in b.events(person.REFUSED)] == ["their plan"]
+    step = b.run("claim", b.card)
+    assert step["exit"] == 0, step
+
+
+def test_a_put_back_a_rate_limit_stops_is_tried_again(b):
+    cid = _our_comment(b)
+    b.fake.person_comment_edit(cid, "their plan")
+    b.fake.fail_alias["CommentUpdate"] = "Rate limit exceeded"
+    assert b.sync()["exit"] == 3 and b.fake.comments[cid]["body"] == "their plan" and b.events(person.REFUSED) == []
     assert b.sync()["exit"] == 0 and b.fake.comments[cid]["body"] == "alpha comment"
+
+
+def test_a_put_back_overwrites_and_keeps_the_text_of_that_moment(b):
+    """The person writes again after the batch read the comment, just before it is written over."""
+    cid = _our_comment(b)
+    b.fake.person_comment_edit(cid, "their plan A")
+    read = b.fake._ReadBatch
+
+    def then_person(v):
+        reply = read(v)
+        if cid in v["comments"]:
+            b.monkeypatch.setattr(b.fake, "_ReadBatch", read)
+            b.fake.person_comment_edit(cid, "their plan B")
+        return reply
+    b.monkeypatch.setattr(b.fake, "_ReadBatch", then_person)
+    assert b.sync()["exit"] == 0 and b.fake.comments[cid]["body"] == "alpha comment"
+    assert [e["found"] for e, _ in b.events("linear_comment_put_back")] == ["their plan B"]
+
+
+def test_a_comment_the_person_restored_meanwhile_is_not_written(b):
+    cid = _our_comment(b)
+    b.fake.person_comment_edit(cid, "their plan")
+    read = b.fake._ReadBatch
+
+    def then_person(v):
+        reply = read(v)
+        if cid in v["comments"]:
+            b.monkeypatch.setattr(b.fake, "_ReadBatch", read)
+            b.fake.person_comment_edit(cid, "alpha comment")
+        return reply
+    b.monkeypatch.setattr(b.fake, "_ReadBatch", then_person)
+    assert b.sync()["exit"] == 0 and b.state == lo.CONFIRMED
+    assert b.sent("CommentUpdate") == [] and b.events("linear_comment_put_back") == []
 
 
 def test_every_text_a_put_back_overwrites_is_kept(b):
     cid = _our_comment(b)
     b.fake.person_comment_edit(cid, "their plan A")
-    b.fake.fail_alias["CommentUpdate"] = "synthetic failure"
+    b.fake.fail_alias["CommentUpdate"] = "Rate limit exceeded"
     assert b.sync()["exit"] == 3
     assert b.fake.comments[cid]["body"] == "their plan A"
     b.fake.person_comment_edit(cid, "their plan B")
@@ -671,6 +854,15 @@ def test_a_dry_run_sends_and_changes_nothing(b):
     step = b.run("linear-sync", "--dry-run")
     assert step["exit"] == 3 and json.dumps([b.fake.issues, b.fake.comments]) == linear, step
     assert b.rows("SELECT * FROM task_events") == before and b.held == [] and b.local[:2] == (AGENT, "alpha step")
+
+
+def test_a_dry_run_counts_a_put_back_as_the_real_sync_does_it(b):
+    cid = _our_comment(b)
+    b.fake.person_comment_edit(cid, "their plan")
+    step = b.run("linear-sync", "--dry-run")
+    assert step["exit"] == 0 and "would send cards=0 comments=1" in step["stdout"], step
+    assert "(mutating requests=1)" in step["stdout"] and b.fake.comments[cid]["body"] == "their plan"
+    assert b.sync()["exit"] == 0 and len(b.sent("CommentUpdate")) == 1
 
 
 # --- the key ----------------------------------------------------------------------------------------------------------
