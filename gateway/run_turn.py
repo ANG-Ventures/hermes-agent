@@ -26,6 +26,7 @@ from agent.async_utils import consume_detached_task_result
 from gateway import inbound_record, inbox_log, owner_inbox_note
 from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
+from gateway.fabric_turn import run_off_host
 from gateway.goal_chain import droppable_goal_turn, mark_goal_chain, shed_goal_prompt
 from gateway.platform_registry import registered_trait
 from gateway.platforms.base_asks import reply_reached_turn
@@ -2593,12 +2594,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 bound_session_key, expected_session_key,
             )
 
-        if self._get_proxy_url():
-            result = await self._run_agent_via_proxy(
-                message=message, context_prompt=context_prompt, history=history, source=source,
-                session_id=session_id, session_key=session_key, run_generation=run_generation,
-                event_message_id=event_message_id, scheduled_heartbeat=scheduled_heartbeat,
-            )
+        result = await run_off_host(  # the conversation's pinned pool host, else the proxy; None: it runs here
+            self, message=message, context_prompt=context_prompt, history=history, source=source,
+            session_id=session_id, session_key=session_key, run_generation=run_generation,
+            event_message_id=event_message_id, scheduled_heartbeat=scheduled_heartbeat)
+        if result is not None:
             # The remote turn is this admission's executed turn (``TurnRunner.run_sync`` records
             # the local one): without it a finite run would settle as a no-execution refusal.
             from gateway.session_results import execution_result

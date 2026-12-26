@@ -12,8 +12,8 @@ It is its own process, not part of the gateway. Nothing runs it: ``run`` exits a
 ``before_push`` hook. The coordinator's grants reach it through the lease client's file (``granted``).
 """
 from .loop import Source, SyncLoop, granted, sender, single_writer
-from .pull import pull_session, pulled
+from .pull import UnpushedRows, acked, arrive, home_lock, pull_session, pulled
 from .state import StateLocked, SyncState
 
-__all__ = ["Source", "StateLocked", "SyncLoop", "SyncState", "granted", "pull_session", "pulled", "sender",
-           "single_writer"]
+__all__ = ["Source", "StateLocked", "SyncLoop", "SyncState", "UnpushedRows", "acked", "arrive", "granted", "home_lock",
+           "pull_session", "pulled", "sender", "single_writer"]

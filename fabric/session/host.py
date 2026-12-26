@@ -1,0 +1,405 @@
+"""The session process on a pool host: it holds the lease, pulls the conversation and runs the turns.
+
+Started by ``fabric.session.stub`` over the worker-loop transport (one ssh connection, one JSON line per message,
+``hermes_cli.kanban_loop_remote.Link``). The first line is the start: the commit, the profile's derived home and
+its environment, as a worker loop gets them. After it both sides write lines:
+
+* the gateway sends ``{"op": "turn", ...}`` and ``{"op": "end", "session_id"}`` (the session is leaving);
+* this process asks, and the gateway answers each ask: ``hello``, ``hold`` (the grants of the sessions that may
+  work, every ``HOLD_EVERY_S``), ``frame`` (one outbound action with its frame header), ``done`` (a turn's end) and
+  ``released`` (the answer to ``end``).
+
+The fleet's files on a session host are under ``ROOT`` (``~/.hermes-worker/fabric``): ``sync.json`` is the sync
+loop's config, and this process reads its ``host``, ``receiver``, ``keys`` and ``grants`` from it, so both agree. The
+profile's home is ``ROOT/homes/<profile>`` and must be one of ``sync.json``'s ``homes``: a turn whose rows nothing
+copies is refused before it runs.
+
+``python -m fabric.session.host prepare --profile NAME [--root DIR]`` makes that home and its store and has the store
+stamp its writes (``fabric.sync prepare``), so the sync loop can be started with the home in its config before the
+first turn. The process does the same at each start.
+
+The lease (``fabric.lease.LeaseClient``, with the loop's ``grants`` file):
+
+* the serving loop confirms every session this process holds once a second, and ticks the client;
+* a turn shows the holder its session's grant before it runs (the serving loop repeats that every ``HOLD_EVERY_S``): a
+  frame of a session the holder has seen no grant of is refused, so a turn the holder does not take is not run;
+* ``may_work`` is asked before each model call (``pre_api_request``) and each tool call (``pre_tool_call``). A model
+  call that may not work interrupts the agent, which makes no request; a tool call is blocked;
+* ``on_stop`` interrupts the agent: the turn ends;
+* a session the holder link reads as LOST is stopped, and released once its turn has ended.
+
+A turn begins with ``fabric.sync.arrive``: a lease epoch this home has not run the session under pulls the
+conversation from the central copy before any agent is built for it.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import sys
+import threading
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, Optional
+
+from fabric.contracts import wire
+from fabric.lease import LeaseClient, http_post
+from fabric.receiver.service import call
+from fabric.sync import arrive, home_lock
+from fabric.sync.__main__ import _admin
+from gateway.relay.holder_link import HolderLink, framed
+from hermes_cli.kanban_loop_remote import Link, LinkClosed, check_ready
+
+logger = logging.getLogger(__name__)
+
+ROOT = "~/.hermes-worker/fabric"
+HOLD_EVERY_S = 5.0
+COPIED_WAIT_S = 60.0    # how long a leaving session waits for the sync loop to copy its last rows
+
+
+class SessionLink(Link):
+    """The loop's link, read both ways: a line with ``op`` is the gateway's, any other answers this side's ask."""
+
+    def __init__(self, rfd: int, wfd: int, on_message):
+        super().__init__(rfd, wfd)
+        self._on_message = on_message
+
+    def _read(self, on_close) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            for line in self._in:
+                message = json.loads(line)
+                if "op" in message:
+                    self._on_message(message)
+                else:
+                    self._answers.put(message)
+        self.closed = True
+        self._answers.put(None)
+        on_close()
+
+
+class Fence:
+    """``may_work`` at the two places a turn spends: asked by the agent's hooks, answered by the lease."""
+
+    def __init__(self, lease: LeaseClient):
+        self.lease = lease
+        self.agents: dict[str, Any] = {}     # session id -> the agent whose turn runs now
+
+    def allows(self, session_id: str) -> bool:
+        """True for a session that is no fabric turn's (a delegate child, a title call): nothing to fence."""
+        if session_id not in self.agents:
+            return True
+        self.lease.confirm({session_id: time.time_ns() // 1_000_000})
+        return self.lease.may_work(session_id)
+
+    def before_model_call(self, session_id: str = "", **_: Any) -> None:
+        if not self.allows(session_id):
+            self.stop(session_id, "the lease does not allow a model call")
+
+    def before_tool_call(self, session_id: str = "", **_: Any) -> Optional[dict[str, str]]:
+        if self.allows(session_id):
+            return None
+        return {"action": "block", "message": "This computer no longer holds the conversation's lease. Stop."}
+
+    def stop(self, session_id: str, reason: str) -> None:
+        """``LeaseClient``'s ``on_stop``: no new model call, no new tool call, the running turn ends."""
+        agent = self.agents.get(session_id)
+        logger.warning("fabric session %s stops: %s", session_id, reason)
+        if agent is not None:
+            agent.interrupt(f"fabric lease: {reason}", hard_cancel=True)
+
+    def install(self) -> None:
+        from hermes_cli.plugins import get_plugin_manager
+        hooks = get_plugin_manager()._hooks
+        hooks.setdefault("pre_api_request", []).append(self.before_model_call)
+        hooks.setdefault("pre_tool_call", []).append(self.before_tool_call)
+
+
+class SessionHost:
+    def __init__(self, link: SessionLink, start: dict, root: Path):
+        self.link, self.profile, self.root = link, start["profile"], root
+        self.home = root / "homes" / self.profile
+        sync = json.loads((root / "sync.json").read_text(encoding="utf-8"))
+        homes = {str(Path(home).expanduser().resolve()) for home in sync.get("homes") or ()}
+        if str(self.home.resolve()) not in homes or not sync.get("grants"):
+            raise SystemExit(f"session host: {root / 'sync.json'} must list {self.home} in \"homes\" and name "
+                             "\"grants\": without both, this profile's rows are not copied under its lease")
+        keys = {key_id: bytes.fromhex(key) for key_id, key in
+                json.loads(Path(sync["keys"]).read_text(encoding="utf-8")).items()}
+        key_id = next(iter(keys))
+        self.name = sync["host"]
+        self._receiver = (sync["receiver"], key_id, keys[key_id])
+        self.holder = HolderLink(self._to_holder, self._frame_of)
+        self.fence = Fence(LeaseClient(
+            self.name, http_post(start["coordinator"]["url"], start["coordinator"].get("token") or ""),
+            holder_word=self.holder.word, on_stop=lambda sid, reason: self.fence.stop(sid, reason), keys=keys,
+            grants_file=Path(sync["grants"])))
+        self.lease = self.fence.lease
+        self.chats: dict[str, Optional[dict]] = {}      # session id -> {"scope_id", "chat_id"} or None
+        self.turns: dict[str, threading.Thread] = {}
+        self.leaving: set[str] = set()
+        self._agents: dict[str, Any] = {}
+        self._lock, self._holding = threading.Lock(), threading.Lock()
+
+    # ---- the holder link ---------------------------------------------------------------------------------------
+
+    async def _to_holder(self, action: dict) -> dict:
+        try:
+            return self.link.request("hold", action=action)
+        except LinkClosed:
+            return {"success": False}
+
+    def _frame_of(self, action: Mapping[str, Any]) -> Optional[tuple[str, int, str, int]]:
+        grant = self.lease.grant(action["session_id"])
+        return (action["session_id"], grant["epoch"], action["message_uid"], action["part"]) if grant else None
+
+    @property
+    def holder_link(self) -> HolderLink:    # what ``framed`` reads on an adapter
+        return self.holder
+
+    def tick(self, hold: bool) -> None:
+        held = self.lease.sessions()
+        self.lease.confirm({sid: time.time_ns() // 1_000_000 for sid, state in held.items() if not state["ended"]})
+        self.lease.tick()
+        for sid, state in held.items():
+            if state["ended"] or sid in self.leaving:
+                continue
+            if not state["stopped"] and self.holder.word(sid).value == "lost":
+                self.lease.stop(sid, "the chat's holder is lost")
+            if state["stopped"] and state["stopped"] != "lease" and sid not in self.turns:
+                self.leave(sid, wait_s=0.0)
+        if hold:
+            self.show_holds()
+
+    def show_holds(self) -> dict:
+        """Show the holder every session that may work here; its answer. One thread at a time: a hold replaces what
+        the link knows of the last one."""
+        with self._holding:
+            holds = [{"grant": self.lease.grant(sid), "chat": self.chats.get(sid)}
+                     for sid in self.lease.sessions() if self.lease.may_work(sid)]
+            return asyncio.run(self.holder.hold(holds))
+
+    # ---- a session leaves --------------------------------------------------------------------------------------
+
+    def _copied(self, session_id: str) -> bool:
+        """Whether the central copy holds every row this home has of the session."""
+        position = self._central("position", session_id)
+        if position is None:
+            return False
+        with _admin(self.home, read_only=True).session_copy_reader(()) as reader:
+            delta = reader.session_delta(session_id, after=position["version"], max_bytes=1)
+        return delta is None or delta.version <= position["version"]
+
+    def leave(self, session_id: str, wait_s: float = COPIED_WAIT_S) -> dict:
+        """End the session here: its turn stops, its last rows reach the copy, then the lease is given back."""
+        self.leaving.add(session_id)
+        try:
+            self.lease.stop(session_id, "the session leaves this computer")
+            turn = self.turns.get(session_id)
+            if turn is not None:
+                turn.join()
+            with self._lock:
+                self._close_agent(session_id)       # its last writes are rows too, and go out under the grant
+            self.lease.ended(session_id)
+            grant, deadline, copied = self.lease.grant(session_id), time.monotonic() + wait_s, False
+            while grant is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    copied = self._copied(session_id)
+                if copied or time.monotonic() >= deadline:
+                    break
+                time.sleep(1.0)
+            released = False
+            with contextlib.suppress(OSError, ValueError):
+                released = self.lease.release(session_id)
+            if released and grant is not None:
+                asyncio.run(self.holder.hold([], release=[grant]))
+            return {"session_id": session_id, "released": released, "copied": copied}
+        finally:
+            self.leaving.discard(session_id)
+
+    # ---- a turn ------------------------------------------------------------------------------------------------
+
+    def _close_agent(self, session_id: str) -> None:
+        agent = self._agents.pop(session_id, None)
+        if agent is not None:
+            with contextlib.suppress(Exception):    # health: allow BLE001 -- an agent's teardown must not stop a move
+                agent.close()
+
+    def _make_tables(self) -> None:
+        """A pulled summary tree needs this home's ``lcm.db``; the engine makes it when it is first opened."""
+        if (self.home / "lcm.db").is_file():
+            return
+        from plugins.context_engine.lcm.config import LCMConfig
+        from plugins.context_engine.lcm.engine import LCMEngine
+        LCMEngine(config=LCMConfig(database_path=str(self.home / "lcm.db")), hermes_home=str(self.home))
+
+    def _central(self, name: str, session_id: str) -> Any:
+        """The receiver's own answer: a fallback copy may be behind, and a pull makes its answer the conversation."""
+        url, key_id, key = self._receiver
+        return call(url, name, {"session_id": session_id}, key_id, key)
+
+    def _pull(self, session_id: str) -> Optional[dict]:
+        copy = self._central("session", session_id)
+        if copy is not None and copy.get("lcm") is not None:
+            self._make_tables()
+        return copy
+
+    def _agent(self, session_id: str, platform: str) -> Any:
+        from gateway.run import (
+            GatewayRunner, _current_max_iterations, _load_gateway_config, _resolve_gateway_model,
+            _resolve_runtime_agent_kwargs)
+        from run_agent import AIAgent
+        from tools.toolsets import _get_platform_tools
+        from hermes_cli.worker_session_store import WorkerSessionStore
+        with self._lock:
+            if session_id not in self._agents:
+                config, runtime = _load_gateway_config(), _resolve_runtime_agent_kwargs()
+                model = runtime.pop("model", None) or _resolve_gateway_model(config)
+                for name in ("_fallback_notice", "capabilities", "command", "args"):
+                    runtime.pop(name, None)
+                store = WorkerSessionStore()
+                fallback: Any = GatewayRunner._load_fallback_model()    # the chain, as the gateway's runner keeps it
+                self._agents[session_id] = AIAgent(
+                    model=model, **{name: value for name, value in runtime.items() if not name.startswith("_")},
+                    max_iterations=_current_max_iterations(), quiet_mode=True, verbose_logging=False,
+                    enabled_toolsets=sorted(_get_platform_tools(config, "cli")), session_id=session_id,
+                    platform=platform, session_db=store, persistence=getattr(store, "persistence", None),
+                    fallback_model=fallback,
+                    reasoning_config=GatewayRunner._load_reasoning_config(model))
+            return self._agents[session_id]
+
+    def _history(self, session_id: str) -> list[dict]:
+        from persistence_assembly import open_persistence, profile_scope
+        store = open_persistence(profile_scope(home=self.home))
+        return [message.as_openai_message() for message in store.messages.read_conversation(session_id)]
+
+    def turn(self, message: dict) -> None:
+        session_id, grant, result = message["session_id"], message["grant"], {"failed": True}
+        try:
+            self.chats[session_id] = message.get("chat")
+            self.lease.adopt(grant, self.lease.now() - float(message.get("grant_age_s") or 0.0))
+            # Before the turn spends anything: the holder refuses a frame of a session that showed it no grant, and
+            # a short turn ends before the serving loop's next hold. A hold the holder does not take ends it here.
+            shown = self.show_holds()
+            if not shown.get("success") or (shown.get("held") or {}).get(session_id, "no answer"):
+                raise RuntimeError("the chat's holder did not take this computer's hold: "
+                                   + str((shown.get("held") or {}).get(session_id) or "no answer"))
+            pulled = arrive(self.home, session_id, grant["epoch"], self._pull, profile_name=self.profile)
+            if pulled:
+                with self._lock:
+                    self._close_agent(session_id)   # built on what this home held before the pull
+            agent = self._agent(session_id, message.get("platform") or "cli")
+            agent.ephemeral_system_prompt = message.get("context_prompt") or None
+            self.fence.agents[session_id] = agent
+            try:
+                ran = agent.run_conversation(user_message=message["message"],
+                                             conversation_history=self._history(session_id))
+            finally:
+                self.fence.agents.pop(session_id, None)
+            result = {name: ran.get(name) for name in ("api_calls", "completed", "interrupted", "failed", "error")}
+            result["pulled"] = pulled
+            reply = ran.get("final_response") or ""
+            if reply and not ran.get("interrupted") and self.lease.may_work(session_id):
+                action = {"op": "send", "session_id": session_id, "message_uid": message["turn"], "part": 0,
+                          "chat_id": (message.get("chat") or {}).get("chat_id") or "", "content": reply}
+                result["frame"] = self.link.request("frame", action=framed(self, action),
+                                                    platform=message.get("platform") or "")
+        except LinkClosed:
+            return
+        except Exception as error:  # health: allow BLE001 -- the gateway must hear of a turn that did not run
+            logger.exception("fabric session %s: the turn failed", session_id)
+            result = {"failed": True, "error": f"{type(error).__name__}: {error}"}
+        finally:
+            self.turns.pop(session_id, None)
+        with contextlib.suppress(LinkClosed):
+            self.link.request("done", turn=message["turn"], result=result)
+
+    # ---- the gateway's messages --------------------------------------------------------------------------------
+
+    def on_message(self, message: dict) -> None:
+        """On the link's reader thread: never blocks on an ask of its own."""
+        session_id = message.get("session_id") or ""
+        if message["op"] == "turn" and session_id not in self.turns and session_id not in self.leaving:
+            # health: allow HX012 -- this process serves one profile home for its whole life
+            self.turns[session_id] = threading.Thread(target=self.turn, args=(message,), daemon=True)
+            self.turns[session_id].start()
+        elif message["op"] == "turn":
+            threading.Thread(target=lambda: self.link.request("done", turn=message["turn"], result={  # health: allow HX012 -- as above
+                "failed": True, "error": "the session is busy on this computer"}), daemon=True).start()
+        elif message["op"] == "end":
+            threading.Thread(target=lambda: self.link.request(  # health: allow HX012 -- as above
+                "released", **self.leave(session_id)), daemon=True).start()
+
+    def serve(self) -> None:
+        at = 0.0
+        while not self.link.closed:
+            now = time.monotonic()
+            self.tick(hold=now - at >= HOLD_EVERY_S)
+            if now - at >= HOLD_EVERY_S:
+                at = now
+            time.sleep(1.0)
+
+
+def main() -> None:
+    from hermes_cli.kanban_loop_remote import REGISTRY, end_process_group
+    host: list[SessionHost] = []
+    link = SessionLink(os.dup(0), os.dup(1), lambda message: host[0].on_message(message))
+    with open(os.devnull, "rb") as null:
+        os.dup2(null.fileno(), 0)
+    os.dup2(2, 1)
+    with contextlib.suppress(PermissionError):
+        # detached-spawn: ok -- no child: this process leads the group it ends itself when its connection closes
+        os.setsid()  # windows-footgun: ok -- session hosts are POSIX
+    start = link.read_start()
+    check_ready(start)
+    root = Path(start.get("root") or ROOT).expanduser()
+    home = root / "homes" / start["profile"]
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    import base64
+    import io
+    import tarfile
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(start["home"])), mode="r:gz") as tar:
+        tar.extractall(home, filter="data")
+    config = root / "config"
+    config.mkdir(exist_ok=True)
+    (config / "model-slots.json").write_text(json.dumps({"slots": start["slots"]}), encoding="utf-8")
+    if start["registry"]:
+        (config / REGISTRY).write_text(start["registry"], encoding="utf-8")
+        os.environ["HERMES_USAGE_REGISTRY"] = str(config / REGISTRY)
+    os.environ.update(start["env"])
+    os.environ.update(HERMES_HOME=str(home), TERMINAL_ENV="local", TERMINAL_CWD=str(home))
+    os.chdir(home)
+    from terminal_backends.local_env_policy import LOOP_SECRET_NAMES_ENV
+    os.environ[LOOP_SECRET_NAMES_ENV] = " ".join([*start["secret_names"], "HERMES_USAGE_REGISTRY"])
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s", stream=sys.stderr)
+    prepare(home)
+    host.append(SessionHost(link, start, root))
+    host[0].fence.install()
+    link.watch(end_process_group)
+    link.request("hello", home=str(home), host=host[0].name)
+    host[0].serve()
+
+
+def prepare(home: Path) -> None:
+    """The profile home of a session host: it exists, its store exists, and the store stamps its writes."""
+    from persistence_assembly import open_persistence, profile_scope
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    open_persistence(profile_scope(home=home), eager=True)
+    _admin(home, read_only=False).prepare_session_copy()
+    with home_lock(home):   # the file exists from now on: a loop that may only read this home can still take the lock
+        pass
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["prepare"]:
+        import argparse
+        parser = argparse.ArgumentParser(prog="python -m fabric.session.host prepare")
+        parser.add_argument("--profile", required=True)
+        parser.add_argument("--root", default=ROOT)
+        args = parser.parse_args(sys.argv[2:])
+        prepare(Path(args.root).expanduser() / "homes" / args.profile)
+        print(Path(args.root).expanduser() / "homes" / args.profile)
+    else:
+        main()

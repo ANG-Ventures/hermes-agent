@@ -259,7 +259,10 @@ class LeaseClient:
                     logger.warning("lease renewal refused for one session: %s", item.get("reason", "not its grant"))
         for session_id in moved:
             self._on_stop(session_id, "moved")
-        self._publish()
+        try:
+            self._publish()
+        except OSError as exc:  # the lease is held all the same; the next renewal writes the file again
+            logger.warning("the grants file %s was not written: %s", self._grants_file, exc)
         if progress:
             try:
                 self._post(PROGRESS_PATH, {"host": self.host, "progress_ms": progress})

@@ -1,0 +1,341 @@
+"""The gateway's side of a chat turn that runs on the session's pinned pool host.
+
+For a profile whose ``placement.sessions`` reads ``fabric`` and a conversation with a host pin, ``SessionHosts.run``
+is the turn: it asks the coordinator for the session's lease on the pinned computer (``/session/grant``, through
+``gateway.host_pin.place``), starts or reuses the session process there (``fabric.session.host``, over the worker-loop
+transport: one ssh connection, ``hermes_cli.kanban_loop_stub``'s home, environment and remote command), sends it the
+turn and waits for its end.
+
+**This gateway is the chat's holder** until a holder process runs (FAST-3): the session process's holds and frames
+come back over the connection and pass ``fabric.connector.ownership.ChatOwnership``, the holder's own check, before
+anything is sent. A frame under an epoch below the one the session is held at, from another computer, or for a session
+that showed no grant is refused; the reply of a turn is the text of the frame that passed, never the text the process
+reports beside it.
+
+**A pin change moves the session.** The gateway remembers where each session last ran. A turn pinned elsewhere first
+tells that computer the session leaves (it stops, waits for its rows to reach the central copy, and gives the lease
+back), then asks the grant for the new one, whose process pulls the conversation before it runs. A computer that does
+not answer is not waited for longer than ``LEAVE_WAIT_S``: the coordinator then grants the new computer only after
+its own rule (75 s without a renewal, and 45 s of this holder not hearing the old computer, which ``quiet_s`` gives).
+
+Off: ``gateway.host_pin.place`` returns None unless ``placement.sessions`` reads ``fabric`` and a pin is in force,
+and then nothing here runs.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import subprocess
+import threading
+import urllib.error
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable, Mapping, Optional
+
+from fabric.connector.ownership import ChatOwnership
+from fabric.lease import http_post, sleep_counting_clock
+from gateway import host_pin
+
+logger = logging.getLogger(__name__)
+
+GRANT_PATH = "/session/grant"
+HELLO_WAIT_S = 90.0
+LEAVE_WAIT_S = 90.0     # the far side waits 60 s for its rows to be copied before it gives the lease back
+ENTRY = "fabric.session.host"
+
+#: ``ssh_argv(host, commit) -> argv`` of the one connection that runs the session process on *host*.
+SshArgv = Callable[[str, str], list[str]]
+
+
+class HostUnavailable(RuntimeError):
+    """The session process on the pinned computer did not start, or its connection ended. ``str()`` is the line."""
+
+
+class _NoConnector:
+    """What ``ChatOwnership`` plugs into when no connector serves links: this gateway is the only holder, and the
+    session processes' frames reach it over their own connections."""
+
+    def __init__(self) -> None:
+        self.outbound: Any = None
+        self.on_link_ready: Any = None
+        self.handlers: dict[str, Any] = {}
+        self.app = SimpleNamespace(router=SimpleNamespace(add_post=lambda *_args: None))
+
+    def link_for(self, _host: str) -> None:
+        return None
+
+
+def pool_ssh_argv(host: str, commit: str) -> list[str]:
+    """The connection to fleet pool host *host*, as a worker loop's: its worker login and the commit's generation."""
+    from hermes_cli import kanban_db, kanban_worker_pool
+    from hermes_cli.kanban_loop_stub import boot_remote, host_ssh_argv
+    hosts, _warnings = kanban_worker_pool.load_pool(kanban_db.kanban_home() / "fleet")
+    found = next((one for one in hosts if one.name.lower() == host.lower()), None)
+    if found is None:
+        raise HostUnavailable(f"{host} is not an enabled pool host. Nothing ran.")
+    return host_ssh_argv(found, boot_remote(commit, ENTRY))
+
+
+def session_env(home: Path) -> tuple[dict[str, str], list[str]]:
+    """The session process's environment and which names are secrets: the profile's ``.env``, as a worker loop's."""
+    from agent.secret_scope import build_profile_secret_scope
+    from hermes_cli.kanban_loop_stub import _NEVER_SENT
+    env = {name: value for name, value in build_profile_secret_scope(home).items()
+           if name not in _NEVER_SENT and not name.startswith("HERMES_KANBAN_")}
+    return env, sorted(env)
+
+
+class _Process:
+    """One connection: the session process of one profile on one computer."""
+
+    def __init__(self, host: str, proc: subprocess.Popen, answer: Callable[[_Process, dict], Any],
+                 on_end: Callable[[_Process], None]) -> None:
+        self.host, self.proc, self._answer, self._on_end = host, proc, answer, on_end
+        self.ready, self._write = threading.Event(), threading.Lock()
+        # health: allow HX012 -- the reader answers on the gateway's loop, which binds the profile
+        threading.Thread(target=self._read, name=f"fabric-session-{host}", daemon=True).start()
+
+    def send(self, message: Mapping[str, Any]) -> None:
+        assert self.proc.stdin is not None
+        with self._write:
+            self.proc.stdin.write(json.dumps(message).encode() + b"\n")
+            self.proc.stdin.flush()
+
+    def _read(self) -> None:
+        assert self.proc.stdout is not None
+        try:
+            for line in self.proc.stdout:
+                self.send({"answer": self._answer(self, json.loads(line))})
+        except (OSError, ValueError) as error:
+            logger.warning("fabric session process on %s: the connection broke: %s", self.host, error)
+        self._on_end(self)
+
+    @property
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def close(self) -> None:
+        if self.proc.stdin is not None:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+
+
+class SessionHosts:
+    """Every session process this gateway started, and the holder's table of who has which session."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, *, ssh_argv: SshArgv = pool_ssh_argv,
+                 spawn: Callable[..., subprocess.Popen] = subprocess.Popen) -> None:
+        self._loop, self._ssh_argv, self._spawn = loop, ssh_argv, spawn
+        self._clock = sleep_counting_clock()
+        self._processes: dict[tuple[str, str], _Process] = {}       # (profile home, host) -> its connection
+        self._where: dict[str, tuple[str, str]] = {}                # session id -> (profile home, host) it last ran on
+        self._turns: dict[str, dict[str, Any]] = {}                 # turn id -> {"done": future, "reply": text}
+        self._leaving: dict[tuple[str, str], asyncio.Future] = {}   # (host, session id) -> its "released"
+        self._ownership: Optional[ChatOwnership] = None
+
+    # ---- the holder ----------------------------------------------------------------------------------------------
+
+    def _holder(self, config: Mapping[str, Any]) -> ChatOwnership:
+        if self._ownership is None:
+            keys = json.loads(Path(config["fabric"]["central_copy"]["keys"]).expanduser().read_text(encoding="utf-8"))
+
+            async def no_chat(_event: Mapping[str, Any], _line: str) -> None:
+                return None
+
+            async def reachable() -> bool:
+                return True
+
+            connector: Any = _NoConnector()     # the part of a connector that ``ChatOwnership`` uses
+            self._ownership = ChatOwnership(connector, {key_id: bytes.fromhex(key) for key_id, key in keys.items()},
+                                            self._passed, say=no_chat, coordinator_up=reachable)
+        return self._ownership
+
+    async def _passed(self, _link: Any, frame: Mapping[str, Any]) -> dict[str, Any]:
+        """The holder let the frame through: its text is the turn's reply, which the gateway's own path delivers."""
+        action = frame["action"]
+        turn = self._turns.get(action.get("message_uid") or "")
+        if turn is None:
+            return {"success": False, "error": "no turn of this gateway waits for the frame"}
+        turn["reply"] = action.get("content") or ""
+        return {"success": True}
+
+    def offer(self, host: str, platform: str, action: Mapping[str, Any]) -> asyncio.Future[dict[str, Any]]:
+        """What the holder says to one outbound action that *host* sent (a hold or a frame); call on the loop."""
+        assert self._ownership is not None, "a session process speaks only after a turn made the holder"
+        link: Any = SimpleNamespace(gateway_id=host, fronts={platform: ""})
+        return asyncio.ensure_future(self._ownership._outbound(link, {"action": dict(action), "platform": platform}))
+
+    def where(self, session_id: str) -> Optional[str]:
+        """The computer *session_id* last ran a turn on through this gateway."""
+        found = self._where.get(session_id)
+        return found[1] if found else None
+
+    def quiet_s(self, session_id: str, host: str) -> float:
+        return self._ownership.quiet_s(session_id, host) if self._ownership is not None else 0.0
+
+    # ---- the connection's asks -----------------------------------------------------------------------------------
+
+    def _on_loop(self, call: Callable[[], Any]) -> Any:
+        async def run() -> Any:
+            found = call()
+            return await found if asyncio.isfuture(found) else found
+        return asyncio.run_coroutine_threadsafe(run(), self._loop).result(60)
+
+    def _answer(self, process: _Process, message: dict) -> Any:
+        """On the connection's reader thread: one ask of the session process, answered."""
+        op = message.get("op")
+        if op == "hello":
+            process.ready.set()
+            return None
+        if op in ("hold", "frame"):
+            return self._on_loop(lambda: self.offer(process.host, str(message.get("platform") or ""), message["action"]))
+        if op == "done":
+            return self._on_loop(lambda: self._done(message))
+        if op == "released":
+            return self._on_loop(lambda: self._released(process.host, message))
+        return None
+
+    def _done(self, message: dict) -> None:
+        turn = self._turns.get(message.get("turn") or "")
+        if turn is not None and not turn["done"].done():
+            turn["done"].set_result(message.get("result") or {})
+
+    def _released(self, host: str, message: dict) -> None:
+        waiting = self._leaving.get((host, message.get("session_id") or ""))
+        if waiting is not None and not waiting.done():
+            waiting.set_result(message)
+
+    def _ended(self, process: _Process) -> None:
+        """The connection is gone: every turn and move that waits on it hears so."""
+        def fail() -> None:
+            for key, found in list(self._processes.items()):
+                if found is process:
+                    del self._processes[key]
+            for turn in self._turns.values():
+                if turn["process"] is process and not turn["done"].done():
+                    turn["done"].set_result({"failed": True, "error": f"the connection to {process.host} ended"})
+            for (host, _session_id), waiting in self._leaving.items():
+                if host == process.host and not waiting.done():
+                    waiting.set_result({"released": False})
+        if not self._loop.is_closed():      # a gateway that is shutting down has nothing left that waits
+            self._loop.call_soon_threadsafe(fail)
+
+    # ---- starting a session process ------------------------------------------------------------------------------
+
+    def _start(self, home: Path, profile: str, host: str, config: Mapping[str, Any], token: str) -> _Process:
+        from hermes_cli.kanban_loop_stub import home_tar, runtime_commit
+        from hermes_cli.kanban_provider_health import _usage_registry_path
+        from hermes_cli.model_registry import slot_view
+        import base64
+        commit = runtime_commit() or ""
+        env, secret_names = session_env(home)
+        registry = _usage_registry_path()
+        fabric = config.get("fabric") or {}
+        start = {"commit": commit, "profile": profile, "env": env, "secret_names": secret_names,
+                 "home": base64.b64encode(home_tar(home)).decode(), "slots": slot_view(),
+                 "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else "",
+                 "root": (fabric.get("session_host") or {}).get("root") or "",
+                 "coordinator": {"url": fabric["coordinator"]["url"], "token": token}}
+        proc = self._spawn(self._ssh_argv(host, commit), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        process = _Process(host, proc, self._answer, self._ended)
+        process.send(start)
+        return process
+
+    async def _process(self, home: Path, profile: str, host: str, config: Mapping[str, Any], token: str) -> _Process:
+        process = self._processes.get((str(home), host))
+        if process is None or not process.alive:
+            process = await asyncio.to_thread(self._start, home, profile, host, config, token)
+            self._processes[str(home), host] = process
+        if not await asyncio.to_thread(process.ready.wait, HELLO_WAIT_S):
+            process.close()
+            self._processes.pop((str(home), host), None)
+            raise HostUnavailable(f"The session process on {host} did not start. Nothing ran.")
+        return process
+
+    # ---- a move ----------------------------------------------------------------------------------------------------
+
+    async def _leave(self, session_id: str) -> None:
+        """Tell the computer the session last ran on that it leaves, and wait for its lease to come back."""
+        key = self._where.pop(session_id, None)
+        process = self._processes.get(key) if key else None
+        if process is None or not process.alive:
+            return
+        waiting = self._leaving[process.host, session_id] = self._loop.create_future()
+        try:
+            await asyncio.to_thread(process.send, {"op": "end", "session_id": session_id})
+            answer = await asyncio.wait_for(waiting, LEAVE_WAIT_S)
+            logger.info("fabric session %s left %s: released=%s copied=%s", session_id, process.host,
+                        answer.get("released"), answer.get("copied"))
+        except (OSError, TimeoutError):
+            logger.warning("fabric session %s: %s did not give it back; the coordinator's wait applies", session_id,
+                           process.host)
+        finally:
+            self._leaving.pop((process.host, session_id), None)
+
+    # ---- a turn ----------------------------------------------------------------------------------------------------
+
+    async def run(self, config: Mapping[str, Any], store: Any, session_key: str, *, home: Path, profile: str,
+                  session_id: str, message: Any, context_prompt: str = "", platform: str = "",
+                  chat: Optional[Mapping[str, str]] = None, token: str = "",
+                  cancelled: Callable[[], bool] = lambda: False, wait_s: float = host_pin.PIN_WAIT_S,
+                  ) -> Optional[dict[str, Any]]:
+        """Run one turn on the session's pinned computer. None when the turn is not placed (the switch is off, or no
+        pin is in force): the caller runs it here, as today. Raises ``host_pin.PinnedHostUnavailable`` or
+        ``HostUnavailable`` when the pinned computer cannot take it; nothing ran then."""
+        if host_pin.sessions_mode(config) != host_pin.FABRIC:
+            return None
+        pin = await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host)
+        if not pin:
+            return None
+        self._holder(config)
+        was = self._where.get(session_id)
+        if was is not None and was[1].lower() != pin.lower():
+            await self._leave(session_id)
+        post = http_post(config["fabric"]["coordinator"]["url"], token)
+        asked_at = [self._clock()]
+
+        def ask(request: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+            asked_at[0] = self._clock()
+            body = {"session_id": session_id, "host": request["pin"], "chat": chat is not None}
+            if was is not None and was[1].lower() != pin.lower():
+                body["holder_quiet_s"] = round(self.quiet_s(session_id, was[1]), 3)
+            try:
+                grant = post(GRANT_PATH, body)["grant"]
+            except urllib.error.HTTPError as refused:
+                logger.info("fabric session %s: no grant on %s yet: %s", session_id, request["pin"],
+                            refused.read()[:300].decode(errors="replace"))
+                raise
+            return {"host": grant["host"], "grant": grant}
+
+        placed = await asyncio.to_thread(lambda: host_pin.place(
+            config, store, session_key, {"session_id": session_id}, ask, wait_s=wait_s, cancelled=cancelled))
+        if placed is None:
+            return None
+        host, grant = placed["host"], placed["grant"]
+        process = await self._process(home, profile, host, config, token)
+        turn_id = uuid.uuid4().hex
+        done: asyncio.Future[dict[str, Any]] = self._loop.create_future()
+        turn = self._turns[turn_id] = {"done": done, "reply": "", "process": process}
+        self._where[session_id] = (str(home), host)
+        try:
+            await asyncio.to_thread(process.send, {
+                "op": "turn", "turn": turn_id, "session_id": session_id, "grant": grant,
+                "grant_age_s": self._clock() - asked_at[0], "message": message, "context_prompt": context_prompt,
+                "platform": platform, "chat": dict(chat) if chat is not None else None})
+            result = await done
+        except OSError as error:
+            raise HostUnavailable(f"The connection to {host} ended before the turn was sent. Nothing ran.") from error
+        finally:
+            del self._turns[turn_id]
+        frame = result.get("frame") or {}
+        if frame and not frame.get("success"):
+            logger.warning("fabric session %s: the reply from %s was refused: %s", session_id, host, frame.get("error"))
+        return {**result, "host": host, "epoch": grant["epoch"], "final_response": turn["reply"]}
+
+    def close(self) -> None:
+        for process in list(self._processes.values()):
+            process.close()
