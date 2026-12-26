@@ -11,6 +11,7 @@ import contextlib
 import io
 import json
 import os
+import sqlite3
 import sys
 
 import pytest
@@ -29,6 +30,7 @@ from tests.waiting import wait_until
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
 REPLY_S, PROCESS_START_S = 0.25, 1.0
+BUILD = lt.build
 
 
 def _cli(*argv: str) -> int:
@@ -72,6 +74,7 @@ class Rig:
         self.real = self.fake.post
         self.fake.post = self.post
         _inject(monkeypatch, self.fake)
+        monkeypatch.setattr(watch.lc, "http_post", self.no_network)   # what a Watch without the fake would send with
         kb.init_db()
         for board in boards:
             if board != "default":
@@ -95,6 +98,9 @@ class Rig:
         if self.down is not None:
             return self.down()
         return self.real(url, body, headers, timeout)
+
+    def no_network(self, *_args):
+        raise AssertionError("a test reached for the real Linear")
 
     def spawn(self, slug):
         self.starts.append((self.now, slug))
@@ -133,6 +139,13 @@ class Rig:
 
     def issue(self, board, card) -> str:
         return self.write(board, lambda c: _rid(c, "card", card))
+
+    def one_quota(self) -> lq.Quota:
+        """The watch and every sync share one request quota, as with one login."""
+        token = type("Token", (), {"key": "k" * 64, "__call__": lambda self: "token-synthetic"})()
+        self.mp.setattr(lt, "build", lambda e, **kw: BUILD(e, post=self.fake.post, token_source=token))
+        self.fake.clock, self.watch.post, self.watch.token_source = (lambda: self.now), self.fake.post, token
+        return lq.Quota(token)
 
     def quiet(self) -> None:
         self.run(60)
@@ -263,6 +276,63 @@ def test_a_refusal_is_shared_with_every_process_both_ways(rig):
     assert len(r.asked) == 1 and 140 <= others.wait_until() - r.asked[0] - 1_800_000_000 <= 151
 
 
+@pytest.mark.parametrize("left,within", [(490, 40), (506, 80)])
+def test_a_card_that_a_short_quota_pause_held_back_is_sent_after_it(rig, left, within):
+    """A sync needs 510 of 5000 left to send, else it exits 0 with the card unsent. From 490 the next question sees the
+    pause; from 506 it is over before that question."""
+    r = rig()
+    card, quota = r.card("default"), r.one_quota()
+    r.quiet()
+    r.run(watch.ASK_S, lambda: r.asked)   # the next question is 10 s away
+    r.fake.drain(left)
+    r.comment("default", card, 1)
+    r.run(9, lambda: r.starts)
+    row = json.loads(watch.state_path("json").read_text(encoding="utf-8"))["boards"]["default"]
+    assert row["last_exit"] == 0 and not r.confirmed("default", card) and quota.wait_until(lq.SYNC_RESERVE)
+    assert r.run(120, lambda: r.confirmed("default", card)) <= within and r.confirmed("default", card)
+
+
+def test_the_question_leaves_the_reserve_a_sync_leaves(rig):
+    r = rig()
+    r.one_quota()
+    r.quiet()
+    r.fake.drain(300)
+    r.run(12)   # the question that hears of it
+    r.asked.clear()
+    r.run(120)
+    assert r.asked == [] and json.loads(watch.state_path("json").read_text(encoding="utf-8"))["paused"]
+    r.run(60)
+    assert r.asked
+
+
+def test_a_locked_board_counts_as_something_to_send(rig, monkeypatch):
+    r = rig()
+    card = r.card("default")
+    r.quiet()
+
+    def locked(_conn):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(watch, "something_to_send", locked)
+    r.comment("default", card, 1)
+    assert r.run(30, lambda: r.confirmed("default", card)) <= 6 and r.confirmed("default", card)
+
+
+def test_a_board_that_cannot_be_read_has_no_row(rig):
+    r = rig(("default", "bravo"))
+    r.card("bravo")
+    r.run(30)
+
+    def rows():
+        r.run(1)
+        return json.loads(watch.state_path("json").read_text(encoding="utf-8"))["boards"]
+    assert set(rows()) == {"default", "bravo"}
+    path = kb.kanban_db_path("bravo")
+    path.rename(path.with_name("away"))
+    assert set(rows()) == {"default"}
+    path.with_name("away").rename(path)
+    assert rows()["bravo"]["last_exit"] == 0
+
+
 def test_seven_idle_boards_ask_360_times_an_hour_and_start_no_sync(rig):
     """With the tick's full check (2 requests a board, at most 6 an hour: hermes-home) that is 360 + 84 = 444."""
     r = rig({"default": OTHER_TEAM, **{f"board-{n}": TEAM for n in range(6)}})
@@ -366,6 +436,26 @@ def test_the_verb_exits_0_when_off_1_when_one_runs_and_2_without_a_login(rig, mo
         assert watch.main() == 1
     watch.state_path("off").touch()
     assert watch.main() == 0
+
+
+@pytest.mark.parametrize("name", ["kanban-linear-watch.off", "kanban-linear-sync.off"])
+def test_either_off_file_ends_the_verb_and_no_sync_starts(rig, monkeypatch, name):
+    r = rig()
+    card = r.card("default")
+    r.quiet()
+    off = kb.kanban_home() / "state" / name
+
+    def tick(seconds):
+        r.now += seconds
+        if len(r.asked) == 3 and not off.exists():
+            r.comment("default", card, 1)
+            off.touch()
+    monkeypatch.setattr(watch, "Watch", lambda: r.watch)
+    monkeypatch.setattr(watch.signal, "signal", lambda *_a: None)
+    monkeypatch.setattr(watch.time, "sleep", tick)
+    assert watch.main() == 0 and len(r.asked) == 3   # it ran, and stopped at the file
+    assert watch.main() == 0 and len(r.asked) == 3   # and does not start beside it
+    assert r.starts == [] and not r.confirmed("default", card)
 
 
 def test_a_symlink_at_the_lock_or_the_temp_name_empties_no_other_file(rig, tmp_path, capsys):

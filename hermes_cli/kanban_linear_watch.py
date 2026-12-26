@@ -11,11 +11,15 @@ sync lock. It sends one read to Linear itself (:data:`CHANGED`) and writes to no
 * **Spacing.** Starts on one board are at least :data:`SPACING_S` or :data:`SPACING_RUNS` run lengths apart, whichever is
   longer. What changes during a run, our own sends included, gets one more run after it: that run also reads a person's
   edit made between the first run's poll and its sends.
+* **Left over.** ``linear-sync`` also exits 0 when the quota or a comment limit held a card back. :data:`LEFT_S` after a
+  good run the board is looked at once more, without a request, and synced again while a card can still be sent.
 * **Outage.** After a failed or refused question no sync starts until one is answered; then every board with something
-  to send runs. ``kanban-linear-sync-tick.py`` (hermes-home) stays the safety net: it syncs any board whose last sync
-  was not good, retries, does the periodic full check and owns every page. This process never pages.
+  to send runs. The question keeps the quota reserve ``linear-sync`` keeps, so what pauses its sends pauses this too.
+  ``kanban-linear-sync-tick.py`` (hermes-home) stays the safety net: it syncs any board whose last sync was not good,
+  retries, does the periodic full check and owns every page. This process never pages.
 * **Files**, in ``kanban_home()/state``: ``kanban-linear-watch.lock`` (one instance), ``kanban-linear-watch.json`` (what
-  the tick reads; ids, times and exit codes only) and ``kanban-linear-watch.off`` (present: exit 0).
+  the tick reads; ids, times and exit codes only) and two off switches, either one present: exit 0.
+  ``kanban-linear-watch.off`` stops this process alone, ``kanban-linear-sync.off`` the tick's syncs too.
 """
 from __future__ import annotations
 
@@ -50,6 +54,7 @@ SETTLE_S = 1.0
 ASK_S, ASK_MAX_S = 10.0, 60.0
 ASK_TIMEOUT_S = 10.0
 SPACING_S, SPACING_RUNS = 15.0, 3
+LEFT_S = 60.0   # as often as the tick syncs a board on its own
 SYNC_TIMEOUT_S = 240.0   # the tick's own limit for one board
 MAX_RUNS = 4
 FIRST = 50
@@ -80,6 +85,7 @@ class Board:
     handled: Optional[int] = None          # the revision taken before the last sync, or before nothing was to send
     moved_at: Optional[float] = None       # when ``revision`` was first seen past ``handled``
     rung: bool = False                     # Linear changed, or an outage ended: start without a local change
+    look_at: Optional[float] = None        # when to look for cards the last good sync left unsent
     sync: Any = None                       # the :class:`Sync` under way
     started: float = 0.0
     killed: bool = False
@@ -96,6 +102,11 @@ class Board:
 
 def state_path(suffix: str) -> Path:
     return kb.kanban_home() / "state" / f"{NAME}.{suffix}"
+
+
+def switched_off() -> bool:
+    off = state_path("off")
+    return off.exists() or off.with_name("kanban-linear-sync.off").exists()
 
 
 class Sync:
@@ -210,8 +221,9 @@ class Watch:
         board.sync = None
         board.not_before = board.started + max(SPACING_S, SPACING_RUNS * length)
         board.report.update(last_start_at=board.started_at, last_length_s=round(length, 1), last_exit=code)
-        if code == 0:
+        if code == 0:   # after any other code the tick syncs the board
             board.report["last_good_at"] = board.started_at
+            board.look_at = self.clock() + LEFT_S
 
     def read_revision(self, board: Board, now: float) -> None:
         try:
@@ -261,7 +273,7 @@ class Watch:
     def changed(self, teams: list[str]) -> tuple[list[dict], bool]:
         """The one request; every failure is :class:`NotAnswered`, whose text names no token and no card."""
         quota = lq.Quota(self.token_source)   # shared by every process with these credentials
-        until = quota.wait_until()
+        until = quota.wait_until(lq.SYNC_RESERVE)
         if until:
             raise NotAnswered("quota: Linear takes no request now", until - lq.now())
         try:
@@ -307,21 +319,23 @@ class Watch:
 
     # --- start ------------------------------------------------------------------------------------------------
     def to_send(self, board: Board) -> bool:
+        """True also when the board cannot be read now ("database is locked"): its sync finds out."""
         try:
-            return board.conn is not None and something_to_send(board.conn)
+            return board.conn is None or something_to_send(board.conn)
         except (sqlite3.Error, RuntimeError):
-            return False   # not readable now: the tick still syncs it
+            return True
 
     def start_due(self) -> None:
         now = self.clock()
         due = [b for b in self.boards.values() if b.sync is None and b.team and b.revision is not None
-               and now >= b.not_before and (b.rung or (b.moved_at is not None and now - b.moved_at >= SETTLE_S))]
+               and now >= b.not_before and (b.rung or (b.moved_at is not None and now - b.moved_at >= SETTLE_S)
+                                            or (b.look_at is not None and now >= b.look_at))]
         free = MAX_RUNS - sum(b.sync is not None for b in self.boards.values())
         for board in sorted(due, key=lambda b: b.not_before):   # the one that waited longest since its last run
             if free <= 0:
                 return
             # The revision read this round is older than the check and the run: a write from here on is seen again.
-            board.handled, board.moved_at = board.revision, None
+            board.handled, board.moved_at, board.look_at = board.revision, None, None
             if not board.rung and not self.to_send(board):
                 continue
             board.rung = False
@@ -339,7 +353,8 @@ class Watch:
         with open(tmp, "x", encoding="utf-8") as fh:
             json.dump({
                 "heartbeat_at": self.wall(), "pid": os.getpid(), "paused": bool(self.failures), "error": self.error,
-                "boards": {b.slug: {**b.report, "running": b.sync is not None} for b in self.boards.values()},
+                "boards": {b.slug: {**b.report, "running": b.sync is not None} for b in self.boards.values()
+                           if b.revision is not None},   # no row for a board not readable now: the tick syncs it
             }, fh, sort_keys=True)
         os.replace(tmp, self.state)
 
@@ -368,8 +383,7 @@ def main() -> int:
     import fcntl
     from hermes_cli import kanban_mirror_sender as kms
 
-    off = state_path("off")
-    if off.exists():
+    if switched_off():
         return 0
     try:
         if not linear_boards():
@@ -393,7 +407,7 @@ def main() -> int:
         signal.signal(signal.SIGTERM, _stop)
         watch = Watch()
         try:
-            while not off.exists() and watch.step():
+            while not switched_off() and watch.step():
                 time.sleep(TICK_S)
         except lt.TransportRefused:
             print(f"kanban: refused: missing {kms.ENV_CLIENT_ID} / {kms.ENV_CLIENT_SECRET}", file=sys.stderr)
