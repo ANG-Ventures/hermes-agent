@@ -596,3 +596,27 @@ def settle_tail(file_ops, path: str, lines: int | None, offset: int, limit: int,
     if not retry.error and not retry.is_binary and tail_start(retry.total_lines, lines, settled) != settled:
         raise ValueError("File changed during tail read; retry with the same negative offset.")
     return settled, retry
+
+
+# The names a hint or note lists: at most this many, and at most this many bytes of them.
+_NAMED_FILES = 5
+_NAMED_BYTES = 1000
+
+
+def named_files(paths: list[str], number: bool = True) -> str:
+    """The first of ``paths`` for a note, bounded in count and bytes (a path can be 4 KB), and how
+    many are not shown (``number=False``: only that there are more, for a list that was cut). A first
+    name too long by itself keeps its end, which tells files apart."""
+    shown: list[str] = []
+    room = _NAMED_BYTES
+    for path in paths[:_NAMED_FILES]:
+        raw = path.encode("utf-8", "replace")
+        if len(raw) > room:
+            if not shown:
+                shown.append("..." + raw[-(room - 3):].decode("utf-8", "ignore"))
+            break
+        shown.append(path)
+        room -= len(raw) + 2
+    extra = len(paths) - len(shown)
+    more = f" (+{extra} more)" if number else " (and more)"
+    return ", ".join(shown) + (more if extra > 0 else "")

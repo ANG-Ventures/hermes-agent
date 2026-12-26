@@ -16,11 +16,11 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from terminal_backends.local import LocalEnvironment
+from tools.builtin.files.models import named_files
 from tools.builtin.files.operations import ExecuteResult, ShellFileOperations
 from tools.builtin.files.search import (
     _read_diagnostics,
     _split_rows,
-    named_files,
 )
 from tools.builtin.files import refused
 from tools.builtin.files import tool as file_tool

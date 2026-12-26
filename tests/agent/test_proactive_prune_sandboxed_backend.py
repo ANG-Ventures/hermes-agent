@@ -6,9 +6,12 @@ backend that does not publish the folder (a plugin, an unknown name, a hosted sc
 These tests use the real path translation (``to_agent_visible_cache_path`` is not mocked).
 """
 
+from types import SimpleNamespace
+
 import pytest
 
 from terminal_backends.credential_files import get_cache_directory_mounts
+from tools.builtin.files.models import ExecuteResult
 from tools.results import archive_compaction_drops, write_pruned_original
 
 _BODY = "original body " * 200
@@ -122,6 +125,8 @@ def test_sandbox_archive_is_read_at_the_path_the_sandbox_names(tmp_path, monkeyp
 
     class SandboxOps:
         env = object()  # no uses_host_filesystem declaration: not the host filesystem
+        # Its shell does not say where links lead.
+        shell = SimpleNamespace(expand_path=str, quote=repr, fenced_read=lambda *_, **__: (None, None, ExecuteResult()))
         _add_line_numbers = ShellFileOperations._add_line_numbers
         _expand_path = staticmethod(lambda path: path.replace("~", "/home/daytona", 1))
 
