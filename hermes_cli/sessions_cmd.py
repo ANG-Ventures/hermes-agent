@@ -850,7 +850,11 @@ def _cmd_prune_or_archive(args, action, *, persistence=None):
     except ValueError as e:
         print(f"Error: {e}")
         return 1
-    if not prune and not any(v for k, v in filters.items() if k != "older_than_days"):
+    # A zero maximum narrows the selection; a zero minimum does not.
+    if not prune and not any(
+        v is not None if k.startswith("max_") else v
+        for k, v in filters.items() if k != "older_than_days"
+    ):
         print("Refusing to archive every ended session: pass at least one "
               "filter (e.g. --newer-than 5h, --source cli, --title codex).")
         return 1
