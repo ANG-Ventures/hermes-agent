@@ -155,7 +155,9 @@ def test_adopter_revival_preserves_adopter_utilities_and_guards_grant_and_repark
         with store.lock:
             store.tool_scopes.setdefault(shared_key, set()).add(adopter_scope)
             store.adopted_identities.setdefault(shared_key, {})[adopter_scope] = orig_digest
-            task_obj._adopter_tool_names[adopter_scope] = {"mcp__shared__read_item", "mcp__shared__list_resources"}
+            task_obj._adopter_tool_names[adopter_scope] = {
+                "mcp__shared__read_item": "tool 'read_item'",
+                "mcp__shared__list_resources": "generated utility 'list_resources'"}
 
         real_wake = mcp_runtime._wake_if_disconnected_and_wait
 

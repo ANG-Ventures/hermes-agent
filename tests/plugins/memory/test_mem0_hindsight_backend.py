@@ -118,7 +118,11 @@ class _Hindsight(_Fake):
     """v1.3.2 routes the client uses. Extraction = one fact per non-empty line."""
 
     def __init__(self):
-        self.docs, self.facts, self.no_route = {}, {}, None
+        self.docs, self.facts, self.no_route, self.writing = {}, {}, None, set()
+        self.said = {}   # what /ext/fleet/memory-delete adds to its answer
+        self.closed = set()   # documents that lost a fact
+        self.links = {}   # memory id -> what /ext/fleet/linked answers
+        self.version = {}   # memory id -> its version there
         super().__init__()
 
     def retain(self, item):
@@ -135,10 +139,42 @@ class _Hindsight(_Fake):
     def live(self, doc):
         return [f["text"] for f in self.facts.values() if f["document_id"] == doc and f["state"] == "valid"]
 
+    def memory_delete(self, mid, version=None, linked=False):
+        """hindsight/ext/fleet_curate.py: one fact, or the whole document. One that lost a fact stays, and takes no text."""
+        fact = self.facts.get(mid[5:]) if mid.startswith("fact:") else None
+        doc = fact["document_id"] if fact else mid
+        if doc not in self.docs:
+            return 404, {"detail": "Memory unit not found" if mid.startswith("fact:") else "Document not found"}
+        if doc in self.writing:
+            return 409, {"detail": "not applied: this memory is still being written"}
+        if linked and (fact["state"] == "valid" if fact else self.live(doc)):
+            return 409, {"detail": "not applied: this memory is live", "reason": "live"}
+        if version and version != self.version.get(mid, "v"):
+            return 409, {"detail": "not applied: not in the version that was confirmed", "reason": "changed"}
+        left = [k for k, f in self.facts.items() if f["document_id"] == doc and fact and k != fact["id"]]
+        self.facts = {k: f for k, f in self.facts.items() if f["document_id"] != doc or k in left}
+        if fact:
+            self.docs[doc] = {**self.docs[doc], "content": "\n".join(self.facts[k]["text"] for k in left)}
+            self.closed.add(doc)
+        else:
+            self.docs.pop(doc)
+            self.closed.discard(doc)
+        return 200, {"deleted": "fact" if fact else "document", "facts_left": len(left), **self.said}
+
     def handle(self, method, path, body, params):
         if (method, path) == ("POST", "/ext/fleet/recall"):
             return 200, {"results": [{**f, "scores": {"final": 0.5}} for f in self.facts.values()
                                      if f["state"] == "valid"]}
+        if (method, path) == ("POST", "/ext/fleet/select"):
+            hits = sorted(f"fact:{k}" for k, f in self.facts.items() if body["text"].lower() in f["text"].lower())
+            return 200, {"total": len(self.facts), "count": len(hits), "ids": hits[:body["limit"]],
+                         "versions": {i: self.version.get(i, "v") for i in hits[:body["limit"]]}}
+        if (method, path) == ("POST", "/ext/fleet/linked"):
+            out = {"ambiguous": 0, "unattributed": 0, "ids": [], **(self.links.get(body["id"], {}) if body.get("chain", True) else {})}
+            return 200, {**out, "about": {i: {"saved": "2026-12-22", "live": bool(self.live(i)), "version": self.version.get(i, "v")}
+                                          for i in [body["id"], *out["ids"]]}}
+        if (method, path) == ("POST", "/ext/fleet/memory-delete"):
+            return self.memory_delete(body["id"], body.get("version"), body.get("linked", False))
         m = re.fullmatch(r"/v1/default/banks/([^/]+)/(memories|documents)(?:/(.+))?", path)
         if not m or method == self.no_route:
             return 404, {"detail": "Not Found"}
@@ -146,6 +182,9 @@ class _Hindsight(_Fake):
         if kind == "memories" and method == "POST":
             assert all(isinstance(v, str) for i in body["items"] for v in i["metadata"].values())
             for item in body["items"]:
+                if item["document_id"] in self.closed:
+                    return 409, {"detail": f"document {item['document_id']} lost a fact to a delete and takes no new text; "
+                                           "delete the document to write it again"}
                 self.retain(item)
             return 200, {"success": True}
         if kind == "memories" and rest == "list":
@@ -155,6 +194,9 @@ class _Hindsight(_Fake):
                     and _ilike(params.get("q", ""), f["text"])]
             off, lim = int(params.get("offset", 0)), min(1000, int(params.get("limit", 100)))
             return 200, {"items": hits[off:off + lim], "total": len(hits), "limit": lim, "offset": off}
+        if kind == "memories" and method == "GET":
+            fact = self.facts.get(rest)
+            return (200, {**fact, "type": fact["fact_type"]}) if fact else (404, {"detail": f"Memory unit '{rest}' not found"})
         if kind == "memories" and method == "PATCH":
             if rest not in self.facts:
                 return 404, {"detail": f"Memory unit '{rest}' not found"}
@@ -549,6 +591,819 @@ def test_a_turn_whose_retain_is_not_authorised_is_never_given_up(stores, make, m
     monkeypatch.setattr(hs, "handle", real)
     _drain(p._get_capture_pipeline())
     assert len(hs.docs) == 1
+
+
+# ---------------------------------------------------------------- one fact of a turn (hindsight_curate)
+def _ledger(home):
+    return [json.loads(ln) for ln in (home / "mem0-destructive-ledger.jsonl").read_text().splitlines()]
+
+
+@pytest.fixture
+def turn(stores, make):
+    """A captured turn of two facts, and a provider that names single facts: (provider, store, id by text)."""
+    _, hs, _ = stores
+    hs.retain({"document_id": "turn", "content": "the NAS is at .10\nthe UPS is a PR3000"})
+    p = make("hindsight", hindsight_curate=True)
+    found, = _call(p, "mem0_search", query="where is the NAS")["results"]
+    ids = {f["memory"]: f["id"] for f in [found, *found["same_document"]]}
+    assert found["memory"] == "the NAS is at .10" and found["document_id"] == "turn"
+    assert found["id"].startswith("fact:") and len(set(ids.values())) == 2
+    return p, hs, ids
+
+
+def test_a_forget_hides_one_fact_and_a_restore_brings_back_that_one(stores, turn):
+    p, hs, ids = turn
+    nas, ups = ids["the NAS is at .10"], ids["the UPS is a PR3000"]
+    assert _call(p, "mem0_forget", memory_id=nas)["forgotten"] == 1 and hs.live("turn") == ["the UPS is a PR3000"]
+    assert _call(p, "mem0_forget", memory_id=nas)["results"][0]["outcome"] == "already_forgotten"
+    assert _call(p, "mem0_forget", memory_id=ups)["forgotten"] == 1 and hs.live("turn") == []
+    assert _call(p, "mem0_forget", memory_id=nas, restore=True)["result"] == "restored"
+    assert hs.live("turn") == ["the NAS is at .10"]
+    assert {(r["id"], r["document_id"]) for r in _ledger(stores[2]) if r["outcome"] == "pending"} == {
+        (nas, "turn"), (ups, "turn")}
+
+
+def test_a_delete_takes_one_fact_live_or_forgotten_and_a_document_id_what_is_left(turn):
+    p, hs, ids = turn
+    nas, ups = ids.values()
+    _call(p, "mem0_forget", memory_id=nas)
+    assert _call(p, "mem0_delete", memory_id=nas)["deleted"] == 1
+    assert hs.live("turn") == ["the UPS is a PR3000"] and len(hs.facts) == 1
+    assert _call(p, "mem0_delete", memory_id=nas)["results"][0]["outcome"] == "not_found"
+    assert _call(p, "mem0_delete", memory_id=ups)["deleted"] == 1 and hs.facts == {} and hs.docs["turn"]["content"] == ""
+    assert _call(p, "mem0_delete", memory_id="turn")["deleted"] == 1 and hs.docs == {}
+
+
+def test_saving_again_what_was_deleted_says_that_nothing_was_stored(stores, make):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=True)
+    assert _call(p, "mem0_conclude", conclusion="The NAS is at .10")["result"] == "Fact stored."
+    doc = next(iter(hs.docs))
+    assert _call(p, "mem0_delete", memory_id=f"fact:{next(iter(hs.facts))}")["deleted"] == 1
+    error = _call(p, "mem0_conclude", conclusion="The NAS is at .10")["error"]
+    assert "nothing was stored" in error and "NOT applied" in error and f"memory_id={doc}" in error
+    assert "does not expire" in error and f"ask the operator to delete memory {doc}" in error   # most profiles have no mem0_delete
+    assert not hs.facts and CaptureQueue(cp.default_queue_path()).counts().get("pending", 0) == 0   # a retry cannot help
+    _call(p, "mem0_delete", memory_id=doc)
+    assert _call(p, "mem0_conclude", conclusion="The NAS is at .10")["result"] == "Fact stored." and len(hs.facts) == 1
+
+
+def test_a_turn_sent_again_after_a_fact_of_it_was_deleted_is_done_and_adds_nothing(turn):
+    p, hs, ids = turn
+    _call(p, "mem0_delete", memory_id=ids["the NAS is at .10"])
+    out = p._get_client().add([{"role": "user", "content": "the NAS is at .10"}], metadata={"capture_idem": "turn"})
+    assert len(out["results"]) == 1 and hs.live("turn") == ["the UPS is a PR3000"]
+
+
+def test_a_document_id_still_takes_the_whole_turn(turn):
+    p, hs, _ = turn
+    assert _call(p, "mem0_forget", memory_id="turn")["forgotten"] == 1 and hs.live("turn") == []
+    assert _call(p, "mem0_forget", memory_id="turn", restore=True)["result"] == "restored" and len(hs.live("turn")) == 2
+    assert _call(p, "mem0_delete", memory_id="turn")["deleted"] == 1 and hs.docs == {} and hs.facts == {}
+
+
+@pytest.mark.parametrize("bad", ["fact:", "fact:not-a-uuid", "fact:00000000-0000-4000-8000-000000000000"])
+def test_an_unknown_fact_id_is_not_found_and_changes_nothing(turn, bad):
+    p, hs, _ = turn
+    for tool in ("mem0_forget", "mem0_delete"):
+        assert _call(p, tool, memory_id=bad)["results"][0]["outcome"] == "not_found"
+    assert len(hs.live("turn")) == 2
+
+
+@pytest.mark.parametrize("unit", ["fact", "document"])
+def test_forgetting_what_is_superseded_changes_nothing_and_costs_nothing(turn, stores, unit):
+    p, hs, ids = turn
+    for f in hs.facts.values():
+        f.update(state="invalidated", invalidation_reason="superseded_by:x")
+    out = _call(p, "mem0_forget", memory_id=ids["the NAS is at .10"] if unit == "fact" else "turn")
+    assert out["forgotten"] == 0 and out["results"][0]["outcome"] == "nothing_changed"
+    assert {f["invalidation_reason"] for f in hs.facts.values()} == {"superseded_by:x"}
+    assert [r["outcome"] for r in _ledger(stores[2])] == ["pending", "noop"] and p._velocity_count("forget") == 0
+
+
+@pytest.mark.parametrize("tool", ["mem0_forget", "mem0_delete"])
+def test_a_fact_whose_document_was_written_anew_meanwhile_is_not_found_and_never_deleted(turn, stores, monkeypatch, tool):
+    p, hs, ids = turn
+    real, item = hs.handle, hs.docs["turn"]
+
+    def rewritten_first(method, path, *a):
+        if method == "PATCH" or path == "/ext/fleet/memory-delete":
+            hs.retain(item)   # the same words under new fact ids
+        return real(method, path, *a)
+    monkeypatch.setattr(hs, "handle", rewritten_first)
+    out = _call(p, tool, memory_ids=[ids["the NAS is at .10"], "nobody"])
+    assert out["results"][0]["outcome"] == "not_found" and "search again" in out["results"][0]["error"]
+    assert out["results"][1]["outcome"] == "not_found" and "error" not in out and len(hs.live("turn")) == 2
+    assert [r["outcome"] for r in _ledger(stores[2])] == ["pending", "not_found"] and p._velocity_count(tool[5:]) == 0
+
+
+def test_forgetting_a_turn_that_was_written_anew_meanwhile_is_an_error(turn, stores, monkeypatch):
+    p, hs, _ = turn
+    real, item = hs.handle, hs.docs["turn"]
+
+    def rewritten_first(method, path, *a):
+        if method == "PATCH":
+            hs.retain(item)
+        return real(method, path, *a)
+    monkeypatch.setattr(hs, "handle", rewritten_first)
+    out = json.dumps(_call(p, "mem0_forget", memory_id="turn"))
+    assert "written anew" in out and "nothing_changed" not in out and len(hs.live("turn")) == 2
+    assert p._velocity_count("forget") == 0
+
+
+def _waiting(target, kind="conclude"):
+    """A write of "turn" for ``target`` waits in the shared queue."""
+    q = CaptureQueue(cp.default_queue_path())
+    assert q.enqueue("turn", {"text": "text"}, kind=kind, target=target)
+    return lambda: q.counts().get("pending", 0)
+
+
+@pytest.mark.parametrize("curate, before", [(on, was) for on in (True, False) for was in (
+    "live", "superseded", "superseded fact", "forgotten", "not stored yet") if on or was != "superseded fact"])
+def test_a_forget_always_drops_a_waiting_save_and_says_so(turn, stores, make, curate, before):
+    p, hs, ids = turn
+    p = p if curate else make("hindsight")
+    mid = ids["the NAS is at .10"] if before == "superseded fact" else "turn"
+    if before.startswith("superseded"):
+        for f in hs.facts.values():
+            f.update(state="invalidated", invalidation_reason="superseded_by:x")
+    elif before == "forgotten":
+        _call(p, "mem0_forget", memory_id=mid)
+    elif before == "not stored yet":
+        _call(p, "mem0_delete", memory_id=mid)
+    used = p._velocity_count("forget")
+    p._get_capture_pipeline().enqueue_conclude("turn", {"text": "text"})
+    out = _call(p, "mem0_forget", memory_id=mid)
+    row, hid = out["results"][0], 2 if before == "live" else 0
+    assert (out["forgotten"], row["outcome"], row["facts"], row["queued_save_dropped"]) == (1, "forgotten", hid, True)
+    assert ("restore" in row.get("note", "")) == (hid == 0)
+    assert CaptureQueue(cp.default_queue_path()).counts().get("pending", 0) == 0 and hs.live("turn") == []
+    last = _ledger(stores[2])[-1]
+    assert (last["outcome"], last["facts"], last["queued_save_dropped"]) == ("ok", hid, True)
+    assert p._velocity_count("forget") == used + 1
+    again = _call(p, "mem0_forget", memory_id=mid)   # nothing live, nothing waiting
+    assert again["forgotten"] == 0 and "queued_save_dropped" not in again["results"][0]
+
+
+@pytest.mark.parametrize("curate", [True, False])
+def test_only_a_save_for_this_bank_on_this_host_is_dropped(stores, make, curate):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=curate)
+    client = p._get_client()
+    for other in (f"{hs.url}#someone", "http://elsewhere#ace"):
+        hs.retain({"document_id": "turn", "content": "one"})
+        left = _waiting(other)
+        assert "queued_save_dropped" not in _call(p, "mem0_forget", memory_id="turn")["results"][0] and hs.live("turn") == []
+        assert _call(p, "mem0_forget", memory_id="turn")["results"][0]["outcome"] == "already_forgotten" and left() == 1
+        client._drop_queued("turn", erase=True)
+        assert left() == 1 and not client.has_queued("turn")
+        CaptureQueue(cp.default_queue_path())._connect().execute("DELETE FROM capture_queue")
+    for ours in (client._target, ""):   # "" = queued before a row had its target
+        left = _waiting(ours)
+        assert _call(p, "mem0_forget", memory_id="turn")["results"][0]["queued_save_dropped"] is True and left() == 0
+
+
+@pytest.mark.parametrize("curate", [True, False])
+@pytest.mark.parametrize("fails", ["PATCH", "store down", "store down, not asked any more"])
+def test_a_dropped_save_is_said_and_counted_when_the_stored_copy_stays(stores, make, curate, fails):
+    _, hs, home = stores
+    hs.retain({"document_id": "turn", "content": "one"})
+    p = make("hindsight", hindsight_curate=curate)
+    left = _waiting(p._get_client()._target)
+    if fails == "PATCH":
+        hs.no_route = "PATCH"
+    else:
+        hs.stop()
+        for _ in range(9 if "not asked" in fails else 0):
+            p._record_failure()
+    assert p._is_breaker_open() == ("not asked" in fails)
+    out = _call(p, "mem0_forget", memory_id="turn")
+    row, = out["results"]
+    assert (out["forgotten"], row["outcome"], row["queued_save_dropped"], left()) == (0, "fail", True, 0)
+    assert row["error"].startswith("queued save dropped; the stored copy was NOT forgotten, re-issue") and "1 of 1 ids failed" in out["error"]
+    assert [(r["outcome"], r.get("queued_save_dropped")) for r in _ledger(home)][-2:] == [("ok", True), ("fail", None)]
+    assert p._velocity_count("forget") == 1 and p._is_breaker_open() == ("not asked" in fails)
+    if "not asked" in fails:   # nothing waits now, so the store is left alone as before
+        assert "DOWN" in _call(p, "mem0_forget", memory_id="turn")["error"]
+
+
+@pytest.mark.parametrize("waits", [False, True])
+@pytest.mark.parametrize("curate", [True, False])
+@pytest.mark.parametrize("answer, known", [((422, {}), True), ((403, {}), True), ((503, {}), True), ((502, {}), False)])
+def test_a_forget_that_stops_halfway_says_which_facts_are_hidden(stores, make, monkeypatch, curate, answer, known, waits):
+    _, hs, home = stores
+    hs.retain({"document_id": "turn", "content": "one\ntwo\nthree"})
+    p, real, asked = make("hindsight", hindsight_curate=curate), hs.handle, []
+    left = _waiting(p._get_client()._target) if waits else lambda: 0
+
+    def second_fails(method, path, *a):
+        if method == "PATCH":
+            asked.append(path)
+            if len(asked) == 2:
+                return answer
+        return real(method, path, *a)
+    monkeypatch.setattr(hs, "handle", second_fails)
+    out = _call(p, "mem0_forget", memory_id="turn")
+    one, two, three = (f"fact:{k}" for k in hs.facts)
+    row, = out["results"]
+    assert (out["forgotten"], row["outcome"], row["facts_hidden"], left()) == (0, "partial", [one], 0)
+    assert (row["facts_not_hidden"], row.get("facts_unknown")) == (([two, three], None) if known else ([three], [two]))
+    assert "NOT forgotten" not in row["error"] and "1 of 3 facts are hidden" in row["error"] and "restore=true" in row["error"]
+    assert row["error"].startswith("queued save dropped; ") == waits and "1 of them in part" in out["error"]
+    last = _ledger(home)[-1]
+    assert (last["outcome"], last["facts_hidden"], p._velocity_count("forget")) == ("partial", [one], 1)
+    # both ways out that the reply names
+    assert _call(p, "mem0_forget", memory_id="turn", restore=True)["result"] == "restored" and len(hs.live("turn")) == 3
+    asked.clear()
+    assert _call(p, "mem0_forget", memory_id="turn")["results"][0]["outcome"] == "partial"
+    assert _call(p, "mem0_forget", memory_id="turn")["results"][0]["facts"] == 2 and hs.live("turn") == []
+
+
+def test_a_forget_whose_first_answer_is_lost_does_not_say_that_nothing_was_forgotten(stores, make, monkeypatch):
+    _, hs, _ = stores
+    hs.retain({"document_id": "turn", "content": "one"})
+    p, real = make("hindsight", hindsight_curate=True), hs.handle
+    _waiting(p._get_client()._target)
+    monkeypatch.setattr(hs, "handle", lambda method, *a: (real(method, *a), (502, {}))[1] if method == "PATCH" else real(method, *a))
+    row, = _call(p, "mem0_forget", memory_id="turn")["results"]
+    assert row["outcome"] == "fail" and "NOT KNOWN" in row["error"] and row["facts_unknown"] == [f"fact:{k}" for k in hs.facts]
+
+
+def test_a_queued_turn_that_is_not_stored_yet_is_not_found_as_before_without_the_switch(stores, make):
+    off, on = make("hindsight"), make("hindsight", hindsight_curate=True)
+    left = _waiting(on._get_client()._target, kind="turn")
+    assert _call(off, "mem0_forget", memory_id="turn")["results"] == [{"id": "turn", "outcome": "not_found"}]
+    assert "still being written" in _call(on, "mem0_forget", memory_id="turn")["results"][0]["error"] and left() == 1
+
+
+def test_a_delete_repeats_what_the_store_did_besides(turn, stores):
+    p, hs, ids = turn
+    hs.said = {"queued_dropped": 1, "reembedded": False, "graph_edges_removed": None, "graph_edges_held": 2,
+               "graph_skipped": "HS_GRAPH_WRITE_KINDS is off"}
+    row = _call(p, "mem0_delete", memory_id=ids["the NAS is at .10"])["results"][0]
+    assert {k: row[k] for k in hs.said} == hs.said
+    assert {k: _ledger(stores[2])[-1][k] for k in hs.said} == hs.said
+    hs.said = {"queued_dropped": 0, "reembedded": True, "graph_edges_removed": 3}
+    hs.retain({"document_id": "turn", "content": "one\ntwo"})
+    assert set(_call(p, "mem0_delete", memory_id=f"fact:{next(iter(hs.facts))}")["results"][0]) == {"id", "outcome"}
+
+
+def test_any_spelling_of_a_fact_id_names_the_fact(turn):
+    p, hs, ids = turn
+    assert _call(p, "mem0_delete", memory_id="fact:" + ids["the NAS is at .10"][5:].upper())["deleted"] == 1
+    assert hs.live("turn") == ["the UPS is a PR3000"]
+
+
+def test_forgetting_a_scrubbed_fact_deletes_that_fact(stores, make):
+    """Invalidating would keep the secret in the archive."""
+    _, hs, _ = stores
+    hs.retain({"document_id": "turn", "content": "one\ntwo", "metadata": {"capture_scrubbed": "true"}})
+    _call(make("hindsight", hindsight_curate=True), "mem0_forget", memory_id=f"fact:{next(iter(hs.facts))}")
+    assert [f["text"] for f in hs.facts.values()] == ["two"]
+
+
+def test_the_automatic_recall_still_reads_the_joined_facts(turn):
+    text = _auto_recall(turn[0], "where is the NAS")
+    assert "the NAS is at .10 the UPS is a PR3000" in text and "fact:" not in text
+
+
+def test_single_facts_are_named_only_when_switched_on(stores, make):
+    _, hs, _ = stores
+    hs.retain({"document_id": "turn", "content": "the NAS is at .10\nthe UPS is a PR3000"})
+    p = make("hindsight")
+    assert _call(p, "mem0_search", query="NAS")["results"] == [
+        {"id": "turn", "memory": "the NAS is at .10 the UPS is a PR3000", "score": 0.5}]
+    fact = "fact:" + next(iter(hs.facts))
+    assert _call(p, "mem0_delete", memory_id=fact)["results"][0]["outcome"] == "not_found"
+    _call(p, "mem0_delete", memory_id="turn")
+    assert not [c for c in hs.calls if c[1] == "/ext/fleet/memory-delete"]
+    hs.retain({"document_id": "turn", "content": "one"})
+    hs.calls.clear()
+    _call(p, "mem0_forget", memory_id="turn")   # the same requests as before there was a switch
+    assert hs.calls and not [c for c in hs.calls if c[3].get("state") == "valid"]
+
+    def told(provider):
+        return ["fact:" in s["description"] for s in provider.get_tool_schemas()[-2:]]
+    assert told(p) == [False, False] and told(make("hindsight", hindsight_curate=True)) == [True, True]
+    assert told(make("mem0", hindsight_curate=True)) == [False, False]
+
+
+# ---------------------------------------------------------------- delete_linked (hindsight_curate)
+def _replace(hs, doc, by="new"):
+    for f in hs.facts.values():
+        if f["document_id"] == doc:
+            f.update(state="invalidated", invalidation_reason=f"superseded_by:{by}")
+
+
+def _chain(hs, n=2):
+    """old-0 .. old-(n-1), each replaced by the next, the last by "new"; the store lists them oldest first."""
+    for doc in [f"old-{i}" for i in range(n)] + ["new"]:
+        hs.retain({"document_id": doc, "content": f"text of {doc}"})
+        if doc != "new":
+            _replace(hs, doc)
+    hs.links["new"] = {"ids": [f"old-{i}" for i in range(n)]}
+
+
+def _linked(p, **kw):
+    """delete_linked on "new", previewed and confirmed: (the preview, the reply)."""
+    args = {"memory_id": "new", "delete_linked": True, **kw}
+    dry = _call(p, "mem0_delete", **args)
+    return dry, _call(p, "mem0_delete", **args, confirm_token=dry.get("confirm_token"))
+
+
+def test_delete_linked_shows_the_chain_first_then_takes_it_oldest_first_and_counts_it(stores, make):
+    _, hs, home = stores
+    _chain(hs)
+    p = make("hindsight", hindsight_curate=True)
+    dry = _call(p, "mem0_delete", memory_id="new", delete_linked=True)
+    assert (dry["dry_run"], dry["count"], dry["linked"]) == (True, 3, 2) and len(hs.docs) == 3
+    told = {"saved": "2026-12-22", "live": False}
+    assert dry["preview"] == [{"id": "old-0", **told, "linked_to": "new"}, {"id": "old-1", **told, "linked_to": "new"},
+                              {"id": "new", **told, "live": True}] and "text of" not in json.dumps(dry)
+    assert not (home / "mem0-destructive-ledger.jsonl").exists()
+    hs.links["new"]["ids"].insert(0, "late")   # the chain grew since: that was not shown
+    assert "TOCTOU" in _call(p, "mem0_delete", memory_id="new", delete_linked=True, confirm_token=dry["confirm_token"])["error"]
+    assert len(hs.docs) == 3
+    hs.links["new"]["ids"].pop(0)
+    out = _call(p, "mem0_delete", memory_id="new", delete_linked=True, confirm_token=dry["confirm_token"])
+    assert [r["id"] for r in out["results"]] == ["old-0", "old-1", "new"] and hs.docs == {}
+    assert (out["deleted"], out["linked"], out["linked_deleted"]) == (3, 2, 2)
+    done = [r for r in _ledger(home) if r["outcome"] == "ok"]
+    assert sum(r["rows"] for r in done) == 3
+    assert [r.get("linked_to") for r in _ledger(home) if r["outcome"] == "pending"] == ["new", "new", None]
+    assert {c[2]["agent_id"] for c in hs.calls if c[1] == "/ext/fleet/linked"} == {"apollo"}
+
+
+@pytest.mark.parametrize("route", ["/ext/fleet/linked", "/ext/fleet/memory-delete"])
+def test_an_app_without_the_route_deletes_nothing_and_never_says_so(turn, stores, monkeypatch, route):
+    p, hs, _ = turn
+    real = hs.handle
+    monkeypatch.setattr(hs, "handle", lambda method, path, *a: (404, {"detail": "Not Found"}) if path == route
+                        else real(method, path, *a))
+    out = json.dumps(_call(p, "mem0_delete", memory_id="turn", delete_linked=True))
+    assert "route problem" in out and '"deleted": 1' not in out and len(hs.live("turn")) == 2
+
+
+def test_a_confirmed_delete_is_refused_when_the_chain_has_gone_since(turn):
+    p, hs, _ = turn
+    hs.retain({"document_id": "old", "content": "old text"})
+    _replace(hs, "old")
+    hs.links["turn"] = {"ids": ["old"]}
+    token = _call(p, "mem0_delete", memory_id="turn", delete_linked=True)["confirm_token"]
+    hs.links.clear()
+    assert "error" in _call(p, "mem0_delete", memory_id="turn", delete_linked=True, confirm_token=token)
+    assert len(hs.live("turn")) == 2
+
+
+def test_the_preview_of_a_long_chain_names_every_memory(turn):
+    p, hs, _ = turn
+    old = [f"old-{i}" for i in range(30)]
+    for i in old:
+        hs.retain({"document_id": i, "content": i})
+    hs.links["turn"] = {"ids": old}
+    dry = _call(p, "mem0_delete", memory_id="turn", delete_linked=True, force=True)
+    assert [r["id"] for r in dry["preview"]] == [*old, "turn"] and dry["count"] == 31
+
+
+def test_a_chain_past_a_cap_deletes_nothing(stores, make):
+    _, hs, _ = stores
+    _chain(hs, 3)
+    p = make("hindsight", hindsight_curate=True, max_delete_per_hour=3)
+    out = _call(p, "mem0_delete", memory_id="new", delete_linked=True)
+    assert "velocity" in out["error"] and "3 of them linked" in out["error"] and len(hs.docs) == 4
+    p._destructive_cfg.update(max_delete_per_hour=50, max_bulk=3, max_bulk_hard_force=4)
+    dry, out = _linked(p)
+    assert "force=true" in dry["note"] and "soft review cap" in out["error"] and len(hs.docs) == 4
+    p._destructive_cfg["max_bulk_hard_force"] = 3
+    dry, _ = _linked(p, force=True)
+    assert "absolute ceiling" in dry["error"] and len(hs.docs) == 4
+    assert _call(p, "mem0_delete", memory_id="new")["deleted"] == 1   # without the flag: that memory only
+    assert len(hs.docs) == 3
+
+
+@pytest.mark.parametrize("where", ["in the store", "in the queue"])
+def test_a_linked_memory_that_is_live_is_left_alone_and_the_rest_of_the_chain_goes(stores, make, where):
+    _, hs, home = stores
+    _chain(hs, 3)
+    p = make("hindsight", hindsight_curate=True)
+    left = lambda: None  # noqa: E731
+    if where == "in the store":
+        for f in hs.facts.values():
+            f["state"] = "valid" if f["document_id"] == "old-1" else f["state"]
+    else:   # saved again on this machine, and not sent yet
+        q = CaptureQueue(cp.default_queue_path())
+        assert q.enqueue("old-1", {"text": "text of old-1"}, kind="conclude", target=p._get_client()._target)
+        left = lambda: q.counts()["pending"]  # noqa: E731
+    dry, out = _linked(p)
+    assert [r["live"] for r in dry["preview"]] == [False, where == "in the store", False, True]
+    assert [(r["id"], r["outcome"]) for r in out["results"]] == [
+        ("old-0", "deleted"), ("old-1", "kept_live"), ("old-2", "deleted"), ("new", "deleted")] and "error" not in out
+    assert (out["deleted"], out["linked"], out["linked_deleted"], out["linked_kept"]) == (3, 3, 2, 1)
+    assert out["results"][1]["linked_to"] == "new" and list(hs.docs) == ["old-1"] and left() in (None, 1)
+    assert [(r["id"], r["rows"]) for r in _ledger(home) if r["outcome"] == "kept_live"] == [("old-1", 0)]
+    assert p._velocity_count("delete") == 3
+    asked = {c[2]["id"]: c[2].get("linked", False) for c in hs.calls if c[1] == "/ext/fleet/memory-delete"}
+    assert asked == {"old-0": True, "old-2": True, "new": False, **({"old-1": True} if where == "in the store" else {})}
+    if left():   # named by the caller: it goes, and the save that waits with it
+        assert _call(p, "mem0_delete", memory_id="old-1")["deleted"] == 1 and left() is None or not left()
+
+
+def test_a_memory_written_anew_after_the_plugins_last_look_is_not_deleted(stores, make, monkeypatch):
+    """Between the token's check and the delete: only the store can see it, by the version that comes with the request."""
+    _, hs, _ = stores
+    _chain(hs)
+    p, real = make("hindsight", hindsight_curate=True), hs.handle
+
+    def rewritten_first(method, path, body, *a):
+        if path == "/ext/fleet/memory-delete" and body["id"] == "new":
+            hs.version["new"] = "written anew"
+        return real(method, path, body, *a)
+    monkeypatch.setattr(hs, "handle", rewritten_first)
+    out = _linked(p)[1]
+    assert [r["outcome"] for r in out["results"]] == ["deleted", "deleted", "fail"] and list(hs.docs) == ["new"]
+    assert "changed since" in out["results"][2]["error"] and "was NOT applied" in out["error"]
+    assert _call(p, "mem0_delete", memory_id="new")["deleted"] == 1   # nothing was confirmed: the id is what was asked for
+
+
+def test_a_token_is_good_for_what_was_shown_only(stores, make):
+    """Not for another operation on the same ids, and not for a memory written anew under its id."""
+    _, hs, _ = stores
+    _chain(hs)
+    p = make("hindsight", hindsight_curate=True)
+    args = {"memory_id": "new", "delete_linked": True}
+    dry = _call(p, "mem0_delete", **args)
+    hs.version["old-1"] = "written anew"
+    assert "changed" in _call(p, "mem0_delete", **args, confirm_token=dry["confirm_token"])["error"] and len(hs.docs) == 3
+    hs.version.clear()
+    assert _call(p, "mem0_delete", **args, confirm_token=dry["confirm_token"])["deleted"] == 3
+
+
+@pytest.mark.parametrize("backend", ["mem0", "hindsight"])
+def test_a_filter_token_is_good_for_what_was_shown_only(stores, make, backend, monkeypatch):
+    mem0, hs, _ = stores
+    for i in range(4):
+        hs.retain({"document_id": f"d{i}", "content": f"fact {i}"})
+        mem0.seed(f"d{i}", f"fact {i}")
+    p = make(backend)
+    if backend == "mem0":   # the stand-in has no listing
+        monkeypatch.setattr(p, "_read_scope", lambda client: list(mem0.rows.values()))
+    dry = _call(p, "mem0_forget", filter="fact 1")
+    assert "another operation's" in _call(p, "mem0_delete", filter="fact 1", confirm_token=dry["confirm_token"])["error"]
+    hs.retain({"document_id": "d1", "content": "fact 1, corrected"})
+    mem0.rows["d1"]["memory"] = "fact 1, corrected"
+    assert "changed" in _call(p, "mem0_forget", filter="fact 1", confirm_token=dry["confirm_token"])["error"]
+    assert len(hs.live("d1")) == 1 and not p._ledger_path().exists()
+
+
+@pytest.mark.parametrize("backend", ["mem0", "hindsight"])
+def test_force_does_not_lift_the_soft_cap_without_the_switch(stores, make, backend):
+    mem0, hs, _ = stores
+    ids = [f"d{i}" for i in range(4)]
+    for i in ids:
+        hs.retain({"document_id": i, "content": "text"})
+        mem0.seed(i, "text")
+    p = make(backend, max_bulk=3, **({"hindsight_curate": True} if backend == "mem0" else {}))
+    error = _call(p, "mem0_delete", memory_ids=ids, force=True)["error"]
+    assert "soft review cap" in error and "force=true" not in error and "at most 3 ids" in error   # what does help
+    assert len(hs.docs) == 4 and len(mem0.rows) == 4
+
+
+def test_the_ledger_says_when_force_lifted_the_soft_cap(stores, make):
+    _, hs, home = stores
+    _chain(hs, 5)
+    p = make("hindsight", hindsight_curate=True, max_bulk=2)
+    _call(p, "mem0_delete", memory_ids=["old-0", "old-1"], force=True)   # within the cap: it lifted nothing
+    _call(p, "mem0_delete", memory_ids=["old-2", "old-3", "old-4"], force=True)
+    assert [r.get("force") for r in _ledger(home) if r["outcome"] == "pending"] == [None, None, True, True, True]
+
+
+def test_force_lifts_the_soft_cap_of_a_delete_by_id_as_its_refusal_says(stores, make):
+    _, hs, _ = stores
+    _chain(hs, 3)
+    p = make("hindsight", hindsight_curate=True, max_bulk=3)
+    ids = list(hs.docs)
+    assert "force=true" in _call(p, "mem0_delete", memory_ids=ids)["error"] and len(hs.docs) == 4
+    assert _linked(p, force=True)[1]["deleted"] == 4 and hs.docs == {}
+
+
+def test_a_chain_that_fails_halfway_keeps_the_memory_that_leads_to_it(stores, make, quick):
+    _, hs, _ = stores
+    _chain(hs)
+    hs.writing = {"old-1"}
+    p = make("hindsight", hindsight_curate=True)
+    out = _linked(p)[1]
+    assert [r["outcome"] for r in out["results"]] == ["deleted", "fail", "skipped"] and set(hs.docs) == {"old-1", "new"}
+    hs.writing, hs.links["new"] = set(), {"ids": ["old-1"]}
+    assert _linked(p)[1]["linked_deleted"] == 1 and hs.docs == {}
+
+
+def test_links_that_were_left_alone_are_reported(stores, make):
+    _, hs, _ = stores
+    _chain(hs, 0)
+    hs.links["new"] = {"ids": [], "ambiguous": 1, "unattributed": 1, "other_agents": 3, "untagged": 2}
+    out = _call(make("hindsight", hindsight_curate=True), "mem0_delete", memory_id="new", delete_linked=True)
+    assert out["deleted"] == 1 and out["linked"] == 0   # nothing to show first
+    assert out["note"].startswith("2 more link(s)") and "3 linked memory(ies) of another agent" in out["note"]
+    assert "2 linked memory(ies) with no agent tag" in out["note"]
+
+
+@pytest.mark.parametrize("backend", ["mem0", "hindsight"])
+def test_a_store_without_links_says_that_it_ignored_the_flag(stores, make, backend):
+    mem0, hs, _ = stores
+    mem0.seed("new", "text")
+    hs.retain({"document_id": "new", "content": "text"})
+    out = _call(make(backend), "mem0_delete", memory_id="new", delete_linked=True)
+    assert out["deleted"] == 1 and "not available" in out["note"]
+    assert "note" not in _call(make(backend), "mem0_delete", memory_id="new")
+
+
+def test_the_hosted_client_is_not_said_to_ignore_the_flag(stores, make, monkeypatch):
+    """Its SDK passes delete_linked on, and that server deletes the chain."""
+    calls = []
+
+    class Hosted:
+        def get(self, mid):
+            return {"id": mid, "memory": "text"}
+
+        def delete(self, mid, delete_linked=False):
+            calls.append((mid, delete_linked))
+    p = make("mem0")
+    monkeypatch.setattr(p, "_get_client", Hosted)
+    assert "note" not in _call(p, "mem0_delete", memory_id="new", delete_linked=True) and calls == [("new", True)]
+
+
+# ---------------------------------------------------------------- by filter, applied by the store (hindsight_curate)
+@pytest.fixture
+def big(stores, make, monkeypatch):
+    """1,500 one-fact documents and one turn, with a provider that may read 1,000 rows at most."""
+    _, hs, _ = stores
+    for i in range(1500):
+        hs.retain({"document_id": f"d{i}", "content": f"fact {i}"})
+    hs.retain({"document_id": "turn", "content": "the old Door Code\nthe UPS is a PR3000"})
+    monkeypatch.setattr(Mem0MemoryProvider, "_DESTRUCTIVE_LIST_LIMIT", 1000)
+    hs.calls.clear()
+    return make("hindsight", hindsight_curate=True), hs
+
+
+@pytest.mark.parametrize("tool", ["mem0_forget", "mem0_delete"])
+def test_by_filter_takes_the_matching_fact_whatever_the_size_of_the_store(big, stores, tool):
+    p, hs = big
+    dry = _call(p, tool, filter="door code")
+    assert (dry["dry_run"], dry["count"], dry["total_in_scope"]) == (True, 1, 1502)
+    assert dry["preview"] == [{"id": next(f"fact:{k}" for k, f in hs.facts.items() if "Door" in f["text"])}]
+    assert [c[1] for c in hs.calls] == ["/ext/fleet/select"]   # nothing else is read
+    out = _call(p, tool, filter="door code", confirm_token=dry["confirm_token"])
+    assert out["results"][0]["outcome"] in ("forgotten", "deleted") and hs.live("turn") == ["the UPS is a PR3000"]
+    assert "token" in _call(p, tool, filter="door code", confirm_token=dry["confirm_token"])["error"]
+    assert [(r["outcome"], r["document_id"]) for r in _ledger(stores[2]) if r["outcome"] == "pending"] == [("pending", "turn")]
+
+
+def test_the_floor_the_caps_and_the_token_hold_for_a_filter_the_store_applies(big):
+    p, hs = big
+    assert "mass" in _call(p, "mem0_delete", filter="fact")["error"]
+    p._destructive_cfg["absolute_mass_floor"] = 1200
+    p._destructive_cfg["max_bulk_forget_force"] = 5
+    assert "exceeds the absolute ceiling" in _call(p, "mem0_delete", filter="fact 14")["note"]
+    dry = _call(p, "mem0_forget", filter="fact 14")
+    assert "exceeds the ceiling" in _call(p, "mem0_forget", filter="fact 14", force=True,
+                                          confirm_token=dry["confirm_token"])["error"]
+    dry = _call(p, "mem0_delete", filter="fact 1499")
+    hs.retain({"document_id": "late", "content": "fact 1499 again"})
+    assert "TOCTOU" in _call(p, "mem0_delete", filter="fact 1499", confirm_token=dry["confirm_token"])["error"]
+    assert _call(p, "mem0_delete", filter="no such text")["count"] == 0
+    assert len(hs.docs) == 1502
+
+
+@pytest.mark.parametrize("tool", ["mem0_forget", "mem0_delete"])
+def test_a_token_by_filter_is_good_for_the_facts_as_they_were_shown(big, tool):
+    p, hs = big
+    dry = _call(p, tool, filter="door code")
+    fact = dry["preview"][0]["id"]
+    hs.version[fact] = "written anew"
+    assert "changed since" in _call(p, tool, filter="door code", confirm_token=dry["confirm_token"])["error"]
+    assert len(hs.live("turn")) == 2
+    hs.version.clear()
+    assert _call(p, tool, filter="door code", confirm_token=dry["confirm_token"])["results"][0]["outcome"] in ("forgotten", "deleted")
+
+
+def test_a_fact_that_changes_after_the_last_look_is_not_deleted_by_filter(big, monkeypatch):
+    p, hs = big
+    dry, real = _call(p, "mem0_delete", filter="door code"), hs.handle
+
+    def restored_first(method, path, body, *a):
+        if path == "/ext/fleet/memory-delete":
+            hs.version[body["id"]] = "restored since"
+        return real(method, path, body, *a)
+    monkeypatch.setattr(hs, "handle", restored_first)
+    out = _call(p, "mem0_delete", filter="door code", confirm_token=dry["confirm_token"])
+    assert out["deleted"] == 0 and "changed since" in out["results"][0]["error"] and len(hs.live("turn")) == 2
+
+
+@pytest.mark.parametrize("tool", ["mem0_forget", "mem0_delete"])
+def test_the_ledger_says_when_force_lifted_the_soft_cap_by_filter(big, stores, tool):
+    p, _ = big
+    p._destructive_cfg.update(max_bulk=1, max_bulk_forget=1)
+    for text, forced in (("door code", None), ("fact 149", True)):   # one match, then "fact 149" and 1490 to 1499
+        token = _call(p, tool, filter=text)["confirm_token"]
+        _call(p, tool, filter=text, confirm_token=token, force=True)
+        assert {r.get("force") for r in _ledger(stores[2]) if r["outcome"] == "pending"} == {None, forced}
+
+
+@pytest.mark.parametrize("tool", ["mem0_forget", "mem0_delete"])
+def test_a_filter_that_names_everything_or_next_to_nothing_never_reaches_the_store(big, tool):
+    p, hs = big
+    for everything in ("", "  ", "\n", "*", " ALL ", "everything"):
+        assert "mass" in _call(p, tool, filter=everything)["error"]
+    for text in ("f", " fa ", "x" * 501, "fa\0ct"):
+        assert "3 to 500 characters" in _call(p, tool, filter=text)["error"]
+    assert not hs.calls
+
+
+def test_a_filter_is_matched_as_written(big):
+    p, _ = big
+    assert _call(p, "mem0_forget", filter="oor code")["count"] == 1
+    assert _call(p, "mem0_forget", filter=" oor code").get("count", 0) == 0
+
+
+def test_a_filter_on_superseded_facts_forgets_nothing_and_costs_nothing(big):
+    p, hs = big
+    fact = next(f for f in hs.facts.values() if "Door" in f["text"])
+    fact.update(state="invalidated", invalidation_reason="superseded_by:x")
+    dry = _call(p, "mem0_forget", filter="door code")
+    out = _call(p, "mem0_forget", filter="door code", confirm_token=dry["confirm_token"])
+    assert (out["forgotten"], out["results"][0]["outcome"]) == (0, "nothing_changed") and p._velocity_count("forget") == 0
+
+
+def test_a_match_the_store_does_not_name_in_full_is_refused(big, monkeypatch):
+    p, _ = big
+    p._destructive_cfg["absolute_mass_floor"] = 5000
+    monkeypatch.setattr(hindsight_backend, "_SELECT_MAX", 100)
+    assert "narrower" in _call(p, "mem0_forget", filter="fact 1")["error"]
+
+
+# ---------------------------------------------------------------- a delete while the memory is written (hindsight_curate)
+@pytest.fixture
+def quick(monkeypatch):
+    monkeypatch.setattr(hindsight_backend, "_DELETE_POLL_S", 0.02)
+    monkeypatch.setattr(hindsight_backend, "_DELETE_WAIT_S", 0.3)
+
+
+def test_a_delete_waits_for_the_stores_worker(stores, make, monkeypatch):
+    _, hs, _ = stores
+    monkeypatch.setattr(hindsight_backend, "_DELETE_POLL_S", 0.02)
+    hs.retain({"document_id": "d", "content": "the NAS is at .10"})
+    hs.writing = {"d"}
+    threading.Timer(0.3, hs.writing.clear).start()
+    assert _call(make("hindsight", hindsight_curate=True), "mem0_delete", memory_id="d")["deleted"] == 1
+    assert hs.docs == {} and len([c for c in hs.calls if c[1] == "/ext/fleet/memory-delete"]) > 1
+
+
+def test_a_delete_that_waited_in_vain_changed_nothing_and_says_so(stores, make, quick):
+    _, hs, home = stores
+    p = make("hindsight", hindsight_curate=True)
+    hs.stop()
+    _call(p, "mem0_conclude", conclusion="the NAS is at .10")   # queued here ...
+    hs.start()
+    _call(p, "mem0_conclude", conclusion="the NAS is at .10")   # ... and landed by a second call
+    (doc,) = hs.docs
+    hs.writing = {doc}
+    out = _call(p, "mem0_delete", memory_ids=[doc, "other"])
+    assert out["results"] == [{"id": doc, "outcome": "fail", "error": "not applied, retry: this memory is still being written"},
+                              {"id": "other", "outcome": "skipped"}]
+    assert "was NOT applied" in out["error"] and "may NOT" not in out["error"]
+    assert hs.live(doc) and p._get_capture_pipeline()._queue.counts()["pending"] == 1   # the queued write is back
+    assert [r["outcome"] for r in _ledger(home)] == ["pending", "fail"]
+    hs.writing = set()
+    assert _call(p, "mem0_delete", memory_id=doc)["deleted"] == 1
+    _drain(p._get_capture_pipeline())
+    assert hs.docs == {}
+
+
+def test_a_fact_whose_document_is_written_anew_during_the_wait_is_not_reported_deleted(stores, make, monkeypatch):
+    _, hs, _ = stores
+    monkeypatch.setattr(hindsight_backend, "_DELETE_POLL_S", 0.02)
+    hs.retain({"document_id": "d", "content": "the NAS is at .10"})
+    fact = f"fact:{next(iter(hs.facts))}"
+    hs.writing = {"d"}
+
+    def finish():
+        hs.retain({"document_id": "d", "content": "the NAS is at .10\nit has ten disks"})
+        hs.writing.clear()
+    threading.Timer(0.2, finish).start()
+    out = _call(make("hindsight", hindsight_curate=True), "mem0_delete", memory_id=fact)
+    assert out["deleted"] == 0 and out["results"][0]["outcome"] == "not_found" and len(hs.live("d")) == 2
+
+
+def test_a_stopped_call_deletes_nothing_more(stores, make, monkeypatch):
+    from tools.context import set_interrupt
+    _, hs, _ = stores
+    monkeypatch.setattr(hindsight_backend, "_DELETE_POLL_S", 0.02)
+    for doc in ("d", "e"):
+        hs.retain({"document_id": doc, "content": f"text of {doc}"})
+    hs.writing = {"d"}
+    p, me = make("hindsight", hindsight_curate=True), threading.get_ident()
+    # the write ends a while after the stop: a request that was already on its way then still meets it
+    threading.Timer(0.2, lambda: (set_interrupt(True, me), time.sleep(0.3), hs.writing.clear())).start()
+    try:
+        out = _call(p, "mem0_delete", memory_ids=["d", "e"])
+    finally:
+        set_interrupt(False)
+    time.sleep(0.5)
+    assert [r["outcome"] for r in out["results"]] == ["fail", "skipped"] and "stopped" in out["results"][0]["error"]
+    assert "was NOT applied" in out["error"] and set(hs.docs) == {"d", "e"}
+
+
+def test_the_wait_and_the_time_of_one_call_are_shared_by_its_ids(stores, make, quick, monkeypatch):
+    _, hs, _ = stores
+    docs = [f"d{i}" for i in range(4)]
+    for doc in docs:
+        hs.retain({"document_id": doc, "content": f"text of {doc}"})
+    hs.writing = set(docs)
+
+    def one_after_another():   # each is free 0.2 s after the one before it: past 0.3 s in all, within it for each
+        while hs.writing:
+            time.sleep(0.2)
+            hs.writing.discard(min(hs.writing))
+    freed = threading.Thread(target=one_after_another)
+    freed.start()
+    p = make("hindsight", hindsight_curate=True)
+    out = _call(p, "mem0_delete", memory_ids=docs)
+    freed.join()
+    assert [r["outcome"] for r in out["results"]][0] == "deleted" and out["deleted"] < 4 and "retry" in str(out["results"])
+    monkeypatch.setattr(hindsight_backend, "_DELETE_CALL_S", -1)
+    assert "out of time" in _call(p, "mem0_delete", memory_id="d3")["results"][0]["error"] and "d3" in hs.docs
+
+
+@pytest.mark.parametrize("answer, back", [
+    ((503, {"detail": "not applied: DeadlockDetectedError"}), 1), ((503, {}), 0), ((504, {"detail": "not known"}), 0),
+    ((404, {"detail": "Memory unit 'x' not found"}), 1), ("down", 1), ((401, {}), 1), ((403, {}), 1), ((404, {}), 1),
+    ((422, {}), 1), ((429, {}), 1), ((409, {"detail": "not applied: another version", "reason": "changed"}), 1)])
+def test_a_queued_write_is_back_when_the_store_says_that_nothing_was_deleted(stores, make, monkeypatch, answer, back):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=True)
+    hs.stop()
+    _call(p, "mem0_conclude", conclusion="the NAS is at .10")
+    hs.start()
+    _call(p, "mem0_conclude", conclusion="the NAS is at .10")
+    fact, real = f"fact:{next(iter(hs.facts))}", hs.handle
+    request = hindsight_backend.HindsightClient._request
+
+    def refused(self, method, path, **kw):
+        if path == "/ext/fleet/memory-delete" and answer == "down":
+            hs.stop()
+        return request(self, method, path, **kw)
+    monkeypatch.setattr(hindsight_backend.HindsightClient, "_request", refused)
+    monkeypatch.setattr(hs, "handle", lambda method, path, *a: answer if path == "/ext/fleet/memory-delete"
+                        else real(method, path, *a))
+    out = _call(p, "mem0_delete", memory_id=fact)
+    assert out["deleted"] == 0 and p._get_capture_pipeline()._queue.counts().get("pending", 0) == back
+    said = {True} if not back else {None}   # not known: it stays out, and that is not silent
+    assert {out["results"][0].get("queued_save_dropped"), _ledger(stores[2])[-1].get("queued_save_dropped")} == said
+
+
+def test_a_read_only_client_takes_no_queued_write_out(stores, make):
+    _, hs, _ = stores
+    hs.retain({"document_id": "d", "content": "text"})
+    make("hindsight")._get_capture_pipeline().enqueue_conclude("d", {"text": "text"})   # another profile's
+    with pytest.raises(PermissionError):
+        make("hindsight", hindsight_curate=True, read_only=True)._get_client().delete("d")
+    assert CaptureQueue(cp.default_queue_path()).counts()["pending"] == 1 and hs.docs
+
+
+def test_a_delete_waits_for_the_turn_this_machine_is_sending(stores, make, quick):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=True)
+    p.sync_turn("my DNS is AdGuard", "noted", session_id="s")
+    queue = p._get_capture_pipeline()._queue
+    turn = queue._connect().execute("SELECT idem_key FROM capture_queue").fetchone()[0]
+    hs.retain({"document_id": turn, "content": "my DNS is AdGuard\nnoted"})
+    fact = f"fact:{next(iter(hs.facts))}"
+    assert "not applied" in _call(p, "mem0_delete", memory_id=fact)["results"][0]["error"]   # its secret scrub is unfinished
+    assert queue.lease_one()["idem_key"] == turn
+    assert "not applied" in _call(p, "mem0_delete", memory_id=turn)["results"][0]["error"] and turn in hs.docs
+    done = threading.Timer(0.1, queue.mark_done, [turn])
+    done.start()
+    assert _call(p, "mem0_delete", memory_id=turn)["deleted"] == 1 and hs.docs == {}
+    done.join()
+
+
+def test_a_delete_without_an_answer_does_not_leave_a_write_that_revives_it(stores, make, monkeypatch):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=True)
+    hs.stop()
+    _call(p, "mem0_conclude", conclusion="the NAS is at .10")
+    hs.start()
+    _call(p, "mem0_conclude", conclusion="the NAS is at .10")
+    (doc,), real = hs.docs, hs.handle
+
+    def applied_then_502(method, path, *a):
+        answer = real(method, path, *a)
+        return (502, {}) if path == "/ext/fleet/memory-delete" else answer
+    monkeypatch.setattr(hs, "handle", applied_then_502)
+    assert "may NOT have been applied" in _call(p, "mem0_delete", memory_id=doc)["error"]
+    monkeypatch.setattr(hs, "handle", real)
+    _drain(p._get_capture_pipeline())
+    assert hs.docs == {}
 
 
 # ---------------------------------------------------------------- default and config

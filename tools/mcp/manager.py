@@ -11,7 +11,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Set, Tuple
 
 from agent import secret_scope
 from agent.i18n import t
@@ -1149,6 +1149,25 @@ def has_registered_mcp_tools() -> bool:
     refresh hook stays idle for zero-tool servers."""
     with _store.lock:
         return bool(_store.tool_server_names)
+
+
+def parked_mcp_tool_names() -> set[str]:
+    """Tools of the current profile's parked servers: unregistered for now, back with the server."""
+    scope = _models._mcp_registry_scope()
+    with _store.lock:
+        return set().union(*(server._parked_tool_names for key, server in _store.servers.items()
+                             if _models._server_visible_in_scope(key, scope)))
+
+
+def holds_withdrawn_mcp_tools(tool_names: Iterable[str]) -> bool:
+    """True if a snapshot still lists an MCP tool that is neither registered nor merely parked: its server
+    dropped it or left the config. A parked server's tools keep their slot; they return with the server."""
+    held = {name for name in tool_names if name.startswith(MCP_TOOL_NAME_PREFIX)}
+    if not held:
+        return False
+    parked = parked_mcp_tool_names()
+    with _store.lock:
+        return bool(held - parked - _store.tool_server_names.keys())
 
 
 def get_registered_mcp_server_names() -> set:

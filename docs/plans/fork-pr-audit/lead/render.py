@@ -14,7 +14,7 @@ for c in CARDS:
         key2card[k] = IDS.get(c['name'], 'card:' + c['name'])
 SPLIT = json.load(open(L + 'split_ids.json', encoding='utf-8')) if os.path.exists(L + 'split_ids.json') else {}
 key2card.update(SPLIT)
-for k, (card, _ev) in rulings.POST_RULING_2026_09_27.items():  # the ruling's slice cards (off cards.json since t_04cd162a)
+for k, (card, _ev) in (rulings.POST_RULING_2026_09_27 | rulings.REVERSED).items():  # the ruling's slice cards (off cards.json since t_04cd162a)
     key2card.setdefault(k, card)
 for k, x in rulings.UNRESOLVED_RULINGS.items():  # t_63023f77 slice cards (KEEP rulings have none)
     if x.get('card'):
@@ -119,6 +119,8 @@ def rollup_md():
         ks = b2k.get(bb, [])
         fin = collections.Counter(ROW[k]['final'] for k in ks)
         live = 'LIVE' if fin.get('DROP') else ('VOID (rows now ' + ', '.join(f'{a}×{n}' for a, n in fin.items()) + ')' if fin else 'no row cites it')
+        if ks and all(k in rulings.REVERSED for k in ks):
+            live = 'VOID (already removed, see FINAL)'
         extra = ''
         if 'lcm-campaign-harness' in bb or 'oneshot-probes' in bb:
             extra = ' — REBUILD: drops files the adversary/lead kept (see FINAL conflicts)'
@@ -167,7 +169,6 @@ def rollup_md():
             'Discord thread auto_archive 10080 #710.',
             '- entry 9 restart policy: F1/F2 unit kept; mark the F2 breaker as a trim candidate (0 decisions in 544 logs).']
     # three lines
-    keepk = [v for v in ROW.values() if v['final'] == 'KEEP']
     out += ['', '## 6. The three answers Ace asked for', '',
             f'**What still provides value.** {tot["KEEP"]} rows ({loc["KEEP"]:,} loc) KEEP on a measurement: the restart/resume/admission '
             'family (boot_resume_scheduled 1,190, dropbox_resume 1,410, turn_slot_acquire 2,208, restart_notice 455 fires), blackbox cost '

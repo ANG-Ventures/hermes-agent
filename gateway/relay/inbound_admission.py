@@ -5,6 +5,7 @@ import logging
 from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger("gateway.relay.adapter")
+_REGISTERED_POLL_S = 0.05
 
 
 async def admit_relay_delivery(adapter, runner, event):
@@ -31,6 +32,11 @@ async def admit_relay_delivery(adapter, runner, event):
 async def _admit_after(previous, adapter, runner, event):
     if previous is not None:
         await asyncio.wait([previous])  # its outcome is its own frame's ACK, not this one's
+    # A connector writes what it held as soon as the link is up, and at boot the gateway registers its adapters
+    # only once every platform has connected. Until then admission knows no owner for this adapter and would refuse
+    # the message for good. An adapter that is never registered is disconnected, which cancels this task: no ACK.
+    while not runner._owning_profile(adapter, adapter.platform)[0]:
+        await asyncio.sleep(_REGISTERED_POLL_S)
     await _admit(adapter, runner, event)
 
 

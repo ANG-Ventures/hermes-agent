@@ -210,7 +210,25 @@ def test_selection_above_share_cap_runs_full(repo: Path) -> None:
     assert files is None and "suite duration" in reason
 
 
-def _cli(repo: Path, event: str, changed: str, out: Path) -> dict:
+@pytest.mark.parametrize("pct,narrowed", [
+    ("", True), ("90", True), ("60", False), ("75", False), ("80", True),
+    ("abc", False), ("-5", False), ("900", False), ("nan", False),  # no percentage: the old cut-off
+])
+def test_an_80_percent_selection_runs_narrowed_unless_the_cut_off_is_lower(repo: Path, tmp_path: Path, pct, narrowed) -> None:
+    selected, _ = ti.select(["pkg/core.py"], repo)
+    every = ti._Index(repo).test_files
+    rest = [t for t in every if t not in selected]
+    weights = {t: 80 / len(selected) for t in selected} | {t: 20 / len(rest) for t in rest}
+    durations = tmp_path / "durations.json"
+    durations.write_text(json.dumps(weights), encoding="utf-8")
+    out = tmp_path / "files.txt"
+    result = _cli(repo, "pull_request", "pkg/core.py", out, "--durations", str(durations), f"--max-pct={pct}")
+    assert out.exists() is narrowed and (result["slices"] > 0) is narrowed
+    if narrowed:
+        assert out.read_text(encoding="utf-8").split() == selected
+
+
+def _cli(repo: Path, event: str, changed: str, out: Path, *extra: str) -> dict:
     proc = subprocess.run(
         [
             sys.executable,
@@ -223,6 +241,7 @@ def _cli(repo: Path, event: str, changed: str, out: Path) -> dict:
             "16",
             "--files-out",
             str(out),
+            *extra,
             changed,
         ],
         capture_output=True,
@@ -245,6 +264,19 @@ def test_cli_pull_request_writes_selection(repo: Path, tmp_path: Path) -> None:
     result = _cli(repo, "pull_request", "pkg/core.py", out)
     assert result["slices"] >= 1
     assert "tests/test_leaf.py" in out.read_text(encoding="utf-8").split()
+
+
+_STREAM_STOP_TESTS = [f"tests/gateway/test_stream_consumer_{name}.py"
+                      for name in ("stop_inside_card", "stop_shows_held_text", "value_before_card")]
+
+
+@pytest.mark.parametrize("changed", ["agent/redact_cards.py", "tests/waiting.py"])
+def test_a_change_the_split_stream_tests_depend_on_selects_all_three(tmp_path: Path, changed: str) -> None:
+    """They reach both files through another test file, which the selector does not follow."""
+    for rel in (*_STREAM_STOP_TESTS, "tests/gateway/stream_stops.py", changed):
+        _write(tmp_path, rel, (_REPO / rel).read_text(encoding="utf-8"))
+    files, reason = ti.select([changed], tmp_path, {}, max_share=1.0)
+    assert files == _STREAM_STOP_TESTS, reason
 
 
 def test_runner_generates_matrix_from_files_from(tmp_path: Path) -> None:

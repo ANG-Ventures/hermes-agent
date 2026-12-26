@@ -12,7 +12,7 @@ import time
 import pytest
 
 from plugins.memory.mem0 import _BREAKER_THRESHOLD, Mem0MemoryProvider, hindsight_hold, window
-from tests.plugins.memory.test_mem0_hindsight_backend import _call, make, stores  # noqa: F401
+from tests.plugins.memory.test_mem0_hindsight_backend import _call, _chain, make, stores  # noqa: F401
 
 READS = {"mem0_profile", "mem0_search"}
 OLD, NEW, HID, UPS = "the NAS is at .10", "the NAS is at .20", "the DNS is AdGuard", "the UPS is a PR3000"
@@ -214,6 +214,130 @@ def test_a_confirmed_by_filter_change_is_held_as_its_ids(opened, tool):
     hs.retain({"document_id": "later", "content": "another NAS"})  # matches the filter, was never confirmed
     assert _close() == 0
     assert hs.live("live") == [] and hs.live("later") == ["another NAS"]
+
+
+def test_a_confirmed_linked_delete_is_held_as_its_ids(stores, make):  # noqa: F811
+    _, hs, home = stores
+    _chain(hs)
+    p = make("hindsight", pin_user_id=True, hindsight_curate=True, max_bulk=2)
+    assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
+    args = {"memory_id": "new", "delete_linked": True, "force": True}
+    dry = _call(p, "mem0_delete", **args)
+    assert dry["count"] == 3 and hindsight_hold.held() == []
+    out = _call(p, "mem0_delete", **args, confirm_token=dry["confirm_token"])
+    assert out["held"] is True and out["linked"] == 2 and len(hs.docs) == 3
+    hs.retain({"document_id": "later", "content": "x"})   # joined the chain after it was confirmed
+    hs.links["new"]["ids"].insert(0, "later")
+    assert _close() == 0
+    assert list(hs.docs) == ["later"]
+    ledger = [json.loads(ln) for ln in (home / "mem0-destructive-ledger.jsonl").read_text().splitlines()]
+    assert [r["force"] for r in ledger if r["outcome"] == "pending"] == [True] * 3   # it lifted the soft cap of 2
+
+
+def _held_linked_delete(hs, p):
+    _chain(hs)
+    assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
+    args = {"memory_id": "new", "delete_linked": True}
+    token = _call(p, "mem0_delete", **args)["confirm_token"]
+    assert _call(p, "mem0_delete", **args, confirm_token=token)["held"] is True
+
+
+def test_a_held_linked_delete_of_a_memory_that_changed_since_deletes_nothing(stores, make, capsys):  # noqa: F811
+    _, hs, _ = stores
+    _held_linked_delete(hs, make("hindsight", pin_user_id=True, hindsight_curate=True))
+    hs.version["old-1"] = "written anew"
+    assert _close() == 1
+    assert "applied=0 rejected=1 still_held=0" in capsys.readouterr().out and len(hs.docs) == 3
+    row, = hindsight_hold._lines(hindsight_hold._rejected())
+    assert set(json.loads(row)["args"]["versions"]) == {"old-0", "old-1", "new"}
+
+
+def test_a_held_linked_delete_still_leaves_what_is_live(stores, make, capsys):  # noqa: F811
+    """Which ids delete_linked had added is kept with the held call."""
+    _, hs, _ = stores
+    _chain(hs)
+    for f in hs.facts.values():
+        f["state"] = "valid" if f["document_id"] == "old-1" else f["state"]
+    p = make("hindsight", pin_user_id=True, hindsight_curate=True)
+    assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
+    args = {"memory_id": "new", "delete_linked": True}
+    assert _call(p, "mem0_delete", **args, confirm_token=_call(p, "mem0_delete", **args)["confirm_token"])["held"] is True
+    assert _close() == 0
+    assert "applied=1 rejected=0" in capsys.readouterr().out and list(hs.docs) == ["old-1"]
+
+
+@pytest.mark.parametrize("when", ["before the replay", "during the replay"])
+def test_a_held_delete_by_id_takes_the_memory_as_it_was(stores, make, capsys, monkeypatch, when):  # noqa: F811
+    _, hs, _ = stores
+    for doc in ("live", "other"):
+        hs.retain({"document_id": doc, "content": OLD})
+    p = make("hindsight", pin_user_id=True, hindsight_curate=True)
+    assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
+    for doc in ("live", "other"):
+        assert _call(p, "mem0_delete", memory_id=doc)["held"] is True
+    real = hs.handle
+
+    def handle(method, path, body, params):
+        if path == "/ext/fleet/memory-delete" and body["id"] == "live":
+            hs.version["live"] = "written anew"
+        return real(method, path, body, params)
+    if when == "before the replay":
+        hs.version["live"] = "written anew"
+    else:
+        monkeypatch.setattr(hs, "handle", handle)
+    assert _close() == 1
+    assert "applied=1 rejected=1 still_held=0" in capsys.readouterr().out and list(hs.docs) == ["live"]
+
+
+def test_a_held_delete_after_a_held_forget_of_the_same_memory_is_applied(stores, make):  # noqa: F811
+    """The forget changes the memory, and that was asked for: the delete is not bound to the state before it."""
+    _, hs, _ = stores
+    hs.retain({"document_id": "live", "content": OLD})
+    p = make("hindsight", pin_user_id=True, hindsight_curate=True)
+    assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
+    _call(p, "mem0_forget", memory_id="live")
+    _call(p, "mem0_delete", memory_id="live")
+    assert ["versions" in json.loads(row)["args"] for row in hindsight_hold.held()] == [False, False]
+    assert _close() == 0 and hs.docs == {}
+
+
+def test_a_held_delete_by_filter_of_a_fact_that_changed_since_deletes_nothing(stores, make, capsys):  # noqa: F811
+    _, hs, home = stores
+    for i in range(30):
+        hs.retain({"document_id": f"d{i}", "content": f"fact {i}"})
+    p = make("hindsight", pin_user_id=True, hindsight_curate=True, max_bulk=1)
+    assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
+    for text in ("fact 1", "fact 2"):   # 11 facts each, over the soft cap
+        token = _call(p, "mem0_delete", filter=text)["confirm_token"]
+        assert _call(p, "mem0_delete", filter=text, confirm_token=token, force=True)["held"] is True
+    hs.version[next(f"fact:{k}" for k, f in hs.facts.items() if f["text"] == "fact 1")] = "written anew"
+    assert _close() == 1
+    assert "applied=1 rejected=1 still_held=0" in capsys.readouterr().out
+    assert len(hs.facts) == 19 and "fact 1" in {f["text"] for f in hs.facts.values()}
+    ledger = [json.loads(ln) for ln in (home / "mem0-destructive-ledger.jsonl").read_text().splitlines()]
+    assert [r["force"] for r in ledger if r["outcome"] == "pending"] == [True] * 11
+
+
+def test_a_held_forget_by_filter_of_a_fact_that_changed_since_hides_nothing(stores, make, capsys):  # noqa: F811
+    _, hs, _ = stores
+    for i in range(30):
+        hs.retain({"document_id": f"d{i}", "content": f"fact {i}"})
+    p = make("hindsight", pin_user_id=True, hindsight_curate=True)
+    assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
+    for text in ("fact 1", "fact 2"):
+        token = _call(p, "mem0_forget", filter=text)["confirm_token"]
+        assert _call(p, "mem0_forget", filter=text, confirm_token=token)["held"] is True
+    hs.version[next(f"fact:{k}" for k, f in hs.facts.items() if f["text"] == "fact 1")] = "restored since"
+    assert _close() == 1
+    assert "applied=1 rejected=1 still_held=0" in capsys.readouterr().out
+    assert {f["text"] for f in hs.facts.values() if f["state"] == "invalidated"} == {"fact 2", *(f"fact 2{i}" for i in range(10))}
+
+
+def test_a_held_linked_delete_that_was_cut_off_is_finished_by_the_next_close(stores, make):  # noqa: F811
+    _, hs, _ = stores
+    _held_linked_delete(hs, make("hindsight", pin_user_id=True, hindsight_curate=True))
+    hs.memory_delete("old-0")   # the process died after the first of the three
+    assert _close() == 0 and hs.docs == {}
 
 
 @pytest.mark.parametrize("broken", ["fsync", "lock"])

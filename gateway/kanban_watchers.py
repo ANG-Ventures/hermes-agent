@@ -46,6 +46,8 @@ from gateway.kanban_watchers_dispatcher import (
 from gateway.kanban_watchers_notifier import (
     diagnostic_event,
     _adapter_for_subscription,
+    live_platform_names,
+    ready_relay,
     _safe_review_reason,
     _refused_subscriber,
     _served_profile_scope,
@@ -1990,9 +1992,7 @@ class GatewayKanbanWatchersMixin:
             plat = _Platform(platform_str)
         except ValueError:
             return _fail(f"unknown platform {platform_str!r}")
-        adapter = self._authorization_adapter(
-            plat, None if profile in ("", "default") else profile
-        )
+        adapter = self._kanban_route_adapter(platform_str, None if profile in ("", "default") else profile)
         if adapter is None:
             return _fail(
                 f"no connected {platform_str} adapter for profile "
@@ -2295,10 +2295,7 @@ class GatewayKanbanWatchersMixin:
                         for profile in getattr(self, "_profile_adapters", {})
                         if str(profile).strip()
                     )
-                    active_platforms = {
-                        getattr(platform, "value", str(platform)).lower()
-                        for platform in self.adapters.keys()
-                    }
+                    active_platforms = live_platform_names(self)
                     # Widen to every platform any secondary profile has live,
                     # not just the default profile's. This is only a coarse
                     # pre-filter to skip claiming events for subs nobody can
@@ -3935,7 +3932,8 @@ class GatewayKanbanWatchersMixin:
         if platform == _fs.FILE_PLATFORM:  # t_89bfcd1f: local file, no chat
             return _fs.LifecycleFileSink()
         try:
-            return self._authorization_adapter(Platform(platform), profile or None)
+            plat = Platform(platform)
+            return self._authorization_adapter(plat, profile or None) or ready_relay(self, plat, profile or None)
         except ValueError:
             return None
 
