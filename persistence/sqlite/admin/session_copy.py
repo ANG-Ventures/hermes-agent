@@ -149,7 +149,7 @@ def prepared(conn: sqlite3.Connection) -> bool:
 
 def _drop_triggers(conn: sqlite3.Connection) -> None:
     for name in _found(conn):       # of whichever release
-        conn.execute(f"DROP TRIGGER {name}")
+        conn.execute('DROP TRIGGER "{}"'.format(name.replace('"', '""')))
 
 
 def drop(conn: sqlite3.Connection) -> None:

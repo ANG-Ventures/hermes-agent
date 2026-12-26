@@ -256,8 +256,9 @@ class SyncLoop:
 
     def _follow_move(self, source: Source, session_id: str) -> None:
         """A profile repair on this computer imports a session into *source*'s store and then deletes it from the one it
-        was copied from. Once it is gone there, the copy is of the one here, and is replaced: its rows have new ids.
-        While both stores hold it, the copy stays of the first."""
+        was copied from. Once it is gone there, the copy is of the one here, and is replaced: its rows have new ids. Its
+        summary tree was left behind, so the copy keeps the one it holds until the store here has one. While both
+        stores hold the session, the copy stays of the first."""
         sent = self._state.get(session_id)
         first = next((one for one in self._sources if sent and one is not source and one.name == sent.home), None)
         if sent is None or first is None:
@@ -266,7 +267,8 @@ class SyncLoop:
             if first.reader.session_delta(session_id, after=sent.version, max_bytes=1) is not None:
                 return
         logger.info("session=%s moved from %s to %s", session_id, first.name, source.name)
-        sent.home, sent.void = source.name, True
+        sent.home, sent.void, sent.moved_tree, self._tree = source.name, True, True, None
+        sent.doubt = (*sent.doubt[:2], True)
         self._state.put(session_id, sent, source.marks)
 
     def _push(self, source: Source, session_id: str, waited_s: float) -> bool:
@@ -294,7 +296,7 @@ class SyncLoop:
             size = len(json.dumps(batch))
             if size > MAX_BODY_BYTES:
                 raise ValueError(f"a batch of {size} bytes, the receiver takes {MAX_BODY_BYTES}")
-            sent.sure, sent.doubt = False, (wire.batch_hash(batch), after.reach)
+            sent.sure, sent.doubt = False, (wire.batch_hash(batch), after.reach, after.moved_tree)
             self._state.put(session_id, sent, source.marks)
             answer = self._send("push", batch, size)
             result, position = answer["result"], answer["position"]
@@ -338,8 +340,9 @@ class SyncLoop:
             fresh.head, fresh.version, fresh.rows = position["head"], position["version"], position["row_count"]
             fresh.reach = same.doubt[1] if same is not None else fresh.version
             if same is not None:    # neither of the two it can be at: a receiver put back, or a batch that came late
-                fresh.void = same.void or same.doubt[0] != position["head"]
-                fresh.old_tree = same.old_tree
+                arrived = same.doubt[0] == position["head"]
+                fresh.void, fresh.old_tree = same.void or not arrived, same.old_tree
+                fresh.moved_tree = same.doubt[2] if arrived else same.moved_tree
             return fresh
         if position["epoch"] >= epoch:
             found = same or fresh
@@ -375,11 +378,12 @@ class SyncLoop:
         compacted = any(row.get("compacted") or row.get("_compressed_summary") for _, _, row in delta.rows)
         if compacted:
             self._tree = None       # a tree read before this compaction lacks its nodes
+        old_tree, moved_tree = sent.old_tree, sent.moved_tree
         tree, tree_due = sent.tree, not sent.tail and (sent.tree_due or compacted)
         more = not delta.complete
         if tree_due and delta.complete:
             try:
-                piece, tree, done = self._tree_piece(source, session_id, tree, sent.old_tree)
+                piece, tree, done = self._tree_piece(source, session_id, tree, old_tree and not moved_tree)
             except Exception as error:  # health: allow BLE001 -- a plugin's store; the rows go without the tree
                 logger.error("push session=%s: its summary tree cannot be sent yet: %s", session_id, error)
                 self._tree = None
@@ -387,6 +391,8 @@ class SyncLoop:
                 tree_due = more = not done
                 if piece is not None:
                     export["lcm"] = piece
+                    if piece is not _NO_TREE:
+                        old_tree = moved_tree = False
         batch = {"v": wire.VERSION, "session_id": session_id, "host": lease["host"], "epoch": sent.epoch,
                  "base_epoch": 0, "base_version": 0, "prev_hash": sent.head,
                  "after_version": sent.version, "through_version": max(delta.through, sent.version),
@@ -394,7 +400,7 @@ class SyncLoop:
                  "manifest": self._manifest(session_id), "grant": dict(lease)}
         after = Sent(sent.home, sent.epoch, sent.head, batch["through_version"], batch["row_count"],
                      delta.version if delta.complete else source.marks[0][0], digests, tree, tree_due, tail=sent.tail,
-                     old_tree=sent.old_tree and tree_due)
+                     old_tree=old_tree, moved_tree=moved_tree)
         return batch, after, more
 
     def _tree_piece(self, source: Source, session_id: str, sent: Optional[dict[str, Any]],

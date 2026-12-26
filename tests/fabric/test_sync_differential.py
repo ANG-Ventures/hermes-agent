@@ -121,6 +121,8 @@ class Run:
         self.excused = set()        # the sessions a whole copy may be sent of although the receiver holds one
         self.unasked = False        # the receiver lost something since the loop's start, which is when it asks
         self.moved = {}             # session -> the copy another computer left, which must not be touched
+        self.kept = {}              # session -> (the home a profile repair moved it to, the tree the copy held then)
+        self.copy_of = {}           # session -> the home its copy was read in, and the one the copy's tree was
         self.undone = set()         # the rows the copy held of a store when that store was put back
         self.unstamped = None       # the home whose store lost a trigger
         self.central_path = folder / "central.db"
@@ -175,6 +177,13 @@ class Run:
             f"{session} is sent whole again for no reason"
         answer = self.central.push(args)
         assert answer["result"] != "refused", answer
+        home = self.state.get(session).home
+        if (args["session_export"].get("lcm") or {}).get("messages"):
+            self.copy_of[session] = home, home
+            if session in self.kept:
+                self.kept[session] = self.kept[session][0], None        # the new home has a tree of its own
+        elif self.copy_of.get(session, ("",))[0] != home:
+            self.copy_of[session] = home, ""
         if fail == "lost":
             raise TimeoutError("the answer never came")
         return answer
@@ -317,6 +326,12 @@ class Run:
             shutil.copy(home.home.with_suffix(".lcm-saved"), home.lcm)
             home.tree_broken(self.random.random() < 0.3)
 
+    def is_back(self, home):
+        """A session that comes back to a store it was moved out of is in two: the copy, and its tree, are of either."""
+        self.excused.update(home.ids())
+        self.kept.update((session, (None, None)) for session in home.ids()
+                         if self.kept.get(session, (home,))[0] is not home)
+
     def do_restore(self):
         """A backup is put back, with the loop running or not, and the store is written on from there."""
         home = self.random.choice(self.homes)
@@ -342,7 +357,7 @@ class Run:
             if not stopped:
                 self.ticks(5)       # the gateway refuses to start while anyone holds the old file's log
             home.open()
-        self.excused.update(home.ids())
+        self.is_back(home)
         self.admin(home).prepare_session_copy()     # the triggers may have changed since the backup
         self.write_on(home, 6)
         if stopped:
@@ -356,7 +371,7 @@ class Run:
         self.goes_back(home)
         _copy_db(home.saved[0], home.db)
         self.back(home)
-        self.excused.update(home.ids())
+        self.is_back(home)
         self.admin(home).prepare_session_copy()
         if home.ids():
             self.serial += 1
@@ -364,11 +379,15 @@ class Run:
         self.ticks(4, step=15.0)
 
     def do_profile_moved(self):
-        """What ``sessions repair-profiles`` does with a session that is in the wrong profile's store."""
+        """What ``sessions repair-profiles`` does with a session that is in the wrong profile's store. Its summary tree
+        stays behind, so the one in the copy is the only one the session still has."""
         home, session = self.pick()
         other = self.homes[home is self.homes[0]]
         if session in self.moved or session in other.ids():
             return
+        if self.random.random() < 0.7:
+            self.do_compact(home, session)
+            self.ticks(self.random.choice((1, 4)), step=15.0)
         self.lossy = True           # its rows get new ids, so the old ones are filed
         self.excused.add(session)
         self.serial += 1
@@ -378,6 +397,9 @@ class Run:
         assert self.admin(other).import_moved_session(payload, profile_name=other.home.name) == "imported"
         self.ticks(self.random.choice((0, 0, 3)))       # in both for a while
         assert self.admin(home).delete_moved_session(session)
+        # Moved there and back before the loop noticed, it left its tree nowhere.
+        back = self.copy_of.get(session) == (str(other.home.resolve()),) * 2
+        self.kept[session] = other, None if back else self.copied_tree(self.central.export_session(session) or {})
 
     def do_usage_deleted(self):
         home, session = self.pick()
@@ -462,6 +484,8 @@ class Run:
         for table in ("copy_sessions", "copy_lcm", "copy_rows", "copy_chain", "copy_manifests", "copy_tails"):
             self.central._conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session,))
         self.undone = {row for row in self.undone if row[0] != session}
+        if session in self.kept:
+            self.kept[session] = self.kept[session][0], None
         self.steps[-1] += f" {session}"
         self.unasked = True
 
@@ -477,6 +501,8 @@ class Run:
         with closing(sqlite3.connect(self.central_saved)) as from_:
             from_.backup(self.central._conn)
         self.unasked, self.undone = True, set()
+        self.kept = {session: (home, tree and self.copied_tree(self.central.export_session(session) or {}))
+                     for session, (home, tree) in self.kept.items()}
         self.excused.update(name for home in self.homes for name in home.sessions)
 
     def do_tree_broken(self):
@@ -539,16 +565,23 @@ class Run:
                       "AND (version > ? OR row = ?)", (session, row_id, uid, version, row)).fetchone()]
         return found
 
+    @staticmethod
+    def copied_tree(copy):
+        held = copy.get("lcm")
+        return held and (held["messages"], held["nodes"], held["lifecycle"])
+
     def differs(self, home, session):
         copy, (row, usage, messages) = self.central.export_session(session), home.exported(session)
         if copy is None:
             return f"{session}: not copied"
-        held = copy.get("lcm") or {}
+        held, tree = self.copied_tree(copy), home.tree(session)
+        if tree is None and session in self.kept:
+            moved_to, tree = self.kept[session]
+            tree = tree if moved_to is home else held
         return "; ".join(f"{session}: {part} differs" for part, there, here in (
             ("rows", copy["messages"], messages), ("session", copy["session"], row), ("usage", copy["usage"], usage),
             ("system prompt", copy["system_prompt"], f"prompt {session}"),
-            ("tree", tuple(held.get(part) for part in ("messages", "nodes", "lifecycle")),
-             home.tree(session) or (None, None, None))) if there != here)
+            ("tree", held, tree)) if there != here)
 
     def compare(self, when):
         for home in self.homes:         # an unreadable tree is not a missing one

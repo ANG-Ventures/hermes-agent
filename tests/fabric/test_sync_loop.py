@@ -660,6 +660,7 @@ def test_a_store_nobody_prepared_has_no_stamp_and_is_refused(tmp_path):
             first = reader.session_delta(SID, after=0)
         assert (first.held, first.new, first.complete) == (0, 1, True)
         host.sql("DROP TRIGGER session_copy_message_update")        # an interrupted rebuild of the table
+        host.sql('CREATE TRIGGER "session_copy_a ""b""" AFTER INSERT ON sessions BEGIN SELECT 1; END')
         with pytest.raises(PermanentStoreError):
             Source("home", SQLiteProfileRepairAdmin(host.db)).reader  # noqa: B018
         assert admin.prepare_session_copy()
@@ -756,6 +757,7 @@ def test_a_home_that_is_not_prepared_is_refused_at_the_start(rig, capsys, verb):
 @pytest.mark.parametrize("name", ("state.db", "lcm.db"))
 def test_a_state_file_that_is_a_store_is_refused_before_it_is_touched(rig, capsys, name):
     (rig.tmp / "alias").symlink_to(rig.host.home)
+    (rig.host.home / "lcm.db").symlink_to(rig.tmp / "elsewhere.db")     # to a file LCM has yet to make
     config = _config(rig.tmp, "http://127.0.0.1:9", [rig.host.home], state=str(rig.tmp / "alias" / name))
     for verb in ("run", "seed"):
         assert main([verb, "--config", str(config)]) == 2 and '"state" names' in capsys.readouterr().err

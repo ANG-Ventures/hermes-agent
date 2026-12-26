@@ -78,7 +78,7 @@ def _loop(config: dict[str, Any], homes: Sequence[Path]) -> tuple[SyncLoop, Sync
     key_id, key = next(iter(keys.items()), ("", ""))
     sources, state_path = [_source(home) for home in homes], Path(config["state"])
     for store in (Path(source.name) / name for source in sources for name in ("state.db", "lcm.db")):
-        if state_path.resolve() == store or state_path.exists() and store.exists() and state_path.samefile(store):
+        if state_path.resolve() == store.resolve() or state_path.exists() and store.exists() and state_path.samefile(store):
             raise ValueError(f'"state" names {store}: the loop needs a file of its own there')
     for source in sources:      # a home that is not prepared is told of now, and not once it holds up the others
         source.reader  # noqa: B018

@@ -44,21 +44,23 @@ class Sent:
     tree: Optional[dict[str, Any]] = None
     tree_due: bool = True
     sure: bool = True
-    #: the push without an answer: the head and ``reach`` of the copy if it did arrive
-    doubt: tuple[str, int] = ("", 0)
+    #: the push without an answer: the head, ``reach`` and ``moved_tree`` of the copy if it did arrive
+    doubt: tuple[str, int, bool] = ("", 0, False)
     #: the copy was made from a state of the store that is no more, so it is compared with nothing and replaced
     void: bool = False
     #: the next whole-session batch replaces rows the copy holds, so it must be one batch
     replaces: bool = False
-    #: the copy may still hold the summary tree of that earlier state: when the store has none, the copy is told so
+    #: the store went back since a summary tree of it was last sent: when it has none now, the copy is told so
     old_tree: bool = False
+    #: the tree the copy holds is of the store a profile repair took the session from, and may be the only one there is:
+    #: it goes when this store has one of its own, and for no other reason
+    moved_tree: bool = False
     #: another computer holds the session now: what is sent is filed beside the conversation
     tail: bool = False
 
     def start_over(self, head: str) -> None:
         self.head, self.version, self.rows, self.reach = head, 0, 0, 0
         self.parts, self.tree, self.tree_due, self.replaces, self.void = {}, None, True, True, False
-        self.old_tree = True
 
 
 class SyncState:
@@ -117,7 +119,8 @@ class SyncState:
         them are void. How many that is."""
         with self._write(home, shared):
             return self._conn.execute(
-                "UPDATE sent SET settled = 0, value = json_set(value, '$.void', json('true')) WHERE home = ? "
+                "UPDATE sent SET settled = 0, value = json_set(value, '$.void', json('true'), "
+                "'$.old_tree', json('true')) WHERE home = ? "
                 "AND max(json_extract(value, '$.reach'), json_extract(value, '$.doubt[1]')) > ?",
                 (home, max((version for version, _ in shared), default=-1))).rowcount
 
