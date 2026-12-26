@@ -115,16 +115,18 @@ def _settle_card(conn: sqlite3.Connection, card: str, iid: str, hold: str, move:
         why = _refusal(move, local, movers)
     if dry_run:
         return [f"{what}: would {'be refused: ' + why if why else f'be applied as linear:{move.actor}'}; not applied"]
-    detail = ""
+    detail, went = "", False
     if not why:
-        landed, why, detail = _apply(conn, card, state, move.actor)
+        landed, went, why, detail = _apply(conn, card, state, move.actor)
         if landed == state.lower():
             with kb.write_txn(conn):
                 _save(conn, card, iid, move.entry, state)   # reconcile_status_requests drops the hold
             return [f"{what}: applied as linear:{move.actor}"]
         local = landed
-    if not _answer(conn, card, iid, hold, move.entry, state, local, name, why):
+    if not _answer(conn, card, iid, hold, move.entry, state, local, name, why, went):
         return [f"{what}: the card changed while it was judged; held"]
+    if went:
+        return [f"{what}: applied as linear:{move.actor}; the board's rules put the card in {local.capitalize()}"]
     return [f"{what}: refused: {why}{detail}"]
 
 
@@ -143,17 +145,18 @@ def _refusal(move: Any, local: str, movers: frozenset) -> str:
     return ""
 
 
-def _apply(conn: sqlite3.Connection, card: str, state: str, actor: str) -> tuple[str, str, str]:
-    """The dashboard's verb for the move: ``(the status the card has now, why it is not ``state``, for the operator)``."""
-    target, detail = state.lower(), ""
+def _apply(conn: sqlite3.Connection, card: str, state: str, actor: str) -> tuple[str, bool, str, str]:
+    """The dashboard's verb for the move: ``(the status the card has now, the verb ran, why it is not ``state``, for the
+    operator)``. An unblock may run and land elsewhere: back in review, or in todo behind an open parent."""
+    target, detail, ran = state.lower(), "", False
     evidence = SimpleNamespace(result=None, summary=f"Moved to {state} in Linear by linear:{actor}", metadata=None,
                                assignee=None, block_reason=None, wake_at=None)
     with kb.event_actor(f"linear:{actor}"):
         try:
             if target == ARCHIVED:
-                kb.archive_task(conn, card)
+                ran = kb.archive_task(conn, card)
             else:
-                status_move._apply_status(conn, card, target, evidence, NOT_A_MOVE)
+                ran = status_move._apply_status(conn, card, target, evidence, NOT_A_MOVE)
         except sqlite3.Error:
             raise   # the board itself failed: the hold stays and the next run decides again
         except Exception as exc:  # health: allow BLE001 -- any refusal of a verb is an answer; the class is printed
@@ -161,12 +164,13 @@ def _apply(conn: sqlite3.Connection, card: str, state: str, actor: str) -> tuple
     task = kb.get_task(conn, card)
     parents = [pid for pid, _ in kb.unsatisfied_parents(conn, card)] if target in ("ready", "review", "done") else []
     why = f"It waits on {', '.join(parents)}." if parents else RULES
-    return task.status if task else target, why, detail
+    return task.status if task else target, bool(ran), why, detail
 
 
 def _answer(conn: sqlite3.Connection, card: str, iid: str, hold: str, entry: Optional[str], state: str, local: str,
-            name: str, why: str) -> bool:
-    """The refusal, in one transaction; False, nothing written, when the hold or the card changed since it was judged."""
+            name: str, why: str, went: bool) -> bool:
+    """The refusal (``went``: the move ran and the card landed in another status), in one transaction; False, nothing
+    written, when the hold or the card changed since it was judged."""
     shown = local.capitalize()
     after = (f"The issue is left in {name}. Nothing more is sent for this card until the issue has another state."
              if state == DUPLICATE else f"Linear is set back to {shown}.")
@@ -174,8 +178,10 @@ def _answer(conn: sqlite3.Connection, card: str, iid: str, hold: str, entry: Opt
         task = kb.get_task(conn, card)
         if task is None or task.status != local or lo.status_hold(conn, card) != hold:
             return False
-        kb.add_comment(conn, card, AUTHOR, f"The move to {name} in Linear was not applied. {why} "
-                                           f"The card is {shown} on the board. {after}")
+        kb.add_comment(conn, card, AUTHOR, (
+            f"The move to {name} in Linear was applied, and the board's rules put the card in {shown}. "
+            f"Linear is set to {shown}." if went else
+            f"The move to {name} in Linear was not applied. {why} The card is {shown} on the board. {after}"))
         if state == DUPLICATE:
             _save(conn, card, iid, entry, state)
             _keep_answered(conn, card, hold)
@@ -206,8 +212,8 @@ def _row(conn: sqlite3.Connection, card: str) -> _Row:
 def _save(conn: sqlite3.Connection, card: str, iid: str, entry: Optional[str], state: str,
           write_back: Optional[str] = None) -> None:
     """The entry is settled. A split write's receipt takes the state as seen, or the next send refuses the issue as
-    changed since (``acknowledged_issue_changed``)."""
+    changed since (``acknowledged_issue_changed``); not for Duplicate, which would then read as our own write."""
     conn.execute("INSERT OR REPLACE INTO kanban_linear_out_move (card, entry, state, write_back) VALUES (?, ?, ?, ?)",
                  (card, entry, state, write_back))
-    if lo.issue_ack(conn, iid) is not None:
+    if state != DUPLICATE and lo.issue_ack(conn, iid) is not None:
         conn.execute("UPDATE kanban_linear_out_issue_ack SET status = ? WHERE linear_id = ?", (state, iid))

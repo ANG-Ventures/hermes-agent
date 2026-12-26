@@ -222,6 +222,23 @@ def test_a_verb_that_refuses_names_the_open_parent_and_nothing_else(tmp_path, mo
     _assert_undone(fake, child, iid, src, why, _sync())
 
 
+@pytest.mark.parametrize("lands", ["review", "todo"])
+def test_an_unblock_that_lands_elsewhere_is_not_called_refused(tmp_path, monkeypatch, lands):
+    fake, card, iid = _board(tmp_path, monkeypatch, "review" if lands == "review" else "ready")
+    if lands == "todo":
+        parent = _id(cli("create", "bravo card", "--assignee", "lane-a", "--json"))
+        with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+            conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (parent, card))
+    _put(card, "blocked")
+    assert _sync()["exit"] == 0
+    fake.person_edit(iid, state="state-ready")
+    step = _sync()
+    assert f"applied as {ACTOR}; the board's rules put the card in {lands.capitalize()}" in step["stdout"], step
+    _assert_undone(fake, card, iid, lands, f"was applied, and the board's rules put the card in {lands.capitalize()}",
+                   step)
+    assert ("unblocked", ACTOR) in [tuple(e) for e in _look(card)["events"]]
+
+
 def test_a_verb_that_raises_is_answered_without_its_text(tmp_path, monkeypatch):
     fake, card, iid = _board(tmp_path, monkeypatch)
 
@@ -238,12 +255,19 @@ def test_duplicate_is_answered_once_and_the_hold_stays(tmp_path, monkeypatch):
     from tests.hermes_cli import linear_fake
     monkeypatch.setattr(linear_fake, "STATES", (*linear_fake.STATES, "Duplicate"))
     fake, card, iid = _board(tmp_path, monkeypatch)
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):   # a split write whose record did not land
+        conn.execute(lo.ISSUE_ACK_SCHEMA)
+        conn.execute("INSERT INTO kanban_linear_out_issue_ack (linear_id, title_hash, body_hash, status, priority, written) "
+                     "VALUES (?, '', '', 'Ready', 0, 'stateId')", (iid,))
     fake.person_edit(iid, state="state-duplicate")
     for _ in range(3):
         step = _sync()
         assert step["exit"] == 3 and "status_request local=ready linear=Duplicate" in step["stdout"], step
     got = _look(card)
     assert len(got["answers"]) == 1 and got["hold"] and fake.issues[iid]["state"] == "state-duplicate"
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        assert lo.issue_ack(conn, iid)[2] == "Ready"   # "Duplicate" there would read as our own write
+        conn.execute("DELETE FROM kanban_linear_out_issue_ack")
     fake.person_edit(iid, state="state-ready")
     assert _sync()["exit"] == 0
     assert _look(card)["hold"] == "" and len([c for c in fake.comments.values() if "Duplicate" in c["body"]]) == 1
