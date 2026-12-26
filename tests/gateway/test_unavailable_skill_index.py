@@ -172,9 +172,7 @@ def test_watchdog_names_the_blocked_site():
     assert "blocked_in_repo_code" in stack
 
 
-def test_watchdog_site_line_is_parseable_by_restart_notice(caplog):
-    from gateway.fork_ext.unclean_restart_notice import _BLOCKED_SITE_RE
-
+def test_watchdog_site_line_matches_terminal_stamp_site(caplog):
     ready = threading.Event()
     stop = threading.Event()
 
@@ -187,14 +185,14 @@ def test_watchdog_site_line_is_parseable_by_restart_notice(caplog):
     try:
         ready.wait(2)
         with caplog.at_level("ERROR", logger="gateway.shutdown_watchdog"):
-            shutdown_watchdog._log_blocked_loop_site(th.ident, 90)
+            site = shutdown_watchdog._log_blocked_loop_site(th.ident, 90)
     finally:
         stop.set()
         th.join()
     lines = [r.getMessage() for r in caplog.records]
     site_line = next(l for l in lines if "seconds=90 site=" in l)
-    m = _BLOCKED_SITE_RE.search(site_line)
-    assert m and m.group(1).endswith("blocked_in_repo_code"), site_line
+    assert site and site.endswith("blocked_in_repo_code"), site_line
+    assert site_line.endswith(f" site={site}")
     assert any("loop-thread stack:" in l and "blocked_in_repo_code" in l for l in lines)
 
 

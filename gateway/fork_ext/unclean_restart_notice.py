@@ -418,6 +418,7 @@ def record_in_band_restart(
     *,
     detail: str = "",
     home: Optional[Path] = None,
+    requested_at: Optional[float] = None,
 ) -> bool:
     """Append an ``in_band`` row so the next boot reads the restart as planned."""
     try:
@@ -425,8 +426,18 @@ def record_in_band_restart(
 
         from gateway.lifecycle_ledger import get_lifecycle_sentinel_path, _read_json
 
-        current = _read_json(get_lifecycle_sentinel_path(home)) or {}
-        token = shutdown_restart_id(current, home) if current.get("pid") == os.getpid() else None
+        # Only SIGUSR1 can be carrying out a ledger intent. A /restart or idle
+        # restart is independent, even if that intent targets this same PID.
+        token = None
+        if requester == "signal" or requester.startswith("restart_signal_handler@run.py:"):
+            current = _read_json(get_lifecycle_sentinel_path(home)) or {}
+            if current.get("pid") == os.getpid() and current.get("started_at"):
+                cutoff = time.time() if requested_at is None else requested_at
+                intent = read_planned_restart(
+                    _dt.fromtimestamp(cutoff, timezone.utc).isoformat(), home,
+                    prior_pid=os.getpid(), prior_started_at=current["started_at"],
+                    signal_intent=True)
+                token = _as_str((intent or {}).get("token"))
         rec = {
             "ts": _dt.now().isoformat(timespec="seconds"),
             "epoch": time.time(),
@@ -455,7 +466,7 @@ def shutdown_restart_id(current: dict, home: Optional[Path]) -> Optional[str]:
         return None
     now = datetime.now(timezone.utc).isoformat()
     row = read_planned_restart(now, home, prior_pid=os.getpid(),
-                               prior_started_at=current["started_at"], boot_at=now)
+                               prior_started_at=current["started_at"], prefer_commit=True)
     return _as_str((row or {}).get("token"))
 
 
@@ -467,6 +478,8 @@ def read_planned_restart(
     boot_at: Optional[str] = None,
     prior_started_at: Optional[str] = None,
     restart_id: Optional[str] = None,
+    signal_intent: bool = False,
+    prefer_commit: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Match an exact restart, or the newest request aimed at the prior PID in that life.
 
@@ -512,6 +525,17 @@ def read_planned_restart(
         if event == "intent" and token and _as_str(row.get("reason")):
             reasons[token] = row["reason"]
         candidates.append((epoch, token, row))
+
+    # Bind to the actual commit, not a newer request that arrived during
+    # teardown. Keep the identity even if cancelled: boot must reject that
+    # exact token rather than fall back to an unrelated pending request.
+    for _, token, row in reversed(candidates):
+        if prefer_commit and row["event"] == "in_band" and token:
+            return row
+        if signal_intent and row["event"] == "intent" and token:
+            return row
+    if signal_intent:
+        return None
 
     # Later lines win ties (external writers may use whole seconds).
     best = None

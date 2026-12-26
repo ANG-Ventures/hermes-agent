@@ -322,6 +322,7 @@ def request_restart(runner, *, detached: bool, via_service: bool, requester: str
         session_key = get_session_env("HERMES_SESSION_KEY", "")
         if session_key:
             runner._session_initiated_restart[session_key] = True
+    requested_at = time.time()
     runner._restart_requester = requester
     with contextlib.suppress(Exception):
         logger.warning(
@@ -372,7 +373,8 @@ def request_restart(runner, *, detached: bool, via_service: bool, requester: str
         try:
             from gateway.fork_ext.unclean_restart_notice import record_in_band_restart
             await asyncio.to_thread(
-                record_in_band_restart, requester, detail=f"detached={detached} via_service={via_service}")
+                record_in_band_restart, requester, requested_at=requested_at,
+                detail=f"detached={detached} via_service={via_service}")
         except Exception:
             logger.debug("in-band restart ledger row failed", exc_info=True)
         await asyncio.sleep(0.05)

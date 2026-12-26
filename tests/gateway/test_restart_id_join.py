@@ -94,9 +94,16 @@ def test_watchdog_site_survives_without_log(home, monkeypatch):
     monkeypatch.setattr(watchdog, "_write_watchdog_dump", lambda *a, **k: None)
     monkeypatch.setattr(watchdog, "_drain_log_queue_quietly", lambda *a: None)
     monkeypatch.setattr(watchdog, "_sample_fire_memory", lambda: {})
+    intent = dict(event="intent", pid_before=os.getpid(), token="pending",
+                  epoch=datetime.now(timezone.utc).timestamp())
+    append(home, intent)
     watchdog._run_liveness_forensics(threading.Event(), strikes=3, exit_code=75,
                                      probe_interval=1, probe_timeout=1)
+    append(home, dict(intent, event="aborted_quiesce_timeout"))
     life.record_startup(home)
+    claim = sentinel(home)
+    planned = notice.read_planned_restart_for_sentinel(claim, home)
+    assert planned and planned["token"] == claim["prior_restart_id"] != "pending"
     assert notice.read_last_event_loop_blocked_site(home) == "example.py:12 wait"
 
 
@@ -107,6 +114,50 @@ def test_old_exit_uses_numeric_start_time(home, age, expected):
     append(home, dict(event="intent", pid_before=321, epoch=1000 + age, token="legacy"))
     life.record_startup(home)
     assert bool(notice.read_planned_restart_for_sentinel(sentinel(home), home)) is expected
+
+
+@pytest.mark.parametrize("requester", ["slash", "idle", "watchdog"])
+def test_independent_restart_keeps_its_commit(home, requester):
+    intent = dict(event="intent", pid_before=os.getpid(), token="pending", reason="deploy",
+                  epoch=datetime.now(timezone.utc).timestamp())
+    append(home, intent)
+    assert notice.record_in_band_restart(requester, home=home)
+    committed = json.loads(notice._restart_ledger_path(home).read_text().splitlines()[-1])
+    append(home, dict(intent, event="aborted_quiesce_timeout"))
+    if requester == "idle":
+        append(home, dict(intent, token="later", epoch=datetime.now(timezone.utc).timestamp()))
+    life.mark_exited(1, home=home)
+    life.record_startup(home)
+    claim = sentinel(home)
+    assert notice.read_planned_restart_for_sentinel(claim, home) == committed
+    assert committed["token"] and committed["token"] != "pending"
+    assert claim["prior_restart_id"] == committed["token"]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.asyncio
+async def test_external_signal_commit_survives_drain(home, cancel):
+    from unittest.mock import AsyncMock
+    from gateway.run import _start_gateway_make_restart_signal_handler
+    from tests.gateway.restart_test_helpers import make_restart_runner
+
+    runner, _ = make_restart_runner()
+    runner.stop = AsyncMock()
+    runner._restart_after_turn_timeout = 0.0
+    intent = dict(event="intent", pid_before=os.getpid(), token="external", reason="deploy",
+                  epoch=datetime.now(timezone.utc).timestamp())
+    append(home, intent)
+    _start_gateway_make_restart_signal_handler(runner)()
+    append(home, dict(intent, token="later", epoch=datetime.now(timezone.utc).timestamp()))
+    await runner._restart_task
+    committed = json.loads(notice._restart_ledger_path(home).read_text().splitlines()[-1])
+    assert committed["token"] == "external"
+    if cancel:
+        append(home, dict(intent, event="aborted_quiesce_timeout"))
+    life.mark_exited(1, home=home)
+    life.record_startup(home)
+    planned = notice.read_planned_restart_for_sentinel(sentinel(home), home)
+    assert planned == (None if cancel else dict(committed, reason="deploy"))
 
 
 def test_external_signal_does_not_create_a_second_identity(home):

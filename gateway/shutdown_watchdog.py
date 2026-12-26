@@ -527,6 +527,12 @@ def _run_liveness_forensics(stop_event: threading.Event, *, strikes: int, exit_c
             if stop_event.is_set():  # the last stand-down point
                 return
             committed = True  # from here the kill happens
+        # A liveness restart is our decision, not a pending deploy's. The
+        # shutdown watchdog, by contrast, only finishes an existing stop.
+        if exit_code == GATEWAY_SERVICE_RESTART_EXIT_CODE:
+            with contextlib.suppress(Exception):
+                from gateway.fork_ext.unclean_restart_notice import record_in_band_restart
+                record_in_band_restart("loop_liveness_watchdog", detail="event loop blocked")
         # Stamp before the drain: the stamp is what the next boot reads, the drain only flushes logs.
         _mark_exited_quietly(exit_code, "loop_liveness_watchdog",
                              host_memory_pressure=memory.get("host_memory_pressure"), blocked_site=site)
