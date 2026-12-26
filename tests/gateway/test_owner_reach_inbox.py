@@ -23,6 +23,7 @@ class InboxFleet(Fleet):
     def __init__(self, root):
         super().__init__(root)
         self.asks, self.reads, self.broken = {}, [], False
+        self.brief = None  # what ``blocking-brief`` prints, when not each open blocking ask in full
         self.reply = {"text": (0, "approve: text delivered"), "call": NOT_ANSWERED}
 
     def start(self, name="default", *, inbox=True):
@@ -38,6 +39,8 @@ class InboxFleet(Fleet):
             if args[0] == "show":
                 return json.dumps(self.asks[args[2]])
             assert args == ("blocking-brief",)
+            if self.brief:
+                return self.brief()
             return " ".join(f"{i}: {a['problem']}" for i, a in self.asks.items() if a["blocking"] and a["state"] == "open")
 
         async def door(kind, q, text, send):
@@ -140,6 +143,100 @@ async def test_an_ask_filed_after_the_call_gets_its_own(fleet):
     fleet.file("A48")
     await fleet.run(3600)
     assert [kind for kind, _ in fleet.sent] == ["text", "call"] * 2
+
+
+def _calls(fleet):
+    return [what for kind, what in fleet.sent if kind == "call"]
+
+
+@pytest.mark.asyncio
+async def test_a_call_does_not_read_out_an_ask_that_his_message_cancelled(fleet):
+    reach = await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(60)
+    reach.saw("discord", "message")
+    await fleet.run(60)
+    fleet.file("A48", "Which plan?")  # A47 is still open in the ledger, so the brief names both
+    await fleet.run(3600)
+    assert _calls(fleet) == ["A48: Which plan?"]
+
+
+@pytest.mark.asyncio
+async def test_a_brief_too_long_to_read_out_does_not_lose_an_ask(fleet):
+    await _listening(fleet)
+    fleet.file("A47", "x" * 290)
+    fleet.file("A48", "Which plan?")
+    await fleet.run(3 * 3600)
+    [call] = _calls(fleet)
+    assert "A47: xxx" in call and call.endswith("A48: Which plan?") and len(call) <= owner_reach.MAX_CHARS["call"]
+
+
+@pytest.mark.asyncio
+async def test_a_brief_that_counts_the_asks_is_read_out_as_it_is(fleet):
+    words = "3 questions stop work. The two oldest: A47: Which disk? A48: Which disk?"
+    fleet.brief = lambda: words
+    await _listening(fleet)
+    for ask_id in ("A47", "A48", "A49"):
+        fleet.file(ask_id)
+    await fleet.run(3 * 3600)
+    assert _calls(fleet) == [words]
+
+
+@pytest.mark.asyncio
+async def test_a_call_put_off_by_a_starting_gateway_keeps_its_words(fleet):
+    reach = await _listening(fleet)
+    fleet.brief = lambda: "A47: " + "x" * 300  # our own words are used
+    fleet.file("A47")
+    survey, seen = reach._survey, []
+
+    def starting_once(q):
+        why, heard_until = survey(q)
+        if q.texted and heard_until >= q.due:
+            seen.append(q)
+            if len(seen) == 2:  # the look just before the send
+                return why, 0.0
+        return why, heard_until
+
+    reach._survey = starting_once
+    await fleet.run(3 * 3600)
+    assert _calls(fleet) == ["A47: Which disk?"] and "call_refused" in [r["event"] for r in fleet.ledger()]
+
+
+@pytest.mark.asyncio
+async def test_an_ask_found_while_the_call_runs_gets_its_own_call(fleet):
+    reach = await _listening(fleet)
+    fleet.file("A47")
+    door = reach._door
+
+    async def slow_door(kind, q, text, send):
+        if kind == "call" and "A48" not in fleet.asks:
+            fleet.file("A48", "Which plan?")
+            assert await reach._read_inbox()
+        return await door(kind, q, text, send)
+
+    reach._door = slow_door
+    await fleet.run(3 * 3600)
+    assert _calls(fleet) == ["A47: Which disk?", "A48: Which plan?"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dialled", [False, True])
+async def test_a_call_that_fails_covers_the_others_only_once_it_was_dialled(fleet, dialled):
+    reach = await _listening(fleet)
+    fleet.file("A47")
+    fleet.file("A48", "Which plan?")
+    name, step = ("_door", reach._door) if dialled else ("_reserve", reach._reserve)
+    failed = []
+
+    def fails_once(kind, *args):
+        if kind == "call" and not failed:
+            failed.append(kind)
+            raise OSError("disk full")
+        return step(kind, *args)
+
+    setattr(reach, name, fails_once)
+    await fleet.run(3 * 3600)
+    assert failed and _calls(fleet) == ([] if dialled else ["A48: Which plan?"])
 
 
 @pytest.mark.asyncio

@@ -23,7 +23,8 @@ Off as well while ``gateway.owner_reach.owner_ids`` in the root config is empty 
 
 With ``gateway.owner_inbox.reach`` the default profile's gateway also times the blocking asks filed in the approvals
 ledger (``<root>/scripts/approvals/approve.py``), each from its filing. The ledger is read on every tick and says which
-are open; ``approve.py text`` words and sends the text, and one call reads out every open blocking ask.
+are open; ``approve.py text`` words and sends the text, and one call reads out every open blocking
+ask that is still timed.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -67,6 +69,7 @@ _REFUSED = frozenset({2, 3})  # get_attention.py exit codes: nothing was sent
 _NOT_NOW = 3  # another session texted him just now, or is texting him
 _APPROVE_REFUSED = frozenset({1, 2, 13})  # approve.py exit codes: nothing was sent
 INBOX_READ_CAP_S = 2.0
+_NAMED_ASK = re.compile(r"\b(A\d+): ")  # as ``approve.py blocking-brief`` names each ask it reads out
 
 
 @dataclass
@@ -361,6 +364,18 @@ class OwnerReach:
             logger.warning("owner reach: the words of the call could not be read", exc_info=True)
             return ""
 
+    async def _call_words(self, asks: list[_Question]) -> str:
+        """The brief, if it fits and names none but ``asks``: the ledger also keeps open what he has cancelled by
+        writing and what an earlier call read out. Otherwise each of ``asks`` in an equal share of the call."""
+        brief = await self._brief()
+        named = set(_NAMED_ASK.findall(brief))
+        if not (brief and asks):  # none: he wrote just now
+            return ""
+        if len(brief) <= MAX_CHARS["call"] and named and named <= {q.ask_id for q in asks}:
+            return brief
+        share = MAX_CHARS["call"] // len(asks) - 1
+        return " ".join(_one_line(f"{q.ask_id}: {q.text}", share) for q in asks)
+
     async def _approve(self, *args: str) -> str:
         from terminal_backends.local import hermes_subprocess_env
         proc = await asyncio.create_subprocess_exec(
@@ -379,32 +394,35 @@ class OwnerReach:
     def _approve_script(self) -> Path:
         return self.root / "scripts" / "approvals" / "approve.py"
 
-    async def _called_about_asks(self) -> None:
-        """One call covers every open ask: those not texted yet still get their text, but no call of their own."""
-        for q in list(self.questions.values()):
-            if q.ask_id and q.texted:
+    async def _called_about(self, asks: list[_Question]) -> None:
+        """One call covers all it was worded for: those not texted yet still get their text, but no call of their own."""
+        for q in asks:
+            if q.texted:
                 await self._drop(q, "covered by the call about another ask")
-            elif q.ask_id:
+            else:
                 q.called = True
 
     # ── acting ──────────────────────────────────────────────────────────────────────────────────
 
     async def _reach(self, q: _Question, kind: str) -> None:
         about_asks = bool(q.ask_id) and kind == "call"
+        asks: list[_Question] = []
+        words, dialled = "", False
         try:
             if about_asks:
-                q.text = await self._brief()
-                if not q.text:
+                asks = [other for other in list(self.questions.values()) if other.ask_id]
+                words = await self._call_words(asks)
+                if not words:
                     return  # the next tick reads the ledger again and decides
             send = uuid.uuid4().hex
-            why = await asyncio.to_thread(self._reserve, kind, q, _one_line(q.text, MAX_CHARS[kind]), send)
+            why = await asyncio.to_thread(self._reserve, kind, q, _one_line(words or q.text, MAX_CHARS[kind]), send)
             if why:
                 await self._drop(q, why)
                 return
             self._check_clock()
             why, heard_until = await asyncio.to_thread(self._survey, q)  # he may have written, or OFF appeared, meanwhile
             with self._close_lock:  # worded only now: some of its questions may have been closed meanwhile
-                is_open, text = self._open(q), _one_line(q.text, MAX_CHARS[kind])
+                is_open, text = self._open(q), _one_line(words or q.text, MAX_CHARS[kind])
             if why or not is_open:
                 await self._log(f"{kind}_refused", q.key, why="cancelled before the send")
                 await self._drop(q, why)
@@ -412,6 +430,7 @@ class OwnerReach:
             if heard_until < q.due:
                 await self._log(f"{kind}_refused", q.key, why="a gateway started just before the send")
                 return  # the next tick decides again
+            dialled = True
             rc, out = await self._door(kind, q, text, send)
             by_approve = bool(q.ask_id) and kind == "text"
             result = next((line for line in reversed(out.splitlines())
@@ -421,15 +440,15 @@ class OwnerReach:
                 self._append, f"{kind}_refused" if refused else f"{kind}ed", q.key, rc=rc, result=result)
             if kind == "call":
                 self.questions.pop(q.key, None)
-                if about_asks and not refused:
-                    await self._called_about_asks()
+                if not refused:
+                    await self._called_about(asks)
             elif self._open(q):
                 await self._after_text(q, rc, result)
         except Exception:
             logger.exception("owner reach: %s failed", kind)
             await self._drop(q, f"unknown: the {kind} failed")
-            if about_asks:  # his phone may have rung
-                await self._called_about_asks()
+            if dialled:  # his phone may have rung
+                await self._called_about(asks)
         finally:
             if about_asks:
                 self._inbox_calling = False
