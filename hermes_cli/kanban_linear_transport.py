@@ -334,7 +334,7 @@ class Unbound:
             real_text=bool(e.get("real_text")), intake="intake_creators" in e,
             large=large, attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
             verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact, split_index=split,
-            as_of=bool(e.get(settings.AS_OF_KEY)), waits=self.waits)
+            as_of=bool(e.get(settings.AS_OF_KEY)), relations=settings.PERSON_RELATIONS_KEY in e, waits=self.waits)
 
     def _large(self) -> bool:
         e = self.enrollment
@@ -500,7 +500,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
                  real_text: bool = False, intake: bool = False, large: bool = False,
                  attribution: bool = False, verify_creator: bool = False, compact_index: bool = False,
-                 split_index: bool = False, as_of: bool = False, waits: bool = True) -> None:
+                 split_index: bool = False, as_of: bool = False, relations: bool = False, waits: bool = True) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
@@ -516,6 +516,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
         self._init_split(split_index)
         self.real_text = real_text   # the board's real_text approval: egress judges text by caps + secret patterns
         self.as_of = as_of   # t_721ce4c3: checkpoint_as_of approved: a card's receipt covers its status and priority too
+        self.relations = relations   # t_51c4e13b: the board owner set person_relations: a claim reads which blocker is archived
         self.attribution = attribution   # t_d94d416c: comment_attribution approval (index entries carry a/t)
         self.intake = intake   # t_4cc00b6b: the board owner set intake_creators: a person's issue is handed to inbound
         self.verify_creator = verify_creator   # t_b4f6da79: moratorium_intake approved: read the creator's app/active
@@ -526,7 +527,6 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
         self.last_refusal = ""  # why the last send raised: the caller's pending reason
         self._expect: dict = {}  # (kind, remote id) -> (payload sent, loose fields): read() waits for it
         self._states: dict = {}
-        self.delivered: dict = {}  # issue id -> the newest ``updatedAt`` this run's poll read of it
         self.native_skipped: set = set()  # issue ids seen without our metadata record: not taken in
         self._pre: Optional[dict] = None   # B1: {"issue": {id: node | None}, "comment": {id: node | None}} read now
         self._collect: Optional[list] = None   # B1: mutations queued, not sent, while a batch is put together
@@ -2105,7 +2105,9 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
         if not valid:
             raise TransportRefused("native_observation:issue_id_invalid")
         issue_id = issue_id.lower()
-        data, err, _ = self._request(NATIVE_OBSERVATION_OP, _NATIVE_OBSERVATION, {"id": issue_id})
+        doc = (_NATIVE_OBSERVATION.replace("state { type }", "state { type name }") if self.relations
+               else _NATIVE_OBSERVATION)
+        data, err, _ = self._request(NATIVE_OBSERVATION_OP, doc, {"id": issue_id})
 
         def incomplete(reason: str) -> NativeObservation:
             return NativeObservation(issue_id, False, reason)
@@ -2169,8 +2171,9 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
                 return incomplete("relation_ambiguous")
             parents.add(src_id)
             workflow = src.get("state")
-            completed = isinstance(workflow, dict) and workflow.get("type") == "completed"
-            blocks.append(NativeBlock(rel["id"], src_id, self.team_id, issue_id, completed))
+            workflow = workflow if isinstance(workflow, dict) else {}
+            blocks.append(NativeBlock(rel["id"], src_id, self.team_id, issue_id, workflow.get("type") == "completed",
+                                      self.relations and workflow.get("name") == "Archived"))
         return NativeObservation(issue_id, True, "", node["team"]["id"], state["id"], state["name"], tuple(blocks))
 
     # --- kanban_linear_in.Transport --------------------------------------------------------------------------
@@ -2190,7 +2193,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
         conn_ = data.get("issues")
         if err or not isinstance(conn_, dict) or not isinstance(conn_.get("nodes"), list):
             raise LinearError("Issues: read failed")
-        top, out = c["max"], []
+        top, out, seen = c["max"], [], []
         for n in conn_["nodes"]:
             revision = n.get("updatedAt")
             if isinstance(revision, str) and (not self.intake or intake.valid_revision(revision)):
@@ -2200,14 +2203,14 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
             except TransportRefused:
                 continue  # outside the pinned team (now or on a continuation page): skipped
             if isinstance(revision, str):
-                self.delivered[n["id"]] = max(revision, self.delivered.get(n["id"], ""))
+                seen.append((n["id"], revision))
             if it is not None:
                 out.append(it)
         page = conn_.get("pageInfo") or {}
         more = bool(page.get("hasNextPage")) and bool(page.get("endCursor"))
         nxt = ({"since": c["since"], "after": page["endCursor"], "max": top} if more
                else {"since": top, "after": None, "max": top})
-        return li.Page(tuple(out), json.dumps(nxt, sort_keys=True), more)
+        return li.Page(tuple(out), json.dumps(nxt, sort_keys=True), more, tuple(seen))
 
     def _remote(self, n: dict) -> Optional[li.RemoteIssue]:
         state = n.get("state") if isinstance(n.get("state"), dict) else {}

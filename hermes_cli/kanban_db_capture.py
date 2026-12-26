@@ -46,13 +46,14 @@ never guess past an epoch they cannot prove.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import sqlite3
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 from hermes_cli import kanban_db as kb
 
@@ -418,6 +419,39 @@ _LEGACY_TRIGGERS: dict[str, str] = {
         + _mark("link", _LINK_KEY_OLD) + "END"
     ),
 }
+
+
+class LinkEdited(Exception):
+    """The link was written since :func:`link_at`; nothing was changed."""
+
+
+_LINK_AT = ("coalesce((SELECT generation FROM kanban_capture_dirty WHERE kind = 'link' AND key = {0}parent_id || '>' ||"
+            " {0}child_id), 0) || ' ' || coalesce((SELECT max(id) FROM task_events WHERE task_id = {0}child_id"
+            " AND kind IN ('linked', 'unlinked')), 0)")
+
+
+def link_at(conn: sqlite3.Connection, parent: str, child: str) -> str:
+    """Differs after any write of the link: capture has each change of it, the events a second link of the same kind."""
+    return conn.execute(f"SELECT {_LINK_AT.format('p.')} FROM (SELECT ? AS parent_id, ? AS child_id) p",
+                        (parent, child)).fetchone()[0]
+
+
+@contextlib.contextmanager
+def link_unedited(conn: sqlite3.Connection, at: str) -> Iterator[None]:
+    """t_51c4e13b: the link verb inside checks in its own transaction that :func:`link_at` is still ``at``, else
+    :class:`LinkEdited`. (A verb opens its transaction itself and takes no condition.)"""
+    for name, on, row in (("insert", "INSERT", "NEW."), ("delete", "DELETE", "OLD.")):
+        conn.execute(f"CREATE TEMP TRIGGER linear_link_{name} BEFORE {on} ON main.task_links WHEN "
+                     f"{_LINK_AT.format(row)} <> '{at}' BEGIN SELECT RAISE(ABORT, 'linear_link_edited'); END")
+    try:
+        yield
+    except sqlite3.IntegrityError as exc:
+        if "linear_link_edited" in str(exc):
+            raise LinkEdited from None
+        raise
+    finally:
+        for name in ("insert", "delete"):
+            conn.execute(f"DROP TRIGGER IF EXISTS temp.linear_link_{name}")
 
 
 def _mark_link(key_sql: str, removed_kind: str = "NULL", *, when: str = "1") -> str:

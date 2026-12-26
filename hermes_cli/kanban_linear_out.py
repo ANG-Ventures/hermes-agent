@@ -1648,7 +1648,6 @@ class Gate:
     transport: Transport
     enrollment_id: Optional[str] = None   # set by linear_gate: a flush for this gate checks it under the sync lock
     deferred: bool = False   # B2, the board's ``send: deferred``: a verb sends nothing; linear-sync and the claim do
-    person_relations: bool = False   # t_51c4e13b, the board's key is set: a relation taken over follows the board's link
 
     claim_snapshot: Optional[tuple] = None
     completed_blockers: tuple = ()
@@ -1798,7 +1797,7 @@ def linear_gate(conn: sqlite3.Connection, *, build: Any = None) -> Optional[Gate
         transport.waits = False   # a claim or an inline verb: no request sleeps, the viewer query of ``bind`` included
     except Exception as exc:
         transport = _Unavailable(f"transport_unavailable: {type(exc).__name__}")
-    return Gate(transport, enr.enrollment_id, settings.get("send") == "deferred", "person_relations" in settings)
+    return Gate(transport, enr.enrollment_id, settings.get("send") == "deferred")
 
 
 def _flush_bounded(path: str, gate: Gate, cards: Any, limit: Optional[int] = None) -> list[tuple[str, str]]:
@@ -1881,15 +1880,15 @@ def _blocker_refusal(conn, blockers) -> Optional[str]:
 
 def _observe_claim(conn, task_id, gate):
     """Read outside the write txn; recheck the local binding and generation in the atomic claim."""
+    from hermes_cli import kanban_linear_relations as relations, kanban_linear_unarchive as unarchive
     from hermes_cli.kanban_linear_transport import linear_id
-    from hermes_cli.kanban_linear_unarchive import ISSUE_ARCHIVED
     snapshot = _claim_snapshot(conn, task_id)
     if not snapshot or snapshot[0] != gate.enrollment_id:
         raise LinearOutRefused(REFUSE_PENDING, f"cannot claim {task_id}: {REFUSE_PENDING}")
     try:
         tr = gate.transport.bind(conn)
         obs = tr.observe_native(linear_id(snapshot[2]))
-        if not obs.complete and obs.reason == ISSUE_ARCHIVED:   # t_f80c0382: restored when ours, then read again
+        if not obs.complete and obs.reason == unarchive.ISSUE_ARCHIVED:   # t_f80c0382: restored when ours, then read again
             stays = tr.restore_archived([task_id])
             if stays:
                 raise LinearOutRefused("linear_native_unknown", stays[task_id])
@@ -1904,19 +1903,12 @@ def _observe_claim(conn, task_id, gate):
         raise LinearOutRefused("linear_native_unknown", "linear_native_unknown", detail) from exc
     if not obs.complete or obs.blocked_by is None:
         raise LinearOutRefused("linear_native_unknown", "linear_native_unknown")
-    from hermes_cli import kanban_linear_relations as relations
-    waiting = [b for b in obs.blocked_by if not b.completed]
-    if waiting:   # t_51c4e13b: the refusal names them, for ``show``
-        released = relations.released(conn, task_id) if gate.person_relations else set()
-        waiting = sorted({b.blocker_id for b in waiting if b.relation_id not in released})
-        if waiting:
-            raise LinearOutRefused("linear_native_blocked", "linear_native_blocked",
-                                   relations.blocked(conn, linear_id(snapshot[2]), waiting))
+    if waits := relations.stops_claim(conn, task_id, linear_id(snapshot[2]), obs.blocked_by):   # t_51c4e13b
+        raise LinearOutRefused("linear_native_blocked", "linear_native_blocked", waits)
     local = cap._state(conn, "card", task_id)
     if not local or obs.state_name != local["status"].capitalize():
         raise LinearOutRefused("linear_status_request", "linear_status_request")
-    return replace(gate, claim_snapshot=snapshot,
-                   completed_blockers=tuple(b.blocker_id for b in obs.blocked_by if b.completed))
+    return replace(gate, claim_snapshot=snapshot, completed_blockers=tuple(b.blocker_id for b in obs.blocked_by if b.completed))
 
 
 def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Any, *, build: Any = None, **kw) -> Any:

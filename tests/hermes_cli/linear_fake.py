@@ -89,7 +89,7 @@ class FakeLinear:
         self.issue_queries = []
         self.moves: dict = {}   # issue id -> its state changes as Linear's history rows (t_4ddd96ba), oldest first
         self.late_moves = 0     # how many StatusMoves reads do not show the newest one yet
-        self.relations: dict = {}   # relation id -> {"type", "issue", "related"}: ``issue`` blocks ``related``
+        self.relations: dict = {}   # relation id -> {"type", "issue", "related", "at"}: ``issue`` blocks ``related``
         self.relation_log: list = []   # the related issue's history rows (t_51c4e13b), oldest first
         self.late_relations = 0     # how many CardRelations reads do not show the newest one yet
         self.issue_comments, self.comment_rate = ISSUE_COMMENTS, COMMENT_RATE   # None: that limit is not modelled
@@ -314,7 +314,7 @@ class FakeLinear:
         def end(i):
             node = self._node(self.issues[i])
             return {"id": i, "identifier": self.key(i), "team": node["team"], "state": node["state"]}
-        return {"nodes": [{"id": rid, "type": r["type"], "issue": end(r["issue"]), "relatedIssue": end(iid)}
+        return {"nodes": [{"id": rid, "type": r["type"], "createdAt": r["at"], "issue": end(r["issue"]), "relatedIssue": end(iid)}
                           for rid, r in self.relations.items() if r["related"] == iid],
                 "pageInfo": {"hasNextPage": False}}
 
@@ -455,7 +455,7 @@ class FakeLinear:
     def person_blocks(self, blocked: str, blocker: str, *, who: str = PERSON, bot=None, kind: str = "blocks") -> str:
         """As read live earlier (t_0b2f6fd8, option C): this moves ``updatedAt`` of the blocked issue only."""
         rid = str(uuid.uuid4())
-        self.relations[rid] = {"type": kind, "issue": blocker, "related": blocked}
+        self.relations[rid] = {"type": kind, "issue": blocker, "related": blocked, "at": self._now()}
         if kind == "blocks":
             self._relation_changed(blocked, blocker, "ab", who, bot)
         self.issues[blocked]["updatedAt"] = self._now()

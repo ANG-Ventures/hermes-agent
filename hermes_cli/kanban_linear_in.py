@@ -58,6 +58,7 @@ _DDL = (
     "CREATE TRIGGER IF NOT EXISTS linear_in_comments_gc AFTER DELETE ON tasks BEGIN"
     " DELETE FROM linear_in_comments WHERE task_id = OLD.id; END",
 )
+RELATIONS = "relations"   # a field of linear_in_watermarks: the revision kanban_linear_relations read an issue's relations at
 _ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 
@@ -126,6 +127,7 @@ class Page:
     issues: tuple
     next_cursor: Optional[str]
     has_more: bool = False
+    seen: tuple = ()   # (issue id, updatedAt) of every issue on the page, one not in ``issues`` included
 
 
 class Transport(Protocol):
@@ -535,11 +537,14 @@ def _run(conn, enrollment: InEnrollment, transport: Transport, rebuild: bool) ->
                 held = True
         report.pages += 1
         cursor = page.next_cursor
-        if not held:
-            with kb.write_txn(conn):
+        with kb.write_txn(conn):
+            # t_51c4e13b: with the cursor step, or a later page that fails would lose that relations are to be read
+            conn.executemany("DELETE FROM linear_in_watermarks WHERE issue_id = ? AND updated_at < ? AND field = ?",
+                             [(iid, at, RELATIONS) for iid, at in page.seen])
+            if not held:
                 conn.execute("UPDATE linear_in_state SET cursor = ? WHERE singleton = 1 AND cursor IS NOT ?",
                              (cursor, cursor))
-            report.cursor = cursor
+                report.cursor = cursor
         if not page.has_more:
             break
     return report

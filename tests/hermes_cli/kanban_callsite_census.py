@@ -189,9 +189,8 @@ _cls("admin", "hermes_cli.kanban_linear_rebuild.", "unenrol")
 _cls("admin", "hermes_cli.kanban_linear_out.", "disposition", "disposition_text", "past_cap_text",
      "refresh_excluded")
 _cls("admin", _KB, "write_txn")
-# linear-sync (t_51c4e13b): the relations people set in Linear, board-wide under the sync lock, and the intake lines
-_cls("admin", "hermes_cli.kanban_linear_relations.", "settle")
-_cls("admin", "hermes_cli.kanban_linear_say.", "intake_report")
+# linear-sync (t_51c4e13b): the relations people set in Linear, board-wide under the sync lock
+_cls("admin", "hermes_cli.kanban_linear_relations.", "settle", "remove")
 # linear-sync --dry-run: read the source into a disposable board, then detach checkpoint wiring only on the copy.
 _cls("admin", "hermes_cli.kanban_db_connect.", "linear_dry_run_copy")
 # The scratch copy's own capture enrollment (the live file passed linear_settings first).
