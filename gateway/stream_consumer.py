@@ -1226,7 +1226,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         return self._len_fn(self._accumulated) > self._safe_limit
 
     def _first_send_overflows(self) -> bool:
-        return self._message_id is None and self._overflows()
+        """No message to edit and more text than one holds. Whitespace alone has nothing to split or retry."""
+        return self._message_id is None and self._overflows() and not self._accumulated.isspace()
 
     async def _seal_overflow_heads(self, *, final: bool = False, done: bool = False) -> bool:
         """Existing message overflowing: seal it with the head, start a new message for the rest.

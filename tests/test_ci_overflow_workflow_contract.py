@@ -555,14 +555,13 @@ def test_fromjson_never_fed_a_possibly_missing_output():
 REQUIRED = ("test", "ptb-tests", "messaging-tests", "e2e", "e2e-upgrade-plan", "e2e-upgrade")
 
 
-def _missing(results=None, *, own=False, e2e=True, e2e_upgrade=True) -> str:
+def _missing(results=None, *, e2e=True, e2e_upgrade=True) -> str:
     """tests.yml's real `missing` output for these job results; every other job passed."""
-    jobs = {job: {"result": "success", "outputs": {}} for job in (*REQUIRED, "test-own-runners")}
-    own_matrix = '{"slice": []}' if own else ""
+    jobs = {job: {"result": "success", "outputs": {}} for job in REQUIRED}
     for job, result in (results or {}).items():
         jobs[job]["result"] = result
     expr = _tests_yml()["on"]["workflow_call"]["outputs"]["missing"]["value"]
-    return evaluate(expr, {"jobs": jobs, "inputs": {"e2e": e2e, "e2e_upgrade": e2e_upgrade, "own_matrix": own_matrix}}, {}).strip()
+    return evaluate(expr, {"jobs": jobs, "inputs": {"e2e": e2e, "e2e_upgrade": e2e_upgrade}}, {}).strip()
 
 
 def test_required_tests_job_that_did_not_run_is_missing():
@@ -572,15 +571,13 @@ def test_required_tests_job_that_did_not_run_is_missing():
             assert _missing({job: result}) == job, (job, result)
         assert _missing({job: "failure"}) == "none", job  # the call itself is red
     # Every job but the advisory ones is covered.
-    assert set(_tests_yml()["jobs"]) == {*REQUIRED, "test-own-runners", "placement", "save-durations"}
+    assert set(_tests_yml()["jobs"]) == {*REQUIRED, "placement", "save-durations"}
 
 
 def test_unrequested_or_unplanned_work_is_not_missing():
     skipped = {job: "skipped" for job in ("e2e", "e2e-upgrade-plan", "e2e-upgrade")}
     assert _missing(skipped, e2e=False, e2e_upgrade=False) == "none"
     assert _missing(skipped).split() == list(skipped)
-    assert _missing({"test-own-runners": "skipped"}) == "none"
-    assert _missing({"test-own-runners": "skipped"}, own=True) == "test-own-runners"
     assert _missing({"e2e-upgrade-plan": "failure", "e2e-upgrade": "skipped"}) == "none"
 
 

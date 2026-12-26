@@ -34,6 +34,7 @@ Usage::
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib
 import importlib.util
@@ -43,7 +44,7 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -98,6 +99,13 @@ def discovery_in_progress() -> bool:
 _PluginLists = tuple[frozenset[str], frozenset[str] | None]
 
 
+@dataclass(eq=False)
+class _AliasHook:
+    """One plugin's ``resolve_model_alias`` (:func:`register_model_alias_hook`)."""
+    resolve: Callable[[str], tuple[str, str] | None]
+    faulted: bool = False  # its first bad answer was logged; the rest stay quiet
+
+
 @dataclass
 class _HomeLayer:
     """The ``$HERMES_HOME/plugins`` providers of ONE profile home.
@@ -132,8 +140,13 @@ class _HomeLayer:
     # plugin module base name -> the package directory last loaded under it: a scan that no longer loads it
     # (removed, disabled, recalled, or its parent plugin is off) disposes of it
     packages: dict[str, Path] = field(default_factory=dict)
+    # Model alias hooks one plugin registered: filled on the staging layer its import registers into and read
+    # through ``publications``, so a hook comes, is replaced and goes with its plugin's registrations.
+    alias_hooks: list[_AliasHook] = field(default_factory=list)
 
 
+# Alias hooks of process-wide plugins (bundled, pip); a home plugin's live in its home's layer.
+_ALIAS_HOOKS: list[_AliasHook] = []
 _HOME_LAYERS: dict[str, _HomeLayer] = {}
 _HOME_LAYERS_LOCK = threading.Lock()
 # The layer a ``$HERMES_HOME`` plugin import registers into. A ContextVar, not a module global:
@@ -237,6 +250,64 @@ def register_provider(profile: ProviderProfile) -> None:
         mod = None
     if mod:
         _PROFILES_BY_MODULE.setdefault(mod, []).append(profile)
+
+
+def register_model_alias_hook(resolve_model_alias: Callable[[str], tuple[str, str] | None]) -> None:
+    """Register a plugin's ``resolve_model_alias(name) -> (provider, model) | None``.
+
+    Called with a lowercased short model name that neither the asking profile's config nor a built-in
+    direct alias defines; None means "not mine". Call it while the plugin package is imported, like
+    :func:`register_provider`: a ``$HERMES_HOME`` plugin's hook answers for that home only. A plugin
+    run in the plugin host (``plugins.isolation: host``) registers no hook in this process.
+    """
+    if _COLLECT.get() is not None or (_safe_worker() and not _BUNDLED_IMPORT.get()):
+        return
+    layer = _REGISTRATION_TARGET.get()
+    (_ALIAS_HOOKS if layer is None else layer.alias_hooks).append(_AliasHook(resolve_model_alias))
+
+
+@contextlib.contextmanager
+def _alias_hooks_of_a_completed_import():
+    """Drop the process-wide hooks a plugin registered when its import (or entry point) raises. A home
+    plugin's go with its staging layer, which a failed import never publishes."""
+    mark = len(_ALIAS_HOOKS)
+    try:
+        yield
+    except BaseException:
+        if _REGISTRATION_TARGET.get() is None:
+            del _ALIAS_HOOKS[mark:]
+        raise
+
+
+def resolve_model_alias(name: str, of: Collection[str] = ()) -> tuple[str, str] | None:
+    """The first ``(provider, model)`` a plugin of the bound home, then a process-wide one, answers for
+    *name*. A hook that raises or answers anything but two non-empty strings gave no answer. *of* (lowercase
+    provider names) skips the answers for any other provider, so they cannot hide the one asked for."""
+    if not _discovered:
+        _discover_providers()
+    key = name.strip().lower()
+    if not key:
+        return None
+    published = list(_home_layer().publications.values())
+    for hook in [h for plugin in published for h in plugin.alias_hooks] + _ALIAS_HOOKS:
+        try:
+            answer = hook.resolve(key)
+            if answer is None:
+                continue
+            if isinstance(answer, tuple) and len(answer) == 2 and all(isinstance(p, str) and p.strip() for p in answer):
+                provider, model = answer[0].strip(), answer[1].strip()
+                if of and provider.lower() not in of:
+                    continue
+                return provider, model
+            # Type names only: the value may hold a secret.
+            fault = f"answered a {type(answer).__name__} that is not (provider, model)"
+        except Exception as exc:  # health: allow BLE001 -- plugin code boundary: a broken hook is no answer
+            fault = f"raised {type(exc).__name__}"
+        if not hook.faulted:
+            hook.faulted = True
+            logger.warning("Model alias hook of provider plugin %s ignored for %r: %s (logged once)",
+                           getattr(hook.resolve, "__module__", hook.resolve), key, fault)
+    return None
 
 
 #: module name -> profiles it registered at import (see _exec_plugin_module).
@@ -967,8 +1038,9 @@ def _exec_plugin_module(plugin_dir: Path, source: str, module_name: str, install
             return
         module = importlib.util.module_from_spec(spec)
         sys.modules[module_name] = module
-        spec.loader.exec_module(module)
-        publish_profiles(module, register_provider, installed=installed)
+        with _alias_hooks_of_a_completed_import():
+            spec.loader.exec_module(module)
+            publish_profiles(module, register_provider, installed=installed)
         _note_load_result(plugin_dir, None)
     except Exception as exc:  # health: allow BLE001 -- plugin import boundary (moved from _import_plugin_dir): one broken plugin never breaks discovery
         logger.warning(
@@ -1077,7 +1149,8 @@ def _discover_entry_point_providers() -> None:
             logger.warning("%s", refusal)
             continue
         try:
-            loaded = ep.load()
+            with _alias_hooks_of_a_completed_import():
+                loaded = ep.load()
         except Exception as exc:
             logger.warning(
                 "Failed to load entry-point provider plugin %r: %s", ep.name, exc
@@ -1097,7 +1170,8 @@ def _discover_entry_point_providers() -> None:
                 )
                 continue
             try:
-                loaded()
+                with _alias_hooks_of_a_completed_import():
+                    loaded()
             except Exception as exc:
                 logger.warning(
                     "Entry-point provider plugin %r raised on invocation: %s",
@@ -1238,7 +1312,8 @@ def _run_discovery_steps() -> None:
             if modname.startswith("_") or modname == "base":
                 continue
             try:
-                importlib.import_module(f"providers.{modname}")
+                with _alias_hooks_of_a_completed_import():
+                    importlib.import_module(f"providers.{modname}")
             except ImportError as exc:
                 logger.warning(
                     "Failed to import legacy provider module %s: %s", modname, exc

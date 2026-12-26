@@ -4,6 +4,7 @@ Each computer is a home with its own ``lcm.db``. The live message list is what t
 """
 import copy
 import json
+import re
 import sqlite3
 
 import pytest
@@ -11,7 +12,8 @@ import pytest
 from plugins.context_engine.lcm import engine as lcm_engine
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.dag import SummaryNode
-from plugins.context_engine.lcm.session_move import export_session_tree, import_session_tree
+from plugins.context_engine.lcm.session_move import (
+    export_session_tree, import_session_tree, renumber_live_summaries)
 from plugins.context_engine.lcm.tools import lcm_describe, lcm_expand
 
 SID = "moved"
@@ -95,6 +97,28 @@ def test_the_tree_answers_as_before_and_survives_the_next_compaction(pair):
     assert f"node {new_top})" in text and "SUMMARY from question 1\\n" in text
 
 
+def test_the_live_summary_headings_name_the_new_computers_numbers(pair):
+    a, b = pair
+    live = a.talk(a.talk([], 1), 20)
+    named = lambda rows: sorted(set(map(int, re.findall(r" Summary \(d\d+, node (\d+)\)\]", str(rows)))))
+    old = named(live)
+    quoted = {"role": "user", "content": f"[Recent Summary (d0, node {old[0]})] was archived", "active": 0}
+    numbers = move(a, b)
+    b.start()
+    assert old and any("error" in json.loads(lcm_expand({"node_id": node}, engine=b.engine)) for node in old)
+    said = {"role": "user", "content": f"I saw [Recent Summary (d0, node {old[0]})] in the log. Please explain:\n"
+                                       f"[Recent Summary (d0, node {old[0]})]\n[Expand for details: the tool]"}
+    pasted = {"role": "user", "content": f"    [Recent Summary (d0, node {old[0]})]\n    [Expand for details: the tool]\n"}
+    *moved, kept_said, kept_pasted, kept = renumber_live_summaries([*live, said, pasted, quoted], numbers)
+    assert named(moved) == [numbers[node] for node in old] and (kept_said, kept_pasted, kept) == (said, pasted, quoted)
+    assert [{**row, "content": None} for row in moved] == [{**row, "content": None} for row in live]
+    for node in named(moved):
+        assert "error" not in json.loads(lcm_expand({"node_id": node}, engine=b.engine))
+    # What a pull of a copy that has no tree imports: the tree of the earlier stay goes.
+    assert import_session_tree(b.db, b.files, {"session_id": SID, "messages": [], "nodes": [], "lifecycle": None,
+                                               "files": {}}) == {} and b.ids() == []
+
+
 def test_a_deep_tree_moves_there_and_back(pair):
     a, b = pair
     files = {"big.json": {"session_id": SID, "content": "the whole output"}}
@@ -134,6 +158,13 @@ def test_archived_sources_stay_counted_and_a_failed_import_changes_nothing(pair)
     with pytest.raises(sqlite3.IntegrityError):
         import_session_tree(b.db, b.files, broken)
     assert b.ids() == kept
+
+    def refused(numbers):
+        raise RuntimeError("the rows that name these numbers were refused")
+    for tree in (payload, {**payload, "messages": [], "nodes": []}):     # the caller's rows fail: the tree stays
+        with pytest.raises(RuntimeError):
+            import_session_tree(b.db, b.files, tree, then=refused)
+        assert b.ids() == kept
     with pytest.raises(ValueError, match="not a payload file name"):
         import_session_tree(b.db, b.files, {**payload, "files": {"../x.json": {}}})
     assert export_session_tree(b.db, b.files, "no such session") is None

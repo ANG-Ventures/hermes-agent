@@ -3603,8 +3603,8 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
         # "child interrupted: **Delegation ID ...**"); the cause is the message or the placeholder.
         return "interrupted", str(res.get("interrupt_message") or res.get("error") or "no interrupt reason recorded")
     if res.get("status") == "failed" and res.get("failure_reason") == "content_policy_blocked":
-        # t_c4e82186: the provider's safety filter refused the child; a refusal stays a refusal
-        # (no reword, no other model), but the owner line must say what was lost.
+        # t_c4e82186: the provider's safety filter refused the child; nothing here rewords
+        # it or falls back on its own, and the owner line must say what was lost.
         return "refused", str(res.get("summary") or res.get("error") or "")
     return str(res.get("status") or "failed"), str(res.get("summary") or res.get("error") or "")
 

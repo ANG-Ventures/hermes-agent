@@ -587,7 +587,25 @@ def test_turn_blocked_in_its_own_final_write_is_reported_unconfirmed(ledger, mon
     assert HOOKS == []  # the provisional emit stands down for it, as before
     assert (f"PHASE=watchdog_pre_exit recorded 0 of 1 in-flight turn(s); not recorded: {tid}; "
             f"own final write unconfirmed: {tid}") in caplog.text
-    finalizing._session_end_done_turn_id = tid  # its write returned before the report
+    finalizing._session_end_done_turn_id = tid  # its hook returned, but nothing said the row was written
+    assert runner._watchdog_pre_exit_report().startswith("recorded 0 of 1 in-flight turn(s)")
+    finalizing._session_end_row_turn_id = tid  # acknowledged before the report
+    assert runner._watchdog_pre_exit_report() == "recorded 1 of 1 in-flight turn(s); not recorded: none"
+
+
+def test_a_turn_that_finished_after_the_listing_counts_by_its_acknowledgement(monkeypatch):
+    """It ends by itself after the watchdog listed it, so the watchdog's own record skips it."""
+    tid = "s:task:turn"
+    runner, live = _runner(monkeypatch), _agent(tid)
+    runner._snapshot_running_agents = lambda: {"k": live}
+
+    def finishes(_agents, _reason, recorded=None):
+        live._session_end_emitted_turn_id = live._session_end_done_turn_id = tid
+
+    monkeypatch.setattr("agent.turn_finalizer.emit_abandoned_session_ends", finishes)
+    runner._record_abandoned_turns_before_watchdog_exit()
+    assert runner._watchdog_pre_exit_report() == f"recorded 0 of 1 in-flight turn(s); not recorded: {tid}"
+    live._session_end_row_turn_id = tid
     assert runner._watchdog_pre_exit_report() == "recorded 1 of 1 in-flight turn(s); not recorded: none"
 
 
