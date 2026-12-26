@@ -20,7 +20,7 @@ import sqlite3
 from bisect import bisect_right
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable, Optional
 
 from .externalize import _write_externalized_payload
 from .ingest_protection import extract_all_externalized_payload_refs
@@ -75,10 +75,13 @@ def _insert(conn: GuardedConnection, table: str, rows: list[dict[str, Any]]) -> 
                      [row[name] for name in columns])
 
 
-def import_session_tree(db_path: str | Path, payload_dir: str | Path, payload: dict[str, Any]) -> dict[int, int]:
+def import_session_tree(db_path: str | Path, payload_dir: str | Path, payload: dict[str, Any], *,
+                        then: Optional[Callable[[dict[int, int]], None]] = None) -> dict[int, int]:
     """Make *payload* this store's whole record of its session, in one transaction, replacing what an earlier stay
     left here. Call it before the engine binds the session, on an ``lcm.db`` the engine has opened once (it creates
-    the tables). Returns old number -> new number for the nodes the live summary text names."""
+    the tables). Returns old number -> new number for the nodes the live summary text names. *then* is called with
+    that answer before the commit: the caller writes the rows that name the new numbers there, and when it raises
+    this store keeps the tree it had."""
     session_id, messages, nodes = payload["session_id"], payload["messages"], payload["nodes"]
     folder = Path(payload_dir)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -89,6 +92,7 @@ def import_session_tree(db_path: str | Path, payload_dir: str | Path, payload: d
             _write_externalized_payload(folder / ref, content)
     sources = {node["node_id"]: json.loads(node["source_ids"]) for node in nodes}
     of_nodes = {node["node_id"] for node in nodes if node["source_type"] == "nodes"}
+    below = {i for n in of_nodes for i in sources[n]}
     with closing(guard_connection(sqlite3.connect(db_path, timeout=30, isolation_level=None))) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -105,24 +109,26 @@ def import_session_tree(db_path: str | Path, payload_dir: str | Path, payload: d
                                           for i in sources[row["node_id"]]])} for row in nodes])
             if payload["lifecycle"]:
                 _import_lifecycle(conn, payload["lifecycle"], store)
+            numbers = {old: node[old] for old in sources if old not in below}
+            if then is not None:
+                then(numbers)
             conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")
             raise
-    below = {i for n in of_nodes for i in sources[n]}
-    return {old: node[old] for old in sources if old not in below}
+    return numbers
 
 
 #: The heading the engine gives each summary in the live text (``engine.py``, where the summary message is built).
-_HEADING = re.compile(r"((?:\A\s*|\n\n---\n\n)\[[^\[\]\n]* Summary \(d\d+, node )(\d+)(\)\]\n)")
+_HEADING = re.compile(r"((?:\A\n*|\n\n---\n\n)\[[^\[\]\n]* Summary \(d\d+, node )(\d+)(\)\]\n)")
 
 
 def renumber_live_summaries(rows: list[dict[str, Any]], numbers: dict[int, int]) -> list[dict[str, Any]]:
     """*rows* (the state.db rows of the moved session) with the node numbers in the summary headings of the live
     ones replaced by *numbers*, ``import_session_tree``'s answer. The agent reads those headings and passes the
     number to ``lcm_expand``, which knows only this store's. A number that is not in *numbers* stays. Only a row the
-    engine built is touched (a heading where one of its parts begins, and the expand hint): a row that quotes one
-    further down stays."""
+    engine built is touched (a heading at the start of a line where one of its parts begins, and the expand hint): a
+    row that quotes one further down, or indented, stays."""
     def new(found: re.Match[str]) -> str:
         return f"{found[1]}{numbers.get(int(found[2]), found[2])}{found[3]}"
     return [{**row, "content": _HEADING.sub(new, row["content"])}

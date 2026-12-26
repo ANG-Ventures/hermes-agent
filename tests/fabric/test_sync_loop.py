@@ -547,10 +547,23 @@ def test_a_pulled_session_goes_on_under_the_new_epoch_and_comes_back_whole(rig):
         seed_session(rig.host.store, "a-child", "cli", parent_session_id=SID)
         seed_session(rig.host.store, "a-parent", "cli")
         rig.host.sql("UPDATE sessions SET parent_session_id = 'a-parent' WHERE id = ?", SID)   # "there" has no such row
+        with closing(sqlite3.connect(rig.host.home / "lcm.db")) as conn, conn:   # the tree its earlier stay left
+            conn.executescript(
+                "CREATE TABLE messages (store_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, content TEXT);"
+                "CREATE TABLE summary_nodes (node_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, summary TEXT,"
+                " source_ids TEXT, source_type TEXT);"
+                f"INSERT INTO summary_nodes VALUES (7, '{SID}', 'node 7', '[]', 'messages');")
+        nodes = lambda: [n for n, in sqlite3.connect(rig.host.home / "lcm.db").execute("SELECT node_id FROM summary_nodes")]
         with pytest.raises(PermanentStoreError):     # a pull that fails leaves no note for the loop to start the epoch on
             pull_session(rig.host.home, {**_pulled_copy(rig), "messages": [{}]}, profile_name="default")
-        assert pulled(rig.host.home, SID) is None
+        assert pulled(rig.host.home, SID) is None and nodes() == [7]     # and the old rows keep their tree
+        pull_session(rig.host.home, {**_pulled_copy(rig), "session": {
+            **_pulled_copy(rig)["session"], "parent_session_id": "b-parent"}}, profile_name="default")
+        with closing(sqlite3.connect(f"file:{rig.host.db}?mode=ro", uri=True)) as conn:  # a parent that is not here
+            assert conn.execute("SELECT parent_session_id FROM sessions WHERE id = ?", (SID,)).fetchone() == (None,)
+        rig.host.sql("UPDATE sessions SET parent_session_id = 'a-parent' WHERE id = ?", SID)
         pull_session(rig.host.home, _pulled_copy(rig), profile_name="default")
+        assert nodes() == []
         assert [row["content"] for row in rig.host.rows()] == [row["content"] for row in there.rows()]
         with closing(sqlite3.connect(f"file:{rig.host.db}?mode=ro", uri=True)) as conn:     # the row was not deleted
             assert conn.execute("SELECT parent_session_id FROM sessions WHERE id = 'a-child'").fetchone() == (SID,)

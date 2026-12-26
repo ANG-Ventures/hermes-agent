@@ -108,8 +108,9 @@ def test_the_live_summary_headings_name_the_new_computers_numbers(pair):
     assert old and any("error" in json.loads(lcm_expand({"node_id": node}, engine=b.engine)) for node in old)
     said = {"role": "user", "content": f"I saw [Recent Summary (d0, node {old[0]})] in the log. Please explain:\n"
                                        f"[Recent Summary (d0, node {old[0]})]\n[Expand for details: the tool]"}
-    *moved, kept_said, kept = renumber_live_summaries([*live, said, quoted], numbers)
-    assert named(moved) == [numbers[node] for node in old] and (kept_said, kept) == (said, quoted)
+    pasted = {"role": "user", "content": f"    [Recent Summary (d0, node {old[0]})]\n    [Expand for details: the tool]\n"}
+    *moved, kept_said, kept_pasted, kept = renumber_live_summaries([*live, said, pasted, quoted], numbers)
+    assert named(moved) == [numbers[node] for node in old] and (kept_said, kept_pasted, kept) == (said, pasted, quoted)
     assert [{**row, "content": None} for row in moved] == [{**row, "content": None} for row in live]
     for node in named(moved):
         assert "error" not in json.loads(lcm_expand({"node_id": node}, engine=b.engine))
@@ -157,6 +158,13 @@ def test_archived_sources_stay_counted_and_a_failed_import_changes_nothing(pair)
     with pytest.raises(sqlite3.IntegrityError):
         import_session_tree(b.db, b.files, broken)
     assert b.ids() == kept
+
+    def refused(numbers):
+        raise RuntimeError("the rows that name these numbers were refused")
+    for tree in (payload, {**payload, "messages": [], "nodes": []}):     # the caller's rows fail: the tree stays
+        with pytest.raises(RuntimeError):
+            import_session_tree(b.db, b.files, tree, then=refused)
+        assert b.ids() == kept
     with pytest.raises(ValueError, match="not a payload file name"):
         import_session_tree(b.db, b.files, {**payload, "files": {"../x.json": {}}})
     assert export_session_tree(b.db, b.files, "no such session") is None
