@@ -401,6 +401,38 @@ async def test_a_tool_round_recorded_during_another_agents_cleanup_is_flushed_be
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("swapped", ["during the flush", "after the flush"])
+async def test_a_closing_row_that_replaces_a_retry_marker_is_kept(monkeypatch, swapped):
+    """The turn swaps its retry marker for the real closing row while the stop flushes, or once it has."""
+    from agent.session_persistence import SessionPersistenceMixin
+
+    class Marker(dict):
+        def get(self, key, default=None):
+            if swapped == "during the flush" and key == "_empty_terminal_sentinel":
+                agent._session_messages[-1] = closing  # the turn's thread, between the check and the pop
+            return super().get(key, default)
+
+    class Agent(_RecordingAgent):
+        _drop_trailing_empty_response_scaffolding = SessionPersistenceMixin._drop_trailing_empty_response_scaffolding
+
+        def _flush_messages_to_session_db(self, messages):
+            self.flushes.append(list(messages))
+
+    first, agent = _RecordingAgent("first"), Agent("s")
+    tool, closing = {"role": "tool"}, {"role": "assistant", "finish_reason": "interrupt_close"}
+    agent._session_messages = [tool, Marker(role="assistant", _empty_terminal_sentinel=True)]
+
+    def on_finalize(session_id):
+        if session_id == "first" and swapped == "after the flush":
+            agent._session_messages[-1] = closing
+
+    runner = _runner_that_cleans_up(monkeypatch, on_finalize)
+    await runner._finalize_shutdown_agents({"a": first, "b": agent})
+    assert agent._session_messages == [tool, closing]
+    assert agent.flushes == [[tool], [tool, closing]]
+
+
+@pytest.mark.asyncio
 async def test_a_tool_round_of_an_agent_the_budget_skips_is_flushed(monkeypatch):
     from gateway.run_shutdown_agent_cleanup import GatewayAgentCleanupMixin
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import operator
 import time
 from concurrent.futures import Future
 from contextlib import suppress
@@ -55,7 +56,9 @@ class GatewayAgentCleanupMixin:
             if not (callable(_flush) and isinstance(_session_messages, list) and _session_messages):
                 return True
             # Strip empty-response retry scaffolding from the tail first (as ``_persist_session``
-            # does) so a resumed turn doesn't replay synthetic recovery nudges.
+            # does) so a resumed turn doesn't replay synthetic recovery nudges. On a copy: the turn may still
+            # be running, and between the check of the tail and its pop it can put a real row there.
+            _session_messages = list(_session_messages)
             _strip = getattr(agent, "_drop_trailing_empty_response_scaffolding", None)
             if callable(_strip):
                 with suppress(Exception):
@@ -75,22 +78,24 @@ class GatewayAgentCleanupMixin:
                 flush_agent_history_to_file(getattr(agent, "session_id", None), _session_messages)
         return False
 
-    def _flush_and_note(self, agent: Any, flushed: dict[int, tuple[Any, int]]) -> None:
-        """Flush ``agent``'s transcript and, unless that failed, note in ``flushed`` which list it was, and how long."""
+    def _flush_and_note(self, agent: Any, flushed: dict[int, list[Any]]) -> None:
+        """Flush ``agent``'s transcript and, unless that failed, note in ``flushed`` the messages it had."""
         messages = getattr(agent, "_session_messages", None)
-        size = len(messages) if isinstance(messages, list) else 0  # before the flush: a later message counts as new
+        seen = list(messages) if isinstance(messages, list) else []  # before the flush: a later message counts as new
         if self._flush_agent_transcript_at_shutdown(agent) is not False:
-            flushed[id(agent)] = (messages, size)
+            flushed[id(agent)] = seen
 
-    async def _flush_changed_transcripts(self, agents: list[Any], flushed: dict[int, tuple[Any, int]],
+    async def _flush_changed_transcripts(self, agents: list[Any], flushed: dict[int, list[Any]],
                                          deadline: Optional[float]) -> None:
         """Flush again what changed since ``flushed``: an interrupted turn can still record a tool round while the
         stop is busy with another agent. Off the loop, so a write that stalls costs no more than ``deadline`` allows,
         and each on a thread of its own, so it holds back no other."""
         def _changed(agent: Any) -> bool:
             messages = getattr(agent, "_session_messages", None)
-            seen, size = flushed.get(id(agent), (None, -1))
-            return isinstance(messages, list) and (messages is not seen or len(messages) != size)
+            seen = flushed.get(id(agent))
+            # By identity, not by count: a real row can take the place of a retry marker.
+            return isinstance(messages, list) and (
+                seen is None or len(messages) != len(seen) or any(map(operator.is_not, messages, seen)))
 
         changed = [agent for agent in agents if _changed(agent)]
         if not changed:
@@ -181,7 +186,7 @@ class GatewayAgentCleanupMixin:
             records = self._start_turn_records(active_agents)
         except Exception:
             logger.warning("Shutdown: could not start recording the in-flight turns", exc_info=True)
-        flushed: dict[int, tuple[Any, int]] = {}
+        flushed: dict[int, list[Any]] = {}
         for agent in active_agents.values():
             self._flush_and_note(agent, flushed)
         if records is not None:
