@@ -133,6 +133,7 @@ _cls("local_only", "hermes_cli.kanban_db_notify.", "rehome_card")  # home + subs
 _cls("local_only", "hermes_cli.kanban_db_workspace.", "set_workspace_path")
 _cls("local_only", "hermes_cli.kanban_pause_hold.", "clear_card", "holds", "record_refusal")
 _cls("local_only", "hermes_cli.kanban_requires_words.", "record_override")
+_cls("local_only", "hermes_cli.kanban_linear_holds.", "holds")  # Linear bookkeeping of the board file, never the record
 _cls("local_only", "hermes_cli.kanban_studio_browser_pin.", "record_override")
 _cls("local_only", "hermes_cli.kanban_resources.",
      "kanban_run_resource", "list_resources", "mark", "outstanding", "release_finished")

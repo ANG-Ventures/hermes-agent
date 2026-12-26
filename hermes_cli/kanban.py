@@ -28,6 +28,7 @@ from hermes_cli.kanban_lazy import Module, handler as _lazy_handler
 kbd = Module("hermes_cli.kanban_db_dispatch")
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_db_notify as kbn
+from hermes_cli import kanban_linear_holds as klh
 from hermes_cli import kanban_swarm as ks
 from hermes_cli import kanban_workflow
 from hermes_cli.kanban_output import (
@@ -175,7 +176,7 @@ def _fmt_refusal(state: Optional[dict]) -> str:
     )
 
 
-def _fmt_task_line(t: kb.Task, refusal: Optional[dict] = None) -> str:
+def _fmt_task_line(t: kb.Task, refusal: Optional[dict] = None, held: Optional[klh.Hold] = None) -> str:
     icon = _STATUS_ICONS.get(t.status, "?")
     assignee = t.assignee or "(unassigned)"
     tenant = f" [{t.tenant}]" if t.tenant else ""
@@ -186,6 +187,7 @@ def _fmt_task_line(t: kb.Task, refusal: Optional[dict] = None) -> str:
     pin = f"  {pin}" if pin else ""
     if t.status == "scheduled" and getattr(t, "block_kind", None) == "deferred":
         flag += f"  [{kb.format_deferred_until(t.next_eligible_at)}]"
+    flag += f"  [HELD {held}]" if held else ""
     return f"{icon} {t.id}  {t.status:8s}  {assignee:20s}{tenant}  {t.title}{pin}{flag}"
 
 
@@ -607,14 +609,6 @@ def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
         left = f"; {receipt['left']} card(s) left for linear-sync" if receipt.get("left") else ""
         print(f"linear: {receipt['status']} ({receipt['reason']}{left})", file=sys.stderr if want_json else sys.stdout)
     return rc
-
-
-def _linear_out(conn) -> Any:
-    """The gate of the opened board (None: not a linear board); decided from the file, never the selector."""
-    if not kb.linear_backend_configured() and not kb.linear_board_file(conn):
-        return None
-    from hermes_cli.kanban_linear_out import linear_gate
-    return linear_gate(conn)
 
 
 # --- Handlers ---
@@ -1473,7 +1467,8 @@ def _cmd_list(args: argparse.Namespace) -> int:
             )
         except Exception:
             refusals = {}
-    if _json_out(args, [_task_to_dict(t) for t in tasks]):
+        held = klh.holds(conn, tasks)
+    if _json_out(args, [{**_task_to_dict(t), **klh.field(held.get(t.id))} for t in tasks]):
         return 0
     # Passive discoverability: only multi-board users see which board this is.
     try:
@@ -1500,13 +1495,13 @@ def _cmd_list(args: argparse.Namespace) -> int:
         caller = _caller_session_id()
     if not caller:
         for t in tasks:
-            print(_fmt_task_line(t, refusals.get(t.id)))
+            print(_fmt_task_line(t, refusals.get(t.id), held.get(t.id)))
         if other_boards:
             # --home spans every board (the cross-board index the
             # kanban-home-cards block reads, C5 #32), so its hint is true.
             print(other_boards)
         return 0
-    print(_format_session_grouped(tasks, kb.home_ids(caller), refusals))
+    print(_format_session_grouped(tasks, kb.home_ids(caller), refusals, held))
     return 0
 
 
@@ -1587,7 +1582,7 @@ def _cmd_home_lint(args: argparse.Namespace) -> int:
     return 1 if ids else 0
 
 
-def _format_session_grouped(tasks, home: frozenset[str], refusals=None) -> str:
+def _format_session_grouped(tasks, home: frozenset[str], refusals=None, held=None) -> str:
     """Session-first listing: this session's cards in full, every other
     session's cards collapsed to one ``id · status · title`` line each.
 
@@ -1597,8 +1592,8 @@ def _format_session_grouped(tasks, home: frozenset[str], refusals=None) -> str:
     mine = [t for t in tasks if t.session_id and t.session_id in home]
     others = [t for t in tasks if not (t.session_id and t.session_id in home)]
     lines = [f"THIS SESSION ({len(mine)})"]
-    refusals = refusals or {}
-    lines += [_fmt_task_line(t, refusals.get(t.id)) for t in mine] or ["  (none)"]
+    refusals, held = refusals or {}, held or {}
+    lines += [_fmt_task_line(t, refusals.get(t.id), held.get(t.id)) for t in mine] or ["  (none)"]
     lines.append("")
     lines.append(
         f"OTHER SESSIONS ({len(others)}) -- not yours: comment, don't act "
@@ -1608,6 +1603,7 @@ def _format_session_grouped(tasks, home: frozenset[str], refusals=None) -> str:
         tag = " [unhomed]" if t.unhomed else ""
         if refusals.get(t.id) and t.status in _REFUSAL_VISIBLE_STATUSES:
             tag += f" [{_fmt_refusal(refusals[t.id])}]"
+        tag += f" [HELD {held[t.id]}]" if t.id in held else ""
         lines.append(f"  {t.id} \u00b7 {t.status} \u00b7 {t.title}{tag}")
     return "\n".join(lines)
 
@@ -1712,6 +1708,12 @@ def _cmd_cost(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_holds(field, task, events, held: Optional[klh.Hold]) -> None:
+    for label, line in (("guard", _fmt_current_respawn_guard(task.status, events)), ("held", held)):
+        if line:
+            field(label, line)
+
+
 def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
     if stage_reader is not None:  # offline Linear stage (t_97c5d175): returns before any board open
         from hermes_cli import kanban_linear_show as kls
@@ -1749,6 +1751,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
             kb.workspace_refusal_state(conn, [task.id]).get(task.id)
             if task.status in _REFUSAL_VISIBLE_STATUSES else None
         )
+        held = klh.holds(conn, [task]).get(task.id)
         if not want_json:
             graph = kb.SqliteRecordStore(conn).task_graph_context(task.id)
         try:
@@ -1775,7 +1778,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
             "level": level,
             "latest_summary": latest_summary,
             "diagnostics": [d.to_dict() for d in diagnostics],
-            "workspace_refusal": refusal,
+            "workspace_refusal": refusal, **klh.field(held),
             "parents": parents, "children": children,
             "pr_cards": pr_card_map,
             "parent_links": [{"id": pid, "kind": kind} for pid, kind in parent_links],
@@ -1808,9 +1811,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
     field("status", task.status + (f"  [{_fmt_refusal(refusal)}]" if refusal else "")
           + (f"  [{kb.format_deferred_until(task.next_eligible_at)}]"
              if task.status == "scheduled" and task.block_kind == "deferred" else ""))
-    guard_line = _fmt_current_respawn_guard(task.status, events)
-    if guard_line:
-        field("guard", guard_line)
+    _print_holds(field, task, events, held)
     field("assignee", task.assignee or "-")
     if task.priority:
         field("priority", task.priority)
@@ -4821,9 +4822,6 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         return _err("at least one task_id is required")
     with kbc.connect_closing() as conn:
         if purge_ids:
-            gate = _linear_out(conn)
-            if gate is not None:  # B4: cards on a linear board are never hard-deleted
-                gate.refuse_hard_delete(purge_ids[0])
             return _bulk_apply(purge_ids, lambda tid: kb.SqliteRecordStore(conn).delete_archived_task(tid), lambda tid: f"Deleted {tid}",
                                lambda tid: f"cannot delete {tid} (must already be archived)")
 

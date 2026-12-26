@@ -18087,12 +18087,12 @@ def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> None:
     _krs.delete_card_rows(conn, task_id)
 
 
-def delete_archived_task(conn: sqlite3.Connection, task_id: str, *, linear_out=None) -> bool:
+def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
     """Hard-delete an ARCHIVED task (+ related rows); anything else must be
-    archived first so data loss takes two deliberate actions. ``linear_out``
-    (enrolled board): refused, cards there are never hard-deleted."""
-    if linear_out is not None:
-        linear_out.refuse_hard_delete(task_id)
+    archived first. Refused on a board enrolled in Linear, as in :func:`delete_task`."""
+    if linear_board_file(conn):
+        from hermes_cli.kanban_linear_holds import refuse_hard_delete
+        refuse_hard_delete(conn, task_id)
     with write_txn(conn):
         if _task_status(conn, task_id) != "archived":
             return False
@@ -18141,7 +18141,6 @@ def delete_task(
     task_id: str,
     *,
     force: bool = False,
-    linear_out=None,
 ) -> bool:
     """Hard-delete a task and cascade to all related rows.
 
@@ -18166,11 +18165,11 @@ def delete_task(
 
     Returns ``True`` if the task existed and was deleted, ``False``
     if the task was not found. Raises :class:`TaskRunningError` when the
-    live-claim guard trips. ``linear_out`` (enrolled board): refused, cards
-    there are never hard-deleted.
+    live-claim guard trips, ``LinearOutRefused`` on a board enrolled in Linear.
     """
-    if linear_out is not None:
-        linear_out.refuse_hard_delete(task_id)
+    if linear_board_file(conn):
+        from hermes_cli.kanban_linear_holds import refuse_hard_delete
+        refuse_hard_delete(conn, task_id)
     with write_txn(conn):
         if not force:
             row = conn.execute(
@@ -23829,7 +23828,7 @@ def _native_worker_argv(task: Task, profile_home: Optional[str]) -> list[str]:
     exactly as a shim's argv would), because the lane's model gate reads its
     parent's argv to catch a card re-pinned between spawn and harness start.
     """
-    argv = [sys.executable, "-P", "-m", "hermes_cli.kanban_native_worker"]
+    argv = [str(Path(sys.executable).parent.resolve() / Path(sys.executable).name), "-P", "-m", "hermes_cli.kanban_native_worker"]
     model = provider = None
     if task.model_override:
         from hermes_cli.kanban_provider_health import model_override

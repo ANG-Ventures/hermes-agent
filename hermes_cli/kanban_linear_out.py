@@ -2,7 +2,7 @@
 
 Design v0.4 (t_dfee554a), owner ruling Q3 = option B, operator cuts S1/S3 of 2026-12-16. Nothing in the runtime
 constructs a :class:`Gate` or calls :func:`enroll`, and no config key does: a board is "enrolled" for this slice only
-when a caller passes a :class:`Gate` to a kanban verb (``claim_task``, ``delete_task``, ``delete_archived_task``).
+when a caller passes a :class:`Gate` to a kanban verb (``claim_task``).
 With no gate those verbs run exactly as before. No network, no credentials: the transports are injected.
 
 * **Pending is derived (P1).** The capture triggers (:mod:`hermes_cli.kanban_db_capture`) stamp every changed
@@ -46,7 +46,8 @@ With no gate those verbs run exactly as before. No network, no credentials: the 
   direction: a local text part led by ``origin:`` (a second ``origin:`` line under the header) is refused before any
   request, :data:`ORIGIN_LINE_EGRESS`, pending until the agent changes that line. Named limits: an agent's own body whose first line begins ``origin:`` is
   read as the header and that line is not sent; a person cannot start a Linear description with ``origin:``.
-* **No hard delete (S1).** On an enrolled board ``delete_task`` and ``delete_archived_task`` are refused; archive is
+* **No hard delete (S1).** On an enrolled board ``delete_task`` and ``delete_archived_task`` are refused
+  (:mod:`hermes_cli.kanban_linear_holds`, which also says why a card is held); archive is
   a status the flush sends like any other.
 """
 from __future__ import annotations
@@ -1124,7 +1125,30 @@ def _next(conn: sqlite3.Connection, enr: cap.Enrollment, transport: Transport, c
             getattr(transport, "secret_texts", {})[(kind, key, refused.rpartition(":")[2])] = sr.REFUSED
         # a refused card revision stops the card; a comment or link is independent of the card's own fields
         return ("stop", (PENDING, refused)) if kind == "card" else ("skip", refused)
+    if kind == "link" and (refused := _unsent_refusal(conn, transport, dest)):
+        return "skip", f"link {key}: {refused}"   # it waits behind that card
     return "send", rev
+
+
+def _unsent_refusal(conn: sqlite3.Connection, transport: Any, card: str) -> str:
+    """t_96dcb9ca: the code that refuses ``card`` while it has no issue in Linear, else ''. A comment or link of it can
+    only wait then: its send would have to create that issue. A card that may have one (text of it was about to go out
+    once, or its id is not the one reserved here: taken in from Linear, or kept across an unenrol) says ''."""
+    enr, state = cap.enrollment(conn), cap._state(conn, "card", card)
+    if enr is None or state is None or _rows(conn, card):
+        return ""
+    rid = _derived_remote_id(enr.enrollment_id, "card", card)
+    known = conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?", (card,)).fetchone()
+    if known and known[0] != rid:
+        return ""
+    return _refusal(conn, transport, Revision("card", card, 0, rid, _payload("card", card, state))).partition(": ")[2]
+
+
+def note_first_send(conn: Any, rev: Revision) -> None:
+    """A comment or link is about to create the issue of card ``rev`` before the card's own turn: noted before the send,
+    like :func:`_before_send` does, so :func:`_unsent_refusal` never takes that card for one with no issue."""
+    with _txn(conn):
+        _set_texts(conn, rev.key, _text_values(_guarded(rev.payload) or {}), "sent_hash")
 
 
 def _flush_keys(conn: sqlite3.Connection, card: str, transport: Any) -> list:
@@ -1132,6 +1156,10 @@ def _flush_keys(conn: sqlite3.Connection, card: str, transport: Any) -> list:
     if getattr(transport, "pending_issue_ack", lambda _: False)(card):
         # Repair the issue/attachment pair before an older comment can write the same attachment.
         keys.sort(key=lambda item: item[0] != "card")
+    elif keys and keys[0][0] != "card" and _unsent_refusal(conn, transport, card):
+        # The refused card stops its queue before the comments and links that would write to its issue. An older link
+        # from it to another card writes to that card's issue: it keeps its place.
+        keys.sort(key=lambda item: item[0] == "comment" or item[1].endswith(f">{card}"))
     return [(kind, key) for kind, key, _ in keys]
 
 
@@ -1313,9 +1341,10 @@ def _give_back(conn: sqlite3.Connection, key: str) -> bool:
 
 
 def _read_back(conn: sqlite3.Connection, transport: Any, sent: list, unsent: set) -> dict:
-    """``{index in sent: what Linear holds}`` after a batch, read again while a revision not in ``unsent`` differs."""
-    after: dict = {}
-    waiting = list(range(len(sent)))
+    """``{index in sent: what Linear holds}`` after a batch, read again while a revision not in ``unsent`` differs. For
+    one its card's refused text turned away nothing went out: its pre-read stands."""
+    after: dict = {i: sent[i][2] for i in getattr(transport, "turned_away", ())}
+    waiting = [i for i in range(len(sent)) if i not in after]
     for attempt in range(transport.read_attempts()):
         try:
             transport.prefetch([sent[i][1] for i in waiting], attempt=attempt)
@@ -1588,11 +1617,6 @@ class Gate:
         """The ``claim_rejected`` payload for ``refusal``: the fixed reason, plus the exception behind it if any."""
         detail = self.claim_denied_detail if refusal == self.claim_denied else ""
         return {"reason": refusal, **({"detail": detail} if detail else {})}
-
-    def refuse_hard_delete(self, task_id: str) -> None:
-        """S1: cards on an enrolled board are never hard-deleted; archive is the only removal."""
-        raise LinearOutRefused(REFUSE_HARD_DELETE, f"refused: {task_id} is on a board enrolled in Linear, where cards "
-                               "are never hard-deleted; archive it instead")
 
 
 FLUSH_BUDGET_SECONDS = 15.0  # the total a verb or a claim waits for its flush; the local change stands either way
