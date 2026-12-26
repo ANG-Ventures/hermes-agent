@@ -293,12 +293,14 @@ def test_a_value_hidden_in_one_text_of_a_card_is_hidden_in_the_others(fake):
     _comment(card, f"I tried {VALUE} twice")
     _comment(card, f"now API_TOKEN={OTHER}")
     _comment(card, f"and {OTHER} works")
+    _comment(card, f"first {VALUE}\nthen {OTHER}")                      # hidden in two different texts
     _comment(card, "ab1 is short")
     _sync()
     issue = fake.issues[_iid(fake, card)]
     assert issue["title"] == f"rotate {_mark()}" and _state(card) == lo.CONFIRMED and _gate(card) is None
     assert sorted(c["body"] for c in fake.comments.values()) == [
-        f"I tried {_mark()}", "ab1 is short", f"and {_mark()}", f"now {_mark()}"]
+        f"I tried {_mark()}", "ab1 is short", f"and {_mark()}", f"first {_mark(1, 2)}\nthen {_mark(2, 2)}",
+        f"now {_mark()}"]
     assert VALUE in fake.issues[_iid(fake, full)]["description"]
 
 

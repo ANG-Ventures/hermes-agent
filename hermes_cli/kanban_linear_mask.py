@@ -194,15 +194,17 @@ def carried(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str,
     records, digest = _records(conn, kind, key, field), text_hash(text)
     if digest in records:
         return []
-    card = key if kind == "card" else (cap._state(conn, kind, key) or {}).get("task_id")
-    values = {v for *_, found in records.values() for v in found}
-    values.update(v for (found,) in conn.execute(
-        f"SELECT found FROM {TABLE} WHERE (kind = 'card' AND key = ?) OR (kind = 'comment' AND key IN "
-        "(SELECT CAST(id AS TEXT) FROM task_comments WHERE task_id = ?))", (card, card))
-        for v in json.loads(found) if len(v) >= _SHORT)
-    held = sorted(v for v in values if _without(text, (v,)) != text)
+
+    def card(kind: str, key: str) -> Any:
+        return key if kind == "card" else (cap._state(conn, kind, key) or {}).get("task_id")
+
+    held = {v for *_, found in records.values() for v in found if _without(text, (v,)) != text}
+    for other, its_key, found in conn.execute(f"SELECT kind, key, found FROM {TABLE}").fetchall():
+        shown = [v for v in json.loads(found) if len(v) >= _SHORT and v in text]
+        if shown and card(other, its_key) == card(kind, key):
+            held.update(shown)
     return [] if held and (_in_linear(conn, kind, key, field, digest)
-                           or sr.released(conn, kind, key, field, text)) else held
+                           or sr.released(conn, kind, key, field, text)) else sorted(held)
 
 
 def outgoing(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str, text: Any) -> Any:
