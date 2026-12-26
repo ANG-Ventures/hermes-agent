@@ -207,6 +207,7 @@ class DirectAlias(NamedTuple):
     base_url: str
     api_key: str = ""
     key_env: str = ""
+    from_plugin: bool = False  # a provider plugin's answer, not a config row or built-in
 
 
 # Built-in direct aliases (extended via config.yaml model_aliases:)
@@ -323,7 +324,7 @@ def direct_alias_for(name: str, cfg: Optional[dict] = None) -> Optional[DirectAl
         _ensure_direct_aliases()
     row = (DIRECT_ALIASES if cfg is None else _load_direct_aliases(cfg)[0]).get(_clean(name).lower())
     if row is None and (answer := resolve_model_alias(name)):
-        row = DirectAlias(model=answer[1], provider=answer[0], base_url="")
+        row = DirectAlias(model=answer[1], provider=answer[0], base_url="", from_plugin=True)
     return row
 
 
@@ -382,6 +383,12 @@ class StartupModelRoute(NamedTuple):
     api_key: str = ""
 
 
+def _qualified_startup_route(provider: str, model: str, cfg: Optional[dict]) -> StartupModelRoute:
+    """*provider* and *model* typed together: a plugin's alias of that provider (``openai-codex/seat-b7``) resolves."""
+    da = direct_alias_for(model, cfg)
+    return StartupModelRoute(da.model if da and da.from_plugin and da.provider.lower() == provider.lower() else model, provider)
+
+
 def resolve_startup_model_route(
     raw_model: str, *, explicit_provider: str = "", current_provider: str = "",
     user_providers: Optional[dict] = None,
@@ -411,10 +418,8 @@ def resolve_startup_model_route(
 
     if explicit_provider:
         return None
-    # ``custom:<name>:<model>`` / ``<provider>:<model>`` — the same qualified form ``/model``
-    # accepts. Left undecoded, the configured default provider receives the unsplit string as
-    # the model name and the whole prompt goes to its endpoint before it 404s (#73943). The
-    # configured ids come from the caller's config, the same source the ``/`` branch below uses.
+    # ``custom:<name>:<model>`` / ``<provider>:<model>``, as ``/model`` accepts it. Undecoded, the default provider
+    # gets the whole prompt under the unsplit name, then 404s (#73943). The ids come from the caller's config.
     from hermes_cli.models import parse_model_input
     from hermes_cli.providers import custom_provider_slug
     custom_ids = {custom_provider_slug(str(entry.get("name") or key), str(key))
@@ -423,7 +428,7 @@ def resolve_startup_model_route(
                       for entry in (custom_providers or []) if isinstance(entry, dict) and _clean(entry.get("name")))
     qualified_provider, qualified_model = parse_model_input(raw, "", custom_ids=custom_ids)
     if qualified_provider:
-        return StartupModelRoute(model=qualified_model, provider=qualified_provider)
+        return _qualified_startup_route(qualified_provider, qualified_model, alias_config)
     if "/" not in raw:
         return None
     prefix, model = (part.strip() for part in raw.split("/", 1))
@@ -451,13 +456,8 @@ def resolve_startup_model_route(
     except Exception:
         canonical = prefix.lower()
 
-    if prefix.lower() in configured:
-        provider = prefix
-    elif canonical.lower() in configured:
-        provider = canonical
-    else:
-        return None
-    return None if is_aggregator(canonical) else StartupModelRoute(model=model, provider=provider)
+    provider = next((p for p in (prefix, canonical) if p.lower() in configured), None)
+    return None if provider is None or is_aggregator(canonical) else _qualified_startup_route(provider, model, alias_config)
 
 
 _AGGREGATOR_VENDOR_NAMESPACES = {

@@ -34,6 +34,7 @@ Usage::
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib
 import importlib.util
@@ -265,6 +266,19 @@ def register_model_alias_hook(resolve_model_alias: Callable[[str], tuple[str, st
     (_ALIAS_HOOKS if layer is None else layer.alias_hooks).append(_AliasHook(resolve_model_alias))
 
 
+@contextlib.contextmanager
+def _alias_hooks_of_a_completed_import():
+    """Drop the process-wide hooks a plugin registered when its import (or entry point) raises. A home
+    plugin's go with its staging layer, which a failed import never publishes."""
+    mark = len(_ALIAS_HOOKS)
+    try:
+        yield
+    except BaseException:
+        if _REGISTRATION_TARGET.get() is None:
+            del _ALIAS_HOOKS[mark:]
+        raise
+
+
 def resolve_model_alias(name: str) -> tuple[str, str] | None:
     """The first ``(provider, model)`` a plugin of the bound home, then a process-wide one, answers for
     *name*. A hook that raises or answers anything but two non-empty strings gave no answer."""
@@ -281,9 +295,10 @@ def resolve_model_alias(name: str) -> tuple[str, str] | None:
                 continue
             if isinstance(answer, tuple) and len(answer) == 2 and all(isinstance(p, str) and p.strip() for p in answer):
                 return answer[0].strip(), answer[1].strip()
-            fault = f"answered {answer!r}, not (provider, model)"
+            # Type names only: the value may hold a secret.
+            fault = f"answered a {type(answer).__name__} that is not (provider, model)"
         except Exception as exc:  # health: allow BLE001 -- plugin code boundary: a broken hook is no answer
-            fault = f"raised {type(exc).__name__}: {exc}"
+            fault = f"raised {type(exc).__name__}"
         if not hook.faulted:
             hook.faulted = True
             logger.warning("Model alias hook of provider plugin %s ignored for %r: %s (logged once)",
@@ -1019,8 +1034,9 @@ def _exec_plugin_module(plugin_dir: Path, source: str, module_name: str, install
             return
         module = importlib.util.module_from_spec(spec)
         sys.modules[module_name] = module
-        spec.loader.exec_module(module)
-        publish_profiles(module, register_provider, installed=installed)
+        with _alias_hooks_of_a_completed_import():
+            spec.loader.exec_module(module)
+            publish_profiles(module, register_provider, installed=installed)
         _note_load_result(plugin_dir, None)
     except Exception as exc:  # health: allow BLE001 -- plugin import boundary (moved from _import_plugin_dir): one broken plugin never breaks discovery
         logger.warning(
@@ -1129,7 +1145,8 @@ def _discover_entry_point_providers() -> None:
             logger.warning("%s", refusal)
             continue
         try:
-            loaded = ep.load()
+            with _alias_hooks_of_a_completed_import():
+                loaded = ep.load()
         except Exception as exc:
             logger.warning(
                 "Failed to load entry-point provider plugin %r: %s", ep.name, exc
@@ -1149,7 +1166,8 @@ def _discover_entry_point_providers() -> None:
                 )
                 continue
             try:
-                loaded()
+                with _alias_hooks_of_a_completed_import():
+                    loaded()
             except Exception as exc:
                 logger.warning(
                     "Entry-point provider plugin %r raised on invocation: %s",
@@ -1290,7 +1308,8 @@ def _run_discovery_steps() -> None:
             if modname.startswith("_") or modname == "base":
                 continue
             try:
-                importlib.import_module(f"providers.{modname}")
+                with _alias_hooks_of_a_completed_import():
+                    importlib.import_module(f"providers.{modname}")
             except ImportError as exc:
                 logger.warning(
                     "Failed to import legacy provider module %s: %s", modname, exc

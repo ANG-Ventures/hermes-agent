@@ -276,6 +276,10 @@ def _resolve_profile_default_model(profile_home: str) -> Optional[str]:
     model = str(model or "").strip()
     provider = section.get("provider") if isinstance(section, dict) else None
     provider = str(provider or "").strip()
+    hit = _alias_hit(cfg, model, profile_home) if model else None
+    if hit is not None and hit.from_plugin:
+        # Startup asks the plugins before it reads the default as a provider's name.
+        return hit.model
     if not model or _names_the_provider(cfg, model, provider):
         # Worker startup adopts the named provider's default_model when
         # model.default is empty (cli_agent_setup_mixin), so that IS the route
@@ -292,7 +296,7 @@ def _resolve_profile_default_model(profile_home: str) -> Optional[str]:
         # Startup adopts default_model literally, never through model aliases
         # (Prism r9 00f1687144ac).
         return model
-    return _alias_target(cfg, model, profile_home)
+    return _alias_model(hit, model)
 
 
 def _names_the_provider(cfg: Mapping[str, Any], model: str, provider: str) -> bool:
@@ -315,17 +319,26 @@ def _names_the_provider(cfg: Mapping[str, Any], model: str, provider: str) -> bo
         str(entry.get("name") or ""), str(entry.get("provider_key") or ""))
 
 
-def _alias_target(cfg: Mapping[str, Any], model: str, profile_home: str) -> str:
-    """``model`` after the profile's ``model_aliases`` / ``model.aliases`` and
-    its provider plugins' alias hooks (``direct_alias_for``, the lookup worker
-    startup resolves ``-m`` through). The callers' scope leaves the CALLER's
-    home bound, so the assignee's is bound here: the hooks that count are the
-    ones the worker will load."""
+def _alias_hit(cfg: Mapping[str, Any], model: str, profile_home: str) -> Any:
+    """The ``DirectAlias`` that ``model`` names in the profile's
+    ``model_aliases`` / ``model.aliases`` or its provider plugins' alias hooks
+    (``direct_alias_for``, the lookup worker startup resolves ``-m`` through),
+    else ``None``. The callers' scope leaves the CALLER's home bound, so the
+    assignee's is bound here: the hooks that count are the ones the worker
+    will load. A plugin alias behind a ``provider/`` or ``provider:`` qualifier
+    counts too, because the worker resolves it."""
     from agent.runtime_scope import bind_profile_scope
     from hermes_cli.model_switch import direct_alias_for
 
     with bind_profile_scope(profile_home, hydrate_secrets=False):
         hit = direct_alias_for(model, dict(cfg))
+        if hit is None:
+            tails = (direct_alias_for(model[sep.end():], dict(cfg)) for sep in re.finditer("[:/]", model))
+            hit = next((tail for tail in tails if tail is not None and tail.from_plugin), None)
+    return hit
+
+
+def _alias_model(hit: Any, model: str) -> str:
     if hit is not None and str(hit.model or "").strip():
         return str(hit.model).strip()
     return model
@@ -361,7 +374,7 @@ def assignee_pinned_model(assignee: Optional[str], model: Optional[str]) -> Opti
         from hermes_cli.kanban_db_dispatch import _worker_profile_scope
 
         with _worker_profile_scope(home, bind_home=False):
-            return _alias_target(_profile_effective_config(Path(home) / "config.yaml"), pin, home)
+            return _alias_model(_alias_hit(_profile_effective_config(Path(home) / "config.yaml"), pin, home), pin)
     except Exception as exc:
         return f"{UNRESOLVED_ROUTE_PREFIX} {type(exc).__name__} reading {name} config>"
 

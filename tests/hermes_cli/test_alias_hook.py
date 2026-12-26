@@ -103,6 +103,18 @@ def test_startup_dash_m(home, alias_config):
     assert ms.resolve_startup_model_arg("xai-oauth/seat-b7", "anthropic") == ("xai-oauth", "grok-4.6")
 
 
+def test_startup_qualified_alias(home):
+    lanes = {"lane-x": {"base_url": "http://127.0.0.1:9/v1"}}
+    _install_answers(home, {"seat-b7": ("openai-codex", "gpt-6.2-sol"), "seat-x": ("lane-x", "m-x")})
+    for typed, want in {
+            "openai-codex/seat-b7": ("openai-codex", "gpt-6.2-sol"), "lane-x/seat-x": ("lane-x", "m-x"),
+            "openai-codex/seat-x": ("openai-codex", "seat-x")}.items():  # another lane's alias stays literal
+        route = ms.resolve_startup_model_route(typed, current_provider="anthropic", user_providers=lanes)
+        assert (route.provider, route.model) == want
+    _config(home, "model: {aliases: {row: openai-codex/gpt-6.2-sol}}\n")
+    assert ms.resolve_startup_model_route("openai-codex/row").model == "row"  # config rows: as before the hook
+
+
 def test_gateway_launch_route(home):
     from gateway.session_local_route import resolve_launch_route
     _install_answers(home)
@@ -172,6 +184,29 @@ def test_flagship_reached_through_the_assignees_own_hook_is_refused(home, worker
         model_policy.validate_assignee_route("worker")
 
 
+def test_flagship_behind_a_qualifier_is_refused(home, worker):
+    """``-m lane/seat-top`` and ``lane:seat-top`` run the alias, so the gate must see through the qualifier."""
+    _install_answers(worker)
+    for pin in ("openai-codex/seat-top", "openai-codex:seat-top"):
+        assert "gpt-6-astra" in (model_policy.pin_run_route_error("worker", pin) or "")
+        _config(worker, f"model: {{default: '{pin}', provider: anthropic}}\n")
+        assert model_policy.assignee_default_model("worker") == "gpt-6-astra"
+        assert _bound(worker, ms.resolve_startup_model_route, pin).model == "gpt-6-astra"
+
+
+def test_default_that_names_a_provider_and_a_plugin_alias(home, worker):
+    """Startup asks the hook first, so the gate may not judge the provider's own default instead."""
+    _config(worker, """
+        model: {default: fleet, provider: fleet}
+        providers: {fleet: {base_url: 'http://127.0.0.1:9/v1', default_model: claude-opus-5-5}}
+        """)
+    assert model_policy.assignee_default_model("worker") == "claude-opus-5-5"  # no hook: as before
+    _install_answers(worker, {"fleet": ("openai-codex", "gpt-6-astra")})
+    assert _bound(worker, ms.resolve_startup_model_route, "fleet").model == "gpt-6-astra"
+    with pytest.raises(model_policy.FlagshipAssigneeRefused):
+        model_policy.validate_assignee_route("worker")
+
+
 def test_the_callers_hook_does_not_answer_for_the_assignee(home, worker):
     _install_answers(home)
     assert model_policy.assignee_pinned_model("worker", "seat-top") == "seat-top"
@@ -215,6 +250,36 @@ def test_bad_hook_is_no_answer_and_logged_once(home, caplog, body):
         _install_answers(home)  # the next plugin still answers
         assert ms.resolve_model_pair_for_storage("seat-b7") == ("grok-4.6", "xai-oauth")
     assert len([r for r in caplog.records if "alias hook" in r.getMessage()]) == 1
+
+
+def test_fault_log_holds_no_plugin_value(home, caplog):
+    for name, body in (("a-raises", "raise RuntimeError('sk-secret')"), ("b-answers", "return {'key': 'sk-secret'}")):
+        _install(home, f"""
+            def resolve_model_alias(name):
+                {body}
+            register_model_alias_hook(resolve_model_alias)
+            """, name)
+    assert providers.resolve_model_alias("seat-b7") is None
+    assert "RuntimeError" in caplog.text and "sk-secret" not in caplog.text
+
+
+@pytest.mark.parametrize("fails", ["on load", "on call"])
+def test_failed_process_wide_plugin_leaves_no_hook(home, monkeypatch, fails):
+    import importlib.metadata
+    monkeypatch.setattr(providers, "_ALIAS_HOOKS", [])
+    ran = []
+
+    def register():
+        providers.register_model_alias_hook({"seat-b7": ("lane-a", "m")}.get)
+        ran.append(len(providers._ALIAS_HOOKS))
+        raise ImportError("half loaded")
+
+    entry = SimpleNamespace(name="acme", load=register if fails == "on load" else lambda: register)
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda: SimpleNamespace(select=lambda group: [entry]))
+    _config(home, "plugins: {enabled: [acme]}\n")
+    providers._discover_entry_point_providers()
+    assert ran == [1]
+    assert providers.resolve_model_alias("seat-b7") is None
 
 
 def test_no_hook_changes_nothing(home):
