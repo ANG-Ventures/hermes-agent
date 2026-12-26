@@ -423,6 +423,23 @@ identical and skill capture near-identical to the main-model review.
 Leave it at `auto` (or set it to your main model) and nothing changes — the
 review keeps running on the main model with the full warm-cache replay.
 
+### Only for some main models (`model_by_main`)
+
+`provider` and `model` move the review of **every** session. To move it only when the session runs on a
+particular model, map part of that model's name to the review model:
+
+```yaml
+auxiliary:
+  background_review:
+    model_by_main:
+      fable: opus        # a session on any Fable model is reviewed on Opus
+      fable-t: opus-t    # the longest matching key wins
+```
+
+The review runs on the session's own provider, so the model name must be one that provider accepts. A matching
+entry wins over `provider`/`model`; a session that matches no key is reviewed as before. As with any
+different-model review, the fork replays the digest described above, not the full transcript.
+
 ### Same-model review reasoning
 
 A review using the same model as the parent **always inherits the parent's reasoning effort**. Setting `auxiliary.background_review.reasoning_effort` does not override it, whether the route is `auto` or explicitly selects the parent provider/model.

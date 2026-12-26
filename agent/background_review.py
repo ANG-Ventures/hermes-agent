@@ -407,11 +407,30 @@ def load_background_review_settings() -> tuple[bool, dict[str, Any]]:
         return True, {}
 
 
+def _review_model_by_main(agent: Any, task: dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    """``(provider, model)`` from ``auxiliary.background_review.model_by_main`` for this session's main model,
+    on the session's OWN provider; ``(None, None)`` when no key matches. Keys are case-insensitive parts of the
+    main model's name and the longest match wins, so ``fable-t`` beats ``fable`` whatever the YAML order."""
+    by_main, main = task.get("model_by_main"), str(agent.model or "").lower()
+    if not isinstance(by_main, dict):
+        return None, None
+    hits = [(str(k).strip().lower(), str(v or "").strip()) for k, v in by_main.items()]
+    hits = [(k, v) for k, v in hits if k and v and k in main]
+    if not hits:
+        return None, None
+    # A named custom provider runs as provider="custom"; only requested_provider still names it.
+    provider = agent.provider
+    if provider == "custom":
+        provider = getattr(agent, "requested_provider", None) or provider
+    return provider, max(hits, key=lambda hit: len(hit[0]))[1]
+
+
 def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Resolve provider/model/credentials for the review fork. Default (auto / unset / same as
     parent): the parent's live runtime with ``routed=False`` (codex_app_server -> codex_responses
     downgrade applied). When ``auxiliary.background_review.{provider,model}`` names a different
-    concrete model, resolve that runtime and set ``routed=True``."""
+    concrete model, resolve that runtime and set ``routed=True``. A ``model_by_main`` entry that
+    matches the session's main model wins over that pair (:func:`_review_model_by_main`)."""
     parent_runtime = agent._current_main_runtime()
     parent_api_mode = parent_runtime.get("api_mode") or None
     parent = {
@@ -427,6 +446,10 @@ def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = Non
     task_provider, task_model, task_base_url, task_api_key = (
         str(task.get(key, "")).strip() or None for key in ("provider", "model", "base_url", "api_key")
     )
+    by_main_provider, by_main_model = _review_model_by_main(agent, task)
+    if by_main_model:
+        # base_url/api_key in the block belong to the static route, not to the session's provider.
+        task_provider, task_model, task_base_url, task_api_key = by_main_provider, by_main_model, None, None
     if not (task_provider and task_provider != "auto" and task_model) or (
         task_provider == (agent.provider or "") and task_model == (agent.model or "")  # same as parent
     ):
