@@ -149,8 +149,8 @@ export const jaRedesign: RedesignOverlay = {
       },
       webAccess: {
         notRunningDetail: '起動すると、別のデバイスから Hermes を開けます。このとき Hermes が再起動します。',
-        pendingOn: '保存しました。Hermes がアイドル状態になって再起動すると、Web アプリが提供されます。',
-        pendingOff: 'オフにしましたが、Hermes はアイドル状態になって再起動するまで Web アプリを提供し続けます。',
+        pendingOn: '保存しました。「Hermes を再起動」を選ぶと、Web アプリが提供されます。',
+        pendingOff: 'オフにしましたが、「Hermes を再起動」を選ぶまで、Hermes は Web アプリを提供し続けます。',
         unavailableDetail: reason => `Hermes が Web アプリを提供できませんでした: ${reason}`,
         restartBusy: '保存しました。チャットが実行中のため、変更は Hermes がアイドル状態になるまで待機します。チャットが終了したら「Hermes を再起動」を選んでください。',
         restartFailed:

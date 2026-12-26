@@ -31,8 +31,8 @@ export const enGatewayHost: GatewayHostTranslations = {
     runningLan: 'Open this address on a device on the same network.',
     runningPublic: 'Served through your URL.',
     runningLocal: 'Only this computer can open it. Stop it, then start it again to open it from other devices.',
-    pendingOn: 'Saved. The gateway serves the web app once it is idle and restarts.',
-    pendingOff: 'Turned off, but the gateway keeps serving the web app until it is idle and restarts.',
+    pendingOn: 'Saved. The gateway serves the web app after you choose Restart gateway.',
+    pendingOff: 'Turned off, but the gateway keeps serving the web app until you choose Restart gateway.',
     unavailableDetail: reason => `The gateway couldn't serve the web app: ${reason}`,
     restartBusy:
       'Saved. A chat is running, so the change waits for the gateway to be idle. Choose Restart gateway once the chat ends.',

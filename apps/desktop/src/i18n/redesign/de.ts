@@ -264,9 +264,8 @@ export const deRedesign: RedesignOverlay = {
       webAccess: {
         notRunningDetail:
           'Starte ihn, um Hermes von einem anderen Gerät aus zu öffnen. Dabei wird Hermes neu gestartet.',
-        pendingOn: 'Gespeichert. Hermes stellt die Web-App bereit, sobald es im Leerlauf ist und neu startet.',
-        pendingOff:
-          'Ausgeschaltet, aber Hermes stellt die Web-App weiter bereit, bis es im Leerlauf ist und neu startet.',
+        pendingOn: 'Gespeichert. Hermes stellt die Web-App bereit, nachdem du „Hermes neu starten“ gewählt hast.',
+        pendingOff: 'Ausgeschaltet, aber Hermes stellt die Web-App weiter bereit, bis du „Hermes neu starten“ wählst.',
         unavailableDetail: reason => `Hermes konnte die Web-App nicht bereitstellen: ${reason}`,
         restartBusy:
           'Gespeichert. Ein Chat läuft, deshalb wartet die Änderung, bis Hermes im Leerlauf ist. Wähle „Hermes neu starten“, sobald der Chat beendet ist.',

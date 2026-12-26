@@ -33,9 +33,9 @@ export const deGatewayHost: GatewayHostTranslations = {
     runningPublic: 'Über deine URL bereitgestellt.',
     runningLocal:
       'Nur dieser Computer kann die Web-App öffnen. Stoppe sie und starte sie erneut, um sie von anderen Geräten aus zu öffnen.',
-    pendingOn: 'Gespeichert. Das Gateway stellt die Web-App bereit, sobald es im Leerlauf ist und neu startet.',
+    pendingOn: 'Gespeichert. Das Gateway stellt die Web-App bereit, nachdem du „Gateway neu starten“ gewählt hast.',
     pendingOff:
-      'Ausgeschaltet, aber das Gateway stellt die Web-App weiter bereit, bis es im Leerlauf ist und neu startet.',
+      'Ausgeschaltet, aber das Gateway stellt die Web-App weiter bereit, bis du „Gateway neu starten“ wählst.',
     unavailableDetail: reason => `Das Gateway konnte die Web-App nicht bereitstellen: ${reason}`,
     restartBusy:
       'Gespeichert. Ein Chat läuft, deshalb wartet die Änderung, bis das Gateway im Leerlauf ist. Wähle „Gateway neu starten“, sobald der Chat beendet ist.',
