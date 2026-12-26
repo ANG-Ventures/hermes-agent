@@ -1,0 +1,124 @@
+"""What a stop does for each interrupted agent (transcript flush, turn row, hooks, memory), within its leash.
+
+Split out of ``gateway/run_shutdown.py``; bound onto ``GatewayRunner`` via ``GatewayShutdownMixin``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import logging
+import time
+from contextlib import suppress
+from typing import Any, Awaitable, Callable, Optional
+
+logger = logging.getLogger("gateway.run")
+
+# Least time the stop waits for the rows of turns still in flight; the write goes on in its thread after it.
+_TURN_RECORD_MIN_S = 1.0
+
+
+def halfway_to(deadline: Optional[float]) -> Optional[float]:
+    """The moment half of what is left before ``deadline`` is gone, so the phases after this one still run."""
+    now = time.monotonic()
+    return None if deadline is None else now + max(0.0, deadline - now) / 2
+
+
+class GatewayAgentCleanupMixin:
+    """Transcript flush and bounded finalize/cleanup of the agents a stop leaves behind."""
+
+    @staticmethod
+    def _flush_agent_transcript_at_shutdown(agent: Any) -> None:
+        """Persist an in-flight transcript before teardown.
+
+        A force-interrupted agent may never reach finalize_turn (the only mid-turn flush), so its
+        tool rounds would vanish on resume. Idempotent; gracefully finished agents re-flush nothing.
+        """
+        from gateway.run_shutdown import _log_suppressed
+        with _log_suppressed(logging.DEBUG, "Shutdown transcript flush failed: %s"):
+            # Persist any in-flight transcript to the SQLite session store before teardown (#13121). An
+            # agent forcibly interrupted by the drain-timeout escalation may never reach
+            # ``turn_finalizer.finalize_turn`` (the only place that flushes the turn to state.db) — e.g. it
+            # was blocked in a tool call that did not abort within the post-interrupt grace window. Its
+            # in-flight tool rounds live only in the in-memory ``_session_messages`` (refreshed per tool
+            # round in ``conversation_loop`` but never written to SQLite mid-turn), so the immediate
+            # pre-restart turn is silently dropped from ``load_transcript()`` on resume. Flushing here
+            # closes that gap; the resume_pending / fresh-tool-tail branches in
+            # ``_handle_message_with_agent`` already expect a transcript whose tail may be a pending tool
+            # result.
+            _flush = getattr(agent, "_flush_messages_to_session_db", None)
+            _session_messages = getattr(agent, "_session_messages", None)
+            if not (callable(_flush) and isinstance(_session_messages, list) and _session_messages):
+                return
+            # Strip empty-response retry scaffolding from the tail first (as ``_persist_session``
+            # does) so a resumed turn doesn't replay synthetic recovery nudges.
+            _strip = getattr(agent, "_drop_trailing_empty_response_scaffolding", None)
+            if callable(_strip):
+                with suppress(Exception):
+                    _strip(_session_messages)
+            try:
+                _flush(_session_messages)
+            except Exception as _flush_err:
+                # Transcript could not be persisted (e.g. FTS/SQLite corruption): dump the live history
+                # to a JSON recovery snapshot rather than lose it. Non-fatal.
+                logger.warning(
+                    "Shutdown transcript flush failed (%s); preserving %d in-memory message(s) to recovery snapshot",
+                    _flush_err, len(_session_messages), exc_info=True,
+                )
+                from gateway.shutdown_flush import flush_agent_history_to_file
+                flush_agent_history_to_file(getattr(agent, "session_id", None), _session_messages)
+
+    @staticmethod
+    async def _clean_up_until(deadline: Optional[float], label: str, steps: list[Callable[[], Awaitable[Any]]]) -> None:
+        """Run ``steps`` one after the other until ``deadline`` (``time.monotonic()``, None: no bound). The step
+        running then is left to its worker thread and the rest are skipped; one warning says how many.
+
+        Each step has a bound of its own (10 s, 30 s), but nothing bounded their sum: 15 interrupted agents
+        ran the stop into the watchdog before any adapter was closed (t_f5560468). A skipped agent loses
+        its session-end hooks and memory flush, as it did when the watchdog ended the process."""
+        from gateway.run_adapters import GatewayAdapterLifecycleMixin
+        for done, step in enumerate(steps):
+            if deadline is None:
+                await step()
+                continue
+            left = deadline - time.monotonic()
+            task = asyncio.ensure_future(step()) if left > 0 else None
+            if task is None or not await GatewayAdapterLifecycleMixin._wait_or_detach(task, left):
+                logger.warning("Shutdown phase: %s out of time, %d of %d done; going on without the rest",
+                               label, done, len(steps))
+                return
+            await task
+
+    async def _finalize_shutdown_agents(self, active_agents: dict[str, Any], *, deadline: Optional[float] = None) -> None:
+        """``deadline`` (``time.monotonic()``): when adapter teardown must be over. The transcripts are always
+        flushed, the turn rows may use all that is left, the per-agent hooks and cleanup half of the rest."""
+        for agent in active_agents.values():
+            self._flush_agent_transcript_at_shutdown(agent)
+        # Fork: turns still in flight here (drain + interrupt-settle expired while blocked in a
+        # provider stream or a tool) never return from run_conversation before the process exits,
+        # so on_session_end never fires and Blackbox keeps their turn_api_calls with no turns row.
+        # Record them as interrupted now; finished turns are skipped by the per-turn emitted marker.
+        # Off-loop + bounded like the hooks below. getattr-guard: bare shutdown-path doubles.
+        _emit_abandoned = getattr(self, "_emit_abandoned_turn_session_ends", None)
+        if callable(_emit_abandoned):
+            await _emit_abandoned(active_agents, **(
+                {} if deadline is None else {"timeout": max(_TURN_RECORD_MIN_S, deadline - time.monotonic())}))
+
+        async def _finalize_one(session_key: str, agent: Any) -> None:
+            # Off-loop + bounded: plugin on_session_finalize hooks can do arbitrary synchronous work
+            # (e.g. a full-session trace export) — same hang class as the memory provider below.
+            messages = await self._finalize_session_off_loop(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                session_id=getattr(agent, "session_id", None), platform="gateway", reason="shutdown",
+                session_key=session_key,
+            )
+            try:  # adapters are still connected here (teardown runs after this loop)
+                await self._deliver_session_end_messages(messages, session_key=session_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            except Exception:
+                logger.debug("Session-end plugin message delivery failed for %s", session_key, exc_info=True)
+            # Off-loop + bounded: a wedged memory provider here used to hang the whole shutdown so
+            # SIGTERM never completed.
+            await self._cleanup_agent_resources_off_loop(agent, context="shutdown finalize", session_key=session_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+
+        await GatewayAgentCleanupMixin._clean_up_until(
+            halfway_to(deadline), "agent cleanup",
+            [functools.partial(_finalize_one, key, agent) for key, agent in active_agents.items()])

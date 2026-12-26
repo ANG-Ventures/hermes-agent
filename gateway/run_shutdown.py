@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import logging
 import os
 import shlex
@@ -31,6 +32,7 @@ from gateway.restart import (
 from gateway.run_common import _UNSET
 from gateway.run_runtime import interrupt_side_agents, managed_turn_count, stop_managed_turns
 from gateway.session_runtime_workers import uncounted_runtime_work_units, wedged_managed_turn_count
+from gateway.run_shutdown_agent_cleanup import GatewayAgentCleanupMixin, halfway_to
 from gateway.run_shutdown_home_notice import (
     HOME_NOTICE_MUTED,
     GatewayHomeShutdownNoticeMixin,
@@ -158,6 +160,10 @@ def _run_seam(name: str, default: Any) -> Any:
 # Held back from the shutdown leash for the phases after adapter teardown (runtime-state release, executor
 # quiesce, SessionDB close, exit-state persist): 0.02-0.10 s on the profile gateways' 12-07 stops.
 _POST_ADAPTER_TEARDOWN_RESERVE_S = 3.0
+# Longest wait for the final tool-kill sweep when the post-interrupt one already ran.
+_REPEAT_SWEEP_MAX_S = 1.0
+# Kept after the executor quiesce for the SessionDB close and the exit-state writes, which nothing bounds.
+_POST_QUIESCE_RESERVE_S = 2.0
 
 
 def _armed_watchdog_delay(runner: object, *, elapsed_s: float = 0.0) -> float:
@@ -190,7 +196,7 @@ def _active_async_delegation_count() -> int:
         return 0
 
 
-class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixin, GatewayToolSweepMixin):
+class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixin, GatewayToolSweepMixin):
     """Stop/drain/restart, scale-to-zero and active-work accounting methods for GatewayRunner."""
 
     @dataclasses.dataclass
@@ -1253,71 +1259,6 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         await self._notify_home_channels_of_shutdown(notified, delivered, skip_reason=home_skip_reason)
 
     # Agent finalization / resource cleanup
-    @staticmethod
-    def _flush_agent_transcript_at_shutdown(agent: Any) -> None:
-        """Persist an in-flight transcript before teardown.
-
-        A force-interrupted agent may never reach finalize_turn (the only mid-turn flush), so its
-        tool rounds would vanish on resume. Idempotent; gracefully finished agents re-flush nothing.
-        """
-        with _log_suppressed(logging.DEBUG, "Shutdown transcript flush failed: %s"):
-            # Persist any in-flight transcript to the SQLite session store before teardown (#13121). An
-            # agent forcibly interrupted by the drain-timeout escalation may never reach
-            # ``turn_finalizer.finalize_turn`` (the only place that flushes the turn to state.db) — e.g. it
-            # was blocked in a tool call that did not abort within the post-interrupt grace window. Its
-            # in-flight tool rounds live only in the in-memory ``_session_messages`` (refreshed per tool
-            # round in ``conversation_loop`` but never written to SQLite mid-turn), so the immediate
-            # pre-restart turn is silently dropped from ``load_transcript()`` on resume. Flushing here
-            # closes that gap; the resume_pending / fresh-tool-tail branches in
-            # ``_handle_message_with_agent`` already expect a transcript whose tail may be a pending tool
-            # result.
-            _flush = getattr(agent, "_flush_messages_to_session_db", None)
-            _session_messages = getattr(agent, "_session_messages", None)
-            if not (callable(_flush) and isinstance(_session_messages, list) and _session_messages):
-                return
-            # Strip empty-response retry scaffolding from the tail first (as ``_persist_session``
-            # does) so a resumed turn doesn't replay synthetic recovery nudges.
-            _strip = getattr(agent, "_drop_trailing_empty_response_scaffolding", None)
-            if callable(_strip):
-                with suppress(Exception):
-                    _strip(_session_messages)
-            try:
-                _flush(_session_messages)
-            except Exception as _flush_err:
-                # Transcript could not be persisted (e.g. FTS/SQLite corruption): dump the live history
-                # to a JSON recovery snapshot rather than lose it. Non-fatal.
-                logger.warning(
-                    "Shutdown transcript flush failed (%s); preserving %d in-memory message(s) to recovery snapshot",
-                    _flush_err, len(_session_messages),
-                )
-                from gateway.shutdown_flush import flush_agent_history_to_file
-                flush_agent_history_to_file(getattr(agent, "session_id", None), _session_messages)
-
-    async def _finalize_shutdown_agents(self, active_agents: dict[str, Any]) -> None:
-        # Fork: turns still in flight here (drain + interrupt-settle expired while blocked in a
-        # provider stream or a tool) never return from run_conversation before the process exits,
-        # so on_session_end never fires and Blackbox keeps their turn_api_calls with no turns row.
-        # Record them as interrupted now; finished turns are skipped by the per-turn emitted marker.
-        # Off-loop + bounded like the hooks below. getattr-guard: bare shutdown-path doubles.
-        _emit_abandoned = getattr(self, "_emit_abandoned_turn_session_ends", None)
-        if callable(_emit_abandoned):
-            await _emit_abandoned(active_agents)
-        for session_key, agent in active_agents.items():
-            self._flush_agent_transcript_at_shutdown(agent)
-            # Off-loop + bounded: plugin on_session_finalize hooks can do arbitrary synchronous work
-            # (e.g. a full-session trace export) — same hang class as the memory provider below.
-            messages = await self._finalize_session_off_loop(
-                session_id=getattr(agent, "session_id", None), platform="gateway", reason="shutdown",
-                session_key=session_key,
-            )
-            try:  # adapters are still connected here (teardown runs after this loop)
-                await self._deliver_session_end_messages(messages, session_key=session_key)
-            except Exception:
-                logger.debug("Session-end plugin message delivery failed for %s", session_key, exc_info=True)
-            # Off-loop + bounded: a wedged memory provider here used to hang the whole shutdown so
-            # SIGTERM never completed.
-            await self._cleanup_agent_resources_off_loop(agent, context="shutdown finalize", session_key=session_key)
-
     def _should_emit_long_running_notification(
         self, session_key: Optional[str], agent: Any, executor_task: Optional[Any],
     ) -> bool:
@@ -2059,7 +2000,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         if self._restart_requested and self._restart_detached:
             with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart: %s"):
                 await self._launch_detached_restart_command()
-        await self._finalize_shutdown_agents(ctx.active_agents)
+        _deadline = GatewayShutdownMixin._adapter_teardown_deadline(self, ctx)
+        await self._finalize_shutdown_agents(ctx.active_agents, deadline=_deadline)
+        logger.info("Shutdown phase: %d agent(s) finalized at +%.2fs", len(ctx.active_agents), ctx.elapsed())
         # Idle cached agents too: their MemoryProviders may never have seen on_session_end().
         _cache_lock = getattr(self, "_agent_cache_lock", None)
         _cache = getattr(self, "_agent_cache", None)
@@ -2067,19 +2010,19 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             with _cache_lock:
                 _idle_agents = list(_cache.items())
                 _cache.clear()
-            for _key, _entry in _idle_agents:
-                # Bounded + off-loop: a wedged memory provider here once made SIGTERM hang forever.
-                await self._cleanup_agent_resources_off_loop(
-                    _entry[0] if isinstance(_entry, tuple) else _entry, context="shutdown idle-cache",
-                    session_key=_key,
-                )
+            # Bounded + off-loop: a wedged memory provider here once made SIGTERM hang forever.
+            await GatewayShutdownMixin._clean_up_until(halfway_to(_deadline), "idle agent cleanup", [
+                functools.partial(
+                    self._cleanup_agent_resources_off_loop, _entry[0] if isinstance(_entry, tuple) else _entry,
+                    context="shutdown idle-cache", session_key=_key)
+                for _key, _entry in _idle_agents])
+            logger.info("Shutdown phase: %d idle agent(s) cleaned up at +%.2fs", len(_idle_agents), ctx.elapsed())
         # Settle completion flush tasks while adapters are alive so every watcher gets a retryable result.
         cancel_completion_batches = getattr(self, "_cancel_process_completion_batch_tasks", None)
         if cancel_completion_batches is not None:
             await cancel_completion_batches()
         # Every adapter disconnect is capped to what is left of the shutdown leash, so a slow teardown (Telegram
         # Updater.stop() on a dead socket, 3 of 9 watchdog fires 11-24..12-07) cannot outrun the hard exit.
-        _deadline = GatewayShutdownMixin._adapter_teardown_deadline(self, ctx)
         for platform, adapter in list(self.adapters.items()):
             await self._bounded_adapter_teardown(adapter, platform, deadline=_deadline)
         # Disconnect secondary-profile adapters (multiplex mode).
@@ -2156,10 +2099,14 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         # Global catch-all subprocess kill (safe to repeat) for the graceful path and late respawns.
         # Off-loop: same blocking sweep as the post-interrupt kill (#116327). Restart-durable
         # notify_on_complete children survive a RESTART's graceful path (fork, t_1191e078).
+        # After a drain timeout the first sweep did the killing and may still run: only late respawns are left.
+        _sweep_timeout = GatewayShutdownMixin._tool_sweep_timeout(self, ctx)
+        if ctx.timed_out and _sweep_timeout is not None:
+            _sweep_timeout = min(_sweep_timeout, _REPEAT_SWEEP_MAX_S)
         await GatewayRunner._stop_kill_tool_subprocesses_off_loop(
             "final-cleanup",
             keep_restart_durable=bool(self._restart_requested or getattr(self, "_signal_initiated_shutdown", False)),
-            timeout=GatewayShutdownMixin._tool_sweep_timeout(self, ctx),
+            timeout=_sweep_timeout,
         )
         logger.info("Shutdown phase: final-cleanup tool kill done at +%.2fs", ctx.elapsed())
         # Reap the auxiliary-client cache: clients bound to dead worker-thread loops leak httpx transports.
@@ -2179,7 +2126,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         from gateway.run import GatewayRunner, _EXECUTOR_QUIESCE_TIMEOUT
         # Quiesce the thread pool BEFORE closing session DBs: a late executor write after
         # SessionDB.close() checkpointed the WAL reopens the handle and splits the WAL generation
-        # (close-time corruption). Clamped to the remaining watchdog leash minus 1s for the close.
+        # (close-time corruption). Clamped to the remaining watchdog leash minus _POST_QUIESCE_RESERVE_S for the close.
         # This used to run *after* the close block below, which left two holes: (a) `_executor_closing` was
         # still False during the close, so any coroutine reaching `_run_in_executor_with_context` minted a
         # brand-new pool and ran more blocking DB work against handles that had just been closed; (b)
@@ -2189,12 +2136,14 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         # late write silently reopens the handle (#94736) and mints a fresh WAL generation behind that
         # checkpoint, so teardown checkpoints the same file a second time from a connection the shutdown log
         # never accounts for — the close-time page-write damage in #101093 and the split WAL generation in
-        # #101064. The wait is bounded and clamped to what is left of the shutdown watchdog leash (minus a
-        # second for the close itself), so a stuck worker can never cost us the post-close cleanup window
+        # #101064. The wait is bounded and clamped to what is left of the shutdown watchdog leash (minus the
+        # reserve for the close itself), so a stuck worker can never cost us the post-close cleanup window
         # (#82161).
-        _exec_quiesce_budget = max(
-            0.0, min(_EXECUTOR_QUIESCE_TIMEOUT, resolve_shutdown_watchdog_delay(timeout) - ctx.elapsed() - 1.0),
-        )
+        # Fork: the leash is the deadline ACTUALLY armed. The launchd one (50 s) is far below drain + grace.
+        _leash = resolve_shutdown_watchdog_delay(timeout)
+        if (_armed := getattr(self, "_armed_shutdown_deadline_s", None)) is not None:
+            _leash = min(_leash, float(_armed))
+        _exec_quiesce_budget = max(0.0, min(_EXECUTOR_QUIESCE_TIMEOUT, _leash - ctx.elapsed() - _POST_QUIESCE_RESERVE_S))
         _exec_live = GatewayRunner._shutdown_executor(self, drain_timeout=_exec_quiesce_budget)
         if _exec_live:
             # A live worker may be mid-write (the #101093 corruption sequence): skip the close and let
@@ -2216,7 +2165,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         _cron_live = self._active_cron_job_count()
         _api_live = ctx.api_live
         _api_worker_live = self._active_api_worker_count()
-        _deferred_live = ctx.deferred_count() + managed_turn_count(self) + GatewayRunner._delegation_ledger_ops_live(resolve_shutdown_watchdog_delay(timeout) - ctx.elapsed() - 1.0)  # + authority turns/mutations, ledger writes
+        _deferred_live = ctx.deferred_count() + managed_turn_count(self) + GatewayRunner._delegation_ledger_ops_live(_leash - ctx.elapsed() - _POST_QUIESCE_RESERVE_S)  # + authority turns/mutations, ledger writes
         if _cron_live or _api_live or _api_worker_live or _deferred_live:
             logger.warning(
                 "Shutdown phase: %d cron job(s) / %d API-server run(s) / %d API-server worker(s) / "
@@ -2323,6 +2272,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             budget = getattr(self, "_launchd_exit_timeout_s", None)
             signal_stop = getattr(self, "_stop_requested_by_signal", False)
             if signal_stop and isinstance(budget, (int, float)) and budget > 0:
+                budget = min(budget, getattr(self, "_armed_shutdown_deadline_s", None) or budget)
                 flush_timeout = max(0.0, min(flush_timeout, budget - ctx.elapsed()))
             if not await flush_runtime_status_async(timeout=flush_timeout):
                 logger.warning("Timed out flushing terminal gateway runtime status")
@@ -2518,6 +2468,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 self._shutdown_event.set()
             raise
         ctx.disarm_watchdogs()
+        if (ctx.started_at is not None and getattr(self, "_stop_requested_by_signal", False)
+                and getattr(self, "_launchd_exit_timeout_s", None)):
+            from gateway.run_exit_backstop import exit_no_later_than  # launchd's SIGKILL does not wait for us
+            exit_no_later_than(ctx.started_at + (_armed_watchdog_delay(self) if _armed is None else float(_armed)))
 
     async def stop(
         self, *, restart: bool = False, detached_restart: bool = False, service_restart: bool = False

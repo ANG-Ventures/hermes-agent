@@ -6606,9 +6606,8 @@ class GatewayRunner(
             line += "; own final write unconfirmed: %s" % " ".join(pending)
         return line
 
-    async def _emit_abandoned_turn_session_ends(
-        self, active_agents: dict[str, Any]
-    ) -> None:
+    async def _emit_abandoned_turn_session_ends(self, active_agents: dict[str, Any], *, timeout: Optional[float] = None) -> None:
+        timeout = self._FINALIZE_TIMEOUT_S if timeout is None else min(timeout, self._FINALIZE_TIMEOUT_S)
         agents = self._abandonable_agents(active_agents)
         if not agents:
             return
@@ -6625,7 +6624,7 @@ class GatewayRunner(
         try:
             emitted = await asyncio.wait_for(
                 self._run_housekeeping_in_executor(emit_abandoned_session_ends, agents, reason),
-                timeout=self._FINALIZE_TIMEOUT_S,
+                timeout=timeout,
             )
             if emitted:
                 logger.info(
@@ -6635,8 +6634,8 @@ class GatewayRunner(
                 )
         except TimeoutError:
             logger.warning(
-                "Abandoned-turn on_session_end hooks exceeded %ss; proceeding.",
-                self._FINALIZE_TIMEOUT_S,
+                "Abandoned-turn on_session_end hooks exceeded %.1fs; proceeding.",
+                timeout,
             )
         except Exception as exc:
             logger.debug("Abandoned-turn on_session_end emit failed: %s", exc)

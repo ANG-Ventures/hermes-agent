@@ -16,6 +16,7 @@ import logging
 import os
 import signal
 import threading
+import time
 from typing import Any, Awaitable, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -24,6 +25,23 @@ logger = logging.getLogger(__name__)
 POST_TEARDOWN_EXIT_GRACE_S = 10.0
 # Bound on best-effort warning log + graceful cleanup before invoking os._exit directly (#165416).
 POST_TEARDOWN_CLEANUP_TIMEOUT_S = 2.0
+
+
+# ``time.monotonic()`` at which a supervisor-timed stop wants the process gone (its watchdog's deadline).
+_exit_deadline: Optional[float] = None
+
+
+def exit_no_later_than(deadline: float) -> None:
+    """Shorten the post-teardown grace so it ends by ``deadline``. A stop that finished at 48 s and then
+    waited 10 s for a tool-kill thread it had left behind ran into launchd's SIGKILL at 60 s (t_f5560468)."""
+    global _exit_deadline
+    _exit_deadline = deadline
+
+
+def _default_grace() -> float:
+    if _exit_deadline is None:
+        return POST_TEARDOWN_EXIT_GRACE_S
+    return min(POST_TEARDOWN_EXIT_GRACE_S, max(1.0, _exit_deadline - time.monotonic()))
 
 
 def _graceful_exit(code: int) -> None:
@@ -47,7 +65,7 @@ def arm_post_teardown_exit(code: int, *, grace_s: Optional[float] = None,
     loop, and the entry point exits on its own); set the returned event, or send SIGTERM/SIGINT while
     the loop still runs, to exit now."""
     now = threading.Event()
-    grace = POST_TEARDOWN_EXIT_GRACE_S if grace_s is None else grace_s
+    grace = _default_grace() if grace_s is None else grace_s
     cleanup_timeout = POST_TEARDOWN_CLEANUP_TIMEOUT_S if cleanup_timeout_s is None else cleanup_timeout_s
     fallback_exit = os._exit if force_exit is None else force_exit
     try:

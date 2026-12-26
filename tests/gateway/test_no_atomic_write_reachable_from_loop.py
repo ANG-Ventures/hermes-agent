@@ -126,7 +126,7 @@ REACHABLE_BASELINE = frozenset({
     "gateway/run_bootstrap.py _start_gateway_replace_existing_instance -> atomic_json_write",
     "gateway/run_adapters.py _install_reconnected_adapter -> os.fsync",
     "gateway/run_adapters_recovery.py _run_secondary_profile_reconnect -> os.fsync",
-    "gateway/run_shutdown.py _finalize_shutdown_agents -> atomic_json_write",
+    "gateway/run_shutdown_agent_cleanup.py _finalize_shutdown_agents -> atomic_json_write",
     "gateway/run_shutdown.py _stop_persist_exit_state -> atomic_json_write",
     "gateway/run_shutdown.py _stop_release_runtime_state -> atomic_json_write",
     # Parity slice 2 (v0.23.0): three rows above follow their coroutine into its new file. The rest are
