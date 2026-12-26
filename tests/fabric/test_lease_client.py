@@ -135,10 +135,10 @@ def renewals(coordinator, host):
     return [body for path, who, body in coordinator.calls if path == "/session/renew" and who == host]
 
 
-def cut_off_run(world, coordinator, rate=1.0):
+def cut_off_run(world, coordinator, rate=1.0, **options):
     """A holds s1; at 100 s it is cut off from everything. B asks every second, and the chat's holder answers each
     ask with how long ago the cut was. Returns (A's last renewal, when A stopped, when B was granted, A, B)."""
-    a, b = Computer("ace-ai", world, coordinator, rate), Computer("ace-media", world, coordinator)
+    a, b = Computer("ace-ai", world, coordinator, rate, **options), Computer("ace-media", world, coordinator)
     assert a.ask("s1")
     stopped = granted = None
     for second in range(1, 400):
@@ -352,7 +352,22 @@ def test_the_held_grants_are_readable_and_kept_in_a_file_for_the_sync_loop(world
     assert renewed["expires_at_ms"] > first["expires_at_ms"] and json.loads(held.read_text()) == {"s1": renewed}
     a.client.ended("s1")
     assert a.client.grant("s1") == renewed      # its last rows are pushed under it
-    assert a.client.release("s1") and json.loads(held.read_text()) == {}
+    assert held.stat().st_mode & 0o777 == 0o600
+    # Released: the file still names the grant, since a last row may be unpushed; held again, it is the new one.
+    assert a.client.release("s1") and a.client.grant("s1") is None and json.loads(held.read_text()) == {"s1": renewed}
+    again = a.ask("s1")
+    assert again and json.loads(held.read_text()) == {"s1": again}
+
+
+def test_the_grants_file_keeps_the_grant_of_a_session_that_moved_away_for_its_late_rows(world, coordinator, tmp_path):
+    held = tmp_path / "grants.json"
+    _last, _stopped, granted, a, _b = cut_off_run(world, coordinator, grants_file=held)
+    old = a.client.grant("s1")
+    world.cut.clear()
+    world.real = granted + 30.0
+    a.second()
+    assert a.stops[-1][:2] == ("s1", "moved") and a.client.grant("s1") is None
+    assert old["epoch"] == 1 and json.loads(held.read_text()) == {"s1": old}
 
 
 def test_a_session_whose_loop_has_ended_is_not_renewed(world, coordinator):

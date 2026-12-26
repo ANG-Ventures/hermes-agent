@@ -106,8 +106,10 @@ def test_the_live_summary_headings_name_the_new_computers_numbers(pair):
     numbers = move(a, b)
     b.start()
     assert old and any("error" in json.loads(lcm_expand({"node_id": node}, engine=b.engine)) for node in old)
-    *moved, kept = renumber_live_summaries([*live, quoted], numbers)
-    assert named(moved) == [numbers[node] for node in old] and kept == quoted
+    said = {"role": "user", "content": f"I saw [Recent Summary (d0, node {old[0]})] in the log\n"
+                                       f"[Recent Summary (d0, node {old[0]})]\nand nothing to expand"}
+    *moved, kept_said, kept = renumber_live_summaries([*live, said, quoted], numbers)
+    assert named(moved) == [numbers[node] for node in old] and (kept_said, kept) == (said, quoted)
     assert [{**row, "content": None} for row in moved] == [{**row, "content": None} for row in live]
     for node in named(moved):
         assert "error" not in json.loads(lcm_expand({"node_id": node}, engine=b.engine))

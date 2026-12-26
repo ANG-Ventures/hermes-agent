@@ -16,7 +16,9 @@ The rules (spec 4.3, and the model check of it on card t_32033cf3):
 * **Moved**: the coordinator answered that the session is held under a later epoch. It stops and is dropped.
 * **Release** is sent only for a session whose loop has ended (``ended``).
 * **The grants are readable**: ``grant`` gives a held session's grant as last renewed, and with ``grants_file`` every
-  change of them is written to that file, for the sync loop, which is another process (``fabric.sync.granted``).
+  change of them is written to that file, for the sync loop, which is another process (``fabric.sync.granted``). The
+  file keeps the last grant of a session that moved away or was released, until the session is held here again: the
+  rows this computer wrote and has not pushed yet go under it, and the receiver applies them or files them as a tail.
 
 ``on_stop(session_id, reason)`` is where the gateway ends the session's work: no new model call, no new tool call,
 running commands killed within ``ORPHAN_GRACE_S``.
@@ -43,6 +45,7 @@ RENEW_EVERY_S = 15.0
 STOP_AFTER_S = 45.0
 ORPHAN_GRACE_S = 10.0
 CONFIRM_WITHIN_S = 15.0
+LEFT_KEPT = 256             # sessions that left whose last grant the grants file still names
 RENEW_PATH, RELEASE_PATH, PROGRESS_PATH = "/session/renew", "/session/release", "/session/progress"
 
 #: ``post(path, body) -> the answer``; raises OSError (no answer, or not a 2xx) or ValueError (not JSON).
@@ -91,6 +94,7 @@ class LeaseClient:
         self.host, self._post, self._clock = host, post, clock or sleep_counting_clock()
         self._holder_word, self._on_stop, self._keys, self._grants_file = holder_word, on_stop, keys, grants_file
         self._held: dict[str, _Held] = {}
+        self._left: dict[str, dict] = {}    # the last grant of a session no longer held, newest last
         self._lock = threading.Lock()
         self._renewed_at = self._clock()
 
@@ -104,6 +108,7 @@ class LeaseClient:
             raise ValueError(f"the grant is for {grant['host']}, not {self.host}")
         with self._lock:
             self._held[grant["session_id"]] = _Held(dict(grant), sent_at, self._clock())
+            self._left.pop(grant["session_id"], None)
         self._publish()
 
     def grant(self, session_id: str) -> Optional[dict]:
@@ -114,12 +119,14 @@ class LeaseClient:
             return dict(held.grant) if held is not None else None
 
     def _publish(self) -> None:
-        """Write every held grant to ``grants_file``, whole, under a new name first."""
+        """Write every held grant, and the last grant of each session that left, to ``grants_file``: whole, under a
+        new name first, readable by this user only."""
         if self._grants_file is None:
             return
         with self._lock:
-            grants = {session_id: held.grant for session_id, held in self._held.items()}
+            grants = {**self._left, **{session_id: held.grant for session_id, held in self._held.items()}}
             fresh = self._grants_file.with_name(self._grants_file.name + ".new")
+            fresh.touch(mode=0o600)
             fresh.write_text(json.dumps(grants), encoding="utf-8")
             os.replace(fresh, self._grants_file)
 
@@ -169,8 +176,15 @@ class LeaseClient:
         if released:
             with self._lock:
                 self._held.pop(session_id, None)
+                self._leave(session_id, grant)
             self._publish()
         return released
+
+    def _leave(self, session_id: str, grant: dict) -> None:
+        """Under the lock: keep *grant* for the rows of *session_id* that are still to be pushed."""
+        self._left[session_id] = grant
+        while len(self._left) > LEFT_KEPT:
+            del self._left[next(iter(self._left))]
 
     def _check(self, session_id: str, stop: str = "") -> bool:
         word = self._holder_word(session_id)
@@ -231,16 +245,16 @@ class LeaseClient:
                 held.frozen = False
                 if item["result"] == "moved":
                     moved.append(item["session_id"])
-                    del self._held[item["session_id"]]
+                    self._leave(item["session_id"], self._held.pop(item["session_id"]).grant)
                 elif item["result"] == "renewed" and self._is_mine(item["grant"], held.grant):
                     held.grant, held.acked_at = item["grant"], sent
                     if held.stopped == "lease":
                         held.stopped = ""
                 else:
                     logger.warning("lease renewal refused for one session: %s", item.get("reason", "not its grant"))
-        self._publish()
         for session_id in moved:
             self._on_stop(session_id, "moved")
+        self._publish()
         if progress:
             try:
                 self._post(PROGRESS_PATH, {"host": self.host, "progress_ms": progress})

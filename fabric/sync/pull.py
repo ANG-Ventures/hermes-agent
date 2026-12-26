@@ -43,13 +43,13 @@ def _note(home: Path, session_id: str, position: Mapping[str, Any]) -> None:
 
 def pull_session(home: Path, copy: Mapping[str, Any], *, profile_name: str) -> Mapping[str, Any]:
     """Import *copy* (the receiver's answer to ``session``, ``CentralReads.pull``'s value) into *home*; the position
-    it was read at. What an earlier stay of the session left in *home* goes first: the copy is the conversation. A
-    copy with a summary tree needs *home*'s ``lcm.db`` to exist (the engine makes it when it is first opened)."""
+    it was read at. The rows and usage an earlier stay of the session left in *home* are replaced: the copy is the
+    conversation. The session row itself stays, with what hangs on it here (child sessions, bindings). A copy with a
+    summary tree needs *home*'s ``lcm.db`` to exist (the engine makes it when it is first opened)."""
     session_id, position, tree = copy["session"]["id"], copy["position"], copy.get("lcm")
     admin = open_profile_repair(profile_scope(home=home), read_only=False)
     if isinstance(admin, AdminUnsupported):
         raise ValueError(f"{home}: the {admin.backend_kind} store takes no moved session")
-    admin.delete_moved_session(session_id)
     messages = [wire.row_from_wire(row) for row in copy["messages"]]
     if tree is not None:
         from plugins.context_engine.lcm.session_move import import_session_tree, renumber_live_summaries
@@ -59,5 +59,5 @@ def pull_session(home: Path, copy: Mapping[str, Any], *, profile_name: str) -> M
     payload = {name: value for name, value in copy.items() if name not in ("position", "lcm")}
     payload.update(session=wire.row_from_wire(copy["session"]), messages=messages,
                    usage=[wire.row_from_wire(row) for row in copy.get("usage") or ()])
-    admin.import_moved_session(payload, profile_name=profile_name)
+    admin.import_moved_session(payload, profile_name=profile_name, replace=True)
     return position

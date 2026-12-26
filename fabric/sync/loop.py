@@ -76,7 +76,8 @@ def single_writer(host: str, key_id: str, key: bytes, now_ms: Callable[[], int] 
 
 def granted(path: Path, otherwise: Leases = lambda _session_id: None) -> Leases:
     """Leases from the file the lease client keeps (``LeaseClient``'s ``grants_file``), read at each push: the
-    coordinator's grant of a session this computer holds, and *otherwise*'s answer for any other session."""
+    coordinator's grant of a session this computer holds, or held last (its late rows go under that one, and the
+    receiver files them if another computer holds it now), and *otherwise*'s answer for any other session."""
     def lease(session_id: str) -> Optional[Mapping[str, Any]]:
         try:
             held = json.loads(path.read_text(encoding="utf-8")).get(session_id)

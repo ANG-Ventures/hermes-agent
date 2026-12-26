@@ -544,8 +544,11 @@ def test_a_pulled_session_goes_on_under_the_new_epoch_and_comes_back_whole(rig):
 
         seed_messages(rig.host.store, SID, said("user", "the old computer wrote this after the move"))
         rig.loop._leases, rig.source.pulled = _granted("ci-box", 3), lambda sid: pulled(rig.host.home, sid)
+        seed_session(rig.host.store, "a-child", "cli", parent_session_id=SID)
         pull_session(rig.host.home, _pulled_copy(rig), profile_name="default")
         assert [row["content"] for row in rig.host.rows()] == [row["content"] for row in there.rows()]
+        with closing(sqlite3.connect(f"file:{rig.host.db}?mode=ro", uri=True)) as conn:     # the row was not deleted
+            assert conn.execute("SELECT parent_session_id FROM sessions WHERE id = 'a-child'").fetchone() == (SID,)
         seed_messages(rig.host.store, SID, said("user", "back on the first computer"))
         rig.run(20)
         held = rig.central.position(SID)
