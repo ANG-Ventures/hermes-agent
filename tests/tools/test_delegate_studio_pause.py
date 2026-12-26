@@ -58,7 +58,8 @@ def test_child_waits_past_a_full_pool_then_takes_its_lease(paused, monkeypatch, 
     assert not list(paused.parent.glob(f"{sap.WAITING_DIR_NAME}/*.json"))
 
 
-def test_a_recording_holds_a_child_the_pool_would_take(paused, pool):
+def test_a_recording_holds_a_child_the_pool_would_take(paused, pool, monkeypatch):
+    monkeypatch.setattr(dpp, "_pager", lambda *a: None)     # a placed child reports "placed again"
     paused.write_text(json.dumps({"reason": "filming", "by": "ace", "at": 0, "until": None, "mode": "recording"}))
     said = []
     t, out = _start("pool", on_wait=lambda text, _r: (said.append(text), len(said) == 3 and paused.unlink()))

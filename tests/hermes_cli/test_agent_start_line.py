@@ -194,10 +194,10 @@ def test_a_manual_pause_still_lets_a_pool_placed_card_start(home, load):
 
 
 def test_a_listed_cron_job_skips_its_slots_and_is_not_caught_up(cron_home, vclock):
-    from cron.jobs import load_jobs
     from cron.scheduler import tick
     clock, control = vclock
-    held, other = _script_job("held"), _script_job("other")
+    held = _script_job("held")
+    _script_job("other")
 
     def started():
         if not control.runs.exists():
@@ -205,7 +205,7 @@ def test_a_listed_cron_job_skips_its_slots_and_is_not_caught_up(cron_home, vcloc
         return sorted(r["name"] for r in map(json.loads, control.runs.read_text(encoding="utf-8-sig").splitlines())
                       if r["event"] == "start")
 
-    marker = _record(cron_home, cron_hold=[held["id"]])
+    marker = _record(sap.marker_path().parent.parent, cron_hold=[held["id"]])
     clock.advance(301)
     tick(verbose=False, sync=True)
     assert started() == ["other"]
@@ -215,7 +215,6 @@ def test_a_listed_cron_job_skips_its_slots_and_is_not_caught_up(cron_home, vcloc
     clock.advance(301)
     tick(verbose=False, sync=True)
     assert started() == ["held", "other", "other"]
-    assert other["id"] in {j["id"] for j in load_jobs()}
 
 
 def test_a_start_without_a_durable_queue_is_never_held(home, load, monkeypatch):

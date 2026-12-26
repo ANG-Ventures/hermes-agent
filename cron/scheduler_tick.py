@@ -252,6 +252,8 @@ def _tick_admitted(
         _scan = _due_scan_kwargs(scan_lane, named_rows_only)
         if scan_lane != "script" and studio_agent_pause.start_wait() is not None:
             _scan.update(hold_recurring_agents=True, hold_exempt=studio_agent_pause.exempt_cron_jobs())
+        if _skip := studio_agent_pause.held_cron_jobs():
+            _scan["skip_slots"] = _skip
         due_jobs = _sched.get_due_jobs(**_scan)
         report(TickOutcome.ADMITTED)
         # LOUD missed one-shot notices (fork #1087): a one-shot past its grace window is reported
@@ -295,10 +297,6 @@ def _tick_admitted(
         # (at-most-once). Re-advancing running jobs keeps the grace window alive; mark_job_run
         # overwrites it on completion. Composes with the claim-time advance in claim_job_for_fire.
         due_jobs = _advance_or_drop_recurring(_sched, due_jobs)
-        # Recording mode (t_f906ef9e): a job on its list skips this slot. After the advance, so nothing is caught up later.
-        _held = studio_agent_pause.held_cron_jobs()
-        if _held:
-            due_jobs = [j for j in due_jobs if not (is_recurring(j) and j["id"] in _held)]
         if not due_jobs:
             if agent_chores:
                 _sched._sweep_mcp_orphans()
