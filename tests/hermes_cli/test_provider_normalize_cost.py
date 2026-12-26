@@ -30,15 +30,16 @@ def counted_profiles(monkeypatch):
 
 def test_builtin_names_skip_the_profile_scan(counted_profiles):
     from hermes_cli.auth import BUILTIN_PROVIDER_IDS
+    from hermes_cli.provider_ids import catalog_id
     from hermes_cli.providers import ALIASES, normalize_provider
 
     sample_ids = sorted(BUILTIN_PROVIDER_IDS - set(ALIASES))[:3]
     assert sample_ids
     for provider_id in sample_ids:
-        assert normalize_provider(provider_id) == provider_id
-        assert normalize_provider(provider_id.upper()) == provider_id
+        assert normalize_provider(provider_id) == catalog_id(provider_id)
+        assert normalize_provider(provider_id.upper()) == catalog_id(provider_id)
     alias, canonical = next(iter(ALIASES.items()))
-    assert normalize_provider(alias) == canonical
+    assert normalize_provider(alias) == catalog_id(canonical)
     assert counted_profiles == []
 
 

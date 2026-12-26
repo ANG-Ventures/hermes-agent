@@ -152,7 +152,7 @@ That same id should appear in:
 
 - `PROVIDER_REGISTRY` in `hermes_cli/auth.py`
 - `_PROVIDER_LABELS` in `hermes_cli/models_catalog_static.py` (re-exported by `hermes_cli/models.py`)
-- `_PROVIDER_ALIASES` in both `hermes_cli/auth.py` and `hermes_cli/models_catalog_static.py`
+- `PROVIDER_IDS` in `hermes_cli/provider_ids.py` (the `_PROVIDER_ALIASES` tables are views of it)
 - CLI `--provider` choices in `hermes_cli/main.py`
 - setup / model selection branches
 - auxiliary-model defaults
@@ -171,7 +171,7 @@ For API-key providers, add a `ProviderConfig` entry to `PROVIDER_REGISTRY` with:
 - `api_key_env_vars`
 - optional `base_url_env_var`
 
-Also add aliases to `_PROVIDER_ALIASES`.
+Add aliases to the provider's row in `PROVIDER_IDS` (`hermes_cli/provider_ids.py`). Set `catalog_id` there if models.dev uses another id.
 
 Use the existing providers as templates:
 
@@ -189,7 +189,7 @@ Questions to answer here:
 
 If the provider needs something more than "look up an API key", add a dedicated credential resolver instead of shoving logic into unrelated branches.
 
-## Step 3: Add model catalog and aliases in `hermes_cli/models.py`
+## Step 3: Add model catalog in `hermes_cli/models.py`
 
 Update the provider catalog so the provider works in menus and in `provider:model` syntax.
 
@@ -197,7 +197,6 @@ Typical edits:
 
 - `_PROVIDER_MODELS`
 - `_PROVIDER_LABELS`
-- `_PROVIDER_ALIASES`
 - provider display order inside `list_available_providers()`
 - `provider_model_ids()` if the provider supports a live `/models` fetch
 
@@ -448,7 +447,7 @@ Both flows need to know about the provider.
 If you are hunting for all the places a provider touches, search these symbols:
 
 - `PROVIDER_REGISTRY`
-- `_PROVIDER_ALIASES`
+- `PROVIDER_IDS`
 - `_PROVIDER_MODELS`
 - `resolve_runtime_provider`
 - `_model_flow_`
