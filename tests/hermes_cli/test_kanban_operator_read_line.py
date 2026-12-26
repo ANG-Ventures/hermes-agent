@@ -79,6 +79,15 @@ def test_operator_worker_create_with_one_line_is_accepted(operator, body):
     assert len(_ids()) == 1
 
 
+@pytest.mark.parametrize("body,warned", [(REQUIRED, 1), (NOT_NEEDED, 0)])
+def test_create_warns_once_that_the_line_holds_only_kept_paths(operator, capsys, body, warned):
+    """t_26322f3b: hermes-agent#1598 landed unread although its card carried the line."""
+    assert _create(body, "daedalus") == 0
+    lines = [ln for ln in capsys.readouterr().err.splitlines() if "kept-class" in ln]
+    assert len(lines) == warned
+    assert all("`hold` label" in ln for ln in lines)
+
+
 @pytest.mark.parametrize("body", [
     NEITHER,
     BOTH,
