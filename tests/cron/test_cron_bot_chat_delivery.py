@@ -118,6 +118,40 @@ def test_deliver_message_carries_cron_attribution(tmp_path, monkeypatch):
     assert "the payload" in captured["message"]
 
 
+@pytest.mark.parametrize("parked", [False, True])
+def test_the_follow_up_turn_carries_the_jobs_own_prompt(tmp_path, monkeypatch, parked):
+    """The turn is told to act on the output, so it gets the limits the job ran under (t_b44580f0), also when
+    the output was parked first and a later tick hands it over from the pending record."""
+    from cron.bot_chat_legacy import drain_legacy_pending
+    from bots import live_delivery as mailbox
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "state.db").write_text("")
+    admitted = []
+
+    def fake_deliver(home, owner, message, *, delivery_id, notification_category="result"):
+        admitted.append(message)
+        return {"status": "queued", "message": message, "delivery_id": delivery_id}
+
+    job = {"id": "j1", "name": "Inbox", "execution_id": "r1",
+           "prompt": "Draft replies to new mail. Never send an email. Key: ghp_" + "a" * 36}
+    monkeypatch.setattr(mailbox, "deliver_to_live_owner", fake_deliver)
+    if parked:
+        monkeypatch.setattr(mailbox, "find_canonical_live_owner", mock.Mock(side_effect=ValueError("not running")))
+        assert "queued" in (_deliver_to_bot_chat(job, "3 drafts ready", "") or "")
+        assert admitted == []
+    monkeypatch.setattr(mailbox, "find_canonical_live_owner", lambda home: {"session_id": "bot"})
+    if parked:
+        drain_legacy_pending()
+    else:
+        _deliver_to_bot_chat(job, "3 drafts ready", "")
+
+    [message] = admitted
+    assert "Never send an email." in message and "3 drafts ready" in message
+    assert message.index("Never send an email.") < message.index("3 drafts ready")
+    assert "a" * 36 not in message  # the prompt gets the same scrub as the output
+
+
 def test_failure_notice_reaches_the_owner_as_a_diagnostic(tmp_path, monkeypatch):
     """A delivered ``for_failure`` notice keeps ``notification_category="diagnostic"`` through
     the owner transport (R1/R2 minor: the category was accepted but dropped)."""

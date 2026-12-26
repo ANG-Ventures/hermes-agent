@@ -786,20 +786,18 @@ def _get_standalone_send_timeout() -> int:
 
 
 def bot_chat_message(job: dict, content: str) -> str:
-    """The inbound Bot Chat turn text for one cron output.
+    """The inbound Bot Chat turn text for one cron output, after the prompt of the job that made it.
 
-    Outward lane: this text becomes an inbound turn in another profile's Bot Chat through the
-    live owner's durable admission record, so it gets the same fail-closed scrub as the chat
-    message and the session mirror; the admitted record carries the scrubbed copy, never the raw
-    output.
+    The turn is told to act, so it needs the limits the job ran under. Outward lane (the live owner's
+    durable admission record): every part gets the chat message's fail-closed scrub, never the raw text.
     """
     content = _redact_cron_payload(content, "bot-chat payload")
     job_name = _redact_cron_payload(job.get("name", job.get("id", "?")), "job name")
-    return (
-        f'[Cronjob "{job_name}" output — '
-        f"scheduled job, not the user. Review it, act on anything that needs action, and "
-        f"summarize for the chat.]\n\n{content}"
-    )
+    prompt = _redact_cron_payload(str(job.get("prompt") or "").strip(), "job prompt")
+    rules = ("" if not prompt else " The job's own instructions come first, then its output. The job already ran: do "
+             f"not run it again, but every limit in its instructions applies to you too.]\n\n## Job instructions\n{prompt}\n\n## Job output")
+    return (f'[Cronjob "{job_name}" output — scheduled job, not the user. Review it, act on anything that needs '
+            f'action, and summarize for the chat.{rules or "]"}\n\n{content}')
 
 
 def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
