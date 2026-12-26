@@ -1060,6 +1060,7 @@ def _footprint_argv(run, fp: Mapping, scope: str, script: str, kw: Mapping) -> L
     login (a finished worker closes its masters; the scopes are read by name, so any session can read them)."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_worker_pool as kwp
+    from hermes_cli.kanban_tick_steps import tick_memo
     from terminal_backends.ssh import control_socket_path, control_sockets
     user, _, ssh_host = str(fp["target"]).partition("@")
     for sock in control_sockets(control_socket_path(user, ssh_host, int(fp["port"]), scope)):
@@ -1068,7 +1069,9 @@ def _footprint_argv(run, fp: Mapping, scope: str, script: str, kw: Mapping) -> L
             base += ["-p", str(int(fp["port"]))]
         if sock.exists() and run(base + ["-O", "check", fp["target"]], **kw).returncode == 0:
             return base + [fp["target"], script]
-    pool = kwp.read_pool(kb.kanban_home() / "fleet", kanban_cfg=kb._board_home_kanban_cfg())
+    fleet = kb.kanban_home() / "fleet"  # one read per tick: a tick measures every run that ended since the last
+    pool = tick_memo(("footprint_pool", str(fleet)),
+                     lambda: kwp.read_pool(fleet, kanban_cfg=kb._board_home_kanban_cfg()))
     host = next((h for h in pool.pool_hosts if h.name == fp["host"] and h.target == fp["target"]), None)
     if host is None:
         raise RuntimeError(f"no live ssh master for run {fp['run_id']} and {fp['target']} is not a pool login")

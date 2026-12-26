@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Optional
 
 from gateway.kanban_wake_live_parent import ParentStillBusy, _live_agent
+from utils.jsonl import read_keyed_jsonl
 
 logger = logging.getLogger(__name__)
 
@@ -170,18 +171,10 @@ class BoomerangWakeState:
 
     def _read_archive(self) -> dict:
         """key -> archived record; later lines win, a torn line (crash mid-append) is skipped."""
-        self._archived = {}
-        try:
-            text = self.archive_path.read_text(encoding="utf-8-sig")
+        try:  # a wake tick reads the state a dozen times; the archive changes only when a claim ends
+            self._archived = read_keyed_jsonl(self.archive_path, "key")
         except (OSError, ValueError):
-            return {}
-        for line in text.splitlines():
-            try:
-                rec = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(rec, dict) and isinstance(rec.get("key"), str):
-                self._archived[rec["key"]] = rec
+            self._archived = {}
         return {k: dict(v) for k, v in self._archived.items()}
 
     def _partition(self, data: dict) -> tuple:
