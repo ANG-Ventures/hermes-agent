@@ -584,8 +584,9 @@ def test_why_the_flush_stopped_is_still_said_after_a_removal(board, monkeypatch)
     clock, fake, (ia, ib) = Clock.install(monkeypatch), board.fake, board.issues
     fake.quota = []
     fake.person_blocks(ia, ib, who=OTHER)
-    fake.lose = {"IssueRelationDelete"}
-    _sync(3)                    # answered, and its removal is due again
+    with monkeypatch.context() as m:
+        m.setattr(rel, "delete_relation", lambda *_: False)
+        _sync(3)                # answered, and its removal is still due
     with contextlib.closing(kb.connect()) as conn:   # not through the verb, which would send it
         kb.add_comment(conn, board.cards[1], "lane-a", "synthetic")
     real = lo.flush_cards
@@ -596,7 +597,7 @@ def test_why_the_flush_stopped_is_still_said_after_a_removal(board, monkeypatch)
         clock.sleep(600)        # enough is left again when the removal asks
         return out
     monkeypatch.setattr(lo, "flush_cards", paused)
-    assert "quota paused until " in _sync() and board.sql("SELECT * FROM linear_in_relations") == []
+    assert "quota paused until " in _sync() and fake.relations == {}
 
 
 def _unreadable(monkeypatch, fake, iid: str) -> None:
@@ -685,7 +686,7 @@ def test_the_sync_lock_is_released_between_batches_and_removals(board, monkeypat
 
 def test_a_board_unenrolled_between_two_batches_ends_the_run(board, monkeypatch):
     fake, (ia, ib) = board.fake, board.issues
-    c, ic = _third_card(board)
+    _, ic = _third_card(board)
     _sync()
     monkeypatch.setattr(rel, "RELATIONS_BATCH", 1)
     fake.person_blocks(ia, ic)
