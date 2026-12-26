@@ -289,6 +289,7 @@ def _make_recorder_class(captured=None, record_on_run=()):
                 captured["init_kwargs"] = dict(kwargs)
             self._cached_system_prompt = None
             self._cached_system_prompt_static = None
+            self._fork_cut_row = None
             self._memory_write_origin = None
             self._memory_write_context = None
             self._memory_store = None
