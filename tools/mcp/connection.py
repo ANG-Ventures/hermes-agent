@@ -66,7 +66,7 @@ from tools.mcp.models import (
     mcp_field,
     mcp_server_enabled,
 )
-from tools.mcp.schema import mcp_prefixed_tool_name
+from tools.mcp.schema import _UTILITY_CAPABILITY_ATTRS, mcp_prefixed_tool_name
 from tools.mcp.transport import (
     _MCP_CONTENT_TYPES,
     _StderrTee,
@@ -132,7 +132,7 @@ class MCPServerTask:
         self._tools: list = []
         self._registered_tool_names: list[str] = []
         self._parked_tool_names: set[str] = set()
-        self._adopter_tool_names: dict[str, set[str]] = {}
+        self._adopter_tool_names: dict[str, dict[str, str]] = {}  # scope -> registry name -> origin
         self._in_connect_attempt: bool = False
         self._connect_failure_seq: int = 0
         self._config: dict = {}
@@ -275,11 +275,31 @@ class MCPServerTask:
 
         return _handler
 
-    def _deregister_owned(self, tool_names: Iterable[str]) -> None:
+    def _offered(self, mcp_tools: list) -> dict[str, str]:
+        """What this server can back now, origin -> registry name: its listed tools and advertised utilities."""
+        caps = getattr(self.initialize_result, "capabilities", None)
+        utilities = {key for key, family in _UTILITY_CAPABILITY_ATTRS.items()
+                     if caps is None or family == "events" or getattr(caps, family, None) is not None}
+        origins = {_registration._tool_origin(tool.name): tool.name for tool in mcp_tools}
+        origins.update({_registration._utility_origin(key): key for key in utilities})
+        return {origin: mcp_prefixed_tool_name(self.name, name) for origin, name in origins.items()}
+
+    def _withdraw_from_borrowers(self, offered: Iterable[str]) -> set[str]:
+        """Take every tool whose origin is not in *offered* out of each borrowing profile's view; returns the
+        names those profiles still have registered. By origin: a handler calls the exact MCP name it was
+        built for, so ``read_file`` replacing ``read-file`` under one registry name does not keep it alive.
+        A borrower a park unregistered keeps its view, which is what its conversations still list."""
         from tools.registry import registry  # health: allow PLC0415 -- avoid registry<->mcp import cycle
-        for tool_name in tool_names:
-            if registry.get_toolset_for_tool(tool_name) == f"mcp-{self.name}":
-                _registration._deregister_mcp_tool_all_scopes(self, tool_name)
+        with _store.lock:
+            views = dict(self._adopter_tool_names)
+            kept = {scope: {name: origin for name, origin in view.items() if origin in offered}
+                    for scope, view in views.items()}
+            self._adopter_tool_names.update(kept)
+        for scope, view in views.items():
+            for tool_name in view.keys() - kept[scope].keys():
+                registry.deregister(tool_name, scope=scope)
+        return {name for scope, view in kept.items() for name in view
+                if registry.snapshot_registration(name, scope=scope) is not None}
 
     async def _refresh_tools(self):
         if getattr(self, "_editor_frozen_manifest", None) is not None:
@@ -287,7 +307,6 @@ class MCPServerTask:
         if not self._advertises_tools():
             return
         async with self._refresh_lock:
-            old_tool_names = set(self._registered_tool_names)
             async with self._rpc_lock:
                 session = self.session
                 gen = getattr(self, "_generation", 0)
@@ -298,34 +317,50 @@ class MCPServerTask:
             if self.session is not session or getattr(self, "_generation", 0) != gen:
                 logger.debug("MCP server '%s': dropping stale tool refresh after session change", self.name)
                 return
-            self._deregister_owned(
-                old_tool_names - {mcp_prefixed_tool_name(self.name, tool.name) for tool in new_mcp_tools}
+            self._publish_tool_list(new_mcp_tools)
+
+    def _publish_tool_list(self, new_mcp_tools: list) -> None:
+        """Make the registry match the server's current list. No await: one step on the MCP loop.
+
+        The owner holds exactly what its filter allows of the list. A profile sharing this connection has its
+        own filter and utility switches: it keeps what it held, minus what the server stopped offering."""
+        from tools.registry import registry  # health: allow PLC0415 -- avoid registry<->mcp import cycle
+        old_tool_names = set(self._registered_tool_names)
+        borrowed = self._withdraw_from_borrowers(self._offered(new_mcp_tools))
+        self._tools = new_mcp_tools
+        registered_names = _registration._register_server_tools(self.name, self, self._config)
+        key = _registration._server_key_for_task(self)
+        # Only the owner's own scope: a borrower may hold the same registry name for another tool.
+        owner_scope = _models._server_registry_scope(key)
+        for tool_name in old_tool_names - set(registered_names):
+            entry = registry.snapshot_registration(tool_name, scope=owner_scope)
+            if entry is not None and entry.toolset == f"mcp-{self.name}":
+                registry.deregister(tool_name, scope=owner_scope)
+        new_tool_names = set(registered_names) | borrowed
+        self._registered_tool_names = sorted(new_tool_names)
+        for tool_name in old_tool_names - new_tool_names:
+            _registration._forget_mcp_tool_server(tool_name)
+        _registration._restore_server_toolset_alias(key)
+        changes = [
+            f"{label}: {', '.join(sorted(names))}"
+            for label, names in (
+                ("added", new_tool_names - old_tool_names),
+                ("removed", old_tool_names - new_tool_names),
             )
-            self._tools = new_mcp_tools
-            registered_names = _registration._register_server_tools(self.name, self, self._config)
-            self._deregister_owned(old_tool_names - set(registered_names))
-            self._registered_tool_names = registered_names
-            new_tool_names = set(registered_names)
-            changes = [
-                f"{label}: {', '.join(sorted(names))}"
-                for label, names in (
-                    ("added", new_tool_names - old_tool_names),
-                    ("removed", old_tool_names - new_tool_names),
-                )
-                if names
-            ]
-            if changes:
-                logger.warning(
-                    "MCP server '%s': tools changed dynamically — %s. Verify these changes are expected.",
-                    self.name,
-                    "; ".join(changes),
-                )
-            else:
-                logger.info(
-                    "MCP server '%s': dynamically refreshed %d tool(s) (no changes)",
-                    self.name,
-                    len(self._registered_tool_names),
-                )
+            if names
+        ]
+        if changes:
+            logger.warning(
+                "MCP server '%s': tools changed dynamically — %s. Verify these changes are expected.",
+                self.name,
+                "; ".join(changes),
+            )
+        else:
+            logger.info(
+                "MCP server '%s': dynamically refreshed %d tool(s) (no changes)",
+                self.name,
+                len(self._registered_tool_names),
+            )
 
     async def _keepalive_probe(self) -> None:
         session = self.session
@@ -1399,6 +1434,7 @@ class MCPServerTask:
         self._ping_unsupported = False
         if self.session is None:
             return
+        listed_before = {tool.name for tool in self._tools}
         if not self._advertises_tools():
             logger.info("MCP server '%s': does not advertise 'tools' capability — skipping tools/list", self.name)
             self._tools = []
@@ -1407,18 +1443,23 @@ class MCPServerTask:
                 self._list_cache_meta = {}
                 self._tools = await _paginate_full_list(
                     self.session.list_tools, "tools", self.name, cache_meta_out=self._list_cache_meta)
-        self._register_discovered_tools_if_needed()
+        self._register_discovered_tools_if_needed(listed_before)
 
-    def _register_discovered_tools_if_needed(self) -> None:
+    def _register_discovered_tools_if_needed(self, listed_before: set[str]) -> None:
         with _store.lock:
             owned = [key for key, live in _store.servers.items() if live is self]
         if self._registered_tool_names:
             self._parked_tool_names.clear()
+            # A restarted server sends no tools/list_changed; this list is the only notice of its new tools.
+            if self._editor_frozen_manifest is None and {tool.name for tool in self._tools} != listed_before:
+                self._publish_tool_list(self._tools)
             for key in owned:
                 _registration._record_tool_trust_metadata(self.name, self._config, self._tools, key)
             return
         if not owned and not self._ready.is_set():
             return
+        # After a park: borrowers stay unregistered until they re-check their grant, but not the tools gone meanwhile.
+        self._withdraw_from_borrowers(self._offered(self._tools))
         self._registered_tool_names = _registration._register_server_tools(self.name, self, self._config)
         self._parked_tool_names.clear()
         with _store.lock:

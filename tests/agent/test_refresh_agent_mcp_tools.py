@@ -295,7 +295,7 @@ def _registered(monkeypatch, names):
     """Make the registry report exactly *names* as still registered."""
     from tools import registry as registry_mod
 
-    entries = [types.SimpleNamespace(name=n) for n in names]
+    entries = [types.SimpleNamespace(name=n, origin="") for n in names]
     monkeypatch.setattr(
         registry_mod.registry, "get_all_entries", lambda: entries, raising=False
     )
@@ -460,7 +460,7 @@ def test_eviction_rebuild_restores_the_sessions_saved_tool_order(monkeypatch):
     from tools import registry as registry_mod
 
     saved = ["read_file", "browser_exec", "terminal"]
-    entries = {n: types.SimpleNamespace(name=n, schema=_tool(n)["function"]) for n in saved}
+    entries = {n: types.SimpleNamespace(name=n, schema=_tool(n)["function"], origin="") for n in saved}
     monkeypatch.setattr(registry_mod.registry, "get_all_entries", lambda: list(entries.values()), raising=False)
     monkeypatch.setattr(registry_mod.registry, "get_entry", lambda name, **kw: entries.get(name), raising=False)
 
@@ -495,7 +495,7 @@ def test_resume_on_another_surface_restores_the_pinned_tool_bytes(monkeypatch, t
                   _described("tool_search", "Search 6 additional tools.")]
     static = {"skill_manage": _described("skill_manage", "lands in the profile's skills dir")["function"]}
     monkeypatch.setattr(registry_mod.registry, "get_all_entries",
-                        lambda: [types.SimpleNamespace(name=n) for n in ("read_file", "delegate_task", "skill_manage")],
+                        lambda: [types.SimpleNamespace(name=n, origin="") for n in ("read_file", "delegate_task", "skill_manage")],
                         raising=False)
     monkeypatch.setattr(registry_mod.registry, "get_entry",
                         lambda name, **kw: types.SimpleNamespace(name=name, schema=static[name]), raising=False)
@@ -639,7 +639,7 @@ def test_authorized_message_agent_survives_every_snapshot_rebuild(
 
     agent = _bot_mode_agent(managed_bot_home)
     _serve(monkeypatch, [_tool("read_file")])
-    entry = types.SimpleNamespace(name="read_file", schema=_tool("read_file")["function"])
+    entry = types.SimpleNamespace(name="read_file", schema=_tool("read_file")["function"], origin="")
     monkeypatch.setattr(registry_mod.registry, "get_all_entries", lambda: [entry], raising=False)
     monkeypatch.setattr(
         registry_mod.registry,

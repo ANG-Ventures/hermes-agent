@@ -193,6 +193,8 @@ class ToolEntry:
     # inspects stray keys to give a better error (execute_code's `command`).
     refuse_undeclared_args: bool = False
     validate_args: Callable[[dict], None] | None = None
+    # What the handler calls when the name does not say it: two MCP tools can normalize onto one name.
+    origin: str = ""
 
 
 def _undeclared_args(entry: ToolEntry, args: Any) -> tuple[list[str], list[str]]:
@@ -914,7 +916,7 @@ class ToolRegistry:
         compat_args: Iterable[str] = (), self_checked_args: Iterable[str] = (),
         deadline_floor: Callable | None = None, default_platforms: Iterable[str] = (),
         search_hint: str = "", strict_args: bool = False, refuse_undeclared_args: bool = False,
-        validate_args: Callable[[dict], None] | None = None):
+        validate_args: Callable[[dict], None] | None = None, origin: str = ""):
         """Register a tool (called at import time by each tool file). ``override=True`` is an
         explicit opt-in for plugins replacing a built-in implementation (e.g. a headed-Chrome
         browser backend); without it, cross-toolset shadowing is rejected."""
@@ -982,7 +984,7 @@ class ToolRegistry:
                 dynamic_schema_overrides=dynamic_schema_overrides, compat_args=frozenset(compat_args),
                 self_checked_args=frozenset(self_checked_args),
                 search_hint=search_hint, deadline_floor=deadline_floor, strict_args=strict_args,
-                refuse_undeclared_args=refuse_undeclared_args, validate_args=validate_args,
+                refuse_undeclared_args=refuse_undeclared_args, validate_args=validate_args, origin=origin,
                 default_platforms=frozenset(map(str, default_platforms)))
             self._generation += 1
 

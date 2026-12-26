@@ -11,7 +11,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Set, Tuple
 
 from agent import secret_scope
 from agent.i18n import t
@@ -1149,6 +1149,36 @@ def has_registered_mcp_tools() -> bool:
     refresh hook stays idle for zero-tool servers."""
     with _store.lock:
         return bool(_store.tool_server_names)
+
+
+def returning_mcp_tools(held: Mapping[str, str]) -> set[str]:
+    """Which of *held* (tool name -> origin, "" when unknown) the current profile gets back although a park
+    unregistered them. The owner's return with the server. A borrower's return at its next call, also after the
+    server is back, unless the server meanwhile dropped that exact tool."""
+    scope = _models._mcp_registry_scope()
+    profile = _models._effective_caller_scope()
+    returning: set[str] = set()
+    with _store.lock:
+        for key, server in _store.servers.items():
+            if not _models._server_visible_in_scope(key, scope):
+                continue
+            view = server._adopter_tool_names.get(scope, server._adopter_tool_names.get(profile))
+            if view is None:
+                returning |= server._parked_tool_names & held.keys()
+            else:
+                returning |= {name for name, origin in held.items() if name in view and origin in ("", view[name])}
+    return returning
+
+
+def holds_withdrawn_mcp_tools(held: Mapping[str, str]) -> bool:
+    """True if a snapshot still lists an MCP tool that is neither registered nor coming back after a park:
+    its server dropped it or left the config."""
+    held = {name: origin for name, origin in held.items() if name.startswith(MCP_TOOL_NAME_PREFIX)}
+    if not held:
+        return False
+    with _store.lock:
+        registered = set(_store.tool_server_names)
+    return bool(held.keys() - registered - returning_mcp_tools(held))
 
 
 def get_registered_mcp_server_names() -> set:
