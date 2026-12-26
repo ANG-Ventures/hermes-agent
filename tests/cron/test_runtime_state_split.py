@@ -20,6 +20,7 @@ def temp_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("HERMES_CRON_RUNTIME_STATE", raising=False)
     monkeypatch.delenv("HERMES_CRON_MIRROR_INTERVAL_S", raising=False)
+    monkeypatch.delenv("HERMES_CRON_OVERRIDES", raising=False)
     # These tests pin the MERGED jobs.json mirror contract, i.e. the switch-off arm of
     # HERMES_CRON_DEFINITIONS_ONLY (t_3c8fa4d6); test_cron_definitions_only.py covers on.
     monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "0")
@@ -1966,7 +1967,7 @@ def _destructive_call_sites():
 
     import cron
 
-    destructive = {"drop_database", "_discard_pending", "_retire_runtime_rows"}
+    destructive = {"drop_database", "_discard_pending", "_retire_runtime_rows", "fold_records"}
     out = []
     for path in sorted(pathlib.Path(cron.__file__).parent.glob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -2009,7 +2010,7 @@ def test_every_destructive_runtime_call_sits_under_destructive_ok():
     store."""
     sites = _destructive_call_sites()
     names = {name for _, _, name, _ in sites}
-    assert names == {"drop_database", "_discard_pending", "_retire_runtime_rows"}, sites
+    assert names == {"drop_database", "_discard_pending", "_retire_runtime_rows", "fold_records"}, sites
     unguarded = [s for s in sites if not s[3]
                  and (s[0], s[1]) != ("runtime_state.py", "fold_staged_copy")]
     assert unguarded == [], unguarded
@@ -3055,3 +3056,442 @@ def test_row_write_does_not_checkpoint_the_wal_on_close(temp_home):
         assert other.execute("SELECT count(*) FROM job_runtime").fetchone()[0] == 3
     rs.drop_database(cron)
     assert not any(p.name.startswith(rs.DB_NAME) for p in cron.iterdir())
+
+
+# --- override, local-job and retirement records (t_a2471a11, HERMES_CRON_OVERRIDES) ------------
+
+J = "jjjjjjjjjjjj"
+K = "kkkkkkkkkkkk"
+# hermes-home scripts/lib/cron_runtime_fields.py LIVE_GROUPS / LIVE_REASONS at HOME_LIVE_REF.
+HOME_LIVE_REF = "987e3b66a3f2"
+HOME_LIVE_GROUPS = (("model", "provider", "base_url"), ("fallback", "allow_cross_provider_fallback"),
+                    ("enabled", "state", "paused_at", "paused_reason"), ("deliver",))
+HOME_LIVE_REASONS = ("model_repin_reason", "allow_flagship_reason", "disabled_reason")
+
+
+def _definition(jid, **over):
+    return {"id": jid, "name": f"name-{jid[0]}", "prompt": "do it", "skills": [], "skill": None,
+            "model": "model-a", "provider": "prov-a", "base_url": None, "script": None, "no_agent": False,
+            "schedule": {"kind": "interval", "minutes": 5, "display": "every 5m"},
+            "schedule_display": "every 5m", "repeat": {"times": None}, "enabled": True,
+            "state": "scheduled", "paused_at": None, "paused_reason": None,
+            "created_at": "2026-10-01T00:00:00-07:00", "deliver": "local", "origin": None, **over}
+
+
+@pytest.fixture
+def records_home(temp_home, monkeypatch):
+    """Two reviewed definitions; ``mode(x)`` is a restart of the scheduler in that mode."""
+    from cron import jobs as cj
+
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
+    monkeypatch.setattr(cj, "_require_known_job_route", lambda *a, **k: None)
+    monkeypatch.setattr(cj, "_resolve_stored_model_pair", lambda m, p: (m, p))
+    monkeypatch.setattr(cj, "_slot_for_current_id", lambda m, p: m)
+    _write_definitions(temp_home, [_definition(J), _definition(K)])
+
+    def mode(value):
+        monkeypatch.setenv("HERMES_CRON_OVERRIDES", value)
+        cj._defs_cache.clear()
+        return cj
+
+    return temp_home, mode
+
+
+def _write_definitions(home, jobs):
+    _jobs_file(home).write_text(json.dumps({"jobs": jobs}, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _file_jobs(home):
+    return {j["id"]: j for j in json.loads(_jobs_file(home).read_text(encoding="utf-8"))["jobs"]}
+
+
+def _retired_json(home, *entries):
+    (home / "cron" / "retired.json").write_text(json.dumps([
+        {"id": jid, "name": "n", "retired_at": at, "by": "ace", "reason": "done", "card": "t_x"}
+        for jid, at in entries]), encoding="utf-8")
+
+
+def _table(home, table):
+    con = sqlite3.connect(_db(home))
+    con.row_factory = sqlite3.Row
+    try:
+        return [dict(r) for r in con.execute(f"SELECT * FROM {table}")]
+    finally:
+        con.close()
+
+
+def _due_ids(cj, home):
+    """What the scheduler would fire, with every slot in the past."""
+    from cron import runtime_state as rs
+
+    past = (cj._hermes_now() - cj.timedelta(seconds=5)).isoformat()
+    for job in cj.load_jobs():
+        rs.write_rows(home / "cron", {job["id"]: {"next_run_at": past}})
+    return {j["id"] for j in cj.get_due_jobs()}
+
+
+def test_live_groups_match_hermes_home():
+    from cron import runtime_state as rs
+
+    assert tuple(rs.LIVE_GROUPS.values()) == HOME_LIVE_GROUPS
+    assert tuple(rs.LIVE_REASONS) == HOME_LIVE_REASONS
+    assert "runs_on" not in rs._LIVE_KEYS
+
+
+def test_pause_writes_override_and_leaves_definitions_unchanged(records_home):
+    home, mode = records_home
+    cj = mode("only")
+    cj.load_jobs()
+    before = _snapshot(_jobs_file(home))
+
+    cj.pause_job(J, reason="until X lands")
+    cj.update_job(K, {"model": "model-b", "provider": "prov-b", "model_repin_reason": "lane rollout"})
+    cj.update_job(K, {"deliver": "discord:1"})
+    cj.maybe_flush_runtime_mirror(force=True)
+
+    assert _snapshot(_jobs_file(home)) == before
+    by_id = {j["id"]: j for j in cj.load_jobs()}
+    assert (by_id[J]["enabled"], by_id[J]["paused_reason"]) == (False, "until X lands")
+    assert (by_id[K]["model"], by_id[K]["model_repin_reason"]) == ("model-b", "lane rollout")
+    assert by_id[K]["deliver"] == "discord:1"
+    rows = {(r["job_id"], r["group"]): r for r in _table(home, "job_override")}
+    assert set(rows) == {(J, "pause"), (K, "route"), (K, "deliver")}
+    assert rows[J, "pause"]["reason"] == "until X lands" and rows[J, "pause"]["actor"]
+    assert _due_ids(cj, home) == {K}
+
+
+@pytest.mark.parametrize("definitions_only", ["0", "1"])
+def test_both_back_to_0_leaves_every_change_in_jobs_json(records_home, monkeypatch, definitions_only):
+    home, mode = records_home
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    cj = mode("both")
+    cj.pause_job(J, reason="r")
+    cj.update_job(K, {"model": "model-b", "provider": "prov-b"})
+    assert _file_jobs(home)[J]["enabled"] is False and _file_jobs(home)[K]["model"] == "model-b"
+    # an old file lands on top (a git level): the records still know
+    _write_definitions(home, [_definition(J), _definition(K)])
+
+    cj = mode("0")
+    cj.load_jobs()
+    assert _file_jobs(home)[J]["paused_reason"] == "r" and _file_jobs(home)[K]["model"] == "model-b"
+    assert _table(home, "job_override") == []
+    # and mode 0 is the plain store again: the fold does not run twice
+    cj.resume_job(J)
+    cj.load_jobs()
+    assert _file_jobs(home)[J]["enabled"] is True
+
+
+def test_only_to_both_and_only_to_0_write_the_records_into_the_file(records_home):
+    home, mode = records_home
+    cj = mode("only")
+    cj.pause_job(J, reason="r")
+    cj.update_job(K, {"model": "model-b", "provider": "prov-b"})
+    local = cj.create_job(prompt="x", schedule="every 5m", name="made live", provider="prov-a", model="model-a")
+    assert local["id"] not in _file_jobs(home) and _file_jobs(home)[J]["enabled"] is True
+
+    cj = mode("both")
+    cj.load_jobs()
+    shown = _file_jobs(home)
+    assert shown[J]["enabled"] is False and shown[K]["model"] == "model-b"
+    assert shown[local["id"]]["name"] == "made live"
+    assert len(_table(home, "job_override")) == 2 and len(_table(home, "job_local")) == 1
+
+    cj = mode("only")
+    cj.resume_job(J)
+    cj = mode("0")
+    cj.load_jobs()
+    assert _file_jobs(home)[J]["enabled"] is True, "the resume, not the older pause left in the file"
+    assert _table(home, "job_override") == [] and _table(home, "job_local") == []
+
+
+def test_resume_updates_the_record_over_a_pause_left_in_the_file(records_home):
+    home, mode = records_home
+    mode("both").pause_job(J, reason="r")
+    cj = mode("only")
+    cj.resume_job(J)
+    assert _file_jobs(home)[J]["enabled"] is False
+    assert cj.get_job(J)["enabled"] is True
+    assert "override_stale" not in cj.get_job(J), "the definition under it never changed"
+    [row] = _table(home, "job_override")
+    assert json.loads(row["value_json"])["enabled"] is True
+
+
+def test_override_on_a_changed_definition_wins_and_is_marked_stale(records_home):
+    from cron import runtime_state as rs
+
+    home, mode = records_home
+    cj = mode("only")
+    cj.update_job(J, {"model": "model-b", "provider": "prov-b"})
+    assert "override_stale" not in cj.get_job(J)
+    _write_definitions(home, [_definition(J, model="model-c"), _definition(K)])
+    job = cj.get_job(J)
+    assert (job["model"], job["override_stale"]) == ("model-b", ["route"])
+    cj.mark_job_run(J, True)
+    cj.maybe_flush_runtime_mirror(force=True)
+    mirror = json.loads((home / "cron" / rs.RUNTIME_MIRROR_NAME).read_text())
+    assert {j["id"]: j.get("override_stale") for j in mirror["jobs"]} == {J: ["route"], K: None}
+    assert "override_stale" not in _jobs_file(home).read_text()
+    assert _file_jobs(home)[J]["model"] == "model-c"
+
+
+def test_a_retired_job_stays_out_when_older_files_come_back(records_home):
+    home, mode = records_home
+    old = _jobs_file(home).read_bytes()
+    cj = mode("only")
+    _write_definitions(home, [_definition(K)])
+    _retired_json(home, (J, "2026-12-25T10:00:00Z"))
+    assert _due_ids(cj, home) == {K}
+
+    _jobs_file(home).write_bytes(old)
+    _retired_json(home)
+    assert _due_ids(cj, home) == {K}
+    assert cj.get_job(J) is None and cj.claim_job_for_fire(J) is False
+    (home / "cron" / "retired.json").unlink()
+    for value in ("both", "only"):
+        assert _due_ids(mode(value), home) == {K}
+
+
+@pytest.mark.parametrize("value", ["both", "only"])
+def test_a_cleared_retirement_survives_a_rollback_and_a_later_one_counts(records_home, value):
+    home, mode = records_home
+    old = _jobs_file(home).read_bytes()
+    cj = mode(value)
+    _write_definitions(home, [_definition(K)])
+    _retired_json(home, (J, "2026-12-25T10:00:00Z"))
+    assert _due_ids(cj, home) == {K}
+
+    _jobs_file(home).write_bytes(old)
+    with pytest.raises(ValueError):
+        cj.clear_retired_job(J, by="ace", why=" ")
+    assert cj.clear_retired_job(J, by="ace", why="needed again") == ["2026-12-25T10:00:00+00:00"]
+    [row] = _table(home, "job_retired")
+    assert row["cleared_at"] and (row["cleared_by"], row["cleared_why"]) == ("ace", "needed again")
+    last = json.loads((home / "cron" / "lifecycle.jsonl").read_text().splitlines()[-1])
+    assert (last["event"], last["actor"], last["reason"]) == (
+        "created", "ace", "retirement cleared: needed again")
+    assert _due_ids(cj, home) == {J, K}  # the file that still lists J (same instant, other spelling)
+    _retired_json(home, (J, "2026-12-25T10:00:00+00:00"))
+    assert _due_ids(cj, home) == {J, K}
+    _retired_json(home)
+    assert _due_ids(cj, home) == {J, K}
+    assert cj.clear_retired_job(J, by="ace", why="again") == []
+
+    _retired_json(home, (J, "2026-12-26T10:00:00Z"))
+    assert _due_ids(cj, home) == {K}
+    assert len(_table(home, "job_retired")) == 2
+
+
+@pytest.mark.parametrize("text", ["{not json", '{"id": "x"}', '[{"id": "jjjjjjjjjjjj"}]'])
+def test_an_unreadable_retired_json_changes_no_record(records_home, text, caplog):
+    home, mode = records_home
+    cj = mode("only")
+    (home / "cron" / "retired.json").write_text(text)
+    assert _due_ids(cj, home) == {J, K}
+    assert _table(home, "job_retired") == []
+    assert "retired.json" in caplog.text
+
+
+@pytest.mark.parametrize("value", ["both", "only"])
+def test_create_and_remove_through_the_api(records_home, value):
+    home, mode = records_home
+    cj = mode(value)
+    made = cj.create_job(prompt="x", schedule="every 5m", name="made", provider="prov-a", model="model-a")["id"]
+    cj.update_job(made, {"prompt": "y"})
+    cj.pause_job(made, reason="r")
+    assert (cj.get_job(made)["prompt"], cj.get_job(made)["enabled"]) == ("y", False)
+    assert cj.remove_job(made) and cj.remove_job(J)
+    assert {j["id"] for j in cj.load_jobs()} == {K}
+    assert (J in _file_jobs(home)) is (value == "only")
+    assert {r["job_id"] for r in _table(home, "job_retired")} == {made, J}
+    assert not {made, J} & {r["job_id"] for r in _table(home, "job_runtime")}
+    assert cj.clear_retired_job(made, by="ace", why="w")
+    assert cj.get_job(made)["prompt"] == "y", "a job only the store defined comes back whole"
+
+
+def test_an_edit_without_a_record_group_goes_to_the_file_without_the_override(records_home):
+    home, mode = records_home
+    cj = mode("only")
+    cj.pause_job(J, reason="r")
+    cj.update_job(J, {"prompt": "new words"})
+    assert _file_jobs(home)[J] == _definition(J, prompt="new words")
+    assert cj.get_job(J)["enabled"] is False
+
+
+def test_unreadable_records_raise_instead_of_running_a_paused_job(records_home):
+    from cron import runtime_state as rs
+
+    home, mode = records_home
+    cj = mode("only")
+    cj.pause_job(J, reason="r")
+    with rs.transaction(home / "cron") as conn:
+        conn.execute("UPDATE job_override SET value_json='{torn'")
+        rs.mark_records_changed(conn)
+    before = _snapshot(_jobs_file(home))
+    for value in ("only", "both", "0"):
+        cj = mode(value)
+        with pytest.raises(RuntimeError, match="cannot be read"):
+            cj.get_due_jobs()
+        with pytest.raises(RuntimeError, match="cannot be read"):
+            cj.claim_job_for_fire(J)
+    assert _snapshot(_jobs_file(home)) == before
+
+
+def test_a_tick_on_unreadable_records_fires_nothing_and_the_store_recovers(records_home, monkeypatch):
+    from cron import runtime_state as rs
+    from cron import scheduler as sched
+
+    home, mode = records_home
+    cj = mode("only")
+    monkeypatch.setattr(sched, "_should_yield_tick_to_fresh_gateway", lambda: None)
+    cj.pause_job(J, reason="r")
+    assert _due_ids(cj, home) == {K}
+    [good] = [r["value_json"] for r in _table(home, "job_override")]
+    ran = []
+    monkeypatch.setattr(sched, "_process_due_job", lambda job, *a, **k: ran.append(job["id"]) or True)
+
+    def put(text):
+        with rs.transaction(home / "cron") as conn:
+            conn.execute("UPDATE job_override SET value_json=?", (text,))
+            rs.mark_records_changed(conn)
+
+    past = (cj._hermes_now() - cj.timedelta(seconds=5)).isoformat()
+    rs.write_rows(home / "cron", {J: {"next_run_at": past}, K: {"next_run_at": past}})
+    put("{torn")
+    with pytest.raises(RuntimeError, match="cannot be read"):
+        sched.tick(verbose=False, sync=True)
+    assert ran == []
+    put(good)
+    assert {j["id"] for j in cj.get_due_jobs()} == {K}
+
+
+def test_only_refuses_without_the_mirror(records_home, monkeypatch):
+    _, mode = records_home
+    cj = mode("only")
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "0")
+    with pytest.raises(RuntimeError, match="needs HERMES_CRON_DEFINITIONS_ONLY=1"):
+        cj.load_jobs()
+
+
+def test_mirror_carries_the_effective_jobs_and_says_so(records_home):
+    from cron import runtime_state as rs
+
+    home, mode = records_home
+    path = home / "cron" / rs.RUNTIME_MIRROR_NAME
+    cj = mode("0")
+    cj.load_jobs()
+    cj.maybe_flush_runtime_mirror(force=True)
+    assert rs.MIRROR_OVERRIDES_KEY not in json.loads(path.read_text())
+    cj = mode("only")
+    cj.pause_job(J, reason="r")
+    cj.remove_job(K)
+    made = cj.create_job(prompt="x", schedule="every 5m", name="made", provider="prov-a", model="model-a")["id"]
+    cj.maybe_flush_runtime_mirror(force=True)
+    mirror = json.loads(path.read_text())
+    assert mirror[rs.MIRROR_OVERRIDES_KEY] == "only"
+    assert {j["id"]: j["enabled"] for j in mirror["jobs"]} == {J: False, made: True}
+    assert {j["id"]: j["enabled"] for j in rs.merged_jobs(_jobs_file(home))} == {J: False, made: True}
+    mode("0").maybe_flush_runtime_mirror(force=True)
+    assert rs.MIRROR_OVERRIDES_KEY not in json.loads(path.read_text())
+
+
+def test_a_legacy_merged_file_is_stripped_without_taking_the_override(records_home):
+    home, mode = records_home
+    cj = mode("only")
+    _write_store(home, [_definition(J, last_status="ok"), _definition(K)])
+    cj.pause_job(J, reason="r")
+    cj.maybe_flush_runtime_mirror(force=True)
+    assert _file_jobs(home) == {J: _definition(J), K: _definition(K)}
+    assert cj.get_job(J)["last_status"] == "ok" and cj.get_job(J)["enabled"] is False
+
+
+@pytest.mark.parametrize("value", ["both", "only"])
+def test_a_save_that_fails_leaves_no_record(records_home, monkeypatch, value):
+    home, mode = records_home
+    cj = mode(value)
+    cj.load_jobs()
+
+    def full(*a, **k):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(cj, "_stage_jobs_payload", full)
+        with pytest.raises(OSError):
+            cj.update_job(J, {"model": "model-b", "provider": "prov-b", "prompt": "p2"})
+    assert _table(home, "job_override") == []
+    assert (cj.get_job(J)["model"], cj.get_job(J)["prompt"]) == ("model-a", "do it")
+
+
+@pytest.mark.parametrize("value", ["both", "only"])
+def test_a_crash_after_the_records_commit_keeps_the_change(records_home, monkeypatch, value):
+    home, mode = records_home
+    cj = mode(value)
+    cj.load_jobs()
+    with monkeypatch.context() as m:
+        m.setattr(cj, "_save_split_unlocked", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+        m.setattr(cj._rs, "restore_records", lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            cj.pause_job(J, reason="r")
+    cj = mode(value)
+    assert cj.get_job(J)["enabled"] is False
+    assert _file_jobs(home)[J]["enabled"] is (value == "only")
+
+
+def test_rows_without_an_id_get_one_once(records_home):
+    home, mode = records_home
+    cj = mode("only")
+    nameless = _definition(J)
+    del nameless["id"]
+    _write_definitions(home, [nameless, _definition(K)])
+    cj.get_due_jobs()
+    ids = set(_file_jobs(home))
+    cj.get_due_jobs()
+    assert set(_file_jobs(home)) == ids and len(ids) == 2
+    assert _table(home, "job_local") == []
+
+
+def test_kill_switch_and_export_keep_the_changes(records_home, monkeypatch):
+    home, mode = records_home
+    cj = mode("only")
+    cj.pause_job(J, reason="r")
+    cj.remove_job(K)
+    with pytest.raises(cj.RuntimeRetireRefused, match="retirement"):
+        cj.export_runtime_to_json()
+    assert _file_jobs(home)[J]["enabled"] is True
+    monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", "json")
+    assert {j["id"]: j["enabled"] for j in cj.load_jobs()} == {J: False}
+    assert set(_file_jobs(home)) == {J}
+    assert [r["job_id"] for r in _table(home, "job_retired")] == [K]
+    before = _snapshot(_jobs_file(home))
+    cj.load_jobs()
+    assert _snapshot(_jobs_file(home)) == before
+
+
+@pytest.mark.parametrize("definitions_only", ["0", "1"])
+def test_mode_0_writes_the_same_bytes_as_an_unset_switch(records_home, monkeypatch, definitions_only):
+    from datetime import datetime, timezone
+
+    home, mode = records_home
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    from cron import jobs as cj
+
+    at = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(cj, "_hermes_now", lambda: at)
+    monkeypatch.setattr(cj._rs.os, "urandom", lambda n: b"\1" * n)
+    original = _jobs_file(home).read_bytes()
+    seen = []
+    for value in (None, "0", "", "bogus"):
+        cj._rs.drop_database(home / "cron")
+        (home / "cron" / "jobs.runtime.json").unlink(missing_ok=True)
+        _jobs_file(home).write_bytes(original)
+        if value is None:
+            monkeypatch.delenv("HERMES_CRON_OVERRIDES", raising=False)
+        else:
+            mode(value)
+        cj._defs_cache.clear()
+        cj.pause_job(J, reason="r")
+        cj.update_job(K, {"deliver": "discord:1"})
+        cj.resume_job(J)
+        cj.remove_job(K)
+        assert not any(_table(home, t) for t in ("job_override", "job_local", "job_retired"))
+        seen.append(_jobs_file(home).read_bytes())
+    assert len(set(seen)) == 1

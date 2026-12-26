@@ -327,8 +327,8 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
     * ``src/jobs.json`` is required (a lone db has no definitions: refused).
     * ``src/runtime_state.db`` present: it replaces the live db (page-level restore, so a live
       connection sees it), rows AND pending generations; ``jobs.json`` then replaces the file.
-    * no db in *src* (json-only snapshot or archive): the live rows, pending generations and
-      mirror bookkeeping are cleared, then the file replaces jobs.json; its runtime fields are
+    * no db in *src* (json-only snapshot or archive): the live rows, pending generations, mirror
+      bookkeeping, overrides and local jobs are cleared (retirements stay), then the file replaces jobs.json; its runtime fields are
       adopted on the next load. The file's db-bound keys are dropped (they named another db).
     * no db in *src* because its capture FAILED or was skipped (``db_failed=True``, from the
       snapshot manifest's ``failed_dbs`` / ``oversized_skipped``; Prism 72fe227c70de): that is not
@@ -384,6 +384,10 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                             conn.execute("DELETE FROM job_runtime")
                             conn.execute("DELETE FROM pending_runtime")
                             conn.execute("DELETE FROM mirror_state")
+                            # Same for the override records of the replaced file. Retirements stay:
+                            # an older jobs.json never brings a retired job back.
+                            conn.execute("DELETE FROM job_override")
+                            conn.execute("DELETE FROM job_local")
                     _publish_jobs(cj, jobs_file, raw)
                 except BaseException:
                     _roll_back(cj, jobs_file, old_jobs, db_file, rollback if had_db and touches_db

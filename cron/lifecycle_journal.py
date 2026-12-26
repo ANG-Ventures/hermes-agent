@@ -178,8 +178,10 @@ def _append(record: Dict[str, Any], filename: str = JOURNAL_FILENAME) -> None:
 
 
 def record_created(job_id: str, *, name: Optional[str] = None,
-                   actor: Optional[str] = None, enabled: Optional[bool] = None) -> None:
-    """Journal an intentional job creation (``enabled``: the toggle it was created with)."""
+                   actor: Optional[str] = None, enabled: Optional[bool] = None,
+                   reason: Optional[str] = None) -> None:
+    """Journal an intentional job creation (``enabled``: the toggle it was created with). ``reason``: only
+    for a job that comes back because a person cleared its retirement."""
     if not job_id:
         return
     rec = {
@@ -191,6 +193,8 @@ def record_created(job_id: str, *, name: Optional[str] = None,
     }
     if enabled is not None:
         rec["enabled"] = bool(enabled)
+    if reason:
+        rec["reason"] = reason
     _append(rec)
 
 
@@ -237,6 +241,19 @@ def record_updated(job_id: str, fields: Dict[str, Dict[str, Any]], *, name: Opti
         "actor": actor or _default_actor(),
         "at": _hermes_now().isoformat(),
     }, EDITS_FILENAME)
+
+
+def record_retirement_cleared(job_id: str, retirements: List[str], job: Optional[Dict[str, Any]], *,
+                              by: str, why: str) -> None:
+    """Journal that a person cleared the *retirements* (their ``at`` values) of a job. When the job is back
+    (*job*) that is a ``created`` event: a ``removed`` as last event would read as a resurrection. When
+    nothing defines the job it goes to ``edits.jsonl``: a ``created`` would read as a lost job."""
+    if job is not None:
+        record_created(job_id, name=job.get("name"), actor=by, enabled=bool(job.get("enabled", True)),
+                       reason=f"retirement cleared: {why}")
+    else:
+        record_updated(job_id, {"retired": {"from": retirements, "to": None}, "why": {"from": None, "to": why}},
+                       actor=by)
 
 
 def _default_actor() -> str:
@@ -693,6 +710,7 @@ __all__ = [
     "read_entries_with_health",
     "record_created",
     "record_removed",
+    "record_retirement_cleared",
     "record_toggled",
     "record_updated",
 ]

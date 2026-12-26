@@ -1005,3 +1005,44 @@ def test_prompt_restore_keeps_a_job_created_before_the_publish(home):
     assert cj.get_job(created[0]) is not None
     on_disk = {j["id"] for j in json.loads((home / "cron" / "jobs.json").read_text())["jobs"]}
     assert created[0] in on_disk
+
+
+def _records(cron_dir):
+    con = sqlite3.connect(f"{(Path(cron_dir) / 'runtime_state.db').resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        return {t: sorted(con.execute(f"SELECT * FROM {t}").fetchall(), key=str)
+                for t in ("job_override", "job_local", "job_retired")}
+    finally:
+        con.close()
+
+
+def test_override_records_are_in_the_backup_and_the_restore(home, tmp_path, monkeypatch):
+    """t_a2471a11: overrides, local jobs and retirements live only in the database in mode ``only``."""
+    from cron import jobs as cj
+    from cron import store_pair
+
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
+    a, b, c = (_job(cj, n, 1) for n in "abc")
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", "only")
+    cj.pause_job(a, reason="r")
+    cj.remove_job(b)
+    local = _job(cj, "local", 0)
+    want, shown = _records(home / "cron"), cj.load_jobs()
+    assert all(want.values())
+    store_pair.capture(home, tmp_path / "snap")
+    assert _records(tmp_path / "snap") == want
+    store_pair.capture(home, tmp_path / "folded", fold=True)
+    folded = json.loads((tmp_path / "folded" / "jobs.json").read_text())["jobs"]
+    assert {j["id"]: j["enabled"] for j in folded} == {a: False, c: True, local: True}
+
+    cj.resume_job(a)
+    cj.remove_job(local)
+    store_pair.restore(tmp_path / "snap", home)
+    assert _records(home / "cron") == want and cj.load_jobs() == shown
+
+    # a json-only copy replaces what the database said, except that a retired job stays retired
+    (tmp_path / "snap" / "runtime_state.db").unlink()
+    store_pair.restore(tmp_path / "snap", home)
+    assert {j["id"]: j["enabled"] for j in cj.load_jobs()} == {a: True, c: True}
+    after = _records(home / "cron")
+    assert after["job_override"] == [] and after["job_retired"] == want["job_retired"]
