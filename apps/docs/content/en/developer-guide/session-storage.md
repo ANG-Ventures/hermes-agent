@@ -268,7 +268,7 @@ later.
 Abridged — the full schema also includes `effect_disposition`,
 `platform_message_id`, `observed`, `active`, `compacted`, `api_content`,
 `display_kind`, `display_metadata`, `message_uid`, `absorbed_message_uids`,
-`tool_call_uids`, and `tool_call_uid`:
+`tool_call_uids`, `tool_call_uid`, and `origin`:
 
 ```sql
 CREATE TABLE IF NOT EXISTS messages (
@@ -306,6 +306,7 @@ Notes:
 - `message_uid` is the durable per-message id (32 hex, `uuid4().hex`): minted once at a row's first insert and copied by every clone (in-place compaction generations, rotation children, concurrent-tail clones, `replace_messages` re-issues, export/import), so one logical message keeps one uid while its physical `id` changes. Row-addressed rewrites leave it alone. It is restored on every projection (`get_messages_as_conversation` sets it unconditionally; `_row_id` stays opt-in) and stripped from provider requests. Context engines key their own per-message state on it — see [Context Engine Plugins](./context-engine-plugin.md#stable-message-identity-message_uid).
 - `absorbed_message_uids` is the merge witness: a JSON list of the `message_uid`s the host folded into this row (alternation repair's user and assistant merges, the compressor's in-flight restatement and anchor folds, micro-compaction's adjacent-user merge; the composite keeps the first constituent's uid). Written when the survivor is flushed, rewritten with it, restored as the live `_absorbed_message_uids`, `NULL` on rows that absorbed nothing.
 - `tool_call_uids` (assistant rows) is a JSON `{tool_call_id: uid}` map giving each entry of `tool_calls` a per-occurrence id, because provider tool-call ids repeat (calls repeating an id inside one response share its uid; after two assistant turns are folded, an id both name maps to a list of uids, one per occurrence in call order); `tool_call_uid` (tool rows) is the matching value for the result. The `tool_calls` JSON itself is never modified. Minted at the assistant row's first insert, paired onto the result at flush or, when the column is `NULL`, derived on restore from the preceding assistant row; restored as the live `_tool_call_uids` / `_tool_call_uid`.
+- `origin` is who wrote a user row (`session_rules/origin.py`: `human`, `steer`, `client`, `wake`, `cron`, `continuation`, `branch_task`, `summary`, `context_note`, `review`), stamped by the code that creates the row and kept by every copy. `NULL` is unknown (a row stored before the field, or folded from rows of different origins) and counts as a person's. It never reaches a provider, an identity or a token estimate.
 
 ### Other tables
 
@@ -404,6 +405,7 @@ The `schema_version` table stores a single integer. Simple column additions are 
 | 33 | Re-tag delegate subagent rows (`source='subagent'` with a parent) whose `model_config` lost the `$._delegate_from` marker, so a parent's resume no longer follows the child as a continuation |
 | 34 | Mark sessions created as subagents and later handed off with `/handoff` as adopted by the chat (`$._chat_adopted`), so the route guard keeps them instead of evicting them as captures |
 | 35 | Restore the `$._delegate_from` marker on child sessions where a continue stamped another owner's session over it, so the child no longer reads as its parent's own continuation |
+| 36 | `messages.origin` (declarative column add, no data migration) |
 
 Versions not listed above were declarative column additions handled by `_reconcile_columns()` (version bump only, no data migration).
 

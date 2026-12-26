@@ -9,9 +9,10 @@ from time import time as wall_time
 from typing import overload, Any, List, Mapping, MutableMapping, Optional, TypeVar
 
 from session_rules.fork_markers import OVERSIZED_USER_PROMPT, UNANSWERED_VOICE_NOTE_KEY  # noqa: F401  (re-exported)
+from session_rules.origin import known_origin
 from session_rules.turns import (
     ABSORBED_MESSAGE_UIDS, INFLIGHT_TASK_RESTATEMENT, MERGED_DURABLE_ROWS, MERGED_TURN_PREFIX, MERGED_TURN_SPANS, MESSAGE_UID,
-    RETIRED_DURABLE_ROWS, TOOL_CALL_UID, TOOL_CALL_UIDS, TURN_TOKEN, TYPED_ASK, UNNAMED_DURABLE_ROWS, WITHHELD_PROMPT,
+    ORIGIN, RETIRED_DURABLE_ROWS, TOOL_CALL_UID, TOOL_CALL_UIDS, TURN_TOKEN, TYPED_ASK, UNNAMED_DURABLE_ROWS, WITHHELD_PROMPT,
     _display_metadata_str, index_tool_call_uids, resolve_tool_call_uid, stamp_message_uid, withheld_prompt_text,
 )
 from session_rules.voice_transcripts import VOICE_TRANSCRIPT_METADATA_KEY
@@ -58,7 +59,7 @@ PERSISTENCE_ONLY_MESSAGE_FIELDS = frozenset(
     # to sweep underscore keys, but turn_context.py pops this set from every outgoing copy and a strict
     # backend 400s on any key it does not know.
     {"timestamp", "display_kind", "display_metadata", "_row_id", "_submit_row_session_id",
-     MERGED_TURN_PREFIX, MERGED_TURN_SPANS, TURN_TOKEN, MESSAGE_UID, ABSORBED_MESSAGE_UIDS, TOOL_CALL_UIDS, TOOL_CALL_UID,
+     MERGED_TURN_PREFIX, MERGED_TURN_SPANS, TURN_TOKEN, MESSAGE_UID, ORIGIN, ABSORBED_MESSAGE_UIDS, TOOL_CALL_UIDS, TOOL_CALL_UID,
      # The alternation repair's row counts: an in-place compaction reads them off the live dict.
      MERGED_DURABLE_ROWS, UNNAMED_DURABLE_ROWS, RETIRED_DURABLE_ROWS,
      PENDING_USER_CONTENT_REWRITE}
@@ -258,12 +259,14 @@ _IDENTITY_FIELD_TYPES = ((MESSAGE_UID, str), (ABSORBED_MESSAGE_UIDS, list), (TOO
 
 
 def copy_identity_fields(src: Mapping[str, Any], dst: MutableMapping[str, Any]) -> None:
-    """Copy the non-empty identity fields (uid, merge witness, tool-call uids) from *src* onto *dst*: the
+    """Copy the non-empty identity fields (uid, merge witness, tool-call uids) and the origin from *src* onto *dst*: the
     live dict to its flush row, and the committed row back onto the live dict."""
     for key, kind in _IDENTITY_FIELD_TYPES:
         value = src.get(key)
         if isinstance(value, kind) and value:
             dst[key] = kind(value)
+    if origin := known_origin(src.get(ORIGIN)):
+        dst[ORIGIN] = origin
 
 
 def message_identity(msg: MutableMapping[str, Any], *, with_tool_uids: bool = False) -> dict:

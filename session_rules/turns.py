@@ -1032,6 +1032,9 @@ ABSORBED_MESSAGE_UIDS = "_absorbed_message_uids"
 # (``messages.tool_call_uid``). The provider-facing ``id`` is untouched; these never reach the wire.
 TOOL_CALL_UIDS = "_tool_call_uids"
 TOOL_CALL_UID = "_tool_call_uid"
+# Who wrote a user row (``session_rules.origin``), stored as ``messages.origin``. Never sent to a provider, never part
+# of an identity or an estimate.
+ORIGIN = "origin"
 
 
 def mint_uid() -> str:
@@ -1082,10 +1085,13 @@ def record_absorbed_message(
     A dict without a uid (unflushed, scaffolding, engine-authored) contributes nothing; an empty result
     leaves the survivor untouched. The survivor's typed-ask stamp goes when *dropped* brought content (the row
     now holds more than that one ask, so ``previous_message`` reads it as before stamps existed); an empty
-    turn leaves the content, and so the stamp, as they were.
+    turn leaves the content, and so the stamp, as they were. Content of another origin leaves the row without
+    one: no single value is true of it, and unknown never hides a person's words.
     """
     if not _is_empty_content(dropped.get("content")):
         drop_typed_ask(survivor)
+        if survivor.get(ORIGIN) != dropped.get(ORIGIN):
+            survivor.pop(ORIGIN, None)
     survivor_uid = message_uid_or_none(survivor)
     dropped_uid = message_uid_or_none(dropped)
     own = uid_list(survivor.get(ABSORBED_MESSAGE_UIDS))

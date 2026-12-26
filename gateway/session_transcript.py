@@ -11,6 +11,7 @@ import threading
 import time
 from agent.turn_context import extract_api_content_sidecar
 from gateway.session_routing_state import SessionStoreHost
+from session_rules.origin import known_origin
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 if TYPE_CHECKING:
@@ -88,6 +89,7 @@ def transcript_append_kwargs(session_id: str, message: dict[str, Any], *, fallba
         # notification turns, #82888). DB-only; stripped from provider-bound payloads.
         "display_kind": message.get("display_kind"),
         "display_metadata": message.get("display_metadata"),
+        "origin": known_origin(message.get("origin")),
     }
     for key in _BOUND_TEXT_KEYS:
         kwargs[key] = _bindable_text(kwargs[key])

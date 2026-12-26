@@ -286,6 +286,7 @@ SCHEMA_HISTORY: dict[str, _TableHistory] = {
             ('+', 'tool_call_uids', 'absorbed_message_uids'),
             ('+', 'tool_call_uid', 'tool_call_uids'),
         )),
+        ('17 2026-12-26T04:00Z t_96cf2590', (('+', 'origin', 'tool_call_uid'),)),
         ),
     ),
     "session_model_usage": _TableHistory(
