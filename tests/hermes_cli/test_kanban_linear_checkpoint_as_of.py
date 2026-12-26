@@ -380,7 +380,7 @@ def test_only_a_board_with_the_switch_has_any_of_it(tmp_path, monkeypatch, all_a
 
 def test_a_refused_text_keeps_its_own_name(fake, tmp_path, monkeypatch):
     """With withheld_texts on, what the send filter refuses is named there and not as a change still to be sent."""
-    big = _do(kb.create_task, title="t" * 300)
+    big = _do(kb.create_task, title="t" * 513)
     note = _do(kb.add_comment, A, "lane-a", "c" * 20_001)
     _during_send(fake, monkeypatch, lambda: _status(B, "running"))
     _do(kb.edit_task, C, title="alpha card, edited")

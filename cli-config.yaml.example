@@ -2603,6 +2603,10 @@ updates:
 #   # Optional explicit ordering of enabled sources.
 #   # sources: [onepassword, bitwarden]
 #
+#   # Named profiles only: env var name patterns read from the root profile's
+#   # .env instead of keeping a copy in the profile's own (which still wins).
+#   # inherit_env: [OPENROUTER_API_KEY, "CLAUDE_POOL_*"]
+#
 #   # ---- Bitwarden Secrets Manager (bws CLI) --------------------------------
 #   bitwarden:
 #     enabled: false

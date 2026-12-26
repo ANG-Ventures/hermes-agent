@@ -2388,22 +2388,22 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # QoS clamp. "background"/"idle" are opt-in per host; admission
         # (dispatch_load_gate) is the lever against a slow gateway.
         "worker_cpu_priority": "normal",
-        # Process bounds for worker trees (t_368e9873). A scratch bench that
-        # re-spawned itself 18,818 times on 2026-10-01 filled the uid's
-        # process table (10,340 / 10,666) and every fork on the host failed.
-        # worker_nproc_limit: RLIMIT_NPROC for the worker tree. It counts the
-        # whole uid, so "auto" (75% of the inherited limit, 8,000 on macOS
-        # default 10,666) keeps 25% of slots for gateways and launchd jobs.
-        # Healthy uid totals measured p99 1,815, max 5,516. 0 = off.
+        # Loop of a card with no `loop:` line: "studio" = this host, "host" = its pool host if green (kanban_loop_host.py).
+        "worker_loop_default": "studio",
+        # With "host": running host loops (one small stub here each) of a board that may skip the `studio_load` line.
+        "worker_loop_max_stubs": 40,
+        # Process bounds for worker trees (t_368e9873). A scratch bench that re-spawned itself 18,818 times on
+        # 2026-10-01 filled the uid's process table (10,340 / 10,666) and every fork on the host failed.
+        # worker_nproc_limit: RLIMIT_NPROC for the worker tree. It counts the whole uid, so "auto" (75% of the inherited
+        # limit, 8,000 on macOS default 10,666) keeps 25% of slots for gateways and launchd jobs. Healthy uid totals
+        # measured p99 1,815, max 5,516. 0 = off.
         "worker_nproc_limit": "auto",
-        # worker_max_procs_per_run: a running worker whose tree (session +
-        # env-tagged escapees) exceeds this is terminated, reaped and blocked
-        # capability on the next dispatcher tick. 256 = 3 x measured p99 (74)
-        # of live per-run tree sizes, rounded up. 0 = off; minimum 32.
+        # worker_max_procs_per_run: a running worker whose tree (session + env-tagged escapees) exceeds this is
+        # terminated, reaped and blocked capability on the next dispatcher tick. 256 = 3 x measured p99 (74) of live
+        # per-run tree sizes, rounded up. 0 = off; minimum 32.
         "worker_max_procs_per_run": 256,
-        # Worker stdout/stderr logs rotate at spawn time. Defaults preserve
-        # the historical 2 MiB + one-backup behavior; long-running workers can
-        # raise these to keep more early failure evidence.
+        # Worker stdout/stderr logs rotate at spawn time. Defaults preserve the historical 2 MiB + one-backup behavior;
+        # long-running workers can raise these to keep more early failure evidence.
         "worker_log_rotate_bytes": 2 * 1024 * 1024,
         "worker_log_backup_count": 1,
         # Profile for the root/orchestration task after Triage decomposition; "" = default profile.
@@ -3378,6 +3378,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
     },
     "secrets": {
+        "inherit_env": [],  # Name patterns a named profile reads from the root .env; its own value wins.
         # Optional ordering of enabled sources (e.g. [onepassword, bitwarden]); default registration
         # order. Mapped sources (explicit VAR→ref) always beat bulk sources (BSM project dumps);
         # first claim on a var wins, later ones warn. "sources": [],
@@ -3387,8 +3388,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             # ~/.hermes/.env (or the shell), never in config.yaml.
             "access_token_env": "BWS_ACCESS_TOKEN",
             "project_id": "",  # UUID of the BSM project to sync from.
-            # Seconds to reuse a fresh disk/memory cache entry before contacting Bitwarden again. 0
-            # disables fresh-cache reuse.
+            # Seconds to reuse a fresh disk/memory cache entry before asking Bitwarden again; 0 disables.
             "cache_ttl_seconds": 300,
             # Last-good fallback for NETWORK/TIMEOUT outages: AES-GCM cache under ~/.hermes/cache/,
             # reused up to max_stale_seconds. Auth failures never fall back.
