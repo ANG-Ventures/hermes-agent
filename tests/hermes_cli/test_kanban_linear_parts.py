@@ -12,7 +12,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_linear_comment_index as ci
 from hermes_cli import kanban_linear_out as lo, kanban_linear_part_wire as pw, kanban_linear_parts as pt
-from hermes_cli import kanban_linear_transport as lt
+from hermes_cli import kanban_linear_transport as lt, linear_client as lc
 from tests.hermes_cli import linear_fake as lf
 from tests.hermes_cli.test_kanban_linear_comment_attribution import ATTR
 from tests.hermes_cli.test_kanban_linear_comment_index import MIXED, _seed
@@ -127,8 +127,6 @@ def test_comments_past_the_cap_go_to_parts_and_come_back(tmp_path, monkeypatch, 
     assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"] and "past the cap" not in step["stdout"], step
     _complete(fake, {1: 5, 2: 5, 3: 2})
     assert sorted(c["issue"] for c in _pointers(fake)) == sorted(_parts(fake)[n]["id"] for n in (1, 2))
-    if _sql("SELECT 1 FROM sqlite_master WHERE name = 'kanban_linear_out_issue_ack'"):
-        assert not _sql("SELECT 1 FROM kanban_linear_out_issue_ack")             # no part left a receipt
     start = len(fake.requests)
     idle = cli("linear-sync")
     assert idle["exit"] == 0 and "checkpoint: confirmed" in idle["stdout"], idle
@@ -136,6 +134,35 @@ def test_comments_past_the_cap_go_to_parts_and_come_back(tmp_path, monkeypatch, 
     rebuilt, (view,), (text,) = _cold(tmp_path, monkeypatch, HOT)
     assert "staged=2 comments=14" in rebuilt["stdout"] and "matched-to-checkpoint" in rebuilt["stdout"], rebuilt
     assert _shown(view) == _local() and "past the per-card cap" not in text
+
+
+def test_a_part_leaves_no_receipt_of_its_create(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    """Linear answers a create with every field asked for. Only the confirm of a card would clear such a receipt."""
+    fake = _board(tmp_path, monkeypatch, [8])
+
+    def whole(iid):
+        i = fake.issues[iid]
+        return {"id": iid, "title": i["title"], "description": i["description"], "priority": i["priority"],
+                "state": {"name": i["state"].removeprefix("state-").capitalize()}, "team": {"id": i["team"]}}
+    monkeypatch.setattr(fake, "_stored", whole)
+    seen, drop = [], lo._drop_issue_ack
+    monkeypatch.setattr(lo, "_drop_issue_ack", lambda conn, iid: (seen.append(lo.issue_ack(conn, iid)), drop(conn, iid)))
+    assert cli("linear-sync")["exit"] == 0
+    _complete(fake, {1: 5, 2: 3})
+    assert any(seen) and not _sql("SELECT 1 FROM kanban_linear_out_issue_ack")   # the card had one
+
+
+@pytest.mark.parametrize("free, pointers", [(9, 0), (10, 1)])
+def test_a_pointer_needs_ten_free_places(tmp_path, monkeypatch, all_assignees_spawnable, small, free, pointers):
+    monkeypatch.setattr(pt, "LINEAR_LIMIT", CAP + 2 + free)
+    fake = _board(tmp_path, monkeypatch, [5])
+    assert cli("linear-sync")["exit"] == 0
+    for n in range(2):
+        fake.person_comment(_parts(fake)[1]["id"], f"00000000-0000-4000-8000-{n:012x}", "a person's note")
+    _add(1)
+    for _ in range(2):
+        assert cli("linear-sync")["exit"] == 0
+    assert len(_parts(fake)) == 2 and len(_pointers(fake)) == pointers
 
 
 def test_a_part_fills_up_before_the_next_one_starts(tmp_path, monkeypatch, all_assignees_spawnable, small):
@@ -481,9 +508,29 @@ def test_an_attribution_upgrade_reaches_the_parts(tmp_path, monkeypatch, all_ass
 
 
 def test_a_part_goes_only_under_an_issue_of_ours(tmp_path, monkeypatch, all_assignees_spawnable, small):
-    fake = _board(tmp_path, monkeypatch, [5])
-    assert cli("linear-sync")["exit"] == 0
-    fake.issues[_parts(fake)[1]["id"]]["team"] = lf.OTHER_TEAM
-    _add(2)
-    cli("linear-sync")
-    assert len(fake.issues) == 1 and len(_ours(fake, next(iter(fake.issues.values())))) == 5
+    fake = _board(tmp_path, monkeypatch, [7])
+    real = lt.LinearTransport._card_issue
+
+    def not_owned(self, card):
+        issue = real(self, card)
+        self.owned.discard(issue["id"])
+        return issue
+    said, make = [], lt.LinearTransport._comment_issue
+
+    def heard(self, card, key):
+        try:
+            return make(self, card, key)
+        except lc.TeamPinViolation as exc:
+            said.append(str(exc))
+            raise
+    with monkeypatch.context() as m:
+        m.setattr(lt.LinearTransport, "_card_issue", not_owned)
+        m.setattr(lt.LinearTransport, "_comment_issue", heard)
+        with contextlib.suppress(lc.TeamPinViolation):
+            cli("linear-sync")
+    assert said and said[0] == "IssueCreate: refused (the parent is not an issue of ours)"   # before anything is queued
+    assert not [i for i in fake.issues.values() if "parent" in i]
+    for _ in range(2):
+        step = cli("linear-sync")
+    assert step["exit"] == 0, step
+    _complete(fake, {1: 5, 2: 2})
