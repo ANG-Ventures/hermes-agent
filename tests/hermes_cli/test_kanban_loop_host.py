@@ -223,6 +223,36 @@ def test_a_late_tick_does_not_hold_the_turn_and_its_note_is_delivered_later(card
     assert seen["longest"] < 4.5
 
 
+def test_a_tick_skipped_behind_a_late_one_stays_due(card, tmp_path):
+    """Prism 36fe7cca96ce: the skipped tick counted as made, so an operator's note waited one more interval."""
+    _, seen = _serve(tmp_path, """
+        import threading, time, types
+        r.forward_board(link)
+        clock, asked, answer, send = [100.0], [], threading.Event(), link.request
+        def late(op, **kw):
+            asked.append(clock[0])
+            answer.wait(30)
+            return []
+        link.request = late
+        r.time = types.SimpleNamespace(monotonic=lambda: clock[0])
+        class Agent:
+            def steer(self, text): return True
+        kt.inject_new_comments_from_env(Agent())
+        clock[0] += r.TICK_SECONDS
+        kt.inject_new_comments_from_env(Agent())            # due, but the first is still being asked
+        answer.set()
+        end = time.monotonic() + 20
+        while len(asked) < 2 and time.monotonic() < end:
+            kt.inject_new_comments_from_env(Agent())        # the clock stands still: only a tick left due is asked
+            threading.Event().wait(0.02)
+        r.time, link.request = time, send
+        seen["waited"] = [t - 100.0 for t in asked]
+        seen["interval"] = r.TICK_SECONDS
+        save()
+    """)
+    assert seen["waited"] == [0.0, seen["interval"]]
+
+
 def test_an_exit_receipt_the_stub_did_not_answer_is_reported_again(card, tmp_path, monkeypatch):
     receipt = tmp_path / "exit.json"
     monkeypatch.setenv("HERMES_KANBAN_EXIT_FILE", str(receipt))
@@ -1131,10 +1161,10 @@ def test_one_connection_names_the_commit(monkeypatch, tmp_path):
 
 # -- group 3: the switch --------------------------------------------------------------------------------------------
 
-# sha256 of _default_spawn at main fdfcb1146ce8, before this feature:
+# sha256 of _default_spawn at main fdfcb1146ce8, before this feature (re-pinned t_ec935137: the stub is not lowered):
 #   git show <main>:hermes_cli/kanban_db_dispatch.py, ast.get_source_segment of _default_spawn, sha256.
 # It makes "main's function" below provably main's and not a copy. A deliberate change of the spawn path re-pins it.
-MAIN_SPAWN_SHA256 = "da9ec03dbdece0d3e0eb93b6b378002be25374e9755e99406d5ac15200e7ed0a"
+MAIN_SPAWN_SHA256 = "a7f62526b4212d816829f4c0d7dbf6bc32a10f58d2eaa78fd21a76a0ece2049c"
 
 
 def _mains_default_spawn():
@@ -1192,6 +1222,21 @@ def test_switch_on_starts_the_stub_with_the_same_loop_arguments(card, monkeypatc
     assert on[at + 1:] == off[off.index("-p"):]
     # An unplaced card has no host to loop on: today's worker.
     assert "hermes_cli.kanban_loop_stub" not in _capture(_REAL_SPAWN, monkeypatch, tmp_path, body, placed=False)["cmd"]
+
+
+def test_the_stub_is_never_deprioritised(card, monkeypatch, tmp_path):
+    """t_ec935137: on a host that lowers its workers, the stub ran lowered too, and on the busy Studio its gate hook hit
+    the 10 s limit on every handback and its board writes waited minutes. It runs no command of the agent's."""
+    monkeypatch.setattr(kb, "worker_cpu_priority_config", lambda cfg=None: ("background", 19))
+    monkeypatch.setattr(kb, "worker_darwin_qos_prefix", lambda mode: ["taskpolicy"] if mode == "background" else [])
+
+    def lowered(body, placed=True):
+        cmd = _capture(_REAL_SPAWN, monkeypatch, tmp_path, body, placed)["cmd"]
+        return "19" in cmd[:cmd.index("--")] if "--" in cmd else False, "taskpolicy" in cmd
+
+    assert lowered("do it\nloop: host\n") == (False, False)
+    assert lowered("do it") == (True, True)                                     # the agent itself stays lowered
+    assert lowered("do it\nloop: host\n", placed=False) == (True, True)
 
 
 def test_the_start_line_holds_every_card_but_a_host_loop(home, load, monkeypatch):  # noqa: F811
