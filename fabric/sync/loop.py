@@ -77,12 +77,18 @@ def single_writer(host: str, key_id: str, key: bytes, now_ms: Callable[[], int] 
 def granted(path: Path, otherwise: Leases = lambda _session_id: None) -> Leases:
     """Leases from the file the lease client keeps (``LeaseClient``'s ``grants_file``), read at each push: the
     coordinator's grant of a session this computer holds, or held last (its late rows go under that one, and the
-    receiver files them if another computer holds it now), and *otherwise*'s answer for any other session."""
+    receiver files them if another computer holds it now), and *otherwise*'s answer for any other session. *path*
+    may be a directory: each lease client on this computer (one per profile's session process) keeps its own
+    ``<profile>.json`` in it, and a session is in at most one of them with the highest epoch."""
     def lease(session_id: str) -> Optional[Mapping[str, Any]]:
-        try:
-            held = json.loads(path.read_text(encoding="utf-8")).get(session_id)
-        except FileNotFoundError:   # the lease client has not held a session yet
-            held = None
+        held: Optional[Mapping[str, Any]] = None
+        for file in sorted(path.glob("*.json")) if path.is_dir() else (path,):
+            try:
+                found = json.loads(file.read_text(encoding="utf-8")).get(session_id)
+            except FileNotFoundError:   # the lease client has not held a session yet
+                continue
+            if found and (held is None or found["epoch"] > held["epoch"]):
+                held = found
         return held or otherwise(session_id)
     return lease
 

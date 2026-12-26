@@ -25,6 +25,7 @@ running commands killed within ``ORPHAN_GRACE_S``.
 """
 from __future__ import annotations
 
+import contextlib
 import enum
 import json
 import logging
@@ -96,6 +97,9 @@ class LeaseClient:
         self._holder_word, self._on_stop, self._keys, self._grants_file = holder_word, on_stop, keys, grants_file
         self._held: dict[str, _Held] = {}
         self._left: dict[str, dict] = {}    # the last grant of a session no longer held, newest last
+        if grants_file is not None:         # what the process before this one held: its unpushed rows go under them
+            with contextlib.suppress(OSError, ValueError):
+                self._left = dict(json.loads(grants_file.read_text(encoding="utf-8")))
         self._lock = threading.Lock()
         self._renewed_at = self._clock()
 

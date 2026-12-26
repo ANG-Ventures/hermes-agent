@@ -10,7 +10,8 @@ its environment, as a worker loop gets them. After it both sides write lines:
   ``released`` (the answer to ``end``).
 
 The fleet's files on a session host are under ``ROOT`` (``~/.hermes-worker/fabric``): ``sync.json`` is the sync
-loop's config, and this process reads its ``host``, ``receiver``, ``keys`` and ``grants`` from it, so both agree. The
+loop's config, and this process reads its ``host``, ``receiver``, ``keys`` and ``grants`` from it, so both agree. ``grants`` is a directory: this
+process keeps ``<profile>.json`` in it, so the session processes of two profiles do not write over each other. The
 profile's home is ``ROOT/homes/<profile>`` and must be one of ``sync.json``'s ``homes``: a turn whose rows nothing
 copies is refused before it runs.
 
@@ -28,8 +29,12 @@ The lease (``fabric.lease.LeaseClient``, with the loop's ``grants`` file):
 * ``on_stop`` interrupts the agent: the turn ends;
 * a session the holder link reads as LOST is stopped, and released once its turn has ended.
 
-A turn begins with ``fabric.sync.arrive``: a lease epoch this home has not run the session under pulls the
-conversation from the central copy before any agent is built for it.
+A turn begins with ``fabric.sync.arrive``, before the grant is adopted: a lease epoch this home has not run the
+session under pulls the conversation from the central copy before any agent is built for it. A conversation the
+gateway has messages of, and that neither the central copy nor this home holds, is refused: it would start empty.
+
+The home the gateway sends carries one shell hook, the pool host's gate, failing closed (``kanban_loop_stub.
+derive_config``). ``register_gate`` registers it before the first turn; a process that could not runs none.
 """
 from __future__ import annotations
 
@@ -45,7 +50,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Optional
 
-from fabric.contracts import wire
 from fabric.lease import LeaseClient, http_post
 from fabric.receiver.service import call
 from fabric.sync import arrive, home_lock
@@ -132,10 +136,14 @@ class SessionHost:
         self.name = sync["host"]
         self._receiver = (sync["receiver"], key_id, keys[key_id])
         self.holder = HolderLink(self._to_holder, self._frame_of)
+        grants = Path(sync["grants"])
+        if grants.is_file():
+            raise SystemExit(f"session host: {grants} must be a directory (one grants file per profile), not a file")
+        grants.mkdir(mode=0o700, exist_ok=True)
         self.fence = Fence(LeaseClient(
             self.name, http_post(start["coordinator"]["url"], start["coordinator"].get("token") or ""),
             holder_word=self.holder.word, on_stop=lambda sid, reason: self.fence.stop(sid, reason), keys=keys,
-            grants_file=Path(sync["grants"])))
+            grants_file=grants / f"{self.profile}.json"))
         self.lease = self.fence.lease
         self.chats: dict[str, Optional[dict]] = {}      # session id -> {"scope_id", "chat_id"} or None
         self.turns: dict[str, threading.Thread] = {}
@@ -184,9 +192,10 @@ class SessionHost:
     # ---- a session leaves --------------------------------------------------------------------------------------
 
     def _copied(self, session_id: str) -> bool:
-        """Whether the central copy holds every row this home has of the session."""
-        position = self._central("position", session_id)
-        if position is None:
+        """Whether the central copy holds every row this home has of the session. Versions are one store's own: only
+        a copy this computer pushed under the grant it leaves with says anything about the rows here."""
+        position, grant = self._central("position", session_id), self.lease.grant(session_id)
+        if position is None or grant is None or (position["host"], position["epoch"]) != (self.name, grant["epoch"]):
             return False
         with _admin(self.home, read_only=True).session_copy_reader(()) as reader:
             delta = reader.session_delta(session_id, after=position["version"], max_bytes=1)
@@ -227,23 +236,16 @@ class SessionHost:
             with contextlib.suppress(Exception):    # health: allow BLE001 -- an agent's teardown must not stop a move
                 agent.close()
 
-    def _make_tables(self) -> None:
-        """A pulled summary tree needs this home's ``lcm.db``; the engine makes it when it is first opened."""
-        if (self.home / "lcm.db").is_file():
-            return
-        from plugins.context_engine.lcm.config import LCMConfig
-        from plugins.context_engine.lcm.engine import LCMEngine
-        LCMEngine(config=LCMConfig(database_path=str(self.home / "lcm.db")), hermes_home=str(self.home))
-
     def _central(self, name: str, session_id: str) -> Any:
         """The receiver's own answer: a fallback copy may be behind, and a pull makes its answer the conversation."""
         url, key_id, key = self._receiver
         return call(url, name, {"session_id": session_id}, key_id, key)
 
-    def _pull(self, session_id: str) -> Optional[dict]:
+    def _pull(self, session_id: str, has_history: bool) -> Optional[dict]:
         copy = self._central("session", session_id)
-        if copy is not None and copy.get("lcm") is not None:
-            self._make_tables()
+        if copy is None and has_history and not self._history(session_id):
+            raise RuntimeError("the gateway holds earlier messages of this conversation, and neither the central copy "
+                               "nor this computer has them: it would start empty here")
         return copy
 
     def _agent(self, session_id: str, platform: str) -> Any:
@@ -279,14 +281,18 @@ class SessionHost:
         session_id, grant, result = message["session_id"], message["grant"], {"failed": True}
         try:
             self.chats[session_id] = message.get("chat")
-            self.lease.adopt(grant, self.lease.now() - float(message.get("grant_age_s") or 0.0))
+            sent_at = self.lease.now() - float(message.get("grant_age_s") or 0.0)
+            # Before the grant is adopted: until then the grants file names the grant this computer held the session
+            # under last, and the loop sends the rows it still has here under that one. The pull waits for them.
+            pulled = arrive(self.home, session_id, grant["epoch"],
+                            lambda sid: self._pull(sid, bool(message.get("has_history"))), profile_name=self.profile)
+            self.lease.adopt(grant, sent_at)
             # Before the turn spends anything: the holder refuses a frame of a session that showed it no grant, and
             # a short turn ends before the serving loop's next hold. A hold the holder does not take ends it here.
             shown = self.show_holds()
             if not shown.get("success") or (shown.get("held") or {}).get(session_id, "no answer"):
                 raise RuntimeError("the chat's holder did not take this computer's hold: "
                                    + str((shown.get("held") or {}).get(session_id) or "no answer"))
-            pulled = arrive(self.home, session_id, grant["epoch"], self._pull, profile_name=self.profile)
             if pulled:
                 with self._lock:
                     self._close_agent(session_id)   # built on what this home held before the pull
@@ -343,7 +349,7 @@ class SessionHost:
 
 
 def main() -> None:
-    from hermes_cli.kanban_loop_remote import REGISTRY, end_process_group
+    from hermes_cli.kanban_loop_remote import end_process_group
     host: list[SessionHost] = []
     link = SessionLink(os.dup(0), os.dup(1), lambda message: host[0].on_message(message))
     with open(os.devnull, "rb") as null:
@@ -362,24 +368,42 @@ def main() -> None:
     import tarfile
     with tarfile.open(fileobj=io.BytesIO(base64.b64decode(start["home"])), mode="r:gz") as tar:
         tar.extractall(home, filter="data")
-    config = root / "config"
-    config.mkdir(exist_ok=True)
-    (config / "model-slots.json").write_text(json.dumps({"slots": start["slots"]}), encoding="utf-8")
-    if start["registry"]:
-        (config / REGISTRY).write_text(start["registry"], encoding="utf-8")
-        os.environ["HERMES_USAGE_REGISTRY"] = str(config / REGISTRY)
     os.environ.update(start["env"])
     os.environ.update(HERMES_HOME=str(home), TERMINAL_ENV="local", TERMINAL_CWD=str(home))
     os.chdir(home)
+    install_views(start)
     from terminal_backends.local_env_policy import LOOP_SECRET_NAMES_ENV
     os.environ[LOOP_SECRET_NAMES_ENV] = " ".join([*start["secret_names"], "HERMES_USAGE_REGISTRY"])
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s", stream=sys.stderr)
     prepare(home)
+    register_gate()
     host.append(SessionHost(link, start, root))
     host[0].fence.install()
     link.watch(end_process_group)
     link.request("hello", home=str(home), host=host[0].name)
     host[0].serve()
+
+
+def install_views(start: Mapping[str, Any]) -> None:
+    """The gateway's model slots and usage registry, where this process's resolver reads them (``HERMES_HOME`` is
+    set)."""
+    from hermes_cli.kanban_loop_remote import REGISTRY
+    from hermes_constants import get_default_hermes_root
+    config = get_default_hermes_root() / "config"
+    config.mkdir(exist_ok=True)
+    (config / "model-slots.json").write_text(json.dumps({"slots": start["slots"]}), encoding="utf-8")
+    if start["registry"]:
+        (config / REGISTRY).write_text(start["registry"], encoding="utf-8")
+        os.environ["HERMES_USAGE_REGISTRY"] = str(config / REGISTRY)
+
+
+def register_gate() -> None:
+    """The home the gateway sent has one hook, the pool host's gate, failing closed. No turn runs without it."""
+    from agent.shell_hooks import register_from_config
+    from hermes_cli.config import load_config
+    wired = register_from_config(load_config(), accept_hooks=True)
+    if not any(spec.event == "pre_tool_call" for spec in wired):
+        raise SystemExit("session host: the pool host's tool gate was not registered; no turn runs without it")
 
 
 def prepare(home: Path) -> None:

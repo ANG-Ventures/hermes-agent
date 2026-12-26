@@ -133,6 +133,8 @@ class SessionHosts:
         self._clock = sleep_counting_clock()
         self._processes: dict[tuple[str, str], _Process] = {}       # (profile home, host) -> its connection
         self._where: dict[str, tuple[str, str]] = {}                # session id -> (profile home, host) it last ran on
+        self._in_chat: dict[str, str] = {}                          # session key -> the session id it last ran
+        self._starting = asyncio.Lock()                             # one start of a session process at a time
         self._turns: dict[str, dict[str, Any]] = {}                 # turn id -> {"done": future, "reply": text}
         self._leaving: dict[tuple[str, str], asyncio.Future] = {}   # (host, session id) -> its "released"
         self._ownership: Optional[ChatOwnership] = None
@@ -240,16 +242,20 @@ class SessionHosts:
                  "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else "",
                  "root": (fabric.get("session_host") or {}).get("root") or "",
                  "coordinator": {"url": fabric["coordinator"]["url"], "token": token}}
-        proc = self._spawn(self._ssh_argv(host, commit), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        process = _Process(host, proc, self._answer, self._ended)
-        process.send(start)
+        try:
+            proc = self._spawn(self._ssh_argv(host, commit), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            process = _Process(host, proc, self._answer, self._ended)
+            process.send(start)
+        except OSError as error:
+            raise HostUnavailable(f"The session process on {host} could not be started. Nothing ran.") from error
         return process
 
     async def _process(self, home: Path, profile: str, host: str, config: Mapping[str, Any], token: str) -> _Process:
-        process = self._processes.get((str(home), host))
-        if process is None or not process.alive:
-            process = await asyncio.to_thread(self._start, home, profile, host, config, token)
-            self._processes[str(home), host] = process
+        async with self._starting:      # two first turns for one computer start one process
+            process = self._processes.get((str(home), host))
+            if process is None or not process.alive:
+                process = await asyncio.to_thread(self._start, home, profile, host, config, token)
+                self._processes[str(home), host] = process
         if not await asyncio.to_thread(process.ready.wait, HELLO_WAIT_S):
             process.close()
             self._processes.pop((str(home), host), None)
@@ -259,8 +265,10 @@ class SessionHosts:
     # ---- a move ----------------------------------------------------------------------------------------------------
 
     async def _leave(self, session_id: str) -> None:
-        """Tell the computer the session last ran on that it leaves, and wait for its lease to come back."""
-        key = self._where.pop(session_id, None)
+        """Tell the computer the session last ran on that it leaves, and wait for its lease to come back. Where it
+        ran is kept until a turn of it runs elsewhere: a grant the coordinator refuses now is asked again with how
+        long that computer has been quiet."""
+        key = self._where.get(session_id)
         process = self._processes.get(key) if key else None
         if process is None or not process.alive:
             return
@@ -280,7 +288,7 @@ class SessionHosts:
 
     async def run(self, config: Mapping[str, Any], store: Any, session_key: str, *, home: Path, profile: str,
                   session_id: str, message: Any, context_prompt: str = "", platform: str = "",
-                  chat: Optional[Mapping[str, str]] = None, token: str = "",
+                  chat: Optional[Mapping[str, str]] = None, token: str = "", has_history: bool = False,
                   cancelled: Callable[[], bool] = lambda: False, wait_s: float = host_pin.PIN_WAIT_S,
                   ) -> Optional[dict[str, Any]]:
         """Run one turn on the session's pinned computer. None when the turn is not placed (the switch is off, or no
@@ -292,6 +300,13 @@ class SessionHosts:
         if not pin:
             return None
         self._holder(config)
+        earlier = self._in_chat.get(session_key)
+        if earlier not in (None, session_id) and earlier in self._where:
+            # After /new or a reset the chat's earlier session still holds it on its computer, and the holder gives a
+            # chat to one session: that one leaves first.
+            await self._leave(earlier)
+            del self._where[earlier]
+        self._in_chat[session_key] = session_id
         was = self._where.get(session_id)
         if was is not None and was[1].lower() != pin.lower():
             await self._leave(session_id)
@@ -325,7 +340,8 @@ class SessionHosts:
             await asyncio.to_thread(process.send, {
                 "op": "turn", "turn": turn_id, "session_id": session_id, "grant": grant,
                 "grant_age_s": self._clock() - asked_at[0], "message": message, "context_prompt": context_prompt,
-                "platform": platform, "chat": dict(chat) if chat is not None else None})
+                "platform": platform, "chat": dict(chat) if chat is not None else None,
+                "has_history": has_history})
             result = await done
         except OSError as error:
             raise HostUnavailable(f"The connection to {host} ended before the turn was sent. Nothing ran.") from error

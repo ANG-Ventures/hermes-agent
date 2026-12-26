@@ -18,7 +18,8 @@ FILE is JSON:
    "state": "/var/lib/fabric-session-sync/state.db", "homes": ["/home/ace/.hermes"], "single_writer": true,
    "grants": "/var/lib/fabric-session-sync/grants.json"}
 ``homes`` are profile homes, each with its state.db. ``keys`` is the receiver's key file (key id -> hex); its first key
-signs. ``grants`` (optional) is the file the gateway's lease client keeps (``LeaseClient``'s ``grants_file``): a
+signs. ``grants`` (optional) is the file the gateway's lease client keeps (``LeaseClient``'s ``grants_file``), or on a
+session host the directory its session processes keep one such file per profile in: a
 session it names is pushed under the coordinator's grant, at the lease's epoch. ``single_writer`` says that no other
 computer writes the conversations ``grants`` does not name: the loop signs its own grants for those, all of epoch 1.
 With it false they wait until this computer holds their lease. One of the two must be set.

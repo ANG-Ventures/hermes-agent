@@ -724,6 +724,22 @@ def test_the_loop_process_takes_the_grants_file_in_place_of_single_writer(rig):
         state.close()
 
 
+def test_arrive_reads_the_copy_again_after_it_waited_for_unsent_rows(tmp_path, monkeypatch):
+    """34119e62953b: the rows the loop sent during the wait may be in the copy itself; the copy read before is stale."""
+    from fabric.sync import pull
+    copies, pulled = [{"n": 1}, {"n": 2}], []
+
+    def pull_session(_home, copy, **_options):
+        if not pulled:
+            pulled.append("refused")
+            raise pull.UnpushedRows("unsent")
+        pulled.append(copy)
+    monkeypatch.setattr(pull, "pull_session", pull_session)
+    monkeypatch.setattr(pull.time, "sleep", lambda _s: None)
+    assert pull.arrive(tmp_path, SID, 2, lambda _sid: copies.pop(0), profile_name="default")
+    assert pulled == ["refused", {"n": 2}]
+
+
 # ---- the summary tree and the carry hook
 
 def _tree(messages, nodes, **files):
