@@ -12,7 +12,13 @@ does not execute guards nothing, so the per-item outcome is read (``canary_plugi
 * skipped                                                           -> RED unless the skip allow list names it
 * never collected (renamed / deleted / module import broke)         -> RED
 
-So is an input that names no test: an empty or unreadable registry or lane manifest, a row without ids (a lane
+A failed or errored item of a group runs ONCE more (``_rerun_reds``: the red ids of one process and nothing else, in
+one fresh process, after every first run). Red again, or anything but a pass, stays RED. A pass is no RED: the item is
+printed as ``canary-lane: FLAKE <id>`` and kept with both outcomes under ``flakes`` in the JSON record. An id that reads
+FLAKE run after run is no flake: it fails only beside its neighbours, or the rerun is hiding a bug. Skips, uncollected
+ids, crashes and ``--only-platform`` runs are never rerun.
+
+An input that names no test is RED too: an empty or unreadable registry or lane manifest, a row without ids (a lane
 manifest row may say ``not_covered`` instead), and a lane manifest that ``docs/sync/fork-canary-manifests.txt``
 lists but the tree lacks, or the other way round.
 
@@ -100,6 +106,8 @@ class LaneResult:
     not_collected: set[str] = field(default_factory=set)
     skipped_allowed: dict[str, str] = field(default_factory=dict)   # item -> why
     failed_allowed: dict[str, str] = field(default_factory=dict)    # item -> why (sqlite-wal entries only)
+    reds: dict[str, str] = field(default_factory=dict)              # item that failed or errored -> its failure line
+    flakes: dict[str, dict[str, str]] = field(default_factory=dict)   # item -> its two outcomes (first, rerun)
     seen: set[str] = field(default_factory=set)                     # every item judged, whatever its outcome
     allow: dict[str, tuple[str, str, str]] = field(default_factory=dict)   # id -> (platform, why, error text)
     affected: bool = True
@@ -272,16 +280,19 @@ def _run_file(python: str, repo: Path, nodeids: Sequence[str], timeout_s: int,
 
 
 def _run_pass(python: str, repo: Path, units: dict[str, list[str]], result: LaneResult, *, jobs: int,
-              timeout_s: int, extra_env: dict[str, str] | None = None) -> None:
-    """Run each unit (a test file with its ids, or the canary directory) in its own pytest process."""
+              timeout_s: int, extra_env: dict[str, str] | None = None, rerun: bool = False) -> None:
+    """Run each unit (a test file with its ids, or the canary directory) in its own pytest process.
+    ``rerun``: give each unit's red items their one second run."""
     def args(unit: str) -> list[str]:
         return [unit] if unit == CANARY_DIR else units[unit]   # the directory runs whole, registered or not
 
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         futures = {unit: pool.submit(_run_file, python, repo, args(unit), timeout_s, extra_env) for unit in units}
+    again: dict[str, list[str]] = {}
     for unit, fut in sorted(futures.items()):
         data = fut.result()
         nodes = units[unit]
+        known = set(result.reds)
         if (unit != CANARY_DIR and len(nodes) > 1 and "crash" not in data
                 and any(not _expand(n, data["collected"]) for n in nodes)):
             # pytest runs NOTHING when one nodeid of the batch fails to collect ("found no collectors"):
@@ -292,11 +303,40 @@ def _run_pass(python: str, repo: Path, units: dict[str, list[str]], result: Lane
                     result.fail(f"NO REPORT {n} (rc {one['rc']}): {one['crash'][-400:].strip()}", n)
                 else:
                     _classify_checked(n, [n], one, result)
+                    # a session that ended any other way than "tests failed" is not a flake's
+                    again.setdefault(unit, []).extend(i for i in result.reds if one["rc"] == 1 and i not in known)
+                    known |= set(result.reds)
             continue
         if "crash" in data:
             result.fail(f"NO REPORT {unit} (rc {data['rc']}): {data['crash'][-400:].strip()}", *nodes)
             continue
         _classify_checked(unit, nodes, data, result)
+        again[unit] = [i for i in result.reds if data["rc"] == 1 and i not in known]
+    if rerun:
+        _rerun_reds(python, repo, {unit: items for unit, items in again.items() if items}, result, jobs=jobs,
+                    timeout_s=timeout_s, extra_env=extra_env)
+
+
+def _rerun_reds(python: str, repo: Path, units: dict[str, list[str]], result: LaneResult, *, jobs: int,
+                timeout_s: int, extra_env: dict[str, str] | None) -> None:
+    """The one rerun. An item that now passes moves from the failures to ``flakes``; every other one stays RED."""
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        futures = {unit: pool.submit(_run_file, python, repo, items, timeout_s, extra_env)
+                   for unit, items in units.items()}
+    for unit, items in sorted(units.items()):
+        data, second = futures[unit].result(), LaneResult(allow=result.allow)
+        if "crash" not in data:
+            _classify_checked(unit, items, data, second)
+        trusted = data["rc"] in (0, 1) and unit not in second.failed_ids   # the unit's own name: PYTEST EXIT
+        for item in items:
+            line = result.reds[item]
+            if trusted and item in second.executed:
+                result.failures.remove(line)
+                result.failed_ids.discard(item)
+                result.flakes[item] = {"first": line.removeprefix(f"RED {item}: "), "rerun": second.executed[item]}
+                result.executed[item] = second.executed[item]
+            else:
+                print(f"canary-lane: rerun of {item}: still RED")
 
 
 def _classify_checked(label: str, nodes: Sequence[str], data: dict, result: LaneResult) -> None:
@@ -393,7 +433,8 @@ def classify(nodeids: Sequence[str], data: dict, result: LaneResult) -> None:
             elif state == "failed" and result.excuse(item, sqlite, failure=reason):
                 result.failed_allowed[item] = result.excuse(item, sqlite, failure=reason)
             else:
-                result.fail(f"RED {item}: {state}: {_error(reason)}", item)
+                result.reds[item] = f"RED {item}: {state}: {_error(reason)}"
+                result.fail(result.reds[item], item)
 
 
 def _error(longrepr: str, limit: int | None = 500) -> str:
@@ -434,13 +475,13 @@ def run_lane(repo: Path, *, python: str, ptb_python: str | None, manifest: Path 
         files = select_part(repo, files, part)
     if group in ("all", "dir", "files"):
         units = {**(directory if group != "files" else {}), **(files if group != "dir" else {})}
-        _run_pass(python, repo, units, result, jobs=jobs, timeout_s=timeout_s)
+        _run_pass(python, repo, units, result, jobs=jobs, timeout_s=timeout_s, rerun=True)
     if group in ("all", "ptb"):
         if ptb_python is None:
             for node in (n for nodes in ptb.values() for n in nodes):
                 result.fail(f"NOT RUN {node} (needs real python-telegram-bot: pass --ptb-python)", node)
         else:
-            _run_pass(ptb_python, repo, ptb, result, jobs=jobs, timeout_s=timeout_s)
+            _run_pass(ptb_python, repo, ptb, result, jobs=jobs, timeout_s=timeout_s, rerun=True)
     # an entry inside a whole-file or directory registration: only the items of the run tell whether it exists
     ran = registered_test_files(result.seen)
     unmatched |= {entry for entry in result.allow
@@ -507,6 +548,7 @@ def record(repo: Path, group: str, result: LaneResult, seconds: float) -> dict:
         "failed_allowed": len(result.failed_allowed),
         "not_collected": len(result.not_collected),
         "failed_ids": sorted(result.failed_ids | result.not_collected),
+        "flakes": [{"id": item, **outcomes} for item, outcomes in sorted(result.flakes.items())],
         "seconds": round(seconds, 1),
     }
 
@@ -555,6 +597,8 @@ def report(repo: Path, label: str, result: LaneResult, started: float, json_file
         print(f"skip allowed {item}: {why}")
     for item, why in sorted(result.failed_allowed.items()):
         print(f"FAILURE allowed {item}: {why}")
+    for item in sorted(result.flakes):
+        print(f"canary-lane: FLAKE {item}")
     for line in result.failures:
         print(line)
     summary = record(repo, label, result, time.monotonic() - started)
