@@ -62,6 +62,18 @@ def test_bridge_lane_sends_header_and_ledger_row_carries_same_id(recorded, monke
     assert recorded[0]["call_id"] == cid
 
 
+def test_every_lane_that_owns_its_transcript_sends_the_header(recorded, monkeypatch):
+    import providers
+    from providers.base import ProviderProfile
+
+    profile = ProviderProfile(name="claude-btpr", owns_transcript=True)
+    monkeypatch.setattr(providers, "get_provider_profile", lambda name: profile if name == "claude-btpr" else None)
+    sent = _direct(monkeypatch)
+    cch.interruptible_api_call(_agent("claude-btpr"), {"model": "m"})
+    assert rh.CALL_ID_RE.fullmatch(sent[0][rh.CALL_ID_HEADER])
+    assert recorded[0]["call_id"] == sent[0][rh.CALL_ID_HEADER]
+
+
 def test_failed_attempt_row_carries_the_id_that_was_sent(recorded, monkeypatch):
     sent = _direct(monkeypatch, fail=True)
     with pytest.raises(RuntimeError):

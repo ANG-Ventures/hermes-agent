@@ -11,6 +11,7 @@ import string
 from typing import Any
 
 from agent.confab_notice import CONFAB_NOTICE_KEY, extract_confab_notice
+from agent.fork_ext.bridge_envelope import ENVELOPE_KEY, fitted_envelope
 from agent.reasoning_effort import (
     EffortRoute, clamp_chat_reasoning, has_reasoning_control, profile_route_for, resolve_route_effort,
 )
@@ -658,6 +659,7 @@ class ChatCompletionsTransport(ProviderTransport):
         # against the older keyword set (no ``**context``) keep working.
         _lm_options = params.get("lmstudio_reasoning_options")
         _bridge_suffix = params.get("bridge_route_suffix")  # fork sub-session routing: same only-when-present rule
+        _envelope = fitted_envelope(params.get(ENVELOPE_KEY), sanitized)  # bridge lanes only: same rule
         extra_body_from_profile, top_level_from_profile = profile.build_api_kwargs_extras(
             reasoning_config=reasoning_config, supports_reasoning=params.get("supports_reasoning", False),
             qwen_session_metadata=params.get("qwen_session_metadata"), model=model,
@@ -665,6 +667,7 @@ class ChatCompletionsTransport(ProviderTransport):
             session_id=params.get("session_id"), cache_scope_id=params.get("cache_scope_id"),
             **({"lmstudio_reasoning_options": _lm_options} if _lm_options is not None else {}),
             **({"bridge_route_suffix": _bridge_suffix} if _bridge_suffix is not None else {}),
+            **({ENVELOPE_KEY: _envelope} if _envelope is not None else {}),
         )
         api_kwargs.update(top_level_from_profile)
 

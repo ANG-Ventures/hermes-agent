@@ -408,7 +408,8 @@ def merge_pool_capability_headers(agent, api_kwargs):
 # ``x-hermes-call-id: <profile>:<16 hex>`` on every HTTP attempt to a claude-bpx
 # bridge lane and records the same value on that attempt's ``turn_api_calls``
 # row, so the attributor joins a ledger row to the bridge journal by id
-# instead of by timestamp. Bridge-scoped: the bridge hands the prompt to a
+# instead of by timestamp. A bridge lane is a profile with ``owns_transcript``;
+# the names below hold where no profile is registered. The bridge hands the prompt to a
 # spawned CLI, so request headers never egress; direct vendors never get it.
 #
 # The self-hosted GLM serve's admission gate (``spark-glm53``, a named
@@ -477,7 +478,9 @@ def stamp_call_id(agent, api_kwargs):
         else:
             eh.pop(SESSION_HEADER, None)
         changed = True
-    if not _CALL_ID_PROVIDER_RE.fullmatch(provider):
+    from agent.message_sanitization import provider_owns_transcript
+
+    if not (_CALL_ID_PROVIDER_RE.fullmatch(provider) or provider_owns_transcript(provider)):
         if CALL_ID_HEADER in eh:
             eh.pop(CALL_ID_HEADER)
             changed = True
