@@ -4897,7 +4897,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 )
         self.canonicalize_session_source(event.source)
         await super().handle_message(event)
-        await ask_buttons.settle_reply(self, event)
 
     def _is_dead_channel(self, channel_id: Any) -> bool:
         dead = getattr(self, "_dead_channels", None)
@@ -7012,6 +7011,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     def asks_have_buttons(self) -> bool:
         return ask_buttons.enabled(self)
 
+    def close_replied_ask(self, event: MessageEvent) -> None:
+        ask_buttons.close_replied(self, event)
+
     async def redraw_asks(self, records: list[dict]) -> None:
         await ask_buttons.redraw(self, records)
 
@@ -7594,6 +7596,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             media_text_inlined=media_text_inlined,
             reply_to_message_id=reply_to_id, reply_to_text=reply_to_text,
             reply_to_author_id=reply_to_author_id, reply_to_is_own_message=reply_to_is_own,
+            native_reply=getattr(message, "type", None) == discord.MessageType.reply or None,  # ty: ignore[missing-attribute]  # SDK
             timestamp=message.created_at, auto_skill=_skills, channel_prompt=_channel_prompt,
             channel_context=_channel_context,
         )

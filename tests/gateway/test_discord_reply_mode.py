@@ -285,3 +285,14 @@ class TestReplyToAuthorship:
         event = reply_text_adapter.handle_message.await_args.args[0]
         assert event.reply_to_is_own_message is False
         assert event.reply_to_author_id == "4242"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind, native", [("reply", True), ("default", None)])
+    async def test_only_a_native_reply_is_marked_one(self, reply_text_adapter, kind, native):
+        """A forward names its message in ``reference`` too, but its type is not ``reply`` (t_a2163c53)."""
+        resolved = SimpleNamespace(content="Ship it?", author=SimpleNamespace(id=999))
+        message = _make_message(content="1", reference=SimpleNamespace(message_id=555, resolved=resolved))
+        message.type = getattr(sys.modules[DiscordAdapter.__module__].discord.MessageType, kind)
+        await reply_text_adapter._handle_message(message)
+        event = reply_text_adapter.handle_message.await_args.args[0]
+        assert event.reply_to_message_id == "555" and event.native_reply is native

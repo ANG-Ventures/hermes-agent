@@ -811,7 +811,7 @@ With `wait=false` the agent posts 1 to 5 questions right under its final message
 - The buttons never expire and keep working after a gateway restart (one small file per open question message in `~/.hermes/gateway/asks/`).
 - Each question takes one tap. The message then shows the pick and its buttons are disabled.
 - Only one person's tap counts: `ask_owner_id` when set, otherwise the person the turn was answering. Anyone else gets a private refusal.
-- When you answer in words, typed or by voice, the question's buttons are disabled so a late tap cannot answer it twice. Replying to the question's message does this at once; after an answer in any other message, the agent closes the question itself.
+- When you answer in words, typed or by voice, the question's buttons are disabled so a late tap cannot answer it twice. Replying to the question's message does this as soon as a turn takes your reply (while Hermes is paused or the chat is muted, the buttons stay); after an answer in any other message, the agent closes the question itself.
 - A question marked `irreversible` (it spends money or starts something that cannot be undone) never has buttons. You type the answer.
 
 ```yaml

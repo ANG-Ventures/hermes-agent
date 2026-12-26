@@ -9,8 +9,8 @@ Nothing waits for the tap: it is turned into an ordinary message from the owner 
 below) and goes through ``handle_message`` like anything he types. Unlike the blocking prompts there is no
 live ``View`` behind a button. Each ask is one JSON file under ``<HERMES_HOME>/gateway/asks`` and every connect
 registers one ``on_interaction`` listener that looks the tap up there, so a gateway restart loses
-nothing and nothing expires. A question answered in words is closed, buttons included: at once when the owner
-replies to its message (``settle_reply``), else by the agent (``clarify(close=[...])``). The record itself
+nothing and nothing expires. A question answered in words is closed, buttons included: when a turn takes
+the owner's reply to its message (``close_replied``), else by the agent (``clarify(close=[...])``). The record itself
 lives in ``gateway/ask_store.py``.
 """
 
@@ -160,19 +160,19 @@ async def redraw(adapter, records: list[dict]) -> None:
             logger.warning("[%s] ask %s: could not show that it is closed", adapter.name, record["id"], exc_info=True)
 
 
-async def settle_reply(adapter, event) -> None:
-    """The owner answered a question by replying to its message, typed or by voice: its buttons are done."""
-    from plugins.platforms.discord.adapter import discord
+def close_replied(adapter, event) -> None:
+    """A turn took the owner's reply to a question, typed or by voice: its buttons are done."""
+    task = asyncio.create_task(_settle_reply(adapter, str(event.reply_to_message_id), str(event.sender_id() or "")))
+    adapter._background_tasks.add(task)
+    task.add_done_callback(adapter._background_tasks.discard)
 
-    if event.internal or not event.reply_to_message_id or not event._gateway_accepted or event.get_command():
+
+async def _settle_reply(adapter, message_id: str, user_id: str) -> None:
+    try:
+        record = await asyncio.to_thread(_close_replied, adapter, message_id, user_id)
+    except OSError:
+        logger.exception("[%s] the question in message %s could not be closed by a reply", adapter.name, message_id)
         return
-    # A forward names its message too, but its type is not ``reply``.
-    if getattr(event.raw_message, "type", None) != discord.MessageType.reply:  # ty: ignore[missing-attribute]  # SDK
-        return
-    if _paused_notice(event.source) is not None:  # accepted here, but the runner refuses the turn
-        return
-    record = await asyncio.to_thread(
-        _close_replied, adapter, str(event.reply_to_message_id), str(event.source.user_id or ""))
     if record is not None:
         logger.info("[%s] ask %s: closed by a reply", adapter.name, record["id"])
         await redraw(adapter, [record])
