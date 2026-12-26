@@ -210,6 +210,23 @@ processes currently holding the database (`<db> is held by PID <n> (<command>)`)
 so you know what to stop; when the holder scan is partial or unavailable it says
 `cannot prove the database is quiet` instead of giving an all-clear.
 
+## Kanban Card Records
+
+The kanban board can store facts about a card as rows instead of working them out from comments each time. Each record has a switch, read only from the root `config.yaml` (the profile that owns the board), never from a named profile's:
+
+```yaml
+records:
+  prs: "off"   # which pull requests belong to a card
+```
+
+| Value | Effect |
+|---|---|
+| `"off"` | Nothing is written (default) |
+| `"shadow"` | Rows are written. A row that fails is logged and the board write still succeeds |
+| `"on"` | Rows are written. A row that fails also fails the board write |
+
+Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. With `records.prs` in `shadow` or `on`, `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
+
 ## Environment Variable Substitution
 
 You can reference environment variables in `config.yaml` using `${VAR_NAME}` syntax:

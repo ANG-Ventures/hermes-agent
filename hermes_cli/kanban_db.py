@@ -75,6 +75,7 @@ from hermes_cli import kanban_review_schema as _review_schema
 from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli import kanban_event_status as _kes
 from hermes_cli import kanban_orphan_scan
+from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_schema as _krs
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
 _log = logging.getLogger(__name__)
@@ -9231,6 +9232,7 @@ def _add_comment_txn(
             actor=author.strip(),
             run_id=run_id,
         )
+        _krp.record_comment(conn, task_id, body, run_id=run_id)
         return int(cur.lastrowid or 0)
 
 
@@ -9524,6 +9526,7 @@ def _insert_comment(
         "INSERT INTO task_comments (task_id, author, body, run_id, session_ref, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)", (task_id, author, body, run_id, session_ref, created_at),
     )
+    _krp.record_comment(conn, task_id, body, run_id=run_id)
 
 
 _NO_JOURNAL_BOARD = object()
@@ -13253,6 +13256,7 @@ def complete_task(
                 summary=synth_summary,
                 metadata=synth_metadata,
             )
+        _krp.record_handback(conn, task_id, metadata, run_id=run_id, survivor_pr=survivor_pr)
         # Carry the handoff summary in the event payload so gateway
         # notifiers and dashboard WS consumers can render it without a
         # second SQL round-trip. First line only, 400 char cap — the
@@ -16062,6 +16066,7 @@ def _request_review_txn(
             summary=summary, metadata=metadata, synthesize=bool(summary or metadata),
             profile=implementer,
         )
+        _krp.record_handback(conn, task_id, metadata, run_id=run_id)
         payload: dict = {
             "summary": _first_line(summary, 400) or None,
             "implementer": implementer,
@@ -16645,6 +16650,7 @@ def request_changes(
                 run_id=int(current_run_id),
             )
             posted.append((int(comment_cur.lastrowid or 0), int(current_run_id), now))
+            _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))
         reviewer = task_row["assignee"]
         if isinstance(reviewer, str) and reviewer.strip():
             reviewer = _canonical_assignee(reviewer)
@@ -17834,6 +17840,7 @@ def triage_resolve_task(
                     _run_id, _sess_ref, now,
                 ),
             )
+            _krp.record_comment(conn, task_id, reason, run_id=_run_id)
         _append_event(
             conn, task_id, "triage_resolved",
             {"to": to, "reason": reason, "actor": actor},

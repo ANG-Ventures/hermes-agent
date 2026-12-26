@@ -59,6 +59,14 @@
    "reason": "the SQLite store, split out of kanban_db.py",
    "approved": "legacy-baseline"
   },
+  "hermes_cli/kanban_records.py": {
+   "reason": "the SQLite store: read and write helpers of the typed card records",
+   "approved": "t_a8509367"
+  },
+  "hermes_cli/kanban_records_prs.py": {
+   "reason": "the SQLite store: card_prs",
+   "approved": "t_a8509367"
+  },
   "hermes_cli/kanban_records_schema.py": {
    "reason": "the SQLite store: schema of the typed card records",
    "approved": "t_f9dcfae5"
