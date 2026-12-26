@@ -735,6 +735,8 @@ async def test_a_served_profiles_desktop_session_admits_its_own_process_notices(
 
     match = gateway.process_event(secondary, sid, 'watch_match', event_id='match-1', pattern='READY')
     assert await gateway.drain(match) == [], 'the watch match was refused and requeued'
+    # A completion that lands while the match still waits joins its turn (one turn for both, by design).
+    await gateway.settled(secondary, sid, 2)
     completion = gateway.process_event(secondary, sid, 'completion', exit_code=0)
     assert await gateway.runner._deliver_completion_notification('[job finished]', completion) is True
     await gateway.settled(secondary, sid, 3)

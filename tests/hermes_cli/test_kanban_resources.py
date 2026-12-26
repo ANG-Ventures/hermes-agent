@@ -3,9 +3,16 @@ card is done/archived the dispatcher sweep stops it, unless the body says ``keep
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
+import re
+import shutil
 import sqlite3
 import subprocess
+import sys
+import tarfile
 import uuid
 from pathlib import Path
 
@@ -230,9 +237,25 @@ def test_dispatcher_tick_runs_the_sweep(kanban_home, monkeypatch):
         assert len(seen) == 1
 
 
+def _import_sleep_image(tag: str) -> bool:
+    """An image holding this host's own ``sleep`` and the libraries it loads: no registry, so no rate limit or
+    network fault can skip the test."""
+    sleep = shutil.which("sleep") or ""
+    ldd = subprocess.run(["ldd", sleep], capture_output=True, text=True, timeout=20, check=False)
+    libs = re.findall(r"(/\S+) \(0x", ldd.stdout)
+    blob = io.BytesIO()
+    with tarfile.open(fileobj=blob, mode="w", dereference=True) as tar:
+        for name, path in {"/bin/sleep": os.path.realpath(sleep), **{lib: os.path.realpath(lib) for lib in libs}}.items():
+            tar.add(path, arcname=name)
+    return subprocess.run(["docker", "import", "-", tag], input=blob.getvalue(), capture_output=True,
+                          timeout=120, check=False).returncode == 0
+
+
 def test_real_container_is_stopped_by_the_sweep(kanban_home):
     """The closing-condition fixture: a throwaway container started under a card is gone after
     the card completes and one sweep runs. Skipped where docker is not usable."""
+    if sys.platform != "linux":
+        pytest.skip("the container runs this host's own sleep")
     try:
         ok = subprocess.run(["docker", "info"], capture_output=True, timeout=20).returncode == 0
     except (OSError, subprocess.SubprocessError):
@@ -240,10 +263,10 @@ def test_real_container_is_stopped_by_the_sweep(kanban_home):
     if not ok:
         pytest.skip("docker not available")
     name = f"kres-test-{uuid.uuid4().hex[:8]}"
-    if subprocess.run(["docker", "run", "-d", "--rm", "--name", name, "alpine:3", "sleep", "300"],
-                      capture_output=True, timeout=120).returncode != 0:
-        pytest.skip("cannot start alpine:3")
+    assert _import_sleep_image(name)
     try:
+        subprocess.run(["docker", "run", "-d", "--rm", "--name", name, name, "/bin/sleep", "300"],
+                       capture_output=True, timeout=120, check=True)
         with kbc.connect_closing() as conn:
             tid, _ = _running_card(conn)
             kres.kanban_run_resource(conn, tid, "container", name, "local")
@@ -263,6 +286,8 @@ def test_real_container_is_stopped_by_the_sweep(kanban_home):
                 subprocess.run(["docker", "kill", name], capture_output=True, timeout=20)
             except (OSError, subprocess.SubprocessError):
                 pass
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            subprocess.run(["docker", "rmi", "-f", name], capture_output=True, timeout=60, check=False)
 
 
 def test_a_resource_another_live_card_still_owns_is_not_stopped(kanban_home):

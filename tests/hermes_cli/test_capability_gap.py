@@ -377,40 +377,47 @@ def test_unwritable_ledger_keeps_block_and_row(fleet, monkeypatch):
     assert len(_events(tid)) == 1
 
 
+_FORBIDDEN_EVENTS = frozenset({"subprocess.Popen", "os.system", "os.exec", "os.fork", "os.forkpty", "time.sleep",
+                               "sqlite3.connect"})
+
+
 def test_emitter_is_fast_and_does_no_io_beyond_db_and_ledger(fleet, monkeypatch):
     """Fast = bounded work, counted, not timed: a stopwatch here measured the host's load. One call is one
-    short write transaction holding one INSERT, plus one open of the ledger. The emitter swallows exceptions,
-    so forbidden calls are recorded, not raised."""
-    import builtins
-    import subprocess
+    short write transaction holding one INSERT, plus one open of the ledger. The interpreter's own audit events
+    are the probe, so no spelling of an open, a connect or a spawn gets past it. A forbidden operation is refused
+    before it happens and recorded, because the emitter swallows the refusal."""
+    import sys
     tid, run_id = _card(monkeypatch)
-    gap.fleet_host_onboard()  # module load is a one-time cost, not the emitter's
     forbidden, opened, sql = [], [], []
-    me = threading.get_ident()  # another thread's sleep or open is not the emitter's
+    me, armed = threading.get_ident(), False  # another thread's sleep or open is not the emitter's
 
-    def record(owner, name, into, what):
-        real = getattr(owner, name)
+    def probe(event, args):  # an audit hook cannot be removed: disarmed, it does nothing
+        if not armed or threading.get_ident() != me:
+            return
+        if event == "open":
+            if not isinstance(args[0], int):  # an fd: its own open was seen
+                opened.append(Path(os.fsdecode(args[0])))
+        elif event in _FORBIDDEN_EVENTS or event.startswith(("socket.", "os.spawn", "os.posix_spawn")):
+            forbidden.append((event, args))
+            raise PermissionError(f"the emitter must not: {event}")
 
-        def spy(*a, **k):
-            if threading.get_ident() == me:
-                into.append(what(a))
-            return real(*a, **k)
-
-        monkeypatch.setattr(owner, name, spy)
-
-    record(subprocess.Popen, "__init__", forbidden, lambda a: ("subprocess", a[1:]))
-    record(os, "system", forbidden, lambda a: ("subprocess", a))
-    record(socket, "create_connection", forbidden, lambda a: ("net", a))
-    record(time, "sleep", forbidden, lambda a: ("sleep", a))
-    record(os, "open", opened, lambda a: Path(a[0]))
-    record(builtins, "open", opened, lambda a: a[0])
-    conn = kb.connect()
-    try:
-        conn.set_trace_callback(sql.append)
-        assert gap.record_capability_gap(conn, tid, run_id=run_id, host_raw="ace-ai", profile="daedalus",
+    def emit():
+        return gap.record_capability_gap(conn, tid, run_id=run_id, host_raw="ace-ai", profile="daedalus",
                                          gap_class="cmd_not_found", requirement_id="C5", tool="op-cached-read",
                                          message="m")
-        conn.set_trace_callback(None)
+
+    conn = kb.connect()
+    try:
+        sys.addaudithook(probe)
+        armed = True
+        try:
+            assert emit()
+            opened.clear()  # lazy imports and the fleet module's load are one-time costs, not the emitter's
+            conn.set_trace_callback(sql.append)
+            assert emit()
+        finally:
+            armed = False
+            conn.set_trace_callback(None)
         verbs = [s.split()[0].upper() for s in sql]
         assert [v for v in verbs if v != "PRAGMA"] == ["BEGIN", "INSERT", "COMMIT"], sql
         assert len(verbs) <= 10, sql  # write_txn's own constant PRAGMA checks (4 or 5 today)
@@ -666,9 +673,14 @@ def test_one_emitter_and_four_hook_sites():
     """AST contract (I3): nothing but the hooks module calls the emitter or names the event kind / ledger,
     and each hook is called only from its declared site."""
     emitter_calls, hook_calls, kind_literals = {}, {}, set()
+    # Parsing the whole tree took a minute, and only a file that spells one of the names can hold a node below.
+    names = ("record_capability_gap", *_ALLOWED_HOOK_CALLERS, gap.EVENT_KIND, "gaps.jsonl")
     for rel, p in _production_py():
         try:
-            tree = ast.parse(p.read_text(encoding="utf-8"))
+            text = p.read_text(encoding="utf-8")
+            if not any(name in text for name in names):
+                continue
+            tree = ast.parse(text)
         except (SyntaxError, UnicodeDecodeError, OSError):
             continue
         for node in ast.walk(tree):
