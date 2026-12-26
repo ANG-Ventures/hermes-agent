@@ -97,9 +97,8 @@ def _gating(conn: sqlite3.Connection, child: str, parent: str) -> bool:
 
 def _boards_own(conn: sqlite3.Connection, row: _Row) -> bool:
     """The link was written on the board after it was taken over: again, or as another kind."""
-    last = conn.execute("SELECT actor_profile FROM task_events WHERE task_id = ? AND kind = 'linked' AND json_extract("
-                        "payload, '$.parent') = ? ORDER BY id DESC LIMIT 1", (row.child, row.parent)).fetchone()
-    return last is not None and not (last[0] or "").startswith("linear:")
+    made = [e for e in kb.list_events(conn, row.child) if e.kind == "linked" and (e.payload or {}).get("parent") == row.parent]
+    return not made or not (made[-1].actor_profile or "").startswith("linear:")   # none: pruned while the card was closed
 
 
 # --- what Linear holds -----------------------------------------------------------------------------------------------
@@ -192,9 +191,9 @@ def delete_relation(tr: Any, issue_id: str, relation_id: str) -> bool:
 # --- the claim door ---------------------------------------------------------------------------------------------------
 
 def released(conn: sqlite3.Connection, child: str) -> set:
-    """The issues whose relation into ``child`` was taken over and whose card is archived. That releases the child here
+    """The ids of the relations into ``child`` taken over whose card is archived. That releases the child here
     but is no completed state in Linear; the claim's own transaction still checks the parents."""
-    return {r.blocker for r in _rows(conn, "child = ? AND linked = 1", child) if _status(conn, r.parent) == "archived"}
+    return {r.relation for r in _rows(conn, "child = ? AND linked = 1", child) if _status(conn, r.parent) == "archived"}
 
 
 def blocked(conn: sqlite3.Connection, iid: str, blockers: Iterable[str]) -> str:
@@ -252,7 +251,7 @@ class _Run:
         # A relation turned round, or a chain reordered: the poll delivers the issue that is blocked now, but the old link
         # goes first. It is on one of the cards the new blocker itself waits on, or on the blocker.
         above = {self.cards[b] for card, got in found.items() for b in got.blocks
-                 if b in self.cards and (card, b) not in self.rows}
+                 if b in self.cards and not ((card, b) in self.rows and self.rows[card, b].linked)}
         walk = list(above)
         while walk:
             new = set(kb.parent_ids(conn, walk.pop())) - above

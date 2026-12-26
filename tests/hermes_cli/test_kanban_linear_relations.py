@@ -168,13 +168,17 @@ def test_removing_the_relation_of_a_link_made_on_the_board_leaves_the_link(board
 
 
 @pytest.mark.parametrize("edits, kind", [
-    ([("link", "--kind", "after-merge")], "after-merge"), ([("unlink",), ("link",)], "blocks")], ids=["kind", "again"])
+    ([("link", "--kind", "after-merge")], "after-merge"), ([("unlink",), ("link",)], "blocks"), ([], "blocks")],
+    ids=["kind", "again", "event-pruned"])
 def test_a_link_written_on_the_board_since_the_import_stays(board, monkeypatch, edits, kind):
     (a, b), (ia, ib) = board.cards, board.issues
     board.fake.person_blocks(ia, ib)
     _sync()
     for verb, *more in edits:
         assert (step := cli(verb, b, a, *more))["exit"] == 0, step
+    if not edits:   # as ``kanban gc`` does on a closed card: who wrote the link last is not known any more
+        with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+            conn.execute("DELETE FROM task_events WHERE kind = 'linked'")
     board.fake.person_unblocks(ia, ib)
     monkeypatch.setattr(rel, "RECHECK", 0)
     _sync()
@@ -244,6 +248,20 @@ def test_a_relation_turned_round_waits_for_the_removals_history_entry(board):
     fake.late_relations = 1
     assert f"relation: {b} blocked by {a}: waits until it is known who removed the other relation" in _sync()
     assert board.links() == {a: {b: "blocks"}} and len(fake.relations) == 1
+    _sync()
+    assert board.links() == {b: {a: "blocks"}} and len(fake.relations) == 1 and board.said(0) == board.said(1) == []
+
+
+def test_a_new_relation_that_waits_still_has_the_old_link_read(board):
+    fake, (a, b), (ia, ib) = board.fake, board.cards, board.issues
+    fake.person_blocks(ia, ib)
+    _sync()
+    _sync()
+    fake.person_blocks(ib, ia)
+    fake.late_relations = 2     # both reads of the next run
+    assert "who did it is not visible yet (run 1 of 5)" in _sync()
+    fake.late_relations = 0
+    fake.person_unblocks(ia, ib)
     _sync()
     assert board.links() == {b: {a: "blocks"}} and len(fake.relations) == 1 and board.said(0) == board.said(1) == []
 
@@ -338,6 +356,11 @@ def test_a_blocker_archived_with_its_children_let_go_does_not_stop_the_claim(boa
     step = cli("claim", a)      # without the key a claim is judged as on a board that never had it
     assert step["exit"] == 1 and "linear_native_blocked" in step["stderr"], step
     cfg.write_text(with_key, encoding="utf-8")
+    fake, taken_over = board.fake, dict(board.fake.relations)
+    fake.person_unblocks(ia, ib)
+    fake.person_blocks(ia, ib, who=OTHER)   # another relation, which no sync has judged yet
+    assert cli("claim", a)["exit"] == 1
+    fake.relations = taken_over
     assert (step := cli("claim", a))["exit"] == 0, step
 
 
@@ -366,6 +389,16 @@ def test_a_malformed_list_is_refused(board, value):
     step = cli("linear-sync")
     assert step["exit"] == 2 and "person_relations must be a list of Linear user ids" in step["stderr"]
     assert len(board.fake.requests) == since
+
+
+def test_a_board_without_real_text_cannot_have_the_key(board):
+    cfg = kb.kanban_home() / "config.yaml"
+    text = cfg.read_text(encoding="utf-8")
+    cfg.write_text(text.replace('real_text: {approved_ref: "123456789012345678"}', ""), encoding="utf-8")
+    board.fake.person_blocks(*board.issues, who=OTHER)
+    step = cli("linear-sync")
+    assert step["exit"] == 2 and "person_relations needs real_text" in step["stderr"], step
+    assert len(board.fake.relations) == 1
 
 
 def test_without_the_key_nothing_is_read_and_a_refused_claim_names_the_blocker(

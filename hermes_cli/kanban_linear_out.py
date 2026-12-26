@@ -1808,9 +1808,10 @@ def _observe_claim(conn, task_id, gate):
     if not obs.complete or obs.blocked_by is None:
         raise LinearOutRefused("linear_native_unknown", "linear_native_unknown")
     from hermes_cli import kanban_linear_relations as relations
-    waiting = [b.blocker_id for b in obs.blocked_by if not b.completed]
+    waiting = [b for b in obs.blocked_by if not b.completed]
     if waiting:   # t_51c4e13b: the refusal names them, for ``show``
-        waiting = sorted(set(waiting) - (relations.released(conn, task_id) if gate.person_relations else set()))
+        released = relations.released(conn, task_id) if gate.person_relations else set()
+        waiting = sorted({b.blocker_id for b in waiting if b.relation_id not in released})
         if waiting:
             raise LinearOutRefused("linear_native_blocked", "linear_native_blocked",
                                    relations.blocked(conn, linear_id(snapshot[2]), waiting))

@@ -5894,9 +5894,8 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
             enr = kbs._linear_entry(section, board)
             if enr is None:
                 return _err(f"kanban: refused: kanban.linear.boards.{board} requires non-empty {', '.join(keys)}", 2)
-        if kbs.person_relations_malformed(board):   # an enrolled board too: never read as an empty or absent list
-            return _err(f"kanban: refused: kanban.linear.boards.{board}.{kbs.PERSON_RELATIONS_KEY} must be a list of "
-                        "Linear user ids", 2)
+        if why := kbs.person_relations_refused(board):   # an enrolled board too: never read as an empty or absent list
+            return _err(f"kanban: refused: kanban.linear.boards.{board}.{kbs.PERSON_RELATIONS_KEY} {why}", 2)
         try:   # every poll, enrol and flush below takes the board sync lock
             if dry_run:
                 return _linear_dry_run(conn, board, enr, args, post=post, token_source=token_source)

@@ -249,14 +249,18 @@ def person_relations(entry: Any) -> Optional[tuple]:
     """t_51c4e13b: ``kanban.linear.boards.<slug>.person_relations``, the Linear user ids whose 'blocked by' relations
     ``linear-sync`` takes over as kanban links, as a sorted tuple. Present (possibly empty): every other such relation
     is answered with a comment and removed in Linear. Absent: None, relations are only read before a claim. Malformed:
-    None too, and ``linear-sync`` refuses to run (:func:`person_relations_malformed`)."""
+    None too, and ``linear-sync`` refuses to run (:func:`person_relations_refused`)."""
     return _linear_users(entry, PERSON_RELATIONS_KEY)
 
 
-def person_relations_malformed(board: str) -> bool:
-    """The board owner's config writes ``person_relations`` for ``board`` and it is no list of Linear user ids."""
+def person_relations_refused(board: str) -> str:
+    """Why the ``person_relations`` that the board owner's config writes for ``board`` cannot be used, or ''."""
     entry = linear_board_entry(_board_owner_kanban_section(), board)
-    return isinstance(entry, dict) and PERSON_RELATIONS_KEY in entry and person_relations(entry) is None
+    if not isinstance(entry, dict) or PERSON_RELATIONS_KEY not in entry:
+        return ""
+    if person_relations(entry) is None:
+        return "must be a list of Linear user ids"
+    return "" if real_text_approved(entry) else "needs real_text: without it the comment that says why cannot be sent"
 
 
 def intake_creators(entry: Any) -> Optional[tuple]:
