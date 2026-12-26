@@ -1118,6 +1118,44 @@ class SessionPersistenceMixin(SessionStoreHost):
                 "gateway.session: sessions.json mirror save failed after state.db commit: "
                 "%s", exc)
 
+    def _dispatch_sessions_json_save(  # noqa: atomic-write-on-loop loop-conditional guard: defers to the writer thread whenever a loop is running
+        self,
+        data: dict[str, Any],
+        generation: int,
+        *,
+        retired_keys=(),
+        must_be_synchronous: bool = False,
+    ) -> None:
+        """Write the legacy mirror, off the loop thread when there is one.
+
+        ``must_be_synchronous`` is set when state.db did NOT commit, i.e. the
+        mirror is the PRIMARY copy for this write and its failure must
+        propagate to the caller.  In that case the write stays inline even on
+        a loop thread: correctness outranks latency, and it is the rare path.
+        Never called with ``_lock`` held.
+
+        An inline write replaces a queued snapshot that is not newer: left in
+        the queue, it would land afterwards and put the older index back.
+        """
+        if must_be_synchronous or not self._loop_is_running():
+            with self._state.mirror_write_lock:
+                queued = getattr(self, "_sessions_json_pending", None)
+                if queued is not None and queued[1] > generation:
+                    queued = None
+                if queued is not None:
+                    retired_keys = frozenset(retired_keys) | queued[3]
+                self._save_sessions_json(
+                    data, **({"retired_keys": tuple(retired_keys)} if retired_keys else {})
+                )
+                if queued is not None:
+                    with self._sessions_json_cv:
+                        if self._sessions_json_pending is queued:
+                            self._sessions_json_pending = None
+                            self._sessions_json_written_seq = max(self._sessions_json_written_seq, queued[0])
+                            self._sessions_json_cv.notify_all()
+            return
+        self._queue_sessions_json_save(data, generation, retired_keys=retired_keys)
+
     def _save_sessions_json(self, data: dict[str, Any], *, retired_keys=()) -> None:
         """Write the legacy sessions.json mirror of the routing index (atomic + fsync), guarded
         by a cross-process lock and the routing-identity uniqueness check before replace."""

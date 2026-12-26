@@ -465,6 +465,66 @@ def test_flush_waits_for_the_deferred_write(tmp_path, monkeypatch):
     assert (store.sessions_dir / "sessions.json").exists()
 
 
+def _newer_inline_save_during_a_held_writer(store, key, *, queue_second: bool) -> dict:
+    """Save once on a loop and hold the writer thread in that write, then save a newer index from a thread with no
+    loop. ``queue_second``: another loop save, retiring an alias, waits in the queue meanwhile. -> the final file."""
+    entered, release = threading.Event(), threading.Event()
+    real = store._save_sessions_json
+
+    def save(data, **kwargs):
+        if threading.current_thread().name == "sessions-json-writer" and not entered.is_set():
+            entered.set()
+            assert release.wait(timeout=30)
+        return real(data, **kwargs)
+
+    store._save_sessions_json = save
+
+    async def loop_saves():
+        store._entries[key].session_id = "older"
+        store._save_index()
+        assert await asyncio.to_thread(entered.wait, 30)
+        if queue_second:
+            store._entries[key].session_id = "queued"
+            store._save_index(retired_keys={"agent:main:discord:alias"})
+
+    asyncio.run(loop_saves())
+    store._entries[key].session_id = "newer"
+    inline = threading.Thread(target=store._save_index)
+    inline.start()
+    inline.join(timeout=1)  # unordered, the newer write is on disk by now and the held older one lands on top
+    release.set()
+    inline.join(timeout=30)
+    assert not inline.is_alive() and store.drain_sessions_json_writes(timeout=30)
+    return json.loads((store.sessions_dir / "sessions.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("queue_second", [False, True], ids=["older-in-the-writer", "older-in-the-queue-too"])
+def test_an_older_deferred_write_never_lands_after_a_newer_inline_one(tmp_path, monkeypatch, queue_second):
+    """The mirror went stale until the next full save: scripts that wake a chat then found its previous session."""
+    store = _make_store(tmp_path, monkeypatch)
+    key = _seed_entries(store, keys=3)
+    assert _newer_inline_save_during_a_held_writer(store, key, queue_second=queue_second)[key]["session_id"] == "newer"
+
+
+@pytest.mark.timeout(120)
+def test_an_inline_write_takes_over_the_queued_snapshots_retired_keys(tmp_path, monkeypatch):
+    """The queued snapshot is dropped, so the alias it was allowed to retire must ride on the newer write: without
+    it the uniqueness check would refuse that write."""
+    store = _make_store(tmp_path, monkeypatch)
+    key = _seed_entries(store, keys=3)
+    writes = []
+    real = store._save_sessions_json
+
+    def save(data, *, retired_keys=()):
+        writes.append((data[key]["session_id"], set(retired_keys)))
+        return real(data, retired_keys=retired_keys)
+
+    monkeypatch.setattr(store, "_save_sessions_json", save)
+    _newer_inline_save_during_a_held_writer(store, key, queue_second=True)
+    assert writes == [("older", set()), ("newer", {"agent:main:discord:alias"})]
+
+
 @pytest.mark.timeout(60)
 def test_mirror_stays_inline_when_state_db_did_not_commit(tmp_path, monkeypatch):
     """When the mirror is the PRIMARY copy, its failure must reach the caller.
