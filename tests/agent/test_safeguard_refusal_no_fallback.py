@@ -132,7 +132,8 @@ def test_worker_refusal_blocks_card_needs_input(tmp_path, monkeypatch):
         conn.close()
     assert reason.startswith("safeguard_refusal:")
     assert "model=claude-opus-5-5 category=cyber" in reason
-    assert "Rephrase" in reason
+    assert "Nothing falls back on its own" in reason
+    assert "Reword the card, or move it to another model on purpose" in reason
 
 
 def test_worker_refusal_hook_ignores_other_failures(monkeypatch):
