@@ -1466,8 +1466,9 @@ def heartbeat_worker(
     Returns True on success, False if the task is not in a state that
     should be heartbeating (not running, or claim expired).
     """
+    from hermes_cli.kanban_lock_time import heartbeat_txn
     now = int(time.time())
-    with _kb.write_txn(conn):
+    with heartbeat_txn(conn):
         sql = "UPDATE tasks SET last_heartbeat_at = ? WHERE id = ? AND status = 'running'"
         params: tuple = (now, task_id)
         if expected_run_id is not None:
@@ -1482,10 +1483,7 @@ def heartbeat_worker(
             else _kb._current_run_id(conn, task_id)
         )
         if run_id is not None:
-            conn.execute(
-                "UPDATE task_runs SET last_heartbeat_at = ? WHERE id = ?",
-                (now, run_id),
-            )
+            conn.execute("UPDATE task_runs SET last_heartbeat_at = ? WHERE id = ?", (now, run_id))
         payload: dict[str, Any] = {}
         if note:
             payload["note"] = note

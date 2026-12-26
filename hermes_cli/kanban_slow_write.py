@@ -40,7 +40,7 @@ class TxnClock:
             return
         frame = sys._getframe(1)        # back to the function that holds the ``with write_txn(...)`` block
         while frame.f_back and (frame.f_code.co_filename in (__file__, contextlib.__file__)
-                                or frame.f_code.co_name == "write_txn"):
+                                or frame.f_code.co_name in ("write_txn", "heartbeat_txn")):
             frame = frame.f_back
         logger.log(logging.WARNING if hold_s >= SLOW_S else logging.INFO,
                    "kanban.db slow write: wait_s=%.1f hold_s=%.1f verb=%s.%s pid=%d%s", wait_s, hold_s,

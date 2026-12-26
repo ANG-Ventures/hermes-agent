@@ -9557,9 +9557,9 @@ def _journal_append(conn: sqlite3.Connection, task_id, kind, payload, **kw) -> N
         board = _journal_board_slug(conn)
         if board is _NO_JOURNAL_BOARD:
             return
-        from hermes_cli import kanban_journal
+        from hermes_cli import kanban_lock_time as klt
 
-        _krec.journal(conn, lambda: kanban_journal.append(board, task_id, kind, payload, **kw))
+        _krec.journal(conn, lambda: klt.append_journal_line(conn, board, task_id, kind, payload, **kw))
     except Exception:  # pragma: no cover - the journal is a net, never a gate
         pass
 
@@ -11193,11 +11193,10 @@ def heartbeat_claim(
     """Extend a running claim; True if we still own it."""
     expires = int(time.time()) + _resolve_claim_ttl_seconds(ttl_seconds)
     lock = claimer or _claimer_id()
-    with write_txn(conn):
-        cur = conn.execute(
-            "UPDATE tasks SET claim_expires = ? "
-            "WHERE id = ? AND status = 'running' AND claim_lock = ?", (expires, task_id, lock),
-        )
+    from hermes_cli.kanban_lock_time import heartbeat_txn
+    with heartbeat_txn(conn):
+        cur = conn.execute("UPDATE tasks SET claim_expires = ? WHERE id = ? AND status = 'running' AND claim_lock = ?",
+                           (expires, task_id, lock))
         if cur.rowcount != 1:
             return False
         _extend_run_claim(conn, task_id, expires)
