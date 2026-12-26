@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
 from fabric.contracts import wire
+from sqlite_support import WalUnsupportedError, is_sqlite_wal_reset_vulnerable
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS copy_sessions (
@@ -104,6 +105,8 @@ _PUT_ROW = ("INSERT INTO copy_rows VALUES (?, 0, ?, ?, ?, ?) "
 _FILE_ROW = ("INSERT INTO copy_rows SELECT :session, :tail, :row_id, :version, :uid, :row WHERE NOT EXISTS (SELECT 1 "
              "FROM copy_rows WHERE session_id = :session AND tail_id = :tail AND row_id = :row_id "
              "AND message_uid = :uid AND version = :version AND row = :row)")
+#: The columns every store numbers for itself: ``import_moved_session`` leaves them out.
+_OWN_COLUMNS = frozenset({"id", "display_order"})
 _GAP = "prev_hash names a batch this epoch's chain does not hold"
 #: No purge reaches a tail filed within the last day, whoever asks.
 MIN_PURGE_AGE_MS = 86_400_000
@@ -155,9 +158,14 @@ def _now_ms() -> int:
 
 class CentralStore:
     """The one writer of the central store at *path*. A second one, in this process or another, gets
-    ``StoreLocked``. *keys* is the keyring lease grants are checked against (key id -> key bytes)."""
+    ``StoreLocked``; a SQLite whose WAL can corrupt the store gets ``WalUnsupportedError``, before any file is
+    opened. *keys* is the keyring lease grants are checked against (key id -> key bytes)."""
 
     def __init__(self, path: Path, keys: Mapping[str, bytes], *, now_ms: Callable[[], int] = _now_ms) -> None:
+        if is_sqlite_wal_reset_vulnerable():
+            raise WalUnsupportedError(f"SQLite {sqlite3.sqlite_version} has the WAL-reset bug, which can corrupt the "
+                                      "central store (https://sqlite.org/wal.html#walresetbug): run the receiver on "
+                                      "SQLite 3.51.3 or later, as Hermes's own Python has")
         self._keys, self._now_ms = dict(keys), now_ms
         # The lock is a transaction held open on a file beside the store: it ends with the process, however it
         # ends, and it leaves the store itself free for readers and page-level copies.
@@ -297,10 +305,13 @@ class CentralStore:
         back gives its versions a second time): that write is filed, not written over; under a new epoch, where row
         ids are another store's, a message the new history does not carry, and every row written after the version of
         this copy the new history was built on (the new host never saw that write): every row, when it was built on
-        an epoch this copy never held."""
+        an epoch this copy never held. The tail of the held epoch shows up to which version its host may have given
+        versions twice; one of those does not say which write the new host saw, so the contents are compared."""
         session_id, same_epoch = batch["session_id"], held.epoch == batch["epoch"]
         rows = {(entry["row_id"], entry["row"]["message_uid"]): entry for entry in batch["rows"]}
-        uids = {uid for _, uid in rows}
+        sent_as: dict[str, list[Mapping[str, Any]]] = {}
+        for (_, uid), entry in rows.items():
+            sent_as.setdefault(uid, []).append(entry["row"])
         # A history built on an epoch this copy never held names no version of this copy: none of it counts as seen.
         built_here = batch["base_epoch"] == held.epoch
         seen = batch["base_version"] if built_here else 0
@@ -310,9 +321,21 @@ class CentralStore:
             return sent is None or version > sent["version"] or (
                 version == sent["version"] and json.loads(row) != sent["row"])
 
+        given_twice = 0 if same_epoch else conn.execute(
+            "SELECT COALESCE(MAX(r.version), 0) FROM copy_rows r JOIN copy_tails t ON t.session_id = r.session_id "
+            "AND t.tail_id = r.tail_id WHERE t.session_id = ? AND t.host = ? AND t.epoch = ?",
+            (session_id, held.host, held.epoch)).fetchone()[0]
+
+        def message(row: Mapping[str, Any]) -> dict[str, Any]:
+            return {name: value for name, value in row.items() if name not in _OWN_COLUMNS}
+
+        def never_seen(uid: str, version: int, row: str) -> bool:
+            return uid not in sent_as or version > seen or (
+                version <= given_twice and message(json.loads(row)) not in map(message, sent_as[uid]))
+
         gone = [row_id for row_id, uid, version, row in conn.execute(
             "SELECT row_id, message_uid, version, row FROM copy_rows WHERE session_id = ? AND tail_id = 0", (session_id,))
-            if (written_over(row_id, uid, version, row) if same_epoch else uid not in uids or version > seen)]
+            if (written_over(row_id, uid, version, row) if same_epoch else never_seen(uid, version, row))]
         if gone:
             why = "a whole-session batch no longer holds these rows, or holds another write of them" if same_epoch \
                 else f"epoch {batch['epoch']}'s history does not carry these rows" if built_here \
@@ -338,19 +361,23 @@ class CentralStore:
     def _tail(self, conn: sqlite3.Connection, batch: Mapping[str, Any], reason: str) -> tuple[str, str]:
         """File *batch* under "tail from <host>, epoch N". The carry manifest of an older epoch is kept as that
         epoch's: it says what the computer that held it carried off. The one stored stays when it came with a
-        batch of a higher ``through_version``: an early batch delivered again brings an older manifest."""
+        batch of a higher ``through_version`` and was not made before this one: an early batch delivered again
+        brings an older manifest, but a host put back from a backup counts its versions again from a lower one, and
+        its manifest is newer. The times are the pushing host's."""
         session_id, host, epoch = batch["session_id"], batch["host"], batch["epoch"]
         tail_id = self._tail_id(conn, session_id, host, epoch, reason)
         for entry in batch["rows"]:
             conn.execute(_FILE_ROW, {"session": session_id, "tail": tail_id, "row_id": entry["row_id"],
                                      "uid": entry["row"]["message_uid"], "version": entry["version"],
                                      "row": json.dumps(entry["row"])})
-        through = batch["through_version"]
-        conn.execute("INSERT OR REPLACE INTO copy_manifests SELECT ?, ?, ?, ?, ? WHERE ? < "
-                     "(SELECT epoch FROM copy_sessions WHERE session_id = ?) AND NOT EXISTS "
-                     "(SELECT 1 FROM copy_manifests WHERE session_id = ? AND epoch = ? AND version > ?)",
-                     (session_id, epoch, host, json.dumps(batch["manifest"]), through, epoch, session_id,
-                      session_id, epoch, through))
+        manifest, through = batch["manifest"], batch["through_version"]
+        version, at_ms = conn.execute(
+            "SELECT version, json_extract(manifest, '$.at_ms') FROM copy_manifests WHERE session_id = ? AND epoch = ?",
+            (session_id, epoch)).fetchone() or (0, 0)
+        if through >= version or manifest["at_ms"] > at_ms:
+            conn.execute("INSERT OR REPLACE INTO copy_manifests SELECT ?, ?, ?, ?, ? WHERE ? < "
+                         "(SELECT epoch FROM copy_sessions WHERE session_id = ?)",
+                         (session_id, epoch, host, json.dumps(manifest), max(through, version), epoch, session_id))
         return "tail", f"filed as tail {tail_id}: {reason}"
 
     def tails(self) -> list[dict[str, Any]]:

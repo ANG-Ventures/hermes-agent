@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -27,6 +28,7 @@ from persistence.sqlite.admin import SQLiteProfileRepairAdmin
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.engine import LCMEngine
 from plugins.context_engine.lcm.session_move import export_session_tree, import_session_tree
+from sqlite_support import WalUnsupportedError
 from tests.fixtures.storage_seed import seed_messages, seed_session
 
 REPO = Path(wire.__file__).resolve().parents[2]
@@ -479,6 +481,27 @@ def test_two_writes_of_a_row_under_one_version_are_both_kept(store):
     assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == ["first", "second", "third"]
 
 
+def test_a_new_epoch_files_a_write_whose_version_was_given_twice(store):
+    """The new host pulls at version 2. The old host's store goes back and gives version 2 to another write of the same
+    message, which reaches the copy before the new history does: version 2 does not say which of the two the new host
+    saw, and the one it does not hold is filed. A message both hold alike is not, whatever id each store gives it."""
+    old = _first_push(store, "u1")
+    old.write("u2", id=2)
+    assert old.send(store)["result"] == "applied"
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    new.change(101, id=101)
+    restored = Host("gpu-box", 7)
+    restored.write("u1")
+    restored.head, restored.sent = old.head, old.sent
+    restored.write("u2", "u2, the second write", id=2)
+    assert restored.send(store, whole=True)["result"] == "applied"
+    [tail] = store.tails()
+    assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == ["u2"]
+    assert new.send(store, whole=True)["result"] == "applied" and _held(store) == new.history()
+    assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == ["u2", "u2, the second write"]
+
+
 def test_a_tail_holds_every_late_message_that_one_row_id_named(store):
     """A stale host files row 3, goes back in time and files another message as row 3, then writes that one again:
     the tail has all three. A batch delivered a second time, after a newer one, changes nothing."""
@@ -675,6 +698,23 @@ def test_a_second_writer_is_refused_at_start(tmp_path, store):
     assert _child(_OPEN, path).returncode == 0
 
 
+def test_a_sqlite_with_the_wal_reset_bug_is_refused_before_a_file_is_opened(tmp_path, keys_file, monkeypatch, capsys):
+    """The central store is a WAL database, and SQLite 3.7.0 to 3.51.2 can corrupt one: the receiver does not start on
+    such a build, and says which one it runs on."""
+    path = tmp_path / "new" / "central.db"
+    path.parent.mkdir()
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 46, 1))
+    monkeypatch.setattr(sqlite3, "sqlite_version", "3.46.1")
+    with pytest.raises(WalUnsupportedError, match="SQLite 3.46.1 "):
+        CentralStore(path, KEYS)
+    assert main(["serve", "--store", str(path), "--keys", keys_file, "--listen", "0"]) == 1
+    [line] = capsys.readouterr().err.splitlines()
+    assert line.startswith("serve: SQLite 3.46.1 ")
+    assert list(path.parent.iterdir()) == []
+    monkeypatch.undo()
+    CentralStore(path, KEYS).close()
+
+
 _DIE_BETWEEN_ROWS = """
 import json, os, signal, sys
 from pathlib import Path
@@ -810,6 +850,31 @@ def test_an_early_batch_delivered_again_does_not_bring_back_its_older_manifest(s
     assert old.send(store, manifest=manifest(0))["result"] == "tail"
     assert store.manifest(SESSION, 7)["manifest"] == manifest(0)
     assert store.manifest(SESSION)["epoch"] == 8
+
+
+def test_a_restored_old_host_brings_its_newer_manifest(store):
+    """Epoch 7's host pushes late, is put back from a backup and pushes again: its write counter is lower than
+    before, and what it carried off is what the manifest it made last says. The batch from before the restore,
+    delivered again, still changes nothing."""
+    def manifest(at):
+        return dict(MANIFEST, at_ms=MANIFEST["at_ms"] + at)
+
+    old = _first_push(store, "u1")
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    assert new.send(store, whole=True)["result"] == "applied"
+    for uid in ("late-1", "late-2", "late-3"):
+        old.write(uid)
+    early = dict(old.batch(manifest=manifest(1)), through_version=3, rows=old.batch()["rows"][:2])
+    assert store.push(early)["result"] == "tail"
+    assert old.send(store, manifest=manifest(2))["result"] == "tail"
+
+    restored = _went_back(old, "u1", "late-after-the-restore")
+    assert restored.writes < old.writes
+    assert restored.send(store, manifest=manifest(3))["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == manifest(3)
+    assert store.push(early)["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == manifest(3)
 
 
 # ---- the door and the commands
