@@ -891,8 +891,8 @@ def _db_flush_failed(agent, e: Exception, batch_rows: list[dict[str, Any]], adop
     from agent.agent_init_session import agent_interface
     from persistence import CompressionClosed, StoreQuarantined, StoreReplaced
     from session_rescue import divert_session_transcript_jsonl
-    from storage_errors import classify_persistence_error
-    agent._last_persistence_error_cause = classify_persistence_error(e)
+    from agent.storage_busy import note_persistence_error
+    note_persistence_error(agent, e)
     if agent._last_persistence_error_cause == "session_row_missing":
         # The session row was removed under this live agent (`hermes sessions delete`, the Desktop/web
         # delete, bulk prune, a profile-repair move, an in-place store rebuild — none visible to the

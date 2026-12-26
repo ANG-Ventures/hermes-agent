@@ -268,8 +268,8 @@ def _flush_session_db_after_tool_progress(agent, messages: list, *, stage: str, 
         return persisted
     except Exception as exc:
         agent._incremental_persistence_failed = True
-        from storage_errors import classify_persistence_error
-        agent._last_persistence_error_cause = classify_persistence_error(exc)
+        from agent.storage_busy import note_persistence_error
+        note_persistence_error(agent, exc)
         logger.warning("Incremental tool-call persistence failed after %s: %s", stage, exc)
         return False
 

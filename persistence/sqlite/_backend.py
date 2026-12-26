@@ -126,7 +126,7 @@ def _store_error(exc: sqlite3.Error) -> PersistenceError:
     if is_disk_full_error(exc):
         return DiskFull(message)
     if is_sqlite_lock_error(exc) or _is_no_more_rows(exc):
-        return StoreContention(message)
+        return StoreContention(message, lock_wait=getattr(exc, "lock_wait", None))
     if _DISK_IO_ERROR_MARKER in message.lower():
         return TransientStoreError(message)
     if is_fts_scoped_corruption_error(exc):

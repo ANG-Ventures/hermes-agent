@@ -382,14 +382,6 @@ def store_location(scope: ProfileScope) -> Optional[Path]:
     return _state_db(scope)
 
 
-def store_lock_holder(path: Path | str) -> Optional[str]:
-    """Who held the write lock when a write to the store at ``path`` last timed out (raw diagnostic: redact it
-    before showing it), or ``None``. Fork: the turn explainer names it (t_c54736c9)."""
-    from persistence.sqlite._state.lockowners import last_timeout_holder
-
-    return last_timeout_holder(path)
-
-
 def storage_health(scope: ProfileScope) -> StorageHealth:
     """The health latch and readiness probe of ``scope``'s store, answered without opening it."""
     from persistence.sqlite.services import SQLiteStorageHealth

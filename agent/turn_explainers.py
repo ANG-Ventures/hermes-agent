@@ -10,7 +10,7 @@ from contextlib import suppress
 from typing import Any, Dict, Optional
 
 from agent.i18n import t
-from persistence.core.errors import PERSISTENCE_ERROR_CAUSES
+from persistence.core.errors import PERSISTENCE_ERROR_CAUSES, LockWait
 from agent.tool_dispatch_helpers import (
     _extract_file_mutation_targets, _extract_landed_file_mutation_paths
 )
@@ -188,11 +188,13 @@ class TurnExplainersMixin:
     def _format_turn_completion_explanation(
         turn_exit_reason: str, cause_or_agent: Any = None, db_path=None, model: str = "",
         tools_may_have_run: bool = False, *, persistence_cause: Optional[str] = None,
+        lock_wait: Optional[LockWait] = None,
     ) -> str:
         """User-facing explanation for an abnormal turn ending, or "" for normal / unknown reasons.
 
         ``tools_may_have_run`` (a tool round could not be saved after a tool may have run) makes the
-        storage copy ask the user to check before repeating anything.
+        storage copy ask the user to check before repeating anything. ``lock_wait`` is the write that ended the
+        turn: a busy store's copy names it and who held the lock.
 
         ``text_response(...)`` is the healthy terminal; unknown/diagnostic-only reasons (e.g.
         ``guardrail_halt``, which surfaces its own message) are not second-guessed.
@@ -241,17 +243,13 @@ class TurnExplainersMixin:
                     body = f"{body} {t('explainer.persistence.tool_round_check', **fill)}"
             else:
                 body = " ".join(t(key, **fill) for key in _persistence_explanation_keys(persistence_cause, tools_may_have_run))
-            if persistence_cause == "locked":
+            if persistence_cause == "locked" and lock_wait is not None:
                 # Name who held the write lock (t_c54736c9): the raw diagnostic, like a Details: line.
-                from agent.redact import redact_sensitive_text
-                from persistence_assembly import profile_scope, store_location, store_lock_holder
-
-                # Scoped to the failing store: a multiplexed process serves several profiles, and
-                # another store's holder must not reach this chat (Prism eb32d69446e1).
-                store_path = db_path or store_location(profile_scope())
-                holder = store_lock_holder(store_path) if store_path else None
-                if holder:  # argv reaches chat here, not only the log: redact it
-                    body = f"{body} [state.db write-lock holder: {redact_sensitive_text(holder)}]"
+                # Carried by the refused write itself, never looked up: another write of this process (an
+                # activity stamp, another profile's store) must not reach this chat (Prism eb32d69446e1).
+                from agent.redact import redact_sensitive_text  # argv reaches chat here, not only the log
+                body = (f"{body} [state.db write-lock holder: {redact_sensitive_text(lock_wait.holder)}; "
+                        f"refused write: {lock_wait.write} after {lock_wait.waited_s:.0f}s]")
         else:
             body = None
         return t("explainer.no_reply_prefix") + body if body else ""

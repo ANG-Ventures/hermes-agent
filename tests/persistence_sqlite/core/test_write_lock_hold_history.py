@@ -31,7 +31,6 @@ from persistence.sqlite._state import lockowners
 
 @pytest.fixture(autouse=True)
 def _record_everything(monkeypatch):
-    monkeypatch.setattr(lockowners, "_last_timeout", {})
     monkeypatch.setattr(lockowners, "_HOLD_RECORD_MIN_S", 0.0)
     monkeypatch.setattr(lockowners, "state_db_write_lock_holders", lambda _p: [])  # ledger-only, any OS
 
