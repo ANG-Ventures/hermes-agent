@@ -20,13 +20,14 @@ import threading
 import time
 from agent.i18n import t
 from agent.session_activity import format_iteration_progress
-from gateway import inbound_record, inbox_log
+from gateway import inbound_record, inbox_log, owner_inbox_note
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
 from gateway.run_compression_hold import CompressionLockRead, compression_active_for_decision
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_asks import reply_reached_turn
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.queue_mgmt import _refusal_log_reset, _refusal_log_suffix
 from gateway.session import SessionSource
 from gateway.wake_kind import DEADMAN_WAKE_NAME
 from gateway.session_identity import receiving_bridge_home
@@ -212,36 +213,6 @@ def _render_wake_digest(state: dict) -> str:
     return "\n".join(lines)
 
 
-# Log-only: a producer re-offering one refused event every poll logged a line pair per lap
-# (t_b3a7666c: 305 pairs in 24 min). Per (line, session key): the first refusal logs, then at most
-# one line per window carrying the count it stood for. Delivery decisions never read this.
-_REFUSAL_LOG_WINDOW_S = 60.0
-
-
-def _refusal_log_suffix(runner: Any, kind: str, session_key: str) -> Optional[str]:
-    """None = suppress this refusal's log line; otherwise the suffix to append ("" on the first)."""
-    state = runner.__dict__.setdefault("_refusal_log_state", {})
-    now = time.monotonic()
-    entry = state.get((kind, session_key))
-    if entry is None:
-        if len(state) >= 1024:
-            state.clear()
-        state[(kind, session_key)] = [now, 0]
-        return ""
-    if now - entry[0] < _REFUSAL_LOG_WINDOW_S:
-        entry[1] += 1
-        return None
-    suppressed, elapsed = entry[1], now - entry[0]
-    entry[0], entry[1] = now, 0
-    return f" ({suppressed} more refusals in {elapsed:.0f} s)" if suppressed else ""
-
-
-def _refusal_log_reset(runner: Any, kind: str, session_key: str) -> None:
-    """The refusal episode is over: the next refusal logs at once."""
-    state = runner.__dict__.get("_refusal_log_state")
-    if state:
-        state.pop((kind, session_key), None)
-
 # Agent attributes for steer provenance. ``_STEER_ENTRIES_ATTR`` holds one ``(text, internal)`` entry per
 # gateway steer accepted into the agent's CURRENT steer buffer. It lives on the agent because the buffer
 # does: a recursive follow-up reuses the cached agent while the session slot may still hold the previous
@@ -365,7 +336,9 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
 
 def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, event: Any) -> bool:
     """``verb(text)`` (the agent's ``steer``/``redirect``) and, when accepted, record the entry with *event*'s
-    inbound record (``None`` for a steer with no platform message), which the steer row then carries."""
+    inbound record (``None`` for a steer with no platform message), which the steer row then carries. The agent also
+    gets the event's staged inbox note; the subagents a steer fans out to do not."""
+    text = owner_inbox_note.with_staged_note(text, event)
     record = inbound_record.display_metadata(event).get(inbound_record.KEY) if event is not None else None
     lock = _provenance_lock(agent) if agent is not None else None
     with lock if lock is not None else contextlib.nullcontext():
@@ -1898,6 +1871,8 @@ class GatewayBusySessionMixin:
                     return "held"
                 awaited = awaited or bool(self._busy_steer_image_paths(event))
                 steer_text = await self._prepare_busy_steer_payload(event, session_key)
+                if steer_text and await owner_inbox_note.stage(self, event):
+                    awaited = True
                 if steer_text and awaited and not self._busy_steer_turn_still_live(session_key, running_agent):
                     # The turn ended while this follow-up waited or was prepared. A steer now would
                     # sit in a finished agent's buffer (turn_finalizer already drained it) and
@@ -2072,6 +2047,7 @@ class GatewayBusySessionMixin:
                     with contextlib.suppress(Exception):
                         setattr(event, self._STEER_WHEN_LIVE_ATTR, False)   # it waits for its own turn
                     return "unsteerable"
+                await owner_inbox_note.stage(self, event)
                 if (self._queued_item_snapshot(event, media_paths=False) != before
                         or not self._busy_steer_turn_still_live(session_key, running_agent)
                         or self._queued_followup_ahead(session_key, adapter, event, running_agent)):
@@ -2335,6 +2311,7 @@ class GatewayBusySessionMixin:
             and getattr(running_agent, "_supports_active_turn_redirect", False) is True
             and hasattr(running_agent, "redirect")
         ):
+            await owner_inbox_note.stage(self, event)  # a turn that ends meanwhile refuses the redirect
             if self._has_queued_human_followup(session_key, self._delivery_adapter_for(event.source)):
                 # Not redirected: the caller queues this event behind the earlier one and interrupts.
                 self._log_busy_followup_held(session_key, "redirect")
@@ -2917,8 +2894,8 @@ class GatewayBusySessionMixin:
     async def _busy_boomerang_command(self, event: MessageEvent, quick_key: str, source):
         # Mid-turn /boomerang TASK: the text idle /boomerang would run, queued as an ordinary prompt
         # (no classify: a TASK starting with "list"/"clear" stays a task). Design t_eb473980 r3.
-        from gateway.run_inbound import _boomerang_seed
-        reply, text = _boomerang_seed(event)
+        from hermes_cli.boomerang_command import boomerang_seed
+        reply, text = boomerang_seed(event)
         if reply is not None:
             return reply
         return await self._busy_enqueue_prompt(event, quick_key, source, text)
@@ -3029,6 +3006,7 @@ class GatewayBusySessionMixin:
         if refused:
             return refused
         await _busy_accepted()
+        await owner_inbox_note.stage(self, event)
         _steer_state = self._peek_session_state(quick_key)
         running_agent = _steer_state.turn.agent if _steer_state else None
 
