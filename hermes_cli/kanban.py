@@ -5882,7 +5882,7 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
                               - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set())
                               - {kbs.PERSON_MOVES_KEY, kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY,
-                                 kbs.REENROL_KEY})
+                                 kbs.REENROL_KEY, kbs.DRIFT_CHECK_KEY})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
                     or (intake_on and kbs.intake_creators(enr) is None)
@@ -5980,7 +5980,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     import sqlite3
     from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
-    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_moves as moves
+    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_drift as drift, kanban_linear_moves as moves
     from hermes_cli import kanban_linear_quota as lq, kanban_linear_say as say
     from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
     from hermes_cli.kanban_linear_request import QuotaPaced
@@ -6049,14 +6049,15 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                               moratorium_creator=((enr[kbs.MORATORIUM_INTAKE_KEY] or "")
                                                   if kbs.MORATORIUM_INTAKE_KEY in enr else None))
     held, paced, polled = 0, None, int(time.time())   # before the first read: this poll may miss a later change in Linear
-    if not dry_run:   # a dry run counts the whole board, or says that it did not
-        tr.reserve = lq.SYNC_RESERVE
+    tr.reserve = 0.0 if dry_run else lq.SYNC_RESERVE   # a dry run counts the whole board, or says that it did not
+    found, tr.drift = drift.Found(), drift.window(conn) if enr.get(kbs.DRIFT_CHECK_KEY) else None
     try:
         rep = li.poll(conn, inbound, tr)
+        found = drift.check(conn, tr)
         if kbs.PERSON_MOVES_KEY in enr:   # t_4ddd96ba: a person's status moves, applied or answered before the flush
             for line in moves.settle(conn, tr, enr[kbs.PERSON_MOVES_KEY], dry_run=dry_run):
                 print(line)
-        lo.reconcile_status_requests(conn, tr)
+        moves.reconcile_status_requests(conn, tr)
         print(f"poll: pages={rep.pages} applied={len(rep.applied)} intake={len(rep.intake)} "
               f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
     except QuotaPaced as exc:
@@ -6065,9 +6066,10 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         held, polled = held + 1, None
         print(f"poll: failed: {type(exc).__name__}: {exc}")
         rep = li.PollReport()
+    held, paced, polled = found.outcome(held, paced, polled)
     lines, failed = say.intake_report(conn, rep, tr.native_skipped)
     held += failed
-    sys.stdout.write(lines)
+    sys.stdout.write(lines + drift.report(found))
     with kb.write_txn(conn):   # P2: reopened or newly linked cards are in before the cards to send are listed
         lo.refresh_excluded(conn)
     print(lo.disposition_text(conn) + lo.left_behind_text(conn))
@@ -6078,7 +6080,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     for card in refused:
         held += 1
         print(f"{lo.PENDING} {card}: card {card}: {lo.CARD_ID}")
-    for card in sorted(cards.difference(refused)):
+    for card in sorted(cards.difference(refused, (c for c in found.lines if lo.drift_stop(conn, c)))):
         hold = lo.conflict_hold(conn, card)
         if hold:   # the local decision: nothing is sent for a held card
             held += 1
@@ -6089,6 +6091,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     if tr.reserve and lo.enrolling(conn, todo):
         tr.reserve = lq.ENROL_RESERVE
     outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
+    polled = polled if drift.settle(conn, tr) else None
     lines, failed, unsent = say.flush_report(outs, todo)
     held += failed
     quota_lines, failed = say.quota_report(tr.quota, enr["namespace"], tr.quota_paced or paced,
@@ -6107,7 +6110,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         except (checkpoint.CheckpointError, OSError) as exc:
             print(f"checkpoint: unavailable: {exc}")
     sys.stdout.write(quota_lines)
-    return (3 if held else 0), tr
+    return (3 if held or found.lines else 0), tr
 
 
 def _linear_dry_run(conn, board: str, settings: dict, args: argparse.Namespace, *, post=None,
