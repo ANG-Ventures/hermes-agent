@@ -51,7 +51,7 @@ def load_opus_codec() -> None:
                 discord.opus.load_opus(opus_path)
                 if discord.opus.is_loaded():
                     break
-            except Exception as exc:
+            except (OSError, AttributeError) as exc:  # dlopen refused the file, or it lacks an opus symbol
                 failures.append((opus_path, exc))
         loaded = discord.opus.is_loaded()
         for opus_path, exc in failures:

@@ -7,6 +7,8 @@ import pytest
 
 from plugins.platforms.discord import adapter_opus
 
+pytestmark = pytest.mark.platforms("macos")  # the probe is run as a macOS host
+
 ARM = "/opt/homebrew/lib/libopus.dylib"
 INTEL = "/usr/local/lib/libopus.dylib"
 
