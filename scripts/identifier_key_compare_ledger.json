@@ -272,6 +272,16 @@
    "why": "GitHub owner/repo names are case-insensitive; card_prs stores the lower-case name, so this fold is the one place that makes the stored key and every compare on it is exact.",
    "where": "hermes_cli/kanban_records_prs.py:51 _key"
   },
+  "hermes_cli/kanban_open_pr.py::assignee_first::fold::repo::declared = {(r.repo.lower(), r.number)": {
+   "verdict": "kept",
+   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
+   "where": "hermes_cli/kanban_open_pr.py:145 assignee_first"
+  },
+  "hermes_cli/kanban_open_pr.py::assignee_first._q::fold::repo::short = {\"timeout\": GATING_TIMEOUT_SECONDS} if not declared or (repo.lower(), number) in declared else {}": {
+   "verdict": "kept",
+   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
+   "where": "hermes_cli/kanban_open_pr.py:149 assignee_first._q"
+  },
   "hermes_cli/kanban_open_pr.py::_binds::fold::repo::return (closed_ref.repo.lower(), closed_ref.number) in subject or (None, closed_ref.number) in subject": {
    "verdict": "kept",
    "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
