@@ -13,7 +13,7 @@ Turning the setting off stops the updates and leaves what is shown.
 * **Room.** The transport can prove an issue's record only while its attachments fit one page of 50. An issue gets at
   most :data:`MAX_LINKS` of these, and none that would take it past :data:`MAX_ATTACHMENTS`.
 * **Which are ours.** The table has one row per link shown, written before the first send, so an attachment whose reply
-  was lost is found again by its URL. One that a person made is never changed or deleted.
+  was lost is found again by exactly the URL that was sent. One that a person made is never changed or deleted.
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ from hermes_cli.kanban_linear_identity import recoverable_task_id
 
 TABLE = "kanban_linear_out_history"
 SCHEMA = (f"CREATE TABLE IF NOT EXISTS {TABLE} (card TEXT NOT NULL, other TEXT NOT NULL, attachment_id TEXT NOT NULL,"
-          " content_hash TEXT NOT NULL, PRIMARY KEY (card, other))")
+          " url TEXT NOT NULL, content_hash TEXT NOT NULL, PRIMARY KEY (card, other))")
 BASE = "https://kanban.ace"
 MAX_LINKS, MAX_ATTACHMENTS, OUTCOME_CHARS = 8, 45, 500
 CARDS, WRITES = 20, 25   # cards per hold of the sync lock (a claim gets in between), writes per request
@@ -91,7 +91,9 @@ def report(conn: sqlite3.Connection, tr: Any, settings: dict, capture: Any, *, d
 
 # --- what each issue should show -----------------------------------------------------------------------------------
 def _url(base: str, card: str) -> str:
-    return f"{base}/t/{card}" if recoverable_task_id(card) else f"{base}/kanban?task={quote(card, safe='')}"
+    """Only kanban.ace has the short address; every dashboard opens a card from ``/kanban?task=``."""
+    short = base == BASE and recoverable_task_id(card)
+    return f"{base}/t/{card}" if short else f"{base}/kanban?task={quote(card, safe='')}"
 
 
 def _passed(conn: sqlite3.Connection, tr: Any, field: str, text: Optional[str]) -> Optional[str]:
@@ -162,8 +164,10 @@ def _changes(conn: sqlite3.Connection, tr: Any, settings: dict) -> dict:
     out = {}
     for card in sorted({*wanted, *have}):
         want, had = wanted.get(card, {}), have.get(card, {})
-        send = {o: s for o, s in want.items() if had.get(o) != s.hash}
         drop = [o for o in had if o not in want and not _real_link_waits(conn, card, o)]
+        room = max(0, MAX_LINKS - len(had) + len(drop))   # one that waits for its real link keeps its place
+        new = [o for o in want if o not in had][:room]
+        send = {o: s for o, s in want.items() if had.get(o) != s.hash and (o in had or o in new)}
         if (send or drop) and _issue_of(conn, card) and lo.included(conn, card) and not lo._conflicted(conn, card):
             out[card] = (send, drop)
     return out
@@ -199,11 +203,12 @@ def _apply(conn: sqlite3.Connection, tr: Any, todo: dict, done: dict) -> None:
         tr.owned.add(node["id"])
         creates.append((card, node))
         there = node["attachments"]["nodes"]
-        rows = dict(conn.execute(f"SELECT other, attachment_id FROM {TABLE} WHERE card = ?", (card,)))
+        rows = {other: at for other, *at in conn.execute(
+            f"SELECT other, attachment_id, url FROM {TABLE} WHERE card = ?", (card,))}
         send, drop = todo[card]
-        for other in [*drop, *(o for o in send if rows.get(o))]:
-            old = next((a for a in there if a["id"] == rows[other]), None) if rows[other] else next(
-                (a for a in there if a["link"].endswith(_url("", other))), None)
+        for other in [*drop, *(o for o in send if o in rows)]:
+            known, url = rows[other]   # no id: the reply to our last send was lost, or it was refused
+            old = next((a for a in there if (a["id"] == known if known else a["link"] == url)), None)
             moved = other in send and old is not None and old["link"] != send[other].url   # the base changed
             if old is not None and _ours(tr, old) and (other in drop or moved):
                 deletes.append((card, other, old, there))
@@ -221,7 +226,7 @@ def _apply(conn: sqlite3.Connection, tr: Any, todo: dict, done: dict) -> None:
         for other, shown in todo[card][0].items():
             old = next((a for a in there if a["link"] == shown.url), None)
             if old is not None and not _ours(tr, old):
-                _store(conn, card, other, "", shown.hash)   # a person linked that card already: theirs stands
+                _store(conn, card, other, "", shown.url, shown.hash)   # a person linked that card already: theirs stands
                 continue
             if old is None:
                 if room <= 0:
@@ -230,20 +235,21 @@ def _apply(conn: sqlite3.Connection, tr: Any, todo: dict, done: dict) -> None:
             queued.append((card, other, shown, {"issueId": node["id"], "url": shown.url, "title": shown.title,
                                                 "subtitle": shown.subtitle, "metadata": shown.metadata}))
     with lo._txn(conn):
-        conn.executemany(f"INSERT OR IGNORE INTO {TABLE} VALUES (?, ?, '', '')", [q[:2] for q in queued])
+        conn.executemany(f"INSERT OR REPLACE INTO {TABLE} VALUES (?, ?, '', ?, '')",
+                         [(card, other, shown.url) for card, other, shown, _ in queued])
     for n, reply in _write(tr, [("attachmentCreate", q[3]) for q in queued], done):
         card, other, shown, _ = queued[n]
         done["sent"] += 1
-        _store(conn, card, other, str((reply.get("attachment") or {}).get("id") or ""), shown.hash)
+        _store(conn, card, other, str((reply.get("attachment") or {}).get("id") or ""), shown.url, shown.hash)
 
 
 def _ours(tr: Any, attachment: dict) -> bool:
     return (attachment.get("creator") or {}).get("id") == tr.me
 
 
-def _store(conn: sqlite3.Connection, card: str, other: str, attachment_id: str, digest: str) -> None:
+def _store(conn: sqlite3.Connection, card: str, other: str, attachment_id: str, url: str, digest: str) -> None:
     with lo._txn(conn):
-        conn.execute(f"INSERT OR REPLACE INTO {TABLE} VALUES (?, ?, ?, ?)", (card, other, attachment_id, digest))
+        conn.execute(f"INSERT OR REPLACE INTO {TABLE} VALUES (?, ?, ?, ?, ?)", (card, other, attachment_id, url, digest))
 
 
 def _forget(conn: sqlite3.Connection, card: str, other: str) -> None:

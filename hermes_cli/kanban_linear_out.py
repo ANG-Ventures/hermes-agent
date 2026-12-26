@@ -141,8 +141,7 @@ OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_l
               "kanban_linear_out_text", "kanban_linear_out_meta", "kanban_linear_out_excluded",
               "kanban_linear_out_stored", "kanban_linear_out_agent_release", "kanban_linear_out_secret",
               "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind", "kanban_linear_out_format",
-              "kanban_linear_out_move",
-              "kanban_linear_out_history",   # created by the first sync with history_links on (kanban_linear_history)
+              "kanban_linear_out_move", "kanban_linear_out_history",
               sr.TABLE, sr.KNOWN_TABLE)   # these two are created by the first release / known value
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 REFUSE_FORMAT = "comment_index_format_mismatch"   # t_eb9d3edf

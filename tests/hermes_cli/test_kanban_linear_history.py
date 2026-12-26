@@ -13,7 +13,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_history as hist, kanban_linear_out as lo
 from hermes_cli import kanban_linear_transport as lt
-from tests.hermes_cli.linear_fake import NS, PERSON, RecoveryLinear
+from tests.hermes_cli.linear_fake import ME, NS, PERSON, RecoveryLinear
 from tests.hermes_cli.test_kanban_linear_checkpoint import cold, matched
 from tests.hermes_cli.test_kanban_linear_real_board import APPROVED, FAKE_SECRET, _board
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
@@ -216,7 +216,7 @@ def test_another_base_moves_the_attachments(tmp_path, monkeypatch, all_assignees
     _sync()
     _config(ON, ON + KEY.format("history_base", "http://10.0.0.5:9119/x/"))
     assert "history: sent=1 deleted=1" in _sync()
-    assert [a["url"] for a in _history(fake, live)] == [f"http://10.0.0.5:9119/x/t/{old}"]
+    assert [a["url"] for a in _history(fake, live)] == [f"http://10.0.0.5:9119/x/kanban?task={old}"]
 
 
 @pytest.mark.parametrize("old,new", [(ON, KEY.format("history_links", "1")), (ON, ON + KEY.format("history_outcome", "'on'")),
@@ -251,6 +251,28 @@ def test_27_links_show_seven_and_one_for_all(tmp_path, monkeypatch, all_assignee
         assert kb.unlink_tasks(conn, ids[26], live)
     assert "history: sent=2 deleted=1" in _sync()   # the next newest moves up, and the count changes
     assert len(_history(fake, live)) == 8 and _history(fake, live)[-1]["title"] == "Came from: Old 21"
+
+
+def test_one_that_waits_for_its_real_link_keeps_its_place(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake, conn = _setup(tmp_path, monkeypatch)
+    with contextlib.closing(conn):
+        live, old = _pair(conn)
+        ids = [kb.create_task(conn, title=f"Old {n}") for n in range(8)]
+        for card in ids:
+            _close(conn, card)
+        for card in ids[:7]:
+            kb.link_tasks(conn, card, live, kind="derived-from")
+    assert "history: sent=8 " in _sync()
+    with _write() as conn:   # reopened, and held by its own text
+        conn.execute("UPDATE tasks SET status = 'todo', title = ? WHERE id = ?", (f"now {FAKE_SECRET}", old))
+        conn.execute("INSERT INTO task_links (parent_id, child_id, kind) VALUES (?, ?, 'derived-from')", (ids[7], live))
+    assert "history:" not in _sync(3, checkpoint=False)
+    assert len(_history(fake, live)) == 8
+    with _write() as conn:
+        conn.execute("UPDATE tasks SET title = 'Router again' WHERE id = ?", (old,))
+    _sync()
+    _sync()
+    assert {a["url"].rpartition("/")[2] for a in _history(fake, live)} == set(ids)
 
 
 @pytest.mark.parametrize("there,added", [(45, 0), (43, 2)])
@@ -396,12 +418,39 @@ def test_a_lost_reply_leaves_no_orphan(tmp_path, monkeypatch, all_assignees_spaw
     monkeypatch.setattr(fake, "_AttachmentCreate", lost)
     out = _sync()
     assert out.count("history:") == 1 and "stopped: WriteBatch: no reply" in out
-    assert len(_history(fake, live)) == applied and _rows() == {(live, old): ("", "")}
+    assert len(_history(fake, live)) == applied and _rows() == {(live, old): ("", f"https://kanban.ace/t/{old}", "")}
     monkeypatch.setattr(fake, "_AttachmentCreate", real)
     with contextlib.closing(kb.connect()) as conn:   # the link goes before the attachment's id was ever known
         assert kb.unlink_tasks(conn, old, live)
     _sync()
     assert _history(fake, live) == [] and _rows() == {}
+
+
+def test_a_lost_reply_is_found_after_the_base_changed(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake, conn = _setup(tmp_path, monkeypatch)
+    with contextlib.closing(conn):
+        live, old = _pair(conn)
+    _sync()
+    with _write() as conn:   # as after a send whose reply was lost
+        conn.execute(f"UPDATE {hist.TABLE} SET attachment_id = '', content_hash = ''")
+    _config(ON, ON + KEY.format("history_base", "http://10.0.0.5:9119"))
+    assert "history: sent=1 deleted=1" in _sync()
+    assert [a["url"] for a in _history(fake, live)] == [f"http://10.0.0.5:9119/kanban?task={old}"]
+
+
+def test_only_the_address_we_sent_is_ever_deleted(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake, conn = _setup(tmp_path, monkeypatch)
+    with contextlib.closing(conn):
+        live, old = _pair(conn)
+    fake.refuse = (old,)
+    assert "refused=1" in _sync()
+    url = f"https://other.example/t/{old}"   # the sync's own Linear user linked another site's page of that name
+    at = _issue(fake, live)["attachments"]
+    at[url] = {"id": "other", "url": url, "metadata": {}, "creator": {"id": ME}}
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.unlink_tasks(conn, old, live)
+    assert "history:" not in _sync()
+    assert url in at and _rows() == {}
 
 
 def test_a_persons_own_link_to_that_card_is_left_alone(tmp_path, monkeypatch, all_assignees_spawnable):
