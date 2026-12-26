@@ -39,7 +39,7 @@ Real `git diff --shortstat <merge-base> <branch>` of every revert branch on orig
 | `audit/gateway/revert-129` | 2 files changed, 349 deletions(-) | LIVE |
 | `audit/gateway/revert-229` | 5 files changed, 2 insertions(+), 1127 deletions(-) | LIVE |
 | `audit/gateway/revert-49-undo` | 56 files changed, 307 insertions(+), 4979 deletions(-) | LIVE |
-| `audit/hermes_cli/revert-36134d8944` | 2 files changed, 3 insertions(+), 26 deletions(-) | LIVE |
+| `audit/hermes_cli/revert-36134d8944` | 2 files changed, 3 insertions(+), 26 deletions(-) | VOID (already removed, see FINAL) |
 | `audit/hermes_cli/revert-619` | 2 files changed, 83 deletions(-) | LIVE |
 | `audit/hermes_cli/revert-712` | 4 files changed, 296 deletions(-) | LIVE |
 | `audit/hermes_cli/revert-760` | 2 files changed, 97 deletions(-) | LIVE |

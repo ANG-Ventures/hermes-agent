@@ -119,6 +119,8 @@ def rollup_md():
         ks = b2k.get(bb, [])
         fin = collections.Counter(ROW[k]['final'] for k in ks)
         live = 'LIVE' if fin.get('DROP') else ('VOID (rows now ' + ', '.join(f'{a}×{n}' for a, n in fin.items()) + ')' if fin else 'no row cites it')
+        if ks and all(k in rulings.REVERSED for k in ks):
+            live = 'VOID (already removed, see FINAL)'
         extra = ''
         if 'lcm-campaign-harness' in bb or 'oneshot-probes' in bb:
             extra = ' — REBUILD: drops files the adversary/lead kept (see FINAL conflicts)'
