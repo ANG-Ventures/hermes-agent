@@ -39,7 +39,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from dataclasses import dataclass, field
-from typing import Optional, Protocol
+from typing import Any, Optional, Protocol
 
 from hermes_cli.kanban_linear_rebuild import board_sync_lock   # the one per-board sync lock (S3)
 from hermes_cli import kanban_db as kb
@@ -119,6 +119,8 @@ class RemoteIssue:
     native_record: bool = False     # already bound by an OUT record: never fall back to generic intake
     status_request: Optional[str] = None
     observed_status: Optional[str] = None
+    # t_5ec46d74, only on a ``person_edits`` board (None: any other): kanban_linear_person.CommentChanges of this read.
+    comment_changes: Any = None
 
 
 @dataclass(frozen=True)
@@ -316,6 +318,9 @@ def _apply_comments(conn, enr: InEnrollment, it: RemoteIssue, tid: str, report: 
             report.comments.append((tid, c.comment_id, _add_comment(conn, enr, tid, c)))
         except ValueError as exc:
             report.rejected.append((tid, f"comment_refused:{type(exc).__name__}"))
+    if it.comment_changes is not None:
+        from hermes_cli import kanban_linear_person as person
+        person.note_changes(conn, enr, it, tid, report)
 
 
 def _intake(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: PollReport) -> None:
@@ -438,6 +443,21 @@ def _verified_human(enr: InEnrollment, it: RemoteIssue, iid: str) -> Optional[st
     return None
 
 
+def _apply_seen(conn, it: RemoteIssue, task) -> None:
+    """What a read of the issue says besides its fields, also of a pending or held card."""
+    from hermes_cli import kanban_linear_out as lo
+    if it.observed_status and lo.included(conn, task.id):
+        if it.status_request:
+            lo.status_request(conn, task.id, task.status, it.status_request)
+        elif it.native_record and lo.status_hold(conn, task.id):
+            # back on the state the card was taken in with, which is not the local one: reconcile cannot see that
+            with kb.write_txn(conn):
+                lo.drop_status_hold(conn, task.id)
+    if it.comment_changes is not None:
+        from hermes_cli import kanban_linear_person as person
+        person.put_back(conn, task.id, it.comment_changes.ours)
+
+
 def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -> bool:
     """Handle one delivered issue. True = skipped because its card is pending (retry on a later poll)."""
     if it.workspace_id != enr.intake.workspace_id or it.team_id != enr.intake.team_id:
@@ -489,16 +509,7 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
             return False
         _intake(conn, enr, it, iid, report)
         return False
-    if it.observed_status:
-        from hermes_cli import kanban_linear_out as lo
-        if lo.included(conn, task.id):
-            if it.status_request:
-                lo.status_request(conn, task.id, task.status, it.status_request)
-            elif it.native_record and lo.status_hold(conn, task.id):
-                # back on the state the card was taken in with, which is not the local one: reconcile cannot see that
-                with kb.write_txn(conn):
-                    lo.drop_status_hold(conn, task.id)
-
+    _apply_seen(conn, it, task)
     try:
         if _pending(conn, task.id):
             raise _Pending()

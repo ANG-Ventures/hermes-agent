@@ -17,9 +17,11 @@ _FULL_ERROR, _RATE_ERROR = re.compile(r"maximum of \d+ comments"), re.compile(r"
 
 class WriteBatch:
     """Mixed into ``LinearTransport``. ``turned_away``: the indexes in the last batch of the comments and links that the
-    refused title or body of their card stopped, with nothing of them queued (t_96dcb9ca)."""
+    refused title or body of their card stopped, with nothing of them queued (t_96dcb9ca). ``put_back_refused``: of the
+    comments of ours that Linear, naming them, did not let us put back over a person's edit (t_5ec46d74)."""
 
     turned_away: set
+    put_back_refused: set
 
     def _note_turned_away(self: Any, i: int, rev: lo.Revision, exc: Exception, start: int) -> None:
         code, queued = getattr(exc, "code", ""), len(self._collect) > start   # the code of a TransportRefused
@@ -64,13 +66,15 @@ class WriteBatch:
                 unsent = [n for n in unsent if n not in limited]
                 requests = deque(self._write_requests(queued, unsent) if unsent else ())
                 continue
-            if self.large:
+            if self.large or self.person_edits:
                 err, paths = self._not_applied(op, data, err, paths, alias_of)
             for alias, n in alias_of.items():
                 if not err:   # W7: any error may have rolled back this request
                     self._keep_stored(*queued[n], (data or {}).get(alias))
                 if alias in paths:
                     self._name_failed(revs, failed, owners, queued, n)
+                    if queued[n][0] == "CommentUpdate" and not _RATE_ERROR.search(err):
+                        self.put_back_refused.add(owners[n])
             if err:
                 # Don't send later chunks built on this one's possibly unapplied writes. Read back what landed.
                 return True
@@ -78,7 +82,8 @@ class WriteBatch:
 
     @staticmethod
     def _not_applied(op: str, data: Any, err: str, paths: Any, alias_of: dict) -> tuple:
-        """A large board's ``(err, paths)``: missing or unsuccessful results cannot be prerequisites for a later chunk."""
+        """A large or ``person_edits`` board's ``(err, paths)``: missing or unsuccessful results cannot be prerequisites
+        for a later chunk, nor a baseline."""
         if err:
             return err, paths if op == "WriteBatch" else set(alias_of)
         unsuccessful = {a for a in alias_of if not isinstance(data.get(a), dict) or data[a].get("success") is not True}

@@ -454,10 +454,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             board = resolved or kb.get_current_board()
             try:
                 section = kbs._board_owner_kanban_section()
-                kbs.large_enrollment(kbs.linear_board_entry(section, board))
-                kbs.recovery_checkpoint(kbs.linear_board_entry(section, board))
-                kbs.withheld_texts(kbs.linear_board_entry(section, board))
-                kbs.checkpoint_as_of(kbs.linear_board_entry(section, board))
+                kbs.check_switches(kbs.linear_board_entry(section, board))
             except ValueError as exc:
                 return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
             # Recovery owns only a sidecar; do not initialize the execution DB or flush pending writes.
@@ -5894,7 +5891,8 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
                               - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set())
-                              - {kbs.PERSON_MOVES_KEY, kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY})
+                              - {kbs.PERSON_MOVES_KEY, kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY,
+                                 kbs.PERSON_EDITS_KEY})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
                     or (intake_on and kbs.intake_creators(enr) is None)

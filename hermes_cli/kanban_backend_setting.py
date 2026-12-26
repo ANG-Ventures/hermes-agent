@@ -207,6 +207,21 @@ def checkpoint_as_of(entry: Any) -> bool:
     return _switch(entry, AS_OF_KEY)
 
 
+PERSON_EDITS_KEY = "person_edits"
+
+
+def person_edits(entry: Any) -> bool:
+    """t_5ec46d74: what a person does in Linear is merged by field, their priority wins, a held card says so on its issue,
+    and edited or deleted comments are followed or put back (``kanban_linear_person``). Off: as before the key."""
+    return _switch(entry, PERSON_EDITS_KEY)
+
+
+def check_switches(entry: Any) -> None:
+    """Raise ValueError for an opt-in of ``entry`` that is not well-formed."""
+    for read in (large_enrollment, recovery_checkpoint, withheld_texts, checkpoint_as_of, person_edits):
+        read(entry)
+
+
 def large_enrollment(entry: Any) -> bool:
     """Validate the board owner's explicit opt-in; never fall back to stock on a malformed opt-in."""
     if not isinstance(entry, dict) or ENROLLMENT_PROFILE_KEY not in entry:
@@ -323,6 +338,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
         checkpoint = recovery_checkpoint(entry)
         texts = withheld_texts(entry)
         as_of = checkpoint_as_of(entry)
+        merges = person_edits(entry)
     except ValueError:
         if strict:
             raise
@@ -346,6 +362,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({CHECKPOINT_KEY: True} if checkpoint else {})
             | ({WITHHELD_TEXTS_KEY: True} if texts else {})
             | ({AS_OF_KEY: True} if as_of else {})
+            | ({PERSON_EDITS_KEY: True} if merges else {})
             | ({ENROLLMENT_PROFILE_KEY: entry[ENROLLMENT_PROFILE_KEY]} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
             | ({PERSON_MOVES_KEY: movers} if movers is not None else {})

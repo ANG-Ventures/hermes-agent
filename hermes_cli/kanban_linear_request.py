@@ -105,6 +105,8 @@ class Requests:
         self._check_quota(0.0)
         if self.verify_creator:   # t_b4f6da79: the issue node's creator (``... creator { id } state {``) only
             doc = doc.replace(lt._ISSUE_CREATOR, lt._ISSUE_CREATOR_VERIFIED)
+        if self.person_edits:
+            doc, variables = self._own_comments_too(doc, variables)
         variables = self._wire_variables(variables)
         for _ in range(3):
             if self.token is None:
@@ -143,3 +145,19 @@ class Requests:
                 self._join_reply(r.data)
             return r.data, r.error, r.paths
         raise LinearError(f"{op}: rate limited")
+
+    def _all_comments(self: Any, n: dict) -> list:
+        """What others wrote on the issue, paged to the end: an issue counts as read only with all of it read."""
+        from hermes_cli.kanban_linear_transport import POLL_COMMENTS
+        conn_ = n.get("comments") or {}
+        nodes = list(conn_.get("nodes") or [])
+        while (conn_.get("pageInfo") or {}).get("hasNextPage"):
+            data, err, _ = self._request("Comments", POLL_COMMENTS, {
+                "id": n["id"], "after": conn_["pageInfo"].get("endCursor"), "me": self.me})
+            if err or not isinstance(data.get("issue"), dict):
+                raise LinearError("Comments: read failed")  # an error is never read as a team move
+            conn_ = self._scoped(data["issue"]).get("comments")  # the issue may have moved team meanwhile
+            if not isinstance(conn_, dict) or not isinstance(conn_.get("nodes"), list):
+                raise LinearError("Comments: read failed")
+            nodes += conn_["nodes"]
+        return nodes

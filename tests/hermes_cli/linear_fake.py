@@ -402,6 +402,13 @@ class FakeLinear:
         self.comments[inp["id"]] = {"id": inp["id"], "body": inp["body"], "issue": inp["issueId"], "user": ME}
         return {"commentCreate": {"success": True, "comment": {"id": inp["id"], "body": inp["body"]}}}, None
 
+    def _CommentUpdate(self, v):
+        if v["id"] not in self.comments:
+            return {"commentUpdate": None}, "Entity not found: Comment"
+        self.comments[v["id"]]["body"] = v["input"]["body"]
+        self.issues[self.comments[v["id"]]["issue"]]["updatedAt"] = self._now()
+        return {"commentUpdate": {"success": True}}, None
+
     def _AttachmentCreate(self, v):
         inp = v["input"]
         att = self.issues[inp["issueId"]]["attachments"]
@@ -420,6 +427,15 @@ class FakeLinear:
     def person_comment(self, iid: str, cid: str, body: str) -> None:
         self.comments[cid] = {"id": cid, "body": body, "issue": iid, "user": PERSON}
         self.issues[iid]["updatedAt"] = self._now()  # a comment moves updatedAt but writes no issue history
+
+    def person_comment_edit(self, cid: str, body: str) -> None:
+        """A person edits any comment. Assumed, not measured on live Linear: this moves the issue's updatedAt."""
+        self.comments[cid]["body"] = body
+        self.issues[self.comments[cid]["issue"]]["updatedAt"] = self._now()
+
+    def person_comment_delete(self, cid: str) -> None:
+        """As :meth:`person_comment_edit`."""
+        self.issues[self.comments.pop(cid)["issue"]]["updatedAt"] = self._now()
 
 
 class RecoveryLinear(FakeLinear):

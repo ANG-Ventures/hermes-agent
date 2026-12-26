@@ -66,9 +66,10 @@ from hermes_cli import kanban_linear_secret_release as sr
 from hermes_cli import kanban_linear_split_index as si
 from hermes_cli import kanban_mirror_egress as eg
 from hermes_cli import linear_client as lc
+from hermes_cli.kanban_linear_person import PersonEdits
 from hermes_cli.kanban_linear_request import LinearError, Requests
 from hermes_cli.kanban_linear_split_wire import SplitWire
-from hermes_cli.kanban_linear_unarchive import ISSUE_ARCHIVED, ISSUE_ID_OPS, RestoreArchived
+from hermes_cli.kanban_linear_unarchive import ISSUE_ARCHIVED, RestoreArchived
 from hermes_cli.kanban_linear_write_batch import WriteBatch
 from hermes_cli.kanban_linear_token import TOKEN_EARLY, CachedToken  # noqa: F401  (TOKEN_EARLY: read by its callers here)
 
@@ -130,6 +131,8 @@ DOCS = {
     "IssueUpdate": ("mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input:"
                     " $input) { success issue { id description } } }"),
     "CommentCreate": "mutation CommentCreate($input: CommentCreateInput!) { commentCreate(input: $input) { success } }",
+    "CommentUpdate": ("mutation CommentUpdate($id: String!, $input: CommentUpdateInput!) { commentUpdate(id: $id, input:"
+                      " $input) { success } }"),
     "AttachmentCreate": ("mutation AttachmentCreate($input: AttachmentCreateInput!) { attachmentCreate(input: $input)"
                          " { success } }"),
     "IssueUnarchive": "mutation IssueUnarchive($id: String!) { issueUnarchive(id: $id) { success } }",
@@ -333,7 +336,7 @@ class Unbound:
             real_text=bool(e.get("real_text")), intake="intake_creators" in e,
             large=large, attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
             verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact, split_index=split,
-            as_of=bool(e.get(settings.AS_OF_KEY)), waits=self.waits)
+            as_of=bool(e.get(settings.AS_OF_KEY)), person_edits=bool(e.get(settings.PERSON_EDITS_KEY)), waits=self.waits)
 
     def _large(self) -> bool:
         e = self.enrollment
@@ -520,12 +523,12 @@ class _CheckpointReadback(dict):
         self.checkpoint_record, self.checkpoint_state = record, state
 
 
-class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
+class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived, PersonEdits):
     def __init__(self, conn: Optional[sqlite3.Connection], team_id: str, namespace: str, token_source: Callable[[], str],
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
                  real_text: bool = False, intake: bool = False, large: bool = False,
                  attribution: bool = False, verify_creator: bool = False, compact_index: bool = False,
-                 split_index: bool = False, as_of: bool = False, waits: bool = True) -> None:
+                 split_index: bool = False, as_of: bool = False, person_edits: bool = False, waits: bool = True) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
@@ -539,6 +542,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
         # reader and writer above _request sees the plain dict. Off: the plain dict on the wire, as before.
         self.compact_index = compact_index
         self._init_split(split_index)
+        self._init_person(person_edits)
         self.real_text = real_text   # the board's real_text approval: egress judges text by caps + secret patterns
         self.as_of = as_of   # t_721ce4c3: checkpoint_as_of approved: a card's receipt covers its status and priority too
         self.attribution = attribution   # t_d94d416c: comment_attribution approval (index entries carry a/t)
@@ -574,8 +578,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
     def _call(self, op: str, variables: dict) -> tuple[dict, str]:
         doc = self._mutation_doc(op)
         if is_mutation(doc):
-            lc.check_team_pin(op, self._wire_variables(variables, sizing=True) if self.split_index else variables,
-                              self.team_id, self.owned, ISSUE_ID_OPS)   # it walks every value: not a whole index
+            self._pin(op, variables)
             if self.large:
                 self._check_request_size(op, doc, variables)
             if self._collect is not None:   # a batch is being put together: simulate, queue, never send here
@@ -842,7 +845,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
         return failed, alias_error
 
     def _collect_revisions(self, revs: list) -> tuple[dict, list]:
-        failed, owners, self.turned_away = {}, [], set()
+        failed, owners, self.turned_away, self.put_back_refused = {}, [], set(), set()
         for i, rev in enumerate(revs):
             start = len(self._collect)
             owned = self.owned.copy() if self.large else None
@@ -1609,6 +1612,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
         if rev.key in index and index[rev.key] != expected:
             raise TransportRefused("comment_index_mismatch")  # legacy entries are never upgraded
         node = self._comment(cid)
+        if self.person_edits and node is not None and node.get("body") != body and index.get(rev.key) == expected:
+            return self._put_comment_back(rev, cid, iid, body)
         if node is not None:
             self._verify_comment(node, cid, iid, body)
         if self._planned_comments is not None:
@@ -1875,6 +1880,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
                     entry == {"id": cid, "h": comment_hash(body)} and lo.retained_comment_id(self.conn, key)):
                 raise TransportRefused("comment_index_mismatch")
         except TransportRefused as exc:
+            if self.person_edits and exc.code == "comment_body_mismatch" and self._comment_edited(node, key, cid, card, body):
+                return {"comment_edited": node.get("body") or ""}
             return {"comment_refusal": exc.code}
         payload = lo._payload("comment", key, local)
         if not exact:
@@ -2284,8 +2291,10 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
         history = (n.get("history") or {}).get("nodes") or []
         last = max(history, key=lambda h: h.get("createdAt") or "", default=None)
         actor = ((last or {}).get("actor") or {}).get("id") if last else (n.get("creator") or {}).get("id")
+        listed = self._all_comments(n)
+        changes = self._comment_changes(n, task, rid, meta, listed) if self.person_edits and rid else None
         comments = tuple(li.RemoteComment(c["id"], (c.get("user") or {}).get("id"), c.get("body") or "")
-                         for c in self._all_comments(n) if (c.get("user") or {}).get("id") not in (None, self.me))
+                         for c in listed if (c.get("user") or {}).get("id") not in (None, self.me))
         by_other = actor is not None and actor != self.me
         card = (meta or {}).get("card") or {}
         local = cap._state(self.conn, "card", task) if task else None
@@ -2300,7 +2309,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
                  and (type(initial_priority) is int or lin != out_priority((local or {}).get("priority"))))
         kept = moved and not by_other
         request = self._status_request(n, meta, local.get("status")) if rid and local else None
-        if not native and not by_other and not comments and not kept and not request:
+        if (not native and not by_other and not comments and not kept and not request
+                and not (changes and (changes.withdrawn or changes.ours))):
             return None  # a native record also rechecks its staged admission and local identity
         title = description = priority = None
         if kept:
@@ -2320,24 +2330,10 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
                               updated_at=(revision or "") if native else (revision or EPOCH),
                               actor=str(actor or "unknown"), task_id=task, title=title, description=description,
                               priority=priority, comments=comments, native_record=native, creator=creator, hold=hold,
+                              comment_changes=changes,
                               verified_human=intake._provider_human(creator, n.get("id"), app, active) if native else None,
                               status_request=request, observed_status=(state.get("name") or "unknown") if rid else None,
                               state_type=state.get("type") if isinstance(state.get("type"), str) else None)
-
-    def _all_comments(self, n: dict) -> list:
-        """What others wrote on the issue, paged to the end: an issue counts as read only with all of it read."""
-        conn_ = n.get("comments") or {}
-        nodes = list(conn_.get("nodes") or [])
-        while (conn_.get("pageInfo") or {}).get("hasNextPage"):
-            data, err, _ = self._request("Comments", POLL_COMMENTS, {
-                "id": n["id"], "after": conn_["pageInfo"].get("endCursor"), "me": self.me})
-            if err or not isinstance(data.get("issue"), dict):
-                raise LinearError("Comments: read failed")  # an error is never read as a team move
-            conn_ = self._scoped(data["issue"]).get("comments")  # the issue may have moved team meanwhile
-            if not isinstance(conn_, dict) or not isinstance(conn_.get("nodes"), list):
-                raise LinearError("Comments: read failed")
-            nodes += conn_["nodes"]
-        return nodes
 
 
 class LocalWire(LinearTransport):
