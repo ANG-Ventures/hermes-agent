@@ -6,7 +6,7 @@ Telegram keeps that one, and all after it, for whoever reads next: this holder o
 
 Telegram answers such a call at once with everything from that offset on. What this process already has is taken out
 of the answer, and an answer with nothing new in it is held back for a moment, or until something is acknowledged.
-An update the adapter failed on before it became an event is let through again, twice at most.
+An update that failed before a session host could have it is let through again, twice at most.
 
 Limit: Telegram hands out at most 100 updates from the offset. When 100 wait behind one nobody acknowledges, newer
 ones stay on Telegram's servers (for up to 24 hours); that is logged.
@@ -70,10 +70,12 @@ class UpdateOffsets:
         self._known[update_id].begun = False
 
     def failed(self, update_id: int) -> None:
-        """The adapter failed on it before it was in an event."""
-        update = self._known[update_id]
+        """It failed before a session host could have it: Telegram gives it again after a wait, or it is given up."""
+        update = self._known.get(update_id)
+        if update is None or update.failed:
+            return
         if update.fails == len(FAILED_AGAIN_S):
-            logger.error("connector: Telegram update %s is given up: the adapter failed on it %d times", update_id,
+            logger.error("connector: Telegram update %s is given up: it failed %d times", update_id,
                          update.fails + 1)
             return
         wait_s, update.failed = FAILED_AGAIN_S[update.fails], True
@@ -123,7 +125,9 @@ class UpdateOffsets:
         for update_id in [i for i in self._known if i < (offset or 0)]:
             del self._known[update_id]
         new = {i for i in update_ids if i not in self._known or self._known[i].again}
-        self._known.update((i, _Update(fails=self._known[i].fails if i in self._known else 0)) for i in new)
+        for i in new:  # what a host still owes for the first reading stays owed
+            before = self._known.get(i, _Update())
+            self._known[i] = _Update(owed=before.owed, fails=before.fails)
         self._last_new = new or self._last_new
         return new
 
