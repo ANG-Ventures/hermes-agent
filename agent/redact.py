@@ -21,7 +21,7 @@ from urllib.parse import unquote_plus
 # drift: a blocked file_tools read that falls back to ``cat`` is still caught.
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
 from agent.redact_approval_display import sanitize_command_for_display  # re-exported: callers import it from agent.redact
-from agent.redact_command_segments import _command_segments
+from agent.redact_command_segments import _command_segments, read_file_operands
 from agent.redact_connstr import _CONNSTR_GATE, _CONNSTR_SECRET_KEY_RE, _KV_CONNSTR_GATE_RE, _KV_SEMICOLON_FIELD_RE, _redact_kv_connection_strings
 from agent.redact_control_split import mask_control_split_tokens, mask_prefix_matches
 from agent.redact_db_url import _DSN_PW_PLACEHOLDER_RE, _is_userinfo_placeholder, redact_db_url_query_passwords
@@ -2542,25 +2542,18 @@ def redact_derived_text(text: object) -> str:
 # ``postgresql://{user}`` f-string templates). See issue #43025.
 _ENV_DUMP_COMMANDS = frozenset({"env", "printenv", "set", "export", "declare"})
 
-# Commands that read file contents to stdout, plus the filter readers (``grep``/``awk``/``sed``)
-# the model reaches for on config files. A secret-bearing target (``.env`` per AGENTS.md,
-# a shell rc/profile, Hermes' own ``config.yaml`` where ``hermes mcp add --env`` writes
-# tokens) is a credential dump, so the ENV/YAML assignment pass must run. Arbitrary
-# ``config.yaml`` / source files stay on the code_file path (``MAX_TOKENS: 100``).
-_FILE_READ_COMMANDS = frozenset({
-    "cat", "head", "tail", "type", "bat", "less", "more", "nl",
-    "zcat", "tac", "view", "batcat", "grep", "awk", "sed", "get-content", "gc",
-})
-# PowerShell binds a parameter value with a colon: ``Get-Content -Path:~\_netrc`` (also via the
-# ``cat``/``type``/``gc`` aliases). Not applied to the pattern-first filters, whose positional count matters.
-_PS_COLON_PARAM_RE = re.compile(r"-[A-Za-z]+:(.+)")
+# A secret-bearing read target (``.env`` per AGENTS.md, a shell rc/profile, Hermes' own ``config.yaml``
+# where ``hermes mcp add --env`` writes tokens) is a credential dump, so the ENV/YAML assignment pass
+# must run. Arbitrary ``config.yaml`` / source files stay on the code_file path (``MAX_TOKENS: 100``).
 _SHELL_RC_BASENAMES = frozenset({
     ".bashrc", ".bash_profile", ".bash_login", ".profile",
     ".zshrc", ".zprofile", ".zlogin", ".zshenv",
 })
-# Filter readers take a PATTERN/program as their first positional; only the operands after
-# it are files, so ``grep .bashrc app.py`` must not gate on the pattern.
-_PATTERN_FIRST_COMMANDS = frozenset({"grep", "awk", "sed"})
+# Hermes state files that hold credentials, plus their ``.bak*`` copies: secret only in the home tree,
+# since the bare names are ordinary elsewhere.
+_HERMES_SECRET_JSON = ("mem0.json", "auth.json")
+# Every path _is_secret_file_arg accepts contains one of these, so other commands are not parsed.
+_SECRET_READ_HINTS = (".env", ".aws", "config.yaml", *_HERMES_SECRET_JSON, *_SHELL_RC_BASENAMES, *HOME_CREDENTIAL_FILES)
 _HERMES_HOME_PREFIXES = ("$HERMES_HOME/", "${HERMES_HOME}/")
 # ``$HOME/.hermes/config.yaml`` keeps the ``.hermes`` segment, so stripping the prefix is
 # enough to gate it; ``~/`` already survives the ``$``-bearing-path bail-out.
@@ -2570,8 +2563,8 @@ _HOME_PREFIXES = ("$HOME/", "${HOME}/")
 def _is_secret_file_arg(arg: str) -> bool:
     """``.env``-style, shell rc or credential-store basename (``.netrc``, ``.pgpass``, ...)
     anywhere; ``credentials`` / ``config`` only under ``.aws`` (the bare names are too generic), and
-    ``config.yaml`` only under a ``.hermes`` directory, ``$HERMES_HOME``, or the resolved
-    Hermes home (never arbitrary YAML). The resolved-home arm is what covers native Windows,
+    ``config.yaml`` / ``mem0.json`` / ``auth.json`` only under a ``.hermes`` directory, ``$HERMES_HOME``,
+    or the resolved Hermes home (never arbitrary YAML or JSON). The resolved-home arm is what covers native Windows,
     where the home directory is ``%LOCALAPPDATA%\\hermes`` and carries no ``.hermes`` segment."""
     path = arg.strip("\"'").replace("\\", "/")
     hermes_home = False
@@ -2595,7 +2588,8 @@ def _is_secret_file_arg(arg: str) -> bool:
         return True
     # ``config.yaml`` plus the ``config.yaml.good.<stamp>`` / ``.corrupt.<stamp>`` copies Hermes
     # writes under ``backups/config/`` — same contents, same secrets.
-    if parts[-1] != "config.yaml" and not parts[-1].startswith(("config.yaml.good.", "config.yaml.corrupt.")):
+    if parts[-1] not in ("config.yaml", *_HERMES_SECRET_JSON) and not parts[-1].startswith(
+            ("config.yaml.good.", "config.yaml.corrupt.", *(f"{name}.bak" for name in _HERMES_SECRET_JSON))):
         return False
     return hermes_home or ".hermes" in parts[:-1] or _is_under_hermes_home(path)
 
@@ -2606,24 +2600,8 @@ def _command_reads_secret_file(command: str | None) -> bool:
     .env)``, unresolved variable paths) are not detected, matching ``is_env_dump_command``."""
     if not command or not isinstance(command, str):
         return False
-    for seg in _command_segments(command):
-        tokens = seg.split()  # not shlex: it mangles Windows paths (``C:\Users\...\.env``)
-        if not tokens:
-            continue
-        reader = tokens[0].rsplit("/", 1)[-1].lower()
-        if reader not in _FILE_READ_COMMANDS:
-            continue
-        positional = [
-            arg if not arg.startswith("-") else m.group(1)
-            for arg in tokens[1:]
-            if not arg.startswith("-")
-            or (reader not in _PATTERN_FIRST_COMMANDS and (m := _PS_COLON_PARAM_RE.fullmatch(arg)))
-        ]
-        if reader in _PATTERN_FIRST_COMMANDS:
-            positional = positional[1:]
-        if any(_is_secret_file_arg(arg) for arg in positional):
-            return True
-    return False
+    lowered = command.lower()
+    return any(hint in lowered for hint in _SECRET_READ_HINTS) and any(map(_is_secret_file_arg, read_file_operands(command)))
 
 
 def is_env_dump_command(command: str | None) -> bool:
