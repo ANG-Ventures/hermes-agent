@@ -1367,14 +1367,9 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
 # ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
-from tools.registry import registry, tool_error
+from tools.registry import no_cache_check_fn, registry, tool_error
 
 _BROWSER_SCHEMA_MAP = {s["name"]: s for s in BROWSER_TOOL_SCHEMAS}
-
-
-def check_browser_routed_requirements(action: str = "browser_snapshot") -> bool:
-    """Availability gate of the ``browser_*`` tools that need no vision backend."""
-    return _install.check_browser_requirements()
 
 
 def _connect_lease(identity: Any, klass: Any = None) -> Optional[str]:
@@ -1440,35 +1435,29 @@ def browser_lease_release(task_id: Optional[str] = None) -> str:
     return _dumps(browser_lease.release_lease())
 
 
+@no_cache_check_fn
 def check_browser_lease_release_requirements() -> bool:
-    """Only a dispatcher-owned kanban worker can hold a lease (``_connect_lease``)."""
+    """Only a dispatcher-owned kanban worker can hold a lease (``_connect_lease``). Not cached: in one
+    process the answer differs between the worker and its delegated children."""
     from tools.rail_preflight import _owned_task
     return bool(_owned_task())
 
 
-# (tool name, emoji, availability gate, schema-arg defaults[, extra kw names]); the tool
-# function is the module global of the same name. Gate None binds the per-action
-# ``check_browser_<x>_requirements`` name; get_images/console/vision keep the plain requirement checks.
+# (tool name, emoji, availability gate, schema-arg defaults[, extra kw names]); the tool function is the
+# module global of the same name. One gate object for every tool that asks the same question: the registry
+# keeps one verdict per function.
 _BROWSER_TOOL_TABLE = (
-    ("browser_navigate", "🌐", None, {"url": ""}),
-    ("browser_snapshot", "📸", None, {"full": False}, ("user_task",)),
-    ("browser_click", "👆", None, {"ref": ""}),
-    ("browser_type", "⌨️", None, {"ref": "", "text": ""}),
-    ("browser_scroll", "📜", None, {"direction": "down"}),
-    ("browser_back", "◀️", None, {}),
-    ("browser_press", "⌨️", None, {"key": ""}),
+    ("browser_navigate", "🌐", _install.check_browser_requirements, {"url": ""}),
+    ("browser_snapshot", "📸", _install.check_browser_requirements, {"full": False}, ("user_task",)),
+    ("browser_click", "👆", _install.check_browser_requirements, {"ref": ""}),
+    ("browser_type", "⌨️", _install.check_browser_requirements, {"ref": "", "text": ""}),
+    ("browser_scroll", "📜", _install.check_browser_requirements, {"direction": "down"}),
+    ("browser_back", "◀️", _install.check_browser_requirements, {}),
+    ("browser_press", "⌨️", _install.check_browser_requirements, {"key": ""}),
     ("browser_get_images", "🖼️", _install.check_browser_requirements, {}),
     ("browser_vision", "👁️", _install.check_browser_vision_requirements, {"question": "", "annotate": False}),
     ("browser_console", "🖥️", _install.check_browser_requirements, {"clear": False, "expression": None}),
 )
-
-
-def _routed_check_fn(name: str):
-    """Per-action availability gate (a named function, as the registry expects)."""
-    def check() -> bool:
-        return check_browser_routed_requirements(name)
-    check.__name__ = check.__qualname__ = f"check_{name}_requirements"
-    return check
 
 
 def _routed_handler(name: str, fallback):
@@ -1482,8 +1471,6 @@ registry.register(name="browser_lease_release", toolset="browser", schema=_BROWS
                   check_fn=check_browser_lease_release_requirements, emoji="🔓")
 
 for _name, _emoji, _check_fn, _defaults, *_extra in _BROWSER_TOOL_TABLE:
-    if _check_fn is None:  # also binds the legacy check_browser_<x>_requirements globals (tests + callers)
-        _check_fn = globals()[f"check_{_name}_requirements"] = _routed_check_fn(_name)
     registry.register(name=_name, toolset="browser", schema=_BROWSER_SCHEMA_MAP[_name],
                       handler=_routed_handler(_name, _fallback_call(_name, _defaults, *_extra)),
                       check_fn=_check_fn, emoji=_emoji)

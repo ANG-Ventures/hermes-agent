@@ -38,7 +38,8 @@ CONTROLLER_IDENTITY = re.compile(
     r"|BEGIN (?:RSA )?PRIVATE KEY")
 PRE_EXISTING_SECRETS = {"AUTOFIX_BOT_PAT", "CI_FAIL_WEBHOOK_SECRET"}
 PROBE_LINE = re.compile(r"PROBE slice=(\S+) executing_attempt=(\d+) planned_attempt=(\d+)")
-_PLANNER_JOBS = ("Generate slices", "Placement")
+# "Generate slices": the planner job's name before t_be678b55, still in older runs.
+_PLANNER_JOBS = ("Detect affected areas", "Generate slices", "Placement")
 
 
 # -- pure gates (unit-tested; take data, not the network) ---------------------------------------
@@ -56,16 +57,16 @@ def fallback_predicate(workflow_text: str) -> CheckResult:
     for job_id in ("test", "e2e"):
         job = jobs.get(job_id) or {}
         cond = str(job.get("if", ""))
-        for need in ("always()", "!cancelled()", "needs.generate.result == 'success'"):
+        for need in ("always()", "!cancelled()"):
             if need not in cond:
                 problems.append(f"{job_id}.if lacks {need!r}")
         if "placement" not in (job.get("needs") or []):
             problems.append(f"{job_id} does not need placement")
     matrix = str(((jobs.get("test") or {}).get("strategy") or {}).get("matrix", ""))
-    if not matrix.rstrip("} ").endswith("|| needs.generate.outputs.matrix)"):
-        problems.append("test matrix does not end in the static generate.matrix fallback")
+    if not matrix.rstrip("} ").endswith("|| inputs.matrix)"):
+        problems.append("test matrix does not end in the static inputs.matrix fallback")
     if "local_matrix" in matrix:
-        problems.append("test matrix can select the all-local generate.local_matrix")
+        problems.append("test matrix can select the all-local local_matrix")
     for gate in ("needs.placement.result == 'success'", "needs.placement.outputs.plan_valid == 'true'"):
         if gate not in matrix:
             problems.append(f"placement matrix not gated by {gate!r}")
@@ -118,7 +119,7 @@ def selective_rerun_verdict(original: list[dict], rerun: list[dict], probe_lines
             probed.append(job_name)
         if m and m.group(2) != m.group(3):
             stale.append({"job": job_name, "executing_attempt": int(m.group(2)), "planned_attempt": int(m.group(3))})
-    planners_reused = [n for n in reused if n.endswith(("Generate slices", "Placement"))]
+    planners_reused = [n for n in reused if n.endswith(_PLANNER_JOBS)]
     evidence = {"reused": reused, "executed": executed, "stale_executions": stale, "planners_reused": planners_reused,
                 "probed": probed}
     if not executed:
@@ -130,7 +131,7 @@ def selective_rerun_verdict(original: list[dict], rerun: list[dict], probe_lines
     # Every executed slice job needs its own PROBE line: an unprobed one proves nothing about
     # which plan attempt it ran, and one probed job must not certify the rest (C6, #954).
     # Planner jobs (generate/placement) run no slice and log no PROBE line.
-    unprobed = [n for n in executed if n not in probed and not n.endswith(("Generate slices", "Placement"))]
+    unprobed = [n for n in executed if n not in probed and not n.endswith(_PLANNER_JOBS)]
     if not probed or unprobed:
         evidence["unprobed"] = unprobed
         return check(name, "UNVERIFIABLE", evidence,
@@ -228,7 +229,7 @@ def selective_rerun(repo: str, run_id: int | None) -> list[CheckResult]:
                                                                   if a["name"].endswith(f"-{run_id}-2")]})
         # Controller consequence, from the same listing: attempt 2 shows a SUCCESSFUL producer copy but no
         # attempt-2 request artifact, so cioc admit() ends in `no-request` (no ledger row, no reservation).
-        producer = [j for j in a2 if j["name"].endswith("Generate slices")]
+        producer = [j for j in a2 if j["name"].endswith(_PLANNER_JOBS[:2])]
         reservation = check("ac3_selective_rerun_fresh_reservation",
                             "BLOCK" if producer and producer[0]["conclusion"] == "success"
                             and not result["evidence"]["attempt2_request_artifacts"] else "UNVERIFIABLE",

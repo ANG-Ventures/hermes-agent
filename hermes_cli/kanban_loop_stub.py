@@ -6,6 +6,9 @@ ONE ssh connection, then blocks on that pipe and answers the loop's requests (on
 ``hermes_cli.kanban_loop_remote``) with the existing kanban handlers. The grant, the run id and ``auth.json`` never leave
 this host, and the board is opened only here. No timer thread: the loop's ``tick`` carries the heartbeat.
 
+This process lives as long as the run, so a deploy can replace the tree under it. Its imports are pinned to the commit
+it started from (``hermes_cli.pinned_imports``), which is also the commit the loop runs.
+
 Every import beyond the standard library is inside a function: the dispatcher imports this module only for an opted-in
 card, and then only for :func:`opted_in` and :func:`stub_argv`.
 """
@@ -185,15 +188,22 @@ def home_tar(home: Path) -> bytes:
     return out.getvalue()
 
 
-def ssh_argv(commit: str, task_id: str) -> list[str]:
-    """The one connection. The host starts only the named commit's generation, with its environment and the gate;
-    anything else exits before the loop says hello, which :func:`serve` reads as a refusal."""
+def placed_ssh_argv(remote: str) -> list[str]:
+    """argv of one connection to this run's placed host that runs ``remote`` there."""
     from hermes_cli.kanban_worker_pool import PoolHost, _ssh_argv
     placed = json.loads(os.environ["KANBAN_WORKER_PLACEMENT"])
     env = placed["env"]
     host = PoolHost(name=placed["host"], ssh_host=env["TERMINAL_SSH_HOST"], ssh_user=env["TERMINAL_SSH_USER"],
                     ssh_port=int(env.get("TERMINAL_SSH_PORT") or 22), ssh_identity=env.get("TERMINAL_SSH_KEY"),
                     slots=None, capacity_pct=100.0, absence="", profiles=(), state="up", enabled=True, priority=0)
+    ssh, *rest = _ssh_argv(host, remote)
+    return [ssh, "-T", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+            "-o", "ControlMaster=no", "-o", "ControlPath=none", *rest]
+
+
+def ssh_argv(commit: str, task_id: str) -> list[str]:
+    """The one connection. The host starts only the named commit's generation, with its environment and the gate;
+    anything else exits before the loop says hello, which :func:`serve` reads as a refusal."""
     boot = ("import sys; sys.path.insert(0, sys.argv.pop()); "
             "from hermes_cli.kanban_loop_remote import main; main()")
     # The task assignment is spelled out: fleet-worker-shell picks the session's TMPDIR from it.
@@ -202,9 +212,7 @@ def ssh_argv(commit: str, task_id: str) -> list[str]:
               f'[ -x "$g/venv/bin/python" ] && [ -f {HOST_GATE} ] || '
               f'{{ echo "loop host: no linked environment for {commit[:12]}, or no gate" >&2; exit 96; }}; '
               f'HERMES_DISABLE_LAZY_INSTALLS=1 exec "$g/venv/bin/python" -P -c {shlex.quote(boot)} "$g/checkout"')
-    ssh, *rest = _ssh_argv(host, remote)
-    return [ssh, "-T", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-            "-o", "ControlMaster=no", "-o", "ControlPath=none", *rest]
+    return placed_ssh_argv(remote)
 
 
 # -- answering the loop -------------------------------------------------------------------------------------------
@@ -372,6 +380,12 @@ def serve(proc: subprocess.Popen, start: dict, stub: Stub) -> int:
 
 
 def main() -> int:
+    from hermes_cli.pinned_imports import pin_imports
+    commit = runtime_commit() or ""
+    try:
+        pin_imports(ROOT, commit)       # before any other import: a handler's own imports run hours from here
+    except (OSError, subprocess.SubprocessError) as exc:
+        _log(f"imports not pinned to {commit[:12]}, a deploy during this run can break board calls: {exc}")
     from agent.delegation_context import claim_kanban_worker_authority
     claim_kanban_worker_authority()
     home = Path(os.environ["HERMES_HOME"])
@@ -383,7 +397,6 @@ def main() -> int:
     env, secret_names = loop_env(home)  # before this process loads the profile's .env for its own handlers
     load_hermes_dotenv(hermes_home=home)
     apply_process_env_files(load_config_readonly())
-    commit = runtime_commit() or ""
     stub = Stub(commit)
     if not stub.kt.register_current_worker_from_env():
         return 0                        # the run was already reclaimed

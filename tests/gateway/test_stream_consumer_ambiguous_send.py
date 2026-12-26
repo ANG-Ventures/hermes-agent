@@ -162,7 +162,7 @@ async def test_timed_out_preview_inside_open_code_block_sends_only_the_unseen_co
     ("Code:\n```python\ndef f():\n    result = fo", "o()\n    return result\n```",
      "```python\n    result = foo()\n    return result\n```"),
     ("Code:\n```python\ndef f():\n", "    return 1\n```", "```python\n    return 1\n```"),
-    ("```python\nx = fo", "o(1)\n```", "```python\nx = foo(1)\n```"),
+    ("Hi\n```python\nx = fo", "o(1)\n```", "```python\nx = foo(1)\n```"),
 ], ids=["indented_line_cut_mid_identifier", "cut_at_line_start", "cut_on_first_code_line"])
 async def test_timed_out_preview_cut_mid_code_line_resends_the_whole_line(preview, rest, expected):
     """A preview cut inside a code line: the continuation repeats that whole line with its
@@ -368,7 +368,7 @@ async def test_oversized_first_head_with_lost_ack_sends_only_the_unsent_tail(fai
     # The only send is the final; it ends in a code block the display closed.
     ((["Here:\n```python\nprint(1)"]), ["Here:\n```python\nprint(1)\n```"]),
     # The preview stopped inside the language tag: the rest reopens the model's own opener.
-    ((["```pyt", "hon\nx = 1\n```"]), ["```pyt\n```", "```python\nx = 1\n```"]),
+    (["Hi\n```pyt", "hon\nx = 1\n```"], ["Hi\n```pyt\n```", "```python\nx = 1\n```"]),
 ], ids=["final_in_open_code_block", "preview_cut_in_language_tag"])
 async def test_timed_out_send_in_a_code_block_shows_only_what_the_model_wrote(chunks, expected):
     """Telegram (finalize edit required): a timed-out send whose code fence the display closed

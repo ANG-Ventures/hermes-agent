@@ -99,12 +99,12 @@ def workflow_identity(repo: str) -> CheckResult:
             jobs_data = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")
             if not isinstance(jobs_data, dict) or jobs_data.get("total_count", 101) > len(jobs_data.get("jobs", [])):
                 raise ValueError("incomplete jobs pagination")
-            producers = [j for j in jobs_data["jobs"] if j["name"].endswith("/ Generate slices") and j["conclusion"] == "success"]
+            producers = [j for j in jobs_data["jobs"] if j["name"] == "Detect affected areas" and j["conclusion"] == "success"]
             if producers:
                 observed = {"run_id": run["id"], "name": producers[0]["name"], "job_id": producers[0]["id"]}
                 break
         evidence = {"workflow_id": ident, "call_sites": calls, "merge_group_declared": "merge_group" in data["on"], "producer": observed}
-        if len(calls) != 1 or not evidence["merge_group_declared"] or observed != None and observed["name"] != "Python tests / Generate slices" or observed is None:
+        if len(calls) != 1 or not evidence["merge_group_declared"] or observed is None:
             return check(name, "BLOCK", evidence, "one call site, merge_group trigger and successful producer job required")
         return check(name, "PASS", evidence)
     except (RuntimeError, ValueError, KeyError) as exc:

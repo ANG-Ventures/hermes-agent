@@ -246,7 +246,7 @@ def _check_vault_available() -> bool:
     from tools.browser_use_cli import is_browser_use_cli_mode
     # check_browser_requirements() is False by design in Browser Use mode (browser_exec replaces the
     # built-in surface); the vault serves both stacks.
-    return bool(is_browser_use_cli_mode() or check_browser_requirements() or list_providers())
+    return bool(is_browser_use_cli_mode() or _check_fn_cached(check_browser_requirements) or list_providers())
 
 
 # ---------------------------------------------------------------------------
@@ -1809,7 +1809,7 @@ def _handle_vault_fill(args: dict[str, Any], **kwargs) -> str:
     return _fenced_page_op(tid, lambda: browser_vault_fill(handle=str(args.get("handle") or ""), task_id=tid))
 
 
-from tools.registry import no_cache_check_fn, registry
+from tools.registry import _check_fn_cached, no_cache_check_fn, registry
 
 _check_vault_available = no_cache_check_fn(_check_vault_available)
 

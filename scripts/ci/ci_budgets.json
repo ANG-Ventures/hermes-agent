@@ -2,7 +2,7 @@
   "version": 1,
   "description": "Execution-time budgets (seconds, excluding runner queue time) per CI job name or glob pattern. Calibrated from 15 successful main runs (~max * 1.25 headroom for runner variance).",
   "budgets": [
-    { "pattern": "Detect affected areas", "max_s": 60 },
+    { "pattern": "Detect affected areas", "max_s": 135 },
     { "pattern": "Python lints", "max_s": 105 },
     { "pattern": "Repository guards", "max_s": 160 },
     { "pattern": "JS & TS checks (*/*)", "max_s": 270 },

@@ -56,7 +56,7 @@ def env(hermes_env, monkeypatch):
 def _card(title="t", board="default") -> str:
     from hermes_cli import kanban as kc
 
-    return json.loads(kc.run_slash(f"--board {board} create '{title}' --assignee alice --json"))["id"]
+    return json.loads(kc.run_slash(f"--board {board} create '{title}' --assignee default --json"))["id"]
 
 
 def _job(home: Path, tid: str, body: str, *, opt_in=True):

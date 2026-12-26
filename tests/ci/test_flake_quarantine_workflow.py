@@ -44,8 +44,9 @@ def _index(job: str, name_prefix: str) -> int:
     raise AssertionError(name_prefix)
 
 
-def test_generate_records_executed_sha_annotation():
-    st = _step("generate", "Record executed tree")
+def test_planner_records_executed_sha_annotation():
+    jobs = yaml.safe_load((WF.parent / "ci.yaml").read_text(encoding="utf-8"))["jobs"]
+    [st] = [s for s in jobs["detect"]["steps"] if s.get("name") == "Record executed tree"]
     assert 'title=ci-executed-sha::${GITHUB_SHA}' in st["run"]
 
 
@@ -174,7 +175,7 @@ def _run_gate(orchestrator: str, tmp: Path, base_entries: list, head_entries: li
     head.write_text(json.dumps({"schema": 1, "entries": head_entries}))
     (tmp / "bin").mkdir()
     gh = tmp / "bin/gh"
-    gh.write_text(f'#!/bin/bash\n[[ "$*" == *"/contents/{LIST}?ref=headsha" ]] || exit 9\ncat "{head}"\nexit {gh_rc}\n')
+    gh.write_text(f'#!/usr/bin/env bash\n[[ "$*" == *"/contents/{LIST}?ref=headsha" ]] || exit 9\ncat "{head}"\nexit {gh_rc}\n')
     gh.chmod(0o755)
     os.symlink(sys.executable, tmp / "bin/python3")
     env = {**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp), "REPO": "o/r",

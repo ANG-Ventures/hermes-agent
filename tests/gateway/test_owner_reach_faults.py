@@ -516,7 +516,7 @@ async def test_a_failed_beat_keeps_the_questions(fleet, monkeypatch):
 
     watchers = Watchers(fleet, monkeypatch)
     try:
-        reach = await watchers.start(_gateway({}))
+        reach = await watchers.start(_gateway({Platform.DISCORD: SimpleNamespace(intake_age=0.0)}))
         monkeypatch.setattr(owner_reach, "atomic_json_write", full_once)
         await fleet.ask()
         for _ in range((TEXT_AFTER_S + CALL_AFTER_TEXT_S) // TICK_S + 8):

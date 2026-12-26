@@ -228,6 +228,11 @@ each change. A failed candidate does not replace the selected environment or
 silently disable other plugins. If preparation succeeds, a running Hermes process
 can still require a restart to activate the new environment.
 
+A plugin change or an extra installed on first use never moves an install to
+another Python. When the selected environment has another Python minor than PM's
+lock, both are refused and nothing is built. `hermes pm install` and `hermes update`
+make that move; gateways still running on the old Python do not use the result.
+
 The Anthropic provider SDK does not keep a failed import for the whole process. After
 a miss it retries at most every 30 seconds: it adopts the currently selected
 generation (`pm.environments_adopt.adopt_selected`, which refuses when a loaded module

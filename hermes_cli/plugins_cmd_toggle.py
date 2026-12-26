@@ -272,8 +272,7 @@ def _run_composite_ui(curses, plugin_keys, plugin_labels, plugin_selected, disab
     except AdmissionRefused as exc:
         console.print(f"[red]✗[/red] Plugin selection refused, not saved: {exc}")
         console.print(
-            "[dim]config.yaml and the active environment are unchanged. "
-            "Run `hermes pm install` to resolve, then retry.[/dim]"
+            f"[dim]config.yaml and the active environment are unchanged.{_pc()._refusal_retry_hint()}[/dim]"
         )
         return
     if turned_on or turned_off:

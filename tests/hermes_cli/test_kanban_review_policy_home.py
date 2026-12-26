@@ -121,7 +121,7 @@ def test_request_review_from_worker_profile_completes_in_place_under_root_none(
     kb.init_db()
     assert kb.kanban_db_path().parent == root
     with kb.connect_closing() as conn:
-        tid = kb.create_task(conn, title="slice: add flag", assignee="builder")
+        tid = kb.create_task(conn, title="slice: add flag", assignee="w")
         claimed = kb.claim_task(conn, tid)
         assert claimed is not None
         ok, reason = kb.request_review(

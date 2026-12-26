@@ -122,6 +122,10 @@
               ],
               "type": "string"
             },
+            "results_folder": {
+              "description": "Optional. A short name (not a path) for a folder of result files kept after this child ends; its workspace may be deleted. The child is told where to write, its result lists the path and files. Limit 20 MB and 200 files; pruned after 14 days.",
+              "type": "string"
+            },
             "role": {
               "description": "Per-task role; overrides the top-level 'role'.",
               "enum": [

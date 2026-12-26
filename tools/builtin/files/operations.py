@@ -36,9 +36,11 @@ from tools.builtin.files.models import (
 from tools.builtin.files.held_cwd import held_for
 from tools.builtin.files.fuzzy import (
     boundary_note, format_no_match_hint, fuzzy_find_and_replace, is_already_applied)
-from tools.builtin.files.lint import LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS
+from tools.builtin.files.lint import (
+    LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS, _refuse_introduced_json_constant)
+from tools.builtin.files.refused import SearchCall, read_judged
 from tools.builtin.files.search import Searcher, _bundled_rg
-from tools.builtin.files.v4a import JudgedReads, OperationType, apply_v4a_operations, parse_v4a_patch
+from tools.builtin.files.v4a import OperationType, apply_judged, parse_v4a_patch
 from tools.builtin.files import native as _native_io
 
 logger = logging.getLogger(__name__)
@@ -140,7 +142,7 @@ class FileOperations(ABC):
     def search(self, pattern: str, path: str = ".", target: str = "content",
                file_glob: Optional[str] = None, limit: int = 50, offset: int = 0,
                output_mode: str = "content", context: int = 0,
-               order: str = "discovery") -> SearchResult:
+               order: str = "discovery", call: Optional[SearchCall] = None) -> SearchResult:
         """Search for content or files."""
 
 
@@ -186,40 +188,6 @@ def _split_segments(output: str, sentinel: str) -> list[str]:
     always ``sentinel + "\n"`` on its own line; the text after the final sentinel
     is the status segment."""
     return output.split(sentinel + "\n")
-
-
-def _json_nonstandard_constant(text: str) -> Optional[str]:
-    """First NaN/Infinity/-Infinity in ``text`` when it is otherwise valid JSON,
-    else None. ``json.loads`` accepts these JavaScript extensions by default."""
-    if "NaN" not in text and "Infinity" not in text:
-        return None
-    found: list[str] = []
-
-    def note_constant(value: str) -> float:
-        found.append(value)
-        return float("nan")
-
-    try:
-        json.loads(_strip_bom(text)[0], parse_constant=note_constant)
-    except (ValueError, RecursionError):  # unparseable text has no constant to report
-        return None
-    return found[0] if found else None
-
-
-def _refuse_introduced_json_constant(path: str, content: str,
-                                     pre_content: Optional[str]) -> Optional[WriteResult]:
-    """Refuse a JSON write that INTRODUCES a nonstandard constant (strict JSON
-    consumers reject them). A file that already holds one keeps accepting
-    unrelated edits, which is why the lenient syntax gate can't do this check."""
-    constant = _json_nonstandard_constant(content)
-    if constant is None:
-        return None
-    if pre_content is not None and _json_nonstandard_constant(pre_content) is not None:
-        return None
-    return WriteResult(error=(
-        f"Refusing to write '{path}': candidate content uses {constant}, which is "
-        "not valid JSON. The file was NOT created or modified. Use null or a "
-        "string instead and retry."))
 
 
 class Shell:
@@ -496,7 +464,8 @@ class Shell:
                     return expand_result.stdout.strip() + path[1 + len(username):]
         return path
 
-    def fenced_read(self, body: str, *more: str, cwd: str | None = None) -> tuple[Optional[list[str]], Optional[int], ExecuteResult]:
+    def fenced_read(self, body: str, *more: str, timeout: Optional[int] = None,
+                    cwd: Optional[str] = None) -> tuple[Optional[list[str]], Optional[int], ExecuteResult]:
         """Run BODY, then each of MORE, each in its own sentinel-delimited segment; return (those
         segments, BODY's exit status, reply).
 
@@ -515,7 +484,8 @@ class Shell:
         rest = "".join(f"{mark}; {cmd}; " for cmd in more)
         # xtrace off first: a traced ``+ echo <sentinel>`` line is an extra separator, and the
         # traces of the transport commands would land inside the payload segments.
-        result = self.run(f"{{ set +x; }} 2>/dev/null; {mark}; {body}; __hb=$?; {rest}{mark}; echo $__hb", cwd=cwd)
+        result = self.run(f"{{ set +x; }} 2>/dev/null; {mark}; {body}; __hb=$?; {rest}{mark}; echo $__hb",
+                          cwd=cwd, timeout=timeout)
         segments = _split_segments(result.stdout or "", sentinel)
         if len(segments) != len(more) + 3:
             return None, None, result
@@ -1306,7 +1276,10 @@ class ShellFileOperations(FileOperations):
             result.hint = f"{note} {result.hint}" if result.hint else note
             if self.searcher.may_open(variant):  # asked again: it may have become a refused file before it was opened
                 return result
-        return self._suggest_similar_files(path, names, refused)
+        result = self._suggest_similar_files(path, names, refused)
+        if variant in result.similar_files:
+            result.hint = f"Some characters of that name only look like the ones you typed. Send it as {json.dumps(variant)}."
+        return result
 
     def _read_binary_file(self, path: str, offset: int, limit: int,
                           file_size: int, sample_bytes: Optional[bytes]) -> ReadResult:
@@ -1440,12 +1413,12 @@ class ShellFileOperations(FileOperations):
         filename = os.path.basename(path)
         basename_no_ext = os.path.splitext(filename)[0].lower()
         ext = os.path.splitext(filename)[1].lower()
-        lower_name = filename.lower()
+        lower_name, match_key = filename.lower(), filename_match_key(filename)
         scored: list = []  # (score, filepath) — higher is better
         for f in names:
             lf = f.lower()
             score = 0
-            if lf == lower_name:
+            if lf == lower_name or filename_match_key(f) == match_key:
                 score = 100
             elif os.path.splitext(f)[0].lower() == basename_no_ext:  # config.yml vs config.yaml
                 score = 90
@@ -1876,9 +1849,8 @@ class ShellFileOperations(FileOperations):
     def _verify_patch_persisted(self, path: str, new_content: str) -> Optional[PatchResult]:
         """Re-read ``path`` and confirm the intended bytes landed; error result or None.
         Catches silent persistence failures (FS oddities, races, truncated pipe).
-        Line endings are normalized first (Windows text-mode ``open()`` writes LF as
-        CRLF) and the re-read's BOM stripped (``new_content`` is the BOM-less
-        string we matched against)."""
+        Line endings are normalized first (Windows text-mode ``open()`` writes LF as CRLF) and
+        the re-read's BOM stripped (``new_content`` is the BOM-less string we matched against)."""
         data, _failed = self._read_exact_bytes(path)
         if data is None:
             return PatchResult(error=f"Post-write verification failed: could not re-read {path}")
@@ -1894,23 +1866,29 @@ class ShellFileOperations(FileOperations):
                 "The patch did not persist. Re-read the file and try again."))
         return None
 
-    def patch_replace(self, path: str, old_string: str, new_string: str,
-                      replace_all: bool = False) -> PatchResult:
-        """Replace text in a file using fuzzy matching (``old_string`` must be
-        unique unless ``replace_all``). Returns a PatchResult with diff + lint."""
+    def patch_replace(self, path: str, old_string: str, new_string: str, replace_all: bool = False) -> PatchResult:
+        """Replace text using fuzzy matching (``old_string`` must be unique unless ``replace_all``)."""
         path = self._expand_path(path)
-        denied = get_write_denied_error(path)
-        if denied:
-            return PatchResult(error=denied)
-        (data, failed), refused = self.searcher.read_judged(path, self._read_exact_bytes)
+        if denied := get_write_denied_error(path):
+            return PatchResult(error=denied, _unread=True)
+        (data, failed), refused = read_judged(self.searcher, path, self._read_exact_bytes)
         if data is None:
-            return PatchResult(error=(failed.cwd_error if failed is not None else None) or f"Failed to read file: {path}")
-        result = self._replace_in(path, data, old_string, new_string, replace_all)
-        result._read_refused = refused
+            return PatchResult(error=(failed and failed.cwd_error) or f"Failed to read file: {path}", _unread=True)
+        try:
+            result = self._replace_in(path, data, old_string, new_string, replace_all, refused)
+        except Exception:
+            if not refused:
+                raise
+            result = PatchResult(error="Error processing the patch")  # the message can quote the file
+        if refused:
+            result._read_refused, result.lint, result.lsp_diagnostics = True, None, None
+            if result.error and self._read_exact_bytes(path)[0] != data:  # it failed after the text was on disk
+                result.files_modified = [path]
         return result
 
-    def _replace_in(self, path: str, data: bytes, old_string: str, new_string: str, replace_all: bool) -> PatchResult:
-        """``patch_replace`` on the file's exact bytes."""
+    def _replace_in(self, path: str, data: bytes, old_string: str, new_string: str, replace_all: bool,
+                    refused: bool) -> PatchResult:
+        """``patch_replace`` on the file's exact bytes. ``refused``: the read rules refuse the file."""
         # Every line the replacement does not touch is written back, so read the exact bytes;
         # surrogateescape lets write_file restore any byte UTF-8 cannot decode (#79178).
         # Match and diff on BOM-stripped content (a phantom U+FEFF defeats an exact
@@ -1923,6 +1901,8 @@ class ShellFileOperations(FileOperations):
             keep_line_endings=True)
         if error or match_count == 0:
             return self._no_match_result(path, content, old_string, new_string, match_count, error)
+        if refused and new_content == content:  # a new file time would answer a guess about the text
+            return PatchResult(success=True, no_change=True)
         # Models send bare-LF old/new strings; the splice gave each replacement the
         # endings of the lines it replaced and left every other byte as it was.
         write_result = self.write_file(path, new_content, pre_content=raw_content)
@@ -1948,21 +1928,14 @@ class ShellFileOperations(FileOperations):
 
         operations, parse_error = parse_v4a_patch(patch_content, locate)
         if parse_error:
-            return PatchResult(error=f"Failed to parse patch: {parse_error}")
+            return PatchResult(error=f"Failed to parse patch: {parse_error}", _unread=True)
 
-        # Guard against a SILENT no-op "success".  parse_v4a_patch() returns
-        # ([], None) for any patch that contains no recognised V4A file
-        # headers (``*** Update/Add/Delete/Move File:``) — including the very
-        # common mistake of passing a bare unified diff (``@@``/``+``/``-``
-        # hunks with no header).  Without this guard apply_v4a_operations()
-        # runs its loop zero times and returns success=True with empty file
-        # lists, so the tool reports ``{"success": true, "files_modified":[…]}``
-        # while writing NOTHING to disk.  That false success is dangerous: the
-        # agent believes its edit landed.  Only an EMPTY/whitespace-only patch
-        # is a legitimate no-op; a non-empty patch that yields no operations is
-        # a malformed patch and must surface an actionable error.
+        # Guard against a SILENT no-op "success": parse_v4a_patch() returns ([], None) for a patch with no
+        # recognised file header, commonly a bare unified diff (``@@``/``+``/``-`` hunks). Applying zero
+        # operations reports ``{"success": true, "files_modified":[…]}`` while writing NOTHING to disk, and
+        # the agent believes its edit landed. Only an EMPTY/whitespace-only patch is a legitimate no-op.
         if not operations:
-            return PatchResult(error=(
+            return PatchResult(_unread=True, error=(
                 "No V4A file operations found in patch. The patch is missing "
                 "the required '*** Update File:' / '*** Add File:' / "
                 "'*** Delete File:' header(s). If you passed a bare unified "
@@ -1975,22 +1948,21 @@ class ShellFileOperations(FileOperations):
         for op in operations:
             if op.operation in (OperationType.ADD, OperationType.UPDATE):
                 if denied := get_write_denied_error(self._expand_path(op.file_path)):
-                    return PatchResult(error=denied)
-        judged = JudgedReads(self)
-        result = apply_v4a_operations(operations, judged)
-        result._read_refused = judged.refused
-        return result
+                    return PatchResult(error=denied, _unread=True)
+        return apply_judged(operations, self)
 
     # --- SEARCH -------------------------------------------------------------
 
     def search(self, pattern: str, path: str = ".", target: str = "content",
                file_glob: Optional[str] = None, limit: int = 50, offset: int = 0,
-               output_mode: str = "content", context: int = 0, order: str = "discovery", **several) -> SearchResult:
+               output_mode: str = "content", context: int = 0,
+               order: str = "discovery", call: Optional[SearchCall] = None, **several) -> SearchResult:
         """Search for content (regex, ``target="content"``) or files (glob, ``target="files"``). ``several``:
         ``asked`` and ``root_of`` of ``Searcher.search``."""
         return self.searcher.search(
             pattern, path=path, target=target, file_glob=file_glob, limit=limit,
-            offset=offset, output_mode=output_mode, context=context, order=order, **several)
+            offset=offset, output_mode=output_mode, context=context, order=order, call=call, **several)
 
-    def hidden_match_counts(self, pattern: str, path: str, file_glob: Optional[str] = None, shown=()):
-        return self.searcher.hidden_match_counts(pattern, path, file_glob=file_glob, shown=shown)
+    def hidden_match_counts(self, pattern: str, path: str, file_glob: Optional[str] = None, shown=(),
+                            call: Optional[SearchCall] = None):
+        return self.searcher.hidden_match_counts(pattern, path, file_glob=file_glob, shown=shown, call=call)

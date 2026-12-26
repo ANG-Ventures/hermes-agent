@@ -218,6 +218,33 @@ def is_placeholder_assignee(name: Optional[str]) -> bool:
     return value in PLACEHOLDER_ASSIGNEES or value.startswith("human:")
 
 
+class UnknownAssigneeRefused(ValueError, RuntimeError):
+    """The assignee is neither a worker profile nor a human lane. Both bases, because create
+    callers catch ``ValueError`` and assign callers ``RuntimeError``."""
+
+
+def dispatchable_assignee(assignee: Optional[str], *, no_worker: bool = False) -> Optional[str]:
+    """The canonical assignee, or :class:`UnknownAssigneeRefused` when nobody would ever act on it.
+
+    A bare operator name (``apollo``) is no profile and no human lane: the dispatcher skips the card
+    every tick and no owner is told (13 ready cards on 2026-12-25, t_3cdba016). Valid: a profile,
+    ``human`` / ``human:<name>``, the configured review-hold lane, or none. A ``no_worker`` card is
+    never dispatched, so its assignee is only a label. An install with no named profile is not
+    judged, as in ``resolve_reviewer``.
+    """
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.profiles import profile_exists
+
+    name = kb._canonical_assignee(assignee) if assignee else assignee
+    if (not name or no_worker or kb.is_human_reviewer(name) or kb.is_review_hold_assignee(name)
+            or profile_exists(name) or not kb.spawnable_reviewer_profiles()):
+        return name
+    raise UnknownAssigneeRefused(
+        f"kanban: refused assignee {name!r}: it is not a worker profile, so the dispatcher would skip the card "
+        "for ever. Use a worker profile (`hermes profile list`) or a human lane (`human:<name>`, e.g. human:apollo)."
+    )
+
+
 def body_needs_ruling(body: Optional[str]) -> bool:
     """True when the card body carries an explicit ``NEEDS RULING:`` line."""
     return bool(body) and bool(_NEEDS_RULING_RE.search(body))

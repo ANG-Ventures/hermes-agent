@@ -483,8 +483,14 @@ def _refresh_resolved_tail_orphans(history: Any, reloaded: Any) -> Any:
 
 def _apply_reloaded_history(
     admission: TurnLeaseAdmission, conversation_history: Any, reloaded: Any, *,
-    reload_needed: bool, durable: Any, adoption: Any, stale_orphan_ids: set[str],
+    reload_needed: bool, durable: Any, adoption: Any, stale_orphan_ids: set[str], inherited: Any = None,
 ) -> None:
+    if reload_needed and isinstance(inherited, list) and inherited:
+        # A fork child keeps the history it was handed: the inherited rows plus its own, as on a free store
+        # (t_13875be7). Its session cannot replace that: it lacks the parent's rows until a compaction, prune
+        # or micro-compaction writes the whole conversation there, and then holds them in rewritten form.
+        # Accepted cost: a row another process wrote to it during the wait is not seen on this turn.
+        return
     if reload_needed:
         if durable or reloaded or adoption:
             from agent.session_persistence import _PERSIST_AFTER_ADMISSION_INTERRUPT
@@ -501,13 +507,13 @@ def _apply_reloaded_history(
 
 def admit_durable_turn_lease(
     agent, *, session_id: str, relay_turn_id: str, task_context: dict[str, Any],
-    conversation_history: Optional[list[dict[str, Any]]],
+    conversation_history: Optional[list[dict[str, Any]]], inherited: Any = None,
 ) -> TurnLeaseAdmission:
     """Acquire the session turn lease (the row need not exist yet); build (not start) its threads.
 
     Mutates ``task_context["session_id"]`` and ``agent.session_id`` when the wait forced a resume-id
     reload. Returns an ``early_result`` (interrupted / timed out) instead of a lease when admission
-    fails; the caller returns it verbatim."""
+    fails; the caller returns it verbatim. ``inherited``: the rows a fork child was handed, else None."""
     db = getattr(agent, "_session_db", None)
     store = agent_interface(agent)  # None: ``db`` is a client store and takes the legacy calls
     admission = TurnLeaseAdmission(conversation_history=conversation_history)
@@ -654,6 +660,7 @@ def admit_durable_turn_lease(
         _apply_reloaded_history(
             admission, conversation_history, reloaded,
             reload_needed=reload_needed, durable=durable, adoption=adoption, stale_orphan_ids=stale_orphan_ids,
+            inherited=inherited,
         )
         lease.build_threads()
     except BaseException:

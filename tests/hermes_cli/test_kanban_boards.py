@@ -377,6 +377,26 @@ class TestCLI:
         assert titlesB == ["Task B"]
         assert titlesD == []
 
+    def test_boards_list_under_a_db_pin_counts_each_boards_own_cards(self, tmp_path):
+        """A dispatched or delegation session carries HERMES_KANBAN_DB: every row showed that board's counts."""
+        env = {"HERMES_HOME": str(tmp_path)}
+        for slug, titles in (("proja", ["a1"]), ("projb", ["b1", "b2"])):
+            assert _cli(["boards", "create", slug], env_extra=env).returncode == 0
+            for title in titles:
+                r = _cli(["--board", slug, "create", title, "--assignee", "dev"], env_extra=env)
+                assert r.returncode == 0, r.stderr
+        own = {slug: tmp_path / "kanban" / "boards" / slug / "kanban.db" for slug in ("proja", "projb")}
+
+        pin = {"HERMES_KANBAN_SANDBOX": "0",  # kanban-sandbox: off — it drops the pin under test; home is tmp_path
+               "HERMES_KANBAN_DB": str(own["projb"])}
+        r = _cli(["boards", "list", "--json"], env_extra={**env, **pin})
+
+        assert r.returncode == 0, r.stderr
+        rows = {b["slug"]: b for b in json.loads(r.stdout)}
+        assert {slug: b["total"] for slug, b in rows.items()} == {"default": 0, "proja": 1, "projb": 2}
+        assert {slug: rows[slug]["db_path"] for slug in own} == {slug: str(p) for slug, p in own.items()}
+        assert [slug for slug, b in rows.items() if b["is_current"]] == ["projb"]
+
 
 
 
@@ -420,6 +440,41 @@ class TestBoardResurrection:
         assert "ghost" not in [b["slug"] for b in kb.list_boards()]
         assert "ghost" not in [b["slug"] for b in kb.list_boards(include_archived=True)]
 
+    @pytest.mark.parametrize("initialized", [True, False])
+    def test_open_racing_an_archive_does_not_recreate_the_db(self, fresh_home, monkeypatch, initialized):
+        """The board is archived after connect() checked it and before sqlite opens the file (t_617f08d8)."""
+        kb.create_board("racy")
+        db = kb.board_dir("racy") / "kanban.db"
+        if not initialized:  # a process that never opened this board takes the init-lock path
+            kbc._INITIALIZED_PATHS.discard(str(db.resolve()))
+            # the archive's own nested open waits on the init lock this connect() holds: keep that wait short
+            monkeypatch.setattr(kbc, "_INIT_LOCK_TIMEOUT_SECONDS", 0.2)
+        real_open = kbc._sqlite_connect
+
+        def archive_then_open(path):
+            monkeypatch.setattr(kbc, "_sqlite_connect", real_open)
+            kb.remove_board("racy", archive=True)
+            return real_open(path)
+
+        monkeypatch.setattr(kbc, "_sqlite_connect", archive_then_open)
+        with pytest.raises(ValueError, match="archived"):
+            kbc.connect(board="racy")
+        assert kb.read_board_metadata("racy")["archived"] is True
+        assert not db.exists()
+
+    def test_enumerating_boards_leaves_a_tombstone_without_a_db(self, fresh_home):
+        from plugins.kanban.dashboard import plugin_api
+        from hermes_cli import kanban_board_anchor, kanban_identity, kanban_work_obligations
+
+        kb.create_board("gone")
+        kb.remove_board("gone", archive=True)
+        assert "gone" in [b["slug"] for b in kb.list_boards()]
+        plugin_api.list_boards(include_archived=True)
+        kanban_board_anchor.live_board_db_paths()
+        kanban_identity._worker_rows([12345])
+        kanban_work_obligations._live_run_rows([12345])
+        assert [p.name for p in kb.board_dir("gone").iterdir()] == ["board.json"]
+
     def test_archive_tombstone_keeps_name(self, fresh_home):
         kb.create_board("keepname", name="My Board")
         kb.remove_board("keepname", archive=True)
@@ -428,3 +483,20 @@ class TestBoardResurrection:
         assert meta["name"] == "My Board"
         assert "keepname" in [b["slug"] for b in kb.list_boards(include_archived=True)]
         assert "keepname" not in [b["slug"] for b in kb.list_boards(include_archived=False)]
+
+
+def test_board_counts_are_each_boards_own_under_a_pin(fresh_home, monkeypatch):
+    """``boards list`` and the dashboard gave every board the pinned board's counts (t_3cdba016)."""
+    from plugins.kanban.dashboard import plugin_api
+    from hermes_cli import kanban_boards as kbo
+
+    for slug in ("pinned-board", "alpha-board"):
+        kb.create_board(slug)
+    pinned = kb.board_dir("pinned-board") / "kanban.db"
+    with kbc.connect_closing(pinned) as conn:
+        kb.create_task(conn, title="on the pinned board")
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(pinned))
+    monkeypatch.setenv("HERMES_KANBAN_SANDBOX", "0")  # kanban-sandbox: off — the sandbox drops the pin under test
+
+    for counts in (kbo._board_task_counts, plugin_api._board_counts):
+        assert (counts("pinned-board"), counts("alpha-board")) == ({"ready": 1}, {})

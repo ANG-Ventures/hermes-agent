@@ -58,18 +58,24 @@ def _hermes_dirs() -> list[Path]:
     return list(dict.fromkeys(_resolve_each((_hermes_home_path(), _hermes_root_path()))))
 
 
-def _profile_homes() -> list[Path]:
-    """Resolved ``<root>/profiles/<name>`` homes, active or not."""
-    with suppress(OSError):
+def _profile_homes(*, strict: bool = False) -> list[Path]:
+    """Resolved ``<root>/profiles/<name>`` homes, active or not. ``strict`` raises when the folder is there but
+    cannot be listed, instead of answering "no profiles"."""
+    try:
         return _resolve_each(p for p in (_hermes_root_path() / "profiles").iterdir() if p.is_dir())
-    return []
+    except FileNotFoundError:
+        return []
+    except OSError:
+        if strict:
+            raise
+        return []
 
 
-def _credential_store_dirs() -> list[Path]:
+def _credential_store_dirs(*, strict: bool = False) -> list[Path]:
     """``_hermes_dirs()`` plus every named profile home. A sibling profile's auth.json,
     .env or mcp-tokens/ is as much a credential store as the active one's, but the agent
     has no business reading or rewriting it from this profile (#37617, #46411)."""
-    return list(dict.fromkeys([*_hermes_dirs(), *_profile_homes()]))
+    return list(dict.fromkeys([*_hermes_dirs(), *_profile_homes(strict=strict)]))
 
 
 def _resolve_each(paths) -> list[Path]:
@@ -600,11 +606,19 @@ def is_project_env_basename(name: str) -> bool:
 
 class ReadRules(NamedTuple):
     """Where the refused Hermes files are, looked up once (``read_rules``): ``deny_key`` text, a folder with its
-    closing separator so that one ``startswith`` covers every home."""
+    closing separator so that one ``startswith`` covers every home. ``file_places`` are the same files as paths
+    (a folder of that name can be searched), ``tree_places`` the folders refused with everything below them."""
     hubs: tuple[str, ...]
     files: frozenset[str]
     dirs: tuple[tuple[tuple[str, ...], str, str], ...]  # (folders, message for one, message for a file inside)
     parents: dict[str, str]  # real path of each folder ``resolve`` met
+    file_places: tuple[Path, ...]
+    tree_places: tuple[Path, ...]
+
+    def in_tree(self, resolved: str) -> bool:
+        """Whether ``resolved`` is one of ``tree_places`` or below one."""
+        inside = deny_key(resolved) + os.sep
+        return inside.startswith(self.hubs) or any(inside.startswith(folders) for folders, _, _ in self.dirs)
 
     def resolve(self, path: str) -> str:
         """``Path.resolve()`` that looks each folder up once: many names in a listing share a few."""
@@ -625,20 +639,36 @@ class ReadRules(NamedTuple):
         return str(Path(path).resolve())
 
 
-def read_rules() -> ReadRules:
+def read_rules(*, strict: bool = False) -> ReadRules:
     """A snapshot for ``get_read_block_error``. Taking it resolves every store of every profile home, which is
-    nearly the whole cost of a check, so a caller that checks many paths takes it once."""
-    homes = _credential_store_dirs()
+    nearly the whole cost of a check, so a caller that checks many paths takes it once. ``strict``: see
+    ``_profile_homes``."""
+    homes = _credential_store_dirs(strict=True) if strict else _credential_store_dirs()
 
     def folders(paths) -> tuple[str, ...]:
         return tuple(deny_key(p).rstrip(os.sep) + os.sep for p in paths)
 
+    hubs = [home / "skills" / ".hub" for home in homes]
+    files = _resolve_each(home / name for name in _CREDENTIAL_FILE_NAMES for home in homes)
+    dirs = [(_resolve_each(home / name for home in homes), dir_msg, file_msg)
+            for name, dir_msg, file_msg in _READ_DENIED_DIRS]
     return ReadRules(
-        hubs=folders(home / "skills" / ".hub" for home in homes),
-        files=frozenset(map(deny_key, _resolve_each(home / name for name in _CREDENTIAL_FILE_NAMES for home in homes))),
-        dirs=tuple((folders(_resolve_each(home / name for home in homes)), dir_msg, file_msg)
-                   for name, dir_msg, file_msg in _READ_DENIED_DIRS),
-        parents={})
+        hubs=folders(hubs),
+        files=frozenset(map(deny_key, files)),
+        dirs=tuple((folders(places), dir_msg, file_msg) for places, dir_msg, file_msg in dirs),
+        parents={},
+        file_places=tuple(files),
+        tree_places=(*hubs, *(place for places, _, _ in dirs for place in places)))
+
+
+def read_rules_for_pass() -> Optional[ReadRules]:
+    """A snapshot to filter one batch of results with, taken after the batch was read; None (check every path on
+    its own) when the profile homes cannot be listed right now. One failed listing used to weaken one check; in a
+    shared snapshot it would let every sibling profile's stores through for the whole batch."""
+    try:
+        return read_rules(strict=True)
+    except OSError:
+        return None
 
 
 def get_read_block_error(path: str, rules: Optional[ReadRules] = None) -> Optional[str]:

@@ -273,16 +273,21 @@ def agent_env(home: str, tmp: str, bin_dir: str, base_url: str, fin: str, fout: 
 # ---------------------------------------------------------------- the forwarders
 def _pump(a: socket.socket, b: socket.socket) -> None:
     def one(src, dst):
+        how_dst = socket.SHUT_WR
         try:
             while True:
-                data = src.recv(65536)
+                try:
+                    data = src.recv(65536)
+                except OSError:     # src is dead both ways: end the other direction too, it may wait on dst for good
+                    how_dst = socket.SHUT_RDWR
+                    break
                 if not data:
                     break
                 dst.sendall(data)
         except OSError:
             pass
         finally:
-            for s, how in ((dst, socket.SHUT_WR), (src, socket.SHUT_RD)):
+            for s, how in ((dst, how_dst), (src, socket.SHUT_RD)):
                 try:
                     s.shutdown(how)
                 except OSError:

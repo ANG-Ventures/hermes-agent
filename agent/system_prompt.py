@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -26,9 +27,10 @@ from agent.prompt_builder import (
     SKILLS_GUIDANCE, STEER_CHANNEL_NOTE, TASK_COMPLETION_GUIDANCE, TELEGRAM_RICH_MESSAGES_HINT,
     TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, drain_truncation_warnings,
 )
-from agent import prompt_builder as _pb
-from agent.prompt_trim import SKILLS_POINTER, agent_prompt_trim, drop_soul_sections
+from agent import prompt_builder as _pb, skills_refresh
+from agent.prompt_trim import SKILLS_POINTER, agent_prompt_trim
 from agent.runtime_cwd import resolve_agent_cwd, resolve_context_cwd
+from agent.skill_utils import can_read_skills, skill_roots_identity
 from tools.toolsets import _select_tool_names
 from hermes_constants import get_default_hermes_root, get_hermes_home
 from utils import is_truthy_value
@@ -331,16 +333,18 @@ def _prompt_trim(agent: Any) -> Any:
     return agent_prompt_trim(agent, _agent_home(agent) or get_hermes_home())
 
 
-def _skills_prompt(agent: Any) -> str:
+def _skills_prompt(agent: Any, *, kept: bool = False) -> Optional[str]:
     """Skills index (empty without skills tools).  Focus mode demotes non-coding
-    categories to names-only — never hidden, every name stays visible."""
+    categories to names-only — never hidden, every name stays visible.
+    ``kept=True`` (every turn) reads the index the background refresh keeps and never touches the
+    skill folders: None until there is one."""
     if not any(name in agent.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage']):
         return ""
     # The pointer only replaces the index where the tools it names exist.
     if _prompt_trim(agent) and {"skill_search", "skill_view"} <= set(agent.valid_tool_names):
         return SKILLS_POINTER
     from tools import schemas as tool_schemas
-    avail_toolsets = {tool_schemas.get_toolset_for_tool(tool_name) for tool_name in agent.valid_tool_names} - {None, ""}
+    avail_toolsets = {ts for name in agent.valid_tool_names if (ts := tool_schemas.get_toolset_for_tool(name))}
     try:
         from agent.coding_context import coding_compact_skill_categories
         _compact_cats = coding_compact_skill_categories(platform=agent.platform, cwd=resolve_context_cwd())
@@ -362,10 +366,14 @@ def _skills_prompt(agent: Any) -> str:
         if _sub_compact:
             _compact_cats = frozenset({"*"}) | _compact_cats
             _promoted = frozenset(getattr(agent, "_delegate_skills", ()) or ())
-    return _pb.build_skills_system_prompt(available_tools=agent.valid_tool_names, available_toolsets=avail_toolsets,
-                                         compact_categories=_compact_cats or None, promoted_skills=_promoted or None,
-                                         skills_dir_override=_agent_skills_dir(agent),
-                                         include_gateway_guides=gateway_guides_in_reach(agent))
+    tools, skills_dir, guides = set(agent.valid_tool_names), _agent_skills_dir(agent), gateway_guides_in_reach(agent)
+    build = partial(_pb.build_skills_system_prompt, available_tools=tools, available_toolsets=avail_toolsets,
+                    compact_categories=_compact_cats or None, promoted_skills=_promoted or None,
+                    skills_dir_override=skills_dir, include_gateway_guides=guides)
+    # config.yaml is not in the key: a change there arrives with the next background pass.
+    key = ("index", skill_roots_identity(skills_dir), can_read_skills(), _pb._current_session_platform_hint(),
+           _pb._oneshot_prompt_variant(), frozenset(tools), frozenset(avail_toolsets), _compact_cats, _promoted, guides)
+    return skills_refresh.read(key, build) if kept else skills_refresh.fresh(key, build)
 
 
 def _auto_load_parts(agent: Any) -> list[str]:
@@ -639,10 +647,9 @@ def _identity_parts(agent: Any, ctx_len: Optional[int]) -> tuple[list[str], bool
     instructions, scoped to the agent's OWN home) or the default identity.
     Returns ``(parts, soul_loaded)``."""
     wants_soul = agent.load_soul_identity or not agent.skip_context_files
-    _soul_content = _pb.load_soul_md(ctx_len, home_override=_agent_home(agent)) if wants_soul else None
     trim = _prompt_trim(agent)
-    if _soul_content and trim:
-        _soul_content = drop_soul_sections(_soul_content, trim.drop_soul_sections)
+    _soul_content = _pb.load_soul_md(ctx_len, home_override=_agent_home(agent),
+                                     drop_sections=trim.drop_soul_sections if trim else ()) if wants_soul else None
     return ([_soul_content], True) if _soul_content else ([DEFAULT_AGENT_IDENTITY], False)
 
 
@@ -859,7 +866,7 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     stable_parts.append(HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS)
     stable_parts.extend(_guidance_parts(agent))
     _clk.lap("guidance")
-    skills_prompt = _skills_prompt(agent)
+    skills_prompt = _skills_prompt(agent) or ""
     _clk.lap("skills_index")
     # Stash the skills-index substring so request-composition telemetry
     # (compose_request_breakdown) can split System prompt into identity/rules vs

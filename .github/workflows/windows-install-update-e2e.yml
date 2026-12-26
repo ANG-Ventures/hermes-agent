@@ -7,8 +7,9 @@ name: Windows install + update E2E
 # Each file walks one journey (one install) and asserts several user-visible cells;
 # tracked bugs are message-gated xfails (tests/e2e/core/_pending_fixes.py).
 #
-# Called from tests-os.yml when a Python PR touches the install/update code
-# (the classifier's e2e_upgrade lane) and on every push to main. Pushes to
+# Called from tests-os.yml when a PR touches the Windows install/update code
+# (the classifier's windows_install lane) and once a day on main from
+# windows-install-daily.yml (t_aca4466c). Pushes to
 # wine2e-install/** run it alone, for sabotage proofs and iteration without the
 # rest of CI.
 

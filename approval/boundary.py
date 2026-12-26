@@ -22,9 +22,12 @@ user's computer is not connected). The card then says so; nothing falls back to 
 from __future__ import annotations
 
 import contextvars
+import logging
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _REMOTE_SANDBOX = frozenset({"modal", "managed_modal", "daytona", "vercel_sandbox"})
 
@@ -210,3 +213,19 @@ def device_availability() -> str:
     if route is None:
         return "unknown"
     return "verified" if not route.withdrawn and route.connected() else "unavailable"
+
+
+def boundary_for(env_type: str, has_host_access: bool) -> dict:
+    """The card's boundary facts; the terminal config is read only where it holds them (containers),
+    and a user-device route is checked live (the dispatch's own check can be minutes old by now)."""
+    if env_type == "device":
+        return boundary_facts(env_type, live=device_availability())
+    config = None
+    if env_type == "docker":
+        # health: allow PLC0415 -- tools.terminal_tool imports approval.gate at module scope
+        from tools.terminal_tool import _get_env_config
+        try:
+            config = _get_env_config()
+        except (ValueError, OSError):  # a bad config makes the listed facts unknown, never blocks the card
+            logger.debug("approval: terminal config unreadable for boundary facts", exc_info=True)
+    return boundary_facts(env_type, config, has_host_access=has_host_access)

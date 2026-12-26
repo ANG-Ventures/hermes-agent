@@ -4,7 +4,7 @@ name: Tests
 # plugins/<name>/ tree (plus tests/plugins/<name>/) runs that plugin's tests
 # and one pinned gateway/session/config smoke slice. Any other, uncertain,
 # cross-plugin, conftest, pyproject, or workflow path fails open to the full
-# slice_count matrix. merge_group is scoped the same way, over the batch's
+# slice_count matrix (ci.yaml's detect job plans it). merge_group is scoped the same way, over the batch's
 # three-dot diff from the target branch (base_ref...head_sha, NOT base_sha,
 # which is the previous chained candidate); every other non-PR event runs full.
 on:
@@ -14,18 +14,19 @@ on:
         description: Commit to test and build. Empty keeps the triggering commit.
         type: string
         default: ''
-      slice_count:
-        description: Number of parallel test slices
-        type: number
-        default: 8
-      test_scope:
-        description: Isolated plugin scope from detect-changes, or full.
+      # The slice plan, made by the caller's detect job (t_be678b55).
+      matrix:
+        description: JSON slice matrix for the test job.
         type: string
-        default: full
-      changed_files:
-        description: JSON list of changed paths (pull_request only) for test-impact selection.
+        required: true
+      own_matrix:
+        description: JSON slice matrix for our own runners (pull_request only). Empty = none.
         type: string
-        default: "[]"
+        default: ''
+      request_digest:
+        description: Digest of the CI overflow request artifact, for the placement job.
+        type: string
+        default: ''
       # The E2E jobs below are slow lanes (scripts/ci/classify_changes.py).
       # ci.yaml passes the classifier's answer; a caller that passes nothing
       # gets every job.
@@ -53,13 +54,12 @@ on:
       missing:
         description: Required jobs that were skipped or cancelled, or `none`.
         value: >-
-          ${{ format('{0}{1}{2}{3}{4}{5}{6}{7}',
-          !contains(fromJSON('["success","failure"]'), jobs.generate.result) && 'generate ' || '',
-          jobs.generate.result != 'failure' && !contains(fromJSON('["success","failure"]'), jobs.test.result) && 'test ' || '',
-          jobs.generate.outputs.own_matrix != '' && !contains(fromJSON('["success","failure"]'), jobs.test-own-runners.result) && 'test-own-runners ' || '',
+          ${{ format('{0}{1}{2}{3}{4}{5}{6}',
+          !contains(fromJSON('["success","failure"]'), jobs.test.result) && 'test ' || '',
+          inputs.own_matrix != '' && !contains(fromJSON('["success","failure"]'), jobs.test-own-runners.result) && 'test-own-runners ' || '',
           !contains(fromJSON('["success","failure"]'), jobs.ptb-tests.result) && 'ptb-tests ' || '',
           !contains(fromJSON('["success","failure"]'), jobs.messaging-tests.result) && 'messaging-tests ' || '',
-          inputs.e2e && jobs.generate.result != 'failure' && !contains(fromJSON('["success","failure"]'), jobs.e2e.result) && 'e2e ' || '',
+          inputs.e2e && !contains(fromJSON('["success","failure"]'), jobs.e2e.result) && 'e2e ' || '',
           inputs.e2e_upgrade && !contains(fromJSON('["success","failure"]'), jobs.e2e-upgrade-plan.result) && 'e2e-upgrade-plan ' || '',
           inputs.e2e_upgrade && jobs.e2e-upgrade-plan.result != 'failure' && !contains(fromJSON('["success","failure"]'), jobs.e2e-upgrade.result) && 'e2e-upgrade ' || ''
           ) || 'none' }}
@@ -75,222 +75,12 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type != 'tag' && github.ref != 'refs/heads/main' && inputs.commit == '' }}
 
 jobs:
-  generate:
-    name: "Generate slices"
-    # Local Python + GitHub cache only; start hosted overflow without the pool.
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
-    timeout-minutes: 10
-    outputs:
-      # The static split (CI_RUNNER_LABELS + CI_SELF_HOSTED_SLOTS). Every
-      # non-merge_group event runs it, and so does a managed merge_group with
-      # no validated plan (t_42bed567). The all-local twin is placement's INPUT
-      # artifact only, never a fallback: on 2026-09-25 it put all 9 slices on a
-      # drained/capped pool and merged nothing for 3h20m.
-      matrix: ${{ steps.matrix.outputs.matrix }}
-      # A pull request's slices for our runners; empty = none. They are not in `matrix`.
-      own_matrix: ${{ steps.matrix.outputs.own_matrix }}
-      request_digest: ${{ steps.request.outputs.artifact-digest }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ inputs.commit }}
-
-      - name: Record executed tree
-        # L2(a) re-run guard (spec §5.1): the Actions API head_sha of a
-        # pull_request run is the PR HEAD, not the refs/pull/N/merge commit
-        # this run checked out. The guard reads tests.yml at THIS sha (from
-        # this annotation) to decide whether "re-run failed jobs" is safe.
-        run: echo "::notice title=ci-executed-sha::${GITHUB_SHA}"
-
-      - name: Restore duration cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: test_durations.json
-          # Per-run primary key so it can NEVER exact-hit. A legacy 3.5 KB entry
-          # saved under the bare key `test-durations` (2026-06-02) exact-matched
-          # every run, so the prefix fallback below never fired and LPT sliced
-          # ~4,000 files on ~40 stale durations (the rest defaulted to 2.0 s ->
-          # path order; heavy files started last and set the slice tail).
-          # Restore = the newest `test-durations-<run_id>` saved by save-durations.
-          key: test-durations-restore-${{ github.run_id }}
-          restore-keys: |
-            test-durations-
-
-      - name: Generate test slices
-        id: matrix
-        env:
-          # Per-slice runner routing. Slices 1..CI_SELF_HOSTED_SLOTS are
-          # stamped with CI_RUNNER_LABELS; the rest spill to ubuntu-latest.
-          # GitHub will not overflow a full self-hosted pool onto hosted
-          # runners by itself, and one `runs-on` for the whole matrix cannot
-          # express the split.
-          #
-          # Measured on merge_group run 35517572423 (2026-09-20, 30 real jobs):
-          # 26 of them wanted the 17-slot self-hosted pool — 16 test slices
-          # plus 10 non-test jobs — so mean job queue-wait was 4.6 min and max
-          # 14.4 min against a mean job RUN of 3.3 min. Jobs waited longer than
-          # they ran: the limiter was SLOT COUNT, not slice speed. Hosted
-          # minutes are free on this public repo (20 concurrent jobs), so the
-          # overflow tail costs nothing and the matrix starts in one wave.
-          #
-          # Hosted-first overflow: LAST_N overrides legacy labels/slots when
-          # nonempty. Zero disables all overflow; invalid/negative fails hosted.
-          # Empty preserves explicit legacy configuration; both unset is hosted.
-          # The planner and runs-on expressions independently reject fork PRs.
-          CI_SELF_HOSTED_LAST_N: ${{ vars.CI_SELF_HOSTED_LAST_N }}
-          CI_SELF_HOSTED_SLOTS: ${{ vars.CI_SELF_HOSTED_SLOTS }}
-          # Same-repo pull requests: the last N slices run on our runners through
-          # pr-slices-own-runners.yml@main (t_799f973b). Unset or 0 = all on GitHub's.
-          # Set it only while runner group 15 admits that file at refs/heads/main:
-          # otherwise those slices wait for a runner that never comes.
-          CI_PR_SELF_HOSTED_SLICES: ${{ vars.CI_PR_SELF_HOSTED_SLICES }}
-          # Which of our machines may take them: comma-separated host labels, used in turn.
-          # Unset = none, so both variables must be set. Leave out a host that is slower than
-          # GitHub's machines: its slices fail on test time limits (t_459e5e20).
-          CI_PR_OWN_RUNNER_HOSTS: ${{ vars.CI_PR_OWN_RUNNER_HOSTS }}
-          CI_FREE_SLOTS: ${{ vars.CI_FREE_SLOTS }}
-          CI_RUNNER_LABELS: ${{ vars.CI_RUNNER_LABELS }}
-          # Optional trial: overrides routing for the N lightest non-core slices.
-          CI_ARM_HOSTED_SLICES: ${{ vars.CI_ARM_HOSTED_SLICES }}
-          # Arm-first (spec L5): with ARM on, every hosted non-core slice goes
-          # to ubuntu-24.04-arm (3.4 vs 5.1 min p50, 2026-09-25 audit) except
-          # this many, which stay x64 as arch canaries whatever K the
-          # placement controller writes. Rollback: CI_X64_HOSTED_MIN=off.
-          CI_X64_HOSTED_MIN: ${{ vars.CI_X64_HOSTED_MIN || '2' }}
-          # Paid third rung (free self-hosted -> free GitHub-hosted ->
-          # Blacksmith): the last N GitHub-hosted slices move to Blacksmith,
-          # same arch. Written by the host ci-placement.py controller only
-          # under measured hosted contention; unset/0 = off. The generator
-          # enforces the trust guard itself: push, merge_group and same-repo
-          # pull_request only — fork PRs never leave GitHub.
-          CI_BLACKSMITH_SLICES: ${{ vars.CI_BLACKSMITH_SLICES }}
-          EVENT_NAME: ${{ github.event_name }}
-          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
-          # last-N is placeable only on push:main (group 15 serves tests.yml@refs/heads/main alone)
-          GH_REF: ${{ github.ref }}
-          # pull_request pre-filter (t_e8c5045e): run only the test files that
-          # can observe the diff (scripts/ci/test_impact.py), on a matrix
-          # scaled to their share of the suite. merge_group and push:main are
-          # never narrowed. Any selector failure or ambiguity -> full matrix.
-          # Rollback: vars.CI_PR_TEST_IMPACT=off.
-          CHANGED_FILES: ${{ inputs.changed_files }}
-          PR_TEST_IMPACT: ${{ vars.CI_PR_TEST_IMPACT }}
-        run: |
-          SLICES=${{ inputs.slice_count }}
-          IMPACT_ARGS=()
-          if [ "$EVENT_NAME" = pull_request ] && [ '${{ inputs.test_scope }}' = full ] \
-             && [ "$CHANGED_FILES" != '[]' ] && [ "$PR_TEST_IMPACT" != off ]; then
-            IMPACT=$(printf '%s' "$CHANGED_FILES" \
-              | python3 -c 'import json, sys; print("\n".join(json.load(sys.stdin)))' \
-              | python3 scripts/ci/test_impact.py --event "$EVENT_NAME" \
-                  --durations test_durations.json --full-slices "$SLICES" \
-                  --files-out ci-impact-files.txt) || IMPACT='{"slices": 0}'
-            echo "test impact: $IMPACT"
-            N=$(printf '%s' "$IMPACT" | python3 -c 'import json, sys; print(int(json.load(sys.stdin)["slices"]))') || N=0
-            if [ "$N" -gt 0 ] && [ -s ci-impact-files.txt ]; then
-              SLICES=$N
-              IMPACT_ARGS=(--files-from ci-impact-files.txt)
-            fi
-          fi
-          # Our-runner slices use main's workflow file, so a workflow change is tested on GitHub's machines only.
-          case "$CHANGED_FILES" in *'".github/'*) CI_PR_SELF_HOSTED_SLICES=0 ;; esac
-          MATRIX=$(python3 scripts/run_tests_parallel.py \
-            --generate-slices "$SLICES" \
-            --full-slices '${{ inputs.slice_count }}' \
-            "${IMPACT_ARGS[@]}" \
-            --test-scope '${{ inputs.test_scope }}' \
-            --self-hosted-last-n="$CI_SELF_HOSTED_LAST_N" \
-            --self-hosted-slots "$CI_SELF_HOSTED_SLOTS" \
-            --pr-own-slices="$CI_PR_SELF_HOSTED_SLICES" \
-            --pr-own-hosts="$CI_PR_OWN_RUNNER_HOSTS" \
-            --free-slots="$CI_FREE_SLOTS" \
-            --self-hosted-labels "$CI_RUNNER_LABELS" \
-            --arm-hosted-slices="$CI_ARM_HOSTED_SLICES" \
-            --x64-hosted-min="$CI_X64_HOSTED_MIN" \
-            --blacksmith-slices="$CI_BLACKSMITH_SLICES" \
-            --event="$EVENT_NAME" \
-            --same-repo="$SAME_REPO" \
-            --ref="$GH_REF")
-          # `matrix` (GitHub's machines) and, on a pull request, `own_matrix` (ours).
-          printf '%s' "$MATRIX" | python3 -c '
-          import json, os, sys
-          rows = json.load(sys.stdin)["slice"]
-          own = [r for r in rows if os.environ["EVENT_NAME"] == "pull_request" and "universal-ci" in json.loads(r["runs_on"])]
-          print("matrix=" + json.dumps({"slice": [r for r in rows if r not in own]}))
-          print("own_matrix=" + (json.dumps({"slice": own}) if own else ""))' >> "$GITHUB_OUTPUT"
-          # A full matrix (~180 KB packed) exceeds Linux's 128 KB per-env-string limit
-          # (E2BIG), so overflow tooling reads it from a file, never env/argv.
-          mkdir -p ci-overflow
-          printf '%s' "$MATRIX" > ci-overflow/matrix.json
-
-      - name: Build CI overflow request and local matrix
-        # Relabels the matrix above; never recomputes membership. Writes
-        # ci-overflow/{request,local_matrix,static_matrix}.json. The request
-        # holds slice ids, core flag and duration weights only — no files,
-        # no test contents, no shell. The external ci-overflow-controller reads
-        # it with its own credential; nothing privileged enters this workflow.
-        id: overflow
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          MANAGED_PLACEMENT: ${{ vars.CI_OVERFLOW_PLACEMENT_ENABLED == 'true' }}
-        run: |
-          python3 scripts/ci_overflow_request.py --matrix-file ci-overflow/matrix.json --out-dir ci-overflow --event "$EVENT_NAME" --managed "$MANAGED_PLACEMENT"
-
-      - name: Upload CI overflow request
-        id: request
-        # A failed upload only means no plan: test/e2e fall back to the static split.
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ci-overflow-request-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ci-overflow/request.json
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Upload local matrix for placement
-        # Placement's input (too large for env). Not the controller's request.
-        # Also carries the plan-read script and the scripts.* modules it imports
-        # (pinned by the workflow contract test), so Placement runs no checkout:
-        # a 3 s checkout took 23-87 s on the CB5 tail runs of 09-27 (t_eb230c34).
-        # The artifact root is the common ancestor (the workspace), so Placement
-        # downloads it to `.` and finds ci-overflow/ and scripts/ where they were.
-        if: github.event_name == 'merge_group' && vars.CI_OVERFLOW_PLACEMENT_ENABLED == 'true'
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ci-overflow-local-matrix-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ci-overflow/local_matrix.json
-            scripts/ci_overflow_placement.py
-            scripts/ci_overflow_plan.py
-            scripts/ci_overflow_request.py
-            scripts/run_tests_parallel.py
-            scripts/run_tests/__init__.py
-            scripts/run_tests/slots.py
-            scripts/run_tests/split.py
-            scripts/worker_slots.py
-            scripts/run_tests_launch.py
-            scripts/run_tests_fork_child.py
-            scripts/ci/list_os_marked_tests.py
-            scripts/ci/flake_quarantine.py
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Check the checkout is clean
-        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
-        # leaves an untracked or modified file in the checkout is reported here. Runs only when
-        # every earlier step passed: a step that failed midway can leave its own temp files
-        # (a half-extracted download, a worktree its later cleanup never removed).
-        uses: ./.github/actions/check-clean-worktree
-
   # Read-only consumer of the external controller's ledger plan (spec §5.1).
   # merge_group only; any failure/timeout/mismatch leaves plan_valid unset or
   # false and the test/e2e jobs below select the STATIC split instead
-  # (generate.outputs.matrix / the CI_RUNNER_LABELS e2e label) — never all-local.
+  # (inputs.matrix / the CI_RUNNER_LABELS e2e label) — never all-local.
   placement:
     name: Placement
-    needs: generate
     # Phase-2 static-routing switch: absent/invalid stays on the existing K/ARM
     # split until Apollo explicitly activates managed placement in Phase 4.
     if: github.event_name == 'merge_group' && vars.CI_OVERFLOW_PLACEMENT_ENABLED == 'true'
@@ -315,7 +105,7 @@ jobs:
       # No checkout (t_eb230c34). Even sparse (#1311), actions/checkout was the
       # whole CB5 tail of 09-27 window 4: 87/39/30/25/23 s vs 3 s on fast runs,
       # GitHub's server-side pack generation for this repo being that variable.
-      # The plan read needs four .py files; generate ships them in this same
+      # The plan read needs four .py files; detect ships them in this same
       # artifact (see "Upload local matrix for placement"), from the same SHA.
       - name: Download local matrix and plan-read script
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -332,18 +122,18 @@ jobs:
           CI_RUN_ID: ${{ github.run_id }}
           CI_RUN_ATTEMPT: ${{ github.run_attempt }}
           CI_HEAD_SHA: ${{ github.sha }}
-          CI_REQUEST_DIGEST: ${{ needs.generate.outputs.request_digest }}
+          CI_REQUEST_DIGEST: ${{ inputs.request_digest }}
           CI_MATRIX_FILE: ci-overflow/local_matrix.json
         run: python3 scripts/ci_overflow_placement.py place
 
   test:
     name: Run tests ${{ matrix.slice.name }}
-    needs: [generate, placement]
+    needs: placement
     # always(): run even though placement is skipped (non-merge_group) or
     # failed/timed out (merge_group static fallback). Placement changes labels
-    # only; membership always comes from generate.
-    if: always() && !cancelled() && needs.generate.result == 'success'
-    # Per-slice runner class, stamped by the generate job (see its
+    # only; membership always comes from inputs.matrix.
+    if: always() && !cancelled()
+    # Per-slice runner class, stamped by ci.yaml's detect job (see its
     # `Generate test slices` step for the measurement and the fail-safe
     # semantics). Not `vars.CI_RUNNER_LABELS` directly: one label set for the
     # whole matrix cannot spill, and GitHub will not overflow a full
@@ -355,7 +145,7 @@ jobs:
       # Static routing remains the default for every event, including
       # merge_group, until Phase-4 activation. Managed placement is selected
       # only with the explicit switch; no validated plan -> the static split.
-      matrix: ${{ fromJSON((github.event_name != 'merge_group' || vars.CI_OVERFLOW_PLACEMENT_ENABLED != 'true') && needs.generate.outputs.matrix || needs.placement.result == 'success' && needs.placement.outputs.plan_valid == 'true' && needs.placement.outputs.plan_attempt == format('{0}', github.run_attempt) && needs.placement.outputs.matrix || needs.generate.outputs.matrix) }}
+      matrix: ${{ fromJSON((github.event_name != 'merge_group' || vars.CI_OVERFLOW_PLACEMENT_ENABLED != 'true') && inputs.matrix || needs.placement.result == 'success' && needs.placement.outputs.plan_valid == 'true' && needs.placement.outputs.plan_attempt == format('{0}', github.run_attempt) && needs.placement.outputs.matrix || inputs.matrix) }}
     steps:
       # Checkout is the largest per-slice fixed cost (t_37cf312c: median 6 s,
       # mean 10 s, max 89 s on blacksmith-4vcpu for a ~1 GB repo). Blacksmith's
@@ -383,6 +173,7 @@ jobs:
           packages: pnpm
           extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "vercel", "parallel-web", "keychain"]'
           test-environment: 'true'
+          uv-host-seed: ${{ vars.CI_UV_HOST_SEED != 'off' }}
           prune-python-cache: true
 
       - name: Verify the Python SDK in the staged Agent package
@@ -459,7 +250,7 @@ jobs:
         # with bounded parallelism. No xdist, no shared workers, no
         # module-level state leakage between files.
         #
-        # File list is pre-computed by the generate job (--generate-slices)
+        # File list is pre-computed by ci.yaml's detect job (--generate-slices)
         # which runs LPT distribution once and passes the file list to each
         # matrix job via --files. Previously each job re-discovered files and
         # re-ran LPT independently — redundant N times.
@@ -583,12 +374,11 @@ jobs:
   # that file at that ref, so a pull request cannot change what may reach our machines.
   test-own-runners:
     name: Our runners
-    needs: generate
-    if: needs.generate.outputs.own_matrix != ''
+    if: inputs.own_matrix != ''
     uses: ANG-Ventures/hermes-agent/.github/workflows/pr-slices-own-runners.yml@main
     with:
       commit: ${{ inputs.commit }}
-      matrix: ${{ needs.generate.outputs.own_matrix }}
+      matrix: ${{ inputs.own_matrix }}
 
   # Merge per-slice duration data into a single cache, so future runs
   # (including PRs) get balanced slicing.
@@ -782,8 +572,8 @@ jobs:
         uses: ./.github/actions/check-clean-worktree
 
   e2e:
-    needs: [generate, placement]
-    if: always() && !cancelled() && needs.generate.result == 'success' && inputs.e2e
+    needs: placement
+    if: always() && !cancelled() && inputs.e2e
     # Managed mode with a validated, attempt-bound plan uses its labels; every
     # other case (static routing, switch OFF, or no plan) uses the legacy X64
     # expression over CI_RUNNER_LABELS — never a fixed local pool (t_42bed567).

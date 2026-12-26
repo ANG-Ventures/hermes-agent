@@ -200,7 +200,7 @@ def _ancestry() -> list[int]:
 
 def _worker_rows(chain: list[int]) -> tuple[dict[int, list[tuple[str, str]]], bool]:
     """``{pid: [(profile, worker_started_at), ...]}`` for every ``task_runs`` row
-    whose ``worker_pid`` is in ``chain``, on every board (newest first).
+    whose ``worker_pid`` is in ``chain``, on every live board (newest first).
 
     Every board is read at its PHYSICAL path, not through the caller's
     ``HERMES_KANBAN_DB`` pin, which would collapse every slug onto one DB
@@ -208,7 +208,8 @@ def _worker_rows(chain: list[int]) -> tuple[dict[int, list[tuple[str, str]]], bo
     without a profile or fingerprint string are dropped.
 
     Returns ``(rows, complete)``. ``complete`` is False when the board list or
-    ANY board was unreadable: an unread board may hold the worker row, so
+    ANY board was unreadable (an archived board, or a database with no
+    ``task_runs`` table, has no runs to miss): an unread board may hold the worker row, so
     absence is never proven from an incomplete scan (Prism c6316b5d4c3b),
     while a verified match on a readable board still identifies the worker
     (Prism c4bf93c192f3).
@@ -218,7 +219,7 @@ def _worker_rows(chain: list[int]) -> tuple[dict[int, list[tuple[str, str]]], bo
 
         with kb.enumerating_boards():
             paths = {str(kb._board_db_path_ignoring_pin(b["slug"]))
-                     for b in kb.list_boards() if b.get("slug")}
+                     for b in kb.list_boards(include_archived=False) if b.get("slug")}
         try:
             paths.add(str(kb.kanban_db_path()))
         except Exception:
@@ -247,7 +248,7 @@ def _worker_rows(chain: list[int]) -> tuple[dict[int, list[tuple[str, str]]], bo
             finally:
                 conn.close()
         except sqlite3.Error:
-            complete = False
+            complete = complete and kb.board_db_has_no_runs(path)
             continue
         for pid, profile, started in rows:
             if profile and isinstance(started, str) and started:

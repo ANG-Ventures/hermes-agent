@@ -196,6 +196,7 @@ class PoolLease:
     pool_host: object = None  # kanban_worker_pool.PoolHost (for the workspace cleanup)
     _stop: threading.Event = field(default_factory=threading.Event)
     _released: bool = False
+    keep_workspace: bool = False  # its results could not be copied out (agent/subagents/results_folder.py)
 
 
 def _safe_id(child_task_id: str) -> str:
@@ -776,7 +777,7 @@ def release(lease: Optional[PoolLease]) -> None:
         cleanup_vm(lease.env_key)
     except Exception as exc:
         logger.debug("delegate pool placement: env cleanup of %s failed: %s", lease.env_key, exc)
-    if lease.pool_host is not None and lease.workspace:
+    if lease.pool_host is not None and lease.workspace and not lease.keep_workspace:
         # The rm runs on the leased host, so it runs under the reservation; the reservation is released after.
         _start_cleanup(lease)
     else:

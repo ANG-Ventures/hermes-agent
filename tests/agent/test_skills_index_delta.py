@@ -10,8 +10,9 @@ import sys
 import pytest
 from types import SimpleNamespace
 
-from agent import prompt_builder as pb
+from agent import prompt_builder as pb, skills_refresh
 from agent.skills_index_delta import stage_skills_index_note
+from agent.system_prompt import _skills_prompt
 from agent.turn_context import consume_skills_index_note
 
 
@@ -28,7 +29,10 @@ def _agent(home):
 
 
 def _turn(agent, prompt, history):
-    """One turn: stage, then the consume ``_merge_gateway_notes`` does; returns the note sent."""
+    """One turn, started after a background refresh: stage, then the consume ``_merge_gateway_notes``
+    does; returns the note sent."""
+    _skills_prompt(agent, kept=True)
+    skills_refresh.refresh()
     stage_skills_index_note(agent, prompt, history)
     note = consume_skills_index_note(agent)
     history.append({"role": "user", "content": "hi", **({"api_content": f"hi\n\n{note}"} if note else {})})
@@ -38,6 +42,7 @@ def _turn(agent, prompt, history):
 
 def _home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    skills_refresh.clear()  # an earlier test's answers: the background pass would scan this test's files too
     monkeypatch.setattr(pb, "get_disabled_skill_names", lambda *_: set())
     pb.clear_skills_system_prompt_cache(clear_snapshot=True)
     return tmp_path / "skills"

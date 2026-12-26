@@ -31,6 +31,10 @@ EXCLUDED_SKILL_DIRS = frozenset((
     ".tox", ".nox", ".pytest_cache", ".mypy_cache", ".ruff_cache",
 ))
 
+# Above this, skill_view reports the size and background reviews add detail to references/ instead of
+# SKILL.md (writes are refused at skill_manager_tool.MAX_SKILL_CONTENT_CHARS, 100,000 characters).
+LARGE_SKILL_MD_BYTES = 80_000
+
 # Progressive-disclosure support dirs inside a skill package: loaded explicitly
 # via skill_view(skill, file_path=...), never scanned as standalone skills.
 SKILL_SUPPORT_DIRS = frozenset(("references", "templates", "assets", "scripts"))
@@ -399,6 +403,17 @@ def get_skill_search_roots(local: Optional[Path] = None, *, include_project: boo
     roots += [(TIER_EXTERNAL, d) for d in get_external_skills_dirs()]
     seen: set[Path] = set()
     return [(t, d) for t, d in roots if not (d in seen or seen.add(d))]
+
+
+def skill_roots_identity(local: Optional[Path] = None) -> tuple[str, str]:
+    """What :func:`get_skill_search_roots` depends on besides config.yaml: the profile's skills dir and the
+    working directory. For cache keys on a turn, where checking every configured root is too slow."""
+    from agent.runtime_cwd import resolve_agent_cwd  # health: allow PLC0415 -- same lazy import as find_project_root
+    try:
+        cwd = str(resolve_agent_cwd())
+    except OSError:  # deleted working directory: no project
+        cwd = ""
+    return str(local or get_skills_dir()), cwd
 
 
 def get_all_skills_dirs() -> list[Path]:

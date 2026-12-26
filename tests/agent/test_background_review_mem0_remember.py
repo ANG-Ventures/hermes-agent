@@ -203,6 +203,73 @@ def test_similar_fact_is_deduped_without_supersedes(mem0_home, monkeypatch):
     assert len(fake.rows) == 1
 
 
+@pytest.mark.parametrize("cfg, score, verdict", [
+    ({}, 0.92, "stored"),  # absent = 0.95: a 0.92 match is not a duplicate
+    ({}, 0.96, "deduped_similar"),
+    ({"dedup_cosine_threshold": 0.9}, 0.92, "deduped_similar"),
+    ({"dedup_cosine_threshold": 0.9}, 0.89, "stored"),
+    ({"dedup_cosine_threshold": "high"}, 0.92, "stored"),  # unusable = the default
+])
+def test_duplicate_threshold_comes_from_mem0_json(mem0_home, tmp_path, monkeypatch, cfg, score, verdict):
+    fake = mem0_home(knob=True)
+    (tmp_path / "mem0.json").write_text(json.dumps(cfg))
+    from plugins.memory.mem0 import Mem0MemoryProvider
+    monkeypatch.setattr(Mem0MemoryProvider, "_dedup_embed", lambda self, texts, timeout=15: [
+        [1.0, 0.0]] + [[score, (1 - score**2) ** 0.5]] * (len(texts) - 1))
+    fake.rows.append({"id": "old", "memory": "Ace uses Alfred, not Raycast.", "metadata": {}})
+    out = _dispatch("Ace uses Alfred 5 rather than Raycast.")
+    assert out["verdict"] == verdict and len(fake.rows) == (2 if verdict == "stored" else 1)
+    # A named correction is stored whatever it scores.
+    assert _dispatch("Ace uses Raycast now.", supersedes="Ace uses Alfred, not Raycast.")["verdict"] == "stored_supersedes"
+
+
+DATED_STATUS = [
+    "Echo-Live call box svc-vps-1 state 2026-12-18 15:00 PT: REVISION edeab9a92 is deployed.",
+    "Plutus booking-gate state as of 2026-12-24: rules 1 and 5 are merged, the rest are held.",
+    "Factory Bench wave, status today: four cards are running.",
+    "Migration progress on Dec 22: 3 of 8 hosts done.",
+]
+LASTING = [
+    "Amazon shopping lane state since 2026-12-18: the checkpoint box is ticked by default.",
+    "Ace's preference for state administrative work (2026-12-17): build systems, not one-offs.",
+    "As of 2026-12-22 iCloud3 is held at v3.8.3 because an update forces a fresh Apple sign-in.",
+    "Read gateway_state.json twice: one read on 2026-12-20 returned another gateway's sha.",
+    "Ace lives in Los Osos, CA. " + "He likes it there. " * 8 + "Move status 2026-12-24: open.",
+    "The gate state now lives in state/x.json",
+    "Build status at marker 3 means done",
+    "The status on decision 4 is settled",
+]
+
+
+@pytest.mark.parametrize("cfg", [{}, {"review_refuse_dated_status": False}, {"review_refuse_dated_status": "no"}])
+def test_dated_status_is_stored_unless_the_knob_is_on(mem0_home, tmp_path, cfg):
+    fake = mem0_home(knob=True)
+    (tmp_path / "mem0.json").write_text(json.dumps(cfg))
+    assert [_dispatch(f)["verdict"] for f in DATED_STATUS] == ["stored"] * 4 and len(fake.rows) == 4
+
+
+def test_dated_status_is_refused_with_the_knob_on(mem0_home, tmp_path):
+    fake = mem0_home(knob=True)
+    (tmp_path / "mem0.json").write_text(json.dumps({"review_refuse_dated_status": True}))
+    for fact in DATED_STATUS:
+        out = _dispatch(fact)
+        assert out["verdict"] == "refused_status" and "still true in a month" in out["error"]
+    assert fake.calls == []  # refused before any request
+    assert [_dispatch(f)["verdict"] for f in LASTING] == ["stored"] * len(LASTING)
+    rows = [json.loads(l) for l in (tmp_path / "state" / "background-review-mem0.jsonl").read_text().splitlines()]
+    assert [r["verdict"] for r in rows] == ["refused_status"] * 4 + ["stored"] * len(LASTING)
+
+
+def test_refused_correction_says_the_older_fact_is_still_stored(mem0_home, tmp_path):
+    fake = mem0_home(knob=True)
+    (tmp_path / "mem0.json").write_text(json.dumps({"review_refuse_dated_status": True}))
+    note = "The older fact named in supersedes is still stored."
+    out = _dispatch(DATED_STATUS[0], supersedes="The call box runs REVISION 1.")
+    assert out["verdict"] == "refused_status" and note in out["error"]
+    assert note not in _dispatch(DATED_STATUS[0])["error"]
+    assert fake.calls == []
+
+
 def test_foreground_call_is_refused(mem0_home):
     fake = mem0_home(knob=True)
     from tools.calls import handle_function_call

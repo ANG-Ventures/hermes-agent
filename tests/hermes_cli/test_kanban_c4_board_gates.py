@@ -129,6 +129,7 @@ def worker_session(board, monkeypatch):
     """A session that belongs to profile 'daedalus', whose CLI resolves its
     env profile as 'default' after repointing the home at the root board."""
     _session_db(board / "profiles" / "daedalus" / "state.db", WORKER_SID)
+    _session_db(board / "profiles" / "builder" / "state.db", "20260927_000003_builder")
     monkeypatch.setattr(kb, "_caller_session_lineage", lambda sid: ())
     return WORKER_SID
 

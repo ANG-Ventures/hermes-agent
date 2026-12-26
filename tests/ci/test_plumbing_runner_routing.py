@@ -116,7 +116,6 @@ def test_only_the_big_jobs_read_the_big_runner_var():
     "workflow,job_id",
     [
         ("ci.yaml", "detect"),
-        ("tests.yml", "generate"),
         ("ci.yaml", "all-checks-pass"),
         ("tests.yml", "save-durations"),
         # osv-scanner.yml's emit-status wrapper was retired with the per-PR OSV

@@ -75,14 +75,14 @@ def test_a_well_formed_grant_that_does_not_verify_is_refused_for_its_reason(shap
 def test_what_json_cannot_say_is_not_a_shape():
     not_json = ["value: must be JSON (string keys; no NaN, bytes or other types)"]
     batch = copy.deepcopy(BATCH)
-    batch["rows"][0]["timestamp"] = float("nan")
+    batch["rows"][0]["row"]["timestamp"] = float("nan")
     assert wire.validate("push_batch", batch) == not_json
     assert wire.validate("lease_grant", dict(GRANT, hold_reason=b"")) == not_json
     # json.dumps writes the key 9 as "9" but sorts it as a number: the hash would change once the row had been sent.
-    numbered = dict(BATCH, rows=[dict(BATCH["rows"][0], display_metadata={9: "a", 10: "b"})])
-    assert wire.validate("push_batch", numbered) == not_json
+    numbered = dict(BATCH["rows"][0]["row"], display_metadata={9: "a", 10: "b"})
+    assert wire.validate("push_batch", dict(BATCH, rows=[dict(BATCH["rows"][0], row=numbered)], row_count=1)) == not_json
     with pytest.raises(TypeError, match="keys must be strings"):
-        wire.rows_digest(numbered["rows"])
+        wire.rows_digest([numbered])
     assert wire.validate("lease_grant", [GRANT]) == ["value: must be an object"]
 
 
@@ -134,48 +134,102 @@ def test_a_short_key_signs_and_checks_nothing():
         wire.verify_grant(GRANT, {"test-1": b"too short"})
 
 
+# ---- the credential of a door call
+
+CALL = KNOWN["call"]
+
+
+def _verify_call(**changed):
+    call = {**CALL, "now_ms": CALL["at_ms"], **changed}
+    return wire.verify_call(call["credential"], call["call"], call["body"].encode("ascii"), KEYS, call["now_ms"])
+
+
+def test_signing_the_vector_call_gives_the_vector_credential_and_it_verifies_for_a_minute_either_way():
+    key_id = CALL["key_id"]
+    assert wire.sign_call(CALL["call"], CALL["body"].encode("ascii"), CALL["at_ms"], key_id, KEYS[key_id]) \
+        == CALL["credential"]
+    assert _verify_call() == []
+    for now_ms in (CALL["at_ms"] + wire.CALL_FRESH_MS, CALL["at_ms"] - wire.CALL_FRESH_MS):
+        assert _verify_call(now_ms=now_ms) == []
+    with pytest.raises(ValueError, match="at least 32 bytes"):
+        wire.verify_call(CALL["credential"], CALL["call"], b"", {key_id: b"too short"}, CALL["at_ms"])
+
+
+@pytest.mark.parametrize("entry", CALL["refused"], ids=lambda entry: entry["name"])
+def test_a_call_whose_credential_does_not_verify_is_refused_for_its_reason(entry):
+    assert _verify_call(**entry["set"]) == [entry["reason"]]
+    not_ascii = " ".join(CALL["credential"].split(" ")[:4] + ["caf\u00e9"])     # a mac that is not ASCII
+    assert _verify_call(credential=not_ascii) == MISMATCH
+
+
+@pytest.mark.parametrize("entry", CALL["refused"], ids=lambda entry: entry["name"])
+def test_a_call_is_refused_before_its_body_is_read_unless_only_the_body_is_wrong(entry):
+    """The caller is known from the header and the body's stated length: every refusal but the one of a body that
+    is not the signed one, at the signed length, is given with no byte of the body."""
+    call = {**CALL, "now_ms": CALL["at_ms"], **entry["set"]}
+    unread = wire.verify_call_header(call["credential"], call["call"], len(call["body"]), KEYS, call["now_ms"])
+    if entry["reason"].startswith("body_sha256"):
+        assert unread == []
+        assert wire.verify_call_body(call["credential"], call["body"].encode("ascii")) == [entry["reason"]]
+    else:
+        assert unread == [entry["reason"]]
+    assert wire.verify_call_header(CALL["credential"], CALL["call"], len(CALL["body"]), KEYS, CALL["at_ms"]) == []
+    assert wire.verify_call_body(CALL["credential"], CALL["body"].encode("ascii")) == []
+
+
 # ---- the copy stream
 
 def _next_batch(previous, uid):
-    """A batch that follows *previous*: its rows become older rows, and one new row arrives."""
-    older = KNOWN["older_rows"] if previous is BATCH else previous["_older"]
-    older = older + previous["rows"]
-    batch = dict(previous, prev_hash=wire.batch_hash(_sent(previous)), older_count=len(older),
-                 older_digest=wire.rows_digest(older), rows=[dict(previous["rows"][-1], message_uid=uid)])
-    batch["_older"] = older
-    return batch
-
-
-def _sent(batch):
-    return {name: value for name, value in batch.items() if name != "_older"}
+    """A batch that follows *previous*: one new row, written after the version *previous* runs to."""
+    at, last = previous["through_version"] + 1, previous["rows"][-1]
+    return dict(previous, prev_hash=wire.batch_hash(previous), after_version=at - 1, through_version=at,
+                row_count=previous["row_count"] + 1,
+                rows=[{"row_id": last["row_id"] + 1, "version": at, "row": dict(last["row"], message_uid=uid)}])
 
 
 def test_digests_and_the_batch_hash_are_fixed():
-    older = KNOWN["older_rows"]
-    assert wire.rows_digest(older) == KNOWN["older_rows_digest"] == BATCH["older_digest"]
+    rows = KNOWN["rows"]
+    assert wire.rows_digest(rows) == KNOWN["rows_digest"]
     assert wire.rows_digest([]) == KNOWN["no_rows_digest"]
     assert wire.batch_hash(BATCH) == KNOWN["push_batch_hash"]
-    rewritten = [dict(older[0], content="rewritten by a compaction"), older[1]]
-    assert len({wire.rows_digest(older), wire.rows_digest(rewritten), wire.rows_digest(older[::-1]),
-                wire.rows_digest(older[:1])}) == 4
+    rewritten = [dict(rows[0], content="rewritten by a compaction"), rows[1]]
+    assert len({wire.rows_digest(rows), wire.rows_digest(rewritten), wire.rows_digest(rows[::-1]),
+                wire.rows_digest(rows[:1])}) == 4
 
 
-def test_a_compacted_session_is_a_valid_batch():
-    """In-place compaction archives a row (active 0) and writes its copy under the same message_uid, and a
-    whole-session batch carries both: the uid names the message, not the row."""
-    kept = BATCH["rows"][1]
-    rows = [dict(row, active=0, compacted=1) for row in BATCH["rows"]] + [
-        dict(kept, message_uid="e" * 32, role="user", content="[CONTEXT COMPACTION] summary"), kept]
-    assert [row["message_uid"] for row in rows].count(kept["message_uid"]) == 2
-    whole = dict(BATCH, older_count=0, older_digest=wire.rows_digest([]), rows=rows)
-    assert wire.validate("push_batch", whole) == []
-    assert wire.rows_digest(rows) != wire.rows_digest(rows[:1] + rows[2:])      # the archived row is in the digest
+def test_a_row_with_bytes_travels_as_hex_and_comes_back_as_bytes():
+    carried = KNOWN["wire_row"]
+    stored = wire.row_from_wire(carried)
+    assert stored == dict(carried, display_identity=bytes.fromhex("00ff10a3"))
+    assert wire.row_to_wire(stored) == wire.row_to_wire(dict(stored, display_identity=memoryview(b"\x00\xff\x10\xa3"))) \
+        == carried
+    assert wire.validate("push_batch", dict(BATCH, rows=[dict(BATCH["rows"][0], row=carried)], row_count=1)) == []
+    # A text column that holds the same JSON is text: only a bytes value was ever turned into the object.
+    text = dict(stored, content=json.dumps(carried["display_identity"]))
+    assert wire.row_from_wire(wire.row_to_wire(text)) == text
+
+
+def test_a_compaction_is_a_batch_of_the_rows_it_wrote():
+    """In-place compaction archives a row (active 0) and writes its copy under the same message_uid: the uid names
+    the message, the row id names the row. The batch after it carries the archived rows and the copies, not the
+    session."""
+    kept, at = BATCH["rows"][3], BATCH["through_version"]
+    archived = [dict(entry, version=at + 1, row=dict(entry["row"], active=0, compacted=1)) for entry in BATCH["rows"]]
+    copies = [{"row_id": 5, "version": at + 2, "row": dict(kept["row"], message_uid="e" * 32, role="user",
+                                                           content="[CONTEXT COMPACTION] summary")},
+              {"row_id": 6, "version": at + 2, "row": kept["row"]}]
+    after = dict(BATCH, prev_hash=wire.batch_hash(BATCH), after_version=at, through_version=at + 2, row_count=6,
+                 rows=archived + copies)
+    assert [entry["row"]["message_uid"] for entry in after["rows"]].count(kept["row"]["message_uid"]) == 2
+    assert wire.validate("push_batch", after) == []
+    # A version does not see a delete, so a batch that carries no row still says how many the session holds.
+    assert wire.validate("push_batch", dict(after, after_version=at + 2, rows=[], row_count=5)) == []
 
 
 def test_three_chained_batches_verify_and_a_gap_a_fork_and_a_repeat_are_named():
     second = _next_batch(BATCH, "uid-second")
     third = _next_batch(second, "uid-third")
-    batches = [BATCH, _sent(second), _sent(third)]
+    batches = [BATCH, second, third]
     chain = []
     for batch in batches:
         assert wire.validate("push_batch", batch) == []
@@ -186,11 +240,11 @@ def test_three_chained_batches_verify_and_a_gap_a_fork_and_a_repeat_are_named():
     assert wire.chain_verdict(chain[:1], batches[2]) == "gap"       # the middle batch never arrived
     assert wire.chain_verdict([], batches[1]) == "gap"
 
-    rival = _sent(_next_batch(BATCH, "uid-rival"))                  # names the same previous batch as `second`
+    rival = _next_batch(BATCH, "uid-rival")                         # names the same previous batch as `second`
     assert rival["prev_hash"] == batches[1]["prev_hash"]
     assert wire.chain_verdict(chain[:2], rival) == "fork"
     assert wire.chain_verdict(chain, rival) == "fork"
-    second_first = dict(BATCH, rows=[dict(BATCH["rows"][0], content="another first batch")])
+    second_first = dict(BATCH, manifest=dict(BATCH["manifest"], at_ms=BATCH["manifest"]["at_ms"] + 1))
     assert wire.chain_verdict(chain, second_first) == "fork"
 
     assert wire.chain_verdict(chain, batches[1]) == "repeat"

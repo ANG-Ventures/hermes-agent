@@ -52,7 +52,8 @@ _ON = b"\x1b[?1;0;4096S\x1b[?62;4;9;22c"
 _OFF = b"\x1b[?1;2c"
 
 
-def _run(reply: bytes, delay: float) -> str:
+def _run(reply: bytes, delay: float | None) -> str:
+    """``delay`` None: the reply comes once the probe has returned, however slow the child runs."""
     import pty
 
     master, slave = pty.openpty()
@@ -73,8 +74,8 @@ def _run(reply: bytes, delay: float) -> str:
             if not data:
                 break
             out += data
-            if not answered and b"\x1b[c" in out:
-                time.sleep(delay)  # health: allow HX013 -- the late reply IS the scenario under test
+            if not answered and (b"PROBED" if delay is None else b"\x1b[c") in out:
+                time.sleep(delay or 0)  # health: allow HX013 -- the late reply IS the scenario under test
                 os.write(master, reply)
                 answered = True
             if answered and not typed and b"PROBED" in out:
@@ -95,8 +96,8 @@ def _run(reply: bytes, delay: float) -> str:
         (_OFF, 0, "RESULT False False unicode typed='hi'"),  # enableImages off: DA1 only
         (_ON, 0.08, "RESULT True True iterm typed='hi'"),  # past the 50 ms deadline, inside the drain
         # Past every wait: the probe misses it, and the prompt's parser drops it.
-        (_ON, 0.3, "RESULT False False unicode typed='hi'"),
-        (_OFF, 0.3, "RESULT False False unicode typed='hi'"),
+        (_ON, None, "RESULT False False unicode typed='hi'"),
+        (_OFF, None, "RESULT False False unicode typed='hi'"),
     ],
 )
 def test_vscode_probe_reads_its_reply_and_leaves_nothing_for_the_prompt(reply, delay, expected):

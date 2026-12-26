@@ -253,7 +253,7 @@ def test_a_core_only_sync_with_a_checkout_venv_stays_core_only(developer_tree):
     import pm
     from pm.plugin_inputs import Members
 
-    pm.sync_venv([], explicit=True, plugins=Members([]))
+    pm.sync_venv([], explicit=True, plugins=Members([]), allow_python_move=True)
 
     assert _recorded(developer_tree) == []
 

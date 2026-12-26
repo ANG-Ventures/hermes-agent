@@ -134,7 +134,7 @@ def test_scoped_plugin_matrix_uses_the_same_rung(monkeypatch, capsys):
 
 def test_workflow_binds_variable_event_and_same_repo():
     jobs = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]
-    step = next(s for s in jobs["generate"]["steps"] if s.get("id") == "matrix")
+    step = next(s for s in yaml.safe_load((ROOT / ".github/workflows/ci.yaml").read_text())["jobs"]["detect"]["steps"] if s.get("id") == "matrix")
     env = step["env"]
     assert env["CI_BLACKSMITH_SLICES"] == "${{ vars.CI_BLACKSMITH_SLICES }}"
     assert env["EVENT_NAME"] == "${{ github.event_name }}"
@@ -149,7 +149,7 @@ def test_workflow_binds_variable_event_and_same_repo():
 def test_blacksmith_is_reachable_only_through_tests_yml():
     """The host controller and spend monitor (hermes-home scripts/ci-placement.py
     BS_WORKFLOWS) scan only the runs of tests.yml's callers for Blacksmith minutes,
-    because tests.yml is the one place a blacksmith label can come from. A new use site
+    because only their slice plan can carry a blacksmith label. A new use site
     or caller must be added to BS_WORKFLOWS, or spend goes uncounted. ci-local.yaml is
     the ci.yaml fallback copy (#1828); deleting it to disarm stays green. Blacksmith's checkout
     action runs on any runner and buys no minutes (kept by the slice 2 ruling for lane 14), but only
@@ -162,7 +162,7 @@ def test_blacksmith_is_reachable_only_through_tests_yml():
 
     users = sorted(p.name for p in wf.glob("*.y*ml")
                    if "blacksmith" in label_source(p.read_text(encoding="utf-8")))
-    assert users == ["tests.yml"]
     callers = sorted(p.name for p in wf.glob("*.y*ml")
                      if "./.github/workflows/tests.yml" in p.read_text(encoding="utf-8"))
+    assert users == callers  # their detect job plans the labels tests.yml runs (t_be678b55)
     assert callers and set(callers) <= {"ci.yaml", "ci-local.yaml"}, callers
