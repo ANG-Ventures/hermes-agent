@@ -1047,3 +1047,31 @@ def test_read_only_retires_nothing_a_correction_names(stores, make):
         client._set_state(facts[0], {"state": "invalidated", "reason": "x"})
     assert (dict(hs.docs), json.dumps(hs.facts), ledger.read_text()) == before
     assert hs.live("old") == [OLD] and all(c[0] == "GET" or c[:2] in _READS for c in hs.calls)
+
+
+@pytest.mark.parametrize("backend", ["hindsight", None])
+def test_a_recalled_fact_shows_the_day_it_was_learned(stores, make, backend):
+    """show_learned_date (t_3f5ee176): off = both surfaces as before; on = the day in the user's zone, and none without a date."""
+    mem0, hs, _ = stores
+    for doc, text, stamp in (("d0", "The NAS is in the garage", "2026-11-02T20:00:00+00:00"),
+                             ("d1", "The NAS is in the garage", "2026-12-22T06:30:00+00:00"), ("d2", "The NAS is blue", None)):
+        hs.retain({"document_id": doc, "content": text})
+        next(f for f in hs.facts.values() if f["document_id"] == doc)["mentioned_at"] = stamp
+        mem0.seed(doc, text)
+        mem0.rows[doc]["created_at"] = stamp
+
+    def shown(**extra):
+        p = make(backend, **extra)
+        p.queue_prefetch("where is the NAS in the house")
+        p._prefetch_future.result(timeout=10)
+        found = _call(p, "mem0_search", query="where is the NAS in the house")["results"]
+        return p.prefetch("where is the NAS in the house"), {r["memory"]: r.get("learned") for r in found}, found
+
+    text, _, rows = shown()
+    assert text.split("\n")[1:] == ["- The NAS is in the garage"] * 2 + ["- The NAS is blue"]
+    assert all(set(r) == {"id", "memory", "score"} for r in rows)
+    text, learned, _ = shown(show_learned_date=True)   # 22:30 on the 21st in Los Angeles; a repeated text once
+    assert text.split("\n")[1:] == ["- (learned 2026-12-21) The NAS is in the garage", "- The NAS is blue"]
+    assert learned == {"The NAS is in the garage": "2026-12-21", "The NAS is blue": None}
+    text, learned, _ = shown(show_learned_date=True, temporal_tz="No/Where")
+    assert learned["The NAS is in the garage"] == "2026-12-22" and "(learned 2026-12-22)" in text
