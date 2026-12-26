@@ -4,6 +4,17 @@ import json
 
 from tools.todo_tool import TodoStore, todo_tool
 
+
+def test_merge_ignores_blank_content_but_updates_status():
+    for blank in ("", " \t ", False, 0, [], {}):
+        store = TodoStore()
+        store.write([{"id": "one", "content": "Check invoices"}])
+        update = {"id": "one", "content": blank, "status": "in_progress"}
+        result = json.loads(todo_tool([update], merge=True, store=store))
+        assert "error" not in result
+        assert store.read() == [{"id": "one", "content": "Check invoices", "status": "in_progress"}]
+
+
 class TestWriteAndRead:
     def test_write_replaces_list(self):
         store = TodoStore()

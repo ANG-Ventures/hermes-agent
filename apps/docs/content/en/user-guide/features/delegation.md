@@ -691,7 +691,11 @@ The dispatch response includes the paths as `live_transcripts`, and the files ar
 tail -f ~/.hermes/cache/delegation/live/deleg_ab12cd34/task-0.log
 ```
 
-Each line is timestamped and shows the child's assistant text, thinking snippets, tool calls (`-> tool_name({args})`), tool results, and a final status marker. A `manifest.json` in the same directory describes the batch (goals, task count, per-task status). The logs persist after completion — they are a compact operational record alongside the summary (long lines are truncated and credentials redacted; the child's stored session holds the full text) — and directories older than 7 days are pruned automatically on new dispatches. Because they live under `cache/delegation`, they are also readable from remote terminal backends (Docker/Modal/SSH).
+Each line is timestamped and shows the child's assistant text, thinking snippets, tool calls (`-> tool_name({args})`), tool results, and a final status marker. A `manifest.json` in the same directory describes the batch (goals, task count, per-task status).
+
+When a task ends, the manifest's `status` for it changes from `running` to its outcome, and `result` names a `task-<n>.result.md` in the same directory with the full answer (credentials redacted). Both are written before the result is delivered, so a parent whose turn is still running can read a finished subagent's answer there; `delegate_task(action='list')` names the location too.
+
+The logs persist after completion — they are a compact operational record alongside the summary (long lines are truncated and credentials redacted; the child's stored session holds the full text) — and directories older than 7 days are pruned automatically on new dispatches. Because they live under `cache/delegation`, they are also readable from remote terminal backends (Docker/Modal/SSH).
 
 ## Depth Limit and Nested Orchestration
 

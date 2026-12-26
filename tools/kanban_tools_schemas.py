@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from hermes_cli import kanban_review_schema as _review_schema
+from hermes_cli.kanban_started_by import FLAG_HELP, NOTICE_HELP
 from hermes_cli.kanban_workflow import ARCHIVED, DEFAULT_WORKFLOW
 
 KANBAN_LIST_DEFAULT_LIMIT = 50
@@ -562,6 +563,8 @@ KANBAN_CREATE_SCHEMA = _schema(
             "default to kanban.auto_subscribe_boomerang (true); false opts out. Worker creates "
             "do not inherit this default."
         )),
+        "started_by": _prop("string", FLAG_HELP),
+        "owner_notices": _prop("string", NOTICE_HELP),
         "unhomed": _prop("boolean", (
             "Mint the card with no home session on purpose. Without "
             "it, a create that resolves no home (no session, no homed "

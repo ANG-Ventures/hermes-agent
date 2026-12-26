@@ -86,6 +86,7 @@ The fleet's profiles are on the last row, `backend: hindsight`, since 2026-12-24
 | `hindsight_api_key` | | sent as a bearer token |
 | `capture_drain_workers` | `1` | how many queued rows one process sends at once, a whole number from 1 to 8 (anything else logs a warning and runs 1); ignored on `backend: mem0` |
 | `supersedes_retires` | `false` | a correction forgets the fact it replaces ("Corrections" below); ignored on `backend: mem0` |
+| `hindsight_curate` | off | forget and delete through the routes of our Hindsight fork: a single fact, `delete_linked`, by filter at any size, a wait for a running write (the four bullets from "One fact of a turn" below) |
 | `hindsight_bank` | the `user_id` | the bank is the user scope, so this is used only with `pin_user_id: true`; otherwise each sender keeps their own bank |
 
 ### Read-only profiles, and recall by tool only
@@ -152,9 +153,61 @@ On `backend: hindsight` (`hindsight_backend.py`):
   turn with what it already holds (near-duplicate skip, supersession). A turn waiting out a retry does not hold back
   the later ones of its session.
 - **Ids** are Hindsight document ids. An imported row's document id is its mem0 id, so ids from before the switch work.
-- **One captured turn is one document**: forgetting or deleting it takes all of the turn's facts. Forget is reversible.
-- **Forget and delete** drop a write of that memory that is still queued, so it cannot come back, and answer "still
-  being written" while one is being sent. They return ids and counts, never stored text (the by-filter preview too).
+- **One captured turn is one document**: forgetting or deleting it by that id takes all of the turn's facts. Forget is
+  reversible.
+- **One fact of a turn** (`hindsight_curate: true`, default off; needs an app with `HINDSIGHT_API_FLEET_CURATE: "on"`,
+  so switch that on in mem0-selfhost-deploy first). A `mem0_search` result is then named by its best fact, `id: "fact:<uuid>"`, with the
+  `document_id` beside it and the document's other matching facts under `same_document`; count, order and the automatic
+  recall do not change. Forget, restore and delete take either id. The ledger row of a fact has the `fact:` id and the
+  `document_id`. Deleting a fact replaces the turn's raw text in the store by the remaining facts. **Limits:** a forgotten
+  (not deleted) fact's words stay in that raw text, which the store still ranks the turn by and sends to its reranker; a
+  fact's id changes when its document is written anew (an old one is then "not_found": search again); a remaining fact that
+  repeats the deleted words keeps them. **A memory that lost a fact takes no later text** under its document id, also after
+  its last fact: a saved statement's id is made of its words, so saving the same words again is refused with "nothing was
+  stored" and the way out, which is to delete that id (by the operator, for a profile without `mem0_delete`). It does not
+  expire; the same turn sent again adds nothing. The reply says
+  so when the delete also dropped a waiting write of that turn (`queued_dropped`), when the turn has no vector now
+  (`reembedded: false`), and when the typed graph could not be cleaned.
+- **`delete_linked`** (needs `hindsight_curate`; otherwise the reply says that it was ignored) also deletes the memories that
+  this one replaced, and those that they replaced: every fact marked `superseded_by:<this id>`, and the one older fact whose
+  text this memory's `supersedes` quotes, the calling agent's own memories only. mem0 documented this and its self-hosted
+  server never did it, so the rule is the tool text's. When there are such memories the first call deletes nothing: it lists
+  the ids, each with when it was last `saved` (or restored) and whether it is `live`, and gives a `confirm_token`, as by filter.
+  No text is shown: a reply would keep a copy of what is being deleted. **In doubt a memory is not in the list**: one that was
+  saved again, restored or only retagged after the correction, or whose correction was itself rewritten, is left alone and
+  counted in the note. **A linked memory that is live, or that a write waits for, is never deleted**: the store looks in the
+  delete's own transaction, the result says `kept_live` (counted in `linked_kept`, not against the cap), and the rest of the
+  chain goes on. This does not hold for the ids that the caller named. A token is good for one operation, on the memories as they were shown: one that is written, hidden or
+  restored in between is refused, also when the delete was held by a maintenance window (then none of it is deleted, and the
+  held row is set aside for the operator); the store checks the version again in the delete itself. A delete by id that a window
+  holds is bound the same way to the memory as it was then, if the store answered and no change held before it names the same id. The chain counts against the soft and hourly caps; the reply has `linked`
+  (found), `linked_deleted`, and a note about the links that were left alone. With the switch, `force=true` lifts the soft cap (25) of a
+  delete by id up to the hard ceiling (100); the ledger row says `force`.
+- **By filter** (needs `hindsight_curate`): the store applies the filter, so the preview and the confirmed run work at any
+  size. A match is one fact that holds the text, live, forgotten or superseded, not the turn around it, and `count`,
+  `total_in_scope`, the floors and the caps count facts. The text must have 3 to 500 characters; a blank one, `*` and `all`
+  are refused without a request, and the store refuses them too. The token is good for the facts as they were when
+  previewed, also for a delete or forget that a maintenance window held (one that changed since: the held row is set aside, and
+  nothing of it is done). A delete sends each version along and the store checks it as it deletes; a forget, which can be undone,
+  is checked just before. The ledger row says `force` when that lifted the soft cap. Without
+  the switch the plugin reads the whole store first and refuses above 100,000 rows.
+- **A delete during a write** (needs `hindsight_curate`) waits for that write, by this machine's queue or by the store's worker,
+  and then deletes. The plugin waits, by asking again: the store refuses at once while a worker writes. One call waits 30 s in
+  all, for all its ids, starts no delete after 300 s, and stops when the turn is interrupted. If the write takes longer the
+  reply is "not applied, retry", and nothing was changed: a queued write that the delete had taken out is back in the queue, as
+  after every answer that refuses the delete. Only when it is not known whether the store applied it does the write stay out,
+  and the reply and the ledger say so (`queued_save_dropped`). Without the switch it fails at once, and the store's own refusal is an HTTP
+  500. **Limit:** a turn that another machine is sending is not seen; when one fact of it was deleted, the store refuses what
+  that machine sends.
+- **Forget and delete** drop a write of that memory, for this bank on this host, that is still queued, so it cannot come
+  back, and answer "still being written" while one is being sent. A forget says so (`queued_save_dropped`, with `facts`,
+  the count of live facts it hid), also when nothing was live or stored yet; `nothing_changed` means no live fact and no
+  waiting save. By document id it drops the save before it asks the store: in an outage the reply is a failure that says the
+  save is dropped and the stored copy is not forgotten, and it counts against the hourly cap. When only some facts of a
+  document could be hidden, the outcome is `partial`, and `facts_hidden`, `facts_not_hidden` and `facts_unknown` name them;
+  the same call again finishes it, `restore: true` undoes it, and it counts once. A captured turn that waits and is
+  not stored yet is "not_found" without `hindsight_curate`, "still being written" with it. They return ids and counts, never
+  stored text (the by-filter preview too).
   A delete also takes the document's forgotten and superseded facts, which Hindsight's own document delete leaves
   in its archive.
 - **Credentials.** A turn whose extracted facts carry a secret has its document deleted. Hindsight also keeps the turn's
@@ -491,6 +544,7 @@ Without `--store hindsight` nothing here happens. While the window is open, `mem
 `mem0_forget` (restore too) and `mem0_delete` on `backend: hindsight` write the call to
 `<hermes root>/state/hindsight-window-journal.jsonl` (mode 600, fsynced) and answer `held: ...`. Reads go to the store as
 always. A by-filter change needs the store for its preview; its confirmed call is held as the ids that were confirmed.
+So does `delete_linked` (with `hindsight_curate`): the look for the replaced memories fails while the store is down.
 Hourly caps, bulk caps and the secret check apply when a call is held, with the ids already held counted.
 
 `close` replays in the order the calls were made, each under the profile that made it, and keeps holding new writes until

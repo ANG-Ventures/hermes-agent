@@ -7,6 +7,9 @@
 
 Allowed to whoever may use ``/model`` in the chat. No tool reaches this module: an agent cannot pin itself.
 The whole command lives here; a new verb (card FAB-L2: ``hold``, ``move``) is one more row of ``_VERBS``.
+
+A pin change is the move: the next message's turn sees that the session last ran elsewhere, has that computer give
+the lease back, and runs on the pinned one after its process pulled the conversation (``fabric.session.stub``).
 """
 from __future__ import annotations
 
@@ -123,8 +126,8 @@ def run(args: str, *, store, session_key: str, config: Optional[Mapping[str, Any
 
 
 class GatewayHostCommandMixin:
-    """``_handle_host_command`` for ``GatewayRunner``. Not in the runner's bases and not in the command registry
-    yet: until both are added nothing reaches it, which is this card's off position."""
+    """``_handle_host_command`` for ``GatewayRunner``. Under ``placement.sessions: local`` it stores the pin and says
+    that the pin does nothing yet."""
 
     if TYPE_CHECKING:
         async_session_store: Any
@@ -145,5 +148,11 @@ class GatewayHostCommandMixin:
             # A first-message /host has no routing entry yet; give the pin a home (as /yolo does).
             await self.async_session_store.get_or_create_session(source)
         from gateway.run import _load_gateway_config
+        hosts = getattr(self, "_fabric_session_hosts", None)
+
+        def running_on(session_key: str) -> str:
+            entry = store.entry_for(session_key)
+            return (hosts.where(entry.session_id) if hosts is not None and entry is not None else None) or this_host()
         return await asyncio.to_thread(
-            run, args, store=store, session_key=self._session_key_for_source(source), config=_load_gateway_config())
+            run, args, store=store, session_key=self._session_key_for_source(source), config=_load_gateway_config(),
+            running_on=running_on)

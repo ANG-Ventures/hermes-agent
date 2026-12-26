@@ -136,10 +136,11 @@ def chunk_markdown_message(content: str, max_length: int = 4096,
                 remaining, split_at, lambda t: _len(t) <= max_length - INDICATOR_RESERVE)
         chunk_body = remaining[:split_at]
         rest = remaining[split_at:]
-        remaining = rest.lstrip()
         full_chunk = prefix + chunk_body
         # Walk only chunk_body (not the prepended prefix) for the fence state.
         in_code, lang = fence_state_after(chunk_body, carry_lang is not None, carry_lang or "")
+        # In code, consume only the line break; indentation and blank lines are significant.
+        remaining = rest.removeprefix("\n") if in_code else rest.lstrip()
         carry_lang = lang if in_code else None
         # A blank line ends the table, even when the split falls between its two newlines.
         boundary = rest[:len(rest) - len(remaining)]

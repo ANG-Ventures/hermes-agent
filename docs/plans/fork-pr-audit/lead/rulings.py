@@ -176,9 +176,6 @@ POST_RULING_2026_09_27 = {
              'git revert conflicts, and #682 records a field-observed phantom session this path prevents.'),
     '#589': ('t_5d546222', 'follows #562: #589 only single-sources the creator-stamp rule of the #562/#568 stack (slice worker '
              'caveat). Branch audit/gateway/revert-589 (c2c77036a7) must not merge.'),
-    'nopr:36134d8944': ('t_b865b149', 'PR #1200 (the revert) went CI-red: af43fd64ff test_cron_auto_model relies on the '
-                        'gpt-5.5 -> openai-codex alias (4 failures). Close #1200 unmerged; branch '
-                        'audit/hermes_cli/revert-36134d8944 must not merge.'),
     'nopr:051c2076e1': ('t_c335830a', 'a full revert corrupts FTS (probe on a copy of shopper lcm.db: "database disk image is '
                         'malformed"); the commit\'s drop-then-recreate-on-missing keeps trigger order correct, so reverting '
                         'would ship the drifted trigger spec to new DBs.'),
@@ -189,6 +186,13 @@ POST_RULING_2026_09_27 = {
               'keeps _persisted_session_route_identity / lookup_persisted_route_identity in BLOCKING_CALLEES, and records a '
               'measured ~100 s event-loop stall on Apollo 2026-09-24; the rebased revert fails its ratchet (3 on-loop hits). '
               'Revert PR #1156 closed unmerged; branch audit/gateway/revert-1031 must not merge.'),
+}
+
+# A 2026-09-27 KEEP the owner later reversed: the row is DROP again and the code is gone. Do not restore it at a parity sync.
+REVERSED = {
+    'nopr:36134d8944': ('t_b865b149', 'REVERSED 2026-12-25 (KEEP -> DROP, owner ruling, Discord 1586156432460480665): the '
+                        '/model gpt-5.5 alias is deleted by #1596 (af8afe413450); do not restore it at a parity sync. The '
+                        '2026-09-27 KEEP (#1200 went CI-red on test_cron_auto_model) no longer applies.'),
 }
 
 # t_63023f77 measured and ruled the 24 rows the lead left UNRESOLVED (UNRESOLVED.md). The ruling file is the source;

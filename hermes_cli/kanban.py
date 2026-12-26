@@ -29,6 +29,8 @@ kbd = Module("hermes_cli.kanban_db_dispatch")
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_linear_holds as klh
+from hermes_cli import kanban_records_schema as _krs
+from hermes_cli import kanban_started_by as _ksb
 from hermes_cli import kanban_swarm as ks
 from hermes_cli import kanban_workflow
 from hermes_cli.kanban_output import (
@@ -1147,25 +1149,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    if getattr(args, "unhomed", False):
-        if getattr(args, "session", None) is not None or (getattr(args, "home", None) or "").strip():
-            print("kanban: --unhomed is exclusive with --session/--home", file=sys.stderr)
-            return 2
-        args.session = "none"
-    home_flag = (getattr(args, "home", None) or "").strip()
-    if home_flag:
-        if getattr(args, "session", None) is not None:
-            print("kanban: --home and --session are mutually exclusive", file=sys.stderr)
-            return 2
-        if home_flag == "operator":
-            home_flag = kb.OPERATOR_HOME_SESSION
-        if not kb.is_operator_home(home_flag):
-            print(
-                f"kanban: --home: expected 'operator' or 'operator:<name>', got {home_flag!r}",
-                file=sys.stderr,
-            )
-            return 2
-        args.session = home_flag
+    if (why := kvi.apply_home_flags(args)):
+        return _err(why, 2)
     until = None
     if getattr(args, "until", None):
         try:
@@ -1227,6 +1212,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 idempotency_key=getattr(args, "idempotency_key", None),
                 signature=getattr(args, "signature", None),
                 signature_reuse=getattr(args, "signature_reuse", True),
+                started_by=getattr(args, "started_by", None),
+                owner_notices=getattr(args, "owner_notices", None),
                 max_runtime_seconds=max_runtime,
                 skills=getattr(args, "skills", None) or None,
                 max_retries=max_retries,
@@ -1289,6 +1276,9 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 home_fallback=bool(boomerang) and not is_dispatcher_owned_worker_context())
             from hermes_cli.kanban_boomerang_default import wake_route
             route = wake_route(conn, task_id)
+            card_origin = _krs.card_origin(conn, task_id)
+            origin_ask = _ksb.ask_line(card_origin, task_id, getattr(args, "started_by", None),
+                                       getattr(args, "owner_notices", None))
             from hermes_cli.kanban_create_placement import preview_line
             placement_line = None if getattr(args, "json", False) else preview_line(conn, task_id)
     except ValueError as exc:
@@ -1312,7 +1302,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         # t_d59f722a: the home the card was BORN with, so a loader can assert it.
         _print_json(dict(_task_to_dict(task), home=("unhomed" if task.unhomed else task.session_id),
-                         wake_route=route))
+                         wake_route=route, card_origin=dict(card_origin, ask=origin_ask)))
     else:
         print(f"Created {task_id}  ({task.status}, assignee={task.assignee or '-'})")
         from hermes_cli.model_registry import slot_store_note
@@ -1341,6 +1331,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
             print(f"placement: {task_id}: auto-derived requires: studio-state from CARD_NEEDS", file=sys.stderr)
         for warning in create_warnings(task).values():
             print(f"\n⚠  {task_id}: {warning}", file=sys.stderr)
+        if origin_ask:
+            print(f"\n{task_id}: {origin_ask}", file=sys.stderr)
         for _note in _placement_notes:
             print(f"placement: {task_id}: {_note}", file=sys.stderr)
         if placement_line:  # t_0a5740f3: where the card will run and which line decided it
@@ -1757,6 +1749,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
         except kb.sqlite3.Error:  # older/minimal board schema
             placement = None
         level = kbn.card_level(task.boomerang_wake, kbn.list_notify_subs(conn, task.id))
+        card_origin = _krs.card_origin(conn, task.id)
         try:
             from hermes_cli import kanban_pr_owner as kpo
 
@@ -1773,6 +1766,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
             "task": _task_to_dict(task),
             "home": _home_label(task.session_id, unhomed=task.unhomed),
             "level": level,
+            "card_origin": card_origin,
             "latest_summary": latest_summary,
             "diagnostics": [d.to_dict() for d in diagnostics],
             "workspace_refusal": refusal, **klh.field(held),
@@ -1815,6 +1809,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
     if task.no_worker:
         field("dispatch", "operator-only")
     field("level", level)
+    field("started", _ksb.show_line(card_origin))
     field("session", task.session_id or (kb.UNHOMED_SESSION if task.unhomed else "-"))
     field("home", _home_label(task.session_id, unhomed=task.unhomed))
     if task.tenant:
@@ -3807,14 +3802,10 @@ def _cmd_complete(args: argparse.Namespace) -> int:
         return _err(
             "kanban: --survivor-unbound only relaxes the task-id binding on an explicit "
             "--survivor-ref/--survivor-pr claim; pass one, or drop the flag.", 2)
-    metadata = None
-    if raw_meta:
-        try:
-            metadata = json.loads(raw_meta)
-            if not isinstance(metadata, dict):
-                raise ValueError("must be a JSON object")
-        except (ValueError, json.JSONDecodeError) as exc:
-            return kvi.refuse("complete", f"--metadata wants a JSON object ({exc})")
+    try:
+        metadata = kvi.metadata_object(raw_meta)
+    except ValueError as exc:
+        return kvi.refuse("complete", f"--metadata wants a JSON object ({exc})")
     failed: list[str] = []
     no_receipt = False
     with kbc.connect_closing() as conn:
@@ -3955,16 +3946,12 @@ def _cmd_priority(args: argparse.Namespace) -> int:
 
 def _cmd_edit(args: argparse.Namespace) -> int:
     raw_meta = getattr(args, "metadata", None)
-    metadata = None
-    if raw_meta:
-        try:
-            metadata = json.loads(raw_meta)
-            if not isinstance(metadata, dict):
-                raise ValueError("must be a JSON object")
-        except (ValueError, json.JSONDecodeError) as exc:
-            return _err(
-                f"kanban: --metadata wants a JSON object, e.g. "
-                f"--metadata '{{\"base_guard_override\": \"<reason>\"}}' ({exc})", 2)
+    try:
+        metadata = kvi.metadata_object(raw_meta)
+    except ValueError as exc:
+        return _err(
+            f"kanban: --metadata wants a JSON object, e.g. "
+            f"--metadata '{{\"base_guard_override\": \"<reason>\"}}' ({exc})", 2)
 
     model_override = getattr(args, "model_override", None)
     clear_model = bool(getattr(args, "clear_model", False))
@@ -4002,16 +3989,19 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     do_skills = bool(add_skills) or clear_skills
     asap_arg = getattr(args, "asap", None)
     boomerang_arg = getattr(args, "boomerang_wake", None)
+    started_by, owner_notices = getattr(args, "started_by", None), getattr(args, "owner_notices", None)
+    do_origin = started_by is not None or owner_notices is not None
 
     if result is None and (summary is not None or raw_meta is not None):
         return _err("kanban edit: --summary and --metadata require --result", 2)
     if (not do_result and not do_fields and not do_model and not do_session
             and no_worker is None and new_priority is None and page is None and not do_skills
-            and boomerang_arg is None and asap_arg is None):
+            and boomerang_arg is None and asap_arg is None and not do_origin):
         return _err(
             "kanban: nothing to edit (pass --title, --body, --result, --model, --clear-model, "
             "--session, --priority, --no-worker, --worker-ok, --no-page, --page, "
-            "--skill, --clear-skills, --boomerang-wake or --no-boomerang-wake)", 2)
+            "--skill, --clear-skills, --started-by, --owner-notices, --boomerang-wake or "
+            "--no-boomerang-wake)", 2)
     from hermes_cli import kanban_requires_words as _krw
     unknown_ok = (getattr(args, "requires_unknown_ok", None) or "").strip()
     if unknown_ok and kb._process_is_gateway():  # operator flag: not from a gateway chat (Prism b882bd7e5b1c)
@@ -4030,10 +4020,11 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                         or (os.environ.get(WEB_CHAT_ENV) or "").strip() not in ("", "0")):  # operator flag, as on create
         return _err("kanban edit: --retired-repo-ok is an operator CLI flag; run it from a terminal", 2)
     retired = _krr.refusal(body) if body is not None else None
-    # Before any independent edit (--priority etc.) commits: a refused body must change nothing (Prism 7d7839735a85).
+    # Before any independent edit (--priority etc.) commits: a refused body or fact must change nothing (Prism 7d7839735a85).
     from hermes_cli.kanban_close_on_main import check_body as _close_on_main
     try:
         _close_on_main(body, "edit")
+        _ksb.check_edit(started_by, owner_notices)
     except ValueError as exc:
         return _err(str(exc), 2)
 
@@ -4061,6 +4052,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             except PermissionError as exc:
                 return _err(str(exc))
             print(f"{args.task_id}: ASAP {'on' if asap_arg else 'off'}")
+        if do_origin:
+            if not _krs.edit_card_origin(conn, args.task_id, started_by, owner_notices, _profile_author()):
+                return _err(f"cannot edit {args.task_id} (unknown id)")
+            print(f"{args.task_id}: started by: {_ksb.show_line(_krs.card_origin(conn, args.task_id))}")
         if new_priority is not None and not _set_priority(conn, args.task_id, new_priority):
             return 1
         if no_worker is not None:
@@ -4470,14 +4465,10 @@ def _cmd_request_review(args: argparse.Namespace) -> int:
     if json_meta is not None:
         args.metadata = json.dumps(json_meta)
     raw_metadata = getattr(args, "metadata", None)
-    metadata = None
-    if raw_metadata:
-        try:
-            metadata = json.loads(raw_metadata)
-            if not isinstance(metadata, dict):
-                raise ValueError("must be a JSON object")
-        except (ValueError, json.JSONDecodeError) as exc:
-            return kvi.refuse("request-review", f"--metadata wants a JSON object ({exc})")
+    try:
+        metadata = kvi.metadata_object(raw_metadata)
+    except ValueError as exc:
+        return kvi.refuse("request-review", f"--metadata wants a JSON object ({exc})")
     reviewer = getattr(args, "reviewer", None)
     with kbc.connect_closing() as conn:
         gate_err = _goal_gate_error(
