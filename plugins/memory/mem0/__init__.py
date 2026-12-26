@@ -3109,7 +3109,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 return self._handle_delete(client, args)
             except Exception as e:
                 self._record_failure()
-                return tool_error(f"{tool_name} failed: {e}. {_write_failure_text(e)}")
+                return tool_error(f"{tool_name} failed: {e}. {_write_failure_text(e)}", **getattr(e, "which_facts", {}))
 
         return tool_error(f"Unknown tool: {tool_name}")
 
@@ -3537,6 +3537,19 @@ class Mem0MemoryProvider(MemoryProvider):
         ids = done.get("facts_restored") if isinstance(done, dict) else None
         return {"facts_restored": ids} if ids else {}
 
+    def _restore(self, client, mid, **change) -> Any:
+        """The change itself. One that stops halfway names its facts too: the same call again names only the rest."""
+        try:
+            return client.update(mid, **change)
+        except Exception as e:
+            facts = getattr(e, "facts", None) or {}
+            if self._curates() and (facts.get("changed") or facts.get("unknown")):
+                e.which_facts = {name: facts[k] for name, k in (("facts_restored", "changed"), ("facts_not_restored", "unchanged"),
+                                                                ("facts_unknown", "unknown")) if facts.get(k)}
+                self._ledger_append({"op": "restore", "mode": "id", "id": mid, "rows": int(bool(facts.get("changed"))), **e.which_facts,
+                                     "outcome": "partial" if facts.get("changed") else "fail", "error": str(e)[:120]})
+            raise
+
     def _forget_restore(self, client, mid) -> str:
         if not mid:
             return tool_error("restore needs a memory_id.")
@@ -3548,7 +3561,7 @@ class Mem0MemoryProvider(MemoryProvider):
         meta = dict(m.get("metadata") or {})
         if not self._is_forgotten(m):
             # A correction may have hidden one fact of a document whose other facts are live.
-            done = client.update(mid, metadata={"forgotten": False}) if self._backend == "hindsight" else {}
+            done = self._restore(client, mid, metadata={"forgotten": False}) if self._backend == "hindsight" else {}
             if not done.get("facts"):
                 return json.dumps({"tool": "mem0_forget", "result": "not forgotten — no-op", "id": mid})
             named = self._restored(done)
@@ -3572,7 +3585,7 @@ class Mem0MemoryProvider(MemoryProvider):
             return tool_error(f"cannot restore {mid}: no original_text in metadata or history.")
         meta.update({"forgotten": False, "restored_at": time.time(), "restored_by": self._agent_id})
         meta.pop("original_text", None)
-        named = self._restored(client.update(mid, text=original, metadata=meta))
+        named = self._restored(self._restore(client, mid, text=original, metadata=meta))
         self._ledger_append({"op": "restore", "mode": "id", "id": mid, "rows": 1, **named, "outcome": "ok"})
         self._record_success()
         return json.dumps({"tool": "mem0_forget", "result": "restored", "id": mid, **named,
