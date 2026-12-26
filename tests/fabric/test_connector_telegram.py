@@ -357,6 +357,16 @@ def test_an_interrupted_update_stays_owed_when_it_is_read_again():
     assert offsets.offset(43) == 43
 
 
+def test_an_update_given_up_when_it_was_interrupted_does_not_hold_the_offset(monkeypatch):
+    monkeypatch.setattr(offsets_module, "FAILED_AGAIN_S", ())
+    offsets = UpdateOffsets(lambda: False)
+    offsets.read(None, [42])
+    offsets.begin(42)
+    offsets.failed(42)
+    offsets.interrupted(42)
+    assert offsets.offset(43) == 43
+
+
 def test_an_answer_the_library_never_got_is_read_again():
     offsets = UpdateOffsets(lambda: False)
     offsets.read(None, [5])
@@ -454,23 +464,75 @@ async def test_a_handover_that_fails_is_tried_again_unless_the_buffer_has_it(
     await host.close()
 
 
+async def failing_once(holder):
+    """*holder* with its first handover failing before the buffer has the event. Returns the texts it tried."""
+    take, tries = holder.own.take, []
+
+    async def failing_take(event):
+        tries.append(event.wire["text"])
+        if len(tries) == 1:
+            raise OSError("no space left")
+        await take(event)
+    holder.own.take = failing_take
+    holder.adapter._backlog_cutoff -= 60  # it has been connected for a while
+    return tries
+
+
 @pytest.mark.asyncio
-async def test_a_message_cancelled_before_its_handover_is_read_again(bot_api, holders, monkeypatch):
-    """The adapter holds a cancelled batch itself, but not a command, which it hands over at once."""
+@pytest.mark.parametrize("batched", [True, False])
+async def test_a_later_message_does_not_overtake_one_whose_handover_is_tried_again(
+        bot_api, holders, monkeypatch, batched):
+    monkeypatch.setattr(offsets_module, "FAILED_AGAIN_S", (0.5, 0.5))
+    holder = await holders()
+    host = await holder.host()
+    tries = await failing_once(holder)
+    first = bot_api.dm(USER, "hello") if batched else bot_api.command("/new")
+    await async_wait_until(lambda: tries, what="the first try")
+    second = bot_api.command("/status")
+    await async_wait_until(lambda: len(host.inbound) == 2, what="both messages")
+    assert host.messages() == [str(sent["message"]["message_id"]) for sent in (first, second)]
+    await host.close()
+
+
+@pytest.mark.asyncio
+async def test_a_moved_live_location_whose_handover_fails_is_not_lost(bot_api, holders, monkeypatch):
+    """The adapter compares a position with the last one it passed on, so a second reading would be no news to it."""
     monkeypatch.setattr(offsets_module, "FAILED_AGAIN_S", (0.01, 0.01))
+    holder = await holders()
+    host = await holder.host()
+    pin = bot_api._inbound({"id": USER, "type": "private", "first_name": "S"}, USER,
+                           location={"latitude": 0.0, "longitude": 0.0, "live_period": 900})
+    await async_wait_until(lambda: host.inbound, what="the pin")
+    await host.ack(host.inbound[0][1])
+    tries = await failing_once(holder)
+    message = pin["message"]
+    bot_api._push({"update_id": next(bot_api._update_ids), "edited_message": {
+        **message, "edit_date": message["date"] + 5,
+        "location": {"latitude": 0.0, "longitude": 0.001, "live_period": 900}}})
+    await async_wait_until(lambda: tries and (len(host.inbound) == 2 or not bot_api.kept()), what="the move")
+    assert len(host.inbound) == 2, "Telegram was told to forget it"
+    await host.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during", ["_share", "the wait for another try"])
+async def test_a_message_cancelled_before_its_handover_is_read_again(bot_api, holders, monkeypatch, during):
+    """The adapter holds a cancelled batch itself, but not a command, which it hands over at once."""
+    monkeypatch.setattr(offsets_module, "FAILED_AGAIN_S", (0.01, 0.01) if during == "_share" else (0.5, 0.5))
     holder = await holders()
     holder.adapter._backlog_cutoff -= 60
     host = await holder.host()
     share, handling = holder.inbound._share, []
+    tries = await failing_once(holder) if during != "_share" else None
 
     async def slow_share(event):
         handling.append(asyncio.current_task())
-        if len(handling) == 1:
+        if len(handling) == 1 and tries is None:
             await asyncio.Event().wait()
         return await share(event)
     holder.inbound._share = slow_share
     bot_api.command("/status")
-    await async_wait_until(lambda: handling, what="the command")
+    await async_wait_until(lambda: handling and tries != [], what="the first try")
     handling[0].cancel()
     await async_wait_until(lambda: host.inbound, what="the command, again")
     await host.ack(host.inbound[0][1])
@@ -488,7 +550,9 @@ def fail_to_send(adapter, how, times):
             return await send(chat_id, text, **kwargs)
         if how == "raises":
             raise OSError("no route")
-        return SendResult(success=False, error="refused")
+        return SendResult(success=False, error=how, **{
+            "in doubt": {"raw_response": {"delivery_uncertain": True}}, "flood": {"retry_after": 0.5},
+            "long flood": {"retry_after": 600.0}}.get(how, {}))
     adapter.send = failing_send
     return asked
 
@@ -509,7 +573,22 @@ async def test_a_notice_that_fails_is_tried_again_and_then_given_up(
     await async_wait_until(lambda: asked and not bot_api.kept(), what="Telegram to be told")
     assert asked == [line] * (2 if times == 1 else 3)
     assert len(bot_api.visible(USER)) == (times == 1)
-    assert (f"update {sent['update_id']} is given up" in caplog.text) == (times == 9)
+    assert (f"message {sent['message']['message_id']} was not told" in caplog.text) == (times == 9)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how, sends, told", [("in doubt", 1, True), ("long flood", 1, False), ("flood", 2, True)])
+async def test_a_notice_waits_out_a_flood_and_is_not_repeated_in_doubt(
+        bot_api, holders, monkeypatch, caplog, how, sends, told):
+    monkeypatch.setattr(offsets_module, "FAILED_AGAIN_S", (0.0, 0.0))
+    monkeypatch.setattr("fabric.connector.core.contract.MAX_FRAME_BYTES", 2000)
+    holder = await holders()
+    asked, began = fail_to_send(holder.adapter, how, 1), asyncio.get_running_loop().time()
+    bot_api.dm(USER, "x" * 3000)
+    await async_wait_until(lambda: asked and not bot_api.kept(), what="Telegram to be told")
+    assert asked == [TOO_LARGE_LINE] * sends
+    assert ("was not told" in caplog.text) == (not told)
+    assert how != "flood" or asyncio.get_running_loop().time() - began >= 0.5
 
 
 @pytest.mark.asyncio

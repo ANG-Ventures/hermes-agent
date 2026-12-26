@@ -22,12 +22,14 @@ import asyncio
 import hashlib
 import logging
 from typing import Any, Callable, Iterable, Mapping, Optional
+from weakref import WeakValueDictionary
 
 from agent.i18n import t
 from fabric.connector.buffer import Buffer
 from fabric.connector.core.contract import CONTRACT_VERSION, FrameTooLarge, encode_frame, event_to_wire
 from fabric.connector.discord.inbound import InboundEvent
 from fabric.connector.ownership import ChatOwnership
+from fabric.connector.telegram import offsets as offsets_module
 from fabric.connector.telegram.offsets import UpdateOffsets
 from gateway.authz_mixin import GatewayAuthorizationMixin
 from gateway.config import GatewayConfig, Platform
@@ -44,6 +46,8 @@ logger = logging.getLogger(__name__)
 ID_MARK = "~"
 #: The waits before a message whose file could not be shared is tried again.
 SHARE_AGAIN_S = (0.5, 2.0)
+#: The longest flood wait an answer is held for. Its update is kept at Telegram meanwhile, and all after it.
+FLOOD_WAIT_MAX_S = 60.0
 NOT_SHARED_LINE = "The file in this message could not be passed on, so the message was not read. Please send it again."
 TOO_LARGE_LINE = "This message is too large to pass on, so it was not read. Send it in smaller parts, or as a file."
 #: For what the adapter's own rules call too old to act on (``pending_command_max_age_seconds`` and its like).
@@ -143,6 +147,7 @@ class TelegramInbound:
         self._adapter, self._share_file, self._ownership = adapter, share_file, ownership
         self.offsets = UpdateOffsets(self._batching)
         self._handed: dict[int, int] = {}  # by id() of a wire event, which the buffer keeps alive
+        self._turns: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()  # by session key
         self._buffer = ownership.buffer = _Buffer(lambda wire: self.offsets.acknowledged(self._handed.pop(id(wire))))
         self._senders = _Senders(adapter)
         adapter.set_authorization_check(self._senders.check)
@@ -257,41 +262,46 @@ class TelegramInbound:
             return
         key = adapter._event_session_key(event)
         handed = self.offsets.hand(_update_ids(event))  # before any wait: from here on Telegram keeps it
+        wire = None
         try:
-            wire = await self._share(event)
-            if isinstance(wire, str):
-                await self._say(event, wire)
-                return self.offsets.acknowledged(handed)
+            async with self._turns.setdefault(key, asyncio.Lock()):  # what came later waits for what is tried again
+                wire = await self._share(event)
+                if isinstance(wire, str):
+                    await self._say(event, wire)
+                    return self.offsets.acknowledged(handed)
+                self._handed[id(wire)] = handed
+                event._gateway_accepted = await self._hand_over(InboundEvent(key, event, wire))
+                if event._gateway_accepted:
+                    adapter._accept_update()
         except asyncio.CancelledError:
-            self.offsets.acknowledged(handed)  # the adapter holds the event, or Telegram gives it again
+            if isinstance(wire, dict) and self._has(wire):
+                adapter._accept_update()
+            else:  # the adapter holds the event, or Telegram gives it again
+                self._handed.pop(id(wire), None)
+                self.offsets.acknowledged(handed)
             raise
-        except Exception:
-            logger.exception("connector: Telegram message %s is neither passed on nor answered", event.message_id)
-            return self._give_back(event, handed)
-        self._handed[id(wire)] = handed
-        adapter._accept_update()
-        try:
-            await self._ownership.take(InboundEvent(key, event, wire))
-        except Exception:  # not raised: the adapter would hold the event as well, and with it every chat's offset
-            buffered = id(wire) not in self._handed or self._buffer.holds(wire)
-            logger.exception("connector: handing over Telegram message %s failed; it is %s", event.message_id,
-                             "kept for its host" if buffered else "read again")
-            if not buffered:
-                return self._give_back(event, self._handed.pop(id(wire)))
-        event._gateway_accepted = True
 
-    def _give_back(self, event: MessageEvent, handed: int) -> None:
-        """No host can have *event*: its updates are read from Telegram again (:meth:`UpdateOffsets.failed`)."""
-        adapter = self._adapter
-        for update_id in _update_ids(event):
-            key = f"{getattr(adapter._bot, 'id', None)}:{update_id}"
-            claim = adapter._inflight_update_ids.get(key)
-            if claim is not None:  # still being handled: ``failed`` is called when that ends
-                claim.accepted, claim.failed = False, True
-            else:  # it waited in a batch, and the adapter noted it as done
-                adapter._seen_update_ids.pop(key, None)
-                self.offsets.failed(update_id)
-        self.offsets.acknowledged(handed)
+    def _has(self, wire: dict[str, Any]) -> bool:
+        """Did the buffer get *wire*, which a host may have acknowledged since?"""
+        return id(wire) not in self._handed or self._buffer.holds(wire)
+
+    async def _hand_over(self, inbound: InboundEvent) -> bool:
+        """Give *inbound* to its chat's owner. It is tried again here and not read from Telegram again: the adapter has
+        noted what it says (a live location's last position), and later messages would overtake it."""
+        message_id = inbound.event.message_id
+        for wait_s in (*offsets_module.FAILED_AGAIN_S, None):
+            try:
+                await self._ownership.take(inbound)
+                return True
+            except Exception:  # not raised: the adapter would hold the event as well, and with it every chat's offset
+                logger.exception("connector: handing over Telegram message %s failed", message_id)
+                if self._has(inbound.wire):
+                    return True
+            if wait_s is not None:
+                await asyncio.sleep(wait_s)
+        logger.error("connector: Telegram message %s is given up", message_id)
+        self.offsets.acknowledged(self._handed.pop(id(inbound.wire)))
+        return False
 
     async def _share(self, event: MessageEvent) -> dict[str, Any] | str:
         """*event*'s wire form, or what to tell its sender when no host can have it."""
@@ -312,11 +322,21 @@ class TelegramInbound:
         return NOT_SHARED_LINE
 
     async def _say(self, event: MessageEvent, line: str) -> None:
-        """Answer *event* in its chat. Raises when Telegram did not take the answer."""
-        said = await self._adapter.send(event.source.chat_id, line, reply_to=event.message_id,
-                                        metadata=_thread_metadata_for_source(event.source, event.message_id))
-        if not said.success:
-            raise RuntimeError(f"the sender of {event.message_id} was not told: {said.error}")
+        """Answer *event* in its chat. Not said again when Telegram may have it already."""
+        for wait_s in (*offsets_module.FAILED_AGAIN_S, None):
+            flood_s = 0.0
+            try:
+                said = await self._adapter.send(event.source.chat_id, line, reply_to=event.message_id,
+                                                metadata=_thread_metadata_for_source(event.source, event.message_id))
+                if said.success or self._adapter._send_retry_is_final(said):
+                    return
+                error, flood_s = said.error, said.retry_after or 0.0
+            except Exception as exc:  # health: allow BLE001 -- logged below, once it is given up
+                error = exc
+            if wait_s is None or flood_s > FLOOD_WAIT_MAX_S:
+                break
+            await asyncio.sleep(max(wait_s, flood_s))
+        logger.error("connector: the sender of Telegram message %s was not told %r: %s", event.message_id, line, error)
 
     # -- buttons ------------------------------------------------------------------------------------------------------
     async def _on_tap(self, update: Any, context: Any) -> None:

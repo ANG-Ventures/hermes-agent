@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 WINDOW = 100
 #: The wait before asking again when Telegram had only updates this process already has.
 ASK_AGAIN_S = 1.0
-#: The waits before the adapter gets an update again that it failed on.
+#: The waits before the adapter gets an update again that it failed on, and between the connector's own tries.
 FAILED_AGAIN_S = (1.0, 10.0)
 
 
@@ -77,6 +77,7 @@ class UpdateOffsets:
         if update.fails == len(FAILED_AGAIN_S):
             logger.error("connector: Telegram update %s is given up: it failed %d times", update_id,
                          update.fails + 1)
+            update.over = True  # an interrupted one has no ``end``
             return
         wait_s, update.failed = FAILED_AGAIN_S[update.fails], True
         update.fails += 1
