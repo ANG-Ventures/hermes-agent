@@ -870,6 +870,23 @@ def test_an_early_batch_delivered_again_does_not_bring_back_its_older_manifest(s
     assert store.manifest(SESSION)["epoch"] == 8
 
 
+def test_of_two_manifests_made_in_one_millisecond_the_later_batch_keeps_its_own(store):
+    """The times say nothing here, the write counter does: the first batch, delivered again, changes nothing."""
+    first, second = dict(MANIFEST, files=[]), dict(MANIFEST, trees=[], files=[])
+    assert first != second
+    old = _first_push(store, "u1")
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    assert new.send(store, whole=True)["result"] == "applied"
+    old.write("late-1")
+    early = old.batch(manifest=first)
+    assert store.push(early)["result"] == "tail"
+    old.write("late-2")
+    assert old.send(store, manifest=second)["result"] == "tail"
+    assert store.push(early)["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == second
+
+
 def test_a_restored_old_host_brings_its_newer_manifest(store):
     """Epoch 7's host pushes late, is put back from a backup and pushes again: its write counter is lower than
     before, and what it carried off is what the manifest it made last says. The batch from before the restore,

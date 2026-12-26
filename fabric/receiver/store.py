@@ -360,9 +360,9 @@ class CentralStore:
     def _tail(self, conn: sqlite3.Connection, batch: Mapping[str, Any], reason: str) -> tuple[str, str]:
         """File *batch* under "tail from <host>, epoch N". The carry manifest of an older epoch is kept as that
         epoch's: it says what the computer that held it carried off. The one stored stays when it came with a
-        batch of the same or a higher ``through_version`` and was made after this one: an early batch delivered again
-        brings an older manifest, but a host put back from a backup counts its versions again from a lower one, and
-        its manifest is newer. The times are the pushing host's."""
+        batch of the same or a higher ``through_version`` and was not made before this one: an early batch
+        delivered again brings an older manifest, but a host put back from a backup counts its versions again from a
+        lower one, and its manifest is newer. The times are the pushing host's."""
         session_id, host, epoch = batch["session_id"], batch["host"], batch["epoch"]
         tail_id = self._tail_id(conn, session_id, host, epoch, reason)
         for entry in batch["rows"]:
@@ -373,7 +373,7 @@ class CentralStore:
         version, at_ms = conn.execute(
             "SELECT version, json_extract(manifest, '$.at_ms') FROM copy_manifests WHERE session_id = ? AND epoch = ?",
             (session_id, epoch)).fetchone() or (0, 0)
-        if through > version or manifest["at_ms"] >= at_ms:
+        if through > version or manifest["at_ms"] > at_ms:
             conn.execute("INSERT OR REPLACE INTO copy_manifests SELECT ?, ?, ?, ?, ? WHERE ? < "
                          "(SELECT epoch FROM copy_sessions WHERE session_id = ?)",
                          (session_id, epoch, host, json.dumps(manifest), max(through, version), epoch, session_id))
