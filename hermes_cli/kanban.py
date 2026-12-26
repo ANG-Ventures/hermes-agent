@@ -444,12 +444,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 
             board = resolved or kb.get_current_board()
             try:
-                section = kbs._board_owner_kanban_section()
-                kbs.large_enrollment(kbs.linear_board_entry(section, board))
-                kbs.recovery_checkpoint(kbs.linear_board_entry(section, board))
-                kbs.withheld_texts(kbs.linear_board_entry(section, board))
-                kbs.checkpoint_as_of(kbs.linear_board_entry(section, board))
-                kbs.reenrol_continues(kbs.linear_board_entry(section, board))
+                kbs.check_switches(kbs.linear_board_entry(kbs._board_owner_kanban_section(), board))
             except ValueError as exc:
                 return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
             # Recovery owns only a sidecar; do not initialize the execution DB or flush pending writes.
@@ -5976,10 +5971,9 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     (transport None when it was never bound). ``dry_run``: the same run with :class:`DryRunTransport` (reads go to
     Linear, mutations are recorded, not sent); the caller passes a scratch copy of the board."""
     import sqlite3
-    from hermes_cli import kanban_backend_setting as kbs, kanban_db_capture as cap
-    from hermes_cli import kanban_linear_in as li, kanban_linear_intake as kli
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
-    from hermes_cli import kanban_linear_say as say, kanban_mirror_sender as kms, linear_client as lc
+    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_say as say, kanban_mirror_sender as kms, linear_client as lc
 
     def _fail(msg: str, rc: int = 1):
         return _err(msg, rc), None

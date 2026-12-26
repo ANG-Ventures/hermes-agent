@@ -236,6 +236,12 @@ def compact_enrollment(entry: Any) -> bool:
     return large_enrollment(entry) and entry[ENROLLMENT_PROFILE_KEY] == COMPACT_ENROLLMENT
 
 
+def check_switches(entry: Any) -> None:
+    """ValueError for a malformed switch of a board's entry, before ``linear-sync`` opens the board."""
+    for check in (large_enrollment, recovery_checkpoint, withheld_texts, checkpoint_as_of, reenrol_continues):
+        check(entry)
+
+
 def linear_board_entry(section: dict, board: str) -> Any:
     linear = section.get("linear")
     boards = linear.get("boards") if isinstance(linear, dict) else None

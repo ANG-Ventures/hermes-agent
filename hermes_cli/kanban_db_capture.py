@@ -191,6 +191,27 @@ def seed_linear_exclusions(conn: sqlite3.Connection, *, keep_sent: bool = False)
     refresh_linear_exclusions(conn)
 
 
+def linear_left_behind(conn: sqlite3.Connection) -> dict[str, str]:
+    """t_3d8f660f: ``{card: its status, or "deleted"}`` of the cards an earlier enrollment put in Linear that are out of
+    this one's scope: their issues stay as they are."""
+    return {card: status or "deleted" for card, status in conn.execute(
+        "SELECT s.key, t.status FROM kanban_linear_out_sent s LEFT JOIN tasks t ON t.id = s.key WHERE s.kind = 'card' "
+        f"AND (t.id IS NULL OR s.key IN ({LINEAR_EXCLUDED_SELECT})) ORDER BY s.key")}
+
+
+def linear_requeue_removed_links(conn: sqlite3.Connection, stamps: dict[str, str]) -> None:
+    """t_3d8f660f: a fresh enrollment's snapshot has the links there are. One that Linear holds (``stamps``:
+    ``{key: "active:<kind>"}``) and that was removed since goes out as a removal of its kind."""
+    for key, stamp in stamps.items():
+        mode, _, kind = stamp.partition(":")
+        parent, _, child = key.partition(">")
+        if mode == "active" and kind in kb.VALID_LINK_KINDS:
+            conn.execute(
+                "INSERT OR IGNORE INTO kanban_capture_dirty (kind, key, generation, removed_kind) SELECT 'link', ?, revision, "
+                "? FROM kanban_capture_meta WHERE EXISTS (SELECT 1 FROM tasks WHERE id = ?) AND NOT EXISTS (SELECT 1 FROM "
+                "task_links WHERE parent_id = ? AND child_id = ?)", (key, kind, child, parent, child))
+
+
 def linear_disposition(conn: sqlite3.Connection) -> tuple[int, dict[str, int], dict[str, int], dict[str, int]]:
     """Included count, excluded by status, cross-scope links and excluded-only links (both by kind)."""
     cohort = _COHORT if has_linear_exclusion_table(conn) else "WITH cohort(id) AS (SELECT id FROM tasks)"

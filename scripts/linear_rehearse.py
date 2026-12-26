@@ -406,7 +406,8 @@ def provider_records(fake, settings: dict) -> dict:
             for key, link in meta["links"].items():
                 if not link.get("deleted"):
                     records[("link", key)] = (link.get("state") or {}).get("kind")
-            records |= {("unnamed comment on", tid): "" for c in fake._comments_of(issue["id"]) if c["id"] not in named}
+            if any(c["id"] not in named for c in fake._comments_of(issue["id"])):
+                records[("unnamed comment on", tid)] = ""
     return records
 
 
@@ -599,8 +600,8 @@ def rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: P
 
 
 def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: Path, writers) -> dict:
-    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_linear_checkpoint as cp
-    from hermes_cli import kanban_linear_out as lo
+    from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_db_connect as kbc
+    from hermes_cli import kanban_linear_checkpoint as cp, kanban_linear_out as lo
     first = len(fake.http)
     report: dict = {"board": board, "syncs": [], "error": ""}
     pending: dict = {}
@@ -635,7 +636,7 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
         report["past_cap"] = {tid: len(keys) for tid, keys in sorted(lo.comments_past_cap(conn).items())}
         included, excluded, withheld, _ = lo.disposition(conn)
         conflicts = conn.execute("SELECT count(*) FROM kanban_linear_out_conflict").fetchone()[0]
-        report["left_behind"] = sorted(lo.left_behind(conn))
+        report["left_behind"] = sorted(cap.linear_left_behind(conn))
         gate = lo.linear_gate(conn)
         refusals = Counter(gate.claim_refusal(conn, key) or "" for (kind, key), value in local.items()
                            if kind == "card" and value[2] not in ("done", "archived", "cancelled"))
@@ -807,10 +808,16 @@ def main(argv: list | None = None) -> int:
     except (Refused, OSError) as exc:
         print(f"linear_rehearse: refused: {exc}", file=sys.stderr)
         return 2
-    fake, probe, build = MeteredLinear(), Probe(), lt.build
-    fake.org = next(iter(boards.values()))["workspace_id"]
-    lc.http_post, lc._OPENER = fake.post, None
-    lt.build = lambda e, **_kw: build(e, post=fake.post, token_source=lambda: "rehearsal")
+    probe, build = Probe(), lt.build
+
+    def new_fake() -> MeteredLinear:
+        fake = MeteredLinear()
+        fake.org = next(iter(boards.values()))["workspace_id"]
+        lc.http_post, lc._OPENER = fake.post, None
+        lt.build = lambda e, **_kw: build(e, post=fake.post, token_source=lambda: "rehearsal")
+        return fake
+
+    fake = new_fake()
     probe.install()
     probe.reset()
     reports, left, failed = [], {}, {}
@@ -818,9 +825,7 @@ def main(argv: list | None = None) -> int:
         if args.enrolled_before:
             step("default", "an earlier enrolment, rolled back")
             earlier.enrol_and_roll_back("default", fake, verb)
-            fake = MeteredLinear()   # and forgotten: what follows has only the copy to go by
-            fake.org = next(iter(boards.values()))["workspace_id"]
-            lc.http_post = fake.post
+            fake = new_fake()   # and forgotten: what follows has only the copy to go by
         for board in boards:   # all of them first: these requests are not counted
             with kbc.connect_closing(board=board, readonly=True) as conn:
                 before = lo._unenrolled_boards(conn)

@@ -996,9 +996,9 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
 
 
 def _left_behind(conn):
-    from hermes_cli import kanban_linear_out as lo
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo
 
-    left = list(lo.left_behind(conn))
+    left = list(cap.linear_left_behind(conn))
     return "a mapped card is missing or excluded" + (f": {lo.first_ids(left)}" if left else "")
 
 

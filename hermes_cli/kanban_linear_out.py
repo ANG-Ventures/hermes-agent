@@ -233,21 +233,13 @@ def disposition_text(conn) -> str:
     return line
 
 
-def left_behind(conn: sqlite3.Connection) -> dict[str, str]:
-    """t_3d8f660f: ``{card: its status, or "deleted"}`` of the cards an earlier enrollment put in Linear that are out of
-    this one's scope: their issues stay as they are."""
-    return {card: status or "deleted" for card, status in conn.execute(
-        "SELECT s.key, t.status FROM kanban_linear_out_sent s LEFT JOIN tasks t ON t.id = s.key WHERE s.kind = 'card' "
-        f"AND (t.id IS NULL OR s.key IN ({_EXCLUDED})) ORDER BY s.key")}
-
-
 def first_ids(cards: list[str]) -> str:
     return ", ".join(cards[:20]) + (f" and {len(cards) - 20} more" if len(cards) > 20 else "")
 
 
 def left_behind_text(conn: sqlite3.Connection) -> str:
     """The line ``linear-sync`` adds for :func:`left_behind`; '' when every issue follows its card."""
-    left = left_behind(conn)
+    left = cap.linear_left_behind(conn)
     return (f"\nissues: {len(left)} in Linear no longer follow their card, which is out of scope here: "
             + ", ".join(f"{card} ({status})" for card, status in left.items())) if left else ""
 
@@ -287,7 +279,7 @@ def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: boo
         if keep_sent:   # what the switch adds, to say it in the refusal
             cap.seed_linear_exclusions(conn)
             without, _ = cap.linear_enrollment_size(conn)
-            kept = [card for card, status in left_behind(conn).items() if status != "deleted"]
+            kept = [card for card, status in cap.linear_left_behind(conn).items() if status != "deleted"]
     finally:
         conn.execute("ROLLBACK")
     if (compact or split) and not large:
@@ -514,7 +506,7 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
             if current is None:   # P2: a fresh enrollment takes the active cards and their required parents only
                 cap.seed_linear_exclusions(conn, keep_sent=continues)
                 if continues and kept:
-                    _requeue_removed_links(conn)
+                    cap.linear_requeue_removed_links(conn, newest_link_stamps(conn))
             if current is None and conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
                                                 "AND name = 'linear_in_comments'").fetchone():
                 # a re-enrol's snapshot: a comment imported from Linear came from there; never send it back
@@ -537,19 +529,6 @@ def newest_link_stamps(conn: sqlite3.Connection) -> dict[str, str]:
             for key, stamp in conn.execute(f'SELECT key, kind FROM "{stamps}"'):
                 newest[key] = max(newest.get(key, (at, stamp)), (at, stamp))
     return {key: stamp for key, (_, stamp) in newest.items()}
-
-
-def _requeue_removed_links(conn: sqlite3.Connection) -> None:
-    """t_3d8f660f: a fresh enrollment's snapshot has the links there are. One that Linear holds and that was removed
-    since goes out as a removal of its kind."""
-    for key, stamp in newest_link_stamps(conn).items():
-        mode, _, kind = stamp.partition(":")
-        parent, _, child = key.partition(">")
-        if mode == "active" and kind in kb.VALID_LINK_KINDS:
-            conn.execute(
-                "INSERT OR IGNORE INTO kanban_capture_dirty (kind, key, generation, removed_kind) SELECT 'link', ?, revision, "
-                "? FROM kanban_capture_meta WHERE EXISTS (SELECT 1 FROM tasks WHERE id = ?) AND NOT EXISTS (SELECT 1 FROM "
-                "task_links WHERE parent_id = ? AND child_id = ?)", (key, kind, child, parent, child))
 
 
 _CARD_KEYS = (
