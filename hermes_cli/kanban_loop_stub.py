@@ -7,7 +7,8 @@ ONE ssh connection, then blocks on that pipe and answers the loop's requests (on
 this host, and the board is opened only here. No timer thread: the loop's ``tick`` carries the heartbeat.
 
 This process lives as long as the run, so a deploy can replace the tree under it. Its imports are pinned to the commit
-it started from (``hermes_cli.pinned_imports``), which is also the commit the loop runs.
+it started from (``hermes_cli.pinned_imports``), which is also the commit the loop runs. Third-party imports stay in the
+venv it started in (:func:`stub_argv`).
 
 Every import beyond the standard library is inside a function: the dispatcher imports this module only for an opted-in
 card, and then only for :func:`opted_in` and :func:`stub_argv`.
@@ -80,8 +81,11 @@ def opted_in(conn, task_id: str) -> bool:
 
 
 def stub_argv(loop_argv: list[str]) -> list[str]:
-    """argv of this stub for a loop that would have been ``hermes <loop_argv>``."""
-    return [sys.executable, "-P", "-m", "hermes_cli.kanban_loop_stub", *loop_argv]
+    """argv of this stub for a loop that would have been ``hermes <loop_argv>``. The interpreter is named by its venv's
+    real directory: Python derives ``sys.path`` from this name, and the ``venv`` link can point at another release
+    while the stub runs. Only the directory: ``bin/python`` itself links out of the venv."""
+    python = Path(sys.executable)
+    return [str(python.parent.resolve() / python.name), "-P", "-m", "hermes_cli.kanban_loop_stub", *loop_argv]
 
 
 # -- what is sent -------------------------------------------------------------------------------------------------

@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import textwrap
 from pathlib import Path
 
@@ -277,9 +278,20 @@ def _git(tree, *args):
 
 
 @pytest.fixture
-def studio(card, tmp_path):
-    """A stub on a checkout of its own, its loop, and an ``ssh`` that reaches this machine. ``run(script, deploy)``
-    calls ``deploy(tree)`` once the loop is connected and then lets ``script`` make its board calls."""
+def studio(card, tmp_path, monkeypatch):
+    """A stub on a checkout and a linked venv of its own, its loop, and an ``ssh`` that reaches this machine.
+    ``run(script, deploy)`` calls ``deploy(tree)`` once the loop is connected and then lets ``script`` make its calls."""
+    site = Path(sysconfig.get_path("purelib"))
+    venv = tmp_path / "venv.rel-a"
+    (venv / "bin").mkdir(parents=True)
+    base = Path(sys._base_executable)
+    (venv / "bin" / "python").symlink_to(base)
+    (venv / "pyvenv.cfg").write_text(f"home = {base.parent}\ninclude-system-site-packages = false\n", encoding="utf-8")
+    lib = venv / "lib" / site.parent.name
+    lib.mkdir(parents=True)
+    (lib / "site-packages").symlink_to(site)
+    (tmp_path / "venv").symlink_to(venv)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "venv" / "bin" / "python"))
     tree, bin_dir = tmp_path / "studio", tmp_path / "bin"
     names = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z", "-co", "--exclude-standard", "--", "*.py", "*.yaml",
                             "*.json", "*.toml", *(f":!{d}/" for d in _NOT_PRODUCT)],
@@ -314,7 +326,8 @@ def studio(card, tmp_path):
         env.pop("HERMES_KANBAN_OWNER_PID")
         log = tmp_path / "stub.log"
         with open(log, "wb") as sink:
-            proc = subprocess.Popen([sys.executable, "-P", "-c", _DEPLOYED_STUB], env=env, stdout=sink, stderr=sink)
+            python = stub_mod.stub_argv([])[:2]
+            proc = subprocess.Popen([*python, "-c", _DEPLOYED_STUB], env=env, stdout=sink, stderr=sink)
         try:
             wait_until(lambda: ready.exists() or proc.poll() is not None, timeout=120)
             assert ready.exists(), log.read_text(encoding="utf-8")[-3000:]
@@ -346,7 +359,14 @@ def _gone(tree):
     _git(tree, "commit", "-qm", "Y")
 
 
-@pytest.mark.parametrize("deploy", [_renamed, _gone])
+def _venv_switched(tree):
+    """The switch of 2026-12-25 23:44: the ``venv`` link names another release, without this one's site-packages."""
+    link = tree.parent / "venv"
+    link.unlink()
+    link.symlink_to(tree.parent / "venv.rel-b")
+
+
+@pytest.mark.parametrize("deploy", [_renamed, _gone, _venv_switched])
 def test_every_board_call_works_after_the_studios_tree_was_redeployed(card, studio, tmp_path, deploy):
     report = tmp_path / "report.bin"
     report.write_bytes(bytes(range(256)) * 9)
