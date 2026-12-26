@@ -20,6 +20,7 @@ from typing import Any, Optional
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_out as lo
 from hermes_cli import linear_client as lc
+from hermes_cli.kanban_linear_unarchive import ISSUE_ID_OPS
 
 MOVED = "newer_write"                     # the card changed on the board while a person's edit was being taken
 DURING_SEND = "person_edit_during_send"   # the next flush merges it
@@ -305,7 +306,7 @@ class PersonEdits:
         if op == "CommentUpdate":
             variables = {"issueId": self._comment_on.get(variables["id"])}
         lc.check_team_pin(op, self._wire_variables(variables, sizing=True) if self.split_index else variables,
-                          self.team_id, self.owned, ("IssueUpdate",))   # it walks every value: not a whole index
+                          self.team_id, self.owned, ISSUE_ID_OPS)   # it walks every value: not a whole index
 
     def say(self: Any, remote_id: str, cid: str, body: str) -> bool:
         """One comment on an issue, under ``cid``. False: the issue is not there."""

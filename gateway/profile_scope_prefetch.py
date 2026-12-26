@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -38,6 +39,8 @@ _LAST_PREPARED: dict[str, tuple] = {}
 _LAST_EPOCH: dict[str, int] = {}
 _REFRESHING: dict[str, asyncio.Task] = {}
 _LAST_LOCK = threading.Lock()
+# How long a preparation that keeps losing to settings writes tries again before the turn fails.
+_PREPARE_RETRY_S = 10.0
 
 
 def _clear_last_prepared(profile_home: Any) -> None:
@@ -57,10 +60,13 @@ class _ScopeInvalidatedError(RuntimeError):
 
 async def prepare_profile_scope(profile_home: Path, *, fresh: bool = False) -> tuple:
     """``(secrets, terminal policy, scope generation)`` for *profile_home*, read in a worker thread
-    (#144883) unless the enclosing body already prepared it (and *fresh* is False)."""
+    (#144883) unless the enclosing body already prepared it (and *fresh* is False). A ``.env`` or config
+    write during the read makes it stale, so it is read again: any profile's write counts, and the first
+    messages of several chats each save an onboarding note, so a turn can lose a few times in a row."""
     from gateway.run import _load_profile_secret_scope, _profile_runtime_scope
     from gateway.run_profile_scope import prepare_profile_runtime_scope
-    for _attempt in range(2):
+    deadline = time.monotonic() + _PREPARE_RETRY_S
+    while True:
         generation = scope_generation()
         prepared = None if fresh else prepared_for(profile_home)
         if prepared is not None:
@@ -76,7 +82,8 @@ async def prepare_profile_scope(profile_home: Path, *, fresh: bool = False) -> t
             if scope_generation() == generation:
                 _LAST_PREPARED[key] = prepared
                 return (*prepared, generation)
-    raise _ScopeInvalidatedError(f"profile scope generation for {profile_home} changed during preparation")
+        if time.monotonic() >= deadline:
+            raise _ScopeInvalidatedError(f"profile scope generation for {profile_home} changed during preparation")
 
 
 def _last_prepared(profile_home: Path) -> Optional[tuple]:
