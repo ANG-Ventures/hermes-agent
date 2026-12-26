@@ -12,7 +12,7 @@ import pytest
 
 from agent import redact
 from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_linear_mask as km
-from hermes_cli import kanban_linear_out as lo, kanban_linear_secret_release as sr
+from hermes_cli import kanban_linear_out as lo, kanban_linear_secret_release as sr, kanban_linear_transport as lt
 from tests.hermes_cli import test_kanban_linear_checkpoint_withheld_texts as withheld_tests
 from tests.hermes_cli import test_kanban_linear_secret_release as release_tests
 from tests.hermes_cli.linear_fake import RecoveryLinear, RewritingLinear
@@ -182,11 +182,12 @@ def test_a_change_of_the_hidden_part_alone_confirms_with_nothing_new_in_linear(f
 
 
 def test_size_caps_apply_after_masking(fake):
-    card = _card("T" * 150 + f" DB_PASSWORD={VALUE} " + "x" * 100, "plain")
-    late = _card("T" * 190 + f" API_TOKEN={OTHER}", "plain")
+    cap = lt.REAL_TEXT_MAX_TITLE
+    card = _card("T" * (cap - 100) + f" DB_PASSWORD={VALUE} " + "x" * 100, "plain")
+    late = _card("T" * (cap - 30) + f" API_TOKEN={OTHER}", "plain")
     _sync(code=3)
     _no_secret(fake)
-    assert _meta(fake, card)["card"]["title"] == "T" * 150 + f" {_mark()}"
+    assert _meta(fake, card)["card"]["title"] == "T" * (cap - 100) + f" {_mark()}"
     assert [t[:3] for t in _witness()["withheld_texts"]["texts"]] == [[late, "title", "egress:field_unapproved"]]
 
 
