@@ -32,9 +32,9 @@ The following is the complete skill definition that Hermes loads when this skill
 # Pre-Commit Code Verification
 
 Automated verification pipeline before code lands. Static scans, baseline-aware
-quality gates, an independent reviewer subagent, and an auto-fix loop.
+quality gates, an optional reviewer subagent, and an auto-fix loop.
 
-**Core principle:** No agent should verify its own work. Fresh context finds what you miss.
+**Core principle:** Verify by running the code, not by re-reading it.
 
 ## When to Use
 
@@ -140,7 +140,10 @@ Quick scan before dispatching the reviewer:
 - [ ] No commented-out code
 - [ ] New code has tests (if test suite exists)
 
-## Step 5 — Independent reviewer subagent
+## Step 5 — Independent reviewer subagent (optional, never a gate)
+
+Use it only for a named question your own check left open. Otherwise apply the Step 4 checklist to the
+diff yourself and go to Step 8.
 
 **Interactive sessions only.** In a one-shot run (`hermes chat -q`, `--oneshot`, a
 benchmark harness) there is no one to hand the verdict to and a fresh subagent re-pays
@@ -256,7 +259,7 @@ If verification passed:
 git add -A && git commit -m "[verified] <description>"
 ```
 
-The `[verified]` prefix indicates an independent reviewer approved this change.
+The `[verified]` prefix indicates the checks above passed.
 
 ## Reference: Common Patterns to Flag
 

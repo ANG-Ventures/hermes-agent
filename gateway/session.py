@@ -2469,14 +2469,18 @@ class SessionStore(
                     and self._sessions_json_writer_stop
                 ):
                     return
-                pending = self._sessions_json_pending
-                assert pending is not None  # loop invariant from the wait above
-                seq, _generation, data, retired = pending
-                self._sessions_json_pending = None
+            seq = 0
             try:
-                self._save_sessions_json(
-                    data, **({"retired_keys": tuple(retired)} if retired else {})
-                )
+                with self._state.mirror_write_lock:
+                    with self._sessions_json_cv:
+                        pending = self._sessions_json_pending
+                        if pending is None:
+                            continue  # a newer inline write took its place
+                        seq, _generation, data, retired = pending
+                        self._sessions_json_pending = None
+                    self._save_sessions_json(
+                        data, **({"retired_keys": tuple(retired)} if retired else {})
+                    )
             except SessionKeyConflict as exc:
                 self._reject_session_key_conflict(exc)
             except Exception as exc:
@@ -2805,29 +2809,6 @@ class SessionStore(
                 "has_platform_message_id_answerable lookup failed", exc_info=True
             )
             return (False, False)
-
-    def _dispatch_sessions_json_save(  # noqa: atomic-write-on-loop loop-conditional guard: defers to the writer thread whenever a loop is running
-        self,
-        data: dict[str, Any],
-        generation: int,
-        *,
-        retired_keys=(),
-        must_be_synchronous: bool = False,
-    ) -> None:
-        """Write the legacy mirror, off the loop thread when there is one.
-
-        ``must_be_synchronous`` is set when state.db did NOT commit, i.e. the
-        mirror is the PRIMARY copy for this write and its failure must
-        propagate to the caller.  In that case the write stays inline even on
-        a loop thread: correctness outranks latency, and it is the rare path.
-        Never called with ``_lock`` held.
-        """
-        if must_be_synchronous or not self._loop_is_running():
-            self._save_sessions_json(
-                data, **({"retired_keys": retired_keys} if retired_keys else {})
-            )
-            return
-        self._queue_sessions_json_save(data, generation, retired_keys=retired_keys)
 
     @staticmethod
     def _is_never_persisted_stub(

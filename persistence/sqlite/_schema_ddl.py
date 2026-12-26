@@ -124,7 +124,9 @@ def _first_segments_not_marked_with_their_parent(cursor: sqlite3.Cursor) -> list
 # v33: data-only — re-tag delegate subagent rows that lost ``_delegate_from`` (see _run_data_migrations).
 # v34: data-only — adopt markerless subagent rows a user asked to hand off (same place).
 # v35: data-only — re-bind a continued subagent's ``_delegate_from`` to the row's own parent (same place).
-SCHEMA_VERSION = 35
+# v36: nothing to run — ``messages.origin`` (who wrote a user row; NULL = stored before the field) arrives with the
+# declarative column reconciliation.
+SCHEMA_VERSION = 36
 
 # FTS storage-layout version, tracked INDEPENDENTLY of SCHEMA_VERSION in the
 # state_meta key ``fts_storage_version``. The main schema version advances
@@ -322,7 +324,8 @@ CREATE TABLE IF NOT EXISTS messages (
     message_uid TEXT,
     absorbed_message_uids TEXT,
     tool_call_uids TEXT,
-    tool_call_uid TEXT
+    tool_call_uid TEXT,
+    origin TEXT
 );
 
 CREATE TABLE IF NOT EXISTS tool_attempts (

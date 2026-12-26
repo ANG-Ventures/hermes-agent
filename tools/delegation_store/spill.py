@@ -26,6 +26,12 @@ T = TypeVar("T")
 TERMINAL_BUDGET_SECONDS = 300.0
 #: How long a dispatch (and a unit reading its record) keeps retrying the lock before it is refused.
 DISPATCH_BUDGET_SECONDS = 60.0
+#: How long a unit runner leaves its finished result to the gateway's 5 s drain before it writes the registry
+#: itself. Runners may be at nice 19 with a QoS clamp: rewriting the file there held the lock 18 s at the median
+#: and 68 s at worst (2026-12-25), against 1.2 s for the same work in the gateway (t_c72cb596).
+HANDOFF_SECONDS = 30.0
+#: The drain's loop touches the registry's ``.sweep`` marker every 60 s: older than this, no gateway drains.
+DRAIN_ALIVE_SECONDS = 150.0
 #: How long a result the registry refused stays on disk, counted from the refusal.
 UNCLAIMED_KEEP_SECONDS = 14 * 24 * 60 * 60.0
 #: How long the ``.tmp`` of a spill write that was killed half way stays; a live write takes far less.
@@ -132,20 +138,40 @@ def _keep(spill: Path, content: dict[str, Any]) -> bool:
     return True
 
 
+def _taken_by_drain(spill: Path, registry: Path) -> bool:
+    """Wait up to ``HANDOFF_SECONDS`` for a live gateway's drain to deliver ``spill`` (or set it aside)."""
+    try:
+        if time.time() - registry.with_suffix(".sweep").stat().st_mtime > DRAIN_ALIVE_SECONDS:
+            return False
+    except OSError:
+        return False
+    deadline = time.monotonic() + HANDOFF_SECONDS
+    while spill.exists():
+        if time.monotonic() >= deadline:
+            logger.warning("async_delegation_handoff_not_taken waited_s=%.0f path=%s", HANDOFF_SECONDS, spill)
+            return False
+        time.sleep(0.1)
+    return True
+
+
 def write_or_spill(write: Callable[[float], T], spill: Path, content: dict[str, Any], *,
-                   lock_timeout: float, budget: float, prepare: Callable[[], Any]) -> T:
+                   lock_timeout: float, budget: float, prepare: Callable[[], Any],
+                   hand_to_drain_of: Path | None = None) -> T | None:
     """``write(timeout)``, retried on a lock timeout until ``budget`` seconds are spent.
 
     ``content`` (the redacted result) is in ``spill`` before anything here waits (``prepare`` may, too) and until
     the write lands; a refused write (None) leaves it there for the drain. Raises ``ResultSpilled`` when the lock
     never came free, or at once when the registry itself cannot be read or written. ``budget`` 0: one attempt,
-    no spill, for a caller that comes back."""
+    no spill, for a caller that comes back. ``hand_to_drain_of`` (the registry): a live gateway's drain gets the
+    file first; None once it took it, and this process never touches the lock."""
     attempt_id, deadline = content["attempt_id"], time.monotonic() + budget
     timeout, kept = lock_timeout, False
     try:
         if budget > 0:
             _writers.add(attempt_id)
             kept = _keep(spill, content)
+            if kept and hand_to_drain_of is not None and _taken_by_drain(spill, hand_to_drain_of):
+                return None
             prepare()
         while True:
             try:

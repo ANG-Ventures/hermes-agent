@@ -4,8 +4,9 @@
 from __future__ import annotations
 import json
 from typing import Any, Mapping, MutableMapping, Optional
+from session_rules.origin import checked_origin, known_origin
 from session_rules.turns import (
-    ABSORBED_MESSAGE_UIDS, MESSAGE_UID, TOOL_CALL_UIDS, coalesce_tool_call_id, uid_list, valid_uid_map_value,
+    ABSORBED_MESSAGE_UIDS, MESSAGE_UID, ORIGIN, TOOL_CALL_UIDS, coalesce_tool_call_id, uid_list, valid_uid_map_value,
 )
 from persistence.sqlite._state.common import _json_or
 from persistence.sqlite.conversation._store.rules import TOOL_CALL_UID
@@ -54,6 +55,19 @@ def _tool_call_uid_or_none(msg: Mapping[str, Any]) -> Optional[str]:
     return uid if isinstance(uid, str) and uid else None
 
 
+def _origin_or_none(msg: Mapping[str, Any]) -> Optional[str]:
+    """The dict's origin for a write; an unknown one is a ``ValueError``."""
+    return checked_origin(msg.get(ORIGIN))
+
+
+def _drop_unserved_columns(msg: MutableMapping[str, Any]) -> None:
+    """From a ``dict(row)``: the display index, and an ``origin`` that is NULL or unknown to this release."""
+    msg.pop("display_identity", None)
+    msg.pop("display_order", None)
+    if known_origin(msg.get(ORIGIN)) is None:
+        msg.pop(ORIGIN, None)
+
+
 def _live_extends(live_uid: Any, stored_uid: Any) -> bool:
     """A live per-occurrence list that starts with every stored occurrence: a fold's union not yet written."""
     stored = stored_uid if isinstance(stored_uid, list) else [stored_uid]
@@ -73,11 +87,13 @@ def _fill_missing_tool_call_uids(row: Any, msg: MutableMapping[str, Any]) -> Non
 
 
 def _restore_row_identity(row: Any, msg: MutableMapping[str, Any]) -> None:
-    """A stored row's uid and tool-call uids onto its live dict (the stored value wins). A live per-occurrence
+    """A stored row's uid, origin and tool-call uids onto its live dict (the stored value wins). A live per-occurrence
     list that already holds the stored uid is kept: it is a fold's union the row has not been rewritten
     with yet, and replacing it with the stored single uid would strip the later occurrence."""
     if row[MESSAGE_UID]:
         msg[MESSAGE_UID] = row[MESSAGE_UID]
+    if origin := known_origin(row[ORIGIN]):
+        msg[ORIGIN] = origin
     if row["tool_call_uids"] and (stored := _uid_map(row["tool_call_uids"])):
         live = msg.get(TOOL_CALL_UIDS)
         live = live if isinstance(live, dict) else {}

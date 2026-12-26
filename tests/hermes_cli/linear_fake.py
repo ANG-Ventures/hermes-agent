@@ -14,12 +14,52 @@ from datetime import datetime, timedelta
 TEAM, OTHER_TEAM, ORG, ME, PERSON = "team-kan", "team-elsewhere", "org-synthetic", "user-app", "user-person"
 NS = "sandbox-linear-w1"
 STATES = ("Backlog", "Triage", "Todo", "Scheduled", "Ready", "Running", "Blocked", "Review", "Done", "Archived")
+# t_721ce4c3: the two limits Linear puts on one issue's comments, with its own words, as read live on 2026-12-25. Both
+# answers were HTTP 200, named only the first refused alias and carried ``data: null``.
+ISSUE_COMMENTS = 2000
+COMMENT_RATE = (200, 60.0)   # creates per issue, seconds
+TOO_MANY = "An issue can have a maximum of 2000 comments. This quota is enforced to keep the workspace fast."
+TOO_FAST = {"message": "ratelimit exceeded", "extensions": {
+    "type": "ratelimited", "code": "RATELIMITED", "statusCode": 429, "userError": True,
+    "userPresentableMessage": "Too many comments are being created on this issue. Please wait a moment and try again.",
+    "meta": {"rateLimitResult": {"allowed": False, "requested": 1, "remaining": 0, "duration": 60000, "limit": 200}}}}
+
+
+class Clock:
+    """Time that only passes when somebody sleeps: the fake's comment budget and the transport's waits."""
+
+    now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+    @classmethod
+    def install(cls, monkeypatch) -> "Clock":
+        from hermes_cli import kanban_linear_transport as lt
+        clock = cls()
+        monkeypatch.setattr(FakeLinear, "clock", clock)
+        monkeypatch.setitem(lt.LinearTransport.__init__.__kwdefaults__, "sleep", clock.sleep)
+        return clock
+
+    def sync(self, cli) -> tuple:
+        """``linear-sync`` once a minute until no card's comments wait for the next run: ``(last step, runs)``."""
+        for runs in range(1, 40):
+            step = cli("linear-sync")
+            self.sleep(60)
+            if "issue_comments_paced" not in step["stdout"]:
+                return step, runs
+        raise AssertionError(f"still pacing after {runs} runs: {step}")
 
 
 class FakeLinear:
     """Linear's GraphQL as a recorded fake: every request is kept as ``(operationName, variables)``; each reply is a
     literal in Linear's shape. ``lose``: ops whose reply is dropped AFTER the write applied. ``hide``: issue id -> how
     many ``Issue`` reads still answer not found. ``stale``: issue id -> how many reads still return the old row."""
+
+    clock = staticmethod(time.monotonic)   # of the class: a file-backed fake stores its instance as JSON
 
     def __init__(self) -> None:
         self.issues: dict = {}
@@ -37,6 +77,34 @@ class FakeLinear:
         self.org = ORG
         self.comment_page = 100
         self.issue_queries = []
+        self.issue_comments, self.comment_rate = ISSUE_COMMENTS, COMMENT_RATE   # None: that limit is not modelled
+        # What a refusal by one of the two does to its batch. True, as read live: nothing of it lands and only the first
+        # refused alias is named. False: an error on that alias alone, the others apply.
+        self.limit_fails_batch = True
+        self.refused_comments = {"cap": 0, "rate": 0}
+        self._comment_budget: dict = {}   # issue id -> [creates left, read at]
+
+    def _comment_limit(self, iid: str):
+        """The refusal of one more comment on ``iid``, None when it may land. The rate is a budget that refills evenly:
+        live, three tries of one batch 5 s apart were refused at the 31st, 21st and 21st create, so a create that was
+        undone with its batch stays spent."""
+        if self.issue_comments is not None and len(self._comments_of(iid)) >= self.issue_comments:
+            self.refused_comments["cap"] += 1
+            return TOO_MANY
+        if self.comment_rate is not None:
+            most, seconds = self.comment_rate
+            now = self.clock()
+            left, at = self._comment_budget.get(iid, (most, now))
+            left = min(most, left + (now - at) * most / seconds)
+            self._comment_budget[iid] = [left - 1 if left >= 1 else left, now]
+            if left < 1:
+                self.refused_comments["rate"] += 1
+                return TOO_FAST
+        return None
+
+    @staticmethod
+    def _error(err, path: str) -> dict:
+        return {**(err if isinstance(err, dict) else {"message": err}), "path": [path]}
 
     def _now(self) -> str:
         self._tick += 1
@@ -67,14 +135,18 @@ class FakeLinear:
         if op in self.lose:
             self.lose.discard(op)
             raise TimeoutError("synthetic lost reply")
-        return 200, {}, json.dumps({"data": data, **({"errors": [{"message": errors}]} if errors else {})}).encode()
+        errors = {"message": errors} if isinstance(errors, str) else errors
+        return 200, {}, json.dumps({"data": data, **({"errors": [errors]} if errors else {})}).encode()
 
     def _write_batch(self, query: str, v: dict):
         """B1: one aliased mutation request. Each alias runs as its own op (recorded in ``requests`` under that op's
         name) in document order; an error names its alias in ``path``. ``abort_after_error``: the rest is not run and
         ``data`` is null (a non-null mutation field failing, as a GraphQL server executes mutations serially)."""
-        data, errors, lost = {}, [], False
-        before = json.loads(json.dumps([self.issues, self.comments])) if self.atomic else None
+        data, errors, lost, undo = {}, [], False, self.atomic
+        inputs = [x for x in v.values() if isinstance(x, dict)]
+        touched = {x.get("issueId") or x.get("id") for x in inputs} | {x for x in v.values() if isinstance(x, str)}
+        before = {i: copy.deepcopy(self.issues.get(i)) for i in touched}
+        created = [x["id"] for x in inputs if "issueId" in x and "id" in x and x["id"] not in self.comments]
         for alias, field, args in re.findall(r"(m\d+): (\w+)\(([^)]*)\)", query):
             sub = field[0].upper() + field[1:]
             sv = {k: v[ref] for k, ref in re.findall(r"(\w+): \$(\w+)", args)}
@@ -91,17 +163,27 @@ class FakeLinear:
             self.lose.discard(sub)
             data[alias] = got
             if err:
-                errors.append({"message": err, "path": [alias]})
-                if self.abort_after_error:
+                errors.append(self._error(err, alias))
+                limit = self.limit_fails_batch and (err is TOO_MANY or err is TOO_FAST)
+                undo = undo or limit
+                if self.abort_after_error or limit:
                     data = None
                     break
-        if errors and before is not None:
-            self.issues, self.comments = before
+        if errors and undo:
+            for iid, issue in before.items():
+                self.issues.pop(iid, None)
+                if issue is not None:
+                    self.issues[iid] = issue
+            for cid in created:
+                self._undo_comment(self.comments.pop(cid, None))
             data = None
         if lost or "WriteBatch" in self.lose:
             self.lose.discard("WriteBatch")
             raise TimeoutError("synthetic lost reply")
         return 200, {}, json.dumps({"data": data, **({"errors": errors} if errors else {})}).encode()
+
+    def _undo_comment(self, comment) -> None:
+        """A subclass that keeps its own list of comments forgets ``comment`` (None: it never landed)."""
 
     def _ReadBatch(self, v):
         """B1: issues and comments by id; an id that does not exist is simply absent."""
@@ -222,6 +304,8 @@ class FakeLinear:
         inp = v["input"]
         if inp["id"] in self.comments:
             return {"commentCreate": None}, "Entity already exists"
+        if (refused := self._comment_limit(inp["issueId"])) is not None:
+            return {"commentCreate": None}, refused
         self.comments[inp["id"]] = {"id": inp["id"], "body": inp["body"], "issue": inp["issueId"], "user": ME}
         return {"commentCreate": {"success": True, "comment": {"id": inp["id"], "body": inp["body"]}}}, None
 
@@ -385,6 +469,10 @@ class MeteredLinear(RecoveryLinear, RewritingLinear):
     16,000 comments they are gigabytes."""
 
     request_cap, hourly = 261_457, 5000
+    skipped = 0.0   # seconds a rehearsal says went by between its syncs
+
+    def clock(self) -> float:
+        return time.monotonic() + self.skipped
 
     class _NotKept(list):
         def append(self, item) -> None:
@@ -392,6 +480,7 @@ class MeteredLinear(RecoveryLinear, RewritingLinear):
 
     def __init__(self) -> None:
         super().__init__()
+        self.atomic = True
         self.requests, self.issue_queries = self._NotKept(), self._NotKept()
         self.sizes: list = []       # body bytes of every request, in order (as ``http`` keeps the operation names)
         self.over_cap = self.limited = 0
@@ -419,29 +508,14 @@ class MeteredLinear(RecoveryLinear, RewritingLinear):
         finally:
             self.seconds += time.perf_counter() - start
 
-    def _write_batch(self, query, v):
-        inputs = [x for x in v.values() if isinstance(x, dict)]
-        touched = {x.get("issueId") or x.get("id") for x in inputs} | {x for x in v.values() if isinstance(x, str)}
-        issues = {i: copy.deepcopy(self.issues.get(i)) for i in touched}
-        created = [x["id"] for x in inputs if "issueId" in x and "id" in x and x["id"] not in self.comments]
-        status, headers, raw = super()._write_batch(query, v)
-        errors = json.loads(raw).get("errors")
-        if errors:
-            for iid, before in issues.items():
-                self.issues.pop(iid, None)
-                if before is not None:
-                    self.issues[iid] = before
-            for cid in created:
-                gone = self.comments.pop(cid, None)
-                if gone is not None:
-                    self._by_issue[gone["issue"]].remove(gone)
-            raw = json.dumps({"data": None, "errors": errors}).encode()
-        return status, headers, raw
+    def _undo_comment(self, comment) -> None:
+        if comment is not None:
+            self._by_issue[comment["issue"]].remove(comment)
 
     def _CommentCreate(self, v):
         new = v["input"]["id"] not in self.comments
         reply = super()._CommentCreate(v)
-        if new:
+        if new and v["input"]["id"] in self.comments:
             comment = self.comments[v["input"]["id"]]
             self._by_issue.setdefault(comment["issue"], []).append(comment)
         return reply

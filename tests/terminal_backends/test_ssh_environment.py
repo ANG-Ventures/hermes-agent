@@ -16,6 +16,7 @@ import pytest
 
 from terminal_backends.ssh import SSHEnvironment
 from terminal_backends import ssh as ssh_env
+from tests.waiting import wait_until
 
 # A real sshd to run against: scripts/ci/start_test_sshd.sh starts a throwaway one
 # and prints these (the remote-backends CI lane exports them). HERMES_TEST_* rather
@@ -464,6 +465,26 @@ def test_remote_deadline_passes_stdin_and_status_and_leaves_no_watchdog(monkeypa
     while _pgrep(f"slee[p] {timeout}") and time.monotonic() < deadline:
         time.sleep(0.05)
     assert _pgrep(f"slee[p] {timeout}") == []
+
+
+@pytest.mark.skipif(os.name == "nt" or not shutil.which("pgrep"), reason="POSIX remote shell")
+def test_remote_deadline_leaves_no_watchdog_when_the_sleep_misses_its_term(monkeypatch, tmp_path):
+    """A TERM that reaches the watchdog's sleep between fork and exec is lost, so a command that ended at once
+    left a sleep of the whole timeout behind. Here the sleep never takes a TERM."""
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    timeout, up = f"3{uuid.uuid4().int % 10**6}.5", tmp_path / "up"
+    shim = tmp_path / "sleep"
+    shim.write_text(f"#!/bin/sh\ntrap '' TERM\n: > '{up}'\nexec {shutil.which('sleep')} \"$@\"\n", encoding="utf-8")
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    command = ssh_env.remote_deadline_command(f"until [ -e '{up}' ]; do :; done; exit 7", float(timeout))
+    try:
+        r = subprocess.run(["sh", "-c", command], stdin=subprocess.DEVNULL, start_new_session=True, timeout=30,
+                           check=False)
+        assert r.returncode == 7
+        wait_until(lambda: not _pgrep(f"slee[p] {timeout}"), timeout=10, what="the watchdog's sleep gone")
+    finally:
+        subprocess.run(["pkill", "-9", "-f", f"slee[p] {timeout}"], check=False)
 
 
 @pytest.mark.parametrize("timeout", [0, 0.0, -1, 1e-9, float("nan"), float("inf"), None])

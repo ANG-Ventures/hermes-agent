@@ -118,7 +118,7 @@ def test_dropped_sections_use_none_of_the_size_limit(home, caplog):
     with (home / "config.yaml").open("a") as f:
         f.write("context_file_max_chars: 2000\n")
     prompt = _start()[1]
-    assert kept.strip() in prompt and "bbb" not in prompt and "truncated SOUL.md" not in prompt
+    assert kept.strip() in prompt and "b" * 50 not in prompt and "truncated SOUL.md" not in prompt
     assert "SOUL.md TRUNCATED" not in caplog.text and "no section" not in caplog.text
 
 

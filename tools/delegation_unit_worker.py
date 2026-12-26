@@ -121,7 +121,7 @@ class _Beat(threading.Thread):
 
 
 def read_unit(task_id: str):
-    """Step 2: the card body, then the record (one locked read). ``(body, record)``; ``record`` is
+    """Step 2: the card body, then the record (a snapshot, no lock). ``(body, record)``; ``record`` is
     None when the unit is not ``running`` on the card's attempt."""
     from tools import async_delegation_kanban as akb
     from tools import async_delegation_store as store
@@ -133,7 +133,7 @@ def read_unit(task_id: str):
     if not body.get("delegation_id") or not body.get("attempt_id"):
         raise RuntimeError(f"card {task_id} carries no delegation unit")
     home = Path(body.get("profile_home") or os.environ.get("HERMES_HOME") or "")
-    with store.locked_registry(home, write=False, timeout=spill.DISPATCH_BUDGET_SECONDS) as registry:
+    with store.locked_registry(home, write=False, snapshot=True) as registry:
         record = registry["records"].get(body["delegation_id"])
         record = json.loads(json.dumps(record)) if isinstance(record, dict) else None
     current = (record is not None and record.get("state") == "running"
@@ -387,7 +387,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
         return 0
     if code_moved:
         store.fail_attempt(delegation_id, attempt_id, code_moved, profile_home=home, queued_boot_id=None,
-                           budget_seconds=spill.TERMINAL_BUDGET_SECONDS)
+                           budget_seconds=spill.TERMINAL_BUDGET_SECONDS, hand_to_drain=True)
         complete_card(task_id, "error", {"delegation_id": delegation_id, "status": "error"})
         return 0
     parent_box: Dict[str, Any] = {}
@@ -451,7 +451,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
             _log(f"{delegation_id} cancelled (card archived): no result written")
             return 0
         payload = store.append_terminal(delegation_id, attempt_id, result, status,
-                                        profile_home=home, queued_boot_id=None)
+                                        profile_home=home, queued_boot_id=None, hand_to_drain=True)
         if payload is not None:
             _mirror(payload, result, home)
     except spill.ResultSpilled as exc:
@@ -467,7 +467,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
         try:
             store.fail_attempt(delegation_id, attempt_id, f"{type(exc).__name__}: {exc}\n{tail}",
                                profile_home=home, queued_boot_id=None,
-                               budget_seconds=spill.TERMINAL_BUDGET_SECONDS)
+                               budget_seconds=spill.TERMINAL_BUDGET_SECONDS, hand_to_drain=True)
         except spill.ResultSpilled as kept:
             _log(str(kept))
             exit_code = 1

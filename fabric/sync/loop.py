@@ -28,6 +28,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from functools import partial
+from itertools import islice
 from typing import Any, Optional
 
 from fabric.contracts import wire
@@ -115,6 +116,8 @@ class Source:
 
 
 Key = tuple[int, str]   # (index of the source, session id)
+#: The session has no summary tree: what the copy holds of one goes.
+_NO_TREE: dict[str, Any] = {"whole": True, "messages": [], "nodes": [], "lifecycle": None, "files": {}}
 
 
 class SyncLoop:
@@ -177,7 +180,7 @@ class SyncLoop:
         """The live sessions, then one batch of the backlog. After a push got no answer its half goes last, so a
         session the receiver chokes on cannot hold the other half back for good."""
         for live in (self._live_first, not self._live_first):
-            keys = [key for key in self._waiting if self._due(key, now)] if live else list(self._behind)[:1]
+            keys = [key for key in self._waiting if self._due(key, now)] if live else list(islice(self._behind, 1))
             try:
                 for key in keys:
                     self._offer(key)
@@ -222,6 +225,7 @@ class SyncLoop:
 
     def _offer(self, key: Key) -> None:
         source, session_id, started = self._sources[key[0]], key[1], self._clock()
+        self._follow_move(source, session_id)
         try:
             with self._reading(source):
                 answer = source.reader.answer_row(session_id)
@@ -250,6 +254,23 @@ class SyncLoop:
 
     # ---- one session
 
+    def _follow_move(self, source: Source, session_id: str) -> None:
+        """A profile repair on this computer imports a session into *source*'s store and then deletes it from the one it
+        was copied from. Once it is gone there, the copy is of the one here, and is replaced: its rows have new ids. Its
+        summary tree was left behind, so the copy keeps the one it holds until the store here has one. While both
+        stores hold the session, the copy stays of the first."""
+        sent = self._state.get(session_id)
+        first = next((one for one in self._sources if sent and one is not source and one.name == sent.home), None)
+        if sent is None or first is None:
+            return
+        with self._reading(first):
+            if first.reader.session_delta(session_id, after=sent.version, max_bytes=1) is not None:
+                return
+        logger.info("session=%s moved from %s to %s", session_id, first.name, source.name)
+        sent.home, sent.void, sent.moved_tree, self._tree = source.name, True, True, None
+        sent.doubt = (*sent.doubt[:2], True)
+        self._state.put(session_id, sent, source.marks)
+
     def _push(self, source: Source, session_id: str, waited_s: float) -> bool:
         """Send the next batch of what the copy lacks; whether there is more to send."""
         lease = self._leases(session_id)
@@ -275,7 +296,7 @@ class SyncLoop:
             size = len(json.dumps(batch))
             if size > MAX_BODY_BYTES:
                 raise ValueError(f"a batch of {size} bytes, the receiver takes {MAX_BODY_BYTES}")
-            sent.sure, sent.doubt = False, (wire.batch_hash(batch), after.reach)
+            sent.sure, sent.doubt = False, (wire.batch_hash(batch), after.reach, after.moved_tree)
             self._state.put(session_id, sent, source.marks)
             answer = self._send("push", batch, size)
             result, position = answer["result"], answer["position"]
@@ -319,7 +340,9 @@ class SyncLoop:
             fresh.head, fresh.version, fresh.rows = position["head"], position["version"], position["row_count"]
             fresh.reach = same.doubt[1] if same is not None else fresh.version
             if same is not None:    # neither of the two it can be at: a receiver put back, or a batch that came late
-                fresh.void = same.void or same.doubt[0] != position["head"]
+                arrived = same.doubt[0] == position["head"]
+                fresh.void, fresh.old_tree = same.void or not arrived, same.old_tree
+                fresh.moved_tree = same.doubt[2] if arrived else same.moved_tree
             return fresh
         if position["epoch"] >= epoch:
             found = same or fresh
@@ -355,11 +378,12 @@ class SyncLoop:
         compacted = any(row.get("compacted") or row.get("_compressed_summary") for _, _, row in delta.rows)
         if compacted:
             self._tree = None       # a tree read before this compaction lacks its nodes
+        old_tree, moved_tree = sent.old_tree, sent.moved_tree
         tree, tree_due = sent.tree, not sent.tail and (sent.tree_due or compacted)
         more = not delta.complete
         if tree_due and delta.complete:
             try:
-                piece, tree, done = self._tree_piece(source, session_id, tree)
+                piece, tree, done = self._tree_piece(source, session_id, tree, old_tree and not moved_tree)
             except Exception as error:  # health: allow BLE001 -- a plugin's store; the rows go without the tree
                 logger.error("push session=%s: its summary tree cannot be sent yet: %s", session_id, error)
                 self._tree = None
@@ -367,23 +391,27 @@ class SyncLoop:
                 tree_due = more = not done
                 if piece is not None:
                     export["lcm"] = piece
+                    if piece is not _NO_TREE:
+                        old_tree = moved_tree = False
         batch = {"v": wire.VERSION, "session_id": session_id, "host": lease["host"], "epoch": sent.epoch,
                  "base_epoch": 0, "base_version": 0, "prev_hash": sent.head,
                  "after_version": sent.version, "through_version": max(delta.through, sent.version),
                  "row_count": sent.rows + delta.new, "rows": rows, "session_export": export,
                  "manifest": self._manifest(session_id), "grant": dict(lease)}
         after = Sent(sent.home, sent.epoch, sent.head, batch["through_version"], batch["row_count"],
-                     delta.version if delta.complete else source.marks[0][0], digests, tree, tree_due, tail=sent.tail)
+                     delta.version if delta.complete else source.marks[0][0], digests, tree, tree_due, tail=sent.tail,
+                     old_tree=old_tree, moved_tree=moved_tree)
         return batch, after, more
 
-    def _tree_piece(self, source: Source, session_id: str,
-                    sent: Optional[dict[str, Any]]) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], bool]:
-        """``tree.next_piece`` of the session's tree. It is read once for all its pieces."""
+    def _tree_piece(self, source: Source, session_id: str, sent: Optional[dict[str, Any]],
+                    old: bool) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], bool]:
+        """``tree.next_piece`` of the session's tree. It is read once for all its pieces. *old*: the copy may hold the
+        tree of an earlier state, which goes when the session has none."""
         read_for, whole = self._tree or ("", None)
         if read_for != session_id:
             whole = source.tree(session_id)
         if whole is None:
-            return None, sent, True
+            return (_NO_TREE, None, True) if old else (None, sent, True)
         piece, now_sent, done = next_piece(whole, sent, self._chunk)
         self._tree = None if done else (session_id, whole)
         return piece, now_sent, done
@@ -417,8 +445,8 @@ class SyncLoop:
 
     def counts(self) -> list[dict[str, Any]]:
         """Per store: its sessions and rows, and what the receiver holds of them. ``behind``: the sessions whose
-        copy is not the store's, or whose last push or summary tree is not all acknowledged (a store in use moves on
-        while it is counted)."""
+        copy is not the store's or not the one last pushed (a receiver put back), or whose last push or summary tree
+        is not all acknowledged (a store in use moves on while it is counted)."""
         found = []
         for source in self._sources:
             total = {"home": source.name, "sessions": 0, "rows": 0, "copied_sessions": 0, "copied_rows": 0, "behind": 0}
@@ -426,7 +454,7 @@ class SyncLoop:
             for session_id in source.reader.session_versions():
                 position = self._send("position", {"session_id": session_id}, 0)
                 version, copied = (position["version"], position["row_count"]) if position else (0, 0)
-                delta = source.reader.session_delta(session_id, after=version)
+                delta, sent = source.reader.session_delta(session_id, after=version), self._state.get(session_id)
                 if delta is None:
                     continue
                 total["sessions"] += 1
@@ -434,6 +462,7 @@ class SyncLoop:
                 total["copied_sessions"] += position is not None
                 total["copied_rows"] += copied
                 total["behind"] += (
-                    delta.version != version or delta.held != copied or settled.get(session_id) != version)
+                    delta.version != version or delta.held != copied or settled.get(session_id) != version
+                    or position is None or sent is None or position["head"] != sent.head)
             found.append(total)
         return found

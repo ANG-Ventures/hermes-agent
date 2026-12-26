@@ -223,6 +223,30 @@ def test_turn_that_unwinds_after_shutdown_emit_supersedes_it(ledger, monkeypatch
     assert agent._session_end_done_turn_id == tid  # set once on_session_end returned (aa4da913768d)
 
 
+def test_the_exit_still_names_a_turn_whose_own_row_the_store_refused(ledger, monkeypatch):
+    """Its on_session_end returned, but the late retry waits 5 s and the process may be gone by then."""
+    from agent.turn_finalizer import emit_unfinalized_session_end
+    from gateway import run_exit_backstop as backstop
+
+    tid = "20260927_181411_30304c67:3f8c4d10:55b7f62c"
+    _in_flight_call(tid, http_status=200)
+    agent, insert, refuse = _agent(tid), store.insert_turn, [True]
+    monkeypatch.setattr(store, "insert_turn", lambda *a, **k: False if refuse else insert(*a, **k))
+    monkeypatch.setattr(blackbox, "_insert_turn_late", lambda _record: None)
+    monkeypatch.setattr(backstop, "_turn_records", None)
+    _shutdown(_runner(monkeypatch), {"k": agent})
+    _future, missing = backstop._turn_records
+    finished = {"completed": True, "final_response": "done"}
+    assert emit_unfinalized_session_end(agent, tid, result=finished) is True
+    assert agent._session_end_done_turn_id == tid
+    assert missing() == [tid]
+
+    refuse.clear()
+    agent._session_end_emitted_turn_id = None
+    assert emit_unfinalized_session_end(agent, tid, result=finished) is True
+    assert missing() == []
+
+
 def test_provisional_blackbox_record_keeps_live_session_state(ledger, monkeypatch):
     sid = "20260927_164338_fe9027"
     tid = sid + ":91e688c1:3cf9fd87"

@@ -59,7 +59,7 @@ _IMPORT_PASSTHROUGH = ("user_id", "model", "end_reason", "cwd", "git_branch", "g
 _IMPORT_FLAGS = ("archived", "auto_archived", "pinned", "hidden")
 _MESSAGE_PASSTHROUGH = (
     "tool_call_id", "tool_name", "effect_disposition", "finish_reason", "reasoning", "reasoning_content", "platform_message_id",
-    "token_count", "display_kind", "api_content", "message_uid", "tool_call_uid", "reasoning_details", "codex_reasoning_items", "codex_message_items",
+    "token_count", "display_kind", "api_content", "message_uid", "tool_call_uid", "origin", "reasoning_details", "codex_reasoning_items", "codex_message_items",
 )
 _DAY = 86400.0
 

@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from typing import Any, Iterable, Optional, Sequence
 
 from session_rules.fork_markers import UNANSWERED_VOICE_NOTE_KEY
+from session_rules.origin import checked_origin
 from persistence import ProfileScope, RowVisibility
 from persistence.conversation.messages import (
     DB_PERSISTED_MARKER_KEY,
@@ -40,7 +41,7 @@ _REASONING_FIELDS = ("reasoning", "reasoning_content", *_SIDECARS)
 _METADATA_FIELDS = ("display_kind", "display_metadata", "api_content", "codex_reasoning_items", "platform_message_id")
 _IDENTITY_FIELDS = ("message_uid", "absorbed_message_uids", "tool_call_uids", "tool_call_uid")
 _LIVE_MISSING_METADATA = ("display_kind", "display_metadata")
-_UNOWNED_FIELDS = frozenset({"role", "timestamp", "repair_target", "db_row_snapshot", "data_use", "restored_from_store", "tool_write_retry", *_METADATA_FIELDS, *_IDENTITY_FIELDS})
+_UNOWNED_FIELDS = frozenset({"role", "timestamp", "repair_target", "db_row_snapshot", "data_use", "restored_from_store", "tool_write_retry", "origin", *_METADATA_FIELDS, *_IDENTITY_FIELDS})
 _OWNED_FIELDS = tuple(f.name for f in fields(NewMessage) if f.name not in _UNOWNED_FIELDS)
 _PR_URL = re.compile("/pull/", re.IGNORECASE | re.ASCII)
 # Multimodal content is stored NUL-sentinel-prefixed, and SQL ``length()`` counts characters before the first NUL.
@@ -88,7 +89,7 @@ class _StoredRow:
             reasoning_details=_record_sidecar(m.reasoning_details),
             codex_reasoning_items=_record_sidecar(m.codex_reasoning_items),
             codex_message_items=_record_sidecar(m.codex_message_items),
-            message_uid=m.message_uid,
+            message_uid=m.message_uid, origin=m.origin,
         )
 
     def as_transcript_row(self, session_id: str) -> TranscriptRow:
@@ -106,7 +107,7 @@ class _StoredRow:
             message_uid=m.message_uid,
             absorbed_message_uids=json.dumps(list(m.absorbed_message_uids)) if m.absorbed_message_uids else None,
             tool_call_uids=json.dumps(dict(m.tool_call_uids), sort_keys=True) if m.tool_call_uids else None,
-            tool_call_uid=m.tool_call_uid,
+            tool_call_uid=m.tool_call_uid, origin=m.origin,
         )
 
 
@@ -187,6 +188,7 @@ def _stored_content(content: Any) -> Any:
 def _payload(message: NewMessage, *, keep_reasoning: bool = True) -> NewMessage:
     """The stored form of a written row, a copy that shares no value with the caller's: content normalized, ``data_use`` folded into ``display_metadata``, empty sidecars absent, reasoning dropped unless kept, and the caller's resolution bookkeeping (target id, snapshot, restored mark) never stored."""
     message = copy.deepcopy(message)
+    checked_origin(message.origin)
     metadata = dict(message.display_metadata) if isinstance(message.display_metadata, dict) and message.display_metadata else None
     if message.data_use:
         metadata = {**(metadata or {}), "data_use": list(message.data_use)}
@@ -250,6 +252,8 @@ def _identity_keys(message: NewMessage) -> dict[str, JsonValue]:
     out: dict[str, JsonValue] = {}
     if message.message_uid:
         out["message_uid"] = message.message_uid
+    if message.origin:
+        out["origin"] = message.origin
     if message.tool_call_uids:
         out["_tool_call_uids"] = dict(message.tool_call_uids)
     if message.tool_call_uid:

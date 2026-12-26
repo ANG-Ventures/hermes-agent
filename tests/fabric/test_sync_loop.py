@@ -24,8 +24,9 @@ from fabric.sync.tree import next_piece
 from persistence import PermanentStoreError, ProfileScope
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.usage import TokenCounts
+from persistence.core.admin import SessionCopyWentBack
 from persistence.sqlite import SQLiteBackend
-from persistence.sqlite.admin import SQLiteProfileRepairAdmin
+from persistence.sqlite.admin import SQLiteProfileRepairAdmin, session_copy
 from tests.fixtures.storage_seed import seed_admission, seed_messages, seed_session
 
 REPO = Path(wire.__file__).resolve().parents[2]
@@ -204,6 +205,12 @@ def test_big_sessions_go_in_batches_and_survive_a_stop_between_two_of_them(rig):
     rig.run(20)
     assert rig.same() and rig.central.tails() == []
     assert max(len(batch["rows"]) for batch, _ in rig.pushes()) < 10
+
+
+def test_a_batch_is_measured_in_bytes(rig):
+    _begin(rig, *(said("user", "\u6f22" * 1000) for _ in range(6)))      # 3,000 bytes each
+    delta = rig.source.reader.session_delta(SID, after=0, max_bytes=7000)
+    assert len(delta.rows) == 2 and not delta.complete
 
 
 def test_rows_written_again_before_they_were_ever_sent_do_not_pass_for_deleted_ones(rig):
@@ -653,6 +660,7 @@ def test_a_store_nobody_prepared_has_no_stamp_and_is_refused(tmp_path):
             first = reader.session_delta(SID, after=0)
         assert (first.held, first.new, first.complete) == (0, 1, True)
         host.sql("DROP TRIGGER session_copy_message_update")        # an interrupted rebuild of the table
+        host.sql('CREATE TRIGGER "session_copy_a ""b""" AFTER INSERT ON sessions BEGIN SELECT 1; END')
         with pytest.raises(PermanentStoreError):
             Source("home", SQLiteProfileRepairAdmin(host.db)).reader  # noqa: B018
         assert admin.prepare_session_copy()
@@ -663,6 +671,25 @@ def test_a_store_nobody_prepared_has_no_stamp_and_is_refused(tmp_path):
         seed_messages(host.store, SID, said("assistant", "and the store still takes writes"))
     finally:
         host.backend.close()
+
+
+def test_new_triggers_go_on_from_the_stamps_and_a_new_format_starts_over(rig, monkeypatch):
+    """What the differential test's ``new_triggers`` cannot tell apart: whether the versions were kept."""
+    _begin(rig)
+    admin, marks = SQLiteProfileRepairAdmin(rig.host.db, read_only=False), lambda: rig.source.reader.marks
+    rig.run(1)
+    before = marks()
+    monkeypatch.setattr(session_copy, "_TRIGGERS", {
+        name: sql.replace("BEGIN", "BEGIN -- worded anew\n", 1) for name, sql in session_copy._TRIGGERS.items()})
+    with pytest.raises(PermanentStoreError, match="not prepared"):
+        rig.source.reader.session_versions()            # until the operator prepares it
+    assert admin.prepare_session_copy() and not admin.prepare_session_copy()
+    rig.source.reader.session_versions()
+    assert marks() == before
+    monkeypatch.setattr(session_copy, "_FORMAT", session_copy._FORMAT + 1)
+    assert admin.prepare_session_copy() and not admin.prepare_session_copy()
+    with pytest.raises(SessionCopyWentBack):
+        rig.source.reader.session_versions()
 
 
 @pytest.mark.platforms("posix")
@@ -714,6 +741,29 @@ def _config(tmp_path, url, homes, **changed):
     path = tmp_path / "session-sync.json"
     path.write_text(json.dumps(config))
     return path
+
+
+@pytest.mark.parametrize("verb", ("run", "seed"))
+def test_a_home_that_is_not_prepared_is_refused_at_the_start(rig, capsys, verb):
+    other = Computer(rig.tmp / "other", prepared=False)
+    try:
+        config = _config(rig.tmp, "http://127.0.0.1:9", [rig.host.home, other.home])
+        assert main([verb, "--config", str(config)]) == 1
+        assert f"{other.db} is not prepared" in capsys.readouterr().err and not (rig.tmp / "s.db").exists()
+    finally:
+        other.backend.close()
+
+
+@pytest.mark.parametrize("name", ("state.db", "lcm.db"))
+def test_a_state_file_that_is_a_store_is_refused_before_it_is_touched(rig, capsys, name):
+    (rig.tmp / "alias").symlink_to(rig.host.home)
+    (rig.host.home / "lcm.db").symlink_to(rig.tmp / "elsewhere.db")     # to a file LCM has yet to make
+    config = _config(rig.tmp, "http://127.0.0.1:9", [rig.host.home], state=str(rig.tmp / "alias" / name))
+    for verb in ("run", "seed"):
+        assert main([verb, "--config", str(config)]) == 2 and '"state" names' in capsys.readouterr().err
+    with closing(sqlite3.connect(rig.host.db)) as conn:
+        assert conn.execute("SELECT 1 FROM sqlite_schema WHERE name IN ('sent', 'stores')").fetchall() == []
+    assert not (rig.host.home / "lcm.db").exists()
 
 
 def test_switched_off_it_opens_nothing_and_calls_nothing(tmp_path, monkeypatch, capsys):

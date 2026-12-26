@@ -2109,6 +2109,8 @@ delegation:
                                               # task says placement: "studio" with a non-blank studio_reason.
   # pool_wait_seconds: 600                    # pool_placement: default only: how long a child waits for a pool host before it
                                               # fails (it never runs on this host instead).
+  # workspace_retention_days: 3               # Days a finished pool child's workspace is kept on its host (at least 1). The
+                                              # result names the host, path, size and delete date; the host's sweep deletes it.
   # inherit_mcp_toolsets: true                # When explicit child toolsets are narrowed, also keep the parent's MCP toolsets (default: true). Set false for strict intersection.
   # model: "google/gemini-3-flash-preview"    # Override model for subagents (empty = inherit parent)
   # provider: "openrouter"                    # Override provider for subagents (empty = inherit parent)

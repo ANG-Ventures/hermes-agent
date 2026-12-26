@@ -172,6 +172,18 @@ def test_send_back_with_incomplete_coverage_rolls_claim_back(board: Path) -> Non
         _assert_untouched(conn, tid, before, runs_before)
 
 
+def test_send_back_needs_no_cross_vendor_lens_and_still_accepts_one(board: Path) -> None:
+    """t_42514be2: a read by another vendor's model is never owed; old callers that still send the lens keep working."""
+    three = {"contract": "done", "execution": "done", "mutation": "done"}
+    for lenses in (three, {**three, "cross-vendor": "n/a: send-back"}):
+        with kb.connect() as conn:
+            tid = _parked_review(conn)
+            ok, detail = kb.request_changes(
+                conn, tid, reason="fix", claimer="apollo", coverage=_coverage(lenses=lenses),
+            )
+            assert ok is True, detail
+
+
 def test_send_back_without_head_sha_rolls_claim_back(board: Path) -> None:
     # #1129's head_sha requirement is enforced on the parked-review path too.
     no_head = json.loads(COVERAGE)

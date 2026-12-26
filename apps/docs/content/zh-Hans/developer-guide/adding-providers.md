@@ -147,7 +147,7 @@ Hermes 已经可以通过自定义 provider 路径与任何 OpenAI 兼容的端�
 
 - `hermes_cli/auth.py` 中的 `PROVIDER_REGISTRY`
 - `hermes_cli/models.py` 中的 `_PROVIDER_LABELS`
-- `hermes_cli/auth.py` 和 `hermes_cli/models.py` 中的 `_PROVIDER_ALIASES`
+- `hermes_cli/provider_ids.py` 中的 `PROVIDER_IDS`（各 `_PROVIDER_ALIASES` 表均由它生成）
 - `hermes_cli/main.py` 中的 CLI `--provider` 选项
 - setup / 模型选择分支
 - 辅助模型默认值
@@ -166,7 +166,7 @@ Hermes 已经可以通过自定义 provider 路径与任何 OpenAI 兼容的端�
 - `api_key_env_vars`
 - 可选的 `base_url_env_var`
 
-同时在 `_PROVIDER_ALIASES` 中添加别名。
+同时在 `hermes_cli/provider_ids.py` 的 `PROVIDER_IDS` 中为该 provider 添加别名。如果 models.dev 使用不同的 id，请在该行设置 `catalog_id`。
 
 使用现有 provider 作为模板：
 
@@ -184,7 +184,7 @@ Hermes 已经可以通过自定义 provider 路径与任何 OpenAI 兼容的端�
 
 如果 provider 需要的不仅仅是"查找 API key"，请添加专用的凭据解析器，而不是将逻辑塞进不相关的分支。
 
-## 第 3 步：在 `hermes_cli/models.py` 中添加模型目录和别名
+## 第 3 步：在 `hermes_cli/models.py` 中添加模型目录
 
 更新 provider 目录，使 provider 在菜单和 `provider:model` 语法中正常工作。
 
@@ -192,7 +192,6 @@ Hermes 已经可以通过自定义 provider 路径与任何 OpenAI 兼容的端�
 
 - `_PROVIDER_MODELS`
 - `_PROVIDER_LABELS`
-- `_PROVIDER_ALIASES`
 - `list_available_providers()` 中的 provider 显示顺序
 - 如果 provider 支持实时 `/models` 获取，则修改 `provider_model_ids()`
 
@@ -441,7 +440,7 @@ provider 路由等字段只属于支持它们的 provider。
 如果你在寻找 provider 涉及的所有位置，搜索以下符号：
 
 - `PROVIDER_REGISTRY`
-- `_PROVIDER_ALIASES`
+- `PROVIDER_IDS`
 - `_PROVIDER_MODELS`
 - `resolve_runtime_provider`
 - `_model_flow_`

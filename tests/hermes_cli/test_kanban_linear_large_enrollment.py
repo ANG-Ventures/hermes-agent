@@ -9,6 +9,7 @@ import uuid
 import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_transport as lt
+from tests.hermes_cli.linear_fake import Clock
 from tests.hermes_cli.test_kanban_linear_cli_recovery import RecoveryLinear
 from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE, _candidate, _native
 from tests.hermes_cli.test_kanban_linear_real_board import APPROVED, MUTATING, _board
@@ -47,7 +48,7 @@ def _configured(tmp_path, monkeypatch, *, extra=DEFERRED + PROFILE, approval=APP
 @pytest.mark.parametrize("large,cards,comments,rc", [
     (False, 200, 200, 0), (False, 201, 200, 2), (False, 200, 201, 2),
     pytest.param(True, 336, 1492, 0, marks=pytest.mark.slow_test(
-        180, reason="Full 336-card dry run with 1492 exact comment readbacks and a 62616-character body")), (True, 337, 1492, 2), (True, 336, 1493, 2),
+        420, reason="336-card dry run and enrollment over 15 paced runs with 1492 exact comment readbacks and a 62616-character body")), (True, 337, 1492, 2), (True, 336, 1493, 2),
 ])
 def test_cli_count_boundary(tmp_path, monkeypatch, all_assignees_spawnable, large, cards, comments, rc):
     conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + (PROFILE if large else ""))
@@ -67,7 +68,7 @@ def test_cli_count_boundary(tmp_path, monkeypatch, all_assignees_spawnable, larg
     with contextlib.closing(kb.connect()) as original:
         assert lo.cap.enrollment(original) is None
     if not rc and large:
-        result = cli("linear-sync")
+        result, _ = Clock.install(monkeypatch).sync(cli)
         assert result["exit"] == 0, result
         assert len(fake.issues) == cards and len(fake.comments) == comments
         assert max(size for _, size in fake.wire) <= 261457

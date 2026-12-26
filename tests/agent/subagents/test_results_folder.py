@@ -29,7 +29,7 @@ pytestmark = pytest.mark.usefixtures("fleet_home")
 
 @pytest.fixture
 def pool_host(request, tmp_path, monkeypatch):
-    """A pool host whose disk is ``tmp_path/host``: release really deletes the leased workspace."""
+    """A pool host whose disk is ``tmp_path/host``."""
     from terminal_backends.local import LocalEnvironment
     request.getfixturevalue("pool")  # its stubs first: the ones below replace two of them
     host = tmp_path / "host"
@@ -37,7 +37,6 @@ def pool_host(request, tmp_path, monkeypatch):
     monkeypatch.setattr(dpp, "_workspace_for", lambda cid: str(host / f"delegate-{cid}"))
     import hermes_cli.kanban_worker_hosts as kwh
     monkeypatch.setattr(kwh, "prepare_remote_workspace", lambda _h, ws: Path(ws).mkdir())
-    monkeypatch.setattr(dpp, "_remove_workspace", lambda lease: shutil.rmtree(lease.workspace))
     env = LocalEnvironment(cwd=str(host), timeout=30)
     monkeypatch.setattr(rf, "_env", lambda _task_id: env)
     yield host
@@ -81,7 +80,8 @@ def _table(folder):
 
 def test_a_pool_childs_files_survive_its_deleted_workspace(pool_host):
     entry, _ = _run(_child(placement="pool"), _table)
-    assert list(pool_host.iterdir()) == []  # the workspace went, as before
+    (workspace,) = pool_host.iterdir()
+    shutil.rmtree(workspace)  # the host's sweep, days later
     report = entry["results_folder"]
     kept = Path(report["path"])
     assert (kept / "verdicts.md").read_text() == "| case | verdict |\n"
@@ -112,11 +112,13 @@ def test_a_late_childs_files_reach_its_late_result(pool_host, monkeypatch):
     child.run_conversation = _conversation
     first = spawn._run_single_child(0, "probe the gate", child, parent)
     assert first["status"] == spawn.TIMED_OUT_RUNNING and "results_folder" not in first
+    monkeypatch.setattr(dpp, "_mark_workspace", lambda _lease, _until: {"files": 1, "bytes": 1, "whole": True})
     release.set()
     assert _wait_until(lambda: _late_results(parent), timeout=30)
     (late,) = _late_results(parent)
     assert (Path(late["results_folder"]["path"]) / "verdicts.md").read_text() == "v"
     assert "verdicts.md" in parent.steered[-1]
+    assert "workspace_left" not in first and late["workspace_left"] in parent.steered[-1]  # t_0aab7067
 
 
 def test_a_failed_copy_leaves_the_workspace_and_says_where(request, pool_host, monkeypatch):

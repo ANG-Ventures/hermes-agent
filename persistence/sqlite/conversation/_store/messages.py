@@ -37,9 +37,9 @@ from persistence.sqlite.conversation._store.uid_carry import (
     _carry_uid_timestamps, _new_occurrence_slot, recover_legacy_carry_uids, legacy_display_copies,
     link_legacy_display_copies, snapshot_display_links)
 from persistence.sqlite.conversation._store.replayed_user import ReplayUserIndex
-from persistence.sqlite.conversation._store.core import REACTIONS_METADATA_KEY, _CONTENT_JSON_PREFIX, _CONVERSATION_ROW_COLUMNS
+from persistence.sqlite.conversation._store.core import REACTIONS_METADATA_KEY, _CONTENT_JSON_PREFIX, _CONVERSATION_ROW_COLUMNS, _readable_columns
 from persistence.sqlite.conversation._store.identity import (
-    _absorbed_uids_json, _restore_identity_columns, _stable_tool_key, _tool_call_uid_map, _tool_call_uid_or_none,
+    _absorbed_uids_json, _drop_unserved_columns, _origin_or_none, _restore_identity_columns, _stable_tool_key, _tool_call_uid_map, _tool_call_uid_or_none,
     _tool_call_uids_json, _uid_list, _uid_map,
 )
 from persistence.sqlite.conversation._store.messages_sql import (
@@ -276,7 +276,7 @@ def _message_row_params(holder: StoreHolder, session_id: str, role: str, msg: di
         _str_or_none(msg.get("api_content")), _str_or_none(msg.get("display_kind")),
         display_metadata, _display_identity(_display_dedupe_key(holder, identity_row)),
         message_uid_or_none(msg), _absorbed_uids_json(msg),
-        _tool_call_uids_json(msg), _tool_call_uid_or_none(msg))
+        _tool_call_uids_json(msg), _tool_call_uid_or_none(msg), _origin_or_none(msg))
 
 
 def _stamp_tool_call_uids(msg: dict[str, Any], tool_calls: Any, batch_index: MutableMapping[str, Any]) -> None:
@@ -377,12 +377,12 @@ def append_message(
     api_content: Optional[str] = None, display_kind: Optional[str] = None,
     display_metadata: Optional[dict[str, Any]] = None, compression_lock_holder: Optional[str] = None,
     turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0,
-    message_uid: Optional[str] = None) -> int:
+    message_uid: Optional[str] = None, origin: Optional[str] = None) -> int:
     """Append one message; returns the row id and bumps the session counters. ``platform_message_id``:
     the platform's own id. ``api_content``: byte-fidelity sidecar, the exact string sent to the API when
     it differed from ``content``, stored as sent except lone surrogates. ``message_uid``: the id a caller
     that keeps the message as a live dict already stamped on it (``stamp_message_uid``); minted when
-    absent, but then only the row carries it."""
+    absent, but then only the row carries it. ``origin``: who wrote it (``session_rules.origin``)."""
     msg = dict(locals())  # every keyword above is a message-dict field of the same name
     # Encode outside the write txn (display metadata first: log-order parity).
     msg["display_metadata"] = _encode_display_metadata(display_metadata)
@@ -1520,12 +1520,11 @@ def _ensure_display_order(holder: StoreHolder, session_id: str) -> bool:
 def _row_to_message_dict(holder: StoreHolder, row, *, warn_context: str, summary_flag: bool,
                          preserve_unparseable_tool_calls: bool = False) -> dict[str, Any]:
     """``dict(row)`` with content/tool_calls/display_metadata decoded; *summary_flag* keeps
-    ``_compressed_summary`` only as ``True``. ``preserve_unparseable_tool_calls``: corrupt tool_calls
+    ``_compressed_summary`` only as ``True``; ``origin`` is present only when set. ``preserve_unparseable_tool_calls``: corrupt tool_calls
     JSON becomes the ``{"unparseable": True}`` sentinel instead of ``[]`` — the auto-resume mutation
     gate must distinguish "no tool calls" from ambiguous state so its classifier fails closed."""
     msg = dict(row)
-    msg.pop("display_identity", None)
-    msg.pop("display_order", None)
+    _drop_unserved_columns(msg)
     truncated = bool(msg.pop("_content_truncated", 0))
     content_bytes = msg.pop("_content_bytes", None)
     content_chars = msg.pop("_content_chars", None)
@@ -1793,7 +1792,7 @@ def _fetch_conversation_rows(holder: StoreHolder, session_ids: list[str], active
     and would break tool-call adjacency). ``with_compacted``: the display set (``active_clause`` is
     ignored) with the ``compacted`` column, plus the removed rows' identities for ``drop_removed``."""
     columns = (f"{'session_id, ' if with_session_id or with_compacted else ''}{'compacted, display_order, ' if with_compacted else ''}"
-               f"{_CONVERSATION_ROW_COLUMNS}")
+               f"{_readable_columns(holder, _CONVERSATION_ROW_COLUMNS)}")
     sql = _lineage_rows_sql(columns, session_ids, _DISPLAY_ACTIVE_CLAUSE if with_compacted else active_clause)
     return _display_set(holder, sql, session_ids) if with_compacted else holder._read_all(sql, tuple(session_ids))
 

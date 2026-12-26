@@ -787,26 +787,33 @@ def _effective_local_run_env(env: Any, *, background: bool = False) -> dict:
     timeout) launches a fresh login shell from ``_sanitize_subprocess_env(os.environ, env.env)``
     and NEVER sources the snapshot: an ``export D=/tmp/x`` from an earlier foreground call is
     not visible there, so the guard must not overlay it (Prism 3f7b14131e14). Falls back to
-    process env + overlay on error.
+    process env + overlay on error, with the served profile's home: when that lookup fails, it raises.
     """
+    from terminal_backends.local import _apply_profile_home  # health: allow PLC0415 -- lazy, as the env builders below
     overlay = getattr(env, "env", None)
     overlay = {k: v for k, v in overlay.items() if isinstance(v, str)} if isinstance(overlay, dict) else {}
     if background:
         try:
             from terminal_backends.local import _sanitize_subprocess_env
             return dict(_sanitize_subprocess_env(os.environ, overlay))
+        except (MemoryError, RecursionError):
+            raise  # another env can name another directory in the same $VAR
         except Exception:
             logger.debug("home deletion guard: background env build failed; using process env", exc_info=True)
             run_env = dict(os.environ)
             run_env.update(overlay)
+            _apply_profile_home(run_env)
             return run_env
     try:
         from terminal_backends.local import _make_run_env
         run_env = _make_run_env(dict(overlay))
+    except (MemoryError, RecursionError):
+        raise
     except Exception:
         logger.debug("home deletion guard: run env build failed; using process env", exc_info=True)
         run_env = dict(os.environ)
         run_env.update(overlay)
+        _apply_profile_home(run_env)
     # The snapshot THIS command sources: a delegated child's own, or before its first command the one the
     # wrapper seeds it from (t_09df9eb7).
     active = getattr(env, "_active_snapshot_path", None)
@@ -815,6 +822,8 @@ def _effective_local_run_env(env: Any, *, background: bool = False) -> dict:
         from agent.home_deletion_guard import snapshot_exports
         try:
             keep = set(env._snapshot_excluded_passthrough_names())
+        except (MemoryError, RecursionError):
+            raise
         except Exception:
             keep = set()
         # The dump never carries HERMES_HOME (unset before ``export -p``); the Popen value wins.
@@ -840,7 +849,7 @@ def home_deletion_block(
     script invoked by path is read one level deep. Local backend only: other backends run
     on a filesystem whose paths this process cannot see. Independent of the lifecycle
     guard's scan budget: it carries its own size/depth bounds and fails open on analyzer
-    errors. Returns the JSON error string when blocked, else None.
+    errors, but raises when out of memory or stack. Returns the JSON error string when blocked, else None.
     """
     if env_type != "local":
         return None

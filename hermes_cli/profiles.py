@@ -2004,6 +2004,8 @@ def current_profile_name(default: str | None = None) -> str | None:
                 return value
     try:
         return get_active_profile_name() or default
+    except (MemoryError, RecursionError):
+        raise  # *default* would read as "no profile": the lifecycle guard then takes our own gateway for a sibling's
     except Exception:
         return default
 

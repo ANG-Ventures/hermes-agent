@@ -21,7 +21,7 @@ from agent.message_sanitization import _INTERRUPT_CLOSE_FINISH_REASON
 from agent.trajectory import save_trajectory as _save_trajectory_to_file
 from agent.turn_step_timing import timed
 from agent.message_metadata import (
-    ABSORBED_MESSAGE_UIDS, DB_ROW_SNAPSHOT, MERGED_TURN_PREFIX, MESSAGE_UID, PENDING_USER_CONTENT_REWRITE,
+    ABSORBED_MESSAGE_UIDS, DB_ROW_SNAPSHOT, MERGED_TURN_PREFIX, MESSAGE_UID, ORIGIN, PENDING_USER_CONTENT_REWRITE,
     REPAIR_BOOKKEEPING_FIELDS,
     RESTORED_FROM_STORE, TOOL_CALL_UID, TOOL_CALL_UIDS, TOOL_WRITE_RETRY, TURN_TOKEN, copy_identity_fields, message_identity, tool_call_uid_from_history,
 )
@@ -725,7 +725,8 @@ def _new_message(row: dict[str, Any]) -> NewMessage:
         db_row_snapshot=row.get(DB_ROW_SNAPSHOT), message_uid=row.get(MESSAGE_UID),
         absorbed_message_uids=tuple(row.get(ABSORBED_MESSAGE_UIDS) or ()), tool_call_uids=row.get(TOOL_CALL_UIDS),
         tool_call_uid=row.get(TOOL_CALL_UID), token_count=row["token_count"],
-        restored_from_store=row.get(RESTORED_FROM_STORE) is True, tool_write_retry=row.get(TOOL_WRITE_RETRY) is True)
+        restored_from_store=row.get(RESTORED_FROM_STORE) is True, tool_write_retry=row.get(TOOL_WRITE_RETRY) is True,
+        origin=row.get(ORIGIN))
 
 
 def _reserve_batch_uids(agent, rows: list[dict], messages: list[dict]) -> None:

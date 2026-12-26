@@ -485,7 +485,7 @@ class _SessionDB:
         api_content: "Optional[str]" = None, display_kind: "Optional[str]" = None,
         display_metadata: "Optional[dict[str, Any]]" = None, compression_lock_holder: "Optional[str]" = None,
         turn_lease_holder: "Optional[str]" = None, turn_lease_ttl_seconds: "float" = 300.0,
-        message_uid: "Optional[str]" = None,
+        message_uid: "Optional[str]" = None, origin: "Optional[str]" = None,
     ) -> "int":
         """``compression_lock_holder`` is accepted and not passed on: the store's append takes no such argument."""
         from persistence.conversation.messages import NewMessage
@@ -497,7 +497,8 @@ class _SessionDB:
             codex_reasoning_items=codex_reasoning_items, codex_message_items=codex_message_items,
             platform_message_id=platform_message_id, observed=observed, effect_disposition=effect_disposition,
             _compressed_summary=_compressed_summary, timestamp=timestamp, api_content=api_content,
-            display_kind=display_kind, display_metadata=display_metadata, message_uid=message_uid)
+            display_kind=display_kind, display_metadata=display_metadata, message_uid=message_uid,
+            origin=origin)
         return self._store.messages.append(
             session_id, NewMessage.from_live(message), turn_lease_holder=turn_lease_holder,
             turn_lease_ttl_seconds=turn_lease_ttl_seconds)

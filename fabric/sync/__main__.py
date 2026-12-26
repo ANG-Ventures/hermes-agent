@@ -7,7 +7,8 @@
                                   copy every session once, then print one JSON line per store with the row counts of
                                   both sides. Stopped at any point, it goes on where it was when it is run again
 
-An older state.db put back in DIR is noticed, and what was copied since is copied whole again. Only when the file at
+An older state.db put back in DIR is noticed, and what was copied since is copied whole again (put lcm.db back before
+it, or stop the loop: a summary tree is read when its session is). Only when the file at
 "state" was lost as well it is not: then ``prepare --remove`` and ``prepare``.
 A home whose .env, or this process, puts LCM's store or its payload files elsewhere is refused: they would not be copied.
 After the central store was put back or replaced: start the loop again, it asks the receiver about every session.
@@ -75,8 +76,14 @@ def _loop(config: dict[str, Any], homes: Sequence[Path]) -> tuple[SyncLoop, Sync
         raise ValueError('"single_writer" must be true: no other source of grants reaches this process yet')
     keys = json.loads(Path(config["keys"]).read_text(encoding="utf-8"))
     key_id, key = next(iter(keys.items()), ("", ""))
-    sources = [_source(home) for home in homes]
-    state = SyncState(Path(config["state"]))
+    sources, state_path = [_source(home) for home in homes], Path(config["state"])
+    for store in (Path(source.name) / name for source in sources for name in ("state.db", "lcm.db")):
+        if state_path.resolve() == store.resolve() or state_path.exists() and store.exists() and state_path.samefile(store):
+            raise ValueError(f'"state" names {store}: the loop needs a file of its own there')
+    for source in sources:      # a home that is not prepared is told of now, and not once it holds up the others
+        source.reader  # noqa: B018
+        source.close()
+    state = SyncState(state_path)
     return SyncLoop(sources, state, sender(config["receiver"], key_id, bytes.fromhex(key)),
                     single_writer(config["host"], key_id, bytes.fromhex(key))), state
 

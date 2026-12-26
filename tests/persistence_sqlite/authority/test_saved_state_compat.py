@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from persistence.sqlite._schema_ddl import SCHEMA_VERSION
 from persistence.sqlite.authority.state_compat import running_release
 from session_rules.state_compat import (
     FEATURE_MARKER_PREFIX, STATE_FEATURES, WRITER_KEY, CompatStatus, IncompatibleSavedState,
@@ -22,7 +23,8 @@ from tests.persistence_sqlite.conftest import store_for
 
 _ADMISSION = ("INSERT INTO session_admissions(admission_id, request_id, principal_id, target_session_id, lineage_json, "
               "payload_json, payload_digest, intent, status) VALUES(?, ?, 'p-1', 's-1', '[]', '{}', 'd', 'queue', 'queued')")
-_NEWER_STAMP = json.dumps({"version": "state-36+future", "schema_version": 36,
+_NEWER_SCHEMA = SCHEMA_VERSION + 1
+_NEWER_STAMP = json.dumps({"version": f"state-{_NEWER_SCHEMA}+future", "schema_version": _NEWER_SCHEMA,
                            "features": sorted(STATE_FEATURES | {"detached_worker_hold"})})
 
 
@@ -134,14 +136,14 @@ def test_uppercase_state_meta_tables_are_not_treated_as_absent():
         conn.execute("CREATE TABLE STATE_META (key TEXT PRIMARY KEY, value TEXT)")
         conn.execute("CREATE TABLE SCHEMA_VERSION (version INTEGER)")
         conn.execute("CREATE TABLE RUNTIME_EPOCH (singleton INTEGER PRIMARY KEY, epoch INTEGER)")
-        conn.execute("INSERT INTO SCHEMA_VERSION VALUES (36)")
+        conn.execute("INSERT INTO SCHEMA_VERSION VALUES (?)", (_NEWER_SCHEMA,))
         conn.execute("INSERT INTO RUNTIME_EPOCH VALUES (1, 7)")
         conn.execute("INSERT INTO STATE_META VALUES (?, '{}')", (FEATURE_MARKER_PREFIX + "detached_worker_hold",))
         conn.execute("INSERT INTO STATE_META VALUES (?, ?)", (WRITER_KEY, _NEWER_STAMP))
 
         facts = read_state_compat_facts(conn)
         assert facts["declared"] == frozenset({"detached_worker_hold"})
-        assert facts["schema_version"] == 36
+        assert facts["schema_version"] == _NEWER_SCHEMA
         assert facts["runtime_epoch"] == 7
         with pytest.raises(IncompatibleSavedState) as exc:
             activate_for_running_build(conn)

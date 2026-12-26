@@ -22,6 +22,7 @@ from persistence.housekeeping.maintenance import (
     IMPORT_MAX_TOTAL_MESSAGES, ForeignImportResult, ForeignOrigin, ForeignTurn, ImportResult, SessionExport,
     SessionExportRow, SessionLineageExport,
 )
+from session_rules.origin import known_origin
 from session_rules.session_ids import new_session_id
 from utils import safe_json_loads
 
@@ -210,6 +211,7 @@ def _normalize_import_message(message: dict[str, Any], message_index: int) -> di
     if token_count is not None and not (_SQLITE_INT_MIN <= token_count <= _SQLITE_INT_MAX):
         raise ValueError("token_count is outside SQLite's integer range")
     clean_message["token_count"] = token_count
+    clean_message["origin"] = known_origin(clean_message.get("origin"))
     message_path = f"session.messages[{message_index}]"
     timestamp = clean_message.get("timestamp")
     if timestamp is not None and coerce_epoch(timestamp, field="messages[].timestamp") is None:

@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional, Tuple
 
 from utils import base_url_host_matches, base_url_hostname
+from hermes_cli.provider_ids import alias_view, catalog_id, is_shorthand
 from hermes_cli.provider_seam import GuardedDict
 
 logger = logging.getLogger(__name__)
@@ -114,35 +115,11 @@ class ProviderDef:
     source: str = ""                      # "models.dev", "hermes", "user-config"
 
 
-# -- Aliases: human-friendly / legacy names grouped by canonical (models.dev where possible) id;
-# ``ALIASES`` is the inverted lookup table. ---------------------------------------------------
-_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
-    "openrouter": ("openai",), "zai": ("glm", "z-ai", "z.ai", "zhipu"), "xai": ("x-ai", "x.ai", "grok"),
-    "xai-oauth": ("grok-oauth", "xai-oauth", "x-ai-oauth", "xai-grok-oauth"),
-    "nvidia": ("nim", "nvidia-nim", "build-nvidia", "nemotron"),
-    "kimi-for-coding": ("kimi", "kimi-coding", "kimi-coding-cn", "moonshot"),
-    "stepfun": ("step", "stepfun-coding-plan"), "minimax-cn": ("minimax-china", "minimax_cn"),
-    "anthropic": ("claude", "claude-code"), "openai-codex": ("chatgpt", "chatgpt-codex"),
-    "vercel": ("ai-gateway", "aigateway", "vercel-ai-gateway"),
-    "opencode": ("opencode-zen", "zen"), "opencode-go": ("go", "opencode-go-sub"), "kilo": ("kilocode", "kilo-code", "kilo-gateway"),
-    "deepseek": ("deep-seek",), "alibaba": ("dashscope", "aliyun", "qwen", "alibaba-cloud"),
-    "alibaba-coding-plan": ("alibaba_coding", "alibaba-coding", "alibaba_coding_plan"),
-    "huggingface": ("hf", "hugging-face", "huggingface-hub"), "novita": ("novita-ai", "novitaai"),
-    "xiaomi": ("mimo", "xiaomi-mimo"), "tencent-tokenhub": ("tencent", "tokenhub", "tencent-cloud", "tencentmaas"),
-    "tencent-tokenplan": ("tokenplan", "tencent-lkeap"),
-    "bedrock": ("aws", "aws-bedrock", "amazon-bedrock", "amazon"), "arcee": ("arcee-ai", "arceeai"),
-    "gmi": ("gmi-cloud", "gmicloud"), "fireworks": ("fireworks-ai", "fw"), "upstage": ("solar",),
-    "actual": ("actual-computer", "actualcomputer", "aci"),
-    "nebius-token-factory": ("nebius", "nebius-tokenfactory", "nebius-tf", "token-factory", "tokenfactory"),
-    "lmstudio": ("lmstudio", "lm-studio", "lm_studio"),
-    # Local OpenAI-compatible servers route through the generic "custom" provider,
-    # matching hermes_cli.auth and hermes_cli.models so every layer agrees. Issue #62213.
-    "custom": ("ollama", "local", "vllm", "llamacpp", "llama.cpp", "llama-cpp"),
-}
-ALIASES: dict[str, str] = {alias: canon for canon, aliases in _ALIAS_GROUPS.items() for alias in aliases}
-# Legacy typed names that alias a provider other than the one whose host they name: ``openai``
-# still selects OpenRouter when typed, but a URL inferred as ``openai`` is api.openai.com.
-_HOST_IDENTITY_ALIAS_EXCEPTIONS = frozenset({"openai"})
+# -- Aliases: typed name -> Hermes id, a view of ``provider_ids``. The providers left out resolve
+# through their plugin profile here; an entry would answer before it. -------------------------------
+ALIASES: dict[str, str] = alias_view(shorthand=True, without=(
+    "gemini", "kimi-coding-cn", "kimi-oauth", "minimax-oauth", "ollama-cloud", "qwen-oauth", "vertex",
+    "or", "open-router"))
 
 
 # -- Display labels for providers not in the models.dev catalog ---------------
@@ -218,19 +195,20 @@ def _is_static_canonical(key: str) -> bool:
         try:
             from hermes_cli.auth import BUILTIN_PROVIDER_IDS
         except ImportError:
-            return key in HERMES_OVERLAYS or key in _ALIAS_GROUPS
-        _STATIC_CANONICAL_IDS = BUILTIN_PROVIDER_IDS | frozenset(_ALIAS_GROUPS) | frozenset(HERMES_OVERLAYS)
+            return key in HERMES_OVERLAYS or key in ALIASES.values()
+        _STATIC_CANONICAL_IDS = BUILTIN_PROVIDER_IDS | frozenset(ALIASES.values()) | frozenset(HERMES_OVERLAYS)
     return key in _STATIC_CANONICAL_IDS
 
 
 def normalize_provider(name: str, overlay_profiles: Optional[list] = None) -> str:
-    """Resolve aliases and normalise casing to a canonical provider id.
+    """Resolve aliases and normalise casing to a provider's catalogue key (``provider_ids.catalog_id``),
+    the key ``HERMES_OVERLAYS`` and models.dev use: ``zen`` and ``opencode-zen`` -> ``opencode``.
 
     *overlay_profiles*: an ``_overlay_profiles()`` result, so a loop over many names reads the
     profile list once instead of per name."""
     key = name.strip().lower()
-    if key in ALIASES:
-        return ALIASES[key]
+    if key in ALIASES or catalog_id(key) != key:
+        return catalog_id(ALIASES.get(key, key))
     prof = None if _is_static_canonical(key) else _overlay_profile(key, overlay_profiles)
     return _profile_overlay_key(prof) if prof is not None else key
 
@@ -238,10 +216,10 @@ def normalize_provider(name: str, overlay_profiles: Optional[list] = None) -> st
 def normalize_host_provider(name: str) -> str:
     """Canonical id for a provider *inferred from an endpoint host* (``_infer_provider_from_url``).
 
-    Like :func:`normalize_provider`, except a legacy alias naming another provider's host keeps
+    Like :func:`normalize_provider`, except a shorthand naming another provider's host keeps
     its own identity, so api.openai.com never reads as OpenRouter's endpoint."""
     key = name.strip().lower()
-    return key if key in _HOST_IDENTITY_ALIAS_EXCEPTIONS else normalize_provider(key)
+    return key if is_shorthand(key) else normalize_provider(key)
 
 
 def overlay_profile_id(canonical: str) -> str:

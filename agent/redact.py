@@ -829,14 +829,34 @@ _B64_PEM_RE = re.compile(r"LS0tLS1CRUdJTi[A-Za-z0-9+/=]{60,}")
 _PGP_PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]*?-----END PGP PRIVATE KEY BLOCK-----"
 )
-# Line ends may be CRLF (Windows writes .ppk that way) or a JSON-escaped ``\\n``.
-_PPK_EOL = r"(?:\r?\n|\\r\\n|\\n)"
-# Body lines may carry read_file's ``  4|`` line-number gutter.
-_PPK_BODY_GUTTER = r"[ \t]*+(?:[0-9]++(?:[|:]|\t)[ \t]*+)?"
+# Line ends may be CRLF (Windows writes .ppk that way) or JSON-escaped, once or more.
+_PPK_EOL = r"(?:\r?\n|(?:\\++r)?\\++n)"
+# Body lines may carry read_file's ``  4|`` line-number gutter; its tab may be JSON-escaped like the line end.
+_PPK_TAB = r"(?:\t|\\++t)"
+_PPK_BODY_GUTTER = rf"(?: |{_PPK_TAB})*+(?:[0-9]++(?:[|:]|{_PPK_TAB})(?: |{_PPK_TAB})*+)?"
+# The ``n`` of an escaped line break is no part of the name after it. ``last`` is a line too short to
+# tell from a word: _redact_ppk_body masks it only when the count or the footer says it is the key's.
+# A marker in the body is an earlier pass over a key still arriving; it hides an unknown number of lines.
 _PUTTY_PRIVATE_LINES_RE = re.compile(
-    rf"(?<![\w-])(Private-Lines:[ \t]*+[0-9]++[ \t]*+(?P<eol>{_PPK_EOL}))"
-    rf"(?:{_PPK_BODY_GUTTER}[A-Za-z0-9+/=]{{16,}}+[ \t]*+{_PPK_EOL}?)++"
+    rf"(?:(?<![\w-])|(?<=\\[nrt]))(?P<head>Private-Lines:[ \t]*+(?P<count>[0-9]++)[ \t]*+(?P<eol>{_PPK_EOL}))"
+    rf"(?P<body>(?:{_PPK_BODY_GUTTER}(?:[A-Za-z0-9+/=]{{16,}}+|\[REDACTED PRIVATE KEY\])[ \t]*+{_PPK_EOL}?)*+)"
+    rf"(?P<last>(?:(?<=\n)|(?<=\\n)){_PPK_BODY_GUTTER}[A-Za-z0-9+/=]{{1,15}}+[ \t]*+(?:{_PPK_EOL}|(?=\\*+[\"'`]|\Z)))?+"
 )
+_PPK_BODY_LINE_RE = re.compile(r"[A-Za-z0-9+/=]{16,}+")
+_PPK_FOOTER_RE = re.compile(rf"{_PPK_BODY_GUTTER}Private-(?:MAC|Hash):")
+
+
+def _redact_ppk_body(m: "re.Match[str]") -> str:
+    body, last = m.group("body"), m.group("last") or ""
+    lines = len(_PPK_BODY_LINE_RE.findall(body))
+    counted = lines and "[" not in body and m.group("count") == str(lines + 1)
+    if last and (_PPK_FOOTER_RE.match(m.string, m.end()) or counted):
+        last = ""  # the key's own last line; any other short line is a word after the key and stays
+    elif not lines:
+        return m.group(0)
+    return f"{m.group('head')}[REDACTED PRIVATE KEY]{m.group('eol')}{last}"
+
+
 _AGE_SECRET_KEY_RE = re.compile(r"AGE-SECRET-KEY-1[0-9A-Z]{20,}")
 
 
@@ -1270,9 +1290,7 @@ def _redact_private_key_blocks(text: str) -> str:
     if "END PGP PRIVATE KEY BLOCK" in text:  # no END, no match: skip the quadratic scan
         text = _PGP_PRIVATE_KEY_RE.sub("[REDACTED PRIVATE KEY]", text)
     if "Private-Lines:" in text:
-        text = _PUTTY_PRIVATE_LINES_RE.sub(
-            lambda m: m.group(1) + "[REDACTED PRIVATE KEY]" + m.group("eol"), text
-        )
+        text = _PUTTY_PRIVATE_LINES_RE.sub(_redact_ppk_body, text)
     if "AGE-SECRET-KEY-1" in text:
         text = _AGE_SECRET_KEY_RE.sub("[REDACTED PRIVATE KEY]", text)
     return text

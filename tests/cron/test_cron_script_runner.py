@@ -42,6 +42,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.cron.skew_grace import fork_during_the_grace
+
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="flock / process groups")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1036,21 +1038,6 @@ def test_d_code_skew_bounded_drain_marks_a_term_trapping_clean_exit_for_refire(r
     assert rec.get("last_status") != "ok", rec
 
 
-def _term_waits_for(monkeypatch, path):
-    """The TERM leg returns once the script's TERM handler has written *path*, so the kill grace never
-    races the handler's fork on a loaded host. The grace, re-snapshot and KILL after it are the real ones."""
-    from cron import scheduler_script as ss
-
-    real = ss._signal_script_tree
-
-    def signal_tree(proc, snapshot, sig):
-        real(proc, snapshot, sig)
-        if sig == signal.SIGTERM:
-            _wait_for(lambda: path.exists() and path.read_text().strip(), 30, what="TERM handler's fork")
-
-    monkeypatch.setattr(ss, "_signal_script_tree", signal_tree)
-
-
 # The late child is reparented outside the pytest subtree once its parent dies; the conftest
 # kill guard would block the very SIGKILL under test.
 @pytest.mark.live_system_guard_bypass
@@ -1067,12 +1054,13 @@ def test_d_skew_kill_reaches_a_descendant_forked_during_the_term_grace(root, tmp
     import cron.scheduler as sched
     from cron import lanes
 
-    gpid, ready = tmp_path / "g.pid", tmp_path / "ready"
+    gpid, ready, grace = tmp_path / "g.pid", tmp_path / "ready", tmp_path / "grace"
     child = tmp_path / "child.py"
     child.write_text(
         "import os, signal, subprocess, sys, time\n"
         "def on_term(*_):\n"
         "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"    while not os.path.exists({str(grace)!r}):\n        time.sleep(0.01)\n"
         "    g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'],\n"
         f"                         start_new_session={late == 'setsid_child_stays'})\n"
         f"    open({str(gpid)!r}, 'w').write(str(g.pid))\n"
@@ -1093,7 +1081,7 @@ def test_d_skew_kill_reaches_a_descendant_forked_during_the_term_grace(root, tmp
         monkeypatch.setattr(sched, "_skew_interrupted_job_ids", set(), raising=False)
         runner = _skew_kill_runner(root, monkeypatch)
         monkeypatch.setattr(lanes, "RUNNER_SKEW_KILL_GRACE_S", 1.0)
-        _term_waits_for(monkeypatch, gpid)
+        fork_during_the_grace(monkeypatch, grace, gpid)
         runner._skew_kill()
         g = int(gpid.read_text())
         assert _wait_for(lambda: not psutil.pid_exists(g)
@@ -1125,11 +1113,12 @@ def test_d_skew_kill_reaches_a_setsid_escapee_of_an_exited_parent(root, tmp_path
 
     env_name = getattr(ss, "SCRIPT_RUN_TOKEN_ENV", "_HERMES_CRON_SCRIPT_RUN")
     token = uuid.uuid4().hex
-    gpid, ready = tmp_path / "g.pid", tmp_path / "ready"
+    gpid, ready, grace = tmp_path / "g.pid", tmp_path / "ready", tmp_path / "grace"
     child = tmp_path / "child.py"
     child.write_text(
         "import os, signal, subprocess, sys, time\n"
         "def on_term(*_):\n"
+        f"    while not os.path.exists({str(grace)!r}):\n        time.sleep(0.01)\n"
         "    g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'],\n"
         "                         start_new_session=True, stdin=subprocess.DEVNULL,\n"
         "                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
@@ -1152,7 +1141,7 @@ def test_d_skew_kill_reaches_a_setsid_escapee_of_an_exited_parent(root, tmp_path
         monkeypatch.setattr(sched, "_skew_interrupted_job_ids", set(), raising=False)
         runner = _skew_kill_runner(root, monkeypatch)
         monkeypatch.setattr(lanes, "RUNNER_SKEW_KILL_GRACE_S", 1.0)
-        _term_waits_for(monkeypatch, gpid)
+        fork_during_the_grace(monkeypatch, grace, gpid)
         runner._skew_kill()
         g = int(gpid.read_text())
         assert _wait_for(lambda: not psutil.pid_exists(g)

@@ -197,6 +197,17 @@ def test_admit_refuses_on_the_canonical_fwa_verdict_naming_axis_and_number(board
     assert ka.admit(tid, "ace-ai", "ruling", spawn_fn=_spawn, measure_remote_fn=_remote(load1=49.0))["host"] == "ace-ai"
 
 
+@pytest.mark.parametrize("status", ["blocked", "scheduled"])
+def test_admit_refuses_a_parked_card_and_names_the_unblock(board, monkeypatch, status):
+    tid = _card()
+    with kb.connect_closing() as conn:
+        conn.execute("UPDATE tasks SET status=?, next_eligible_at=9999999999 WHERE id=?", (status, tid))
+        conn.commit()
+    with pytest.raises(ka.AdmitRefused, match=f"status is {status}, .*run first: hermes kanban unblock {tid}$"):
+        ka.admit(tid, "ace-ai", "ruling", spawn_fn=_spawn, measure_remote_fn=_remote())
+    assert _status(tid) == status and _events(tid) == []
+
+
 def test_admit_refuses_a_running_card_naming_its_host(board, monkeypatch):
     tid = _card()
     ka.admit(tid, "ace-ai", "ruling", spawn_fn=_spawn, measure_remote_fn=_remote())

@@ -136,7 +136,7 @@ def test_report_of_a_clean_board_and_one_with_refused_texts(home):
     assert main["waiting"] == {"comment": 1, "link": 1} and behind != key
     assert main["sent"] == {"card": 2, "comment": 1, "link": 1} and main["local"] == {"card": 4, "comment": 4, "link": 2}
     # What a refused text does: the rest is sent exactly and comes back exactly, the refused cards as named stubs.
-    assert len(main["checks"]) == 4 and all(main["checks"].values()), done.stdout
+    assert len(main["checks"]) == 5 and all(main["checks"].values()), done.stdout
     assert main["checkpoint"] == "clean" and main["cold"]["staged"] == 4 and main["cold"]["named"] == main["refused"]
     assert "cold_no_checkpoint" not in main and main["claims_refused"] == {"linear_parent_pending": 1, "linear_pending": 3}
     assert ("EFFECT of 5 refused text(s): the rest of the board synced; waiting behind a refused card: comment=1, link=1. The "
@@ -161,6 +161,32 @@ def test_one_refused_comment_stops_the_checkpoint_of_the_whole_board(home, rewri
     else:           # both readers agree, and both show the card without the text Linear never got
         assert cold["staged"] == 2 and shows["absent"] == shows["cli_worker_differ"] == [], done.stdout
         assert shows["source_differ"] == [child]
+
+
+def test_a_card_past_linears_limit_and_writers_that_never_stop(tmp_path):
+    """t_721ce4c3, small: more comments than a card may create in one run, while the board is written ten times a second."""
+    home = tmp_path / "made"
+    done, report = _rehearse(home, "--synthetic", "230", "--write-every", "0.1")
+    assert done.returncode == 0, done.stdout + done.stderr
+    (board,) = report["boards"]
+    assert len(board["checks"]) == 8 and all(board["checks"].values()) and board["most_comments"] > 230, done.stdout
+    assert [s["paced"] for s in board["syncs"]][:2] == [True, True] and board["excluded"] == 2_000
+    writers = board["writers"]
+    assert writers["confirmed_syncs"] == writers["before_checkpoint"] == len(board["syncs"]), done.stdout
+    (home.parent / "report.json").unlink()
+    again = _run(home, "--synthetic", "1")
+    assert again.returncode == 2 and "--synthetic makes a new one" in again.stderr
+
+
+def test_writers_on_a_board_without_checkpoint_as_of_are_a_failure(home):
+    """No timed write lands in this run: the one the script makes before each checkpoint is enough, on any machine."""
+    _clean_board("side-board")
+    done, report = _rehearse(home, "--board", "side-board", "--write-every", "3600")
+    (board,) = report["boards"]
+    assert done.returncode == 1 and board["checks"]["readback exact"], done.stdout + done.stderr
+    assert not board["checks"]["every sync confirmed the checkpoint while the board was written"], done.stdout
+    writers = board["writers"]
+    assert writers["confirmed_syncs"] == 0 and writers["writes"] == writers["before_checkpoint"] == len(board["syncs"]), done.stdout
 
 
 def test_refuses_an_enrolled_copy_and_a_linked_file(home):

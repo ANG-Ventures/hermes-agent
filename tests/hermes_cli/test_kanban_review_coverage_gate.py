@@ -63,7 +63,7 @@ def coverage(lenses=None, **overrides):
     return 'review_coverage: ' + json.dumps(payload)
 
 
-def test_three_lenses_refused_and_four_accepted_with_persistence(review):
+def test_missing_lens_refused_and_full_set_accepted_with_persistence(review):
     with kb.connect() as conn:
         kb.add_comment(conn, review, 'argus', coverage(lenses=lenses_without()), run_id=kb.get_task(conn, review).current_run_id)
         ok, detail = kb.request_changes(conn, review, reason='BEHAVIOUR: fix missing guard')

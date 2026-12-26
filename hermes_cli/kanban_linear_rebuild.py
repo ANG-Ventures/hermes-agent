@@ -87,35 +87,27 @@ def unconfirmed(conn: sqlite3.Connection, *, since: int = 0,
 
     A withheld removal must not be silently archived: a fresh enrollment snapshots only live links.
     """
-    from hermes_cli.kanban_linear_out import LINK_WITHHELD, comments_past_cap, excluded_cards, link_scope
+    from hermes_cli.kanban_linear_out import LINK_WITHHELD, comments_past_cap, link_scope
 
     # Scope and dirty keys must describe the same SQLite read, but never hold a snapshot during network I/O.
     conn.execute("SAVEPOINT linear_pending_scope")
     try:
         check_sent = draining and conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
                                                "AND name = 'kanban_linear_out_sent'").fetchone()
-        excluded = excluded_cards(conn)
         out: Dict[str, FrozenSet[str]] = {}
         past = frozenset().union(*comments_past_cap(conn).values())   # stay local, like a withheld link
-        for kind, key in conn.execute("SELECT kind, key FROM kanban_capture_dirty WHERE generation > ? "
-                                      "ORDER BY kind, key", (since,)):
-            if kind == "card":
-                cards = {key}
-            elif kind == "link":
+        # cards: a comment's may be empty (no hot or retained row names it); excluded: those of them out of scope.
+        for kind, key, cards, excluded in cap.linear_dirty_in_scope(conn, since, sent_links=bool(check_sent)):
+            if kind == "link":
                 if link_scope(conn, key, excluded=excluded, allow_removed=True) == LINK_WITHHELD:
                     if not (check_sent and conn.execute(
                             "SELECT 1 FROM kanban_linear_out_sent WHERE kind = 'link' AND key = ?", (key,)
                     ).fetchone()):
                         continue
-                    out[f"{kind}:{key}"] = frozenset(key.split(">", 1))
+                    out[f"{kind}:{key}"] = frozenset(cards)
                     continue
-                cards = set(key.split(">", 1))
-            elif key in past:
+            elif kind == "comment" and key in past:
                 continue
-            else:   # comment: its card, if a hot or retained row still names it
-                cards = {r[0] for r in conn.execute(
-                    "SELECT task_id FROM task_comments WHERE id = CAST(? AS INTEGER) UNION "
-                    "SELECT task_id FROM kanban_capture_retained WHERE comment_id = CAST(? AS INTEGER)", (key, key))}
             if not cards or cards - excluded:
                 out[f"{kind}:{key}"] = frozenset(cards)
         return out

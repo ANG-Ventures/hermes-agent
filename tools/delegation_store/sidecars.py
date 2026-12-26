@@ -86,7 +86,7 @@ def preview(value: Any) -> Any:
 #: What a batch result says about children that fell back from the pool to this host (delegate_pool_placement).
 PLACEMENT_KEYS = ("placement_warning", "local_fallbacks")
 _PREVIEW_CHILD_FIELDS = ("task_index", "status", "summary", "error", "model", "role", "goal",
-                         "exit_reason", "api_calls", "duration_seconds", "placement", "results_folder")
+                         "exit_reason", "api_calls", "duration_seconds", "placement", "results_folder", "workspace_left")
 _PREVIEW_RESULT_FIELDS = ("status", "summary", "error", "exit_reason", "api_calls",
                           "duration_seconds", "total_duration_seconds", "model", *PLACEMENT_KEYS)
 
@@ -165,3 +165,18 @@ def write_sidecar(target: Path, body: bytes) -> bool:
     except OSError:
         logger.warning("async_delegation_offload_failed sidecar=%s", target, exc_info=True)
         return False
+
+
+def unlink_unreferenced(path: Path, registry: dict[str, Any], queued: list[str]) -> None:
+    """Delete the ``queued`` sidecars that the committed ``registry`` no longer references.
+
+    A same-id record offloaded later in the same transaction reuses the queued path (Prism c41dd8d3a75b)."""
+    referenced = {
+        str(path.parent / r["offloaded"]["sidecar"])
+        for r in registry.get("records", {}).values()
+        if isinstance(r, dict) and isinstance(r.get("offloaded"), dict)
+        and isinstance(r["offloaded"].get("sidecar"), str)
+    }
+    for sidecar in set(queued) - referenced:
+        with contextlib.suppress(OSError):
+            Path(sidecar).unlink()

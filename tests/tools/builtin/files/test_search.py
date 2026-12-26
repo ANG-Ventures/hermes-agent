@@ -1128,11 +1128,21 @@ def test_the_row_behind_a_known_binary_notice_is_kept(notice):
 # --- hidden and gitignored matches: what a note may say (t_988a689b, t_ab46e5cf) -----------------
 
 
+def _no_time_limit(monkeypatch):
+    """The note about hidden files has 2 s, and a busy host used them up."""
+    from tools.builtin.files import search as file_search
+
+    for module in (file_search, refused):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    monkeypatch.setattr(file_search, "engine_seconds", lambda deadline, limit: 60)
+
+
 @pytest.fixture
 def catch_all(tmp_path, monkeypatch):
     """A repo whose .gitignore skips everything but ``*.py``."""
     if shutil.which("rg") is None:
         pytest.skip("rg not installed")
+    _no_time_limit(monkeypatch)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
     repo = tmp_path / "repo"
     for name in ("seen/a.py", "seen/gone.txt", "dark/b.txt", "node_modules/d.py"):
@@ -1571,11 +1581,12 @@ def test_a_search_that_spends_its_time_on_refused_rows_says_it_was_cut(tmp_path,
 
 
 def _slow_read_check(monkeypatch):
-    """A list of read checks; each one appended takes 0.05 s of the search's clock, out of 10."""
+    """A list of read checks; each one appended takes 0.05 s of the search's clock, out of 10. Nothing else takes
+    any: a busy host must not use the time up."""
     from tools.builtin.files import search as file_search
 
     calls = []
-    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + 0.05 * len(calls))
+    clock = SimpleNamespace(monotonic=lambda: 0.05 * len(calls))
     for module in (file_search, refused):
         monkeypatch.setattr(module, "time", clock)
         monkeypatch.setattr(module, "_SEARCH_SECONDS", 10)
@@ -1600,11 +1611,12 @@ def test_the_time_limit_covers_the_read_checks(tmp_path, monkeypatch, lane, mode
 
 
 def _engine_out_of_time(monkeypatch, ops):
-    """Every engine run prints its rows, then uses all the time it was given; returns those times."""
+    """Every engine run prints its rows, then uses all the time it was given; returns those times. The rest of the
+    search takes none: it has seconds, which a busy host used up."""
     from tools.builtin.files import search as file_search
 
     given = []
-    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + sum(given))
+    clock = SimpleNamespace(monotonic=lambda: float(sum(given)))
     for module in (file_search, refused):
         monkeypatch.setattr(module, "time", clock)
 

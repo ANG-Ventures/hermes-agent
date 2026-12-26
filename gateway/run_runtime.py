@@ -337,6 +337,8 @@ TURN_SETTLE_SECONDS = 45.0
 # What a stop keeps of its watchdog leash for the phases after the settle (adapter teardown, executor
 # quiesce, SessionDB close, exit-state writes): the settle never spends it.
 STOP_TAIL_RESERVE_SECONDS = 10.0
+# What the listener's running requests get to finish when the stop has nothing left to give the settle.
+API_STOP_MIN_GRACE_SECONDS = 0.5
 
 
 def managed_turn_count(runner):
@@ -951,4 +953,11 @@ async def settle_gateway_runtime(runner, budget=None, reason=None):
         store.revoke()
     handle = getattr(runner, 'session_api', None)
     if handle is not None:
-        await stop_gateway_api(handle)
+        if budget is None:
+            await stop_gateway_api(handle)
+        else:
+            # The listener's own 5 s wait took most of the 6 s a busy stop had left (t_f5560468).
+            started = asyncio.get_running_loop().time()
+            await stop_gateway_api(handle, grace=max(API_STOP_MIN_GRACE_SECONDS, deadline - started))
+            logger.info('Shutdown phase: gateway API stopped in %.2fs',
+                        asyncio.get_running_loop().time() - started)

@@ -13,6 +13,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_linear_comment_index as ci
 from hermes_cli import kanban_linear_out as lo, kanban_linear_split_index as si, kanban_linear_transport as lt
+from tests.hermes_cli.linear_fake import Clock
 from tests.hermes_cli.test_kanban_linear_comment_attribution import ATTR
 from tests.hermes_cli.test_kanban_linear_comment_index import MIXED, _index, _ops, _seed, _set_profile
 from tests.hermes_cli.test_kanban_linear_large_enrollment import DEFERRED, _configured
@@ -167,7 +168,8 @@ def test_enrol_retry_grow_and_cold_rebuild(tmp_path, monkeypatch, all_assignees_
     fake = _board(tmp_path, monkeypatch, [120, 3, 0])
     dry = cli("linear-sync", "--dry-run")
     assert dry["exit"] == 0 and "would send cards=3 comments=123" in dry["stdout"] and not fake.issues, dry
-    first = cli("linear-sync")
+    clock = Clock.install(monkeypatch)
+    first, _ = clock.sync(cli)
     assert first["exit"] == 0 and "checkpoint: confirmed" in first["stdout"], first
     index, parts = _stored(fake)
     assert index == _expected() and len(index) == 120 and len(parts) >= 5
@@ -365,13 +367,11 @@ def test_admission_bounds(tmp_path, monkeypatch, all_assignees_spawnable):
     conn, _ = _configured(tmp_path, monkeypatch)
     with contextlib.closing(conn):
         _seed(conn, [10_000] + [0] * 1_499, authors=tuple(f"lane{i}" for i in range(200)))
-        assert lo._size_refusal(conn, large=True, split=True, attribution=True) is None   # any number of labels
-        assert lo._size_refusal(conn, large=True, compact=True)                           # past the compact profile
+        # Any number of labels, and of comments: what is past Linear's limit would fit no profile and stays local.
+        assert lo._size_refusal(conn, large=True, split=True, attribution=True) is None
+        assert "1500 active card(s) (cap 675)" in lo._size_refusal(conn, large=True, compact=True)
+        assert "(cap 1492)" in lo._size_refusal(conn, large=True)
         with kb.write_txn(conn):
-            conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'a', 'x', 1)", (HOT,))
-        assert "10001 comment(s)" in lo._size_refusal(conn, large=True, split=True)
-        with kb.write_txn(conn):
-            conn.execute("DELETE FROM task_comments WHERE body = 'x'")
             conn.execute("INSERT INTO tasks (id, title, status, created_at) VALUES ('t_ffffffff', 'x', 'ready', 0)")
         assert "1501 active card(s)" in lo._size_refusal(conn, large=True, split=True)
 
@@ -388,16 +388,17 @@ def test_cold_rebuild_reads_more_than_200_pages(tmp_path, monkeypatch, all_assig
     assert [op for op, _ in fake.requests[start:]].count("RecoveryIssues") == 203
 
 
-@pytest.mark.slow_test(900, reason="1,500 cards and 10,000 comments on one of them, through the real CLI, twice, and a rebuild")
+@pytest.mark.slow_test(900, reason="1,500 cards and 2,500 comments on one of them, 100 a run through the real CLI, and a rebuild")
 def test_at_the_real_bounds(tmp_path, monkeypatch, all_assignees_spawnable):
-    fake = _board(tmp_path, monkeypatch, [10_000] + [0] * 1_499)
-    first = cli("linear-sync")
-    assert first["exit"] == 0 and "checkpoint: confirmed" in first["stdout"], first["stderr"][-600:]
-    assert len(fake.issues) == 1_500 and len(fake.comments) == 10_000
-    index, parts = _stored(fake)
-    assert index == _expected() and len(index) == 10_000 and 2 <= len(parts) <= 5
+    fake = _board(tmp_path, monkeypatch, [2_500] + [0] * 1_499)
+    first, runs = Clock.install(monkeypatch).sync(cli)
+    assert first["exit"] == 0 and "checkpoint: confirmed" in first["stdout"] and runs == 19, first["stderr"][-600:]
+    assert f"{HOT} has 600 past the cap of 1900 per card" in first["stdout"]
+    assert len(fake.issues) == 1_500 and len(fake.comments) == 1_900 and fake.refused_comments == {"cap": 0, "rate": 0}
+    index, _ = _stored(fake)
+    assert index == _expected() and len(index) == 1_900
     assert max(size for _, size in fake.wire) <= lt.LARGE_REQUEST_BYTES
     start = len(fake.requests)
     assert cli("linear-sync")["exit"] == 0 and _ops(fake, start) == []
     rebuilt, _, _ = _cold(tmp_path, monkeypatch)
-    assert "staged=1500 comments=10000" in rebuilt["stdout"] and "matched-to-checkpoint" in rebuilt["stdout"], rebuilt
+    assert "staged=1500 comments=1900" in rebuilt["stdout"] and "matched-to-checkpoint" in rebuilt["stdout"], rebuilt

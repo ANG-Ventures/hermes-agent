@@ -264,7 +264,7 @@ def _load_hermes_config_yaml(text: str | None = None) -> dict[str, Any]:
     return root
 
 
-_SUPPORTED_LCM_CONFIG_YAML_KEYS = {"context_threshold", "fresh_tail_shrink_over_threshold"}
+_SUPPORTED_LCM_CONFIG_YAML_KEYS = {"context_threshold", "fresh_tail_shrink_over_threshold", "replay_identity"}
 
 
 def _ignored_lcm_config_yaml_keys(cfg: dict[str, Any] | None = None) -> list[str]:
@@ -480,6 +480,18 @@ def _hermes_codex_gpt55_autoraise_with_source(default: bool) -> tuple[bool, str]
         return default, "default"
     except Exception:
         return default, "default"
+
+
+REPLAY_IDENTITY_MODES = ("content", "shadow", "uid")
+
+
+def _replay_identity_setting(default: str) -> str:
+    """``lcm.replay_identity`` (env LCM_REPLAY_IDENTITY wins); an unknown value means ``content``."""
+    value = _parse_str_env("LCM_REPLAY_IDENTITY", _hermes_lcm_value("replay_identity"))
+    if value is None:
+        return default
+    mode = str(value).strip().lower()
+    return mode if mode in REPLAY_IDENTITY_MODES else "content"
 
 
 @dataclass(frozen=True)
@@ -864,6 +876,9 @@ class LCMConfig:
 
     # -- Storage ---
     database_path: str = ""       # empty = HERMES_HOME/lcm.db; LCM_DATABASE_PATH may override
+    # How a replayed row is matched to its stored copy: content (compare text) | shadow | uid (the host's
+    # message_uid). Fork-only; nothing reads it yet. lcm.replay_identity / LCM_REPLAY_IDENTITY.
+    replay_identity: str = "content"
     # Optional per-row AEAD for raw message columns. When enabled, cryptography
     # must be installed and the profile-local key file is created with 0600.
     encryption_enabled: bool = False
@@ -1268,6 +1283,8 @@ class LCMConfig:
             "LCM_GREP_AGENT_RESULT_CHARS",
             _hermes_lcm_int("grep_agent_result_chars", c.grep_agent_result_chars),
         )
+
+        c.replay_identity = _replay_identity_setting(c.replay_identity)
 
         c.config_sources = config_sources
         c.config_source_warnings = config_source_warnings

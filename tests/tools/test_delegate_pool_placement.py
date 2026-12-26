@@ -29,7 +29,7 @@ _HOST = types.SimpleNamespace(name="ace-ai", ssh_host="192.0.2.16", ssh_user="ka
 @pytest.fixture
 def pool(monkeypatch):
     """Knob on, one pool host, a granting allocator and a passing probe; records lease traffic."""
-    rec = {"admit": [], "release": [], "probe": [], "cleanup": [], "rm": []}
+    rec = {"admit": [], "release": [], "probe": [], "cleanup": [], "mark": []}
     monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_OPT_IN)
     monkeypatch.setattr(dpp, "_pool_hosts", lambda: [_HOST])
 
@@ -48,9 +48,14 @@ def pool(monkeypatch):
     monkeypatch.setattr(kh, "release_alloc", lambda rid: rec["release"].append(rid) or True)
     import terminal_backends.lifecycle as ttl
     monkeypatch.setattr(ttl, "cleanup_vm", lambda key, **_kw: rec["cleanup"].append(key))
-    monkeypatch.setattr(dpp, "_remove_workspace", lambda lease: rec["rm"].append(lease.workspace))
+
+    def _mark(lease, until):
+        rec["mark"].append((lease.workspace, until))
+        return {"files": 0, "bytes": 0, "whole": True}
+
+    monkeypatch.setattr(dpp, "_mark_workspace", _mark)
     monkeypatch.setattr(dpp, "_renew_loop", lambda lease: None)
-    monkeypatch.setattr(dpp, "_start_cleanup", dpp._remove_then_release)  # inline: assertions see rm + release
+    monkeypatch.setattr(dpp, "_start_marking", dpp._mark_then_release)  # inline: assertions see mark + release
     dpp.COUNTERS.clear()
     return rec
 
@@ -230,7 +235,7 @@ def test_release_is_idempotent(pool):
     dpp.release(None)
     assert pool["cleanup"] == ["delegate-pool:sa-1"]
     assert pool["release"] == ["rid-sa-1"]
-    assert pool["rm"] == ["/srv/ws/delegate-sa-1"]
+    assert [ws for ws, _until in pool["mark"]] == ["/srv/ws/delegate-sa-1"]
 
 
 def _child_that_reports(seen):

@@ -16,6 +16,8 @@ import logging
 import os
 import signal
 import threading
+import time
+from concurrent.futures import Future, wait
 from typing import Any, Awaitable, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -24,6 +26,62 @@ logger = logging.getLogger(__name__)
 POST_TEARDOWN_EXIT_GRACE_S = 10.0
 # Bound on best-effort warning log + graceful cleanup before invoking os._exit directly (#165416).
 POST_TEARDOWN_CLEANUP_TIMEOUT_S = 2.0
+
+
+# ``time.monotonic()`` at which a supervisor-timed stop wants the process gone (its watchdog's deadline).
+_exit_deadline: Optional[float] = None
+# ... and the moment just before the supervisor's SIGKILL, up to which the exit's durable writes may still run.
+_kill_deadline: Optional[float] = None
+
+
+def exit_no_later_than(deadline: float, kill_deadline: Optional[float] = None) -> None:
+    """Shorten the post-teardown grace so it ends by ``deadline``. A stop that finished at 48 s and then
+    waited 10 s for a tool-kill thread it had left behind ran into launchd's SIGKILL at 60 s (t_f5560468).
+    The time from there to ``kill_deadline`` goes to the exit's own cleanup, which fences queued message writes."""
+    global _exit_deadline, _kill_deadline
+    _exit_deadline, _kill_deadline = deadline, kill_deadline
+
+
+def _default_grace() -> float:
+    if _exit_deadline is None:
+        return POST_TEARDOWN_EXIT_GRACE_S
+    return min(POST_TEARDOWN_EXIT_GRACE_S, max(0.0, _exit_deadline - time.monotonic()))
+
+
+def _default_cleanup_timeout() -> float:
+    if _kill_deadline is None:
+        return POST_TEARDOWN_CLEANUP_TIMEOUT_S
+    return max(0.0, _kill_deadline - time.monotonic())
+
+
+# The stop's write of the rows of turns still in flight, and what names the turns it has not written yet.
+_turn_records: Optional[tuple[Future, Callable[[], list[str]]]] = None
+# Kept back from the exit's cleanup bound for the log drain that follows the wait.
+_AFTER_TURN_RECORDS_S = 1.0
+
+
+def exit_after_turn_records(future: Future, missing: Callable[[], list[str]]) -> None:
+    """Make the exit wait for ``future``: ``os._exit`` ends its thread mid-write, and nothing else joins it
+    once the stop has given up on it (t_f5560468)."""
+    global _turn_records
+    _turn_records = (future, missing)
+
+
+def wait_for_turn_records() -> None:
+    """Wait for the write as long as the exit's cleanup may run, then say how many turns have no row: the
+    write is still running, it failed, or it finished without an acknowledgement for them."""
+    if _turn_records is None:
+        return
+    future, missing = _turn_records
+    started = time.monotonic()
+    pending = wait([future], timeout=max(0.0, _default_cleanup_timeout() - _AFTER_TURN_RECORDS_S)).not_done
+    error = None if pending or future.cancelled() else future.exception()
+    unrecorded = missing()
+    if unrecorded or error is not None:
+        logger.warning("Exiting with %d in-flight turn(s) still unrecorded after a last %.1fs wait (write %s): %s",
+                       len(unrecorded), time.monotonic() - started,
+                       "still running" if pending else "failed" if error is not None else "over",
+                       " ".join(unrecorded) or "none", exc_info=error)
 
 
 def _graceful_exit(code: int) -> None:
@@ -47,8 +105,7 @@ def arm_post_teardown_exit(code: int, *, grace_s: Optional[float] = None,
     loop, and the entry point exits on its own); set the returned event, or send SIGTERM/SIGINT while
     the loop still runs, to exit now."""
     now = threading.Event()
-    grace = POST_TEARDOWN_EXIT_GRACE_S if grace_s is None else grace_s
-    cleanup_timeout = POST_TEARDOWN_CLEANUP_TIMEOUT_S if cleanup_timeout_s is None else cleanup_timeout_s
+    grace = _default_grace() if grace_s is None else grace_s
     fallback_exit = os._exit if force_exit is None else force_exit
     try:
         loop: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
@@ -77,7 +134,7 @@ def arm_post_teardown_exit(code: int, *, grace_s: Optional[float] = None,
         except (RuntimeError, OSError):
             fallback_exit(code)
             return
-        helper.join(timeout=cleanup_timeout)
+        helper.join(timeout=_default_cleanup_timeout() if cleanup_timeout_s is None else cleanup_timeout_s)
         if helper.is_alive():
             fallback_exit(code)
 

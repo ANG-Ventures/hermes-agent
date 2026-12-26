@@ -4,6 +4,7 @@
 ``skill_warning``: the assignee runs without the skills index (``agent.prompt_trim``, agent/prompt_trim.py), so the card
 is where its worker learns which skill it needs, and this one names none.
 ``operator_read_warning``: the body says ``operator-read: required``, which holds only a PR that changes a kept path.
+``output_warning``: a scratch card asks for files and names no place to keep them (t_0aab7067).
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from typing import Any, Iterable, Optional
 
 from agent.prompt_trim import profile_prompt_trim
 from agent.skill_utils import iter_skill_index_files
+from tools.delegation_output_check import missing_output_location
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_operator_read import REQUIRED_RE
 from hermes_cli.kanban_skill_resolve import profile_skill_dirs
@@ -53,9 +55,29 @@ def missing_skill_note(assignee: Optional[str], body: Optional[str], skills: Opt
             "`skills: <name>` to the body (`skills: none` if it needs none)")
 
 
+def card_output_warning(workspace_kind: Optional[str], title: Optional[str], body: Optional[str]) -> Optional[str]:
+    """Create-time warning for a ``scratch`` card. A warning, not a refusal: cards are also filed by scripts, where a
+    refusal loses the card, and 8 of 7260 real cards matched, most of them arguable (2026-12-10..24)."""
+    if workspace_kind != "scratch":
+        return None
+    ask = missing_output_location(f"{title or ''}\n{body or ''}")
+    if ask is None:
+        return None
+    return (f"this card asks for files (\"{ask}\") but does not say where to keep them; its scratch workspace is deleted after "
+            "the card is done. Comment the output path or branch on the card, or say to attach the files (kanban_attach)")
+
+
+def brief_warnings(workspace_kind: Optional[str], title: Optional[str], body: Optional[str], assignee: Optional[str],
+                   skills: Optional[Iterable[str]]) -> dict[str, str]:
+    """``{key: warning}`` for what a card's text leaves out, only the ones that apply."""
+    found = {"skill_warning": missing_skill_note(assignee, body, skills),
+             "output_warning": card_output_warning(workspace_kind, title, body)}
+    return {key: text for key, text in found.items() if text}
+
+
 def create_warnings(task: Any) -> dict[str, str]:
     """``{key: warning}`` for ``task``, only the ones that apply."""
     found = {"scope_warning": kb.inferred_scope_warning(task.body),
-             "skill_warning": missing_skill_note(task.assignee, task.body, task.skills),
              "operator_read_warning": OPERATOR_READ_WARNING if REQUIRED_RE.search(task.body or "") else None}
-    return {key: text for key, text in found.items() if text}
+    return {**{key: text for key, text in found.items() if text},
+            **brief_warnings(task.workspace_kind, task.title, task.body, task.assignee, task.skills)}

@@ -68,6 +68,11 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     deadline); 444 MB over the Studio's 73 real hybrid calls of 7 days. A refresh brings raw
     sqlite3.connect back; canary tests/context_engine/test_lcm_read_connections_temp_store.py
     (raw-connect census + temp-dir probe) fails.
+  - Host message ids (t_f9f14fcc, 2026-12-25; docs/ontology/a1-providers-messages-cron.md section 5):
+    host_uid_columns.py (fork-only module: messages.host_uid, messages.host_absorbed_uids, idx_msg_host_uid,
+    table emitted_rows), called from store.py `_init_db`, `append` and `_append_protected_batch`; config.py
+    `replay_identity` (lcm.replay_identity / LCM_REPLAY_IDENTITY). Upstream has none of it. A refresh drops it
+    with no error; canary tests/context_engine/test_lcm_host_uid_store.py fails.
 
 FORK CODE DROPPED AS SUPERSEDED BY UPSTREAM (verified, not guessed):
   - _compacted_replay_stored_tail_overlap: ReconcileMixin's _find_reconciled_cursor_for_store_tail
