@@ -831,6 +831,18 @@ def _json_object(text: Any, what: str) -> Dict[str, Any]:
     return value
 
 
+def mirror_overrides_mode(mirror_file: Path) -> Optional[str]:
+    """Value of ``_overrides`` in jobs.runtime.json (written right after the mirror mark, so
+    a short prefix is enough), or None."""
+    try:
+        with open(mirror_file, encoding="utf-8-sig") as fh:
+            head = fh.read(512)
+    except (OSError, UnicodeDecodeError):
+        return None
+    before, found, rest = head.partition('"_overrides": "')
+    return rest.partition('"')[0] if found and '"jobs"' not in before else None
+
+
 def overrides_mode() -> str:
     return "0"  # inert until the switch-on slice
 

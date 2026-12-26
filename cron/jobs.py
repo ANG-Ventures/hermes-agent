@@ -2605,7 +2605,9 @@ def _runtime_mirror_out_of_mode() -> bool:
     publish removes the mirror. A missing or unparsable jobs.json is never out of mode by shape."""
     merged = _jobs_file_carries_runtime()
     if _rs.definitions_only():
-        return merged is True or not _runtime_mirror_file().exists()
+        mirror = _runtime_mirror_file()
+        return merged is True or not mirror.exists() or (
+            _record_mode() != "0" and _rs.mirror_overrides_mode(mirror) != _record_mode())
     return merged is False or _runtime_mirror_file().exists()
 
 
