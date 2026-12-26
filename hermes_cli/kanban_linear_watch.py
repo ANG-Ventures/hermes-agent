@@ -70,6 +70,7 @@ class NotAnswered(Exception):
 class Board:
     slug: str
     team: Optional[str]                    # None: no longer a Linear board; dropped once its sync ended
+    path: Optional[Path] = None            # its board file; resolving it costs more than reading it, so once per open
     conn: Optional[sqlite3.Connection] = None
     file: Optional[tuple] = None           # (device, inode) of the open file: a restored board is opened again
     revision: Optional[int] = None         # now; None: no readable enrolled board file, so never started here
@@ -87,7 +88,7 @@ class Board:
     def close(self) -> None:
         if self.conn is not None:
             self.conn.close()
-        self.conn = self.file = self.revision = None
+        self.path = self.conn = self.file = self.revision = None
 
 
 def state_path(suffix: str) -> Path:
@@ -129,6 +130,7 @@ class Watch:
     def __init__(self, *, spawn: Callable = spawn_sync, kill: Callable = kill_group,
                  clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time) -> None:
         self.spawn, self.kill, self.clock, self.wall = spawn, kill, clock, wall
+        self.home, self.state = kb.kanban_home(), state_path("json")
         self.boards: dict[str, Board] = {}
         self.config: Optional[tuple] = None   # the config file's stamp at the last read
         self.post = self.token_source = None
@@ -142,7 +144,7 @@ class Watch:
     def load(self) -> None:
         """The boards of the config file, read again when the file changed. Raises when it cannot be read."""
         try:
-            st = (kb.kanban_home() / "config.yaml").stat()
+            st = (self.home / "config.yaml").stat()
             stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
         except FileNotFoundError:
             stamp = ()
@@ -205,11 +207,11 @@ class Watch:
 
     def read_revision(self, board: Board, now: float) -> None:
         try:
-            path = kb.kanban_db_path(board.slug)
+            path = board.path or kb.kanban_db_path(board.slug)
             st = path.stat()
             if board.file != (st.st_dev, st.st_ino):
                 board.close()
-                board.conn = kbc.connect(board=board.slug, readonly=True)
+                board.path, board.conn = path, kbc.connect(path, readonly=True)
                 board.conn.execute("PRAGMA busy_timeout=200")   # one busy board must not hold up the others
                 board.file = (st.st_dev, st.st_ino)
             enrolled = cap.enrollment(board.conn)
@@ -280,7 +282,7 @@ class Watch:
         when Linear refused it; 0 when that file is missing, unreadable or names none."""
         key = getattr(self.token_source, "key", "")
         try:
-            quota = json.loads((kb.kanban_home() / "cache" / "linear-quota" / f"{key[:32]}.json").read_text("utf-8"))
+            quota = json.loads((self.home / "cache" / "linear-quota" / f"{key[:32]}.json").read_text("utf-8"))
             return max(0.0, float(quota["wait_until"]) - self.wall())
         except (OSError, ValueError, KeyError, TypeError):
             return 0.0
@@ -330,13 +332,12 @@ class Watch:
             free -= 1
 
     def write_state(self) -> None:
-        path = state_path("json")
-        tmp = path.with_name(f".{path.name}.tmp")   # one writer: the instance lock is held
+        tmp = self.state.with_name(f".{self.state.name}.tmp")   # one writer: the instance lock is held
         tmp.write_text(json.dumps({
             "heartbeat_at": self.wall(), "pid": os.getpid(), "paused": bool(self.failures), "error": self.error,
             "boards": {b.slug: {**b.report, "running": b.process is not None} for b in self.boards.values()},
         }, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        os.replace(tmp, self.state)
 
     def close(self) -> None:
         """A sync cut off here is like any other killed one: what it did not confirm stays pending."""
@@ -356,7 +357,8 @@ def main() -> int:
     import fcntl
     from hermes_cli import kanban_mirror_sender as kms
 
-    if state_path("off").exists():
+    off = state_path("off")
+    if off.exists():
         return 0
     try:
         if not linear_boards():
@@ -375,7 +377,7 @@ def main() -> int:
         signal.signal(signal.SIGTERM, _stop)
         watch = Watch()
         try:
-            while not state_path("off").exists() and watch.step():
+            while not off.exists() and watch.step():
                 time.sleep(TICK_S)
         except lt.TransportRefused:
             print(f"kanban: refused: missing {kms.ENV_CLIENT_ID} / {kms.ENV_CLIENT_SECRET}", file=sys.stderr)
