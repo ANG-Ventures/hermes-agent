@@ -1349,8 +1349,8 @@ class Searcher:
         script = (
             f"__end=$((SECONDS + {seconds})); {_SWAP_NUL_NEWLINE} | "
             "while [ $SECONDS -lt $__end ] && { IFS= read -r -d '' item || [ -n \"$item\" ]; }; do "
-            'mtime="$(stat -c%Y "$item" 2>/dev/null '
-            '|| stat -f%m "$item" 2>/dev/null || true)"; '
+            'mtime="$(stat -c%Y -- "$item" 2>/dev/null '
+            '|| stat -f%m -- "$item" 2>/dev/null || true)"; '
             "printf '%s\\n' \"${mtime:-0}\"; "
             "done"
         )
@@ -1604,7 +1604,9 @@ class Searcher:
             if capability_error:
                 return SearchResult(error=capability_error)
         rg = self._quote_executable(rg_executable)
-        root_args = " ".join(self.shell.quote_native(root) for root in command_roots)
+        # rg goes through the roots as given, also when it sorts by path.
+        rg_roots = command_roots if order == "modified" else sorted(command_roots, key=_path_order)
+        root_args = " ".join(map(self.shell.quote_native, rg_roots))
         # ``--`` terminates options so a dash-prefixed root is never parsed as a flag.
         rg_args = f"{' '.join(_RG_ROW_FLAGS)} -g {self.shell.quote(glob_pattern)}{exclusion_args} -- {root_args}"
 

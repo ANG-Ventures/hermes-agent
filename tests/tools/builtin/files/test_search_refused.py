@@ -6,6 +6,7 @@ import os
 import random
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -548,6 +549,41 @@ def test_a_refused_folder_is_no_search_root(tmp_path, ops, refused_rows):
         assert refused.refused_below(ops.shell, str(home / name), rules) is None
     good = _write(tmp_path / "work" / "a.txt")
     assert _search(f"{home}/vault,{good.parent}", output_mode="files_only")["files"] == [str(good)] and not refused_rows
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs file names that differ in case only")
+@pytest.mark.parametrize("host_fs", [True, False])
+@pytest.mark.parametrize("lane", ["native", "shell"], indirect=True)
+def test_an_ordinary_file_in_capitals_is_found_beside_the_cut_name(tmp_path, monkeypatch, ops, host_fs):
+    """From ``.env``, rg reads ``.PRODUCTION`` there as it reads ``.env.PRODUCTION`` beside it."""
+    ordinary = _write(tmp_path / "work" / ".env" / ".PRODUCTION", "needle\n")
+    spelling = next(cut for cut in map(lambda s: s[4:], refused._refused_spellings()) if "".join(c[-1] for c in cut) == ".production")
+    monkeypatch.setattr(type(ops.shell), "host_fs", host_fs)
+    there = refused._files_in(ops.shell, str(ordinary.parent), [spelling, (".", "Qq")])
+    assert there == [True, False]
+    assert spelling not in refused._cut_spellings(ops.shell, [str(ordinary.parent)])
+    ordinary.unlink()
+    assert spelling in refused._cut_spellings(ops.shell, [str(ordinary.parent)])
+
+
+@pytest.mark.parametrize("lane", ["native", "shell"], indirect=True)
+def test_a_long_list_from_several_roots_starts_with_the_first_path(tmp_path, monkeypatch, ops):
+    monkeypatch.setattr(file_search, "_SORTED_HERE", 5)
+    for root in "za":
+        for n in range(8):
+            _write(tmp_path / "work" / root / f"{n}.txt", "x\n")
+    reply = _search(f"{tmp_path}/work/z,{tmp_path}/work/a", pattern="*.txt", target="files", limit=2)
+    assert reply["files"] == [str(tmp_path / "work" / "a" / f"{n}.txt") for n in (0, 1)]
+
+
+@pytest.mark.parametrize("lane", ["native", "shell"], indirect=True)
+def test_newest_first_holds_below_a_root_that_starts_with_a_dash(tmp_path, ops):
+    old = _write(tmp_path / "-work" / "old.txt", "x\n")
+    new = tmp_path / "-work" / "newdir"
+    new.mkdir()
+    os.utime(old, (1_000_000_000, 1_000_000_000))
+    files = _search("-work", cwd=tmp_path, pattern="*", target="files", order="modified", limit=1)["files"]
+    assert [os.path.basename(name) for name in files] == ["newdir"]
 
 
 @pytest.mark.parametrize("lane", ["native", "shell"], indirect=True)

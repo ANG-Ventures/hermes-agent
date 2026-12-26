@@ -317,18 +317,40 @@ def _names_in_both(tokens: list[str], spelling: tuple[str, ...]) -> set[tuple[st
     return set(meet(0, 0))
 
 
+def _files_in(shell: "Shell", folder: str, spellings: list[tuple[str, ...]]) -> list[bool]:
+    """Whether ``folder`` holds a file each of ``spellings`` matches; True where the backend gives no answer."""
+    if not spellings:
+        return []
+    if shell.host_fs:
+        try:
+            names = [entry.name for entry in os.scandir(folder) if not entry.is_dir()]
+        except OSError:  # nor can rg list it
+            names = []
+        return [any(re.fullmatch("".join(f"[{re.escape(chars)}]" for chars in spelling), name) for name in names)
+                for spelling in spellings]
+    asked = "; ".join(
+        f"__k=-; for __f in {_name_glob(spelling)}; do if [ -d \"$__f\" ]; then :; "
+        f"elif [ -e \"$__f\" ] || [ -L \"$__f\" ]; then __k=f; fi; done; echo \"place {n} $__k\""
+        for n, spelling in enumerate(spellings))
+    reply = shell.run(f"cd {shell.quote(folder)} && {{ {asked}; }}", cwd=shell.lookup_cwd(), timeout=10)
+    none = set(re.findall(r"^place (\d+) -\r?$", reply.stdout or "", re.MULTILINE))
+    return [str(n) not in none for n in range(len(spellings))]
+
+
 def _cut_spellings(shell: "Shell", cwds: Iterable[str]) -> list[tuple[str, ...]]:
     """What rg holds of the refused names that go on from its own directory's (``_as_rg_matches``): from
     ``/p/.env``, ``/p/.env.production`` is ``.production``. So is ``/p/.env/.production``: while there is such a
-    file the name is not listed, and the refused one is left to the check on every row."""
-    cut: dict[tuple[str, ...], str] = {}
+    file, in any case, the name is not listed, and the refused one is left to the check on every row."""
+    found: dict[tuple[str, ...], bool] = {}
     for cwd in cwds:
+        cut = []
         start = os.path.basename(cwd.rstrip("/"))
         for spelling in _refused_spellings():
             if start and len(start) < len(spelling) and all(char in chars for char, chars in zip(start, spelling)):
-                rest = spelling[len(start):]
-                cut[rest] = f"{cwd.rstrip('/')}/{''.join(chars[-1] for chars in rest)}"
-    return [rest for rest, kind in zip(cut, _kinds(shell, list(cut.values()))) if kind != "f"]
+                cut.append(spelling[len(start):])
+        for rest, there in zip(cut, _files_in(shell, cwd, cut)):
+            found[rest] = found.get(rest, False) or there
+    return [rest for rest, there in found.items() if not there]
 
 
 def _refused_in_glob(file_glob: str, cut: Iterable[tuple[str, ...]] = ()) -> list[str]:
