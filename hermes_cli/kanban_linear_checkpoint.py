@@ -317,18 +317,30 @@ _GUARDED = {
     "kanban_linear_out_sent": "kind,key,remote_id",
     "kanban_linear_out_confirmed": "kind,key,generation",
 }
-TRIGGERS = {}
-for _table, _columns in _GUARDED.items():
-    # On comment tables an integer primary key can also be named rowid.
-    _update = f"UPDATE OF {_columns}" if _table in ("tasks", "kanban_capture_meta") else "UPDATE"
-    for _event in ("INSERT", _update, "DELETE"):
-        _name = f"kanban_checkpoint_{_table}_{_event.split()[0].lower()}"
-        _when = (" WHEN " + " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in _columns.split(","))
-                 if _event.startswith("UPDATE") else "")
-        TRIGGERS[_name] = (
-            f"CREATE TRIGGER {_name} BEFORE {_event} ON {_table}{_when} BEGIN "
-            f"SELECT hermes_linear_checkpoint_dirty(incarnation, scope) FROM {TABLE}; END"
-        )
+# t_aa79af1e: the tables of kanban_linear_parts. A board has them from the first card that needs a part, so their triggers
+# are apart: a board without them keeps exactly the set it has.
+_GUARDED_PARTS = {
+    "kanban_linear_out_parts": "card,part,remote_id,full,made,pointer",
+    "kanban_linear_out_comment_part": "comment,card,part",
+    "kanban_linear_out_part_gate": "closed",
+}
+
+
+def _triggers(guarded):
+    out = {}
+    for table, columns in guarded.items():
+        # On comment tables an integer primary key can also be named rowid.
+        update = f"UPDATE OF {columns}" if table in ("tasks", "kanban_capture_meta") else "UPDATE"
+        for event in ("INSERT", update, "DELETE"):
+            name = f"kanban_checkpoint_{table}_{event.split()[0].lower()}"
+            when = (" WHEN " + " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in columns.split(","))
+                    if event.startswith("UPDATE") else "")
+            out[name] = (f"CREATE TRIGGER {name} BEFORE {event} ON {table}{when} BEGIN "
+                         f"SELECT hermes_linear_checkpoint_dirty(incarnation, scope) FROM {TABLE}; END")
+    return out
+
+
+TRIGGERS, PART_TRIGGERS = _triggers(_GUARDED), _triggers(_GUARDED_PARTS)
 
 
 def _has_table(conn, name):
@@ -450,7 +462,17 @@ def name_refusal(conn, exc):
 
 def _guard_intact(conn):
     have = dict(conn.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger'"))
-    _require(all(have.get(n) == sql for n, sql in TRIGGERS.items()), "checkpoint writer triggers missing or changed")
+    want = {**TRIGGERS, **PART_TRIGGERS} if _has_table(conn, "kanban_linear_out_part_gate") else TRIGGERS
+    _require(all(have.get(n) == sql for n, sql in want.items()), "checkpoint writer triggers missing or changed")
+
+
+def guard_parts(conn):
+    """The write guard of the part tables, once both they and the checkpoint are there. Caller holds the write lock."""
+    if _present(conn) and _has_table(conn, "kanban_linear_out_part_gate"):
+        have = {name for name, in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        for name, sql in PART_TRIGGERS.items():
+            if name not in have:
+                conn.execute(sql)
 
 
 def _disagrees(obj, revision):
@@ -532,12 +554,15 @@ def prepare(conn, board, settings, enrollment):
                              "SELECT 'comment',CAST(comment_id AS TEXT),? FROM kanban_capture_retained", (now.revision,))
             for sql in TRIGGERS.values():
                 conn.execute(sql)
+            guard_parts(conn)
     return True
 
 
 def _drop_guard(conn):
     for name in TRIGGERS:
         conn.execute(f"DROP TRIGGER {name}")
+    for name in PART_TRIGGERS:
+        conn.execute(f"DROP TRIGGER IF EXISTS {name}")
     conn.execute(f"DROP TABLE {TABLE}")
 
 

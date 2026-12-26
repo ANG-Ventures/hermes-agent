@@ -5893,7 +5893,7 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                         - ({kbs.ENROLLMENT_PROFILE_KEY} if large else set())
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
-                              - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set())
+                              - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set()) - {kbs.PARTS_KEY}
                               - {kbs.PERSON_MOVES_KEY, kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
@@ -6079,9 +6079,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     lines, failed = say.intake_report(conn, rep, tr.native_skipped)
     held += failed
     sys.stdout.write(lines)
-    with kb.write_txn(conn):   # P2: reopened or newly linked cards are in before the cards to send are listed
-        lo.refresh_excluded(conn)
-    print(lo.disposition_text(conn))
+    lo.refresh_scope(conn, tr)   # P2: reopened or newly linked cards are in before the cards to send are listed
+    sys.stdout.write(f"{lo.disposition_text(conn)}\n{tr.parts_warning()}")
     cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
     cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
     todo = []
@@ -6100,6 +6099,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     if tr.reserve and lo.enrolling(conn, todo):
         tr.reserve = lq.ENROL_RESERVE
     outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
+    tr.send_pointers()
     lines, failed, unsent = say.flush_report(outs, todo)
     held += failed
     quota_lines, failed = say.quota_report(tr.quota, enr["namespace"], tr.quota_paced or paced,

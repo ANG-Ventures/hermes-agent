@@ -67,6 +67,7 @@ class FakeLinear:
     many ``Issue`` reads still answer not found. ``stale``: issue id -> how many reads still return the old row."""
 
     clock = staticmethod(time.monotonic)   # of the class: a file-backed fake stores its instance as JSON
+    auto_close_parents = False   # Team.autoCloseParentIssues: a parent whose sub-issues are all done is closed
     # The request quota, as Linear documents it: one bucket that refills evenly, its state on every reply, and a refusal
     # that says how long to wait. ``retry_after``: what the refusal says instead (None: the header is not sent).
     hourly, refused_status, retry_after = 5000, 429, ""
@@ -296,6 +297,14 @@ class FakeLinear:
         return {"team": {"id": TEAM, "states": {"nodes": [{"id": f"state-{s.lower()}", "name": s}
                                                           for s in STATES]}}}, None
 
+    def _TeamSettings(self, v):
+        return {"team": {"id": TEAM, "autoCloseParentIssues": self.auto_close_parents}}, None
+
+    def _PartPointer(self, v):
+        got = {name: self.issues.get(v[name]) for name in ("here", "next")}
+        return {name: i and {"id": i["id"], "url": f"https://linear.app/synthetic/issue/{i['id']}", "team": {"id": i["team"]}}
+                for name, i in got.items()}, None if all(got.values()) else "Entity not found: Issue"
+
     def _IssueNativeObservation(self, v):
         result, error = self._Issue(v)
         node = result["issue"]
@@ -354,9 +363,12 @@ class FakeLinear:
             return {"issueCreate": None}, LONG_TITLE
         if inp["id"] in self.issues:
             return {"issueCreate": None}, "conflict on insert of Issue"
+        parent = {"parent": inp["parentId"]} if "parentId" in inp else {}
+        if parent and self.auto_close_parents and inp["stateId"] == "state-done":
+            self.issues[inp["parentId"]]["state"] = "state-done"
         self.issues[inp["id"]] = {"id": inp["id"], "title": inp["title"], "description": inp["description"],
                                   "priority": inp["priority"], "state": inp["stateId"], "team": inp["teamId"],
-                                  "creator": ME, "attachments": {}, "history": [], "updatedAt": ""}
+                                  "creator": ME, "attachments": {}, "history": [], "updatedAt": "", **parent}
         self._touch(inp["id"])
         return {"issueCreate": {"success": True, "issue": self._stored(inp["id"])}}, None
 

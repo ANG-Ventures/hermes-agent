@@ -29,7 +29,8 @@ last send and its checkpoint, however fast the sync is. The checkpoint has to co
 (``checkpoint_as_of: true``), and the rebuild from it has to name each card that had a change Linear did not have yet.
 A last sync with no writes has to send everything but the refused texts and what waits behind a refused card.
 ``--synthetic N`` needs no copy: it makes HOME, with 120 made-up active cards, N comments on the first, a refused title
-on the second, a refused comment on the fourth, and 2,000 closed cards.
+on the second, a refused comment on the fourth, and 2,000 closed cards. Its board has ``comment_parts: true``, so the
+comments past the cap of an issue must be in Linear too, in further parts.
 
     <venv>/bin/python scripts/linear_rehearse.py HOME [--board SLUG ...] [--json REPORT.json]
     <venv>/bin/python scripts/linear_rehearse.py HOME --synthetic 2500 --write-every 0.2
@@ -74,6 +75,7 @@ SYNTHETIC = """kanban:
         recovery_checkpoint: true
         checkpoint_as_of: true
         withheld_texts: true
+        comment_parts: true
         real_text: {approved_ref: "12345678901234567"}
         comment_attribution: {approved_ref: "12345678901234567", team_id: team-synthetic, namespace: rehearsal-synthetic}
 """
@@ -368,15 +370,24 @@ def provider_records(fake, settings: dict) -> dict:
     records are those of its team and namespace. A stored text that is not what Linear makes of the source text is no
     match."""
     from hermes_cli import kanban_linear_comment_index as ci, kanban_linear_out as lo, kanban_linear_transport as lt
-    from hermes_cli import kanban_linear_split_index as si
+    from hermes_cli import kanban_linear_part_wire as pw, kanban_linear_split_index as si
     from tests.hermes_cli.linear_fake import linear_markdown
     records = {}
+
+    def add_comments(issue, tid, index):
+        for key, entry in (ci.decode(index, max_labels=ci.MAX_ENTRIES) if ci.is_encoded(index) else index).items():
+            comment = fake.comments.get(entry["id"])
+            records[("comment", key)] = (tid, comment["body"]) if comment and comment["issue"] == issue["id"] else None
+
     for issue in fake.issues.values():
         if issue["team"] != settings["team_id"]:
             continue
         for url, attachment in issue["attachments"].items():
             meta = attachment["metadata"]
             if not url.startswith(f"{lt.URL_ROOT}{settings['namespace']}/") or meta["schema"] == si.PART_SCHEMA:
+                continue
+            if pw.is_record(meta):   # a further part of a card's comments: no card, no links
+                add_comments(issue, meta["task_id"], meta["comments"])
                 continue
             card, tid, index = meta.get("card") or {}, meta["task_id"], meta["comments"]
             if si.is_split(index):
@@ -388,9 +399,7 @@ def provider_records(fake, settings: dict) -> dict:
                       lo.priority_bucket(card.get("priority")))
             records[("card", tid)] = ((card.get("title"), card.get("src"), card.get("status"), card.get("priority"))
                                       if shown == stored else "issue and record differ")
-            for key, entry in (ci.decode(index) if ci.is_encoded(index) else index).items():
-                comment = fake.comments.get(entry["id"])
-                records[("comment", key)] = (tid, comment["body"]) if comment and comment["issue"] == issue["id"] else None
+            add_comments(issue, tid, index)
             for key, link in meta["links"].items():
                 records[("link", key)] = (link.get("state") or {}).get("kind")
     return records
@@ -641,6 +650,7 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
         waiting=dict(Counter(kind for (kind, _), (card, found) in pending.items() if not found and card in stubs)),
         readback_differ=differ, checkpoint=witness["state"] if witness else "missing",
         most_comments=max((len(fake._comments_of(iid)) for iid in fake.issues), default=0),
+        parts=sum("parent" in issue for issue in fake.issues.values()),
         enrol_seconds=probe.seconds["enrol"][0], publish_seconds=sum(probe.seconds["publish"]))
     blank = work / f"cold-{board}"
     report["cold"] = cold_rebuild(board, home, blank, fake, checkpoint=True)
@@ -707,7 +717,7 @@ def lines_of(r: dict) -> list:
         f"({r['requests']['largest_op']})",
         f"refused: {count(r['refusal_codes'])}"]
     lines += [f"  {card} {field}: {code}" for card, field, code in r["refused"]]
-    lines.append(f"most comments on one issue: {r['most_comments']}")
+    lines.append(f"most comments on one issue: {r['most_comments']}; further parts for comments: {r['parts']}")
     lines += [f"  {tid}: {n} more comment(s) past the cap, kept on the board only" for tid, n in r["past_cap"].items()]
     if "writers" in r:
         w = r["writers"]

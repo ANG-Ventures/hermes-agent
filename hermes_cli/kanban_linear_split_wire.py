@@ -9,6 +9,7 @@ import json
 from typing import Any
 
 from hermes_cli import kanban_linear_comment_index as ci, kanban_linear_split_index as si, linear_client as lc
+from hermes_cli import kanban_linear_part_wire as pw
 
 
 class SplitWire:
@@ -29,7 +30,10 @@ class SplitWire:
         from hermes_cli import kanban_linear_transport as lt
         queued, owners, out = list(queued), list(owners), []
         for n in order:
-            if queued[n][0] == "AttachmentCreate":
+            if queued[n][0] == "AttachmentCreate" and pw.is_record(queued[n][1]["input"]["metadata"]):
+                inp = queued[n][1]["input"]
+                queued[n] = ("AttachmentCreate", {"input": {**inp, "metadata": pw.encoded(inp["metadata"])}})
+            elif queued[n][0] == "AttachmentCreate":
                 inp = queued[n][1]["input"]
                 url, meta = inp["url"], inp["metadata"]
                 empty = {"input": {**inp, "metadata": {**meta, "comments": ""}}}
@@ -50,12 +54,13 @@ class SplitWire:
             out.append(n)
         return queued, owners, out
 
-    def _join(self, nodes: list) -> list:
+    def _join(self: Any, nodes: list) -> list:
         """An issue's attachments with this board's split record made whole and its parts left out. As they are when a
         part the record names is not among them (a later page, or somebody removed it): the index is then no dict, and
         every reader refuses that card, and only it."""
         from hermes_cli import kanban_linear_transport as lt
         prefix = f"{lt.URL_ROOT}{self.namespace}/"
+        self._decode_parts(nodes)
         for record in nodes:
             url = record.get("url") if isinstance(record, dict) else None
             if not isinstance(url, str) or not url.startswith(prefix) or "/" in url[len(prefix):]:

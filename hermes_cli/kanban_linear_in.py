@@ -119,6 +119,7 @@ class RemoteIssue:
     native_record: bool = False     # already bound by an OUT record: never fall back to generic intake
     status_request: Optional[str] = None
     observed_status: Optional[str] = None
+    comments_only: bool = False     # a further part of the card's comments (t_aa79af1e): it has no field of the card
 
 
 @dataclass(frozen=True)
@@ -438,6 +439,18 @@ def _verified_human(enr: InEnrollment, it: RemoteIssue, iid: str) -> Optional[st
     return None
 
 
+def _apply_card(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report: PollReport) -> None:
+    """The delivered fields and comments of a bound card. :class:`_Pending` when a local edit is still on its way out;
+    an issue that only carries comments has nothing that edit could lose."""
+    if not it.comments_only:
+        if _pending(conn, task.id):
+            raise _Pending()
+        from hermes_cli.kanban_linear_out import included
+        if included(conn, task.id):   # P2: an excluded card's fields are the local ones (its edits never go out)
+            _apply_text(conn, enr, it, iid, task, report)
+    _apply_comments(conn, enr, it, task.id, report)   # a person's comment is imported on any card
+
+
 def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -> bool:
     """Handle one delivered issue. True = skipped because its card is pending (retry on a later poll)."""
     if it.workspace_id != enr.intake.workspace_id or it.team_id != enr.intake.team_id:
@@ -500,12 +513,7 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
                     lo.drop_status_hold(conn, task.id)
 
     try:
-        if _pending(conn, task.id):
-            raise _Pending()
-        from hermes_cli.kanban_linear_out import included
-        if included(conn, task.id):   # P2: an excluded card's fields are the local ones (its edits never go out)
-            _apply_text(conn, enr, it, iid, task, report)
-        _apply_comments(conn, enr, it, task.id, report)   # a person's comment is imported on any card
+        _apply_card(conn, enr, it, iid, task, report)
     except _Pending:
         if task.id not in report.skipped_pending:
             report.skipped_pending.append(task.id)
