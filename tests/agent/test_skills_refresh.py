@@ -154,6 +154,34 @@ def test_an_answer_that_stops_refreshing_is_logged(caplog):
     assert len(warnings()) == 1
 
 
+def test_a_slow_pass_is_followed_by_the_whole_interval(monkeypatch):
+    """t_80e24f69: on a loaded host a pass took as long as the interval, so passes ran back to back in every worker."""
+    clock, waits, stop = [1000.0], [], RuntimeError("enough")
+
+    class Wake:
+        def wait(self, seconds):
+            waits.append(seconds)
+            if len(waits) == 4:
+                raise stop
+            clock[0] += seconds
+
+        def clear(self):
+            pass
+
+    def slow_pass(*, everything):
+        clock[0] += 45.0
+        if len(waits) == 2:
+            skills_refresh.expire()  # a skill written during the pass is not lost
+    monkeypatch.setattr(skills_refresh, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(skills_refresh, "_wake", Wake())
+    monkeypatch.setattr(Wake, "set", lambda self: None, raising=False)
+    monkeypatch.setattr(skills_refresh, "refresh", slow_pass)
+    monkeypatch.setattr(skills_refresh, "_next_pass", 1000.0)
+    with pytest.raises(RuntimeError, match="enough"):
+        skills_refresh._loop()
+    assert waits == [0.0, skills_refresh.REFRESH_SECONDS, 0.0, skills_refresh.REFRESH_SECONDS]
+
+
 def test_nine_scopes_are_not_rebuilt_by_every_pass(tmp_path, skills):
     """A gateway serving more profiles than the index cache held rebuilt every index in every pass."""
     for n in range(9):

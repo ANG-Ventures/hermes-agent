@@ -25,8 +25,13 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_graph
+from hermes_cli import kanban_headroom
 from hermes_cli import kanban_loop_host as loop_host
 from hermes_cli import kanban_loop_stub as stub_mod
+from hermes_cli import kanban_pause_hold
+from hermes_cli import studio_agent_pause
+from hermes_cli.fleet_placement.placement import PlacementError
 from hermes_cli.kanban_worker_pool import PoolHost
 
 from tests.hermes_cli.test_agent_start_line import _starts, load  # noqa: F401  (fixture)
@@ -1304,7 +1309,7 @@ def test_the_start_line_lets_default_host_loops_through_up_to_the_cap(root, load
         cards = [kb.create_task(conn, title=f"c{i}", assignee="alpha", body=f"do {i}") for i in range(3)]
         res, spawned = _held_dispatch(conn)
         assert spawned == [(cards[0], True), (cards[1], True)] and _starts(root) == 0
-        assert kbd.running_host_loops(conn) == 2
+        assert kanban_db_graph.running_host_loops(conn) == 2
         assert all(res.placement_waits[t].startswith("studio_load ") for t in (out, cards[2]))
         assert _held_dispatch(conn)[1] == []                    # counted from the board, not from the tick
         kb.complete_task(conn, cards[0], summary="done")
@@ -1318,6 +1323,109 @@ def test_past_the_cap_a_quiet_host_still_starts_stubs(root, load1, monkeypatch):
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
         assert _held_dispatch(conn)[1] == [(tid, True)] and _starts(root) == 1
+
+
+def _held_admit(conn, tid, host, **kw):
+    """``kanban admit`` through the dispatcher's lane: (the wait it left, [(card, is it a stub)])."""
+    spawned = []
+
+    def spawn(task, workspace, *, board=None, placement=None):
+        spawned.append((task.id, placement is not None and kbd._book_host_loop(task, board, placement)))
+        return 4242
+
+    res = kbd.admit_once(conn, tid, host, spawn_fn=spawn, spillover=_plan(), **kw)
+    return res.placement_waits.get(tid), spawned
+
+
+def test_admit_in_a_hold_starts_a_host_loop_even_past_the_stub_cap(root, load1, monkeypatch):
+    _switch(root, monkeypatch, "ace-ai", cap=0)
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        assert _held_dispatch(conn)[1] == []
+        assert _held_admit(conn, tid, "ace-ai") == (None, [(tid, True)])
+    assert _starts(root) == 0
+
+
+@pytest.mark.parametrize("green, body, host, where", [
+    (["ace-ai"], "do it", "studio", "`--host any` looks for an eligible pool host that can run its loop."),
+    (["ace-ai"], "do it", "ci-box", "`--host any` looks for an eligible pool host that can run its loop."),  # a pool host, a loop here
+    (["ace-ai"], "do it\nloop: studio", "ace-ai", "no pool host can run its loop."),
+    ([], "do it", "ace-ai", "no pool host can run its loop."),
+])
+def test_admit_in_a_hold_refuses_a_loop_on_the_studio_and_says_where_it_could_run(
+        root, load1, monkeypatch, green, body, host, where):
+    _switch(root, monkeypatch, *green)
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body=body)
+        wait, spawned = _held_admit(conn, tid, host)
+        assert spawned == [] and kb.get_task(conn, tid).status == "ready"
+        assert wait.startswith(loop_host.ADMIT_FULL_LOOP) and "studio_load (" in wait and where in wait, wait
+        assert _held_admit(conn, tid, host, studio_loop=True) == (None, [(tid, False)])
+
+
+def _pause_agents(root, monkeypatch, mode):
+    (root / "state" / studio_agent_pause.MARKER_NAME).write_text(json.dumps(
+        {"reason": "filming", "by": "ace", "at": time.time(), "until": None, "mode": mode}), encoding="utf-8")
+
+
+def _hold_studio(root, monkeypatch):
+    now = int(time.time())
+    monkeypatch.setattr(kanban_pause_hold, "local_names", lambda: ["studio-x"])
+    holds = root / "state" / "fwa" / "holds" / "studio-x"
+    holds.mkdir(parents=True)
+    (holds / "h1.json").write_text(json.dumps({
+        "schema": 1, "id": "h1", "host": "studio-x", "kind": "pause", "lanes": ["kanban"], "owner": "card:t_x",
+        "drive": True, "by": "apollo", "card": "t_x", "reason": "bios", "since": now - 60, "until": now + 3600,
+        "end": {"kind": "time", "until": now + 3600}}), encoding="utf-8")
+
+
+def _pause_kind(root, monkeypatch, exc=None):
+    def paused():
+        if exc is not None:
+            raise exc
+        return "kind_paused:kanban@all p1"
+    monkeypatch.setattr(kanban_headroom, "local_kind_pause", paused)
+
+
+_OTHER_HOLDS = [
+    pytest.param(lambda r, m: _pause_agents(r, m, "recording"), "studio_agent_pause (by ace: filming)", id="recording"),
+    pytest.param(lambda r, m: _pause_agents(r, m, "manual"), "studio_agent_pause (by ace: filming)", id="agent-pause"),
+    pytest.param(_hold_studio, "pause_hold (studio-x:fwa:pause:h1 ", id="fwa-hold"),
+    pytest.param(_pause_kind, "kind_paused:kanban@all p1", id="kind-pause"),
+    pytest.param(lambda r, m: _pause_kind(r, m, PlacementError("bad json")), "kind pause unreadable: bad json",
+                 id="kind-pause-unreadable"),
+]
+
+
+@pytest.mark.parametrize("studio_loop", [False, True])
+@pytest.mark.parametrize("load_now", [10.0, 90.0])
+@pytest.mark.parametrize("hold, named", _OTHER_HOLDS)
+def test_admit_starts_no_studio_loop_through_another_hold(root, load1, monkeypatch, hold, named, load_now, studio_loop):
+    """Prism 2ddd717c38f6, 108a02394ffa: with the flag, and at normal load without it, admit started a full Studio loop
+    for a card on a pool host while the owner was filming."""
+    _switch(root, monkeypatch, "ace-ai")
+    load1[0] = load_now
+    hold(root, monkeypatch)
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        wait, spawned = _held_admit(conn, tid, "ci-box", studio_loop=studio_loop)
+        assert spawned == [] and kb.get_task(conn, tid).status == "ready" and _starts(root) == 0
+        assert wait.startswith(loop_host.ADMIT_FULL_LOOP) and named in wait and "--studio-loop" not in wait, wait
+        assert _held_admit(conn, tid, "ace-ai", studio_loop=studio_loop) == (None, [(tid, True)])  # its loop runs there
+
+
+@pytest.mark.parametrize("hold, named", _OTHER_HOLDS)
+def test_a_load_refusal_offers_the_override_only_when_nothing_else_holds(root, load1, monkeypatch, hold, named):
+    _switch(root, monkeypatch, "ace-ai")
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        assert "--studio-loop" in _held_admit(conn, tid, "ci-box")[0]
+        hold(root, monkeypatch)
+        wait, spawned = _held_admit(conn, tid, "ci-box")
+    assert spawned == [] and "--host any" in wait and "--studio-loop" not in wait
 
 
 @pytest.mark.parametrize("default, green", [("studio", ["ci-box", "ace-ai"]), ("host", [])])

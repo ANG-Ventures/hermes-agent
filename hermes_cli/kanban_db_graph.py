@@ -4,6 +4,7 @@ import sqlite3
 import time
 from typing import Any, Optional
 from hermes_cli import kanban_db as _kb
+from hermes_cli.kanban_loop_host import BOOKED
 
 
 def inherit_creator_origin(
@@ -303,3 +304,10 @@ def lane_cards(board: str, assignee: str) -> list[dict[str, Any]]:
             "AND l.kind IN (?, ?) AND c.status NOT IN ('done', 'archived') ORDER BY c.created_at",
             (card["id"], *_kb.GATING_LINK_KINDS))]}
             for card in cards if _kb._parents_satisfied(conn, card["id"])]
+
+
+def running_host_loops(conn: sqlite3.Connection) -> int:
+    """Runs of this board whose loop is on a pool host now. ``loop_host_started`` counts a stub from before BOOKED."""
+    return conn.execute(
+        "SELECT COUNT(DISTINCT t.id) FROM tasks t JOIN task_events e ON e.run_id = t.current_run_id WHERE t.status = "
+        "'running' AND e.task_id = t.id AND e.kind IN (?, 'loop_host_started')", (BOOKED,)).fetchone()[0]

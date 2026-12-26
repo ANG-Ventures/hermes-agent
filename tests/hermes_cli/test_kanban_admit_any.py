@@ -20,6 +20,7 @@ from tests.hermes_cli.test_kanban_capability_block_excludes_host import _blocked
 from hermes_cli import kanban_admit as ka
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_loop_host
 from hermes_cli import kanban_worker_pool as kwp
 from hermes_cli import studio_agent_pause
 from hermes_cli.fleet_placement import alloc_client, placement
@@ -29,7 +30,8 @@ HOSTS = ("box-a", "box-b", "box-c")
 
 @pytest.fixture
 def pool(request, monkeypatch):
-    """Three idle pool hosts, kanban.placement.allocd on, and the agent start line holding every start."""
+    """Three idle pool hosts, kanban.placement.allocd on, and the agent start line holding every start whose agent loop
+    would run here. A card's loop runs on its pool host."""
     request.getfixturevalue("board")
     root = kb.kanban_home()
     (root / "fleet" / kwp.ROLES_FILE).write_text(json.dumps({"schema": 1, "hosts": {
@@ -47,6 +49,8 @@ def pool(request, monkeypatch):
     monkeypatch.setattr("hermes_cli.kanban_ops._kanban_config", lambda: cfg["kanban"])
     monkeypatch.setenv("KANBAN_UNIFIED_ADMIT", "0")     # allocd's rows decide, not the dispatcher's pre-check
     monkeypatch.setattr(studio_agent_pause, "load_hold", lambda *a, **k: "studio_load (held)")
+    monkeypatch.setattr(kanban_loop_host, "wanted", lambda body, host: True)
+    monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: True)
 
     def probe(host, **kw):
         now = time.time()
@@ -89,13 +93,76 @@ def test_any_starts_on_the_one_host_that_admits_in_one_ask(pool):
 def test_any_names_every_hosts_own_refusal_and_asks_once(pool, capsys):
     _allocd_sees({"box-a": 1.0, "box-b": 2.0})          # box-c: allocd has no sample
     tid = _card()
-    assert ka.cmd_admit(argparse.Namespace(task_id=tid, host="any", reason="ruling")) == 1
+    assert ka.cmd_admit(argparse.Namespace(task_id=tid, host="any", reason="ruling", studio_loop=False)) == 1
     head, *lines = capsys.readouterr().err.strip().splitlines()
     assert head.startswith(f"kanban admit: REFUSED {tid}: no eligible pool host admits it")
     assert [line.split(":")[0].strip() for line in lines] == list(HOSTS)
     assert "mem" in lines[0] and "mem" in lines[1] and "mem" not in lines[2]
     assert len(_asks(pool)) == 1
     assert SPAWNS == [] and _status(tid) == "ready" and not _events(tid)
+
+
+def test_any_does_not_start_a_loop_on_the_studio_while_the_start_line_holds(pool, monkeypatch):
+    """t_80e24f69: the pick is a pool host, but the card's agent loop would run on the Studio."""
+    monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: False)
+    _allocd_sees({"box-a": 1.0, "box-b": 100.0, "box-c": 1.0})
+    tid = _card()
+    with pytest.raises(ka.AdmitRefused, match="box-b was picked, then not started: .*would run on the Studio; "
+                                              "no pool host eligible for this card can run its loop"):
+        ka.admit(tid, "any", "ruling", spawn_fn=_spawn)
+    assert SPAWNS == [] and _status(tid) == "ready" and not _events(tid)
+    assert ka.admit(tid, "any", "ruling", spawn_fn=_spawn, studio_loop=True)["host"] == "box-b"
+
+
+def test_any_in_a_hold_asks_only_for_hosts_that_can_run_the_loop(pool, monkeypatch):
+    """Prism 595135f21f78: the allocator prefers box-a, whose loop would run on the Studio; box-c can run it, so the
+    card starts there as a stub. With nothing holding, or with the override, the allocator's own choice stands."""
+    monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: host.name == "box-c")
+    stubs = []
+
+    def _booked(task, workspace, **kw):
+        stubs.append(kbd._book_host_loop(task, None, kw["placement"]))
+        return _spawn(task, workspace, **kw)
+    _allocd_sees({"box-a": 120.0, "box-b": 1.0, "box-c": 60.0})
+    assert ka.admit(_card(), "any", "ruling", spawn_fn=_booked)["host"] == "box-c"
+    assert ka.admit(_card(), "any", "ruling", spawn_fn=_booked, studio_loop=True)["host"] == "box-a"
+    monkeypatch.setattr(studio_agent_pause, "load_hold", lambda *a, **k: None)
+    assert ka.admit(_card(), "any", "ruling", spawn_fn=_booked)["host"] == "box-a"
+    assert _asks(pool) == [["box-c"], list(HOSTS), list(HOSTS)] and stubs == [True, False, False]
+
+
+def test_any_with_the_override_during_a_recording_still_starts_only_a_stub(pool, monkeypatch):
+    """Prism 2ddd717c38f6: --studio-loop overrides the load hold, so a recording still narrows the ask to box-c."""
+    monkeypatch.setattr(studio_agent_pause, "wait_reason", lambda: "studio_agent_pause (by ace: filming)")
+    monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: host.name == "box-c")
+    _allocd_sees({"box-a": 120.0, "box-b": 1.0, "box-c": 60.0})
+    assert ka.admit(_card(), "any", "ruling", spawn_fn=_spawn, studio_loop=True)["host"] == "box-c"
+    monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: False)
+    tid = _card()
+    with pytest.raises(ka.AdmitRefused, match="filming.*no pool host eligible for this card can run its loop"):
+        ka.admit(tid, "any", "ruling", spawn_fn=_spawn, studio_loop=True)
+    assert _status(tid) == "ready"
+
+
+def test_any_in_an_agent_pause_at_normal_load_asks_only_for_hosts_that_can_run_the_loop(pool, monkeypatch):
+    """Prism 108a02394ffa: no load hold and no flag; the pause alone narrows the ask to box-c."""
+    monkeypatch.setattr(studio_agent_pause, "load_hold", lambda *a, **k: None)
+    monkeypatch.setattr(studio_agent_pause, "wait_reason", lambda: "studio_agent_pause (by ace: filming)")
+    monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: host.name == "box-c")
+    _allocd_sees({"box-a": 120.0, "box-b": 1.0, "box-c": 60.0})
+    assert ka.admit(_card(), "any", "ruling", spawn_fn=_spawn)["host"] == "box-c"
+    assert _asks(pool) == [["box-c"]]
+
+
+def test_any_in_a_hold_keeps_to_the_cards_eligible_hosts(pool, monkeypatch):
+    """box-a can run the loop but is excluded for this card: the hold must not bring it back."""
+    monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: host.name == "box-a")
+    _allocd_sees(dict.fromkeys(HOSTS, 100.0))
+    with kb.connect_closing() as conn:
+        tid = _blocked_on(conn, "box-a")
+    with pytest.raises(ka.AdmitRefused, match="no pool host eligible for this card can run its loop"):
+        ka.admit(tid, "any", "ruling", spawn_fn=_spawn)
+    assert _asks(pool) == [["box-b", "box-c"]] and SPAWNS == [] and _status(tid) == "ready"
 
 
 def test_any_refuses_a_card_no_pool_host_may_run_without_asking(pool):

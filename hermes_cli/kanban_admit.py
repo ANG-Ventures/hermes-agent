@@ -11,6 +11,13 @@ hold, the browser gate, the respawn guard, provider admission, the lane-model
 override, workspace admission, the claim and the guarded launch are the tick's
 own code, so a gate added to the tick binds admit too (Apollo r5).
 
+While the agent start line (``studio_load``) holds, admit starts a card only when
+its agent loop will run on a pool host (a stub here); a full loop on the Studio is
+refused, because it makes the load that caused the hold worse (t_80e24f69: 154 such
+admits in one night took the load from 160 to 380). ``--studio-loop`` is the named
+override for a card that needs the Studio; the event records it. It overrides that
+load hold only: a recording, an agent pause or any other hold on the Studio refuses.
+
 The pool plan is the dispatcher's own (``GateTickBuilder.build_pool_plan``:
 pool files, signal, the real probe with ``kanban.workspaces_root``); None when
 the pool refuses, exactly as a tick with no plan (Apollo r7). The forced host is
@@ -38,7 +45,7 @@ closed). There is no load1 bar and no memory floor of admit's own.
 ``--host any`` (t_2474c346) starts the card on whichever eligible pool host the
 allocator picks: the tick's own unpinned take, so ONE ``/admit`` over the card's
 candidates, which judges door order and headroom per host and books the winner.
-It overrides only the agent start line (``studio_load``), as every admit does:
+It overrides nothing but the stub cap of the agent start line, as every admit does:
 nothing is skipped on the host, so the CPU line stands there too and the floor
 probe is not needed. A refusal lists each host's own reason; nothing is retried.
 
@@ -65,6 +72,7 @@ from hermes_cli.kanban_lazy import Module
 kbd = Module("hermes_cli.kanban_db_dispatch")
 
 from hermes_cli.kanban_dispatch_defaults import ADMISSION_EVENT as EVENT, ADMIT_ANY
+from hermes_cli.kanban_loop_host import ADMIT_FULL_LOOP
 CONSUMER = "kanban"        # the placement consumer whose estimate prices one card (kanban_headroom.CONSUMER)
 LOCAL = "studio"           # the canonical name of the dispatcher's own host (kwp.PIN_STUDIO)
 # A tick now holds the board lock only while it decides (kanban.dispatch.narrow_lock, t_f60f502f), so
@@ -322,7 +330,7 @@ def _actor() -> str:
 
 
 def admit(task_id: str, host_word: str, reason: str, *, kanban_cfg: Optional[dict] = None,
-          board: Optional[str] = None, spawn_fn: Optional[Callable] = None,
+          board: Optional[str] = None, spawn_fn: Optional[Callable] = None, studio_loop: bool = False,
           measure_local_fn: Callable[[], Measure] = None,
           measure_remote_fn: Callable[..., Measure] = None) -> dict:
     """Admit ONE ready card onto ONE host now (``any``: the allocator's pick). Returns ``{task_id, host, pid,
@@ -366,11 +374,13 @@ def admit(task_id: str, host_word: str, reason: str, *, kanban_cfg: Optional[dic
         payload = {"source": "cli admit", "actor": _actor(), "host": host, "reason": reason.strip()}
         if any_host:
             payload["asked"] = ADMIT_ANY
+        if studio_loop:
+            payload["studio_loop"] = True
         # The allocator judges every axis of the host it picks, the CPU line included, so `any` probes nothing more.
         floor = None if any_host else _floor(measure_local_fn or measure_local, measure_remote_fn, payload)
         try:
             res = kbd.admit_once(conn, task_id, host, board=board, spawn_fn=spawn_fn, spillover=plan,
-                                 admission_event=payload, admit_floor=floor,
+                                 admission_event=payload, admit_floor=floor, studio_loop=studio_loop,
                                  **_tick_knobs(kanban_cfg), lock_wait_s=_LOCK_WAIT_SECONDS)
         except Exception as exc:
             # The claim names THIS process; once it exits nothing heartbeats or
@@ -484,6 +494,8 @@ def refusal_from(res, task_id: str) -> str:
             return f"refused on measured danger: {why[len(kbd.ADMIT_FLOOR) + 2:]}"
         if why.startswith(kbd.ADMIT_INELIGIBLE + ": "):
             return why[len(kbd.ADMIT_INELIGIBLE) + 2:]
+        if why.startswith(ADMIT_FULL_LOOP + ": "):
+            return why[len(ADMIT_FULL_LOOP) + 2:]
         from hermes_cli.kanban_studio_allowlist import override_command
         cmd = override_command(task_id, why)
         if cmd is not None:
@@ -529,7 +541,7 @@ def any_refusal(res, plan, task, board: Optional[str]) -> str:
                       *(f"  {h}: {r}" for h, r in lines.items())])
 
 
-NOT_ELIGIBLE = "not eligible for this card"
+NOT_ELIGIBLE = "not eligible for this card, or during a hold its agent loop would run on the Studio"
 
 
 def host_refusals(plan, task, board: Optional[str]) -> dict:
@@ -582,12 +594,12 @@ def cmd_admit(args) -> int:
     import sys
 
     try:
-        res = admit(args.task_id, args.host, args.reason)
+        res = admit(args.task_id, args.host, args.reason, studio_loop=args.studio_loop)
     except AdmitRefused as exc:
         print(f"kanban admit: REFUSED {exc}", file=sys.stderr)
         return 1
     p = res["payload"]
-    how = ("picked by the allocator; overrode only the agent start line" if p.get("asked") == ADMIT_ANY else
+    how = ("picked by the allocator, every gate of the host kept" if p.get("asked") == ADMIT_ANY else
            f"overrode band={p.get('band')} allowance={p.get('gate_allowance', '-')}; "
            f"FWA binding={p.get('fwa_binding')} cpu_busy={p.get('cpu_busy')}, mem {p.get('mem_available_gb')} GB "
            f"/ reserve {p.get('mem_reserve_gb')} GB")

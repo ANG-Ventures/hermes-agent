@@ -57,6 +57,7 @@ def test_a_card_held_30_minutes_wakes_once_then_every_2_hours_through_dispatch(l
         assert wake["source"] == slw.WAKE_SOURCE
         assert tid in wake["text"] and "31 min" in wake["text"] and "load 90" in wake["text"]
         assert f"hermes kanban --board default admit {tid} --host" in wake["text"]
+        assert "refuses one whose loop would run on the Studio" in wake["text"]
         _age(conn, tid, 119)
         _dispatch(conn)
         assert len(_wakes(conn, tid)) == 1
