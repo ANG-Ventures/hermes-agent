@@ -252,6 +252,8 @@ def _tick_admitted(
         _scan = _due_scan_kwargs(scan_lane, named_rows_only)
         if scan_lane != "script" and studio_agent_pause.start_wait() is not None:
             _scan.update(hold_recurring_agents=True, hold_exempt=studio_agent_pause.exempt_cron_jobs())
+        if _skip := studio_agent_pause.held_cron_jobs():
+            _scan["skip_slots"] = _skip
         due_jobs = _sched.get_due_jobs(**_scan)
         report(TickOutcome.ADMITTED)
         # LOUD missed one-shot notices (fork #1087): a one-shot past its grace window is reported
