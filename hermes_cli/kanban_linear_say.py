@@ -54,6 +54,21 @@ def not_recovered(as_of, past: dict, texts) -> str:
     return "".join(f"{line}\n" for line in lines)
 
 
+def flush_report(outs: dict, cards: list) -> tuple[str, int, int]:
+    """``(lines, cards that failed, those of them still to be sent)``. Comments that wait for a later run keep Linear's
+    pace: printed, and no failure of this one (t_721ce4c3)."""
+    lines, failed, unsent = "", 0, 0
+    for card in cards:
+        out = outs[card]
+        if out.status == lo.CONFIRMED:
+            continue
+        lines += f"{out.status} {card}: {out.reason or 'newer local change'}\n"
+        if not out.reason.startswith(f"{lo.COMMENTS_WAIT}:"):
+            failed += 1
+            unsent += out.status == lo.PENDING
+    return lines, failed, unsent
+
+
 def intake_report(conn, rep, skipped) -> tuple[str, int]:
     """``(lines, issues held)`` for the native issues of one inbound poll (t_4cc00b6b), one line per issue; ``skipped``:
     those without a kanban record that this board does not take in."""
@@ -70,18 +85,3 @@ def intake_report(conn, rep, skipped) -> tuple[str, int]:
     if skipped:
         lines.append(f"native: skipped {len(skipped)} issue(s) without a kanban record")
     return "".join(f"{line}\n" for line in lines), len(rep.intake_promotion_held) + len(rep.intake_held)
-
-
-def flush_report(outs: dict, cards: list) -> tuple[str, int, int]:
-    """``(lines, cards that failed, those of them still to be sent)``. Comments that wait for a later run keep Linear's
-    pace: printed, and no failure of this one (t_721ce4c3)."""
-    lines, failed, unsent = "", 0, 0
-    for card in cards:
-        out = outs[card]
-        if out.status == lo.CONFIRMED:
-            continue
-        lines += f"{out.status} {card}: {out.reason or 'newer local change'}\n"
-        if not out.reason.startswith(f"{lo.COMMENTS_WAIT}:"):
-            failed += 1
-            unsent += out.status == lo.PENDING
-    return lines, failed, unsent
