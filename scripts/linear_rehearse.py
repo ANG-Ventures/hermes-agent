@@ -236,7 +236,7 @@ def make_synthetic(home: Path, comments: int, launched: list) -> None:
     active, closed = [f"t_{i:08x}" for i in range(120)], [f"t_c{i:07x}" for i in range(2_000)]
     done = set(closed)
     counts = {card: 0 if n % 3 else n % 40 for n, card in enumerate(active)} | dict.fromkeys(closed, 3) | {active[0]: comments}
-    counts[active[1]], over = 126, "a title over the cap " + "x" * 200
+    counts[active[1]], over = 126, "a title over the cap " + "x" * 512
     with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
         for card in counts:
             kb._insert_task_row(conn, {
