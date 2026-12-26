@@ -26,6 +26,10 @@ _ASK_POSTED = (
 _ASK_LISTED = (
     " Each question stays on the user's Needs you list until it is tapped or closed. As soon as one is settled any "
     "other way (a typed answer, your own decision) or no longer matters, call clarify with close=[its id].")
+_ASK_BUTTONS = (
+    " The buttons of each question stay live until one is tapped. When the user answers a question in words instead "
+    "(typed or by voice), or it is settled or no longer matters, call clarify with only close=[its id], so that a late "
+    "tap cannot answer it a second time. An id is null for a question without buttons.")
 # Applied to the first choice here (not per-surface) so every adapter renders it identically.
 RECOMMENDED_LABEL = "(Recommended)"
 _UNAVAILABLE = "Clarify tool is not available in this execution context."
@@ -174,14 +178,12 @@ def _list_fields(questions: list[dict], prose: Callable) -> tuple:
 
 
 def _close(refs, questions, close_callback: Optional[Callable]) -> str:
-    if not ask_store.owner_lane():  # a conversation keeps the schema it started with, also after the switch goes off
-        return tool_error("The list of open questions is switched off.")
     if questions:
         return tool_error("Send close on its own, without questions.")
     if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs):
         return tool_error("close must be a list of question ids.")
     result = close_callback(refs) if close_callback is not None else None
-    return tool_error("This surface keeps no list of open questions.") if result is None else json.dumps(
+    return tool_error("This chat has nothing to close: the list of open questions is switched off.") if result is None else json.dumps(
         result, ensure_ascii=False)
 
 
@@ -229,6 +231,8 @@ def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = Tr
             if error:
                 return tool_error(error)
             asks = [{**ask, **extra} for ask, extra in zip(asks, fields)]
+        elif close_callback is not None and close_callback([]) is not None:  # only where buttons can go stale
+            asks = [ask if ask["irreversible"] else {**ask, "ref": uuid.uuid4().hex[:8]} for ask in asks]
     if headless_callback is not None and (reply := headless_callback()) is not None:
         return _result(normalized, reply)  # nobody is asked, so the human-input hooks below stay silent
     if callback is None and not posting:
@@ -236,9 +240,10 @@ def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = Tr
     if posting:
         if not ask_callback(asks):
             return tool_error("There is no chat to post the question to.")
-        if listed:
-            return json.dumps({"outcome": "posted", "ids": [ask["ref"] for ask in asks],
-                               "notice": _ASK_POSTED + _ASK_LISTED})
+        ids = [ask.get("ref") for ask in asks]
+        if any(ids):
+            return json.dumps({"outcome": "posted", "ids": ids,
+                               "notice": _ASK_POSTED + (_ASK_LISTED if listed else _ASK_BUTTONS)})
         return json.dumps({"outcome": "posted", "notice": _ASK_POSTED})
     # Observers see the questions only; the answers stay in the tool result.
     asked = tuple(ClarifyQuestion(str(q["qid"]), str(q["question"]), tuple(q["choices_offered"] or ()), bool(q["multi_select"]))
@@ -374,5 +379,6 @@ registry.register(
     check_fn=check_clarify_requirements,
     emoji="❓",
     self_checked_args=("questions",),
+    compat_args=("close",),  # the result of a wait=false question with buttons names it; in the schema only with the list
     dynamic_schema_overrides=_listed_schema,
 )

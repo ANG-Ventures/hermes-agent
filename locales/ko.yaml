@@ -779,6 +779,7 @@ gateway:
     question: "❓ {question}"
     answered: "✅ 답변: {response}"
     cancelled: "↩️ 확인 질문이 취소되었어요 — 메시지는 후속 메시지로 처리돼요."
+    closed: "☑️ 종료됨: 채팅에서 해결되었어요."
     expired: "⏳ 이 질문은 만료되었어요 — 새 요청을 보내 주세요."
     native_stream_placeholder: "💬 선택을 기다리고 있어요..."
     skip_hint: '이 질문을 건너뛰려면 "skip"이라고 답장하세요.'

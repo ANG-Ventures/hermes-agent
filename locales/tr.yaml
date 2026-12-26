@@ -779,6 +779,7 @@ gateway:
     question: "❓ {question}"
     answered: "✅ yanıtlandı: {response}"
     cancelled: "↩️ Netleştirme iptal edildi — mesajınız devam mesajı olarak işlenecek."
+    closed: "☑️ Kapatıldı: sohbette çözüldü."
     expired: "⏳ Bu sorunun süresi doldu — lütfen yeni bir istek gönderin."
     native_stream_placeholder: "💬 Seçiminiz bekleniyor..."
     skip_hint: 'Bu soruyu atlamak için "skip" yazın.'

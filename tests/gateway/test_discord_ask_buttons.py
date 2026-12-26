@@ -5,14 +5,17 @@ the tap to the question. The tap goes through the adapter's real ``_build_slash_
 """
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import plugins.platforms.discord.adapter as discord_adapter
 import pytest
 from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.platforms.base import MessageEvent, MessageType
 from gateway.session import SessionSource
 from plugins.platforms.discord import ask_buttons
+from tests.waiting import async_wait_until
 
 OWNER, OTHER, THREAD = "42", "77", 555
 
@@ -45,9 +48,7 @@ async def _ask(adapter, *questions, source=None):
     source = source or _source()
     await adapter.send_ask(str(THREAD), list(questions), source=source,
                            session_key=adapter._source_session_key(source), metadata=None)
-    if not adapter.channel.send.await_args:
-        return []
-    return adapter.channel.send.await_args.kwargs["view"].children
+    return [button for call in adapter.channel.send.await_args_list for button in call.kwargs["view"].children]
 
 
 def _tap(button, user_id=OWNER):
@@ -315,16 +316,144 @@ async def test_tap_does_not_answer_a_newer_prompt_the_session_waits_on(monkeypat
     adapter._busy_session_handler.assert_awaited_once()
 
 
+def _posts(adapter):
+    return [call.kwargs for call in adapter.channel.send.await_args_list]
+
+
 @pytest.mark.asyncio
-async def test_five_questions_are_answered_one_by_one():
+async def test_each_question_is_posted_with_its_own_choices_under_it():
+    """Discord draws a message's text above all of its buttons, so a shared message splits them (t_a2163c53)."""
     adapter = _adapter()
-    buttons = await _ask(adapter, *(_question(f"Q{i}?", prefix=f"{i}. ") for i in range(1, 6)))
-    assert sorted({b.row for b in buttons}) == [0, 1, 2, 3, 4]
-    tap = _tap(next(b for b in buttons if b.row == 3))
+    await _ask(adapter, *(_question(f"Q{i}?", prefix=f"{i}. ") for i in range(1, 6)))
+    posts = _posts(adapter)
+    assert [post["content"] for post in posts] == [f"❓ {i}. Q{i}?" for i in range(1, 6)]
+    for post in posts:
+        assert [(b.label, b.row, b.disabled) for b in post["view"].children] == [
+            ("Yes, ship it", 0, False), ("Wait", 0, False)]
+
+    tap = _tap(posts[3]["view"].children[1])
     await ask_buttons.handle_interaction(adapter, tap)
     assert "Q4?" in adapter.handle_message.await_args.args[0].text
-    after = tap.message.edit.await_args.kwargs["view"].children
-    assert {b.row for b in after if b.disabled} == {3}
+    shown = tap.message.edit.await_args.kwargs
+    assert shown["content"] == "❓ 4. Q4?\n✅ answered: Wait"
+    await ask_buttons.handle_interaction(adapter, _tap(posts[0]["view"].children[0]))
+    assert adapter.handle_message.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_form_saved_before_each_question_had_its_own_message_still_takes_taps():
+    from gateway import ask_store
+
+    adapter = _adapter()
+    record = ask_store.new_record([_question("Q1?", prefix="1. "), _question("Q2?", prefix="2. ")], user_id=OWNER,
+                                  session_key=adapter._source_session_key(_source()))
+    ask_store.write(adapter._asks_dir / f"{record['id']}.json", record)
+    tap = _tap(SimpleNamespace(custom_id=f"ask:{record['id']}:1:0"))
+    await ask_buttons.handle_interaction(adapter, tap)
+    shown = tap.message.edit.await_args.kwargs
+    assert [(b.label[:2], b.row, b.disabled) for b in shown["view"].children] == [
+        ("1:", 0, False), ("1:", 0, False), ("2:", 1, True), ("2:", 1, True)]
+
+
+@pytest.mark.asyncio
+async def test_a_question_whose_buttons_fail_is_typed_and_the_others_keep_theirs():
+    adapter = _adapter()
+    adapter.channel.send.side_effect = [RuntimeError("boom"), SimpleNamespace(id=9002)]
+    await _ask(adapter, _question("Q1?", prefix="1. "), _question("Q2?", prefix="2. "))
+    typed = adapter.send.await_args.kwargs["content"]
+    assert "Q1?" in typed and "Q2?" not in typed
+    assert len(list(adapter._asks_dir.glob("*.json"))) == 1
+
+
+# ── answered in words: the buttons go ─────────────────────────────────────────────────────────
+
+def _live(adapter):
+    """The adapter's own intake again, and the edits its question messages get, by message id."""
+    del adapter.handle_message
+    adapter._client.get_channel.return_value = None
+    adapter.set_message_handler(AsyncMock())
+    adapter._start_session_processing = MagicMock(return_value=True)
+    edits = {}
+    adapter.channel.get_partial_message = lambda message_id: SimpleNamespace(
+        edit=AsyncMock(side_effect=lambda **kw: edits.__setitem__(message_id, kw)))
+    return edits
+
+
+async def _two_messages(adapter):
+    adapter.channel.send.side_effect = [SimpleNamespace(id=9001), SimpleNamespace(id=9002)]
+    return await _ask(adapter, _question("Q1?", prefix="1. "), _question("Q2?", prefix="2. "))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", [
+    {"text": "Yes restart now"}, {"text": "", "message_type": MessageType.VOICE, "media_urls": ["/a.ogg"]}])
+async def test_a_reply_to_the_question_closes_its_buttons_only(words):
+    adapter = _adapter()
+    buttons = await _two_messages(adapter)
+    edits = _live(adapter)
+    await adapter.handle_message(MessageEvent(source=_source(), reply_to_message_id="9001", **words))
+    assert list(edits) == [9001]
+    assert edits[9001]["content"] == "❓ 1. Q1?\n☑️ Closed: settled in the chat."
+    assert all(b.disabled for b in edits[9001]["view"].children)
+
+    adapter.handle_message = AsyncMock(side_effect=_accept)
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    adapter.handle_message.assert_not_awaited()
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[2]))
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event, accepted", [
+    (dict(text="something else"), True),                                          # no reply: may be about anything
+    (dict(text="yes", reply_to_message_id="1234"), True),                         # a reply to another message
+    (dict(text="yes", reply_to_message_id="9001", source=_source(OTHER)), True),  # somebody else
+    (dict(text="/status", reply_to_message_id="9001"), True),
+    (dict(text="yes", reply_to_message_id="9001"), False),                        # refused, e.g. a full queue
+])
+async def test_other_messages_leave_the_buttons_live(event, accepted):
+    adapter = _adapter()
+    await _two_messages(adapter)
+    edits = _live(adapter)
+    adapter._start_session_processing.return_value = accepted
+    await adapter.handle_message(MessageEvent(**{"source": _source(), **event}))
+    assert edits == {} and len(list(adapter._asks_dir.glob("*.json"))) == 2
+
+
+@pytest.mark.asyncio
+async def test_the_agent_closes_what_was_answered_in_another_message():
+    """With the "Needs you" list off (the default): the tool result names the ids, the schema is untouched."""
+    from agent.inline_tool_executors import INLINE_TOOL_EXECUTORS
+    from gateway.run_turn_runner import TurnRunner
+    from gateway.run_turn_runner_clarify_delivery import close_asks
+    from tools.arg_validation import check_tool_args
+    from tools.registry import registry
+
+    adapter = _adapter()
+    runner = TurnRunner.__new__(TurnRunner)
+    runner._ctx = SimpleNamespace(
+        session_key=adapter._source_session_key(_source()), run_generation=3, _status_chat_id=str(THREAD),
+        _status_thread_metadata=None, _status_adapter=adapter, source=_source(), _loop_for_step=asyncio.get_running_loop())
+    agent = SimpleNamespace(clarify_callback=None, ask_callback=runner._ask_callback,
+                            ask_close_callback=lambda refs: close_asks(runner, refs))
+
+    def call(args):
+        assert check_tool_args(registry.get_entry("clarify"), args)[:2] == (None, [])
+        return json.loads(INLINE_TOOL_EXECUTORS["clarify"](agent, args, None))
+
+    asked = [{k: v for k, v in _question(text, irreversible=irreversible).items() if k != "prefix"}
+             for text, irreversible in (("Q1?", False), ("Q2?", False), ("Pay?", True))]
+    result = call({"wait": False, "questions": asked})
+    first, second, pay = result["ids"]
+    assert pay is None and "close=[its id]" in result["notice"]
+    adapter.channel.send.side_effect = [SimpleNamespace(id=9001), SimpleNamespace(id=9002)]
+    await adapter.pop_post_delivery_callback(runner._ctx.session_key, generation=3)()
+    edits = _live(adapter)
+
+    closed = await asyncio.to_thread(call, {"close": [first]})  # the agent runs on its own thread
+    assert closed == {"closed": [first], "open": [{"id": second, "question": "Q2?"}]}
+    await async_wait_until(lambda: 9001 in edits)
+    assert list(edits) == [9001] and all(b.disabled for b in edits[9001]["view"].children)
 
 
 @pytest.mark.asyncio

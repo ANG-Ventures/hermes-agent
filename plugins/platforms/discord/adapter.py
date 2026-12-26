@@ -4897,6 +4897,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 )
         self.canonicalize_session_source(event.source)
         await super().handle_message(event)
+        await ask_buttons.settle_reply(self, event)
 
     def _is_dead_channel(self, channel_id: Any) -> bool:
         dead = getattr(self, "_dead_channels", None)
@@ -6988,25 +6989,31 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         return await self._send_prompt(chat_id, metadata, _build, fail_log="send_clarify")
 
     async def send_ask(
-        self, chat_id: str, questions: List[dict], *, source, session_key: str,
-        metadata: Optional[Dict[str, Any]] = None,
+        self, chat_id: str, questions: list[dict], *, source, session_key: str,
+        metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
-        """``clarify(wait=false)``: buttons that never expire (``ask_buttons.py``). Irreversible
-        questions, and every question when buttons cannot be used, get the typed form."""
-        typed = [q for q in questions if q["irreversible"]]
-        tappable = [q for q in questions if not q["irreversible"]]
-        result = SendResult(success=True)
-        if tappable:
-            sent = await ask_buttons.send(
-                self, chat_id, tappable, source=source, session_key=session_key, metadata=metadata)
+        """``clarify(wait=false)``: one message per question, with buttons that never expire
+        (``ask_buttons.py``). Irreversible questions, and every question whose buttons cannot be used,
+        share one typed message. Returns the first failure, else the first message."""
+        typed, results = [], []
+        for question in questions:
+            sent = None if question["irreversible"] else await ask_buttons.send(
+                self, chat_id, question, source=source, session_key=session_key, metadata=metadata)
             if sent is None:
-                typed = questions
+                typed.append(question)
             else:
-                result = sent
+                results.append(sent)
         if typed:
-            result = await super().send_ask(
-                chat_id, typed, source=source, session_key=session_key, metadata=metadata)
-        return result
+            results.append(await super().send_ask(
+                chat_id, typed, source=source, session_key=session_key, metadata=metadata))
+        return next((r for r in results if not r.success), results[0])
+
+    @property
+    def asks_have_buttons(self) -> bool:
+        return ask_buttons.enabled(self)
+
+    async def redraw_asks(self, records: list[dict]) -> None:
+        await ask_buttons.redraw(self, records)
 
     async def send_update_prompt(
         self, chat_id: str, prompt: str, default: str = "", session_key: str = "",

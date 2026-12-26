@@ -1,11 +1,17 @@
 """Answer buttons that last: the Discord half of ``clarify(wait=false)``.
 
-The question message carries one button row per question. Nothing waits for the tap: it is turned
-into an ordinary message from the owner (question quoted, pick below) and goes through
-``handle_message`` like anything he types. Unlike the blocking prompts there is no live ``View``
-behind a button. Each ask is one JSON file under ``<HERMES_HOME>/gateway/asks`` and every connect
+Each question is its own message with its choices as one button row: message text always sits above ALL
+buttons, so several questions in one message end up as a block of text and then a block of buttons. (Components
+V2 can interleave them, but such a message has no ``content``: notifications, search and a reply's quote would lose
+the question.) Records saved before that can hold several questions; they still render and take taps.
+
+Nothing waits for the tap: it is turned into an ordinary message from the owner (question quoted, pick
+below) and goes through ``handle_message`` like anything he types. Unlike the blocking prompts there is no
+live ``View`` behind a button. Each ask is one JSON file under ``<HERMES_HOME>/gateway/asks`` and every connect
 registers one ``on_interaction`` listener that looks the tap up there, so a gateway restart loses
-nothing and nothing expires. The record itself lives in ``gateway/ask_store.py``.
+nothing and nothing expires. A question answered in words is closed, buttons included: at once when the owner
+replies to its message (``settle_reply``), else by the agent (``clarify(close=[...])``). The record itself
+lives in ``gateway/ask_store.py``.
 """
 
 from __future__ import annotations
@@ -13,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -91,6 +98,26 @@ def _answer(path: Path, q: int, c: int) -> Optional[dict]:
         return record
 
 
+def _close_replied(adapter, message_id: str, user_id: str) -> Optional[dict]:
+    """Close the question whose message ``user_id`` replied to, and return its record."""
+    with ask_store.LOCK:
+        for path, record in ask_store.records(adapter._asks_dir):
+            if record is not None and record.get("message_id") == message_id and record["user_id"] == user_id:
+                for question in record["questions"]:
+                    question["closed_at"] = time.time()
+                ask_store.write_or_drop(path, record)
+                return record
+    return None
+
+
+def _save_message(path: Path, channel_id: str, message_id: str) -> None:
+    """Note where the question was posted, so that it can be redrawn without a tap."""
+    with ask_store.LOCK:
+        record = ask_store.load(path)
+        if record is not None:  # None: tapped already
+            ask_store.write(path, {**record, "channel_id": channel_id, "message_id": message_id})
+
+
 # ── rendering ───────────────────────────────────────────────────────────────────────────────────
 
 def _content(record: dict) -> str:
@@ -99,6 +126,8 @@ def _content(record: dict) -> str:
         text = t("gateway.clarify.question", question=f"{question['prefix']}{question['question']}")
         if question["answer"] is not None:
             text += "\n" + t("gateway.clarify.answered", response=question["answer"])
+        elif question.get("closed_at"):
+            text += "\n" + t("gateway.clarify.closed")
         blocks.append(text)
     return "\n\n".join(blocks)[:_MESSAGE_LIMIT]
 
@@ -108,11 +137,12 @@ def _view(record: dict):
 
     view = discord.ui.View(timeout=None)
     for q, question in enumerate(record["questions"]):
+        number = question["prefix"].replace(".", ":") if len(record["questions"]) > 1 else ""
         for c, choice in enumerate(question["choices"]):
             picked = question["answer"] == choice
             style = "success" if picked else "primary" if c == 0 else "secondary"
             view.add_item(discord.ui.Button(
-                label=_truncate_discord_component_text(f"{question['prefix'].replace('.', ':')}{choice}", _LABEL_LIMIT),
+                label=_truncate_discord_component_text(f"{number}{choice}", _LABEL_LIMIT),
                 style=getattr(discord.ButtonStyle, style), row=q, disabled=not ask_store.is_open(question),
                 custom_id=f"ask:{record['id']}:{q}:{c}"))
     # A finished view is sent but never stored by discord.py: taps go to on_interaction only.
@@ -120,13 +150,36 @@ def _view(record: dict):
     return view
 
 
-async def send(adapter, chat_id: str, questions: list[dict], *, source, session_key: str,
+async def redraw(adapter, records: list[dict]) -> None:
+    """Show the state of ``records`` on the messages they were posted as."""
+    for record in records:
+        try:
+            channel = await adapter._resolve_channel(record["channel_id"])
+            await channel.get_partial_message(int(record["message_id"])).edit(content=_content(record), view=_view(record))
+        except Exception:  # health: allow BLE001 -- the question is closed already; only its picture is stale
+            logger.warning("[%s] ask %s: could not show that it is closed", adapter.name, record["id"], exc_info=True)
+
+
+async def settle_reply(adapter, event) -> None:
+    """The owner answered a question by replying to its message, typed or by voice: its buttons are done."""
+    if event.internal or not event.reply_to_message_id or not event._gateway_accepted or event.get_command():
+        return
+    record = await asyncio.to_thread(
+        _close_replied, adapter, str(event.reply_to_message_id), str(event.source.user_id or ""))
+    if record is not None:
+        logger.info("[%s] ask %s: closed by a reply", adapter.name, record["id"])
+        await redraw(adapter, [record])
+
+
+async def send(adapter, chat_id: str, question: dict, *, source, session_key: str,
                metadata: Optional[dict[str, Any]]) -> Optional[SendResult]:
-    """Post ``questions`` with buttons. None = no buttons here, the caller asks for a typed answer."""
+    """Post ``question`` with its buttons. None = no buttons here, the caller asks for a typed answer."""
+    from plugins.platforms.discord.adapter import _prompt_target_id
+
     owner = tap_owner(adapter, source) if enabled(adapter) else None
     if owner is None:
         return None
-    record = ask_store.new_record(questions, user_id=owner, session_key=session_key)
+    record = ask_store.new_record([question], user_id=owner, session_key=session_key)
     path = _path(adapter, record["id"])
     await asyncio.to_thread(ask_store.write, path, record)  # before the send: a tap can follow at once
     result = await adapter._send_prompt(
@@ -135,6 +188,7 @@ async def send(adapter, chat_id: str, questions: list[dict], *, source, session_
     if not result.success:
         await asyncio.to_thread(path.unlink, missing_ok=True)
         return None
+    await asyncio.to_thread(_save_message, path, str(_prompt_target_id(chat_id, metadata)), str(result.message_id))
     logger.info("[%s] ask %s posted: message=%s session=%s", adapter.name, record["id"], result.message_id, session_key)
     return result
 

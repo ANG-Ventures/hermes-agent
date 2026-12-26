@@ -61,6 +61,15 @@ async def test_off_saves_nothing_new_and_keeps_the_stock_schema():
 
 
 @pytest.mark.asyncio
+async def test_typed_form_puts_each_questions_choices_under_it():
+    """Telegram and every other chat without lasting buttons."""
+    adapter, call = _chat()
+    await _ask(adapter, call, QUESTION, {**QUESTION, "question": "Q2?", "choices": ["A", "B"]})
+    assert adapter.send.await_args.kwargs["content"].split("\n")[:7] == [
+        "❓ 1. Pay $400?", "  1. Yes", "  2. No", "", "❓ 2. Q2?", "  1. A", "  2. B"]
+
+
+@pytest.mark.asyncio
 async def test_typed_question_is_saved_then_closed_by_the_chat_that_asked(listed):
     adapter, call = _chat()
     first, second = (await _ask(adapter, call, QUESTION, {**QUESTION, "question": "Q2?"}))["ids"]

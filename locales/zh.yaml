@@ -779,6 +779,7 @@ gateway:
     question: "❓ {question}"
     answered: "✅ 已回答：{response}"
     cancelled: "↩️ 澄清已取消——你的消息将作为后续消息处理。"
+    closed: "☑️ 已关闭：已在聊天中解决。"
     expired: "⏳ 此提示已过期——请发送新的请求。"
     native_stream_placeholder: "💬 等待你的选择..."
     skip_hint: '回复“skip”即可跳过此问题。'
