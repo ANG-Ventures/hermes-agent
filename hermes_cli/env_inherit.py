@@ -16,7 +16,8 @@ from hermes_constants import hermes_home_key
 logger = logging.getLogger(__name__)
 
 _WARNED_INHERIT: set[str] = set()  # messages about a profile's inherit_env already logged
-_PLATFORM_MANIFEST_SECRETS: dict[str, tuple[tuple, frozenset[str]]] = {}  # home key -> (manifest stamp, names)
+# home key -> (manifest stamp, names, name prefixes)
+_USER_PLATFORM_ENV: dict[str, tuple[tuple, frozenset[str], tuple[str, ...]]] = {}
 
 
 def warn_once(message: str) -> None:
@@ -40,15 +41,18 @@ def inherit_patterns(section: object, home: Path) -> tuple[str, ...]:
     return accepted
 
 
-def _user_platform_secrets(home: Path) -> frozenset[str]:
-    """Secrets the platform plugins installed in *home* declare, re-read when a manifest changes."""
-    from hermes_cli.config import platform_manifest_secret_envs, platform_manifest_stamp
+def _user_platform_env(home: Path) -> tuple[frozenset[str], tuple[str, ...]]:
+    """``(secrets, prefixes)`` of the platform plugins installed in *home*, re-read when a manifest changes."""
+    from hermes_cli.config import _platform_plugin_manifests, platform_manifest_secret_envs, platform_manifest_stamp
+    from hermes_cli.profile_channels import platform_env_prefixes
 
     key, stamp = hermes_home_key(home), platform_manifest_stamp(home)
-    cached = _PLATFORM_MANIFEST_SECRETS.get(key)
+    cached = _USER_PLATFORM_ENV.get(key)
     if cached is None or cached[0] != stamp:
-        cached = _PLATFORM_MANIFEST_SECRETS[key] = (stamp, platform_manifest_secret_envs(home, "user"))
-    return cached[1]
+        ids = {name for name, _manifest in _platform_plugin_manifests(home, "user")}
+        prefixes = tuple(sorted({prefix for pid in ids for prefix in platform_env_prefixes(pid)}))
+        cached = _USER_PLATFORM_ENV[key] = (stamp, platform_manifest_secret_envs(home, "user"), prefixes)
+    return cached[1:]
 
 
 @functools.lru_cache(maxsize=1)
@@ -65,6 +69,7 @@ def _core_platform_env() -> tuple[frozenset[str], tuple[str, ...]]:
     names.update(_GATEWAY_POLICY_KEYS, config_env_table_keys(),
                  *((*feature.enable_env, *feature.secret_env) for feature in left))
     ids = {member.value for member in Platform if member is not Platform.LOCAL} | {f.platform for f in left}
+    ids |= Platform._bundled_plugin_platforms()[0]
     prefixes = {prefix for pid in ids for prefix in platform_env_prefixes(pid)} | {"MSGRAPH_"}
     prefixes.update(prefix for feature in left for prefix in feature.channel_env_prefixes)
     return frozenset(name.upper() for name in names), tuple(sorted(prefixes))
@@ -81,4 +86,5 @@ def never_inherited(name: str, homes: tuple[Path, ...]) -> bool:
     folded = name.upper()
     names, prefixes = _core_platform_env()
     return (folded in names or folded.startswith(prefixes) or name in get_config_backend().protected_env_names()
-            or any(folded in _user_platform_secrets(home) for home in homes))
+            or any(folded in secrets or folded.startswith(prefixes)
+                   for secrets, prefixes in map(_user_platform_env, homes)))

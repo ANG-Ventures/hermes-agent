@@ -182,7 +182,7 @@ def _layers(home: Path, *, process_home: Optional[bool], launch_env: Optional[Ma
     owned_grant = bridged is not None and _owns(home, process_home)
     return {
         # What the launch process itself inherited is the next layer's to supply, from the root file as it is now.
-        Layer.LAUNCH_ENV: without_inherited(launch_env or {}),
+        Layer.LAUNCH_ENV: without_inherited(launch_env or {}, frozen=True),
         Layer.ALLOW_ALL_BRIDGE: {"GATEWAY_ALLOW_ALL_USERS": bridged} if owned_grant else {},
         Layer.INHERITED_DOTENV: inherited_env(home),
         Layer.SOURCE_FILL: {k: v for k, v in sources.items() if k not in overrides},

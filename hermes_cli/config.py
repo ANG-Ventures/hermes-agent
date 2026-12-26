@@ -2545,18 +2545,18 @@ def reload_env() -> int:
     """Re-read .env into os.environ (returns the change count); drop a removed var Hermes knows, unless unreadable."""
     from hermes_cli.config_env_routing import loaded_plugin_env
     from hermes_cli import env_loader as loader
-    before, named = dict(os.environ), {**loader.publish_inherited_env(get_hermes_home()), **load_env()}
-    env_vars = {process_env_key(key): value for key, value in named.items()}
+    before, inherited = dict(os.environ), set(map(process_env_key, loader.publish_inherited_env(get_hermes_home())))
+    env_vars = {process_env_key(key): value for key, value in load_env().items()}
     known = set() if loader.dotenv_unreadable(get_env_path()) else set(OPTIONAL_ENV_VARS) | _EXTRA_ENV_KEYS | loaded_plugin_env()
-    dropped = {key for key in set(map(process_env_key, known)) - env_vars.keys()  # keep launch-only / launch-supplied keys
+    dropped = {key for key in set(map(process_env_key, known)) - env_vars.keys() - inherited  # keep launch-only / launch-supplied
                if key in before and not is_launch_only_env_key(key) and not loader.launch_supplied(key)}
-    staged = {key: value for key, value in loader.without_inherited(before).items() if key not in dropped}
+    staged = {key: value for key, value in os.environ.items() if key not in dropped}
     for key in (k for k in env_vars if not is_launch_only_env_key(k)):  # launch-only: never from .env (#135200)
         loader.disown_launch_value(key)  # .env names it, even at the launch value: deleting the line drops it
         staged[key] = env_vars[key]
     # config.yaml owns terminal.*: settled before publishing, no lookup sees a stale backend. No-op for a routed home.
     loader._reapply_terminal_config_bridge(get_hermes_home(), env=staged)
-    return loader.publish_env_changes(before, staged, set(env_vars))  # net changes, config.yaml terminal settings included
+    return loader.publish_env_changes(before, staged, env_vars.keys() | inherited)  # net changes, config.yaml terminal settings included
 
 
 def _scoped_environ_get(key: str) -> Optional[str]:
