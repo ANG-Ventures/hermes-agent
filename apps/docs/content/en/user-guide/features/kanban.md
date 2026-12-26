@@ -423,6 +423,19 @@ For a suspected database problem, `hermes kanban --board restored repair` checks
 
 For a multi-line task, use `hermes kanban create "Review the report" --body-file brief.md` or `--body-file -` to read stdin instead of `--body`. When subscribing with `hermes kanban notify-subscribe`, `--notifier-profile` selects the agent that delivers the notification, not the worker assigned to the card. It defaults to the active agent.
 
+### What started a card
+
+Two optional facts say why a card exists and what its result is worth to you. They are for measurement only: nothing is
+gated, ordered or refused by them, and a create without them succeeds and prints one line asking for them.
+
+- `--started-by`: `owner-ask`, `owner-fault`, `found-fault`, `pipeline-repair`, `upkeep` or `agent-idea`. Add the message
+  id for the first two (`owner-ask:<id>`). When it is absent, a card from a main-red or CI producer is recorded as
+  `pipeline-repair`, and a card whose body cites a Discord message id as `owner-ask`.
+- `--owner-notices`: one line on what you will notice when it is done, or `nothing`.
+
+`hermes kanban edit <id>` takes the same flags, the `kanban_create` tool takes `started_by` and `owner_notices`, and
+`hermes kanban show <id>` prints both.
+
 ## File attachments
 
 Tasks can carry file attachments — PDFs, images, source documents — so a
@@ -1452,6 +1465,7 @@ hermes kanban create "<title>" [--body ...] [--assignee <profile>]
                                 [--max-retries N]
                                 [--goal] [--goal-max-turns N]
                                 [--skill <name>]...
+                                [--started-by CLASS[:MESSAGE_ID]] [--owner-notices "<one line>"]
                                 [--json]
 hermes kanban list [--mine] [--assignee P] [--status S] [--tenant T] [--archived]
         [--workflow-template-id <id>] [--current-step-key <key>]
