@@ -485,7 +485,8 @@ def _write_failure_text(exc: Exception) -> str:
     kind = _classify_add_error(exc)
     if kind == "deterministic_client_error":
         return f"The change was NOT applied: the store rejected it ({why})."
-    was = "was NOT applied" if code == 503 or kind == "not_sent" else "may NOT have been applied"
+    unknown = getattr(exc, "which_facts", {}).get("facts_unknown")   # a restore that names them must not deny them here
+    was = "was NOT applied" if not unknown and (code == 503 or kind == "not_sent") else "may NOT have been applied"
     return f"The change {was} ({why}). Re-issue it when the store is back."
 
 

@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import socket
 import sqlite3
 import time
 import urllib.error
@@ -454,7 +455,7 @@ class HindsightClient(_DirectRestMem0Client):
                 try:
                     changed += [f] if self._set_state(f, change) else []
                 except Exception as e:
-                    e.facts = self._split(facts, changed, at, e)
+                    e.facts = self._split(facts, changed, at, e, restore=change["state"] == "valid")
                     raise
             if facts and not changed:   # written anew since they were read: the same words are live under other ids
                 if one:
@@ -469,12 +470,16 @@ class HindsightClient(_DirectRestMem0Client):
                 **({"facts_restored": [f"{_FACT}{f['id']}" for f in changed]} if named else {})}
 
     @staticmethod
-    def _split(facts: List[dict], changed: List[dict], at: int, e: Exception) -> Dict[str, List[str]]:
+    def _split(facts: List[dict], changed: List[dict], at: int, e: Exception, *, restore: bool) -> Dict[str, List[str]]:
         """The ids of ``facts`` when the change of number ``at`` failed: those ``changed``, the ``unchanged``, and the one whose
-        state is ``unknown`` because the store may have done it before the answer was lost."""
+        state is ``unknown`` because the store may have done it before the answer was lost. For a ``restore`` only a refusal
+        by the store or a connection that was never made proves that it did not: a live fact called not restored stays live."""
         from .capture_drain import _classify_add_error, _status_from_msg
-        refused = (getattr(e, "rejected", False) or _classify_add_error(e) == "not_sent"
-                   or _status_from_msg(str(e).lower()) == 503)
+        refused = getattr(e, "rejected", False)
+        if restore:
+            refused = refused or isinstance(getattr(e.__cause__, "reason", None), (ConnectionRefusedError, socket.gaierror))
+        else:
+            refused = refused or _classify_add_error(e) == "not_sent" or _status_from_msg(str(e).lower()) == 503
 
         def ids(fs):
             return [f"{_FACT}{f['id']}" for f in fs]
