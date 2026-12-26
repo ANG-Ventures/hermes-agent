@@ -3115,7 +3115,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # host 127.0.0.1:7890"). Per-platform vars (DISCORD_PROXY, TELEGRAM_PROXY, ...) are still
         # honored.
         "trust_env": True,
-        **OPERATOR_DEFAULTS,  # page_on_turn_error, owner_reach
+        **OPERATOR_DEFAULTS,  # page_on_turn_error, owner_reach, owner_inbox
         # Media delivery. False: any emitted file path is delivered natively unless under the
         # credential/system denylist (/etc, /proc, ~/.ssh, ~/.aws, ~/.hermes/.env, auth.json). True:
         # files must be under the Hermes cache, media_delivery_allow_dirs, or fresher than
