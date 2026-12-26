@@ -165,8 +165,6 @@ def _hand_back_delivery_choice(event, adopter):
     if event.voice_reply_consumed:
         adopter.voice_reply_consumed = True
         adopter.voice_text_mirror = event.voice_text_mirror
-    if sent := vars(event).pop('_on_reply_sent', None):  # what the turn wants run once its reply went out
-        adopter._on_reply_sent = sent
 
 
 def _move_marker(source, target):

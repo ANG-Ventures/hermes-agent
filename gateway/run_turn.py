@@ -2083,8 +2083,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 # Successful sends prevent duplicate completion (#81052); refusals keep its fallback.
                 if _text_delivered and isinstance(result, dict):
                     result["already_sent"] = True
-                    result["send_uncertain"] = getattr(_sc, "delivery_uncertain", False) is True
-                    # Uploaded here already: the completion path's already_sent rescan must not send them twice.
+                    # The queued lane already uploaded this response's MEDIA: attachments; without
+                    # this the completion path's already_sent rescan uploads every file twice.
                     result["media_already_delivered"] = _deliver_media
         # Release deferred bg-review notifications: pop (no double-fire in base.py's finally) and call.
         _bg_cb = self._pop_post_delivery_callback(adapter, session_key, turn_ctx.run_generation)

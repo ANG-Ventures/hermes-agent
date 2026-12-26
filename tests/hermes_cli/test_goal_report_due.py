@@ -269,15 +269,13 @@ def test_the_ask_is_for_one_goal_status_block_and_no_separate_report(mgr):
     assert "one goal status block" in prompt and "report" not in prompt.replace("land the wave", "").lower()
 
 
-@pytest.mark.parametrize("sent", ["judged turn", "report turn", "parked turn"])
-def test_a_status_sent_inside_the_interval_moves_the_floor(mgr, sent):
+@pytest.mark.parametrize("sent", ["judged turn", "status-due turn", "parked turn"])
+def test_a_status_inside_the_interval_moves_the_floor(mgr, sent):
     mgr.clock["t"] += 40 * 60
     if sent == "parked turn":
         mgr.wait_for_seconds(4 * 3600, reason="workers")
-    if sent == "report turn":
-        mgr.evaluate_after_turn(STATUS, real_event=True, reply_delivered=False)
-        assert mgr.state.last_status_at == 0.0           # written is not sent
-        mgr.note_status_sent()
+    if sent == "status-due turn":
+        mgr.note_status_turn(STATUS, True)
     else:
         mgr.evaluate_after_turn(STATUS, real_event=True)
     mgr.wait_for_seconds(4 * 3600, reason="workers")
@@ -285,6 +283,12 @@ def test_a_status_sent_inside_the_interval_moves_the_floor(mgr, sent):
     assert goals.GoalManager("sess").idle_wake_prompt() is None
     mgr.clock["t"] += 60
     assert goals.GoalManager("sess").idle_wake_prompt().startswith(status_due.GOAL_REPORT_PREFIX)
+
+
+def test_a_status_in_a_turn_that_did_not_complete_does_not_move_the_floor(mgr):
+    mgr.evaluate_after_turn(STATUS, real_event=True, turn_completed=False)
+    mgr.note_status_turn(STATUS, False)
+    assert goals.load_goal("sess").last_status_at == 0.0
 
 
 def test_a_reply_without_the_block_does_not_move_the_floor(mgr):

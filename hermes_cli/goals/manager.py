@@ -29,7 +29,7 @@ from typing import Any, Callable, Optional
 
 from hermes_cli.goals import rotation
 from hermes_cli.goals.status_due import (GOAL_CHECKIN_PREFIX, GOAL_CHECKIN_PROMPT_TEMPLATE, GOAL_PARK_EXPIRED_LINE,
-    GOAL_REPORT_LINE, GOAL_REPORT_PROMPT_TEMPLATE, GOAL_STUCK_CHECKIN_PROMPT_TEMPLATE, has_goal_status, wait_again, wait_of)
+    GOAL_REPORT_LINE, GOAL_REPORT_PROMPT_TEMPLATE, GOAL_STUCK_CHECKIN_PROMPT_TEMPLATE, note_status, wait_again, wait_of)
 from hermes_cli.goals.progress import PROGRESS_RULES, _truncate, numbered_report, objective_changed_only, progress_prompt, reconcile, report_excerpt
 from hermes_cli._subprocess_compat import noninteractive_git_env
 from hermes_time import safe_strftime
@@ -2621,7 +2621,6 @@ class GoalManager:
         checkin_minutes: float = DEFAULT_CHECKIN_MINUTES, max_checkins: int = DEFAULT_MAX_IDLE_CHECKINS,
         turn_completed: bool = True, max_incomplete_turns: int = DEFAULT_MAX_INCOMPLETE_TURNS,
         human_message: bool = False, goal_self_turn: bool = False, turn_started_at: float = 0.0,
-        reply_delivered: bool = True,
     ) -> dict[str, Any]:
         """Run gates + judge and update state. Return a decision dict (``status``, ``should_continue``,
         ``continuation_prompt``, ``verdict``, ``reason``, ``message``). Both real user prompts and our
@@ -2630,8 +2629,7 @@ class GoalManager:
         ``real_event``: the turn was NOT started by the goal loop (user message, worker/process result);
         it re-arms the idle check-ins, and the reports unless ``quiet_reports()`` ran after the turn's newest
         real event (``turn_started_at``: the turn's start, or a later message that joined it; 0 = unknown, re-arm).
-        ``reply_delivered``: the user has this reply, so a goal status in it moves the floor (the gateway records a
-        sent one itself: ``note_status_sent``). ``made_tool_calls``: whether the turn called any tool (None = unknown, not counted); ``no_progress_turns`` judged-continue turns in a row without one pause
+        ``made_tool_calls``: whether the turn called any tool (None = unknown, not counted); ``no_progress_turns`` judged-continue turns in a row without one pause
         the goal (0 disables).
 
         ``turn_effect`` (``hermes_cli.goal_turn_effects``: write | read | none; None = unknown): a
@@ -2661,7 +2659,7 @@ class GoalManager:
                                       user_message=user_message if user_initiated else "", verify_at=verify_at)
         if state is None or state.status != "active":
             return _decision(state.status if state else None, False, None, "inactive", "no active goal", "")
-        self._note_turn(state, last_response if reply_delivered else "", real_event=real_event, turn_started_at=turn_started_at)
+        self._note_turn(state, last_response, turn_completed=turn_completed, real_event=real_event, turn_started_at=turn_started_at)
         # Failed agent turns are not evidence for gates or the judge. Persist the streak so
         # reloading the manager (or restarting the gateway) cannot restart a rapid retry loop.
         blank_success = turn_completed and not last_response.strip()
@@ -2863,13 +2861,12 @@ class GoalManager:
             decision["hold_overridden"] = hold_overridden
         return decision
 
-    def _note_turn(self, state: GoalState, last_response: str, *, real_event: bool, turn_started_at: float) -> None:
+    def _note_turn(self, state: GoalState, last_response: str, *, turn_completed: bool, real_event: bool, turn_started_at: float) -> None:
         """What any finished turn tells the timers. A goal status in its reply moves the floor; a real event re-arms
         check-ins and quiet statuses, even when the agent turn fails before judging."""
         rearm_reports = real_event and state.report_quiet and not 0 < turn_started_at <= state.report_quiet_at
-        rearm, status_sent = rearm_reports or bool(real_event and state.idle_wakes), has_goal_status(last_response)
-        if status_sent:
-            state.last_status_at = time.time()
+        rearm = rearm_reports or bool(real_event and state.idle_wakes)
+        status_sent = note_status(state, last_response, turn_completed, time.time())
         if rearm:
             state.idle_wakes = 0
         if rearm_reports:  # work is out again: the first status is asked for one interval from now
@@ -3050,10 +3047,10 @@ class GoalManager:
         state.report_minutes, state.last_report_at, state.report_quiet = max(0, int(minutes)), time.time(), False
         return self._save()
 
-    def note_status_sent(self) -> None:
-        """A goal status reached the user: the next one is due an interval from now."""
+    def note_status_turn(self, reply: str, turn_completed: bool) -> None:
+        """The end of a status-due turn, which the judge does not read (``evaluate_after_turn`` notes any other)."""
         with contextlib.suppress(RuntimeError):  # replaced meanwhile: the new goal owes its own
-            self._mutate(self._require_active(), lambda s: setattr(s, "last_status_at", time.time()))
+            self._mutate(self._require_active(), lambda s: note_status(s, reply, turn_completed, time.time()))
 
     def quiet_reports(self) -> GoalState:
         """Nothing is out: ask for no goal status until a real event (message, worker result)."""

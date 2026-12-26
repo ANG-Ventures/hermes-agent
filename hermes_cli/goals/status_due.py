@@ -53,6 +53,15 @@ def has_goal_status(reply: Any) -> bool:
     return isinstance(reply, str) and _STATUS_HEADING.search(reply) is not None
 
 
+def note_status(state: Any, reply: Any, turn_completed: bool, now: float) -> bool:
+    """The one rule for the floor: a goal status in the final response of a completed turn starts the interval again.
+    Delivery is not checked: one whose send was muted or failed costs the owner at most one extra interval."""
+    noted = turn_completed and has_goal_status(reply)
+    if noted:
+        state.last_status_at = now
+    return noted
+
+
 _WAIT_FIELDS = ("waiting_on_pid", "waiting_on_session", "waiting_until", "waiting_on_delegations", "waiting_reason",
                 "waiting_since")
 

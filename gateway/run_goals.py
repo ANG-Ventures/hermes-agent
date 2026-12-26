@@ -438,36 +438,18 @@ class GatewayGoalsMixin:
         # The manager loads its state from state.db on construction: off the loop, in this scope.
         return await self._run_in_executor_with_context(factory, sid)
 
-    def _note_goal_status_when_sent(self, session_key: str, event: Any, reply: Any) -> None:
-        """A goal status in the reply the adapter is about to send moves the floor once that send succeeded. The
-        callback rides on the event (``BasePlatformAdapter._send_final_text`` runs it), so a muted, dropped, refused
-        or interrupted reply never does. It runs in this turn's context: the send leaves the routed profile's."""
-        from hermes_cli.goals import GoalManager, has_goal_status
-        if event is None or not has_goal_status(reply) or self._turn_failed() or self._turn_interrupted():
-            return
-        ctx, runner = contextvars.copy_context(), cast("GatewayRunner", self)
-
-        async def _note() -> None:
-            if sid := runner.session_store.peek_session_id(session_key):
-                await runner._run_in_executor_with_context(lambda: GoalManager(session_id=sid).note_status_sent())
-
-        async def _sent() -> None:
-            await asyncio.create_task(_note(), context=ctx)
-
-        event._on_reply_sent = _sent
-
-    async def _note_goal_status(self, mgr: Any, event: Any) -> bool:
-        """Record a goal status this turn (or one it drained behind) streamed or sent; one the adapter still has to
-        send is recorded by its send (``_note_goal_status_when_sent``).
-        True for a status-due turn, which is not progress on the goal: judging its text could pause the goal on a
-        "needs the owner" line or queue a turn per status. A person or an event drained into it is judged."""
+    async def _status_due_turn(self, mgr: Any, event: Any, reply: str, turn_completed: bool) -> bool:
+        """True for a status-due turn, which is not progress on the goal: judging its text could pause the goal on a
+        "needs the owner" line or queue a turn per status. Its goal status still moves the floor, as in a judged
+        turn. A person or an event drained into it is judged."""
         from hermes_cli.goals import GOAL_REPORT_PREFIX
-        if getattr(event, "_goal_status_sent", False):
-            await self._run_in_executor_with_context(mgr.note_status_sent)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-        return (str(getattr(event, "text", "") or "").startswith(GOAL_REPORT_PREFIX)
-                and not getattr(event, "_absorbed_person_input", False)
-                and not getattr(event, "_goal_chain_real_event", False)
-                and not getattr(event, "_goal_chain_not_self", False))
+        if (not str(getattr(event, "text", "") or "").startswith(GOAL_REPORT_PREFIX)
+                or getattr(event, "_absorbed_person_input", False)
+                or getattr(event, "_goal_chain_real_event", False)
+                or getattr(event, "_goal_chain_not_self", False)):
+            return False
+        await self._run_in_executor_with_context(mgr.note_status_turn, reply, turn_completed)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        return True
 
     async def _post_turn_goal_continuation(
         self, *, session_entry: Any, source: Any, final_response: str, event: Any = None, goal_pin: Any = None,
@@ -515,7 +497,7 @@ class GatewayGoalsMixin:
                     "Fix the error (see `hermes logs`), then /goal resume.")
             return
 
-        if await self._note_goal_status(mgr, event):
+        if await self._status_due_turn(mgr, event, final_response, turn_completed):
             return
 
         # A claimed event is constructed at dequeue. Only its original admission order
@@ -589,7 +571,6 @@ class GatewayGoalsMixin:
                     turn_completed=turn_completed, human_message=_user_spoke,
                     max_incomplete_turns=self._goal_int_setting("max_incomplete_turns", DEFAULT_MAX_INCOMPLETE_TURNS),
                     goal_self_turn=_self_turn, turn_started_at=getattr(event, "_goal_event_started_at", 0.0),
-                    reply_delivered=False,
                 )
                 if mgr.superseded:
                     return mgr.continue_after_edit(result) or result
@@ -704,7 +685,6 @@ class GatewayGoalsMixin:
         message queues behind it and /stop cancels it with the turn. Inline when this turn is not the
         adapter's session task (a /retry or handoff turn) or the adapter has no callback slot."""
         kwargs = dict(agent_result=agent_result, source=source, is_internal=is_internal, event=event, stop_epoch=stop_epoch)
-        self._note_goal_status_when_sent(session_key, event, agent_result)
         adapter = self._delivery_adapter_for(source) if session_key else None
         owned = adapter is not None and getattr(adapter, "_session_tasks", {}).get(session_key) is asyncio.current_task()
         if not (owned and hasattr(adapter, "register_post_delivery_callback")):
