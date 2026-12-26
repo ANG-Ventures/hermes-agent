@@ -25,6 +25,7 @@ from typing import Iterable
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
+from hermes_cli import kanban_loop_host as _klh
 from hermes_cli import kanban_orphan_scan
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
@@ -8330,11 +8331,10 @@ def _dispatch_once_locked(
         wait = _route_wait(route, route_arg, local_free, spillover)
         # The agent start line (t_5cacdb6f): the worker's loop runs on this host whatever host it is placed on, so
         # this holds every route. `kanban admit` is an operator's own start and is never held.
-        # Except a card whose loop runs on its pool host (`loop: host`); a local start is asked again at the claim.
-        if wait is None and force_host is None and not (
-                route != "local" and _loops_on_host(conn, row["id"], row["body"], route)):
+        # Except a card whose loop runs on its pool host (kanban_loop_host); the claim asks again for the host it got.
+        if wait is None and force_host is None:
             _start_held = _start_held or _sap.load_hold()
-            wait = _start_held
+            wait = None if _start_held and _klh.passes_start_line(conn, row, route) else _start_held
         if wait is not None:
             result.placement_waits[row["id"]] = wait
             continue
@@ -8649,7 +8649,7 @@ def _dispatch_once_locked(
                 )
             continue
         # Booking counts this start: a burst stops inside one tick. A host loop is not a start here.
-        _start_held = None if _loops_on_host(conn, row["id"], row["body"], placed_host) else _sap.load_hold(book=True)
+        _start_held = None if _klh.passes_start_line(conn, row, placed_host) else _sap.load_hold(book=True)
         if _start_held is not None and force_host is None:
             if placed_host is not None:
                 spillover.release(placed_host, _rid)
@@ -9251,7 +9251,7 @@ def _dispatch_once_locked(
             if _review_origin_host is None:
                 result.placement_waits[row['id']] = spillover.refusal
                 continue
-        _start_held = None if _loops_on_host(conn, row["id"], row["body"], _review_origin_host) else (
+        _start_held = None if _klh.passes_start_line(conn, row, _review_origin_host) else (
             _start_held or _sap.load_hold(book=not dry_run))
         if _start_held is not None:
             if _review_origin_host is not None:
@@ -10066,18 +10066,6 @@ def _pool_clone_job(task_id: str, branch_name, host, wt_port, workspace, board: 
     return key, job, _kwt.clone_lock_path(_kb.board_dir(board) / "clone-locks", key)
 
 
-_LOOP_HOST_RE = re.compile(r"^loop: host[ \t]*$", re.MULTILINE)
-
-
-def _loops_on_host(conn, task_id: str, body: Optional[str], host) -> bool:
-    """The one switch (card line ``loop: host``, off without it): this card's agent loop runs on its pool host,
-    behind a stub here (``kanban_loop_stub``). Without the line nothing is imported or read."""
-    if host is None or not _LOOP_HOST_RE.search(body or "") or not _kb._kwh.is_pool_host(getattr(host, "name", host)):
-        return False
-    from hermes_cli.kanban_loop_stub import opted_in
-    return opted_in(conn, task_id)
-
-
 def task_and_events(task_id: str) -> tuple:
     """``(task, events)`` of one card on the ambient board, for the host-loop stub."""
     with _kb.connect_closing() as conn:
@@ -10514,13 +10502,11 @@ def _default_spawn(
         # chose the native path is the code that runs it. The runner drops it
         # again before it starts the lane.
         env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
-    elif _LOOP_HOST_RE.search(task.body or "") and placement is not None:
-        with _kb.connect_closing(board=board) as conn:
-            host_loop = _loops_on_host(conn, task.id, task.body, placement)
-        if host_loop:  # `loop: host`: the same worker command, run on the host behind a stub with this pid
-            from hermes_cli.kanban_loop_stub import stub_argv
-            cmd = stub_argv(cmd[len(_resolve_hermes_argv()):])
-            env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
+    elif placement is not None and _klh.book_stub(task, board, placement):
+        # The same worker command, run on the host behind a stub with this pid.
+        from hermes_cli.kanban_loop_stub import stub_argv
+        cmd = stub_argv(cmd[len(_resolve_hermes_argv()):])
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
     log_path = _kb.worker_log_path(task.id, board=board)
     # Rotates, then opens for append (a re-run on unblock never overwrites) with a private mode.
     log_f = _open_worker_log(task, board)

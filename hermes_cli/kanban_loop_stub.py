@@ -1,4 +1,4 @@
-"""Studio side of a worker whose agent loop runs on the card's pool host (card line ``loop: host``).
+"""Studio side of a worker whose agent loop runs on the card's pool host (``hermes_cli.kanban_loop_host`` decides).
 
 The dispatcher starts this module where it starts ``hermes chat`` today, so its pid is the worker pid: claim, liveness,
 timeout and exit receipt are unchanged. It claims the owner grant, sends the loop a per-run home and environment over
@@ -62,7 +62,7 @@ def runtime_commit() -> Optional[str]:
 
 
 def opted_in(conn, task_id: str) -> bool:
-    """Whether a card that carries ``loop: host`` runs its loop on a host now. No for a goal-loop card (its judge loop
+    """Whether a card that is to loop on a host runs its loop there now. No for a goal-loop card (its judge loop
     reads the board in process), for a native-lane profile (it runs no agent loop) and for a card a host already
     refused for this runtime commit: each runs the old way."""
     from hermes_cli import kanban_db as kb
