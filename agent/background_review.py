@@ -407,11 +407,40 @@ def load_background_review_settings() -> tuple[bool, dict[str, Any]]:
         return True, {}
 
 
+def _review_model_by_main(agent: Any, task: dict[str, Any]) -> Optional[str]:
+    """The review model ``auxiliary.background_review.model_by_main`` names for this session's main model, or
+    None when no key matches. Keys are case-insensitive parts of the main model's name and the longest match
+    wins, so ``fable-t`` beats ``fable`` whatever the YAML order."""
+    by_main, main = task.get("model_by_main"), str(agent.model or "").lower()
+    if not isinstance(by_main, dict):
+        return None
+    hits = [(str(k).strip().lower(), str(v or "").strip()) for k, v in by_main.items()]
+    hits = [(k, v) for k, v in hits if k and v and k in main]
+    return max(hits, key=lambda hit: len(hit[0]))[1] if hits else None
+
+
+def _same_provider_runtime(agent: Any, parent: dict[str, Any], model: str) -> dict[str, Any]:
+    """``parent`` (the session's live endpoint, credentials and pool) running ``model`` instead. Never re-resolved
+    by provider name: that would lose a per-session endpoint or key. ``max_tokens`` and the request overrides
+    (extra_body, fast tier) were chosen for the main model; AIAgent re-adds the config's extra_body for ``model``."""
+    from hermes_cli.model_switch import model_derived_api_mode
+    from hermes_cli.models import normalize_opencode_base_url
+    requested = getattr(agent, "requested_provider", None) or agent.provider
+    rt = {**parent, "model": model, "requested_provider": requested, "max_tokens": None, "request_overrides": {},
+          "routed": True, "same_provider": True}
+    # Some providers (OpenCode, Nous) choose the wire format, and with it the URL, per model.
+    if (api_mode := model_derived_api_mode(requested, model, parent["api_key"] or "")) is not None:
+        rt["api_mode"] = "codex_responses" if api_mode == "codex_app_server" else api_mode
+        rt["base_url"] = normalize_opencode_base_url(requested, api_mode, parent["base_url"]) or None
+    return rt
+
+
 def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Resolve provider/model/credentials for the review fork. Default (auto / unset / same as
     parent): the parent's live runtime with ``routed=False`` (codex_app_server -> codex_responses
     downgrade applied). When ``auxiliary.background_review.{provider,model}`` names a different
-    concrete model, resolve that runtime and set ``routed=True``."""
+    concrete model, resolve that runtime and set ``routed=True``. A ``model_by_main`` entry that
+    matches the session's main model wins over that pair and changes only the model."""
     parent_runtime = agent._current_main_runtime()
     parent_api_mode = parent_runtime.get("api_mode") or None
     parent = {
@@ -427,6 +456,8 @@ def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = Non
     task_provider, task_model, task_base_url, task_api_key = (
         str(task.get(key, "")).strip() or None for key in ("provider", "model", "base_url", "api_key")
     )
+    if by_main := _review_model_by_main(agent, task):
+        return parent if by_main == agent.model else _same_provider_runtime(agent, parent, by_main)
     if not (task_provider and task_provider != "auto" and task_model) or (
         task_provider == (agent.provider or "") and task_model == (agent.model or "")  # same as parent
     ):
@@ -1164,6 +1195,10 @@ def _fork_init_kwargs(agent: Any, rt: dict[str, Any], routed: bool, max_iteratio
         kwargs.update(_same_model_parity_kwargs(agent, voice))
     elif (routed_cfg := _routed_reasoning_config(task_cfg)) is not None:
         kwargs["reasoning_config"] = routed_cfg
+    if rt.get("same_provider"):
+        # Still the session's provider: its name (room and header lookups) and OpenRouter restrictions apply.
+        kwargs.update({attr: val for attr in _PROVIDER_PIN_ATTRS if (val := getattr(agent, attr, None))},
+                      requested_provider=rt["requested_provider"])
     return kwargs
 
 
@@ -1542,7 +1577,7 @@ def check_review_media(agent: Any, media: list[tuple[str, str]], task_cfg: Optio
     if not kinds:
         return
     rt = _resolve_review_runtime(agent, task_cfg)
-    requested = "" if rt.get("routed") else (getattr(agent, "requested_provider", "") or "")
+    requested = rt.get("requested_provider") or ("" if rt.get("routed") else getattr(agent, "requested_provider", "") or "")
     modes = _review_media_modes(rt.get("provider") or "", rt.get("model") or "", rt.get("api_mode") or "", requested)
     _refuse_missing(rt, kinds, modes)
 
@@ -1613,7 +1648,7 @@ def prepare_review_media(agent: Any, media: list[tuple[str, str]],
     if not kinds:
         return PreparedReviewMedia(media or [], [], "")
     rt = _resolve_review_runtime(agent, task_cfg)
-    requested = "" if rt.get("routed") else (getattr(agent, "requested_provider", "") or "")
+    requested = rt.get("requested_provider") or ("" if rt.get("routed") else getattr(agent, "requested_provider", "") or "")
     modes = _review_media_modes(rt.get("provider") or "", rt.get("model") or "", rt.get("api_mode") or "", requested)
     _refuse_missing(rt, kinds, modes)
     return _prepare_media_parts(list(media), modes)
