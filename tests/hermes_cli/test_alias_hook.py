@@ -385,6 +385,16 @@ def test_worker_only_plugin_cannot_hide_a_pin(home, worker, model):
         assert not kb.list_tasks(conn)
 
 
+def test_set_model_rechecks_worker_only_alias(home, worker):
+    from hermes_cli import kanban_db as kb
+    _install_answers(worker, {"claude-sonnet-5-5": ("claude-bpx-7", "sonnet")})
+    kb.init_db()
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="test", assignee="worker")
+        with pytest.raises(ValueError, match="--pin-sub"):
+            kb.set_model_override(conn, tid, "claude-sonnet-5-5")
+
+
 def test_shared_plugin_pin_records_authorization(home, worker, monkeypatch):
     from hermes_cli import kanban_db as kb
     _install_answers(home, {"pick": ("claude-alx-7", "claude-opus-5-5")})

@@ -7747,7 +7747,7 @@ def _assignee_flagship_reason(
     is judged whoever the stored assignee is (Prism 8b7984d6e364, f550c8b6cc77).
     assign_task judges it again in the send-back's own txn (95da6539e615)."""
     row = conn.execute(
-        "SELECT assignee, model_override FROM tasks WHERE id = ?", (task_id,)
+        "SELECT assignee, model_override, provider_override FROM tasks WHERE id = ?", (task_id,)
     ).fetchone()
     if row is None:
         return None
@@ -7756,6 +7756,8 @@ def _assignee_flagship_reason(
         and not (reason or "").strip()
     ):
         return None
+    from hermes_cli.model_policy import validate_worker_alias_pin
+    validate_worker_alias_pin(profile, row["model_override"], row["provider_override"])
     return _route_flagship_reason(
         conn, task_id, profile, reason, actor,
         model_override=row["model_override"], verb="reassign",
@@ -8090,6 +8092,7 @@ def set_model_override(
             return False
         if status == "archived":
             raise RuntimeError(f"cannot set model override on archived task {task_id}")
+        _check_card_alias_pin(conn, task_id, model, provider)
         if not validated_override:
             # A clear lands on the profile route; a pin runs through the
             # assignee's aliases (Prism a1f3096286e2): gate both in this txn.
@@ -8133,6 +8136,13 @@ def _set_task_override(
         _append_event(conn, task_id, event_kind, payload)
     notify_task_updated(conn, task_id, changed_fields)
     return True
+
+
+def _check_card_alias_pin(conn, task_id, model, provider):
+    from hermes_cli.model_policy import validate_worker_alias_pin
+    row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row:
+        validate_worker_alias_pin(row["assignee"], model, provider)
 
 
 def _validate_model_override_args(
@@ -8600,6 +8610,7 @@ def apply_batch_route_writes(
             ).fetchone()["status"] == "archived":
                 raise RuntimeError(f"cannot set route on archived task {write.task_id}")
             if write.touch_model:
+                _check_card_alias_pin(conn, write.task_id, model, provider)
                 # add_comment's refusals for every comment the write pass will
                 # insert, judged before the first write (Prism d0b2bf482d38).
                 for author, body in _model_override_comments(

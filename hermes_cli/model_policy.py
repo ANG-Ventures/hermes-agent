@@ -584,12 +584,12 @@ def pinned_sub_provider_error(
     """
     reason = (pin_sub_reason or "").strip()
     for name in _route_provider_names(model, provider):
-        lane = "bpr" if "bpx" in name or "bridge" in name else "apr"
+        pool = sub_pin_family_pool(name) or ("claude-bpr" if "bridge" in name else "claude-apr")
         if PRE_RENAME_PROVIDER_ALIAS_RE.match(name):
             text = (
                 f"provider '{name}' is a pre-rename alias of a single-sub pin "
                 "(claude-api-proxy = claude-apx-0 = Ace's personal Mac sub). "
-                f"Workers ride the pool (claude-{lane}) by default; to pin one sub "
+                f"Workers ride the pool ({pool}) by default; to pin one sub "
                 "name it as claude-bpx-N / claude-apx-N with --pin-sub \"<reason>\"."
             )
             if reason:
@@ -600,7 +600,7 @@ def pinned_sub_provider_error(
             if not reason:
                 return (
                     f"provider '{name}' pins one Claude subscription. Workers ride "
-                    f"the pool provider claude-{lane} by default; a deliberate pin "
+                    f"the pool provider {pool} by default; a deliberate pin "
                     "needs --pin-sub \"<reason>\" (the sub must be enabled in the "
                     "usage registry; sub 0 is a last-resort pin)."
                 )
