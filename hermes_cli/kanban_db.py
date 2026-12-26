@@ -6560,17 +6560,16 @@ def create_task(
         raise ValueError("provider_override requires a model_override")
     from hermes_cli.model_policy import pin_sub_arg_error, validate_route_provider
 
+    resolved = _resolve_stored_model_pair(model_override, provider_override)
     pin_sub_error = pin_sub_arg_error(
-        model_override, provider_override, pin_sub_reason,
+        *resolved, pin_sub_reason,
         pin_sub_fallback=bool(pin_sub_fallback),
     )
     if pin_sub_error:
         raise ValueError(pin_sub_error)
     pin_sub_reason = (pin_sub_reason or "").strip() or None
     validate_route_provider(model_override, provider_override, pin_sub_reason=pin_sub_reason)
-    model_override, provider_override = _resolve_stored_model_pair(
-        model_override, provider_override
-    )
+    model_override, provider_override = resolved
     validate_route_provider(model_override, provider_override, pin_sub_reason=pin_sub_reason)
     from hermes_cli.model_policy import personal_seat_pin_reason_error
 
@@ -6987,6 +6986,9 @@ def create_task(
                 # (post-remap) assignee and the final body (Prism a7ab844551c2).
                 from hermes_cli.kanban_publish_line import add_no_publish_line
                 body = add_no_publish_line(body, assignee)
+                if not no_worker:
+                    from hermes_cli.model_policy import validate_worker_alias_pin
+                    validate_worker_alias_pin(assignee, model_override, provider_override)
                 if not flagship_override_reason and not no_worker:
                     # The assignee is a route choice too (t_9e7ba884): an
                     # unpinned card on a flagship-default profile needs the same
@@ -8162,14 +8164,15 @@ def _validate_model_override_args(
         provider = None
     from hermes_cli.model_policy import pin_sub_arg_error, validate_route_provider
 
+    resolved = _resolve_stored_model_pair(model, provider)
     pin_sub_error = pin_sub_arg_error(
-        model, provider, pin_sub_reason, pin_sub_fallback=bool(pin_sub_fallback),
+        *resolved, pin_sub_reason, pin_sub_fallback=bool(pin_sub_fallback),
     )
     if pin_sub_error:
         raise ValueError(pin_sub_error)
     pin_sub_reason = (pin_sub_reason or "").strip() or None
     validate_route_provider(model, provider, pin_sub_reason=pin_sub_reason)
-    model, provider = _resolve_stored_model_pair(model, provider)
+    model, provider = resolved
     validate_route_provider(model, provider, pin_sub_reason=pin_sub_reason)
     from hermes_cli.model_policy import personal_seat_pin_reason_error
 

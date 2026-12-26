@@ -619,7 +619,7 @@ def resolve_startup_model_arg(
     _typed = re.split(r"[:/]", raw, maxsplit=1)
     provider_seam.refresh("typed", _typed[0] if len(_typed) > 1 else raw)
     try:
-        direct = startup_alias_for(raw)
+        direct = startup_alias_for(raw, custom_ids=custom_provider_ids(user_providers, custom_providers))
         if direct is not None and direct.from_plugin:
             return direct.provider, direct.model
         inline = _parse_inline_provider_model(

@@ -10114,6 +10114,8 @@ def _default_spawn(
 
     from hermes_cli.profiles import normalize_profile_name
 
+    from hermes_cli.model_policy import validate_worker_alias_pin
+    validate_worker_alias_pin(task.assignee, task.model_override, task.provider_override)
     profile_arg = normalize_profile_name(task.assignee)
 
     prompt = f"work kanban task {task.id}"

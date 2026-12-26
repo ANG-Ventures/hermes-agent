@@ -335,6 +335,33 @@ def _alias_hit(cfg: Mapping[str, Any], model: str, profile_home: str) -> Any:
             model, dict(cfg), custom_provider_ids(cfg.get("providers"), cfg.get("custom_providers")))
 
 
+def validate_worker_alias_pin(assignee, model, provider):
+    """An assignee-only alias cannot authorize a pin. Require a concrete,
+    audited provider on the board; an explicit provider wins at startup.
+    """
+    if provider or not _runs_as_worker(assignee):
+        return
+    from pathlib import Path
+    from hermes_cli.profiles import resolve_profile_env
+    from hermes_cli.kanban_db_dispatch import _worker_profile_scope
+
+    try:
+        home = resolve_profile_env(assignee)
+    except (FileNotFoundError, ValueError):
+        return
+    try:
+        with _worker_profile_scope(home, bind_home=False):
+            cfg = _profile_effective_config(Path(home) / "config.yaml")
+            section = cfg.get("model") or {}
+            raw = model or (section if isinstance(section, str) else section.get("default") or section.get("model"))
+            hit = _alias_hit(cfg, raw, home) if isinstance(raw, str) and raw else None
+    except Exception:
+        # The flagship gate handles unreadable profiles as unresolved routes.
+        return
+    if hit is not None:
+        validate_route_provider(hit.model, hit.provider)
+
+
 def _alias_model(hit: Any, model: str) -> str:
     if hit is not None and str(hit.model or "").strip():
         return str(hit.model).strip()
@@ -525,7 +552,8 @@ PRE_RENAME_PROVIDER_ALIAS_RE = re.compile(
     r"|claude-subscription-proxy|claude-bridge(?:-f\d+|-failover\d+|-fallback\d+)?"
     r"|claude-cli-bridge)$"
 )
-SINGLE_SUB_PIN_RE = re.compile(r"^claude-(?:apx|bpx)-\d+$")
+_PIN_POOLS = {"apx": "apr", "bpx": "bpr", "alx": "alr", "btpx": "btpr", "dtlx": "dtlr", "elx": "elr"}
+SINGLE_SUB_PIN_RE = re.compile(r"^claude-(" + "|".join(_PIN_POOLS) + r")-(\d+)$")
 
 
 def _route_provider_names(model: Optional[str], provider: Optional[str]) -> list[str]:
@@ -590,9 +618,8 @@ def is_sub_pin_route(model: Optional[str], provider: Optional[str] = None) -> bo
 def sub_pin_family_pool(provider: Optional[str]) -> Optional[str]:
     """The pool a pinned sub belongs to: bpx-N -> claude-bpr, apx-N -> claude-apr."""
     name = str(provider or "").strip().casefold()
-    if not SINGLE_SUB_PIN_RE.match(name):
-        return None
-    return "claude-bpr" if "-bpx-" in name else "claude-apr"
+    match = SINGLE_SUB_PIN_RE.match(name)
+    return "claude-" + _PIN_POOLS[match[1]] if match else None
 
 
 def _usage_registry_subs() -> Optional[list]:
@@ -635,7 +662,7 @@ def sub_pin_admission_error(provider: str) -> Optional[str]:
     this is a write-time gate an operator can retry, not the dispatch loop).
     """
     name = str(provider or "").strip().casefold()
-    match = re.match(r"^claude-(apx|bpx)-(\d+)$", name)
+    match = SINGLE_SUB_PIN_RE.match(name)
     if not match:
         return f"--pin-sub needs a claude-bpx-N / claude-apx-N provider, not '{provider}'"
     lane, n = match.group(1), int(match.group(2))
@@ -654,7 +681,7 @@ def sub_pin_admission_error(provider: str) -> Optional[str]:
         )
     if row.get("enabled") is not True:
         return f"--pin-sub {name}: {key} is disabled in the usage registry (enabled != true)."
-    if lane == "apx":
+    if lane in {"apx", "alx"}:
         from datetime import datetime, timezone
 
         until = row.get("burn_in_until")
@@ -711,7 +738,7 @@ def validate_route_provider(
 # so this is a verbatim copy; both sides pin the same example strings
 # (tests/hermes_cli/test_kanban_seat0_pin_reason.py here, scripts/
 # test_lane_cache_audit_pin_reason.py there). Change both in one go.
-PERSONAL_SEAT_PIN_PROVIDERS = frozenset({"claude-apx-0"})
+PERSONAL_SEAT_PIN_PROVIDERS = frozenset({"claude-apx-0", "claude-alx-0"})
 PERSONAL_SEAT_PIN_REASON_RE = re.compile(
     r"\b(?:Ace|owner)\b[^;\n]*?(?:Discord\s+\d{6,}|ruling)", re.I
 )

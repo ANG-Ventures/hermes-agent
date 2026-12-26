@@ -355,3 +355,43 @@ def test_updated_plugin_replaces_its_hook(home):
     shutil.rmtree(plugin)
     _install_answers(home, {"seat-b7": ("xai-oauth", "grok-5-long-name")})
     assert providers.resolve_model_alias("seat-b7") == ("xai-oauth", "grok-5-long-name")
+
+
+def test_contributor_alias_requires_consent(home, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from hermes_cli import config, main
+    _install_answers(home, {"ordinary": ("openrouter", "meta/llama-contributor")})
+    monkeypatch.setattr(config, "load_config", lambda: {})
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    with pytest.raises(SystemExit):
+        main._confirm_startup_expensive_model_override(SimpleNamespace(model="ordinary"))
+    assert "allow_data_training_tiers_noninteractive" in capsys.readouterr().err
+
+
+def test_custom_alias_arg_uses_configured_ids(home):
+    _install_answers(home, {"lane:seat": ("custom", "wrong"), "seat": ("custom:lane", "right")})
+    assert ms.resolve_startup_model_arg("custom:lane:seat", "", custom_providers=[{"name": "lane"}]) == (
+        "custom:lane", "right")
+
+
+@pytest.mark.parametrize("model", [None, "claude-opus-5-5"])
+def test_worker_only_plugin_cannot_hide_a_pin(home, worker, model):
+    from hermes_cli import kanban_db as kb
+    _install_answers(worker, {"claude-opus-5-5": ("claude-bpx-7", "sonnet")})
+    kb.init_db()
+    with kb.connect() as conn:
+        with pytest.raises(ValueError, match="--pin-sub"):
+            kb.create_task(conn, title="test", assignee="worker", model_override=model)
+        assert not kb.list_tasks(conn)
+
+
+def test_shared_plugin_pin_records_authorization(home, worker, monkeypatch):
+    from hermes_cli import kanban_db as kb
+    _install_answers(home, {"pick": ("claude-alx-7", "claude-opus-5-5")})
+    monkeypatch.setattr(model_policy, "_usage_registry_subs", lambda: [{"key": "sub-vps-7", "enabled": True}])
+    kb.init_db()
+    with kb.connect() as conn:
+        with pytest.raises(ValueError, match="--pin-sub"):
+            kb.create_task(conn, title="test", assignee="worker", model_override="pick")
+        tid = kb.create_task(conn, title="test", assignee="worker", model_override="pick", pin_sub_reason="test")
+        assert kb.get_task(conn, tid).provider_override == "claude-alx-7"
