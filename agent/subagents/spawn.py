@@ -4945,9 +4945,9 @@ def _delegate_task_impl(
     live_deleg_id, live_writers, live_paths = live_log.create_live_transcripts(
         task_list, context, model=creds.get("model"), provider=creds.get("provider"),
         model_requested=_model_requested,
-        # A detached child writes the transcripts its dispatch advertised.
-        delegation_id=(_recovery_spec or {}).get("live_delegation_id") or None,
-        home=_live_home,
+        # A unit run from its record (its own process, or a restart's) continues the folder its dispatch advertised.
+        delegation_id=(_recovery_spec or {}).get("live_delegation_id") or (_recovery_spec or {}).get("delegation_id"),
+        home=_live_home, adopt=_recovery_spec is not None,
     )
     if route_refused:  # settled before anything runs: transcripts and manifest show the refusal
         _settle_refused_transcripts(route_refused, live_deleg_id, live_writers, _live_home)
@@ -5399,7 +5399,7 @@ def _delegate_task_impl(
         # headroom (split across the batch) before they enter the parent's
         # conversation. Full text is spilled to disk so nothing is lost.
         # Covers both the single-task and batch paths. See PR #9126.
-        _finalize_child_results(results, task_list, children, parent_agent)
+        answers = _finalize_child_results(results, task_list, children, parent_agent)
 
         total_duration = round(time.monotonic() - overall_start, 2)
 
@@ -5427,7 +5427,7 @@ def _delegate_task_impl(
                 if _show_paths and _idx < len(live_paths):
                     entry["live_transcript"] = live_paths[_idx]
         if any(writer is not None for writer in live_writers):  # else the directory is another call's
-            update_manifest_statuses(live_deleg_id, results, home=_live_home)
+            update_manifest_statuses(live_deleg_id, results, home=_live_home, answers=answers)
         finish_delegation_unit(task_list, results, background=not honor_parent_interrupt)
 
         from tools.delegate_pool_placement import batch_summary
@@ -5795,12 +5795,7 @@ def _delegate_task_impl(
                 )
             if live_paths and _show_paths:
                 payload["live_transcripts"] = list(live_paths)
-                payload["live_transcripts_hint"] = (
-                    "Each subagent streams a human-readable transcript of its "
-                    "operations to the file listed above (append-only, one per "
-                    "task). Read or `tail -f` these paths at any time to watch "
-                    "a child work while it runs."
-                )
+                payload["live_transcripts_hint"] = _batch_mod._BACKGROUND_NOTES["live_transcripts_hint"]
             return json.dumps(payload, ensure_ascii=False)
 
         return _reject_admission(dispatch.get("reason") or "admission_unavailable", dispatch)
