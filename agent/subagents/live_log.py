@@ -355,6 +355,9 @@ def update_manifest_statuses(delegation_id: Optional[str],
                 if task["status"] != "timed_out_running":  # that child still works; its late completion settles it
                     with _best_effort("result write"):  # the status is written with or without it
                         task["result"] = _write_result(mp.parent, r, (answers or {}).get(task["index"]))
+                task.pop("error", None)  # a stopped unit that still finished replaces the stop with its own outcome
+                if r.get("error"):
+                    task["error"] = _one_line(_redact(str(r["error"])), _KICKOFF_MAX)
                 if r.get("exit_reason"):
                     task["exit_reason"] = r["exit_reason"]
                 if r.get("model"):
@@ -365,6 +368,24 @@ def update_manifest_statuses(delegation_id: Optional[str],
         if completed:
             manifest["completed"] = time.strftime(_TIME_FMT)
         _dump_json(mp, manifest)
+
+
+def settle_unfinished(delegation_id: str, status: Any, error: Any, home: Optional[Path], *,
+                      results: Any = None, summary: Any = None) -> None:
+    """A background unit's registry record ended: tasks its manifest still has at ``running`` end with it.
+
+    A unit that finishes normally wrote its own manifest, so this finds nothing to do. One that crashed, was killed
+    or failed before its children ran did not. ``results``: per-task outcomes the record does have."""
+    with _best_effort("manifest settle"):
+        mp = _manifest_path(delegation_id, home)
+        if not mp.exists():
+            return
+        known = {r.get("task_index"): r for r in results or [] if isinstance(r, dict) and r.get("status")}
+        rest = {"status": "failed" if status == "error" else str(status), "error": error, "summary": summary}
+        entries = [known.get(t["index"]) or {**rest, "task_index": t["index"]}
+                   for t in json.loads(mp.read_text(encoding="utf-8-sig"))["tasks"] if t["status"] == "running"]
+        if entries:
+            update_manifest_statuses(delegation_id, entries, home=home)
 
 
 def prune_stale_live_dirs(max_age_days: int = LIVE_RETENTION_DAYS, root: Optional[Path] = None) -> int:
