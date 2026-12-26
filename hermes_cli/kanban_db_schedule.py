@@ -129,9 +129,10 @@ def wake_due_scheduled(conn: sqlite3.Connection, *, now: Optional[int] = None) -
     (``recompute_ready`` does not wake parks: one card event, one turn). Each card
     goes through ``unblock_task`` (same parent re-gate, same ``unblocked`` event,
     same stale-run recovery as the operator verb), then gets a ``schedule_elapsed``
-    event naming the wake time so the audit trail says WHY it moved. Cards with
+    event naming the wake time so the audit trail says WHY it moved. Scheduled cards with
     ``next_eligible_at IS NULL`` are never touched: they wait on an event, and
-    ``find_unwoken_scheduled`` reports them instead. Returns the woken ids.
+    ``find_unwoken_scheduled`` reports them instead. Also remind Apollo about undated todo cards
+    after a quiet day without changing status. Returns only ids that left scheduled.
     """
     from hermes_cli import kanban_db as _kb
 
@@ -152,7 +153,30 @@ def wake_due_scheduled(conn: sqlite3.Connection, *, now: Optional[int] = None) -
                 {"wake_at": int(row["next_eligible_at"]), "woken_at": now},
             )
         woken.append(row["id"])
+    cfg = _kb._board_home_kanban_cfg()
+    if cfg.get("apollo_idle_wake", True):
+        _remind_idle_apollo(conn, now, cfg)
     return woken
+
+
+def _remind_idle_apollo(conn: sqlite3.Connection, now: int, cfg: dict) -> None:
+    """No writer on an empty tick; recheck both budget and cards after locking."""
+    from hermes_cli import kanban_db as _kb
+
+    cutoff = now - 86400
+    midnight = datetime.datetime.fromtimestamp(now, get_timezone()).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    per_tick = int(cfg.get("apollo_idle_wake_per_tick", 3))
+    per_day = int(cfg.get("apollo_idle_wake_per_day", 12))
+
+    def remaining() -> int:
+        return min(per_tick, per_day - _kb.count_idle_wakes(conn, int(midnight.timestamp())))
+
+    candidates = _kb.idle_apollo_todos(conn, cutoff, remaining())
+    if candidates:
+        with _kb.write_txn(conn):
+            for tid in _kb.idle_apollo_todos(conn, cutoff, remaining(), candidates):
+                _kb._append_event(conn, tid, "schedule_elapsed", {"woken_at": now, "idle_todo": True})
 
 
 @_home_session_guarded("schedule")

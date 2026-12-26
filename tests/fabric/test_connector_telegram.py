@@ -144,7 +144,7 @@ class Holder:
         made = await TelegramHost.dial(SimpleNamespace(server=self.server), host_id)
         grant = wire.sign_grant({"session_id": session, "host": host_id, "epoch": epoch, "coordinator_epoch": 1,
                                  "expires_at_ms": 1_800_000_060_000, "held_until_ms": 0, "hold_reason": ""}, KEY_ID, KEY)
-        assert await made.hold(grant, chat={"scope_id": None, "chat_id": str(chat)}) == {session: ""}
+        assert await made.hold(grant, chat={"scope_id": f"agent:main:telegram:dm:{chat}", "chat_id": str(chat)}) == {session: ""}
         return made
 
 

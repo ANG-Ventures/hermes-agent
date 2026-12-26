@@ -26,7 +26,7 @@ import time
 import urllib.error
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from functools import partial
 from itertools import islice
 from pathlib import Path
@@ -77,12 +77,21 @@ def single_writer(host: str, key_id: str, key: bytes, now_ms: Callable[[], int] 
 def granted(path: Path, otherwise: Leases = lambda _session_id: None) -> Leases:
     """Leases from the file the lease client keeps (``LeaseClient``'s ``grants_file``), read at each push: the
     coordinator's grant of a session this computer holds, or held last (its late rows go under that one, and the
-    receiver files them if another computer holds it now), and *otherwise*'s answer for any other session."""
+    receiver files them if another computer holds it now), and *otherwise*'s answer for any other session. *path*
+    may be a directory: each lease client on this computer (one per profile's session process) keeps its own
+    ``<profile>.json`` in it, and a session is in at most one of them with the highest epoch."""
     def lease(session_id: str) -> Optional[Mapping[str, Any]]:
-        try:
-            held = json.loads(path.read_text(encoding="utf-8")).get(session_id)
-        except FileNotFoundError:   # the lease client has not held a session yet
-            held = None
+        held: Optional[Mapping[str, Any]] = None
+        for file in sorted(path.glob("*.json")) if path.is_dir() else (path,):
+            try:
+                found = json.loads(file.read_text(encoding="utf-8")).get(session_id)
+            except FileNotFoundError:   # the lease client has not held a session yet
+                continue
+            except ValueError as error:     # one profile's file is not JSON: the other profiles' sessions still go
+                logger.warning("the grants file %s cannot be read and is skipped: %s", file, error)
+                continue
+            if found and (held is None or found["epoch"] > held["epoch"]):
+                held = found
         return held or otherwise(session_id)
     return lease
 
@@ -98,13 +107,20 @@ def sender(url: str, key_id: str, key: bytes) -> Send:
 
 
 class Source:
-    """One profile's store, where its sessions' summary trees are read (*tree*: ``export_session_tree``), and which
-    of its sessions were imported from the copy (*pulled*)."""
+    """One profile's store, where its sessions' summary trees are read (*tree*: ``export_session_tree``), which of
+    its sessions were imported from the copy (*pulled*), the lock a pull into it holds (*lock*: ``pull.home_lock``),
+    taken here around each session's read and push, and where the version the receiver has acknowledged a session
+    through is written for that pull (*acked*: ``pull.acked``), and whether a pull of a session into it began and
+    has not finished (*pulling*: ``pull.pulling``)."""
 
     def __init__(self, name: str, admin: ProfileRepairAdmin,
                  tree: Callable[[str], Optional[dict[str, Any]]] = lambda _session_id: None,
-                 pulled: Pulled = lambda _session_id: None) -> None:
-        self.name, self.tree, self.pulled, self._admin = name, tree, pulled, admin
+                 pulled: Pulled = lambda _session_id: None,
+                 lock: Callable[[], AbstractContextManager[None]] = nullcontext,
+                 acked: Callable[[str, int], None] = lambda _session_id, _version: None,
+                 pulling: Callable[[str], bool] = lambda _session_id: False) -> None:
+        self.name, self.tree, self.pulled, self.lock, self.acked, self._admin = name, tree, pulled, lock, acked, admin
+        self.pulling = pulling
         self._open: Optional[tuple[ExitStack, SessionCopyReader]] = None
         self.seen: Optional[int] = None     # the version up to which writes were noticed
         self._marks: SessionCopyMarks = ()
@@ -245,9 +261,16 @@ class SyncLoop:
         source, session_id, started = self._sources[key[0]], key[1], self._clock()
         self._follow_move(source, session_id)
         try:
-            with self._reading(source):
+            with source.lock(), self._reading(source):
+                if source.pulling(session_id):
+                    # A pull that did not finish: its rows are half the copy's. It stays offered, behind the others.
+                    if key in self._behind:
+                        self._behind.move_to_end(key)
+                    return
                 answer = source.reader.answer_row(session_id)
                 more = self._push(source, session_id, started - self._waiting.get(key, started))
+                sent = self._state.get(session_id)
+                source.acked(session_id, sent.version if sent and sent.home == source.name and not sent.void else 0)
         except urllib.error.HTTPError as error:
             if error.code not in (400, 413):
                 raise       # not let in: true of every session alike

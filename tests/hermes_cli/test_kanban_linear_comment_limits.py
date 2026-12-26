@@ -9,7 +9,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_transport as lt
 from tests.hermes_cli import linear_fake as lf
-from tests.hermes_cli.test_kanban_linear_comment_index import _seed
+from tests.hermes_cli.linear_busiest_card import _seed
 from tests.hermes_cli.test_kanban_linear_large_enrollment import DEFERRED, _configured
 from tests.hermes_cli.test_kanban_linear_split_index import CHECKPOINT, SPLIT
 from tests.hermes_cli.test_kanban_linear_w5 import cli

@@ -309,21 +309,26 @@ def _explain_failed_install(extra: str, outdated: str | None, exc: Exception) ->
     _EXPLAINED.add(extra)
     import logging
 
-    from pm.environments_adopt import restart_needed
-    from pm.paths import repo_root
-
+    log = logging.getLogger(__name__)
     state = f"{outdated} is older than the pinned version" if outdated else "is not installed"
-    # A newer generation another process published may lack the extra: restarting would change nothing.
-    if restart_needed(repo_root()) and _selected_holds_pin(extra):
-        remedy = "restart Hermes to load the new one"
-    else:
-        command = install_command(extra)
-        # ``hermes pm install`` publishes a generation this process does not load; an in-place install is
-        # visible at once, unless the caller goes on to import the old version, which the process keeps.
-        restart = outdated or command == install_hint(extra)
-        remedy = f"run: {command}" + (", then restart Hermes" if restart else "")
-    logging.getLogger(__name__).warning("%s %s (needs %s) and was not installed automatically: %s; %s",
-                                        extra, state, _pin(extra), getattr(exc, "cause", exc), remedy)
+    cause = getattr(exc, "cause", exc)
+    try:
+        from pm.environments_adopt import restart_needed
+        from pm.paths import repo_root
+
+        # A newer generation another process published may lack the extra: restarting would change nothing.
+        if restart_needed(repo_root()) and _selected_holds_pin(extra):
+            remedy = "restart Hermes to load the new one"
+        else:
+            command = install_command(extra)
+            # ``hermes pm install`` publishes a generation this process does not load; an in-place install is
+            # visible at once, unless the caller goes on to import the old version, which the process keeps.
+            restart = outdated or command == install_hint(extra)
+            remedy = f"run: {command}" + (", then restart Hermes" if restart else "")
+        log.warning("%s %s (needs %s) and was not installed automatically: %s; %s",
+                    extra, state, _pin(extra), cause, remedy)
+    except Exception:  # the caller re-raises *exc*: an explanation must never replace the error it explains
+        log.warning("%s %s and was not installed automatically: %s", extra, state, cause, exc_info=True)
 
 
 def ensure_import(extra: str) -> None:

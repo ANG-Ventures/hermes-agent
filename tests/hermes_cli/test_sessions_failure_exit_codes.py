@@ -68,6 +68,18 @@ def _store(monkeypatch, tmp_path, build):
     return db_path
 
 
+@pytest.mark.parametrize("flag", ["--max-messages", "--max-tokens", "--max-tool-calls", "--max-cost"])
+def test_archive_zero_upper_bound(monkeypatch, tmp_path, flag):
+    _store(monkeypatch, tmp_path, _old_ended_session)
+    assert _run_cli(monkeypatch, ["archive", flag, "0", "--dry-run"]) == 0
+
+
+@pytest.mark.parametrize("flag, value", [("--min-messages", "0"), ("--title", "")])
+def test_archive_refuses_empty_filter(monkeypatch, tmp_path, flag, value):
+    _store(monkeypatch, tmp_path, _old_ended_session)
+    assert _run_cli(monkeypatch, ["archive", flag, value, "--dry-run"]) == 1
+
+
 @pytest.mark.parametrize("build, failing, valid, break_it", [
     (_garbage_store, ["repair"], None, None),
     (_old_ended_session, ["optimize"], ["optimize"], _vacuum_fails),

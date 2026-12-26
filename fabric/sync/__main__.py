@@ -18,7 +18,8 @@ FILE is JSON:
    "state": "/var/lib/fabric-session-sync/state.db", "homes": ["/home/ace/.hermes"], "single_writer": true,
    "grants": "/var/lib/fabric-session-sync/grants.json"}
 ``homes`` are profile homes, each with its state.db. ``keys`` is the receiver's key file (key id -> hex); its first key
-signs. ``grants`` (optional) is the file the gateway's lease client keeps (``LeaseClient``'s ``grants_file``): a
+signs. ``grants`` (optional) is the file the gateway's lease client keeps (``LeaseClient``'s ``grants_file``), or on a
+session host the directory its session processes keep one such file per profile in: a
 session it names is pushed under the coordinator's grant, at the lease's epoch. ``single_writer`` says that no other
 computer writes the conversations ``grants`` does not name: the loop signs its own grants for those, all of epoch 1.
 With it false they wait until this computer holds their lease. One of the two must be set.
@@ -45,7 +46,7 @@ from persistence_assembly import open_profile_repair, profile_scope
 from hermes_cli.dotenv_parser import load_dotenv_dict
 
 from .loop import TICK_S, Leases, Source, SyncLoop, granted, sender, single_writer
-from .pull import pulled
+from .pull import acked, home_lock, pulled, pulling
 from .state import StateLocked, SyncState
 
 
@@ -72,7 +73,8 @@ def _source(home: Path) -> Source:
     for name, default in (("LCM_DATABASE_PATH", "lcm.db"), ("LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH", "lcm-large-outputs")):
         if env.get(name) and Path(env[name]).expanduser().resolve() != home / default:
             raise ValueError(f"{home}: {name} is set, and only {home / default} is read: its summary trees would be missed")
-    return Source(str(home), _admin(home, read_only=True), partial(_tree, home), partial(pulled, home))
+    return Source(str(home), _admin(home, read_only=True), partial(_tree, home), partial(pulled, home),
+                  partial(home_lock, home), partial(acked, home), partial(pulling, home))
 
 
 def _loop(config: dict[str, Any], homes: Sequence[Path]) -> tuple[SyncLoop, SyncState]:
