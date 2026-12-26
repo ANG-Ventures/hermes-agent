@@ -34,13 +34,16 @@ def refusal(text: str) -> str:
 
 
 def metadata(text: str) -> dict[str, str]:
-    """What a save of ``text`` carries: the citations of its owner-rule claims, comma-separated; {} without any."""
+    """What a save of ``text`` carries: the citations of its owner-rule claims, comma-separated; {} without any.
+
+    Every id is kept, in text order: one may be what the rule is about, and only the reader can tell it from the source."""
     root, found = _root(), {}
     for _, _, window in lint.claims(text):
-        ids = [i for i in lint.REGISTER_ID_RE.findall(window) if lint.registered(i, root)]
+        ids = [(m.start(), m.group(0)) for m in lint.REGISTER_ID_RE.finditer(window) if lint.registered(m.group(0), root)]
         for rx in (lint.LINK_RE, lint.TELEGRAM_MSG_RE, lint.MSG_ID_RE):
-            ids += [m.group(0).rstrip(".,;)") for m in rx.finditer(window)]
-        found.update(dict.fromkeys(ids[:1]))
+            ids += [(m.start(), m.group(0).rstrip(".,;)")) for m in rx.finditer(window)]
+            window = rx.sub(lambda m: " " * len(m.group(0)), window)  # an id inside a link is not a second citation
+        found.update(dict.fromkeys(i for _, i in sorted(ids)))
     return {SOURCE_KEY: ", ".join(found)} if found else {}
 
 

@@ -107,6 +107,16 @@ def test_recall_shows_a_kept_source_when_the_claim_was_reworded(stores, make):
     assert profile == f"{text} [source: {MSG}]" and profile in auto
 
 
+@pytest.mark.parametrize("text, kept", [
+    (f"Ace ruled to pin Telegram msg 4184 (source: Discord msg {MSG}).", f"Telegram msg 4184, {MSG}"),
+    (f"Ace ruled it in Discord {MSG}, about Telegram msg 4184.", f"{MSG}, Telegram msg 4184"),
+    (f"Ace ruled it (https://discord.com/channels/1/2/{MSG}).", f"https://discord.com/channels/1/2/{MSG}"),
+    (f"The NAS thread is {MSG}.", None),
+])
+def test_a_save_keeps_every_id_of_the_claim_in_text_order(text, kept):
+    assert owner_rule.metadata(text).get(owner_rule.SOURCE_KEY) == kept
+
+
 def test_the_switch_turns_the_label_off(stores, make):
     _, hs, _ = stores
     _fact(hs, "bare", UNCITED)
