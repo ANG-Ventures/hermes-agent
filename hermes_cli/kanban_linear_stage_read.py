@@ -73,7 +73,7 @@ from typing import Any, Dict, List, Tuple
 
 from hermes_cli import sqlite_safe_read as _ssr
 from hermes_cli.kanban_db import VALID_LINK_KINDS
-from hermes_cli.kanban_linear_checkpoint import _CODE, _FIELD, AS_OF, PAST_CAP
+from hermes_cli.kanban_linear_checkpoint import _CODE, _FIELD, AS_OF, MASKED, PAST_CAP
 from hermes_cli.kanban_linear_edges import _TASK_ID_RE
 from hermes_cli.kanban_linear_intake import _SCOPE_RE, _UUID_RE, Enrollment
 from hermes_cli.kanban_linear_stage import _DDL, _RECOVERY_DDL, SCHEMA_VERSION, STAGED_STATUS
@@ -178,12 +178,17 @@ def _read(conn: sqlite3.Connection) -> Tuple[list, list, list, Any]:
 
 
 def _verify_withheld(d, comments):
-    """The optional details keys ``comments_past_cap``, a count, ``checkpoint_as_of``, a time and three counts, and
-    ``withheld`` (``kanban_linear_checkpoint.Withheld.detail``); ValueError when malformed."""
+    """The optional details keys ``comments_past_cap``, a count, ``checkpoint_as_of``, a time and three counts, ``masked_texts``,
+    ``[field, marked lines]`` each, and ``withheld`` (``kanban_linear_checkpoint.Withheld.detail``); ValueError when malformed."""
     as_of = d.get(AS_OF, [0, 0, 0, 0])
     if type(as_of) is not list or len(as_of) != 4 or any(type(n) is not int or n < 0 for n in as_of):
         raise ValueError
     if type(d.get(PAST_CAP, 1)) is not int or d.get(PAST_CAP, 1) < 1:
+        raise ValueError
+    masked = d.get(MASKED, [["body", 1]])
+    if type(masked) is not list or not masked or any(
+            type(m) is not list or len(m) != 2 or type(m[0]) is not str or not _FIELD.fullmatch(m[0])
+            or type(m[1]) is not int or m[1] < 1 for m in masked):
         raise ValueError
     if "withheld" not in d:
         return
@@ -217,7 +222,7 @@ def _verify_details(rows, task_ids, active_pairs):
                            if record else
                            {"availability": "unknown", "status": None, "priority": None, "note": RECORD_NOTE})
             _verify_withheld(d, comments)
-            fields = set(d) - {"comments", "unbound_comments", "record", "withheld", PAST_CAP, AS_OF}
+            fields = set(d) - {"comments", "unbound_comments", "record", "withheld", PAST_CAP, AS_OF, MASKED}
             if fields == {"removed_parents"}:  # cache written by the pair-only reader
                 removed = [{"id": p, "kind": None} for p in d.pop("removed_parents")]
                 d["removed_links"] = removed
@@ -386,6 +391,8 @@ def read_stage_show(path: Any, enrollment: Enrollment, task_id: str, *, recovery
         }}
         if PAST_CAP in details[task_id]:
             recovery_view["recovery"][PAST_CAP] = details[task_id][PAST_CAP]
+        if MASKED in details[task_id]:
+            recovery_view["recovery"][MASKED] = [{"field": f, "lines": n} for f, n in details[task_id][MASKED]]
         if AS_OF in details[task_id]:
             at, own, waiting, links = details[task_id][AS_OF]
             recovery_view["recovery"][AS_OF] = {

@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from hermes_cli.kanban_linear_checkpoint import AS_OF as AS_OF_KEY, KEY as CHECKPOINT_KEY, TEXTS as WITHHELD_TEXTS_KEY
+from hermes_cli.kanban_linear_checkpoint import MASKED as MASKED_TEXTS_KEY
 
 DEFAULT_BACKEND = "hermes"
 LINEAR = "linear"
@@ -152,14 +153,29 @@ def comment_attribution_approved(entry: Any) -> bool:
     digit id>", team_id: <this entry's team_id>, namespace: <this entry's namespace>}``: bound to the enrolled
     destination it names, independent of ``real_text`` (neither implies the other). Absent, malformed or naming another
     destination: False (default off). Restored attribution is informational, never authorization."""
-    if not isinstance(entry, dict):
-        return False
-    ca = entry.get(ATTRIBUTION_KEY)
-    return (isinstance(ca, dict) and set(ca) == {"approved_ref", "team_id", "namespace"}
-            and isinstance(ca["approved_ref"], str) and _APPROVED_REF.fullmatch(ca["approved_ref"]) is not None
-            and isinstance(entry.get("team_id"), str) and entry["team_id"] and ca["team_id"] == entry["team_id"]
-            and isinstance(entry.get("namespace"), str) and entry["namespace"]
-            and ca["namespace"] == entry["namespace"])
+    return _destination_approved(entry, ATTRIBUTION_KEY)
+
+
+LIVE_PANEL_KEY = "live_panel"
+
+
+def live_panel_approved(entry: Any) -> bool:
+    """t_3fe03113: True when ``entry`` carries the owner's separate approval to show each card's worker, host, PR links
+    and block reason on its Linear issue (``kanban_linear_panel``). ``live_panel``, in :func:`comment_attribution_approved`'s
+    exact form, and only on a ``real_text`` board. Absent, malformed or naming another destination: False (default off)."""
+    return real_text_approved(entry) and _destination_approved(entry, LIVE_PANEL_KEY)
+
+
+def approved_keys(entry: Any) -> set:
+    """The keys of ``entry`` that carry one of the two approvals above, for the exact-keys check of a first enrollment."""
+    return {k for k, ok in ((ATTRIBUTION_KEY, comment_attribution_approved), (LIVE_PANEL_KEY, live_panel_approved)) if ok(entry)}
+
+
+def _destination_approved(entry: Any, key: str) -> bool:
+    ok = entry.get(key) if isinstance(entry, dict) else None
+    return (isinstance(ok, dict) and set(ok) == {"approved_ref", "team_id", "namespace"}
+            and isinstance(ok["approved_ref"], str) and _APPROVED_REF.fullmatch(ok["approved_ref"]) is not None
+            and all(isinstance(entry.get(k), str) and entry[k] and ok[k] == entry[k] for k in ("team_id", "namespace")))
 
 
 SEND_INLINE, SEND_DEFERRED = "inline", "deferred"
@@ -220,6 +236,30 @@ def reenrol_continues(entry: Any) -> bool:
     return _switch(entry, REENROL_KEY)
 
 
+DRIFT_CHECK_KEY = "drift_check"
+
+
+def drift_check(entry: Any) -> bool:
+    """t_45676716: ``linear-sync`` looks for issues and comments of ours that somebody deleted, trashed, archived or moved
+    in Linear, and repairs or holds them (:mod:`hermes_cli.kanban_linear_drift`). Off: nothing is asked or written for
+    it; a card held while it was on stays held until it is on again."""
+    return _switch(entry, DRIFT_CHECK_KEY)
+
+
+def masked_texts(entry: Any) -> bool:
+    """t_1e895c38: a text only a secret pattern refuses is sent with the rest of the matching line replaced by a mark
+    (:mod:`hermes_cli.kanban_linear_mask`). Turn it on as :func:`withheld_texts`: older code refuses every write to the
+    board, and takes a masked text in Linear for a person's edit."""
+    return _switch(entry, MASKED_TEXTS_KEY)
+
+
+# t_d904a88a: ``history_links: true`` shows links to finished cards that are not in Linear as attachments,
+# ``history_outcome: true`` adds their result text, ``history_base`` is the dashboard they open. Handed on as written:
+# only linear-sync reads them (kanban_linear_history), and a wrong value there is a printed line, never a refused board.
+HISTORY_LINKS_KEY, HISTORY_OUTCOME_KEY, HISTORY_BASE_KEY = "history_links", "history_outcome", "history_base"
+HISTORY_KEYS = (HISTORY_LINKS_KEY, HISTORY_OUTCOME_KEY, HISTORY_BASE_KEY)
+
+
 def large_enrollment(entry: Any) -> bool:
     """Validate the board owner's explicit opt-in; never fall back to stock on a malformed opt-in."""
     if not isinstance(entry, dict) or ENROLLMENT_PROFILE_KEY not in entry:
@@ -240,7 +280,8 @@ def compact_enrollment(entry: Any) -> bool:
 
 def check_switches(entry: Any) -> None:
     """ValueError for a malformed switch of a board's entry, before ``linear-sync`` opens the board."""
-    for check in (large_enrollment, recovery_checkpoint, withheld_texts, checkpoint_as_of, reenrol_continues):
+    for check in (large_enrollment, recovery_checkpoint, withheld_texts, checkpoint_as_of, reenrol_continues,
+                  drift_check, masked_texts):
         check(entry)
 
 
@@ -343,6 +384,8 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
         texts = withheld_texts(entry)
         as_of = checkpoint_as_of(entry)
         continues = reenrol_continues(entry)
+        drift = drift_check(entry)
+        masked = masked_texts(entry)
     except ValueError:
         if strict:
             raise
@@ -363,10 +406,14 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
     return ({k: entry[k] for k in LINEAR_KEYS} | ({"real_text": True} if real_text_approved(entry) else {})
             | ({"send": SEND_DEFERRED} if send_deferred(entry) else {})
             | ({ATTRIBUTION_KEY: True} if comment_attribution_approved(entry) else {})
+            | ({LIVE_PANEL_KEY: True} if live_panel_approved(entry) else {})
             | ({CHECKPOINT_KEY: True} if checkpoint else {})
             | ({WITHHELD_TEXTS_KEY: True} if texts else {})
             | ({AS_OF_KEY: True} if as_of else {})
             | ({REENROL_KEY: True} if continues else {})
+            | ({DRIFT_CHECK_KEY: True} if drift else {})
+            | ({MASKED_TEXTS_KEY: True} if masked else {})
+            | {k: entry[k] for k in HISTORY_KEYS if k in entry}
             | ({ENROLLMENT_PROFILE_KEY: entry[ENROLLMENT_PROFILE_KEY]} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
             | ({PERSON_MOVES_KEY: movers} if movers is not None else {})
