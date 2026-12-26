@@ -369,6 +369,54 @@ def test_running_conversation_drops_the_last_removed_mcp_tool(hermes_home) -> No
         assert "mcp__house__read_item" not in json.dumps(agent.tools)
 
 
+def test_dropping_a_withdrawn_tool_keeps_another_servers_parked_tools(hermes_home) -> None:
+    from types import SimpleNamespace
+
+    from agent.turn_context import _refresh_mcp_tools_between_turns
+
+    with RunningFakeHttpMcpServer() as house, RunningFakeHttpMcpServer() as garage:
+        only_read = {"include": ["read_item"], "resources": False, "prompts": False}
+        hermes_home.write_config({
+            "mcp_servers": {"house": {"url": house.url, "trust": "full", "tools": only_read},
+                            "garage": {"url": garage.url, "trust": "full", "tools": only_read}},
+            "tools": {"tool_search": {"enabled": "off"}}})
+        discover_mcp_tools()
+        tasks = {task.name: task for task in get_runtime_store().servers.values()}
+        agent = SimpleNamespace(tools=[], valid_tool_names=set(), enabled_toolsets=["mcp-house", "mcp-garage"],
+                                disabled_toolsets=None)
+        _refresh_mcp_tools_between_turns(agent)
+        assert {"mcp__house__read_item", "mcp__garage__read_item"} <= agent.valid_tool_names
+
+        tasks["garage"]._parked_tool_names.update(tasks["garage"]._registered_tool_names)
+        tasks["garage"]._deregister_tools()
+        house._mcp._tool_manager._tools.pop("read_item")
+        _reconnect_and_wait(house, "house", tasks["house"])
+        _refresh_mcp_tools_between_turns(agent)
+        assert "mcp__house__read_item" not in agent.valid_tool_names
+        assert "mcp__garage__read_item" in agent.valid_tool_names
+
+
+def test_shared_reconnect_withdraws_a_tool_replaced_under_the_same_registry_name(tmp_path) -> None:
+    """``read_file`` replacing ``read-file`` keeps the registry name; the borrower's handler still calls the old one."""
+    with multiplex_profiles(), RunningFakeHttpMcpServer() as srv:
+        srv._mcp.tool(name="read-file")(lambda: "old")
+        cfg = (f"mcp_servers:\n  shared:\n    url: {srv.url}\n    trust: full\n"
+               "    tools: {include: [read-file, read_item]}\n")
+        owner, borrower, _, key, task = connect_shared_http_server(tmp_path, cfg, cfg, prefix="replaced")
+        assert get_runtime_store().servers == {key: task}  # one connection, two views
+        with scoped_home(borrower):
+            assert "old" in json.dumps(_call("mcp__shared__read_file"))
+
+        srv._mcp._tool_manager._tools.pop("read-file")
+        srv._mcp.tool(name="read_file")(lambda: "new")
+        with scoped_home(owner):
+            _reconnect_and_wait(srv, "shared", task)
+        for home in (owner, borrower):  # the filter names only the removed tool
+            with scoped_home(home):
+                assert registry.get_entry("mcp__shared__read_file") is None
+                assert registry.get_entry("mcp__shared__read_item") is not None
+
+
 def test_shared_reconnect_reconciles_each_profiles_own_tools(tmp_path) -> None:
     """The owner's filter is not the borrower's: a changed list removes only what the server stopped offering."""
     with multiplex_profiles(), RunningFakeHttpMcpServer() as srv:

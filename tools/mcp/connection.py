@@ -132,7 +132,7 @@ class MCPServerTask:
         self._tools: list = []
         self._registered_tool_names: list[str] = []
         self._parked_tool_names: set[str] = set()
-        self._adopter_tool_names: dict[str, set[str]] = {}
+        self._adopter_tool_names: dict[str, dict[str, str]] = {}  # scope -> registry name -> origin
         self._in_connect_attempt: bool = False
         self._connect_failure_seq: int = 0
         self._config: dict = {}
@@ -281,24 +281,32 @@ class MCPServerTask:
             if registry.get_toolset_for_tool(tool_name) == f"mcp-{self.name}":
                 _registration._deregister_mcp_tool_all_scopes(self, tool_name)
 
-    def _offered_names(self, mcp_tools: list) -> set[str]:
-        """Registry names this server can back now: its listed tools, and the utilities it advertises."""
+    def _offered(self, mcp_tools: list) -> dict[str, str]:
+        """What this server can back now, origin -> registry name: its listed tools and advertised utilities."""
         caps = getattr(self.initialize_result, "capabilities", None)
         utilities = {key for key, family in _UTILITY_CAPABILITY_ATTRS.items()
                      if caps is None or family == "events" or getattr(caps, family, None) is not None}
-        return {mcp_prefixed_tool_name(self.name, name) for name in {tool.name for tool in mcp_tools} | utilities}
+        origins = {_registration._tool_origin(tool.name): tool.name for tool in mcp_tools}
+        origins.update({_registration._utility_origin(key): key for key in utilities})
+        return {origin: mcp_prefixed_tool_name(self.name, name) for origin, name in origins.items()}
 
-    def _withdraw_from_borrowers(self, gone: set[str]) -> set[str]:
-        """Take *gone* out of each borrowing profile's view; returns the names those profiles still hold."""
+    def _withdraw_from_borrowers(self, offered: Iterable[str]) -> set[str]:
+        """Take every registration whose origin is not in *offered* out of each borrowing profile's view;
+        returns the names those profiles still hold. By origin: a handler calls the exact MCP name it was
+        built for, so ``read_file`` replacing ``read-file`` under one registry name does not keep it alive."""
         from tools.registry import registry  # health: allow PLC0415 -- avoid registry<->mcp import cycle
         with _store.lock:
-            views = {scope: set(names) for scope, names in self._adopter_tool_names.items()}
-            self._adopter_tool_names.update({scope: names - gone for scope, names in views.items()})
-        for scope, names in views.items():
-            for tool_name in names & gone:
+            views = dict(self._adopter_tool_names)
+            kept = {scope: {name: origin for name, origin in view.items() if origin in offered}
+                    for scope, view in views.items()}
+            self._adopter_tool_names.update(kept)
+        held = set().union(*kept.values())
+        for scope, view in views.items():
+            for tool_name in view.keys() - kept[scope].keys():
                 registry.deregister(tool_name, scope=scope)
-                _registration._forget_mcp_tool_server(tool_name)
-        return set().union(*views.values()) - gone
+                if tool_name not in held:
+                    _registration._forget_mcp_tool_server(tool_name)
+        return held
 
     async def _refresh_tools(self):
         if getattr(self, "_editor_frozen_manifest", None) is not None:
@@ -324,9 +332,9 @@ class MCPServerTask:
         What the server stopped offering leaves every profile. A profile sharing this connection keeps the
         rest of its view: it has its own filter and utility switches."""
         old_tool_names = set(self._registered_tool_names)
-        gone = old_tool_names - self._offered_names(new_mcp_tools)
-        borrowed = self._withdraw_from_borrowers(gone)
-        self._deregister_owned(gone)
+        offered = self._offered(new_mcp_tools)
+        borrowed = self._withdraw_from_borrowers(offered)
+        self._deregister_owned(old_tool_names - set(offered.values()))
         self._tools = new_mcp_tools
         registered_names = _registration._register_server_tools(self.name, self, self._config)
         self._deregister_owned(old_tool_names - set(registered_names) - borrowed)
