@@ -11941,13 +11941,19 @@ def _assignee_gh_env(worker: str) -> tuple:
 
 _UNRESOLVED = object()
 
-# All the PRs of one handoff share this budget. It was 180 s for EACH PR, one after another, so two slow checks
-# took 360 s of the 420 s tool deadline and the worker got a bare "timed out" (15 calls, t_a930ac05).
+# Every check of a handoff ends within this, so the handoff stays inside the 420 s tool deadline (t_a930ac05). The PRs
+# are checked side by side, so up to _PRE_PR_PARALLEL PRs each get all of it: in turn, three slow checks could never
+# finish (t_48549e8a). More PRs than that wait for a free slot.
 _PRE_PR_BUDGET_S = 180.0
+_PRE_PR_PARALLEL = 4
 
 
 class _NotChecked(str):
     """Refusal text for a PR whose check did not finish: nothing in the PR to fix (t_911c959a)."""
+
+
+class _OutOfTime(_NotChecked):
+    """The check hit the time limit. Alone this never refuses a handoff: it goes on, marked not checked (t_48549e8a)."""
 
 
 def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> list:
@@ -11957,9 +11963,9 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
 
     The policy lives in hermes-home (one copy, the lander's own predicates); this only calls it. Kill switch:
     ``<hermes root>/config/landing-policy.json`` ``"pre_pr": "on"|"off"`` (missing = off): off = no subprocess,
-    the handoff proceeds as today. A PR whose check did not finish (it could not start or be read, the shared limit
-    ran out before or during it, or it was killed) is refused as "not checked" (:class:`_NotChecked`), so the worker
-    retries. Fail-open on the rest (script
+    the handoff proceeds as today. A PR whose check could not start or be read, or was killed, is refused as
+    "not checked" (:class:`_NotChecked`), so the worker retries. One that hit the time limit comes back as
+    :class:`_OutOfTime`, which the caller lets through with a mark. Fail-open on the rest (script
     absent, a crash, rc 3 unreadable): the land-time copy of every gate stays as the backstop.
     ``KANBAN_PRE_PR_SCRIPT`` overrides the path (tests); inside pytest with no override nothing runs.
     ``--draft-ok`` is always passed: drafts stay with the freshness gate that runs next (``DraftPrError``, ``completion_blocked_draft_pr`` and the audited ``draft_ok`` override,
@@ -11985,12 +11991,10 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
         script = str(root / "scripts" / "lib" / "landable.py")
     if not refs:
         return []
-    out = []
 
-    def not_checked(ref, why):
+    def not_checked(ref, why, kind=_NotChecked):
         _log.warning("pre-PR verifier %s#%s not checked: %s", ref.repo, ref.number, why)
-        out.append((f"{ref.repo}#{ref.number}",
-                    _NotChecked(f"pre-PR verifier {ref.repo}#{ref.number}: not checked: {why}")))
+        return kind(f"pre-PR verifier {ref.repo}#{ref.number}: not checked: {why}")
 
     try:
         with open(script, "rb") as fh:
@@ -11998,9 +12002,8 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
     except (FileNotFoundError, NotADirectoryError):  # truly absent: this host has no check to run
         return []
     except OSError as exc:  # cannot tell; launched anyway, Python would exit 2, which reads as a pass below
-        for ref in refs:
-            not_checked(ref, f"the check script cannot be read ({exc})")
-        return out
+        return [(f"{ref.repo}#{ref.number}", not_checked(ref, f"the check script cannot be read ({exc})"))
+                for ref in refs]
     # The verifier reads GitHub as the card's profile, never as whichever process runs complete_task (a
     # multiplexed gateway's launch env carries ANOTHER profile's HERMES_HOME and gh login; Prism 3728a4da34a1).
     # Same seam as the acceptance gate: the assignee's home, its own credentials overlaid. Unresolvable = did
@@ -12012,27 +12015,26 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
                      task_id, worker, env)
         return []
     from agent import shell_hook_spawner
-    out_of_time = f"time limit ({_PRE_PR_BUDGET_S:.0f} s for all PRs of a handoff)"
+    out_of_time = f"time limit ({_PRE_PR_BUDGET_S:.0f} s)"
     deadline = time.monotonic() + _PRE_PR_BUDGET_S
-    for ref in refs:
+
+    def check(ref) -> Optional[str]:
+        """The refusal text for one PR, or None."""
         left = deadline - time.monotonic()
         # With less than the spawner's reply timeout left, a launch would give up on a healthy spawner and drop it.
         if left < shell_hook_spawner._REPLY_TIMEOUT_S:
-            not_checked(ref, out_of_time)
-            continue
+            return not_checked(ref, out_of_time, _OutOfTime)
         argv = [sys.executable, script, "check", "--repo", ref.repo, "--pr", str(ref.number),
                 "--card", task_id, "--worker", worker or "worker", "--draft-ok"]
         try:
             # At normal priority even when this worker is deprioritised (t_c8c14453).
             proc = shell_hook_spawner.run(argv, left, env)
         except subprocess.TimeoutExpired:
-            not_checked(ref, out_of_time)
-            continue
+            return not_checked(ref, out_of_time, _OutOfTime)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-            not_checked(ref, f"the check could not start ({exc})")
-            continue
+            return not_checked(ref, f"the check could not start ({exc})")
         if proc.returncode != 1 and proc.returncode >= 0:
-            continue
+            return None
         # rc 1 is a refusal ONLY when the last stdout line is the verdict JSON ({"landable": false, ...}). A check
         # whose exit status was lost (rc < 0) may still have printed its refusal: the worker needs that text.
         # CPython also exits 1 on an uncaught exception; a crashing verifier must fail OPEN (Prism 0b37fb2ab9a0).
@@ -12042,14 +12044,22 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
             verdict = None
         if not isinstance(verdict, dict) or verdict.get("landable") is not False:
             if proc.returncode < 0:
-                not_checked(ref, f"the check was killed (signal {-proc.returncode})")
-                continue
+                return not_checked(ref, f"the check was killed (signal {-proc.returncode})")
             _log.warning("pre-PR verifier %s#%s did not run (rc 1, no verdict line): %s", ref.repo, ref.number,
                          (proc.stderr or proc.stdout or "").strip()[-400:])
-            continue
-        text = str(verdict.get("text") or "")
-        out.append((f"{ref.repo}#{ref.number}", text or (proc.stdout or "").strip()[-2000:]))
-    return out
+            return None
+        return str(verdict.get("text") or "") or (proc.stdout or "").strip()[-2000:]
+
+    if len(refs) == 1:
+        texts = [check(refs[0])]
+    else:
+        from agent.daemon_pool import DaemonThreadPoolExecutor
+        pool = DaemonThreadPoolExecutor(max_workers=_PRE_PR_PARALLEL)
+        try:
+            texts = list(pool.map(check, refs))
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    return [(f"{ref.repo}#{ref.number}", text) for ref, text in zip(refs, texts) if text is not None]
 
 
 class NotLandableError(ValueError):
@@ -12671,6 +12681,7 @@ def complete_task(
                          task_id, ", ".join(mentioned))
             with write_txn(conn):
                 _append_event(conn, task_id, "completion_unowned_pr_mentions", {"prs": mentioned})
+        out_of_time: list = []   # own PRs whose pre-PR check hit the time limit
         if still_open and not review_claimed:
             # Pre-PR verifier (Forge L0 section 2.3 (a), card PRE): the card's OWN fleet PRs only, never a mention.
             # Own = declared in the handoff OR owned by head-branch provenance (b1fdf6186eca).
@@ -12681,7 +12692,14 @@ def complete_task(
                 [r for r in still_open if (r.repo.lower(), r.number) in own_keys],
                 task_id=task_id, worker=candidate.assignee or "", ident=_card_ident(),
             )
-            if refusals:
+            if refusals and all(isinstance(text, _OutOfTime) for _, text in refusals):
+                # A slow check is not a fault in the PR, and a refusal strands finished work (t_48549e8a).
+                out_of_time = [pr for pr, _ in refusals]
+                metadata = dict(metadata or {}, pre_pr_not_checked=out_of_time)
+                with write_txn(conn):
+                    _append_event(conn, task_id, "completion_pre_pr_not_checked",
+                                  {"prs": out_of_time, "limit_s": _PRE_PR_BUDGET_S})
+            elif refusals:
                 repeated = _last_handoff_not_checked(conn, task_id)
                 unchecked = [pr for pr, text in refusals if isinstance(text, _NotChecked)]
                 with write_txn(conn):
@@ -12851,6 +12869,9 @@ def complete_task(
             held = freshness.get("draft_held") or {}
             if held:
                 note = "\n".join([note, *(f"{k}: {why}" for k, why in sorted(held.items()))])
+            if out_of_time:
+                note = (f"{note}\npre-PR check not checked: {', '.join(out_of_time)} "
+                        f"(time limit {_PRE_PR_BUDGET_S:.0f} s; not a pass)")
             routed_meta = dict(metadata or {}, auto_routed_open_prs=[
                 f"{r.repo}#{r.number}" for r in still_open
             ])

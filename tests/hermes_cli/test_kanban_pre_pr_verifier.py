@@ -192,63 +192,101 @@ def test_verifier_runs_with_the_assignee_profile_env(kanban_home, tmp_path, monk
     assert not dump.exists()
 
 
-def test_all_prs_of_a_handoff_share_one_limit(tmp_path, monkeypatch):
-    """t_c8c14453: the limit was 180 s per PR, so three slow checks could take 540 s inside a 420 s tool call."""
+def _checks_by_pr(monkeypatch, took):
+    """A limit of 1.8 s in place of 180, and a check process that needs ``took[pr]`` seconds."""
     import subprocess
-    from types import SimpleNamespace
+    import threading
 
     from agent import shell_hook_spawner
 
-    _stub(tmp_path, monkeypatch, 1)
-    clock, limits = [1000.0], []
+    monkeypatch.setattr(kb, "_PRE_PR_BUDGET_S", 1.8)
+    monkeypatch.setattr(shell_hook_spawner, "_REPLY_TIMEOUT_S", 0.05)
+    seen, live, lock = {}, {"now": 0, "most": 0}, threading.Lock()
 
     def run(argv, timeout, env=None):
-        limits.append(timeout)
-        took = 100.0 if len(limits) == 1 else 1000.0  # the first PR is refused after 100 s, the next one hangs
-        clock[0] += min(took, timeout)
-        if took > timeout:
-            raise subprocess.TimeoutExpired(argv, timeout)
-        return subprocess.CompletedProcess(argv, 1, json.dumps({"landable": False, "text": "refused"}), "")
-
-    monkeypatch.setattr(kb, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    monkeypatch.setattr(shell_hook_spawner, "run", run)
-    refs = op.extract_pr_refs("o/r#7 o/r#8 o/r#9")
-    got = kb._pre_pr_refusals(refs, task_id="t_x", worker="")
-    assert clock[0] - 1000.0 <= 180
-    assert limits == [180.0, 80.0]
-    # The refusal already found still stands, and a PR whose check did not finish is never counted as passed.
-    assert got[0] == ("o/r#7", "refused")
-    assert [pr for pr, text in got[1:] if "not checked: time limit" in text] == ["o/r#8", "o/r#9"]
-
-
-@pytest.mark.parametrize("first", ["passes", "hangs"])
-def test_prs_left_when_the_limit_runs_out_block_the_handoff(kanban_home, tmp_path, monkeypatch, first):
-    """Operator send-back on #1271: three PRs, the first uses the whole limit. The unchecked ones were logged and
-    counted as passed, so the handback went through."""
-    import subprocess
-    from types import SimpleNamespace
-
-    from agent import shell_hook_spawner
-
-    _stub(tmp_path, monkeypatch, 0)
-    clock = [time.monotonic()]
-
-    def run(argv, timeout, env=None):
-        clock[0] += timeout
-        if first == "hangs":
-            raise subprocess.TimeoutExpired(argv, timeout)
+        pr = int(argv[argv.index("--pr") + 1])
+        with lock:
+            seen[pr] = timeout
+            live["now"] += 1
+            live["most"] = max(live["most"], live["now"])
+        try:
+            time.sleep(min(took[pr], timeout))
+            if took[pr] > timeout:
+                raise subprocess.TimeoutExpired(argv, timeout)
+        finally:
+            with lock:
+                live["now"] -= 1
         return subprocess.CompletedProcess(argv, 0, json.dumps({"landable": True}), "")
 
-    monkeypatch.setattr(kb, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: clock[0]}))
     monkeypatch.setattr(shell_hook_spawner, "run", run)
-    unchecked = ["o/r#8", "o/r#9"] if first == "passes" else ["o/r#7", "o/r#8", "o/r#9"]
+    return seen, live
+
+
+def _hand_back_prs(conn, tid, *numbers):
+    return kb.complete_task(conn, tid, summary="shipped", metadata={
+        "pr_url": [f"https://github.com/o/r/pull/{n}" for n in numbers]})
+
+
+def test_three_slow_prs_each_get_the_whole_limit(kanban_home, tmp_path, monkeypatch):
+    """t_48549e8a: three checks of 100 s each shared one 180 s limit in turn, so the handoff was refused (t_888f8c7e)."""
+    _stub(tmp_path, monkeypatch, 0)
+    seen, live = _checks_by_pr(monkeypatch, {7: 1.0, 8: 1.0, 9: 1.0})
     with kb.connect() as conn:
         tid = _card(conn)
-        with pytest.raises(kb.NotLandableError, match="not checked: time limit") as err:
-            kb.complete_task(conn, tid, summary="shipped", metadata={"pr_url": [
-                f"https://github.com/o/r/pull/{n}" for n in (7, 8, 9)]})
-        assert err.value.prs == unchecked
-        assert conn.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()["status"] == "running"
+        assert _hand_back_prs(conn, tid, 7, 8, 9) is True
+        assert kb.get_task(conn, tid).status == "review"
+        assert "completion_pre_pr_not_checked" not in _kinds(conn, tid)
+    assert sorted(seen) == [7, 8, 9] and min(seen.values()) > 1.0
+    assert live["most"] == 3
+
+
+def test_a_handoff_never_runs_more_than_four_checks_at_once(tmp_path, monkeypatch):
+    _stub(tmp_path, monkeypatch, 0)
+    seen, live = _checks_by_pr(monkeypatch, dict.fromkeys(range(1, 12), 0.1))
+    refs = op.extract_pr_refs(" ".join(f"o/r#{n}" for n in range(1, 12)))
+    assert kb._pre_pr_refusals(refs, task_id="t_x", worker="") == []
+    assert len(seen) == 11 and live["most"] == kb._PRE_PR_PARALLEL == 4
+
+
+@pytest.mark.parametrize("numbers", [(7,), (7, 8, 9)])
+def test_a_check_that_ran_out_of_time_hands_back_marked_not_checked(kanban_home, tmp_path, monkeypatch, numbers):
+    """t_48549e8a: a refusal left finished, green PRs waiting for the operator (49 handoffs in 32 h)."""
+    _stub(tmp_path, monkeypatch, 0)
+    took = {7: 60.0, 8: 0.1, 9: 60.0}
+    _checks_by_pr(monkeypatch, took)
+    slow = [f"o/r#{n}" for n in numbers if took[n] > 1.8]
+    with kb.connect() as conn:
+        tid = _card(conn)
+        assert _hand_back_prs(conn, tid, *numbers) is True
+        assert kb.get_task(conn, tid).status == "review"
+        assert "completion_blocked_pre_pr" not in _kinds(conn, tid)
+        [row] = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND "
+                             "kind='completion_pre_pr_not_checked'", (tid,)).fetchall()
+        assert json.loads(row["payload"])["prs"] == slow
+        run = conn.execute("SELECT summary, metadata FROM task_runs WHERE task_id=? ORDER BY id DESC", (tid,)).fetchone()
+        assert json.loads(run["metadata"])["pre_pr_not_checked"] == slow
+        [line] = [ln for ln in run["summary"].splitlines() if "not checked" in ln]
+        assert all(pr in line for pr in slow) and "o/r#8" not in line
+
+
+def test_a_real_refusal_still_blocks_beside_an_unfinished_check(kanban_home, tmp_path, monkeypatch):
+    import subprocess
+
+    from agent import shell_hook_spawner
+
+    def run(argv, timeout, env=None):
+        if argv[argv.index("--pr") + 1] == "7":
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.CompletedProcess(argv, 1, json.dumps({"landable": False, "text": "no proof"}), "")
+
+    _stub(tmp_path, monkeypatch, 0)
+    monkeypatch.setattr(shell_hook_spawner, "run", run)
+    with kb.connect() as conn:
+        tid = _card(conn)
+        with pytest.raises(kb.NotLandableError, match="no proof") as err:
+            _hand_back_prs(conn, tid, 7, 8)
+        assert err.value.prs == ["o/r#7", "o/r#8"] and "not checked: time limit" in str(err.value)
+        assert kb.get_task(conn, tid).status == "running"
 
 
 @pytest.mark.platforms("posix")
@@ -267,8 +305,8 @@ def _hand_back(conn, tid):
 
 
 def test_a_second_not_checked_refusal_in_a_row_names_the_way_out(kanban_home, tmp_path, monkeypatch):
-    """t_911c959a: "not checked" came with "fix the PR, then hand back" and no way out, so a card whose checks always
-    need more than the limit was handed back for ever."""
+    """t_911c959a: "not checked" came with "fix the PR, then hand back" and no way out, so a card whose checks never
+    run was handed back for ever."""
     import subprocess
 
     from agent import shell_hook_spawner
@@ -277,7 +315,7 @@ def test_a_second_not_checked_refusal_in_a_row_names_the_way_out(kanban_home, tm
 
     def run(argv, timeout, env=None):
         if refuses["rc"] is None:
-            raise subprocess.TimeoutExpired(argv, timeout)
+            raise OSError("no spawner")
         return subprocess.CompletedProcess(argv, 1, json.dumps({"landable": False, "text": "no proof"}), "")
 
     _stub(tmp_path, monkeypatch, 0)
@@ -286,7 +324,7 @@ def test_a_second_not_checked_refusal_in_a_row_names_the_way_out(kanban_home, tm
         tid = _card(conn)
         first, second, third = (_hand_back(conn, tid) for _ in range(3))
         for text in (first, second, third):
-            assert "not checked: time limit" in text and "not a PR fault" in text and "fix the PR" not in text
+            assert "not checked: the check could not start" in text and "not a PR fault" in text and "fix the PR" not in text
         assert "Hand back again to retry" in first and "kanban_block" not in first
         for text in (second, third):
             assert "kanban_block(" in text and "again to retry" not in text
@@ -297,7 +335,7 @@ def test_a_second_not_checked_refusal_in_a_row_names_the_way_out(kanban_home, tm
         refuses["rc"] = None
         assert "kanban_block" not in _hand_back(conn, tid)
         # So does a block the operator lifted.
-        assert kb.block_task(conn, tid, reason="checks need more than 180 s", kind="capability")
+        assert kb.block_task(conn, tid, reason="checks cannot start", kind="capability")
         assert kb.unblock_task(conn, tid)
         kb.claim_task(conn, tid)
         assert "kanban_block" not in _hand_back(conn, tid)
@@ -405,6 +443,7 @@ def test_no_check_is_started_with_less_time_than_a_launch_may_take(tmp_path, mon
     from agent import shell_hook_spawner
 
     _stub(tmp_path, monkeypatch, 0)
+    monkeypatch.setattr(kb, "_PRE_PR_PARALLEL", 1)
     clock, ran = [1000.0], []
 
     def run(argv, timeout, env=None):
