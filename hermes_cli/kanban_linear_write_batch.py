@@ -16,7 +16,15 @@ _FULL_ERROR, _RATE_ERROR = re.compile(r"maximum of \d+ comments"), re.compile(r"
 
 
 class WriteBatch:
-    """Mixed into ``LinearTransport``."""
+    """Mixed into ``LinearTransport``. ``turned_away``: the indexes in the last batch of the comments and links that the
+    refused title or body of their card stopped, with nothing of them queued (t_96dcb9ca)."""
+
+    turned_away: set
+
+    def _note_turned_away(self: Any, i: int, rev: lo.Revision, exc: Exception, start: int) -> None:
+        code, queued = getattr(exc, "code", ""), len(self._collect) > start   # the code of a TransportRefused
+        if rev.kind != "card" and not queued and code.startswith("egress:") and code.rpartition(":")[2] in lo.TEXT_FIELDS:
+            self.turned_away.add(i)
 
     @staticmethod
     def comment_limited(reason: str) -> str:
