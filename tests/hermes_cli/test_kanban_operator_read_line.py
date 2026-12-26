@@ -79,13 +79,19 @@ def test_operator_worker_create_with_one_line_is_accepted(operator, body):
     assert len(_ids()) == 1
 
 
-@pytest.mark.parametrize("body,warned", [(REQUIRED, 1), (NOT_NEEDED, 0)])
-def test_create_warns_once_that_the_line_holds_only_kept_paths(operator, capsys, body, warned):
-    """t_26322f3b: hermes-agent#1598 landed unread although its card carried the line."""
+@pytest.mark.parametrize("body,warned", [
+    (REQUIRED, 1),
+    ("operator-read: required --\nnext line\n", 1),  # no reason on the line: hermes-home reads it as the bare line
+    ("operator-read: required -- live credentials\n", 0),  # t_4ebec70b: a reason holds the PR, whatever it changes
+    ("operator-read: required \u2014 live credentials\n", 0),
+    (NOT_NEEDED, 0),
+])
+def test_create_warns_once_that_a_line_without_a_reason_holds_only_kept_paths(operator, capsys, body, warned):
+    """t_26322f3b: hermes-agent#1598 landed unread although its card carried the bare line."""
     assert _create(body, "daedalus") == 0
     lines = [ln for ln in capsys.readouterr().err.splitlines() if "kept-class" in ln]
     assert len(lines) == warned
-    assert all("`hold` label" in ln for ln in lines)
+    assert all("`operator-read: required -- <why>`" in ln for ln in lines)
 
 
 @pytest.mark.parametrize("body", [

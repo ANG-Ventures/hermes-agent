@@ -460,10 +460,10 @@ def _held_by_requires(res) -> int:
 
 
 def _held_by_start_line(res) -> bool:
-    """The agent start line held a ready card this tick (t_5cacdb6f): nothing starts on purpose, so a tick without a
-    spawn is neither starvation nor a stuck dispatcher."""
-    from hermes_cli.studio_agent_pause import is_load_wait
-    return any(is_load_wait(why) for why in (getattr(res, "placement_waits", None) or {}).values())
+    """The agent start line (t_5cacdb6f) or the Studio pause held a ready card this tick: nothing starts on purpose, so a
+    tick without a spawn is neither starvation nor a stuck dispatcher."""
+    from hermes_cli.studio_agent_pause import is_load_wait, is_wait
+    return any(is_load_wait(why) or is_wait(why) for why in (getattr(res, "placement_waits", None) or {}).values())
 
 
 def _dispatch_starvation_reasons(res) -> str:

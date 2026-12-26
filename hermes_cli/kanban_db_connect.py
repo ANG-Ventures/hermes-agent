@@ -22,13 +22,11 @@ import tempfile
 import threading
 import time
 import socket
-from dataclasses import dataclass
-from dataclasses import field
+from dataclasses import dataclass, field
 from agent.deadline import poll_until
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
 from pathlib import Path
-from typing import Any
-from typing import Optional
+from typing import Any, Optional
 
 # ---------------------------------------------------------------------------
 # Connection helpers
@@ -1382,6 +1380,8 @@ def connect(
             return _kb._connect_delegated_child(path)
         return _connect_readonly(path)
     _kb._assert_live_board_write_allowed(path)
+    from hermes_cli.kanban_coordinator import refuse_if_away
+    refuse_if_away(path)  # the board moved to another computer: this file is a stale copy (t_5eb5b001)
     _kb._refuse_noncanonical_board_path(path)  # before the mkdir (t_1462ab0d)
     if kanban_path_is_fenced(path):
         # Reads must not enter schema/backfill write transactions. Never create a
