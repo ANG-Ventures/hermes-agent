@@ -266,6 +266,7 @@ def test_writers_on_a_board_without_checkpoint_as_of_are_a_failure(home):
     assert writers["confirmed_syncs"] == 0 and writers["writes"] == writers["before_checkpoint"] == len(board["syncs"]), done.stdout
 
 
+@pytest.mark.slow_test(240, reason="a whole rehearsal of 130 cards in a subprocess, twice enrolled: past 60 s on a loaded CI host")
 def test_a_board_enrolled_before_and_rolled_back(tmp_path):
     """t_3d8f660f: the fake has only what the copy says of the earlier enrolment, and the eight checks hold."""
     home = tmp_path / "made"
