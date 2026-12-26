@@ -15,7 +15,7 @@ def test_verdict_reuses_checked_out_base(tmp_path, workflow):
     jobs = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())["jobs"]
     steps = jobs["all-checks-pass"]["steps"]
     checkout = steps[0]["with"]
-    assert checkout["sparse-checkout"] == "/scripts/ci/"
+    assert checkout["sparse-checkout"] == "scripts/ci/"
     assert checkout["sparse-checkout-cone-mode"] is False
     gate = next(s for s in steps if s.get("name", "").startswith("Quarantine list"))
 

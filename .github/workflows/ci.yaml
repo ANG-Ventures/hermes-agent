@@ -818,7 +818,7 @@ jobs:
           ref: ${{ github.event.merge_group.base_ref || github.event.pull_request.base.sha || inputs.commit || github.sha }}
           persist-credentials: false
           # Only the trusted gate and reporting tools run here.
-          sparse-checkout: /scripts/ci/
+          sparse-checkout: scripts/ci/
           sparse-checkout-cone-mode: false
       - name: Evaluate job results
         id: evaluate
