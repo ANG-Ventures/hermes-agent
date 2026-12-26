@@ -62,6 +62,10 @@ class Rig:
         self.root = tmp_path
         self.remote = tmp_path / "kanbanw"
         self.remote.mkdir()
+        # A file where the scope register goes: the fake ssh runs on this machine, and a registered command would leave
+        # a memory sampler in the login session the tests run in (t_5de799a4).
+        (self.remote / ".hermes-run").mkdir(mode=0o700)
+        (self.remote / ".hermes-run" / "scopes").write_text("")
         self.profile = tmp_path / "vh" / "profiles" / "alpha"
         self.profile.mkdir(parents=True)
         (self.profile / "config.yaml").write_text("terminal:\n  env_passthrough: []\n")   # a live profile
