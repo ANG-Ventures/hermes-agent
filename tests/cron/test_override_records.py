@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from cron import jobs as cj, runtime_state as rs
+from cron import runtime_state as rs
 
 J = "jjjjjjjjjjjj"
 K = "kkkkkkkkkkkk"
@@ -29,91 +29,76 @@ def test_live_groups_match_hermes_home():
     assert "runs_on" not in rs._LIVE_KEYS
 
 
-@pytest.fixture(params=["sqlite", "json"])
-def store(tmp_path, monkeypatch, request):
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", request.param)
-    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
-    folder = tmp_path / "cron"
-    folder.mkdir()
-    path = folder / "jobs.json"
+@pytest.fixture
+def store(tmp_path):
+    path = tmp_path / "jobs.json"
     path.write_text(json.dumps({"jobs": [_definition(J), _definition(K)]}))
     return path
 
 
-def _due(path):
-    past = (cj._hermes_now() - cj.timedelta(seconds=5)).isoformat()
-    rs.write_rows(path.parent, {jid: {"next_run_at": past} for jid in (J, K)})
+def test_empty_records_leave_definitions_and_runtime_untouched(store):
+    jobs = json.loads(store.read_text())["jobs"]
+    with rs.connect(store.parent) as conn:
+        before = conn.total_changes
+        assert rs.effective_jobs(jobs, rs.read_records(conn)) == (jobs, False)
+        assert conn.total_changes == before
+    assert json.loads(store.read_text())["jobs"] == jobs
 
 
-def test_empty_records_leave_definitions_and_runtime_untouched(tmp_path, monkeypatch):
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", "sqlite")
-    path = tmp_path / "cron/jobs.json"
-    with rs.connect(path.parent) as conn:
-        for table in ("job_override", "job_local", "job_retired"):
-            assert not conn.execute(f"SELECT * FROM {table}").fetchall()
-        path.write_text(json.dumps({"jobs": [_definition(J)]}))
-        before = path.stat().st_mtime_ns, path.read_bytes(), conn.execute("PRAGMA data_version").fetchone()
-        assert cj.load_jobs() == [_definition(J)]
-        assert before == (path.stat().st_mtime_ns, path.read_bytes(), conn.execute("PRAGMA data_version").fetchone())
+def test_enable_cannot_restart_completed_interval(store):
+    done = _definition(J, enabled=False, state="completed", repeat={"times": 2, "completed": 2})
+    with rs.transaction(store.parent) as conn:
+        conn.execute('INSERT INTO job_override(job_id, "group", value_json, at, base_digest) '
+                     "VALUES (?, 'pause', ?, '1', 'old')", (J, json.dumps({"enabled": True, "state": "scheduled"})))
+        jobs, _ = rs.effective_jobs([done], rs.read_records(conn))
+    assert jobs[0]["enabled"] is False
+    assert jobs[0]["state"] == "completed"
 
 
-def test_a_standing_retirement_applies_under_the_json_kill_switch(store):
-    _due(store)
-    assert cj._fast_job_view(J)[1]["id"] == J  # warm cache before SQL changes
+def test_retirement_filters_reader_not_staged_export(store):
+    history = "2026-10-01T12:00:00Z"
+    rs.write_rows(store.parent, {J: {"last_run_at": history}})
     with rs.transaction(store.parent) as conn:
         conn.execute("INSERT INTO job_retired(job_id, at) VALUES (?, '1')", (J,))
         conn.execute("INSERT INTO job_retired(job_id, at, cleared_at) VALUES (?, '1', '2')", (K,))
-    assert [j["id"] for j in cj.load_jobs()] == [K]
-    assert cj._fast_job_view(J) == (True, None)
-    assert cj.get_job(J) is None
-    assert [j["id"] for j in rs.merged_jobs(store, complete=True)] == [K]
-    assert [j["id"] for j in cj.get_due_jobs()] == [K]
-    assert cj.get_job(J) is None
+        assert rs.effective_jobs([_definition(J), _definition(K)], rs.read_records(conn)) == ([_definition(K)], True)
+    assert rs.fold_staged_copy(store.parent)
+    assert json.loads(store.read_text())["jobs"] == [_definition(J, last_run_at=history), _definition(K)]
 
 
-def test_live_made_jobs_fire_while_jobs_json_is_missing(store):
-    store.unlink()
-    _due(store)
+def test_local_key_must_match_definition(store):
     with rs.transaction(store.parent) as conn:
         conn.execute("INSERT INTO job_local(job_id, definition_json, at) VALUES (?, ?, '1')",
+                     (J, json.dumps(_definition(K))))
+        with pytest.raises(ValueError, match="job_local"):
+            rs.read_records(conn)
+
+
+def test_missing_file_is_not_an_empty_store(store):
+    store.unlink()
+    with rs.transaction(store.parent) as conn:
+        with pytest.raises(FileNotFoundError):
+            rs.merged_jobs(store)
+        with pytest.raises(FileNotFoundError):
+            rs.effective_jobs(None, rs.read_records(conn))
+        conn.execute("INSERT INTO job_local(job_id, definition_json, at) VALUES (?, ?, '1')",
                      (J, json.dumps(_definition(J))))
-    assert [j["id"] for j in cj.load_jobs()] == [J]
-    assert cj.get_job(J)["id"] == J
-    assert [j["id"] for j in rs.merged_jobs(store)] == [J]
-    assert not store.exists()
-    assert [j["id"] for j in cj.get_due_jobs()] == [J]
+        assert rs.effective_jobs(None, rs.read_records(conn)) == ([_definition(J)], True)
 
 
 def test_override_on_a_changed_definition_wins_and_is_marked_stale(store):
-    _due(store)
-    before = store.read_bytes()
+    original = _definition(J)
     with rs.transaction(store.parent) as conn:
         conn.execute('INSERT INTO job_override(job_id, "group", value_json, at, base_digest) '
                      "VALUES (?, 'pause', ?, '1', 'old')", (J, json.dumps({"enabled": False, "state": "paused"})))
-    for job in (cj.load_jobs()[0], cj._fast_job_view(J)[1], rs.merged_jobs(store)[0]):
-        assert job["enabled"] is False and job["override_stale"] == ["pause"]
-    assert store.read_bytes() == before
-    assert [j["id"] for j in cj.get_due_jobs()] == [K]
+        jobs, changed = rs.effective_jobs([original], rs.read_records(conn))
+    assert changed and jobs[0]["enabled"] is False and jobs[0]["override_stale"] == ["pause"]
+    assert original == _definition(J)
 
 
-def test_a_tick_on_unreadable_records_fires_nothing_and_the_store_recovers(store, monkeypatch):
-    from cron import scheduler as sched
-
-    monkeypatch.setattr(sched, "_should_yield_tick_to_fresh_gateway", lambda: None)
-    ran = []
-    monkeypatch.setattr(sched, "_process_due_job", lambda job, *a, **k: ran.append(job["id"]) or True)
-    _due(store)
-    assert cj._fast_job_view(J)[1]["id"] == J
+def test_unreadable_pause_raises(store):
     with rs.transaction(store.parent) as conn:
         conn.execute('INSERT INTO job_override(job_id, "group", value_json, at, base_digest) '
-                     "VALUES (?, 'pause', '{torn', '1', 'old')", (J,))
-    with pytest.raises(RuntimeError, match="cannot be read"):
-        sched.tick(verbose=False, sync=True)
-    assert ran == []
-    with pytest.raises(RuntimeError, match="cannot be read"):
-        cj.claim_job_for_fire(J)
-    with rs.transaction(store.parent) as conn:
-        conn.execute("UPDATE job_override SET value_json=?", (json.dumps({"enabled": False}),))
-    assert [j["id"] for j in cj.get_due_jobs()] == [K]
+                     "VALUES (?, 'pause', 'broken', '1', 'old')", (J,))
+        with pytest.raises(ValueError):
+            rs.read_records(conn)

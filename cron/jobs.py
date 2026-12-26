@@ -1762,31 +1762,6 @@ def _parse_jobs_file(jobs_file: Path) -> tuple[Any, bool]:
         return json.loads(raw, strict=False), True
 
 
-def _read_records(conn) -> _rs.Records:
-    conn.execute("BEGIN")  # one snapshot of the three tables
-    try:
-        return _rs.read_records(conn)
-    finally:
-        conn.execute("COMMIT")
-
-
-def _records_for_load() -> Optional[_rs.Records]:
-    """Read one snapshot, even in json mode: folding away the db would lose retirements."""
-    try:
-        with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
-            if conn is not None:
-                records = _read_records(conn)
-                if records.local or records.overrides or records.retirements:
-                    return records
-    except (sqlite3.Error, ValueError) as exc:
-        raise RuntimeError(f"cron override records in {_runtime_db_path()} cannot be read: {exc}") from exc
-    return None
-
-
-def _store_defines_jobs(records: Optional[_rs.Records]) -> bool:
-    return bool(records and records.local)
-
-
 def load_jobs() -> list[dict[str, Any]]:
     """Load all jobs from storage."""
     jobs_file = _current_cron_store().jobs_file
@@ -1794,15 +1769,13 @@ def load_jobs() -> list[dict[str, Any]]:
     # Stamp BEFORE reading (fail-safe, see _record_load_stamp): a racing write then forces the
     # merge.
     pre_read_stamp = _jobs_file_stamp(jobs_file)
-    records = _records_for_load()
-    missing = not jobs_file.exists()
-    if missing and not _store_defines_jobs(records):
+    if not jobs_file.exists():
         _record_load_stamp(None)
         _record_load_baseline([])
         return []
 
     try:
-        data, _strict_retry = ({"jobs": []}, False) if missing else _parse_jobs_file(jobs_file)
+        data, _strict_retry = _parse_jobs_file(jobs_file)
     except OSError as e:
         logger.error("IOError reading jobs.json: %s", e)
         raise RuntimeError(f"Failed to read cron database: {e}") from e
@@ -1861,7 +1834,7 @@ def load_jobs() -> list[dict[str, Any]]:
                 rep["completed"] = 0
             repair = repair or "invalid repeat.completed normalized"
     locked = bool(getattr(_jobs_lock_state, "depth", 0))
-    split = _rs.enabled() or records is not None
+    split = _rs.enabled()
     if not split and _runtime_db_path().exists() and not _kill_switch_orphans_only():
         # Kill switch: fold the rows back BEFORE any repair save, and from the RAW file: the
         # export validates the payload itself and refuses (raises) on a missing or jobless store,
@@ -1891,8 +1864,6 @@ def load_jobs() -> list[dict[str, Any]]:
         if (repair or _runtime_pending()) and not locked:
             with _jobs_lock():
                 return load_jobs()
-        if records is not None:
-            jobs, _ = _rs.effective_jobs(jobs, records)
         rows = _read_runtime_rows(file_gen)
         adopt = [j for j in jobs if str(j.get("id") or "") and str(j.get("id")) not in rows
                  and _rs.has_runtime(j)]
@@ -1927,8 +1898,7 @@ def load_jobs() -> list[dict[str, Any]]:
             with _jobs_lock():
                 return load_jobs()
     # Persist even an empty result, or an all-junk store repeats the repair on every tick.
-    # Never serialize an effective view over the original definitions as a repair.
-    if repair and records is None:
+    if repair:
         if not locked:
             # An unlocked snapshot may predate a locked writer's update to a job it already holds
             # (the shrink-merge only restores missing ids), so re-read and repair under the lock.
@@ -2817,21 +2787,6 @@ _defs_cache_lock = threading.Lock()
 _defs_parse_lock = threading.Lock()
 
 
-def _effective_for_cache(job_id: Any, found, records: _rs.Records):
-    """Cache raw definitions only: SQL record changes need not touch the file stamp."""
-    jid = str(job_id)
-    if jid in records.retired:
-        return None
-    if found is None:
-        if jid not in records.local:
-            return None
-        found = (records.local[jid], False)
-    definition, has_runtime = found
-    if jid in records.overrides:
-        definition, _ = _rs._apply_overrides(definition, records.overrides[jid])
-    return definition, has_runtime
-
-
 def _cached_definition(job_id: Any) -> tuple[bool, Optional[dict[str, Any]], bool]:
     """``(usable, definition_copy, file_has_runtime)``. ``usable`` is False when the fast path
     must not be used (file missing/unreadable/non-canonical, duplicate ids, pending generation):
@@ -2846,10 +2801,6 @@ def _cached_definition(job_id: Any) -> tuple[bool, Optional[dict[str, Any]], boo
     # rowid too, so the reparse below sees the pending generation and the full path recovers it.
     with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
         token = _rs.published_token(conn) if conn is not None else None
-        try:
-            records = _read_records(conn) if conn is not None else None
-        except (sqlite3.Error, ValueError):
-            return False, None, False  # full load reports the error
     stamp = (stamp, token)
     key = str(jobs_file)
     with _defs_cache_lock:
@@ -2883,8 +2834,6 @@ def _cached_definition(job_id: Any) -> tuple[bool, Optional[dict[str, Any]], boo
     if not cached[2]:
         return False, None, False
     found = cached[1].get(str(job_id))
-    if records is not None:
-        found = _effective_for_cache(job_id, found, records)
     if found is None:
         return True, None, False
     return True, copy.deepcopy(found[0]), found[1]

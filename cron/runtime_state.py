@@ -194,8 +194,7 @@ LIVE_REASONS: Dict[str, tuple] = {
     "disabled_reason": ("pause",),
 }
 _LIVE_KEYS = frozenset(k for keys in LIVE_GROUPS.values() for k in keys) | frozenset(LIVE_REASONS)
-# In-memory mark on a job from ``load_jobs``: the groups whose override was made on another definition
-# value. Also in jobs.runtime.json; never in jobs.json or a record.
+# In-memory mark for overrides made against a different definition value.
 STALE_KEY = "override_stale"
 
 # Statement counter for tests/bench (done-when 1): one per row INSERT/UPDATE that changed a row.
@@ -834,7 +833,7 @@ def read_records(conn: sqlite3.Connection) -> Records:
     never take an unreadable pause for "no pause". A database without the tables has no records."""
     out = Records()
     if conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN"
-                    " ('job_override', 'job_local', 'job_retired')").fetchone()[0] < 3:
+                    " ('job_override', 'job_local', 'job_retired')").fetchone()[0] == 0:
         return out
     out.live = bool(_state(conn, "overrides_live"))
     for jid, at, cleared in conn.execute("SELECT job_id, at, cleared_at FROM job_retired"):
@@ -851,7 +850,10 @@ def read_records(conn: sqlite3.Connection) -> Records:
     for jid, text in conn.execute(
             "SELECT job_id, definition_json FROM job_local WHERE job_id NOT IN"
             f" {STANDING} ORDER BY rowid"):
-        out.local[jid] = _json_object(text, f"job_local {jid!r}")
+        definition = _json_object(text, f"job_local {jid!r}")
+        if not jid or definition.get("id") != jid:
+            raise ValueError(f"job_local {jid!r} does not match its definition id")
+        out.local[jid] = definition
     return out
 
 
@@ -861,6 +863,9 @@ def _apply_overrides(job: Dict[str, Any], groups: Dict[str, Dict[str, Any]]) -> 
     out = dict(job)
     stale = []
     for group, rec in sorted(groups.items(), key=lambda kv: (kv[1]["at"], kv[0])):
+        # Completion is terminal, even when a standing resume predates the last run.
+        if group == "pause" and job.get("state") == "completed" and job.get("enabled") is False:
+            continue
         value = rec["value"]
         now = group_value(job, group)
         want = {k: v for k, v in value.items() if k in LIVE_GROUPS[group]}
@@ -880,9 +885,14 @@ def _apply_overrides(job: Dict[str, Any], groups: Dict[str, Dict[str, Any]]) -> 
     return out, changed
 
 
-def effective_jobs(file_jobs: List[Any], records: Records) -> tuple:
+def effective_jobs(file_jobs: Optional[List[Any]], records: Records) -> tuple:
     """``(jobs, unshown)``: the definitions of *file_jobs* with the records applied (retired jobs out,
     overrides on, local jobs the file lacks at the end). ``unshown``: the file differs from that."""
+    # None means missing, not a valid empty file. Only local definitions can stand alone.
+    if file_jobs is None:
+        if not records.local:
+            raise FileNotFoundError("jobs.json")
+        file_jobs = []
     jobs: List[Any] = []
     unshown = False
     seen = set()
@@ -919,13 +929,8 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
     JSON object, or a row whose job is not in the file (Prism 93002a296759)."""
     strict = strict or complete
     jobs_file = Path(jobs_file)
-    try:
-        with open(jobs_file, encoding="utf-8-sig") as fh:
-            data = json.load(fh)
-    except FileNotFoundError:
-        if not db_path(jobs_file.parent).exists():
-            raise
-        data = {"jobs": []}
+    with open(jobs_file, encoding="utf-8-sig") as fh:
+        data = json.load(fh)
     jobs = data.get("jobs", []) if isinstance(data, dict) else data
     if not isinstance(jobs, list):
         return []
@@ -957,7 +962,6 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
             # named by the file, it is committed. Resolve it the way load_jobs' recovery
             # (apply_pending, same order) will, without writing.
             resolve_committed_in_memory(conn, rows, file_gen)
-            records = read_records(conn)
             conn.execute("COMMIT")
         finally:
             conn.close()
@@ -965,13 +969,11 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
         if strict:
             raise
         return jobs
-    jobs = effective_jobs(jobs, records)[0]
-    rows = {jid: row for jid, row in rows.items() if jid not in records.retired}
     if complete:
         ids = {str(j.get("id")) for j in jobs if isinstance(j, dict)}
-        missing = sorted((set(rows) | set(records.overrides)) - records.retired - ids)
+        missing = sorted(jid for jid in rows if jid not in ids)
         if missing:
-            raise ValueError(f"runtime rows or overrides with no definition in {jobs_file}: {missing}")
+            raise ValueError(f"runtime rows with no definition in {jobs_file}: {missing}")
     return [overlay_row(job, rows[str(job.get("id"))])
             if isinstance(job, dict) and str(job.get("id")) in rows else job for job in jobs]
 
