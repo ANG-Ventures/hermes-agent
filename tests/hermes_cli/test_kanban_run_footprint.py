@@ -196,9 +196,9 @@ def test_a_sampler_still_running_at_release_counts_and_a_dead_one_does_not(host)
         sampler.stdin.close()
 
 
-def sampler_file(host, unit, until):
+def sampler_file(host, unit, until, run="run7"):
     """The sampler's file once ``until(lines)`` holds; it looks once a second."""
-    f = host.register / f"{BOOT}_{unit}.mem"
+    f = host.register.with_name(run) / f"{BOOT}_{unit}.mem"
     end = time.monotonic() + 20
     while time.monotonic() < end:
         lines = f.read_text().split("\n")[:-1] if f.exists() else []
@@ -223,6 +223,39 @@ def test_a_command_starts_one_sampler_that_keeps_the_non_reclaimable_peak(host):
     host.usage(unit, 9 * GIB, [], anon=0)                             # the last process ended
     lines = sampler_file(host, unit, lambda x: x[-1].startswith("e"))
     assert lines == ["s", str(GIB), str(3 * GIB), f"e {9 * GIB}"]
+
+
+def test_samplers_that_share_a_scope_do_not_keep_each_other_up(host):
+    """t_5de799a4, gpu-box 2026-12-25: 22 samplers of different runs in one login session, each taking the others
+    for work, none ever ending. Any other process still keeps them all, even a bash that looks almost like one."""
+    unit, runs = "session-11.scope", ("run7", "run8")
+    procs = host.tmp / "cg" / host.path(unit)[1:] / "cgroup.procs"
+
+    def hold(*pids):    # in one step: a sampler must never read a half-written list
+        tmp = procs.with_name("procs.new")
+        tmp.write_text("".join(f"{p}\n" for p in pids))
+        tmp.replace(procs)
+
+    host.enter(unit)
+    with subprocess.Popen(["bash", "-c", "read -rt 60 <> <(:)", "hermes-mem", "/a", "/b"]) as work:
+        host.usage(unit, GIB, [work.pid], anon=GIB)
+        try:
+            for run in runs:
+                host.sh(ssh_env._register_scope(run))
+                sampler_file(host, unit, lambda x: x == ["s", str(GIB)], run)
+            samplers = subprocess.run(["pgrep", "-f", f"hermes-mem .*{host.register.parent}"],
+                                      capture_output=True, text=True).stdout.split()
+            assert len(samplers) == 2
+            hold(work.pid, *samplers)
+            time.sleep(2.5)                                           # two looks
+            for run in runs:
+                assert sampler_file(host, unit, lambda x: True, run) == ["s", str(GIB)]
+            hold(*samplers)                                           # the work ended: only samplers are left
+            for run in runs:
+                assert sampler_file(host, unit, lambda x: x[-1].startswith("e"), run) == ["s", str(GIB), f"e {GIB}"]
+        finally:
+            hold()
+            work.kill()
 
 
 def test_a_spike_between_two_looks_is_read_from_the_growth_of_the_peak(host):
