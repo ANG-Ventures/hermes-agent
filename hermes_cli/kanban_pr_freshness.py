@@ -127,7 +127,7 @@ def _one_line(text: str) -> str:
     """The last non-empty line of a gh error, redacted and cut to 200 characters."""
     from agent.redact import redact_sensitive_text
     lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
-    return redact_sensitive_text(lines[-1], force=True)[:200] if lines else "no error text"
+    return redact_sensitive_text(lines[-1], force=True, redact_url_credentials=True)[:200] if lines else "no error text"
 
 
 def gh_api(*args: str, errors: Optional[list] = None) -> Optional[dict]:
@@ -465,7 +465,7 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
     views = []
     drafts = []
     unreadable = []
-    unread_why = ""
+    unread_why = []
     own_drafts: dict = {}
     intent_targets = []
     for ref in refs:
@@ -479,7 +479,7 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
             if not draft_ok and _unread_refuses(ref, key, armable_keys):
                 entry["lookup"] = "failed after retry (refused)"
                 unreadable.append(key)
-                unread_why = lookup_errors[-1] if lookup_errors else ""
+                unread_why += lookup_errors[-1:]
             else:
                 entry["lookup"] = "failed (fail-open)"
             continue
@@ -507,7 +507,7 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
     if unreadable:
         # t_5c6c67c5 (hermes-home#8231): an own PR in a worker-draft repo that GitHub would not return
         # twice may still be a draft; refuse before any mutation rather than pass it through.
-        raise DraftLookupError(task_id, unreadable, why=unread_why)
+        raise DraftLookupError(task_id, unreadable, why="; ".join(dict.fromkeys(unread_why)))
     if drafts and not draft_ok:
         # t_c1ee61ae: the worker's OWN draft (head branch names this card, repo listed in
         # config/worker-pr-draft.json) is flipped ready through ace_gate.py instead of refused.
