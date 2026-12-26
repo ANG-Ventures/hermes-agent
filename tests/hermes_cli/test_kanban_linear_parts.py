@@ -332,6 +332,19 @@ def test_a_persons_comment_on_a_part_is_on_the_card_once(tmp_path, monkeypatch, 
     assert view["recovery"]["unbound_comments"] == 2                          # the person's and the pointer
 
 
+def test_a_pending_card_does_not_hold_the_comments_on_its_part(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    """A part has no field of the card, so there is no local edit it could overwrite."""
+    fake = _board(tmp_path, monkeypatch, [7])
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.edit_task(conn, HOT, title="alpha card, edited here")
+    fake.person_comment(_parts(fake)[2]["id"], "00000000-0000-4000-8000-000000000001", "from a person")
+    for _ in range(2):
+        assert cli("linear-sync")["exit"] == 0
+        assert len(_sql("SELECT 1 FROM task_comments WHERE body = 'from a person'")) == 1
+    assert _parts(fake)[1]["title"] == "alpha card, edited here" and _sql("SELECT title FROM tasks") == [("alpha card, edited here",)]
+
+
 def test_people_filled_the_issue_below_our_cap(tmp_path, monkeypatch, all_assignees_spawnable, small):
     """Linear says full before our count does: that part is marked, and the refused comments go on in the next."""
     monkeypatch.setattr(lo, "SPLIT_MAX_COMMENTS", 10)
@@ -462,6 +475,23 @@ def test_a_removed_record_of_a_part_is_never_made_again_empty(tmp_path, monkeypa
     step = cli("linear-sync")
     assert step["exit"] == 3 and f"comment_part_missing:{HOT}/part-2" in step["stdout"], step
     assert not second["attachments"] and len(_ours(fake, second)) == 2
+
+
+@pytest.mark.parametrize("trash", [True, False])
+def test_a_part_in_the_trash_takes_no_comment(tmp_path, monkeypatch, all_assignees_spawnable, small, trash):
+    """Linear deletes what is in the trash. One it only archived, as it does by itself with closed issues, goes on."""
+    fake = _board(tmp_path, monkeypatch, [7])
+    assert cli("linear-sync")["exit"] == 0
+    second = _parts(fake)[2]
+    assert fake._IssueArchive({"id": second["id"], "trash": trash})[1] is None
+    _add(1)
+    step = cli("linear-sync")
+    assert (step["exit"] == 3 and f"comment_part_trashed:{HOT}/part-2" in step["stdout"]) if trash else step["exit"] == 0, step
+    assert len(_ours(fake, second)) == (2 if trash else 3)
+    if trash:   # a person restores it
+        fake._IssueUnarchive({"id": second["id"]})
+        assert cli("linear-sync")["exit"] == 0
+        _complete(fake, {1: 5, 2: 3})
 
 
 @pytest.mark.parametrize("last_first", [True, False])

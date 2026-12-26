@@ -23,7 +23,7 @@ PART_SCHEMA = "hermes-kanban-linear/1-part"
 AUTO_CLOSE = ("the Linear team closes a parent issue with its last sub-issue (autoCloseParentIssues); turn that off for "
               "the team, or its open cards would be closed")
 UNREADABLE = "the Linear team's autoCloseParentIssues could not be read"
-REFUSED, MISSING = "comment_part_refused", "comment_part_missing"
+REFUSED, MISSING, TRASHED = "comment_part_refused", "comment_part_missing", "comment_part_trashed"
 _TEAM = "query TeamSettings($id: String!) { team(id: $id) { id autoCloseParentIssues } }"
 _POINTER = ("query PartPointer($here: String!, $next: String!) { here: issue(id: $here) { id team { id } }"
             " next: issue(id: $next) { id url team { id } } }")
@@ -151,6 +151,8 @@ class PartWire:
         issue = self._read_retry(lambda: self._issue(iid))
         if (issue is None or self._part_record(issue, home) is None) and pt.is_made(self.conn, card, part):
             raise TransportRefused(f"{MISSING}:{home}")   # somebody removed it or its index: never an empty one instead
+        if issue is not None and issue.get("trashed"):   # a person put it there; one only archived is in use
+            raise TransportRefused(f"{TRASHED}:{home}")
         if issue is None:
             if self.part_refusal():
                 raise TransportRefused(REFUSED)
@@ -198,7 +200,7 @@ class PartWire:
                          if (user := (c.get("user") or {}).get("id")) not in (None, self.me))
         return li.RemoteIssue(issue_id=n["id"], workspace_id=self.workspace or "", team_id=self.team_id,
                               updated_at=n.get("updatedAt") or lt.EPOCH, actor="unknown", task_id=card,
-                              comments=comments) if comments and cap._state(self.conn, "card", card) else None
+                              comments=comments, comments_only=True) if comments and cap._state(self.conn, "card", card) else None
 
     def send_pointers(self: Any) -> None:
         """One comment in each part that has a next one, linking to it. It is no kanban comment: no index names it, and
