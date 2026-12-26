@@ -18,7 +18,8 @@ _FULL_ERROR, _RATE_ERROR = re.compile(r"maximum of \d+ comments"), re.compile(r"
 class WriteBatch:
     """Mixed into ``LinearTransport``. ``turned_away``: the indexes in the last batch of the comments and links that the
     refused title or body of their card stopped, with nothing of them queued (t_96dcb9ca). ``put_back_refused``: of the
-    comments of ours that Linear, naming them, did not let us put back over a person's edit (t_5ec46d74)."""
+    comments of ours that Linear refuses, for the input or for a permission, to put back over a person's edit
+    (t_5ec46d74)."""
 
     turned_away: set
     put_back_refused: set
@@ -73,7 +74,7 @@ class WriteBatch:
                     self._keep_stored(*queued[n], (data or {}).get(alias))
                 if alias in paths:
                     self._name_failed(revs, failed, owners, queued, n)
-                    if queued[n][0] == "CommentUpdate" and not _RATE_ERROR.search(err):
+                    if queued[n][0] == "CommentUpdate" and alias in self.refused:
                         self.put_back_refused.add(owners[n])
             if err:
                 # Don't send later chunks built on this one's possibly unapplied writes. Read back what landed.

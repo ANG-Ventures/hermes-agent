@@ -35,6 +35,7 @@ class Requests:
     reserve = 0.0   # the share of the quota this caller leaves (kanban_linear_quota)
     waits: bool   # sleep and ask again when one operation's own limit refuses it; a claim or an inline verb does not
     quota_paced: Optional[QuotaPaced] = None   # why the last request was not sent
+    refused: frozenset = frozenset()   # what the last request's reply refused for good (``linear_client.Reply.refused``)
 
     def _init_requests(self: Any, token_source: Any, team_id: str) -> None:
         self.quota = lq.Quota(token_source)
@@ -102,6 +103,7 @@ class Requests:
         """The one network request: ``(data, lower-cased error text, first path element of every error)``.
         :class:`QuotaPaced`, with nothing slept: Linear refuses requests as a whole now, or did so to this one."""
         from hermes_cli import kanban_linear_transport as lt
+        self.refused = frozenset()
         self._check_quota(0.0)
         if self.verify_creator:   # t_b4f6da79: the issue node's creator (``... creator { id } state {``) only
             doc = doc.replace(lt._ISSUE_CREATOR, lt._ISSUE_CREATOR_VERIFIED)
@@ -121,7 +123,10 @@ class Requests:
             self.quota.note(r.headers)
             if 300 <= r.status < 400:
                 raise LinearError(f"{op}: redirect refused")
-            if r.auth_failed:
+            self.refused = r.refused
+            # On a ``person_edits`` board a permission that one write lacks is that write's refusal, not the token's.
+            if r.auth_failed and not (self.person_edits and r.data is not None and r.paths and r.paths == r.refused
+                                      and lt.is_mutation(doc)):
                 drop = getattr(self.token_source, "invalidate", None)
                 if drop is not None:
                     drop(self.token)   # a cached token Linear refused is never used again, nor its viewer reply

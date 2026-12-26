@@ -25,7 +25,8 @@ from hermes_cli.kanban_linear_unarchive import ISSUE_ID_OPS
 MOVED = "newer_write"                     # the card changed on the board while a person's edit was being taken
 DURING_SEND = "person_edit_during_send"   # the next flush merges it
 REFUSED = "linear_comment_put_back_refused"   # the event of :func:`give_up`
-_UNSAID = "unsaid:"                       # + the id of a hold's comment that Linear has not confirmed
+_UNSAID = "unsaid:"                       # + the id of a hold's comment Linear has not confirmed (+ ":" + the digest of
+                                          # the text it refused)
 _SHOWN = 6000                             # characters of a board text shown in a hold's comment
 _ACK = {"title": ("title_hash", 0), "body": ("body_hash", 1), "status": ("status", 2), "priority": ("priority", 3)}
 
@@ -88,7 +89,8 @@ def _sides(conn: sqlite3.Connection, card: str, remote: dict, theirs: dict, ours
     conf = {f: rows.get(f, (None, None))[0] for f in lo.GUARDED}
     sent = {f: rows.get(f, (None, None))[1] for f in lo.GUARDED}
     base = {f: sent[f] if theirs[f] == sent[f] else conf[f] for f in lo.GUARDED}
-    agent = {f for f in lo.GUARDED if ours[f] != base[f]}
+    # Also one the board moved off its own last send: that send may have landed, so its older text is an edit again.
+    agent = {f for f in lo.GUARDED if ours[f] != base[f] or sent[f] not in (None, ours[f])}
     if remote.get("ack_issue"):   # a split receipt: what Linear answered to our write
         return set(remote["ack_changes"]) & set(lo.GUARDED), agent
     person = {f for f in lo.TEXT_FIELDS if theirs[f] != base[f]}
@@ -293,7 +295,8 @@ def announce(conn: sqlite3.Connection, transport: Any) -> None:
 
 def _say_holds(conn: sqlite3.Connection, transport: Any) -> None:
     """Each held card without its comment gets it: one for each hold, because a release deletes the hold's row. A
-    comment that did not go out is tried again by the next flush. Caller holds the board sync lock."""
+    comment that did not go out is tried again by the next flush, one that Linear refused only when its text changed.
+    None goes out below the caller's share of the quota. Caller holds the board sync lock."""
     from hermes_cli.kanban_linear_transport import LinearError, TransportRefused
     rows = conn.execute(
         "SELECT c.key, c.reason, c.comment_handle, s.remote_id FROM kanban_linear_out_conflict c JOIN "
@@ -301,7 +304,12 @@ def _say_holds(conn: sqlite3.Connection, transport: Any) -> None:
     for card, reason, handle, rid in rows:
         if not reason.startswith(("person_edit", "readback_mismatch")) or (handle and not handle.startswith(_UNSAID)):
             continue   # not a collision, or said
-        cid = handle.removeprefix(_UNSAID) if handle else str(uuid.uuid4())
+        cid, _, refused = handle.removeprefix(_UNSAID).partition(":") if handle else (str(uuid.uuid4()), "", "")
+        text = _hold_text(conn, transport, card, rid, reason)
+        if refused == _digest(text):
+            continue
+        if transport.quota_hold():
+            return
 
         def store(value: str, card: str = card) -> None:
             with kb.write_txn(conn):
@@ -310,10 +318,12 @@ def _say_holds(conn: sqlite3.Connection, transport: Any) -> None:
         if not handle:
             store(_UNSAID + cid)
         try:
-            if transport.say(rid, cid, _hold_text(conn, transport, card, rid, reason)):
+            if transport.say(rid, cid, text):
                 store(cid)
         except (LinearError, TransportRefused, lc.TeamPinViolation, lc.TokenRefused, lc.TokenPaced, OSError):
-            continue   # still unsaid: the next flush sends it under the same id
+            if "commentCreate" in transport.refused:
+                store(f"{_UNSAID}{cid}:{_digest(text)}")
+            # else still unsaid: the next flush sends it under the same id
 
 
 # --- comments ---------------------------------------------------------------------------------------------------------
@@ -413,6 +423,7 @@ class PersonEdits:
         self.person_edits = on
         self.editors: dict = {}      # a card's remote id -> the person who last changed its issue, from this run's poll
         self._comment_on: dict = {}  # comment id -> the issue a scoped read found it on
+        self._reread: Optional[dict] = None   # this batch's comments, read once more before the first is put back
 
     def _sim_CommentUpdate(self: Any, v: dict) -> tuple[dict, str]:
         node = self._call("Comment", {"id": v["id"]})[0].get("comment")
@@ -469,13 +480,22 @@ class PersonEdits:
 
     def _comment_edited(self: Any, node: dict, key: str, cid: str, card: str, body: str) -> bool:
         """``node``, our comment, held exactly ``body`` once (its index entry is written on that proof alone)."""
-        from hermes_cli.kanban_linear_transport import COMMENT_EXACT_V1, TransportRefused, _comment_digest
+        from hermes_cli.kanban_linear_transport import TransportRefused
         try:
             index = self._comment_binding(node["issue"], card).get("comments")
         except TransportRefused:
             return False
-        entry = index.get(key) if isinstance(index, dict) else None
+        return self._entry_holds(index.get(key) if isinstance(index, dict) else None, cid, body)
+
+    @staticmethod
+    def _entry_holds(entry: Any, cid: str, body: str) -> bool:
+        """The index ``entry`` is for comment ``cid`` with exactly ``body``, whatever author label it carries."""
+        from hermes_cli.kanban_linear_transport import COMMENT_EXACT_V1, _comment_digest
         return isinstance(entry, dict) and (entry.get("id"), entry.get(COMMENT_EXACT_V1)) == (cid, _comment_digest(body))
+
+    def _put_back_due(self: Any, entry: Any, cid: str, body: str) -> bool:
+        node = self._comment(cid) if self._entry_holds(entry, cid, body) else None
+        return node is not None and node.get("body") != body
 
     def recorded_body(self: Any, rev: lo.Revision) -> Optional[str]:
         """The description our record on the issue of card ``rev`` says we sent."""
@@ -484,19 +504,30 @@ class PersonEdits:
         return meta["card"]["body"] if meta else None
 
     def sent_as_it_is(self: Any, rev: lo.Revision) -> bool:
-        """Our comment ``rev`` was on its issue once with exactly the body the board has now."""
-        from hermes_cli.kanban_linear_transport import _project, linear_id
+        """Our comment ``rev`` was on its issue once with exactly the body the board has now. False: not known, also
+        when the issue has left the team."""
+        from hermes_cli.kanban_linear_transport import TransportRefused, _project, linear_id
         st = rev.payload["state"]
         body = _project("comment", st["body"], self.real_text, released=self._released("comment", rev.key))
-        issue = self._issue(self._card_iid(st["task_id"]))
+        try:
+            issue = self._issue(self._card_iid(st["task_id"]))
+        except TransportRefused:
+            return False
         return issue is not None and self._comment_edited({"issue": issue}, rev.key, linear_id(rev.remote_id), st["task_id"], body)
 
     def _put_comment_back(self: Any, rev: lo.Revision, cid: str, iid: str, body: str) -> None:
-        """Read once more, not from the batch's pre-read: what is overwritten is what goes into the event."""
-        from hermes_cli.kanban_linear_transport import DOCS, LinearError
-        data, err, _ = self._request("Comment", DOCS["Comment"], {"id": cid})
-        node = data.get("comment")
-        if err or node is None:
+        """Read once more, not from the batch's pre-read: what is overwritten is what goes into the event. One read for
+        all of the batch, so a batch costs the same however many comments it puts back."""
+        from hermes_cli.kanban_linear_transport import READ_BATCH, LinearError
+        if self._reread is None:
+            ids = sorted({cid, *((self._pre or {}).get("comment") or ())})
+            data, err, _ = self._request("ReadBatch", READ_BATCH, {"issues": [], "comments": ids, "ni": 1, "nc": len(ids)})
+            nodes = (data.get("comments") or {}).get("nodes")
+            if err or not isinstance(nodes, list):
+                raise LinearError("Comment: read failed")
+            self._reread = {n["id"]: n for n in nodes if isinstance(n, dict) and "id" in n}
+        node = self._reread.get(cid)
+        if node is None:
             raise LinearError("Comment: read failed")
         self._verify_comment({**node, "body": body}, cid, iid, body)   # ours, on this card's issue, in the team
         if node.get("body") == body:

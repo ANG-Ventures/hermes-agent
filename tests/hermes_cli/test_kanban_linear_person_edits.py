@@ -10,8 +10,9 @@ import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_linear_out as lo
 from hermes_cli import kanban_linear_person as person, kanban_linear_transport as lt
-from tests.hermes_cli.linear_fake import ME, PERSON
+from tests.hermes_cli.linear_fake import ME, OTHER_TEAM, PERSON, TOO_MANY, Clock
 from tests.hermes_cli.test_kanban_linear_b2 import _id, _linear_home
+from tests.hermes_cli.test_kanban_linear_comment_attribution import ATTR
 from tests.hermes_cli.test_kanban_linear_large_enrollment import LARGE_SOURCE
 from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE, _board as _native_board, _candidate, _native
 from tests.hermes_cli.test_kanban_linear_split_index import _board as _split_board, _cold
@@ -373,6 +374,58 @@ def test_a_form_we_cannot_tell_from_a_persons_edit_is_held_with_both_texts(tmp_p
     assert b.local[1] == "see https://x.test" and b.issue[1].startswith("see [https")
     assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0 and b.sync()["exit"] == 0
     assert b.local[1] == "see https://x.test" and b.state == lo.CONFIRMED
+
+
+def _lose_the_reply(b):
+    """The next write lands; its reply and its read-back are lost. Returns what brings both back."""
+    write, read = b.fake._write_batch, b.fake._ReadBatch
+
+    def lost(v):
+        raise OSError("synthetic outage")
+
+    def then_down(query, v):
+        write(query, v)
+        b.monkeypatch.setattr(b.fake, "_ReadBatch", lost)
+        raise TimeoutError("synthetic lost reply")
+    b.monkeypatch.setattr(b.fake, "_write_batch", then_down)
+
+    def back():
+        b.monkeypatch.setattr(b.fake, "_write_batch", write)
+        b.monkeypatch.setattr(b.fake, "_ReadBatch", read)
+    return back
+
+
+def test_an_agent_who_goes_back_after_an_unproven_send_is_not_overwritten_by_it(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    """``* two`` landed as ``- two`` with no reply, and the agent took its text back: ``- two`` is nobody's edit for sure."""
+    b = Board(tmp_path, monkeypatch, split=True)
+    _bullets(b)
+    back = _lose_the_reply(b)
+    b.edit("--body", "* two")
+    assert b.sync()["exit"] == 3 and b.issue[1] == "- two"
+    back()
+    b.edit("--body", "alpha note")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit body"] and len(b.said()) == 1
+    assert (b.local[1], b.issue[1]) == ("alpha note", "- two")
+    assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0 and b.sync()["exit"] == 0
+    assert b.local[1] == b.issue[1] == "alpha note" and b.state == lo.CONFIRMED
+
+
+def test_an_agents_revert_and_a_persons_edit_of_one_field_collide(tmp_path, monkeypatch, all_assignees_spawnable):
+    """The issue took the agent's body and its record failed. The agent goes back to the older body, the person writes a
+    third one."""
+    b = Board(tmp_path, monkeypatch, split=True)
+    fake, attach = b.fake, b.fake._AttachmentCreate
+    monkeypatch.setattr(fake, "_stored", lambda iid: {k: fake._node(fake.issues[iid])[k] for k in (
+        "id", "title", "description", "priority", "state", "team")})
+    monkeypatch.setattr(fake, "_AttachmentCreate", lambda v: ({"attachmentCreate": None}, "synthetic failure"))
+    b.edit("--body", LARGE_SOURCE)
+    assert b.sync()["exit"] == 3 and b.issue[1] == LARGE_SOURCE
+    monkeypatch.setattr(fake, "_AttachmentCreate", attach)
+    b.edit("--body", "alpha note")
+    fake.person_edit(b.iid, description="bravo step")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit body"]
+    assert (b.local[1], b.issue[1]) == ("alpha note", "bravo step")
 
 
 def test_a_first_send_linear_answered_needs_no_guess(tmp_path, monkeypatch, all_assignees_spawnable):
@@ -740,6 +793,85 @@ def test_a_text_only_linear_may_hold_is_not_in_the_comment(tmp_path, monkeypatch
     assert "Dana" not in said and "linear-release" in said
 
 
+def _error(message, code, field):
+    return {"message": message, "path": [field], "extensions": {"code": code}}
+
+
+@pytest.mark.parametrize("message,code", [("synthetic refusal", "FORBIDDEN"), (TOO_MANY, None)], ids=["permission", "full"])
+def test_a_hold_comment_linear_refuses_is_tried_again_only_with_another_text(b, message, code):
+    b.edit("--title", AGENT)
+    b.fake.person_edit(b.iid, title=HUMAN)
+    real = b.fake._CommentCreate
+    b.monkeypatch.setattr(b.fake, "_CommentCreate", lambda v: (
+        {"commentCreate": None}, _error(message, code, "commentCreate")))
+    assert b.sync()["exit"] == 3 and b.said() == [] and len(b.sent("CommentCreate")) == 1
+    n = len(b.fake.http)
+    for _ in range(2):
+        assert b.sync()["exit"] == 3 and len(b.sent("CommentCreate")) == 1
+    assert "Issue" not in b.fake.http[n:]
+    b.monkeypatch.setattr(b.fake, "_CommentCreate", real)
+    b.edit("--title", "alpha card three")
+    assert b.sync()["exit"] == 3 and len(b.sent("CommentCreate")) == 2
+    (said,) = b.said()
+    assert "alpha card three" in said
+
+
+def test_a_hold_comment_a_server_error_stopped_is_tried_again(b):
+    b.edit("--title", AGENT)
+    b.fake.person_edit(b.iid, title=HUMAN)
+    real = b.fake._CommentCreate
+
+    def broken(v):
+        b.monkeypatch.setattr(b.fake, "_CommentCreate", real)
+        return {"commentCreate": None}, _error("Internal server error", "INTERNAL_SERVER_ERROR", "commentCreate")
+    b.monkeypatch.setattr(b.fake, "_CommentCreate", broken)
+    assert b.sync()["exit"] == 3 and b.said() == []
+    assert b.sync()["exit"] == 3 and len(b.said()) == 1
+
+
+def test_a_refusal_says_nothing_of_the_next_cards_hold_comment(b):
+    """Linear refuses the first hold's comment and then does not answer: the second one is still to be said."""
+    other = _id(b.run("create", "alpha card two", "--assignee", "lane-a", "--not-a-duplicate", "test", "--json"))
+    assert b.sync()["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        iids = {card: _rid(conn, "card", card) for card in (b.card, other)}
+    for card, iid in iids.items():
+        assert b.run("edit", card, "--title", "alpha step")["exit"] == 0
+        b.fake.person_edit(iid, title=HUMAN)
+    create, issue = b.fake._CommentCreate, b.fake._Issue
+
+    def lost(v):
+        raise OSError("synthetic outage")
+
+    def refused(v):
+        b.monkeypatch.setattr(b.fake, "_Issue", lost)
+        return {"commentCreate": None}, _error("synthetic refusal", "FORBIDDEN", "commentCreate")
+    b.monkeypatch.setattr(b.fake, "_CommentCreate", refused)
+    assert b.sync()["exit"] == 3 and len(b.held) == 2 and b.said() == []
+    b.monkeypatch.setattr(b.fake, "_CommentCreate", create)
+    b.monkeypatch.setattr(b.fake, "_Issue", issue)
+    assert b.sync()["exit"] == 3 and len(b.said()) == 1
+
+
+def test_hold_comments_leave_the_reserve_of_the_quota(tmp_path, monkeypatch, all_assignees_spawnable):
+    clock = Clock.install(monkeypatch)
+    b = Board(tmp_path, monkeypatch)
+    cards = [b.card, *(_id(b.run("create", f"alpha card {n}", "--assignee", "lane-a", "--not-a-duplicate", "test", "--json"))
+                       for n in ("two", "three", "four", "five"))]
+    assert b.sync()["exit"] == 0
+    for card in cards:
+        with contextlib.closing(kb.connect()) as conn:
+            iid = _rid(conn, "card", card)
+        assert b.run("edit", card, "--title", "alpha step")["exit"] == 0
+        b.fake.person_edit(iid, title=HUMAN)
+    b.fake.drain(517)                                              # a tenth of the hour's 5,000 is not linear-sync's
+    step = b.sync()
+    assert step["exit"] == 3 and len(b.held) == 5 and 0 < len(b.said()) < 5, step
+    assert b.fake.left() >= 500
+    clock.sleep(60)
+    assert b.sync()["exit"] == 3 and len(b.said()) == 5
+
+
 # --- 4. comments ------------------------------------------------------------------------------------------------------
 
 CID = "0a0a0a0a-1111-4222-8333-444444444444"
@@ -783,13 +915,13 @@ def test_our_comment_edited_by_a_person_is_put_back(b):
     assert b.sync()["exit"] == 0 and len(b.sent("CommentUpdate")) == 1 and b.notes() == []
 
 
-@pytest.mark.parametrize("how", ["error", "success false"])
-def test_a_put_back_linear_refuses_does_not_hold_the_card(b, how):
+@pytest.mark.parametrize("code", ["FORBIDDEN", "INVALID_INPUT"])
+def test_a_put_back_linear_refuses_does_not_hold_the_card(b, code):
     """The person's text stays in Linear and in an event, the card stays claimable, and the same text is not tried again."""
     cid = _our_comment(b)
     b.fake.person_comment_edit(cid, "their plan")
     b.monkeypatch.setattr(b.fake, "_CommentUpdate", lambda v: (
-        ({"commentUpdate": None}, "synthetic refusal") if how == "error" else ({"commentUpdate": {"success": False}}, None)))
+        {"commentUpdate": None}, {"message": "synthetic refusal", "extensions": {"code": code}}))
     for _ in range(3):
         b.sync()
         assert b.state == lo.CONFIRMED and b.fake.comments[cid]["body"] == "their plan"
@@ -799,12 +931,80 @@ def test_a_put_back_linear_refuses_does_not_hold_the_card(b, how):
     assert step["exit"] == 0, step
 
 
-def test_a_put_back_a_rate_limit_stops_is_tried_again(b):
+@pytest.mark.parametrize("why", ["Rate limit exceeded", {
+    "message": "Internal server error", "extensions": {"code": "INTERNAL_SERVER_ERROR"}}], ids=["rate", "server"])
+def test_a_put_back_that_was_not_refused_is_tried_again(b, why):
     cid = _our_comment(b)
     b.fake.person_comment_edit(cid, "their plan")
-    b.fake.fail_alias["CommentUpdate"] = "Rate limit exceeded"
+    b.fake.fail_alias["CommentUpdate"] = why
     assert b.sync()["exit"] == 3 and b.fake.comments[cid]["body"] == "their plan" and b.events(person.REFUSED) == []
     assert b.sync()["exit"] == 0 and b.fake.comments[cid]["body"] == "alpha comment"
+
+
+def test_a_put_back_linear_answers_with_success_false_is_tried_again(b):
+    cid = _our_comment(b)
+    b.fake.person_comment_edit(cid, "their plan")
+    real = b.fake._CommentUpdate
+    b.monkeypatch.setattr(b.fake, "_CommentUpdate", lambda v: ({"commentUpdate": {"success": False}}, None))
+    assert b.sync()["exit"] == 3 and b.fake.comments[cid]["body"] == "their plan" and b.events(person.REFUSED) == []
+    b.monkeypatch.setattr(b.fake, "_CommentUpdate", real)
+    assert b.sync()["exit"] == 0 and b.fake.comments[cid]["body"] == "alpha comment"
+
+
+def test_a_put_back_works_after_author_labels_were_switched_on(b):
+    """The comment's index entry has no author label, and nobody ran ``--attribution-upgrade``."""
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text().replace(ATTR, ""))
+    assert b.run("comment", b.card, "alpha step")["exit"] == 0 and b.sync()["exit"] == 0
+    cid = next(c["id"] for c in b.fake.comments.values() if c["body"] == "alpha step")
+    cfg.write_text(cfg.read_text() + ATTR)
+    b.fake.person_comment_edit(cid, "their plan")
+    step = b.sync()
+    assert step["exit"] == 0 and b.fake.comments[cid]["body"] == "alpha step" and b.state == lo.CONFIRMED, step
+    assert [e["found"] for e, _ in b.events("linear_comment_put_back")] == ["their plan"]
+    assert b.run("claim", b.card)["exit"] == 0
+
+
+def test_a_put_back_on_an_issue_that_left_the_team_stops_no_other_card(b):
+    cid = _our_comment(b)
+    other = _id(b.run("create", "alpha card two", "--assignee", "lane-a", "--not-a-duplicate", "test", "--json"))
+    assert b.sync()["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        iid = _rid(conn, "card", other)
+    b.fake.person_comment_edit(cid, "their plan")
+    b.fake.fail_alias["CommentUpdate"] = "Rate limit exceeded"
+    assert b.sync()["exit"] == 3
+    b.fake.person_comment_delete(cid)
+    b.fake.person_edit(b.iid, team=OTHER_TEAM)
+    assert b.run("edit", other, "--title", "alpha card three")["exit"] == 0
+    step = b.sync()
+    assert step["exit"] == 3 and b.fake.issues[iid]["title"] == "alpha card three", step
+
+
+def test_many_put_backs_cost_as_many_requests_as_one(b):
+    texts = [f"alpha comment {n}" for n in ("two", "three", "four", "five", "six", "seven", "eight")]
+    for text in texts:
+        assert b.run("comment", b.card, text)["exit"] == 0
+    assert b.sync()["exit"] == 0
+    ids = [c["id"] for c in b.fake.comments.values() if c["body"] in texts]
+    spent = []
+    for some in (ids[:1], ids):
+        for cid in some:
+            b.fake.person_comment_edit(cid, "their plan")
+        n = len(b.fake.http)
+        assert b.sync()["exit"] == 0 and {b.fake.comments[c]["body"] for c in ids} == set(texts)
+        spent.append(b.fake.http[n:])
+    assert spent[0] == spent[1] and len(b.events("linear_comment_put_back")) == 8
+
+
+def test_put_backs_in_two_batches_are_each_read_again(b):
+    assert b.run("comment", b.card, "alpha step")["exit"] == 0
+    ids = [_our_comment(b), next(c["id"] for c in b.fake.comments.values() if c["body"] == "alpha step")]
+    b.monkeypatch.setattr(lt, "BATCH", 1)
+    b.monkeypatch.setattr(lt, "SPLIT_BATCH", 1)
+    for cid in ids:
+        b.fake.person_comment_edit(cid, "their plan")
+    assert b.sync()["exit"] == 0 and [b.fake.comments[c]["body"] for c in ids] == ["alpha comment", "alpha step"]
 
 
 def test_a_put_back_overwrites_and_keeps_the_text_of_that_moment(b):
@@ -943,6 +1143,14 @@ def test_without_the_key_nothing_changes(tmp_path, monkeypatch, all_assignees_sp
     assert b.held == ["person_edit title priority local=40 linear=1"] and b.said() == []
     assert b.local == (OLD, "alpha step", 40) and b.issue == (HUMAN, "alpha note", 1)
     assert [t for _, t in b.notes()] == ["use plan A"] and b.sent("CommentUpdate") == []
+
+
+def test_without_the_key_a_permission_error_is_still_an_auth_failure(tmp_path, monkeypatch, all_assignees_spawnable):
+    b = Board(tmp_path, monkeypatch, on=False)
+    b.fake.fail_alias["CommentCreate"] = {"message": "synthetic refusal", "extensions": {"code": "FORBIDDEN"}}
+    assert b.run("comment", b.card, "alpha comment")["exit"] == 0
+    step = b.sync()
+    assert step["exit"] == 3 and "send_uncertain: LinearError" in step["stdout"], step
 
 
 def test_the_key_must_be_a_boolean(tmp_path, monkeypatch, all_assignees_spawnable):
