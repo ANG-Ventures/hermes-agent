@@ -175,6 +175,14 @@ def linear_included_cards(conn: sqlite3.Connection) -> set[str]:
     return {r[0] for r in conn.execute("SELECT id FROM tasks" + out)}
 
 
+LINEAR_PANEL_TABLE = "kanban_linear_out_panel"   # t_3fe03113: created by the first live panel (kanban_linear_panel)
+
+
+def linear_panels_written(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                        (LINEAR_PANEL_TABLE,)).fetchone() is not None
+
+
 def linear_panel_cards(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     """The cards Linear is confirmed to hold: id, status, assignee, current run and remote id, by id."""
     return conn.execute("SELECT t.id, t.status, t.assignee, t.current_run_id, s.remote_id FROM tasks t"

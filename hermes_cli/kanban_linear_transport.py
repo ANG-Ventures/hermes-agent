@@ -333,8 +333,7 @@ class Unbound:
             real_text=bool(e.get("real_text")), intake="intake_creators" in e,
             large=large, attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
             verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact, split_index=split,
-            as_of=bool(e.get(settings.AS_OF_KEY)), waits=self.waits,
-            live_panel=bool(e.get(settings.LIVE_PANEL_KEY)))
+            as_of=bool(e.get(settings.AS_OF_KEY)), waits=self.waits, live_panel=li.goes_by_text(conn, e))
 
     def _large(self) -> bool:
         e = self.enrollment

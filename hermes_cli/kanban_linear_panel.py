@@ -10,9 +10,11 @@ next run.
   in :data:`TABLE`. A heartbeat is no fact: Linear itself counts up the time since a run started. The first run writes
   the open cards only; a card that closes after it had a panel gets one last one.
 * **A person's edit is never lost to one.** Linear records us as the issue's last editor when we write an attachment, so
-  on a board with panels the poll goes by the text, not by the last editor (``kanban_linear_in.text_moved``).
+  on a board with panels the poll goes by the text, not by the last editor (``kanban_linear_in.text_moved``). It keeps
+  doing so after the approval is taken back, for as long as :data:`TABLE` exists.
 * **One team.** Right before each request its issues are looked up in the approved team. Linear has no conditional
   write, so nothing comes between the two: a rate-limited write is not waited for, the next run asks again.
+* **Claims come first.** No batch starts while less of the hourly quota is left than ``linear-sync`` leaves for claims.
 * **Every text** passes the send path's secret check, whole, before it is cut; a refused one is shown as withheld.
 """
 from __future__ import annotations
@@ -32,7 +34,7 @@ from hermes_cli.kanban_open_pr import extract_pr_refs
 
 URL_ROOT = "https://kanban.invalid/hermes-live/"
 SCHEMA = "hermes-kanban-live/1"   # part of every hash: a new one writes every open panel again
-TABLE = "kanban_linear_out_panel"   # in lo.OUT_TABLES: unenrol archives it
+TABLE = cap.LINEAR_PANEL_TABLE   # in lo.OUT_TABLES: unenrol archives it
 _DDL = (f"CREATE TABLE IF NOT EXISTS {TABLE} (card TEXT PRIMARY KEY, hash TEXT NOT NULL,"
         " closed INTEGER NOT NULL CHECK (closed IN (0, 1)))")
 BATCH = 50   # panels per request
@@ -53,8 +55,8 @@ def sync(conn: sqlite3.Connection, tr: lt.LinearTransport, settings: dict, enrol
     nothing is written."""
     if not settings.get(LIVE_PANEL_KEY) or enrolled is None or not poll.pages:
         return
-    sent, failed, wait = 0, [], tr.sleep
-    tr.sleep = _no_wait
+    sent, failed, waits = 0, [], tr.waits
+    tr.waits = False   # by the time a rate-limited request went again the issue may have moved
     try:
         todo = _changed(conn, tr.namespace)
         if dry_run:
@@ -64,22 +66,21 @@ def sync(conn: sqlite3.Connection, tr: lt.LinearTransport, settings: dict, enrol
             print(f"dry run: would send panels={len(todo)}")
             return
         for at in range(0, len(todo), BATCH):
+            hold = tr.quota_hold()
+            if hold:
+                print(f"panels: {len(todo) - at} wait for a later run: {hold}")
+                break
             for landed in _send(conn, tr, enrolled.enrollment_id, todo[at:at + BATCH], failed):
                 _keep(conn, landed)
                 sent += len(landed)
     except Exception as exc:  # health: allow BLE001 -- display only: no failure here may change the sync's result
         failed.append(f"{type(exc).__name__}: {exc}")
     finally:
-        tr.sleep = wait
+        tr.waits = waits
     if failed:
         print(f"panels: failed, the next run tries again: {'; '.join(failed)}")
     if sent:
         print(f"panels: sent={sent}")
-
-
-def _no_wait(_seconds: float) -> None:
-    """In place of the wait before the transport sends a rate-limited request again: by then the issue may have moved."""
-    raise lt.LinearError("rate limited")
 
 
 def _changed(conn: sqlite3.Connection, namespace: str) -> list[dict]:
@@ -205,7 +206,8 @@ def _write(tr: lt.LinearTransport, queued: list, order: list, *,
            retry: bool = True) -> Iterator[tuple[list, list, list, str]]:
     """Per request ``(written, gone, refused, why)``, as indexes in ``queued``. Right before each one its issues are
     looked up in the approved team: those not there are ``gone``. Linear undoes a request with a refused write in it and
-    names that write: the others go once more without it. An error that names none, or a second one, raises."""
+    names that write: the others go once more without it. If that is refused too, they wait for the next run and the
+    caller goes on with its next batch. An error that names no write raises."""
     doc, variables, alias_of = tr._batch_document(queued, order)
     if len(order) > 1 and lt._request_size("WriteBatch", doc, variables) > lt.LARGE_REQUEST_BYTES:
         mid = len(order) // 2
@@ -227,11 +229,12 @@ def _write(tr: lt.LinearTransport, queued: list, order: list, *,
         yield landed, [], [n for n in order if n not in landed], "no success in the reply"
         return
     refused = [n for alias, n in alias_of.items() if alias in paths]
-    if not refused or not retry:
+    if not refused:
         raise lt.LinearError(f"WriteBatch: {_cut(err, LINE_MAX)}")
-    yield [], [], refused, _cut(err, LINE_MAX)
     rest = [n for n in order if n not in refused]
-    if rest:
+    held_up = f" ({len(rest)} more of its request not sent)" if rest and not retry else ""
+    yield [], [], refused, _cut(err, LINE_MAX) + held_up
+    if rest and retry:
         yield from _write(tr, queued, rest, retry=False)
 
 

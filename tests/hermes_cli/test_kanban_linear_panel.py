@@ -368,6 +368,36 @@ def test_one_refused_panel_does_not_hold_the_next_batch(tmp_path, monkeypatch):
     assert [bool(_panel(fake, c)) for c in sorted(cards)] == [False, True, True]
 
 
+def test_two_panels_linear_never_takes_do_not_hold_the_next_batch(tmp_path, monkeypatch):
+    fake, cards = _board(tmp_path, monkeypatch, cards=5, panel="")
+    _sync()
+    _config("", PANEL)
+    monkeypatch.setattr(lp, "BATCH", 4)
+    fake.atomic = fake.abort_after_error = True   # Linear names the first refused write only
+    a, b, *_others, last = sorted(cards)
+    create = fake._AttachmentCreate
+    monkeypatch.setattr(fake, "_AttachmentCreate", lambda v: (
+        ({"attachmentCreate": None}, "synthetic refusal") if v["input"]["url"].endswith((a, b)) else create(v)))
+    out = _sync()
+    assert f"{a}: synthetic refusal; {b}: synthetic refusal (2 more of its request not sent)" in out
+    assert "panels: sent=1" in out and _panel(fake, last)
+
+
+def test_no_panel_spends_the_quota_kept_for_claims(tmp_path, monkeypatch):
+    fake, (card, other) = _board(tmp_path, monkeypatch, cards=2)
+    _sync()
+    _claim(card)
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.edit_task(conn, other, title="edited on the board")
+    fake.drain(fake.hourly * 0.04)
+    http = len(fake.http)
+    out = _sync()
+    assert "quota: 2 card(s) wait for a later run" in out and "panels: 1 wait for a later run: linear_quota_paced" in out
+    assert not {"PanelIssues", "WriteBatch"} & set(fake.http[http:])
+    fake.drain(fake.hourly)
+    assert "panels: sent=1" in _sync() and _panel(fake, card)["title"] == f"{WORKER} on {HOST}"
+
+
 def test_an_issue_that_left_the_team_is_never_written(tmp_path, monkeypatch):
     fake, (moved, stays) = _board(tmp_path, monkeypatch, cards=2, panel="")
     _sync()
@@ -381,8 +411,8 @@ def test_an_issue_that_left_the_team_is_never_written(tmp_path, monkeypatch):
 
 
 def _at_the_first_panel_write(monkeypatch, fake, act, *, limited=False):
-    """``act()`` once the panel's team read is answered and before its write lands. ``limited``: Linear answers that
-    write 429 first, so ``act`` falls into the time a resend would wait."""
+    """``act()`` once the panel's team read is answered and before its write lands. ``limited``: Linear refuses that
+    write for the operation's own limit, so ``act`` falls into the time a resend would wait."""
     write = fake._write_batch
 
     def between(query, v):
@@ -390,7 +420,7 @@ def _at_the_first_panel_write(monkeypatch, fake, act, *, limited=False):
             return write(query, v)
         monkeypatch.setattr(fake, "_write_batch", write)
         act()
-        return (429, {"retry-after": "0"}, b"{}") if limited else write(query, v)
+        return (429, {"retry-after": "0", "x-ratelimit-endpoint-name": "WriteBatch"}, b"{}") if limited else write(query, v)
 
     monkeypatch.setattr(fake, "_write_batch", between)
 
@@ -413,6 +443,20 @@ def test_a_persons_edit_just_before_a_panel_write_is_imported(tmp_path, monkeypa
         assert conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'edited' AND actor_profile = ?",
                             (card, f"linear:{PERSON}")).fetchone()
     assert _panel(fake, card)["title"] == f"{WORKER} on {HOST}"
+
+
+def test_an_edit_hidden_by_the_last_panel_is_imported_after_the_key_is_removed(tmp_path, monkeypatch):
+    fake, (card,) = _board(tmp_path, monkeypatch)
+    _sync()
+    _claim(card)
+    iid = _issue(fake, card)["id"]
+    _at_the_first_panel_write(monkeypatch, fake, lambda: fake.person_edit(iid, title="card renamed in Linear"))
+    assert "panels: sent=1" in _sync() and fake.issues[iid]["history"][-1][1] != PERSON
+    _config(PANEL)
+    http = len(fake.http)
+    assert "panel" not in _sync() and "PanelIssues" not in fake.http[http:]
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.get_task(conn, card).title == "card renamed in Linear"
 
 
 def test_an_edit_made_between_two_pages_of_the_poll_is_imported(tmp_path, monkeypatch):

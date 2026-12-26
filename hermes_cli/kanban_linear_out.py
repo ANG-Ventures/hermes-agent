@@ -142,8 +142,7 @@ OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_l
               "kanban_linear_out_text", "kanban_linear_out_meta", "kanban_linear_out_excluded",
               "kanban_linear_out_stored", "kanban_linear_out_agent_release", "kanban_linear_out_secret",
               "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind", "kanban_linear_out_format",
-              "kanban_linear_out_move",
-              "kanban_linear_out_panel",   # t_3fe03113: created by the first live panel (kanban_linear_panel)
+              "kanban_linear_out_move", cap.LINEAR_PANEL_TABLE,
               sr.TABLE, sr.KNOWN_TABLE)   # these two are created by the first release / known value
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 REFUSE_FORMAT = "comment_index_format_mismatch"   # t_eb9d3edf

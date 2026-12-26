@@ -45,6 +45,7 @@ from hermes_cli.kanban_linear_rebuild import board_sync_lock   # the one per-boa
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_intake as intake
+from hermes_cli.kanban_backend_setting import LIVE_PANEL_KEY
 
 _DDL = (
     "CREATE TABLE IF NOT EXISTS linear_in_state (singleton INTEGER PRIMARY KEY CHECK (singleton = 1),"
@@ -147,8 +148,14 @@ class PollReport:
     comments: list = field(default_factory=list)         # (task_id, comment_id, local comment id)
 
 
+def goes_by_text(conn, enrollment: dict) -> bool:
+    """t_3fe03113: whether a poll asks :func:`text_moved` on this board: it has live panels, or had them. A panel sent
+    before the key was removed may hide a person's edit that no poll has read yet."""
+    return bool(enrollment.get(LIVE_PANEL_KEY)) or (conn is not None and cap.linear_panels_written(conn))
+
+
 def text_moved(conn, card: str, title: Optional[str], body: Optional[str], local_body: Optional[str]) -> bool:
-    """t_3fe03113, asked on a board with live panels, where this app is often an issue's last editor: ``title`` and
+    """t_3fe03113, asked only where :func:`goes_by_text`, since this app is often the last editor there: ``title`` and
     ``body``, as a poll would import them, are not the texts last confirmed on both sides, so a person changed them. Exact,
     like the send path's collision check (``kanban_linear_out._person_edits``). None: not asked."""
     from hermes_cli import kanban_linear_out as lo
