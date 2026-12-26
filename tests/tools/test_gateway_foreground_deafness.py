@@ -114,6 +114,88 @@ def _run_terminal(**kwargs):
     return result, mock_env
 
 
+# Studio kanban sample, 2026-12-26 (IDs shortened, jq projections omitted),
+# plus boundary cases for the other clients and quoted data.
+_CI_SLEEP = 'sleep 240; gh api "repos/ANG-Ventures/hermes-home/actions/runs/123/jobs?per_page=100"'
+
+
+@pytest.fixture
+def worker(monkeypatch, cli_turn, tmp_path):
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_12345678")
+    monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)
+    monkeypatch.delenv("HERMES_REAL_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".hermes").mkdir()
+    return tmp_path / ".hermes" / "worker-ci-wait.off"
+
+
+@pytest.mark.parametrize("command", [
+    _CI_SLEEP,
+    "sleep 235; gh api 'repos/ANG-Ventures/ha-command-router/commits/abc/check-runs?per_page=100'",
+    'sleep 238; for r in 123 456; do gh api "repos/ANG-Ventures/hermes-home/actions/runs/$r"; done',
+    'for i in 1 2 3; do sleep 130; S=$(gh api "repos/O/R/commits/abc/check-runs"); done',
+    INCIDENT_LOOP,
+    "gh run list && sleep 60",
+    'sleep 60; gh api "repos/$repo/actions/runs/123"',
+    "sleep 1m; gh pr checks 14",
+    "while true; do ./pr-checks-wait 14; sleep 5; done",
+])
+def test_worker_ci_wait(worker, command):
+    result, env = _run_terminal(command=command)
+    assert "push, post the run id in your handback, hand back; the pipeline or the operator lands it" in (result["error"] or "")
+    env.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("command", [
+    "sleep 239", "sleep 238; date", "sleep 200; uptime", "sleep 240; date -u",
+    "sleep 240; echo", "sleep 239; python3 t96_ci.py",
+    "gh api 'repos/ANG-Ventures/hermes-home/commits/abc/check-runs?per_page=100'",
+    "gh api repos/ANG-Ventures/hermes-home/pulls/123",
+    "sleep 60; gh run cancel 123", "sleep 60; gh api -X POST repos/O/R/actions/runs/1/cancel",
+    "sleep 59; gh run view 14", "echo 'sleep 120'; gh run list",
+    "sleep 60; echo 'gh pr view 978'", "sleep 60; gh pr create --body 'check-runs'",
+    "sleep 60; gh api repos/O/R/issues/1 --jq '.message | contains(\"/check-runs\")'",
+])
+def test_worker_other_commands(worker, command):
+    _, env = _run_terminal(command=command)
+    env.execute.assert_called_once()
+
+
+def test_worker_ci_wait_uses_real_home(worker, monkeypatch, tmp_path):
+    profile = tmp_path / ".hermes-worker/runs/t_123/profiles/daedalus"
+    (profile / "home").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    monkeypatch.setenv("HOME", str(profile / "home"))
+    monkeypatch.setenv("HERMES_REAL_HOME", str(tmp_path))
+    worker.touch()
+    _, env = _run_terminal(command=_CI_SLEEP)
+    env.execute.assert_called_once()
+
+
+@pytest.mark.parametrize("root", [".hermes", ".hermes-worker/runs/t_123"])
+def test_worker_ci_wait_switch_is_live(worker, monkeypatch, tmp_path, root):
+    profile = tmp_path / root / "profiles" / "daedalus"
+    profile.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    worker.touch()
+    _, env = _run_terminal(command=_CI_SLEEP)
+    env.execute.assert_called_once()
+    worker.unlink()
+    result, _ = _run_terminal(command=_CI_SLEEP)
+    assert "pipeline or the operator lands" in result["error"]
+    monkeypatch.setenv("HERMES_KANBAN_OWNER_PID", "99999999")
+    _, env = _run_terminal(command=_CI_SLEEP)
+    env.execute.assert_called_once()
+
+
+@pytest.mark.parametrize("turn", ["cli_turn", "discord_turn"])
+def test_ci_sleep_outside_worker(turn, request, monkeypatch):
+    request.getfixturevalue(turn)
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    _, env = _run_terminal(command=_CI_SLEEP)
+    env.execute.assert_called_once()
+
+
 # ---------------------------------------------------------------------------
 # (1) gateway foreground cap
 # ---------------------------------------------------------------------------
