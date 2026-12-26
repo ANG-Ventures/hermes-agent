@@ -146,12 +146,8 @@ def describe_blocked_loop_thread(thread_ident: Optional[int]) -> tuple[str, str]
         return "unknown", "(loop thread stack capture failed)"
 
 
-def _log_blocked_loop_site(thread_ident: Optional[int], blocked_s: float) -> None:
-    """Emit the structured ``PHASE=event_loop_blocked ... site=`` line + stack.
-
-    ``site=`` is last on the line so ``unclean_restart_notice._BLOCKED_SITE_RE``
-    picks it up on the next boot. Never raises.
-    """
+def _log_blocked_loop_site(thread_ident: Optional[int], blocked_s: float) -> Optional[str]:
+    """Log the blocked loop and return its site for the terminal stamp."""
     try:
         site, stack = describe_blocked_loop_thread(thread_ident)
         logger.error(
@@ -163,8 +159,9 @@ def _log_blocked_loop_site(thread_ident: Optional[int], blocked_s: float) -> Non
             "PHASE=event_loop_blocked source=liveness_watchdog loop-thread stack:\n%s",
             stack,
         )
+        return site
     except Exception:
-        pass
+        return None
 
 
 # Bound on draining the async log queue after the pre-exit hook, before os._exit.
@@ -509,7 +506,7 @@ def _run_liveness_forensics(stop_event: threading.Event, *, strikes: int, exit_c
                     "Gateway event loop missed %d consecutive liveness probes; host %s; dumping all thread "
                     "stacks and exiting with code %d so the service supervisor can restart it.",
                     strikes, _host_load_suffix(), exit_code)
-        _log_blocked_loop_site(loop_thread_id, strikes * (probe_interval + probe_timeout))
+        site = _log_blocked_loop_site(loop_thread_id, strikes * (probe_interval + probe_timeout))
         memory = _sample_fire_memory()  # bounded, never raises; {} when sampling failed or stalled
         # File + stderr: a console-less launcher (Windows .vbs login item) discards stderr, so a
         # liveness death used to leave no stack anywhere (#120356, #91097).
@@ -532,7 +529,7 @@ def _run_liveness_forensics(stop_event: threading.Event, *, strikes: int, exit_c
             committed = True  # from here the kill happens
         # Stamp before the drain: the stamp is what the next boot reads, the drain only flushes logs.
         _mark_exited_quietly(exit_code, "loop_liveness_watchdog",
-                             host_memory_pressure=memory.get("host_memory_pressure"))
+                             host_memory_pressure=memory.get("host_memory_pressure"), blocked_site=site)
         _drain_log_queue_quietly(drain_s)
 
     drain_s = _LOG_DRAIN_S if pre_exit is None else _PRE_EXIT_LOG_DRAIN_S
@@ -618,7 +615,8 @@ def _hard_exit(exit_code: int) -> None:
     os._exit(exit_code)
 
 
-def _mark_exited_quietly(exit_code: int, reason: str, *, host_memory_pressure: Optional[str] = None) -> None:
+def _mark_exited_quietly(exit_code: int, reason: str, *, host_memory_pressure: Optional[str] = None,
+                         blocked_site: Optional[str] = None) -> None:
     """Best-effort terminal stamp on BOTH lifecycle records before ``os._exit`` skips teardown:
     the lifecycle ledger (so the next boot names the watchdog, not SIGKILL/OOM) and
     ``gateway_state.json`` (so ``hermes gateway status`` and every other reader of that file stop
@@ -626,7 +624,7 @@ def _mark_exited_quietly(exit_code: int, reason: str, *, host_memory_pressure: O
     LAST: it is the record housekeeping refreshes, so nothing may overwrite it after we stamp it."""
     with contextlib.suppress(Exception):
         from gateway.lifecycle_ledger import mark_exited
-        mark_exited(exit_code, reason=reason, host_memory_pressure=host_memory_pressure)
+        mark_exited(exit_code, reason=reason, host_memory_pressure=host_memory_pressure, blocked_site=blocked_site)
     with contextlib.suppress(Exception):  # os._exit skips atexit: stamp the exit-metrics marker now
         from hermes_cli.observability.shared_metrics_process import stamp_exit
         stamp_exit("watchdog")

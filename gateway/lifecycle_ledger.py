@@ -798,6 +798,9 @@ def _carry_prior_exit_forward(claim: dict[str, Any], home: Optional[Path]) -> No
         if not previous or previous.get("phase") != "exited":
             return
         claim["prior_phase"] = "exited"
+        for key in ("started_at", "restart_id", "blocked_site"):
+            if key in previous:
+                claim["prior_" + key] = previous[key]
         if previous.get("pid") is not None:
             claim["prior_pid"] = previous.get("pid")
         if previous.get("exit_code") is not None:
@@ -1103,7 +1106,7 @@ def resume_interrupted_search_index_rebuild(home: Optional[Path] = None, *,
 
 
 def mark_exited(exit_code: Optional[int] = None, reason: str = "graceful_shutdown", home: Optional[Path] = None,
-                *, host_memory_pressure: Optional[str] = None) -> None:
+                *, host_memory_pressure: Optional[str] = None, blocked_site: Optional[str] = None) -> None:
     """Mark the current life as cleanly exited.  Idempotent, never raises.  ``host_memory_pressure``
     (the liveness watchdog's fire-time ``classify_pressure`` verdict) is stamped only when given.
 
@@ -1121,7 +1124,18 @@ def mark_exited(exit_code: Optional[int] = None, reason: str = "graceful_shutdow
             exited["host_memory_pressure"] = host_memory_pressure
         # Carry the incarnation identity: the Windows start attestation matches a clean exit by
         # PID *and* start time so a reused PID's exit cannot vouch for a different life (#110020).
-        for key in ("start_time", "create_time"):
+        if blocked_site and blocked_site != "unknown":
+            exited["blocked_site"] = blocked_site
+        if sentinel and sentinel.get("phase") == "running":
+            try:
+                from gateway.fork_ext.unclean_restart_notice import shutdown_restart_id
+
+                restart_id = shutdown_restart_id(sentinel, home)
+                if restart_id:
+                    exited["restart_id"] = restart_id
+            except Exception:
+                logger.debug("Restart identity lookup failed", exc_info=True)
+        for key in ("start_time", "create_time", "started_at", "restart_id", "blocked_site"):
             if sentinel is not None and sentinel.get(key) is not None:
                 exited[key] = sentinel[key]
         _write_sentinel(exited, home)
