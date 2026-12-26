@@ -5977,7 +5977,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     import sqlite3
     from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
-    from hermes_cli import kanban_linear_say as say, kanban_mirror_sender as kms, linear_client as lc
+    from hermes_cli import kanban_linear_drift as drift, kanban_linear_say as say, kanban_mirror_sender as kms
+    from hermes_cli import linear_client as lc
 
     def _fail(msg: str, rc: int = 1):
         return _err(msg, rc), None
@@ -6041,8 +6042,10 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                               moratorium_creator=((enr[kbs.MORATORIUM_INTAKE_KEY] or "")
                                                   if kbs.MORATORIUM_INTAKE_KEY in enr else None))
     held, polled = 0, int(time.time())   # before the first read: a later change in Linear may be missed by this poll
+    found, tr.drift = drift.Found(), drift.window(conn)
     try:
         rep = li.poll(conn, inbound, tr)
+        found = drift.check(conn, tr)
         lo.reconcile_status_requests(conn, tr)
         print(f"poll: pages={rep.pages} applied={len(rep.applied)} intake={len(rep.intake)} "
               f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
@@ -6050,18 +6053,9 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         held, polled = held + 1, None
         print(f"poll: failed: {type(exc).__name__}: {exc}")
         rep = li.PollReport()
-    for iid, outcome, task_id, _reason in rep.intake:   # t_4cc00b6b: native intake, one line per new card
-        if outcome == kli.CREATED:
-            status = kb.get_task(conn, task_id).status if kb.get_task(conn, task_id) else "missing"
-            print(f"intake: created {task_id} ({status}) from issue {iid}")
-    for iid, task_id, why in rep.intake_staged:
-        print(f"intake: staged {task_id}: {why}")
-    for iid, task_id, why in rep.intake_promotion_held:   # bound evidence changed or missing: stays staged
-        held += 1
-        print(f"intake: promotion held {task_id} (issue {iid}): {why}")
-    for iid, reason, candidate in rep.intake_held:   # a collision or tombstone: never mapped onto another card
-        held += 1
-        print(f"intake: held issue {iid}{f' (id {candidate})' if candidate else ''}: {reason}")
+    lines, waiting = say.intake_report(conn, rep)
+    held += waiting
+    sys.stdout.write(lines + drift.report(found, tr.team_settings))
     if tr.native_skipped:  # issues without a kanban record that this board does not take in
         print(f"native: skipped {len(tr.native_skipped)} issue(s) without a kanban record")
     with kb.write_txn(conn):   # P2: reopened or newly linked cards are in before the cards to send are listed
@@ -6074,7 +6068,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     for card in refused:
         held += 1
         print(f"{lo.PENDING} {card}: card {card}: {lo.CARD_ID}")
-    for card in sorted(cards.difference(refused)):
+    for card in sorted(cards.difference(refused, (c for c in found.lines if lo.drift_stop(conn, c)))):
         hold = lo.conflict_hold(conn, card)
         if hold:   # the local decision: nothing is sent for a held card
             held += 1
@@ -6083,6 +6077,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         if lo.sendable(conn, card):
             todo.append(card)
     outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
+    drift.settle(conn, tr)
     lines, failed, unsent = say.flush_report(outs, todo)
     held += failed
     sys.stdout.write(lines + lo.past_cap_text(conn))
@@ -6100,7 +6095,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                   f"{say.withheld_texts_note(witness.get(checkpoint.TEXTS))}; projected records only")
         except (checkpoint.CheckpointError, OSError) as exc:
             print(f"checkpoint: unavailable: {exc}")
-    return (3 if held else 0), tr
+    return (3 if held or found.lines or found.unread else 0), tr
 
 
 def _linear_dry_run(conn, board: str, settings: dict, args: argparse.Namespace, *, post=None,

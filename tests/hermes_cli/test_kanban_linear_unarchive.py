@@ -132,7 +132,7 @@ def test_an_issue_in_the_trash_stays_there_and_holds_its_card_by_name(tmp_path, 
     _note(card, "a note")
     n = len(fake.requests)
     step = _sync()
-    assert step["exit"] == 3 and f"pending {card}: card {card}: issue_trashed" in step["stdout"].splitlines(), step
+    assert step["exit"] == 3 and f"conflict {card}: linear_issue_trashed" in step["stdout"].splitlines(), step
     assert cli("claim", card)["exit"] == 1
     assert _writes(fake, n) == [] and issue["trashed"] is True and issue["state"] == "state-done"
     fake._IssueUnarchive({"id": issue["id"]})   # a person takes it out of the trash
@@ -162,7 +162,9 @@ def test_an_issue_that_is_not_provably_ours_is_untouched(tmp_path, monkeypatch, 
         issue["creator"] = PERSON
     _status(card, "ready")
     n = len(fake.requests)
-    assert _sync()["exit"] == 3 and cli("claim", card)["exit"] == 1
+    if change != "team":   # the sync moves an issue of ours back to its team: test_kanban_linear_drift
+        assert _sync()["exit"] == 3
+    assert cli("claim", card)["exit"] == 1
     assert _writes(fake, n) == [] and issue["archivedAt"]
 
 
@@ -206,7 +208,7 @@ def test_an_archived_child_holds_only_the_link_of_an_open_parent(tmp_path, monke
         kb.link_tasks(conn, parent, child)
     _note(parent, "a note")
     out = _sync()["stdout"]
-    assert f"pending {child}: card {child}: issue_trashed" in out and f"pending {parent}: " in out   # the link waits
+    assert f"conflict {child}: linear_issue_trashed" in out and f"pending {parent}: " in out   # the link waits
     assert [c["body"] for c in fake.comments.values()] == ["a note"]
 
 

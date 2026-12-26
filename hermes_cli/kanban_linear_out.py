@@ -135,6 +135,7 @@ OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_l
               "kanban_linear_out_text", "kanban_linear_out_meta", "kanban_linear_out_excluded",
               "kanban_linear_out_stored", "kanban_linear_out_agent_release", "kanban_linear_out_secret",
               "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind", "kanban_linear_out_format",
+              "kanban_linear_out_drift", "kanban_linear_out_drift_at",   # by the first finding (kanban_linear_drift)
               sr.TABLE, sr.KNOWN_TABLE)   # these two are created by the first release / known value
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 REFUSE_FORMAT = "comment_index_format_mismatch"   # t_eb9d3edf
@@ -530,9 +531,17 @@ def _conflicted(conn: sqlite3.Connection, card: str) -> bool:
                         (card,)).fetchone() is not None
 
 
+def drift_stop(conn: sqlite3.Connection, card: str) -> Optional[str]:
+    """The code of what somebody did to ``card``'s issue in Linear, when nothing can be sent there (kanban_linear_drift)."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_drift'").fetchone():
+        return None
+    row = conn.execute("SELECT code FROM kanban_linear_out_drift WHERE card = ? AND stops", (card,)).fetchone()
+    return str(row[0]) if row else None
+
+
 def card_state(conn: sqlite3.Connection, card: str) -> str:
     """CONFLICT, PENDING or CONFIRMED for ``card`` on an enrolled board. Read only."""
-    if _conflicted(conn, card):
+    if _conflicted(conn, card) or drift_stop(conn, card):
         return CONFLICT
     return PENDING if unconfirmed(conn, card) else CONFIRMED
 
@@ -787,7 +796,7 @@ def status_request(conn, card, local, live):
 
 def reconcile_status_requests(conn, transport):
     """The cursor cannot signal local convergence. Recheck just the held cards under the sync lock."""
-    from hermes_cli.kanban_linear_transport import linear_id
+    from hermes_cli.kanban_linear_transport import TransportRefused, linear_id
     with board_sync_lock(conn):
         rows = conn.execute(
             "SELECT c.key, s.remote_id FROM kanban_linear_out_conflict c "
@@ -795,7 +804,10 @@ def reconcile_status_requests(conn, transport):
             "WHERE c.kind='card' AND instr(c.reason, 'status_request ') = 1"
         ).fetchall()
         for card, rid in rows:
-            live = transport.workflow_state(card, linear_id(rid))
+            try:
+                live = transport.workflow_state(card, linear_id(rid))
+            except TransportRefused:   # in another team by now: its state there says nothing about this board
+                continue
             if not live:
                 continue
             with _txn(conn):
@@ -1555,10 +1567,12 @@ def _gating_parents(conn: sqlite3.Connection, task_id: str) -> list[str]:
 
 
 def conflict_hold(conn: sqlite3.Connection, card: str) -> Optional[str]:
-    """:data:`REFUSE_CONFLICT` when ``card`` holds a recorded conflict, :data:`REFUSE_PARENT_CONFLICT` when a gating
-    parent does, else None. Local only."""
+    """:data:`REFUSE_CONFLICT` when ``card`` holds a recorded conflict, else its :func:`drift_stop`, else
+    :data:`REFUSE_PARENT_CONFLICT` when a gating parent holds a conflict, else None. Local only."""
     if _conflicted(conn, card):
         return REFUSE_CONFLICT
+    if stop := drift_stop(conn, card):
+        return stop
     return REFUSE_PARENT_CONFLICT if any(_conflicted(conn, p) for p in _gating_parents(conn, card)) else None
 
 

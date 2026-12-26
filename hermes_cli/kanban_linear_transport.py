@@ -63,6 +63,7 @@ from hermes_cli import kanban_linear_secret_release as sr
 from hermes_cli import kanban_linear_split_index as si
 from hermes_cli import kanban_mirror_egress as eg
 from hermes_cli import linear_client as lc
+from hermes_cli.kanban_linear_drift import DriftRead
 from hermes_cli.kanban_linear_split_wire import SplitWire
 from hermes_cli.kanban_linear_unarchive import ISSUE_ARCHIVED, ISSUE_ID_OPS, RestoreArchived
 from hermes_cli.kanban_linear_write_batch import WriteBatch
@@ -88,6 +89,9 @@ _ISSUE = ("id title description priority updatedAt team { id } creator { id } st
 _ISSUE_CREATOR, _ISSUE_CREATOR_VERIFIED = "creator { id } state {", "creator { id app active } state {"
 # t_f80c0382: a read by id also finds an archived issue (in the trash or not); the poll's listing leaves them out
 _ISSUE_WITH_LINK_SOURCE = _ISSUE.replace("id url metadata", "id url metadata creator { id }") + " archivedAt trashed"
+# The last four: what Linear does to issues by itself (kanban_linear_drift.report).
+_TEAM = ("id states(first: 100) { nodes { id name } }"
+         " autoArchivePeriod autoClosePeriod autoCloseParentIssues autoCloseChildIssues")
 _COMMENTS = "nodes { id body user { id } } pageInfo { hasNextPage endCursor }"
 _ATTACHMENTS = "nodes { id url metadata creator { id } } pageInfo { hasNextPage endCursor }"
 _RECOVERY_ISSUES = ("query RecoveryIssues($team: ID!, $first: Int!, $after: String) { issues(first: $first,"
@@ -110,7 +114,7 @@ NATIVE_BLOCKS = "blocks"
 NATIVE_NON_BLOCK_TYPES = frozenset({"duplicate", "related", "similar"})   # never read as a block
 DOCS = {
     "Viewer": "query Viewer { viewer { id organization { id } } }",
-    "Team": "query Team($id: String!) { team(id: $id) { id states(first: 100) { nodes { id name } } } }",
+    "Team": f"query Team($id: String!) {{ team(id: $id) {{ {_TEAM} }} }}",
     "Issue": f"query Issue($id: String!) {{ issue(id: $id) {{ {_ISSUE_WITH_LINK_SOURCE} }} }}",
     "Comment": ("query Comment($id: String!) { comment(id: $id) { id body user { id } "
                 f"issue {{ {_ISSUE_WITH_LINK_SOURCE} }} }} }}"),
@@ -133,7 +137,7 @@ DOCS = {
 # tick costs two requests (Viewer, this), not three. Same operation name: the reply is Issues' plus ``team``.
 ISSUES_WITH_TEAM = DOCS["Issues"].replace(
     "query Issues($team: ID!, ", "query Issues($team: ID!, $teamId: String!, ").replace(
-    ") { issues(first:", ") { team(id: $teamId) { id states(first: 100) { nodes { id name } } } issues(first:", 1)
+    ") { issues(first:", f") {{ team(id: $teamId) {{ {_TEAM} }} issues(first:", 1)
 # One aliased read of many issues and comments by id: a missing id is simply absent (a by-id field would error).
 READ_BATCH = ("query ReadBatch($issues: [ID!], $comments: [ID!], $ni: Int!, $nc: Int!) {"
               " issues(first: $ni, includeArchived: true, filter: { id: { in: $issues } }) {"
@@ -497,7 +501,7 @@ class _CheckpointReadback(dict):
         self.checkpoint_record, self.checkpoint_state = record, state
 
 
-class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
+class LinearTransport(SplitWire, WriteBatch, RestoreArchived, DriftRead):
     def __init__(self, conn: Optional[sqlite3.Connection], team_id: str, namespace: str, token_source: Callable[[], str],
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
                  real_text: bool = False, intake: bool = False, large: bool = False,
@@ -527,6 +531,7 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
         self.last_refusal = ""  # why the last send raised: the caller's pending reason
         self._expect: dict = {}  # (kind, remote id) -> (payload sent, loose fields): read() waits for it
         self._states: dict = {}
+        self.team_settings: dict = {}
         self.native_skipped: set = set()  # issue ids seen without our metadata record: not taken in
         self._pre: Optional[dict] = None   # B1: {"issue": {id: node | None}, "comment": {id: node | None}} read now
         self._collect: Optional[list] = None   # B1: mutations queued, not sent, while a batch is put together
@@ -1066,6 +1071,7 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
                 _MEMO.setdefault((self.post, self.token, f"team:{self.team_id}"), {"team": data["team"]})
             team = (data if data is not None else self._memo(f"team:{self.team_id}", "Team", {"id": self.team_id})
                     ).get("team") or {}
+            self.team_settings = team
             self._states = {s["name"]: s["id"] for s in ((team.get("states") or {}).get("nodes") or [])}
             if not self._states:
                 raise LinearError("Team: pinned team not readable")
@@ -2180,38 +2186,6 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
         return NativeObservation(issue_id, True, "", node["team"]["id"], state["id"], state["name"], tuple(blocks))
 
     # --- kanban_linear_in.Transport --------------------------------------------------------------------------
-    def list_issues(self, cursor: Optional[str]) -> li.Page:
-        """One page of the team's issues updated at or after the cursor's ``since``; the next cursor moves
-        ``since`` to the newest ``updatedAt`` seen only once the last page is read (watermarks make replays no-ops)."""
-        c = json.loads(cursor) if cursor else {"since": EPOCH, "after": None, "max": EPOCH}
-        variables = {"team": self.team_id, "since": c["since"], "first": PAGE, "after": c["after"]}
-        if self._states or (self.post, self.token, f"team:{self.team_id}") in _MEMO:
-            self.setup()
-            data, err = self._call("Issues", variables)
-        else:   # B2: the team's states come in the same request; an idle tick is Viewer + this
-            data, err = self._request("Issues", ISSUES_WITH_TEAM, {**variables, "teamId": self.team_id})[:2]
-            if not err:
-                self.setup(data)
-        conn_ = data.get("issues")
-        if err or not isinstance(conn_, dict) or not isinstance(conn_.get("nodes"), list):
-            raise LinearError("Issues: read failed")
-        top, out = c["max"], []
-        for n in conn_["nodes"]:
-            revision = n.get("updatedAt")
-            if isinstance(revision, str) and (not self.intake or intake.valid_revision(revision)):
-                top = max(top, revision)
-            try:
-                it = self._remote(self._scoped(n))
-            except TransportRefused:
-                continue  # outside the pinned team (now or on a continuation page): skipped
-            if it is not None:
-                out.append(it)
-        page = conn_.get("pageInfo") or {}
-        more = bool(page.get("hasNextPage")) and bool(page.get("endCursor"))
-        nxt = ({"since": c["since"], "after": page["endCursor"], "max": top} if more
-               else {"since": top, "after": None, "max": top})
-        return li.Page(tuple(out), json.dumps(nxt, sort_keys=True), more)
-
     def _remote(self, n: dict) -> Optional[li.RemoteIssue]:
         state = n.get("state") if isinstance(n.get("state"), dict) else {}
         user = n.get("creator") if isinstance(n.get("creator"), dict) else {}

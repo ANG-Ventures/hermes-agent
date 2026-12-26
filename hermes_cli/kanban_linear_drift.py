@@ -1,0 +1,398 @@
+"""What somebody did in Linear to an issue or comment of ours that the inbound poll cannot see (t_45676716).
+
+The poll lists the team's changed issues. An issue that was deleted, trashed, archived or moved to another team is not in
+that list, and a deleted comment is no change of the board's. Without this check the sync stays green while the card
+cannot be claimed and a cold rebuild refuses the whole board.
+
+``linear-sync`` asks for up to :data:`WINDOW` of the board's issues and as many of its comments by id, inside its first
+``Issues`` request: no request more than without it. A bigger board is walked a window a run. Only when something is
+missing or in another team does it read once more (``DriftRead``), because a read can lag a write.
+
+- An issue that is gone is sent again under its old id with its comments and links; so is a comment. The old id means
+  that an issue we merely cannot see is never doubled: Linear refuses the create and the card stays pending.
+- An issue in another team is moved back when it is provably ours (created by this app, carrying this card's record).
+- An issue in the trash is held, not created again. For 30 days a person can restore it with its history, and until then
+  its id is taken; a copy under another id would leave two issues for one card after a restore. A rebuild still reads it.
+  Once Linear has emptied the trash it is an issue that is gone.
+- An archived issue of an open card is restored (kanban_linear_unarchive); a closed card's stays archived. Of a card that
+  is about to be sent, a reopened one say, the flush does that and it is no finding.
+- A person's own issue that the board took in is never created, moved or written here: the card is held.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_out as lo, linear_client as lc
+
+WINDOW = 250   # the most ids of one kind in a request (Linear's page limit)
+DELETED, TRASHED = "linear_issue_deleted", "linear_issue_trashed"
+MOVED, ARCHIVED = "linear_issue_moved", "linear_issue_archived"
+COMMENT_DELETED = "linear_comment_deleted"
+SENTENCES = {
+    DELETED: "The card's issue is gone from Linear.",
+    TRASHED: "The card's issue is in Linear's trash, so nothing is sent to it and the card cannot be claimed until somebody "
+             "restores the issue there.",
+    MOVED: "The card's issue is in another Linear team.",
+    ARCHIVED: "The card's issue was archived in Linear while the card is open.",
+    COMMENT_DELETED: "A comment of ours was deleted in Linear; it is sent again.",
+}
+# ``stops``: nothing is sent to the card's issue and it cannot be claimed (``kanban_linear_out.conflict_hold``).
+SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_drift (card TEXT PRIMARY KEY, code TEXT NOT NULL,"
+          " stops INTEGER NOT NULL)",
+          "CREATE TABLE IF NOT EXISTS kanban_linear_out_drift_at (kind TEXT PRIMARY KEY, key TEXT NOT NULL)")
+# Comments as a rebuild lists them (no ``includeArchived``): one that Linear keeps out of sight is as good as gone.
+_ASK = (" driftIssues: issues(first: $ni, includeArchived: true, filter: { id: { in: $driftIssues } })"
+        " { nodes { id archivedAt trashed team { id } } }"
+        " driftComments: comments(first: $nc, filter: { id: { in: $driftComments } }) { nodes { id } } }")
+_ASK_VARS = "$driftIssues: [ID!], $driftComments: [ID!], $ni: Int!, $nc: Int!, "
+_READ = ("query DriftRead($issues: [ID!], $comments: [ID!], $ni: Int!, $nc: Int!) {"
+         " issues(first: $ni, includeArchived: true, filter: { id: { in: $issues } }) {"
+         " nodes { id archivedAt trashed team { id } creator { id }"
+         " attachments(first: 50) { nodes { id url metadata creator { id } } pageInfo { hasNextPage endCursor } } } }"
+         " comments(first: $nc, filter: { id: { in: $comments } }) { nodes { id } } }")
+
+
+@dataclass
+class Window:
+    """What one run asks about, and Linear's answer."""
+
+    issues: dict     # card -> issue id
+    comments: dict   # comment key -> comment id
+    after: dict      # kind -> the key the next run starts behind ('' = from the start)
+    reply: Optional[tuple] = None   # ({issue id: node}, {comment ids}) as read
+    unread: str = ""   # why Linear did not answer this part of the request
+
+
+@dataclass
+class Found:
+    lines: dict = field(default_factory=dict)   # card -> (pending | conflict, code)
+    unread: str = ""
+
+
+def _known(conn: sqlite3.Connection) -> dict:
+    """``{card: (code, stops)}`` as last seen."""
+    try:
+        return {card: (code, stops) for card, code, stops in conn.execute(
+            "SELECT card, code, stops FROM kanban_linear_out_drift")}
+    except sqlite3.OperationalError:   # nothing was ever found on this board
+        return {}
+
+
+def _note(conn: sqlite3.Connection, card: str, code: str = "", stops: bool = False) -> None:
+    """Remember ``code`` for ``card``; '' forgets it."""
+    if _known(conn).get(card, ("", 0)) == (code, int(stops)):
+        return
+    with lo._txn(conn):
+        for sql in SCHEMA:
+            conn.execute(sql)
+        conn.execute("DELETE FROM kanban_linear_out_drift WHERE card = ?", (card,))
+        if code:
+            conn.execute("INSERT INTO kanban_linear_out_drift VALUES (?, ?, ?)", (card, code, int(stops)))
+
+
+def _closed(conn: sqlite3.Connection, card: str) -> bool:
+    return (cap._state(conn, "card", card) or {}).get("status") in cap._LINEAR_INACTIVE
+
+
+def hold(conn: sqlite3.Connection, card: str) -> Optional[tuple[str, str]]:
+    """``(code, sentence)`` of what the last sync found wrong with ``card``'s issue, for ``show`` and ``list``; None when
+    nothing is. Local read, no request."""
+    code = _known(conn).get(card, ("", 0))[0]
+    return (code, SENTENCES[code]) if code and not (code == ARCHIVED and _closed(conn, card)) else None
+
+
+def window(conn: sqlite3.Connection) -> Optional[Window]:
+    """The confirmed issues and comments this run asks about; a card with a finding is in every one. None: none."""
+    from hermes_cli.kanban_linear_transport import linear_id
+    known, picked, after = _known(conn), {}, {}
+    # An archived issue of a closed card is no finding: it takes its turn, or a team's old cards would fill the window.
+    watched = [c for c, (code, _) in sorted(known.items()) if code != ARCHIVED or not _closed(conn, c)][:WINDOW // 2]
+    try:
+        starts = dict(conn.execute("SELECT kind, key FROM kanban_linear_out_drift_at"))
+    except sqlite3.OperationalError:
+        starts = {}
+    room = {"card": WINDOW - len(watched), "comment": WINDOW}
+    for kind, most in room.items():
+        rows = conn.execute(
+            "SELECT s.key, s.remote_id FROM kanban_linear_out_sent s JOIN kanban_linear_out_confirmed c "
+            "ON c.kind = s.kind AND c.key = s.key WHERE s.kind = ? AND s.key > ? ORDER BY s.key LIMIT ?",
+            (kind, starts.get(kind, ""), most + 1)).fetchall()
+        more = len(rows) > most
+        rows = rows[:-1] if more else rows
+        after[kind], picked[kind] = rows[-1][0] if more and rows else "", {key: linear_id(rid) for key, rid in rows}
+    for card in watched:
+        if (row := conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?",
+                                (card,)).fetchone()):
+            picked["card"][card] = linear_id(row[0])
+    out = lo.excluded_cards(conn)
+    # Whether Linear lists the comments of an issue that is archived or in the trash is not known: not asked.
+    skip = cap.linear_comment_ids(conn, known)
+    found = Window({c: i for c, i in picked["card"].items() if c not in out},
+                   {k: i for k, i in picked["comment"].items() if k not in skip}, after)
+    return found if found.issues or found.comments else None
+
+
+class DriftRead:
+    """Mixed into ``LinearTransport``: the inbound page, and in the first one of a run the :class:`Window`."""
+
+    drift: Optional[Window] = None   # set by linear-sync before its poll
+
+    def list_issues(self: Any, cursor: Optional[str]) -> li.Page:
+        """One page of the team's issues updated at or after the cursor's ``since``; the next cursor moves
+        ``since`` to the newest ``updatedAt`` seen only once the last page is read (watermarks make replays no-ops)."""
+        from hermes_cli import kanban_linear_transport as lt
+        c = json.loads(cursor) if cursor else {"since": lt.EPOCH, "after": None, "max": lt.EPOCH}
+        variables = {"team": self.team_id, "since": c["since"], "first": lt.PAGE, "after": c["after"]}
+        if self._states or (self.post, self.token, f"team:{self.team_id}") in lt._MEMO:
+            self.setup()
+            data, err = self._first_page(lt.DOCS["Issues"], variables)
+        else:   # B2: the team's states come in the same request; an idle tick is Viewer + this
+            data, err = self._first_page(lt.ISSUES_WITH_TEAM, {**variables, "teamId": self.team_id})
+            if not err:
+                self.setup(data)
+        conn_ = data.get("issues")
+        if err or not isinstance(conn_, dict) or not isinstance(conn_.get("nodes"), list):
+            raise lt.LinearError("Issues: read failed")
+        top, out = c["max"], []
+        for n in conn_["nodes"]:
+            revision = n.get("updatedAt")
+            if isinstance(revision, str) and (not self.intake or lt.intake.valid_revision(revision)):
+                top = max(top, revision)
+            try:
+                it = self._remote(self._scoped(n))
+            except lt.TransportRefused:
+                continue  # outside the pinned team (now or on a continuation page): skipped
+            if it is not None:
+                out.append(it)
+        page = conn_.get("pageInfo") or {}
+        more = bool(page.get("hasNextPage")) and bool(page.get("endCursor"))
+        nxt = ({"since": c["since"], "after": page["endCursor"], "max": top} if more
+               else {"since": top, "after": None, "max": top})
+        return li.Page(tuple(out), json.dumps(nxt, sort_keys=True), more)
+
+    def _first_page(self: Any, doc: str, variables: dict) -> tuple[dict, str]:
+        """The page, with the window's question in the same request the first time. When Linear refuses that request (it
+        is bigger than the plain one) the plain one is sent, so a refused check never stops the poll."""
+        from hermes_cli.kanban_linear_transport import LinearError
+        w = self.drift
+        if w is not None and w.reply is None and not w.unread:
+            asked = {"driftIssues": sorted(w.issues.values()), "driftComments": sorted(w.comments.values()),
+                     "ni": max(1, len(w.issues)), "nc": max(1, len(w.comments))}
+            try:
+                data, err, _ = self._request("Issues", doc.replace("query Issues(", f"query Issues({_ASK_VARS}", 1)
+                                             .rstrip().removesuffix("}") + _ASK, {**variables, **asked})
+            except LinearError as exc:
+                if "(HTTP 4" not in str(exc):   # no answer at all: the plain request would get none either
+                    raise
+                data, err = {}, "refused"
+            if not err:
+                try:
+                    w.reply = _nodes(data, "driftIssues", "driftComments")
+                except LinearError:
+                    w.unread = "no answer to the check"
+                return data, err
+            w.unread = "request refused"
+        return self._request("Issues", doc, variables)[:2]
+
+
+def _nodes(data: dict, issues: str, comments: str) -> tuple[dict, set]:
+    from hermes_cli.kanban_linear_transport import LinearError
+    found = []
+    for name in (issues, comments):
+        nodes = (data.get(name) or {}).get("nodes")
+        if not isinstance(nodes, list) or not all(isinstance(n, dict) for n in nodes):
+            raise LinearError("DriftRead: read failed")
+        found.append(nodes)
+    return {n.get("id"): n for n in found[0]}, {n.get("id") for n in found[1]}
+
+
+def _code(node: Optional[dict], team: str) -> str:
+    if node is None:
+        return DELETED
+    if node.get("trashed"):
+        return TRASHED
+    if (node.get("team") or {}).get("id") != team:
+        return MOVED
+    return ARCHIVED if node.get("archivedAt") else ""
+
+
+def _look_again(conn: sqlite3.Connection, tr: Any, w: Window, reply: tuple) -> tuple[dict, dict]:
+    """``({issue id: node}, {missing comment key: its card})``. What the first read did not show, or showed in another
+    team, is read a second time, with what proves an issue ours."""
+    from hermes_cli import kanban_linear_transport as lt
+    nodes, there = reply
+    doubt = {iid for iid in w.issues.values() if _code(nodes.get(iid), tr.team_id) in (DELETED, MOVED)}
+    lost = {key: state["task_id"] for key, cid in w.comments.items()
+            if cid not in there and (state := cap._state(conn, "comment", key))}
+    doubt |= {iid for card in lost.values() if (iid := tr._card_iid(card))}
+    if not doubt:
+        return nodes, {}
+    nodes = {iid: node for iid, node in nodes.items() if iid not in doubt}
+    tr.sleep(lt.READ_DELAYS[-1])
+    issues, comments, there = sorted(doubt), [w.comments[key] for key in lost], set()
+    for at in range(0, max(len(issues), len(comments)), lt.PAGE):
+        i, c = issues[at:at + lt.PAGE], comments[at:at + lt.PAGE]
+        data, err, _ = tr._request("DriftRead", _READ, {"issues": i, "comments": c, "ni": max(1, len(i)),
+                                                        "nc": max(1, len(c))})
+        if err:
+            raise lt.LinearError("DriftRead: read failed")
+        got = _nodes(data, "issues", "comments")
+        nodes.update(got[0])
+        there |= got[1]
+    return nodes, {key: card for key, card in lost.items() if w.comments[key] not in there}
+
+
+def _send_again(conn: sqlite3.Connection, keys: list) -> None:
+    """Take back the confirmation of ``keys`` and capture them as new, in this order: the flush after this sends what
+    Linear does not hold, under the ids they have. One that is not confirmed is on its way already."""
+    with lo._txn(conn):
+        keys = [k for k in keys if conn.execute(
+            "SELECT 1 FROM kanban_linear_out_confirmed WHERE kind = ? AND key = ?", k).fetchone()]
+        for kind, key in keys:
+            conn.execute("DELETE FROM kanban_linear_out_confirmed WHERE kind = ? AND key = ?", (kind, key))
+            conn.execute("UPDATE kanban_capture_meta SET revision = revision + 1")
+            conn.execute("INSERT INTO kanban_capture_dirty (kind, key, generation) SELECT ?, ?, revision "
+                         "FROM kanban_capture_meta WHERE 1 ON CONFLICT (kind, key) DO UPDATE SET "
+                         "generation = excluded.generation", (kind, key))
+
+
+def _links(conn: sqlite3.Connection, card: str, *, removed: bool) -> list:
+    """The confirmed links in ``card``'s record: the live ones, or the removed ones."""
+    return [key for key, in conn.execute("SELECT key FROM kanban_linear_out_confirmed WHERE kind = 'link' ORDER BY key")
+            if key.partition(">")[2] == card and (cap._state(conn, "link", key) is None) == removed]
+
+
+def _move_back(tr: Any, card: str, iid: str, node: dict) -> bool:
+    """Move ``card``'s issue back to the board's team, in the state its record names. False: it is not provably ours, or
+    Linear did not do it."""
+    from hermes_cli import kanban_linear_transport as lt
+    meta = tr._meta(node)
+    if (meta is None or "native" in meta or (node.get("creator") or {}).get("id") != tr.me
+            or not tr._comment_attachment(node, card)):
+        return False
+    state = tr._states.get(str((meta.get("card") or {}).get("status")).capitalize())
+    variables = {"id": iid, "input": {"teamId": tr.team_id, **({"stateId": state} if state else {})}}
+    lc.check_team_pin("IssueUpdate", variables, tr.team_id, {iid}, ("IssueUpdate",))
+    try:
+        data, err, _ = tr._request("IssueUpdate", lt.DOCS["IssueUpdate"], variables)
+    except lt.LinearError:
+        return False   # not known: the next run looks again
+    return not err and (data.get("issueUpdate") or {}).get("success") is True
+
+
+def _stays_archived(tr: Any, card: str) -> bool:
+    from hermes_cli.kanban_linear_transport import LinearError
+    try:
+        return bool(tr.restore_archived([card]))
+    except LinearError:
+        return True   # not known: the next run looks again
+
+
+def _handle(conn: sqlite3.Connection, tr: Any, card: str, iid: str, node: Optional[dict], code: str) -> str:
+    """Repair or hold ``card`` for ``code``: the status its line starts with, '' for no line."""
+    if code == ARCHIVED:
+        closed = _closed(conn, card)
+        if closed or lo.unconfirmed(conn, card):   # reopened since, or written to: the flush restores it, or says why not
+            _note(conn, card, code if closed else "")
+            return ""
+        stays = _stays_archived(tr, card)
+        _note(conn, card, code if stays else "")
+        return lo.CONFLICT if stays else lo.PENDING
+    if code == TRASHED:
+        _note(conn, card, code, stops=True)
+        return lo.CONFLICT
+    ours = tr._native_issue(card) is None
+    if code == DELETED and ours:
+        comments = sorted(cap.linear_comment_ids(conn, [card]), key=int)
+        _send_again(conn, [("card", card), *(("comment", key) for key in comments),
+                           *(("link", key) for key in _links(conn, card, removed=False))])
+        _note(conn, card, code)   # until :func:`settle`
+        return lo.PENDING
+    back = code == MOVED and ours and node is not None and _move_back(tr, card, iid, node)
+    # Unconfirmed also when nothing can be sent: a checkpoint must not promise a card a rebuild will not find.
+    _send_again(conn, [("card", card)])
+    _note(conn, card, "" if back else code, stops=not back)
+    return lo.PENDING if back else lo.CONFLICT
+
+
+def check(conn: sqlite3.Connection, tr: Any) -> Found:
+    """After the poll, before the flush: compare the :class:`Window` with the board, repair or hold, and say which."""
+    from hermes_cli import kanban_linear_transport as lt
+    w, found = tr.drift, Found()
+    if w is None or w.reply is None:
+        found.unread = w.unread if w is not None else ""
+        return found
+    with lo.board_sync_lock(conn):
+        try:
+            nodes, lost = _look_again(conn, tr, w, w.reply)
+        except (lt.LinearError, lt.TransportRefused, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
+            found.unread = f"{type(exc).__name__}: {exc}"
+            return found
+        known = _known(conn)
+        for card, iid in sorted(w.issues.items()):
+            if cap._state(conn, "card", card) is None:
+                continue
+            code = _code(nodes.get(iid), tr.team_id)
+            if code:
+                if status := _handle(conn, tr, card, iid, nodes.get(iid), code):
+                    found.lines[card] = status, code
+            elif known.get(card, (DELETED, 0)) != (DELETED, 0):
+                _note(conn, card)
+        for key, card in sorted(lost.items(), key=lambda kv: int(kv[0])):
+            if card in found.lines and found.lines[card][1] != COMMENT_DELETED or _code(nodes.get(tr._card_iid(card)),
+                                                                                         tr.team_id):
+                continue
+            if not conn.execute("SELECT 1 FROM kanban_capture_dirty WHERE kind = 'comment' AND key = ?", (key,)).fetchone():
+                _send_again(conn, [("comment", key)])   # else it was edited here since: refused as that already
+            found.lines[card] = lo.PENDING, COMMENT_DELETED
+        if any(w.after.values()) or conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'kanban_linear_out_drift_at'"
+                                                 ).fetchone():
+            with lo._txn(conn):
+                conn.execute(SCHEMA[1])
+                conn.executemany("INSERT OR REPLACE INTO kanban_linear_out_drift_at VALUES (?, ?)", w.after.items())
+    return found
+
+
+def settle(conn: sqlite3.Connection, tr: Any) -> None:
+    """After the flush, before the checkpoint: an issue that was sent again has a new record, without the marks of links
+    removed long ago. The board forgets those too, or its checkpoint would promise marks no rebuild can find."""
+    from hermes_cli import kanban_linear_transport as lt
+    for card, (code, stops) in _known(conn).items():
+        if code != DELETED or stops or lo.unconfirmed(conn, card):
+            continue
+        with lo.board_sync_lock(conn):
+            removed = _links(conn, card, removed=True)
+            if removed:
+                try:
+                    record = tr._meta(tr._issue(tr._card_iid(card)))
+                except (lt.LinearError, lt.TransportRefused):
+                    record = None
+                if record is None:
+                    continue   # the next run
+                removed = [key for key in removed if key not in record["links"]]
+            with lo._txn(conn):
+                for table in ("kanban_linear_out_sent", "kanban_linear_out_confirmed"):
+                    conn.executemany(f"DELETE FROM {table} WHERE kind = 'link' AND key = ?", [(key,) for key in removed])
+            _note(conn, card)
+
+
+def report(found: Found, team: Optional[dict]) -> str:
+    """What ``linear-sync`` prints: per card one ``pending|conflict <card>: <code>`` line, which the scheduled job reads,
+    and what it means; whether the check was not answered; what the team's settings change by themselves."""
+    lines = []
+    for card, (status, code) in sorted(found.lines.items()):
+        lines += [f"{status} {card}: {code}", f"drift: {card}: {SENTENCES[code]}"]
+    if found.unread:
+        lines.append(f"drift: not checked: {found.unread}")
+    team = team or {}
+    by_itself = [text for on, text in (
+        (team.get("autoArchivePeriod"), f"archives closed issues after {team.get('autoArchivePeriod')} month(s)"),
+        (team.get("autoClosePeriod"), f"closes idle issues after {team.get('autoClosePeriod')} month(s)"),
+        (team.get("autoCloseParentIssues"), "closes a parent with its last sub-issue"),
+        (team.get("autoCloseChildIssues"), "closes sub-issues with their parent")) if on]
+    if by_itself:
+        lines.append(f"team settings: Linear by itself {'; '.join(by_itself)}")
+    return "".join(f"{line}\n" for line in lines)

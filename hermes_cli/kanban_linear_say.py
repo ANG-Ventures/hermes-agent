@@ -54,6 +54,24 @@ def not_recovered(as_of, past: dict, texts) -> str:
     return "".join(f"{line}\n" for line in lines)
 
 
+def intake_report(conn, rep) -> tuple[str, int]:
+    """``(lines, held)`` of native intake in one poll (t_4cc00b6b): a line per new, staged and held card."""
+    from hermes_cli import kanban_db as kb, kanban_linear_intake as kli
+
+    lines = []
+    for iid, outcome, task_id, _reason in rep.intake:
+        if outcome == kli.CREATED:
+            task = kb.get_task(conn, task_id)
+            lines.append(f"intake: created {task_id} ({task.status if task else 'missing'}) from issue {iid}")
+    lines += [f"intake: staged {task_id}: {why}" for _iid, task_id, why in rep.intake_staged]
+    # bound evidence changed or missing: stays staged
+    lines += [f"intake: promotion held {task_id} (issue {iid}): {why}" for iid, task_id, why in rep.intake_promotion_held]
+    # a collision or tombstone: never mapped onto another card
+    lines += [f"intake: held issue {iid}{f' (id {candidate})' if candidate else ''}: {reason}"
+              for iid, reason, candidate in rep.intake_held]
+    return "".join(f"{line}\n" for line in lines), len(rep.intake_promotion_held) + len(rep.intake_held)
+
+
 def flush_report(outs: dict, cards: list) -> tuple[str, int, int]:
     """``(lines, cards that failed, those of them still to be sent)``. Comments that wait for a later run keep Linear's
     pace: printed, and no failure of this one (t_721ce4c3)."""

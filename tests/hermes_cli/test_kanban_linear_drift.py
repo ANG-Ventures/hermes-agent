@@ -1,0 +1,355 @@
+"""Somebody deleted, trashed, archived or moved an issue of ours, or deleted a comment of ours (t_45676716).
+
+Offline: the real ``linear-sync``, ``claim`` and ``linear-sync --rebuild`` verbs against the recorded fake. The first tests
+are the probes wb_comment, wb_issue and p4 of t_364b1e49, which found that the sync stayed green after each.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import sqlite3
+import sys
+
+import pytest
+
+from hermes_cli import kanban_db as kb, kanban_linear_drift as drift, kanban_linear_out as lo
+from hermes_cli import kanban_linear_transport as lt
+from tests.hermes_cli.linear_fake import ME, NS, ORG, OTHER_TEAM, PERSON, TEAM, RecoveryLinear
+from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE, _board as _intake_board, _candidate, _native
+from tests.hermes_cli.test_kanban_linear_transport import _rid
+from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
+
+
+class Board:
+    """An enrolled board with a parent, its child and two more cards, each with a comment, all of it in Linear."""
+
+    def __init__(self, tmp_path, monkeypatch, *, extra: str = "", checkpoint: bool = True) -> None:
+        self.fake, home = RecoveryLinear(), tmp_path / "home"
+        (home / "secrets" / "op-cache").mkdir(parents=True)
+        (home / "config").mkdir()
+        (home / "config" / "secret-classes.json").write_text("{}", encoding="utf-8")
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        for var in ("HERMES_KANBAN_DB", "HERMES_KANBAN_HOME", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_WORKSPACES_ROOT"):
+            monkeypatch.delenv(var, raising=False)
+        (home / "config.yaml").write_text(
+            "kanban:\n  backend:\n    boards:\n      default: linear\n  linear:\n    boards:\n      default:\n"
+            f"        namespace: {NS}\n        team_id: {TEAM}\n        workspace_id: {ORG}\n"
+            "        real_text: {approved_ref: \"1583258346365124713\"}\n        send: deferred\n"
+            + "        recovery_checkpoint: true\n" * checkpoint + extra, encoding="utf-8")
+        _inject(monkeypatch, self.fake)
+        kb.init_db()
+        with self.open() as conn:
+            self.parent = kb.create_task(conn, title="parent card", body="text", assignee="lane-a")
+            self.card = kb.create_task(conn, title="live card", body="text", assignee="lane-a", parents=[self.parent])
+            self.others = [kb.create_task(conn, title=f"card {n}", body="text", assignee="lane-a") for n in range(2)]
+            self.cards = [self.parent, self.card, *self.others]
+            for card in self.cards:
+                kb.add_comment(conn, card, "lane-a", f"a note on {card}")
+        assert self.sync()["exit"] == 0
+
+    @staticmethod
+    def open():
+        return contextlib.closing(kb.connect())
+
+    @staticmethod
+    def sync(*argv: str) -> dict:
+        lt._MEMO.clear()   # each run is a process of its own
+        return cli("linear-sync", *argv)
+
+    def issue(self, card: str) -> dict:
+        with self.open() as conn:
+            return self.fake.issues[_rid(conn, "card", card)]
+
+    def comment(self, card: str) -> str:
+        iid = self.issue(card)["id"]
+        return next(cid for cid, c in self.fake.comments.items() if c["issue"] == iid and c["user"] == ME)
+
+    def status(self, card: str, status: str) -> None:
+        with self.open() as conn, kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, card))
+
+    def ops(self, since: int) -> list:
+        return self.fake.http[since:]
+
+    def rebuild(self) -> dict:
+        """The cold rebuild: the board's file is gone, only its checkpoint is left."""
+        db = kb.kanban_db_path()
+        for path in db.parent.glob(db.name + "*"):
+            if "checkpoint" not in path.name:
+                path.unlink()
+        return self.sync("--rebuild")
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch, all_assignees_spawnable):
+    return Board(tmp_path, monkeypatch)
+
+
+def _lines(step: dict) -> list:
+    return [ln for ln in step["stdout"].splitlines() if ln.startswith(("pending ", "conflict "))]
+
+
+def _delete_comment(b: Board) -> None:
+    del b.fake.comments[b.comment(b.card)]
+
+
+def _delete_issue(b: Board) -> None:
+    b.fake.purge(b.issue(b.card)["id"])
+
+
+def _delete_parent(b: Board) -> None:
+    b.fake.purge(b.issue(b.parent)["id"])
+
+
+def _archive(b: Board) -> None:
+    assert b.fake._IssueArchive({"id": b.issue(b.card)["id"]})[1] is None
+
+
+def _move(b: Board) -> None:
+    b.fake.person_edit(b.issue(b.card)["id"], team=OTHER_TEAM, state="state-elsewhere")
+
+
+REPAIRED = [(_delete_comment, "card", drift.COMMENT_DELETED), (_delete_issue, "card", drift.DELETED),
+            (_delete_parent, "parent", drift.DELETED), (_archive, "card", drift.ARCHIVED), (_move, "card", drift.MOVED)]
+
+
+@pytest.mark.parametrize("as_of", [False, True])
+@pytest.mark.parametrize("change, name, code", REPAIRED)
+def test_the_next_sync_says_it_repairs_it_and_the_board_can_be_rebuilt(
+        tmp_path, monkeypatch, all_assignees_spawnable, change, name, code, as_of):
+    board = Board(tmp_path, monkeypatch, extra="        checkpoint_as_of: true\n" * as_of)
+    card, before = getattr(board, name), set(board.fake.issues)
+    comments = set(board.fake.comments)
+    change(board)
+    step = board.sync()
+    assert step["exit"] == 3 and _lines(step) == [f"pending {card}: {code}"], step
+    assert "checkpoint: confirmed" in step["stdout"]
+    assert set(board.fake.issues) == before and set(board.fake.comments) == comments   # the same ids, nothing twice
+    issue = board.issue(card)
+    assert issue["team"] == TEAM and not issue.get("archivedAt") and issue["creator"] == ME
+    step = board.sync()   # said once: the next run is as quiet as before
+    assert step["exit"] == 0 and not _lines(step), step
+    with board.open() as conn:
+        assert drift.hold(conn, card) is None and lo.card_state(conn, card) == lo.CONFIRMED
+    assert cli("claim", board.parent)["exit"] == 0
+    assert board.sync()["exit"] == 0   # the claim itself is a change the checkpoint waits for
+    step = board.rebuild()
+    assert step["exit"] == 0 and "staged=4 comments=4 active_links=1" in step["stdout"], step
+    assert f"completeness={'partial-as-of' if as_of else 'matched-to'}-checkpoint" in step["stdout"]
+    assert not as_of or "No card had a change that Linear had not confirmed" in step["stdout"]
+
+
+def test_a_trashed_issue_holds_its_card_by_name_and_is_not_made_again(board):
+    iid = board.issue(board.card)["id"]
+    assert board.fake._IssueArchive({"id": iid, "trash": True})[1] is None
+    before, n = json.dumps(board.fake.issues[iid], sort_keys=True), len(board.fake.http)
+    for _ in range(2):   # said on every run until a person decides
+        step = board.sync()
+        assert step["exit"] == 3 and _lines(step) == [f"conflict {board.card}: {drift.TRASHED}"], step
+        assert f"drift: {board.card}: {drift.SENTENCES[drift.TRASHED]}" in step["stdout"]
+    with board.open() as conn:
+        kb.add_comment(conn, board.card, "lane-a", "a later note")
+        assert drift.hold(conn, board.card) == (drift.TRASHED, drift.SENTENCES[drift.TRASHED])
+        assert lo.card_state(conn, board.card) == lo.CONFLICT
+    step = board.sync()
+    assert step["exit"] == 3 and _lines(step) == [f"conflict {board.card}: {drift.TRASHED}"]
+    assert not {"WriteBatch", "IssueCreate", "IssueUpdate", "IssueUnarchive"} & set(board.ops(n))
+    assert json.dumps(board.fake.issues[iid], sort_keys=True) == before and len(board.fake.issues) == 4
+    assert board.fake._IssueUnarchive({"id": iid})[1] is None   # a person restores it
+    step = board.sync()
+    assert step["exit"] == 0, step
+    assert "a later note" in [c["body"] for c in board.fake.comments.values()]
+
+
+def test_a_board_with_a_trashed_issue_can_still_be_rebuilt(board):
+    assert board.fake._IssueArchive({"id": board.issue(board.card)["id"], "trash": True})[1] is None
+    assert board.sync()["exit"] == 3
+    step = board.rebuild()
+    assert step["exit"] == 0 and "staged=4 comments=4" in step["stdout"], step
+
+
+def test_a_trashed_card_archived_here_is_no_longer_waiting_for_a_claim_but_still_named(board):
+    """Its last state cannot be sent, so the board must not go quiet about it."""
+    assert board.fake._IssueArchive({"id": board.issue(board.card)["id"], "trash": True})[1] is None
+    board.status(board.card, "archived")
+    assert _lines(board.sync()) == [f"conflict {board.card}: {drift.TRASHED}"]
+
+
+def test_a_held_card_cannot_be_claimed(board):
+    assert board.fake._IssueArchive({"id": board.issue(board.parent)["id"], "trash": True})[1] is None
+    board.sync()
+    n = len(board.fake.http)
+    step = cli("claim", board.parent)
+    assert step["exit"] == 1 and drift.TRASHED in step["stdout"] + step["stderr"], step
+    assert not board.ops(n) or set(board.ops(n)) == {"Viewer"}
+
+
+def test_the_archived_issue_of_a_closed_card_stays_archived_and_is_no_finding(board):
+    board.status(board.others[0], "done")
+    assert board.sync()["exit"] == 0
+    issue = board.issue(board.others[0])
+    assert board.fake._IssueArchive({"id": issue["id"]})[1] is None
+    step = board.sync()
+    assert step["exit"] == 0 and not _lines(step) and issue["archivedAt"], step
+
+
+def test_an_archived_issue_that_cannot_be_restored_is_named_until_it_is(board):
+    issue = board.issue(board.card)
+    _archive(board)
+    issue["creator"] = PERSON   # not provably ours
+    for _ in range(2):
+        step = board.sync()
+        assert step["exit"] == 3 and _lines(step) == [f"conflict {board.card}: {drift.ARCHIVED}"], step
+    assert issue["archivedAt"] and "IssueUnarchive" not in board.fake.http
+    with board.open() as conn:
+        assert drift.hold(conn, board.card) == (drift.ARCHIVED, drift.SENTENCES[drift.ARCHIVED])
+    issue["creator"] = ME
+    assert _lines(board.sync()) == [f"pending {board.card}: {drift.ARCHIVED}"]
+    assert board.sync()["exit"] == 0 and not issue["archivedAt"]
+
+
+def test_many_archived_closed_cards_do_not_crowd_out_the_others(board, monkeypatch):
+    monkeypatch.setattr(drift, "WINDOW", 2)
+    for card in board.others:
+        board.status(card, "done")
+    assert board.sync()["exit"] == 0
+    for card in board.others:
+        assert board.fake._IssueArchive({"id": board.issue(card)["id"]})[1] is None
+    for _ in range(4):
+        assert board.sync()["exit"] == 0
+        asked = [v for op, v in board.fake.requests if op == "Issues"][-1]
+        assert len(asked["driftIssues"]) <= 2 and len(asked["driftComments"]) <= 2
+    _delete_issue(board)
+    seen = [line for _ in range(3) for line in _lines(board.sync())]
+    assert seen == [f"pending {board.card}: {drift.DELETED}"]
+
+
+def test_a_board_bigger_than_the_window_is_walked_in_turns(board, monkeypatch):
+    monkeypatch.setattr(drift, "WINDOW", 1)
+    last = max(board.cards)
+    del board.fake.comments[board.comment(last)]
+    codes = [line for _ in range(6) for line in _lines(board.sync())]
+    assert codes == [f"pending {last}: {drift.COMMENT_DELETED}"]
+    assert board.sync()["exit"] == 0
+
+
+def test_an_issue_moved_away_that_is_not_provably_ours_is_held_and_never_written(board):
+    issue = board.issue(board.card)
+    _move(board)
+    issue["creator"] = PERSON
+    n = len(board.fake.http)
+    step = board.sync()
+    assert step["exit"] == 3 and _lines(step) == [f"conflict {board.card}: {drift.MOVED}"], step
+    assert issue["team"] == OTHER_TEAM and not {"WriteBatch", "IssueUpdate"} & set(board.ops(n))
+    assert "checkpoint: confirmed" not in step["stdout"]   # a rebuild could not find it
+    step = board.rebuild()
+    assert step["exit"] == 3 and "checkpoint is" in step["stderr"], step
+
+
+@pytest.mark.parametrize("change, code", [
+    (lambda fake: fake.purge(NATIVE), drift.DELETED),
+    (lambda fake: fake.person_edit(NATIVE, team=OTHER_TEAM), drift.MOVED),
+    (lambda fake: fake._IssueArchive({"id": NATIVE, "trash": True}), drift.TRASHED)])
+def test_a_persons_own_issue_is_named_and_never_made_moved_or_written(
+        tmp_path, monkeypatch, all_assignees_spawnable, change, code):
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    _intake_board(tmp_path, monkeypatch, creators=[PERSON])
+    _native(fake)
+    assert Board.sync()["exit"] == 0
+    with Board.open() as conn:
+        card = _candidate(conn)
+    change(fake)
+    before, n = json.dumps([fake.issues, fake.comments], sort_keys=True), len(fake.http)
+    for _ in range(2):
+        step = Board.sync()
+        assert step["exit"] == 3 and _lines(step) == [f"conflict {card}: {code}"], step
+    assert json.dumps([fake.issues, fake.comments], sort_keys=True) == before
+    assert set(fake.http[n:]) <= {"Viewer", "Issues", "DriftRead"}
+
+
+def test_a_reply_that_lags_is_no_finding(board, monkeypatch):
+    real = RecoveryLinear._drift
+    monkeypatch.setattr(RecoveryLinear, "_drift", lambda self, v: {
+        "driftIssues": {"nodes": []}, "driftComments": {"nodes": []}} if real(self, v) else {})
+    n = len(board.fake.http)
+    step = board.sync()
+    assert step["exit"] == 0 and not _lines(step), step
+    assert board.ops(n) == ["Viewer", "Issues", "DriftRead"]
+
+
+def test_an_untouched_board_costs_no_request_more(board):
+    n = len(board.fake.http)
+    assert board.sync()["exit"] == 0
+    assert board.ops(n) == ["Viewer", "Issues"]
+
+
+@pytest.mark.parametrize("answer", ["error", "http400"])
+def test_a_check_linear_refuses_does_not_stop_the_poll_and_is_said(board, monkeypatch, answer):
+    post = RecoveryLinear.post
+
+    def refuse(self, url, body, headers, timeout):
+        request = json.loads(body)
+        if "driftIssues" in request["variables"]:
+            self.http.append("refused")
+            text = json.dumps({"errors": [{"message": "Query too complex"}],
+                               **({"data": None} if answer == "http400" else {"data": {}})})
+            return (400 if answer == "http400" else 200), {}, text.encode()
+        return post(self, url, body, headers, timeout)
+
+    monkeypatch.setattr(RecoveryLinear, "post", refuse)
+    board.fake.person_edit(board.issue(board.card)["id"], title="a person's title")
+    n = len(board.fake.http)
+    step = board.sync()
+    assert step["exit"] == 3 and "drift: not checked: request refused" in step["stdout"], step
+    assert board.ops(n)[:3] == ["Viewer", "refused", "Issues"]
+    with board.open() as conn:
+        assert kb.get_task(conn, board.card).title == "a person's title"
+
+
+def test_a_dry_run_says_it_and_changes_nothing(board):
+    _move(board)
+    before = json.dumps([board.fake.issues, board.fake.comments], sort_keys=True)
+    step = board.sync("--dry-run")
+    assert step["exit"] == 3 and f"{board.card}: {drift.MOVED}" in step["stdout"], step
+    assert json.dumps([board.fake.issues, board.fake.comments], sort_keys=True) == before
+    with board.open() as conn, pytest.raises(sqlite3.OperationalError):
+        conn.execute("SELECT * FROM kanban_linear_out_drift")
+
+
+def test_a_removed_link_does_not_come_back_with_its_issue(board):
+    with board.open() as conn:
+        assert kb.unlink_tasks(conn, board.parent, board.card)
+    assert board.sync()["exit"] == 0
+    _delete_issue(board)
+    assert _lines(board.sync()) == [f"pending {board.card}: {drift.DELETED}"]
+    assert board.sync()["exit"] == 0
+    step = board.rebuild()
+    assert step["exit"] == 0 and "staged=4 comments=4 active_links=0" in step["stdout"], step
+
+
+def test_an_edited_comment_that_is_also_deleted_stays_the_refusal_it_was(board):
+    with board.open() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE task_comments SET body = 'changed here' WHERE task_id = ?", (board.card,))
+    _delete_comment(board)
+    step = board.sync()
+    assert step["exit"] == 3 and any("comment_edit_append_only" in line for line in _lines(step)), step
+
+
+SETTINGS = {"autoArchivePeriod": 6, "autoClosePeriod": 3, "autoCloseParentIssues": True, "autoCloseChildIssues": False}
+
+
+def test_team_settings_that_move_issues_are_said_in_one_line_at_no_request(board, monkeypatch):
+    assert "team settings:" not in board.sync()["stdout"]
+    team = RecoveryLinear._Team
+    monkeypatch.setattr(RecoveryLinear, "_Team",
+                        lambda self, v: ({"team": {**team(self, v)[0]["team"], **SETTINGS}}, None))
+    n = len(board.fake.http)
+    step = board.sync()
+    assert step["exit"] == 0 and board.ops(n) == ["Viewer", "Issues"]
+    assert [ln for ln in step["stdout"].splitlines() if ln.startswith("team settings:")] == [
+        "team settings: Linear by itself archives closed issues after 6 month(s); closes idle issues after 3 month(s); "
+        "closes a parent with its last sub-issue"]
+    assert all(name in board.fake.issue_queries[-1] for name in SETTINGS)
