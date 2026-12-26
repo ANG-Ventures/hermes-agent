@@ -18,6 +18,9 @@ GATEWAY_POOLS = {
     "_compression_probe_executor": partial(ThreadPoolExecutor, thread_name_prefix="hermes-gateway-compress-fresh"),
     "_compression_decision_executor": partial(ThreadPoolExecutor, 2, thread_name_prefix="hermes-gateway-compress-decision"),
     "_hold_budget_executor": partial(ThreadPoolExecutor, thread_name_prefix="hermes-gateway-hold-budget"),
+    # One job, at a stop: the rows of turns still in flight. Queued behind housekeeping, a short wait
+    # would cancel it unstarted.
+    "_turn_record_executor": partial(ThreadPoolExecutor, 1, thread_name_prefix="hermes-gateway-turn-record"),
 }
 
 # Keep lock reads separate: a cancelled decision may still occupy
@@ -38,15 +41,6 @@ def run_pool_io(pool, func, /, *args, **kwargs):
         if getattr(pool, "_shutdown", False) and not isinstance(exc, ExecutorShutdownError):
             raise ExecutorShutdownError("Gateway is shutting down; executor unavailable") from exc
         raise
-
-
-def run_in_own_thread(func, /, *args):
-    """Start ``func`` at once on a thread of its own: a caller that stops waiting cannot cancel it unstarted."""
-    pool = ThreadPoolExecutor(1, thread_name_prefix="hermes-gateway-own")
-    try:
-        return run_pool_io(pool, func, *args)
-    finally:
-        pool.shutdown(wait=False)
 
 
 async def run_setup_io(runner, func, /, *args, **kwargs):

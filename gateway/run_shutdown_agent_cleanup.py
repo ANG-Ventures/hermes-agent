@@ -9,12 +9,14 @@ import asyncio
 import functools
 import logging
 import time
+from concurrent.futures import Future
 from contextlib import suppress
+from contextvars import copy_context
 from typing import Any, Awaitable, Callable, Optional
 
 logger = logging.getLogger("gateway.run")
 
-# Least time the stop waits for the rows of turns still in flight; the write goes on in its thread after it.
+# Least time the stop itself waits for the rows of turns still in flight; the exit waits for the rest.
 _TURN_RECORD_MIN_S = 1.0
 
 
@@ -69,9 +71,10 @@ class GatewayAgentCleanupMixin:
                 flush_agent_history_to_file(getattr(agent, "session_id", None), _session_messages)
 
     @staticmethod
-    async def _clean_up_until(deadline: Optional[float], label: str, steps: list[Callable[[], Awaitable[Any]]]) -> None:
+    async def _clean_up_until(deadline: Optional[float], label: str, steps: list[Callable[[], Awaitable[Any]]]) -> int:
         """Run ``steps`` one after the other until ``deadline`` (``time.monotonic()``, None: no bound). The step
         running then is left to its worker thread and the rest are skipped; one warning says how many.
+        Returns how many finished.
 
         Each step has a bound of its own (10 s, 30 s), but nothing bounded their sum: 15 interrupted agents
         ran the stop into the watchdog before any adapter was closed (t_f5560468). A skipped agent loses
@@ -86,23 +89,60 @@ class GatewayAgentCleanupMixin:
             if task is None or not await GatewayAdapterLifecycleMixin._wait_or_detach(task, left):
                 logger.warning("Shutdown phase: %s out of time, %d of %d done; going on without the rest",
                                label, done, len(steps))
-                return
+                return done
             await task
+        return len(steps)
 
-    async def _finalize_shutdown_agents(self, active_agents: dict[str, Any], *, deadline: Optional[float] = None) -> None:
+    def _start_turn_records(self, active_agents: dict[str, Any]) -> Optional[Future]:
+        """Start writing the rows of the turns still in flight, on the thread kept for it. The exit waits for
+        that thread too (``run_exit_backstop.wait_for_turn_records``), so a slow write outlives the stop."""
+        agents = self._abandonable_agents(active_agents)  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
+        if not agents:
+            return None
+        from agent.turn_finalizer import emit_abandoned_session_ends, in_flight_turn_ids
+        from gateway.run_exit_backstop import exit_after_turn_records
+
+        finalizing: list = []  # these turns write their own row
+        recorded: list[str] = []
+        ids = set(in_flight_turn_ids(agents, finalizing)) - {turn_id for _agent, turn_id in finalizing}
+        reason = "gateway_restart" if getattr(self, "_restart_requested", False) else "gateway_shutdown"
+        # The hook chain can price an unaccepted billed call (a model-metadata fetch): never on the loop.
+        pool = self._get_or_create_pool("_turn_record_executor")  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
+        future = pool.submit(copy_context().run, emit_abandoned_session_ends, agents, reason, recorded)
+        exit_after_turn_records(future, lambda: sorted(ids.difference(recorded)))
+        return future
+
+    async def _await_turn_records(self, future: Future, timeout: Optional[float]) -> None:
+        bound: float = self._FINALIZE_TIMEOUT_S  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
+        bound = bound if timeout is None else min(timeout, bound)
+        done, _pending = await asyncio.wait([asyncio.wrap_future(future)], timeout=bound)  # never cancels it
+        if not done:
+            logger.warning("Shutdown: in-flight turns still being recorded after %.1fs; going on, "
+                           "the exit waits for the rest", bound)
+        elif (exc := future.exception()) is not None:
+            logger.warning("Shutdown: recording the in-flight turns failed", exc_info=exc)
+        elif emitted := future.result():
+            logger.info("Shutdown: recorded %d in-flight turn(s) as interrupted", emitted)
+
+    async def _finalize_shutdown_agents(self, active_agents: dict[str, Any], *, deadline: Optional[float] = None) -> int:
         """``deadline`` (``time.monotonic()``): when adapter teardown must be over. The transcripts are always
-        flushed, the turn rows may use all that is left, the per-agent hooks and cleanup half of the rest."""
-        for agent in active_agents.values():
-            self._flush_agent_transcript_at_shutdown(agent)
+        flushed, the turn rows may use all that is left, the per-agent hooks and cleanup half of the rest.
+        Returns how many agents got their hooks and cleanup."""
         # Fork: turns still in flight here (drain + interrupt-settle expired while blocked in a
         # provider stream or a tool) never return from run_conversation before the process exits,
         # so on_session_end never fires and Blackbox keeps their turn_api_calls with no turns row.
         # Record them as interrupted now; finished turns are skipped by the per-turn emitted marker.
-        # Off-loop + bounded like the hooks below. getattr-guard: bare shutdown-path doubles.
-        _emit_abandoned = getattr(self, "_emit_abandoned_turn_session_ends", None)
-        if callable(_emit_abandoned):
-            await _emit_abandoned(active_agents, **(
-                {} if deadline is None else {"timeout": max(_TURN_RECORD_MIN_S, deadline - time.monotonic())}))
+        # Started before the transcript flushes, which run on the loop: a stalled one must not cost the rows.
+        records = None
+        try:
+            records = self._start_turn_records(active_agents)
+        except Exception:
+            logger.warning("Shutdown: could not start recording the in-flight turns", exc_info=True)
+        for agent in active_agents.values():
+            self._flush_agent_transcript_at_shutdown(agent)
+        if records is not None:
+            await self._await_turn_records(
+                records, None if deadline is None else max(_TURN_RECORD_MIN_S, deadline - time.monotonic()))
 
         async def _finalize_one(session_key: str, agent: Any) -> None:
             # Off-loop + bounded: plugin on_session_finalize hooks can do arbitrary synchronous work
@@ -119,6 +159,6 @@ class GatewayAgentCleanupMixin:
             # SIGTERM never completed.
             await self._cleanup_agent_resources_off_loop(agent, context="shutdown finalize", session_key=session_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
 
-        await GatewayAgentCleanupMixin._clean_up_until(
+        return await GatewayAgentCleanupMixin._clean_up_until(
             halfway_to(deadline), "agent cleanup",
             [functools.partial(_finalize_one, key, agent) for key, agent in active_agents.items()])

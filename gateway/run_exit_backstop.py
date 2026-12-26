@@ -17,6 +17,7 @@ import os
 import signal
 import threading
 import time
+from concurrent.futures import Future, wait
 from typing import Any, Awaitable, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,31 @@ def _default_cleanup_timeout() -> float:
     if _kill_deadline is None:
         return POST_TEARDOWN_CLEANUP_TIMEOUT_S
     return max(POST_TEARDOWN_CLEANUP_TIMEOUT_S, _kill_deadline - time.monotonic())
+
+
+# The stop's write of the rows of turns still in flight, and what names the turns it has not written yet.
+_turn_records: Optional[tuple[Future, Callable[[], list[str]]]] = None
+# Kept back from the exit's cleanup bound for the log drain that follows the wait.
+_AFTER_TURN_RECORDS_S = 1.0
+
+
+def exit_after_turn_records(future: Future, missing: Callable[[], list[str]]) -> None:
+    """Make the exit wait for ``future``: ``os._exit`` ends its thread mid-write, and nothing else joins it
+    once the stop has given up on it (t_f5560468)."""
+    global _turn_records
+    _turn_records = (future, missing)
+
+
+def wait_for_turn_records() -> None:
+    """Wait for the write as long as the exit's cleanup may run, then say how many turns have no row."""
+    if _turn_records is None:
+        return
+    future, missing = _turn_records
+    started = time.monotonic()
+    if wait([future], timeout=_default_cleanup_timeout() - _AFTER_TURN_RECORDS_S).not_done:
+        unrecorded = missing()
+        logger.warning("Exiting with %d in-flight turn(s) still unrecorded after a last %.1fs wait: %s",
+                       len(unrecorded), time.monotonic() - started, " ".join(unrecorded) or "none")
 
 
 def _graceful_exit(code: int) -> None:

@@ -6606,41 +6606,6 @@ class GatewayRunner(
             line += "; own final write unconfirmed: %s" % " ".join(pending)
         return line
 
-    async def _emit_abandoned_turn_session_ends(self, active_agents: dict[str, Any], *, timeout: Optional[float] = None) -> None:
-        timeout = self._FINALIZE_TIMEOUT_S if timeout is None else min(timeout, self._FINALIZE_TIMEOUT_S)
-        agents = self._abandonable_agents(active_agents)
-        if not agents:
-            return
-        reason = (
-            "gateway_restart"
-            if getattr(self, "_restart_requested", False)
-            else "gateway_shutdown"
-        )
-        # Passed by reference, never called here: the hook chain can price an
-        # unaccepted billed call (a model-metadata fetch). On its own thread: queued
-        # behind housekeeping, the timeout would cancel it unstarted (rows lost).
-        from agent.turn_finalizer import emit_abandoned_session_ends
-        from gateway.turn_setup_io import run_in_own_thread
-
-        try:
-            emitted = await asyncio.wait_for(
-                run_in_own_thread(emit_abandoned_session_ends, agents, reason),
-                timeout=timeout,
-            )
-            if emitted:
-                logger.info(
-                    "Shutdown: recorded %d in-flight turn(s) as interrupted (%s)",
-                    emitted,
-                    reason,
-                )
-        except TimeoutError:
-            logger.warning(
-                "Abandoned-turn on_session_end hooks exceeded %.1fs; proceeding.",
-                timeout,
-            )
-        except Exception as exc:
-            logger.debug("Abandoned-turn on_session_end emit failed: %s", exc)
-
     def _bind_route_known(self, agent, session_key) -> None:
         """Hand the agent this session's persisted route-note ``Known`` and its writer
         (agent/route_identity.py). The writer persists to ``SessionEntry.route_known`` and raises
@@ -10270,12 +10235,17 @@ def _exit_after_graceful_shutdown(exit_code: int) -> None:
         from hermes_cli.cpu_profile import write_cpu_profile
         write_cpu_profile()
 
+    def _wait_for_turn_records() -> None:  # late: the row thread writes on while the steps above run
+        from gateway.run_exit_backstop import wait_for_turn_records
+        wait_for_turn_records()
+
     def _drain_logs() -> None:  # os._exit bypasses the listener's atexit drain. Bounded, no restart, NOT
         # flush_log_queue(): a listener wedged on the rotation lock would re-freeze shutdown in an unbounded stop() join.
         from hermes_logging import drain_log_queue
         drain_log_queue(timeout=1.0)
 
-    for _step in (_stop_shell_hooks, _release_locks, _fence_lanes, _mark_exited, _flush_metrics, _write_cpu_profile, _drain_logs):
+    for _step in (_stop_shell_hooks, _release_locks, _fence_lanes, _mark_exited, _flush_metrics, _write_cpu_profile,
+                  _wait_for_turn_records, _drain_logs):
         _best_effort(_step)
     os._exit(exit_code)
 

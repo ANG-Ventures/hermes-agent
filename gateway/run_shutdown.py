@@ -2001,8 +2001,8 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
             with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart: %s"):
                 await self._launch_detached_restart_command()
         _deadline = GatewayShutdownMixin._adapter_teardown_deadline(self, ctx)
-        await self._finalize_shutdown_agents(ctx.active_agents, deadline=_deadline)
-        logger.info("Shutdown phase: %d agent(s) finalized at +%.2fs", len(ctx.active_agents), ctx.elapsed())
+        _done = await self._finalize_shutdown_agents(ctx.active_agents, deadline=_deadline)
+        logger.info("Shutdown phase: %s of %d agent(s) finalized at +%.2fs", _done, len(ctx.active_agents), ctx.elapsed())
         # Idle cached agents too: their MemoryProviders may never have seen on_session_end().
         _cache_lock = getattr(self, "_agent_cache_lock", None)
         _cache = getattr(self, "_agent_cache", None)
@@ -2011,12 +2011,12 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
                 _idle_agents = list(_cache.items())
                 _cache.clear()
             # Bounded + off-loop: a wedged memory provider here once made SIGTERM hang forever.
-            await GatewayShutdownMixin._clean_up_until(halfway_to(_deadline), "idle agent cleanup", [
+            _done = await GatewayShutdownMixin._clean_up_until(halfway_to(_deadline), "idle agent cleanup", [
                 functools.partial(
                     self._cleanup_agent_resources_off_loop, _entry[0] if isinstance(_entry, tuple) else _entry,
                     context="shutdown idle-cache", session_key=_key)
                 for _key, _entry in _idle_agents])
-            logger.info("Shutdown phase: %d idle agent(s) cleaned up at +%.2fs", len(_idle_agents), ctx.elapsed())
+            logger.info("Shutdown phase: %s of %d idle agent(s) cleaned up at +%.2fs", _done, len(_idle_agents), ctx.elapsed())
         # Settle completion flush tasks while adapters are alive so every watcher gets a retryable result.
         cancel_completion_batches = getattr(self, "_cancel_process_completion_batch_tasks", None)
         if cancel_completion_batches is not None:
