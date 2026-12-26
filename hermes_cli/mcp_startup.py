@@ -313,7 +313,8 @@ def turn_has_mcp_tools(agent) -> bool:
             logging.getLogger(__name__).warning(
                 "Session %s starts without the tools of MCP server(s) %s: not connected. They join a later turn "
                 "once connected.", getattr(agent, "session_id", None), ", ".join(missing))
-    return has_registered_mcp_tools() or holds_withdrawn_mcp_tools(getattr(agent, "valid_tool_names", None) or ())
+    from agent.tool_snapshot import held_tool_origins
+    return has_registered_mcp_tools() or holds_withdrawn_mcp_tools(held_tool_origins(agent))
 
 
 def ensure_mcp_discovery_before_agent_build(

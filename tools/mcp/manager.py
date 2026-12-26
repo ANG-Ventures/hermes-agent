@@ -1151,23 +1151,34 @@ def has_registered_mcp_tools() -> bool:
         return bool(_store.tool_server_names)
 
 
-def parked_mcp_tool_names() -> set[str]:
-    """Tools of the current profile's parked servers: unregistered for now, back with the server."""
+def returning_mcp_tools(held: Mapping[str, str]) -> set[str]:
+    """Which of *held* (tool name -> origin, "" when unknown) the current profile gets back although a park
+    unregistered them. The owner's return with the server. A borrower's return at its next call, also after the
+    server is back, unless the server meanwhile dropped that exact tool."""
     scope = _models._mcp_registry_scope()
+    profile = _models._effective_caller_scope()
+    returning: set[str] = set()
     with _store.lock:
-        return set().union(*(server._parked_tool_names for key, server in _store.servers.items()
-                             if _models._server_visible_in_scope(key, scope)))
+        for key, server in _store.servers.items():
+            if not _models._server_visible_in_scope(key, scope):
+                continue
+            view = server._adopter_tool_names.get(scope, server._adopter_tool_names.get(profile))
+            if view is None:
+                returning |= server._parked_tool_names & held.keys()
+            else:
+                returning |= {name for name, origin in held.items() if name in view and origin in ("", view[name])}
+    return returning
 
 
-def holds_withdrawn_mcp_tools(tool_names: Iterable[str]) -> bool:
-    """True if a snapshot still lists an MCP tool that is neither registered nor merely parked: its server
-    dropped it or left the config. A parked server's tools keep their slot; they return with the server."""
-    held = {name for name in tool_names if name.startswith(MCP_TOOL_NAME_PREFIX)}
+def holds_withdrawn_mcp_tools(held: Mapping[str, str]) -> bool:
+    """True if a snapshot still lists an MCP tool that is neither registered nor coming back after a park:
+    its server dropped it or left the config."""
+    held = {name: origin for name, origin in held.items() if name.startswith(MCP_TOOL_NAME_PREFIX)}
     if not held:
         return False
-    parked = parked_mcp_tool_names()
     with _store.lock:
-        return bool(held - parked - _store.tool_server_names.keys())
+        registered = set(_store.tool_server_names)
+    return bool(held.keys() - registered - returning_mcp_tools(held))
 
 
 def get_registered_mcp_server_names() -> set:

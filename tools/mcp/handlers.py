@@ -1410,7 +1410,7 @@ def _register_candidates(name: str, candidates: list[_Candidate], *, check_fn: C
         registry.register(
             name=c.registry_name, toolset=toolset_name, schema=c.schema, handler=c.handler, check_fn=check_fn,
             is_async=False, description=c.schema.get("description") or "", scope=scope_value,
-            execution_timeout=execution_timeout)
+            execution_timeout=execution_timeout, origin=c.origin)
         if registry.get_toolset_for_tool(c.registry_name) == toolset_name:
             _track_mcp_tool_server(c.registry_name, name)
             if scope_value is not None:
@@ -1708,7 +1708,7 @@ def restore_adopter_overlay_for_server(
                 with _store.lock:
                     _store.adopted_identities.setdefault(key, {})[scope] = resolved_id
                     adopter_tools = getattr(server, "_adopter_tool_names", None)
-                    if (names or replace_view) and isinstance(adopter_tools, dict):
+                    if isinstance(adopter_tools, dict):
                         adopter_tools[scope] = _origins_of(resolved_candidates, names)
                     if names:
                         server._registered_tool_names = sorted(
@@ -1812,14 +1812,13 @@ def _register_connected_into_current_scope(servers: dict) -> int:
             name, resolved_candidates,
             check_fn=_make_check_fn(name), scope=lambda: scope, lazy=False, key=key,
             execution_timeout=config.get("timeout"))
-        if names:
-            registered_servers += 1
-            with _store.lock:
-                adopter_tools = getattr(server, "_adopter_tool_names", None)
-                if isinstance(adopter_tools, dict):
-                    adopter_tools[scope] = _origins_of(resolved_candidates, names)
-                server._registered_tool_names = sorted(
-                    set(getattr(server, "_registered_tool_names", []) or ()) | set(names))
+        registered_servers += bool(names)
+        with _store.lock:
+            adopter_tools = getattr(server, "_adopter_tool_names", None)
+            if isinstance(adopter_tools, dict):
+                adopter_tools[scope] = _origins_of(resolved_candidates, names)
+            server._registered_tool_names = sorted(
+                set(getattr(server, "_registered_tool_names", []) or ()) | set(names))
     return registered_servers
 
 

@@ -9,6 +9,7 @@ import threading
 from collections import OrderedDict
 from typing import Optional
 
+from tools.registry import registry
 from tools.user_device.schema import apply_device_parameter
 
 logger = logging.getLogger("tools.mcp.client")
@@ -38,6 +39,28 @@ def _agent_tool_defs(agent) -> list:
 def agent_tool_names(agent) -> list:
     """Names of ``agent.tools`` in wire order (unnamed entries skipped)."""
     return [name for name in map(_def_name, _agent_tool_defs(agent)) if name]
+
+
+def begin_tool_snapshot() -> tuple[int, dict]:
+    """(registry generation, tool name -> origin) to read BEFORE building definitions: what lands during the slow
+    build then counts as newer. Origins cover the tools whose name does not say what they call (MCP)."""
+    return registry._generation, {entry.name: entry.origin for entry in registry.get_all_entries() if entry.origin}
+
+
+def _recorded_origins(agent) -> dict:
+    origins = getattr(agent, "_tool_origins", None)
+    return origins if isinstance(origins, dict) else {}
+
+
+def held_tool_origins(agent) -> dict:
+    """Name -> origin of every tool the agent's snapshot lists; "" when none was recorded."""
+    origins = _recorded_origins(agent)
+    return {name: origins.get(name, "") for name in getattr(agent, "valid_tool_names", None) or ()}
+
+
+def _replaced(then: dict, now: dict) -> set:
+    """Names that now call another tool. An origin missing on either side is no evidence of that."""
+    return {name for name, origin in then.items() if origin and now.get(name) and now[name] != origin}
 
 
 def _resolve_refresh_toolsets(agent, enabled_override, disabled_override):
@@ -87,7 +110,8 @@ def _frozen_tool_names(registered: set) -> frozenset:
 
 def _publish_tool_snapshot(
     agent, new_defs: list, new_names: set, *, snapshot_generation: int, built_generation: int, selection: tuple,
-    staged_engine_names: set, content_aware: bool, prefix_registered: Optional[set]) -> Optional[set]:
+    staged_engine_names: set, content_aware: bool, prefix_registered: Optional[set],
+    origins: dict) -> Optional[set]:
     """Single atomic read-diff-publish under ``_agent_tools_lock`` so ``added`` matches what
     was published and a stale (older-generation) rebuild can't overwrite a newer one. Returns
     the added names, or None when nothing was published (unchanged, or a newer snapshot won)."""
@@ -99,23 +123,30 @@ def _publish_tool_snapshot(
             return None  # a newer snapshot already won
         current_defs = _agent_tool_defs(agent)
         current = {_def_name(t) for t in current_defs}
+        kept_origins: dict = {}
+        replaced: set = set()
         if prefix_registered is not None:
+            sent_origins = {name: origin for name, origin in _recorded_origins(agent).items() if name in current}
+            replaced = _replaced(sent_origins, origins)
+            kept_origins = {name: origin for name, origin in sent_origins.items() if name not in replaced}
             # Neither the registry (read after the build) nor the toolset selection moved since the last
             # snapshot: a name can only be new here because a check_fn flipped, and tools[] stays frozen
             # for that (#101367). A registration or a widened selection appends as before.
             recorded_selection = getattr(agent, "_tool_snapshot_selection", None)
             frozen = built_generation == published_gen and selection == recorded_selection
             held = _frozen_tool_names(prefix_registered) if frozen else frozenset()
-            new_defs, new_names = _merge_preserving_prefix(current_defs, new_defs, prefix_registered, held)
+            new_defs, new_names = _merge_preserving_prefix(current_defs, new_defs, prefix_registered, held, replaced)
         new_defs, new_names = _drop_session_tools(agent, new_defs, new_names)
         # Record the generation (the one read BEFORE the build: a registration that landed during it may
         # be missing from these definitions) and selection even when unchanged, so an in-flight older
         # caller can't clobber.
         agent._tool_snapshot_generation = max(published_gen, snapshot_generation)
         agent._tool_snapshot_selection = selection
-        # Same name set: nothing to publish, unless the caller is content_aware
-        # (explicit reload, compaction) and the serialized schema bytes moved.
-        if new_names == current and not (content_aware and _tool_defs_content_changed(agent, new_defs)):
+        agent._tool_origins = {name: origin for name, origin in {**origins, **kept_origins}.items() if name in new_names}
+        # Same name set: nothing to publish, unless a name now calls another tool, or the caller is
+        # content_aware (explicit reload, compaction) and the serialized schema bytes moved.
+        if new_names == current and not replaced and not (
+                content_aware and _tool_defs_content_changed(agent, new_defs)):
             return None
         agent.tools = new_defs
         agent.valid_tool_names = new_names
@@ -143,8 +174,8 @@ def refresh_agent_mcp_tools(
     request prefix and any moved byte re-prefills the whole history — existing tools keep their
     slot and the schema bytes already sent (a refreshed description is rendered ahead of the
     conversation), a still-registered tool whose ``check_fn`` merely flapped is carried forward
-    (``check_fn`` gates exposure, never invocation), so is a parked MCP server's tool, any other
-    deregistered tool is dropped, new tools
+    (``check_fn`` gates exposure, never invocation), so is an MCP tool a park unregistered that comes back,
+    any other deregistered tool is dropped, a name that now calls another MCP tool takes that tool's schema, new tools
     append at the tail, unless neither the registry generation nor the toolset selection moved since
     the last snapshot: then only a ``check_fn`` flip can bring a name in, and tools[] stays frozen for
     it (bridge tools included). The caller owns the prompt-cache contract.
@@ -153,12 +184,11 @@ def refresh_agent_mcp_tools(
     first turn) a same-name schema change is published. The caller has already
     accepted the cache break, or nothing has been cached yet."""
     from tools.schemas import get_tool_definitions
-    from tools.registry import registry
     from tools.toolsets import agent_tool_surface, tool_selection_key
     enabled, disabled = _resolve_refresh_toolsets(agent, enabled_override, disabled_override)
     # Generation captured BEFORE the slow get_tool_definitions call (a slower caller holding an
     # OLDER set must not clobber a newer one); definitions computed OUTSIDE the lock.
-    snapshot_generation = registry._generation
+    snapshot_generation, origins = begin_tool_snapshot()
     from agent.delegation_backends import adopt_built_backend, saved_backend
     built_backend = saved_backend()
     new_defs = agent_tool_surface(agent, list(
@@ -173,10 +203,10 @@ def refresh_agent_mcp_tools(
     if preserve_prefix:
         try:
             prefix_registered = {entry.name for entry in registry.get_all_entries()}
-            # A parked server's tools are unregistered only until it is back, and a call revives it.
+            # A park unregisters tools only until the server is back (a borrower's: until its next call).
             if "tools.mcp.manager" in sys.modules:
-                from tools.mcp.manager import parked_mcp_tool_names  # health: allow PLC0415 -- loads the MCP client
-                prefix_registered |= parked_mcp_tool_names()
+                from tools.mcp.manager import returning_mcp_tools  # health: allow PLC0415 -- loads the MCP client
+                prefix_registered |= returning_mcp_tools(held_tool_origins(agent))
         except Exception:
             pass  # fail open to the plain rebuild
     else:
@@ -188,7 +218,7 @@ def refresh_agent_mcp_tools(
     added = _publish_tool_snapshot(
         agent, new_defs, new_names, snapshot_generation=snapshot_generation, built_generation=built_generation,
         selection=tool_selection_key(enabled, disabled), staged_engine_names=staged_engine_names,
-        content_aware=content_aware, prefix_registered=prefix_registered)
+        content_aware=content_aware, prefix_registered=prefix_registered, origins=origins)
     backend_before = getattr(agent, "_delegation_backend", None)
     published_gen = getattr(agent, "_tool_snapshot_generation", -1)
     stale = isinstance(published_gen, int) and snapshot_generation < published_gen  # a newer snapshot won
@@ -235,6 +265,8 @@ def persist_agent_tool_names(agent) -> None:
         pin = {"version": tool_pin_version(), "tools": _agent_tool_defs(agent)}
         if isinstance(backend := getattr(agent, "_delegation_backend", None), str) and backend:
             pin["delegation_backend"] = backend  # what its delegate_task was built from: the session routes on it
+        if origins := {name: origin for name, origin in held_tool_origins(agent).items() if origin}:
+            pin["origins"] = origins
         if (store := agent_interface(agent)) is not None:
             store.sessions.update_tool_pin(session_id, pin)
         else:
@@ -267,7 +299,6 @@ def _pin_restore_held(agent, registered: set) -> tuple[bool, frozenset]:
     """(pinned here, held) for a restore from this session's pin: whether this process wrote the pin (the
     rebuild is the same conversation), and the names it holds back: those the freeze holds when neither the
     registry nor the agent's toolset selection has moved since."""
-    from tools.registry import registry
     session_id = getattr(agent, "session_id", None)
     if not session_id:
         return False, frozenset()
@@ -304,19 +335,18 @@ def _drop_gated_carried_tools(merged: list, carried: set) -> list:
             or _DYNAMIC_SCHEMA_REWRITERS[_def_name(t)](t, available) is not None]
 
 
-def _pinned_tool_defs(saved, fresh, keep_bytes=False) -> tuple:
+def _pinned_tool_defs(saved, fresh, keep_bytes=False, replaced=frozenset()) -> tuple:
     """(pinned, same_code, definitions) for a tools[] pin, either shape: a pin from the SAME code keeps
     its bytes; otherwise (``hermes update``, a legacy name list) each tool takes this process's
-    definition (``fresh``, else its registry schema)."""
+    definition (``fresh``, else its registry schema), and so does a ``replaced`` name."""
     pinned, version = (saved.get("tools") or [], saved.get("version")) if isinstance(saved, dict) else (saved, None)
     if not isinstance(pinned, list):
         return [], False, []
-    from tools.registry import registry
     same_code = version is not None and version == tool_pin_version()
 
     def _pinned_def(item):
         name = item if isinstance(item, str) else _def_name(item) if isinstance(item, dict) else None
-        if isinstance(item, dict) and (same_code or keep_bytes):
+        if isinstance(item, dict) and (same_code or keep_bytes) and name not in replaced:
             return item
         if name in fresh:
             return fresh[name]
@@ -335,7 +365,6 @@ def _refresh_name_dependent_defs(merged: list, dropped: set, fresh: dict) -> lis
     if not dropped:
         return merged
     from tools.schemas import _DYNAMIC_SCHEMA_REWRITERS
-    from tools.registry import registry
     from tools.schema_sanitizer import sanitize_tool_schemas
     available = {_def_name(t) for t in merged}
 
@@ -374,10 +403,12 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
     process that wrote the pin a pinned Tool Search bridge tool keeps its slot (it is synthesized, never
     registered, exactly as the between-turns refresh keeps it) and a tool new only because its ``check_fn``
     flipped stays out (``_pin_restore_held``)."""
-    pinned, same_code, pinned_defs = _pinned_tool_defs(saved, {_def_name(t): t for t in _agent_tool_defs(agent)})
+    pinned_origins = (saved.get("origins") if isinstance(saved, dict) else None) or {}
+    built_origins = _recorded_origins(agent)
+    pinned, same_code, pinned_defs = _pinned_tool_defs(
+        saved, {_def_name(t): t for t in _agent_tool_defs(agent)}, replaced=_replaced(pinned_origins, built_origins))
     if not pinned:
         return False
-    from tools.registry import registry
     fresh_defs = _agent_tool_defs(agent)
     fresh = {_def_name(t): t for t in fresh_defs}
     registered_names = {entry.name for entry in registry.get_all_entries()}
@@ -402,6 +433,7 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
         with _agent_tools_lock:
             agent.tools = merged
             agent.valid_tool_names = merged_names
+            agent._tool_origins = {**pinned_origins, **built_origins}
     if isinstance(saved, dict) and saved.get("delegation_backend"):
         from agent.delegation_backends import adopt_built_backend
         adopt_built_backend(agent, pinned, saved["delegation_backend"])
@@ -413,12 +445,14 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
 
 
 def _merge_preserving_prefix(current_defs: list, new_defs: list, registered_names: set,
-                             held: frozenset | set = frozenset()) -> tuple[list, set]:
+                             held: frozenset | set = frozenset(),
+                             replaced: frozenset | set = frozenset()) -> tuple[list, set]:
     """Fold a fresh tool snapshot into a live one without moving existing bytes. Ordered by
     ``current_defs`` (the cached request prefix): a name already sent keeps its slot and the
     schema bytes already sent; a name only in the live list is kept if still registered
     (``check_fn`` flapped), else dropped; a name only in the fresh list is appended at the tail
-    unless it is in ``held`` (a name that can only be new because a ``check_fn`` flipped).
+    unless it is in ``held`` (a name that can only be new because a ``check_fn`` flipped). A ``replaced`` name
+    is another tool now: it takes the fresh schema in its slot, or leaves with the tool that was sent.
 
     A refreshed schema is not substituted in place. Tool JSON is rendered ahead of the
     conversation, so one changed description means the next prompt no longer starts with the
@@ -438,7 +472,9 @@ def _merge_preserving_prefix(current_defs: list, new_defs: list, registered_name
     for entry in current_defs:
         name = _def_name(entry)
         replacement = fresh.pop(name, None)
-        if replacement is not None or name in BRIDGE_TOOL_NAMES or (name and name in registered_names):
+        if name in replaced:
+            merged.extend([replacement] if replacement is not None else [])
+        elif replacement is not None or name in BRIDGE_TOOL_NAMES or (name and name in registered_names):
             merged.append(entry)
     merged.extend(entry for name, entry in fresh.items() if name not in held)
     return merged, {_def_name(t) for t in merged}
