@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 from typing import Any, Callable, Iterable, Mapping, Optional
 from weakref import WeakValueDictionary
 
@@ -279,7 +280,17 @@ class TelegramInbound:
             else:  # the adapter holds the event, or Telegram gives it again
                 self._handed.pop(id(wire), None)
                 self.offsets.acknowledged(handed)
+                self._forget_position(event)
             raise
+
+    def _forget_position(self, event: MessageEvent) -> None:
+        """The adapter noted a live location's position before any host had it, and would drop the same edit when it is
+        read again as no news. Noted as infinitely old, the next edit passes. Without a note it would not: the adapter
+        takes the edit of a share it does not know for one that was passed on before a restart."""
+        shares = self._adapter.__dict__.get("_telegram_live_location_shares", {})
+        share = (event.source.chat_id, event.message_id)
+        if share in shares:
+            shares[share] = (-math.inf, *shares[share][1:])
 
     def _has(self, wire: dict[str, Any]) -> bool:
         """Did the buffer get *wire*, which a host may have acknowledged since?"""

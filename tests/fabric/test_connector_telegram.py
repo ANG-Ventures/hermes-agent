@@ -495,9 +495,10 @@ async def test_a_later_message_does_not_overtake_one_whose_handover_is_tried_aga
 
 
 @pytest.mark.asyncio
-async def test_a_moved_live_location_whose_handover_fails_is_not_lost(bot_api, holders, monkeypatch):
-    """The adapter compares a position with the last one it passed on, so a second reading would be no news to it."""
-    monkeypatch.setattr(offsets_module, "FAILED_AGAIN_S", (0.01, 0.01))
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_a_moved_live_location_whose_handover_fails_is_not_lost(bot_api, holders, monkeypatch, cancelled):
+    """The adapter compares a position with the last one it noted, so a second reading would be no news to it."""
+    monkeypatch.setattr(offsets_module, "FAILED_AGAIN_S", (0.5, 0.5) if cancelled else (0.01, 0.01))
     holder = await holders()
     host = await holder.host()
     pin = bot_api._inbound({"id": USER, "type": "private", "first_name": "S"}, USER,
@@ -505,12 +506,24 @@ async def test_a_moved_live_location_whose_handover_fails_is_not_lost(bot_api, h
     await async_wait_until(lambda: host.inbound, what="the pin")
     await host.ack(host.inbound[0][1])
     tries = await failing_once(holder)
+    share, handling = holder.inbound._share, []
+
+    async def noted_share(event):
+        handling.append(asyncio.current_task())
+        return await share(event)
+    holder.inbound._share = noted_share
     message = pin["message"]
     bot_api._push({"update_id": next(bot_api._update_ids), "edited_message": {
         **message, "edit_date": message["date"] + 5,
         "location": {"latitude": 0.0, "longitude": 0.001, "live_period": 900}}})
+    if cancelled:
+        await async_wait_until(lambda: tries, what="the first try")
+        handling[0].cancel()
     await async_wait_until(lambda: tries and (len(host.inbound) == 2 or not bot_api.kept()), what="the move")
     assert len(host.inbound) == 2, "Telegram was told to forget it"
+    assert "longitude: 0.001" in tries[-1]
+    await host.ack(host.inbound[1][1])
+    await async_wait_until(lambda: not bot_api.kept(), what="Telegram to be told")
     await host.close()
 
 
