@@ -353,7 +353,11 @@ def validate_worker_alias_pin(assignee, model, provider):
     if worker_command(home) is not None:  # Native runners never launch chat.
         return
     with _worker_profile_scope(home):
-        cfg = _profile_effective_config(Path(home) / "config.yaml")
+        try:
+            cfg = _profile_effective_config(Path(home) / "config.yaml")
+        except Exception:
+            # The flagship gate reports unreadable profiles as unresolved routes.
+            return
         section = cfg.get("model") or {}
         raw = model or (section if isinstance(section, str) else section.get("default") or section.get("model"))
         hit = _alias_hit(cfg, raw, home) if isinstance(raw, str) and raw else None
