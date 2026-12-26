@@ -104,7 +104,7 @@ def test_report_of_a_clean_board_and_one_with_refused_texts(home):
         good, closed = card("good"), card("closed")
         big = card("big", body=MARK + "x" * 62_616)                    # over the compact profile's body cap
         behind = kb.add_comment(conn, big, "lane-a", f"{MARK} waits for its card")
-        both = card("t" * 200, body=f"{MARK} key {FAKE_SECRET}")       # title over the cap AND a pattern match
+        both = card("t" * 512, body=f"{MARK} key {FAKE_SECRET}")       # title over the cap AND a pattern match
         child = card("child")
         key = kb.add_comment(conn, good, "lane-a", f"{MARK} token {FAKE_SECRET}")
         long = kb.add_comment(conn, good, "lane-a", MARK + "x" * 20_000)   # over the comment cap
