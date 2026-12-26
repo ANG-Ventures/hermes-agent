@@ -444,12 +444,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 
             board = resolved or kb.get_current_board()
             try:
-                section = kbs._board_owner_kanban_section()
-                kbs.large_enrollment(kbs.linear_board_entry(section, board))
-                kbs.recovery_checkpoint(kbs.linear_board_entry(section, board))
-                kbs.withheld_texts(kbs.linear_board_entry(section, board))
-                kbs.checkpoint_as_of(kbs.linear_board_entry(section, board))
-                kbs.masked_texts(kbs.linear_board_entry(section, board))
+                kbs.check_linear_switches(kbs.linear_board_entry(kbs._board_owner_kanban_section(), board))
             except ValueError as exc:
                 return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
             # Recovery owns only a sidecar; do not initialize the execution DB or flush pending writes.
@@ -6240,8 +6235,7 @@ def _cmd_linear_secrets(args: argparse.Namespace) -> int:
     for t in texts:
         print(f"{t['card']} {t['field']} rules={','.join(t['rules']) or '-'} known={','.join(t['known']) or '-'} "
               f"length={t['length']} {t['state']} releasable={'yes' if t['releasable'] else 'no'}")
-    print(f"secret texts: released={counts[sr.RELEASED]} refused={counts[sr.REFUSED]} masked={counts[km.MASKED]}; "
-          "no text is shown, read the card")
+    print("secret texts:", *(f"{s}={n}" for s, n in counts.items()), end="; no text is shown, read the card\n")
     return 0
 
 

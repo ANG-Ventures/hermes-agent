@@ -10,21 +10,24 @@ import sys
 
 import pytest
 
-import agent.redact as redact
+from agent import redact
 from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_linear_mask as km
 from hermes_cli import kanban_linear_out as lo, kanban_linear_secret_release as sr
+from tests.hermes_cli import test_kanban_linear_checkpoint_withheld_texts as withheld_tests
 from tests.hermes_cli import test_kanban_linear_secret_release as release_tests
 from tests.hermes_cli.linear_fake import RecoveryLinear, RewritingLinear
 from tests.hermes_cli.test_kanban_linear_checkpoint import matched, refused
 from tests.hermes_cli.test_kanban_linear_checkpoint_bootstrap import _iid, _meta
-from tests.hermes_cli.test_kanban_linear_checkpoint_withheld_texts import (  # noqa: F401  (unswitched: a fixture)
-    BIG_COMMENT, LEGACY_KEYS, SECRET, _cold, _link, _path, _show, _witness, unswitched)
+from tests.hermes_cli.test_kanban_linear_checkpoint_withheld_texts import (
+    BIG_COMMENT, LEGACY_KEYS, SECRET, _cold, _link, _path, _show, _witness)
 from tests.hermes_cli.test_kanban_linear_real_board import FAKE_SECRET
-from tests.hermes_cli.test_kanban_linear_secret_release import (  # noqa: F401  (board: a fixture)
-    MUTATING, OPAQUE, _card, _comment, _edit, _release, _state, _vault, board)
+from tests.hermes_cli.test_kanban_linear_secret_release import (
+    MUTATING, OPAQUE, _card, _comment, _edit, _release, _state, _vault)
 from tests.hermes_cli.test_kanban_linear_w5 import cli
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
+
+board, unswitched = release_tests.board, withheld_tests.unswitched   # fixtures
 
 VALUE, OTHER = "Zq8vTn3kLw5xRb7p", "Hm4cYs9dGf2jWa6e"
 LINE = f"DB_PASSWORD={VALUE} is in the old file"
@@ -44,7 +47,7 @@ def _config(*lines, drop="masked_texts"):
 
 
 @pytest.fixture
-def fake(unswitched):  # noqa: F811
+def fake(unswitched):
     _config("withheld_texts: true", "masked_texts: true")
     return unswitched
 
@@ -94,12 +97,12 @@ def _no_secret(fake):
     (f"`job` DB_PASSWORD={VALUE}", f"`job` {_mark()}"),
     (f"at postgresql://app:{VALUE}@db.example/x now", f"at {_mark()}"),
 ])
-def test_the_matching_word_and_the_rest_of_its_line_are_marked(board, text, want):  # noqa: F811
+def test_the_matching_word_and_the_rest_of_its_line_are_marked(board, text, want):
     sent, hidden = km.mask(text)
     assert sent == want and km._restored(sent, hidden) == text and redact.egress_rules(sent) == ()
 
 
-def test_no_start_of_a_value_with_spaces_is_left_before_the_mark(board):  # noqa: F811
+def test_no_start_of_a_value_with_spaces_is_left_before_the_mark(board):
     text = "config:\n  password: \"ab cd efgh ijkl mnop qrst uvwx\""
     sent, _ = km.mask(text)
     assert sent.startswith("config:\n") and "ab" not in sent.partition("\n")[2].replace(_mark(), "")
@@ -107,11 +110,11 @@ def test_no_start_of_a_value_with_spaces_is_left_before_the_mark(board):  # noqa
 
 @pytest.mark.parametrize("text", ["plain", f"key {FAKE_SECRET}", f"DB_PASSWORD={VALUE}\n{PEM}", f"{LINE}\n{_mark()}",
                                   f"DB_PASSWORD='{VALUE}\n{OTHER}'", f"DB_PASSWORD={VALUE}\\\n{OTHER}"])
-def test_no_mask_for_any_other_rule_a_text_that_has_a_mark_or_a_value_over_two_lines(board, text):  # noqa: F811
+def test_no_mask_for_any_other_rule_a_text_that_has_a_mark_or_a_value_over_two_lines(board, text):
     assert km.mask(text) is None
 
 
-def test_a_line_that_still_matches_is_marked_whole_and_a_text_that_still_does_is_withheld(board, monkeypatch):  # noqa: F811
+def test_a_line_that_still_matches_is_marked_whole_and_a_text_that_still_does_is_withheld(board, monkeypatch):
     monkeypatch.setattr(redact, "egress_rules", lambda t: ("assignment",) if "hot" in t else ())
     monkeypatch.setattr(km, "_judged", lambda t: t.replace("hot", "***"))
     monkeypatch.setattr(km, "_cut", lambda line, judged: line.index("hot") + 3)   # a cut that leaves the match
@@ -126,7 +129,7 @@ def test_a_line_that_still_matches_is_marked_whole_and_a_text_that_still_does_is
 @pytest.mark.parametrize("profile", [None, "large", "split"])
 def test_masked_texts_are_confirmed_claimable_and_rebuilt_line_by_line(request, tmp_path, monkeypatch, kind, profile):
     monkeypatch.setattr(release_tests, "RecoveryLinear", kind)
-    fake = request.getfixturevalue("fake")  # noqa: F811
+    fake = request.getfixturevalue("fake")
     if profile:
         _config(f"enrollment_profile: {profile}", drop="enrollment_profile")
     title = f"Rotate API_TOKEN={OTHER}"
@@ -323,7 +326,7 @@ def _claims(card, child, iid):
         return gate.claim_refusal(conn, card), gate.claim_refusal(conn, child), lo._blocker_refusal(conn, (iid,))
 
 
-def test_a_withheld_comment_holds_no_claim_and_a_withheld_body_does(unswitched):  # noqa: F811
+def test_a_withheld_comment_holds_no_claim_and_a_withheld_body_does(unswitched):
     fake = unswitched
     card, child = _card("good", "plain"), _card("child", "plain")
     _link(card, child)
@@ -344,7 +347,7 @@ def test_a_withheld_comment_holds_no_claim_and_a_withheld_body_does(unswitched):
     assert cli("linear-sync")["exit"] == 3 and _gate(child) == lo.REFUSE_PENDING
 
 
-def test_an_edited_comment_that_was_withheld_holds_the_claim_until_it_is_judged(unswitched):  # noqa: F811
+def test_an_edited_comment_that_was_withheld_holds_the_claim_until_it_is_judged(unswitched):
     card = _card("good", "plain")
     note = _comment(card, NOTE)
     assert cli("linear-sync")["exit"] == 3 and _gate(card) is None
@@ -393,7 +396,7 @@ def test_a_dry_run_counts_the_masks_and_records_none(fake):
 
 # --- the switch, the checkpoint, a re-enrolment -------------------------------------------------------------------
 
-def test_texts_withheld_before_the_switch_go_out_masked_after_it(unswitched):  # noqa: F811
+def test_texts_withheld_before_the_switch_go_out_masked_after_it(unswitched):
     card = _card("job", BODY)
     _comment(card, NOTE)
     assert cli("linear-sync")["exit"] == 3 and unswitched.issues == {}
@@ -412,7 +415,7 @@ def test_texts_withheld_before_the_switch_go_out_masked_after_it(unswitched):  #
 
 
 @pytest.mark.parametrize("value", ['"true"', "1", "null"])
-def test_any_other_value_of_the_switch_is_refused_by_name(unswitched, value):  # noqa: F811
+def test_any_other_value_of_the_switch_is_refused_by_name(unswitched, value):
     _card("good", "plain")
     _config(f"masked_texts: {value}")
     step = cli("linear-sync")

@@ -118,13 +118,15 @@ def sent_form(conn: Optional[sqlite3.Connection], kind: str, key: str, field: st
     return _records(conn, kind, key, field).get(text_hash(text), (text,))[0]
 
 
-def outgoing(conn: sqlite3.Connection, kind: str, key: str, field: str, text: Any) -> Any:
+def outgoing(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str, text: Any) -> Any:
     """:func:`sent_form` for egress to judge before a send: the full text when it holds a known secret value by now, so
     that nothing of it is sent."""
     from agent.redact import known_secret_classes
     from hermes_cli.kanban_linear_out import text_hash
     form = sent_form(conn, kind, key, field, text)
-    return text if form != text and (sr.known(conn, text_hash(text)) or known_secret_classes(text) != ()) else form
+    if conn is None or form == text:
+        return text
+    return text if sr.known(conn, text_hash(text)) or known_secret_classes(text) != () else form
 
 
 def local_form(conn: Optional[sqlite3.Connection], card: str, field: str, sent: str, local: Any) -> Optional[str]:
@@ -148,10 +150,10 @@ def _in_linear(conn: sqlite3.Connection, kind: str, key: str, field: str, digest
                    " OR name GLOB 'kanban_linear_out_unenrolled_*_confirmed')").fetchall())
 
 
-def make(conn: sqlite3.Connection, kind: str, key: str, field: str, text: Any) -> bool:
+def make(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str, text: Any) -> bool:
     """Record a masked form of the refused ``text``; False when it may not have one, or has it."""
     from hermes_cli.kanban_linear_out import text_hash
-    if not isinstance(text, str) or not text:
+    if conn is None or not isinstance(text, str) or not text:
         return False
     digest = text_hash(text)
     if (digest in _records(conn, kind, key, field) or sr.known(conn, digest)
@@ -198,15 +200,17 @@ def unmask(conn: sqlite3.Connection, card: str, field: str, text: str) -> None:
 def imported(conn: sqlite3.Connection, card: str, values: dict, local_body: Optional[str]) -> Optional[dict]:
     """``values`` read from Linear (the local header still on the body) as the local card may take them: in a field
     whose confirmed or last sent text is masked, the hidden line ends are back at the marks, and Linear's text is
-    recorded as the form of the result. None: a mark was changed or removed, or it is not clear which text the marks stand for."""
+    recorded as the form of the result. None: a mark was changed or removed, or it is not clear which text the marks
+    stand for."""
     from hermes_cli import kanban_linear_out as lo
     out, new = dict(values), []
     for field in lo.TEXT_FIELDS:
         value = values.get(field)
-        records = _records(conn, "card", card, field) if isinstance(value, str) else {}
+        records = _records(conn, "card", card, field)
         text = lo._linear_text(value, local_body) if field == "body" else value
         hidden = [records[h][1] for h in lo._rows(conn, card).get(field, ()) if h in records] if records else []
-        if not hidden or lo.text_hash(text) in records:   # not masked, or unchanged: :func:`local_form` has mapped it
+        # not masked, or unchanged (:func:`local_form` has mapped it)
+        if not hidden or not isinstance(value, str) or not isinstance(text, str) or lo.text_hash(text) in records:
             continue
         full = _restored(text, hidden[0]) if all(h == hidden[0] for h in hidden) else None
         if full is None:

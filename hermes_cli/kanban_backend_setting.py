@@ -215,6 +215,12 @@ def masked_texts(entry: Any) -> bool:
     return _switch(entry, MASKED_TEXTS_KEY)
 
 
+def check_linear_switches(entry: Any) -> None:
+    """ValueError for a board switch that is not a boolean, whatever the verb goes on to read."""
+    for switch in (large_enrollment, recovery_checkpoint, withheld_texts, checkpoint_as_of, masked_texts):
+        switch(entry)
+
+
 def large_enrollment(entry: Any) -> bool:
     """Validate the board owner's explicit opt-in; never fall back to stock on a malformed opt-in."""
     if not isinstance(entry, dict) or ENROLLMENT_PROFILE_KEY not in entry:

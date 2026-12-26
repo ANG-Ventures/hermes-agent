@@ -983,7 +983,8 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
 
     def leaves() -> dict:   # t_1e895c38: masked first when it may be: a remembered refusal may be older than the switch
         getattr(transport, "_make_masks", lambda _: False)(rev)
-        return wired(rev).payload
+        return wired(rev).payload if wired else rev.payload
+
     if texts is not None:
         held = dict(conn.execute("SELECT field, hash FROM kanban_linear_out_text WHERE card = ?",
                                  (rev.key,)).fetchall())
@@ -1516,12 +1517,12 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             raise LinearOutRefused(REFUSE_ORIGIN_LINE, f"refused: {card}'s Linear description begins with an "
                                    "'origin:' line; change that first line in Linear, then release again")
         if stands == "person":   # t_1e895c38: the local line ends back at the marks of a masked text
-            found = km.imported(conn, card, found, local)
-            if found is None:
+            restored = km.imported(conn, card, found, local)
+            if restored is None:
                 raise LinearOutRefused(REFUSE_MARK, f"refused: a '{km.MARK.format('N', 'M')}' mark in {card}'s Linear "
                                        "text was changed or removed; put it back in Linear, then release again, "
                                        "or let the agent's text stand")
-            live = {**live, **found}
+            found, live = restored, {**(live or {}), **restored}
         with _txn(conn):
             if first.get("ack_issue"):
                 observed = first.get("ack_observed")
