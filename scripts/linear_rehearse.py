@@ -24,7 +24,8 @@ refuses the 2,001st comment on an issue and the 201st new one in a minute, as Li
 its clock, not on yours.
 
 ``--write-every S`` changes the board while it syncs, one write every S seconds (comments, titles, statuses, assignees,
-new cards and links), until every card has the comments it will get: the checkpoint has to confirm all the same
+new cards and links), until every card has the comments it will get. One more comment is written in each sync between its
+last send and its checkpoint, however fast the sync is. The checkpoint has to confirm all the same
 (``checkpoint_as_of: true``), and the rebuild from it has to name each card that had a change Linear did not have yet.
 ``--synthetic N`` needs no copy: it makes HOME, with 120 made-up active cards, N comments on the first, and 2,000 closed.
 
@@ -109,11 +110,13 @@ class LogCount(logging.Handler):
 
 
 class Probe:
-    """What the real run decides as it goes: the refusal of each key, and the seconds inside two of its steps."""
+    """What the real run decides as it goes: the refusal of each key, and the seconds inside two of its steps. The
+    ``writers`` get their turn before each checkpoint."""
 
     def __init__(self) -> None:
         self.refused: dict = {}
         self.seconds: dict = {}
+        self.writers: Writers | None = None
 
     def reset(self) -> None:
         self.refused, self.seconds = {}, {"enrol": [], "publish": []}
@@ -134,7 +137,8 @@ class Probe:
             return failed, alias_error
 
         lo._refusal, lt.LinearTransport.send_batch = refusal, send_batch
-        lo.enroll, cp.publish = self._timed("enrol", lo.enroll), self._timed("publish", cp.publish)
+        lo.enroll = self._timed("enrol", lo.enroll)
+        cp.publish = self._after_a_write(self._timed("publish", cp.publish))
 
     def _timed(self, step: str, real):
         def call(*args, **kwargs):
@@ -145,14 +149,22 @@ class Probe:
                 self.seconds[step].append(time.perf_counter() - start)
         return call
 
+    def _after_a_write(self, real):
+        def call(*args, **kwargs):
+            if self.writers:
+                self.writers.write_before_checkpoint()
+            return real(*args, **kwargs)
+        return call
+
 
 class Writers(threading.Thread):
-    """The board's own agents: one write every ``every`` seconds until :meth:`stop`."""
+    """The board's own agents until :meth:`stop`: one write every ``every`` seconds, and one before each checkpoint."""
 
     def __init__(self, board: str, every: float) -> None:
         super().__init__(daemon=True)
         from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_linear_out as lo
         self.every, self.halt, self.writes, self.failed = every, threading.Event(), 0, ""
+        self.before_checkpoint = 0
         self.db = kb.kanban_db_path(board)
         with contextlib.closing(kbc.connect(self.db)) as conn:
             out = lo.excluded_cards(conn)
@@ -181,6 +193,20 @@ class Writers(threading.Thread):
                                          "WHERE id = ?" if n % 10 == 8 else
                                          "UPDATE tasks SET assignee = 'lane-' || abs(random() % 9) WHERE id = ?", (card,))
                     self.writes += 1
+        # health: allow BLE001 -- the report names its type and fails; its message could quote a card
+        except Exception as exc:
+            self.failed = type(exc).__name__
+
+    def write_before_checkpoint(self) -> None:
+        """In the sync's own thread, after its last send: the timed writes may all miss a fast sync."""
+        from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
+        if self.halt.is_set():
+            return
+        n = self.before_checkpoint
+        try:
+            with contextlib.closing(kbc.connect(self.db)) as conn:
+                kb.add_comment(conn, self.cards[n % len(self.cards)], "rehearsal-writer", f"written before checkpoint {n}")
+            self.before_checkpoint += 1
         # health: allow BLE001 -- the report names its type and fails; its message could quote a card
         except Exception as exc:
             self.failed = type(exc).__name__
@@ -484,7 +510,7 @@ def rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: P
     from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_linear_checkpoint as cp
     from hermes_cli import kanban_linear_out as lo
     probe.reset()
-    writers = Writers(board, every) if every else None
+    writers = probe.writers = Writers(board, every) if every else None
     if writers:
         writers.start()
     try:
@@ -572,7 +598,8 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
         named = set(report["cold"]["unsent"])
         now |= {key.partition(">")[2] for key in witness.get(cp.AS_OF, {"unread": {"links": []}})["unread"]["links"]}
         rc, out, _ = verb("--board", board, "linear-sync")
-        report["writers"] = {"writes": writers.writes, "failed": writers.failed, "named": sorted(named),
+        report["writers"] = {"writes": writers.writes + writers.before_checkpoint,
+                             "before_checkpoint": writers.before_checkpoint, "failed": writers.failed, "named": sorted(named),
                              "confirmed_syncs": sum(s["confirmed"] for s in report["syncs"])}
         report["checks"] |= {
             "every sync confirmed the checkpoint while the board was written": (
@@ -609,8 +636,9 @@ def lines_of(r: dict) -> list:
     lines += [f"  {tid}: {n} more comment(s) past the cap, kept on the board only" for tid, n in r["past_cap"].items()]
     if "writers" in r:
         w = r["writers"]
-        lines.append(f"writers: writes={w['writes']}{' STOPPED: ' + w['failed'] if w['failed'] else ''}; checkpoint confirmed "
-                     f"in {w['confirmed_syncs']} of {len(r['syncs'])} syncs; the rebuild names {len(w['named'])} card(s) "
+        lines.append(f"writers: writes={w['writes']} ({w['before_checkpoint']} between a last send and its checkpoint)"
+                     f"{' STOPPED: ' + w['failed'] if w['failed'] else ''}; checkpoint confirmed in "
+                     f"{w['confirmed_syncs']} of {len(r['syncs'])} syncs; the rebuild names {len(w['named'])} card(s) "
                      f"with changes not in Linear: {_ids(w['named'])}")
     lines.append(f"checkpoint: {r['checkpoint']}")
     for name, label in (("cold", "cold rebuild"), ("cold_no_checkpoint", "cold rebuild with no checkpoint")):

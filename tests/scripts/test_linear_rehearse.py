@@ -172,18 +172,21 @@ def test_a_card_past_linears_limit_and_writers_that_never_stop(tmp_path):
     assert len(board["checks"]) == 8 and all(board["checks"].values()) and board["most_comments"] > 230, done.stdout
     assert [s["paced"] for s in board["syncs"]][:2] == [True, True] and board["excluded"] == 2_000
     writers = board["writers"]
-    assert writers["confirmed_syncs"] == len(board["syncs"]) and writers["writes"] > 5, done.stdout
+    assert writers["confirmed_syncs"] == writers["before_checkpoint"] == len(board["syncs"]), done.stdout
     (home.parent / "report.json").unlink()
     again = _run(home, "--synthetic", "1")
     assert again.returncode == 2 and "--synthetic makes a new one" in again.stderr
 
 
 def test_writers_on_a_board_without_checkpoint_as_of_are_a_failure(home):
+    """No timed write lands in this run: the one the script makes before each checkpoint is enough, on any machine."""
     _clean_board("side-board")
-    done, report = _rehearse(home, "--board", "side-board", "--write-every", "0.01")
+    done, report = _rehearse(home, "--board", "side-board", "--write-every", "3600")
     (board,) = report["boards"]
     assert done.returncode == 1 and board["checks"]["readback exact"], done.stdout + done.stderr
     assert not board["checks"]["every sync confirmed the checkpoint while the board was written"], done.stdout
+    writers = board["writers"]
+    assert writers["confirmed_syncs"] == 0 and writers["writes"] == writers["before_checkpoint"] == len(board["syncs"]), done.stdout
 
 
 def test_refuses_an_enrolled_copy_and_a_linked_file(home):
