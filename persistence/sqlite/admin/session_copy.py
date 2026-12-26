@@ -16,10 +16,16 @@ A version alone does not say which write it was: a store put back from a backup 
 the later ones a second time. So each version also gets a random mark (``session_copy_marks``). A reader is told the marks
 it has seen; a store that does not hold them is not the one it read, or an older copy of it. The last ``_RECENT`` marks are
 kept, and every ``_EVERY``-th for good, so that a reader that was away for long still finds one it knows.
+
+``session_copy_format`` says how the store was prepared: ``_FORMAT``, and a digest of the triggers as they were put in.
+Each read finds that digest again, so a store that lost a trigger is refused from then on. ``prepare`` puts the triggers
+of a newer release in place of an older one's and keeps the versions: nothing is copied again.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import sqlite3
 import time
@@ -35,7 +41,14 @@ from .._holder import StoreHolder
 __all__ = ["SQLiteSessionCopyReader", "drop", "prepare", "prepared"]
 
 _RECENT, _EVERY = 4096, 1024
+#: Raise it when the versions an older release stamped cannot be gone on from: its tables differ, or its triggers missed
+#: a write. ``prepare`` then starts the store over, and each session is copied whole again.
+_FORMAT = 1
 _TABLES = """
+CREATE TABLE IF NOT EXISTS session_copy_format (
+    format INTEGER NOT NULL,
+    triggers TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS session_copy_clock (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     base INTEGER NOT NULL,
@@ -76,8 +89,9 @@ _TRIGGERS = {
 END""",
     "session_copy_message_update": f"""CREATE TRIGGER session_copy_message_update AFTER UPDATE ON messages BEGIN
     {_TICK}
+    DELETE FROM session_copy_rows WHERE row_id = old.id AND old.id <> new.id;
     INSERT INTO session_copy_rows VALUES (new.id, new.session_id, CASE WHEN new.session_id IS old.session_id
-        THEN (SELECT base FROM session_copy_clock) + new.id ELSE {_NOW} END, {_NOW})
+        AND new.id = old.id THEN (SELECT base FROM session_copy_clock) + new.id ELSE {_NOW} END, {_NOW})
     ON CONFLICT (row_id) DO UPDATE SET session_id = excluded.session_id, version = excluded.version,
         created = CASE WHEN new.session_id IS old.session_id THEN created ELSE excluded.created END;
     {_STAMP_SESSION % "old.session_id"}
@@ -102,30 +116,59 @@ END""",
 END""",
     "session_copy_usage_update": f"""CREATE TRIGGER session_copy_usage_update AFTER UPDATE ON session_model_usage BEGIN
     {_TICK}
+    {_STAMP_SESSION % "old.session_id"}
     {_STAMP_SESSION % "new.session_id"}
+END""",
+    "session_copy_usage_delete": f"""CREATE TRIGGER session_copy_usage_delete AFTER DELETE ON session_model_usage BEGIN
+    {_TICK}
+    {_STAMP_SESSION % "old.session_id"}
 END""",
 }
 
 
+def _digest(triggers: dict[str, str]) -> str:
+    return hashlib.sha256(json.dumps(sorted(triggers.items())).encode()).hexdigest()
+
+
+def _found(conn: sqlite3.Connection) -> dict[str, str]:
+    return dict(conn.execute("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND name GLOB 'session_copy_*'"))
+
+
+def _intact(conn: sqlite3.Connection) -> bool:
+    """Whether the triggers are the ones ``prepare`` put in, of this ``_FORMAT``: every write since then is stamped."""
+    if not conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'session_copy_format'").fetchone():
+        return False
+    put_in = conn.execute("SELECT format, triggers FROM session_copy_format").fetchone()
+    return put_in is not None and tuple(put_in) == (_FORMAT, _digest(_found(conn)))
+
+
 def prepared(conn: sqlite3.Connection) -> bool:
     """Whether every trigger is in place as written here: with one missing, a change may have gone unstamped."""
-    found = dict(conn.execute("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND name GLOB 'session_copy_*'"))
-    return found == _TRIGGERS
+    return _found(conn) == _TRIGGERS and _intact(conn)
+
+
+def _drop_triggers(conn: sqlite3.Connection) -> None:
+    for name in _found(conn):       # of whichever release
+        conn.execute(f"DROP TRIGGER {name}")
 
 
 def drop(conn: sqlite3.Connection) -> None:
     """Take out what ``prepare`` put in."""
-    for name in _TRIGGERS:
-        conn.execute(f"DROP TRIGGER IF EXISTS {name}")
-    for table in ("session_copy_clock", "session_copy_rows", "session_copy_sessions", "session_copy_marks"):
-        conn.execute(f"DROP TABLE IF EXISTS {table}")
+    _drop_triggers(conn)
+    for table in ("format", "clock", "rows", "sessions", "marks"):
+        conn.execute(f"DROP TABLE IF EXISTS session_copy_{table}")
 
 
 def prepare(conn: sqlite3.Connection) -> bool:
-    """Start stamping, inside the caller's write transaction. False when the store already stamps every write. A store
-    whose triggers are not all there starts over with new marks, so each session is copied whole again."""
+    """Start stamping, inside the caller's write transaction. False when the store already stamps every write. The
+    triggers of another release are replaced and the stamps go on. A store whose triggers are not all there starts over
+    with new marks, so each session is copied whole again."""
     if prepared(conn):
         return False
+    if _intact(conn):
+        _drop_triggers(conn)
+        _put_triggers(conn)
+        return True
     had_clock = conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'session_copy_clock'").fetchone()
     last = conn.execute("SELECT MAX(version) FROM session_copy_clock").fetchone()[0] if had_clock else None
     drop(conn)
@@ -137,13 +180,20 @@ def prepare(conn: sqlite3.Connection) -> bool:
     start += -start % _EVERY        # the first mark is one of those kept for good
     conn.execute("INSERT INTO session_copy_clock VALUES (1, ?, ?, ?)", (base, start, start))
     conn.execute("INSERT INTO session_copy_marks VALUES (?, random())", (start,))
-    for sql in _TRIGGERS.values():
-        conn.execute(sql)
+    _put_triggers(conn)
     return True
 
 
+def _put_triggers(conn: sqlite3.Connection) -> None:
+    for sql in _TRIGGERS.values():
+        conn.execute(sql)
+    conn.execute("DELETE FROM session_copy_format")
+    conn.execute("INSERT INTO session_copy_format VALUES (?, ?)", (_FORMAT, _digest(_found(conn))))
+
+
 def _size(row: dict[str, Any]) -> int:
-    return sum(len(value) for value in row.values() if isinstance(value, (str, bytes)))
+    return sum(len(value.encode() if isinstance(value, str) else value) for value in row.values()
+               if isinstance(value, (str, bytes)))
 
 
 class SQLiteSessionCopyReader:
@@ -157,12 +207,15 @@ class SQLiteSessionCopyReader:
 
     @contextmanager
     def _snapshot(self) -> Iterator[sqlite3.Connection]:
-        """One read of the store, after a check in the same snapshot that it is the store of the reads before."""
+        """One read of the store, after a check in the same snapshot that it is the store of the reads before, and that
+        no write to it can have gone unstamped."""
         if _file(self._holder) != self._file:       # let go of the old one: its gateway does not start while it is held
             raise StoreReplaced(f"{self._holder.db_path} was replaced")
         with translated(), self._holder._read_ctx() as conn:
             conn.execute("BEGIN")
             try:
+                if not prepared(conn):
+                    raise PermanentStoreError(f"{self._holder.db_path} is not prepared for the session copy")
                 self._look(conn)
                 yield conn
             finally:

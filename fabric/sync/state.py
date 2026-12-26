@@ -50,12 +50,15 @@ class Sent:
     void: bool = False
     #: the next whole-session batch replaces rows the copy holds, so it must be one batch
     replaces: bool = False
+    #: the copy may still hold the summary tree of that earlier state: when the store has none, the copy is told so
+    old_tree: bool = False
     #: another computer holds the session now: what is sent is filed beside the conversation
     tail: bool = False
 
     def start_over(self, head: str) -> None:
         self.head, self.version, self.rows, self.reach = head, 0, 0, 0
         self.parts, self.tree, self.tree_due, self.replaces, self.void = {}, None, True, True, False
+        self.old_tree = True
 
 
 class SyncState:

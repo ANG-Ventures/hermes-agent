@@ -7,20 +7,21 @@ host under one epoch is filed as a tail: rows kept beside the conversation and n
 
 A conversation row is named by the session and the source store's row id. The conversation's rows all come from one
 host and epoch, the ones on its session row; a tail's from the host and epoch on its tail row. A ``message_uid``
-names a message, not a row, so it is never the key alone. In a tail (``tail_id`` above 0) a row is named by its row
-id, its ``message_uid`` and its version together: a source store that went back in time gives one row id to several
-messages, a message is written more than once, and a tail holds every one of them. Nothing replaces a row in a tail
-but the same write of the same message, sent again.
+names a message, not a row, so it is never the key alone. In a tail (``tail_id`` above 0) nothing names a row: a source
+store that went back in time gives one row id to several messages, and one version of a message to several writes, and
+a tail holds every one of them. Nothing replaces a row in a tail; the same write sent again is not filed twice.
 
-Nothing applied is dropped unfiled. Rows that a whole-session batch no longer holds, or holds in an older version
-than the copy does, move to the tail of the host and epoch that wrote them. So do, when a new epoch starts, the rows its history does not carry and the rows the old host
+Nothing applied is dropped unfiled. Rows that a whole-session batch no longer holds, holds in an older version than
+the copy does, or holds with other content under the same version, move to the tail of the host and epoch that wrote
+them. So do, when a new epoch starts, the rows its history does not carry and the rows the old host
 wrote after the version the new history was built on (``base_version``), whether or not the new history holds an
 older copy of the same message. A history built on an epoch this copy never held names no version of it, and then
 every row of the copy is filed.
 
 A batch may carry the session's LCM summary tree (``session_export.lcm``). Its rows are kept with the numbers of the
 computer that sent them and returned on a pull as one whole tree; nothing is renumbered here. Rows are only added to
-a tree of the same epoch, since another computer's numbers name other rows. A tail's tree is not kept.
+a tree of the same epoch, since another computer's numbers name other rows. A whole tree without a row says that the
+session has none, and the copy then holds none. A tail's tree is not kept.
 
 An epoch starts on the history the copy holds. The first batch of a new epoch says which epoch's copy its history
 was built on (``base_epoch``); when that is below the epoch held, a computer came back with an old copy, and the
@@ -65,9 +66,9 @@ CREATE TABLE IF NOT EXISTS copy_rows (
     row_id INTEGER NOT NULL,
     version INTEGER NOT NULL,
     message_uid TEXT NOT NULL,
-    row TEXT NOT NULL,
-    PRIMARY KEY (session_id, tail_id, row_id, message_uid, version)
+    row TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS copy_tail_row ON copy_rows (session_id, tail_id, row_id);
 CREATE UNIQUE INDEX IF NOT EXISTS copy_conversation_row ON copy_rows (session_id, row_id) WHERE tail_id = 0;
 CREATE TABLE IF NOT EXISTS copy_chain (
     session_id TEXT NOT NULL,
@@ -96,12 +97,13 @@ CREATE TABLE IF NOT EXISTS copy_tails (
 );
 """
 #: A conversation row is overwritten only by the same message: a row id that names another message means the source
-#: store went back in time, and that is a second history (no row is written). In a tail another message or another
-#: version under one row id is one more row; only the same version of the same message is written over.
-_PUT_ROW = ("INSERT INTO copy_rows VALUES (?, ?, ?, ?, ?, ?) "
+#: store went back in time, and that is a second history (no row is written).
+_PUT_ROW = ("INSERT INTO copy_rows VALUES (?, 0, ?, ?, ?, ?) "
             "ON CONFLICT (session_id, row_id) WHERE tail_id = 0 DO UPDATE SET version = excluded.version, "
-            "row = excluded.row WHERE copy_rows.message_uid = excluded.message_uid "
-            "ON CONFLICT (session_id, tail_id, row_id, message_uid, version) DO UPDATE SET row = excluded.row")
+            "row = excluded.row WHERE copy_rows.message_uid = excluded.message_uid")
+_FILE_ROW = ("INSERT INTO copy_rows SELECT :session, :tail, :row_id, :version, :uid, :row WHERE NOT EXISTS (SELECT 1 "
+             "FROM copy_rows WHERE session_id = :session AND tail_id = :tail AND row_id = :row_id "
+             "AND message_uid = :uid AND version = :version AND row = :row)")
 _GAP = "prev_hash names a batch this epoch's chain does not hold"
 #: No purge reaches a tail filed within the last day, whoever asks.
 MIN_PURGE_AGE_MS = 86_400_000
@@ -235,7 +237,7 @@ class CentralStore:
         if held is None or held.epoch != epoch:
             conn.execute("DELETE FROM copy_chain WHERE session_id = ?", (session_id,))
         for entry in batch["rows"]:
-            self._put_row(conn, session_id, 0, entry)
+            self._put_row(conn, session_id, entry)
         count = conn.execute("SELECT COUNT(*) FROM copy_rows WHERE session_id = ? AND tail_id = 0",
                              (session_id,)).fetchone()[0]
         if count != batch["row_count"]:
@@ -267,7 +269,7 @@ class CentralStore:
         conn.executemany("INSERT OR REPLACE INTO copy_lcm VALUES (?, ?, 0, ?, ?)",
                          [(session_id, "files" if name else "lifecycle", name, json.dumps(value))
                           for name, value in named])
-        return epoch
+        return epoch if conn.execute("SELECT 1 FROM copy_lcm WHERE session_id = ?", (session_id,)).fetchone() else 0
 
     def _tree(self, session_id: str) -> dict[str, Any]:
         """The summary tree held for *session_id*, as one whole ``lcm`` value."""
@@ -282,8 +284,8 @@ class CentralStore:
                 tree[part].append(json.loads(value))
         return tree
 
-    def _put_row(self, conn: sqlite3.Connection, session_id: str, tail_id: int, entry: Mapping[str, Any]) -> None:
-        written = conn.execute(_PUT_ROW, (session_id, tail_id, entry["row_id"], entry["version"],
+    def _put_row(self, conn: sqlite3.Connection, session_id: str, entry: Mapping[str, Any]) -> None:
+        written = conn.execute(_PUT_ROW, (session_id, entry["row_id"], entry["version"],
                                           entry["row"]["message_uid"], json.dumps(entry["row"]))).rowcount
         if written != 1:
             raise _Resend(f"row {entry['row_id']} is another message in the copy")
@@ -291,26 +293,36 @@ class CentralStore:
     def _set_aside(self, conn: sqlite3.Connection, held: _Held, batch: Mapping[str, Any]) -> None:
         """A whole-session batch replaces the conversation. What it no longer holds goes to the tail of the host and
         epoch that wrote it: under the same epoch, a row the batch does not carry under its row id, and a row it
-        carries in an older version than the one held (the newer write is filed, not written over); under a new
-        epoch, where row ids are another store's, a message the new history does not carry, and every row written
-        after the version of this copy the new history was built on (the new host never saw that write): every
-        row, when it was built on an epoch this copy never held."""
+        carries in an older version than the one held, or in the same version with other content (a store that went
+        back gives its versions a second time): that write is filed, not written over; under a new epoch, where row
+        ids are another store's, a message the new history does not carry, and every row written after the version of
+        this copy the new history was built on (the new host never saw that write): every row, when it was built on
+        an epoch this copy never held."""
         session_id, same_epoch = batch["session_id"], held.epoch == batch["epoch"]
-        rows = {(entry["row_id"], entry["row"]["message_uid"]): entry["version"] for entry in batch["rows"]}
+        rows = {(entry["row_id"], entry["row"]["message_uid"]): entry for entry in batch["rows"]}
         uids = {uid for _, uid in rows}
         # A history built on an epoch this copy never held names no version of this copy: none of it counts as seen.
         built_here = batch["base_epoch"] == held.epoch
         seen = batch["base_version"] if built_here else 0
-        gone = [row_id for row_id, uid, version in conn.execute(
-            "SELECT row_id, message_uid, version FROM copy_rows WHERE session_id = ? AND tail_id = 0", (session_id,))
-            if (version > rows.get((row_id, uid), 0) if same_epoch else uid not in uids or version > seen)]
+
+        def written_over(row_id: int, uid: str, version: int, row: str) -> bool:
+            sent = rows.get((row_id, uid))
+            return sent is None or version > sent["version"] or (
+                version == sent["version"] and json.loads(row) != sent["row"])
+
+        gone = [row_id for row_id, uid, version, row in conn.execute(
+            "SELECT row_id, message_uid, version, row FROM copy_rows WHERE session_id = ? AND tail_id = 0", (session_id,))
+            if (written_over(row_id, uid, version, row) if same_epoch else uid not in uids or version > seen)]
         if gone:
-            why = "a whole-session batch no longer holds these rows, or holds an older version of them" if same_epoch \
+            why = "a whole-session batch no longer holds these rows, or holds another write of them" if same_epoch \
                 else f"epoch {batch['epoch']}'s history does not carry these rows" if built_here \
                 else f"epoch {batch['epoch']}'s history was built on epoch {batch['base_epoch']}, not on this copy"
             tail_id = self._tail_id(conn, session_id, held.host, held.epoch, why)
-            conn.executemany("UPDATE OR REPLACE copy_rows SET tail_id = ? WHERE session_id = ? AND tail_id = 0 "
+            conn.executemany("UPDATE copy_rows SET tail_id = ? WHERE session_id = ? AND tail_id = 0 "
                              "AND row_id = ?", [(tail_id, session_id, row_id) for row_id in gone])
+            conn.execute("DELETE FROM copy_rows WHERE session_id = :session AND tail_id = :tail AND rowid NOT IN ("
+                         "SELECT MIN(rowid) FROM copy_rows WHERE session_id = :session AND tail_id = :tail "
+                         "GROUP BY row_id, message_uid, version, row)", {"session": session_id, "tail": tail_id})
         if not same_epoch:
             conn.execute("DELETE FROM copy_rows WHERE session_id = ? AND tail_id = 0", (session_id,))
 
@@ -330,7 +342,9 @@ class CentralStore:
         session_id, host, epoch = batch["session_id"], batch["host"], batch["epoch"]
         tail_id = self._tail_id(conn, session_id, host, epoch, reason)
         for entry in batch["rows"]:
-            self._put_row(conn, session_id, tail_id, entry)
+            conn.execute(_FILE_ROW, {"session": session_id, "tail": tail_id, "row_id": entry["row_id"],
+                                     "uid": entry["row"]["message_uid"], "version": entry["version"],
+                                     "row": json.dumps(entry["row"])})
         through = batch["through_version"]
         conn.execute("INSERT OR REPLACE INTO copy_manifests SELECT ?, ?, ?, ?, ? WHERE ? < "
                      "(SELECT epoch FROM copy_sessions WHERE session_id = ?) AND NOT EXISTS "

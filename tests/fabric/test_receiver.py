@@ -456,6 +456,26 @@ def test_a_whole_session_batch_with_an_older_version_of_a_row_files_the_newer_on
     assert _held(store) == [first] and store.tail_rows(tail["tail_id"]) == [edited]
 
 
+def test_two_writes_of_a_row_under_one_version_are_both_kept(store):
+    """A store put back to one backup twice gives its next write the same version each time. The conversation holds the
+    last of them, the tail the others, each once however often it is sent."""
+    host = _first_push(store, "u1")
+    for text in ("first", "second", "third"):
+        host = _went_back(host, "u1")
+        host.change(1, content=text)
+        assert host.rows[1]["version"] == 2
+        for _ in range(2):
+            assert host.send(store, whole=True)["result"] == "applied"
+    assert _held(store) == host.history()
+    [tail] = store.tails()
+    assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == ["first", "second"]
+    host = _went_back(host, "u1")
+    host.change(1, content="first")
+    assert host.send(store, whole=True)["result"] == "applied"
+    assert _went_back(host, "u1").send(store, whole=True)["result"] == "applied"
+    assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == ["first", "second", "third"]
+
+
 def test_a_tail_holds_every_late_message_that_one_row_id_named(store):
     """A stale host files row 3, goes back in time and files another message as row 3, then writes that one again:
     the tail has all three. A batch delivered a second time, after a newer one, changes nothing."""
@@ -514,6 +534,12 @@ def test_the_summary_tree_is_kept_with_its_numbers_and_returned_whole_on_a_pull(
     copy = store.export_session(SESSION)
     assert copy["lcm"] == replacement and copy["messages"] == host.history() and copy["system_prompt"] == "sys"
     assert set(copy) == {"session", "system_prompt", "messages", "position", "lcm"}
+
+    host.write("u5")                                                # and a whole one without a row leaves none
+    assert host.send(store, lcm=_tree(True))["result"] == "applied"
+    assert "lcm" not in store.export_session(SESSION)
+    host.write("u6")
+    assert host.send(store, lcm=_tree(False, stores=(21,)))["result"] == "resend"
 
 
 def test_rows_are_added_to_a_tree_of_the_same_epoch_only_and_a_tail_brings_none(store):
