@@ -181,11 +181,13 @@ def refresh_linear_exclusions(conn: sqlite3.Connection) -> None:
         conn.execute(f"DELETE FROM kanban_linear_out_excluded WHERE card NOT IN ({LINEAR_EXCLUDED_SELECT})")
 
 
-def seed_linear_exclusions(conn: sqlite3.Connection) -> None:
+def seed_linear_exclusions(conn: sqlite3.Connection, *, keep_sent: bool = False) -> None:
     """A fresh enrollment's disposition: every card starts excluded, then the active ones and, recursively, their
-    required parents are taken back in. Inside the caller's write transaction."""
+    required parents are taken back in. ``keep_sent`` (t_3d8f660f): a card an earlier enrollment gave a Linear id counts
+    as active, closed or not. Inside the caller's write transaction."""
     conn.execute("DELETE FROM kanban_linear_out_excluded")
-    conn.execute("INSERT INTO kanban_linear_out_excluded (card) SELECT id FROM tasks")
+    sent = " WHERE id NOT IN (SELECT key FROM kanban_linear_out_sent WHERE kind = 'card')"
+    conn.execute("INSERT INTO kanban_linear_out_excluded (card) SELECT id FROM tasks" + (sent if keep_sent else ""))
     refresh_linear_exclusions(conn)
 
 

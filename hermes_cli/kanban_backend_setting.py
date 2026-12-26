@@ -207,6 +207,17 @@ def checkpoint_as_of(entry: Any) -> bool:
     return _switch(entry, AS_OF_KEY)
 
 
+REENROL_KEY = "reenrol_continues"
+
+
+def reenrol_continues(entry: Any) -> bool:
+    """t_3d8f660f: enrolling a board file that was enrolled before goes on with everything the earlier enrollment put in
+    Linear: a card closed meanwhile stays in scope, so its issue is closed too, and a link removed meanwhile is removed
+    there. Without it those keep the state they had, no checkpoint is certified, and ``linear-sync`` names the cards.
+    Read when the enrollment is made; it changes nothing on an enrolled board."""
+    return _switch(entry, REENROL_KEY)
+
+
 def large_enrollment(entry: Any) -> bool:
     """Validate the board owner's explicit opt-in; never fall back to stock on a malformed opt-in."""
     if not isinstance(entry, dict) or ENROLLMENT_PROFILE_KEY not in entry:
@@ -297,6 +308,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
         checkpoint = recovery_checkpoint(entry)
         texts = withheld_texts(entry)
         as_of = checkpoint_as_of(entry)
+        continues = reenrol_continues(entry)
     except ValueError:
         if strict:
             raise
@@ -320,6 +332,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({CHECKPOINT_KEY: True} if checkpoint else {})
             | ({WITHHELD_TEXTS_KEY: True} if texts else {})
             | ({AS_OF_KEY: True} if as_of else {})
+            | ({REENROL_KEY: True} if continues else {})
             | ({ENROLLMENT_PROFILE_KEY: entry[ENROLLMENT_PROFILE_KEY]} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
             | ({MORATORIUM_INTAKE_KEY: pinned} if MORATORIUM_INTAKE_KEY in entry else {})

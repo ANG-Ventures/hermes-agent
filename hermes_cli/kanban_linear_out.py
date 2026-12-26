@@ -233,6 +233,21 @@ def disposition_text(conn) -> str:
     return line
 
 
+def left_behind(conn: sqlite3.Connection) -> dict[str, str]:
+    """t_3d8f660f: ``{card: its status, or "deleted"}`` of the cards an earlier enrollment put in Linear that are out of
+    this one's scope: their issues stay as they are."""
+    return {card: status or "deleted" for card, status in conn.execute(
+        "SELECT s.key, t.status FROM kanban_linear_out_sent s LEFT JOIN tasks t ON t.id = s.key WHERE s.kind = 'card' "
+        f"AND (t.id IS NULL OR s.key IN ({_EXCLUDED})) ORDER BY s.key")}
+
+
+def left_behind_text(conn: sqlite3.Connection) -> str:
+    """The line ``linear-sync`` adds for :func:`left_behind`; '' when every issue follows its card."""
+    left = left_behind(conn)
+    return (f"\nissues: {len(left)} in Linear no longer follow their card, which is out of scope here: "
+            + ", ".join(f"{card} ({status})" for card, status in left.items())) if left else ""
+
+
 def past_cap_text(conn: sqlite3.Connection) -> str:
     """The line ``linear-sync`` prints for each included card with :func:`comments_past_cap`."""
     return "".join(f"comments: {card} has {len(keys)} past the cap of {comment_cap(conn)} per card: they stay on this "
@@ -241,7 +256,7 @@ def past_cap_text(conn: sqlite3.Connection) -> str:
 
 
 def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: bool = False,
-                  attribution: bool = False, split: bool = False) -> Optional[str]:
+                  attribution: bool = False, split: bool = False, continues: bool = False) -> Optional[str]:
     """Refuse a fresh enrollment over its profile's active-first count limits. A card with more comments than Linear
     takes is no reason: no profile could hold it, so what is past the cap stays local (:func:`comments_past_cap`).
     The tentative exclusion rows used to count the cohort are rolled back."""
@@ -249,7 +264,7 @@ def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: boo
     conn.execute("BEGIN IMMEDIATE")
     try:
         conn.execute(next(s for s in _SCHEMA if "kanban_linear_out_excluded" in s))
-        cap.seed_linear_exclusions(conn)
+        cap.seed_linear_exclusions(conn, keep_sent=continues and bool(_unenrolled_boards(conn)))
         cards, most = cap.linear_enrollment_size(conn)
         labels = 0
         if compact or split:
@@ -443,12 +458,12 @@ def stored_index_format(conn: sqlite3.Connection) -> Optional[str]:
 
 def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = None,
            large: bool = False, compact: bool = False, attribution: bool = False,
-           split: bool = False) -> cap.Enrollment:
+           split: bool = False, continues: bool = False) -> cap.Enrollment:
     """Create the OUT tables, then enroll capture (schema, triggers, snapshot: every card starts pending). ``board``:
     the slug written in the owner row (default: the board owning the file). A file whose owner row names another
     board, or another enrollment, is refused. ``compact`` / ``split``: the ci2 / ci3 comment index; the format is stored
     in the owner-row transaction of a fresh enrollment, and a file whose records (live or retained) are in another
-    format is refused before anything is written."""
+    format is refused before anything is written. ``continues``: the board's ``reenrol_continues``."""
     if conn.in_transaction:
         raise cap.CaptureError("enroll needs a connection with no open transaction")
     board = board or _board_of(conn) or ""
@@ -470,8 +485,8 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
             raise LinearOutRefused(REFUSE_FORMAT, f"refused ({REFUSE_FORMAT}): this board's Linear records use the "
                                    f"{stored} comment index, the configuration asks for {index_format(compact, split)}; "
                                    "the format of existing records never changes; nothing changed")
-        too_large = (_size_refusal(conn, large=large, compact=compact, attribution=attribution, split=split)
-                     if current is None else None)
+        too_large = (_size_refusal(conn, large=large, compact=compact, attribution=attribution, split=split,
+                                   continues=continues) if current is None else None)
         if too_large:
             raise LinearOutRefused(REFUSE_TOO_LARGE, too_large)
         with _txn(conn):
@@ -485,7 +500,9 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
                 conn.execute("INSERT OR IGNORE INTO kanban_linear_out_format (singleton, comment_index) VALUES (1, ?)",
                              (index_format(compact, split),))
             if current is None:   # P2: a fresh enrollment takes the active cards and their required parents only
-                cap.seed_linear_exclusions(conn)
+                cap.seed_linear_exclusions(conn, keep_sent=continues)
+                if continues and kept:
+                    _requeue_removed_links(conn)
             if current is None and conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
                                                 "AND name = 'linear_in_comments'").fetchone():
                 # a re-enrol's snapshot: a comment imported from Linear came from there; never send it back
@@ -494,6 +511,33 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
                     "ON d.kind = 'comment' AND d.key = CAST(i.local_id AS TEXT) WHERE i.external = 1").fetchall()
                 cap.ack_in_txn(conn, came_in, namespace=enr.namespace, enrollment_id=enr.enrollment_id)
         return enr
+
+
+def newest_link_stamps(conn: sqlite3.Connection) -> dict[str, str]:
+    """``{key: "active:<kind>" or "deleted:<kind>"}``: what Linear held of each link, by the read-back of the newest
+    rolled-back enrollment that knew it."""
+    newest: dict[str, tuple] = {}
+    for name, in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall():
+        old = re.fullmatch(r"kanban_capture_unenrolled_([0-9a-f]{32})_meta", name)
+        stamps = f"kanban_linear_out_unenrolled_{old[1]}_link_kind" if old else ""
+        if old and conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (stamps,)).fetchone():
+            (at,) = conn.execute(f'SELECT enrolled_at FROM "{name}"').fetchone()
+            for key, stamp in conn.execute(f'SELECT key, kind FROM "{stamps}"'):
+                newest[key] = max(newest.get(key, (at, stamp)), (at, stamp))
+    return {key: stamp for key, (_, stamp) in newest.items()}
+
+
+def _requeue_removed_links(conn: sqlite3.Connection) -> None:
+    """t_3d8f660f: a fresh enrollment's snapshot has the links there are. One that Linear holds and that was removed
+    since goes out as a removal of its kind."""
+    for key, stamp in newest_link_stamps(conn).items():
+        mode, _, kind = stamp.partition(":")
+        parent, _, child = key.partition(">")
+        if mode == "active" and kind in kb.VALID_LINK_KINDS:
+            conn.execute(
+                "INSERT OR IGNORE INTO kanban_capture_dirty (kind, key, generation, removed_kind) SELECT 'link', ?, revision, "
+                "? FROM kanban_capture_meta WHERE EXISTS (SELECT 1 FROM tasks WHERE id = ?) AND NOT EXISTS (SELECT 1 FROM "
+                "task_links WHERE parent_id = ? AND child_id = ?)", (key, kind, child, parent, child))
 
 
 _CARD_KEYS = (

@@ -912,8 +912,7 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
         # Informational status/priority as the record names them; bound by the digest only, never an execution state.
         yield ["record", tid, *source.records[tid]]
     _require(cards, "no supported cards")
-    _require(all(kind != "card" or key in cards or key in allowed for kind, key in sent),
-             "a mapped card is missing or excluded")
+    _require(all(kind != "card" or key in cards or key in allowed for kind, key in sent), _left_behind(conn))
 
     for cid, tid, body, *stored in _sent_comments(conn, source.comments):   # stored: the exact author label and created_at
         key = str(cid)
@@ -996,6 +995,14 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
         yield exact(["active" if mode == "active" else "removed", parent, child, link_kind], "link", key)
 
 
+def _left_behind(conn):
+    from hermes_cli import kanban_linear_out as lo
+
+    left = list(lo.left_behind(conn))
+    return ("a mapped card is missing or excluded" + (f": {', '.join(left[:20])}" if left else "")
+            + (f" and {len(left) - 20} more" if len(left) > 20 else ""))
+
+
 UNSETTLED = "local changes, pause or conflicts remain"
 UNPOLLED = "no successful poll says when Linear was last read; run an ordinary linear-sync"
 
@@ -1063,7 +1070,7 @@ def _receipts(conn, obj, refused, unsent):
         return ok
 
     mapped = {key: lt.linear_id(rid) for (kind, key), rid in sent.items() if kind == "card" and key not in scope_}
-    _require(mapped == allowed, "a mapped card is missing or excluded")
+    _require(mapped == allowed, _left_behind(conn))
     there = set(named.stubs)
     for (kind, key) in sent:
         if kind == "card" and key not in allowed and key not in named.stubs and receipt("card", key):
