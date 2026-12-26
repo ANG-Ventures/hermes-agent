@@ -301,11 +301,18 @@ def test_http_reconnect_refreshes_readonly_hint_for_retry_safety(hermes_home) ->
         assert srv.faults.call_counts.get("read_item", 0) == calls_before
 
 
-def test_http_reconnect_adopts_a_changed_tool_list(hermes_home) -> None:
-    """A server restarted with other tools sends no tools/list_changed: the reconnect's own tools/list must count."""
+def _reconnect_and_wait(srv, server_name: str, task) -> None:
     from tests.waiting import wait_until
     from tools.mcp.runtime import reconnect_mcp_server
 
+    lists = srv.faults.methods_seen.count("tools/list")
+    assert reconnect_mcp_server(server_name)
+    wait_until(lambda: srv.faults.methods_seen.count("tools/list") > lists and task._ready.is_set(),
+               timeout=10.0, what="reconnected and listed tools")
+
+
+def test_http_reconnect_adopts_a_changed_tool_list(hermes_home) -> None:
+    """A server restarted with other tools sends no tools/list_changed: the reconnect's own tools/list must count."""
     with RunningFakeHttpMcpServer() as srv:
         hermes_home.write_config({
             "mcp_servers": {"house": {"url": srv.url, "trust": "full", "tools": {"exclude": ["hidden_tool"]}}}
@@ -313,26 +320,77 @@ def test_http_reconnect_adopts_a_changed_tool_list(hermes_home) -> None:
         discover_mcp_tools()
         assert registry.get_entry("mcp__house__write_item") is not None
 
-        def _reconnect() -> None:
-            lists = srv.faults.methods_seen.count("tools/list")
-            assert reconnect_mcp_server("house")
-            wait_until(lambda: srv.faults.methods_seen.count("tools/list") > lists and task._ready.is_set(),
-                       timeout=10.0, what="reconnected and listed tools")
-
         (task,) = get_runtime_store().servers.values()
         generation = registry._generation
-        _reconnect()
+        _reconnect_and_wait(srv, "house", task)
         assert registry._generation == generation  # same tools: nothing re-registered, no tools[] rebuild
 
         srv._mcp.tool(name="self_status")(lambda: "ring idle")
         srv._mcp.tool(name="hidden_tool")(lambda: "no")
         srv._mcp._tool_manager._tools.pop("write_item")
-        _reconnect()
+        _reconnect_and_wait(srv, "house", task)
         assert registry.get_entry("mcp__house__self_status") is not None
         assert "ring idle" in json.dumps(_call("mcp__house__self_status"))
         assert registry.get_entry("mcp__house__write_item") is None
         assert registry.get_entry("mcp__house__hidden_tool") is None  # the profile's filter still applies
         assert registry.get_entry("mcp__house__list_resources") is not None
+
+
+def test_running_conversation_drops_the_last_removed_mcp_tool(hermes_home) -> None:
+    """Zero registered MCP tools must not skip the refresh that takes the removed one out of tools[]."""
+    from types import SimpleNamespace
+
+    from agent.turn_context import _refresh_mcp_tools_between_turns
+
+    with RunningFakeHttpMcpServer() as srv:
+        hermes_home.write_config({"mcp_servers": {"house": {
+            "url": srv.url, "trust": "full",
+            "tools": {"include": ["read_item"], "resources": False, "prompts": False}}},
+            "tools": {"tool_search": {"enabled": "off"}}})
+        discover_mcp_tools()
+        (task,) = get_runtime_store().servers.values()
+        agent = SimpleNamespace(tools=[], valid_tool_names=set(), enabled_toolsets=["mcp-house"],
+                                disabled_toolsets=None)
+        _refresh_mcp_tools_between_turns(agent)
+        assert "mcp__house__read_item" in agent.valid_tool_names
+
+        # An outage is not a removal: the parked tool keeps its slot, so the cached prefix survives.
+        task._parked_tool_names.update(task._registered_tool_names)
+        task._deregister_tools()
+        _refresh_mcp_tools_between_turns(agent)
+        assert "mcp__house__read_item" in agent.valid_tool_names
+        _reconnect_and_wait(srv, "house", task)
+
+        srv._mcp._tool_manager._tools.pop("read_item")
+        _reconnect_and_wait(srv, "house", task)
+        assert registry.get_entry("mcp__house__read_item") is None
+        _refresh_mcp_tools_between_turns(agent)
+        assert "mcp__house__read_item" not in agent.valid_tool_names
+        assert "mcp__house__read_item" not in json.dumps(agent.tools)
+
+
+def test_shared_reconnect_reconciles_each_profiles_own_tools(tmp_path) -> None:
+    """The owner's filter is not the borrower's: a changed list removes only what the server stopped offering."""
+    with multiplex_profiles(), RunningFakeHttpMcpServer() as srv:
+        base = f"mcp_servers:\n  shared:\n    url: {srv.url}\n    trust: full\n"
+        owner_cfg = base + "    tools: {include: [], prompts: false}\n"
+        owner, borrower, _, key, task = connect_shared_http_server(tmp_path, owner_cfg, base, prefix="reconnect")
+        assert get_runtime_store().servers == {key: task}  # one connection, two views
+        kept = {"mcp__shared__read_item", "mcp__shared__list_resources", "mcp__shared__get_prompt"}
+        with scoped_home(borrower):
+            assert kept | {"mcp__shared__write_item"} <= set(registry.get_tool_names_for_toolset("mcp-shared"))
+
+        srv._mcp.tool(name="self_status")(lambda: "ring idle")
+        srv._mcp._tool_manager._tools.pop("write_item")
+        with scoped_home(owner):
+            _reconnect_and_wait(srv, "shared", task)
+            assert set(resolve_toolset("shared")) == {"mcp__shared__list_resources", "mcp__shared__read_resource"}
+        with scoped_home(borrower):
+            names = set(registry.get_tool_names_for_toolset("mcp-shared"))
+            assert kept <= names
+            assert "mcp__shared__write_item" not in names  # only the borrower exposed it
+            assert "Summarize mcp" in json.dumps(_call("mcp__shared__get_prompt", {"name": "summarize"}))
+        assert kept <= set(task._registered_tool_names)  # still tracked, so a shutdown removes them
 
 
 def _write_mtls_bundle(tmp_path) -> tuple[str, str, str, str, str]:

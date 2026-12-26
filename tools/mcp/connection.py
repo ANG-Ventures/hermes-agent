@@ -66,7 +66,7 @@ from tools.mcp.models import (
     mcp_field,
     mcp_server_enabled,
 )
-from tools.mcp.schema import mcp_prefixed_tool_name
+from tools.mcp.schema import _UTILITY_CAPABILITY_ATTRS, mcp_prefixed_tool_name
 from tools.mcp.transport import (
     _MCP_CONTENT_TYPES,
     _StderrTee,
@@ -281,6 +281,25 @@ class MCPServerTask:
             if registry.get_toolset_for_tool(tool_name) == f"mcp-{self.name}":
                 _registration._deregister_mcp_tool_all_scopes(self, tool_name)
 
+    def _offered_names(self, mcp_tools: list) -> set[str]:
+        """Registry names this server can back now: its listed tools, and the utilities it advertises."""
+        caps = getattr(self.initialize_result, "capabilities", None)
+        utilities = {key for key, family in _UTILITY_CAPABILITY_ATTRS.items()
+                     if caps is None or family == "events" or getattr(caps, family, None) is not None}
+        return {mcp_prefixed_tool_name(self.name, name) for name in {tool.name for tool in mcp_tools} | utilities}
+
+    def _withdraw_from_borrowers(self, gone: set[str]) -> set[str]:
+        """Take *gone* out of each borrowing profile's view; returns the names those profiles still hold."""
+        from tools.registry import registry  # health: allow PLC0415 -- avoid registry<->mcp import cycle
+        with _store.lock:
+            views = {scope: set(names) for scope, names in self._adopter_tool_names.items()}
+            self._adopter_tool_names.update({scope: names - gone for scope, names in views.items()})
+        for scope, names in views.items():
+            for tool_name in names & gone:
+                registry.deregister(tool_name, scope=scope)
+                _registration._forget_mcp_tool_server(tool_name)
+        return set().union(*views.values()) - gone
+
     async def _refresh_tools(self):
         if getattr(self, "_editor_frozen_manifest", None) is not None:
             return
@@ -300,16 +319,19 @@ class MCPServerTask:
             self._publish_tool_list(new_mcp_tools)
 
     def _publish_tool_list(self, new_mcp_tools: list) -> None:
-        """Make the registry match the server's current list. No await: one step on the MCP loop."""
+        """Make the registry match the server's current list. No await: one step on the MCP loop.
+
+        What the server stopped offering leaves every profile. A profile sharing this connection keeps the
+        rest of its view: it has its own filter and utility switches."""
         old_tool_names = set(self._registered_tool_names)
-        self._deregister_owned(
-            old_tool_names - {mcp_prefixed_tool_name(self.name, tool.name) for tool in new_mcp_tools}
-        )
+        gone = old_tool_names - self._offered_names(new_mcp_tools)
+        borrowed = self._withdraw_from_borrowers(gone)
+        self._deregister_owned(gone)
         self._tools = new_mcp_tools
         registered_names = _registration._register_server_tools(self.name, self, self._config)
-        self._deregister_owned(old_tool_names - set(registered_names))
-        self._registered_tool_names = registered_names
-        new_tool_names = set(registered_names)
+        self._deregister_owned(old_tool_names - set(registered_names) - borrowed)
+        new_tool_names = set(registered_names) | borrowed
+        self._registered_tool_names = sorted(new_tool_names)
         changes = [
             f"{label}: {', '.join(sorted(names))}"
             for label, names in (

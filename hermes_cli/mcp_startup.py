@@ -302,10 +302,10 @@ def join_mcp_discovery(timeout: float | None = None) -> bool:
 
 
 def turn_has_mcp_tools(agent) -> bool:
-    """Whether any MCP tools are registered for this turn's refresh. On an agent's first turn, first give a
+    """Whether this turn's refresh has MCP tools to add, or removed ones to drop. On an agent's first turn, first give a
     gateway's startup discovery ``mcp_discovery_timeout`` to connect the servers this agent uses, and log
     one line naming those that did not. Later turns never wait."""
-    from tools.mcp.manager import await_startup_servers, has_registered_mcp_tools
+    from tools.mcp.manager import await_startup_servers, has_registered_mcp_tools, holds_withdrawn_mcp_tools
     if not getattr(agent, "_mcp_startup_checked", False):
         agent._mcp_startup_checked = True
         missing = await_startup_servers(getattr(agent, "enabled_toolsets", None), _resolve_discovery_timeout(None))
@@ -313,7 +313,7 @@ def turn_has_mcp_tools(agent) -> bool:
             logging.getLogger(__name__).warning(
                 "Session %s starts without the tools of MCP server(s) %s: not connected. They join a later turn "
                 "once connected.", getattr(agent, "session_id", None), ", ".join(missing))
-    return has_registered_mcp_tools()
+    return has_registered_mcp_tools() or holds_withdrawn_mcp_tools(getattr(agent, "valid_tool_names", None) or ())
 
 
 def ensure_mcp_discovery_before_agent_build(
