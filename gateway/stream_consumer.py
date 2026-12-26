@@ -673,11 +673,12 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         elif text is None:
             self.on_segment_break()
 
-    def finish(self, final_text: Optional[str] = None) -> None:
+    def finish(self, final_text: Optional[str] = None, *, completed: bool = False) -> None:
         """Signal stream completion.  ``final_text`` is the AUTHORITATIVE completed
         final_response (incl. post-stream augmentation the accumulator never saw); the drain
-        loop adopts it as the finalize payload.  Interrupt/error paths call ``finish()`` bare."""
-        if final_text is not None:
+        loop adopts it as the finalize payload.  ``completed``: the deltas already hold the whole
+        reply.  Interrupt/error paths call ``finish()`` bare: the reply was stopped."""
+        if final_text is not None or completed:
             self._queue.put((_FINAL_TEXT, final_text))
         self._done_queued = True  # before the put: the drain that takes _DONE clears it
         self._queue.put(_DONE)
@@ -912,9 +913,10 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                 return tick
             kind = item[0] if isinstance(item, tuple) and item else None
             if kind is _FINAL_TEXT:
-                self._internal_final_text = item[1]
                 self._final_text_known = True
-                self._adopt_final_text(item[1])
+                if item[1] is not None:
+                    self._internal_final_text = item[1]
+                    self._adopt_final_text(item[1])
             elif kind is _TOOL_PROGRESS:  # keep draining to batch simultaneous lines
                 if self._use_native_streaming:
                     self._tool_progress_lines.append(item[1])
@@ -1450,7 +1452,10 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         return self._message_id is None and not previews and only_opens_code(text)
 
     def _text_held(self) -> bool:
-        """Whether the last frame left text out, for a card that may come or for a first line of code."""
+        """Whether the last frame left text out, for a card that may come or for a first line of code. Never after
+        withdraw(): nothing more goes out."""
+        if self._withdraw_requested:
+            return False
         return self._value_held or self._waits_for_first_code_line(self._accumulated[:len(self._redacted_prefix)])
 
     async def _publish_held_text(self, *, seal_follows: bool = False) -> bool:

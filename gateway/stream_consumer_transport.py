@@ -32,6 +32,7 @@ class StreamTransportMixin:
     adapter: Any
     cfg: Any
     _text_held: Any
+    _withdraw_requested: Any
     _publish_held_text: Any
 
     async def _edit_message(self, *, message_id: str, content: str, finalize: bool = False):
@@ -244,7 +245,7 @@ class StreamTransportMixin:
             if not held and self.cfg.cursor and self.cfg.cursor in (self._last_sent_text or ""):
                 await self._try_strip_cursor()
             return landed
-        if not seals:
+        if not seals or self._withdraw_requested:  # a withdrawn draft is left as it stands, see withdraw()
             return False
         try:
             await self.adapter.abandon_open_draft(
