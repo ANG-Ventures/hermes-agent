@@ -45,13 +45,13 @@ def exit_no_later_than(deadline: float, kill_deadline: Optional[float] = None) -
 def _default_grace() -> float:
     if _exit_deadline is None:
         return POST_TEARDOWN_EXIT_GRACE_S
-    return min(POST_TEARDOWN_EXIT_GRACE_S, max(1.0, _exit_deadline - time.monotonic()))
+    return min(POST_TEARDOWN_EXIT_GRACE_S, max(0.0, _exit_deadline - time.monotonic()))
 
 
 def _default_cleanup_timeout() -> float:
     if _kill_deadline is None:
         return POST_TEARDOWN_CLEANUP_TIMEOUT_S
-    return max(POST_TEARDOWN_CLEANUP_TIMEOUT_S, _kill_deadline - time.monotonic())
+    return max(0.0, _kill_deadline - time.monotonic())
 
 
 # The stop's write of the rows of turns still in flight, and what names the turns it has not written yet.
@@ -68,15 +68,20 @@ def exit_after_turn_records(future: Future, missing: Callable[[], list[str]]) ->
 
 
 def wait_for_turn_records() -> None:
-    """Wait for the write as long as the exit's cleanup may run, then say how many turns have no row."""
+    """Wait for the write as long as the exit's cleanup may run, then say how many turns have no row: the
+    write is still running, it failed, or it finished without an acknowledgement for them."""
     if _turn_records is None:
         return
     future, missing = _turn_records
     started = time.monotonic()
-    if wait([future], timeout=_default_cleanup_timeout() - _AFTER_TURN_RECORDS_S).not_done:
-        unrecorded = missing()
-        logger.warning("Exiting with %d in-flight turn(s) still unrecorded after a last %.1fs wait: %s",
-                       len(unrecorded), time.monotonic() - started, " ".join(unrecorded) or "none")
+    pending = wait([future], timeout=max(0.0, _default_cleanup_timeout() - _AFTER_TURN_RECORDS_S)).not_done
+    error = None if pending or future.cancelled() else future.exception()
+    unrecorded = missing()
+    if unrecorded or error is not None:
+        logger.warning("Exiting with %d in-flight turn(s) still unrecorded after a last %.1fs wait (write %s): %s",
+                       len(unrecorded), time.monotonic() - started,
+                       "still running" if pending else "failed" if error is not None else "over",
+                       " ".join(unrecorded) or "none", exc_info=error)
 
 
 def _graceful_exit(code: int) -> None:

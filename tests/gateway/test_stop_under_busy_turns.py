@@ -19,12 +19,12 @@ from pathlib import Path
 import pytest
 
 TURNS = 13
-EXIT_TIMEOUT_S = 30.0  # launchd's SIGKILL; the stop budgets for a watchdog 10 s before it, the drain gets 5 s
-# With a sweep and turns that never end, the stop uses its whole budget: it ends 2 s before that watchdog, at
-# 18 s, by design. The child's real watchdog fires later, so a slow host has 8 s, not 2. Every stall below is
-# 30 s or more: a phase that is not held to the budget still runs past this.
-WATCHDOG_SLACK_S = 6.0
-STOP_BOUND_S = EXIT_TIMEOUT_S - 10.0 + WATCHDOG_SLACK_S
+EXIT_TIMEOUT_S = 30.0  # launchd's SIGKILL
+WATCHDOG_S = EXIT_TIMEOUT_S - 10.0  # the child's real watchdog, unmoved
+# With a sweep and turns that never end, the stop uses its whole budget and ends 2 s before the watchdog, by
+# design: too close for a slow host. The child keeps more back, so it ends at about 13 s. Every stall below is
+# 30 s or more: a phase that is not held to the budget still runs into the watchdog.
+RESERVE_S = 8.0
 
 CHILD = textwrap.dedent(
     """
@@ -34,12 +34,12 @@ CHILD = textwrap.dedent(
 
     TURNS = int(sys.argv[1])
     OPTS = {"exit_timeout_s": 30.0, "drain_s": 30.0, "api_grace_s": 60, "memory_s": 30.0, "row_s": 0.0,
-            "record_wait_s": 10.0, "sweep_hangs": True, "watchdog_slack_s": 0.0, **json.loads(sys.argv[2])}
+            "record_wait_s": 10.0, "sweep_hangs": True, "reserve_s": None, **json.loads(sys.argv[2])}
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(name)s %(message)s")
     home = Path(os.environ["HERMES_HOME"])
 
     from agent.usage_pricing import CanonicalUsage
-    from gateway import run as gateway_run
+    from gateway import run_shutdown
     from gateway.config import GatewayConfig, Platform
     from gateway.run import GatewayRunner, _exit_after_graceful_shutdown
     from gateway.run_exit_backstop import exit_after_teardown
@@ -49,8 +49,9 @@ CHILD = textwrap.dedent(
     from hermes_cli.web_server_lifecycle import build_listener_server
     from tests.gateway.restart_test_helpers import make_restart_runner
 
-    arm = gateway_run.arm_shutdown_watchdog
-    gateway_run.arm_shutdown_watchdog = lambda delay, **kw: arm(delay + OPTS["watchdog_slack_s"], **kw)
+    if OPTS["reserve_s"] is not None:
+        run_shutdown._POST_QUIESCE_RESERVE_S = OPTS["reserve_s"]
+        run_shutdown._POST_ADAPTER_TEARDOWN_RESERVE_S = OPTS["reserve_s"] + 1.0  # as shipped: 2 s and 3 s
     GatewayRunner._FINALIZE_TIMEOUT_S = OPTS["record_wait_s"]
 
     blackbox._config = lambda: {
@@ -111,10 +112,12 @@ CHILD = textwrap.dedent(
             await asyncio.sleep(0.02)
         runner.session_api = SimpleNamespace(server=server, task=serving)
 
+        turn_ids = []
         for n in range(TURNS):
             entry = store.get_or_create_session(SessionSource(
                 platform=Platform.TELEGRAM, chat_id=str(100 + n), chat_type="dm", user_id=str(100 + n)))
             agent = BusyAgent(entry.session_id)
+            turn_ids.append(agent._current_turn_id)
             blackbox._on_session_start(session_id=entry.session_id)
             blackbox.record_api_call(
                 turn_id=agent._current_turn_id, seq=0, ts=time.time(), provider=agent.provider, model=agent.model,
@@ -128,7 +131,7 @@ CHILD = textwrap.dedent(
         if OPTS["sweep_hangs"]:
             terminal_lifecycle.cleanup_all_environments = never.wait  # the sweep that outlived its 6 s
         started = time.monotonic()
-        print(json.dumps({"stop_begins_at": time.time()}), flush=True)
+        print(json.dumps({"stop_begins_at": started, "stop_turn_ids": turn_ids}), flush=True)
         await runner.stop()
         print(json.dumps({"stop": time.monotonic() - started}), flush=True)
         return True
@@ -144,7 +147,8 @@ CHILD = textwrap.dedent(
 
 
 def _stop_in_child(tmp_path, **opts):
-    """Run CHILD to its exit; return (gateway log, exit code, seconds in stop(), seconds from stop() to exit)."""
+    """Run CHILD to its exit; return (gateway log, exit code, its marks): ``stop`` (seconds in stop()), ``exit``
+    (seconds from stop() to the exit) and ``stop_turn_ids``."""
     repo = Path(__file__).resolve().parents[2]
     env = {k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"}  # it disarms the watchdog
     env.update(HERMES_HOME=str(tmp_path), PYTHONPATH=os.pathsep.join(filter(None, [str(repo), os.environ.get("PYTHONPATH")])))
@@ -152,54 +156,54 @@ def _stop_in_child(tmp_path, **opts):
         [sys.executable, "-c", CHILD, str(TURNS), json.dumps(opts)],
         cwd=repo, env=env, capture_output=True, text=True, timeout=120, check=False,
     )
-    ended_at = time.time()
+    ended_at = time.monotonic()  # one clock for every process on the host
     log = "\n".join(line for line in child.stderr.splitlines() if line.startswith("gateway"))[-6000:]
     marks: dict = {}
     for line in child.stdout.splitlines():
         if line.startswith('{"stop'):
             marks.update(json.loads(line))
-    assert "stop_begins_at" in marks, child.stderr[-6000:]
     assert "Shutdown watchdog fired" not in child.stderr, log
-    return log, child.returncode, marks["stop"], ended_at - marks["stop_begins_at"]
+    assert "stop" in marks, "stop() did not return\n" + child.stderr[-6000:]
+    return log, child.returncode, {**marks, "exit": ended_at - marks["stop_begins_at"]}
 
 
 def _recorded_rows(home):
     [ledger] = home.rglob("turns.db")
     with sqlite3.connect(ledger) as conn:
-        return conn.execute("SELECT COUNT(*) FROM turns WHERE interrupted = 1").fetchone()[0]
+        return sorted(row[0] for row in conn.execute("SELECT turn_id FROM turns WHERE interrupted = 1"))
 
 
 @pytest.mark.platforms("linux", "macos")
 def test_a_stop_with_busy_turns_ends_before_the_watchdog(tmp_path):
-    log, code, stop_s, exit_s = _stop_in_child(
-        tmp_path, exit_timeout_s=EXIT_TIMEOUT_S, watchdog_slack_s=WATCHDOG_SLACK_S)
+    log, code, marks = _stop_in_child(tmp_path, exit_timeout_s=EXIT_TIMEOUT_S, drain_s=1.0, reserve_s=RESERVE_S)
 
     assert code == 0, log
     assert f"with {TURNS} active agent(s)" in log, "precondition: the turns outlived the drain\n" + log
     assert "tool kill still running" in log, "precondition: the sweep was left behind\n" + log
-    assert stop_s < STOP_BOUND_S, log
-    assert exit_s < EXIT_TIMEOUT_S, log
+    assert marks["stop"] < WATCHDOG_S, log
+    assert marks["exit"] < EXIT_TIMEOUT_S, log
     assert f"0 of {TURNS} agent(s) finalized" in log, log
 
     entries = json.loads((tmp_path / "sessions" / "sessions.json").read_text(encoding="utf-8"))
     assert sum(1 for e in entries.values() if isinstance(e, dict) and e.get("resume_pending")) == TURNS
-    assert _recorded_rows(tmp_path) == TURNS, log
+    assert _recorded_rows(tmp_path) == sorted(marks["stop_turn_ids"]), log
 
 
 @pytest.mark.platforms("linux", "macos")
 def test_the_exit_waits_for_turn_rows_the_stop_left_behind(tmp_path):
     """Rows of 1 s each: the stop gives up on them after 3 s and ends at about 9 s, the last lands at about 17 s."""
-    log, code, stop_s, exit_s = _stop_in_child(
+    log, code, marks = _stop_in_child(
         tmp_path, exit_timeout_s=60.0, drain_s=2.0, api_grace_s=1, memory_s=0.0, sweep_hangs=False,
         row_s=1.0, record_wait_s=3.0)
 
     assert code == 0, log
     assert "still being recorded after 3.0s" in log, "precondition: the stop went on without the rows\n" + log
-    assert stop_s < exit_s < 60.0, log
-    assert _recorded_rows(tmp_path) == TURNS, log
+    assert marks["stop"] < marks["exit"] < 60.0, log
+    assert _recorded_rows(tmp_path) == sorted(marks["stop_turn_ids"]), log
 
 
-def test_the_exit_says_how_many_turns_it_leaves_unrecorded(monkeypatch, caplog):
+@pytest.mark.parametrize("ending", ["still running", "over", "failed"])
+def test_the_exit_says_how_many_turns_it_leaves_unrecorded(monkeypatch, caplog, ending):
     from concurrent.futures import Future
 
     from gateway import run_exit_backstop as backstop
@@ -209,12 +213,46 @@ def test_the_exit_says_how_many_turns_it_leaves_unrecorded(monkeypatch, caplog):
     monkeypatch.setattr(backstop, "_turn_records", None)
     writing: Future = Future()
     backstop.exit_after_turn_records(writing, lambda: ["s1:t:a", "s2:t:b"])
+    if ending == "over":
+        writing.set_result(0)
+    elif ending == "failed":
+        writing.set_exception(OSError("ledger is gone"))
     backstop.wait_for_turn_records()
     assert "Exiting with 2 in-flight turn(s) still unrecorded" in caplog.text
-    caplog.clear()
-    writing.set_result(2)
+    assert f"(write {ending}): s1:t:a s2:t:b" in caplog.text
+    assert ("ledger is gone" in caplog.text) == (ending == "failed")
+
+
+def test_the_exit_is_quiet_when_every_turn_has_its_row(monkeypatch, caplog):
+    from concurrent.futures import Future
+
+    from gateway import run_exit_backstop as backstop
+
+    monkeypatch.setattr(backstop, "_turn_records", None)
+    written: Future = Future()
+    written.set_result(2)
+    backstop.exit_after_turn_records(written, list)
     backstop.wait_for_turn_records()
     assert not caplog.records
+
+
+def test_a_turn_that_wrote_its_own_row_is_not_reported_missing(monkeypatch):
+    """It ended by itself while the stop was recording the others, so the stop's write skips it."""
+    from types import SimpleNamespace
+
+    from gateway import run_exit_backstop as backstop
+    from gateway.run import GatewayRunner
+
+    monkeypatch.setattr(backstop, "_turn_records", None)
+    monkeypatch.setattr("agent.turn_finalizer.emit_abandoned_session_ends", lambda *_a: 0)
+    finishes, stuck = SimpleNamespace(_current_turn_id="a"), SimpleNamespace(_current_turn_id="b")
+    runner = object.__new__(GatewayRunner)
+    runner._abandonable_agents = lambda _active: [finishes, stuck]
+    runner._start_turn_records({}).result(10.0)
+    _future, missing = backstop._turn_records
+    assert missing() == ["a", "b"]
+    finishes._session_end_emitted_turn_id = finishes._session_end_done_turn_id = "a"
+    assert missing() == ["b"]
 
 
 def test_the_watchdog_counts_a_turn_the_stop_already_recorded(monkeypatch):
@@ -242,9 +280,28 @@ def test_the_post_teardown_grace_ends_by_the_stop_deadline(monkeypatch):
     backstop.exit_no_later_than(backstop.time.monotonic() + 3.0)
     assert 2.0 < backstop._default_grace() <= 3.0
     backstop.exit_no_later_than(backstop.time.monotonic() - 5.0)
-    assert backstop._default_grace() == 1.0
+    assert backstop._default_grace() == 0.0
     backstop.exit_no_later_than(backstop.time.monotonic(), backstop.time.monotonic() + 8.0)
     assert 7.0 < backstop._default_cleanup_timeout() <= 8.0, "queued message writes may use launchd's last seconds"
+    backstop.exit_no_later_than(backstop.time.monotonic(), backstop.time.monotonic() - 1.0)
+    assert backstop._default_cleanup_timeout() == 0.0
+    backstop.exit_no_later_than(backstop.time.monotonic())
+    assert backstop._default_cleanup_timeout() == backstop.POST_TEARDOWN_CLEANUP_TIMEOUT_S
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("configured", "expected"), [(0, 0), (2, 2), (60, 5.0), (None, 5.0)])
+async def test_the_api_stop_grace_only_shortens_the_configured_one(configured, expected):
+    import asyncio
+    from types import SimpleNamespace
+
+    from gateway.run_api import stop_gateway_api
+
+    config = SimpleNamespace(timeout_graceful_shutdown=configured)
+    server = SimpleNamespace(config=config, should_exit=False)
+    await stop_gateway_api(SimpleNamespace(server=server, task=asyncio.ensure_future(asyncio.sleep(0))), grace=5.0)
+    assert config.timeout_graceful_shutdown == expected
+    assert server.should_exit
 
 
 @pytest.mark.asyncio
@@ -295,3 +352,89 @@ async def test_a_stalled_transcript_flush_does_not_hold_back_the_turn_records(mo
         monkeypatch.setattr(GatewayRunner, name, nothing)
     await runner._finalize_shutdown_agents({"k": object()})
     assert seen == [True]
+
+
+class _RecordingAgent:
+    """Its transcript, and what of it each flush put in the session store."""
+
+    def __init__(self, session_id):
+        self.session_id, self._session_messages, self.flushes = session_id, [{"role": "user"}], []
+
+    def _flush_messages_to_session_db(self, messages):
+        self.flushes.append(len(messages))
+
+
+def _runner_that_cleans_up(monkeypatch, on_finalize):
+    from gateway.run import GatewayRunner
+
+    async def finalize(_self, *, session_id, **_kwargs):
+        on_finalize(session_id)
+
+    async def nothing(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(GatewayRunner, "_finalize_session_off_loop", finalize)
+    for name in ("_deliver_session_end_messages", "_cleanup_agent_resources_off_loop"):
+        monkeypatch.setattr(GatewayRunner, name, nothing)
+    runner = object.__new__(GatewayRunner)
+    runner._abandonable_agents = lambda _active: []
+    return runner
+
+
+@pytest.mark.asyncio
+async def test_a_tool_round_recorded_during_another_agents_cleanup_is_flushed_before_its_own(monkeypatch):
+    first, second = _RecordingAgent("first"), _RecordingAgent("second")
+    flushed_when_finalized = {}
+
+    def on_finalize(session_id):
+        if session_id == "first":
+            second._session_messages.append({"role": "tool"})
+        else:
+            flushed_when_finalized["second"] = list(second.flushes)
+
+    runner = _runner_that_cleans_up(monkeypatch, on_finalize)
+    assert await runner._finalize_shutdown_agents({"a": first, "b": second}) == 2
+    assert flushed_when_finalized == {"second": [1, 2]}
+    assert first.flushes == [1], "an unchanged transcript is not written again"
+
+
+@pytest.mark.asyncio
+async def test_a_tool_round_of_an_agent_the_budget_skips_is_flushed(monkeypatch):
+    from gateway.run_shutdown_agent_cleanup import GatewayAgentCleanupMixin
+
+    _done, changed, replaced, _idle = agents = [_RecordingAgent(str(n)) for n in range(4)]
+    runner = _runner_that_cleans_up(monkeypatch, lambda _session_id: None)
+
+    async def out_of_time(_deadline, _label, steps):
+        await steps[0]()
+        changed._session_messages.append({"role": "tool"})
+        replaced._session_messages = [{"role": "user", "content": "compacted"}]  # same count, another list
+        return 1
+
+    monkeypatch.setattr(GatewayAgentCleanupMixin, "_clean_up_until", staticmethod(out_of_time))
+    assert await runner._finalize_shutdown_agents({a.session_id: a for a in agents}, deadline=0.0) == 1
+    assert [a.flushes for a in agents] == [[1], [1, 2], [1, 1], [1]]
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_second_flush_holds_up_neither_the_loop_nor_the_other_transcripts(monkeypatch):
+    import threading
+
+    from gateway import run_shutdown_agent_cleanup as cleanup
+
+    stalled, waiting = _RecordingAgent("stalled"), _RecordingAgent("waiting")
+    release, write = threading.Event(), stalled._flush_messages_to_session_db
+    runner = _runner_that_cleans_up(monkeypatch, lambda _session_id: None)
+
+    async def out_of_time(_deadline, _label, _steps):
+        for agent in (stalled, waiting):
+            agent._session_messages.append({"role": "tool"})
+        stalled._flush_messages_to_session_db = lambda messages: (release.wait(), write(messages))
+        return 0
+
+    monkeypatch.setattr(cleanup.GatewayAgentCleanupMixin, "_clean_up_until", staticmethod(out_of_time))
+    try:  # returns at all only if the stalled write is off the loop and bounded
+        assert await runner._finalize_shutdown_agents({"a": stalled, "b": waiting}, deadline=0.0) == 0
+        assert (stalled.flushes, waiting.flushes) == ([1], [1, 2])
+    finally:
+        release.set()
