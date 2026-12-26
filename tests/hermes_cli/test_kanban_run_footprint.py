@@ -354,6 +354,14 @@ def test_the_register_names_the_scope_the_command_runs_in(host):
     assert (host.register / f"{BOOT}_{unit}").read_text() == f"{host.fleetwork}/{unit}\n"
 
 
+def test_a_connection_moved_to_a_top_level_worker_slice_is_registered(host):
+    """t_8f42c4f5: hermes-home's fleet-worker-shell moves a connection out of user.slice where user.slice is raised."""
+    cgroup = "/fleetwork.slice/fleetwork-session-11.scope"
+    (host.tmp / "self").write_text(f"0::{cgroup}\n")
+    host.sh(ssh_env._register_scope("run7"))
+    assert (host.register / f"{BOOT}_fleetwork-session-11.scope").read_text() == cgroup + "\n"
+
+
 def test_two_boards_runs_of_one_number_do_not_share_a_register(host):
     """Prism 4fa6dfbe3d3f: run ids are per board."""
     host.live("session-8.scope", 4 * GIB, 1_000_000, register=False)

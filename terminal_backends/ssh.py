@@ -164,7 +164,7 @@ def _register_scope(control_scope: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9_-]+", control_scope or ""):
         return ""
     return ('{ read -r _vr_c < /proc/self/cgroup && read -r _vr_b < /proc/sys/kernel/random/boot_id && '
-            f'[[ $_vr_c == 0::/user.slice/*.scope ]] && _vr_d="{SCOPE_REGISTER_DIR}/{control_scope}" && '
+            f'[[ $_vr_c == 0::/@(user|fleetwork).slice/*.scope ]] && _vr_d="{SCOPE_REGISTER_DIR}/{control_scope}" && '
             '_vr_f="$_vr_d/${_vr_b}_${_vr_c##*/}" && '
             '{ [ -s "$_vr_f" ] || (umask 077; mkdir -p "$_vr_d" && echo "${_vr_c#0::}" > "$_vr_f"); } && '
             f'(setsid flock -nF "$_vr_f.mem" bash -pc {shlex.quote(_MEM_SAMPLER_SH)} hermes-mem '
