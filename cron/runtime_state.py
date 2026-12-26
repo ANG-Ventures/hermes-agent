@@ -1050,11 +1050,18 @@ def fold_records(conn: sqlite3.Connection, shown: Collection[str]) -> None:
         conn.execute("DELETE FROM mirror_state WHERE k='overrides_live'")
 
 
+def drop_replaced_records(conn: sqlite3.Connection) -> None:
+    """The definitions these overrides and local jobs belong to were replaced as a whole (a json-only
+    restore). Retirements stay, with the definition and overrides a clear needs."""
+    for table in ("job_override", "job_local"):
+        conn.execute(f"DELETE FROM {table} WHERE job_id NOT IN {STANDING}")
+
+
 def mirror_overrides_mode(mirror_file: Path) -> Optional[str]:
     """Value of ``MIRROR_OVERRIDES_KEY`` in jobs.runtime.json (written right after the mirror mark, so
     a short prefix is enough), or None."""
     try:
-        with open(mirror_file, encoding="utf-8") as fh:
+        with open(mirror_file, encoding="utf-8-sig") as fh:
             head = fh.read(512)
     except (OSError, UnicodeDecodeError):
         return None

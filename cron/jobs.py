@@ -2900,6 +2900,21 @@ def _retire_runtime_rows(conn, folded: dict[str, str]) -> list[str]:
     return _rs.delete_rows_if_unchanged(conn, folded)
 
 
+def _export_snapshot(conn) -> tuple[int, Optional[_rs.Records], dict[str, dict[str, Any]], list[str], dict[str, str]]:
+    """``(retirement count, records to apply, rows, unreadable row ids, row texts)``, one snapshot: the
+    parsed rows AND the texts retire compares. The unreadable ones are counted (Prism 61ba1c33f294): a
+    row that is not a JSON object has no record to fold into, and dropping the database would delete it
+    unread."""
+    conn.execute("BEGIN")
+    try:
+        retirements = conn.execute("SELECT count(*) FROM job_retired").fetchone()[0]
+        records = _rs.read_records(conn) if _rs.overrides_state(conn)[0] else None
+        rows, unreadable = _rs._rows_and_unreadable(conn)
+        return retirements, records, rows, unreadable, _rs.row_texts(conn)
+    finally:
+        conn.execute("COMMIT")
+
+
 def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retire: bool = True,
                            drop_orphans: bool = False, keep_orphans: bool = False) -> int:
     """Reverse of the migration (kill switch ``HERMES_CRON_RUNTIME_STATE=json`` and
@@ -2946,15 +2961,8 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
             _record_load_baseline(jobs)
         _guard_against_test_write_to_live_store(jobs_file)
         _recover_pending_now()  # a generation the file names is part of the rows to export
-        # Count what we could NOT read (Prism 61ba1c33f294): a row that is not a JSON object has
-        # no record to fold into, and dropping the database would delete it unread.
         with _rs.connect(cron_dir) as conn:
-            conn.execute("BEGIN")  # one snapshot: the records, the parsed rows AND the texts retire compares
-            retirements = conn.execute("SELECT count(*) FROM job_retired").fetchone()[0]
-            records = _rs.read_records(conn) if _rs.overrides_state(conn)[0] else None
-            rows, unreadable = _rs._rows_and_unreadable(conn)
-            texts = _rs.row_texts(conn)
-            conn.execute("COMMIT")
+            retirements, records, rows, unreadable, texts = _export_snapshot(conn)
         if retire and retirements and not (drop_orphans or keep_orphans):
             raise RuntimeRetireRefused(
                 f"{retirements} retirement record(s) in {_rs.DB_NAME} keep removed jobs from running again; "
@@ -2990,9 +2998,7 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
                 raise RuntimeExportNotWritten(jobs)
             _record_load_baseline(jobs)
             with _rs.connect(cron_dir) as conn:  # that save may have rewritten a row we read
-                conn.execute("BEGIN")
-                now, texts = _rs._rows_of(conn), _rs.row_texts(conn)
-                conn.execute("COMMIT")
+                _, _, now, _, texts = _export_snapshot(conn)
             rows = {jid: now[jid] for jid in rows if jid in now}
         applied = 0
         merged: list[Any] = []

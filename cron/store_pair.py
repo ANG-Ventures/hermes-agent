@@ -389,8 +389,7 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                             conn.execute("DELETE FROM mirror_state")
                             # Same for the override records of the replaced file. Retirements stay:
                             # an older jobs.json never brings a retired job back.
-                            for table in ("job_override", "job_local"):
-                                conn.execute(f"DELETE FROM {table} WHERE job_id NOT IN {_rs.STANDING}")
+                            _rs.drop_replaced_records(conn)
                     _publish_jobs(cj, jobs_file, raw)
                 except BaseException:
                     _roll_back(cj, jobs_file, old_jobs, db_file, rollback if had_db and touches_db
