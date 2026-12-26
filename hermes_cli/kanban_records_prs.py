@@ -200,15 +200,19 @@ def _say(task_id: str, ref, role: str, holder: Optional[str]) -> int:
 
 def _cmd_pr_opened(args: argparse.Namespace) -> int:
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_superseded_open import superseded_prs
 
     ref = _one_ref(f"{args.repo}#{args.number}")
+    pr = "{}#{}".format(*_key(ref.repo, ref.number))
     with kb.connect_closing() as conn, kb.write_txn(conn):
         kb._require_task(conn, args.task_id)
         rows = conn.execute("SELECT end_reason FROM card_prs WHERE task_id = ? AND repo = ? AND number = ? "
                             "ORDER BY ended_at IS NOT NULL, id DESC", (args.task_id, *_key(ref.repo, ref.number)))
-        ended = rows.fetchone()
-        if ended and ended[0]:   # a late or repeated delivery: the card had this PR and no longer does
-            print(f"{args.task_id}: {ref.repo}#{ref.number} already ended ({ended[0]}), nothing written")
+        # A late or repeated delivery: the card had this PR and no longer does. A park made before the PR had a row
+        # is only in the card's events.
+        ended = (rows.fetchone() or (None,))[0] or ("superseded" if pr in superseded_prs(conn, args.task_id) else None)
+        if ended:
+            print(f"{args.task_id}: {ref.repo}#{ref.number} already ended ({ended}), nothing written")
             return 0
         got = _link(conn, args.task_id, ref, role=IMPLEMENTS, source="opened")
     return _say(args.task_id, ref, *got)
@@ -244,7 +248,7 @@ def _correct(conn: sqlite3.Connection, task_id: str, ref, role: str, base: str, 
         if taken:
             conn.execute("UPDATE card_prs SET ended_at = ?, end_reason = 'reassigned' WHERE task_id = ? AND repo = ? "
                          "AND number = ? AND ended_at IS NULL", (int(time.time()), taken, repo, number))
-    if have == IMPLEMENTS and role == WORKS_ON:
+    if have and role == WORKS_ON:   # also a row that says so already: from here on it is the correction's
         conn.execute("UPDATE card_prs SET role = ?, source = 'verb', run_id = ? WHERE task_id = ? AND repo = ? "
                      "AND number = ? AND ended_at IS NULL", (role, run_id, task_id, repo, number))
         got: tuple = (role, None)

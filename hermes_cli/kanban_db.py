@@ -75,6 +75,7 @@ from hermes_cli import kanban_review_schema as _review_schema
 from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli import kanban_event_status as _kes
 from hermes_cli import kanban_orphan_scan
+from hermes_cli import kanban_records as _krec
 from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_schema as _krs
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
@@ -9558,7 +9559,7 @@ def _journal_append(conn: sqlite3.Connection, task_id, kind, payload, **kw) -> N
             return
         from hermes_cli import kanban_journal
 
-        kanban_journal.append(board, task_id, kind, payload, **kw)
+        _krec.journal(conn, lambda: kanban_journal.append(board, task_id, kind, payload, **kw))
     except Exception:  # pragma: no cover - the journal is a net, never a gate
         pass
 
@@ -13145,7 +13146,7 @@ def complete_task(
                                     routed=routed_own, abandoned=bind_abandoned, query_fn=_closed_query)
     if acceptance is False:
         return False
-    with write_txn(conn):
+    with _krec.journal_at_commit(conn), write_txn(conn):
         # Parent completion is a hard invariant even for direct human review
         # approval. A parent may have been reopened after this task entered
         # ``review`` or ``running``.
@@ -15960,7 +15961,7 @@ def _request_review_txn(
     inside the txn; the caller discards staged copies on rollback).
     ``negative_result`` ({policy, match}) is recorded in the same txn so a
     failed audit write rolls the transition back instead of orphaning it."""
-    with write_txn(conn):
+    with _krec.journal_at_commit(conn), write_txn(conn):
         if not _parents_satisfied(conn, task_id):
             return _ret(False, "parent dependencies are not satisfied")
         trow = conn.execute(
@@ -16720,7 +16721,7 @@ def request_changes(
         return True, implementer
 
     try:
-        with write_txn(conn, allow_nested=nested):
+        with _krec.journal_at_commit(conn), write_txn(conn, allow_nested=nested):
             ok, detail = _in_txn()
             # A refusal rolls back everything this call wrote: the opened
             # claim AND a posted coverage comment the gate just rejected

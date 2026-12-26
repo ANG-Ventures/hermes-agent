@@ -14,6 +14,7 @@ from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_identity as ident
 from hermes_cli import kanban_journal as journal
 from hermes_cli import kanban_linear_in as lin
@@ -128,16 +129,35 @@ def test_a_failing_writer_keeps_the_board_write_in_shadow_and_fails_it_in_on(hom
     assert kb.get_task(conn, b).status == "running" and _rows(conn) == []
 
 
-@pytest.mark.parametrize("door", ["comment", "approve", "triage"])
-def test_a_refused_record_leaves_no_comment_in_the_recovery_journal(home, conn, monkeypatch, door):
+def _send_back(conn, tid, **extra):
+    record = {"lenses": dict.fromkeys(("contract", "execution", "mutation"), "done"), "findings": 1,
+              "items": ["one finding"], "review_minutes": 1, "batch_id": "n/a: one reader", "head_sha": "a" * 40, **extra}
+    return kb.request_changes(conn, tid, reason="fix x", claimer="reviewer", coverage=json.dumps(record))
+
+
+@pytest.mark.parametrize("door", ["comment", "approve", "triage", "send_back", "complete", "request_review"])
+def test_a_refused_record_leaves_no_line_in_the_recovery_journal(home, conn, monkeypatch, door):
     """The journal is not rolled back, and replay restores its lines: a refused write must not have reached it."""
+    from hermes_cli import kanban_pr_acceptance_store as store
+
     def boom(*a, **kw):
         raise sqlite3.OperationalError("boom")
     tid = kb.create_task(conn, title="b", triage=True) if door == "triage" else _card(conn)
-    if door == "approve":   # a reviewer's approval of a named head posts its own comment
+    if door in ("approve", "send_back"):
         assert kb.request_review(conn, tid, summary="ready", reviewer="human", force=True)
+    if door == "approve":   # a reviewer's approval of a named head posts its own comment
         assert kb.claim_review_task(conn, tid)
-    said = kb.list_comments(conn, tid)
+    artifact = home / "report.txt"
+    if door == "request_review":   # its ``attached`` event comes before the record
+        workspace = kbw.resolve_workspace(kb.get_task(conn, tid))
+        kbw.set_workspace_path(conn, tid, workspace)
+        artifact = workspace / "report.txt"
+        artifact.write_text("x", encoding="utf-8")
+    if door == "complete":   # so does the acceptance receipt of a card with a PR contract
+        monkeypatch.setattr(store, "prepare_acceptance", lambda *a, **kw: ("snapshot",))
+        monkeypatch.setattr(store, "record_acceptance",
+                            lambda conn, tid, _a: kb._append_event(conn, tid, "pr_acceptance", {"ok": True}) or True)
+    said, was = kb.list_comments(conn, tid), kb.get_task(conn, tid).status
     monkeypatch.setattr(krp, "_link", boom)
     rec.switch(home, prs="on")
     before = list(journal.read_entries(None))
@@ -147,10 +167,42 @@ def test_a_refused_record_leaves_no_comment_in_the_recovery_journal(home, conn, 
             kb.add_comment(conn, tid, "worker", _approve(OWN))
         elif door == "triage":
             kb.triage_resolve_task(conn, tid, to="todo", reason="ok\n" + _approve(OWN), actor="worker")
+        elif door == "send_back":
+            _send_back(conn, tid, verdict="approve", pr=OWN)
+        elif door == "request_review":
+            kb.request_review(conn, tid, summary="ok", metadata={"pr_url": OWN, "artifacts": [str(artifact)]},
+                              reviewer="human", force=True)
         else:
             kb.complete_task(conn, tid, summary="ok", metadata={"pr_url": OWN, "head_sha": "a" * 40}, force=True)
-    assert kb.list_comments(conn, tid) == said and _rows(conn) == []
+    assert kb.list_comments(conn, tid) == said and _rows(conn) == [] and kb.get_task(conn, tid).status == was
     assert [e["kind"] for e in list(journal.read_entries(None))[len(before):]] == []
+
+
+@pytest.mark.parametrize("mode", ["off", "on"])
+def test_a_send_back_reaches_the_journal_whole_and_in_order(home, conn, mode):
+    rec.switch(home, prs=mode)
+    tid = _card(conn)
+    assert kb.request_review(conn, tid, summary="ready", reviewer="human", force=True)
+    before = len(list(journal.read_entries(None)))
+    ok, why = _send_back(conn, tid)
+    assert ok, why
+    kinds = [e["kind"] for e in list(journal.read_entries(None))[before:]]
+    assert [k for k in kinds if k != "comment_body"] == [e.kind for e in kb.list_events(conn, tid)][-len(kinds) + 1:]
+    assert kinds[0] == "claimed" and kinds[-1] == "comment_body" and "changes_requested" in kinds
+
+
+def test_a_send_back_inside_a_caller_s_transaction_keeps_the_journal_order(home, conn):
+    rec.switch(home, prs="on")
+    tid = _card(conn)
+    assert kb.request_review(conn, tid, summary="ready", reviewer="human", force=True)
+    before = len(list(journal.read_entries(None)))
+    with kb.write_txn(conn):
+        ok, why = kb.request_changes(conn, tid, reason="fix x", claimer="apollo", operator="apollo: wrong repo",
+                                     nested=True)
+        assert ok, why
+        kb._append_event(conn, tid, "assigned", {"assignee": "worker"})
+    kinds = [e["kind"] for e in list(journal.read_entries(None))[before:]]
+    assert kinds == [e.kind for e in kb.list_events(conn, tid)][-len(kinds):] and kinds[0] == "claimed"
 
 
 def test_a_park_on_a_successor_ends_the_closed_pr_s_row(conn):
@@ -199,9 +251,7 @@ def test_the_send_back_s_own_coverage_comment_reaches_the_writer(conn, monkeypat
     tid = _card(conn)
     _handback(conn, tid, "request_review")
     seen.clear()
-    record = {"lenses": dict.fromkeys(("contract", "execution", "mutation"), "done"), "findings": 1,
-              "items": ["one finding"], "review_minutes": 1, "batch_id": "n/a: one reader", "head_sha": "a" * 40}
-    ok, why = kb.request_changes(conn, tid, reason="fix x", claimer="reviewer", coverage=json.dumps(record))
+    ok, why = _send_back(conn, tid)
     assert ok, why
     stored = [(tid, c.body, c.run_id) for c in kb.list_comments(conn, tid) if c.body.startswith("review_coverage:")]
     assert stored and stored[0] in seen
@@ -255,6 +305,37 @@ def test_pr_opened_again_does_not_bring_back_a_pr_the_card_no_longer_has(conn, c
     assert before[0] == _row(tid, 11, source="opened", end="superseded")
     assert _cli(*opened) == 0
     assert _rows(conn) == before and "already ended (superseded)" in capsys.readouterr().out
+
+
+def test_pr_opened_does_not_bring_back_a_superseded_pr_that_never_had_a_row(home, conn, capsys):
+    """The card was handed back before the switch was turned on: only its ``routed_pr_superseded`` event knows."""
+    from hermes_cli import kanban_superseded_open as so
+
+    rec.switch(home, prs="off")
+    tid = _card(conn)
+    _handback(conn, tid, "request_review")
+    rec.switch(home, prs="shadow")
+    opened = ("records", "pr-opened", REPO, "11", "--head-ref", f"w/{tid}-x")
+    assert so.park(conn, tid, [{"closed": OWN, "successor": MENTION, "token": "CLOSED: SUPERSEDED-BY #12"}],
+                   force=True, own_prs=[OWN])
+    assert _cli(*opened) == 0
+    assert _rows(conn) == [_row(tid, 12)] and "already ended (superseded)" in capsys.readouterr().out
+    assert so.park(conn, tid, [{"closed": MENTION, "successor": OWN, "token": "CLOSED: SUPERSEDED-BY #11"}],
+                   force=True, own_prs=[MENTION])   # reopened: it is the card's PR again
+    assert _cli(*opened) == 0
+    assert _rows(conn) == [_row(tid, 12, end="superseded"), _row(tid, 11)]
+
+
+def test_a_works_on_correction_of_a_works_on_row_holds_too(conn, monkeypatch):
+    """The approval's row says ``works_on`` already; the correction still has to outlive the next hand-back."""
+    tid = _card(conn)
+    kb.add_comment(conn, tid, "worker", _approve(OWN))
+    assert _rows(conn) == [_row(tid, 11, "works_on", "stamp")]
+    _operator(monkeypatch)
+    assert _cli("records", "pr-link", tid, OWN, "--role", "works_on") == 0
+    assert _cli("records", "pr-opened", REPO, "11", "--head-ref", f"w/{tid}-x") == 0
+    _handback(conn, tid)
+    assert _rows(conn) == [_row(tid, 11, "works_on", "verb")]
 
 
 def test_a_works_on_correction_outlives_pr_opened_and_a_handback(conn, monkeypatch):

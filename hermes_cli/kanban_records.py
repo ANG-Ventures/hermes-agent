@@ -2,6 +2,7 @@
 
 * :func:`write`: the one way a kernel write adds its record rows, under ``records.<name>``
   (:mod:`hermes_cli.record_switch`).
+* :func:`journal_at_commit`: what a refused record must not leave in the recovery journal.
 * :func:`read_everywhere` and the two errors: a read is complete or it raises, never an empty answer for a board that
   could not be read.
 * ``hermes kanban records ...``: each record module adds its verbs in :func:`setup_parser`.
@@ -10,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import json
 import logging
 import re
@@ -52,6 +54,32 @@ def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object]) -> None
             raise
         _log.warning("kanban records: %s failed in shadow, its rows are rolled back (%s: %s)",
                      name, type(exc).__name__, exc)
+
+
+# The kanban journal is a file: a rollback does not take its lines back. In ``on`` a refused record rolls back a whole
+# board write, so a verb that journals before its record holds its lines until the commit.
+_AT_COMMIT: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_journal_at_commit", default=False)
+
+
+@contextlib.contextmanager
+def journal_at_commit(conn: sqlite3.Connection) -> Iterator[None]:
+    """Put it around a verb's ``write_txn``. Changes nothing unless a record switch is ``on``. Inside a caller's
+    transaction it holds nothing: the caller's later lines would overtake the held ones."""
+    token = _AT_COMMIT.set(not conn.in_transaction and "on" in record_switch.modes().values())
+    try:
+        yield
+    finally:
+        _AT_COMMIT.reset(token)
+
+
+def journal(conn: sqlite3.Connection, line: Callable[[], object]) -> None:
+    """Write a journal line now, or once the transaction commits (:func:`journal_at_commit`), in the same order."""
+    if not _AT_COMMIT.get():
+        line()
+        return
+    from hermes_cli.kanban_db_connect import on_commit
+
+    on_commit(conn, line)
 
 
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
