@@ -749,15 +749,20 @@ def _person_edits(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict
     mine = _guard("priority", rev.payload["state"].get("priority"))
     pair = tuple(live[f] for f in TEXT_FIELDS)
     text = pair not in (tuple(conf[f] for f in TEXT_FIELDS), tuple(sent[f] for f in TEXT_FIELDS))
-    priority_base = remote.get("initial_priority", conf["priority"])
-    if "initial_priority" in remote and conf["priority"] != _guard("priority", remote["record_priority"]):
-        priority_base = conf["priority"]
+    priority_base = _priority_base(conf, remote or {})
     prio = conf["priority"] is not None and mine != conf["priority"] and live["priority"] not in (
         priority_base, sent["priority"], mine)
     if not (text or prio):
         return []
     return [f for f in GUARDED if conf[f] is not None and live[f] != (priority_base if f == "priority" else conf[f])
             and not (f == "priority" and live[f] == mine)]
+
+
+def _priority_base(conf: dict, remote: dict) -> Optional[str]:
+    """The bucket Linear held before a person moved it: a native record's own first one until the board sent another."""
+    if "initial_priority" in remote and conf["priority"] == _guard("priority", remote["record_priority"]):
+        return remote["initial_priority"]
+    return conf["priority"]
 
 
 def origin_in_linear(remote_body: Optional[str], local_body: Optional[str]) -> bool:
@@ -854,7 +859,7 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
         remote = transport.read(rev.kind, rev.remote_id)
     except Exception:
         return PENDING, "read_failed", 0
-    decided = _before_send(conn, rev, remote, comments)
+    rev, remote, decided = _decide(conn, transport, rev, remote, comments)
     if decided is not None:
         return (*decided, 0)
     raised = False
@@ -869,10 +874,24 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
         return PENDING, "read_failed", 1
     if not raised:
         cp.put_back(conn, receipts, rev, after)
-    status, reason = _after_send(conn, rev, remote, after, raised, comments)
+    status, reason = _after_send(conn, rev, remote, after, raised, comments, getattr(transport, "person_edits", False))
     if raised and status == PENDING and rev.kind in ("comment", "link"):
         reason = getattr(transport, "last_refusal", "") or reason
     return status, reason, 1
+
+
+def _decide(conn: sqlite3.Connection, transport: Any, rev: Revision, remote: Optional[dict],
+            comments: Any) -> tuple[Revision, Optional[dict], Optional[tuple[str, str]]]:
+    """:func:`_before_send`, on a ``person_edits`` board after what a person changed in Linear is merged into the card:
+    ``(revision to send, its pre-read, decision)``. Our comment that a person edited is sent, to put its text back."""
+    if getattr(transport, "person_edits", False):
+        from hermes_cli import kanban_linear_person as person
+        if rev.kind == "comment" and remote and remote.get("comment_edited"):
+            return rev, remote, None
+        rev, remote, stop = person.merge(conn, transport, rev, remote)
+        if stop is not None:
+            return rev, remote, stop
+    return rev, remote, _before_send(conn, rev, remote, comments)
 
 
 def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict],
@@ -924,8 +943,9 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
 
 
 def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict], remote: Optional[dict],
-                raised: bool, comments: Any) -> tuple[str, str]:
-    """The decision on the read-back ``remote`` of a sent revision (``raised``: the send raised, outcome unknown)."""
+                raised: bool, comments: Any, merges: bool = False) -> tuple[str, str]:
+    """The decision on the read-back ``remote`` of a sent revision (``raised``: the send raised, outcome unknown).
+    ``merges``: the board merges a person's edits, so the next flush judges one made during the send."""
     reason = "send_uncertain" if raised else "readback_absent"
     if rev.kind == "card" and remote and remote.get("status_request"):
         reason = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
@@ -935,6 +955,10 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
         return CONFIRMED, ""
     if rev.kind == "comment" and remote and remote.get("comment_refusal"):
         return PENDING, f"comment {rev.key}: {remote['comment_refusal']}"
+    if merges and not (raised and remote == before):
+        from hermes_cli import kanban_linear_person as person
+        if person.edited_during_send(rev, remote, _loose(conn, rev)):
+            return PENDING, person.DURING_SEND
     if remote and remote.get("ack_changes"):
         _hold(conn, rev, remote, _hold_reason(rev, remote, remote["ack_changes"]), comments)
         return CONFLICT, "person_edit"
@@ -1274,10 +1298,18 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
                                   if key not in tally[card][3]]
             for card in [c for c in todo if not todo[c]]:   # after the read-back: a link it shares is settled
                 stop(card, *_settled(conn, card, tally[card][2], tally[card][5] <= 0, tally[card][6]))
+    _flush_end(conn, transport, recertify)
+    return out
+
+
+def _flush_end(conn: sqlite3.Connection, transport: Any, recertify: bool) -> None:
+    if getattr(transport, "person_edits", False):
+        from hermes_cli import kanban_linear_person as person
+        with board_sync_lock(conn):
+            person.announce(conn, transport)
     if recertify:
         from hermes_cli import kanban_linear_checkpoint as cp
         cp.recertify(conn, transport)
-    return out
 
 
 def _settled(conn: sqlite3.Connection, card: str, skipped: str, ended: bool = False, limit: str = "") -> tuple[str, str]:
@@ -1373,7 +1405,7 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
                 held.add(card)
                 stop(card, PENDING, "read_failed")
                 continue
-            decided = _before_send(conn, rev, remote, comments)
+            rev, remote, decided = _decide(conn, transport, rev, remote, comments)
             if decided is None and rev.kind == "comment" and remote is None:   # it will be created
                 if card not in over:
                     over[card] = cap.linear_mapped_comments(conn, card) - comment_cap(conn)
@@ -1428,7 +1460,8 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
                 continue
             # a reply naming another alias's error may have applied none of this one (live Linear rolls the whole
             # request back; a serial server stops at the failed alias): an unchanged read-back is an unapplied write
-            status, reason = _after_send(conn, rev, before, after[i], i in raised or alias_error, comments)
+            status, reason = _after_send(conn, rev, before, after[i], i in raised or alias_error, comments,
+                                         getattr(transport, "person_edits", False))
             if status == CONFIRMED:
                 tally[card][1] += 1
                 continue
@@ -1475,7 +1508,8 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             prior is not None and prior != _guard("priority", live["priority"]))
         # H1: the read put the card's current local header on Linear's text; only that comes off for the baseline,
         # and ``person`` keeps it on the local body. A Linear text led by ``origin:`` is never applied.
-        local = (cap._state(conn, "card", card) or {}).get("body")
+        state = cap._state(conn, "card", card) or {}
+        local = state.get("body")
         origin = origin_in_linear(found["body"], local)
         if stands == "person" and origin:
             raise LinearOutRefused(REFUSE_ORIGIN_LINE, f"refused: {card}'s Linear description begins with an "
@@ -1490,6 +1524,9 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             baseline = _text_values(live, local, remote=True)
             if not held_priority and "initial_priority" in first:
                 baseline.pop("priority", None)
+            if getattr(transport, "person_edits", False):
+                from hermes_cli import kanban_linear_person as person
+                found, baseline = person.release(conn, card, reason, found, state, baseline, stands)
             _set_texts(conn, card, baseline, "hash")
             if stands == "agent" and origin:   # H1: this release, and only it, lets the agent's text over the line
                 conn.execute("INSERT OR IGNORE INTO kanban_linear_out_agent_release (card) VALUES (?)", (card,))
