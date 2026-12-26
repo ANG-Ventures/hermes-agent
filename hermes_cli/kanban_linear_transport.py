@@ -64,6 +64,7 @@ from hermes_cli import kanban_linear_split_index as si
 from hermes_cli import kanban_mirror_egress as eg
 from hermes_cli import linear_client as lc
 from hermes_cli.kanban_linear_split_wire import SplitWire
+from hermes_cli.kanban_linear_unarchive import ISSUE_ARCHIVED, ISSUE_ID_OPS, RestoreArchived
 from hermes_cli.kanban_linear_write_batch import WriteBatch
 from hermes_cli.kanban_linear_token import TOKEN_EARLY, CachedToken  # noqa: F401  (TOKEN_EARLY: read by its callers here)
 
@@ -85,7 +86,8 @@ _ISSUE = ("id title description priority updatedAt team { id } creator { id } st
 # t_b4f6da79: Linear User.app / User.active are non-null Booleans (operator provider read 2026-12-21); selected only on a
 # moratorium_intake board, so no other board's request changes.
 _ISSUE_CREATOR, _ISSUE_CREATOR_VERIFIED = "creator { id } state {", "creator { id app active } state {"
-_ISSUE_WITH_LINK_SOURCE = _ISSUE.replace("id url metadata", "id url metadata creator { id }")
+# t_f80c0382: a read by id also finds an archived issue (in the trash or not); the poll's listing leaves them out
+_ISSUE_WITH_LINK_SOURCE = _ISSUE.replace("id url metadata", "id url metadata creator { id }") + " archivedAt trashed"
 _COMMENTS = "nodes { id body user { id } } pageInfo { hasNextPage endCursor }"
 _ATTACHMENTS = "nodes { id url metadata creator { id } } pageInfo { hasNextPage endCursor }"
 _RECOVERY_ISSUES = ("query RecoveryIssues($team: ID!, $first: Int!, $after: String) { issues(first: $first,"
@@ -125,6 +127,7 @@ DOCS = {
     "CommentCreate": "mutation CommentCreate($input: CommentCreateInput!) { commentCreate(input: $input) { success } }",
     "AttachmentCreate": ("mutation AttachmentCreate($input: AttachmentCreateInput!) { attachmentCreate(input: $input)"
                          " { success } }"),
+    "IssueUnarchive": "mutation IssueUnarchive($id: String!) { issueUnarchive(id: $id) { success } }",
 }
 # B2: the first inbound page of a process also reads the team's workflow states (the Team reply), so an idle sync
 # tick costs two requests (Viewer, this), not three. Same operation name: the reply is Issues' plus ``team``.
@@ -194,8 +197,8 @@ def linear_id(remote_id: str) -> str:
 
 
 SECRET_PATTERN = sr.PATTERN   # a real-text field with a secret pattern or a known secret value in it
-# B2: the caps on a real_text board (Linear accepts far more); a synthetic board keeps the mirror egress caps
-REAL_TEXT_MAX_BODY, REAL_TEXT_MAX_COMMENT = 50_000, 20_000
+# The caps on a real_text board (title: Linear's own, as third parties quote it); a synthetic one keeps the egress caps
+REAL_TEXT_MAX_BODY, REAL_TEXT_MAX_COMMENT, REAL_TEXT_MAX_TITLE = 50_000, 20_000, 512
 LARGE_BODY_CHARS = 62_616
 # Measured synthetic KAN envelope, not an advertised provider limit or quota guarantee.
 LARGE_METADATA_BYTES, LARGE_REQUEST_BYTES = 261_077, 261_457
@@ -219,16 +222,16 @@ def _no_secret(field: str, value: str, released: Optional[Callable[[str, str], b
 def _project(field: str, text: Any, real_text: bool = False, *, large: bool = False,
              released: Optional[Callable[[str, str], bool]] = None) -> str:
     """The egress projection of one text field (``kanban_mirror_egress._text`` with its caps). ``real_text`` (the
-    board's ``real_text`` approval): any text within the real-text caps (body :data:`REAL_TEXT_MAX_BODY`, comment
-    :data:`REAL_TEXT_MAX_COMMENT`, title the egress cap) passes unless :func:`_no_secret` refuses it (a pattern of the
-    runtime's one redactor, or a known secret value; fail closed). A refusal names the field, never the value.
+    board's approval): any text within the ``REAL_TEXT_MAX_*`` caps passes unless :func:`_no_secret` refuses it (a pattern
+    of the runtime's one redactor, or a known secret value; fail closed). A refusal names the field, never the value.
     ``released(field, value)``: did the operator release exactly this value (:meth:`LinearTransport._released`)."""
     caps = {"title": eg.MAX_TITLE, "body": eg.MAX_BODY, "comment": eg.MAX_COMMENT}
     value = eg.strip_origin_stamp(text) if field == "body" else text
     if field == "body" and lo.origin_led(value):   # H1: an origin: line never reaches Linear by our hand
         raise TransportRefused(lo.ORIGIN_LINE_EGRESS)
     if real_text:
-        caps = {**caps, "body": LARGE_BODY_CHARS if large else REAL_TEXT_MAX_BODY, "comment": REAL_TEXT_MAX_COMMENT}
+        caps = {"title": REAL_TEXT_MAX_TITLE, "body": LARGE_BODY_CHARS if large else REAL_TEXT_MAX_BODY,
+                "comment": REAL_TEXT_MAX_COMMENT}
         value = "" if value is None and field == "body" else value
         if not isinstance(value, str) or len(value) > caps[field] or (not value and field != "body"):
             raise TransportRefused(f"egress:{eg.FIELD_UNAPPROVED}:{field}")
@@ -494,7 +497,7 @@ class _CheckpointReadback(dict):
         self.checkpoint_record, self.checkpoint_state = record, state
 
 
-class LinearTransport(SplitWire, WriteBatch):
+class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
     def __init__(self, conn: Optional[sqlite3.Connection], team_id: str, namespace: str, token_source: Callable[[], str],
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
                  real_text: bool = False, intake: bool = False, large: bool = False,
@@ -561,7 +564,7 @@ class LinearTransport(SplitWire, WriteBatch):
         doc = self._mutation_doc(op)
         if is_mutation(doc):
             lc.check_team_pin(op, self._wire_variables(variables, sizing=True) if self.split_index else variables,
-                              self.team_id, self.owned, ("IssueUpdate",))   # it walks every value: not a whole index
+                              self.team_id, self.owned, ISSUE_ID_OPS)   # it walks every value: not a whole index
             if self.large:
                 self._check_request_size(op, doc, variables)
             if self._collect is not None:   # a batch is being put together: simulate, queue, never send here
@@ -2100,10 +2103,6 @@ class LinearTransport(SplitWire, WriteBatch):
         out; only ``blocks`` is reported, and it stays a block."""
         return self._observe(issue_id, workflow_only=False)
 
-    def workflow_state(self, issue_id: str) -> Optional[str]:
-        """For hold reconciliation only. This is not a claim observation."""
-        return self._observe(issue_id, workflow_only=True).state_name
-
     def _observe(self, issue_id: str, *, workflow_only: bool) -> NativeObservation:
         try:
             valid = isinstance(issue_id, str) and str(uuid.UUID(issue_id)) == issue_id.lower()
@@ -2130,7 +2129,7 @@ class LinearTransport(SplitWire, WriteBatch):
         if "archivedAt" not in node:
             return incomplete("archive_unknown")
         if node["archivedAt"] is not None:
-            return incomplete("issue_archived")
+            return incomplete(ISSUE_ARCHIVED)
         state = node.get("state")
         if not (isinstance(state, dict) and isinstance(state.get("id"), str) and state["id"]
                 and isinstance(state.get("name"), str) and state["name"]):
@@ -2364,7 +2363,7 @@ class DryRunTransport(LinearTransport):
         self.counts["link"] += 1
 
     def _call(self, op: str, variables: dict) -> tuple[dict, str]:
-        if not self.large and is_mutation(DOCS[op]):
+        if is_mutation(DOCS[op]) and (not self.large or op == "IssueUnarchive"):   # a large board's batches: send_batch
             self.recorded.append(op)
         return super()._call(op, variables)
 

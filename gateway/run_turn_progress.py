@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from agent.i18n import t
 from agent.interrupt_compat import _accepts_keyword
 from agent.replay_cleanup import strip_stale_dangerous_confirmations
+from gateway import early_tool_line
 from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
@@ -667,6 +668,7 @@ class GatewayTurnProgressMixin:
         wake_head_sent: bool = False
         # "still inside <tool> for Nm" line held as the LAST progress line while one call runs long.
         inflight_line: Optional[str] = None
+        early_line: Optional[str] = None   # gateway/early_tool_line.py: also the last line while it is there
         inflight_painted_at: float = float("-inf")
         inflight_name: Optional[str] = None
         inflight_since: float = 0.0   # monotonic start of the call the notice describes
@@ -774,6 +776,9 @@ class GatewayTurnProgressMixin:
             from gateway.inflight_tool_status import format_duration
             st.progress_lines.append(f"✓ {name} done ({format_duration(max(0.0, time.monotonic() - since))})")
         return True
+
+    def early_tool_callback(self):
+        return early_tool_line.callback_for(self)
 
     def _inflight_notice_threshold(self) -> float:
         from gateway.inflight_tool_status import DEFAULT_INFLIGHT_NOTICE_SECONDS
@@ -969,8 +974,9 @@ class GatewayTurnProgressMixin:
             if st.owed_fresh and not result.success and _owed_send_failed(st):
                 st.progress_msg_id, st.progress_lines = None, [line for g in groups[i:] for line in g]
                 return True
-            if result.success and result.message_id:
-                st.progress_msg_id = result.message_id
+            # The bubble above is closed: without a message of its own this group starts a fresh one.
+            st.progress_msg_id = result.message_id if result.success and result.message_id else None
+            if st.progress_msg_id:
                 st.owed_send_failures = 0
         st.flood_pending = st.owed_fresh = False
         # The newest continuation is the only mutable bubble: keep just its lines so later
@@ -1007,6 +1013,9 @@ class GatewayTurnProgressMixin:
     def _progress_absorb(self, st, raw) -> Any:
         """Fold a queue item into the bubble buffer; returns the line to render this tick."""
         self._drop_inflight_line(st)  # a real progress line supersedes the "still inside" line
+        early_tool_line.drop(st)      # and the provisional line of the call it belongs to
+        if early_tool_line.is_early_item(raw):
+            raw = st.early_line = raw[1]
         if isinstance(raw, tuple) and len(raw) == 3 and raw[0] == "__dedup__":
             _, base_msg, count = raw
             if not st.progress_lines or st.progress_lines == self._fresh_progress_lines(st):
@@ -1029,15 +1038,19 @@ class GatewayTurnProgressMixin:
         with suppress(Exception):
             while not ctx.progress_queue.empty():
                 raw = ctx.progress_queue.get_nowait()
+                if early_tool_line.is_early_item(raw):
+                    continue   # the turn is over: a call that only started is not coming
                 if self._is_reset_marker(raw):
                     # Content-bubble marker during drain: close the current progress bubble
                     # and start a fresh one for tool lines that arrived after.
+                    await early_tool_line.withdraw(self, st)
                     await self._roll_progress_overflow_if_needed(st)
                     await self._flush_progress_edit(st)
                     self._reset_progress_bubble(st)
                 else:
                     self._progress_absorb(st, raw)
                     await self._roll_progress_overflow_if_needed(st)
+            await early_tool_line.withdraw(self, st)
         # Final edit with all remaining tools (only if editing works)
         if st.can_edit and st.progress_lines and st.progress_msg_id:
             await self._roll_progress_overflow_if_needed(st)
@@ -1155,6 +1168,7 @@ class GatewayTurnProgressMixin:
         while True:
             try:
                 if not ctx._run_still_current():
+                    await early_tool_line.withdraw(self, st)
                     self._drain_progress_queue()
                     return
                 raw = ctx.progress_queue.get_nowait()
@@ -1164,8 +1178,13 @@ class GatewayTurnProgressMixin:
                     await asyncio.sleep(0)
                     continue
                 if self._is_reset_marker(raw):
+                    await early_tool_line.withdraw(self, st)
                     self._reset_progress_bubble(st)
                     continue
+                if early_tool_line.is_early_item(raw) and (raw[1] is None or not st.can_edit):
+                    await early_tool_line.withdraw(self, st)
+                    continue
+                early = st.early_line is not None or early_tool_line.is_early_item(raw)
                 msg = self._progress_absorb(st, raw)
                 if not await self._roll_progress_overflow_if_needed(st):
                     # Throttle edits: batch rapid tool updates into fewer API calls (grammY pattern:
@@ -1173,6 +1192,9 @@ class GatewayTurnProgressMixin:
                     # queued messages before sending a single batched edit.
                     remaining = EDIT_INTERVAL - (time.monotonic() - last_edit_ts)
                     if remaining > 0:
+                        # An early line and its real one come close together, with a long tool run after:
+                        # owe the edit to the idle tick instead of the next event.
+                        st.flood_pending = st.flood_pending or early
                         await asyncio.sleep(remaining)
                         continue
                     if not ctx._run_still_current():

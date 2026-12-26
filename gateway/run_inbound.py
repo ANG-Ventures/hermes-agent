@@ -29,7 +29,7 @@ from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from gateway.run_busy import chat_queue_in_process
 from gateway import inbound_record
-from gateway import inbox_log
+from gateway import inbox_log, owner_inbox_note
 from gateway.run_inbound_media import record_vision_note, rehome_inbound_media
 from gateway.run_inbound_reaped import evict_if_reaped, evict_reaped_agent_off_loop, reaped_session_id
 from gateway.run_inbound_hooks import GatewayInboundHooksMixin
@@ -93,23 +93,6 @@ def strip_discord_triggering_note(event: Any, message_text: Any) -> Any:
         return message_text
     prefix = f"{discord_triggering_note(message_id)}\n\n"
     return message_text.removeprefix(prefix)
-
-
-def _boomerang_seed(event) -> tuple[Optional[str], Optional[str]]:
-    """``(reply, None)`` for usage, a removed flag or a prepare failure; else ``(None, seed text)``.
-    Shared by idle /boomerang and the mid-turn one (which queues the text); never mutates ``event``."""
-    from hermes_cli.boomerang_command import USAGE, build_boomerang_seed, parse_boomerang_args
-    try:
-        mode, boomerang_task = parse_boomerang_args(event.get_command_args())
-    except ValueError as _boom_arg_exc:
-        return str(_boom_arg_exc), None
-    if not boomerang_task:
-        return USAGE, None
-    try:
-        return None, build_boomerang_seed(mode, boomerang_task)
-    except Exception as _boom_exc:
-        logger.warning("boomerang command rewrite failed: %s", _boom_exc)
-        return "Failed to prepare the boomerang turn.", None
 
 
 class GatewayInboundMixin(
@@ -862,6 +845,11 @@ class GatewayInboundMixin(
         _can_redirect = getattr(running_agent, "_supports_active_turn_redirect", False) is True
         _redirectable = self._hm_text_only(event) and _can_redirect and hasattr(running_agent, "redirect")
         _queue_tried = False
+        if (_redirectable and await owner_inbox_note.stage(self, event)
+                and not self._busy_steer_turn_still_live(_quick_key, running_agent)):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            # The turn ended during the lookup: nothing is left to redirect or interrupt.
+            self._queue_or_replace_pending_event(_quick_key, event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            return
         if _redirectable and self._has_queued_human_followup(_quick_key, self._delivery_adapter_for(source)):
             # t_086da8be: a redirect would overtake the earlier queued message. Queue this one
             # behind it, then interrupt: with a pending event the turn runner drains the queue
@@ -1302,7 +1290,8 @@ class GatewayInboundMixin(
         # through to normal dispatch so it runs as an agent turn (the /moa event.text-rewrite pattern).
         # The instruction tells the agent to delegate_task(inherit_context=true, ...) with the
         # autonomous-execution contract; the child's summary re-enters this session when it finishes.
-        reply, text = _boomerang_seed(event)
+        from hermes_cli.boomerang_command import boomerang_seed
+        reply, text = boomerang_seed(event)
         if reply is not None:
             return True, reply
         event.text = text

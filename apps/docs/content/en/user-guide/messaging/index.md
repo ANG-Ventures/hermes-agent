@@ -417,6 +417,21 @@ gateway:
 
 `owner_ids` is read from the root `config.yaml` when each gateway starts.
 
+### Open asks in the owner's inbox
+
+Agents can file decisions for the owner in the approvals ledger of the host (`scripts/approvals/approve.py` under the
+root home). When a message from an id in `gateway.owner_reach.owner_ids` arrives in a chat that has open asks, or in an
+ask's own forum post, the agent's turn also gets a short note that names them. The agent decides whether the message
+answers one and closes it. The note repeats on each of his messages while an ask is open.
+
+```yaml
+gateway:
+  owner_inbox:
+    note: true            # default; false = no note
+```
+
+The lookup may take at most 2 seconds. If it fails or the script is absent, the turn runs without the note.
+
 ### Session continuity
 
 Gateway conversations do not reset after inactivity or at a daily boundary. Use `/new`
@@ -711,7 +726,13 @@ display:
   #   separate             — send one message per tool (pre-v0.9 style; noisier)
   # Only applies where tool_progress is already enabled.
   tool_progress_grouping: accumulate   # accumulate | separate
+  # Post a call's line as soon as the model starts it; the arguments are filled in by edit.
+  tool_progress_early: false
 ```
+
+`tool_progress_early` works only when the model is reached through a claude-pool relay that has
+`tool_start_notice` on, and on platforms where the bot can edit and delete its messages. If the reply is
+retried and the call does not come, the line is removed again.
 
 An unrecognised `tool_progress` value — a typo, or a mode copied from another tool — is not read as a
 request for more output: the gateway logs it once and keeps the platform's own default, so a Telegram
