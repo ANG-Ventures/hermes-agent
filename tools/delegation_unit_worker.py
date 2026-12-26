@@ -12,6 +12,8 @@ CLI's resolver; 4. run the unit through the synchronous delegation path; 5. a he
 (60 s beat, 5 s card read: ``archived`` = cancelled -> hard-interrupt, write nothing, exit 0);
 6. ``append_terminal(queued_boot_id=None)`` + legacy mirror, then complete the card; 7. any
 exception after step 2 -> ``fail_attempt`` with the traceback tail. Never exits with a requeue code.
+A registry lock that stays held past the write budget leaves the result in a spill file: the card ends
+(the gateway's drain delivers the file) and the exit code is 1.
 """
 from __future__ import annotations
 
@@ -25,6 +27,8 @@ import time
 import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
+
+from tools.delegation_store import spill
 
 logger = logging.getLogger("tools.delegation_unit_worker")
 
@@ -129,7 +133,7 @@ def read_unit(task_id: str):
     if not body.get("delegation_id") or not body.get("attempt_id"):
         raise RuntimeError(f"card {task_id} carries no delegation unit")
     home = Path(body.get("profile_home") or os.environ.get("HERMES_HOME") or "")
-    with store.locked_registry(home, write=False) as registry:
+    with store.locked_registry(home, write=False, timeout=spill.DISPATCH_BUDGET_SECONDS) as registry:
         record = registry["records"].get(body["delegation_id"])
         record = json.loads(json.dumps(record)) if isinstance(record, dict) else None
     current = (record is not None and record.get("state") == "running"
@@ -382,7 +386,8 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
         complete_card(task_id, "superseded", {"delegation_id": delegation_id, "outcome": "superseded"})
         return 0
     if code_moved:
-        store.fail_attempt(delegation_id, attempt_id, code_moved, profile_home=home, queued_boot_id=None)
+        store.fail_attempt(delegation_id, attempt_id, code_moved, profile_home=home, queued_boot_id=None,
+                           budget_seconds=spill.TERMINAL_BUDGET_SECONDS)
         complete_card(task_id, "error", {"delegation_id": delegation_id, "status": "error"})
         return 0
     parent_box: Dict[str, Any] = {}
@@ -398,6 +403,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
     beat = _Beat(task_id, _cancel)
     beat.start()
     status = "error"
+    exit_code = 0
     from tools import delegate_pool_placement
     from hermes_cli.cron import _restore_signal_handlers
 
@@ -448,22 +454,30 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
                                         profile_home=home, queued_boot_id=None)
         if payload is not None:
             _mirror(payload, result, home)
+    except spill.ResultSpilled as exc:
+        _log(str(exc))
+        exit_code = 1
     except BaseException as exc:  # noqa: BLE001 -- the registry is the only channel back
         if beat.cancelled.is_set():
             _log(f"{delegation_id} cancelled (card archived) during {type(exc).__name__}")
             return 0
         tail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-2000:]
         _log(f"unit crashed: {tail}")
-        store.fail_attempt(delegation_id, attempt_id, f"{type(exc).__name__}: {exc}\n{tail}",
-                           profile_home=home, queued_boot_id=None)
         status = "error"
+        try:
+            store.fail_attempt(delegation_id, attempt_id, f"{type(exc).__name__}: {exc}\n{tail}",
+                               profile_home=home, queued_boot_id=None,
+                               budget_seconds=spill.TERMINAL_BUDGET_SECONDS)
+        except spill.ResultSpilled as kept:
+            _log(str(kept))
+            exit_code = 1
     finally:
         beat.stop.set()
         _restore_signal_handlers(replaced)
         delegate_pool_placement.child_host_recorder = None
     complete_card(task_id, status, {"delegation_id": delegation_id, "status": status,
                                     "child_placement": [o._asdict() for o in child_hosts]})
-    return 0
+    return exit_code
 
 
 def _mirror(payload: Dict[str, Any], result: Dict[str, Any], home: Path) -> None:

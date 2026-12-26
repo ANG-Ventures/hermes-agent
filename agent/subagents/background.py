@@ -42,6 +42,7 @@ from persistence.authority.delegation_mirror import (
 from agent.daemon_pool import DaemonThreadPoolExecutor
 from storage_user_copy import error_type_name
 from tools import async_delegation_store as _store
+from tools.delegation_store import spill
 from tools.context import propagate_context_to_thread
 from agent.subagents.auto_resume import waiting_on_resume
 from agent.subagents.live_log import show_transcript_paths
@@ -396,26 +397,6 @@ def _owner_liveness() -> Optional[Callable[[Any, Any], bool]]:
 _NO_EVIDENCE_WARNED: set[str] = set()
 
 
-def _cancel_terminal_evidence(canonical: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """Terminal facts of a durably ``cancelled`` record, which the runner never finalizes: the
-    cancel time from ``cancel_attribution`` (else the last ``cancelled`` lifecycle event), or None
-    when the record carries neither. Derived here, not written into ``terminal``: the fleet's
-    self-heal sweep reads a dict ``terminal`` as "delivered" and would stop salvaging the child."""
-    if canonical.get("state") != "cancelled":
-        return None
-    attribution = canonical.get("cancel_attribution")
-    attribution = attribution if isinstance(attribution, dict) else {}
-    cancelled_at = attribution.get("cancelled_at")
-    if type(cancelled_at) not in (int, float):
-        trail = canonical.get("lifecycle")
-        cancelled_at = next((entry.get("ts") for entry in reversed(trail if isinstance(trail, list) else [])
-                             if isinstance(entry, dict) and entry.get("event") == "cancelled"), None)
-        if type(cancelled_at) not in (int, float):
-            return None
-    return {"status": "cancelled", "completed_at": cancelled_at,
-            "error": str(attribution.get("reason") or "unspecified")}
-
-
 def _canonical_evidence(registry: dict[str, Any], mirrored, invalid_ids: Optional[set[str]]):
     """``(completions, undeliverable, settled ids)`` the registry holds for the ``mirrored`` rows. A settled id is one
     whose outcome the registry owns, so a dead owner stamp on its row says nothing about it."""
@@ -445,7 +426,7 @@ def _canonical_evidence(registry: dict[str, Any], mirrored, invalid_ids: Optiona
         settled.add(delegation_id)
         metadata = canonical.get("terminal")
         if metadata is None or metadata.get("completed_at") is None:
-            metadata = _cancel_terminal_evidence(canonical) or metadata
+            metadata = _store.cancel_terminal_evidence(canonical) or metadata
         if metadata is not None and metadata.get("completed_at") is not None:
             # No envelope means no delivery or acceptance to synthesize: only a row without an event takes these.
             result = metadata.get("result")
@@ -1489,7 +1470,7 @@ def _persist_durable_intents(records: list[dict[str, Any]]) -> Optional[dict[str
     global _sync_fallback_registry_cap
     profile_home = _registry_path().parent.parent
     for i, record in enumerate(records):
-        spec = record.pop("_durable_spec", None)
+        spec = record.get("_durable_spec")
         if spec is None:
             continue
         durable, rejection = _store.persist_dispatch(
@@ -1500,10 +1481,13 @@ def _persist_durable_intents(records: list[dict[str, Any]]) -> Optional[dict[str
                 _sync_fallback_registry_cap += 1
             for earlier in records[:i]:
                 _retract_durable_intent(earlier)
+                earlier.pop("attempt_id", None)  # a retry of a busy registry registers it afresh
             return {"status": "rejected", "reason": rejection,
                     "error": "Durable async delegation registry unavailable; no children started."}
         record["attempt_id"] = durable["attempt"]["attempt_id"]
         record["registry_profile_home"] = str(profile_home)
+    for record in records:
+        record.pop("_durable_spec", None)
     return None
 
 
@@ -1520,7 +1504,8 @@ def registered_dispatches(units, *, max_async_children, capacity_error, unwithdr
             return
         now = time.time()
         records = [_dispatch_record(dispatched_at=now, **fields) for fields in units]
-        live_units, refusal = _register_dispatch(records, max_async_children, capacity_error)
+        live_units, refusal = spill.retry_busy_registry(
+            lambda: _register_dispatch(records, max_async_children, capacity_error), lambda outcome: outcome[1])
         if refusal is not None:
             yield lambda _delegation_id, _runner: refusal
             return
@@ -2452,8 +2437,13 @@ def _finalize(
         )
         # The canonical outbox is a persisted copy, and its payload is also what gets queued: the store
         # redacts both, after it has turned the untrusted runner result into plain JSON.
-        payload = _store.append_terminal(
-            delegation_id, expected_attempt, final, status, profile_home=profile_home)
+        try:
+            payload = _store.append_terminal(
+                delegation_id, expected_attempt, final, status, profile_home=profile_home)
+        except spill.ResultSpilled as exc:
+            logger.error("Async delegation %s: %s; the gateway's drain delivers it", delegation_id, exc)
+            _finish_finalization(delegation_id, status)
+            return
         if payload is None:
             return
         if snapshot["_stall_stopped"]:

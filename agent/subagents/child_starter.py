@@ -23,6 +23,7 @@ from agent.subagents.batch import _resolve_async_session_key
 from agent.subagents.child_run import _register_child, _signal_child_stop
 from agent.subagents.dispatch_state import FailureNotices, child_state, drop_queued_child
 from approval import notify_lease
+from tools.delegation_store.spill import retry_busy_registry
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the caller
 
@@ -161,6 +162,9 @@ class ChildStarter:
         the dispatch may go on. A refused unit is withdrawn by ``stop``."""
         if self._submit is None:
             return None
+        return retry_busy_registry(lambda: self._complete_once(unit))
+
+    def _complete_once(self, unit: dict[str, Any]) -> Optional[dict[str, Any]]:
         with background._records_lock:
             if self._stop_requested:
                 return {"status": "rejected", "reason": "stopped",
