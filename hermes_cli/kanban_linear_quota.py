@@ -41,6 +41,16 @@ def fresh(rec: dict) -> bool:
     return "at" not in rec or 0 <= now() - (_number(rec["at"]) or 0.0) <= STATES_KEPT_S
 
 
+def _until_reset(headers: dict) -> float:
+    """Seconds to the reset Linear names (``X-RateLimit-Requests-Reset``: epoch milliseconds, or seconds), for a refusal
+    without a Retry-After; 60 when it names none, or one that is not ahead of this clock."""
+    reset = _number(headers.get("x-ratelimit-requests-reset"))
+    if reset is None:
+        return 60.0
+    ahead = (reset / 1000 if reset > 1e11 else reset) - now()
+    return ahead if ahead > 0 else 60.0
+
+
 class SharedFile:
     """A small JSON record under ``kanban_home()/cache/<kind>``, named after the credentials of ``token_source`` (mode
     0600, changed under a lock and replaced by rename). What cannot be written, or has no credentials key (an injected
@@ -88,7 +98,7 @@ class Quota:
 
     def refused(self, headers: dict) -> float:
         """Linear refused a whole request: until when nobody sends."""
-        until = max(now() + min(retry_after(headers, 60.0), MAX_WAIT_S), self.wait_until())
+        until = max(now() + min(retry_after(headers, _until_reset(headers)), MAX_WAIT_S), self.wait_until())
         self.file.change(wait_until=until)
         return until
 

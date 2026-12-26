@@ -107,6 +107,23 @@ def test_a_file_that_says_nothing_never_stops_a_request(linear, content):
 
 # --- a refusal of the whole request ---------------------------------------------------------------------------------
 
+@pytest.mark.parametrize("headers,wait", [
+    ({"x-ratelimit-requests-reset": "MS"}, 900),            # epoch milliseconds, as Linear sends it
+    ({"x-ratelimit-requests-reset": "S"}, 900),             # epoch seconds
+    ({"retry-after": "30", "x-ratelimit-requests-reset": "MS"}, 30),   # a Retry-After is the provider's own wait
+    ({}, 60), ({"x-ratelimit-requests-reset": "PAST"}, 60), ({"x-ratelimit-requests-reset": "soon"}, 60),
+    ({"x-ratelimit-requests-reset": "FAR"}, 3600),           # never past the hour the bucket takes to fill
+])
+def test_a_refusal_without_retry_after_waits_for_the_reset_linear_names(linear, clock, headers, wait):
+    """Prism 90d08d3267f1: a reset 900 s ahead and no Retry-After was a 60 s pause, and a claim then sent again."""
+    at = {"MS": str(int((lq.now() + 900) * 1000)), "S": str(int(lq.now() + 900)), "PAST": str(int(lq.now() - 5)),
+          "FAR": str(int((lq.now() + 9000) * 1000))}
+    linear.quota.file.path().unlink()
+    until = linear.quota.refused({k: at.get(v, v) for k, v in headers.items()})
+    assert round(until - lq.now()) == wait
+    assert round(linear.quota.wait_until() - lq.now()) == wait   # what the next process reads
+
+
 @pytest.mark.parametrize("first", ["claim", "linear-sync"])
 def test_a_refused_request_is_not_slept_on_and_nobody_sends_until_the_wait_ends(linear, clock, first):
     linear.fake.drain(0)
