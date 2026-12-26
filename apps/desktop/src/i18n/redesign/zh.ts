@@ -254,10 +254,11 @@ export const zhRedesign: RedesignOverlay = {
         description: '如果登录标签页停在无法打开的地址（此浏览器不在连接的机器上），请将该地址粘贴到这里。'
       },
       webAccess: {
-        pendingOn: '已保存。Hermes 重启后将提供网页应用。',
-        pendingOff: '已关闭，但 Hermes 在重启前仍会继续提供网页应用。',
+        notRunningDetail: '启动后即可从其他设备打开 Hermes。此操作会重启 Hermes。',
+        pendingOn: '已保存。Hermes 空闲并重启后将提供网页应用。',
+        pendingOff: '已关闭，但 Hermes 在空闲并重启前仍会继续提供网页应用。',
         unavailableDetail: reason => `Hermes 无法提供网页应用：${reason}`,
-        restartBusy: '已保存。有对话正在进行，因此 Hermes 没有重启。对话结束后请选择“重启 Hermes”。',
+        restartBusy: '已保存。有对话正在进行，因此更改会等到 Hermes 空闲。对话结束后请选择“重启 Hermes”。',
         restartFailed: '已保存，但 Hermes 无法重启。请选择“重启 Hermes”重试。',
         restartFailedBecause: reason => `Hermes 无法重启：${reason}`,
         startTimedOut: 'Hermes 未能在 90 秒内提供网页应用。',
@@ -265,6 +266,8 @@ export const zhRedesign: RedesignOverlay = {
         startStages: {
           restarting: '正在重启 Hermes 以提供网页应用。'
         },
+        start: '启动并重启 Hermes',
+        stop: '停止并重启 Hermes',
         restartGateway: '重启 Hermes'
       },
       title: '机器连接',

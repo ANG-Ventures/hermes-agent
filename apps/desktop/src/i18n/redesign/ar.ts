@@ -183,11 +183,12 @@ export const arRedesign: RedesignOverlay = {
           'إذا انتهت علامة تبويب تسجيل الدخول على عنوان لا يُحمَّل (هذا المتصفح ليس على الجهاز الذي يشغّل Hermes)، فالصق ذلك العنوان هنا.'
       },
       webAccess: {
-        pendingOn: 'تم الحفظ. سيقدّم Hermes تطبيق الويب بعد إعادة تشغيله.',
-        pendingOff: 'تم الإيقاف، لكن Hermes يواصل تقديم تطبيق الويب حتى إعادة تشغيله.',
+        notRunningDetail: 'شغّله لفتح Hermes من جهاز آخر. يؤدي هذا إلى إعادة تشغيل Hermes.',
+        pendingOn: 'تم الحفظ. سيقدّم Hermes تطبيق الويب بعد أن يصبح خاملًا ويُعاد تشغيله.',
+        pendingOff: 'تم الإيقاف، لكن Hermes يواصل تقديم تطبيق الويب حتى يصبح خاملًا ويُعاد تشغيله.',
         unavailableDetail: reason => `تعذّر على Hermes تقديم تطبيق الويب: ${reason}`,
         restartBusy:
-          'تم الحفظ. توجد محادثة قيد التشغيل، لذا لم تتم إعادة تشغيل Hermes. اختر «إعادة تشغيل Hermes» عند انتهائها.',
+          'تم الحفظ. توجد محادثة قيد التشغيل، لذا ينتظر التغيير حتى يصبح Hermes خاملًا. اختر «إعادة تشغيل Hermes» عند انتهاء المحادثة.',
         restartFailed: 'تم الحفظ، لكن تعذّرت إعادة تشغيل Hermes. اختر «إعادة تشغيل Hermes» للمحاولة مجددًا.',
         restartFailedBecause: reason => `تعذّرت إعادة تشغيل Hermes: ${reason}`,
         startTimedOut: 'لم يقدّم Hermes تطبيق الويب خلال 90 ثانية.',
@@ -195,6 +196,8 @@ export const arRedesign: RedesignOverlay = {
         startStages: {
           restarting: 'جارٍ إعادة تشغيل Hermes لتقديم تطبيق الويب.'
         },
+        start: 'تشغيل وإعادة تشغيل Hermes',
+        stop: 'إيقاف وإعادة تشغيل Hermes',
         restartGateway: 'إعادة تشغيل Hermes'
       },
       title: 'اتصال الجهاز',

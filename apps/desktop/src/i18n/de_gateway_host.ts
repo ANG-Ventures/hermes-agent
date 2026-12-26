@@ -26,17 +26,19 @@ export const deGatewayHost: GatewayHostTranslations = {
     stopping: 'Wird gestoppt',
     restartNeeded: 'Neustart nötig',
     unavailable: 'Nicht verfügbar',
-    notRunningDetail: 'Starte ihn, um Hermes von einem anderen Gerät aus zu öffnen.',
+    notRunningDetail:
+      'Starte ihn, um Hermes von einem anderen Gerät aus zu öffnen. Dabei wird das Gateway neu gestartet.',
     needsNous: 'Melde dich zuerst unter Anbieter bei deinem Nous-Konto an.',
     runningLan: 'Öffne diese Adresse auf einem Gerät im selben Netzwerk.',
     runningPublic: 'Über deine URL bereitgestellt.',
     runningLocal:
       'Nur dieser Computer kann die Web-App öffnen. Stoppe sie und starte sie erneut, um sie von anderen Geräten aus zu öffnen.',
-    pendingOn: 'Gespeichert. Das Gateway stellt die Web-App nach seinem Neustart bereit.',
-    pendingOff: 'Ausgeschaltet, aber das Gateway stellt die Web-App bis zu seinem Neustart weiter bereit.',
+    pendingOn: 'Gespeichert. Das Gateway stellt die Web-App bereit, sobald es im Leerlauf ist und neu startet.',
+    pendingOff:
+      'Ausgeschaltet, aber das Gateway stellt die Web-App weiter bereit, bis es im Leerlauf ist und neu startet.',
     unavailableDetail: reason => `Das Gateway konnte die Web-App nicht bereitstellen: ${reason}`,
     restartBusy:
-      'Gespeichert. Ein Chat läuft, deshalb wurde das Gateway nicht neu gestartet. Wähle „Gateway neu starten“, sobald er beendet ist.',
+      'Gespeichert. Ein Chat läuft, deshalb wartet die Änderung, bis das Gateway im Leerlauf ist. Wähle „Gateway neu starten“, sobald der Chat beendet ist.',
     restartFailed:
       'Gespeichert, aber das Gateway konnte nicht neu starten. Wähle „Gateway neu starten“, um es erneut zu versuchen.',
     restartFailedBecause: reason => `Das Gateway konnte nicht neu starten: ${reason}`,
@@ -49,8 +51,8 @@ export const deGatewayHost: GatewayHostTranslations = {
       restarting: 'Das Gateway wird neu gestartet, um die Web-App bereitzustellen.'
     },
     startElapsed: time => `Verstrichene Zeit: ${time}`,
-    start: 'Starten',
-    stop: 'Stoppen',
+    start: 'Starten und Gateway neu starten',
+    stop: 'Stoppen und Gateway neu starten',
     restartGateway: 'Gateway neu starten',
     modeLan: 'Dieses Netzwerk',
     modeLanDetail: url => `Geräte in deinem WLAN öffnen ${url}. Nur in einem vertrauenswürdigen Netzwerk verwenden.`,
