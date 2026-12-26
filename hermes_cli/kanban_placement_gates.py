@@ -241,11 +241,11 @@ def check_i0(lines: List[dict], *, since: float, until: float, interval: float) 
     }
 
 
-_R10_SQL = """
+_R10_SQL = f"""
 SELECT r.id, r.task_id, r.outcome, r.ended_at, coalesce(r.error,''), coalesce(r.summary,''),
-       json_extract(p.payload,'$.host')
-FROM task_runs r JOIN task_events p ON p.run_id = r.id AND p.kind IN ('worker_placed', 'worker_allocated')
-WHERE r.ended_at >= :since AND r.ended_at < :until
+       {_kwp.RUN_HOST_SQL}
+FROM task_runs r
+WHERE r.ended_at >= :since AND r.ended_at < :until AND {_kwp.RUN_HOST_SQL} <> 'studio'
 """
 _R10_EVENTS = (_gap.EVENT_KIND, "placement_reroute", "placement_custody_hold")
 

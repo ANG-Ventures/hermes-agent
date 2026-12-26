@@ -108,6 +108,11 @@ HOST_BOUND_SKILLS = ("fleet-host-diagnosis", "ssh-machines", "unifi", "local-dns
                      "media-homelab-servarr")
 DEFAULT_CAPACITY = 0.80
 PLACED_EVENT = _reasons.WORKER_PLACED_EVENT
+# Where a run's worker is, over ``task_runs r`` (D3-06): a pool host id, ``studio`` for a local run, NULL when no
+# worker started. The host is stamped just BEFORE launch, so a refused run can carry one: ``no_worker_class``
+# (set at its close) voids it. An open run not stamped yet is starting here, so it reads ``studio``.
+RUN_HOST_SQL = ("CASE WHEN r.no_worker_class IS NOT NULL THEN NULL "
+                "WHEN r.host IS NULL AND r.ended_at IS NULL THEN 'studio' ELSE r.host END")
 PROBE_TIMEOUT_SECONDS = 8
 
 _PLAIN_RE = re.compile(r"[a-z][a-z0-9-]{0,62}")
@@ -2420,21 +2425,21 @@ def _band_reason(text: str) -> str:
 
 
 def running_by_host(conn) -> Dict[str, int]:
-    """Running tasks whose CURRENT run carries a ``worker_placed`` event, per host."""
+    """Running tasks whose CURRENT run is on a pool host (:data:`RUN_HOST_SQL`), per host."""
     counts: Dict[str, int] = {}
-    for row in conn.execute(
-        "SELECT e.payload FROM task_events e JOIN tasks t ON t.id = e.task_id "
-        f"WHERE t.status = 'running' AND e.kind IN ({_reasons.kind_marks(PLACED_EVENT)}) "
-        "AND e.run_id IS NOT NULL AND e.run_id = t.current_run_id",
-        _reasons.kind_names(PLACED_EVENT),
+    for (name,) in conn.execute(
+        f"SELECT {RUN_HOST_SQL} FROM tasks t JOIN task_runs r ON r.id = t.current_run_id "
+        "WHERE t.status = 'running'"
     ).fetchall():
-        try:
-            name = json.loads(row[0] or "{}").get("host")
-        except (TypeError, ValueError, AttributeError):
-            continue
-        if name:
+        if name and name != PIN_STUDIO:
             counts[name] = counts.get(name, 0) + 1
     return counts
+
+
+def run_host(conn, run_id: Optional[int]) -> Optional[str]:
+    """:data:`RUN_HOST_SQL` of one run; None also for an unknown run."""
+    row = conn.execute(f"SELECT {RUN_HOST_SQL} FROM task_runs r WHERE r.id = ?", (run_id,)).fetchone()
+    return row[0] if row else None
 
 
 @dataclass
