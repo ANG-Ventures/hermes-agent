@@ -342,8 +342,8 @@ def check(conn: sqlite3.Connection, tr: Any) -> Found:
             elif known.get(card, (DELETED, 0)) != (DELETED, 0):
                 _note(conn, card)
         for key, card in sorted(lost.items(), key=lambda kv: int(kv[0])):
-            if card in found.lines and found.lines[card][1] != COMMENT_DELETED or _code(nodes.get(tr._card_iid(card)),
-                                                                                         tr.team_id):
+            named = found.lines.get(card)   # a dict lookup: the card's exact id
+            if named and named[1] != COMMENT_DELETED or _code(nodes.get(tr._card_iid(card)), tr.team_id):
                 continue
             if not conn.execute("SELECT 1 FROM kanban_capture_dirty WHERE kind = 'comment' AND key = ?", (key,)).fetchone():
                 _send_again(conn, [("comment", key)])   # else it was edited here since: refused as that already
