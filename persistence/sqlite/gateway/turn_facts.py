@@ -51,9 +51,13 @@ def prune(conn, cutoff):
     """Run after tombstone expiry. An execution may finish later than its admission expires."""
     for table, key, stamp in (('turn_facts', 'head_admission_id', 'ended_at'),
                               ('admission_facts', 'admission_id', 'created_at')):
-        conn.execute(f"""DELETE FROM {table} WHERE {stamp} < ?
+        sql = f"""DELETE FROM {table} WHERE {stamp} < ?
             AND NOT EXISTS (SELECT 1 FROM session_admissions a WHERE a.admission_id={table}.{key})
-            AND NOT EXISTS (SELECT 1 FROM state_meta WHERE key=? || {table}.{key})""", (cutoff, ADMISSION_PREFIX))
+            AND NOT EXISTS (SELECT 1 FROM state_meta WHERE key=? || {table}.{key})"""
+        if table == 'admission_facts':
+            sql += """ AND admission_id NOT IN (
+                SELECT head_admission_id FROM turn_facts WHERE ended_at IS NULL)"""
+        conn.execute(sql, (cutoff, ADMISSION_PREFIX))
 
 
 _QUEUE = """FROM session_admissions a JOIN admission_facts f USING(admission_id)

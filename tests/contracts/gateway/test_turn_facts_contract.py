@@ -131,10 +131,18 @@ def test_tombstone_sweep_preserves_open_turns(tmp_path):
             conn.execute("UPDATE admission_facts SET created_at=1")
             conn.execute("UPDATE turn_facts SET ended_at=1 WHERE ended_at IS NOT NULL")
             prune_retired_tombstones(conn)
-            return [r[0] for r in conn.execute("SELECT admission_id FROM admission_facts")]
+            return {r[0] for r in conn.execute("SELECT admission_id FROM admission_facts")}
 
-        assert store.holder()._execute_write(sweep) == ["recent"]
+        remaining = store.holder()._execute_write(sweep)
         assert store.turn_facts.get(ended) is None
-        assert store.turn_facts.get(opened).ended_at is None
+        assert store.turn_facts.cut(before_epoch=3) == [store.turn_facts.get(opened)]
+        assert remaining == {"a", "recent"}
+        assert store.turn_facts.finish(turn_id=opened, user_row=None, reply_row=None)
+
+        def resweep(conn):
+            prune_retired_tombstones(conn)
+            return {r[0] for r in conn.execute("SELECT admission_id FROM admission_facts")}
+
+        assert store.holder()._execute_write(resweep) == {"recent"}
     finally:
         backend.close()
