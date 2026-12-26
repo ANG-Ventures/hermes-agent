@@ -198,7 +198,7 @@ class ObligationLedger:
     def list_owned_failed_obligations(self, *, owner: OwnerStamp) -> tuple[FailedObligationRow, ...]:
         if owner.started_at is None:
             return ()
-        return tuple(FailedObligationRow(platform=row["platform"], adapter_profile=row["adapter_profile"], updated_at=row["updated_at"],
+        return tuple(FailedObligationRow(obligation_id=row["obligation_id"], platform=row["platform"], adapter_profile=row["adapter_profile"], updated_at=row["updated_at"],
                                          last_error=row["last_error"], attempts=row["attempts"], created_at=row["created_at"],
                                          error_kind=row.get("error_kind"), retry_after=row.get("retry_after"))
                      for row in self._obligations().values() if row["state"] == "failed" and _stamped(row, owner))

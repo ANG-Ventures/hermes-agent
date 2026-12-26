@@ -355,15 +355,15 @@ class DeliveryObligationVerbs:
             return ()
         def _read(conn):
             return conn.execute(
-                """SELECT platform, adapter_profile, updated_at, last_error, attempts, created_at, error_kind, retry_after
+                """SELECT obligation_id, platform, adapter_profile, updated_at, last_error, attempts, created_at, error_kind, retry_after
                    FROM delivery_obligations
                    WHERE state='failed' AND owner_pid IS ? AND owner_started_at IS ?""", (pid, started)).fetchall()
         with translated():
             rows = self._obligation_read(_read)
-        return tuple(FailedObligationRow(platform=platform, adapter_profile=adapter_profile, updated_at=updated_at,
+        return tuple(FailedObligationRow(obligation_id=oid, platform=platform, adapter_profile=adapter_profile, updated_at=updated_at,
                                          last_error=last_error, attempts=attempts, created_at=created_at,
                                          error_kind=error_kind, retry_after=retry_after)
-                     for platform, adapter_profile, updated_at, last_error, attempts, created_at, error_kind, retry_after in rows)
+                     for oid, platform, adapter_profile, updated_at, last_error, attempts, created_at, error_kind, retry_after in rows)
 
     # The read behind the gateway's failed-day report.
     def list_undelivered_chats(self, *, since: float) -> tuple[UndeliveredChat, ...]:

@@ -17,7 +17,7 @@ import random
 import re
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Callable, Literal, Optional, Protocol, runtime_checkable
 
@@ -483,6 +483,7 @@ class FailedObligationRow:
     created_at: float
     error_kind: Optional[str] = None
     retry_after: Optional[float] = None
+    obligation_id: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True, slots=True)

@@ -87,6 +87,26 @@ async def test_replay_replaces_previous_failure():
     assert dl.pending_retries()[0]["not_before"] == row["updated_at"] + 120
 
 
+@pytest.mark.parametrize("kind", ["rate_limited", None])
+def test_boot_adoption_preserves_the_final_attempt_after_cooldown(kind):
+    record("wait")
+    dl.mark_failed("wait", "opaque refusal", error_kind=kind, retry_after=185.5)
+    stamp = read("wait")["updated_at"]
+    due = stamp + 185.5
+    _execute("UPDATE delivery_obligations SET attempts=?", (dl.MAX_ATTEMPTS - 1,))
+    # Without a restart, the final attempt remains reserved.
+    assert not dl.pending_retries()
+    assert not dl.sweep_failed_for_runtime("telegram", now=due)
+    _execute("UPDATE delivery_obligations SET owner_pid=NULL, owner_started_at=NULL")
+    adopted, = dl.sweep_recoverable(now=stamp + 1)
+    assert adopted["adopted"] and adopted["not_before"] == due
+    assert dl.pending_retries() == [{"platform": "telegram", "profile": "default", "not_before": due}]
+    assert not dl.sweep_failed_for_runtime("telegram", now=due - 1)
+    claim, = dl.sweep_failed_for_runtime("telegram", now=due)
+    assert claim["attempts"] == dl.MAX_ATTEMPTS and claim["marker"] == dl.FLOOD_MARKER
+    assert not dl.sweep_failed_for_runtime("telegram", now=due + 1)
+
+
 def test_discord_channel_missing_is_terminal():
     dl.record_obligation(obligation_id="gone", session_key="s", platform="discord",
                          chat_id="123", thread_id=None, content="reply")
