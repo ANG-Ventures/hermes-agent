@@ -263,15 +263,15 @@ def test_a_hosted_task_does_not_open_a_relative_path_where_another_task_left_the
     with c._bind(A):
         c.call_tool("read_file", {"path": "/workspace/abs.txt"}, task_id="other")  # brings the sandbox up
         c._env_for("other").cwd = "/other"  # where that task's ``cd`` left it
-        for name, args, _ in _RELATIVE_CALLS:
+        for name, args, _ in (*_RELATIVE_CALLS, ("search_files", {"pattern": "x", "path": "."}, "")):
             seen = len(provider.calls)
             ran_before = len(ran)
             result = c.call_tool(name, args, task_id="mine")
             sent = "\n".join(call.command for call in provider.calls[seen:])
             assert "/other" not in sent and "'rel.txt'" not in sent, (name, sent)
             if answers:
-                assert ("'/start/rel.txt'" if name != "search_files" else "'.'") in sent, (name, sent, result)
-                assert name != "search_files" or {cwd for command, cwd in ran[ran_before:] if "'.'" in command} == {"/start"}
+                searched = {cwd for command, cwd in ran[ran_before:] if "'.'" in command}
+                assert searched == {"/start"} if name == "search_files" else "'/start/rel.txt'" in sent, (name, sent, result)
             else:
                 assert "bsolute path" in result["error"] or "not known" in result["error"], (name, result)
     assert [command for command, _ in ran].count("pwd -P") == 1  # also a sandbox that names nothing is asked once
