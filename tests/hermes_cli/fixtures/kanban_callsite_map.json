@@ -17,6 +17,7 @@
    "hermes_cli.kanban_linear_checkpoint.publish",
    "hermes_cli.kanban_linear_in._run",
    "hermes_cli.kanban_linear_in.poll",
+   "hermes_cli.kanban_linear_moves.settle",
    "hermes_cli.kanban_linear_out.board_sync_lock",
    "hermes_cli.kanban_linear_out.clear_conflict",
    "hermes_cli.kanban_linear_out.conflict_hold",
@@ -27,6 +28,7 @@
    "hermes_cli.kanban_linear_out.reconcile_status_requests",
    "hermes_cli.kanban_linear_out.refresh_excluded",
    "hermes_cli.kanban_linear_out.sendable",
+   "hermes_cli.kanban_linear_out.status_hold",
    "hermes_cli.kanban_linear_out.unrecoverable_cards",
    "hermes_cli.kanban_linear_rebuild.unconfirmed",
    "hermes_cli.kanban_linear_rebuild.unenrol",
@@ -322,6 +324,7 @@
   "hermes_cli.kanban_linear_holds.holds": "local_only",
   "hermes_cli.kanban_linear_in._run": "admin",
   "hermes_cli.kanban_linear_in.poll": "admin",
+  "hermes_cli.kanban_linear_moves.settle": "admin",
   "hermes_cli.kanban_linear_out.board_sync_lock": "admin",
   "hermes_cli.kanban_linear_out.clear_conflict": "admin",
   "hermes_cli.kanban_linear_out.conflict_hold": "admin",
@@ -333,6 +336,7 @@
   "hermes_cli.kanban_linear_out.reconcile_status_requests": "admin",
   "hermes_cli.kanban_linear_out.refresh_excluded": "admin",
   "hermes_cli.kanban_linear_out.sendable": "admin",
+  "hermes_cli.kanban_linear_out.status_hold": "admin",
   "hermes_cli.kanban_linear_out.unrecoverable_cards": "admin",
   "hermes_cli.kanban_linear_rebuild.unconfirmed": "admin",
   "hermes_cli.kanban_linear_rebuild.unenrol": "admin",
@@ -2248,6 +2252,12 @@
      "mode": "positional"
     },
     {
+     "callee": "hermes_cli.kanban_linear_moves.settle",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
      "callee": "hermes_cli.kanban_linear_out.conflict_hold",
      "count": 1,
      "kind": "handle",
@@ -2297,6 +2307,12 @@
     },
     {
      "callee": "hermes_cli.kanban_linear_out.sendable",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_out.status_hold",
      "count": 1,
      "kind": "handle",
      "mode": "positional"

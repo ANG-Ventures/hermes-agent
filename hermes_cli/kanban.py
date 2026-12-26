@@ -5880,7 +5880,7 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
                               - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set())
-                              - {kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY})
+                              - {kbs.PERSON_MOVES_KEY, kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
                     or (intake_on and kbs.intake_creators(enr) is None)
@@ -5892,6 +5892,9 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
             enr = kbs._linear_entry(section, board)
             if enr is None:
                 return _err(f"kanban: refused: kanban.linear.boards.{board} requires non-empty {', '.join(keys)}", 2)
+        refused = kbs.person_moves_refusal(board)   # an enrolled board too: never read as an empty or absent list
+        if refused:
+            return _err(f"kanban: refused: kanban.linear.boards.{board}.{kbs.PERSON_MOVES_KEY} {refused}", 2)
         try:   # every poll, enrol and flush below takes the board sync lock
             if dry_run:
                 return _linear_dry_run(conn, board, enr, args, post=post, token_source=token_source)
@@ -5975,6 +5978,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     import sqlite3
     from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
+    from hermes_cli import kanban_linear_moves as moves
     from hermes_cli import kanban_linear_say as say, kanban_mirror_sender as kms, linear_client as lc
 
     def _fail(msg: str, rc: int = 1):
@@ -6041,6 +6045,9 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     held, polled = 0, int(time.time())   # before the first read: a later change in Linear may be missed by this poll
     try:
         rep = li.poll(conn, inbound, tr)
+        if kbs.PERSON_MOVES_KEY in enr:   # t_4ddd96ba: a person's status moves, applied or answered before the flush
+            for line in moves.settle(conn, tr, enr[kbs.PERSON_MOVES_KEY], dry_run=dry_run):
+                print(line)
         lo.reconcile_status_requests(conn, tr)
         print(f"poll: pages={rep.pages} applied={len(rep.applied)} intake={len(rep.intake)} "
               f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
@@ -6076,7 +6083,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         hold = lo.conflict_hold(conn, card)
         if hold:   # the local decision: nothing is sent for a held card
             held += 1
-            print(f"{lo.CONFLICT} {card}: {hold}")
+            print(f"{lo.CONFLICT} {card}: {lo.status_hold(conn, card) or hold}")
             continue
         if lo.sendable(conn, card):
             todo.append(card)
