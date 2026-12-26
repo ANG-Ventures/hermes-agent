@@ -1514,7 +1514,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
                            (card,)).fetchone()
         first, second = (transport.read("card", str(row[0])) if row else None for _ in range(2))
         found = _texts(first)
-        if found is None or first != second:
+        if first is None or found is None or first != second:
             raise LinearOutRefused("linear_conflict_unstable", f"refused: {card}'s Linear text is not stable or absent")
         reason = str(conn.execute("SELECT reason FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?",
                                   (card,)).fetchone()[0])
