@@ -38,7 +38,7 @@ from hermes_constants import get_hermes_home
 from tools.delegation_store import spill
 from tools.delegation_store.sidecars import (
     PLACEMENT_KEYS, fsync_directory, prepare_sidecar_dir, preview, preview_execution, preview_result, preview_source,
-    read_offloaded_record, sidecar_body, sidecar_path, write_sidecar,
+    read_offloaded_record, sidecar_body, sidecar_path, unlink_unreferenced, write_sidecar,
 )
 from utils import atomic_json_write
 from utils.gil import copy_json_by_item, sha256_hex
@@ -517,12 +517,10 @@ def locked_registry(
     """Lock, load, and optionally atomically persist one profile registry.
 
     Both modes yield a private copy (``_load``); ``write=False`` drops the caller's changes and takes NO
-    lock: the file is only ever replaced atomically, so one open reads one whole committed version. A reader
-    holding the lock kept every dispatch out while it was descheduled (22 s in a nice-19 unit runner,
-    t_c72cb596). Windows keeps the lock: an open file cannot be replaced there. ``shared``
-    skips the copy of a ``write=False`` read, for a periodic reader of the whole registry: nothing in it may
-    be changed (t_281d31ff). ``path`` (an already-resolved
-    registry path) lets a caller that needs the path again (backup) use the very file locked here.
+    lock: the file is only ever replaced atomically, so one open reads one whole committed version, and a
+    descheduled reader (22 s in a nice-19 unit runner, t_c72cb596) must not keep every dispatch out. Windows
+    keeps the lock: an open file cannot be replaced there. ``shared`` skips the copy of a ``write=False`` read, for
+    a periodic reader: nothing in it may be changed (t_281d31ff). ``path``: an already-resolved registry path.
     """
     if path is None:
         path = registry_path(profile_home)
@@ -589,17 +587,7 @@ def locked_registry(
         unlinks = registry.pop(_SIDECAR_UNLINKS_KEY, [])
         if write:
             _write(path, registry)
-            # A same-id record offloaded later in this transaction reuses the queued path; keep
-            # every sidecar the committed registry still references (Prism c41dd8d3a75b).
-            referenced = {
-                str(path.parent / r["offloaded"]["sidecar"])
-                for r in registry.get("records", {}).values()
-                if isinstance(r, dict) and isinstance(r.get("offloaded"), dict)
-                and isinstance(r["offloaded"].get("sidecar"), str)
-            }
-            for sidecar in set(unlinks) - referenced:
-                with contextlib.suppress(OSError):
-                    Path(sidecar).unlink()
+            unlink_unreferenced(path, registry, unlinks)
     finally:
         _log_lock_timing(path, write, started, acquired_at, caller)
         if acquired:

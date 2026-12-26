@@ -65,13 +65,15 @@ def gateway(home, completions, monkeypatch):
 
 
 def test_dispatches_are_not_refused_while_a_slow_runner_finishes(unit, gateway, short_waits, completions, monkeypatch):
-    """The runner gets so little CPU that one load of the registry takes it longer than a dispatch waits."""
+    """The runner gets so little CPU that two dispatches are decided during each of its loads of the registry."""
     monkeypatch.setattr(spill, "DISPATCH_BUDGET_SECONDS", 0.4)
-    runner_thread, real = threading.current_thread(), store._load
+    runner_thread, real, decided = threading.current_thread(), store._load, threading.Semaphore(0)
 
     def load(*args, **kwargs):
         if threading.current_thread() is runner_thread:
-            time.sleep(1.5)
+            while decided.acquire(blocking=False):
+                pass
+            assert decided.acquire(timeout=30) and decided.acquire(timeout=30)
         return real(*args, **kwargs)
 
     monkeypatch.setattr(store, "_load", load)
@@ -80,6 +82,7 @@ def test_dispatches_are_not_refused_while_a_slow_runner_finishes(unit, gateway, 
     def dispatches():
         while not done.wait(0.05):
             refusals.append(ad.preflight_admission(max_async_children=3, durable=True))
+            decided.release()
 
     dispatcher = threading.Thread(target=dispatches, daemon=True)
     dispatcher.start()
