@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 import re
 import sqlite3
@@ -22,45 +21,20 @@ from fabric.contracts import wire
 from fabric.lease import LeaseClient, http_post, lease_client
 from fabric.receiver.service import call
 from fabric.search import central_reads
-from fabric.sync import SyncLoop, SyncState, sender, single_writer
-from fabric.sync.__main__ import _loop, _source, _tree, main as sync_main
-from fabric.sync.state import Sent
+from fabric.sync import SyncLoop, SyncState, pull_session, sender, single_writer
+from fabric.sync.__main__ import _source, _tree, main as sync_main
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.usage import TokenCounts
-from persistence.sqlite.admin import SQLiteProfileRepairAdmin
 from persistence_assembly import open_persistence, profile_scope
 from plugins.context_engine.lcm.config import LCMConfig
-from plugins.context_engine.lcm.session_move import import_session_tree
 from plugins.context_engine.lcm.tools import lcm_expand, lcm_grep
 from tests.fixtures.storage_seed import seed_session
 from tests.waiting import wait_until
 from tools.session_search_tool import session_search
 
-from .side import KEY_ID, PROBE, SETTLE_S, Difference, Side, expect
+from .side import KEY_ID, SETTLE_S, Difference, Side, expect
 
 _PUSH = re.compile(r"push session=(\S+) result=(\w+) rows=(\d+) bytes=(\d+) seconds=([\d.]+)")
-
-
-class TakeoverLoop(SyncLoop):
-    """Stand-in for the step ``SyncLoop`` holds back: the first push of a session that was *imported* here from the
-    copy at a position names that epoch and version as what its history was built on, and is one batch."""
-
-    imported: dict[str, dict[str, Any]] = {}
-
-    def _locate(self, source, session_id, lease, sent):
-        base = self.imported.get(session_id)
-        if base and base["epoch"] < lease["epoch"] and (sent is None or sent.epoch != lease["epoch"]):
-            held = self._send("position", {"session_id": session_id}, 0)
-            if held and held["epoch"] == base["epoch"]:
-                return Sent(source.name, lease["epoch"], replaces=True)
-        return super()._locate(source, session_id, lease, sent)
-
-    def _batch(self, source, session_id, lease, sent, delta):
-        batch, after, more = super()._batch(source, session_id, lease, sent, delta)
-        base = self.imported.get(session_id)
-        if base and base["epoch"] < batch["epoch"]:
-            batch.update(base_epoch=base["epoch"], base_version=base["version"])
-        return batch, after, more
 
 
 class _Agent:
@@ -80,7 +54,6 @@ class Host(Side):
     def __init__(self, root: Path) -> None:
         super().__init__(root)
         self.stop, self.threads, self.engines, self.agents = threading.Event(), [], {}, []
-        self.imported: dict[str, dict[str, Any]] = {}
         lcm_engine.summarize_with_escalation = _summary
 
     def start(self, name: str, homes: list[str], doors: dict[str, Any]) -> None:
@@ -93,7 +66,7 @@ class Host(Side):
             "receiver": doors["receiver"], "copies": [doors["copy"]], "keys": str(keys)}}}
         self.sync = {"enabled": True, "host": name, "receiver": doors["receiver"], "keys": str(keys),
                      "state": str(self.root / "sync.db"), "homes": [str(path) for path in self.homes.values()],
-                     "single_writer": True}
+                     "single_writer": True, "grants": str(self.root / "grants.json")}
         (self.root / "sync.json").write_text(json.dumps(self.sync))
         self.stores = {}
         for home, path in self.homes.items():
@@ -102,7 +75,8 @@ class Host(Side):
             self.stores[home] = open_persistence(profile_scope(home=path), eager=True)
             expect(sync_main(["prepare", "--home", str(path)]) == 0, f"{home} could not be prepared")
         self.coordinator = http_post(doors["coordinator"], doors["token"])
-        lease = lease_client(self.config, name, self.coordinator, keys={KEY_ID: self.key})
+        lease = lease_client(self.config, name, self.coordinator, keys={KEY_ID: self.key},
+                             grants_file=self.root / "grants.json")
         assert lease is not None
         self.lease: LeaseClient = lease
         self._thread(self._gateway)
@@ -181,37 +155,12 @@ class Host(Side):
     # ---- the sync loop
 
     def sync_up(self) -> None:
-        """The loop as it ships: a process of its own."""
+        """The loop as it ships: a process of its own, with the lease client's grants from its file."""
         self.spawn("sync", [sys.executable, "-m", "fabric.sync", "run", "--config", self.root / "sync.json"])
-
-    def sync_down(self) -> None:
-        self.end("sync")
 
     def _grant(self, session: str) -> dict[str, Any]:
         """The lease's grant for a session held here; the others have one writer."""
-        if session in self.lease.sessions():
-            return self.lease._held[session].grant
-        return dict(single_writer(self.name, KEY_ID, self.key)(session))
-
-    def _made_loop(self, kind: type[SyncLoop], state: SyncState, leases: Any) -> SyncLoop:
-        return kind([_source(path) for path in self.homes.values()], state,
-                    sender(self.doors["receiver"], KEY_ID, self.key), leases)
-
-    def takeover_up(self) -> None:
-        """The loop in this process, where the grants are, with the stand-in for the first push of a moved session."""
-        log = logging.FileHandler(self.root / "sync.log")
-        logging.getLogger("fabric.sync").addHandler(log)
-        logging.getLogger("fabric.sync").setLevel(logging.INFO)
-
-        def run() -> None:
-            state = SyncState(self.root / "sync.db")
-            loop: Any = self._made_loop(TakeoverLoop, state, self._grant)
-            loop.imported = self.imported
-            while not self.stop.wait(0 if loop.behind else 1.0):
-                loop.tick()
-            loop.close()
-            state.close()
-        self._thread(run)
+        return self.lease.grant(session) or dict(single_writer(self.name, KEY_ID, self.key)(session))
 
     def pushes(self, session: str = "") -> list[list[Any]]:
         """[session, result, rows, bytes, seconds] of every push the loop here had an answer to."""
@@ -275,9 +224,12 @@ class Host(Side):
             return None
 
     def history(self, home: str, session: str) -> list[list[Any]]:
-        """[uid, role, content, tool calls] of every row, in the store's order."""
-        return [list(row.values()) for row in self._rows(
-            home, "SELECT message_uid, role, content, tool_calls FROM messages WHERE session_id = ? ORDER BY id", session)]
+        """[uid, role, content, tool calls] of every row, in the store's order. A summary heading's node number is
+        left out: it is the number of one computer's ``lcm.db``, and a pull writes this computer's in its place."""
+        rows = self._rows(
+            home, "SELECT message_uid, role, content, tool_calls FROM messages WHERE session_id = ? ORDER BY id", session)
+        return [[uid, role, re.sub(r"( Summary \(d\d+, node )\d+", r"\1#", content or ""), calls]
+                for uid, role, content, calls in map(dict.values, rows)]
 
     # ---- the lease and the move
 
@@ -292,27 +244,26 @@ class Host(Side):
 
     def held(self, session: str) -> dict[str, Any]:
         """The grant as it was last renewed."""
-        return self.lease._held[session].grant
+        held = self.lease.grant(session)
+        assert held is not None, f"{self.name} does not hold {session}"
+        return held
 
     def give_back(self, session: str) -> bool:
         self.lease.ended(session)
         return self.lease.release(session)
 
-    def pull(self, home: str, session: str) -> None:
-        """Import *session* from the central copy: the tree, then the rows."""
+    def pull(self, home: str, session: str) -> dict[str, Any]:
+        """Import *session* from the central copy, as a session host does before it continues one; what the live
+        text's summary nodes answer to ``lcm_expand`` here, by number."""
         reads = central_reads(self.config, self.doors["receiver"], [self.doors["copy"]], KEY_ID, self.key, lambda _s: False)
         assert reads is not None
-        pulled = reads.pull(session).value
-        self.imported[session] = pulled.pop("position")
         self.engine(home)               # LCM makes the tables
-        database, files = self.homes[home] / "lcm.db", self.homes[home] / "lcm-large-outputs"
-        import_session_tree(database, files, pulled["lcm"])
-        payload = {**pulled, "messages": [wire.row_from_wire(row) for row in pulled["messages"]]}
-        expect(self._admin(home).import_moved_session(payload, profile_name="default") == "imported",
-               f"{session} was not imported into {self.name}/{home}")
-
-    def _admin(self, home: str) -> SQLiteProfileRepairAdmin:
-        return SQLiteProfileRepairAdmin(self.homes[home] / "state.db", read_only=False)
+        pull_session(self.homes[home], reads.pull(session).value, profile_name="default")
+        live = json.dumps([message.as_openai_message() for message in self.stores[home].messages.read_conversation(session)])
+        engine = self.engine(home)
+        engine.on_session_start(session, platform="cli", context_length=200_000)
+        named = sorted(set(map(int, re.findall(r"node[ _](?:id=)?(\d+)", live))))
+        return {str(node): json.loads(lcm_expand({"node_id": node}, engine=engine)).get("error", "") for node in named}
 
     def old_grant(self, session: str, grant: dict[str, Any]) -> dict[str, Any]:
         """Show the coordinator and the receiver a grant this computer held before the move."""
@@ -324,7 +275,9 @@ class Host(Side):
         answers["may_work"] = self.lease.may_work(session)
         state = SyncState(self.root / "old-grant.db")
         results: list[str] = []
-        loop: Any = self._made_loop(SyncLoop, state, lambda sid: grant if sid == session else self._grant(sid))
+        loop: Any = SyncLoop([_source(path) for path in self.homes.values()], state,
+                             sender(self.doors["receiver"], KEY_ID, self.key),
+                             lambda sid: grant if sid == session else self._grant(sid))
         send = loop._send
 
         def noted(name: str, args: Any, size: int) -> Any:
@@ -354,53 +307,3 @@ class Host(Side):
             found[tool] = {"sessions": sorted({row["session_id"] for row in answer["results"]}),
                            "note": answer.get("central_copy", "")}
         return found
-
-    # ---- where two parts do not fit: each answers what it saw, or None when the parts fit now
-
-    def gap_grants(self) -> Optional[str]:
-        try:
-            loop, state = _loop({**self.sync, "single_writer": False, "state": str(self.root / "gap.db")},
-                                list(self.homes.values()))
-        except ValueError as error:
-            return str(error)
-        loop.close()
-        state.close()
-        return None
-
-    def gap_run_files_a_tail(self) -> Optional[str]:
-        """The shipped loop process meets a session that was moved here: it signs epoch 1 for it."""
-        wait_until(lambda: self.pushes(PROBE), SETTLE_S, 0.5, "the loop's push of the moved session")
-        return "tail" if self.pushes(PROBE)[-1][1] == "tail" else None
-
-    def gap_held_back(self) -> Optional[str]:
-        """The shipped loop, given the coordinator's grant for a session that was moved here."""
-        state = SyncState(self.root / "gap.db")
-        loop = self._made_loop(SyncLoop, state, self._grant)
-        try:
-            loop.drain()
-            held = self.ask("position", session_id=PROBE)
-            granted = self._grant(PROBE)["epoch"]
-            return f"the copy stays at epoch {held['epoch']}, the grant is of epoch {granted}" \
-                if held["epoch"] < granted else None
-        finally:
-            loop.close()
-            state.close()
-
-    def gap_node_numbers(self, home: str, session: str) -> Optional[str]:
-        """The live text of a moved session tells the agent to expand its summary nodes by number."""
-        live = json.dumps([message.as_openai_message() for message in self.stores[home].messages.read_conversation(session)])
-        engine = self.engine(home)
-        engine.on_session_start(session, platform="cli", context_length=200_000)
-        named = sorted(set(map(int, re.findall(r"node[ _](?:id=)?(\d+)", live))))
-        expect(named, "the live text of the moved session names no summary node")
-        answers = [json.loads(lcm_expand({"node_id": node}, engine=engine)) for node in named]
-        return next((answer["error"] for answer in answers if "error" in answer), None)
-
-    def gap_present(self, home: str, session: str) -> Optional[str]:
-        """The session comes back to a store that still has it from before the move."""
-        pulled = self.ask("session", session_id=session)
-        payload = {**pulled, "messages": [wire.row_from_wire(row) for row in pulled["messages"]]}
-        said = self._admin(home).import_moved_session(payload, profile_name="default")
-        rows = len(self.history(home, session))
-        return f"answers {said!r} and leaves {rows} rows, the copy has {len(pulled['messages'])}" \
-            if rows != len(pulled["messages"]) else None

@@ -15,10 +15,13 @@ After the central store was put back or replaced: start the loop again, it asks 
 
 FILE is JSON:
   {"enabled": false, "host": "ci-box", "receiver": "http://nas:18830", "keys": "/etc/fabric/keys.json",
-   "state": "/var/lib/fabric-session-sync/state.db", "homes": ["/home/ace/.hermes"], "single_writer": true}
+   "state": "/var/lib/fabric-session-sync/state.db", "homes": ["/home/ace/.hermes"], "single_writer": true,
+   "grants": "/var/lib/fabric-session-sync/grants.json"}
 ``homes`` are profile homes, each with its state.db. ``keys`` is the receiver's key file (key id -> hex); its first key
-signs. ``single_writer`` says that no other computer writes these conversations: the loop then signs its own grants,
-all of epoch 1. It must be true until the coordinator's grants reach this process.
+signs. ``grants`` (optional) is the file the gateway's lease client keeps (``LeaseClient``'s ``grants_file``): a
+session it names is pushed under the coordinator's grant, at the lease's epoch. ``single_writer`` says that no other
+computer writes the conversations ``grants`` does not name: the loop signs its own grants for those, all of epoch 1.
+With it false they wait until this computer holds their lease. One of the two must be set.
 
 Exit: 0 done or switched off | 1 not everything is copied, or a store or the receiver failed | 2 a bad config.
 """
@@ -41,7 +44,8 @@ from persistence.core.admin import AdminUnsupported, ProfileRepairAdmin
 from persistence_assembly import open_profile_repair, profile_scope
 from hermes_cli.dotenv_parser import load_dotenv_dict
 
-from .loop import TICK_S, Source, SyncLoop, sender, single_writer
+from .loop import TICK_S, Leases, Source, SyncLoop, granted, sender, single_writer
+from .pull import pulled
 from .state import StateLocked, SyncState
 
 
@@ -68,14 +72,20 @@ def _source(home: Path) -> Source:
     for name, default in (("LCM_DATABASE_PATH", "lcm.db"), ("LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH", "lcm-large-outputs")):
         if env.get(name) and Path(env[name]).expanduser().resolve() != home / default:
             raise ValueError(f"{home}: {name} is set, and only {home / default} is read: its summary trees would be missed")
-    return Source(str(home), _admin(home, read_only=True), partial(_tree, home))
+    return Source(str(home), _admin(home, read_only=True), partial(_tree, home), partial(pulled, home))
 
 
 def _loop(config: dict[str, Any], homes: Sequence[Path]) -> tuple[SyncLoop, SyncState]:
-    if config.get("single_writer") is not True:
-        raise ValueError('"single_writer" must be true: no other source of grants reaches this process yet')
+    if config.get("single_writer") is not True and not config.get("grants"):
+        raise ValueError('"single_writer" must be true or "grants" must name the lease client\'s file: without '
+                         "either no session has a grant to be pushed under")
     keys = json.loads(Path(config["keys"]).read_text(encoding="utf-8"))
     key_id, key = next(iter(keys.items()), ("", ""))
+    leases: Leases = lambda _session_id: None
+    if config.get("single_writer") is True:
+        leases = single_writer(config["host"], key_id, bytes.fromhex(key))
+    if config.get("grants"):
+        leases = granted(Path(config["grants"]), leases)
     sources, state_path = [_source(home) for home in homes], Path(config["state"])
     for store in (Path(source.name) / name for source in sources for name in ("state.db", "lcm.db")):
         if state_path.resolve() == store.resolve() or state_path.exists() and store.exists() and state_path.samefile(store):
@@ -84,8 +94,7 @@ def _loop(config: dict[str, Any], homes: Sequence[Path]) -> tuple[SyncLoop, Sync
         source.reader  # noqa: B018
         source.close()
     state = SyncState(state_path)
-    return SyncLoop(sources, state, sender(config["receiver"], key_id, bytes.fromhex(key)),
-                    single_writer(config["host"], key_id, bytes.fromhex(key))), state
+    return SyncLoop(sources, state, sender(config["receiver"], key_id, bytes.fromhex(key)), leases), state
 
 
 def _prepare(args: argparse.Namespace) -> int:
