@@ -58,6 +58,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "temporal_search": _BOOL + _STR,
     "temporal_tz": _STR,
     "temporal_overfetch": _NUM,
+    "owner_rule_label": _BOOL + _STR,  # default true; false = uncited owner rules are recalled without a label
     "retrieval_kill": _DICT,
     "hindsight_kill": _DICT,
     "prefetch_relevance_floor": _DICT,
