@@ -13,7 +13,8 @@ from session_rules.origin import known_origin
 from session_rules.turns import (
     ABSORBED_MESSAGE_UIDS, INFLIGHT_TASK_RESTATEMENT, MERGED_DURABLE_ROWS, MERGED_TURN_PREFIX, MERGED_TURN_SPANS, MESSAGE_UID,
     ORIGIN, RETIRED_DURABLE_ROWS, TOOL_CALL_UID, TOOL_CALL_UIDS, TURN_TOKEN, TYPED_ASK, UNNAMED_DURABLE_ROWS, WITHHELD_PROMPT,
-    _display_metadata_str, index_tool_call_uids, resolve_tool_call_uid, stamp_message_uid, withheld_prompt_text,
+    _display_metadata_str, index_tool_call_uids, record_absorbed_message, resolve_tool_call_uid, stamp_message_uid,
+    withheld_prompt_text,
 )
 from session_rules.voice_transcripts import VOICE_TRANSCRIPT_METADATA_KEY
 
@@ -169,10 +170,54 @@ def drop_request_reasoning_tokens(messages: Any) -> None:
             message.pop(REQUEST_REASONING_TOKENS, None)
 
 
+# The ids a stored row carries, on a per-call request copy: ``build_api_messages`` drops the stored fields from every
+# outgoing copy, and a provider that keeps its own transcript (a bridge) is told them beside the messages
+# (``agent/fork_ext/bridge_envelope.py``). One dict under the store's own key names, so the fold rules apply to it.
+# Set only for such a provider, dropped by ``build_api_kwargs`` and by the chat transport's underscore sweep.
+REQUEST_IDENTITY = "_request_identity"
+# ``display_metadata`` key: the ``x-hermes-call-id`` of the HTTP attempt that produced an assistant row.
+REPLY_CALL_ID = "reply_call_id"
+
+
+def stamp_reply_call_id(message: MutableMapping[str, Any], call_id: Any) -> None:
+    """Record which HTTP attempt answered with assistant *message*; an attempt without an id leaves the row alone."""
+    if isinstance(call_id, str) and call_id:
+        _set_display_metadata_key(message, REPLY_CALL_ID, call_id)
+
+
+def reply_call_id(message: Any) -> Optional[str]:
+    """The call id stamped on *message*, else None."""
+    return _display_metadata_str(message, REPLY_CALL_ID)
+
+
+def fold_request_copy(prev: Mapping[str, Any], later: Mapping[str, Any], content: Any) -> dict[str, Any]:
+    """The request copy of two user rows folded into one with *content*; the caller's dicts are never mutated.
+
+    Its ids are recorded as the store records a fold (``record_absorbed_message``). When either part has no uid the
+    result has none: *prev*'s would vouch for text nobody named."""
+    folded = {**prev, "content": content}  # sidecar-exempt: wire copy, the sidecar was substituted before
+    if later.get("_delegated_brief"):  # prefill can end on a user row
+        folded["_delegated_brief"] = True
+    ours, theirs = folded.pop(REQUEST_IDENTITY, None), later.get(REQUEST_IDENTITY)
+    if isinstance(ours, dict) and isinstance(theirs, dict) and ours.get(MESSAGE_UID) and theirs.get(MESSAGE_UID):
+        folded[REQUEST_IDENTITY] = merged = dict(ours)
+        record_absorbed_message(merged, theirs)
+        if theirs["kind"] == "human" and merged["kind"] == "harness_notice":
+            merged["kind"] = "human"  # a person's words are never filed as a notice
+    return folded
+
+
+def without_request_identity(messages: list) -> list:
+    """*messages* without the request-only ids (copies only where one is present)."""
+    if not any(isinstance(m, Mapping) and REQUEST_IDENTITY in m for m in messages or ()):
+        return messages
+    return [{k: v for k, v in m.items() if k != REQUEST_IDENTITY} if isinstance(m, Mapping) else m for m in messages]
+
+
 # Replay carriers the preflight estimate prices at 0, exactly as the compaction tail walk does (opaque signatures,
 # duplicate reasoning copies, ordered sidecars); a mismatch between the two estimates loops compaction.
 _UNPRICED_CORE_FIELDS = frozenset({"_anthropic_content_blocks", "reasoning_details", "extra_content",
-                                   "bedrock_content_blocks", DATA_USE, REQUEST_REASONING_TOKENS})
+                                   "bedrock_content_blocks", DATA_USE, REQUEST_REASONING_TOKENS, REQUEST_IDENTITY})
 
 
 def unpriced_replay_fields() -> frozenset[str]:

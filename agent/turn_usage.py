@@ -105,7 +105,9 @@ def note_response_reasoning_tokens(agent: Any, response: Any) -> None:
     """Record *response*'s own reported reasoning count; ``_build_assistant_message`` stamps it on
     every row the response becomes (the replay price of its encrypted reasoning, replayed_reasoning.py).
     Set once per response, before any row is built, so a row never carries an earlier response's count.
-    ``response.usage`` is the aggregator's own usage: MoA advisors' thinking never replays."""
+    ``response.usage`` is the aggregator's own usage: MoA advisors' thinking never replays. The call id of
+    the attempt that answered goes the same way; a response no attempt of ours produced has none."""
+    agent._last_response_call_id = getattr(response, "_answered_call_id", None)
     usage = getattr(response, "usage", None)
     agent._last_response_reasoning_tokens = (
         normalize_usage(usage, provider=agent.provider, api_mode=agent.api_mode).reasoning_tokens if usage else 0

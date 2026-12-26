@@ -35,10 +35,11 @@ from agent.stream_diag import turn_trace_mark
 from agent.prompt_refresh import refresh_warm_prompt
 from agent.review_signals import prior_counted_turns, tick_memory_nudge
 from agent.prompt_cache_lifecycle.tier import maybe_upgrade_cache_tier
+from agent.fork_ext.bridge_envelope import request_identity
 from agent.message_metadata import (
     PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, begin_turn_token, recorded_route_note_prefix,
     stamp_message_timestamp, TYPED_ASK, stamp_typed_ask, typed_ask_fields, typed_ask_text, REQUEST_REASONING_TOKENS,
-    stamped_reasoning_tokens, data_use_requirement, MERGED_TURN_PREFIX,
+    stamped_reasoning_tokens, data_use_requirement, MERGED_TURN_PREFIX, REQUEST_IDENTITY,
 )
 from agent.message_sanitization import is_interrupt_close_row, provider_owns_transcript
 from agent.model_metadata import (
@@ -2199,17 +2200,16 @@ def build_api_messages(
     canonical_messages = alias_duplicate_occurrence_wire_ids(canonical_messages)
 
     api_messages = []
-    # t_f40dc54a: a provider that keeps its own transcript (bridge relay over a resident CLI
-    # session) must not be sent the harness-authored interrupt-close row — it is a reply the
-    # provider never produced, and the relay's coherence gate answers it with a full-history
-    # re-mint. Looked up once per request; fail-open (row sent) on any error.
-    _omit_interrupt_close = provider_owns_transcript(getattr(agent, "provider", None))
+    # A provider that keeps its own transcript (a bridge over a resident CLI session) is told each row's ids and
+    # not sent the harness-authored interrupt-close row (t_f40dc54a): it never produced that reply, and answers it
+    # with a full-history re-mint. Looked up once per request; an error reads as no (row sent, no ids).
+    _owns_transcript = provider_owns_transcript(getattr(agent, "provider", None))
     _tool_call_names: dict[Any, Any] = {}  # call id -> tool name, for result rows that carry no name
     # Only the Responses converter needs the root boundary. Mark its wire copy, not durable
     # history or unrelated transports: later user-role nudges must not renew a task deadline.
     root = len(canonical_messages) - (len(messages) - split) if has_current else len(canonical_messages)
     for idx, msg in enumerate(canonical_messages):
-        if _omit_interrupt_close and is_interrupt_close_row(msg):
+        if _owns_transcript and is_interrupt_close_row(msg):
             continue
         # Metadata-only provider events (fork, agent/confab_notice.py) are durable UI
         # rows, never system instructions in the provider request.
@@ -2229,6 +2229,8 @@ def build_api_messages(
         # display_metadata just went; keep its replay price for the request estimate (popped after it).
         if isinstance(api_msg, dict) and (_replay_tokens := stamped_reasoning_tokens(msg)):
             api_msg[REQUEST_REASONING_TOKENS] = _replay_tokens
+        if _owns_transcript:
+            api_msg[REQUEST_IDENTITY] = request_identity(msg)
 
         # Inject ephemeral context (memory prefetch + pre_llm_call user hooks)
         # at API time only; `messages` is untouched beyond the api_content stamp.
@@ -2262,8 +2264,7 @@ def build_api_messages(
         # Replay stored reasoning on every carrier the active route reads (and strip the
         # rest): message_sanitization.reasoning_replay_route owns the decision.
         agent._copy_reasoning_content_for_api(msg, api_msg)
-        # finish_reason is rejected by strict APIs (e.g. Mistral).
-        api_msg.pop("finish_reason", None)
+        api_msg.pop("finish_reason", None)  # rejected by strict APIs (e.g. Mistral)
         # Fill empty non-final user/assistant wire copies so the pre-call sanitizer
         # stops re-healing and flooding errors.log; durable history is untouched.
         # After the reasoning copy so thinking-only turns keep payload.
@@ -2274,8 +2275,7 @@ def build_api_messages(
         api_msg.pop("_length_continuation_nudge", None)
         if idx > root and msg.get("role") == "user" and _str_attr(agent, "api_mode") == "codex_responses":
             api_msg["_turn_continuation"] = True
-        # Strip Codex Responses fields (call_id, response_item_id): strict providers
-        # reject unknown fields. New dicts keep the internal list intact for Codex.
+        # Strict providers reject the Codex Responses fields; new dicts keep the internal list for Codex.
         project_tool_calls(agent, api_msg)
         api_messages.append(api_msg)
 
