@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from agent.subagents import results_folder
-from agent.subagents.redaction import redact_summary
+from agent.subagents.redaction import mask_numeric_fields, redact_summary
 
 logger = logging.getLogger(__name__)
 
@@ -322,14 +322,15 @@ def _write_manifest(delegation_id: str, task_list: list[dict[str, Any]],
 def _write_result(directory: Path, entry: dict[str, Any], answer: Optional[str]) -> str:
     """The finished task's answer in full, readable before its completion message is delivered; returns the path."""
     path = directory / f"task-{entry['task_index']}.result.md"
-    head = [f"{key}: {entry[key]}" for key in ("status", "exit_reason", "schema_valid", "error")
-            if entry.get(key) is not None]
+    head = [f"{key}: {entry[key]}" for key in ("status", "exit_reason", "error") if entry.get(key) is not None]
+    if entry.get("schema_valid") is False:  # a pass is not repeated: it was given to the parent's copy, not this one
+        head.append("schema_valid: False")
     if answer is None:  # never went through the parent's budget: the entry holds the whole text
         answer = redact_summary(entry.get("summary"), "schema_valid" in entry, True)
     # Redacted like the .log files, which share this mounted dir. ``answer`` is redacted already, and a second pass
-    # over the whole text can break a structured answer.
+    # over the whole text can break a structured answer. Masking its numeric credentials cannot.
     path.write_text("\n".join([_redact("\n".join([*head, *results_folder.lines(entry)])), "",
-                               str(answer or "(no summary)"), ""]), encoding="utf-8")
+                               mask_numeric_fields(str(answer or "(no summary)")), ""]), encoding="utf-8")
     return str(path)
 
 

@@ -355,6 +355,30 @@ def test_a_unit_run_by_another_process_settles_the_folder_its_dispatch_made(tmp_
     assert _ENV_KEY not in text and opaque not in text
 
 
+@pytest.mark.parametrize("finalized", [True, False], ids=["whole answer passed in", "entry only"])
+def test_a_structured_result_file_masks_numbers_and_claims_no_schema_pass(tmp_path, monkeypatch, finalized):
+    """The file holds a redacted copy, so the parent's verdict on its own copy says nothing about it."""
+    from agent.subagents.results import _finalize_child_results
+
+    monkeypatch.setattr("agent.redact._redact_enabled", lambda: False)
+    deleg_id, _writers, (log,) = create_live_transcripts([{"goal": "a"}], home=tmp_path)
+    data = {"api_key": 123456789012345678, "password": "q7Zr2Lm9" * 3, "count": 42, "note": 'KEY=a, "b"'}
+    entry = {"task_index": 0, "status": "completed", "summary": json.dumps(data), "schema_valid": True}
+    answers = _finalize_child_results([entry], [{"goal": "a"}], [], None) if finalized else None
+
+    def written():
+        update_manifest_statuses(deleg_id, [entry], home=tmp_path, answers=answers)
+        return (Path(log).parent / "task-0.result.md").read_text(encoding="utf-8")
+
+    text = written()
+    saved = json.loads(text[text.index("{"):])
+    assert saved["api_key"] == "***" and saved["password"] != data["password"] and saved["count"] == 42
+    assert "schema_valid" not in text
+    assert json.loads(entry["summary"]) == data and entry["schema_valid"] is True, "the parent's copy is unchanged"
+    entry["schema_valid"] = False
+    assert "schema_valid: False" in written()
+
+
 def test_a_child_still_running_past_its_wait_has_no_result_file(tmp_path):
     """``timed_out_running`` is not an end: only the child's late completion writes the result."""
     deleg_id, _writers, (log,) = create_live_transcripts([{"goal": "slow"}], home=tmp_path)
