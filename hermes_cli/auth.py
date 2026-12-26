@@ -36,6 +36,7 @@ from urllib.parse import urlparse
 
 from agent.auxiliary_unavailable import no_provider_message_for_profile
 from hermes_cli._subprocess_compat import pid_exists_stdlib
+from hermes_cli.provider_ids import alias_view
 from hermes_constants import OPENROUTER_BASE_URL, display_hermes_home, hermes_home_key, mkdir_under_hermes_home, secure_parent_dir
 from agent.credential_persistence import sanitize_borrowed_credential_payload
 from hermes_cli.provider_seam import GuardedDict
@@ -1500,44 +1501,11 @@ def _refuse_env_adoption_if_config_corrupt() -> None:
 
 
 # Provider aliases accepted by resolve_provider(). Plugin-declared aliases
-# (plugins/model-providers/<name>/) are layered on at call time; this hardcoded
-# table remains authoritative for existing names.
-_PROVIDER_ALIASES: dict[str, str] = {
-    "glm": "zai", "z-ai": "zai", "z.ai": "zai", "zhipu": "zai",
-    "google": "gemini", "google-gemini": "gemini", "google-ai-studio": "gemini",
-    "x-ai": "xai", "x.ai": "xai", "grok": "xai",
-    "xai-oauth": "xai-oauth", "x-ai-oauth": "xai-oauth",
-    "grok-oauth": "xai-oauth", "xai-grok-oauth": "xai-oauth",
-    "kimi": "kimi-coding", "kimi-for-coding": "kimi-coding", "moonshot": "kimi-coding",
-    "kimi-cn": "kimi-coding-cn", "moonshot-cn": "kimi-coding-cn",
-    "step": "stepfun", "stepfun-coding-plan": "stepfun",
-    "arcee-ai": "arcee", "arceeai": "arcee",
-    "gmi-cloud": "gmi", "gmicloud": "gmi",
-    "actual-computer": "actual", "actualcomputer": "actual", "aci": "actual",
-    "minimax-china": "minimax-cn", "minimax_cn": "minimax-cn",
-    "minimax-portal": "minimax-oauth", "minimax-global": "minimax-oauth", "minimax_oauth": "minimax-oauth",
-    "kimi_oauth": "kimi-oauth", "kimi-membership": "kimi-oauth", "kimi-code-oauth": "kimi-oauth",
-    "alibaba_coding": "alibaba-coding-plan", "alibaba-coding": "alibaba-coding-plan",
-    "alibaba_coding_plan": "alibaba-coding-plan",
-    "claude": "anthropic", "claude-code": "anthropic",
-    "aigateway": "ai-gateway", "vercel": "ai-gateway", "vercel-ai-gateway": "ai-gateway",
-    "opencode": "opencode-zen", "zen": "opencode-zen",
-    "qwen-portal": "qwen-oauth", "qwen-cli": "qwen-oauth", "qwen-oauth": "qwen-oauth",
-    "hf": "huggingface", "hugging-face": "huggingface", "huggingface-hub": "huggingface",
-    "mimo": "xiaomi", "xiaomi-mimo": "xiaomi",
-    "tencent": "tencent-tokenhub", "tokenhub": "tencent-tokenhub",
-    "tencent-cloud": "tencent-tokenhub", "tencentmaas": "tencent-tokenhub",
-    "tokenplan": "tencent-tokenplan", "tencent-lkeap": "tencent-tokenplan",
-    "aws": "bedrock", "aws-bedrock": "bedrock", "amazon-bedrock": "bedrock", "amazon": "bedrock",
-    "go": "opencode-go", "opencode-go-sub": "opencode-go",
-    "kilo": "kilocode", "kilo-code": "kilocode", "kilo-gateway": "kilocode",
-    "lmstudio": "lmstudio", "lm-studio": "lmstudio", "lm_studio": "lmstudio",
-    "chatgpt": "openai-codex", "chatgpt-codex": "openai-codex",
-    # Local server aliases — route through the generic custom provider
-    "local": "custom",
-    "ollama": "custom", "ollama_cloud": "ollama-cloud",
-    "vllm": "custom", "llamacpp": "custom",
-    "llama.cpp": "custom", "llama-cpp": "custom"}
+# (plugins/model-providers/<name>/) are layered on at call time; this view of
+# ``provider_ids`` remains authoritative for existing names.
+# The providers left out take their aliases from their plugin profile (``qwen`` is ``qwen-oauth`` here).
+_PROVIDER_ALIASES: dict[str, str] = alias_view(without=(
+    "alibaba", "deepseek", "fireworks", "nebius-token-factory", "novita", "nvidia", "openrouter", "upstage", "vertex"))
 
 
 def _plugin_aliases() -> dict[str, str]:
