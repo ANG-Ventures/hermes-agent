@@ -58,6 +58,8 @@ from typing import Any, Callable, Collection, Dict, Iterable, List, Mapping, Opt
 from hermes_cli import kanban_placement_reasons as _reasons
 from hermes_cli import placement_ledger as _ledger
 from hermes_cli import allocation_policy as _policy
+from hermes_cli.config_backend import config_exists
+from hermes_cli.kanban_coordinator import key_here
 
 logger = logging.getLogger(__name__)
 
@@ -349,14 +351,12 @@ def _ssh_user_ok(user) -> bool:
 
 
 def worker_login(sidecar: Mapping, hid: str) -> Tuple[Optional[str], Optional[str]]:
-    """``(login, key)`` a worker on ``hid`` uses: the row's value, else the top-level one. A login that
-    is absent or the retired kanbanw is None, as is an absent key: the caller does not place the host
-    (t_aad02bc5). Never returns kanbanw."""
+    """``(login, key)`` of a worker on ``hid``: the row's, else the top-level one; None (absent, kanbanw): not placed."""
     row = (sidecar.get("hosts") or {}).get(hid) or {}
     user = row.get("ssh_user", sidecar.get("ssh_user"))
     ident = row.get("ssh_identity", sidecar.get("ssh_identity"))
     return (user if _ssh_user_ok(user) and user != SSH_USER else None,
-            ident if _ssh_identity_ok(ident) else None)
+            key_here(ident) if _ssh_identity_ok(ident) else None)
 
 
 def validate_sidecar(doc) -> List[str]:
@@ -419,7 +419,7 @@ def derived_profiles(profiles_dir: Path, studio_only: Iterable[str]) -> Tuple[st
     deny = {s.strip().lower() for s in studio_only or ()}
     try:
         names = sorted(p.name for p in Path(profiles_dir).iterdir()
-                       if not p.name.startswith(".") and (p / "config.yaml").is_file())
+                       if not p.name.startswith(".") and config_exists(p / "config.yaml"))
     except OSError:
         return ()
     return tuple(n for n in names if n.lower() not in deny)
