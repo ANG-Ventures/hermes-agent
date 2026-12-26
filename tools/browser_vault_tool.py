@@ -1750,8 +1750,9 @@ def _fenced_page_op(task_id: Optional[str], fn) -> str:
     from tools.rail_preflight import browser_capability_error
     if rail := browser_capability_error(identity=True):   # a credential is identity work (t_f935cb6f)
         return json.dumps({"success": False, "error": rail})
-    if closed := named.unavailable_error():
-        return json.dumps({"success": False, "error_type": "browser_unavailable", "error": closed})
+    choice = named.current()
+    if choice.error:
+        return json.dumps({"success": False, "error_type": "browser_unavailable", "error": choice.error})
     from tools.browser_tool import _active_sessions, _last_session_key
     from tools.browser_tool_session import run_fenced, sync_named_browser  # health: allow PLC0415 -- existing cycle: the session module imports browser_tool
     sync_named_browser(task_id)
@@ -1761,6 +1762,10 @@ def _fenced_page_op(task_id: Optional[str], fn) -> str:
     tid = task_id or "default"
     owned = _page_backend(tid) is None and browser_use_owns(tid)  # a plugin page has no Browser Use target to pin
     route = route_for_task(tid) if owned else None
+    if choice.name and route is not None and route.cdp_url != choice.ws_url:
+        return json.dumps({"success": False, "error_type": "browser_unavailable", "error": (
+            f"The open page is not in browser {choice.name!r}. Open it again with browser_exec, then retry. "
+            "Nothing was written.")})
     session = ({"features": {"local": route.local}} if route is not None else
                _active_sessions.get(_last_session_key(tid)) or {})
 

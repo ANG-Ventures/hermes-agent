@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, Optional
 
 from agent.redaction.cdp_path import redact_cdp_url
 from browser import named
+from tools.browser_tool_session import sync_named_browser
 from tools.registry import registry, tool_error
 
 logger = logging.getLogger(__name__)
@@ -386,6 +387,7 @@ def browser_cdp(method: str, params: Optional[dict[str, Any]] = None, target_id:
         return tool_error(rail)
 
     if frame_id:
+        sync_named_browser(effective_task_id)  # the supervisor may still be on the chat's previous browser
         # An OOPIF's frame id is its iframe target id, so the guard judges that frame (or fails closed).
         blocked = _browser_cdp_private_guard(method=method, params=params or {}, target_id=frame_id,
                                              endpoint=_resolve_cdp_endpoint() if _WS_AVAILABLE else "")

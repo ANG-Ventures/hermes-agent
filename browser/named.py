@@ -10,7 +10,6 @@ is an error naming it (``unavailable_error``), and the override is a dead URL me
 from __future__ import annotations
 
 import hashlib
-import json
 from pathlib import Path
 from typing import NamedTuple, Optional
 from urllib.parse import urlsplit
@@ -47,12 +46,12 @@ def named_browsers() -> dict[str, str]:
 def _loopback_url(address: str) -> str:
     """``http://host:port`` for a loopback DevTools address, else "". A full ``/devtools/browser/<id>`` URL is
     refused: its id changes at every browser start."""
-    parts = urlsplit(address if "://" in address else f"http://{address}")
     try:
+        parts = urlsplit(address)
         port = parts.port
     except ValueError:
         return ""
-    if (parts.scheme not in ("http", "ws") or not port or parts.path not in ("", "/") or parts.query
+    if (parts.scheme != "http" or not port or parts.path not in ("", "/") or parts.query
             or parts.username or not is_loopback_host(parts.hostname)):
         return ""
     return f"http://{parts.netloc}"
@@ -81,9 +80,9 @@ def _read_choice(chat: str) -> str:
 
 
 def chosen() -> str:
-    """The name the calling chat chose, "" for the ordinary browser. Always "" with no named browsers, and on an
-    identity lease, which outranks the choice."""
-    if not named_browsers() or browser_lease.selected() is not None:
+    """The name the calling chat chose, "" for the ordinary browser and on an identity lease, which outranks the
+    choice. A name that left the config is still the choice: dropping it would move the chat to another account."""
+    if browser_lease.selected() is not None:
         return ""
     name = next((name for chat in _chats() if (name := _read_choice(chat))), "")
     return "" if name == ORDINARY else name
@@ -114,7 +113,8 @@ def carry_choice(old_session_id: str, new_session_id: str) -> None:
 def _unknown(name: str) -> str:
     known = ", ".join(sorted(named_browsers())) or "none"
     return (f"Unknown browser {name!r}: it is not in browser.named_browsers (configured: {known}). "
-            "No other browser was used in its place.")
+            "No other browser was used in its place. browser_navigate with browser='default' returns this chat to the "
+            "ordinary browser.")
 
 
 def override_url() -> str:
@@ -141,7 +141,9 @@ def current() -> Current:
         response = requests.get(f"{url}/json/version", timeout=_PROBE_TIMEOUT_S, **loopback_request_kwargs(url))
         response.raise_for_status()
         ws_url = str(response.json().get("webSocketDebuggerUrl") or "")
-    except (requests.RequestException, json.JSONDecodeError, AttributeError):
+        if not is_loopback_host(urlsplit(ws_url).hostname):  # the answer, too, must stay on this machine
+            ws_url = ""
+    except (requests.RequestException, ValueError, AttributeError):
         ws_url = ""
     if not ws_url:
         return Current(name, error=(f"Browser {name!r} is closed: no browser answers at {url}. Start it, then retry. "

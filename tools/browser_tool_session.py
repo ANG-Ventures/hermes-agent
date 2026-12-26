@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from browser import named
+from browser.supervisor import SUPERVISOR_REGISTRY
 from hermes_cli._subprocess_compat import windows_hide_flags
 from tools.browser_tool_origin import origin as _bt
 from tools import browser_tool_cdp as _cdp
@@ -324,16 +325,18 @@ def _create_cdp_session(task_id: str, cdp_url: str) -> Dict[str, str]:
 
 
 def sync_named_browser(task_id: Optional[str]) -> None:
-    """Close the task's session when it is not on the browser its chat has chosen now: another name, no name any
-    more, or the same browser restarted (new WebSocket URL). Run before a tool call, after ``browser_rail_error``."""
+    """Close the task's sessions (hybrid sidecar included) and supervisor that are not on the browser its chat has
+    chosen now: another name, no name any more, or the same browser restarted (new WebSocket URL). Run before a
+    tool call, after ``browser_rail_error``."""
     task_id = task_id or "default"
+    now = named.current()
     with _bt._cleanup_lock:
-        session = _bt._active_sessions.get(task_id)
-    if session is None:
-        return
-    before, now = session.get("named_browser") or "", named.current()
-    if before != now.name or (now.name and session.get("cdp_url") != now.ws_url):
+        sessions = [s for key in (task_id, f"{task_id}{_bt._LOCAL_SUFFIX}") if (s := _bt._active_sessions.get(key))]
+    if any((s.get("named_browser") or "") != now.name or (now.name and s.get("cdp_url") != now.ws_url) for s in sessions):
         _lifecycle.cleanup_browser(task_id)
+    supervisor = SUPERVISOR_REGISTRY.get(task_id)  # browser_exec's has no session here
+    if now.name and supervisor is not None and supervisor.cdp_url != now.ws_url:
+        SUPERVISOR_REGISTRY.stop(task_id)
 
 
 def _create_cloud_session_or_fallback(task_id: str, provider) -> Dict[str, Any]:

@@ -18,7 +18,8 @@ from browser.supervisor import SUPERVISOR_REGISTRY
 from gateway.session_context import set_session_vars
 from hermes_constants import get_hermes_home
 from tools import browser_tool as bt, browser_tool_cdp, browser_tool_lifecycle, browser_tool_session as bts
-from tools import browser_cdp_tool, browser_use_cli, browser_vault_tool, rail_preflight
+from tools import browser_cdp_tool, browser_dialog_tool, browser_lease, browser_use_cli, browser_use_target
+from tools import browser_vault_tool, rail_preflight
 from tools.registry import registry
 
 PAGE = "https://93.184.216.34/"  # an address literal: the URL guard needs no DNS
@@ -208,6 +209,7 @@ def test_compression_keeps_the_browser(rig):
 
 @pytest.mark.parametrize("address", [
     "http://192.168.1.5:9401", "http://127.0.0.1", "ws://127.0.0.1:9401/devtools/browser/x", "", "http://127.0.0.1:x",
+    "http://[::1:9401",
 ])
 def test_only_a_loopback_host_and_port_is_usable(rig, address):
     _configure({"named_browsers": {"work": address}})
@@ -216,9 +218,79 @@ def test_only_a_loopback_host_and_port_is_usable(rig, address):
     assert rig.commands == []
 
 
-def test_empty_map_changes_nothing(rig):
+def test_browser_that_answers_with_another_machines_socket_is_refused(rig):
+    rig.work.ws = "ws://browser.example:9222/devtools/browser/x"
+    assert "'work'" in _call("A", "browser_navigate", url=PAGE, browser="work")["error"]
+    assert rig.commands == []
+
+
+def test_a_choice_outlives_its_name_in_the_config(rig):
+    """Emptying the map must not move a chat to another signed-in account."""
     _call("A", "browser_navigate", url=PAGE, browser="work")
     rig.commands.clear()
+    _configure({"cdp_url": rig.shop.url})
+    assert "'work'" in _call("A", "browser_navigate", url=PAGE)["error"]
+    assert rig.commands == []
+    assert _call("A", "browser_navigate", url=PAGE, browser="default")["success"]
+    assert ("sid-A", "open", rig.shop.ws) in rig.commands
+
+
+def test_identity_lease_outranks_the_choice(rig, monkeypatch):
+    _call("A", "browser_navigate", url=PAGE, browser="work")
+    rig.commands.clear()
+    monkeypatch.setattr(browser_lease, "selected", lambda: ("id", "read"))
+    monkeypatch.setattr(browser_lease, "override_url", lambda: rig.shop.url)
+    monkeypatch.setattr(browser_lease, "unavailable_error", lambda: None)
+    assert "browser" not in _call("A", "browser_navigate", url=PAGE)
+    assert [c for c in rig.commands if c[1] == "open"] == [("sid-A", "open", rig.shop.ws)]
+
+
+def test_refused_navigate_on_a_named_browser_leaves_the_hybrid_sidecar(rig, monkeypatch):
+    sidecar = "sid-A::local"
+    bt._active_sessions[sidecar] = {"session_name": "h_1", "session_key": sidecar, "owner_task_id": "sid-A"}
+    bt._last_active_session_key["sid-A"] = sidecar
+    assert not _call("A", "browser_navigate", url="http://127.0.0.1:8000/", browser="work").get("success")
+    rig.commands.clear()
+    _call("A", "browser_snapshot")
+    assert {task for task, _command, _cdp in rig.commands} == {"sid-A"} and _targets(rig, "A") == {rig.work.ws}
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("browser_dialog", {"action": "accept"}), ("browser_cdp", {"method": "Runtime.evaluate", "frame_id": "f"}),
+])
+@pytest.mark.parametrize("shop_open", [True, False])
+def test_supervisor_of_the_previous_browser_is_never_used(rig, monkeypatch, tool, args, shop_open):
+    """No session here, as under browser_exec: only the supervisor is left on ``work``."""
+    used: list = []
+    old = SimpleNamespace(cdp_url=rig.work.ws, stop=lambda: None, snapshot=lambda: used.append("frames"),
+                          respond_to_dialog=lambda **_k: used.append("dialog") or {"ok": True})
+    _call("A", "browser_navigate", url="http://127.0.0.1:8000/", browser="work")  # chosen; the page is refused
+    monkeypatch.setitem(SUPERVISOR_REGISTRY._by_task, "sid-A", old)
+    monkeypatch.setattr(browser_cdp_tool, "_browser_cdp_private_guard", lambda **_k: None)
+    _configure({"named_browsers": {"work": rig.shop.url}, "cloud_provider": "local"})  # the name now points at another browser
+    if not shop_open:
+        rig.shop.close()
+    out = _call("A", tool, **args)
+    assert ("No CDP supervisor" if shop_open else "'work' is closed") in out["error"]
+    assert used == []
+
+
+def test_vault_refuses_a_browser_exec_page_in_another_browser(rig, monkeypatch):
+    _call("A", "browser_navigate", url=PAGE, browser="work")
+    monkeypatch.setattr(browser_use_cli, "is_browser_use_cli_mode", lambda: True)
+    asked: list = []
+    monkeypatch.setattr(browser_use_target, "_daemon_request", lambda route, _request: asked.append(route.cdp_url) or (1, {}))
+
+    def fill(ws: str) -> dict:
+        monkeypatch.setattr(browser_use_target, "route_for_task", lambda _task: route)
+        route = browser_use_target.BrowserUseRoute({"BU_CDP_WS": ws}, ws, False)
+        return _call("A", "browser_vault_fill", handle="h")
+    assert "not in browser 'work'" in fill(rig.shop.ws)["error"] and asked == []
+    fill(rig.work.ws)
+    assert asked == [rig.work.ws]  # the chat's own browser gets past the check
+
+
+def test_empty_map_changes_nothing(rig):
     _configure({"cdp_url": rig.shop.url})
     assert bt._navigate_schema_overrides() == {}
     assert browser_tool_cdp._get_cdp_override_raw() == rig.shop.url
