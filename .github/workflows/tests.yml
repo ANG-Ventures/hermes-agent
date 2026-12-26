@@ -19,10 +19,6 @@ on:
         description: JSON slice matrix for the test job.
         type: string
         required: true
-      own_matrix:
-        description: JSON slice matrix for our own runners (pull_request only). Empty = none.
-        type: string
-        default: ''
       request_digest:
         description: Digest of the CI overflow request artifact, for the placement job.
         type: string
@@ -54,9 +50,8 @@ on:
       missing:
         description: Required jobs that were skipped or cancelled, or `none`.
         value: >-
-          ${{ format('{0}{1}{2}{3}{4}{5}{6}',
+          ${{ format('{0}{1}{2}{3}{4}{5}',
           !contains(fromJSON('["success","failure"]'), jobs.test.result) && 'test ' || '',
-          inputs.own_matrix != '' && !contains(fromJSON('["success","failure"]'), jobs.test-own-runners.result) && 'test-own-runners ' || '',
           !contains(fromJSON('["success","failure"]'), jobs.ptb-tests.result) && 'ptb-tests ' || '',
           !contains(fromJSON('["success","failure"]'), jobs.messaging-tests.result) && 'messaging-tests ' || '',
           inputs.e2e && !contains(fromJSON('["success","failure"]'), jobs.e2e.result) && 'e2e ' || '',
@@ -369,16 +364,6 @@ jobs:
         # every earlier step passed: a step that failed midway can leave its own temp files
         # (a half-extracted download, a worktree its later cleanup never removed).
         uses: ./.github/actions/check-clean-worktree
-
-  # A pull request's slices on our runners (t_799f973b). Pinned to main: runner group 15 admits
-  # that file at that ref, so a pull request cannot change what may reach our machines.
-  test-own-runners:
-    name: Our runners
-    if: inputs.own_matrix != ''
-    uses: ANG-Ventures/hermes-agent/.github/workflows/pr-slices-own-runners.yml@main
-    with:
-      commit: ${{ inputs.commit }}
-      matrix: ${{ inputs.own_matrix }}
 
   # Merge per-slice duration data into a single cache, so future runs
   # (including PRs) get balanced slicing.
