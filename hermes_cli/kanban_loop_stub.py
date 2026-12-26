@@ -11,7 +11,7 @@ it started from (``hermes_cli.pinned_imports``), which is also the commit the lo
 venv it started in (:func:`stub_argv`).
 
 Every import beyond the standard library is inside a function: the dispatcher imports this module only for an opted-in
-card, and then only for :func:`opted_in` and :func:`stub_argv`.
+card, and then only for :func:`opted_in`, :func:`login_url` and :func:`stub_argv`.
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ import base64
 import gzip
 import io
 import json
+import logging
 import os
 import re
 import select
@@ -27,14 +28,17 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
 
+logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
 HOST_GATE = "/opt/hermes-gate/hooks/gate_portable.py"
 INFRA_EXIT = 126           # in kanban_db.KANBAN_INFRA_EXIT_CODES: requeue, no failure counted
 FREE_LOSSES = 3            # connection losses per card before a loss exits 1 and the normal counter applies
+REFUSED_SECONDS = 300      # then a host that refused a card's loop is asked again: right after a deploy it lacks the commit
 EXIT_WAIT_SECONDS = 60     # the loop's own teardown after its receipt, then ssh is ended
 STARTED, REFUSED, LOST = "loop_host_started", "loop_host_refused", "loop_host_lost"
 
@@ -61,23 +65,50 @@ def runtime_commit() -> Optional[str]:
     return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
 
 
-def opted_in(conn, task_id: str) -> bool:
-    """Whether a card that is to loop on a host runs its loop there now. No for a goal-loop card (its judge loop
-    reads the board in process), for a native-lane profile (it runs no agent loop) and for a card a host already
-    refused for this runtime commit: each runs the old way."""
+def opted_in(conn, task: Any, host: Any) -> bool:
+    """Whether a card that is to loop on ``host`` runs its loop there now. No for a goal-loop card (its judge loop
+    reads the board in process), for a native-lane profile (it runs no agent loop) and for a card this host refused
+    for this runtime commit in the last ``REFUSED_SECONDS``: each runs the old way."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_native_worker import worker_command
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
-    task, commit = kb.get_task(conn, task_id), runtime_commit()
-    if not (task and task.assignee and commit) or task.goal_mode:
+    commit = runtime_commit()
+    if not (task.assignee and commit) or task.goal_mode:
         return False
     try:
         if worker_command(resolve_profile_env(normalize_profile_name(task.assignee))) is not None:
             return False
     except FileNotFoundError:
         return False
-    return not any(
-        e.kind == REFUSED and (e.payload or {}).get("commit") == commit for e in kb.list_events(conn, task_id))
+    refusal, since = {"commit": commit, "host": getattr(host, "name", host)}, time.time() - REFUSED_SECONDS
+    return not any(e.kind == REFUSED and e.created_at > since and refusal.items() <= (e.payload or {}).items()
+                   for e in kb.list_events(conn, task.id))
+
+
+def login_url(task: Any) -> Optional[str]:
+    """Base URL of the provider ``task`` runs on, when its loop can log in there with what it is sent: a key that is a
+    variable of the profile's ``.env``. None for every other login (``auth.json``, OAuth, a key command, a cloud SDK, a
+    key typed into the config) and for a provider that does not resolve: that loop runs here."""
+    from hermes_cli.auth import resolve_api_key_provider_credentials
+    from hermes_cli.config import load_config
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from hermes_cli.config_providers import find_provider_entry
+    from hermes_cli.kanban_db_dispatch import _worker_profile_scope
+    from hermes_cli.kanban_provider_health import effective_provider
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+    provider = effective_provider(task)
+    if not provider:
+        return None
+    try:
+        home = resolve_profile_env(normalize_profile_name(task.assignee))
+        with _worker_profile_scope(home):
+            if (find_provider_entry(load_config().get("providers"), provider)[1] or {}).get("key_cmd"):
+                return None         # resolving it would run the command
+            login = resolve_api_key_provider_credentials(provider)
+        return login["base_url"] if profile_env(Path(home)).get(login["source"]) else None
+    except (OSError, RuntimeError, ValueError, ConfigBackendUnavailable) as exc:
+        logger.info("%s: no login for %s to send to a pool host: %s", task.id, provider, exc)
+        return None
 
 
 def stub_argv(loop_argv: list[str]) -> list[str]:
@@ -120,13 +151,18 @@ def derive_config(cfg: dict) -> dict:
     return out
 
 
+def profile_env(home: Path) -> dict[str, str]:
+    """What of the profile's whole ``.env`` is sent."""
+    from agent.secret_scope import build_profile_secret_scope
+    return {k: v for k, v in build_profile_secret_scope(home).items()
+            if k not in _NEVER_SENT and not k.startswith("HERMES_KANBAN_")}
+
+
 def loop_env(home: Path) -> tuple[dict[str, str], list[str]]:
     """The loop's environment, and which of its names are sent as secrets: the profile's whole ``.env`` (owner ruling
     2026-12-24), under the card's own spawn values. The loop reads the secrets; its terminal keeps them from its
     commands (``terminal_backends.local_env_policy.loop_secret_env``)."""
-    from agent.secret_scope import build_profile_secret_scope
-    env = {k: v for k, v in build_profile_secret_scope(home).items()
-           if k not in _NEVER_SENT and not k.startswith("HERMES_KANBAN_")}
+    env = profile_env(home)
     own = {k: os.environ[k] for k in _SPAWN_NAMES if k in os.environ}
     own.update(TERMINAL_ENV="local", TERMINAL_CWD=os.environ["HERMES_KANBAN_WORKSPACE"])
     return env | own, sorted(env.keys() - own.keys())
@@ -345,7 +381,7 @@ class Stub:
         if task is None or str(task.current_run_id) != os.environ.get("HERMES_KANBAN_RUN_ID"):
             return 0                                                       # handed back before the connection ended
         if not self.started and 0 <= rc != 255:
-            _log(f"{self.host} refused the loop for {self.commit[:12]} (rc {rc}); the card's next run is a Studio loop")
+            _log(f"{self.host} refused the loop for {self.commit[:12]} (rc {rc}); asked again after {REFUSED_SECONDS} s")
             self._event(REFUSED, rc=rc)
             return INFRA_EXIT
         losses = sum(e.kind == LOST for e in events)

@@ -7,6 +7,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 import bisect
 import contextlib
+import functools
 import json
 import os
 import re
@@ -8229,24 +8230,20 @@ def _dispatch_once_locked(
             _kb.add_comment(conn, task_id, "dispatcher", body)
         return True
 
-    # Normalize default_assignee once: empty/whitespace string → None so the
-    # rest of the loop can use ``if default_assignee:`` as a single check.
-    # We also resolve profile_exists once here for the same reason.
+    # Normalize default_assignee once: empty/whitespace string → None so the rest of the loop can use
+    # ``if default_assignee:`` as a single check. We also resolve profile_exists once here for the same reason.
     _default_assignee = (default_assignee or "").strip() or None
     _default_assignee_resolved = False
     if _default_assignee:
-        # Same predicate as the spawn gate: ``kanban.dispatch_profiles``
-        # gated (#110995), so a default this home may not claim is never
-        # written onto an unassigned shared-board card.
+        # Same predicate as the spawn gate: ``kanban.dispatch_profiles`` gated (#110995), so a default this home may
+        # not claim is never written onto an unassigned shared-board card.
         try:
             _pe = _profile_exists_fn()
             _default_assignee_resolved = _pe is None or bool(_pe(_default_assignee))
         except Exception:
-            # Profiles module not importable (test stubs, exotic envs).
-            # Trust the operator's config and try the assignment; the
-            # downstream profile_exists check on the assigned row will
-            # bucket it as nonspawnable if the profile genuinely isn't
-            # there, with the existing diagnostic.
+            # Profiles module not importable (test stubs, exotic envs). Trust the operator's config and try the
+            # assignment; the downstream profile_exists check on the assigned row will bucket it as nonspawnable if
+            # the profile genuinely isn't there, with the existing diagnostic.
             _default_assignee_resolved = True
     ready_scan_complete = bool(ready_rows)
     # The ``placement.gate`` block (spec §4.1): the same for every spawn this tick.
@@ -8270,6 +8267,8 @@ def _dispatch_once_locked(
     _portable_room: set = set()
     from hermes_cli import studio_agent_pause as _sap
     _start_held: Optional[str] = None       # the start line's reason, once it held a row of this tick
+    _host_loop = functools.partial(_klh.passes_start_line, conn, lane_of=_lane_override_for, now=_tick_now)
+    _klh.refresh_readiness()
     _lw.mark("route")
     _cap_excl_on = _kce.enabled(_root_kanban_cfg())  # kanban.placement.capability_block_excludes_host (t_ab345afe)
     for row_index, row in enumerate(ready_rows):
@@ -8334,7 +8333,8 @@ def _dispatch_once_locked(
         # Except a card whose loop runs on its pool host (kanban_loop_host); the claim asks again for the host it got.
         if wait is None and force_host is None:
             _start_held = _start_held or _sap.load_hold()
-            wait = None if _start_held and _klh.passes_start_line(conn, row, route) else _start_held
+            wait = None if _start_held and _host_loop(
+                row, route, row["assignee"] or (_default_assignee if _default_assignee_resolved else None)) else _start_held
         if wait is not None:
             result.placement_waits[row["id"]] = wait
             continue
@@ -8353,16 +8353,12 @@ def _dispatch_once_locked(
                 if route_first and row["id"] in result.skipped_unassigned:
                     result.placement_waits[row["id"]] = _pr.UNASSIGNED
                 continue
-        # Skip ready tasks whose assignee is not a real Hermes profile.
-        # `_default_spawn` invokes ``hermes -p <assignee>`` which fails
-        # with "Profile 'X' does not exist" when the assignee names a
-        # control-plane lane (e.g. an interactive Claude Code terminal
-        # like ``orion-cc`` / ``orion-research``) rather than a Hermes
-        # profile. Those task lanes are pulled by terminals via
-        # ``claim_task`` directly and should NEVER auto-spawn — the
-        # subprocess would crash on startup, get reaped as a zombie,
-        # the task would loop back to ``ready`` on next tick, and we'd
-        # burn CPU forever (#kanban-dispatcher-crash-loop 2026-05-05).
+        # Skip ready tasks whose assignee is not a real Hermes profile. `_default_spawn` invokes
+        # ``hermes -p <assignee>`` which fails with "Profile 'X' does not exist" when the assignee names a
+        # control-plane lane (e.g. an interactive Claude Code terminal like ``orion-cc`` / ``orion-research``) rather
+        # than a Hermes profile. Those task lanes are pulled by terminals via ``claim_task`` directly and should
+        # NEVER auto-spawn — the subprocess would crash on startup, get reaped as a zombie, the task would loop back
+        # to ``ready`` on next tick, and we'd burn CPU forever (#kanban-dispatcher-crash-loop 2026-05-05).
         profile_exists = _profile_exists_fn()
         if profile_exists is not None and not profile_exists(row_assignee):
             _note_skipped_nonspawnable(conn, row["id"], row_assignee, dry_run=dry_run)
@@ -8649,7 +8645,7 @@ def _dispatch_once_locked(
                 )
             continue
         # Booking counts this start: a burst stops inside one tick. A host loop is not a start here.
-        _start_held = None if _klh.passes_start_line(conn, row, placed_host) else _sap.load_hold(book=True)
+        _start_held = None if _host_loop(row, placed_host, row_assignee, fallback_selection) else _sap.load_hold(book=True)
         if _start_held is not None and force_host is None:
             if placed_host is not None:
                 spillover.release(placed_host, _rid)
@@ -9251,7 +9247,7 @@ def _dispatch_once_locked(
             if _review_origin_host is None:
                 result.placement_waits[row['id']] = spillover.refusal
                 continue
-        _start_held = None if _klh.passes_start_line(conn, row, _review_origin_host) else (
+        _start_held = None if _host_loop(row, _review_origin_host, row["assignee"], fallback_selection) else (
             _start_held or _sap.load_hold(book=not dry_run))
         if _start_held is not None:
             if _review_origin_host is not None:
@@ -10066,6 +10062,25 @@ def _pool_clone_job(task_id: str, branch_name, host, wt_port, workspace, board: 
     return key, job, _kwt.clone_lock_path(_kb.board_dir(board) / "clone-locks", key)
 
 
+def running_host_loops(conn) -> int:
+    """Runs of this board whose loop is on a pool host now. ``loop_host_started`` counts a stub from before BOOKED."""
+    return conn.execute(
+        "SELECT COUNT(DISTINCT t.id) FROM tasks t JOIN task_events e ON e.run_id = t.current_run_id WHERE t.status = "
+        "'running' AND e.task_id = t.id AND e.kind IN (?, 'loop_host_started')", (_klh.BOOKED,)).fetchone()[0]
+
+
+def _book_host_loop(task, board: Optional[str], host) -> bool:
+    """Whether this claimed card starts as a stub (kanban_loop_host). If so its run says so, for the count above."""
+    if not _klh.wanted(task.body, host):
+        return False
+    with _kb.connect_closing(board=board) as conn:
+        looped = _klh.loops_on_host(conn, task, host)
+        if looped:
+            with _kbc.write_txn(conn):
+                _kb._append_event(conn, task.id, _klh.BOOKED, {"host": host.name}, run_id=task.current_run_id)
+    return looped
+
+
 def task_and_events(task_id: str) -> tuple:
     """``(task, events)`` of one card on the ambient board, for the host-loop stub."""
     with _kb.connect_closing() as conn:
@@ -10502,7 +10517,7 @@ def _default_spawn(
         # chose the native path is the code that runs it. The runner drops it
         # again before it starts the lane.
         env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
-    elif placement is not None and _klh.book_stub(task, board, placement):
+    elif placement is not None and _book_host_loop(task, board, placement):
         # The same worker command, run on the host behind a stub with this pid.
         from hermes_cli.kanban_loop_stub import stub_argv
         cmd = stub_argv(cmd[len(_resolve_hermes_argv()):])
