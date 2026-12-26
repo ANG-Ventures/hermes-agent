@@ -38,7 +38,10 @@ from agent.redact_headers import (
     json_header_value_is_credential, redact_escaped_authorization_fields,
     redact_authorization_headers, redact_cookie_assignments, redact_header_credentials,
 )
-from agent.redact_partial_keys import _redact_partial_private_keys
+from agent.redact_partial_keys import (
+    _PGP_PRIVATE_KEY_BEGIN_RE, _PGP_PRIVATE_KEY_END_RE, _PRIVATE_KEY_BEGIN_RE, _PRIVATE_KEY_CUT_RE,
+    _PRIVATE_KEY_END_RE, _redact_partial_private_keys, _sub_armor_blocks,
+)
 from agent.redact_hermes_home import _is_under_hermes_home
 from agent.redact_pattern_shape import _pattern_structure
 from agent.redact_secret_lists import (
@@ -794,28 +797,6 @@ def _redact_telegram_token(match: re.Match) -> str:
             return match.group(0)
     return f"{boundary}{match.group('bot') or ''}{match.group('id')}:***"
 
-# A BEGIN header with no END after it (tool output truncated mid-block) is still
-# a key: redact the header and its key body, i.e. the contiguous lines after it
-# that look like key material (optional Proc-Type/DEK-Info/blank lines, then
-# base64 lines; a cut last line may end at a JSON string's closing quote). It
-# stops at the first other line, and a header with no such line after it
-# (source, regex, docs, grep hits) is left alone. An escaped newline
-# (backslash-n inside a JSON string) counts as a line break. With an END line
-# the behaviour is unchanged (t_7c575aa0).
-_PEM_NL = r"(?:\r?\n|(?:\\r)?\\n)"
-_PEM_LINE_END = rf"[ \t]*(?={_PEM_NL}|\Z|\")"
-# One body line. An all-hex line is a digest in docs (the rule of agent.redact_partial_keys). A short line
-# counts only when its case is mixed inside (``Zm9vYm``): ``done``, ``0`` or ``note`` after a key is output.
-_PEM_CUT_LINE = (
-    rf"{_PEM_NL}[ \t]*(?:(?![0-9A-Fa-f]+{_PEM_LINE_END})[A-Za-z0-9+/=]{{16,}}"
-    rf"|(?=[A-Za-z0-9+/]{{0,14}}[a-z0-9][A-Z])[A-Za-z0-9+/]{{1,15}}={{0,2}}){_PEM_LINE_END}"
-)
-_PEM_CUT_BODY = (
-    rf"(?:{_PEM_NL}(?:(?:Proc-Type|DEK-Info):[^\r\n\\]*|[ \t]*)(?={_PEM_NL}|\Z))*"
-    rf"(?:{_PEM_CUT_LINE})+(?:{_PEM_NL}[ \t]*[A-Za-z0-9+/]{{0,15}}={{1,2}}{_PEM_LINE_END})?"
-)
-_PRIVATE_KEY_RE = re.compile(r"-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?-----END[A-Z ]*PRIVATE KEY-----")
-_PRIVATE_KEY_CUT_RE = re.compile(rf"-----BEGIN[A-Z ]*PRIVATE KEY-----{_PEM_CUT_BODY}")
 # A base64-encoded PEM private key: kubeconfig's ``client-key-data`` and the ``*_b64``
 # fields around it (``kubectl config view --raw``, cloud-init, CI secrets). The name is
 # not reliable — kubeconfig writes ``client-key-data`` in YAML and JSON alike, and the
@@ -826,9 +807,6 @@ _B64_PEM_RE = re.compile(r"LS0tLS1CRUdJTi[A-Za-z0-9+/=]{60,}")
 # armour carries a \` BLOCK\` suffix so the PEM pattern never matched it, PuTTY's .ppk is
 # base64 under a \`Private-Lines:\` header (the usual SSH key format on Windows), and age
 # writes a bech32 AGE-SECRET-KEY-1… string.
-_PGP_PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]*?-----END PGP PRIVATE KEY BLOCK-----"
-)
 # Line ends may be CRLF (Windows writes .ppk that way) or JSON-escaped, once or more.
 _PPK_EOL = r"(?:\r?\n|(?:\\++r)?\\++n)"
 # Body lines may carry read_file's ``  4|`` line-number gutter; its tab may be JSON-escaped like the line end.
@@ -838,11 +816,13 @@ _PPK_BODY_GUTTER = rf"(?: |{_PPK_TAB})*+(?:[0-9]++(?:[|:]|{_PPK_TAB})(?: |{_PPK_
 # tell from a word: _redact_ppk_body masks it only when the count or the footer says it is the key's.
 # A marker in the body is an earlier pass over a key still arriving; it hides an unknown number of lines.
 _PUTTY_PRIVATE_LINES_RE = re.compile(
-    rf"(?:(?<![\w-])|(?<=\\[nrt]))(?P<head>Private-Lines:[ \t]*+(?P<count>[0-9]++)[ \t]*+(?P<eol>{_PPK_EOL}))"
+    rf"(?:(?<![\w-])|(?<=\\[nrt]))(?P<head>Private-Lines:[ \t]*+(?P<count>[0-9]++)(?: |{_PPK_TAB})*+(?P<eol>{_PPK_EOL}))"
     rf"(?P<body>(?:{_PPK_BODY_GUTTER}(?:[A-Za-z0-9+/=]{{16,}}+|\[REDACTED PRIVATE KEY\])[ \t]*+{_PPK_EOL}?)*+)"
     rf"(?P<last>(?:(?<=\n)|(?<=\\n)){_PPK_BODY_GUTTER}[A-Za-z0-9+/=]{{1,15}}+[ \t]*+(?:{_PPK_EOL}|(?=\\*+[\"'`]|\Z)))?+"
 )
 _PPK_BODY_LINE_RE = re.compile(r"[A-Za-z0-9+/=]{16,}+")
+# A first line cut short by the end of the text, told from a word by the length field that opens the blob.
+_PPK_CLIPPED_LINE_RE = re.compile(rf"{_PPK_BODY_GUTTER}AAA[AB][A-Za-z0-9+/=]*+[ \t]*+{_PPK_EOL}?")
 _PPK_FOOTER_RE = re.compile(rf"{_PPK_BODY_GUTTER}Private-(?:MAC|Hash):")
 
 
@@ -850,7 +830,8 @@ def _redact_ppk_body(m: "re.Match[str]") -> str:
     body, last = m.group("body"), m.group("last") or ""
     lines = len(_PPK_BODY_LINE_RE.findall(body))
     counted = lines and "[" not in body and m.group("count") == str(lines + 1)
-    if last and (_PPK_FOOTER_RE.match(m.string, m.end()) or counted):
+    clipped = not body and _PPK_CLIPPED_LINE_RE.fullmatch(last)
+    if last and (_PPK_FOOTER_RE.match(m.string, m.end()) or counted or clipped):
         last = ""  # the key's own last line; any other short line is a word after the key and stays
     elif not lines:
         return m.group(0)
@@ -1277,9 +1258,9 @@ def _redact_private_key_blocks(text: str) -> str:
     """Whole private-key blocks (PEM, base64 PEM, PGP, PuTTY, age). Runs before the
     flag/connection-string passes: those stop a value at whitespace, so masking
     ``AccountKey=-----BEGIN`` first would break the PEM header and leave the body visible."""
-    if "-----BEGIN" in text and "-----END" in text:  # no END, no match: skip the quadratic scan
-        text = _PRIVATE_KEY_RE.sub("[REDACTED PRIVATE KEY]", text)
-    if "PRIVATE KEY-----" in text:
+    text = _sub_armor_blocks(_PRIVATE_KEY_BEGIN_RE, _PRIVATE_KEY_END_RE, "[REDACTED PRIVATE KEY]", text)
+    text = _sub_armor_blocks(_PGP_PRIVATE_KEY_BEGIN_RE, _PGP_PRIVATE_KEY_END_RE, "[REDACTED PRIVATE KEY]", text)
+    if "PRIVATE KEY-----" in text or "PRIVATE KEY BLOCK-----" in text:
         text = _PRIVATE_KEY_CUT_RE.sub("[REDACTED PRIVATE KEY]", text)  # fork: t_7c575aa0
         text = _redact_partial_private_keys(text)
     if "LS0tLS1CRUdJTi" in text:
@@ -1287,8 +1268,6 @@ def _redact_private_key_blocks(text: str) -> str:
             lambda m: "[REDACTED PRIVATE KEY]" if _is_b64_pem_key(m.group(0)) else m.group(0),
             text,
         )
-    if "END PGP PRIVATE KEY BLOCK" in text:  # no END, no match: skip the quadratic scan
-        text = _PGP_PRIVATE_KEY_RE.sub("[REDACTED PRIVATE KEY]", text)
     if "Private-Lines:" in text:
         text = _PUTTY_PRIVATE_LINES_RE.sub(_redact_ppk_body, text)
     if "AGE-SECRET-KEY-1" in text:
@@ -2751,7 +2730,7 @@ _EGRESS_RULES = (
     ("assignment", _redact_assignments),
     ("auth_header", lambda t: redact_header_credentials(redact_authorization_headers(t, _mask_token, _spare_auth_header))),
     ("bot_token", lambda t: _TELEGRAM_RE.sub(_bot_token_sub, t)),
-    ("private_key", lambda t: _PRIVATE_KEY_RE.sub("", t)),
+    ("private_key", lambda t: _sub_armor_blocks(_PRIVATE_KEY_BEGIN_RE, _PRIVATE_KEY_END_RE, "", t)),
     ("url_credential", lambda t: _redact_url_credentials(t, False)),
     ("jwt", lambda t: _JWT_RE.sub("", t)),
     ("form_body", _redact_form_body),

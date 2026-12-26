@@ -25,6 +25,8 @@ def _blocked_on(conn, host: str, *, body: str = "do the thing", kind: str = "cap
     run_id = conn.execute("SELECT current_run_id FROM tasks WHERE id = ?", (tid,)).fetchone()[0]
     with kb.write_txn(conn):
         kb._append_event(conn, tid, pr.WORKER_PLACED_EVENT, {"host": host, "rule": "points"}, run_id=run_id)
+        kb._append_event(conn, tid, "spawned", {"pid": 1}, run_id=run_id)
+        conn.execute("UPDATE task_runs SET host=? WHERE id=?", (host, run_id))
     assert kb.block_task(conn, tid, reason=REASON, kind=kind)
     assert kb.unblock_task(conn, tid)
     return tid

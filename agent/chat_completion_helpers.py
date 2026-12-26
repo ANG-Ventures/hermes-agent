@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, Optional
 
 from hermes_cli.timeouts import get_provider_request_timeout, get_provider_stale_timeout
 from hermes_constants import PARTIAL_STREAM_STUB_ID, FINISH_REASON_LENGTH
-from agent import duet_receipt
+from agent import duet_receipt, early_tool_start
 from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
     _extract_status_code, is_read_phase_stall)
@@ -57,7 +57,10 @@ from agent.usage_pricing import has_chat_usage_counts
 from agent.audio_eviction_policy import prepare_audio_for_route
 from agent.process_transport import waits_like_local
 from session_rules.turns import flatten_message_text
-from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, data_use_requirement, stamp_message_timestamp
+from agent.message_metadata import (
+    PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, data_use_requirement, stamp_message_timestamp, stamp_reply_call_id,
+    take_answered_call_id,
+)
 from agent.message_sanitization import (
     _sanitize_messages_surrogates, _sanitize_surrogates, _SurrogateSplicer, _splice_surrogates,
     _repair_tool_call_arguments,
@@ -67,6 +70,7 @@ from agent.reasoning_summaries import (append_streamed_reasoning_detail, redact_
     separate_glued_reasoning_blocks, streamed_reasoning_detail_text)
 from agent.local_prompt_progress import prompt_progress, with_prompt_progress
 from agent.repetition_guard import RunawayStreamWatch, is_repetition_dominated
+from agent.fork_ext.bridge_envelope import ENVELOPE_KEY, leave_out_envelope, request_envelope
 from agent.fork_ext.relay_headers import (
     _pool_affinity_headers,
     _pool_lane,
@@ -728,6 +732,7 @@ def _record_successful_api_call(
         response._api_call_success_recorded = True
     except Exception:
         pass  # a frozen response type cannot carry the stamp; recording still proceeds
+    agent._answered_call = (response, call_id_of(api_kwargs))  # read by take_answered_call_id
     from agent.fallback_wall_budget import disarm
     disarm(agent)
     # Registered BEFORE the pooled-header guard below: a response whose ledger
@@ -2511,7 +2516,9 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
         provider=getattr(_profile, "name", None) or agent.provider, scope=agent)
     # Strip image parts on both paths; registered providers used to bypass this.
     compat = resolve_request_compat(**request_compat_inputs(agent, profile=_profile))
-    _common = dict(request_compat=compat, model=agent.model, messages=agent._prepare_messages_for_non_vision_model(api_messages),
+    api_messages = agent._prepare_messages_for_non_vision_model(api_messages)
+    _envelope = request_envelope(agent, api_messages) if getattr(_profile, "owns_transcript", False) is True else None
+    _common = dict(request_compat=compat, model=agent.model, messages=api_messages,
         tools=tools_for_api, base_url=agent.base_url, timeout=agent._resolved_api_call_timeout(),
         max_tokens=agent.max_tokens, ephemeral_max_output_tokens=_ephemeral_out,
         max_tokens_param_fn=agent._max_tokens_param, reasoning_config=reasoning_config,
@@ -2531,7 +2538,8 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
         # Profiles handle per-provider quirks via hooks fed the context above.
         # error-class-v2 negotiation headers (relay-pool lanes) on both paths.
         return _merge_pool_affinity_headers(agent, merge_pool_capability_headers(
-            agent, transport.build_kwargs(provider_profile=_profile, **_common),
+            agent, transport.build_kwargs(
+                provider_profile=_profile, **_common, **({ENVELOPE_KEY: _envelope} if _envelope is not None else {})),
         ))
 
     # Legacy flag path: only for a provider absent from the providers/ registry.
@@ -2601,6 +2609,8 @@ def _build_api_kwargs_for_mode(agent, api_messages: list, tools_for_api: list | 
     # The one place request_overrides are consumed: static /fast values are already pinned
     # in agent.request_overrides; auto/cold windows layer the fast override per request.
     request_overrides = effective_request_overrides(agent)
+    if agent.api_mode in ("anthropic_messages", "bedrock_converse", "codex_responses"):
+        api_messages = leave_out_envelope(agent, api_messages)
     if agent.api_mode == "anthropic_messages":
         return _build_anthropic_kwargs(agent, api_messages, tools_for_api, reasoning_config, request_overrides)
     if agent.api_mode == "bedrock_converse":
@@ -2730,11 +2740,7 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
     elif assistant_tool_calls and agent._needs_thinking_reasoning_pad():
         # DeepSeek v4 / Kimi thinking modes 400 on a replayed tool-call message without
         # reasoning_content; pad with a single space (empty string is rejected too).
-        # Without it, replaying the persisted message causes HTTP 400 ("The reasoning_content in the
-        # thinking mode must be passed back to the API"). Include streamed reasoning text when captured;
-        # otherwise pad with a single space — DeepSeek V4 Pro tightened validation and rejects empty string
-        # ("The reasoning content in the thinking mode must be passed back to the API"). A space satisfies
-        # non-empty checks everywhere without leaking fabricated reasoning. Refs #15250, #17400, #17341.
+        # Refs #15250, #17400, #17341.
         msg["reasoning_content"] = reasoning_text or " "
     elif reasoning_text:
         # Streaming-only providers accumulate reasoning via deltas and never set
@@ -2742,16 +2748,7 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
         # Promote ONLY when nothing set the field: SDK reasoning_content and the
         # tool-call pad win, and reasoning-less turns leave the field absent so
         # the replay-time leak guard and promotion tiers still apply.
-        # Additive fallback (refs #16844, #16884). Streaming-only providers (glm, MiniMax, gpt-5.x via aigw,
-        # Anthropic via openai-compat shims) accumulate reasoning through ``delta.reasoning_content`` chunks
-        # but never land it on the message object as a top-level attribute, so neither branch above fires
-        # and the chain-of-thought is stored only under the internal ``reasoning`` key. When the user later
-        # replays that history through a DeepSeek-v4 / Kimi thinking model, the missing
-        # ``reasoning_content`` causes HTTP 400 ("The reasoning_content in the thinking mode must be passed
-        # back to the API."). Promote the already-sanitized streamed ``reasoning_text`` to
-        # ``reasoning_content`` at write time, but ONLY when no prior branch already set it AND we actually
-        # captured reasoning text. This preserves every existing behavior: - SDK-exposed
-        # ``reasoning_content`` (OpenAI/Moonshot/DeepSeek SDK) still wins.
+        # Refs #16844, #16884.
         msg["reasoning_content"] = reasoning_text
 
     if getattr(assistant_message, "reasoning_details", None):
@@ -4680,6 +4677,7 @@ def _summary_text(agent, response, **normalize_kwargs) -> str:
         # Router failure in a 200 envelope (#68396): an empty summary takes the retry slot.
         logger.warning("Iteration summary returned a router timeout shim; retrying")
         return ""
+    take_answered_call_id(agent, response)
     normalized = agent._get_transport().normalize_response(response, **normalize_kwargs)
     # getattr: transport doubles / minimal normalized shapes carry only ``content``.
     if getattr(normalized, "tool_calls", None):
@@ -4766,7 +4764,8 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
                 text = re.sub(r'<think>.*?</think>\s*', '', text, flags=re.DOTALL).strip()
             if text:
                 summary_call_outcome = "success"
-                append_message(messages, {"role": "assistant", "content": text})
+                reply = append_message(messages, {"role": "assistant", "content": text})
+                stamp_reply_call_id(reply, getattr(agent, "_last_response_call_id", None))
                 final_response = text
             break
 
@@ -5258,8 +5257,8 @@ class _StreamingCall(StreamingWaitMonitor):
             attempt_id = int(self.stream_attempt_state["current"])
         # Attempt-local: a dead attempt's prompt progress must not mask the next load notice, and
         # its tool name (died before any text) must not label a later partial stub or retry.
-        self.provider_tool_in_flight["yes"], self.prompt_progress["progress"] = False, None
-        self.result["partial_tool_names"] = []
+        self.provider_tool_in_flight["yes"], self.prompt_progress["progress"], self.result["partial_tool_names"] = False, None, []
+        early_tool_start.withdraw(self.agent)
         return attempt_id
 
     def _stream_attempt_is_active(self, stream_attempt_id: int) -> bool:
@@ -5966,10 +5965,10 @@ class _StreamingCall(StreamingWaitMonitor):
         accumulator = relay_llm.AnthropicStreamAccumulator()
 
         def _open_anthropic_stream(next_api_kwargs: dict[str, Any]):
-            final_kwargs = dict(next_api_kwargs)
+            final_kwargs = early_tool_start.ask(self.agent, next_api_kwargs)
             sanitize_anthropic_kwargs(final_kwargs, log_prefix=getattr(self.agent, "log_prefix", ""))
             manager = _stream_context["manager"] = request_client.messages.stream(**final_kwargs)
-            opened = normalize_stream_usage(api_timed_open(self.agent, manager.__enter__))  # sends on __enter__
+            opened = normalize_stream_usage(early_tool_start.timed_open(self.agent, request_client, manager))  # sends on __enter__
             # Repair split UTF-16 surrogates in tool-input JSON fragments BENEATH the SDK
             # accumulator: accumulate_event() does ``bytes(partial_json, "utf-8")`` on every
             # input_json_delta before our loop sees it, so a relay-split emoji in tool

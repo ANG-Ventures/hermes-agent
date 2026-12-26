@@ -71,10 +71,11 @@ The plugin authenticates with `X-API-Key` and uses the server's `/search` and `/
 
 Two keys in `$HERMES_HOME/mem0.json` pick the store. They are read when a provider is built, so a change needs a
 new session (a gateway restart). Both absent = mem0: no Hindsight request is made and its code is not imported.
+The fleet's profiles are on the last row, `backend: hindsight`, since 2026-12-24.
 
 | step | `backend` | `recall_backend` | recall reads | writes go to |
 |---|---|---|---|---|
-| today (default) | `mem0` | absent | mem0 | mem0 |
+| before (default) | `mem0` | absent | mem0 | mem0 |
 | read flip | `mem0` | `hindsight` | Hindsight | mem0 |
 | write flip | `hindsight` | absent | Hindsight | Hindsight |
 
@@ -96,6 +97,13 @@ Two more `mem0.json` keys, read when a provider is built (a new session):
 | `read_only` | `false` | `true`: `mem0_search`, `mem0_profile` and the automatic recall work, nothing is saved. The save, forget and delete tools and the background reviewer's `mem0_remember` are not offered, turns are not captured, the shared capture queue is neither filled nor drained, and the client sends no request that writes. It wins over `capture`, `MEM0_CAPTURE` and `destructive_tools_enabled`. Any value that is not a plain "no" counts as `true` |
 | `auto_recall` | `true` | `false`: no lookup at turn start and nothing injected; the model searches with the tools. For a session whose first message says nothing to search for (a kanban worker's is `work kanban task <id>`) |
 
+The prompt block and `mem0_conclude`'s description say whether turns are captured now (`capture`, `MEM0_CAPTURE`,
+`read_only`). A session keeps the text it started with until it is compacted, so a changed `capture` shows in the next
+session; the capture itself follows at once.
+
+`read_only` is a lock in this client. The Hindsight API key is one key with full rights, so whoever can read `mem0.json`
+can still write with another client. The store logs every search under the profile's `agent_id`, read-only or not.
+
 ### When a fact was learned
 
 | key | default | |
@@ -104,9 +112,6 @@ Two more `mem0.json` keys, read when a provider is built (a new session):
 
 Some facts already end in `| When: <date>`. That is the day of the event they tell of, written by the extraction, and not every
 fact has one. Ranking does not change.
-
-`read_only` is a lock in this client. The Hindsight API key is one key with full rights, so whoever can read `mem0.json`
-can still write with another client. The store logs every search under the profile's `agent_id`, read-only or not.
 
 **What a background review may save.** Two `mem0.json` keys, read when a provider is built. Both leave today's behaviour
 when absent, and neither touches a foreground save or a replayed fact.
@@ -182,13 +187,16 @@ On `backend: hindsight` (`hindsight_backend.py`):
   the new document>`; `mem0_forget` with `restore` and the id in `retired` brings it back. Each one counts as a forget
   against `max_forget_per_hour`.
 - **Saves** are acknowledged at once and extracted in the background: a new fact is not recallable in the same second.
+  **A save is not kept word for word in what recall returns**: `infer=false` is mem0's and does nothing here, so the extraction
+  rewrites the text into one or more facts. Of 586 deliberate saves after the write flip none came back word for word and
+  144 lacked at least one exact identifier (2026-12-25). Card t_93ecfcc0 is the fix.
 - **mem0's maintenance window** does not refuse saves here. It still pauses the drain, so queued rows wait for it to close.
   `window open --store hindsight` holds every write (see "Maintenance window on Hindsight").
 
 Who loads this plugin, and what each step means for them. The keys come from the `mem0.json` of the profile
 (`HERMES_HOME`) they run under:
 
-| caller | loads it | today | read flip | write flip |
+| caller | loads it | before | read flip | write flip |
 |---|---|---|---|---|
 | gateway sessions, TUI, api_server | yes | mem0 | recall Hindsight, writes mem0 | Hindsight only |
 | CLI, `hermes -z`, kanban workers | if the profile's `memory.provider` is mem0; not with `--ignore-rules` | mem0 | as the gateway | as the gateway; a queued row waits for the next process with that target |
@@ -309,10 +317,11 @@ hermes memory setup mem0 --mode oss --oss-llm-key sk-... --dry-run
 
 | Tool | Description |
 |------|-------------|
+| `mem0_profile` | List one page of stored memories |
 | `mem0_search` | Semantic search by meaning |
-| `mem0_add` | Store a fact verbatim (no LLM extraction) |
-| `mem0_update` | Update a memory's text by ID |
-| `mem0_delete` | Delete a memory by ID |
+| `mem0_conclude` | Store one fact. Verbatim on `backend: mem0`; on `hindsight` rewritten into facts ("Saves" above) |
+| `mem0_forget` | Hide a memory from recall, reversible; only with `destructive_tools_enabled` |
+| `mem0_delete` | Delete a memory by ID; only with `destructive_tools_enabled` |
 
 Each `mem0_search` result carries the memory's `id` next to `memory` and `score`; pass it to
 `mem0_forget` / `mem0_delete` as `memory_id`. The by-filter path of those tools reads the whole
@@ -401,8 +410,8 @@ Self-hosted mode: the store was unreachable (connection refused, timeout, 5xx, o
 circuit breaker was open), so the fact went into the durable capture queue
 (`<home>/state/mem0-capture/capture_queue.db`, row `kind='conclude'`) and the tool returned
 `{"result": "queued (store unreachable); will land when mem0 is back", "queued": true}`.
-The drain worker lands it with a verbatim `infer=false` POST once the store answers again.
-Extraction never runs on these rows, and they drain even when `capture` is off. Before each
+The drain worker lands it with an `infer=false` POST once the store answers again. On `backend: mem0`
+extraction never runs on these rows; on `hindsight` it does ("Saves" above). They drain even when `capture` is off. Before each
 write it looks the fact up by `dedup_hash`, so a retried or re-issued conclude is written once.
 Connection failures never dead-letter a queued conclude. A 4xx reply is a rejection: the
 tool returns an error and nothing is queued.
@@ -453,7 +462,7 @@ curl http://localhost:11434/api/tags
 
 ### Memories not appearing
 
-- `mem0_add` stores verbatim (no extraction). Use `sync_turn` for LLM extraction.
+- `mem0_conclude` stores the text without extraction on `backend: mem0`; on `hindsight` search returns the facts extracted from it, in other words.
 - Search uses semantic matching — try broader queries.
 - Check `user_id` matches between sessions (`$HERMES_HOME/mem0.json`).
 

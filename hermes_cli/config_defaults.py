@@ -120,17 +120,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "max_evictions_per_pass": 16,
             "protect_recent": 8,
         },
-        # Force-interrupt budget (seconds) once gateway stop()/drain has begun (SIGTERM, and the
-        # final phase of in-band restart). 0 = interrupt immediately. Keep under systemd
-        # TimeoutStopSec or risk SIGKILL mid-cleanup; for /restart prefer restart_after_turn_timeout
-        # so turns finish BEFORE stop().
+        # Force-interrupt budget (seconds) once gateway stop()/drain has begun (SIGTERM, and the final phase of
+        # in-band restart). 0 = interrupt immediately. Keep under systemd TimeoutStopSec or risk SIGKILL
+        # mid-cleanup; for /restart prefer restart_after_turn_timeout so turns finish BEFORE stop().
         "restart_drain_timeout": 180,  # fork parity 2026-08-07: fork value (upstream 0)
-        # Floor under the stop()/drain wait (seconds) for cron jobs and api_server runs. Interrupted
-        # chat turns resume on the next message, but an interrupted cron run is recorded as a
-        # permanent failure and an interrupted /v1 run fails its waiting caller, so neither may
-        # inherit restart_drain_timeout's 0 (#82161, #132989). Clamped to the shutdown-watchdog
-        # leash minus teardown headroom (~50s unless TimeoutStopSec is raised). 0 = opt out.
+        # Floor under the stop()/drain wait (seconds) for cron jobs and api_server runs. Interrupted chat turns
+        # resume; an interrupted cron run is a permanent failure and a /v1 run fails its waiting caller, so neither
+        # may inherit restart_drain_timeout's 0 (#82161, #132989). Clamped to the shutdown-watchdog leash. 0 = opt out.
         "cron_drain_timeout": 30,
+        # With busy_drain_turns or more turns running as it begins, the whole drain (cron and api_server too) ends
+        # after busy_drain_timeout seconds: few of them finish, and the teardown needs the time. 0 turns = off.
+        "busy_drain_turns": 12, "busy_drain_timeout": 12,
         # In-band restart (/restart, SIGUSR1, `hermes update`) is "restart when idle": the gateway
         # keeps serving (new turns, notices, delegation completions) and restarts at the first moment
         # no work is in flight. Live work is never interrupted on a timer: each time this many seconds
@@ -1182,10 +1182,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "turn_summary": True,
         # CLI-only: cumulative turn output tokens on the live spinner ("· ↓ 1.2k tok").
         "spinner_token_flow": True,
-        # Gateway tool-progress grouping where edits are supported: "accumulate" edits one bubble |
-        # "separate" one message per tool (noisier). Needs tool_progress enabled. Per-platform:
-        # display.platforms.<platform>.tool_progress_grouping.
+        # Gateway tool lines (need tool_progress; per-platform: display.platforms.<platform>.<key>). Grouping: "accumulate"
+        # edits one bubble | "separate" one message per tool. Early: post the line when the call starts (claude-pool relays).
         "tool_progress_grouping": "accumulate",
+        "tool_progress_early": False,
         # Custom long-running status phrases. Defaults: gateway/assets/status_phrases.yaml.
         # `path`/`paths` = HERMES_HOME-relative YAML files/dirs (or conventional status_phrases.yaml
         # / status_phrases/*.yaml). Keys: status, generic. mode: "append" (default) | "replace".
@@ -2388,22 +2388,22 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # QoS clamp. "background"/"idle" are opt-in per host; admission
         # (dispatch_load_gate) is the lever against a slow gateway.
         "worker_cpu_priority": "normal",
-        # Process bounds for worker trees (t_368e9873). A scratch bench that
-        # re-spawned itself 18,818 times on 2026-10-01 filled the uid's
-        # process table (10,340 / 10,666) and every fork on the host failed.
-        # worker_nproc_limit: RLIMIT_NPROC for the worker tree. It counts the
-        # whole uid, so "auto" (75% of the inherited limit, 8,000 on macOS
-        # default 10,666) keeps 25% of slots for gateways and launchd jobs.
-        # Healthy uid totals measured p99 1,815, max 5,516. 0 = off.
+        # Loop of a card with no `loop:` line: "studio" = this host, "host" = its pool host if green (kanban_loop_host.py).
+        "worker_loop_default": "studio",
+        # With "host": running host loops (one small stub here each) of a board that may skip the `studio_load` line.
+        "worker_loop_max_stubs": 40,
+        # Process bounds for worker trees (t_368e9873). A scratch bench that re-spawned itself 18,818 times on
+        # 2026-10-01 filled the uid's process table (10,340 / 10,666) and every fork on the host failed.
+        # worker_nproc_limit: RLIMIT_NPROC for the worker tree. It counts the whole uid, so "auto" (75% of the inherited
+        # limit, 8,000 on macOS default 10,666) keeps 25% of slots for gateways and launchd jobs. Healthy uid totals
+        # measured p99 1,815, max 5,516. 0 = off.
         "worker_nproc_limit": "auto",
-        # worker_max_procs_per_run: a running worker whose tree (session +
-        # env-tagged escapees) exceeds this is terminated, reaped and blocked
-        # capability on the next dispatcher tick. 256 = 3 x measured p99 (74)
-        # of live per-run tree sizes, rounded up. 0 = off; minimum 32.
+        # worker_max_procs_per_run: a running worker whose tree (session + env-tagged escapees) exceeds this is
+        # terminated, reaped and blocked capability on the next dispatcher tick. 256 = 3 x measured p99 (74) of live
+        # per-run tree sizes, rounded up. 0 = off; minimum 32.
         "worker_max_procs_per_run": 256,
-        # Worker stdout/stderr logs rotate at spawn time. Defaults preserve
-        # the historical 2 MiB + one-backup behavior; long-running workers can
-        # raise these to keep more early failure evidence.
+        # Worker stdout/stderr logs rotate at spawn time. Defaults preserve the historical 2 MiB + one-backup behavior;
+        # long-running workers can raise these to keep more early failure evidence.
         "worker_log_rotate_bytes": 2 * 1024 * 1024,
         "worker_log_backup_count": 1,
         # Profile for the root/orchestration task after Triage decomposition; "" = default profile.
@@ -3115,7 +3115,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # host 127.0.0.1:7890"). Per-platform vars (DISCORD_PROXY, TELEGRAM_PROXY, ...) are still
         # honored.
         "trust_env": True,
-        **OPERATOR_DEFAULTS,  # page_on_turn_error, owner_reach
+        **OPERATOR_DEFAULTS,  # page_on_turn_error, owner_reach, owner_inbox
         # Media delivery. False: any emitted file path is delivered natively unless under the
         # credential/system denylist (/etc, /proc, ~/.ssh, ~/.aws, ~/.hermes/.env, auth.json). True:
         # files must be under the Hermes cache, media_delivery_allow_dirs, or fresher than
@@ -3378,6 +3378,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
     },
     "secrets": {
+        "inherit_env": [],  # Name patterns a named profile reads from the root .env; its own value wins.
         # Optional ordering of enabled sources (e.g. [onepassword, bitwarden]); default registration
         # order. Mapped sources (explicit VAR→ref) always beat bulk sources (BSM project dumps);
         # first claim on a var wins, later ones warn. "sources": [],
@@ -3387,8 +3388,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             # ~/.hermes/.env (or the shell), never in config.yaml.
             "access_token_env": "BWS_ACCESS_TOKEN",
             "project_id": "",  # UUID of the BSM project to sync from.
-            # Seconds to reuse a fresh disk/memory cache entry before contacting Bitwarden again. 0
-            # disables fresh-cache reuse.
+            # Seconds to reuse a fresh disk/memory cache entry before asking Bitwarden again; 0 disables.
             "cache_ttl_seconds": 300,
             # Last-good fallback for NETWORK/TIMEOUT outages: AES-GCM cache under ~/.hermes/cache/,
             # reused up to max_stale_seconds. Auth failures never fall back.

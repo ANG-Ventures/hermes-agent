@@ -128,7 +128,8 @@ def run_control_scope(run_id: int, task_id: str | None = None) -> str:
 # anon + shmem + kernel - slab_reclaimable of memory.stat, and, when memory.peak grew since the last look, that peak minus
 # the reclaimable part (a spike shorter than a second still counts). $1 = cgroup directory, $2 = the file it appends to:
 # "s" at a start, bytes at each new maximum, "e <memory.peak>" at the end. An "s" without its "e" says it was killed.
-# One per scope (flock). It ends, after a last look, when only sshd and itself are left in the scope. Builtins only.
+# One per scope and run (flock). It ends, after a last look, when only sshd and samplers are left in the scope: runs can
+# share a scope, and samplers that took each other for work never ended (t_5de799a4). Builtins only.
 _MEM_SAMPLER_SH = r"""d=$1 f=$2 m=0 P=0 C=0
 while read -r x y; do case $x in s) ;; e) P=$y;; *) (( x > m )) && m=$x;; esac; done < "$f"
 echo s >> "$f"
@@ -138,7 +139,9 @@ nl=$'\n'
 while :; do
   busy=; mapfile -t q < "$d/cgroup.procs"
   for p in "${q[@]}"; do
-    [[ $p != $$ ]] && read -r c < "/proc/$p/comm" && [[ $c != sshd* ]] && { busy=1; break; }
+    [[ $p != $$ ]] && read -r c < "/proc/$p/comm" && [[ $c != sshd* ]] || continue
+    a=(); [[ $c != bash ]] || mapfile -d "" -t a < "/proc/$p/cmdline"
+    [[ ${#a[@]} == 6 && "${a[0]} ${a[1]} ${a[3]}" == "bash -pc hermes-mem" ]] || { busy=1; break; }
   done
   read -r -d "" s < "$d/memory.stat"; s=$nl$s; read -r p < "$d/memory.peak" || exit
   v slab_reclaimable; r=$x; v anon; n=$x; v shmem; ((n += x)); v kernel; ((n += x - r))

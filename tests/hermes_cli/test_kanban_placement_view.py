@@ -74,8 +74,8 @@ def _running(conn, title, *, host=None, stale_host=None, rule="pin"):
         if h is None and current is False:
             continue
         cur = conn.execute(
-            "INSERT INTO task_runs (task_id, profile, status, started_at) VALUES (?, 'alpha', ?, ?)",
-            (tid, "running" if current else "crashed", NOW - 100))
+            "INSERT INTO task_runs (task_id, profile, status, started_at, host) VALUES (?, 'alpha', ?, ?, ?)",
+            (tid, "running" if current else "crashed", NOW - 100, h or "studio"))
         run_id = cur.lastrowid
         if h is not None:
             kb._append_event(conn, tid, pr.WORKER_PLACED_EVENT, {"host": h, "reason": rule}, run_id=run_id)

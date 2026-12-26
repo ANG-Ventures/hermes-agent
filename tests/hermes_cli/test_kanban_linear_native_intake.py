@@ -406,24 +406,34 @@ def test_bound_native_rejected_description_survives_status_revert(tmp_path, monk
             assert row[0] == reason
 
 
-def test_local_rewrite_after_intake_does_not_conflict_or_overwrite_workflow(tmp_path, monkeypatch):
+@pytest.mark.parametrize("moved", [False, True])
+def test_local_rewrite_after_intake_never_overwrites_workflow_and_holds_a_later_move(tmp_path, monkeypatch, moved):
+    """The state the issue was taken in with is no request; a person's later move is one (t_4ddd96ba: it was lost)."""
     fake = FakeLinear()
     _inject(monkeypatch, fake)
     _board(tmp_path, monkeypatch, creators=[PERSON])
     _native(fake)
     assert cli("linear-sync")["exit"] == 0
-    fake.person_edit(NATIVE, state="state-running", priority=1)
+    state = "state-running" if moved else "state-todo"
+    fake.person_edit(NATIVE, state=state, priority=1)
     with contextlib.closing(kb.connect()) as conn:
         card = _candidate(conn)
         kb.edit_task(conn, card, title="bravo charlie card", body="synthetic fixture note\n")
     step = cli("linear-sync")
-    assert step["exit"] == 0, step
+    assert step["exit"] == (3 if moved else 0), step
+    assert (f"{card}: status_request local=triage linear=Running" in step["stdout"]) == moved
     updates = [v["input"] for op, v in fake.requests if op == "IssueUpdate"]
-    assert updates == [{"title": "bravo charlie card", "description": "synthetic fixture note\n"}]
-    assert (fake.issues[NATIVE]["state"], fake.issues[NATIVE]["priority"]) == ("state-running", 1)
+    assert updates == ([] if moved else [{"title": "bravo charlie card", "description": "synthetic fixture note\n"}])
+    assert (fake.issues[NATIVE]["state"], fake.issues[NATIVE]["priority"]) == (state, 1)
     with contextlib.closing(kb.connect()) as conn:
-        assert kb.get_task(conn, card).priority == 0
-        assert lo.card_state(conn, card) == lo.CONFIRMED
+        assert (kb.get_task(conn, card).status, kb.get_task(conn, card).priority) == ("triage", 0)
+        assert lo.card_state(conn, card) == (lo.CONFLICT if moved else lo.CONFIRMED)
+    if moved:   # back on the state it was taken in with: the hold goes and the text is sent
+        fake.person_edit(NATIVE, state="state-todo")
+        assert cli("linear-sync")["exit"] == 0
+        with contextlib.closing(kb.connect()) as conn:
+            assert lo.card_state(conn, card) == lo.CONFIRMED
+        assert fake.issues[NATIVE]["title"] == "bravo charlie card"
 
 
 def test_recorded_native_rechecks_admission_but_still_imports_comments(tmp_path, monkeypatch):
@@ -712,6 +722,29 @@ def test_native_egress_preflight_refuses_real_text_before_mint(tmp_path, monkeyp
         assert conn.execute("SELECT cursor FROM linear_in_state").fetchone()[0] is None
     assert _record(fake) is None and _record(fake, NATIVE_B)
     assert not {"IssueCreate", "IssueUpdate"} & set(fake.ops())
+
+
+@pytest.mark.parametrize("size,real_text", [(230, True), (512, True), (201, False)])
+def test_a_long_title_a_person_wrote_is_taken_in_on_a_real_text_board_only(tmp_path, monkeypatch, size, real_text):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    _board(tmp_path, monkeypatch, creators=[PERSON])
+    if real_text:
+        cfg = kb.kanban_home() / "config.yaml"
+        cfg.write_text(cfg.read_text() + '        real_text: {approved_ref: "12345678901234567"}\n')
+    title = ("alpha " * 100)[:size - 1] + "7"          # synthetic words: only the length can refuse it
+    _native(fake, title=title)
+    step = cli("linear-sync")
+    with contextlib.closing(kb.connect()) as conn:
+        if not real_text:
+            assert step["exit"] == 3 and f"held issue {NATIVE}: egress:field_unapproved:title" in step["stdout"], step
+            assert _cards(conn) == []
+            return
+        card = _candidate(conn)
+        assert step["exit"] == 0 and _cards(conn) == [card], step
+        task = kb.get_task(conn, card)
+        assert kli.decode_card(task.title, task.body) == (title, DESC) and lo.card_state(conn, card) == lo.CONFIRMED
+    assert fake.issues[NATIVE]["title"] == title
 
 
 def test_native_egress_checks_a_staged_card_before_late_promotion(tmp_path, monkeypatch):

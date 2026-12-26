@@ -17,6 +17,7 @@ from typing import Any, Optional
 
 from agent.duet_receipt import receipt_for_response
 from agent.image_token_cost import calibrate_from_usage
+from agent.message_metadata import take_answered_call_id
 from agent.stream_diag import api_timing_field
 from agent.usage_anchor import implausible_prompt_reading, set_usage_anchor
 from agent.usage_pricing import (
@@ -105,7 +106,9 @@ def note_response_reasoning_tokens(agent: Any, response: Any) -> None:
     """Record *response*'s own reported reasoning count; ``_build_assistant_message`` stamps it on
     every row the response becomes (the replay price of its encrypted reasoning, replayed_reasoning.py).
     Set once per response, before any row is built, so a row never carries an earlier response's count.
-    ``response.usage`` is the aggregator's own usage: MoA advisors' thinking never replays."""
+    ``response.usage`` is the aggregator's own usage: MoA advisors' thinking never replays. The call id of
+    the attempt that answered goes the same way."""
+    take_answered_call_id(agent, response)
     usage = getattr(response, "usage", None)
     agent._last_response_reasoning_tokens = (
         normalize_usage(usage, provider=agent.provider, api_mode=agent.api_mode).reasoning_tokens if usage else 0

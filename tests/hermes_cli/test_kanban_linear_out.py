@@ -509,7 +509,7 @@ def test_s1_hard_delete_refused_and_row_stays(board, verb):
     if verb == "delete_archived":
         assert kb.archive_task(conn, a)
     with pytest.raises(lo.LinearOutRefused) as exc:
-        (kb.delete_task if verb == "delete" else kb.delete_archived_task)(conn, a, linear_out=gate)
+        (kb.delete_task if verb == "delete" else kb.delete_archived_task)(conn, a)
     assert exc.value.code == lo.REFUSE_HARD_DELETE and "archive" in str(exc.value)
     assert conn.execute("SELECT count(*) FROM tasks WHERE id = ?", (a,)).fetchone()[0] == 1
     assert gate.transport.sends == []

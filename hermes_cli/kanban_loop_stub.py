@@ -1,4 +1,4 @@
-"""Studio side of a worker whose agent loop runs on the card's pool host (card line ``loop: host``).
+"""Studio side of a worker whose agent loop runs on the card's pool host (``hermes_cli.kanban_loop_host`` decides).
 
 The dispatcher starts this module where it starts ``hermes chat`` today, so its pid is the worker pid: claim, liveness,
 timeout and exit receipt are unchanged. It claims the owner grant, sends the loop a per-run home and environment over
@@ -7,10 +7,11 @@ ONE ssh connection, then blocks on that pipe and answers the loop's requests (on
 this host, and the board is opened only here. No timer thread: the loop's ``tick`` carries the heartbeat.
 
 This process lives as long as the run, so a deploy can replace the tree under it. Its imports are pinned to the commit
-it started from (``hermes_cli.pinned_imports``), which is also the commit the loop runs.
+it started from (``hermes_cli.pinned_imports``), which is also the commit the loop runs. Third-party imports stay in the
+venv it started in (:func:`stub_argv`).
 
 Every import beyond the standard library is inside a function: the dispatcher imports this module only for an opted-in
-card, and then only for :func:`opted_in` and :func:`stub_argv`.
+card, and then only for :func:`opted_in`, :func:`login_url` and :func:`stub_argv`.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ import base64
 import gzip
 import io
 import json
+import logging
 import os
 import re
 import select
@@ -30,6 +32,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
 
+logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
 HOST_GATE = "/opt/hermes-gate/hooks/gate_portable.py"
 INFRA_EXIT = 126           # in kanban_db.KANBAN_INFRA_EXIT_CODES: requeue, no failure counted
@@ -60,15 +63,15 @@ def runtime_commit() -> Optional[str]:
     return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
 
 
-def opted_in(conn, task_id: str) -> bool:
-    """Whether a card that carries ``loop: host`` runs its loop on a host now. No for a goal-loop card (its judge loop
+def opted_in(conn, task: Any) -> bool:
+    """Whether a card that is to loop on a host runs its loop there now. No for a goal-loop card (its judge loop
     reads the board in process), for a native-lane profile (it runs no agent loop) and for a card a host already
     refused for this runtime commit: each runs the old way."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_native_worker import worker_command
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
-    task, commit = kb.get_task(conn, task_id), runtime_commit()
-    if not (task and task.assignee and commit) or task.goal_mode:
+    commit = runtime_commit()
+    if not (task.assignee and commit) or task.goal_mode:
         return False
     try:
         if worker_command(resolve_profile_env(normalize_profile_name(task.assignee))) is not None:
@@ -76,12 +79,54 @@ def opted_in(conn, task_id: str) -> bool:
     except FileNotFoundError:
         return False
     return not any(
-        e.kind == REFUSED and (e.payload or {}).get("commit") == commit for e in kb.list_events(conn, task_id))
+        e.kind == REFUSED and (e.payload or {}).get("commit") == commit for e in kb.list_events(conn, task.id))
+
+
+def login_url(task: Any) -> Optional[str]:
+    """Base URL ``task``'s worker will call, when its loop can log in there with what it is sent: the profile's config
+    and ``.env``. The worker's own resolver answers from those two (so ``model.base_url`` counts), and the key it finds
+    has to be a value of that ``.env``. None for a provider with any login in ``auth.json``, which the worker could pick
+    and which is never sent, for OAuth, a key command or a cloud SDK, and for a provider that does not resolve: that
+    loop runs here."""
+    from agent.credential_pool import custom_provider_pool_key_candidates
+    from agent.credential_pool.seeding import has_stored_login, without_pools
+    from hermes_cli.auth_plugin_providers import registry_lookup
+    from hermes_cli.config import load_config
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from hermes_cli.config_providers import find_provider_entry
+    from hermes_cli.kanban_db_dispatch import _worker_profile_scope
+    from hermes_cli.kanban_provider_health import effective_provider, model_override
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    provider = (effective_provider(task) or "").strip().lower()
+    if not provider:
+        return None
+    try:
+        home = resolve_profile_env(normalize_profile_name(task.assignee))
+        with _worker_profile_scope(home):
+            entry = find_provider_entry(load_config().get("providers"), provider)[1] or {}
+            known = registry_lookup(provider)       # OpenRouter has no row there
+            by_key = known.auth_type == "api_key" if known else bool(entry) or provider == "openrouter"
+            if entry.get("key_cmd") or not by_key:
+                return None         # resolving it would run the command, or refresh an OAuth login
+            with without_pools():
+                runtime = resolve_runtime_provider(requested=provider, target_model=model_override(task)[0])
+            key, url = runtime["api_key"], runtime["base_url"]
+            pools = {provider, *(str(k).strip().lower() for k in custom_provider_pool_key_candidates(url, provider) if k)}
+            if not key or key not in profile_env(Path(home)).values() or any(map(has_stored_login, pools)):
+                return None
+        return url
+    except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- a provider plugin can raise anything; it must not end the tick
+        logger.info("%s: no login for %s to send to a pool host: %s", task.id, provider, exc)
+        return None
 
 
 def stub_argv(loop_argv: list[str]) -> list[str]:
-    """argv of this stub for a loop that would have been ``hermes <loop_argv>``."""
-    return [sys.executable, "-P", "-m", "hermes_cli.kanban_loop_stub", *loop_argv]
+    """argv of this stub for a loop that would have been ``hermes <loop_argv>``. The interpreter is named by its venv's
+    real directory: Python derives ``sys.path`` from this name, and the ``venv`` link can point at another release
+    while the stub runs. Only the directory: ``bin/python`` itself links out of the venv."""
+    python = Path(sys.executable)
+    return [str(python.parent.resolve() / python.name), "-P", "-m", "hermes_cli.kanban_loop_stub", *loop_argv]
 
 
 # -- what is sent -------------------------------------------------------------------------------------------------
@@ -116,13 +161,18 @@ def derive_config(cfg: dict) -> dict:
     return out
 
 
+def profile_env(home: Path) -> dict[str, str]:
+    """What of the profile's whole ``.env`` is sent."""
+    from agent.secret_scope import build_profile_secret_scope
+    return {k: v for k, v in build_profile_secret_scope(home).items()
+            if k not in _NEVER_SENT and not k.startswith("HERMES_KANBAN_")}
+
+
 def loop_env(home: Path) -> tuple[dict[str, str], list[str]]:
     """The loop's environment, and which of its names are sent as secrets: the profile's whole ``.env`` (owner ruling
     2026-12-24), under the card's own spawn values. The loop reads the secrets; its terminal keeps them from its
     commands (``terminal_backends.local_env_policy.loop_secret_env``)."""
-    from agent.secret_scope import build_profile_secret_scope
-    env = {k: v for k, v in build_profile_secret_scope(home).items()
-           if k not in _NEVER_SENT and not k.startswith("HERMES_KANBAN_")}
+    env = profile_env(home)
     own = {k: os.environ[k] for k in _SPAWN_NAMES if k in os.environ}
     own.update(TERMINAL_ENV="local", TERMINAL_CWD=os.environ["HERMES_KANBAN_WORKSPACE"])
     return env | own, sorted(env.keys() - own.keys())
@@ -262,6 +312,7 @@ class Stub:
                       if s.event == "pre_tool_call"]
         self.started = False
         self.code: Optional[int] = None
+        self.code_removed = False
 
     def _event(self, kind: str, **payload: Any) -> None:
         from hermes_cli.kanban_worker_route import _append_run_event
@@ -326,8 +377,10 @@ class Stub:
         return whole
 
     def on_exit(self, msg: dict) -> None:
+        from hermes_cli.kanban_loop_remote import CODE_REMOVED
         from hermes_cli.kanban_worker_exit import write_exit_status
         self.code = int(msg["code"])
+        self.code_removed = msg.get("failure_reason") == CODE_REMOVED
         write_exit_status(self.code, msg.get("failure_reason"), exit_class=msg.get("exit_class"),
                           model_turn_completed=bool(msg.get("model_turn_completed")))
 
@@ -376,6 +429,8 @@ def serve(proc: subprocess.Popen, start: dict, stub: Stub) -> int:
         proc.kill()
         proc.wait()
         rc = 255
+    if stub.code_removed:       # after the loop's own last words: the crash line quotes the end of this log
+        _log(f"code generation {stub.commit[:12]} was removed on {stub.host} under the loop, which then exited {stub.code}")
     return stub.ended(rc) if stub.code is None else stub.code
 
 

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from gateway.config import Platform
 from gateway.restart import (
+    DEFAULT_GATEWAY_BUSY_DRAIN_TIMEOUT, DEFAULT_GATEWAY_BUSY_DRAIN_TURNS,
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, DEFAULT_GATEWAY_POST_INTERRUPT_GRACE_TIMEOUT,
     DEFAULT_GATEWAY_RESTART_AFTER_TURN_TIMEOUT, DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT,
     DEFAULT_GATEWAY_SIGNAL_INTERRUPT_GRACE_TIMEOUT, parse_cron_drain_timeout,
@@ -754,6 +755,24 @@ class GatewayConfigLoadersMixin:
             "HERMES_CRON_DRAIN_TIMEOUT", "cron_drain_timeout",
             parse_cron_drain_timeout, DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT,
         )
+
+    @staticmethod
+    def _load_busy_drain() -> tuple[int, float]:
+        """``agent.busy_drain_turns`` (0 = off) and ``agent.busy_drain_timeout`` (seconds)."""
+        from gateway.run import _load_gateway_config
+        config, out = _load_gateway_config(), []
+        for key, default in (("busy_drain_turns", DEFAULT_GATEWAY_BUSY_DRAIN_TURNS),
+                             ("busy_drain_timeout", DEFAULT_GATEWAY_BUSY_DRAIN_TIMEOUT)):
+            raw = cfg_get(config, "agent", key, default=None)
+            try:
+                value = float(default if raw is None or raw == "" else raw)
+                if not 0 <= value < float("inf"):
+                    raise ValueError(raw)
+            except (TypeError, ValueError):
+                logger.warning("agent.%s=%r is not a non-negative number; using %s", key, raw, default)
+                value = float(default)
+            out.append(value)
+        return int(out[0]), out[1]
 
     @classmethod
     def _load_signal_interrupt_grace_timeout(cls) -> float:

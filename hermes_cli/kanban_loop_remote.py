@@ -29,6 +29,7 @@ TICK_SECONDS = 20.0         # one request for the operator's new comments and th
 END_GRACE_SECONDS = 30.0    # after the input closes: SIGTERM, this long to finish, SIGKILL
 REGISTRY = "usage-registry.json"
 NO_BOARD = "/dev/null/no-board-on-a-pool-host"     # a board open fails here and creates nothing
+CODE_REMOVED = "code_generation_removed"     # failure reason of a failed exit whose own source tree is gone
 
 
 class LinkClosed(Exception):
@@ -127,6 +128,7 @@ def forward_board(link: Link) -> None:
     from agent import turn_finalizer
     from gateway.session_context import resolve_current_session_id
     from hermes_cli import kanban_worker_exit
+    from hermes_cli.kanban_off_turn import OffTurn
     from tools import kanban_tools as kt
     from tools.registry import registry, tool_error
 
@@ -139,7 +141,8 @@ def forward_board(link: Link) -> None:
             left = unattached.left()
             if left and name in ("kanban_complete", "kanban_request_review"):
                 return tool_error(f"{name} refused, the card is unchanged: kanban_attach failed for {left}. Attach each "
-                                  "file again. Over the size limit: put report.csv.gz, report.csv.zip or parts "
+                                  "file again, by path or, if that keeps failing, its same bytes as content_base64 with "
+                                  "expected_sha256. Over the size limit: put report.csv.gz, report.csv.zip or parts "
                                   "report-1.csv, report-2.csv beside report.csv and attach those. Or call "
                                   "kanban_block: the operator gets these paths with the reason.")
             if left and name == "kanban_block" and args.get("reason"):
@@ -160,10 +163,15 @@ def forward_board(link: Link) -> None:
 
     state: dict[str, Any] = {"due": 0.0, "progress_at": None}
     notes: list[str] = []
+    off_turn = OffTurn("kanban-tick")
 
     def heartbeat(progress_at: Optional[float] = None) -> bool:
         state["progress_at"] = progress_at
         return False
+
+    def ask() -> None:
+        with contextlib.suppress(LinkClosed):
+            notes.extend(link.request("tick", wait=0, progress_at=state["progress_at"]))
 
     def tick(agent: Any) -> bool:
         if not hasattr(agent, "steer") or not kt._is_dispatcher_owned_worker():
@@ -171,11 +179,11 @@ def forward_board(link: Link) -> None:
         now = time.monotonic()
         if now >= state["due"]:
             state["due"] = now + TICK_SECONDS
-            with contextlib.suppress(LinkClosed):
-                notes.extend(link.request("tick", wait=0, progress_at=state["progress_at"]))
-        if not notes or not agent.steer("\n\n".join(notes)):
+            off_turn.run(ask)                            # a late answer is steered in at a later activity
+        fresh = list(notes)                              # a late answer may add more while these are steered
+        if not fresh or not agent.steer("\n\n".join(fresh)):
             return False                                 # refused between turns: offered again at the next activity
-        notes.clear()
+        del notes[:len(fresh)]
         return True
 
     vars(kt).update(heartbeat_current_worker_from_env=heartbeat, inject_new_comments_from_env=tick)
@@ -185,6 +193,8 @@ def forward_board(link: Link) -> None:
             return link.request(op, wait=3, **fields)    # may run in a signal handler that interrupted a request
 
     def exit_status(code, failure_reason=None, exit_class=None, model_turn_completed=False) -> None:
+        if code and not os.path.exists(__file__):        # every import from here on failed (t_65898df2)
+            failure_reason = CODE_REMOVED
         with contextlib.suppress(LinkClosed):            # not answered: main() reports again on its way out
             link.request("exit", wait=3, code=code, failure_reason=failure_reason, exit_class=exit_class,
                          model_turn_completed=model_turn_completed)
