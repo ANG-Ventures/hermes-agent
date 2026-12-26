@@ -540,7 +540,7 @@ def any_refusal(res, plan, task, board: Optional[str]) -> str:
                       *(f"  {h}: {r}" for h, r in lines.items())])
 
 
-NOT_ELIGIBLE = "not eligible for this card"
+NOT_ELIGIBLE = "not eligible for this card, or during a hold its agent loop would run on the Studio"
 
 
 def host_refusals(plan, task, board: Optional[str]) -> dict:

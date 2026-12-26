@@ -8499,12 +8499,13 @@ def _dispatch_once_locked(
                     # by policy or by continuity; a refused take then waits named, never back to that host.
                     # `kanban admit --host` is the operator's choice, like a pin, and is not narrowed.
                     _only, _job, _excluded = _kce.exclude(conn, row, _only, _job, list(spillover.hosts))
-            # A prose preference is soft (Prism 77c519869eff): ``_prefer`` is tried first, ``_only`` is the hard set
-            # (admit's any-host asks the allocator ONCE, over the hard set).
+            # A prose preference is soft (Prism 77c519869eff): ``_prefer`` first, ``_only`` the hard set (all admit any asks).
             _prefer = None
             if isinstance(_only, _ProsePreferred):
                 _only, _prefer = _only.fallback, tuple(_only)
             _pref_kw = {"prefer": _prefer} if _prefer and not _any_host else {}
+            _only = _klh.admit_hosts(_only, spillover, _host_loop, row, row_assignee, fallback_selection,
+                                     route=route, force_host=force_host, studio_loop=studio_loop)
             # FWA destination fence (Prism 71b4b90b5c73): a live fwa hold on lane kanban closes a host to NEW work
             # whatever the card's origin. A pin to it waits; a portable pick skips it.
             _held_dest = _kph.held_destinations(list(spillover.hosts), _pause_cache)
@@ -8640,7 +8641,7 @@ def _dispatch_once_locked(
             if placed_host is not None:
                 spillover.release(placed_host, _rid)
             result.placement_waits[row["id"]] = _klh.held_reason(
-                _start_held, _host_loop, spillover, row, row_assignee, fallback_selection, admit=force_host is not None)
+                _start_held, _host_loop, spillover, row, row_assignee, fallback_selection, force_host=force_host)
             continue
         try:
             # reassigned since the gates: the claim's CAS loses (#147534)

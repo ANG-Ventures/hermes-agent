@@ -25,8 +25,10 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_graph
 from hermes_cli import kanban_loop_host as loop_host
 from hermes_cli import kanban_loop_stub as stub_mod
+from hermes_cli import studio_agent_pause
 from hermes_cli.kanban_worker_pool import PoolHost
 
 from tests.hermes_cli.test_agent_start_line import _starts, load  # noqa: F401  (fixture)
@@ -1304,7 +1306,7 @@ def test_the_start_line_lets_default_host_loops_through_up_to_the_cap(root, load
         cards = [kb.create_task(conn, title=f"c{i}", assignee="alpha", body=f"do {i}") for i in range(3)]
         res, spawned = _held_dispatch(conn)
         assert spawned == [(cards[0], True), (cards[1], True)] and _starts(root) == 0
-        assert loop_host.running_host_loops(conn) == 2
+        assert kanban_db_graph.running_host_loops(conn) == 2
         assert all(res.placement_waits[t].startswith("studio_load ") for t in (out, cards[2]))
         assert _held_dispatch(conn)[1] == []                    # counted from the board, not from the tick
         kb.complete_task(conn, cards[0], summary="done")
@@ -1343,8 +1345,8 @@ def test_admit_in_a_hold_starts_a_host_loop_even_past_the_stub_cap(root, load1, 
 
 
 @pytest.mark.parametrize("green, body, host, where", [
-    (["ace-ai"], "do it", "studio", "pool hosts that can run its loop: ace-ai."),
-    (["ace-ai"], "do it", "ci-box", "pool hosts that can run its loop: ace-ai."),       # a pool host, a loop here
+    (["ace-ai"], "do it", "studio", "`--host any` looks for an eligible pool host that can run its loop."),
+    (["ace-ai"], "do it", "ci-box", "`--host any` looks for an eligible pool host that can run its loop."),  # a pool host, a loop here
     (["ace-ai"], "do it\nloop: studio", "ace-ai", "no pool host can run its loop."),
     ([], "do it", "ace-ai", "no pool host can run its loop."),
 ])
@@ -1358,6 +1360,15 @@ def test_admit_in_a_hold_refuses_a_loop_on_the_studio_and_says_where_it_could_ru
         assert spawned == [] and kb.get_task(conn, tid).status == "ready"
         assert wait.startswith(loop_host.ADMIT_FULL_LOOP) and "studio_load (" in wait and where in wait, wait
         assert _held_admit(conn, tid, host, studio_loop=True) == (None, [(tid, False)])
+
+
+def test_a_refusal_during_a_recording_does_not_offer_the_load_override(root, load1, monkeypatch):
+    _switch(root, monkeypatch, "ace-ai")
+    monkeypatch.setattr(studio_agent_pause, "load_hold", lambda **kw: f"{studio_agent_pause.CODE} (by ace: filming)")
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        wait, spawned = _held_admit(conn, tid, "ci-box")
+    assert spawned == [] and "filming" in wait and "--host any" in wait and "--studio-loop" not in wait
 
 
 @pytest.mark.parametrize("default, green", [("studio", ["ci-box", "ace-ai"]), ("host", [])])

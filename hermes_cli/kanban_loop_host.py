@@ -26,6 +26,8 @@ import sqlite3
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
+from hermes_cli.kanban_dispatch_defaults import ADMIT_ANY
+
 READINESS_FILE = "loop-host-readiness.txt"
 ADMIT_FULL_LOOP = "admit_full_loop"  # placement_waits prefix: `kanban admit` of a loop that would run here, during a hold
 BOOKED = "loop_host_booked"         # on the run, written right before its stub starts
@@ -96,13 +98,6 @@ def loops_on_host(conn: sqlite3.Connection, task: Any, host: Any) -> bool:
     return not conn_is_delegations(conn) and opted_in(conn, task) and _served_there(login_url(task))
 
 
-def running_host_loops(conn: sqlite3.Connection) -> int:
-    """Runs of this board whose loop is on a pool host now. ``loop_host_started`` counts a stub from before BOOKED."""
-    return conn.execute(
-        "SELECT COUNT(DISTINCT t.id) FROM tasks t JOIN task_events e ON e.run_id = t.current_run_id WHERE t.status = "
-        "'running' AND e.task_id = t.id AND e.kind IN (?, 'loop_host_started')", (BOOKED,)).fetchone()[0]
-
-
 def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: Optional[str], fallback: Any = None, *,
                       ask: Optional[Callable[[str, str], tuple[bool, Any]]] = None,
                       lane_of: Callable[[Optional[str]], Any], now: int, capped: bool = True) -> bool:
@@ -112,6 +107,7 @@ def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: O
     this far). A deferred card is judged on its own route: its turn says why it waits. ``capped=False`` (admit) leaves
     the stub cap out: only where the loop runs."""
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_graph import running_host_loops
     if not assignee or not wanted(row["body"], host):
         return False
     if capped and _default_is_host() and running_host_loops(conn) >= _max_stubs():
@@ -128,17 +124,32 @@ def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: O
     return loops_on_host(conn, task, host)
 
 
-def held_reason(held: str, host_loop: Callable[..., bool], plan: Any, row: Any, *route: Any, admit: bool) -> str:
+def admit_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: Any, *how: Any, route: str,
+                force_host: Optional[str], studio_loop: bool) -> Any:
+    """The hosts ``kanban admit --host any`` asks the allocator for: while the start line holds, those of the card's
+    eligible hosts ``only`` (None = every pool host) that can run its loop, so that a pick is a start. With none of them,
+    ``only`` as it was: the pick is then refused with :func:`held_reason`. ``how`` is the assignee and the fallback."""
+    from hermes_cli import studio_agent_pause
+    if force_host != ADMIT_ANY or route != "portable" or studio_loop or studio_agent_pause.load_hold() is None:
+        return only
+    names = {str(h).lower() for h in (plan.hosts if only is None else only)}
+    return [n for n, host in plan.hosts.items() if n.lower() in names and host_loop(row, host, *how)] or only
+
+
+def held_reason(held: str, host_loop: Callable[..., bool], plan: Any, row: Any, *how: Any,
+                force_host: Optional[str]) -> str:
     """Why this card did not start: the start line holds (``held``) and its loop would run on this host. ``kanban admit``
-    also says where the loop could run. ``host_loop`` is the dispatcher's own :func:`passes_start_line` and ``route`` the
-    assignee and fallback it was asked with; all it asks besides :func:`wanted` is the same for every host, so one answer
-    names them all."""
-    if not admit:
+    (``force_host``) also hears what would start it. ``host_loop`` is the dispatcher's own :func:`passes_start_line`."""
+    if force_host is None:
         return held
-    hosts = plan.hosts if plan is not None else {}
-    names = sorted(name for name, host in hosts.items() if wanted(row["body"], host))
-    where = (f"pool hosts that can run its loop: {', '.join(names)}" if names and host_loop(row, hosts[names[0]], *route)
-             else "no pool host can run its loop")
+    from hermes_cli.studio_agent_pause import is_wait
+    if force_host == ADMIT_ANY:
+        way = "no pool host eligible for this card can run its loop"
+    elif any(host_loop(row, host, *how) for host in (plan.hosts.values() if plan is not None else ())):
+        way = "`--host any` looks for an eligible pool host that can run its loop"
+    else:
+        way = "no pool host can run its loop"
+    # A recording is no load to weigh up: the owner is filming, and a start on the Studio itself is refused anyway.
+    override = "" if is_wait(held) else ". A card that really needs the Studio now: admit again with --studio-loop"
     return (f"{ADMIT_FULL_LOOP}: new agent starts are held on the Studio, {held}, and this card's agent loop would run on "
-            f"the Studio, which makes that load worse; {where}. A card that really needs the Studio now: admit again "
-            "with --studio-loop")
+            f"the Studio; {way}{override}")

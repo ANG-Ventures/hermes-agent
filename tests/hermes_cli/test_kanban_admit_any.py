@@ -107,10 +107,39 @@ def test_any_does_not_start_a_loop_on_the_studio_while_the_start_line_holds(pool
     monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: False)
     _allocd_sees({"box-a": 1.0, "box-b": 100.0, "box-c": 1.0})
     tid = _card()
-    with pytest.raises(ka.AdmitRefused, match="box-b was picked, then not started: .*would run on the Studio"):
+    with pytest.raises(ka.AdmitRefused, match="box-b was picked, then not started: .*would run on the Studio; "
+                                              "no pool host eligible for this card can run its loop"):
         ka.admit(tid, "any", "ruling", spawn_fn=_spawn)
     assert SPAWNS == [] and _status(tid) == "ready" and not _events(tid)
     assert ka.admit(tid, "any", "ruling", spawn_fn=_spawn, studio_loop=True)["host"] == "box-b"
+
+
+def test_any_in_a_hold_asks_only_for_hosts_that_can_run_the_loop(pool, monkeypatch):
+    """Prism 595135f21f78: the allocator prefers box-a, whose loop would run on the Studio; box-c can run it, so the
+    card starts there as a stub. With nothing holding, or with the override, the allocator's own choice stands."""
+    monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: host.name == "box-c")
+    stubs = []
+
+    def _booked(task, workspace, **kw):
+        stubs.append(kbd._book_host_loop(task, None, kw["placement"]))
+        return _spawn(task, workspace, **kw)
+    _allocd_sees({"box-a": 120.0, "box-b": 1.0, "box-c": 60.0})
+    assert ka.admit(_card(), "any", "ruling", spawn_fn=_booked)["host"] == "box-c"
+    assert ka.admit(_card(), "any", "ruling", spawn_fn=_booked, studio_loop=True)["host"] == "box-a"
+    monkeypatch.setattr(studio_agent_pause, "load_hold", lambda *a, **k: None)
+    assert ka.admit(_card(), "any", "ruling", spawn_fn=_booked)["host"] == "box-a"
+    assert _asks(pool) == [["box-c"], list(HOSTS), list(HOSTS)] and stubs == [True, False, False]
+
+
+def test_any_in_a_hold_keeps_to_the_cards_eligible_hosts(pool, monkeypatch):
+    """box-a can run the loop but is excluded for this card: the hold must not bring it back."""
+    monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: host.name == "box-a")
+    _allocd_sees(dict.fromkeys(HOSTS, 100.0))
+    with kb.connect_closing() as conn:
+        tid = _blocked_on(conn, "box-a")
+    with pytest.raises(ka.AdmitRefused, match="no pool host eligible for this card can run its loop"):
+        ka.admit(tid, "any", "ruling", spawn_fn=_spawn)
+    assert _asks(pool) == [["box-b", "box-c"]] and SPAWNS == [] and _status(tid) == "ready"
 
 
 def test_any_refuses_a_card_no_pool_host_may_run_without_asking(pool):
