@@ -6,6 +6,7 @@ lives in hermes-home (scripts/allocd.py); ``Coordinator`` here is its rule and n
 and another computer gets a session no sooner than 75 s after the holder computer's last renewal and, for a chat,
 45 s after the chat's holder last heard it.
 """
+import json
 import threading
 import time
 
@@ -134,10 +135,10 @@ def renewals(coordinator, host):
     return [body for path, who, body in coordinator.calls if path == "/session/renew" and who == host]
 
 
-def cut_off_run(world, coordinator, rate=1.0):
+def cut_off_run(world, coordinator, rate=1.0, **options):
     """A holds s1; at 100 s it is cut off from everything. B asks every second, and the chat's holder answers each
     ask with how long ago the cut was. Returns (A's last renewal, when A stopped, when B was granted, A, B)."""
-    a, b = Computer("ace-ai", world, coordinator, rate), Computer("ace-media", world, coordinator)
+    a, b = Computer("ace-ai", world, coordinator, rate, **options), Computer("ace-media", world, coordinator)
     assert a.ask("s1")
     stopped = granted = None
     for second in range(1, 400):
@@ -337,6 +338,36 @@ def test_a_release_is_refused_until_the_loop_has_ended_and_then_frees_the_sessio
     assert [path for path, _who, _body in coordinator.calls] == ["/session/release"]
     assert "s1" not in a.client.sessions()
     assert b.ask("s1") is not None and b.client.sessions()["s1"]["epoch"] == 2    # 20 s in, no 75 s wait
+
+
+def test_the_held_grants_are_readable_and_kept_in_a_file_for_the_sync_loop(world, coordinator, tmp_path):
+    held = tmp_path / "grants.json"
+    a = Computer("ace-ai", world, coordinator, grants_file=held)
+    first = a.ask("s1")
+    assert a.client.grant("s1") == first and a.client.grant("s2") is None
+    assert json.loads(held.read_text()) == {"s1": first}
+    for world.real in range(1, 17):
+        a.second()
+    renewed = a.client.grant("s1")
+    assert renewed["expires_at_ms"] > first["expires_at_ms"] and json.loads(held.read_text()) == {"s1": renewed}
+    a.client.ended("s1")
+    assert a.client.grant("s1") == renewed      # its last rows are pushed under it
+    assert held.stat().st_mode & 0o777 == 0o600 and not list(tmp_path.glob("grants.json.*"))
+    # Released: the file still names the grant, since a last row may be unpushed; held again, it is the new one.
+    assert a.client.release("s1") and a.client.grant("s1") is None and json.loads(held.read_text()) == {"s1": renewed}
+    again = a.ask("s1")
+    assert again and json.loads(held.read_text()) == {"s1": again}
+
+
+def test_the_grants_file_keeps_the_grant_of_a_session_that_moved_away_for_its_late_rows(world, coordinator, tmp_path):
+    held = tmp_path / "grants.json"
+    _last, _stopped, granted, a, _b = cut_off_run(world, coordinator, grants_file=held)
+    old = a.client.grant("s1")
+    world.cut.clear()
+    world.real = granted + 30.0
+    a.second()
+    assert a.stops[-1][:2] == ("s1", "moved") and a.client.grant("s1") is None
+    assert old["epoch"] == 1 and json.loads(held.read_text()) == {"s1": old}
 
 
 def test_a_session_whose_loop_has_ended_is_not_renewed(world, coordinator):
