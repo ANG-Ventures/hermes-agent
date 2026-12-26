@@ -77,14 +77,16 @@ def _core_platform_env() -> tuple[frozenset[str], tuple[str, ...]]:
 
 def never_inherited(name: str, homes: tuple[Path, ...]) -> bool:
     """Whether *name* stays each profile's own whatever its list says: process-global and launch-only settings, the
-    config backend's selector and credential (D32), and every messaging-platform name (two
-    profiles holding one bot token fight over the bot)."""
+    config backend's selector and credential (D32), a credential a parent mints per process, and every
+    messaging-platform name (two profiles holding one bot token fight over the bot). In any letter case."""
     from hermes_cli.config_backend import BACKEND_ENV, get_config_backend
+    from hermes_cli.env_loader import _SPAWN_CREDENTIAL_KEYS
 
-    if is_global_env(name) or name == BACKEND_ENV:
+    folded = name.upper()  # Windows env names are case-insensitive: ``Path`` in the root file is PATH there
+    if is_global_env(folded) or folded == BACKEND_ENV or folded in _SPAWN_CREDENTIAL_KEYS:
         return True
-    folded = name.upper()
     names, prefixes = _core_platform_env()
-    return (folded in names or folded.startswith(prefixes) or name in get_config_backend().protected_env_names()
+    protected = {protected_name.upper() for protected_name in get_config_backend().protected_env_names()}
+    return (folded in names or folded.startswith(prefixes) or folded in protected
             or any(folded in secrets or folded.startswith(prefixes)
                    for secrets, prefixes in map(_user_platform_env, homes)))

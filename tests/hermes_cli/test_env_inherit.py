@@ -299,3 +299,119 @@ def test_a_child_started_with_the_inherited_value_does_not_take_it_for_a_shell_e
     (root / ".env").write_text("")
     env_loader.load_hermes_dotenv(hermes_home=home)
     assert "XAI_API_KEY" not in env
+
+
+def _reset_source_and_load(home):
+    env_loader.reset_secret_source_cache(home)
+    env_loader.load_hermes_dotenv(hermes_home=home)
+
+
+def _managed_env(tmp_path, monkeypatch, text):
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    (managed / ".env").write_text(text)
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    return managed / ".env"
+
+
+def test_a_shell_value_the_root_key_rotates_to_is_still_given_back(root, monkeypatch):
+    home = _profile(root, "a", "[OPENROUTER_API_KEY]")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "shell")
+    env = _load(home, monkeypatch)
+    for root_env, expected in (("OPENROUTER_API_KEY=shell\n", "shell"), ("", "shell"),
+                               ("OPENROUTER_API_KEY=shell\n", "shell"), ("", "shell")):
+        (root / ".env").write_text(root_env)
+        env_loader.load_hermes_dotenv(hermes_home=home)
+        assert env.get("OPENROUTER_API_KEY") == expected
+
+
+@pytest.mark.parametrize("name", ["AZURE_ANTHROPIC_KEY", "OPENROUTER_API_KEY"])  # the second is one /reload may drop
+def test_a_managed_key_is_never_inherited_on_load_or_reload(root, monkeypatch, tmp_path, name):
+    from hermes_cli.runtime_provider import _getenv
+
+    (root / ".env").write_text(f"{name}=root-key\n")
+    home = _profile(root, "a", f"[{name}]")
+    managed = _managed_env(tmp_path, monkeypatch, f"{name}=managed-key\n")
+    env = _load(home, monkeypatch)
+    assert name not in env_loader.inherited_env(home)
+    for _reload_number in range(2):
+        assert env[name] == "managed-key" == _scope(home).values[name]
+        reload_env()
+    managed.unlink()
+    reload_env()
+    assert env[name] == "root-key"
+    managed.write_text(f"{name}=root-key\n")  # pinned to the very value the profile inherited
+    reload_env()
+    assert env[name] == "root-key" == _getenv(name)
+    (root / ".env").write_text("")
+    env_loader.load_hermes_dotenv(hermes_home=home)
+    assert env[name] == "root-key" == _getenv(name)
+
+
+def test_a_failed_refresh_leaves_snapshot_readers_on_the_sources_value(root, monkeypatch):
+    from agent.secret_sources import registry
+
+    home = _profile(root, "a", "[OPENROUTER_API_KEY]" + FAKE_ON)
+    _fill_only_source(monkeypatch, {"OPENROUTER_API_KEY": "vault"})
+    env = _load(home, monkeypatch)
+    monkeypatch.setattr(registry, "_fetch_with_timeout", lambda *_a: FetchResult(error="down"))
+    _reset_source_and_load(home)
+    assert env["OPENROUTER_API_KEY"] == "vault" == get_env_value_prefer_dotenv("OPENROUTER_API_KEY")
+    reload_env()
+    assert env["OPENROUTER_API_KEY"] == "vault" == get_env_value_prefer_dotenv("OPENROUTER_API_KEY")
+
+
+def test_the_provider_resolver_takes_a_source_value_equal_to_the_inherited_one(root, monkeypatch):
+    from hermes_cli.runtime_provider import _getenv
+
+    (root / ".env").write_text("AZURE_ANTHROPIC_KEY=shared\n")
+    home = _profile(root, "a", "[AZURE_ANTHROPIC_KEY]" + FAKE_ON)
+    _fill_only_source(monkeypatch, {"AZURE_ANTHROPIC_KEY": "shared"})
+    env = _load(home, monkeypatch)
+    assert env["AZURE_ANTHROPIC_KEY"] == "shared" == _getenv("AZURE_ANTHROPIC_KEY")
+    (root / ".env").write_text("")
+    assert _getenv("AZURE_ANTHROPIC_KEY") == "shared"
+
+
+def test_process_names_are_refused_in_any_letter_case(root, monkeypatch):
+    # os.environ upper-cases names on Windows, so each of these would set the real one there.
+    denied = ["Path", "Terminal_Env", "hermes_config_backend", "Hermes_Dashboard_Session_Token", "Hermes_Kanban_Db"]
+    (root / ".env").write_text("XAI_API_KEY=root-xai\n" + "".join(f"{name}=root-secret\n" for name in denied))
+    home = _profile(root, "a", f"[XAI_API_KEY, {', '.join(denied)}]")
+    assert env_loader.inherited_env(home) == {"XAI_API_KEY": "root-xai"}
+
+
+def test_names_differing_only_in_case_are_one_name_where_the_environment_says_so(root, monkeypatch):
+    monkeypatch.setattr(env_loader, "process_env_key", str.upper, raising=False)  # Windows
+    (root / ".env").write_text("OpenRouter_Api_Key=root-or\nxai_api_key=root-xai\n")
+    home = _profile(root, "a", "[OpenRouter_Api_Key, xai_api_key]", "openrouter_api_key=mine\n")
+    assert env_loader.inherited_env(home) == {"XAI_API_KEY": "root-xai"}
+
+
+@pytest.mark.parametrize("off", ["disabled", "mapping removed"])
+def test_a_source_that_stops_supplying_a_key_hands_it_to_the_root_in_the_same_load(root, monkeypatch, off):
+    home = _profile(root, "a", "[OPENROUTER_API_KEY]" + FAKE_ON)
+    _fill_only_source(monkeypatch, {"OPENROUTER_API_KEY": "vault", "OTHER": "x"})
+    env = _load(home, monkeypatch)
+    assert env["OPENROUTER_API_KEY"] == "vault"
+    if off == "disabled":
+        (home / "config.yaml").write_text("secrets:\n  inherit_env: [OPENROUTER_API_KEY]\n")
+    else:
+        _fill_only_source(monkeypatch, {"OTHER": "x"})
+    _reset_source_and_load(home)
+    assert env["OPENROUTER_API_KEY"] == "root-or" == get_env_value_prefer_dotenv("OPENROUTER_API_KEY")
+    (root / ".env").write_text("")
+    env_loader.load_hermes_dotenv(hermes_home=home)
+    assert "OPENROUTER_API_KEY" not in env
+
+
+def test_a_project_env_keeps_a_name_a_source_stops_supplying(root, monkeypatch, tmp_path):
+    home, project = _profile(root, "a", "[OPENROUTER_API_KEY]" + FAKE_ON), tmp_path / "project.env"
+    (home / ".env").unlink()  # with no .env of its own the project file overrides
+    _fill_only_source(monkeypatch, {"OPENROUTER_API_KEY": "vault"})
+    env = _load(home, monkeypatch)
+    project.write_text("OPENROUTER_API_KEY=project\n")
+    (home / "config.yaml").write_text("secrets:\n  inherit_env: [OPENROUTER_API_KEY]\n")
+    env_loader.reset_secret_source_cache(home)
+    env_loader.load_hermes_dotenv(hermes_home=home, project_env=project)
+    assert env["OPENROUTER_API_KEY"] == "project"

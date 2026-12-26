@@ -2545,10 +2545,10 @@ def reload_env() -> int:
     """Re-read .env into os.environ (returns the change count); drop a removed var Hermes knows, unless unreadable."""
     from hermes_cli.config_env_routing import loaded_plugin_env
     from hermes_cli import env_loader as loader
-    before, inherited = dict(os.environ), set(map(process_env_key, loader.publish_inherited_env(get_hermes_home())))
+    before, (inherited, source_held) = dict(os.environ), loader.reload_inherited_env(get_hermes_home())
     env_vars = {process_env_key(key): value for key, value in load_env().items()}
     known = set() if loader.dotenv_unreadable(get_env_path()) else set(OPTIONAL_ENV_VARS) | _EXTRA_ENV_KEYS | loaded_plugin_env()
-    dropped = {key for key in set(map(process_env_key, known)) - env_vars.keys() - inherited  # keep launch-only / launch-supplied
+    dropped = {key for key in set(map(process_env_key, known)) - env_vars.keys() - inherited - source_held  # keep launch-*
                if key in before and not is_launch_only_env_key(key) and not loader.launch_supplied(key)}
     staged = {key: value for key, value in os.environ.items() if key not in dropped}
     for key in (k for k in env_vars if not is_launch_only_env_key(k)):  # launch-only: never from .env (#135200)
