@@ -367,6 +367,20 @@ def test_the_verb_exits_0_when_off_1_when_one_runs_and_2_without_a_login(rig, mo
     assert watch.main() == 0
 
 
+def test_a_symlink_at_the_lock_or_the_temp_name_empties_no_other_file(rig, tmp_path, capsys):
+    r = rig()
+    other = tmp_path / "other"
+    other.write_text("kept", encoding="utf-8")
+    state = watch.state_path("json")
+    state.with_name(f".{state.name}.tmp").symlink_to(other)
+    r.run(1)
+    assert json.loads(state.read_text(encoding="utf-8"))["pid"] == os.getpid() and not state.is_symlink()
+    watch.state_path("lock").symlink_to(other)
+    assert watch.main() == 2
+    assert "lock not usable" in capsys.readouterr().err
+    assert other.read_text(encoding="utf-8") == "kept"
+
+
 def test_the_verb_is_refused_in_chat_even_to_an_admin(rig):
     rig()
     assert "never ends" in kc.run_slash("linear-watch", chat_admin=True)

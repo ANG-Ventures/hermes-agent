@@ -864,6 +864,7 @@ def test_every_cli_subcommand_goes_through_the_linear_wrapper(tmp_path, monkeypa
     monkeypatch.setattr(lo, "verb_marks", lambda *target: marked.append(list(ran)) or [])
     # filesystem/git-only verbs with no board record (the documented dispatch before any board is opened)
     unrecorded = {"boards", "repair", "clone", "base-check"}
+    unmarked = {"linear-watch"}   # never ends and writes no board: its linear-sync children go through the wrapper
     missed = []
     for action in actions:
         ran.clear(), marked.clear()
@@ -876,7 +877,7 @@ def test_every_cli_subcommand_goes_through_the_linear_wrapper(tmp_path, monkeypa
             pass
         if action in unrecorded:
             assert action not in kc._HANDLERS and ran == [], action
-        elif not (ran == [action] and marked == [[]]):                 # marked once, before the handler ran
+        elif not (ran == [action] and marked == ([] if action in unmarked else [[]])):   # once, before the handler ran
             missed.append((action, argv, list(ran), list(marked), err.getvalue()[-300:]))
     assert missed == []
     assert set(kc._HANDLERS) <= set(actions) | {"ls", "update", "diag"}

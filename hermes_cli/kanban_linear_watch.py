@@ -341,10 +341,12 @@ class Watch:
 
     def write_state(self) -> None:
         tmp = self.state.with_name(f".{self.state.name}.tmp")   # one writer: the instance lock is held
-        tmp.write_text(json.dumps({
-            "heartbeat_at": self.wall(), "pid": os.getpid(), "paused": bool(self.failures), "error": self.error,
-            "boards": {b.slug: {**b.report, "running": b.sync is not None} for b in self.boards.values()},
-        }, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.unlink(missing_ok=True)   # left by a killed run; "x" then follows no symlink put there
+        with open(tmp, "x", encoding="utf-8") as fh:
+            json.dump({
+                "heartbeat_at": self.wall(), "pid": os.getpid(), "paused": bool(self.failures), "error": self.error,
+                "boards": {b.slug: {**b.report, "running": b.sync is not None} for b in self.boards.values()},
+            }, fh, sort_keys=True)
         os.replace(tmp, self.state)
 
     def close(self) -> None:
@@ -368,7 +370,7 @@ def verb(_args: Any) -> int:
 
 
 def main() -> int:
-    """Exit 0: off, or no Linear board; 1: another instance runs; 2: the config or the Linear login is missing."""
+    """Exit 0: off, or no Linear board; 1: another instance runs; 2: no config, no Linear login, or a symlinked lock."""
     import fcntl
     from hermes_cli import kanban_mirror_sender as kms
 
@@ -383,7 +385,12 @@ def main() -> int:
         print(f"kanban: {NAME}: config not readable: {type(exc).__name__}", file=sys.stderr)
         return 2
     state_path("lock").parent.mkdir(parents=True, exist_ok=True)
-    with open(state_path("lock"), "wb") as lock:   # windows-footgun: ok -- never read or written
+    try:   # like the board sync lock: never truncated, and a symlink is refused, not followed
+        fd = os.open(state_path("lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        print(f"kanban: {NAME}: lock not usable: {exc.strerror}: {state_path('lock')}", file=sys.stderr)
+        return 2
+    with os.fdopen(fd, "rb+") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
