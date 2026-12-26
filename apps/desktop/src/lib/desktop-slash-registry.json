@@ -36,6 +36,7 @@
   "/handoff": null,
   "/help": null,
   "/history": null,
+  "/host": "messaging",
   "/image": "terminal",
   "/init": null,
   "/insights": "advanced",

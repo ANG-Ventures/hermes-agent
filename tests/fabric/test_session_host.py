@@ -16,6 +16,7 @@ from gateway import fabric_turn, host_pin
 from gateway.config import GatewayConfig, Platform
 from gateway.relay.holder_link import HolderLink, framed
 from gateway.session import SessionSource, SessionStore
+from tests.waiting import async_wait_until
 
 KEY = b"k" * 32
 SID = "20261226_010000_0a0b0c0d"
@@ -84,8 +85,34 @@ def test_a_stop_from_the_lease_ends_the_running_turn_and_other_sessions_are_not_
     here.lease.stop(SID, "the session leaves this computer")
     assert here.agent.interrupts == [("fabric lease: the session leaves this computer", True)]
     assert here.fence.before_tool_call(session_id=SID)["action"] == "block"
-    # A delegate child or a title call runs under another session id: the fence has nothing to say about it.
-    assert here.fence.before_tool_call(session_id="a-child-session") is None
+
+
+def test_a_delegate_child_spends_its_parents_lease_and_a_call_of_no_turn_needs_every_lease_here():
+    """30f16ce2911d."""
+    here, other = Computer(), Agent()
+    here.lease.adopt(grant("host-a", 1), here.lease.now())
+    here.lease.adopt(grant("host-a", 1, "another"), here.lease.now())
+    here.agent._active_children = [SimpleNamespace(session_id="a-child", _active_children=[
+        SimpleNamespace(session_id="a-grandchild")])]
+    here.fence.agents.update({SID: here.agent, "another": other})
+    for child in ("a-child", "a-grandchild", "of-no-running-turn"):
+        assert here.fence.before_tool_call(session_id=child) is None
+    here.lease.stop(SID, "the session leaves this computer")
+    del here.agent.interrupts[:]
+    for child in ("a-child", "a-grandchild", "of-no-running-turn"):
+        assert here.fence.before_tool_call(session_id=child)["action"] == "block"
+    here.fence.before_model_call(session_id="a-grandchild")
+    assert here.agent.interrupts and not other.interrupts, "the child's model call did not stop its parent's turn"
+    assert here.fence.before_tool_call(session_id="another") is None        # the other session's own turn works on
+
+
+def test_the_boards_tools_are_refused_in_a_session_process():
+    """c0faf24aa6cc: the pool host's gate leaves ``kanban_*`` to the Studio's gate, which nothing forwards to here."""
+    here = Computer()
+    here.lease.adopt(grant("host-a", 1), here.lease.now())
+    here.fence.agents[SID] = here.agent
+    assert here.fence.before_tool_call(session_id=SID, tool_name="terminal") is None
+    assert "board" in here.fence.before_tool_call(session_id=SID, tool_name="kanban_create")["message"]
 
 
 # ---- the gateway as the chat's holder
@@ -282,8 +309,12 @@ def test_the_model_slots_are_written_where_the_resolver_of_this_home_reads(tmp_p
 class Runner:
     """What ``fabric_turn`` reads of the gateway's runner."""
 
-    def __init__(self, store, hosts, model_choice=None):
+    def __init__(self, store, hosts, model_choice=None, channel=None):
         self.session_store, self._fabric_session_hosts, self._choice = store, hosts, model_choice
+        self._channel = channel
+
+    def _serving_channel_config(self, _source):
+        return self._channel
 
     def _run_still_current_fn(self, _key, _generation):
         return lambda: True
@@ -311,9 +342,10 @@ class Placed:
         return {"host": "host-a", "epoch": 1, **self.result}
 
 
-def off_host(tmp_path, monkeypatch, placed, history=(), model_choice=None):
+def off_host(tmp_path, monkeypatch, placed, history=(), model_choice=None, channel=None, config=None):
     import gateway.run
-    monkeypatch.setattr(gateway.run, "_load_gateway_config", lambda: {"placement": {"sessions": "fabric"}})
+    monkeypatch.setattr(gateway.run, "_load_gateway_config", lambda: {"placement": {"sessions": "fabric"}, **(config or {})})
+    monkeypatch.setattr(gateway.run, "_get_channel_override", lambda found, *_a, **_k: found)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
 
     async def run():
@@ -322,7 +354,7 @@ def off_host(tmp_path, monkeypatch, placed, history=(), model_choice=None):
         key = store.get_or_create_session(ALICE).session_key
         assert host_pin.set_session_pin(store, key, "host-a")
         return key, await fabric_turn.run_off_host(
-            Runner(store, placed, model_choice), history=list(history), event_message_id=None,
+            Runner(store, placed, model_choice, channel), history=list(history), event_message_id=None,
             scheduled_heartbeat=False, message="hello", context_prompt="", source=ALICE, session_id=SID,
             session_key=key, run_generation=1)
     return asyncio.run(run())
@@ -372,3 +404,202 @@ def test_the_chats_earlier_session_leaves_its_computer_before_a_new_session_is_p
                                message="hello", chat=CHAT) is None
         assert left == ["the-old-session"] and hosts.where("the-old-session") is None
     asyncio.run(run())
+
+
+# ---- review round 2 of hermes-agent#1688, and the operator's list
+
+
+def test_a_hold_that_never_returns_does_not_keep_the_lease_from_stopping_the_session(tmp_path):
+    """The operator's list, 1b: a network that hangs without closing blocked renewals and the self-stop alike."""
+    import threading
+    here, at, answered = process(tmp_path), [100.0], threading.Event()
+    asked = here.link.request
+
+    def request(op, **fields):
+        if op == "hold":
+            answered.wait(30)
+        return asked(op, **fields)
+    here.link.request = request
+    here.lease._clock = lambda: at[0]
+    here.lease.adopt(grant("host-a", 1), here.lease.now())
+    agent = here.fence.agents[SID] = Agent()
+    serving = threading.Thread(target=here.tick, kwargs={"hold": True}, daemon=True)
+    serving.start()
+    try:
+        at[0] += STOP_AFTER_S + 1
+        here.lease_tick()
+        assert agent.interrupts and here.fence.stopped[SID] == "lease"
+        assert serving.is_alive(), "the hold was meant to be still waiting"
+    finally:
+        answered.set()
+        serving.join(30)
+
+
+def test_a_session_whose_rows_are_not_in_the_copy_keeps_its_lease_when_it_leaves(tmp_path, monkeypatch):
+    """e40193ab0855: the computer it moves to would pull a conversation without them."""
+    here, posted = process(tmp_path), []
+    here.lease._post = lambda path, body: posted.append(path) or {"released": [SID]}
+    here.lease.adopt(grant("host-a", 2), here.lease.now())
+    position = {"host": "host-x", "epoch": 1, "version": 10 ** 9}
+    monkeypatch.setattr(here, "_central", lambda _name, _sid: position)
+    assert here.leave(SID, wait_s=0.0) == {"session_id": SID, "released": False, "copied": False}
+    assert posted == [] and here.lease.grant(SID) is not None
+    position.update(host="host-a", epoch=2)
+    assert here.leave(SID, wait_s=0.0) == {"session_id": SID, "released": True, "copied": True}
+    assert here.leave("never-ran-here", wait_s=0.0)["copied"] is True      # no grant: nothing of it is missing
+
+
+def test_one_profiles_grants_file_that_is_not_json_does_not_hide_the_other_profiles_grants(tmp_path):
+    """The operator's list, 8."""
+    (tmp_path / "bad.json").write_text("{")
+    (tmp_path / "good.json").write_text(json.dumps({SID: grant("host-a", 5)}))
+    assert granted(tmp_path)(SID)["epoch"] == 5
+
+
+class Connection:
+    """A started session process, as ``SessionHosts`` holds it."""
+    host, alive, refusal = "host-a", True, ""
+
+    def __init__(self):
+        self.sent = []
+
+    def send(self, message):
+        self.sent.append(message)
+
+
+def pinned(tmp_path, monkeypatch, hosts, pin, connection):
+    """A store whose chat is pinned to *pin*, and ``hosts`` with the grant and the process given, not asked for."""
+    store = SessionStore(config=GatewayConfig(), sessions_dir=tmp_path)
+    store._db = None
+    key = store.get_or_create_session(ALICE).session_key
+    if pin:
+        host_pin.set_session_pin(store, key, pin)
+    else:
+        host_pin.clear(store, key)
+    monkeypatch.setattr(host_pin, "place", lambda *_a, **_k: {"host": pin, "grant": grant(pin, 1)})
+
+    async def started(*_a, **_k):
+        return connection
+    monkeypatch.setattr(hosts, "_process", started)
+    config = {"placement": {"sessions": "fabric"}, "fabric": {"coordinator": {"url": "http://127.0.0.1:9"}}}
+    return lambda **more: hosts.run(config, store, key, home=tmp_path, profile="default", session_id=SID,
+                                    message="hello", chat=CHAT, **more)
+
+
+def test_a_move_whose_old_computer_still_has_uncopied_rows_is_refused_and_a_silent_one_is_said(tmp_path, monkeypatch):
+    """e40193ab0855; the operator's list, 5."""
+    from fabric.session.stub import HostUnavailable
+
+    async def run():
+        hosts, connection, answers = holder(tmp_path), Connection(), ["behind", "silent"]
+        hosts._where[SID] = (str(tmp_path), "host-a")
+
+        async def leave(_session_id):
+            return answers.pop(0)
+        monkeypatch.setattr(hosts, "_leave", leave)
+        turn = pinned(tmp_path, monkeypatch, hosts, "host-b", connection)
+        with pytest.raises(HostUnavailable, match="have not reached the central copy"):
+            await turn()
+        assert connection.sent == [] and hosts.where(SID) == "host-a"
+        waiting = asyncio.ensure_future(turn())
+        await async_wait_until(lambda: connection.sent)
+        hosts._done({"turn": connection.sent[0]["turn"], "result": {}})
+        assert (await waiting)["left_silent"] == "host-a"
+    asyncio.run(run())
+
+
+def test_a_cleared_pin_ends_the_session_on_its_computer_and_it_is_not_placed_again(tmp_path, monkeypatch):
+    """The operator's list, 1a and 4 (c737c90b5a9a): the turns that then run in the gateway are in no copy."""
+    from fabric.session.stub import HostUnavailable
+
+    async def run():
+        hosts, connection, left = holder(tmp_path), Connection(), []
+
+        async def leave(session_id):
+            left.append(session_id)
+            return "left"
+        monkeypatch.setattr(hosts, "_leave", leave)
+        waiting = asyncio.ensure_future(pinned(tmp_path, monkeypatch, hosts, "host-a", connection)())
+        await async_wait_until(lambda: connection.sent)
+        hosts._done({"turn": connection.sent[0]["turn"], "result": {}})
+        await waiting
+        assert await pinned(tmp_path, monkeypatch, hosts, "", connection)() is None     # /host clear: it runs here
+        assert left == [SID] and hosts.where(SID) is None
+        with pytest.raises(HostUnavailable, match="ran in the gateway since"):
+            await pinned(tmp_path, monkeypatch, hosts, "host-a", connection)()
+        assert len(connection.sent) == 1
+        # Another gateway process (a restart) reads the same file.
+        with pytest.raises(HostUnavailable, match="ran in the gateway since"):
+            await pinned(tmp_path, monkeypatch, holder(tmp_path), "host-a", connection)()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("how", ["the run is no longer current", "the wait is cancelled"])
+def test_a_turn_the_user_stops_is_stopped_on_its_computer(tmp_path, monkeypatch, how):
+    """The operator's list, 1a: /stop ended the gateway's wait and the far turn went on."""
+    async def run():
+        hosts, connection, stopped = holder(tmp_path), Connection(), []
+        turn = pinned(tmp_path, monkeypatch, hosts, "host-a", connection)
+        waiting = asyncio.ensure_future(turn(cancelled=lambda: bool(stopped)))
+        await async_wait_until(lambda: connection.sent)
+        if how == "the wait is cancelled":
+            waiting.cancel()
+        else:
+            stopped.append(True)
+        await async_wait_until(lambda: len(connection.sent) == 2, timeout=10)
+        assert connection.sent[1] == {"op": "stop", "turn": connection.sent[0]["turn"], "session_id": SID}
+        if how != "the wait is cancelled":
+            hosts._done({"turn": connection.sent[0]["turn"], "result": {"interrupted": True}})
+            assert (await waiting)["interrupted"] is True and len(connection.sent) == 2
+    asyncio.run(run())
+
+
+def test_the_session_process_stops_the_turn_the_gateway_names(tmp_path):
+    here = process(tmp_path)
+    agent = here.fence.agents[SID] = Agent()
+    here.on_message({"op": "stop", "session_id": SID, "turn": "t1"})
+    assert agent.interrupts == [] and not here.stops        # no turn of it runs: nothing to stop, nothing kept
+    here.turns[SID] = object()
+    here.on_message({"op": "stop", "session_id": SID, "turn": "t1"})
+    assert agent.interrupts == [("stopped by the user", False)] and here.stops == {"t1"}
+    assert here.fence.stopped == {}                         # the user's stop is not the lease's
+
+
+def test_a_process_that_refuses_to_start_says_why(tmp_path):
+    """The operator's list, 8: an old grants FILE gave only 'did not start'."""
+    from fabric.session.stub import HostUnavailable, _Process
+
+    async def run():
+        hosts = holder(tmp_path)
+        connection = SimpleNamespace(ready=SimpleNamespace(wait=lambda _s: True, set=lambda: None), alive=True, host="host-a", refusal="",
+                                     close=lambda: None)
+        hosts._processes[str(tmp_path), "host-a"] = connection
+        hosts._answer(connection, {"op": "hello", "error": "grants must be a directory"})
+        with pytest.raises(HostUnavailable, match="did not start: grants must be a directory"):
+            await hosts._process(tmp_path, "default", "host-a", {}, "")
+        assert not hosts._processes and _Process is not None
+    asyncio.run(run())
+
+
+def test_a_turn_the_lease_stopped_is_said_and_a_turn_the_user_stopped_records_no_empty_reply(tmp_path, monkeypatch):
+    """The operator's list, 3."""
+    _key, result = off_host(tmp_path, monkeypatch, Placed({"final_response": "", "interrupted": True, "stopped": "lease"}))
+    assert result["failed"] is True and "was stopped" in result["final_response"] and result["messages"] == []
+    assert "Tools may already have run" in result["final_response"]
+    _key, result = off_host(tmp_path, monkeypatch, Placed({"final_response": "", "interrupted": True}))
+    assert result["interrupted"] is True and result["messages"] == [] and result["final_response"] == ""
+    _key, result = off_host(tmp_path, monkeypatch, Placed({"final_response": "", "error": "the connection to host-a ended"}))
+    assert "Tools may already have run" in result["final_response"]
+    _key, result = off_host(tmp_path, monkeypatch, Placed({"final_response": "ok", "left_silent": "host-b"}))
+    assert result["final_response"].endswith("ok") and "host-b did not answer" in result["final_response"]
+
+
+def test_a_channel_with_a_model_of_its_own_and_a_profile_that_rotates_session_ids_are_refused(tmp_path, monkeypatch):
+    """The operator's list, 7 and 9."""
+    placed = Placed({"final_response": "ok"})
+    _key, result = off_host(tmp_path, monkeypatch, placed, channel=SimpleNamespace(model="b", provider=""))
+    assert placed.asked == [] and "channel's override" in result["final_response"]
+    _key, result = off_host(tmp_path, monkeypatch, placed, config={"compression": {"in_place": False}})
+    assert placed.asked == [] and "compression.in_place" in result["final_response"]
+    _key, result = off_host(tmp_path, monkeypatch, placed, config={"compression": {"in_place": True}})
+    assert len(placed.asked) == 1 and result["final_response"] == "ok"

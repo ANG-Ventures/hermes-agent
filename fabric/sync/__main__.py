@@ -46,7 +46,7 @@ from persistence_assembly import open_profile_repair, profile_scope
 from hermes_cli.dotenv_parser import load_dotenv_dict
 
 from .loop import TICK_S, Leases, Source, SyncLoop, granted, sender, single_writer
-from .pull import acked, home_lock, pulled
+from .pull import acked, home_lock, pulled, pulling
 from .state import StateLocked, SyncState
 
 
@@ -74,7 +74,7 @@ def _source(home: Path) -> Source:
         if env.get(name) and Path(env[name]).expanduser().resolve() != home / default:
             raise ValueError(f"{home}: {name} is set, and only {home / default} is read: its summary trees would be missed")
     return Source(str(home), _admin(home, read_only=True), partial(_tree, home), partial(pulled, home),
-                  partial(home_lock, home), partial(acked, home))
+                  partial(home_lock, home), partial(acked, home), partial(pulling, home))
 
 
 def _loop(config: dict[str, Any], homes: Sequence[Path]) -> tuple[SyncLoop, SyncState]:

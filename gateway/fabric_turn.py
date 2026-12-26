@@ -11,6 +11,7 @@ import logging
 from typing import Any, Optional
 
 from gateway import host_pin
+from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
 
@@ -27,12 +28,25 @@ def session_hosts(runner: Any) -> Any:
     return hosts
 
 
-def _has_model_choice(runner: Any, session_key: str) -> bool:
-    """Whether the chat has a ``/model`` choice of its own (or one that cannot be read): the session process runs the
-    profile's model, so such a turn is refused rather than answered by another model than the one chosen."""
+def _has_model_choice(runner: Any, session_key: str, source: Any) -> bool:
+    """Whether the chat has a model of its own: a ``/model`` choice (or one that cannot be read), or its channel's
+    override. The session process runs the profile's model, so such a turn is refused rather than answered by
+    another model than the one chosen."""
+    from gateway.run_turn_prepare import _channel_override
     if runner._session_model_override(session_key):
         return True
+    channel = _channel_override(runner, source)
+    if channel is not None and (channel.model or channel.provider):
+        return True
     return runner._persisted_session_route_identity(session_key).state != "absent"
+
+
+def _refusal(config: Any) -> str:
+    """Why no chat of this profile can run on a pool computer, or ""."""
+    if not is_truthy_value((config.get("compression") or {}).get("in_place"), default=True):
+        return ("This profile has `compression.in_place: false`: a compaction would give the chat a new session id, "
+                "which the lease on the pool computer does not cover. Nothing ran. `/host clear` runs the chat here.")
+    return ""
 
 
 async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, source: Any, session_id: str,
@@ -53,11 +67,13 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, sou
     chat = {"scope_id": session_key, "chat_id": str(source.chat_id)} if source.chat_id else None
     still_current = runner._run_still_current_fn(session_key, run_generation)
     try:
-        if (await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host)
-                and _has_model_choice(runner, session_key)):
+        pinned = await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host)
+        if pinned and _refusal(config):
+            return runner._proxy_error_result(_refusal(config))
+        if pinned and _has_model_choice(runner, session_key, source):
             return runner._proxy_error_result(
-                "This chat has a `/model` choice, and a chat on a pool computer runs the profile's model. Nothing ran. "
-                "Clear the model choice, or `/host clear` to run here.")
+                "This chat has a model of its own (a `/model` choice or its channel's override), and a chat on a pool "
+                "computer runs the profile's model. Nothing ran. Clear the model choice, or `/host clear` to run here.")
         result = await session_hosts(runner).run(
             config, store, session_key, home=home, profile=profile_name_for_home(home) or "default",
             session_id=session_id, message=message, context_prompt=context_prompt,
@@ -70,12 +86,25 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, sou
     if result is None:
         return None
     reply = result["final_response"]
-    if not reply and not result.get("interrupted"):
+    if not reply and result.get("stopped"):
+        # The lease ended the turn, not the user: said, and never recorded as an empty answer.
+        return {**runner._proxy_error_result(
+            f"The turn on {result['host']} was stopped before it answered: {result['stopped']}. Tools may already "
+            "have run. Send the message again; `/host` shows where this chat runs."),
+            "failed": True, "completed": False, "error": f"stopped: {result['stopped']}"}
+    if not reply and result.get("interrupted"):     # the user's stop: nothing to say, and no empty reply to record
+        return {"final_response": "", "messages": [], "api_calls": result.get("api_calls") or 0, "tools": [],
+                "interrupted": True}
+    if not reply:
         logger.warning("fabric turn on %s gave no reply: %s", result["host"], result.get("error") or result.get("frame"))
         why = f" ({result['error']})" if result.get("error") else ""
         return {**runner._proxy_error_result(
-            f"The turn on {result['host']} gave no reply{why}. `/host` shows where this chat runs."),
+            f"The turn on {result['host']} gave no reply{why}. Tools may already have run there. `/host` shows where "
+            "this chat runs."),
             "failed": True, "completed": False, "error": result.get("error") or "no reply"}
+    if result.get("left_silent"):
+        reply = (f"({result['left_silent']} did not answer when this chat left it: its last messages may be missing "
+                 f"from what {result['host']} read.)\n\n" + reply)
     # The conversation's rows are on the host and in the central copy; these two are this gateway's own record. What
     # the far agent said of the turn (failed, not completed) stays with it: a failure's text is not a normal answer.
     return {"final_response": reply, "messages": [{"role": "user", "content": message},

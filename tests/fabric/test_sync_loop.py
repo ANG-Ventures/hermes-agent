@@ -680,6 +680,54 @@ def test_a_pull_that_dies_pushes_nothing_over_the_copy_and_the_next_start_pulls_
         there.backend.close()
 
 
+def test_a_pull_that_dies_while_this_computers_older_grant_is_in_force_pushes_nothing(rig, monkeypatch):
+    """07194fd6bbdd: a returning computer keeps the grant it held last published until ``arrive`` returns. The copy
+    is still of that epoch here, so the receiver would apply the half-pulled rows under it."""
+    _begin(rig)
+    rig.source.pulling = lambda sid: pull_module.pulling(rig.host.home, sid)
+    rig.run(1)
+    before, sent = _pulled_copy(rig), len(rig.pushes())
+    rows = SQLiteProfileRepairAdmin.import_moved_session
+
+    def dies_after_the_rows(admin, payload, **more):
+        rows(admin, payload, **more)
+        raise OSError("killed")
+    with monkeypatch.context() as killed:
+        killed.setattr(SQLiteProfileRepairAdmin, "import_moved_session", dies_after_the_rows)
+        with pytest.raises(OSError):
+            arrive(rig.host.home, SID, 3, lambda _sid: _pulled_copy(rig), profile_name="default")
+    rig.run(400)                # the loop, with the epoch-1 grant, past a sweep
+    assert len(rig.pushes()) == sent and _pulled_copy(rig) == before
+    assert arrive(rig.host.home, SID, 3, lambda _sid: _pulled_copy(rig), profile_name="default", wait_s=0) is True
+    assert not pull_module.pulling(rig.host.home, SID)
+
+
+def test_a_pull_whose_arrived_epoch_could_not_be_written_is_pulled_again_not_refused_as_unsent(rig, monkeypatch):
+    """4351ca25aeda: on a computer that never held the session, the imported rows look like unsent local writes; the
+    mark that the pull began stays until the epoch is recorded."""
+    _begin(rig)
+    rig.run(1)
+    there, note = Computer(rig.tmp / "there"), pull_module._note
+
+    def arrived_is_not_written(home, session_id, value, name=pull_module.PULLED_FILE, **named):
+        if name == pull_module.ARRIVED_FILE:
+            raise OSError("disk full")
+        note(home, session_id, value, name, **named)
+    try:
+        with monkeypatch.context() as full:
+            full.setattr(pull_module, "_note", arrived_is_not_written)
+            with pytest.raises(OSError):
+                arrive(there.home, SID, 2, lambda _sid: _pulled_copy(rig), profile_name="default")
+        assert arrive(there.home, SID, 2, lambda _sid: _pulled_copy(rig), profile_name="default", wait_s=0) is True
+        assert arrive(there.home, SID, 2, lambda _sid: pytest.fail("pulled twice"), profile_name="default") is False
+        # Died after the epoch was recorded, before the mark was cleared: the next start clears it and pulls nothing.
+        note(there.home, SID, True, pull_module.PULLING_FILE)
+        assert arrive(there.home, SID, 2, lambda _sid: pytest.fail("pulled twice"), profile_name="default") is True
+        assert not pull_module.pulling(there.home, SID)
+    finally:
+        there.backend.close()
+
+
 def test_the_pull_notes_keep_the_newest_thousand_and_the_arrived_epochs_keep_all(tmp_path):
     """Operator note on card t_8ce58cd5: a note is read until the first push of its epoch; an arrived epoch that was
     forgotten would pull over a session that is at home here."""

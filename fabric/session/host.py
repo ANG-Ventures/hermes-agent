@@ -4,7 +4,8 @@ Started by ``fabric.session.stub`` over the worker-loop transport (one ssh conne
 ``hermes_cli.kanban_loop_remote.Link``). The first line is the start: the commit, the profile's derived home and
 its environment, as a worker loop gets them. After it both sides write lines:
 
-* the gateway sends ``{"op": "turn", ...}`` and ``{"op": "end", "session_id"}`` (the session is leaving);
+* the gateway sends ``{"op": "turn", ...}``, ``{"op": "stop", "session_id", "turn"}`` (the user stopped the turn) and
+  ``{"op": "end", "session_id"}`` (the session is leaving);
 * this process asks, and the gateway answers each ask: ``hello``, ``hold`` (the grants of the sessions that may
   work, every ``HOLD_EVERY_S``), ``frame`` (one outbound action with its frame header), ``done`` (a turn's end) and
   ``released`` (the answer to ``end``).
@@ -21,13 +22,19 @@ first turn. The process does the same at each start.
 
 The lease (``fabric.lease.LeaseClient``, with the loop's ``grants`` file):
 
-* the serving loop confirms every session this process holds once a second, and ticks the client;
+* a thread of its own (``lease_loop``) confirms every session this process holds once a second, ticks the client
+  and stops a session whose holder is lost. Nothing on it waits for the connection: a network that hangs without
+  closing stops the holds, and the sessions still stop on the lease's clock;
 * a turn shows the holder its session's grant before it runs (the serving loop repeats that every ``HOLD_EVERY_S``): a
   frame of a session the holder has seen no grant of is refused, so a turn the holder does not take is not run;
 * ``may_work`` is asked before each model call (``pre_api_request``) and each tool call (``pre_tool_call``). A model
-  call that may not work interrupts the agent, which makes no request; a tool call is blocked;
+  call that may not work interrupts the agent, which makes no request; a tool call is blocked. A delegate child
+  spends its parent turn's lease; a call no running turn accounts for needs every lease held here;
+* the board's tools are refused: the pool host's gate does not judge them (its matcher leaves them to the Studio's
+  gate, which a worker loop forwards them to and a session process does not);
 * ``on_stop`` interrupts the agent: the turn ends;
-* a session the holder link reads as LOST is stopped, and released once its turn has ended.
+* a session the holder link reads as LOST is stopped, and released once its turn has ended;
+* a session that leaves gives its lease back only once the central copy holds its rows (``leave``).
 
 A turn begins with ``fabric.sync.arrive``, before the grant is adopted: a lease epoch this home has not run the
 session under pulls the conversation from the central copy before any agent is built for it. A conversation the
@@ -84,34 +91,59 @@ class SessionLink(Link):
         on_close()
 
 
+def _descendants(agent: Any) -> set[str]:
+    """The session ids of *agent*'s running delegate children, at any depth."""
+    found: set[str] = set()
+    for child in list(getattr(agent, "_active_children", None) or ()):
+        found |= {getattr(child, "session_id", "") or ""} | _descendants(child)
+    return found
+
+
 class Fence:
     """``may_work`` at the two places a turn spends: asked by the agent's hooks, answered by the lease."""
 
     def __init__(self, lease: LeaseClient):
         self.lease = lease
         self.agents: dict[str, Any] = {}     # session id -> the agent whose turn runs now
+        self.stopped: dict[str, str] = {}    # session id -> why the lease stopped its running turn
+
+    def owners(self, session_id: str) -> list[str]:
+        """The sessions whose lease a call under *session_id* spends: itself; the turn it is a delegate child of;
+        for a call no running turn accounts for (a child that outlived its turn), every session held here."""
+        if session_id in self.agents:
+            return [session_id]
+        for owner, agent in list(self.agents.items()):
+            if session_id in _descendants(agent):
+                return [owner]
+        return list(self.lease.sessions())
 
     def allows(self, session_id: str) -> bool:
-        """True for a session that is no fabric turn's (a delegate child, a title call): nothing to fence."""
-        if session_id not in self.agents:
-            return True
-        self.lease.confirm({session_id: time.time_ns() // 1_000_000})
-        return self.lease.may_work(session_id)
+        owners = self.owners(session_id)
+        self.lease.confirm({sid: time.time_ns() // 1_000_000 for sid in owners if sid in self.agents})
+        # Every owner is asked: ``may_work`` is also what stops a session whose time ran out.
+        return bool(owners) and all([self.lease.may_work(sid) for sid in owners])
 
     def before_model_call(self, session_id: str = "", **_: Any) -> None:
         if not self.allows(session_id):
-            self.stop(session_id, "the lease does not allow a model call")
+            for owner in self.owners(session_id):
+                if not self.lease.may_work(owner):
+                    self.stop(owner, "the lease does not allow a model call")
 
-    def before_tool_call(self, session_id: str = "", **_: Any) -> Optional[dict[str, str]]:
+    def before_tool_call(self, session_id: str = "", tool_name: str = "", **_: Any) -> Optional[dict[str, str]]:
+        if tool_name.startswith("kanban_"):
+            return {"action": "block", "message": "The board's tools do not run in a chat on a pool computer: the "
+                                                  "gate that judges them is on the gateway's computer."}
         if self.allows(session_id):
             return None
         return {"action": "block", "message": "This computer no longer holds the conversation's lease. Stop."}
 
     def stop(self, session_id: str, reason: str) -> None:
-        """``LeaseClient``'s ``on_stop``: no new model call, no new tool call, the running turn ends."""
+        """``LeaseClient``'s ``on_stop``: no new model call, no new tool call, the running turn ends (its delegate
+        children with it: the agent's interrupt reaches them)."""
         agent = self.agents.get(session_id)
         logger.warning("fabric session %s stops: %s", session_id, reason)
         if agent is not None:
+            self.stopped.setdefault(session_id, reason)
             agent.interrupt(f"fabric lease: {reason}", hard_cancel=True)
 
     def install(self) -> None:
@@ -148,6 +180,7 @@ class SessionHost:
         self.chats: dict[str, Optional[dict]] = {}      # session id -> {"scope_id", "chat_id"} or None
         self.turns: dict[str, threading.Thread] = {}
         self.leaving: set[str] = set()
+        self.stops: set[str] = set()                    # turn ids the user stopped
         self._agents: dict[str, Any] = {}
         self._lock, self._holding = threading.Lock(), threading.Lock()
 
@@ -167,15 +200,29 @@ class SessionHost:
     def holder_link(self) -> HolderLink:    # what ``framed`` reads on an adapter
         return self.holder
 
-    def tick(self, hold: bool) -> None:
+    def lease_tick(self) -> None:
+        """Once a second, on a thread that asks nothing of the connection: confirm, renew, and stop what ran out
+        or lost its holder. A hold that never returns (a network that hangs without closing) does not delay it."""
         held = self.lease.sessions()
         self.lease.confirm({sid: time.time_ns() // 1_000_000 for sid, state in held.items() if not state["ended"]})
         self.lease.tick()
         for sid, state in held.items():
+            if not (state["ended"] or state["stopped"] or sid in self.leaving) and self.holder.word(sid).value == "lost":
+                self.lease.stop(sid, "the chat's holder is lost")
+
+    def lease_loop(self) -> None:
+        while not self.link.closed:
+            try:
+                self.lease_tick()
+            except Exception:   # health: allow BLE001 -- the thread that stops sessions must outlive any one round
+                logger.exception("fabric session host: a lease round failed")
+            time.sleep(1.0)
+
+    def tick(self, hold: bool) -> None:
+        """The serving loop's round: what waits for the connection (holds, and the release of a stopped session)."""
+        for sid, state in self.lease.sessions().items():
             if state["ended"] or sid in self.leaving:
                 continue
-            if not state["stopped"] and self.holder.word(sid).value == "lost":
-                self.lease.stop(sid, "the chat's holder is lost")
             if state["stopped"] and state["stopped"] != "lease" and sid not in self.turns:
                 self.leave(sid, wait_s=0.0)
         if hold:
@@ -202,7 +249,9 @@ class SessionHost:
         return delta is None or delta.version <= position["version"]
 
     def leave(self, session_id: str, wait_s: float = COPIED_WAIT_S) -> dict:
-        """End the session here: its turn stops, its last rows reach the copy, then the lease is given back."""
+        """End the session here: its turn stops, its last rows reach the copy, then the lease is given back. Rows
+        that did not reach the copy in *wait_s* keep the lease here (``copied`` False): the computer the session moves
+        to would pull a conversation without them. The next ``leave`` looks again."""
         self.leaving.add(session_id)
         try:
             self.lease.stop(session_id, "the session leaves this computer")
@@ -220,11 +269,13 @@ class SessionHost:
                     break
                 time.sleep(1.0)
             released = False
-            with contextlib.suppress(OSError, ValueError):
-                released = self.lease.release(session_id)
+            if copied:
+                with contextlib.suppress(OSError, ValueError):
+                    released = self.lease.release(session_id)
             if released and grant is not None:
                 asyncio.run(self.holder.hold([], release=[grant]))
-            return {"session_id": session_id, "released": released, "copied": copied}
+            # No grant: nothing was written here under one, so nothing of this stay is missing from the copy.
+            return {"session_id": session_id, "released": released, "copied": copied or grant is None}
         finally:
             self.leaving.discard(session_id)
 
@@ -298,14 +349,18 @@ class SessionHost:
                     self._close_agent(session_id)   # built on what this home held before the pull
             agent = self._agent(session_id, message.get("platform") or "cli")
             agent.ephemeral_system_prompt = message.get("context_prompt") or None
+            self.fence.stopped.pop(session_id, None)
             self.fence.agents[session_id] = agent
             try:
-                ran = agent.run_conversation(user_message=message["message"],
-                                             conversation_history=self._history(session_id))
+                if message["turn"] in self.stops:    # stopped while the conversation was pulled
+                    ran = {"interrupted": True}
+                else:
+                    ran = agent.run_conversation(user_message=message["message"],
+                                                 conversation_history=self._history(session_id))
             finally:
                 self.fence.agents.pop(session_id, None)
             result = {name: ran.get(name) for name in ("api_calls", "completed", "interrupted", "failed", "error")}
-            result["pulled"] = pulled
+            result.update(pulled=pulled, stopped=self.fence.stopped.pop(session_id, None))
             reply = ran.get("final_response") or ""
             if reply and not ran.get("interrupted") and self.lease.may_work(session_id):
                 action = {"op": "send", "session_id": session_id, "message_uid": message["turn"], "part": 0,
@@ -319,6 +374,7 @@ class SessionHost:
             result = {"failed": True, "error": f"{type(error).__name__}: {error}"}
         finally:
             self.turns.pop(session_id, None)
+            self.stops.discard(message["turn"])
         with contextlib.suppress(LinkClosed):
             self.link.request("done", turn=message["turn"], result=result)
 
@@ -334,12 +390,18 @@ class SessionHost:
         elif message["op"] == "turn":
             threading.Thread(target=lambda: self.link.request("done", turn=message["turn"], result={  # health: allow HX012 -- as above
                 "failed": True, "error": "the session is busy on this computer"}), daemon=True).start()
+        elif message["op"] == "stop":
+            agent = self.fence.agents.get(session_id)
+            if session_id in self.turns:
+                self.stops.add(message.get("turn") or "")
+                if agent is not None:
+                    agent.interrupt("stopped by the user")
         elif message["op"] == "end":
             threading.Thread(target=lambda: self.link.request(  # health: allow HX012 -- as above
                 "released", **self.leave(session_id)), daemon=True).start()
 
     def serve(self) -> None:
-        at = 0.0
+        at = float("-inf")
         while not self.link.closed:
             now = time.monotonic()
             self.tick(hold=now - at >= HOLD_EVERY_S)
@@ -375,12 +437,18 @@ def main() -> None:
     from terminal_backends.local_env_policy import LOOP_SECRET_NAMES_ENV
     os.environ[LOOP_SECRET_NAMES_ENV] = " ".join([*start["secret_names"], "HERMES_USAGE_REGISTRY"])
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s", stream=sys.stderr)
-    prepare(home)
-    register_gate()
-    host.append(SessionHost(link, start, root))
-    host[0].fence.install()
     link.watch(end_process_group)
+    try:
+        prepare(home)
+        register_gate()
+        host.append(SessionHost(link, start, root))
+    except SystemExit as refusal:       # the gateway tells the user why, not only that it did not start
+        link.request("hello", error=str(refusal))
+        raise
+    host[0].fence.install()
     link.request("hello", home=str(home), host=host[0].name)
+    # health: allow HX012 -- this process serves one profile home for its whole life
+    threading.Thread(target=host[0].lease_loop, name="fabric-lease", daemon=True).start()
     host[0].serve()
 
 

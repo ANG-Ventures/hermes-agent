@@ -20,7 +20,9 @@ stamps no versions is copied by no loop, and is not checked.
 **A pull that dies** leaves one of three states. Before its rows are committed: the rows and the tree an earlier stay
 left. After them and before the tree's commit: the copy's rows with the old tree. After both and before the note: the
 copy's rows and its tree. In none is there a note of this pull, and the loop pushes a later epoch only on a note of the
-epoch the copy is at (``SyncLoop._locate``), so it holds the session back and nothing goes over the copy. The epoch was
+epoch the copy is at (``SyncLoop._locate``), so it holds the session back and nothing goes over the copy. While the session is in
+``PULLING_FILE`` the loop does not push it at all (``pulling``): the grant in force may still be the one this computer
+held last, under which the receiver would take the half-pulled rows. The epoch was
 not recorded as arrived, so no engine is bound to the session here until the next ``arrive`` has pulled again; that
 pull finds the session in ``PULLING_FILE``, knows the rows past the acknowledged version are the dead pull's own, and
 replaces rows and tree together.
@@ -103,6 +105,12 @@ def pulled(home: Path, session_id: str) -> Optional[Mapping[str, Any]]:
     return _read(home).get(session_id)
 
 
+def pulling(home: Path, session_id: str) -> bool:
+    """Whether a pull of *session_id* into *home* began and has not finished. The sync loop, holding ``home_lock``,
+    pushes nothing of such a session: its rows are half the copy's, and the grant in force may be an older one."""
+    return session_id in _read(home, PULLING_FILE)
+
+
 def _note(home: Path, session_id: str, value: Any, name: str = PULLED_FILE, keep: Optional[int] = None) -> None:
     """Set *session_id*'s value in the file *name*, newest last; None removes it. *keep*: how many it holds."""
     held = _read(home, name)
@@ -163,29 +171,36 @@ def arrive(home: Path, session_id: str, epoch: int, read_copy: Callable[[str], O
     only after the pull returned. Rows here that the loop has not sent are waited for *wait_s*, then ``UnpushedRows``
     is raised and nothing is replaced."""
     if _read(home, ARRIVED_FILE).get(session_id) == epoch:
-        return False
+        if not pulling(home, session_id):
+            return False
+        with home_lock(home):   # the pull recorded the epoch and died before its last step: the mark goes
+            _note(home, session_id, None, PULLING_FILE)
+        return True
     deadline = time.monotonic() + wait_s
     while True:
         # Read again after each wait: the rows the loop sent meanwhile may have gone into the copy itself.
         copy = read_copy(session_id)
         try:
             if copy is not None:
-                pull_session(home, copy, profile_name=profile_name)
+                pull_session(home, copy, profile_name=profile_name, epoch=epoch)
+            else:
+                _note(home, session_id, epoch, ARRIVED_FILE)
             break
         except UnpushedRows:
             if time.monotonic() >= deadline:
                 raise
             time.sleep(1.0)
-    _note(home, session_id, epoch, ARRIVED_FILE)
     return copy is not None
 
 
-def pull_session(home: Path, copy: Mapping[str, Any], *, profile_name: str) -> Mapping[str, Any]:
+def pull_session(home: Path, copy: Mapping[str, Any], *, profile_name: str,
+                 epoch: Optional[int] = None) -> Mapping[str, Any]:
     """Import *copy* (the receiver's answer to ``session``, ``CentralReads.pull``'s value) into *home*; the position
     it was read at. The rows and usage an earlier stay of the session left in *home* are replaced: the copy is the
     conversation. ``UnpushedRows`` when some of them were never sent. The session row itself stays, with what hangs
     on it here (child sessions, bindings). A copy with a summary tree gets *home*'s ``lcm.db`` made when there is
-    none."""
+    none. *epoch* (``arrive``'s) is recorded as arrived before the mark that the pull began is cleared: a pull whose
+    epoch could not be recorded is still known as this pull's own, and the next one replaces its rows."""
     session_id, position, tree = copy["session"]["id"], copy["position"], copy.get("lcm")
     admin = open_profile_repair(profile_scope(home=home), read_only=False)
     if isinstance(admin, AdminUnsupported):
@@ -216,5 +231,7 @@ def pull_session(home: Path, copy: Mapping[str, Any], *, profile_name: str) -> M
             admin.import_moved_session(payload, profile_name=profile_name, replace=True)
         # After the rows: until it is there the loop holds the session back.
         _note(home, session_id, position, keep=KEEP_PULLED)
+        if epoch is not None:
+            _note(home, session_id, epoch, ARRIVED_FILE)
         _note(home, session_id, None, PULLING_FILE)
     return position
