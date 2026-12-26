@@ -34,6 +34,40 @@ async def test_typed_wait_survives_boot_and_runtime_claim(text):
     assert dl.pending_retries()[0]["not_before"] == read("wait")["updated_at"] + 15
 
 
+@pytest.mark.parametrize("kind,text,delay,wait", [
+    (None, "ratelimited", 185, 185),
+    (None, "send_path_degraded", 185, 185),
+    (None, "relay transport not connected", 185, 185),
+    ("rate_limited", "Flood control exceeded. Retry in 185 seconds", None, 185),
+    ("rate_limited", "flood_control:185", 5, 185),
+    ("rate_limited", "opaque", None, 60),
+])
+def test_cooldown_at_runtime_and_boot(kind, text, delay, wait):
+    dl.record_obligation(obligation_id="wait", session_key="s", platform="slack" if not kind else "telegram",
+                         chat_id="123", thread_id=None, content="reply")
+    dl.mark_failed("wait", text, error_kind=kind, retry_after=delay)
+    row = read("wait")
+    due = row["updated_at"] + wait
+    _execute("UPDATE delivery_obligations SET owner_pid=NULL, owner_started_at=NULL")
+    assert dl.sweep_recoverable(now=due - 1)[0]["not_before"] == due
+    assert dl.pending_retries()[0]["not_before"] == due
+    assert not dl.sweep_failed_for_runtime(row["platform"], now=due - 1, relay_reconnected=True)
+    claim, = dl.sweep_failed_for_runtime(row["platform"], now=due)
+    assert claim["marker"] == dl.FLOOD_MARKER
+    assert dl.release_runtime_claim("wait", claim["last_error"])
+    assert dl.pending_retries()[0]["not_before"] == read("wait")["updated_at"] + wait
+
+
+@pytest.mark.parametrize("text", ["flood_control:185", "Flood control exceeded. Retry in 185 seconds",
+                                  "flood_control:junk", "ratelimited", "Bad Request: chat not found"])
+def test_metadata_never_shortens_text_backoff(text):
+    for attempts in range(dl.MAX_ATTEMPTS):
+        legacy = dl.retry_not_before(100, text, attempts)
+        for kind in (None, "rate_limited", "transient", "not_found"):
+            due = dl.retry_not_before(100, text, attempts, error_kind=kind, retry_after=5)
+            assert due is None or (legacy is not None and due >= legacy)
+
+
 @pytest.mark.asyncio
 async def test_replay_replaces_previous_failure():
     from tests.gateway.test_delivery_ledger import TestGatewayRedeliverySweep, _record
@@ -47,7 +81,10 @@ async def test_replay_replaces_previous_failure():
     runner = TestGatewayRedeliverySweep._runner(adapter)
     runner._schedule_flood_redelivery = Mock()
     await runner._redeliver_claimed_obligations(claimed)
-    assert dl.pending_retries()[0]["not_before"] == read("ob-1")["updated_at"] + 95
+    row = read("ob-1")
+    assert (row["error_kind"], row["retry_after"]) == ("rate_limited", 95)
+    # The second attempt's existing 120s backoff is longer than the new cooldown.
+    assert dl.pending_retries()[0]["not_before"] == row["updated_at"] + 120
 
 
 def test_discord_channel_missing_is_terminal():

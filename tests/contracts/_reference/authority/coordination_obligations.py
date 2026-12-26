@@ -132,7 +132,7 @@ class ObligationLedger:
         if row is None or row["state"] != "attempting" or not _stamped(row, owner):
             return False
         if row.get("error_kind") != "rate_limited":
-            row.update(error_kind=None, retry_after=None)
+            row.update(error_kind=None)
         row.update(state="failed", attempts=max(0, row["attempts"] - 1), updated_at=time.time(), last_error=error[:500] if error else None)
         return True
 
@@ -155,7 +155,7 @@ class ObligationLedger:
     @staticmethod
     def _recover_row(row: dict[str, Any], now: float, owner: OwnerStamp) -> ClaimedObligation:
         """One dead owner's row: adopted inside a flood wait, else claimed to ``attempting``. The claim's owner guard always holds here: the backend lock admits no writer between the read and this write."""
-        flood_row = row["state"] == "failed" and is_flood_error(row["last_error"], row.get("error_kind"))
+        flood_row = row["state"] == "failed" and is_flood_error(row["last_error"], row.get("error_kind"), row.get("retry_after"))
         profile = row["adapter_profile"] or "default"
         if flood_row and now < flood_not_before(row["updated_at"], row["last_error"], row.get("error_kind"), row.get("retry_after")):
             row.update(owner_pid=owner.pid, owner_started_at=owner.started_at, adapter_profile=profile)
@@ -189,7 +189,7 @@ class ObligationLedger:
             if now < item.not_before:
                 continue
             last_error = row["last_error"]
-            claimed.append(_claimed_row(row, row["adapter_profile"], needs_marker=True, runtime=True, flood=is_flood_error(last_error, row.get("error_kind")), last_error=last_error))
+            claimed.append(_claimed_row(row, row["adapter_profile"], needs_marker=True, runtime=True, flood=is_flood_error(last_error, row.get("error_kind"), row.get("retry_after")), last_error=last_error))
             row.update(state="attempting", attempts=row["attempts"] + 1, updated_at=now, last_error=None)
         return tuple(claimed)
 

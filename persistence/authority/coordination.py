@@ -157,10 +157,10 @@ def _raw_flood_wait(text: str) -> Optional[float]:
         return None
 
 
-def is_flood_error(error: Any, error_kind: Optional[str] = None) -> bool:
-    """A flood refusal: the adapters' ``flood_control:<seconds>`` result, or the platform's own flood wording."""
-    if error_kind:
-        return error_kind == "rate_limited"
+def is_flood_error(error: Any, error_kind: Optional[str] = None, retry_after: Optional[float] = None) -> bool:
+    """A cooldown may arrive as a kind, a Retry-After alone (Slack), or flood text."""
+    if error_kind == "rate_limited" or (retry_after is not None and retry_after >= 0):
+        return True
     text = str(error or "").strip().lower()
     return text.startswith(_FLOOD_ERROR_PREFIX) or _raw_flood_wait(text) is not None
 
@@ -187,8 +187,9 @@ def flood_not_before(updated_at: Any, last_error: Any, error_kind: Optional[str]
         stamp = float(updated_at or 0.0)
     except (TypeError, ValueError):
         stamp = 0.0
-    if error_kind:
-        return stamp + (retry_after if retry_after is not None and retry_after >= 0 else _FLOOD_RETRY_DEFAULT_SECONDS)
+    if retry_after is not None and retry_after >= 0:
+        # Never shorten a legacy flood penalty, including its unreadable-delay fallback.
+        return stamp + max(retry_after, _flood_wait_seconds(last_error) if is_flood_error(last_error) else 0)
     return stamp + _flood_wait_seconds(last_error)
 
 

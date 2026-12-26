@@ -212,8 +212,7 @@ class DeliveryObligationVerbs:
                    SET state='failed', attempts=CASE
                            WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
                        updated_at=?, last_error=?,
-                       error_kind=CASE WHEN error_kind='rate_limited' THEN error_kind END,
-                       retry_after=CASE WHEN error_kind='rate_limited' THEN retry_after END
+                       error_kind=CASE WHEN error_kind='rate_limited' THEN error_kind END
                    WHERE obligation_id=? AND state='attempting'
                      AND owner_pid IS ? AND owner_started_at IS ?""",
                 (time.time(), error[:500] if error else None, obligation_id, pid, started))
@@ -255,7 +254,7 @@ class DeliveryObligationVerbs:
                         or (deliverable_targets is not None
                             and (platform, adapter_profile) not in deliverable_targets)):
                     continue  # no adapter this boot: claiming would spend an attempt on a no-op
-                flood_row = state == "failed" and is_flood_error(last_error, error_kind)
+                flood_row = state == "failed" and is_flood_error(last_error, error_kind, retry_after)
                 if flood_row and now < flood_not_before(updated_at, last_error, error_kind, retry_after):
                     # Still inside the platform's wait: adopt the dead owner's row without spending an attempt.
                     cursor = conn.execute(
@@ -343,7 +342,7 @@ class DeliveryObligationVerbs:
                 if cursor.rowcount:
                     claimed.append(_claimed_row(oid, session_key, row_platform, chat_id, thread_id, content,
                                                 attempts, adapter_profile, needs_marker=True, runtime=True,
-                                                flood=is_flood_error(last_error, error_kind), last_error=last_error,
+                                                flood=is_flood_error(last_error, error_kind, retry_after), last_error=last_error,
                                                 routing_metadata=routing_metadata))
             return tuple(claimed)
         with translated():

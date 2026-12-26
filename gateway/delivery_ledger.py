@@ -161,22 +161,22 @@ def retry_not_before(updated_at: Any, last_error: Any, attempts: Any, *, platfor
     never spends the LAST budgeted attempt. An unclassified outage can outlast any timer, and a row
     the timer abandoned would be lost for good; leaving one attempt keeps it recoverable by the boot
     sweep after a restart, which is a real recovery signal."""
-    if error_kind == "rate_limited":
-        return typed_flood_deadline(updated_at, last_error, error_kind, retry_after)
     if error_kind == "forbidden" or (platform == "discord" and error_kind == "not_found"):
         return None
-    if not error_kind:
-        if is_flood_error(last_error):
-            return flood_not_before(updated_at, last_error)
-        text = str(last_error or "").strip().lower()
-        if is_reconnect_only(text):
-            return _failed_stamp(updated_at)
-        if classify_dead_error(text):
+    # Metadata can extend the old deadline, never bypass a terminal or budget guard.
+    text = str(last_error or "").strip().lower()
+    if is_flood_error(text):
+        due = flood_not_before(updated_at, text)
+    elif is_reconnect_only(text):
+        due = _failed_stamp(updated_at)
+    else:
+        spent = int(attempts or 0)
+        if classify_dead_error(text) or spent >= MAX_ATTEMPTS - 1:
             return None
-    spent = int(attempts or 0)
-    if spent >= MAX_ATTEMPTS - 1:
-        return None
-    return _failed_stamp(updated_at) + _RETRY_BACKOFF_SECONDS[spent]
+        due = _failed_stamp(updated_at) + _RETRY_BACKOFF_SECONDS[spent]
+    if error_kind == "rate_limited" or (retry_after is not None and retry_after >= 0):
+        due = max(due, typed_flood_deadline(updated_at, last_error, error_kind, retry_after))
+    return due
 
 
 def _scope():
@@ -432,7 +432,7 @@ def sweep_failed_for_runtime(platform: str, now: Optional[float] = None, *,
         # it is as the read saw it; a row with no deadline is left alone.
         due = []
         for row in store.coordination.list_runtime_retry_candidates(platform, profile=profile, owner=owner):
-            if relay_reconnected and not row.error_kind and row.last_error == "relay transport not connected":
+            if relay_reconnected and not row.error_kind and row.retry_after is None and row.last_error == "relay transport not connected":
                 # The handshake is the recovery signal for a send refused before writing a frame.
                 not_before = now
             else:
@@ -481,7 +481,7 @@ def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:
     for row in rows:
         # Reconnect-only rows (a claim released because the adapter was gone) are re-claimed by the
         # reconnect sweep; a timer would claim and release them every tick until the adapter is back.
-        if not row.error_kind and is_reconnect_only(row.last_error):
+        if not row.error_kind and row.retry_after is None and is_reconnect_only(row.last_error):
             continue
         due = retry_not_before(row.updated_at, row.last_error, row.attempts, platform=row.platform,
                                error_kind=row.error_kind, retry_after=row.retry_after)
