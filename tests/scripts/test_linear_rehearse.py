@@ -222,7 +222,17 @@ def test_what_a_rebuild_has_to_name_of_a_board_with_refused_texts():
     (3, [*QUIET, "conflict t_03: readback_mismatch"], REFUSED | BEHIND, ["conflict t_03: readback_mismatch"]),
     (3, QUIET[:2] + QUIET[3:], REFUSED | BEHIND, ["t_03: its refused text is not printed"]),
     (3, QUIET, BEHIND | {("card", "t_01"): ("t_01", TITLE)}, ["the refused texts are not the ones from before",
-                                                              "pending t_03: egress:secret_pattern:comment"]),
+                                                              "pending t_03: comment 7: egress:secret_pattern:comment"]),
+    # Right card and code, wrong record; right record, wrong card; a waiting record with a code its card does not have.
+    (3, [*QUIET[:2], "pending t_03: comment 8: egress:secret_pattern:comment", QUIET[3]], REFUSED | BEHIND,
+     ["pending t_03: comment 8: egress:secret_pattern:comment"]),
+    (3, [*QUIET, "pending t_01: comment 7: egress:secret_pattern:comment"], REFUSED | BEHIND,
+     ["pending t_01: comment 7: egress:secret_pattern:comment"]),
+    (3, [*QUIET, "pending t_01: comment 5: egress:secret_pattern:comment"], REFUSED | BEHIND,
+     ["pending t_01: comment 5: egress:secret_pattern:comment"]),
+    (3, [*QUIET, "pending t_02: link t_00>t_01: egress:field_unapproved:title"], REFUSED | BEHIND,
+     ["pending t_02: link t_00>t_01: egress:field_unapproved:title"]),
+    (3, [*QUIET, "pending t_01: link t_00>t_01: egress:field_unapproved:title"], REFUSED | BEHIND, []),   # its other end
     (3, QUIET[:3], REFUSED | BEHIND, ["no confirmed checkpoint"]),
     (0, QUIET, REFUSED | BEHIND, ["exit 0"]),
 ])
@@ -234,6 +244,14 @@ def test_a_quiet_sync_of_a_board_with_no_refused_text_leaves_nothing():
     faults = _script().quiet_sync_faults
     assert faults(0, QUIET[3], {("comment", "8"): ("t_03", [])}, {}) == []
     assert faults(3, QUIET[3], {}, {}) == ["exit 3"]
+
+
+def test_a_record_that_is_sent_and_differs_in_linear_is_named():
+    """What the quiet sync confirmed on the board has to be in the provider's own store too."""
+    local = {("comment", "7"): ("t_03", "a"), ("comment", "8"): ("t_03", "b"), ("card", "t_01"): "c", ("card", "t_02"): "d"}
+    remote = {("comment", "8"): ("t_03", "old"), ("card", "t_02"): "d", ("link", "t_01>t_02"): "blocks"}
+    assert _script().differing(local, remote, {("card", "t_01"): ("t_01", TITLE)}) == [
+        "comment 7", "comment 8", "link t_01>t_02"]
 
 
 def test_writers_on_a_board_without_checkpoint_as_of_are_a_failure(home):

@@ -396,6 +396,12 @@ def provider_records(fake, settings: dict) -> dict:
     return records
 
 
+def differing(local: dict, remote: dict, pending: dict) -> list:
+    """The records that are not ``pending`` and not the same on the board and in the fake."""
+    return sorted(f"{kind} {key}" for kind, key in local.keys() | remote.keys()
+                  if (kind, key) not in pending and local.get((kind, key)) != remote.get((kind, key)))
+
+
 def code_of(reason: str) -> str:
     """The fixed code in a pending reason, without the id before it."""
     match = _CODE.search(reason.partition(": ")[2] or reason)
@@ -544,19 +550,21 @@ def check_shows(board: str, blank: Path, local: dict, pending: dict, refused: li
 
 def quiet_sync_faults(rc: int, out: str, before: dict, after: dict) -> list:
     """What is wrong with a sync nobody wrote during: it leaves (``after``) exactly the refused texts of ``before``, and
-    what waits behind the refused cards; it prints those as pending and no other card, and its checkpoint confirms."""
+    what waits behind the refused cards; each line it prints names one of those, by record, card and code (a card prints
+    its first one only), and its checkpoint confirms."""
     refused = {ref: found for ref, found in before.items() if found[1]}
-    stubs, touched, codes = refused_cards(refused), set(), {pair for _, found in refused.values() for pair in found}
+    stubs, allowed = refused_cards(refused), set()
     faults = [f"{kind} {key}: not sent" for (kind, key), (card, found) in after.items() if not found and card not in stubs]
     if {ref: found for ref, found in after.items() if found[1]} != refused:
         faults.append("the refused texts are not the ones from before")
-    for (kind, key), (card, _) in after.items():
-        touched |= {card, *(key.split(">") if kind == "link" else ())}   # a refused link is printed for both its cards
-    said_of = re.findall(r"^(pending|conflict) (\S+): (.*)$", out, re.MULTILINE)
-    faults += [f"{status} {card}: {code_of(reason)}" for status, card, reason in said_of
-               if status != "pending" or card not in touched or refusal_of(reason) not in codes]
+    for (kind, key), (card, found) in after.items():
+        for code in found or after.get(("card", card), (card, []))[1]:   # what waits is refused with its card's code
+            allowed |= {(on, f"{kind} {key}: ", code) for on in (key.split(">") if kind == "link" else [card])}
+    said_of = re.findall(r"^(pending|conflict) (\S+): ((?:(?:card|comment|link) \S+: )?)(.*)$", out, re.MULTILINE)
+    faults += [f"{status} {card}: {record}{code_of(record + reason)}" for status, card, record, reason in said_of
+               if status != "pending" or (card, record, refusal_of(record + reason)) not in allowed]
     faults += [f"{card}: its refused text is not printed" for card in
-               sorted({card for card, _ in refused.values()} - {card for _, card, _ in said_of})]
+               sorted({card for card, _ in refused.values()} - {card for _, card, _, _ in said_of})]
     if rc != (3 if refused else 0):
         faults.append(f"exit {rc}")
     return faults + ["no confirmed checkpoint"] * ("checkpoint: confirmed" not in out)
@@ -619,8 +627,7 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
     report["claims_refused"] = {code: n for code, n in sorted(refusals.items()) if code}
     witness = cp.read(cp._path(cp.operational_path(kb.kanban_db_path(board))))
     remote = provider_records(fake, settings)
-    differ = sorted(f"{kind} {key}" for kind, key in local.keys() | remote.keys()
-                    if (kind, key) not in pending and local.get((kind, key)) != remote.get((kind, key)))
+    differ = differing(local, remote, pending)
     codes = Counter(code for _, found in pending.values() for _, code in found)
     stubs = refused_cards(pending)
     with kbc.connect_closing(board=board) as conn:
@@ -661,7 +668,9 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
         ever |= {key.partition(">")[2] for key in witness.get(cp.AS_OF, {"unread": {"links": []}})["unread"]["links"]}
         rc, out, _ = verb("--board", board, "linear-sync")
         with kbc.connect_closing(board=board) as conn:
-            quiet = quiet_sync_faults(rc, out, pending, unsent(conn, settings, probe))
+            left = unsent(conn, settings, probe)
+            quiet = quiet_sync_faults(rc, out, pending, left) + [
+                f"{ref}: Linear differs" for ref in differing(local_records(conn), provider_records(fake, settings), left)]
         report["writers"] = {"writes": writers.writes + writers.before_checkpoint,
                              "before_checkpoint": writers.before_checkpoint, "failed": writers.failed, "named": sorted(named),
                              "not_named": sorted(by_then - named), "named_wrongly": sorted(named - ever),
