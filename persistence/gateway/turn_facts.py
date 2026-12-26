@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 
 @dataclass(frozen=True)
@@ -24,6 +24,7 @@ class TurnFacts:
     ended_at: float | None = None
 
 
+@runtime_checkable
 class TurnFactsRepository(Protocol):
     def move(self, *, admission_id: str, before: str | None) -> bool:
         """Move within one queue, to its end if before is None. Refuse nonqueued ids."""
