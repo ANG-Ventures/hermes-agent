@@ -13,6 +13,7 @@ import pytest
 from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_quota as lq, kanban_linear_transport as lt
 from hermes_cli import kanban_mirror_egress as eg
 from tests.hermes_cli import linear_fake as lf
+from tests.hermes_cli.test_kanban_linear_comment_attribution import ATTR
 from tests.hermes_cli.test_kanban_linear_transport import _cli_board
 from tests.hermes_cli.test_kanban_linear_w5 import cli
 
@@ -174,6 +175,27 @@ def test_the_limit_of_one_operation_pauses_nothing_else(linear, clock, named_by)
     assert linear.quota.wait_until() == 0.0
 
 
+@pytest.mark.parametrize("verb", ["claim", "claim of a new card", "comment"])
+def test_a_claim_or_a_verb_does_not_sleep_on_the_limit_of_the_viewer_lookup(linear, clock, verb):
+    """The first request of a process whose token has no kept viewer reply is made while the transport is built."""
+    card = linear.create() if verb == "claim of a new card" else linear.cards[0]
+    if verb == "comment":   # sent inline, not deferred
+        cfg = kb.kanban_home() / "config.yaml"
+        cfg.write_text(cfg.read_text(encoding="utf-8").replace("        send: deferred\n", ""), encoding="utf-8")
+    linear.source().invalidate("token-1")
+    real = linear.fake.post
+
+    def post(url, body, headers, timeout):
+        status, more, raw = real(url, body, headers, timeout)
+        if json.loads(body)["operationName"] != "Viewer":
+            return status, more, raw
+        return 429, {**more, "retry-after": "120", "x-ratelimit-endpoint-name": "Viewer"}, b'{"errors": [{"message": "slow"}]}'
+    linear.fake.post = post
+    step = linear.run(*(("comment", card, eg.synthetic_text(50, 3)) if verb == "comment" else ("claim", card)))
+    assert step["ops"] == ["Viewer"] and clock.slept == [], step
+    assert step["exit"] == (0 if verb == "comment" else 1), step
+
+
 # --- backing off before a refusal -----------------------------------------------------------------------------------
 
 def test_a_first_enrolment_leaves_its_reserve_and_later_syncs_finish_it(
@@ -225,6 +247,22 @@ def test_only_a_pause_of_ten_minutes_fails_the_sync(linear, clock):
     clock.sleep(600)
     linear.quota.refused({"retry-after": "3000"})
     assert linear.run("linear-sync")["exit"] == 3
+
+
+@pytest.mark.parametrize("viewer", ["kept", "cold"])
+@pytest.mark.parametrize("flag", ["--checkpoint-bootstrap", "--attribution-upgrade"])
+def test_a_maintenance_run_that_a_short_pause_stopped_is_a_failure(linear, flag, viewer):
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text(encoding="utf-8") + "        recovery_checkpoint: true\n" + ATTR, encoding="utf-8")
+    with contextlib.closing(kb.connect()) as conn:
+        kb.add_comment(conn, linear.cards[0], "lane-a", eg.synthetic_text(60, 3))
+    linear.run("linear-sync")
+    if viewer == "cold":
+        linear.source().invalidate("token-1")
+    linear.quota.refused({"retry-after": "120"})
+    step = linear.run("linear-sync", flag)
+    assert step["exit"] == 3 and step["ops"] == [], step
+    assert linear.run("linear-sync")["exit"] == 0   # the ordinary tick goes on later
 
 
 # --- replies another process has ------------------------------------------------------------------------------------

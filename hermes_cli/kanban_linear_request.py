@@ -33,7 +33,7 @@ class Requests:
     """Mixed into ``LinearTransport``."""
 
     reserve = 0.0   # the share of the quota this caller leaves (kanban_linear_quota)
-    waits = True   # sleep and ask again when one operation's own limit refuses it; a claim or an inline verb does not
+    waits: bool   # sleep and ask again when one operation's own limit refuses it; a claim or an inline verb does not
     quota_paced: Optional[QuotaPaced] = None   # why the last request was not sent
 
     def _init_requests(self: Any, token_source: Any, team_id: str) -> None:

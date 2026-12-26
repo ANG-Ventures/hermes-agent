@@ -304,6 +304,8 @@ class Unbound:
     """A board's Linear settings and credentials, tied to no connection yet. ``bind(conn)`` makes the transport on
     the connection the flush runs on (one viewer query)."""
 
+    waits = True   # ``LinearTransport.waits`` from its first request on, the viewer query
+
     def __init__(self, enrollment: dict, token_source: Callable[[], str], post: Callable) -> None:
         self.enrollment, self.token_source, self.post = dict(enrollment), token_source, post
 
@@ -323,7 +325,7 @@ class Unbound:
             real_text=bool(e.get("real_text")), intake="intake_creators" in e,
             large=large, attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
             verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact, split_index=split,
-            as_of=bool(e.get(settings.AS_OF_KEY)))
+            as_of=bool(e.get(settings.AS_OF_KEY)), waits=self.waits)
 
     def _large(self) -> bool:
         e = self.enrollment
@@ -502,11 +504,11 @@ class LinearTransport(Requests, SplitWire, WriteBatch):
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
                  real_text: bool = False, intake: bool = False, large: bool = False,
                  attribution: bool = False, verify_creator: bool = False, compact_index: bool = False,
-                 split_index: bool = False, as_of: bool = False) -> None:
+                 split_index: bool = False, as_of: bool = False, waits: bool = True) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
-        self.post, self.sleep = post, sleep
+        self.post, self.sleep, self.waits = post, sleep, waits
         if large and not real_text:
             raise TransportRefused("large_enrollment_requires_real_text")
         if (compact_index or split_index) and not large:

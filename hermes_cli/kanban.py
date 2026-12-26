@@ -5993,7 +5993,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     except klt.TransportRefused as exc:
         return _fail(f"kanban: refused: {exc.code}", 2)
     except QuotaPaced as exc:
-        return say.quota_exit(exc, enr["namespace"], dry_run), None
+        return say.quota_exit(exc, enr["namespace"], args), None
     except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
         print(f"viewer: failed: {type(exc).__name__}: {exc}")
         return 3, None

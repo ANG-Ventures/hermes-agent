@@ -1712,6 +1712,7 @@ def linear_gate(conn: sqlite3.Connection, *, build: Any = None) -> Optional[Gate
         if build is None:
             from hermes_cli.kanban_linear_transport import build
         transport = build(settings)
+        transport.waits = False   # a claim or an inline verb: no request sleeps, the viewer query of ``bind`` included
     except Exception as exc:
         transport = _Unavailable(f"transport_unavailable: {type(exc).__name__}")
     return Gate(transport, enr.enrollment_id, settings.get("send") == "deferred")
@@ -1751,7 +1752,6 @@ def _flush_bounded(path: str, gate: Gate, cards: Any, limit: Optional[int] = Non
             # the real transport works on the board's OUT tables: bound to THIS connection, only when there is work
             bind = getattr(gate.transport, "bind", None)
             transport: Any = bind(conn) if bind else gate.transport
-            transport.waits = False
             outs = flush_cards(conn, todo, transport, enrollment_id=gate.enrollment_id, recertify=True)   # B1: in batches
             for card in todo:
                 out = outs[card]
@@ -1803,9 +1803,7 @@ def _observe_claim(conn, task_id, gate):
     if not snapshot or snapshot[0] != gate.enrollment_id:
         raise LinearOutRefused(REFUSE_PENDING, f"cannot claim {task_id}: {REFUSE_PENDING}")
     try:
-        tr = gate.transport.bind(conn)
-        tr.waits = False
-        obs = tr.observe_native(linear_id(snapshot[2]))
+        obs = gate.transport.bind(conn).observe_native(linear_id(snapshot[2]))
     except Exception as exc:
         if getattr(exc, "code", "") == PACED:
             raise LinearOutRefused(PACED, f"cannot claim {task_id}: {exc}", getattr(exc, "detail", "")) from exc

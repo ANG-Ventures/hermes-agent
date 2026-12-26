@@ -100,11 +100,13 @@ def intake_report(conn, rep, skipped) -> tuple[str, int]:
     return "".join(f"{line}\n" for line in lines), len(rep.intake_promotion_held) + len(rep.intake_held)
 
 
-def quota_exit(paced, board: str, dry_run: bool) -> int:
-    """The exit code of a linear-sync that could not even ask whose token it has, its reason printed."""
+def quota_exit(paced, board: str, args) -> int:
+    """The exit code of a linear-sync that could not even ask whose token it has, its reason printed. A short pause is no
+    failure of an ordinary tick, the next one goes on; what an operator asked for by name (``args``) did not run."""
     lines, failed = quota_report(paced.quota, board, paced)
     sys.stdout.write(lines)
-    return 3 if failed or dry_run else 0
+    asked = any(getattr(args, name, False) for name in ("dry_run", "checkpoint_bootstrap", "attribution_upgrade"))
+    return 3 if failed or asked else 0
 
 
 def quota_report(quota: lq.Quota, board: str, paced, moved: bool = False) -> tuple[str, bool]:
