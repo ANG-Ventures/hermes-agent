@@ -54,13 +54,13 @@ def _run(conn, host, *, closed=False, refused=False, spawned=True, status=None):
         "claim_lock, error) VALUES (?, 'alpha', ?, ?, ?, ?, ?, ?, 'other:1', ?)",
         (tid, "blocked" if closed else "running", now - 20, now - 5 if closed else None,
          "blocked" if closed else None, host, "refused" if refused else None,
-         "op: command not found" if closed else None)).lastrowid
+         "docker: command not found" if closed else None)).lastrowid
     status = status or ("blocked" if closed else "running")
     conn.execute("UPDATE tasks SET status = ?, current_run_id = ?, claim_lock = 'mac:1', block_kind = ? WHERE id = ?",
                  (status, rid, "capability" if closed else None, tid))
     events = [("spawned", {"pid": 1})] if spawned and not refused else []
     if closed:
-        events.append(("blocked", {"kind": "capability", "reason": "op: command not found"}))
+        events.append(("blocked", {"kind": "capability", "reason": "docker: command not found"}))
     for kind, payload in events:
         conn.execute("INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, ?, ?, ?, ?)",
                      (tid, rid, kind, json.dumps(payload), now - 10))
@@ -93,7 +93,7 @@ def test_running_pool_run_is_counted_without_its_event(conn):
 
 def test_ended_pool_run_is_read_without_its_event(conn):
     tid, rid = _run(conn, "zeta-box", closed=True)
-    assert kce.failed_host(conn, tid) == ("zeta-box", rid, "op: command not found")
+    assert kce.failed_host(conn, tid) == ("zeta-box", rid, "docker: command not found")
     assert [r["placed"] for r in kpb._latest_blocks(conn)] == ["zeta-box"]
     assert _r10(conn) == [(rid, "zeta-box")]
 
