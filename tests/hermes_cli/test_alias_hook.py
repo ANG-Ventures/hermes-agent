@@ -410,6 +410,53 @@ def test_worker_full_face_requires_pin(home, worker, face):
         model_policy.validate_worker_alias_pin("worker", "seat-seven", None)
 
 
+def test_alx_pin_policy_matches_without_plugin(home, monkeypatch):
+    import json
+    from agent import lane_facts
+
+    fixture = Path(__file__).parents[1] / "agent/fixtures/lane_answers.json"
+    table = home / "plugins/model-providers/lane-names.json"
+    table.parent.mkdir(parents=True)
+    table.write_text(json.dumps(json.loads(fixture.read_text())["table"]))
+    monkeypatch.setattr(model_policy, "_usage_registry_subs", lambda: [
+        {"key": "sub-vps-7", "enabled": True, "burn_in_until": "2999-01-01T00:00:00Z"}])
+    assert lane_facts.lane_of("claude-alx-0").family == "a"
+    for fallback in (False, True):
+        if fallback:
+            monkeypatch.setattr(lane_facts, "lane_of", lambda name: None)
+        assert model_policy._sub_pin("claude-alx-0") == ("a", "local", "claude-alr")
+        assert model_policy.personal_seat_pin_reason_error("opus", "claude-alx-0", "test")
+        assert "burn-in" in model_policy.sub_pin_admission_error("claude-alx-7")
+
+
+def test_dispatch_blocks_alias_pin_once_and_continues(home, worker, all_assignees_spawnable, monkeypatch):
+    from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch
+
+    kb.init_db()
+    with kb.connect() as conn:
+        bad = kb.create_task(conn, title="remapped default", assignee="worker", priority=10)
+        good = kb.create_task(conn, title="other route", assignee="worker", model_override="claude-sonnet-5-5",
+                              provider_override="anthropic")
+        _install_answers(worker, {"claude-opus-5-5": ("claude-alx-7", "sonnet")})
+        attempts = []
+
+        def spawn(task, workspace, **kwargs):
+            attempts.append(task.id)
+            if task.id == bad:
+                with monkeypatch.context() as guard:
+                    guard.setattr("subprocess.Popen", lambda *a, **kw: pytest.fail("unexpected worker"))
+                    return dispatch._default_spawn(task, workspace)
+
+        result = dispatch.dispatch_once(conn, spawn_fn=spawn, failure_limit=5)
+        assert attempts == [bad, good]
+        assert result.auto_blocked == [bad]
+        assert kb.get_task(conn, good).status == "running"
+        assert kb.get_task(conn, bad).status == "blocked"
+        assert "--pin-sub" in kb.get_task(conn, bad).last_failure_error
+        dispatch.dispatch_once(conn, spawn_fn=spawn)
+        assert attempts.count(bad) == 1
+
+
 def test_native_worker_ignores_unused_default_pin(home, worker):
     _config(worker, "model: {default: seat-seven}\nforeign_lane: {worker_command: [native]}\n")
     _install_answers(worker, {"seat-seven": ("claude-bpx-7", "sonnet")})

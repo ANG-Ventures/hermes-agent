@@ -4758,6 +4758,8 @@ def _spawn_now_locked(conn: sqlite3.Connection, task_id: str, *, board: str, spa
         host_fault = _host_fault(exc)
         _record_task_failure(
             conn, claimed.id, str(exc), outcome="spawn_failed", release_claim=True, end_run=True,
+            force_trip=isinstance(exc, _AliasPinRefused),
+            block_kind="needs_input" if isinstance(exc, _AliasPinRefused) else None,
             infrastructure=host_fault is not None, run_metadata_extra=host_fault or None,
             restore_origin=_origin_restore(host_fault, claimed),
             expected_run_id=claimed.current_run_id,
@@ -9044,6 +9046,8 @@ def _dispatch_once_locked(
             auto = _record_task_failure(
                 conn, claimed.id, str(exc),
                 outcome="spawn_failed", release_claim=True, end_run=True,
+                force_trip=isinstance(exc, _AliasPinRefused),
+                block_kind="needs_input" if isinstance(exc, _AliasPinRefused) else None,
                 failure_limit=failure_limit, infrastructure=infrastructure,
                 run_metadata_extra=host_fault or None,
                 restore_origin=_origin_restore(host_fault, claimed),
@@ -9460,6 +9464,8 @@ def _dispatch_once_locked(
             auto = _record_task_failure(
                 conn, claimed.id, str(exc),
                 outcome="spawn_failed", release_claim=True, end_run=True,
+                force_trip=isinstance(exc, _AliasPinRefused),
+                block_kind="needs_input" if isinstance(exc, _AliasPinRefused) else None,
                 failure_limit=failure_limit, infrastructure=infrastructure,
                 run_metadata_extra=host_fault or None,
                 restore_origin=_origin_restore(host_fault, claimed),
@@ -10085,6 +10091,10 @@ def task_and_events(task_id: str) -> tuple:
         return _kb.get_task(conn, task_id), _kb.list_events(conn, task_id)
 
 
+class _AliasPinRefused(ValueError):
+    """The worker route needs operator authorization, not another spawn attempt."""
+
+
 def _default_spawn(
     task: Task,
     workspace: str,
@@ -10115,7 +10125,10 @@ def _default_spawn(
     from hermes_cli.profiles import normalize_profile_name
 
     from hermes_cli.model_policy import validate_worker_alias_pin
-    validate_worker_alias_pin(task.assignee, task.model_override, task.provider_override)
+    try:
+        validate_worker_alias_pin(task.assignee, task.model_override, task.provider_override)
+    except ValueError as exc:
+        raise _AliasPinRefused(str(exc)) from exc
     profile_arg = normalize_profile_name(task.assignee)
 
     prompt = f"work kanban task {task.id}"
