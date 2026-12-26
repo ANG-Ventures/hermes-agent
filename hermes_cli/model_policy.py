@@ -335,6 +335,46 @@ def _alias_hit(cfg: Mapping[str, Any], model: str, profile_home: str) -> Any:
             model, dict(cfg), custom_provider_ids(cfg.get("providers"), cfg.get("custom_providers")))
 
 
+def validate_worker_alias_pin(assignee, model, provider):
+    """An assignee-only alias cannot authorize a pin. Require a concrete,
+    audited provider on the board; an explicit provider wins at startup.
+    """
+    if provider or not _runs_as_worker(assignee):
+        return
+    from hermes_cli.profiles import resolve_profile_env
+    from hermes_cli.kanban_db_dispatch import _worker_profile_scope
+    from hermes_cli.kanban_native_worker import worker_command
+
+    try:
+        home = resolve_profile_env(assignee)
+    except (FileNotFoundError, ValueError):
+        return
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    try:
+        if worker_command(home) is None:
+            with _worker_profile_scope(home):
+                validate_profile_alias_pin(home, model)
+    except ConfigBackendUnavailable:
+        # A write can proceed: preflight rechecks before launch and defers outages.
+        return
+
+
+def validate_profile_alias_pin(home, model):
+    """Check a chat worker's alias inside its bound profile scope."""
+    from pathlib import Path
+
+    try:
+        cfg = _profile_effective_config(Path(home) / "config.yaml")
+    except Exception:
+        # The flagship gate reports unreadable profiles as unresolved routes.
+        return
+    section = cfg.get("model") or {}
+    raw = model or (section if isinstance(section, str) else section.get("default") or section.get("model"))
+    hit = _alias_hit(cfg, raw, home) if isinstance(raw, str) and raw else None
+    if hit is not None:
+        validate_route_provider(hit.model, hit.provider)
+
+
 def _alias_model(hit: Any, model: str) -> str:
     if hit is not None and str(hit.model or "").strip():
         return str(hit.model).strip()

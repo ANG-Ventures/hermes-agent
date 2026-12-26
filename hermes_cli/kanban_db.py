@@ -6566,17 +6566,16 @@ def create_task(
         raise ValueError("provider_override requires a model_override")
     from hermes_cli.model_policy import pin_sub_arg_error, validate_route_provider
 
+    resolved = _resolve_stored_model_pair(model_override, provider_override)
     pin_sub_error = pin_sub_arg_error(
-        model_override, provider_override, pin_sub_reason,
+        *resolved, pin_sub_reason,
         pin_sub_fallback=bool(pin_sub_fallback),
     )
     if pin_sub_error:
         raise ValueError(pin_sub_error)
     pin_sub_reason = (pin_sub_reason or "").strip() or None
     validate_route_provider(model_override, provider_override, pin_sub_reason=pin_sub_reason)
-    model_override, provider_override = _resolve_stored_model_pair(
-        model_override, provider_override
-    )
+    model_override, provider_override = resolved
     validate_route_provider(model_override, provider_override, pin_sub_reason=pin_sub_reason)
     from hermes_cli.model_policy import personal_seat_pin_reason_error
 
@@ -6988,6 +6987,9 @@ def create_task(
                 # (post-remap) assignee and the final body (Prism a7ab844551c2).
                 from hermes_cli.kanban_publish_line import add_no_publish_line
                 body = add_no_publish_line(body, assignee)
+                if not no_worker:
+                    from hermes_cli.model_policy import validate_worker_alias_pin
+                    validate_worker_alias_pin(assignee, model_override, provider_override)
                 if not flagship_override_reason and not no_worker:
                     # The assignee is a route choice too (t_9e7ba884): an
                     # unpinned card on a flagship-default profile needs the same
@@ -7747,7 +7749,7 @@ def _assignee_flagship_reason(
     is judged whoever the stored assignee is (Prism 8b7984d6e364, f550c8b6cc77).
     assign_task judges it again in the send-back's own txn (95da6539e615)."""
     row = conn.execute(
-        "SELECT assignee, model_override FROM tasks WHERE id = ?", (task_id,)
+        "SELECT assignee, model_override, provider_override FROM tasks WHERE id = ?", (task_id,)
     ).fetchone()
     if row is None:
         return None
@@ -7756,6 +7758,8 @@ def _assignee_flagship_reason(
         and not (reason or "").strip()
     ):
         return None
+    from hermes_cli.model_policy import validate_worker_alias_pin
+    validate_worker_alias_pin(profile, row["model_override"], row["provider_override"])
     return _route_flagship_reason(
         conn, task_id, profile, reason, actor,
         model_override=row["model_override"], verb="reassign",
@@ -8090,6 +8094,7 @@ def set_model_override(
             return False
         if status == "archived":
             raise RuntimeError(f"cannot set model override on archived task {task_id}")
+        _check_card_alias_pin(conn, task_id, model, provider)
         if not validated_override:
             # A clear lands on the profile route; a pin runs through the
             # assignee's aliases (Prism a1f3096286e2): gate both in this txn.
@@ -8135,6 +8140,13 @@ def _set_task_override(
     return True
 
 
+def _check_card_alias_pin(conn, task_id, model, provider):
+    from hermes_cli.model_policy import validate_worker_alias_pin
+    row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row:
+        validate_worker_alias_pin(row["assignee"], model, provider)
+
+
 def _validate_model_override_args(
     model: Optional[str],
     provider: Optional[str],
@@ -8164,14 +8176,15 @@ def _validate_model_override_args(
         provider = None
     from hermes_cli.model_policy import pin_sub_arg_error, validate_route_provider
 
+    resolved = _resolve_stored_model_pair(model, provider)
     pin_sub_error = pin_sub_arg_error(
-        model, provider, pin_sub_reason, pin_sub_fallback=bool(pin_sub_fallback),
+        *resolved, pin_sub_reason, pin_sub_fallback=bool(pin_sub_fallback),
     )
     if pin_sub_error:
         raise ValueError(pin_sub_error)
     pin_sub_reason = (pin_sub_reason or "").strip() or None
     validate_route_provider(model, provider, pin_sub_reason=pin_sub_reason)
-    model, provider = _resolve_stored_model_pair(model, provider)
+    model, provider = resolved
     validate_route_provider(model, provider, pin_sub_reason=pin_sub_reason)
     from hermes_cli.model_policy import personal_seat_pin_reason_error
 
@@ -8599,6 +8612,7 @@ def apply_batch_route_writes(
             ).fetchone()["status"] == "archived":
                 raise RuntimeError(f"cannot set route on archived task {write.task_id}")
             if write.touch_model:
+                _check_card_alias_pin(conn, write.task_id, model, provider)
                 # add_comment's refusals for every comment the write pass will
                 # insert, judged before the first write (Prism d0b2bf482d38).
                 for author, body in _model_override_comments(

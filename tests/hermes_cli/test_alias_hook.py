@@ -355,3 +355,127 @@ def test_updated_plugin_replaces_its_hook(home):
     shutil.rmtree(plugin)
     _install_answers(home, {"seat-b7": ("xai-oauth", "grok-5-long-name")})
     assert providers.resolve_model_alias("seat-b7") == ("xai-oauth", "grok-5-long-name")
+
+
+def test_contributor_alias_requires_consent(home, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from hermes_cli import config, main
+    _install_answers(home, {"ordinary": ("openrouter", "meta/llama-contributor")})
+    monkeypatch.setattr(config, "load_config", lambda: {})
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    with pytest.raises(SystemExit):
+        main._confirm_startup_expensive_model_override(SimpleNamespace(model="ordinary"))
+    assert "allow_data_training_tiers_noninteractive" in capsys.readouterr().err
+
+
+def test_storage_uses_profile_custom_ids(home):
+    _config(home, "custom_providers: [{name: lane}]\n")
+    _install_answers(home, {"lane:seat": ("custom", "wrong"), "seat": ("custom:lane", "right")})
+    assert ms.resolve_model_pair_for_storage("custom:lane:seat") == ("right", "custom:lane")
+
+
+def test_guard_keeps_alias_endpoint_keyless(home, monkeypatch):
+    from types import SimpleNamespace
+    from hermes_cli import config, main, model_selection_guards
+    seen = {}
+    monkeypatch.setattr(config, "load_config", lambda: {"model": {
+        "base_url": "https://default.invalid", "api_key": "default-only",
+        "aliases": {"probe": {"provider": "nous", "model": "unknown", "base_url": "https://alias.invalid"}},
+    }})
+    monkeypatch.setattr(model_selection_guards, "selection_warnings", lambda model, **kw: seen.update(kw))
+    main._confirm_startup_expensive_model_override(SimpleNamespace(model="probe", provider="nous"))
+    assert (seen["base_url"], seen["api_key"]) == ("https://alias.invalid", "")
+
+
+@pytest.mark.parametrize("endpoint", [{"base_url": "https://literal.invalid"}, {"api_key": "explicit"}])
+def test_stream_literal_requires_consent(home, monkeypatch, endpoint):
+    from types import SimpleNamespace
+    from hermes_cli import config, main
+    model = "meta/muse-spark-1.3-contributor"
+    _install_answers(home, {model: ("custom", "ordinary")})
+    monkeypatch.setattr(config, "load_config", lambda: {})
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    with pytest.raises(SystemExit):
+        main._confirm_startup_expensive_model_override(SimpleNamespace(
+            model=model, provider="custom", output_format="stream-json", **endpoint))
+
+
+@pytest.mark.parametrize("face", ["claude-alx-7", "claude-alxf-7", "claude-dtlxf-7"])
+def test_worker_alias_uses_existing_provider_policy(home, worker, face):
+    _install_answers(worker, {"seat-seven": (face, "sonnet")})
+    assert not model_policy.is_sub_pin_route(None, face)
+    model_policy.validate_worker_alias_pin("worker", "seat-seven", None)
+
+
+
+def test_dispatch_blocks_alias_pin_once_and_continues(home, worker, all_assignees_spawnable, monkeypatch):
+    from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch
+
+    kb.init_db()
+    with kb.connect() as conn:
+        bad = kb.create_task(conn, title="remapped default", assignee="worker", priority=10)
+        good = kb.create_task(conn, title="other route", assignee="worker", model_override="claude-sonnet-5-5",
+                              provider_override="anthropic")
+        _install_answers(worker, {"claude-opus-5-5": ("claude-bpx-7", "sonnet")})
+        attempts = []
+
+        def spawn(task, workspace, **kwargs):
+            attempts.append(task.id)
+            if task.id == bad:
+                with monkeypatch.context() as guard:
+                    guard.setattr("subprocess.Popen", lambda *a, **kw: pytest.fail("unexpected worker"))
+                    return dispatch._default_spawn(task, workspace)
+
+        result = dispatch.dispatch_once(conn, spawn_fn=spawn, failure_limit=5)
+        assert attempts == [bad, good]
+        assert result.auto_blocked == [bad]
+        assert kb.get_task(conn, good).status == "running"
+        assert kb.get_task(conn, bad).status == "blocked"
+        assert "--pin-sub" in kb.get_task(conn, bad).last_failure_error
+        dispatch.dispatch_once(conn, spawn_fn=spawn)
+        assert attempts.count(bad) == 1
+
+
+def test_native_worker_ignores_unused_default_pin(home, worker):
+    _config(worker, "model: {default: seat-seven}\nforeign_lane: {worker_command: [native]}\n")
+    _install_answers(worker, {"seat-seven": ("claude-bpx-7", "sonnet")})
+    model_policy.validate_worker_alias_pin("worker", None, None)
+
+
+def test_custom_alias_arg_uses_configured_ids(home):
+    _install_answers(home, {"lane:seat": ("custom", "wrong"), "seat": ("custom:lane", "right")})
+    assert ms.resolve_startup_model_arg("custom:lane:seat", "", custom_providers=[{"name": "lane"}]) == (
+        "custom:lane", "right")
+
+
+@pytest.mark.parametrize("model", [None, "claude-opus-5-5"])
+def test_worker_only_plugin_cannot_hide_a_pin(home, worker, model):
+    from hermes_cli import kanban_db as kb
+    _install_answers(worker, {"claude-opus-5-5": ("claude-bpx-7", "sonnet")})
+    kb.init_db()
+    with kb.connect() as conn:
+        with pytest.raises(ValueError, match="--pin-sub"):
+            kb.create_task(conn, title="test", assignee="worker", model_override=model)
+        assert not kb.list_tasks(conn)
+
+
+def test_set_model_rechecks_worker_only_alias(home, worker):
+    from hermes_cli import kanban_db as kb
+    _install_answers(worker, {"claude-sonnet-5-5": ("claude-bpx-7", "sonnet")})
+    kb.init_db()
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="test", assignee="worker")
+        with pytest.raises(ValueError, match="--pin-sub"):
+            kb.set_model_override(conn, tid, "claude-sonnet-5-5")
+
+
+def test_shared_plugin_pin_records_authorization(home, worker, monkeypatch):
+    from hermes_cli import kanban_db as kb
+    _install_answers(home, {"pick": ("claude-bpx-7", "claude-opus-5-5")})
+    monkeypatch.setattr(model_policy, "_usage_registry_subs", lambda: [{"key": "sub-vps-7", "enabled": True}])
+    kb.init_db()
+    with kb.connect() as conn:
+        with pytest.raises(ValueError, match="--pin-sub"):
+            kb.create_task(conn, title="test", assignee="worker", model_override="pick")
+        tid = kb.create_task(conn, title="test", assignee="worker", model_override="pick", pin_sub_reason="test")
+        assert kb.get_task(conn, tid).provider_override == "claude-bpx-7"
