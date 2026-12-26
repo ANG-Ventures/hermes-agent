@@ -1347,7 +1347,7 @@ def _site_triggers():
         "break: not local_free and (not pool_free)": load_gate_zero,
         "return: total_running >= max_in_progress": max_in_progress,
         "return: pressure == 'critical'": memory_critical,
-        "continue: not _last_resort_allowed(route, local_free, _cap_only, spillover)": pool_capacity,
+        "continue: _any_host or not _last_resort_allowed(route, local_free, _cap_only, spillover)": pool_capacity,
     }
 
 

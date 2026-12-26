@@ -72,6 +72,13 @@ def pin_unknown_host(word: str, suggestions=()) -> str:
 PLACEMENT_WAIT_EVENT = "allocation_wait"
 # The task_event on a run that was spawned on a pool host (host, reason, band).
 WORKER_PLACED_EVENT = "worker_allocated"
+# These two are kept here, not in kanban_worker_pool, so `kanban show` reads them without loading the pool.
+PIN_STUDIO = "studio"
+# Where a run's worker is, over ``task_runs r`` (D3-06): a pool host id, ``studio`` for a local run, NULL when no
+# worker started. The host is stamped just BEFORE launch, so a refused run can carry one: ``no_worker_class``
+# (set at its close) voids it. An open run not stamped yet is starting here, so it reads ``studio``.
+RUN_HOST_SQL = ("CASE WHEN r.no_worker_class IS NOT NULL THEN NULL "
+                "WHEN r.host IS NULL AND r.ended_at IS NULL THEN 'studio' ELSE r.host END")
 # The task_event on every spawn, both routes (spec §4.1; written from Phase 2a).
 PLACEMENT_EVENT = "allocation"
 # The task_event a continuation card carries naming its parent's host (kanban_continuation).

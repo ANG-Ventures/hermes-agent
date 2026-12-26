@@ -71,10 +71,19 @@ def test_cli_reads_under_held_writer_and_init_lock(tmp_path, action):
         writer.close()
 
 
+@pytest.mark.parametrize("running", [False, True], ids=["idle-board", "a-card-runs"])
 @pytest.mark.parametrize("output_flags", [[], ["--json"]])
-def test_show_imports_no_dispatch_pool_gateway_or_git(tmp_path, output_flags):
+def test_show_imports_no_dispatch_pool_gateway_or_git(tmp_path, output_flags, running):
     db = tmp_path / "kanban.db"
     task_id = seed(db)
+    if running:     # the block reads the host of every running card, so the live board takes this path on each show
+        other = seed(db)
+        with kbc.connect_closing(db_path=db) as conn:
+            run = conn.execute("INSERT INTO task_runs (task_id, status, started_at, host) VALUES (?, 'running', 1, 'ci-box')",
+                               (other,)).lastrowid
+            conn.execute("UPDATE tasks SET status = 'running', current_run_id = ? WHERE id = ?", (run, other))
+            conn.commit()
+        kbc._INITIALIZED_PATHS.discard(str(db.resolve()))
     code = '''
 import json, runpy, subprocess, sys
 real = subprocess.Popen
