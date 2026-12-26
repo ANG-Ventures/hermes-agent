@@ -86,4 +86,3 @@ def test_turn_metadata_on_wire(monkeypatch, config, progress, supplied):
         if meta:
             expected["_meta"] = meta
         assert request.params == expected
-

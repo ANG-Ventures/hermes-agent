@@ -545,7 +545,8 @@ async def _call_tool_answering_input(session, server_name: str, tool_name: str, 
         state = result.request_state
 
 
-async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict, progress_callback=None):
+async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict,
+                                        progress_callback=None, *, turn_id: str | None = None):
     """``session.call_tool`` that fails fast when the stdio child is/gets dead: pre-call (a dead
     child must not hold the slot for the full timeout) and mid-call (race against
     ``_watch_stdio_children``). Both raise :class:`_StdioChildExited` for the respawn path, which
@@ -561,6 +562,8 @@ async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str
     # A progress callback makes the SDK send ``_meta.progressToken``, the spec's opt-in for
     # ``notifications/progress``; without one the server must stay silent.
     extra = {"progress_callback": progress_callback} if progress_callback is not None else {}
+    if turn_id is not None and server._config.get("send_turn_id") is True:
+        extra["meta"] = {"hermes/turn_id": turn_id}
     _session = server.session
     _call_coro = _call_tool_answering_input(_session, server_name, tool_name, args, extra)
     _is_http_fn = getattr(server, "_is_http", None)
@@ -801,6 +804,14 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             parallel = _caller_policy_key(server_name) in _store.parallel_safe
         image_paths: list[str] = []
         report = current_tool_progress()
+        # Capture before the loop hop. Generated ids include the session id, so
+        # require explicit opt-in and recheck the current config on each retry.
+        turn_kwargs = {}
+        if getattr(server, "_config", {}).get("send_turn_id") is True:
+            from agent.aux_accounting import get_blackbox_turn
+
+            if binding := get_blackbox_turn():
+                turn_kwargs["turn_id"] = binding[1]
 
         async def _on_progress(progress, total, message):
             if report is not None:
@@ -825,7 +836,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 reached_server = True
                 try:
                     result = await _call_tool_racing_stdio_death(
-                        server, server_name, tool_name, args, _on_progress if report is not None else None)
+                        server, server_name, tool_name, args, _on_progress if report is not None else None,
+                        **turn_kwargs)
                 except Exception as exc:
                     # 404 to this call's ONLY request plus a session-refusal reply: it never ran. With more
                     # requests (answered input rounds) an earlier one may have done work: stay uncertain.
