@@ -56,6 +56,10 @@ def mark_goal_chain(runner: Any, merged: Any, result: Any, pending_event: Any, s
     # A message steered or redirected into the turn this one drained behind: the chain's newest join is kept.
     if joined_at := isinstance(result, dict) and result.get("input_joined_at"):
         merged = {**merged, "input_joined_at": max(joined_at, merged.get("input_joined_at") or 0.0)}
+    from hermes_cli.goals import has_goal_status
+    # The turn this one drained behind sent its own reply: a goal status in it reached the owner.
+    if isinstance(result, dict) and has_goal_status(result.get("final_response")):
+        merged = {**merged, "goal_chain_status_sent": True}
     # ...and whether a person's input was among the drained turns: a wake drained behind the
     # loop's own continuation is judged as a wake, not as the person the chain never had.
     if pending_event is None or queue_mgmt.is_person_item(runner, pending_event):

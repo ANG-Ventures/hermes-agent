@@ -46,10 +46,10 @@ _LOOP_JUDGE_DEFER: contextvars.ContextVar[Optional[list]] = contextvars.ContextV
 
 def _goal_idle_wake_sub(prompt: str, mgr: Any, max_checkins: int) -> str:
     """Header sub-kind of a goal idle wake: ``check-in N/M`` for a counted check-in (N from the goal
-    state this wake just saved), ``report`` for a recurring-report wake, else ``park expired`` (a timed park's deadline passed)."""
+    state this wake just saved), ``status due`` for a goal-status wake, else ``park expired`` (a timed park's deadline passed)."""
     from hermes_cli.goals import GOAL_CHECKIN_PREFIX, GOAL_REPORT_PREFIX
     if str(prompt or "").startswith(GOAL_REPORT_PREFIX):
-        return "report"
+        return "status due"
     if str(prompt or "").startswith(GOAL_CHECKIN_PREFIX):
         n = getattr(getattr(mgr, "state", None), "idle_wakes", None)
         return f"check-in {n}/{max_checkins}" if isinstance(n, int) else "check-in"
@@ -438,6 +438,18 @@ class GatewayGoalsMixin:
         # The manager loads its state from state.db on construction: off the loop, in this scope.
         return await self._run_in_executor_with_context(factory, sid)
 
+    async def _note_goal_status(self, mgr: Any, event: Any, reply: str) -> bool:
+        """Record a goal status this turn (or one it drained behind) sent: the next is due an interval from now.
+        True for a status-due turn, which is not progress on the goal: judging its text could pause the goal on a
+        "needs the owner" line or queue a turn per status. A person or an event drained into it is judged."""
+        from hermes_cli.goals import GOAL_REPORT_PREFIX, has_goal_status
+        if has_goal_status(reply) or getattr(event, "_goal_chain_status_sent", False):
+            await self._run_in_executor_with_context(mgr.note_status_sent)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        return (str(getattr(event, "text", "") or "").startswith(GOAL_REPORT_PREFIX)
+                and not getattr(event, "_absorbed_person_input", False)
+                and not getattr(event, "_goal_chain_real_event", False)
+                and not getattr(event, "_goal_chain_not_self", False))
+
     async def _post_turn_goal_continuation(
         self, *, session_entry: Any, source: Any, final_response: str, event: Any = None, goal_pin: Any = None,
         turn_completed: bool = True, run_generation: int | None = None, turn_received_at: float | None = None,
@@ -484,13 +496,7 @@ class GatewayGoalsMixin:
                     "Fix the error (see `hermes logs`), then /goal resume.")
             return
 
-        # A recurring-report turn is not progress on the goal: judging its text could pause the goal on a
-        # "needs the owner" line or queue a turn per report. A person or an event drained into it is judged.
-        from hermes_cli.goals import GOAL_REPORT_PREFIX
-        if (str(getattr(event, "text", "") or "").startswith(GOAL_REPORT_PREFIX)
-                and not getattr(event, "_absorbed_person_input", False)
-                and not getattr(event, "_goal_chain_real_event", False)
-                and not getattr(event, "_goal_chain_not_self", False)):
+        if await self._note_goal_status(mgr, event, final_response):
             return
 
         # A claimed event is constructed at dequeue. Only its original admission order

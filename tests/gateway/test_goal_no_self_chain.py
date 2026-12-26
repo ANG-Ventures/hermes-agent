@@ -693,7 +693,8 @@ async def test_the_gateway_turn_result_keeps_when_a_message_joined(monkeypatch, 
         def run_conversation(self, message, **_kw):
             calls.append(message)
             joined = {"input_joined_at": 123.0} if len(calls) == 1 else {}
-            return {"final_response": f"done-{len(calls)}", "messages": [], "api_calls": 1, **joined}
+            reply = "⊙ goal status\n- done: x" if len(calls) == 1 else "done-2"
+            return {"final_response": reply, "messages": [], "api_calls": 1, **joined}
 
     fake = types.ModuleType("run_agent")
     fake.AIAgent = Agent
@@ -712,3 +713,20 @@ async def test_the_gateway_turn_result_keeps_when_a_message_joined(monkeypatch, 
                                      session_id="s", session_key=key)
     assert len(calls) == (2 if queued else 1)
     assert result["input_joined_at"] == 123.0
+    assert bool(result.get("goal_chain_status_sent")) is bool(queued)  # the first reply's goal status is not lost behind it
+
+
+@pytest.mark.asyncio
+async def test_a_status_sent_before_a_drained_turn_moves_the_floor(hermes_home):
+    """The hook reads the chain's last reply only; the owner already has the status the first one carried."""
+    from gateway.run_turn import GatewayTurnMixin
+    from hermes_cli.goals import manager as goals
+
+    runner, adapter, entry, src = _runner()
+    await asyncio.to_thread(_set_goal, entry.session_id, report_minutes=60)
+    opener = _event("what is out?", internal=False, src=src)
+    opener._notification_reply_muted = True
+    result = {"final_response": "ok", "messages": [], "goal_chain_status_sent": True}
+    await GatewayTurnMixin()._hmwa_deliver_turn_response(opener, src, None, "k", 1, result, [], "ok", "", False)
+    await _turn(runner, adapter, entry, src, _ran(opener))
+    assert (await asyncio.to_thread(goals.load_goal, entry.session_id)).last_status_at > time.time() - 60

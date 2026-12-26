@@ -10,7 +10,7 @@ import pytest
 
 from gateway.config import Platform, PlatformConfig
 from gateway.run import GatewayRunner
-from hermes_cli.goals import manager as goals
+from hermes_cli.goals import manager as goals, status_due
 
 from tests.gateway.test_goal_idle_wake_gateway import _Adapter, _drain, rig  # noqa: F401  (fixture)
 
@@ -163,7 +163,7 @@ async def test_a_delivered_wakes_claim_is_saved_and_kept_only_if_its_turn_ran(ri
     await asyncio.wait_for(turn, 10)
     while adapter._background_tasks:                         # the refund, when there is one
         await asyncio.gather(*list(adapter._background_tasks))
-    prefix = goals.GOAL_CHECKIN_PREFIX if wake == "checkin" else goals.GOAL_REPORT_PREFIX
+    prefix = goals.GOAL_CHECKIN_PREFIX if wake == "checkin" else status_due.GOAL_REPORT_PREFIX
     assert [e.text.startswith(prefix) for e in received] == [True]
     assert claimed[0].idle_wake_attempt and claimed[0].idle_wakes == (1 if wake == "checkin" else 0)
     assert (claimed[0].last_report_at > before.last_report_at) is (wake == "report")

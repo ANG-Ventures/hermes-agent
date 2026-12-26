@@ -1,7 +1,8 @@
-"""Recurring owner report on a goal (t_10c90cbc): when it is due, what the prompt says, what stops it."""
+"""The goal status floor (t_10c90cbc, t_c03b3649): when a status is asked for, what the prompt says, what stops it,
+and how a wake that finds nothing new stays silent."""
 import pytest
 
-from hermes_cli.goals import manager as goals
+from hermes_cli.goals import manager as goals, status_due
 
 
 @pytest.fixture
@@ -52,7 +53,7 @@ def test_a_parked_goal_is_woken_for_the_report_and_stays_parked(mgr):
     assert mgr.idle_wake_prompt() is None
     mgr.clock["t"] += 60
     prompt = mgr.idle_wake_prompt()
-    assert prompt.startswith(goals.GOAL_REPORT_PREFIX) and LINE in prompt
+    assert prompt.startswith(status_due.GOAL_REPORT_PREFIX) and LINE in prompt
     assert goals.is_goal_synthetic_text(prompt)         # not a real event: it re-arms nothing
     assert mgr.is_waiting() and mgr.state.idle_wakes == 0
     assert mgr.idle_wake_prompt() is None               # the next 15 s poll does not repeat it
@@ -61,13 +62,13 @@ def test_a_parked_goal_is_woken_for_the_report_and_stays_parked(mgr):
 def test_spent_checkins_do_not_silence_the_report(mgr):
     mgr.state.idle_wakes = 3
     mgr.clock["t"] += 3600
-    assert mgr.idle_wake_prompt().startswith(goals.GOAL_REPORT_PREFIX)
+    assert mgr.idle_wake_prompt().startswith(status_due.GOAL_REPORT_PREFIX)
 
 
 def test_a_checkin_due_at_the_same_time_gets_its_own_later_turn(mgr):
     """The judge skips a report turn; a check-in turn is judged, and a report in it could pause the goal."""
     mgr.clock["t"] += 3600
-    assert mgr.idle_wake_prompt().startswith(goals.GOAL_REPORT_PREFIX)
+    assert mgr.idle_wake_prompt().startswith(status_due.GOAL_REPORT_PREFIX)
     prompt = mgr.idle_wake_prompt()
     assert prompt.startswith(goals.GOAL_CHECKIN_PREFIX + " 1/3") and LINE not in prompt
 
@@ -109,7 +110,7 @@ def test_an_undispatched_report_wake_is_given_back(mgr):
     before = mgr.idle_wake_snapshot()
     assert mgr.idle_wake_prompt()
     assert goals.undo_idle_wake("sess", before, mgr.idle_wake_snapshot())
-    assert goals.GoalManager("sess").idle_wake_prompt().startswith(goals.GOAL_REPORT_PREFIX)
+    assert goals.GoalManager("sess").idle_wake_prompt().startswith(status_due.GOAL_REPORT_PREFIX)
 
 
 def test_a_paused_goal_and_an_abandoned_goal_are_not_woken(mgr):
@@ -151,7 +152,7 @@ def test_a_report_lost_to_an_edit_of_the_same_goal_is_asked_on_the_next_poll(mgr
         _race(mgr, m, lambda other: other.add_subgoal("docs too"))
         assert scan.idle_wake_prompt() is None
     assert goals.load_goal("sess").subgoals == ["docs too"]
-    assert goals.GoalManager("sess").idle_wake_prompt().startswith(goals.GOAL_REPORT_PREFIX)
+    assert goals.GoalManager("sess").idle_wake_prompt().startswith(status_due.GOAL_REPORT_PREFIX)
 
 
 def test_quiet_called_in_a_real_turn_outlives_that_turn_only(mgr):
@@ -257,3 +258,84 @@ def test_a_claim_that_commits_and_then_raises_still_wakes(mgr, monkeypatch, wake
         assert scan.idle_wake_snapshot()["_row"] == goals._load_goal_raw("sess")[1]
     else:
         assert goals.GoalManager("sess").idle_wake_prompt()
+
+
+STATUS = "⊙ goal status\n- done: nothing new\n- in flight: t_1 running"
+
+
+def test_the_ask_is_for_one_goal_status_block_and_no_separate_report(mgr):
+    mgr.clock["t"] += 3600
+    prompt = mgr.idle_wake_prompt()
+    assert "one goal status block" in prompt and "report" not in prompt.replace("land the wave", "").lower()
+
+
+@pytest.mark.parametrize("sent", ["judged turn", "report turn", "parked turn"])
+def test_a_status_sent_inside_the_interval_moves_the_floor(mgr, sent):
+    mgr.clock["t"] += 40 * 60
+    if sent == "parked turn":
+        mgr.wait_for_seconds(4 * 3600, reason="workers")
+    if sent == "report turn":
+        mgr.note_status_sent()
+    else:
+        mgr.evaluate_after_turn(STATUS, real_event=True)
+    mgr.wait_for_seconds(4 * 3600, reason="workers")
+    mgr.clock["t"] += 59 * 60                            # 99 min after the arming, 59 after the status
+    assert goals.GoalManager("sess").idle_wake_prompt() is None
+    mgr.clock["t"] += 60
+    assert goals.GoalManager("sess").idle_wake_prompt().startswith(status_due.GOAL_REPORT_PREFIX)
+
+
+def test_a_reply_without_the_block_does_not_move_the_floor(mgr):
+    mgr.clock["t"] += 3600
+    mgr.evaluate_after_turn("the goal status is unchanged", real_event=True, turn_effect="read")
+    assert goals.load_goal("sess").last_status_at == 0.0
+    assert goals.GoalManager("sess").idle_wake_prompt().startswith(status_due.GOAL_REPORT_PREFIX)
+
+
+@pytest.mark.parametrize("reply, carries", [
+    (STATUS, True), ("Merged #4.\n\n**⊙ Goal status**\n- done: x", True), ("### goal status", True),
+    ("NO_REPLY", False), ("see the goal status above", False), (None, False)])
+def test_what_counts_as_a_goal_status(reply, carries):
+    from hermes_cli.goals import has_goal_status
+    assert has_goal_status(reply) is carries
+
+
+def test_checkins_ask_for_silence_when_nothing_changed(mgr):
+    mgr.set_report_minutes(0)
+    mgr.wait_for_seconds(600, reason="CI of #4")
+    mgr.clock["t"] += 600
+    assert "reply with only NO_REPLY" in mgr.idle_wake_prompt()              # an expired park
+    mgr.clock["t"] += 3600
+    assert "reply with only NO_REPLY" in mgr.idle_wake_prompt()              # a plain check-in
+    mgr.state.waiting_on_session, mgr.state.waiting_since = "proc_x", mgr.clock["t"]
+    mgr._save()
+    mgr.clock["t"] += 3600
+    assert "reply with only NO_REPLY" in mgr.idle_wake_prompt()              # a long park
+
+
+def test_a_silent_expired_park_waits_again_and_spends_a_turn(mgr):
+    """The judge re-parked on the reply's text; a silent reply has none, and the wait would never be polled again."""
+    mgr.set_report_minutes(0)
+    mgr.wait_for_seconds(600, reason="CI of #4")
+    mgr.clock["t"] += 600
+    assert mgr.idle_wake_prompt()
+    decision = mgr.evaluate_after_turn("", real_event=False)
+    s = goals.load_goal("sess")
+    assert not decision["should_continue"] and not decision["message"]
+    assert (s.waiting_until, s.waiting_reason, s.turns_used) == (mgr.clock["t"] + 600, "CI of #4", 1)
+    mgr.state.max_turns = 2                              # the budget still ends an endless wait
+    mgr._save()
+    mgr.clock["t"] += 600
+    assert mgr.idle_wake_prompt()
+    assert mgr.evaluate_after_turn("", real_event=False)["status"] == "paused"
+
+
+def test_a_park_the_silent_turn_set_itself_is_kept(mgr):
+    mgr.set_report_minutes(0)
+    mgr.wait_for_seconds(600, reason="CI of #4")
+    mgr.clock["t"] += 600
+    assert mgr.idle_wake_prompt()
+    goals.GoalManager("sess").wait_for_seconds(1800, reason="the train")     # selfgoal.py park, another process
+    mgr.evaluate_after_turn("", real_event=False)
+    s = goals.load_goal("sess")
+    assert (s.waiting_until, s.waiting_reason) == (mgr.clock["t"] + 1800, "the train")

@@ -197,9 +197,13 @@ Process exits and returned subagent results deliver their own turns, which resum
 
 A goal can carry its own interval (`GoalManager.set_checkin_minutes(n)`; `0` = off for that goal), which overrides `goals.checkin_minutes`. Goals idle for more than 6 hours are never woken. Set `goals.checkin_minutes: 0` to turn idle wakes off. The classic CLI has its own idle hook for parked goals.
 
-### Recurring report
+### Goal status floor
 
-`GoalManager.set_report_minutes(n)` makes the goal ask for a report to its owner every `n` minutes (`0` = off, the default). When one is due, the next queued continuation says to write it first; an idle session gets a turn of its own for it, which the goal judge does not read, also while the goal is parked or its check-ins are spent. That turn does not lift the park and does not count as a check-in. `quiet_reports()` stops the asking until the next real event (the event whose own turn made the call does not count). A paused goal does not report. The classic CLI only sees the line on continuations: its idle hook starts no report turn.
+`GoalManager.set_report_minutes(n)` makes sure you get a goal status at least every `n` minutes (`0` = off, the default). A goal status is a reply with a line that opens with `⊙ goal status`; every one that is sent, whatever turn it came from, starts the interval again. When none was sent for the whole interval, the next queued continuation asks for one; an idle session gets a turn of its own for it, which the goal judge does not read, also while the goal is parked or its check-ins are spent. That turn does not lift the park and does not count as a check-in. `quiet_reports()` stops the asking until the next real event (the event whose own turn made the call does not count). A paused goal does not ask. The classic CLI only sees the line on continuations: its idle hook starts no status turn.
+
+### Quiet check-ins
+
+Between statuses, a check-in or an expired timed park that finds nothing new posts nothing: its prompt tells the agent to reply with only `NO_REPLY`, which is not delivered. After a silent expired park the same wait starts again and one goal turn is counted, so `max_turns` still ends an endless wait.
 
 ### Continuations follow changes, not turns (gateway)
 
