@@ -856,6 +856,11 @@ python-version = "3.13"
 unknown-argument = "warn"
 redundant-cast = "ignore"
 
+# Byte copy of a hermes-home lint, sha256-pinned by .github/router-core/PIN.json: never edited here.
+[[tool.ty.overrides]]
+include = ["plugins/memory/mem0/ruling_citation_lint.py"]
+rules = { invalid-argument-type = "ignore", missing-union-attribute = "ignore" }
+
 # The blocking CI job runs `ruff check --config pyproject.toml .`: these are the fork's rules for the whole tree.
 # A bare `ruff check` reads ruff.toml, upstream's stricter list, which the fork's own files do not follow yet
 # (parity slice 2, 2026-12-22: about 7,000 findings, no mass reformat inside a merge).

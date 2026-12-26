@@ -43,7 +43,8 @@ METRIC_FIX = {
     " judged); fix the syntax, or report the measurer bug",
 }
 
-PY_EXCLUDE = ("apps/docs/*", "*/node_modules/*", "node_modules/*")
+# The mem0 lint is a hermes-home byte copy, sha256-pinned by .github/router-core/PIN.json: findings are fixed at its source.
+PY_EXCLUDE = ("apps/docs/*", "*/node_modules/*", "node_modules/*", "plugins/memory/mem0/ruling_citation_lint.py")
 TS_EXCLUDE = PY_EXCLUDE + ("*.d.ts", "*/dist/*", "*/build/*", "*/generated/*", "*.generated.ts")
 TESTS = ("tests/*", "*/tests/*", "tests-js/*", "*/conftest.py")
 # One-shot processes that serve a single profile (CI/release scripts, skill scripts run as a

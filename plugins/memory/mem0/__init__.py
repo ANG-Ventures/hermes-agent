@@ -39,8 +39,10 @@ from agent.daemon_pool import DaemonThreadPoolExecutor
 from tools.registry import tool_error
 
 from .temporal_parse import created_at_in_window, parse_temporal_window
+from . import conclude_gate
 from . import gbrain_recall
 from . import history_hint
+from . import owner_rule
 from . import save_text
 from .rerank_guard import (
     RERANK_BUILTIN,
@@ -1922,6 +1924,9 @@ class Mem0MemoryProvider(MemoryProvider):
                              "that part, worded as a lasting fact."
                              + (" The older fact named in supersedes is still stored." if supersedes else ""),
                     "verdict": "refused_status"}
+        if self._replay_at is None and (refused := owner_rule.refusal(fact)):
+            self._bgr_ledger({"fact": fact, "verdict": "refused_uncited", "supersedes": supersedes or None})
+            return {"error": refused, "verdict": "refused_uncited"}
         if (held := self._hold("mem0_remember", {"fact": fact, "supersedes": supersedes})) is not None:
             held["verdict"] = "error" if "error" in held else "held"
             self._bgr_ledger({"fact": fact, "verdict": held["verdict"], "supersedes": supersedes or None})
@@ -1954,7 +1959,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 else:
                     filters = self._write_filters(write_kind="deliberate")
                     meta = filters["metadata"]
-                    meta.update(write_origin="background_review", dedup_hash=norm_hash)
+                    meta.update(write_origin="background_review", dedup_hash=norm_hash, **owner_rule.metadata(fact))
                     if self._replay_at is not None:
                         meta["source_turn_at"] = _iso_utc(self._replay_at)
                     content = fact
@@ -2030,7 +2035,7 @@ class Mem0MemoryProvider(MemoryProvider):
         filters = self._write_filters(write_kind="deliberate")
         metadata = dict(filters["metadata"])
         metadata["dedup_hash"] = self._bgr_norm_hash(conclusion)
-        self._conclude_metadata(metadata)
+        self._conclude_metadata(metadata, conclusion)
         if self._backend == "hindsight":  # it ranks by date: the day it was said, not the day it lands
             metadata["source_turn_at"] = _iso_utc(time.time())
         return {"text": conclusion, "user_id": filters["user_id"],
@@ -2457,7 +2462,7 @@ class Mem0MemoryProvider(MemoryProvider):
         # EXPLICIT like Gate A does — never rely on _prefetch_result being pre-cleared
         # by a preceding prefetch() (a double queue_prefetch could otherwise leave a
         # prior query's stale block; Greptile #212 P2).
-        lines = [r.get("memory", "") for r in results if r.get("memory")] if results else []
+        lines = [owner_rule.line(r, self._config) for r in results if r.get("memory")] if results else []
         text = "\n".join(f"- {l}" for l in lines)
         _injected = len(lines)
         # Final "what recall actually injected this turn" line — fires on EVERY
@@ -2824,8 +2829,10 @@ class Mem0MemoryProvider(MemoryProvider):
             prov["source_session_id"] = str(sid)
         return prov
 
-    def _conclude_metadata(self, metadata: Dict[str, Any]) -> Dict[str, Any]:
-        """mem0_conclude writes gain only source_session_id, when the switch is on and it is known."""
+    def _conclude_metadata(self, metadata: Dict[str, Any], conclusion: str) -> Dict[str, Any]:
+        """mem0_conclude writes gain source_session_id, when the switch is on and it is known, and the message an
+        owner rule cites."""
+        metadata.update(owner_rule.metadata(conclusion))
         if self._capture_provenance and self._session_id:
             metadata["source_session_id"] = self._session_id
         return metadata
@@ -2909,17 +2916,8 @@ class Mem0MemoryProvider(MemoryProvider):
         # Not offered, but still routable (the manager indexes the tools before initialize() too).
         if self._read_only and tool_name not in ("mem0_profile", "mem0_search"):
             return tool_error(f"{tool_name}: memory is read-only for this profile. Nothing was changed.")
-        if tool_name == "mem0_conclude" and args.get("conclusion") and self._backend != "hindsight":
-            # Maintenance window (PRD-studio-cutover I2b): refuse + journal for replay. Checked
-            # before the breaker and the client so a down store never drops the fact.
-            from . import window
-            refused = window.refuse_conclude(self._user_id, self._agent_id, args["conclusion"])
-            if refused is not None:
-                return refused
-        if tool_name == "mem0_conclude" and args.get("conclusion") and self._window_open():
-            held = self._hold(tool_name, self._conclude_payload(args["conclusion"]))
-            if held is not None:
-                return json.dumps(held)
+        if tool_name == "mem0_conclude" and (reply := conclude_gate.reply(self, args.get("conclusion"))):
+            return reply
 
         side = self._recall_side() if tool_name == "mem0_search" else self
         if side._is_breaker_open() and not (tool_name in ("mem0_forget", "mem0_delete") and self._window_open()):
@@ -2948,7 +2946,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._record_success()
                 if not memories:
                     return json.dumps({"result": "No memories stored yet."})
-                lines = [m.get("memory", "") for m in memories if m.get("memory")]
+                lines = [owner_rule.line(m, self._config) for m in memories if m.get("memory")]
                 return json.dumps({"result": "\n".join(lines), "count": len(lines)})
             except Exception as e:
                 self._record_failure()
@@ -3047,7 +3045,8 @@ class Mem0MemoryProvider(MemoryProvider):
                         return json.dumps(out)
                     return json.dumps({"result": "No relevant memories found."})
                 items = [{"id": self._mem_id(r), "memory": r.get("memory", ""),
-                          "score": r.get("score", 0)} for r in results]
+                          "score": r.get("score", 0),
+                          **({"owner_rule": note} if (note := owner_rule.note(r, self._config)) else {})} for r in results]
                 out = {"results": items, "count": len(items)}
                 if docs:
                     out["docs"] = docs
@@ -3065,7 +3064,7 @@ class Mem0MemoryProvider(MemoryProvider):
             try:
                 filters = self._write_filters(write_kind="deliberate")
                 filters["metadata"]["dedup_hash"] = self._bgr_norm_hash(conclusion)
-                self._conclude_metadata(filters["metadata"])
+                self._conclude_metadata(filters["metadata"], conclusion)
                 client.add([{"role": "user", "content": conclusion}], **filters, infer=False)
                 self._record_success()
                 return json.dumps({"result": "Fact stored."})

@@ -198,6 +198,23 @@ Who loads this plugin, and what each step means for them. The keys come from the
 | `hermes doctor`, `memory setup`, `config_schema.py`, `resolve_capture` importers | config only | no store call | no store call | no store call |
 | `scripts/mem0-destructive-e2e.py` | yes, by hand | mem0 | writes mem0, search Hindsight: expect stale reads | Hindsight: point it at a scratch bank |
 
+## Owner rules
+
+A memory that says something is the owner's rule or decision ("Ace ruled ...", "per the owner", "Ace wants ...") must name
+the message that proves it. The matcher is hermes-home's `scripts/lints/ruling-citation-lint.py`, which also checks kanban
+cards; `ruling_citation_lint.py` is a byte copy pinned in `.github/router-core/PIN.json`.
+
+- **Save.** `mem0_conclude` and `mem0_remember` refuse an uncited claim before anything is searched, queued or sent. The
+  source goes in the same sentence: a Discord message id, `Telegram msg <n>`, a message link, or an `sr_` id that
+  `<fleet home>/config/owner-rules.jsonl` holds. It is also kept in the metadata (`owner_rule_source`), because Hindsight
+  rewrites the text and can lose the id. Writes held or queued before the check are not checked again.
+  `RULING_CITATION_LINT=0` turns the refusal off, as it does for cards. Automatic capture is not refused: it cannot be
+  asked for an id.
+- **Recall.** A row that states such a rule and names no message anywhere in its text is labelled `no source message, not proof of a rule`: as
+  `owner_rule` in a `mem0_search` result, in brackets after the line in `mem0_profile` and the automatic recall. A row
+  whose id is only in its metadata shows `source: <id>` there. Nothing is changed or deleted in the store.
+  `"owner_rule_label": false` in `mem0.json` (default `true`, read when a provider is built) turns the label off.
+
 ## Capture router
 
 The optional `mem0_capture_router` block runs two dedicated extraction passes after a turn, then
