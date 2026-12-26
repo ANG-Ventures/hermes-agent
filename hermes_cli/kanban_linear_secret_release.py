@@ -101,6 +101,56 @@ def released(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str
     return row is not None and row[0] == digest and not known(conn, digest) and known_secret_classes(text) == ()
 
 
+def remembered_secret(conn: sqlite3.Connection, kind: str, key: str, field: str, digest: str) -> bool:
+    """E1, read only: a secret_pattern refusal of exactly this text is written down (an author label by its value)."""
+    return _has(conn, "kanban_linear_out_secret") and conn.execute(
+        "SELECT 1 FROM kanban_linear_out_secret WHERE kind = ? AND field = ? AND hash = ? AND (key = ? OR field = 'author')",
+        (kind, field, digest, key)).fetchone() is not None
+
+
+def _secret_remembered(conn: sqlite3.Connection, rev: Any, texts: dict, sent: Any = None) -> str:
+    """E1: the secret_pattern refusal of a text of ``rev`` about to be sent that was refused before ('' when none). A
+    row is judged again by :func:`verdict` (R1, t_a8b33652), which does not depend on the
+    process: it goes when its field now holds a different text or the unchanged text may leave, else it stays. A text
+    recorded as holding a known secret value stays refused whatever the stores hold now, and one the operator released
+    is not held. ``sent()``: ``texts`` in the form a send carries (default: as they are)."""
+    from hermes_cli import kanban_linear_out as lo
+    passed = settle(conn, rev.kind, rev.key, texts)
+    hashes = {f: lo.text_hash(t) for f, t in texts.items() if t}
+    hit, stale = [f for f, digest in hashes.items() if known(conn, digest)], []
+    # Author labels recur across comments: their rows are kept, and looked up, by value.
+    rows = conn.execute("SELECT key, field, hash FROM kanban_linear_out_secret WHERE kind = ? AND "
+                        "((key = ? AND field != 'author') OR (field = 'author' AND hash = ?))",
+                        (rev.kind, rev.key, hashes.get("author"))).fetchall() if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_secret'").fetchone() else []
+    judged = sent() if rows and sent else texts
+    for key, field, digest in rows:
+        if hashes.get(field) != digest or (field not in hit and field not in passed and not verdict(judged[field])):
+            stale.append((rev.kind, key, field))
+        elif field not in hit and field not in passed:
+            note_refused(conn, texts[field], judged[field])
+            hit.append(field)
+    if stale:
+        with kb.write_txn(conn):
+            conn.executemany("DELETE FROM kanban_linear_out_secret WHERE kind = ? AND key = ? AND field = ?", stale)
+    return f"{rev.kind} {rev.key}: {lo.SECRET_PATTERN_EGRESS}{hit[0]}" if hit else ""
+
+
+def _secret_remember(conn: sqlite3.Connection, rev: Any, texts: dict, refused: str, sent: Any = None) -> str:
+    """E1: a secret_pattern refusal of one of ``texts`` is written down (see ``kanban_linear_out.SECRET_SCHEMA``); ``refused`` back.
+    ``sent``: as in :func:`_secret_remembered`."""
+    from hermes_cli import kanban_linear_out as lo
+    field = refused.rpartition(lo.SECRET_PATTERN_EGRESS)[2] if lo.SECRET_PATTERN_EGRESS in refused else None
+    if field in texts:
+        with kb.write_txn(conn):
+            conn.execute(lo.SECRET_SCHEMA)   # a board enrolled before E1 gets the table on its first refusal
+            digest = lo.text_hash(texts[field])
+            conn.execute("INSERT OR REPLACE INTO kanban_linear_out_secret (kind, key, field, hash) VALUES (?, ?, ?, ?)",
+                         (rev.kind, digest if field == "author" else rev.key, field, digest))
+        note_refused(conn, texts[field], sent()[field] if sent else None)
+    return refused
+
+
 def settle(conn: sqlite3.Connection, kind: str, key: str, texts: dict) -> set:
     """The fields of ``texts`` (the key's current ones) a release covers now. A release whose text changed is deleted;
     one whose text turned out to hold a known value is barred for good."""

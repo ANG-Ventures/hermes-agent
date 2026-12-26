@@ -73,9 +73,11 @@ class MaskWire:
         return any([km.make(self.conn, rev.kind, rev.key, f, text) for f, text in texts.items()])
 
     def _carried(self: LinearTransport, rev: lo.Revision) -> str:
-        """t_1e895c38: the refusal of a card's text that shows a value hidden in an older one, '' when none does."""
-        texts = lo._texts(rev.payload) if rev.kind == "card" else None
-        field = next((f for f, text in lo._text_values(texts or {}).items()
+        """t_1e895c38: the refusal of a text of ``rev`` that shows a value hidden elsewhere on its card, '' when none."""
+        texts = lo._text_values(lo._texts(rev.payload) or {}) if rev.kind == "card" else {}
+        if rev.kind == "comment":
+            texts = {"comment": (rev.payload.get("state") or {}).get("body")}
+        field = next((f for f, text in texts.items()
                       if km.carried(self.conn, rev.kind, rev.key, f, text)), "")
         return f"{rev.kind} {rev.key}: {lo.SECRET_PATTERN_EGRESS}{field}" if field else ""
 

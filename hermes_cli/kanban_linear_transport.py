@@ -1361,7 +1361,7 @@ class LinearTransport(SplitWire, WriteBatch, MaskWire, RestoreArchived):
                                   attribution_on=self.attribution, released=self._released(rev.kind, rev.key)) \
                 or (self._carried(rev) if texts else "")
         self.last_refusal = judge()
-        if self.last_refusal and self._make_masks(rev):
+        while self.last_refusal and self._make_masks(rev):   # a mask of one text can call for one of another
             self.last_refusal = judge()
         if not self.last_refusal:
             if rev.kind == "link":
@@ -1407,7 +1407,7 @@ class LinearTransport(SplitWire, WriteBatch, MaskWire, RestoreArchived):
                         _project(field, wire[field], self.real_text, large=self.large, released=released)
                         if km.carried(self.conn, kind, key, field, text):
                             code = f"egress:{SECRET_PATTERN}"
-                elif text and lo.remembered_secret(self.conn, kind, key, field, digest):
+                elif text and sr.remembered_secret(self.conn, kind, key, field, digest):
                     _no_secret(field, wire_text(field, wire[field]), released)
             except TransportRefused as exc:
                 if f":{sr.UNREADABLE}:" in exc.code:
@@ -1932,7 +1932,7 @@ class LinearTransport(SplitWire, WriteBatch, MaskWire, RestoreArchived):
         refuses it. Only the code is returned, never the label."""
         rev = lo.Revision("comment", key, 0, "", lo._payload("comment", key, local))
         texts = {"comment": local.get("body"), "author": local.get("author")}
-        held = lo._secret_remembered(self.conn, rev, texts)
+        held = sr._secret_remembered(self.conn, rev, texts)
         if held:
             return held.rpartition(": ")[2]
         try:
@@ -1940,7 +1940,7 @@ class LinearTransport(SplitWire, WriteBatch, MaskWire, RestoreArchived):
             self._comment_body(key, local.get("body"))
             attribution(local.get("author"), local.get("created_at"), released)
         except TransportRefused as exc:
-            lo._secret_remember(self.conn, rev, texts, f"comment {key}: {exc.code}")
+            sr._secret_remember(self.conn, rev, texts, f"comment {key}: {exc.code}")
             return exc.code
         return ""
 

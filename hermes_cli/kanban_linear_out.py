@@ -91,7 +91,7 @@ ISSUE_ACK_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_issue_ack (lin
                     " title_hash TEXT NOT NULL, body_hash TEXT NOT NULL, status TEXT NOT NULL, priority INTEGER NOT NULL,"
                     " written TEXT NOT NULL)")
 # E1 (t_6bc68fc2): a secret_pattern refusal, remembered per (kind, key, field) with the exact hash of the text refused.
-# Written by the flush that refused it; every later flush judges that same text again (:func:`_secret_remembered`). A
+# Written by the flush that refused it; every later flush judges that same text again (``sr._secret_remembered``). A
 # different text for the field, or a text that may leave now, drops the row; unenrol keeps it live (a re-enrol of the
 # same file keeps its remote id map).
 SECRET_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_secret (kind TEXT NOT NULL, key TEXT NOT NULL,"
@@ -539,7 +539,7 @@ def _holds_claim(conn: sqlite3.Connection, card: str) -> bool:
     def withheld(key: str) -> bool:
         state = cap._state(conn, "comment", key) or {}
         return any(text and not sr.released(conn, "comment", key, field, text) and (
-                       sr.known(conn, text_hash(text)) or remembered_secret(conn, "comment", key, field, text_hash(text)))
+                       sr.known(conn, text_hash(text)) or sr.remembered_secret(conn, "comment", key, field, text_hash(text)))
                    for field, text in (("comment", state.get("body")), ("author", state.get("author"))))
     return any(kind != "comment" or not withheld(key) for kind, key, _ in unconfirmed(conn, card))
 
@@ -1039,7 +1039,7 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
         if wired:   # a card taken in from Linear is stored encoded: what leaves is the text itself
             sent = lambda: _text_values(_texts(leaves()))   # noqa: E731
         if all(held.get(f) == text_hash(texts[f]) for f in TEXT_FIELDS):   # E1: a send still carries the text
-            return _secret_remembered(conn, rev, texts, sent) or decide(rev, texts=False) or ""
+            return sr._secret_remembered(conn, rev, texts, sent) or decide(rev, texts=False) or ""
     elif rev.kind == "comment":
         # t_d94d416c: the author label is a text too (it leaves on a comment_attribution board), so a secret_pattern
         # refusal of it is remembered and held by its hash like the body's, whatever the board's opt-in says now.
@@ -1048,55 +1048,7 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
         if wired:   # t_1e895c38: a masked body leaves in its masked form
             sent = lambda: {**texts, "comment": leaves()["state"]["body"]}
     texts = texts or {}
-    return _secret_remembered(conn, rev, texts, sent) or _secret_remember(conn, rev, texts, decide(rev) or "", sent)
-
-
-def remembered_secret(conn: sqlite3.Connection, kind: str, key: str, field: str, digest: str) -> bool:
-    """E1, read only: a secret_pattern refusal of exactly this text is written down (an author label by its value)."""
-    return sr._has(conn, "kanban_linear_out_secret") and conn.execute(
-        "SELECT 1 FROM kanban_linear_out_secret WHERE kind = ? AND field = ? AND hash = ? AND (key = ? OR field = 'author')",
-        (kind, field, digest, key)).fetchone() is not None
-
-
-def _secret_remembered(conn: sqlite3.Connection, rev: Revision, texts: dict, sent: Any = None) -> str:
-    """E1: the secret_pattern refusal of a text of ``rev`` about to be sent that was refused before ('' when none). A
-    row is judged again by :func:`kanban_linear_secret_release.verdict` (R1, t_a8b33652), which does not depend on the
-    process: it goes when its field now holds a different text or the unchanged text may leave, else it stays. A text
-    recorded as holding a known secret value stays refused whatever the stores hold now, and one the operator released
-    is not held. ``sent()``: ``texts`` in the form a send carries (default: as they are)."""
-    passed = sr.settle(conn, rev.kind, rev.key, texts)
-    hashes = {f: text_hash(t) for f, t in texts.items() if t}
-    hit, stale = [f for f, digest in hashes.items() if sr.known(conn, digest)], []
-    # Author labels recur across comments: their rows are kept, and looked up, by value.
-    rows = conn.execute("SELECT key, field, hash FROM kanban_linear_out_secret WHERE kind = ? AND "
-                        "((key = ? AND field != 'author') OR (field = 'author' AND hash = ?))",
-                        (rev.kind, rev.key, hashes.get("author"))).fetchall() if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_secret'").fetchone() else []
-    judged = sent() if rows and sent else texts
-    for key, field, digest in rows:
-        if hashes.get(field) != digest or (field not in hit and field not in passed and not sr.verdict(judged[field])):
-            stale.append((rev.kind, key, field))
-        elif field not in hit and field not in passed:
-            sr.note_refused(conn, texts[field], judged[field])
-            hit.append(field)
-    if stale:
-        with _txn(conn):
-            conn.executemany("DELETE FROM kanban_linear_out_secret WHERE kind = ? AND key = ? AND field = ?", stale)
-    return f"{rev.kind} {rev.key}: {SECRET_PATTERN_EGRESS}{hit[0]}" if hit else ""
-
-
-def _secret_remember(conn: sqlite3.Connection, rev: Revision, texts: dict, refused: str, sent: Any = None) -> str:
-    """E1: a secret_pattern refusal of one of ``texts`` is written down (see :data:`SECRET_SCHEMA`); ``refused`` back.
-    ``sent``: as in :func:`_secret_remembered`."""
-    field = refused.rpartition(SECRET_PATTERN_EGRESS)[2] if SECRET_PATTERN_EGRESS in refused else None
-    if field in texts:
-        with _txn(conn):
-            conn.execute(SECRET_SCHEMA)   # a board enrolled before E1 gets the table on its first refusal
-            digest = text_hash(texts[field])
-            conn.execute("INSERT OR REPLACE INTO kanban_linear_out_secret (kind, key, field, hash) VALUES (?, ?, ?, ?)",
-                         (rev.kind, digest if field == "author" else rev.key, field, digest))
-        sr.note_refused(conn, texts[field], sent()[field] if sent else None)
-    return refused
+    return sr._secret_remembered(conn, rev, texts, sent) or sr._secret_remember(conn, rev, texts, decide(rev) or "", sent)
 
 
 def _link_stamp(key: str, payload: dict) -> str:

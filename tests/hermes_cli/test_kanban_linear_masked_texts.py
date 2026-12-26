@@ -99,7 +99,7 @@ def _no_secret(fake):
     (f"set DB_PASSWORD={VALUE}, then\ntype {VALUE} there", f"set {_mark(1, 2)}\ntype {_mark(2, 2)}"),   # said again
     (f"{VALUE} is DB_PASSWORD={VALUE}\nok", f"{_mark()}\nok"),
     (f"Cookie: sid={VALUE}; b=c\nso {VALUE}", f"Cookie: {_mark(1, 2)}\nso {_mark(2, 2)}"),
-    (f"PIN is ab1\nDB_PASSWORD=ab1!\ncab12", f"PIN is {_mark(1, 2)}\n{_mark(2, 2)}\ncab12"),
+    ("PIN is ab1\nDB_PASSWORD=ab1!\ncab12", f"PIN is {_mark(1, 2)}\n{_mark(2, 2)}\ncab12"),
     (f"| db | DB_PASSWORD={VALUE} |\n|---|---|\n| a | b |", f"| db | {_mark()}\n|---|---|\n| a | b |"),
     (f"- DB_PASSWORD={VALUE} is in Ace's file\n- next", f"- {_mark()}\n- next"),
     (f"```\nDB_PASSWORD={VALUE}\n```\nok", f"```\n{_mark()}\n```\nok"),
@@ -287,6 +287,31 @@ def test_a_persons_edit_of_the_title_keeps_a_masked_body_and_the_other_way_round
     assert _texts(card) == (f"Soon: rotate API_TOKEN={OTHER}", BODY)
 
 
+def test_a_value_hidden_in_one_text_of_a_card_is_hidden_in_the_others(fake):
+    full = _card("other", f"use {VALUE} there")                        # another card, no rule matches: as before
+    card = _card(f"rotate {VALUE}", f"DB_PASSWORD={VALUE}\nPIN: API_TOKEN=ab1")
+    _comment(card, f"I tried {VALUE} twice")
+    _comment(card, f"now API_TOKEN={OTHER}")
+    _comment(card, f"and {OTHER} works, ab1 is short")
+    _sync()
+    issue = fake.issues[_iid(fake, card)]
+    assert issue["title"] == f"rotate {_mark()}" and _state(card) == lo.CONFIRMED and _gate(card) is None
+    assert sorted(c["body"] for c in fake.comments.values()) == [
+        f"I tried {_mark()}", f"and {_mark()}", f"now {_mark()}"]
+    assert VALUE in fake.issues[_iid(fake, full)]["description"]
+
+
+def test_a_comment_linear_holds_in_full_is_left_alone_when_its_value_is_hidden_later(fake):
+    card = _card("job", "plain")
+    _comment(card, f"I tried {VALUE} twice")
+    _sync()
+    _edit(card, body=BODY)
+    _sync()
+    assert [c["body"] for c in fake.comments.values()] == [f"I tried {VALUE} twice"]
+    assert _state(card) == lo.CONFIRMED and VALUE not in fake.issues[_iid(fake, card)]["description"]
+    assert [m[1] for m in _witness()["masked_texts"]] == ["body"]
+
+
 @pytest.fixture
 def prefixed(fake):
     """A card whose local body holds the hidden value in a line no rule matches any more: a person wrote before the mark."""
@@ -446,6 +471,7 @@ def test_a_withheld_comment_holds_no_claim_and_a_withheld_body_does(unswitched):
     assert _claims(card, child, _iid(fake, card))[0] == lo.REFUSE_PENDING         # not judged yet
     assert cli("linear-sync")["exit"] == 3
     assert _claims(card, child, _iid(fake, card)) == (None, None, None) and _state(card) == lo.PENDING
+    assert "linear_hold" not in json.loads(cli("show", child, "--json")["stdout"])
     _no_secret(fake)
     assert _release(card, f"comment:{note}")["exit"] == 0                         # released: it has to go out first
     assert _claims(card, child, _iid(fake, card)) == (lo.REFUSE_PENDING, lo.REFUSE_PARENT_PENDING, "linear_native_blocked")
