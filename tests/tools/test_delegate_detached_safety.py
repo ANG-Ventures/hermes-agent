@@ -1174,7 +1174,7 @@ def test_an_inherited_route_recovery_does_not_re_resolve_the_model_alias(monkeyp
     spec["execution"]["credential_ref"].update(provider="openai")
     record = {**_record("deleg_alias", owner="boot-a:1.0"), **spec}
 
-    # The built-in alias: a bare gpt-5.5 with no provider resolves to Codex.
+    # An alias under which a bare gpt-5.5 with no provider resolves to Codex.
     monkeypatch.setattr(model_switch, "resolve_model_pair_for_storage",
                         lambda m, p=None: (m, p or ("openai-codex" if m == "gpt-5.5" else None)))
     seen: dict = {}

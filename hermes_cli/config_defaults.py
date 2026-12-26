@@ -2318,8 +2318,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Auto-claim tasks in the review column and spawn the assigned profile with the bundled
         # sdlc-review skill. Disable where every review is done manually from the dashboard.
         "review_dispatch": True,
-        # Seconds between dispatcher ticks. Lower = snappier pickup; higher = less SQL pressure.
-        "dispatch_interval_seconds": 60,
+        "dispatch_interval_seconds": 60,  # lower = snappier pickup; higher = less SQL pressure
+        "orphan_sweep_shared_scan": True,  # boards share one process-list walk; False: one walk each
         # Auto-block after this many consecutive non-success attempts (spawn_failed, timed_out,
         # crashed) for the same task/profile. Reassignment resets the streak.
         "failure_limit": 2,

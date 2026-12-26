@@ -210,29 +210,7 @@ class DirectAlias(NamedTuple):
 
 
 # Built-in direct aliases (extended via config.yaml model_aliases:)
-#
-# Keep bare GPT-5.5 on the ChatGPT/Codex OAuth backend by default.  The OpenAI
-# API catalog also advertises gpt-5.5, but Ace's fleet convention is that
-# `/model gpt-5.5` means the subscription-backed Codex route; users can still
-# request the API route explicitly with `/model openai-api:gpt-5.5`.
-_BUILTIN_DIRECT_ALIASES: dict[str, DirectAlias] = {
-    "gpt-5.5": DirectAlias("gpt-5.5", "openai-codex", ""),
-}
-
-
-def is_builtin_only_direct_alias(name: str) -> bool:
-    """True when ``name`` resolves ONLY through a fork built-in alias (no user override).
-
-    The built-ins encode a fleet convention for an explicitly TYPED model (``/model gpt-5.5``,
-    ``-m gpt-5.5``). They must not re-route a config ``model.default`` that already sits beside
-    an explicit ``model.provider`` (``provider: openai`` + ``default: gpt-5.5`` stays on openai).
-    """
-    key = _clean(name).lower()
-    if key not in _BUILTIN_DIRECT_ALIASES:
-        return False
-    # Read-only: never prime or mutate the process-global DIRECT_ALIASES cache here.
-    fresh, _ok = _load_direct_aliases()
-    return fresh.get(key) == _BUILTIN_DIRECT_ALIASES[key]
+_BUILTIN_DIRECT_ALIASES: dict[str, DirectAlias] = {}
 
 
 def _clean(value: Any) -> str:

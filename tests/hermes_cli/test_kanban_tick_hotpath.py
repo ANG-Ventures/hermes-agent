@@ -286,6 +286,73 @@ def test_board_home_cfg_missing_and_unparseable(board_home):
         os.environ.pop("TICK_HOTPATH_VAR", None)
 
 
+@pytest.mark.parametrize("text", [
+    None, "", "- a list\n", "model: x/y\n", "kanban:\n", "kanban: scalar\n", "kanban: [1, 2]\n",
+    "kanban:\n  a: ${TICK_HOTPATH_VAR}\n  deep: {b: [1, {c: 2}]}\nmodel: {default: m}\nplugins: [p, q]\n",
+])
+@pytest.mark.parametrize("managed", [{}, {"kanban": {"a": "pinned", "deep": {"d": 3}}, "model": "m/n"}])
+def test_board_home_cfg_equals_the_section_of_a_whole_file_read(board_home, monkeypatch, text, managed):
+    """t_e4afdfa2: only the ``kanban`` section is copied; the caller gets what a copy of the whole file gave."""
+    from hermes_cli import managed_scope
+    from hermes_cli.config import _expand_env_vars
+
+    monkeypatch.setenv("TICK_HOTPATH_VAR", "v")
+    monkeypatch.setattr(managed_scope, "load_managed_config", lambda **_k: managed)
+    path = board_home / "config.yaml"
+    if text is not None:
+        path.write_text(text)
+    whole = managed_scope.apply_managed_overlay(_expand_env_vars(kb._board_home_config_raw(path))).get("kanban")
+    expected = whole if isinstance(whole, dict) else {}
+    for _ in range(3):  # the first read parses, the others come from the cache
+        got = kb._board_home_kanban_cfg()
+        assert got == expected
+        got.setdefault("deep", {})["changed"] = "by a caller"
+    assert kb._board_home_kanban_cfg() == expected
+
+
+def test_a_cached_board_home_cfg_read_copies_only_the_kanban_section(board_home, monkeypatch):
+    import copy
+
+    (board_home / "config.yaml").write_text("kanban: {a: 1}\nplugins: {big: [1, 2, 3]}\n")
+    kb._board_home_kanban_cfg()
+    real, copied = copy.deepcopy, []
+    monkeypatch.setattr(copy, "deepcopy", lambda value, *a: (copied.append(value), real(value, *a))[1])
+    assert kb._board_home_kanban_cfg() == {"a": 1}
+    assert {"kanban": {"a": 1}} in copied and not any("plugins" in value for value in copied if isinstance(value, dict))
+
+
+def test_a_tick_reads_the_pool_once_for_every_footprint(board_home, monkeypatch):
+    """t_e4afdfa2: a tick measures each run that ended since the last one; the pool is the same for all of them."""
+    from types import SimpleNamespace
+
+    from hermes_cli import kanban_headroom as kh
+    from hermes_cli import kanban_tick_steps as kts
+    from hermes_cli import kanban_worker_pool as kwp
+    from terminal_backends import ssh
+
+    reads: list = []
+    hosts = [SimpleNamespace(name="h", target="w@h", ssh_port=22, ssh_identity=None)]
+
+    def read_pool(fleet, *, kanban_cfg):
+        reads.append(fleet)
+        return SimpleNamespace(pool_hosts=tuple(hosts))
+
+    monkeypatch.setattr(kwp, "read_pool", read_pool)
+    monkeypatch.setattr(ssh, "control_sockets", lambda _path: [])
+
+    def argv(run_id):
+        return kh._footprint_argv(None, {"host": "h", "target": "w@h", "port": 22, "run_id": run_id}, "s", "cmd", {})
+
+    outside = argv(1)
+    assert len(reads) == 1
+    with kts.scope():
+        assert [argv(i) for i in range(5)] == [outside] * 5
+    assert len(reads) == 2
+    hosts.clear()  # the next tick sees a changed pool
+    with kts.scope(), pytest.raises(RuntimeError, match="not a pool login"):
+        argv(1)
+
+
 # --------------------------------------------------------------------------- 3
 
 

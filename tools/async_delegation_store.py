@@ -13,7 +13,6 @@ import hashlib
 import json
 import math
 import logging
-import marshal
 import os
 import re
 import sys
@@ -42,6 +41,7 @@ from tools.delegation_store.sidecars import (
     read_offloaded_record, sidecar_body, sidecar_path, write_sidecar,
 )
 from utils import atomic_json_write
+from utils.gil import copy_json_by_item, sha256_hex
 
 logger = logging.getLogger(__name__)
 
@@ -187,27 +187,15 @@ def _canonical_record_bytes(record: dict[str, Any]) -> bytes:
     ).encode("utf-8")
 
 
-def _sha256_hex(data: bytes) -> str:
-    """sha256 fed in chunks below 2048 bytes, the size from which hashlib releases the GIL.
-
-    Every record is hashed under the registry lock. In a busy gateway each release waits a switch
-    interval per runnable thread to get the GIL back: 256 records took 10 s instead of 4 ms (t_f27172df)."""
-    digest = hashlib.sha256()
-    view = memoryview(data)
-    for start in range(0, len(view), 2047):
-        digest.update(view[start:start + 2047])
-    return digest.hexdigest()
-
-
 def _record_checksum(record: dict[str, Any]) -> str:
-    return _sha256_hex(_canonical_record_bytes(record))
+    return sha256_hex(_canonical_record_bytes(record))
 
 
 # Process-wide parse cache: {path: ((st_mtime_ns, st_size, st_ino, st_ctime_ns), content_sha256,
 # cached_at, registry, strict_error)}. st_ctime_ns is kernel-owned: any write, or an os.utime that
 # restores an old mtime, moves it, so a same-size in-place rewrite never keeps the stat key. The registry is the lenient (quarantining) parse; ``strict_error`` is
 # the RegistryError a strict load of the same bytes raises (None when every record is valid).
-# The cached object is NEVER handed out: every load returns a private marshal copy of it (~5 ms on
+# Only a ``shared`` reader gets the cached object: every other load returns a private marshal copy of it (~5 ms on
 # the 2.8 MB compacted live registry vs ~90 ms parse + checksums), so a caller that mutates what
 # it read cannot corrupt later reads (Prism 81679117ed4f). Integrity checksums are verified on every
 # miss (the first load after any change), so a corrupted file is still caught once it changes.
@@ -230,11 +218,8 @@ def _invalidate_cache(path: Path) -> None:
 
 
 def _copy_registry(registry: dict[str, Any]) -> dict[str, Any]:
-    """Private copy of a JSON-native registry (marshal round trip is ~3x faster than deepcopy)."""
-    try:
-        return marshal.loads(marshal.dumps(registry))
-    except (ValueError, TypeError):  # pragma: no cover - non-JSON-native value
-        return copy.deepcopy(registry)
+    """Private copy, one record at a time: the whole registry in one call stopped every thread (t_281d31ff)."""
+    return copy_json_by_item(registry, "records")
 
 
 def _load(
@@ -244,11 +229,13 @@ def _load(
     private: bool = False,
     trusted_records: dict[str, tuple[str, bytes]] | None = None,
     verify_content: bool = False,
+    shared: bool = False,
 ) -> dict[str, Any]:
     """Load a registry; strict mode raises on the first invalid record, lenient quarantines.
 
     Served from ``_REGISTRY_CACHE`` while the file's (mtime_ns, size, inode, ctime_ns) is unchanged.
-    Every result is a private copy nobody else holds; ``private`` is kept for call-site clarity.
+    Every result is a private copy nobody else holds, except that ``shared`` without ``private`` returns the
+    cached object itself. A later load replaces that object and never changes it, so a reader may keep it.
     ``trusted_records`` (the records this process just wrote and hashed) forces a re-parse and
     skips re-hashing a record only when the parsed record is EQUAL to the one written.
     ``verify_content`` confirms every cache hit by content hash: a read-modify-write never trusts
@@ -285,7 +272,7 @@ def _load(
                 registry, strict_error = cached[3], cached[4]
                 if strict_error is not None and not allow_invalid_records:
                     raise RegistryError(strict_error)
-                return _copy_registry(registry)
+                return registry if shared and not private else _copy_registry(registry)
         if raw is None:
             raw = handle.read()
     data, strict_error = _parse_registry(raw, path, trusted_records=trusted_records)
@@ -293,7 +280,7 @@ def _load(
         _REGISTRY_CACHE[key] = (stamp, hashlib.sha256(raw).hexdigest(), now, data, strict_error)
     if strict_error is not None and not allow_invalid_records:
         raise RegistryError(strict_error)
-    return _copy_registry(data)
+    return data if shared and not private else _copy_registry(data)
 
 
 def _parse_registry(
@@ -444,7 +431,7 @@ def _write(path: Path, registry: dict[str, Any]) -> None:
             continue
         if isinstance(record, dict):
             canonical = _canonical_record_bytes(record)
-            record["integrity"] = _sha256_hex(canonical)
+            record["integrity"] = sha256_hex(canonical)
             written[delegation_id] = (record["integrity"], canonical)
     try:
         atomic_json_write(path, registry, mode=0o600, indent=None)
@@ -525,13 +512,16 @@ def locked_registry(
     timeout: float | None = None,
     write: bool = True,
     path: Path | None = None,
+    shared: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Lock, load, and optionally atomically persist one profile registry.
 
-    ``write=False`` yields a private snapshot and takes NO lock: the file is only ever replaced
-    atomically, so one open reads one whole committed version. A reader holding the lock kept every
-    dispatch out while it was descheduled (22 s in a nice-19 unit runner, t_c72cb596). Windows keeps
-    the lock: an open file cannot be replaced there. ``path`` (an already-resolved
+    Both modes yield a private copy (``_load``); ``write=False`` drops the caller's changes and takes NO
+    lock: the file is only ever replaced atomically, so one open reads one whole committed version. A reader
+    holding the lock kept every dispatch out while it was descheduled (22 s in a nice-19 unit runner,
+    t_c72cb596). Windows keeps the lock: an open file cannot be replaced there. ``shared``
+    skips the copy of a ``write=False`` read, for a periodic reader of the whole registry: nothing in it may
+    be changed (t_281d31ff). ``path`` (an already-resolved
     registry path) lets a caller that needs the path again (backup) use the very file locked here.
     """
     if path is None:
@@ -539,7 +529,7 @@ def locked_registry(
     elif profile_home is not None:
         raise ValueError("pass profile_home or path, not both")
     if not write and os.name != "nt":
-        yield _load(path, allow_invalid_records=True)
+        yield _load(path, allow_invalid_records=True, shared=shared)
         return
     lpath = path.with_suffix(".lock")  # Same captured home, even if cwd/symlink changes.
     _prepare_directory(path)
@@ -592,7 +582,7 @@ def locked_registry(
                              f"argv={argv}".encode("utf-8", "replace"))
                 handle.flush()
         acquired_at = time.monotonic()
-        registry = _load(path, allow_invalid_records=True, private=write, verify_content=write)
+        registry = _load(path, allow_invalid_records=True, private=write, verify_content=write, shared=shared)
         yield registry
         # Sidecars of records dropped in this transaction are unlinked only after the registry
         # that no longer references them is durably on disk (Prism de9f5c835503).
@@ -2657,7 +2647,7 @@ def admit(
 def admitted_events(profile_home: Path | None = None) -> list[dict[str, Any]]:
     """Copies of every ``admitted`` outbox event (the consumption sweeper's work list)."""
     out: list[dict[str, Any]] = []
-    with locked_registry(profile_home, write=False) as registry:
+    with locked_registry(profile_home, write=False, shared=True) as registry:
         invalid_record_ids = set(registry.get("_invalid_record_ids", []))
         for delegation_id, record in registry["records"].items():
             if str(delegation_id) in invalid_record_ids or not isinstance(record, dict):
