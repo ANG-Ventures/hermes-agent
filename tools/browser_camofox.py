@@ -24,6 +24,7 @@ from urllib.parse import SplitResult, urlsplit, urlunsplit
 import requests
 
 from agent.secret_scope import get_secret
+from browser import named
 from hermes_cli.config import cfg_get, load_config, read_raw_config
 from hermes_constants import get_hermes_home_override, hermes_home_key
 from tools.browser_camofox_state import get_camofox_identity
@@ -103,6 +104,8 @@ def is_camofox_mode() -> bool:
         return False
     from tools import browser_lease
     if browser_lease.selected() is not None:   # a selected identity lease is a CDP override too (t_ce9bd5a3)
+        return False
+    if named.chosen():
         return False
     try:
         from tools.tool_backend_helpers import read_selection

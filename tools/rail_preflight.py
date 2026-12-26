@@ -36,6 +36,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Dict, Iterator, Optional, Tuple
 
+from browser import named
+
 logger = logging.getLogger(__name__)
 
 RAIL_ABSENT_SUFFIX = "_RAIL_ABSENT"
@@ -191,6 +193,8 @@ def browser_rail_error(cdp_url: str, *, host_side: bool = False) -> Optional[str
     gone = unavailable_error()
     if gone:   # a selected identity whose lease child exited: refuse, never fall back (Prism 52ec81c4713e)
         return gone
+    if closed := named.unavailable_error():
+        return closed
     task = _owned_task()
     if not task or not cdp_url:
         return None

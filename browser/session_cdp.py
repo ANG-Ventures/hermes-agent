@@ -9,6 +9,7 @@ from typing import Optional
 
 from agent.proxy_bypass import loopback_request_kwargs
 from agent.redaction.cdp_path import redact_cdp_url
+from browser import named
 
 logger = logging.getLogger(__name__)
 
@@ -108,12 +109,12 @@ def env_cdp_url() -> str:
 
 def get_cdp_override_raw() -> str:
     """The *configured* CDP override, no network I/O: selected identity lease (fork, t_ce9bd5a3; its dead URL
-    once the lease child exited, so the configured browser never stands in) > live ``/browser connect`` >
-    ``BROWSER_CDP_URL`` > ``browser.cdp_url``. Is-it-configured gates (check_fns, local-mode checks, doctor) MUST use this:
+    once the lease child exited, so the configured browser never stands in) > the chat's named browser
+    (``browser.named``) > live ``/browser connect`` > ``BROWSER_CDP_URL`` > ``browser.cdp_url``. Is-it-configured gates (check_fns, local-mode checks, doctor) MUST use this:
     a 10 s discovery probe against a stale URL would stall every schema build."""
     from tools.browser_lease import override_url
     from browser.session_cloud import browser_cfg
-    return override_url() or live_cdp_override() or env_cdp_url() or browser_cfg("cdp_url", "", lambda v: str(v or "").strip())
+    return override_url() or named.override_url() or live_cdp_override() or env_cdp_url() or browser_cfg("cdp_url", "", lambda v: str(v or "").strip())
 
 
 def get_cdp_override() -> str:

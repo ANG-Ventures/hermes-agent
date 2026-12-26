@@ -83,13 +83,13 @@ one core browser tool (beside `browser_cdp` / `browser_dialog` / `browser_vault`
 
 `browser_exec` (`browser_use_cli.py`) drives a browser over CDP through browser-harness. Where that
 CDP endpoint comes from is `browser.session.get_session_info(cache_key)`: operator `BU_CDP_*` env (in
-browser_exec) > CDP override (live `/browser connect` > `BROWSER_CDP_URL` > `browser.cdp_url`) >
+browser_exec) > `browser/named.py` > CDP override (`/browser connect` > `BROWSER_CDP_URL` > `browser.cdp_url`) >
 hybrid `::local` sidecar > cloud provider (failure → local session marked `fallback_from_cloud`) >
 local. The local branch is not a further fallback chain: it tries the consented real profile when
 `browser.use_real_profile` is on, and otherwise (consent off, the profile can't load, or a
 no-profile engine like Lightpanda) runs a browser that does not load the real profile, on the
 configured engine — the packaged Chromium from `browser.launcher.launch_chromium` by default, or
-Lightpanda only when `browser.engine: lightpanda` is set (never tried automatically). That browser
+Lightpanda only when `browser.engine: lightpanda` is set (never automatic). That browser
 is fresh unless a persistent profile is configured (`browser.user_data_dir`, Bot Desktop). One
 browser per cache key (`--remote-debugging-port=0` + `DevToolsActivePort`). State lives in
 `browser/session.py`. Every launched Chromium is stopped

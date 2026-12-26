@@ -20,6 +20,7 @@ import time
 from typing import Dict, Any, Optional, Union
 from pathlib import Path
 from agent.redaction.cdp_path import redact_cdp_url
+from browser import named
 from hermes_constants import get_hermes_home, hermes_home_key
 from utils import env_int, is_truthy_value
 from hermes_cli.config import DEFAULT_CONFIG, cfg_get
@@ -1399,11 +1400,14 @@ def _fallback_call(fn_name: str, arg_defaults: Dict[str, Any], extra_kw: tuple =
         # cannot exist here (placed kanban worker, or a dead loopback endpoint).
         from tools.rail_preflight import browser_capability_error, browser_rail_error
         # acquiring a lease is identity work even before any override exists (#477 split)
-        rail = (browser_capability_error(identity=bool(args.get("lease_identity")))
+        named_choice = str(args.get("browser") or "").strip() if fn_name == "browser_navigate" else ""
+        rail = ((named_choice and _choose_named_browser(named_choice, args))
+                or browser_capability_error(identity=bool(args.get("lease_identity")))
                 or (args.get("lease_identity") and _connect_lease(args["lease_identity"], args.get("lease_class")))
                 or browser_rail_error(_cdp._get_cdp_override_raw()))
         if rail:
             return _dumps(_err(rail))
+        _session.sync_named_browser(kw.get("task_id"))
         params = {a: args.get(a, d) for a, d in arg_defaults.items()}
         params["task_id"] = kw.get("task_id")
         for k in extra_kw:
@@ -1411,8 +1415,35 @@ def _fallback_call(fn_name: str, arg_defaults: Dict[str, Any], extra_kw: tuple =
         out = globals()[fn_name](**params)
         if args.get("lease_identity"):
             out = _with_lease_info(out)
-        return out
+        return _with_named_browser(out) if fn_name == "browser_navigate" else out
     return call
+
+
+def _choose_named_browser(name: str, args: dict[str, Any]) -> Optional[str]:
+    """``browser_navigate(browser=<name>)``: remember the choice for this chat. Error text, or None."""
+    if args.get("lease_identity"):
+        return "Pass browser or lease_identity, not both"
+    return named.choose(name)
+
+
+def _with_named_browser(out: str) -> str:
+    """A navigate in a chat on a named browser says which one, so the model sees the account it acts on."""
+    name = named.chosen()
+    return _dumps({**json.loads(out), "browser": name}) if name else out
+
+
+def _navigate_schema_overrides() -> dict[str, Any]:
+    """The ``browser`` argument, advertised only on a profile with ``browser.named_browsers``."""
+    names = sorted(named.named_browsers())
+    if not names:
+        return {}
+    params: Any = _BROWSER_SCHEMA_MAP["browser_navigate"]["parameters"]
+    return {"parameters": {**params, "properties": {**params["properties"], "browser": {
+        "type": "string", "enum": [*names, named.ORDINARY],
+        "description": "Named local browser to use, each with its own signed-in account. Remembered for this chat: "
+                       f"every browser tool stays on it until another is named. '{named.ORDINARY}' returns to the "
+                       "ordinary browser. If it is closed the call fails; no other browser is used.",
+    }}}}
 
 
 def _with_lease_info(out: str) -> str:
@@ -1473,4 +1504,6 @@ registry.register(name="browser_lease_release", toolset="browser", schema=_BROWS
 for _name, _emoji, _check_fn, _defaults, *_extra in _BROWSER_TOOL_TABLE:
     registry.register(name=_name, toolset="browser", schema=_BROWSER_SCHEMA_MAP[_name],
                       handler=_routed_handler(_name, _fallback_call(_name, _defaults, *_extra)),
-                      check_fn=_check_fn, emoji=_emoji)
+                      check_fn=_check_fn, emoji=_emoji,
+                      dynamic_schema_overrides=_navigate_schema_overrides if _name == "browser_navigate" else None,
+                      compat_args=("browser",) if _name == "browser_navigate" else ())

@@ -1,0 +1,154 @@
+"""Named local browsers (``browser.named_browsers``: name -> loopback DevTools address), chosen per chat.
+
+``browser_navigate(browser=<name>)`` records the choice for the calling chat; every CDP lookup
+(``session_cdp.get_cdp_override_raw`` and its ``tools.browser_tool_cdp`` twin) reads it back. The choice is one
+small file per chat, so it survives a gateway restart: a chat that picked an account must not wake up in another
+browser. With a choice made nothing stands in for that browser: an unknown name, a bad address or a closed browser
+is an error naming it (``unavailable_error``), and the override is a dead URL meanwhile.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import NamedTuple, Optional
+from urllib.parse import urlsplit
+
+from agent.delegation_context import current_delegation_id, delegation_root_session_id, is_delegated_child_context
+from agent.proxy_bypass import is_loopback_host, loopback_request_kwargs
+from browser.session_cloud import browser_cfg
+from gateway.session_context import get_session_env, resolve_current_session_id
+from hermes_constants import get_hermes_home
+from tools import browser_lease
+from utils.files import atomic_write_text
+
+ORDINARY = "default"  # reserved: browser_navigate(browser="default") returns the chat to the ordinary browser
+_PROBE_TIMEOUT_S = 5.0
+
+
+class Current(NamedTuple):
+    """The calling chat's named browser: ``name`` ("" = none chosen), its live WebSocket URL, or the error."""
+
+    name: str = ""
+    ws_url: str = ""
+    error: Optional[str] = None
+
+
+def named_browsers() -> dict[str, str]:
+    """``browser.named_browsers`` of the active profile, read on every call."""
+    def parse(value) -> dict[str, str]:
+        if not isinstance(value, dict):
+            return {}
+        return {str(name): str(address or "").strip() for name, address in value.items() if str(name) != ORDINARY}
+    return browser_cfg("named_browsers", {}, parse)
+
+
+def _loopback_url(address: str) -> str:
+    """``http://host:port`` for a loopback DevTools address, else "". A full ``/devtools/browser/<id>`` URL is
+    refused: its id changes at every browser start."""
+    parts = urlsplit(address if "://" in address else f"http://{address}")
+    try:
+        port = parts.port
+    except ValueError:
+        return ""
+    if (parts.scheme not in ("http", "ws") or not port or parts.path not in ("", "/") or parts.query
+            or parts.username or not is_loopback_host(parts.hostname)):
+        return ""
+    return f"http://{parts.netloc}"
+
+
+def _chats() -> list[str]:
+    """Whose choice applies here, nearest first. A delegated child follows its chat until it chooses for
+    itself; its own choice never moves the chat."""
+    route = get_session_env("HERMES_SESSION_KEY", "")
+    if is_delegated_child_context():
+        chats = [f"child:{current_delegation_id()}", route or delegation_root_session_id()]
+    else:
+        chats = [route or resolve_current_session_id() or ""]
+    return [chat for chat in chats if chat]
+
+
+def _choice_file(chat: str) -> Path:
+    return get_hermes_home() / "state" / "named-browser" / hashlib.sha256(chat.encode()).hexdigest()
+
+
+def _read_choice(chat: str) -> str:
+    try:
+        return _choice_file(chat).read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return ""
+
+
+def chosen() -> str:
+    """The name the calling chat chose, "" for the ordinary browser. Always "" with no named browsers, and on an
+    identity lease, which outranks the choice."""
+    if not named_browsers() or browser_lease.selected() is not None:
+        return ""
+    name = next((name for chat in _chats() if (name := _read_choice(chat))), "")
+    return "" if name == ORDINARY else name
+
+
+def choose(name: str) -> Optional[str]:
+    """Point the calling chat at ``name`` from now on; error text, or None. A closed browser is still chosen, so
+    a later call without a name fails too instead of acting on the previous account."""
+    if browser_lease.selected() is not None:
+        return "browser and lease_identity cannot be combined: this run is on an identity lease"
+    if name != ORDINARY and name not in named_browsers():
+        return _unknown(name)
+    chats = _chats()
+    if not chats:
+        return f"Browser {name!r} was not selected: this call belongs to no chat to remember it for"
+    path = _choice_file(chats[0])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, name)
+    return None
+
+
+def carry_choice(old_session_id: str, new_session_id: str) -> None:
+    """Compression gave the conversation a new session id: keep its browser."""
+    if name := _read_choice(old_session_id):
+        atomic_write_text(_choice_file(new_session_id), name)
+
+
+def _unknown(name: str) -> str:
+    known = ", ".join(sorted(named_browsers())) or "none"
+    return (f"Unknown browser {name!r}: it is not in browser.named_browsers (configured: {known}). "
+            "No other browser was used in its place.")
+
+
+def override_url() -> str:
+    """The CDP override the chat's choice imposes, no network I/O; "" when it chose none."""
+    name = chosen()
+    return (_loopback_url(named_browsers().get(name, "")) or browser_lease.DEAD_URL) if name else ""
+
+
+def current() -> Current:
+    """The chat's named browser, asked now: its WebSocket URL changes at every browser start."""
+    name = chosen()
+    if not name:
+        return Current()
+    address = named_browsers().get(name)
+    if address is None:
+        return Current(name, error=_unknown(name))
+    url = _loopback_url(address)
+    if not url:
+        return Current(name, error=(f"Browser {name!r} has an unusable address in browser.named_browsers: it must be "
+                                    "a loopback host and port such as http://127.0.0.1:9401. "
+                                    "No other browser was used in its place."))
+    import requests  # health: allow PLC0415 -- startup cost: only a chat on a named browser pays for it
+    try:
+        response = requests.get(f"{url}/json/version", timeout=_PROBE_TIMEOUT_S, **loopback_request_kwargs(url))
+        response.raise_for_status()
+        ws_url = str(response.json().get("webSocketDebuggerUrl") or "")
+    except (requests.RequestException, json.JSONDecodeError, AttributeError):
+        ws_url = ""
+    if not ws_url:
+        return Current(name, error=(f"Browser {name!r} is closed: no browser answers at {url}. Start it, then retry. "
+                                    "No other browser was used in its place."))
+    return Current(name, ws_url)
+
+
+def unavailable_error() -> Optional[str]:
+    """Why the chat's named browser cannot be used right now, or None (also when it chose none)."""
+    return current().error
