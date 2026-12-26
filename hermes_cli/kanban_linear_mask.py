@@ -234,7 +234,7 @@ def _in_linear(conn: sqlite3.Connection, kind: str, key: str, field: str, digest
     return any(conn.execute(f'SELECT 1 FROM "{table}" WHERE kind = ? AND key = ?', (kind, key)).fetchone()
                for (table,) in conn.execute(
                    "SELECT name FROM sqlite_master WHERE type = 'table' AND (name = 'kanban_linear_out_confirmed'"
-                   " OR name GLOB 'kanban_linear_out_unenrolled_*_confirmed')").fetchall())
+                   " OR (substr(name, 1, 29) = 'kanban_linear_out_unenrolled_' AND substr(name, -10) = '_confirmed'))").fetchall())
 
 
 def make(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str, text: Any) -> bool:

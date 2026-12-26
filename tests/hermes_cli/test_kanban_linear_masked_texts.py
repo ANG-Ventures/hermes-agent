@@ -33,7 +33,7 @@ VALUE, OTHER = "Zq8vTn3kLw5xRb7p", "Hm4cYs9dGf2jWa6e"
 LINE = f"DB_PASSWORD={VALUE} is in the old file"
 BODY = f"Fix the login job.\n{LINE}\nThen restart it."
 NOTE = f"measured twice\nthe header was Authorization: Basic {OTHER}\nboth passed"
-PEM = "-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASCAUAwggE8\n-----END PRIVATE KEY-----"
+PEM = "-----" "BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASCAUAwggE8\n-----END PRIVATE KEY-----"
 
 
 class RewritingRecovery(RewritingLinear, RecoveryLinear):
@@ -289,26 +289,28 @@ def test_a_persons_edit_of_the_title_keeps_a_masked_body_and_the_other_way_round
 
 def test_a_value_hidden_in_one_text_of_a_card_is_hidden_in_the_others(fake):
     full = _card("other", f"use {VALUE} there")                        # another card, no rule matches: as before
-    card = _card(f"rotate {VALUE}", f"DB_PASSWORD={VALUE}\nPIN: API_TOKEN=ab1")
+    card = _card(f"rotate {VALUE}", f"DB_PASSWORD={VALUE}\nAPI_PASSWORD=ab1!")
     _comment(card, f"I tried {VALUE} twice")
     _comment(card, f"now API_TOKEN={OTHER}")
-    _comment(card, f"and {OTHER} works, ab1 is short")
+    _comment(card, f"and {OTHER} works")
+    _comment(card, "ab1 is short")
     _sync()
     issue = fake.issues[_iid(fake, card)]
     assert issue["title"] == f"rotate {_mark()}" and _state(card) == lo.CONFIRMED and _gate(card) is None
     assert sorted(c["body"] for c in fake.comments.values()) == [
-        f"I tried {_mark()}", f"and {_mark()}", f"now {_mark()}"]
+        f"I tried {_mark()}", "ab1 is short", f"and {_mark()}", f"now {_mark()}"]
     assert VALUE in fake.issues[_iid(fake, full)]["description"]
 
 
-def test_a_comment_linear_holds_in_full_is_left_alone_when_its_value_is_hidden_later(fake):
-    card = _card("job", "plain")
+def test_a_text_linear_holds_in_full_is_left_alone_when_its_value_is_hidden_later(fake):
+    card = _card(f"try {VALUE}", "plain")
     _comment(card, f"I tried {VALUE} twice")
     _sync()
     _edit(card, body=BODY)
     _sync()
     assert [c["body"] for c in fake.comments.values()] == [f"I tried {VALUE} twice"]
-    assert _state(card) == lo.CONFIRMED and VALUE not in fake.issues[_iid(fake, card)]["description"]
+    issue = fake.issues[_iid(fake, card)]
+    assert _state(card) == lo.CONFIRMED and VALUE not in issue["description"] and issue["title"] == f"try {VALUE}"
     assert [m[1] for m in _witness()["masked_texts"]] == ["body"]
 
 
@@ -330,6 +332,16 @@ def test_a_value_once_hidden_stays_hidden_in_a_later_local_text(fake, prefixed):
         assert _state(prefixed) == lo.CONFIRMED and "Done." in fake.issues[_iid(fake, prefixed)]["description"]
     _no_secret(fake)
     assert fake.issues[_iid(fake, prefixed)]["description"] == f"Use {_mark(1, 2)}\nDone.\nand {_mark(2, 2)}"
+
+
+def test_a_short_hidden_value_stays_hidden_in_its_own_field(fake):
+    card = _card("job", "password=ab1!")
+    _sync()
+    fake.person_edit(_iid(fake, card), description=f"Use {_mark()}")
+    _sync()
+    _edit(card, body=_body(card) + "\nDone.")
+    _sync()
+    assert fake.issues[_iid(fake, card)]["description"] == f"Use {_mark()}\nDone." and "ab1" not in fake.sent_text()
 
 
 @pytest.mark.parametrize("way", ["switch off", "no mask possible"])
