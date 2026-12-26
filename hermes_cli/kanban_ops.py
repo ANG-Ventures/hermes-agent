@@ -646,6 +646,10 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     dispatchers against the same kanban.db."""
     if not getattr(args, "force", False):
         return _err(_DAEMON_DEPRECATED, 2)
+    from hermes_cli.kanban_coordinator import away
+    gone = away()
+    if gone is not None:  # a dispatcher here would only log a refused open every tick (t_5eb5b001)
+        return _err(f"kanban: {gone.line()}; the dispatcher runs there, not started here", 3)
 
     # Init before printing "started" so the DB path is right and init errors
     # surface immediately.

@@ -396,6 +396,20 @@ hermes kanban --board restored list
 
 Import creates a **new** board. If the slug is taken, use the suffixed slug printed by the command. It never merges into the original. Keep the archive private: it includes tasks, comments, history and attachments by default. Use `--no-attachments` to omit the files.
 
+### Move every board and the dispatcher to another computer
+
+`boards export` moves one board as a new board. To move the whole kanban home (every board's database, the attachments and the dispatcher) to another computer you reach by ssh, and keep card ids, history and attachment rows as they are:
+
+```bash
+hermes kanban coordinator move --to pool-host            # away from this computer
+hermes kanban coordinator move --to here                 # back
+hermes kanban coordinator status                         # where this computer thinks the board lives
+```
+
+The move copies everything while the board is in use, then stops writers, copies what changed, rewrites each attachment row to the new home's directory and opens a sample of them there. Only then does the new home take the board; if a sample does not open, the old home keeps it. Cards that are running stop the move unless you pass `--release-running`, which ends their runs and returns the cards to their queue. `--stop-cmd` and `--start-cmd` run your own dispatcher stop and start commands on the old and new home; a gateway's embedded dispatcher on the old home stops placing cards by itself on its next tick. `--also <ssh destination>` (repeatable) points further computers at the new home.
+
+After the move, `<home>/kanban/coordinator.json` on the old computer names the new one. Board verbs typed there (`create`, `list`, `show`, `comment`, `attach`, `complete`, `block`, `unblock` and the like) and the kanban tools run on the new home over ssh; a `--body-file` or an attached file is sent with the call. Verbs that work on the computer they run on (`daemon`, `dispatch`, `gc`, `boards export`, `watch`, ...) are refused there with the command to run on the new home, and a writable open of the old database files is refused. A `/kanban` typed in a chat on the old computer is not forwarded yet: it reads the old copy and refuses to write. The other computer needs `hermes` on its `PATH` (or pass `--remote-cmd`), `rsync`, and the same Hermes version. Both computers must be up: this is a planned move, not a takeover of a dead one.
+
 For a suspected database problem, `hermes kanban --board restored repair` checks integrity. This can **modify the board**: for supported index-only corruption it backs up the damaged database and rebuilds the affected indexes. It reports other corruption without repairing it.
 
 For a multi-line task, use `hermes kanban create "Review the report" --body-file brief.md` or `--body-file -` to read stdin instead of `--body`. When subscribing with `hermes kanban notify-subscribe`, `--notifier-profile` selects the agent that delivers the notification, not the worker assigned to the card. It defaults to the active agent.

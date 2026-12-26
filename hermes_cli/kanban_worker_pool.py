@@ -344,14 +344,14 @@ def _ssh_user_ok(user) -> bool:
 
 
 def worker_login(sidecar: Mapping, hid: str) -> Tuple[Optional[str], Optional[str]]:
-    """``(login, key)`` a worker on ``hid`` uses: the row's value, else the top-level one. A login that
-    is absent or the retired kanbanw is None, as is an absent key: the caller does not place the host
-    (t_aad02bc5). Never returns kanbanw."""
+    """``(login, key)`` a worker on ``hid`` uses: the row's value, else the top-level one. None for an absent login,
+    the retired kanbanw (never returned) or an absent key: the caller does not place the host (t_aad02bc5)."""
+    from hermes_cli.kanban_coordinator import key_here
     row = (sidecar.get("hosts") or {}).get(hid) or {}
     user = row.get("ssh_user", sidecar.get("ssh_user"))
     ident = row.get("ssh_identity", sidecar.get("ssh_identity"))
     return (user if _ssh_user_ok(user) and user != SSH_USER else None,
-            ident if _ssh_identity_ok(ident) else None)
+            key_here(ident) if _ssh_identity_ok(ident) else None)
 
 
 def validate_sidecar(doc) -> List[str]:
