@@ -13,49 +13,42 @@ scorer (headroom gate -> ci-box default_first -> overrides) with its reserve-at-
 the Prism pool and test-gate share one reservation ledger instead of one each. allocd adds no second accounting: its
 answer IS ``placement.admit``'s answer on the same files, with the P0 reserve held back for non-P0 classes.
 
-Fallback (the card's contract):
+ONE writer (FAB-A1b, t_8420afe7): this client never writes the ledger. Before it, an unreachable allocd made a
+client on allocd's own host run the scorer in-process and book, renew and release in the ledger FILE; once the
+allocator can be another host (the fabric role), those rows land in a file nobody reads. That fallback is deleted.
+An allocd restart therefore PAUSES starts on its own host for the seconds it takes, as it always did for every other
+host; it is no longer booked around.
+
+When allocd gives no answer (the card's contract):
   * allocd UNREACHABLE (connection refused, 5xx, 503 router-off, a garbled reply, or a request timeout whose /health
-    probe also fails) is a LIVENESS fault: the client logs ``allocd_unreachable`` to var/placement/events.jsonl and
-    runs the SAME scorer in-process on the same ledger (fail-OPEN). "Unseen != lost": a request allocd never answered
-    is not a refusal.
+    probe also fails) is a LIVENESS fault, on every host: the client logs ``allocd_unreachable_remote`` to
+    var/placement/events.jsonl and answers "wait": admit -> no host, reason ``allocd_unreachable_remote`` (the answer
+    a host other than allocd's always got; every consumer already reads it as "ask again", so the name stays);
+    release / renew -> False, or ``Unreachable`` with ``strict=True``. Nothing is written. "Unseen != lost": a
+    request allocd never answered is not a refusal, and the caller re-asks with the same ``job_id``: if allocd booked
+    it before its reply was lost, allocd's reuse_job hands that row back (zero double admits).
   * allocd SLOW is not allocd down (t_0c2a33a5): a request TIMEOUT is followed by one cheap GET /health
     (HEALTH_PROBE_S, inside the same budget). When it answers ok:true, allocd is alive and queued on STATE.lock under
     load: the client logs ``allocd_slow`` and answers deferred (admit -> reason ``allocd_slow``; release/renew -> False,
-    renew(strict=True) raises Unreachable) and NEVER falls back. Falling back there took the ledger flock that allocd
-    then blocked on, timing out the next callers too: a self-sustaining allocd_unreachable/allocd_wedged_lock storm.
+    renew(strict=True) raises Unreachable).
     /health answers off STATE.lock, so ok:true proves the process, not progress (Prism 13942ef9c2c7): its monotonic
     ``admits``+``refusals`` are memoed across processes in var/placement/alloc-client-slow.json; the same pid with
-    those counters frozen for > WEDGE_S is WEDGED -> ``allocd_wedged`` + the unreachable fallback. Any answered
+    those counters frozen for > WEDGE_S is WEDGED -> ``allocd_wedged`` + the unreachable answer. Any answered
     request clears the memo.
-  * the fallback asks with ``reuse_job``: if allocd booked this job_id before its reply was lost, the fallback returns
-    that row instead of booking a second one (zero double admits across the outage and on recovery).
-  * a STALE or absent pressure vector stays CLOSED (fail-CLOSED), in allocd and in the fallback alike, because both
-    run the same scorer over the same var/fleet-pressure.json (refreshed by the host push path, t_ddd33238).
-  * a 409 from allocd is the scorer's refusal: final for this tick, never retried through the fallback.
-  * a 400/401/403/404/422 (any 4xx but 408/409/410/429) is TERMINAL: ``Refused`` is raised and the fallback never
-    runs, so a token refusal from allocd can never be bypassed by writing the ledger directly. A token file that
+  * a STALE or absent pressure vector stays CLOSED (fail-CLOSED) in allocd, the one scorer over
+    var/fleet-pressure.json (refreshed by the host push path, t_ddd33238).
+  * a 409 from allocd is the scorer's refusal: final for this tick.
+  * a 400/401/403/404/422 (any 4xx but 408/409/410/429) is TERMINAL: ``Refused`` is raised. A token file that
     exists but is empty or unreadable is the same (fail-CLOSED); only a MISSING file means "no auth".
-  * the fallback is BOUNDED: it takes the ledger flock with LOCK_NB until the liveness budget (FALLBACK_BUDGET_S
-    from the start of the call) runs out, then answers deferred ``allocd_wedged_lock`` -- an allocd wedged while
-    holding the flock never hangs a consumer.
-
-ONE ledger, also across the transport (split-ledger rule): the fallback writes the ledger in THIS fleet root, which is
-allocd's ledger only on allocd's own host (``router.host`` in config/fleet-hosts.json, default mac-studio). A client
-on any other host (a Linux consumer over the ssh mux) never falls back to its local ledger: with allocd unreachable
-it gets a deferred ``allocd_unreachable_remote`` (logged loud), and its release/renew return False without writing.
-The host is ``ALLOC_CLIENT_HOST`` or the hostname, resolved through the table's aliases.
-A reservation this process booked in the fallback and later finds gone (/renew 410, or the fallback renew misses
-it) is re-admitted with ``reuse_job`` for the RENEW's ttl_s, PINNED to the host the job runs on (``candidates``); if
-that host cannot take it, renew() returns False and logs ``renew_host_lost`` (the caller decides). release/renew of
-the old id then act on the replacement.
+  * the whole call fits in FALLBACK_BUDGET_S (the name is kept for the consumers that read it): the request deadline
+    plus the /health probe.
 
 Transport (Ace Q3): allocd listens on 127.0.0.1 only; a Linux consumer reaches it through the control plane's existing
 ssh mux (``ssh -O forward -L 18850:127.0.0.1:18850 <studio>``), never a LAN listener. ``ALLOCD_URL`` overrides the URL.
 Auth: when var/alloc/tokens/<consumer> exists the client sends it as a bearer token (allocd then requires it). A
 consumer that has ever had a token (``allocd.py --mint`` writes var/alloc/protected/<consumer> first; a client that
-reads a token writes it too) is PROTECTED: from then on a MISSING token file is refused like an empty one, in allocd
-and in the fallback alike, so the fallback never treats the owner's name as its credential (review r3). The
-token is resolved FIRST, before the router-off shortcut or any fallback, so an empty/unreadable token file is refused
+reads a token writes it too) is PROTECTED: from then on a MISSING token file is refused like an empty one (review
+r3). The token is resolved FIRST, before the router-off shortcut, so an empty/unreadable token file is refused
 even with allocd off. release/renew take ``consumer`` as a REQUIRED argument and send the token of the reservation's
 OWNER (known from this process's admit, or the local ledger row); a consumer that is not the owner is refused
 client-side, and an owner unknown here is checked by allocd against the ledger row (403 -> Refused).
@@ -133,9 +126,9 @@ def _fleet_root(root: Optional[Path] = None) -> Path:
 
 DEMAND_BINDINGS_REL = Path("var") / "alloc" / "demand-bindings"
 DEFAULT_URL = "http://127.0.0.1:18850"
-FALLBACK_BUDGET_S = 2.8              # THE budget: the whole call (request + /health probe + fallback flock) fits in it
+FALLBACK_BUDGET_S = 2.8              # THE budget: the whole call (request + /health probe) fits in it
 HEALTH_PROBE_S = 0.5                 # the liveness read after a request timeout (slow vs wedged), inside the budget
-TIMEOUT_S = 2.0                      # request deadline: budget less the probe leaves 0.3 s for the fallback flock
+TIMEOUT_S = 2.0                      # request deadline
 WEDGE_S = 3 * FALLBACK_BUDGET_S       # frozen /health counters this long = wedged, not slow (>= 3 timed-out calls)
 SLOW_MEMO_REL = Path("var") / "placement" / "alloc-client-slow.json"   # cross-process: callers are short-lived
 DEFAULT_ROUTER_HOST = "mac-studio"
@@ -178,7 +171,7 @@ class AdmitResult:
     host: Optional[str]
     reservation_id: Optional[str]
     reason: str                       # "" on a pick; the scorer's refusal otherwise
-    source: str                       # allocd | fallback
+    source: str                       # allocd | deferred (allocd slow) | fallback (allocd gave no answer: no host)
     rule: str = ""
     band: Optional[str] = None
     detail: Optional[dict] = None
@@ -222,7 +215,7 @@ def log_event(kind: str, *, root: Optional[Path] = None, **fields) -> None:
 
 
 class Refused(Exception):
-    """A TERMINAL answer (bad request, bad/missing token, wrong owner): never a reason to fall back."""
+    """A TERMINAL answer (bad request, bad/missing token, wrong owner): never retried as a liveness fault."""
 
 
 class TokenUnreadable(Refused):
@@ -325,8 +318,8 @@ def mark_protected(consumer: str, *, root: Optional[Path] = None) -> None:
 def _token(consumer: str, *, root: Optional[Path] = None) -> Optional[str]:
     """The consumer's bearer token. None ONLY when the file is missing AND the consumer was never protected (no
     token ever minted or read for it); empty / unreadable / missing-for-a-protected-consumer raises TokenUnreadable.
-    This is the one auth rule for allocd and the fallback alike: in the fallback the name is never the credential
-    (review r3, Prism 092aba2d5cc6). An empty or non-plain consumer name is refused outright."""
+    The name is never the credential (review r3, Prism 092aba2d5cc6). An empty or non-plain consumer name is
+    refused outright."""
     if not isinstance(consumer, str) or not consumer or consumer in (".", "..") or "/" in consumer or "\x00" in consumer:
         raise Refused(f"consumer name required (got {consumer!r})")
     p = _fleet_root(root=root) / TOKENS_REL / consumer
@@ -411,7 +404,7 @@ def _frozen_for(pid, progress: list, *, root: Optional[Path] = None) -> float:
 
 def _allocd_slow(exc: BaseException, t0: float, op: str, consumer: str, *, root: Optional[Path] = None, **ids) -> bool:
     """A request timeout on an allocd that still answers /health AND still makes progress: log ``allocd_slow``,
-    True = defer (no fallback). Counters frozen > WEDGE_S on the same pid: log ``allocd_wedged``, False = fall back."""
+    True = slow. Counters frozen > WEDGE_S on the same pid: log ``allocd_wedged``, False = treat as unreachable."""
     if not isinstance(exc, TimedOut):
         return False
     doc = _health(HEALTH_PROBE_S)          # never clamped to the budget left: a 0.05 s probe would read slow as down
@@ -540,7 +533,6 @@ def lookup_unit(workload, host, unit_id, *, timeout=TIMEOUT_S, root: Optional[Pa
         # authorize_start that upgraded this process's own booking lost its reply (t_b18b346e). Without this the
         # cancel release is Refused on the stale base owner and the lease is stranded until its TTL.
         _OWNER[_state_key(rid, root)] = identity
-        _FALLBACK_ISSUED.pop(_state_key(rid, root), None)
     return result
 
 
@@ -674,8 +666,6 @@ def authorize_start(workload: str, host: str, unit_id: str, *, ttl_s: float = 90
             or type(result.get("reused")) is not bool):
         raise Unreachable("invalid authorization receipt")
     _OWNER[_state_key(result["reservation_id"], root)] = identity
-    # The door now owns this lease's recovery lifecycle, including an idempotently reused upgrade.
-    _FALLBACK_ISSUED.pop(_state_key(result["reservation_id"], root), None)
     return {**result, "authorized": True}
 
 
@@ -771,7 +761,6 @@ def recover_existing(workload, host, unit_id, reservation_id, *, container_id,
             or not dm._num(out.get('until')) or out['until'] <= time.time()):
         raise Unreachable('invalid accounting receipt')
     _OWNER[_state_key(reservation_id, root)] = identity
-    _FALLBACK_ISSUED.pop(_state_key(reservation_id, root), None)
     return AccountingReceipt(workload, host, unit_id, reservation_id, container_id,
                              container_name, float(out['until']), out['reused'])
 
@@ -787,7 +776,9 @@ def _router_host(*, root: Optional[Path] = None) -> str:
 
 
 def ledger_is_local(table=None, *, root: Optional[Path] = None) -> bool:
-    """True when this process runs on allocd's host, i.e. the fallback's ledger IS allocd's ledger."""
+    """True when this process runs on allocd's host (``router.host``), i.e. the ledger file under this fleet root is
+    allocd's. Nothing here WRITES on it any more (FAB-A1b); it only says whether that file may be READ as allocd's
+    (_owner below; hermes-agent kanban_headroom.confirm_class until card A1a)."""
     me = os.environ.get("ALLOC_CLIENT_HOST") or socket.gethostname()
     want = _router_host(root=root)
     try:
@@ -799,9 +790,9 @@ def ledger_is_local(table=None, *, root: Optional[Path] = None) -> bool:
     return (table.resolve(want) or want) in mine
 
 
-# reservations booked by THIS process in the fallback: rid -> admit kwargs (re-admitted with reuse_job when gone)
-_FALLBACK_ISSUED: dict = {}
-_REPLACED: dict = {}                  # old rid -> the rid that replaced it
+# old rid -> the rid that replaced it. Nothing fills it since the fallback's re-admit went (FAB-A1b); kept, with
+# _current, until hermes-agent stops reading it (kanban_headroom._alloc_current, card A1a).
+_REPLACED: dict = {}
 _OWNER: dict = {}                     # rid -> the consumer that booked it (from this process's AdmitResults)
 
 
@@ -816,10 +807,6 @@ def _current(rid: str, *, root: Optional[Path] = None) -> str:
         seen.add(rid)
         rid = _REPLACED[_state_key(rid, root)]
     return rid
-
-
-def _budget_left(t0: float) -> float:
-    return max(0.05, FALLBACK_BUDGET_S - (time.monotonic() - t0))
 
 
 def _owner(rid: str, consumer: str, *, root: Optional[Path] = None) -> str:
@@ -878,16 +865,16 @@ def _call(path: str, body: dict, *, timeout: float, token=_UNSET, headers=None, 
                 return exc.code, json.loads(exc.read() or b"{}")
             except ValueError:
                 if exc.code == 409:
-                    # A malformed 409 remains a refusal, never an admission through fallback.
+                    # A malformed 409 remains a refusal, never a liveness fault.
                     return 409, {"reason": "refused (unparseable 409 body)"}
                 error = Unreachable(f"HTTP {exc.code} with an unparseable body")
             except (OSError, http.client.HTTPException) as read_exc:
                 if exc.code == 409:
-                    # allocd answered 409: an unreadable body is still a refusal, never Unreachable -> fallback.
+                    # allocd answered 409: an unreadable body is still a refusal, never Unreachable.
                     return 409, {"reason": "refused (unreadable 409 body)"}
                 error = Unreachable(_transport_error(read_exc, req))
         elif 400 <= exc.code < 500 and exc.code not in (408, 429):
-            # TERMINAL: authentication/ownership refusals cannot use the fallback ledger.
+            # TERMINAL: an authentication/ownership refusal is allocd's answer.
             error = Refused(f"HTTP {exc.code} from allocd on {path}{_error_text(exc)}")
         else:
             error = _root_refused(exc) or Unreachable(f"HTTP {exc.code}")
@@ -899,7 +886,7 @@ def _call(path: str, body: dict, *, timeout: float, token=_UNSET, headers=None, 
 
 
 def _receipt(code: int, out, field: str) -> bool:
-    """A lifecycle reply: 200 must carry a boolean ``field`` (else Unreachable, so strict/fallback handling runs,
+    """A lifecycle reply: 200 must carry a boolean ``field`` (else Unreachable, so the not-run handling runs,
     never "gone" and never AttributeError: t_430834ff); any other code allocd answered (410 gone, 409) is False."""
     if code == 200:
         if not isinstance(out, dict) or type(out.get(field)) is not bool:
@@ -908,47 +895,50 @@ def _receipt(code: int, out, field: str) -> bool:
     return False
 
 
-def _fallback_admit(consumer: str, *, job_id: str, ttl_s: float, klass: Optional[str], footprint, job_kw: Mapping,
-                    previous, why: str, t0: float, candidates=None, root: Optional[Path] = None) -> AdmitResult:
-    table = placement.load_hosts(root=root)
-    if not ledger_is_local(table, root=root):
-        # split-ledger rule: a non-router host's ledger is not allocd's; booking there double-admits
-        log_event("allocd_unreachable_remote", consumer=consumer, job_id=job_id, op="admit", error=why, url=url(), root=root)
-        return AdmitResult(None, None, "allocd_unreachable_remote", "fallback", consumer=consumer)
-    log_event("allocd_unreachable", consumer=consumer, job_id=job_id, op="admit", error=why, url=url(), root=root)
-    now = time.time()
-    job = placement.Job(**job_kw) if job_kw else None
-    # the fallback is today's in-process gate: no router-only state (the P0 reserve is router-only, spec §3.8 RC7)
-    try:
-        d, rid = placement.admit(table, consumer, read_samples(now=now, root=root), ttl_s=ttl_s, job_id=job_id, now=None,
-                                 footprint=footprint, job=job, previous=previous, reuse_job=True,
-                                 candidates=candidates, lock_timeout_s=_budget_left(t0), root=root)
-    except placement.LockTimeout as exc:
-        log_event("allocd_wedged_lock", consumer=consumer, job_id=job_id, op="admit", error=str(exc), root=root)
-        return AdmitResult(None, None, "allocd_wedged_lock", "fallback", consumer=consumer)
-    if rid:
-        _OWNER[_state_key(rid, root)] = consumer
-        _FALLBACK_ISSUED[_state_key(rid, root)] = {"consumer": consumer, "job_id": job_id, "ttl_s": ttl_s, "klass": klass,
-                                 # the footprint actually RESERVED, detached (Prism 5663666bbaac): never the caller's
-                                 # mutable mapping or None (= today's default, which may change before a re-admit)
-                                 "footprint": dataclasses.asdict(d.footprint), "job": dict(job_kw),
-                                 "previous": previous, "host": d.host}
-    return AdmitResult(d.host, rid, d.reason, "fallback", d.rule, None, d.as_row() if d.rows else None, consumer)
+def _no_answer(op: str, consumer: str, why: str, *, root: Optional[Path] = None, **ids) -> None:
+    """allocd gave no answer: say so, write nothing. One event kind on every host (the module docstring says why)."""
+    log_event("allocd_unreachable_remote", consumer=consumer, op=op, error=why, url=url(), root=root, **ids)
+
+
+def _book_unsupported(consumer: str, job_id: str, rid: str, out: Mapping, timeout: float,
+                      root: Optional[Path]) -> AdmitResult:
+    """An allocd that predates ``book`` ignores the field and SCORES the request, so the row it answered with may be
+    on any host. That is never the booking the caller asked for: answer "wait", and end the row this request made
+    (best effort; it lapses with its TTL otherwise). A row answered as ``reuse`` was there before this request (the
+    job's own scored lease, maybe a running start's): it is left alone (Prism 6a4b579f0dbd). Seen between the two
+    deploys (this library ahead of the running allocd) and after an allocd rollback."""
+    if out.get("rule") != "reuse":
+        try:
+            release(rid, consumer=consumer, timeout=timeout, root=root)
+        except (Refused, Unreachable):
+            pass
+    log_event("allocd_book_unsupported", consumer=consumer, job_id=job_id, reservation=rid, host=out.get("host"),
+              rule=out.get("rule"), url=url(), root=root)
+    return AdmitResult(None, None, "allocd_book_unsupported", "allocd", consumer=consumer, job_id=job_id)
 
 
 def admit(consumer: str, *, job_id: Optional[str] = None, ttl_s: float = 1800.0, klass: Optional[str] = None,
           footprint: Optional[Mapping] = None, job: Optional[Mapping] = None, previous: Optional[str] = None,
           timeout: float = TIMEOUT_S, fallback: bool = True, candidates: Optional[list] = None,
           unified: bool = False, stale_after_s: Optional[float] = None, root: Optional[Path] = None,
-          capability: Optional[str] = None) -> AdmitResult:
-    """Ask allocd for a host; on any liveness fault run the same scorer in-process (``fallback=False`` raises
-    Unreachable instead: tests only). ``job`` = placement.Job fields (affinity, continuity, priority, core_class, footprint, profile).
+          capability: Optional[str] = None, book: Optional[Mapping] = None) -> AdmitResult:
+    """Ask allocd for a host. On a liveness fault nothing is booked anywhere: the result has no host and reason
+    ``allocd_unreachable_remote`` (or ``allocd_slow``), and the caller waits and re-asks (``fallback=False`` raises
+    Unreachable instead; the name is from when a fallback existed). ``job`` = placement.Job fields (affinity,
+    continuity, priority, core_class, footprint, profile).
     ``klass`` = "p0" for the reserve-entitled class (main/merge-queue CI, lander), else None.
-    ``candidates`` = restrict the scorer to these hosts (renew's re-admit pins the job's host with it).
+    ``candidates`` = restrict the scorer to these hosts.
+    ``book`` = {host, check: false, declared: false} (FAB-A1b): the caller already holds the decision (a Studio-local
+    start its load gate admitted, a pinned start, test-gate's own probe); allocd books the row on ``host`` with no
+    scorer and answers rule ``book`` (``reuse`` for a repeated job_id). ``check`` = the ONE class rule runs under the
+    ledger lock (a refusal is a 409 ``unified_admission: ...``, nothing booked); ``declared`` = book the declared
+    footprint as given, not the class estimate. Rules: allocd.do_book. An allocd too old to know ``book`` is
+    answered as no host, reason ``allocd_book_unsupported`` (the row it scored for this ask is released), never as a
+    booking: a booking is a 200 that carries ``book: {host: <as asked>}``.
     ``unified`` = ask allocd to run the ONE rule (admit_class) on its own ledger for the booked row; a grant that ran it
     carries ``unified: true`` in its detail (Prism 11efd32500fc). ``stale_after_s`` = the caller's sample freshness.
     Retry a deferred result with ``job_id=result.job_id``: allocd may have committed the timed-out request.
-    Raises ``Refused`` on a terminal answer (4xx, empty/unreadable token file): the fallback never runs for it.
+    Raises ``Refused`` on a terminal answer (4xx, empty/unreadable token file).
     ``capability`` = the TEST_GATE_P0_CAPABILITY token, sent as ADMIT_CAPABILITY_HEADER (t_5950d921)."""
     t0 = time.monotonic()
     tok = _token(consumer, root=root)                 # FIRST: an unreadable token refuses even with the router off
@@ -961,6 +951,10 @@ def admit(consumer: str, *, job_id: Optional[str] = None, ttl_s: float = 1800.0,
         body["unified"] = True
         if stale_after_s is not None:
             body["stale_after_s"] = float(stale_after_s)
+    if book is not None:
+        body["book"] = dict(book)
+        if stale_after_s is not None:
+            body["stale_after_s"] = float(stale_after_s)
     try:
         if (_fleet_root(root=root) / ROUTER_OFF_REL).exists():
             raise Unreachable("router-off file present")
@@ -969,6 +963,11 @@ def admit(consumer: str, *, job_id: Optional[str] = None, ttl_s: float = 1800.0,
         if code == 200 and isinstance(out, dict) and out.get("host") and out.get("reservation_id"):
             rid = out["reservation_id"]          # both non-empty (Prism 5f29877ec7ef): a 200 missing either is garbled
             _OWNER[_state_key(rid, root)] = consumer
+            # the booking's own receipt: do_book echoes the host as asked. An older allocd never sends it, whatever
+            # rule it answers (its ``reuse`` is a scored lease, on any host).
+            receipt = out.get("book")
+            if book is not None and not (isinstance(receipt, dict) and receipt.get("host") == book.get("host")):
+                return _book_unsupported(consumer, job_id, rid, out, timeout, root)
             return AdmitResult(out["host"], rid, "", "allocd", out.get("rule") or "", out.get("band"), out, consumer, job_id)
         if code == 409:                    # final whatever the body shape (Prism 5bebc530350f)
             out = out if isinstance(out, dict) else {}
@@ -979,9 +978,8 @@ def admit(consumer: str, *, job_id: Optional[str] = None, ttl_s: float = 1800.0,
             raise
         if _allocd_slow(exc, t0, "admit", consumer, job_id=job_id, root=root):
             return AdmitResult(None, None, "allocd_slow", "deferred", consumer=consumer, job_id=job_id)
-        result = _fallback_admit(consumer, job_id=job_id, ttl_s=ttl_s, klass=klass, footprint=footprint,
-                                 job_kw=dict(job or {}), previous=previous, why=str(exc), t0=t0, candidates=candidates, root=root)
-        return dataclasses.replace(result, job_id=job_id)
+        _no_answer("admit", consumer, str(exc), job_id=job_id, root=root)
+        return AdmitResult(None, None, "allocd_unreachable_remote", "fallback", consumer=consumer, job_id=job_id)
 
 
 def shadow_admit(consumer: str, *, job_id: Optional[str] = None, klass: Optional[str] = None,
@@ -989,8 +987,7 @@ def shadow_admit(consumer: str, *, job_id: Optional[str] = None, klass: Optional
                  timeout: float = TIMEOUT_S, candidates: Optional[list] = None, root: Optional[Path] = None) -> dict:
     """Card B SHADOW stage: ask allocd what it WOULD pick for this job (``shadow: true``: scored against the live
     ledger, nothing reserved, nothing logged there). Returns allocd's reply ``{shadow, host, reason, rule, reasons}``.
-    NEVER falls back to the in-process scorer: a shadow score exists only to be compared with the old path's
-    decision, and a fallback would compare the scorer with itself. Raises ``Unreachable`` (allocd off / down /
+    Never scored in-process: a shadow score exists only to be compared with the old path's decision. Raises ``Unreachable`` (allocd off / down /
     garbled) or ``Refused`` (4xx, token) instead; the consumer logs that as a disagreement with a reason."""
     tok = _token(consumer, root=root)
     body = {"consumer": consumer, "job_id": job_id or f"shadow-{uuid.uuid4().hex[:12]}", "ttl_s": 1.0, "class": klass,
@@ -1012,32 +1009,14 @@ def shadow_admit(consumer: str, *, job_id: Optional[str] = None, klass: Optional
     raise Unreachable(f"unexpected shadow reply {code}")
 
 
-def _local_ledger_op(op: str, rid: str, consumer: str, why: str, t0: float, fn, *, root: Optional[Path] = None) -> Optional[bool]:
-    """Run ``fn`` on the local ledger when it IS allocd's (bounded flock); None = not run (remote / wedged lock).
-    ``fn`` passes ``owner=`` so placement verifies the row's owner UNDER the ledger lock: a mismatch is Refused,
-    never a mutation (Prism dc3cb6019576: _owner() falls back to the caller when its ledger read failed)."""
-    if "@" in consumer or not ledger_is_local(root=root):
-        log_event("allocd_unreachable_remote", consumer=consumer, reservation=rid, op=op, error=why, url=url(), root=root)
-        return None
-    log_event("allocd_unreachable", consumer=consumer, reservation=rid, op=op, error=why, root=root)
-    try:
-        return fn(_budget_left(t0))
-    except placement.OwnerMismatch as exc:
-        raise Refused(str(exc)) from exc
-    except placement.LockTimeout as exc:
-        log_event("allocd_wedged_lock", consumer=consumer, reservation=rid, op=op, error=str(exc), root=root)
-        return None
-
-
 def release(reservation_id: str, *, consumer: str, timeout: float = TIMEOUT_S, actual: Optional[Mapping] = None,
             actual_source: Optional[str] = None, strict: bool = False, root: Optional[Path] = None) -> bool:
-    """End a reservation; allocd first, the same ledger in-process when allocd is unreachable AND this is allocd's
-    host. Idempotent. ``consumer`` is required and must be the reservation's owner. Raises ``Refused`` on a terminal
-    answer (never released behind allocd's back). ``actual`` + ``actual_source`` (FWA spec I-9): the job's measured
-    use and who measured it, sent on both routes; a source the allow-list refuses still ends the lease, unrecorded.
-    False is allocd's 410 (the row is gone) OR a release NOT RUN (allocd unreachable from a non-router host, slow, a
-    wedged local lock). ``strict=True`` (renew's contract, t_e1babc4a): the not-run case raises ``Unreachable``, so
-    False is only allocd's own answer."""
+    """End a reservation through allocd. Idempotent. ``consumer`` is required and must be the reservation's owner.
+    Raises ``Refused`` on a terminal answer. ``actual`` + ``actual_source`` (FWA spec I-9): the job's measured use and
+    who measured it; a source the allow-list refuses still ends the lease, unrecorded.
+    False is allocd's 410 (the row is gone) OR a release NOT RUN (allocd unreachable or slow: the row then lapses
+    with its TTL unless the caller retries). ``strict=True`` (renew's contract, t_e1babc4a): the not-run case raises
+    ``Unreachable``, so False is only allocd's own answer."""
     t0 = time.monotonic()
     rid = _current(reservation_id, root=root)
     owner = _owner(rid, consumer, root=root)
@@ -1045,27 +1024,17 @@ def release(reservation_id: str, *, consumer: str, timeout: float = TIMEOUT_S, a
     body: dict = {"reservation_id": rid, "consumer": owner}
     if actual is not None:
         body.update(actual=dict(actual), actual_source=actual_source)
-
     refused = None
-
-    def _local(lt):
-        nonlocal refused
-        try:
-            return placement.release(rid, lock_timeout_s=lt, owner=owner, actual=actual, actual_source=actual_source, root=root)
-        except placement.ActualRefused as exc:
-            refused = str(exc)
-            return placement.release(rid, lock_timeout_s=lt, owner=owner, root=root)
     try:
         code, out = _call("/release", body, timeout=timeout, token=tok, root=root)
         ok = _receipt(code, out, "released")
         refused = out.get("actual_refused") if isinstance(out, dict) else None
     except Unreachable as exc:
-        slow = _allocd_slow(exc, t0, "release", consumer, reservation=rid, root=root)
-        res = None if slow else _local_ledger_op("release", rid, consumer, str(exc), t0, _local, root=root)
-        if res is None and strict:
+        if not _allocd_slow(exc, t0, "release", consumer, reservation=rid, root=root):
+            _no_answer("release", consumer, str(exc), reservation=rid, root=root)
+        if strict:
             raise                     # not run: the caller keeps the reservation id and retries
-        ok = bool(res)
-    _FALLBACK_ISSUED.pop(_state_key(rid, root), None)
+        return False                  # not run: the row stands until its TTL
     if ok:
         _OWNER.pop(_state_key(rid, root), None)
     if refused:
@@ -1074,68 +1043,15 @@ def release(reservation_id: str, *, consumer: str, timeout: float = TIMEOUT_S, a
     return ok
 
 
-def _readmit(rid: str, consumer: str, ttl_s: float, timeout: float, *, root: Optional[Path] = None) -> bool:
-    """A reservation THIS process booked in the fallback is gone: book its job again (reuse_job) for the RENEW's
-    ``ttl_s``, PINNED to the host the job runs on; alias old -> new. Another host is never a successful renew: the
-    job keeps running where it is, so a pick elsewhere would count capacity on a host it does not use. A LIVE row
-    handed back by reuse_job keeps its own ``until``, so it is renewed for ``ttl_s`` too (False +
-    ``renew_not_extended`` when that renew fails). The recovery metadata stays until a replacement is established
-    (Prism 377ac5c1eaf8): a deferred/raised re-admit leaves it for the next renew to retry, and a replacement that
-    could not be extended carries it, so recovery is never lost to one transient failure."""
-    kw = _FALLBACK_ISSUED.get(_state_key(rid, root))
-    if kw is None:
-        return False
-    host = kw.get("host")
-    r = admit(kw["consumer"], job_id=kw["job_id"], ttl_s=ttl_s, klass=kw["klass"], footprint=kw["footprint"],
-              job=kw["job"], previous=kw["previous"], timeout=timeout, candidates=[host] if host else None, root=root)
-    if r.reservation_id and host and r.host != host:
-        log_event("renew_host_lost", consumer=kw["consumer"], reservation=rid, host=host, got=r.host,
-                  replacement=r.reservation_id, reason="reuse row on another host", root=root)
-        return False
-    if not r.reservation_id:
-        log_event("renew_host_lost", consumer=kw["consumer"], reservation=rid, host=host, reason=r.reason, root=root)
-        return False
-    if r.reservation_id != rid:
-        _REPLACED[_state_key(rid, root)] = r.reservation_id
-        _FALLBACK_ISSUED.pop(_state_key(rid, root), None)
-        if r.source == "allocd":
-            _FALLBACK_ISSUED.pop(_state_key(r.reservation_id, root), None)
-    if r.rule == "reuse" and not _extend(r.reservation_id, kw["consumer"], ttl_s, timeout, root=root):
-        _FALLBACK_ISSUED.setdefault(_state_key(r.reservation_id, root), kw)   # the alias now routes here: keep recovery reachable
-        # reuse_job hands back a live row AS IS (its own until): True would claim ttl_s the ledger does not hold
-        log_event("renew_not_extended", consumer=kw["consumer"], reservation=rid, replacement=r.reservation_id,
-                  host=r.host, ttl_s=ttl_s, root=root)
-        return False
-    log_event("alloc_fallback_readmit", consumer=kw["consumer"], reservation=rid,
-              replacement=r.reservation_id, host=r.host, ttl_s=ttl_s, root=root)
-    return True
-
-
-def _extend(rid: str, owner: str, ttl_s: float, timeout: float, *, root: Optional[Path] = None) -> bool:
-    """Renew ``rid`` for ``ttl_s`` (allocd, else the bounded local-ledger fallback); never re-admits."""
-    t0 = time.monotonic()
-    tok = _token(owner, root=root)
-    try:
-        code, out = _call("/renew", {"reservation_id": rid, "ttl_s": ttl_s, "consumer": owner}, timeout=timeout,
-                          token=tok, root=root)
-        return _receipt(code, out, "renewed")
-    except Unreachable as exc:
-        if _allocd_slow(exc, t0, "renew", owner, reservation=rid, root=root):
-            return False
-        return bool(_local_ledger_op("renew", rid, owner, str(exc), t0,
-                                     lambda lt: placement.renew(rid, ttl_s=ttl_s, lock_timeout_s=lt, owner=owner, root=root), root=root))
-
-
 def renew(reservation_id: str, *, ttl_s: float, consumer: str, timeout: float = TIMEOUT_S,
           strict: bool = False, root: Optional[Path] = None) -> bool:
-    """Extend a reservation. ``consumer`` is required and must be the reservation's owner. A fallback-issued
-    reservation found gone is re-admitted for ``ttl_s`` on its own host (True only then; ``renew_host_lost`` and
-    False when that host cannot take it). Raises ``Refused`` on a terminal answer.
+    """Extend a reservation through allocd. ``consumer`` is required and must be the reservation's owner. Raises
+    ``Refused`` on a terminal answer.
 
-    False means the row is GONE (allocd 410, or the local ledger says so) EXCEPT when the renew was NOT RUN at all
-    (allocd unreachable from a non-router host, or a wedged local lock): by default that is also False ("the row
-    stands until its TTL"). A lease loop that must tell the two apart passes ``strict=True``: the not-run case then
-    raises ``Unreachable`` so the caller retries instead of giving the lease up (Prism 8a88d52a0e47)."""
+    False means the row is GONE (allocd 410) EXCEPT when the renew was NOT RUN at all (allocd unreachable or slow):
+    by default that is also False ("the row stands until its TTL"). A lease loop that must tell the two apart passes
+    ``strict=True``: the not-run case then raises ``Unreachable`` so the caller retries instead of giving the lease
+    up (Prism 8a88d52a0e47)."""
     t0 = time.monotonic()
     rid = _current(reservation_id, root=root)
     owner = _owner(rid, consumer, root=root)
@@ -1143,26 +1059,20 @@ def renew(reservation_id: str, *, ttl_s: float, consumer: str, timeout: float = 
     try:
         code, out = _call("/renew", {"reservation_id": rid, "ttl_s": ttl_s, "consumer": owner}, timeout=timeout,
                           token=tok, root=root)
-        ok = _receipt(code, out, "renewed")
+        return _receipt(code, out, "renewed")
     except Unreachable as exc:
-        res = None if _allocd_slow(exc, t0, "renew", consumer, reservation=rid, root=root) else \
-            _local_ledger_op("renew", rid, consumer, str(exc), t0,
-                             lambda lt: placement.renew(rid, ttl_s=ttl_s, lock_timeout_s=lt, owner=owner, root=root), root=root)
-        if res is None:
-            if strict:
-                raise                     # not run: the caller keeps the lease and retries
-            return False                  # not run (remote / wedged / slow): the row stands until its TTL
-        ok = res
-    if not ok and _state_key(rid, root) in _FALLBACK_ISSUED:
-        return _readmit(rid, owner, ttl_s, timeout, root=root)
-    return ok
+        if not _allocd_slow(exc, t0, "renew", consumer, reservation=rid, root=root):
+            _no_answer("renew", consumer, str(exc), reservation=rid, root=root)
+        if strict:
+            raise                     # not run: the caller keeps the lease and retries
+        return False                  # not run: the row stands until its TTL
 
 
 def commit(consumer: str, *, host: str, job_id: str, commit_gb: float, ttl_s: float = 900.0,
            timeout: float = TIMEOUT_S, root: Optional[Path] = None) -> dict:
     """t_e1babc4a: claim ``commit_gb`` GiB on ``host`` for a delayed VM start (POST /commit, allocd's
     placement.commit_claim; the producer protocol is in placement.py). -> {reservation_id, host, commit_gb, reason} |
-    {refused: True, reason} for allocd's 409. Never the in-process fallback: a claim is allocd's decision alone, so an
+    {refused: True, reason} for allocd's 409. A claim is allocd's decision alone, so an
     allocd that does not answer is Unreachable (a garbled 200 too) and a 4xx (403 unminted consumer, 400) is Refused.
     The claim is the caller's to renew(), observe() and release() under the same ``consumer``."""
     tok = _token(consumer, root=root)
