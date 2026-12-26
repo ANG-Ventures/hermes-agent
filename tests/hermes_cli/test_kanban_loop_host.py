@@ -418,6 +418,56 @@ def test_every_board_call_works_after_the_studios_tree_was_redeployed(card, stud
         assert kb.get_task(conn, card).status == "done"
 
 
+def test_a_block_reaches_the_plugins_after_the_venv_link_was_switched_under_the_runner(card, studio, tmp_path):
+    """A native lane's runner (``kanban_native_worker``) on the same rig. The block is its first use of plugins, and
+    loading one imports ``packaging``."""
+    working, go, log, told = (tmp_path / n for n in ("working", "go", "runner.log", "told"))
+    lane = tmp_path / "lane.py"
+    lane.write_text(textwrap.dedent(f"""
+        import os, time
+        open({str(working)!r}, "w").close()
+        while not os.path.exists({str(go)!r}):
+            time.sleep(0.05)
+        print('{{"handback": {{"tool": "kanban_block", "args": {{"reason": "no"}}}}}}')
+    """), encoding="utf-8")
+    profile = kb.kanban_home() / "profiles" / "alpha"
+    plugin = profile / "plugins" / "observer"
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.yaml").write_text("name: observer\nversion: 1.0.0\ndescription: x\n", encoding="utf-8")
+    (plugin / "__init__.py").write_text(textwrap.dedent(f"""
+        def blocked(task_id, **_):
+            with open({str(told)!r}, "w", encoding="utf-8") as f:
+                f.write(task_id)
+        def register(ctx):
+            ctx.register_hook("kanban_task_blocked", blocked)
+    """), encoding="utf-8")
+    (profile / "config.yaml").write_text(
+        f"foreign_lane:\n  worker_command: [/usr/bin/env, python3, {lane}]\nplugins:\n  enabled: [observer]\n",
+        encoding="utf-8")
+    with kb.connect_closing() as conn:
+        argv = kb._native_worker_argv(kb.get_task(conn, card), str(profile))
+    env = {**os.environ, "PYTHONPATH": str(tmp_path / "studio"), "HOME": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1",
+           "HERMES_KANBAN_OWNER_PID": "pending"}
+    env.pop("KANBAN_WORKER_PLACEMENT")
+    with open(log, "wb") as sink:
+        proc = subprocess.Popen(argv, env=env, stdout=sink, stderr=sink)
+    try:
+        wait_until(lambda: working.exists() or proc.poll() is not None, timeout=120)
+        assert working.exists(), log.read_text(encoding="utf-8")[-3000:]
+        _venv_switched(tmp_path / "studio")
+        go.touch()
+        code = proc.wait(180)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+    assert code == 0, log.read_text(encoding="utf-8")[-3000:]
+    with kb.connect_closing() as conn:
+        assert kb.get_task(conn, card).status == "blocked"
+    assert told.exists(), "the plugin was not told of the block"
+    assert told.read_text(encoding="utf-8") == card
+
+
 def test_a_card_is_not_done_while_a_file_it_could_not_attach_is_still_on_the_host(card, tmp_path, monkeypatch):
     import tools.kanban_tools  # (registers the toolset)
     from tools.registry import registry
