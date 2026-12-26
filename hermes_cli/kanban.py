@@ -453,7 +453,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 
             board = resolved or kb.get_current_board()
             try:
-                kbs.check_linear_switches(kbs.linear_board_entry(kbs._board_owner_kanban_section(), board))
+                kbs.check_switches(kbs.linear_board_entry(kbs._board_owner_kanban_section(), board))
             except ValueError as exc:
                 return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
             # Recovery owns only a sidecar; do not initialize the execution DB or flush pending writes.
@@ -5891,7 +5891,7 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
                               - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set())
                               - {kbs.PERSON_MOVES_KEY, kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY,
-                                  kbs.MASKED_TEXTS_KEY})
+                                 kbs.REENROL_KEY, kbs.DRIFT_CHECK_KEY, kbs.MASKED_TEXTS_KEY})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
                     or (intake_on and kbs.intake_creators(enr) is None)
@@ -5989,7 +5989,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     import sqlite3
     from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
-    from hermes_cli import kanban_linear_moves as moves, kanban_linear_quota as lq, kanban_linear_say as say
+    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_drift as drift, kanban_linear_moves as moves
+    from hermes_cli import kanban_linear_quota as lq, kanban_linear_say as say
     from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
     from hermes_cli.kanban_linear_request import QuotaPaced
 
@@ -6012,14 +6013,14 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     try:
         lo.enroll(conn, enr["namespace"], board=board, large=tr.large,   # idempotent for the same namespace and board
                   compact=tr.compact_index, attribution=tr.attribution,   # t_eb9d3edf: format + label preflight
-                  split=tr.split_index)
+                  split=tr.split_index, continues=bool(enr.get(kbs.REENROL_KEY)))
         if dry_run:   # the scratch copy is by design not the board's own file: its enrollment, as enrolled
             capture = cap.enrollment(conn)
         else:
             _board, _settings, capture = lo.linear_settings(conn)   # the same check, now on the enrolled file
     except lo.LinearOutRefused as exc:
         return _fail(f"kanban: {exc}", 2)
-    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_checkpoint as checkpoint
+    from hermes_cli import kanban_linear_checkpoint as checkpoint
     checkpoint_on = False
     if not dry_run:
         try:
@@ -6057,14 +6058,15 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                               moratorium_creator=((enr[kbs.MORATORIUM_INTAKE_KEY] or "")
                                                   if kbs.MORATORIUM_INTAKE_KEY in enr else None))
     held, paced, polled = 0, None, int(time.time())   # before the first read: this poll may miss a later change in Linear
-    if not dry_run:   # a dry run counts the whole board, or says that it did not
-        tr.reserve = lq.SYNC_RESERVE
+    tr.reserve = 0.0 if dry_run else lq.SYNC_RESERVE   # a dry run counts the whole board, or says that it did not
+    found, tr.drift = drift.Found(), drift.window(conn) if enr.get(kbs.DRIFT_CHECK_KEY) else None
     try:
         rep = li.poll(conn, inbound, tr)
+        found = drift.check(conn, tr)
         if kbs.PERSON_MOVES_KEY in enr:   # t_4ddd96ba: a person's status moves, applied or answered before the flush
             for line in moves.settle(conn, tr, enr[kbs.PERSON_MOVES_KEY], dry_run=dry_run):
                 print(line)
-        lo.reconcile_status_requests(conn, tr)
+        moves.reconcile_status_requests(conn, tr)
         print(f"poll: pages={rep.pages} applied={len(rep.applied)} intake={len(rep.intake)} "
               f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
     except QuotaPaced as exc:
@@ -6073,12 +6075,13 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         held, polled = held + 1, None
         print(f"poll: failed: {type(exc).__name__}: {exc}")
         rep = li.PollReport()
+    held, paced, polled = found.outcome(held, paced, polled)
     lines, failed = say.intake_report(conn, rep, tr.native_skipped)
     held += failed
-    sys.stdout.write(lines)
+    sys.stdout.write(lines + drift.report(found))
     with kb.write_txn(conn):   # P2: reopened or newly linked cards are in before the cards to send are listed
         lo.refresh_excluded(conn)
-    print(lo.disposition_text(conn))
+    print(lo.disposition_text(conn) + lo.left_behind_text(conn))
     cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
     cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
     todo = []
@@ -6086,7 +6089,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     for card in refused:
         held += 1
         print(f"{lo.PENDING} {card}: card {card}: {lo.CARD_ID}")
-    for card in sorted(cards.difference(refused)):
+    for card in sorted(cards.difference(refused, (c for c in found.lines if lo.drift_stop(conn, c)))):
         hold = lo.conflict_hold(conn, card)
         if hold:   # the local decision: nothing is sent for a held card
             held += 1
@@ -6097,6 +6100,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     if tr.reserve and lo.enrolling(conn, todo):
         tr.reserve = lq.ENROL_RESERVE
     outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
+    polled = polled if drift.settle(conn, tr) else None
     lines, failed, unsent = say.flush_report(outs, todo)
     held += failed
     quota_lines, failed = say.quota_report(tr.quota, enr["namespace"], tr.quota_paced or paced,
@@ -6115,7 +6119,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         except (checkpoint.CheckpointError, OSError) as exc:
             print(f"checkpoint: unavailable: {exc}")
     sys.stdout.write(quota_lines)
-    return (3 if held else 0), tr
+    return (3 if held or found.lines else 0), tr
 
 
 def _linear_dry_run(conn, board: str, settings: dict, args: argparse.Namespace, *, post=None,
@@ -6238,12 +6242,13 @@ def _cmd_linear_secrets(args: argparse.Namespace) -> int:
     refusal = _web_chat_child_refusal("linear-secrets")
     if refusal:
         return _err(refusal)
-    from hermes_cli import kanban_linear_mask as km, kanban_linear_out as lo, kanban_linear_secret_release as sr
+    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_mask as km, kanban_linear_out as lo
+    from hermes_cli import kanban_linear_secret_release as sr
     if not kb.kanban_db_path().exists():
         return _err("kanban: linear-secrets: no board database to read", 2)
     try:
         with kbc.connect_closing(readonly=True) as conn, kbc.linear_dry_run_copy(conn) as copy:
-            texts = sr.triage(copy)
+            texts = sr.triage(copy, keep_sent=bool((kbs.linear_enrollment(kb.get_current_board()) or {}).get(kbs.REENROL_KEY)))
     except lo.LinearOutRefused as exc:
         return _err(f"kanban: linear-secrets: {exc.code}: {exc}", 2)
     counts = {s: sum(t["state"] == s for t in texts) for s in (sr.RELEASED, sr.REFUSED, km.MASKED)}

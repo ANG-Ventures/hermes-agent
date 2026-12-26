@@ -1147,7 +1147,8 @@ _SPECS = [
     _cmd("admit", [
         _TASK_ID,
         _arg("--host", required=True,
-             help="The ONE host to spawn this card on (must be in the card's eligible set)"),
+             help="The ONE host to spawn this card on (must be in the card's eligible set), or 'any': the "
+                  "allocator picks among the card's eligible pool hosts in one ask, every admission gate kept"),
         _arg("--reason", required=True,
              help="Why (required; quote the ruling). Recorded on the admission_override event"),
     ], help="Operator-only: spawn ONE ready card on ONE host now, skipping the load gate "

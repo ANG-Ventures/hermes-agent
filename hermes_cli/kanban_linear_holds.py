@@ -126,9 +126,11 @@ class _Reader:
         return self._unsent[card]
 
     def hold(self, card: str, status: str) -> Optional[Hold]:
-        from hermes_cli import kanban_linear_out as lo
+        from hermes_cli import kanban_linear_drift as drift, kanban_linear_out as lo
         if (reason := self.conflicts.get(card)) is not None:
             return Hold(lo.REFUSE_CONFLICT, _CONFLICT_TEXT.get(reason.split(" ")[0], _CONFLICT_OTHER), reason)
+        if (drifted := drift.hold(self.conn, card)) is not None:   # t_45676716: what the last sync found done in Linear
+            return Hold(*drifted)
         parents = [] if status in CLOSED else lo._gating_parents(self.conn, card)
         if stuck := [p for p in parents if p in self.conflicts]:
             return Hold(lo.REFUSE_PARENT_CONFLICT, "A parent card is held in Linear, so this card cannot be claimed or "

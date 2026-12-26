@@ -252,18 +252,19 @@ def release(conn: sqlite3.Connection, card: str, field: str, *, reason: str, ope
     return {"card": card, "field": field, "rules": list(rules), "length": len(text)}
 
 
-def triage(copy: sqlite3.Connection) -> list[dict]:
+def triage(copy: sqlite3.Connection, *, keep_sent: bool = False) -> list[dict]:
     """Every text of the migration set that egress refuses, or would but for its release:
     ``{card, field, rules, known, length, state, releasable}``, never any part of the text. ``state``: released, refused, or
     masked (:mod:`hermes_cli.kanban_linear_mask`: Linear gets it with marked lines). ``known``: the classes of
     the known secret values in it (``recorded``: refused for one that is gone from the stores). ``copy`` is a disposable
-    clone of the board (``kanban_db_connect.linear_dry_run_copy``): a board not enrolled gets a fresh enrollment's cohort in it."""
+    clone of the board (``kanban_db_connect.linear_dry_run_copy``): a board not enrolled gets a fresh enrollment's cohort in it
+    (``keep_sent``: of a ``reenrol_continues`` board)."""
     from agent.redact import REDACTOR_FAILED, egress_rules, known_secret_classes
     from hermes_cli import kanban_linear_mask as km, kanban_linear_out as lo
     with kb.write_txn(copy):
         if lo._owner_row(copy) is None:
             copy.execute("CREATE TABLE IF NOT EXISTS kanban_linear_out_excluded (card TEXT PRIMARY KEY)")
-            cap.seed_linear_exclusions(copy)
+            cap.seed_linear_exclusions(copy, keep_sent=keep_sent and _has(copy, "kanban_linear_out_sent"))
         if not _has(copy, "kanban_capture_retained"):
             copy.execute(next(s for s in cap._SCHEMA if "kanban_capture_retained" in s))
         source, excluded = cap.checkpoint_projection(copy), lo.excluded_cards(copy)

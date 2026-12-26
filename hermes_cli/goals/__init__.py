@@ -4,6 +4,7 @@
   ``GoalManager`` (the one object every surface drives, through ``hermes_cli.goal_command``).
 - ``kanban_loop``: the kanban worker goal loop (a goal-mode worker driven turn by turn until it
   finishes its card), judged by ``manager``'s judge.
+- ``status_due``: the goal status the owner is owed: the prompts that ask for it, how a sent one is seen.
 - ``rotation``: a judged goal or loop write that raced a rotating compression lands on the continuation.
 """
 import hermes_cli.goal_judge_chain  # loaded with the judge's caller, so both come from one tree (t_ea52c190)
@@ -30,9 +31,6 @@ from hermes_cli.goals.manager import (
     DRAFT_CONTRACT_SYSTEM_PROMPT,
     gather_background_processes,
     GOAL_ALREADY_SEEN_KICK,
-    GOAL_CHECKIN_PREFIX,
-    GOAL_REPORT_LINE,
-    GOAL_REPORT_PREFIX,
     goal_judge_available,
     goal_kick_prompt,
     GoalContract,
@@ -59,6 +57,7 @@ from hermes_cli.goals.manager import (
     save_goal,
     undo_idle_wake,
 )
+from hermes_cli.goals.status_due import GOAL_CHECKIN_PREFIX, GOAL_REPORT_LINE, GOAL_REPORT_PREFIX, has_goal_status
 from hermes_cli.goals.turn_events import newest_turn_event_at, turn_was_real_event
 
 __all__ = [
@@ -93,6 +92,7 @@ __all__ = [
     "gather_background_processes",
     "goal_judge_available",
     "goal_kick_prompt",
+    "has_goal_status",
     "is_goal_synthetic_event",
     "is_goal_synthetic_text",
     "judge_goal",

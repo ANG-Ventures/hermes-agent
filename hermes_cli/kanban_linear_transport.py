@@ -66,6 +66,7 @@ from hermes_cli import kanban_linear_mask as km, kanban_linear_secret_release as
 from hermes_cli import kanban_linear_split_index as si
 from hermes_cli import kanban_mirror_egress as eg
 from hermes_cli import linear_client as lc
+from hermes_cli.kanban_linear_drift import DriftRead
 from hermes_cli.kanban_linear_mask_wire import MaskWire
 from hermes_cli.kanban_linear_request import LinearError, Requests
 from hermes_cli.kanban_linear_split_wire import SplitWire
@@ -522,7 +523,7 @@ class _CheckpointReadback(dict):
         self.checkpoint_record, self.checkpoint_state = record, state
 
 
-class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, RestoreArchived):
+class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, RestoreArchived, DriftRead):
     def __init__(self, conn: Optional[sqlite3.Connection], team_id: str, namespace: str, token_source: Callable[[], str],
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
                  real_text: bool = False, intake: bool = False, large: bool = False,
@@ -2185,9 +2186,9 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, RestoreArchived
         variables = {"team": self.team_id, "since": c["since"], "first": PAGE, "after": c["after"], "me": self.me}
         if self._states or self._known(f"team:{self.team_id}"):
             self.setup()
-            data, err = self._call("Issues", variables)
+            data, err = self._first_page(DOCS["Issues"], variables)
         else:   # B2: the team's states come in the same request; an idle tick is this one (and Viewer, once per token)
-            data, err = self._request("Issues", ISSUES_WITH_TEAM, {**variables, "teamId": self.team_id})[:2]
+            data, err = self._first_page(ISSUES_WITH_TEAM, {**variables, "teamId": self.team_id})
             if not err:
                 self.setup(data)
         conn_ = data.get("issues")
@@ -2206,8 +2207,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, RestoreArchived
                 out.append(it)
         page = conn_.get("pageInfo") or {}
         more = bool(page.get("hasNextPage")) and bool(page.get("endCursor"))
-        nxt = ({"since": c["since"], "after": page["endCursor"], "max": top} if more
-               else {"since": top, "after": None, "max": top})
+        nxt = {"since": c["since"] if more else top, "after": page["endCursor"] if more else None, "max": top}
         return li.Page(tuple(out), json.dumps(nxt, sort_keys=True), more)
 
     def _remote(self, n: dict) -> Optional[li.RemoteIssue]:

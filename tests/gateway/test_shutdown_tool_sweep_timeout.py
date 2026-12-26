@@ -12,14 +12,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import pytest_asyncio
 
 from gateway.run import GatewayRunner
 from gateway.run_shutdown import GatewayShutdownMixin
 from tests.gateway.restart_test_helpers import make_restart_runner
 
 
-@pytest.fixture
-def hung_environments(monkeypatch):
+# Release the sweep before pytest-asyncio closes the loop and joins its executor.
+@pytest_asyncio.fixture
+async def hung_environments(monkeypatch):
     """Every sweep step a no-op, but environment cleanup blocks until the test ends."""
     release = threading.Event()
 
