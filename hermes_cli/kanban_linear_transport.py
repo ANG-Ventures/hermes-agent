@@ -63,6 +63,7 @@ from hermes_cli import kanban_linear_secret_release as sr
 from hermes_cli import kanban_linear_split_index as si
 from hermes_cli import kanban_mirror_egress as eg
 from hermes_cli import linear_client as lc
+from hermes_cli.kanban_linear_relations import NativeBlock, NativeObservation
 from hermes_cli.kanban_linear_split_wire import SplitWire
 from hermes_cli.kanban_linear_write_batch import WriteBatch
 from hermes_cli.kanban_linear_token import TOKEN_EARLY, CachedToken  # noqa: F401  (TOKEN_EARLY: read by its callers here)
@@ -460,32 +461,6 @@ def comment_record(card: str, cid: int, remote_id: str, body: str, attr: Optiona
     return ["comment", card, cid, remote_id, body, *(attr or ())]
 
 
-@dataclass(frozen=True)
-class NativeBlock:
-    """One native ``blocks`` relation INTO the observed issue: ``blocker_id`` blocks ``blocked_id`` (the observed
-    issue). Directed as Linear holds it: the relation's ``issue`` is the blocker, its ``relatedIssue`` the blocked."""
-    relation_id: str
-    blocker_id: str
-    blocker_team_id: str
-    blocked_id: str
-    completed: bool = False
-
-
-@dataclass(frozen=True)
-class NativeObservation:
-    """What :meth:`LinearTransport.observe_native` saw, nothing decided. ``complete`` False: ``reason`` names why and
-    ``blocked_by`` is None; a private workflow-only read can still retain the validated state name.
-    ``complete`` True: ``blocked_by`` is the full set of incoming native blocks (empty only when Linear reported
-    none on a single, untruncated page)."""
-    issue_id: str
-    complete: bool
-    reason: str = ""
-    team_id: Optional[str] = None
-    state_id: Optional[str] = None
-    state_name: Optional[str] = None
-    blocked_by: Optional[tuple] = None
-
-
 class _CheckpointReadback(dict):
     """Local-only proof alongside normal matching fields, not part of the wire payload."""
 
@@ -524,6 +499,7 @@ class LinearTransport(SplitWire, WriteBatch):
         self.last_refusal = ""  # why the last send raised: the caller's pending reason
         self._expect: dict = {}  # (kind, remote id) -> (payload sent, loose fields): read() waits for it
         self._states: dict = {}
+        self.delivered: dict = {}  # issue id -> the newest ``updatedAt`` this run's poll read of it
         self.native_skipped: set = set()  # issue ids seen without our metadata record: not taken in
         self._pre: Optional[dict] = None   # B1: {"issue": {id: node | None}, "comment": {id: node | None}} read now
         self._collect: Optional[list] = None   # B1: mutations queued, not sent, while a batch is put together
@@ -2205,6 +2181,8 @@ class LinearTransport(SplitWire, WriteBatch):
                 it = self._remote(self._scoped(n))
             except TransportRefused:
                 continue  # outside the pinned team (now or on a continuation page): skipped
+            if isinstance(revision, str):
+                self.delivered[n["id"]] = max(revision, self.delivered.get(n["id"], ""))
             if it is not None:
                 out.append(it)
         page = conn_.get("pageInfo") or {}

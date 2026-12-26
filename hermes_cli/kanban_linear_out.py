@@ -1788,12 +1788,18 @@ def _observe_claim(conn, task_id, gate):
         raise LinearOutRefused("linear_native_unknown", "linear_native_unknown", detail) from exc
     if not obs.complete or obs.blocked_by is None:
         raise LinearOutRefused("linear_native_unknown", "linear_native_unknown")
-    if any(not block.completed for block in obs.blocked_by):
-        raise LinearOutRefused("linear_native_blocked", "linear_native_blocked")
+    from hermes_cli import kanban_linear_relations as relations
+    waiting = [b.blocker_id for b in obs.blocked_by if not b.completed]
+    if waiting:   # t_51c4e13b: the refusal names them, for ``show``
+        waiting = sorted(set(waiting) - relations.released(conn, task_id))
+        if waiting:
+            raise LinearOutRefused("linear_native_blocked", "linear_native_blocked",
+                                   relations.blocked(conn, linear_id(snapshot[2]), waiting))
     local = cap._state(conn, "card", task_id)
     if not local or obs.state_name != local["status"].capitalize():
         raise LinearOutRefused("linear_status_request", "linear_status_request")
-    return replace(gate, claim_snapshot=snapshot, completed_blockers=tuple(b.blocker_id for b in obs.blocked_by))
+    return replace(gate, claim_snapshot=snapshot,
+                   completed_blockers=tuple(b.blocker_id for b in obs.blocked_by if b.completed))
 
 
 def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Any, *, build: Any = None, **kw) -> Any:

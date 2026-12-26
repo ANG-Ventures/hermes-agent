@@ -5882,7 +5882,7 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
                               - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set())
-                              - {kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY})
+                              - {kbs.PERSON_RELATIONS_KEY, kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
                     or (intake_on and kbs.intake_creators(enr) is None)
@@ -5894,6 +5894,9 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
             enr = kbs._linear_entry(section, board)
             if enr is None:
                 return _err(f"kanban: refused: kanban.linear.boards.{board} requires non-empty {', '.join(keys)}", 2)
+        if kbs.person_relations_malformed(board):   # an enrolled board too: never read as an empty or absent list
+            return _err(f"kanban: refused: kanban.linear.boards.{board}.{kbs.PERSON_RELATIONS_KEY} must be a list of "
+                        "Linear user ids", 2)
         try:   # every poll, enrol and flush below takes the board sync lock
             if dry_run:
                 return _linear_dry_run(conn, board, enr, args, post=post, token_source=token_source)
@@ -6050,18 +6053,14 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         held, polled = held + 1, None
         print(f"poll: failed: {type(exc).__name__}: {exc}")
         rep = li.PollReport()
-    for iid, outcome, task_id, _reason in rep.intake:   # t_4cc00b6b: native intake, one line per new card
-        if outcome == kli.CREATED:
-            status = kb.get_task(conn, task_id).status if kb.get_task(conn, task_id) else "missing"
-            print(f"intake: created {task_id} ({status}) from issue {iid}")
-    for iid, task_id, why in rep.intake_staged:
-        print(f"intake: staged {task_id}: {why}")
-    for iid, task_id, why in rep.intake_promotion_held:   # bound evidence changed or missing: stays staged
-        held += 1
-        print(f"intake: promotion held {task_id} (issue {iid}): {why}")
-    for iid, reason, candidate in rep.intake_held:   # a collision or tombstone: never mapped onto another card
-        held += 1
-        print(f"intake: held issue {iid}{f' (id {candidate})' if candidate else ''}: {reason}")
+    said, stays = say.intake_report(conn, rep)
+    held += stays
+    sys.stdout.write(said)
+    if kbs.PERSON_RELATIONS_KEY in enr and polled is not None:   # t_51c4e13b: before the links to send are listed
+        from hermes_cli import kanban_linear_relations as relations
+        lines, undone = relations.settle(conn, tr, enr[kbs.PERSON_RELATIONS_KEY], dry_run=dry_run)
+        held += undone
+        sys.stdout.write("".join(f"{line}\n" for line in lines))
     if tr.native_skipped:  # issues without a kanban record that this board does not take in
         print(f"native: skipped {len(tr.native_skipped)} issue(s) without a kanban record")
     with kb.write_txn(conn):   # P2: reopened or newly linked cards are in before the cards to send are listed

@@ -235,15 +235,36 @@ INTAKE_KEY = "intake_creators"
 _LINEAR_USER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 
 
+def _linear_users(entry: Any, key: str) -> Optional[tuple]:
+    value = entry.get(key) if isinstance(entry, dict) else None
+    if not isinstance(value, list) or not all(isinstance(v, str) and _LINEAR_USER.fullmatch(v) for v in value):
+        return None
+    return tuple(sorted(set(value)))
+
+
+PERSON_RELATIONS_KEY = "person_relations"
+
+
+def person_relations(entry: Any) -> Optional[tuple]:
+    """t_51c4e13b: ``kanban.linear.boards.<slug>.person_relations``, the Linear user ids whose 'blocked by' relations
+    ``linear-sync`` takes over as kanban links, as a sorted tuple. Present (possibly empty): every other such relation
+    is answered with a comment and removed in Linear. Absent: None, relations are only read before a claim. Malformed:
+    None too, and ``linear-sync`` refuses to run (:func:`person_relations_malformed`)."""
+    return _linear_users(entry, PERSON_RELATIONS_KEY)
+
+
+def person_relations_malformed(board: str) -> bool:
+    """The board owner's config writes ``person_relations`` for ``board`` and it is no list of Linear user ids."""
+    entry = linear_board_entry(_board_owner_kanban_section(), board)
+    return isinstance(entry, dict) and PERSON_RELATIONS_KEY in entry and person_relations(entry) is None
+
+
 def intake_creators(entry: Any) -> Optional[tuple]:
     """t_4cc00b6b: ``kanban.linear.boards.<slug>.intake_creators``, the Linear user ids whose issues ``linear-sync``
     admits to ``triage``, as a sorted tuple. Present (a list of user-id strings, possibly empty) turns native intake
     on: every issue a person creates in the team becomes one card, staged unless its creator is listed. Absent or
     malformed: None, native intake off (``linear-sync`` refuses a malformed list when it enrols)."""
-    value = entry.get(INTAKE_KEY) if isinstance(entry, dict) else None
-    if not isinstance(value, list) or not all(isinstance(v, str) and _LINEAR_USER.fullmatch(v) for v in value):
-        return None
-    return tuple(sorted(set(value)))
+    return _linear_users(entry, INTAKE_KEY)
 
 
 INTAKE_SCOPE_KEY, DEDICATED_TEAM = "intake_scope", "dedicated-team"
@@ -303,7 +324,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
         return None
     if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) and entry[k] for k in LINEAR_KEYS):
         return None
-    creators = intake_creators(entry)
+    creators, relators = intake_creators(entry), person_relations(entry)
     pinned = moratorium_intake_creator(board, entry, section) if creators is not None else None
     if (MORATORIUM_INTAKE_KEY in entry and pinned is None
             and moratorium_intake_creator(board, entry, {}) is not None):
@@ -322,6 +343,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({AS_OF_KEY: True} if as_of else {})
             | ({ENROLLMENT_PROFILE_KEY: entry[ENROLLMENT_PROFILE_KEY]} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
+            | ({PERSON_RELATIONS_KEY: relators} if relators is not None else {})
             | ({MORATORIUM_INTAKE_KEY: pinned} if MORATORIUM_INTAKE_KEY in entry else {})
             | ({INTAKE_SCOPE_KEY: DEDICATED_TEAM} if entry.get(INTAKE_SCOPE_KEY) == DEDICATED_TEAM else {}))
 

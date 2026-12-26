@@ -1,0 +1,326 @@
+"""t_51c4e13b: a person's 'blocked by' in Linear becomes the kanban link, or is answered and removed (offline fake)."""
+from __future__ import annotations
+
+import contextlib
+import json
+import sys
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_linear_out as lo
+from hermes_cli import kanban_linear_relations as rel
+from hermes_cli import kanban_linear_transport as lt
+from tests.hermes_cli.linear_fake import RecoveryLinear
+from tests.hermes_cli.test_kanban_linear_b2 import _id, _linear_home
+from tests.hermes_cli.test_kanban_linear_transport import PERSON, FakeLinear, _rid
+from tests.hermes_cli.test_kanban_linear_w5 import cli
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
+
+OTHER = "user-stranger"
+
+
+def _board(tmp_path, monkeypatch, *lines: str, fake=None) -> Board:
+    fake = fake or FakeLinear()
+    _linear_home(tmp_path, monkeypatch, fake)
+    for line in ('real_text: {approved_ref: "123456789012345678"}', *lines):
+        _configure(line)
+    return Board(fake)
+
+
+def _configure(line: str) -> None:
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text(encoding="utf-8") + f"        {line}\n", encoding="utf-8")
+
+
+def _sync(rc: int = 0) -> str:
+    lt._MEMO.clear()            # a sync tick is a new process
+    step = cli("linear-sync")
+    assert step["exit"] == rc, step
+    return step["stdout"]
+
+
+class Board:
+    def __init__(self, fake) -> None:
+        self.fake = fake
+        self.cards = [_id(cli("create", f"synthetic card {n}", "--assignee", "lane-a", "--json")) for n in "ab"]
+        _sync()
+        with contextlib.closing(kb.connect()) as conn:
+            self.issues = [lt.linear_id(_rid(conn, "card", c)) for c in self.cards]
+
+    def links(self) -> dict:
+        with contextlib.closing(kb.connect()) as conn:
+            return {c: dict(kb.parent_links(conn, c)) for c in self.cards if kb.parent_links(conn, c)}
+
+    def status(self, n: int) -> str:
+        with contextlib.closing(kb.connect()) as conn:
+            return kb.get_task(conn, self.cards[n]).status
+
+    def said(self, n: int) -> list:
+        """The card's comments as Linear shows them."""
+        return [c["body"] for c in self.fake.comments.values() if c["issue"] == self.issues[n]]
+
+    def sql(self, sql: str, *args) -> list:
+        with contextlib.closing(kb.connect()) as conn:
+            return [tuple(r) for r in conn.execute(sql, args).fetchall()]
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Two ready cards ``a`` (0) and ``b`` (1), sent; PERSON is listed."""
+    return _board(tmp_path, monkeypatch, f"person_relations: [{PERSON}]")
+
+
+def test_a_listed_persons_relation_becomes_the_link_and_goes_with_it(board, monkeypatch):
+    fake, (a, b), (ia, ib) = board.fake, board.cards, board.issues
+    fake.person_blocks(ia, ib)
+    assert f"relation: {a} blocked by {b}: applied as linear:{PERSON}" in _sync()
+    assert board.links() == {a: {b: "blocks"}} and board.status(0) == "todo"
+    assert board.sql("SELECT actor_profile FROM task_events WHERE task_id = ? AND kind = 'linked'", a) == [
+        (f"linear:{PERSON}",)]
+    assert b in cli("show", a)["stdout"]
+    record = next(iter(fake.issues[ia]["attachments"].values()))["metadata"]   # the link is sent as every link is
+    assert b in json.dumps(record["links"]) and fake.issues[ia]["state"] == "state-todo"
+    assert board.said(0) == [] and len(fake.relations) == 1
+
+    _sync()                     # our own write moved the issue: read once more
+    since = len(fake.requests)
+    _sync()
+    assert "CardRelations" not in [op for op, _ in fake.requests[since:]]   # idle: no request more than before
+
+    fake.person_unblocks(ia, ib)
+    monkeypatch.setattr(rel, "RECHECK", 0)
+    assert f"relation: {a} no longer blocked by {b}: applied as linear:{PERSON}" in _sync()
+    assert board.links() == {} and board.status(0) == "ready" and board.said(0) == []
+    assert board.sql("SELECT * FROM linear_in_relations") == []
+    assert cli("claim", a)["exit"] == 0
+
+
+def test_a_provenance_link_is_raised_and_given_back(board, monkeypatch):
+    (a, b), (ia, ib) = board.cards, board.issues
+    assert cli("link", b, a, "--kind", "derived-from")["exit"] == 0
+    board.fake.person_blocks(ia, ib)
+    _sync()
+    assert board.links() == {a: {b: "blocks"}}
+    board.fake.person_unblocks(ia, ib)
+    monkeypatch.setattr(rel, "RECHECK", 0)
+    _sync()
+    assert board.links() == {a: {b: "derived-from"}} and board.status(0) == "ready"
+
+
+def _circle(board):
+    assert cli("link", board.cards[0], board.cards[1])["exit"] == 0
+
+
+def _running(board):
+    assert cli("claim", board.cards[0])["exit"] == 0
+
+
+@pytest.mark.parametrize("before, person, why", [
+    (_circle, {}, rel.CIRCLE), (_running, {}, rel.RUNNING), (None, {"who": OTHER}, rel.NOT_LISTED),
+    (None, {"bot": "bot-1"}, rel.NOT_LISTED)], ids=["circle", "running", "not-listed", "integration"])
+def test_a_relation_that_does_not_count_is_answered_once_and_removed(board, before, person, why):
+    fake, (a, b), (ia, ib) = board.fake, board.cards, board.issues
+    if before:
+        before(board)
+        _sync()
+    links = board.links()
+    fake.person_blocks(ia, ib, **person)
+    assert f"relation: {a} blocked by {b}: removed in Linear: {why}" in _sync()
+    assert fake.relations == {} and board.links() == links
+    said = [f"'Blocked by KAN-2 ({b})', set in Linear, was not taken over. {why} It is removed again in Linear."]
+    assert board.said(0) == said and board.said(1) == []
+    _sync()
+    assert board.said(0) == said and fake.ops().count("IssueRelationDelete") == 1
+
+
+def test_a_relation_to_an_issue_that_is_no_card_is_answered(board):
+    fake, ia = board.fake, board.issues[0]
+    stranger = "11111111-1111-4111-8111-111111111111"
+    fake.issues[stranger] = {**fake.issues[ia], "id": stranger, "attachments": {}, "history": [], "creator": PERSON}
+    fake.person_blocks(ia, stranger)
+    _sync()
+    assert fake.relations == {} and board.links() == {}
+    assert board.said(0) == [f"'Blocked by KAN-3', set in Linear, was not taken over. {rel.NOT_HERE} "
+                             "It is removed again in Linear."]
+
+
+def test_other_relation_kinds_stay(board):
+    board.fake.person_blocks(*board.issues, kind="related")
+    _sync()
+    assert len(board.fake.relations) == 1 and board.links() == {} and board.said(0) == []
+
+
+def test_removing_the_relation_of_a_link_made_on_the_board_leaves_the_link(board, monkeypatch):
+    (a, b), (ia, ib) = board.cards, board.issues
+    assert cli("link", b, a)["exit"] == 0
+    board.fake.person_blocks(ia, ib)
+    _sync()
+    board.fake.person_unblocks(ia, ib)
+    monkeypatch.setattr(rel, "RECHECK", 0)
+    _sync()
+    assert board.links() == {a: {b: "blocks"}}
+    assert board.said(0) == [f"'Blocked by KAN-2 ({b})' was removed in Linear, but the card still waits on it. "
+                             f"{rel.BOARD_LINK}"]
+    _sync()
+    assert len(board.said(0)) == 1
+
+
+def test_a_removal_by_somebody_else_leaves_the_link(board, monkeypatch):
+    (a, b), (ia, ib) = board.cards, board.issues
+    board.fake.person_blocks(ia, ib)
+    _sync()
+    board.fake.person_unblocks(ia, ib, who=OTHER)
+    monkeypatch.setattr(rel, "RECHECK", 0)
+    _sync()
+    assert board.links() == {a: {b: "blocks"}} and rel.NOT_LISTED in board.said(0)[0]
+
+
+def test_a_link_an_agent_removes_takes_the_relation_along(board):
+    (a, b), (ia, ib) = board.cards, board.issues
+    board.fake.person_blocks(ia, ib)
+    _sync()
+    assert cli("unlink", b, a)["exit"] == 0
+    _sync()
+    assert board.fake.relations == {} and board.links() == {}
+    assert board.said(0) == [f"The card no longer waits on KAN-2 ({b}) on the board, so 'blocked by' is removed in "
+                             "Linear too."]
+    assert cli("claim", a)["exit"] == 0
+
+
+def test_a_relation_turned_round_turns_the_link_round(board):
+    fake, (a, b), (ia, ib) = board.fake, board.cards, board.issues
+    fake.person_blocks(ia, ib)
+    _sync()
+    fake.person_unblocks(ia, ib)
+    fake.person_blocks(ib, ia)
+    _sync()
+    assert board.links() == {b: {a: "blocks"}} and len(fake.relations) == 1 and board.said(0) == board.said(1) == []
+
+
+def test_a_history_entry_that_comes_late_is_waited_for(board):
+    fake, (a, b), (ia, ib) = board.fake, board.cards, board.issues
+    fake.person_blocks(ia, ib)
+    fake.late_relations = 2
+    assert "who did it is not visible yet (run 1 of 5)" in _sync() and board.links() == {}
+    _sync()
+    assert "applied" in _sync() and board.links() == {a: {b: "blocks"}} and board.said(0) == []
+
+
+def test_a_history_entry_that_never_comes_is_answered(board):
+    fake, (ia, ib) = board.fake, board.issues
+    fake.person_blocks(ia, ib)
+    fake.late_relations = 99
+    for _ in range(rel.LOOKS - 1):
+        _sync()
+        assert len(fake.relations) == 1
+    _sync()
+    assert fake.relations == {} and board.links() == {} and rel.UNSEEN in board.said(0)[0]
+
+
+def test_a_removal_whose_reply_is_lost_is_repeated_without_a_second_comment(board):
+    fake, (ia, ib) = board.fake, board.issues
+    fake.person_blocks(ia, ib, who=OTHER)
+    fake.lose = {"IssueRelationDelete"}
+    assert "relations: failed: LinearError" in _sync(3)
+    _sync()
+    assert fake.relations == {} and len(board.said(0)) == 1
+    assert board.sql("SELECT * FROM linear_in_relations") == []
+
+
+def test_a_run_killed_right_after_the_link_keeps_what_the_pair_had_before(board, monkeypatch):
+    (a, b), (ia, ib) = board.cards, board.issues
+    board.fake.person_blocks(ia, ib)
+    real = rel._save
+
+    def killed(conn, row):
+        if row.linked:
+            raise KeyboardInterrupt
+        real(conn, row)
+    monkeypatch.setattr(rel, "_save", killed)
+    with pytest.raises(KeyboardInterrupt):
+        _sync()
+    assert board.links() == {a: {b: "blocks"}}
+    monkeypatch.setattr(rel, "_save", real)
+    _sync()
+    assert board.sql("SELECT was, linked FROM linear_in_relations") == [("", 1)]
+
+
+def test_a_blocker_done_and_then_archived_does_not_stop_the_claim(board):
+    """Archived is a canceled state in Linear, which by itself does not release what it blocks."""
+    (a, b), (ia, ib) = board.cards, board.issues
+    board.fake.person_blocks(ia, ib)
+    _sync()
+    for verb in (("complete", b, "--summary", "synthetic"), ("archive", b)):
+        assert (step := cli(*verb))["exit"] == 0, step
+        _sync()
+    assert board.fake.issues[ib]["state"] == "state-archived" and board.links() == {a: {b: "blocks"}}
+    assert (step := cli("claim", a))["exit"] == 0, step
+
+
+def test_a_blocker_archived_with_its_children_let_go_does_not_stop_the_claim(board):
+    (a, b), (ia, ib) = board.cards, board.issues
+    board.fake.person_blocks(ia, ib)
+    _sync()
+    assert (step := cli("archive", b, "--release-children"))["exit"] == 0, step
+    _sync()
+    assert board.links() == {a: {b: "blocks"}} and len(board.fake.relations) == 1   # both sides keep it
+    assert (step := cli("claim", a))["exit"] == 0, step
+
+
+def test_a_dry_run_says_it_and_does_nothing(board):
+    fake, (a, b), (ia, ib) = board.fake, board.cards, board.issues
+    fake.person_blocks(ia, ib)
+    step = cli("linear-sync", "--dry-run")
+    assert f"relation: {a} blocked by {b}: would be applied as linear:{PERSON}; not applied" in step["stdout"], step
+    assert board.links() == {} and len(fake.relations) == 1
+    assert "applied" in _sync()
+
+
+def test_the_checkpoint_confirms_after_an_import(tmp_path, monkeypatch, all_assignees_spawnable):
+    board = _board(tmp_path, monkeypatch, f"person_relations: [{PERSON}]", fake=RecoveryLinear())
+    _configure("recovery_checkpoint: true")
+    assert (step := cli("linear-sync", "--checkpoint-bootstrap"))["exit"] == 0, step
+    board.fake.person_blocks(*board.issues)
+    assert "checkpoint: confirmed" in _sync() and board.links()
+
+
+@pytest.mark.parametrize("value", ["user-person", "[1]", "{}"])
+def test_a_malformed_list_is_refused(board, value):
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text(encoding="utf-8").replace(f"[{PERSON}]", value), encoding="utf-8")
+    since = len(board.fake.requests)
+    step = cli("linear-sync")
+    assert step["exit"] == 2 and "person_relations must be a list of Linear user ids" in step["stderr"]
+    assert len(board.fake.requests) == since
+
+
+def test_without_the_key_nothing_is_read_and_a_refused_claim_names_the_blocker(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    board = _board(tmp_path, monkeypatch)
+    fake, (a, b), (ia, ib) = board.fake, board.cards, board.issues
+    fake.person_blocks(ia, ib)
+    _sync()
+    assert board.links() == {} and len(fake.relations) == 1 and board.status(0) == "ready"
+    assert not {"CardRelations", "IssueRelationDelete"} & set(fake.ops())
+    assert board.sql("SELECT 1 FROM sqlite_master WHERE name = 'linear_in_relations'") == []
+    step = cli("claim", a)
+    assert step["exit"] == 1 and "linear_native_blocked" in step["stderr"], step
+    assert f"in Linear it is blocked by {b}" in cli("show", a)["stdout"]
+
+
+def test_a_claim_refused_by_a_new_relation_has_it_read_by_the_next_sync(board):
+    """The poll delivers a revision once; a run that lost it is not the end of it."""
+    (a, b), (ia, ib) = board.cards, board.issues
+    _sync()
+    board.fake.person_blocks(ia, ib)
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):   # as if an earlier run had read this revision
+        conn.execute("UPDATE linear_in_watermarks SET updated_at = '9999' WHERE field = ?", (rel.FIELD,))
+    _sync()
+    assert board.links() == {}
+    assert cli("claim", a)["exit"] == 1
+    _sync()
+    assert board.links() == {a: {b: "blocks"}}
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, a) == lo.CONFIRMED
