@@ -273,6 +273,22 @@ def registry_path() -> Path:
     return _kb.kanban_home() / "config" / "fleet-hosts.json"
 
 
+def registry_document(path: Path):
+    """Share the read-only source for pause aliases and Studio admission, including failed reads."""
+    from hermes_cli.kanban_tick_steps import tick_memo
+
+    def load():
+        try:
+            return json.loads(path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, RecursionError):
+            _log.warning("kanban pause_hold: %s unreadable; fwa hold aliases unresolved", path)
+            return None
+
+    return tick_memo(("fleet_hosts_document", path), load)
+
+
 def _registry(cache: dict) -> dict:
     """``{canonical_id: {id, aliases..., ssh_alias}}`` lower-cased, as home ``fwa.resolve`` matches names. Read once
     per tick per kanban home; a missing or unreadable registry resolves no aliases (home ``_host_table`` returns {})."""
@@ -282,7 +298,7 @@ def _registry(cache: dict) -> dict:
         return cache[key]
     table: dict = {}
     try:
-        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+        doc = registry_document(path)
         hosts = doc.get("hosts") if isinstance(doc, dict) else None
         for hid, row in (hosts if isinstance(hosts, dict) else {}).items():
             row = row if isinstance(row, dict) else {}
