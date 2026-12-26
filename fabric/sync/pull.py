@@ -1,7 +1,7 @@
 """A session comes to this computer from the central copy: the pull that a move begins with (fabric spec v2.1, 4.2).
 
 ``pull_session`` makes the copy's conversation this store's whole record of the session, summary tree included, and
-notes the position it was read at. The sync loop reads that note (``pulled``): the first push of the new epoch names it
+then notes the position it was read at. The sync loop reads that note (``pulled``): the first push of the new epoch names it
 as the copy its history was built on, which the receiver asks of an epoch that starts on a history it holds.
 
 The caller holds the session's lease at the new epoch before it pulls, and binds no engine to the session until the
@@ -51,13 +51,15 @@ def pull_session(home: Path, copy: Mapping[str, Any], *, profile_name: str) -> M
     if isinstance(admin, AdminUnsupported):
         raise ValueError(f"{home}: the {admin.backend_kind} store takes no moved session")
     messages = [wire.row_from_wire(row) for row in copy["messages"]]
-    if tree is not None:
+    if tree is not None or (home / "lcm.db").exists():
         from plugins.context_engine.lcm.session_move import import_session_tree, renumber_live_summaries
+        # A copy with no tree still takes the place of one an earlier stay left here.
+        tree = tree or {"messages": [], "nodes": [], "lifecycle": None, "files": {}}
         numbers = import_session_tree(home / "lcm.db", home / "lcm-large-outputs", {"session_id": session_id, **tree})
         messages = renumber_live_summaries(messages, numbers)
-    _note(home, session_id, position)   # before the rows: the loop must never see them without it
     payload = {name: value for name, value in copy.items() if name not in ("position", "lcm")}
     payload.update(session=wire.row_from_wire(copy["session"]), messages=messages,
                    usage=[wire.row_from_wire(row) for row in copy.get("usage") or ()])
     admin.import_moved_session(payload, profile_name=profile_name, replace=True)
+    _note(home, session_id, position)   # after the rows: until it is there the loop holds the session back
     return position

@@ -352,7 +352,7 @@ def test_the_held_grants_are_readable_and_kept_in_a_file_for_the_sync_loop(world
     assert renewed["expires_at_ms"] > first["expires_at_ms"] and json.loads(held.read_text()) == {"s1": renewed}
     a.client.ended("s1")
     assert a.client.grant("s1") == renewed      # its last rows are pushed under it
-    assert held.stat().st_mode & 0o777 == 0o600
+    assert held.stat().st_mode & 0o777 == 0o600 and not list(tmp_path.glob("grants.json.*"))
     # Released: the file still names the grant, since a last row may be unpushed; held again, it is the new one.
     assert a.client.release("s1") and a.client.grant("s1") is None and json.loads(held.read_text()) == {"s1": renewed}
     again = a.ask("s1")

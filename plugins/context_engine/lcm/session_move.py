@@ -114,14 +114,15 @@ def import_session_tree(db_path: str | Path, payload_dir: str | Path, payload: d
 
 
 #: The heading the engine gives each summary in the live text (``engine.py``, where the summary message is built).
-_HEADING = re.compile(r"^(\[[^\[\]\n]* Summary \(d\d+, node )(\d+)(\)\])$", re.MULTILINE)
+_HEADING = re.compile(r"((?:\A\s*|\n\n---\n\n)\[[^\[\]\n]* Summary \(d\d+, node )(\d+)(\)\]\n)")
 
 
 def renumber_live_summaries(rows: list[dict[str, Any]], numbers: dict[int, int]) -> list[dict[str, Any]]:
     """*rows* (the state.db rows of the moved session) with the node numbers in the summary headings of the live
     ones replaced by *numbers*, ``import_session_tree``'s answer. The agent reads those headings and passes the
     number to ``lcm_expand``, which knows only this store's. A number that is not in *numbers* stays. Only a row the
-    engine built is touched (a heading on a line of its own, and the expand hint): a row that quotes one stays."""
+    engine built is touched (a heading where one of its parts begins, and the expand hint): a row that quotes one
+    further down stays."""
     def new(found: re.Match[str]) -> str:
         return f"{found[1]}{numbers.get(int(found[2]), found[2])}{found[3]}"
     return [{**row, "content": _HEADING.sub(new, row["content"])}

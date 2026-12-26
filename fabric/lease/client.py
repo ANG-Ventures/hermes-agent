@@ -29,6 +29,7 @@ import enum
 import json
 import logging
 import os
+import tempfile
 import threading
 import urllib.request
 from dataclasses import dataclass
@@ -120,15 +121,19 @@ class LeaseClient:
 
     def _publish(self) -> None:
         """Write every held grant, and the last grant of each session that left, to ``grants_file``: whole, under a
-        new name first, readable by this user only."""
+        new name of its own first, readable by this user only."""
         if self._grants_file is None:
             return
         with self._lock:
             grants = {**self._left, **{session_id: held.grant for session_id, held in self._held.items()}}
-            fresh = self._grants_file.with_name(self._grants_file.name + ".new")
-            fresh.touch(mode=0o600)
-            fresh.write_text(json.dumps(grants), encoding="utf-8")
-            os.replace(fresh, self._grants_file)
+            handle, fresh = tempfile.mkstemp(dir=self._grants_file.parent, prefix=self._grants_file.name + ".")
+            try:
+                with os.fdopen(handle, "w", encoding="utf-8") as file:
+                    file.write(json.dumps(grants))
+                os.replace(fresh, self._grants_file)
+            except BaseException:
+                os.unlink(fresh)
+                raise
 
     def confirm(self, sessions: Mapping[str, Optional[int]]) -> None:
         """The gateway, from the loop that runs them: these sessions are in a live process. Each value is the
