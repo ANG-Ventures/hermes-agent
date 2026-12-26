@@ -9,6 +9,7 @@ here (config, provider resolution, lazy SDK importers) through ``_origin()`` at 
 """
 
 from pm import install_hint
+from pm.extras import install_command
 import asyncio
 import contextlib
 import datetime
@@ -255,7 +256,7 @@ def _select_builtin_engine(provider: str) -> tuple:
         return "neutts", None
     return provider, _error_json(
         "No TTS provider available. Enable Edge TTS with: "
-        f"{install_hint('edge-tts')} "
+        f"{install_command('edge-tts')} "
         "or run 'hermes setup tts' and choose NeuTTS for local synthesis.")
 
 

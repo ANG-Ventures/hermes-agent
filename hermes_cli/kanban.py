@@ -372,6 +372,13 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
     if action == "locate":
         return _dispatch_verb(action, args)
 
+    # A records verb with nothing to write (its switch is off, or the branch names no card) needs no board.
+    if action == "records":
+        from hermes_cli.kanban_records import nothing_to_do
+
+        if nothing_to_do(args) is not None:
+            return _dispatch_verb(action, args)
+
     # Marker file only: a containment pause/resume must work while the board DB is broken.
     if action in ("dispatch-pause", "dispatch-resume"):
         return _dispatch_verb(action, args)
@@ -705,7 +712,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "archive", "dispatch", "admit", "studio-override", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review", "sendback",
-    "gc", "reclaim-workspaces", "dispatch-pause", "dispatch-resume", "linear-release-secret",
+    "gc", "reclaim-workspaces", "dispatch-pause", "dispatch-resume", "linear-release-secret", "records",
 })
 
 _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
@@ -1678,6 +1685,13 @@ def _show_recovered(args: argparse.Namespace, board: Optional[str]) -> Optional[
     # The caller already resolved the board. The stage reader must still refuse run-state flags.
     staged = argparse.Namespace(**{**vars(args), "board": None, "verb_board": None})
     return kls.cli_show(staged, reader)
+
+
+def _cmd_records(args: argparse.Namespace) -> int:
+    from hermes_cli.kanban_records import cmd_records
+
+    refusal = _web_chat_child_refusal("records")   # a browser cli.exec child, as dispatch-pause
+    return _err(refusal) if refusal else cmd_records(args)
 
 
 def _cmd_cost(args: argparse.Namespace) -> int:
@@ -6296,6 +6310,7 @@ _HANDLERS = {
     "reclaim-workspaces": _cmd_reclaim_workspaces, "linear-sync": _cmd_linear_sync,
     "linear-unenrol": _cmd_linear_unenrol, "linear-release": _cmd_linear_release,
     "linear-secrets": _cmd_linear_secrets, "linear-release-secret": _cmd_linear_release_secret,
+    "records": _cmd_records,
 }
 
 
@@ -6330,7 +6345,7 @@ Read-only commands are safe while an agent is running.\
 # Linear operator verbs (t_87c7b92b) run from a shell, or from chat only by a sender on the gateway's admin list.
 _CHAT_ADMIN_ONLY_ACTIONS = frozenset({"dispatch-pause", "dispatch-resume",
                                       "linear-sync", "linear-unenrol", "linear-release",
-                                      "linear-secrets", "linear-release-secret"})
+                                      "linear-secrets", "linear-release-secret", "records"})
 
 
 def chat_admin_refusal(action: str, admin_key: Optional[str] = "allow_admin_from") -> str:

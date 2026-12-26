@@ -110,11 +110,7 @@ HOST_BOUND_SKILLS = ("fleet-host-diagnosis", "ssh-machines", "unifi", "local-dns
                      "media-homelab-servarr")
 DEFAULT_CAPACITY = 0.80
 PLACED_EVENT = _reasons.WORKER_PLACED_EVENT
-# Where a run's worker is, over ``task_runs r`` (D3-06): a pool host id, ``studio`` for a local run, NULL when no
-# worker started. The host is stamped just BEFORE launch, so a refused run can carry one: ``no_worker_class``
-# (set at its close) voids it. An open run not stamped yet is starting here, so it reads ``studio``.
-RUN_HOST_SQL = ("CASE WHEN r.no_worker_class IS NOT NULL THEN NULL "
-                "WHEN r.host IS NULL AND r.ended_at IS NULL THEN 'studio' ELSE r.host END")
+RUN_HOST_SQL = _reasons.RUN_HOST_SQL
 PROBE_TIMEOUT_SECONDS = 8
 
 _PLAIN_RE = re.compile(r"[a-z][a-z0-9-]{0,62}")
@@ -147,7 +143,7 @@ PIN_LINE_RE = re.compile(
 # per-host ``aliases`` a pin may use (t_229d6bca).
 FLEET_HOSTS_FILE = "fleet-hosts.json"
 PIN_ANY = "any"
-PIN_STUDIO = "studio"
+PIN_STUDIO = _reasons.PIN_STUDIO
 STUDIO_HOST = "mac-studio"
 # kanban.placement.default is RETIRED (t_82b4db80, Ace 2026-10-19 21:2x): every
 # portable row is offered to the pool (admission by measured headroom over every

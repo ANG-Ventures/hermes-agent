@@ -34,6 +34,12 @@ def _cmd(name: str, args=(), *, children=None, setup=None, **parser_kw):
     return (name, parser_kw, tuple(args), children, setup)
 
 
+def _records_setup(p: argparse.ArgumentParser) -> None:
+    from hermes_cli.kanban_records import setup_parser
+
+    setup_parser(p)
+
+
 def _add_arguments(p: argparse.ArgumentParser, args) -> None:
     for flags, kw in args:
         if flags == "__group__":
@@ -1221,6 +1227,7 @@ _SPECS = [
         _arg("--reason", required=True, help="Why it is no secret (at least 20 characters); kept with the release"),
     ], help="Operator-only: release ONE text the secret redactor refuses by mistake, for its exact current bytes (an edit "
             "voids it). A text holding a value a secret store knows is refused. Needs KANBAN_OPERATOR_TOKEN"),
+    _cmd("records", setup=_records_setup, help="Typed card records: link a PR to its card (config records.<name>)"),
     _cmd("session-closeout", [
         _arg("session_ids", nargs="+", metavar="SESSION_ID",
              help="Session id(s) whose cards (tasks.session_id) are closed out; pass every id of the chat lineage"),
