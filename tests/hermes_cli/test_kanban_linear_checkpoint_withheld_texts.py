@@ -29,7 +29,7 @@ from tests.hermes_cli.test_kanban_linear_w5 import cli
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
 
 SIZE, SECRET = "egress:field_unapproved", "egress:secret_pattern"
-BIG_TITLE, BIG_BODY, BIG_COMMENT = "t" * 201, "b" * 50_001, "c" * 20_001
+BIG_TITLE, BIG_BODY, BIG_COMMENT = "t" * 513, "b" * 50_001, "c" * 20_001
 KEYED = f"the example key is {FAKE_SECRET}"
 LEGACY_KEYS = {"version", "scope", "incarnation", "file", "generation", "state", "digest", "serial"}
 
@@ -609,3 +609,51 @@ def test_any_other_value_of_the_switch_is_refused_by_name(unswitched, value, enr
     for step in (cli("linear-sync"), cli("linear-sync", "--rebuild"), *([cli("claim", card)] if enrolled else [])):
         assert step["exit"] and want in step["stdout"] + step["stderr"], step
     assert enrolled or not _path().exists()
+
+
+# --- t_8d98a80b: a title up to Linear's own limit is sent like any other -------------------------------------------
+
+def test_titles_up_to_linears_limit_sync_are_claimable_and_come_back_exactly(unswitched, tmp_path, monkeypatch):
+    titles = {_card(t, "plain"): t for t in ("Vendor call notes " + "x" * (n - 18) for n in (201, 231, 512))}
+    assert [len(t) for t in titles.values()] == [201, 231, 512]
+    assert _sync()["exit"] == 0
+    assert {c: unswitched.issues[_iid(unswitched, c)]["title"] for c in titles} == titles
+    with contextlib.closing(kb.connect()) as conn:
+        gate = lo.linear_gate(conn)
+        assert [gate.claim_refusal(conn, c) for c in titles] == [None] * 3
+    with _cold(tmp_path, monkeypatch):
+        matched()
+        assert {c: _show(c)["task"]["title"] for c in titles} == titles
+
+
+def test_a_title_past_linears_limit_is_refused_with_no_write_request(unswitched):
+    card = _card(BIG_TITLE, "plain")
+    step = _sync(clean=False)
+    assert step["exit"] == 3 and f"pending {card}: card {card}: {SIZE}:title" in step["stdout"], step
+    assert not {"IssueCreate", "IssueUpdate", "CommentCreate", "AttachmentCreate"} & set(unswitched.ops())
+
+
+def test_a_card_left_pending_by_the_old_cap_goes_out_with_its_comment_on_the_next_sync(unswitched, monkeypatch):
+    with monkeypatch.context() as old:
+        old.setattr(lt, "REAL_TEXT_MAX_TITLE", 200)
+        card = _card("t" * 231, "plain")
+        _comment(card, "waits for its card")
+        assert f"pending {card}: card {card}: {SIZE}:title" in _sync(clean=False)["stdout"]
+        assert not unswitched.issues and not unswitched.comments
+    assert _sync()["exit"] == 0
+    assert [i["title"] for i in unswitched.issues.values()] == ["t" * 231]
+    assert [c["body"] for c in unswitched.comments.values()] == ["waits for its card"]
+
+
+def test_a_title_linear_itself_refuses_keeps_only_its_own_card_pending(unswitched, monkeypatch):
+    """Our cap set too high: the fake's own limit answers, for a new issue and for an edit of one it holds."""
+    unswitched.atomic = True   # as live Linear: a refused alias undoes its batch
+    monkeypatch.setattr(lt, "REAL_TEXT_MAX_TITLE", 600)
+    edited = _card("first title", "plain")
+    assert _sync()["exit"] == 0
+    _edit(edited, title=BIG_TITLE)
+    new, good = _card(BIG_TITLE, "plain"), _card("good", "plain")
+    step = _sync(clean=False)
+    assert step["exit"] == 3 and all(f"pending {c}: " in step["stdout"] for c in (edited, new)), step
+    assert f"pending {good}" not in step["stdout"], step
+    assert sorted(i["title"] for i in unswitched.issues.values()) == ["first title", "good"]
