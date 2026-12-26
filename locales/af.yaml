@@ -779,6 +779,7 @@ gateway:
     question: "❓ {question}"
     answered: "✅ geantwoord: {response}"
     cancelled: "↩️ Verduideliking gekanselleer — jou boodskap sal as 'n opvolg hanteer word."
+    closed: "☑️ Gesluit: in die klets afgehandel."
     expired: "⏳ Hierdie prompt het verval — stuur asseblief 'n nuwe versoek."
     native_stream_placeholder: "💬 Wag vir jou keuse..."
     skip_hint: 'Antwoord "skip" om hierdie vraag oor te slaan.'

@@ -6,8 +6,8 @@ here, and the dashboard's "Needs you" list (``hermes_cli/kanban_needs_you.py``) 
 open until it is answered or closed; the file goes with its last open question.
 
 ``dashboard.kanban.needs_you`` in the root config is the one switch for the list and for what feeds it:
-empty (default) = off; the owner's card lane (``human:<name>``) = on. Off, a question carries no ``ref``
-and only the buttons' own record is written.
+empty (default) = off; the owner's card lane (``human:<name>``) = on. Off, only the buttons' own record is
+written, and only a question with buttons carries a ``ref`` (the id its agent closes it by).
 """
 
 from __future__ import annotations
@@ -85,12 +85,12 @@ def typed_text(questions: list[dict]) -> str:
 
 
 def save_typed(directory: Path, questions: list[dict], *, user_id: Any, session_key: str) -> None:
-    """Keep questions posted without buttons; only the "Needs you" list needs them (they have a ``ref``).
+    """Keep questions posted without buttons; only the "Needs you" list needs them.
 
     They are in the chat already, so a failed save is logged, not raised: the caller still has to start the
     timer that reaches the owner.
     """
-    if all(q.get("ref") for q in questions):
+    if owner_lane():
         record = new_record(questions, user_id=user_id, session_key=session_key)
         try:
             write(directory / f"{record['id']}.json", record)
@@ -139,13 +139,13 @@ def records(directory: Path) -> Iterator[tuple[Path, Optional[dict]]]:
             yield path, None
 
 
-def close(directory: Path, refs: list[str], *, session_key: str) -> dict:
-    """Close the questions ``refs`` names, for the chat that asked them only.
+def close(directory: Path, refs: list[str], *, session_key: str) -> tuple[dict, list[dict]]:
+    """Close the questions ``refs`` names, for the chat that asked them only. Also returns the records it changed.
 
     ``{"closed": [ref], "open": [{"id", "question"}]}``: ``open`` is what this chat still has waiting, so
     an agent that lost an id finds it again.
     """
-    closed, still_open = [], []
+    closed, still_open, changed = [], [], []
     with LOCK:
         for path, record in records(directory):
             if record is None or record["session_key"] != session_key:
@@ -159,7 +159,8 @@ def close(directory: Path, refs: list[str], *, session_key: str) -> dict:
                 closed.append(ref)
             if hit:
                 write_or_drop(path, record)
+                changed.append(record)
             still_open += [{"id": ref, "question": q["question"]} for ref, q in mine if is_open(q)]
     if closed:
         logger.info("questions closed by the asking agent: %s session=%s", ", ".join(closed), session_key)
-    return {"closed": closed, "open": still_open}
+    return {"closed": closed, "open": still_open}, changed

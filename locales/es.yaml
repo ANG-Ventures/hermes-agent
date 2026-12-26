@@ -779,6 +779,7 @@ gateway:
     question: "❓ {question}"
     answered: "✅ respondido: {response}"
     cancelled: "↩️ Aclaración cancelada — tu mensaje se tratará como un mensaje de seguimiento."
+    closed: "☑️ Cerrada: resuelta en el chat."
     expired: "⏳ Esta pregunta expiró — envía una nueva solicitud."
     native_stream_placeholder: "💬 Esperando tu elección..."
     skip_hint: 'Responde "skip" para omitir esta pregunta.'

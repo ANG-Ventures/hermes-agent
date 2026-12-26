@@ -259,8 +259,9 @@ def ask_poster(runner, adapter, questions) -> Callable[[], Any]:
             metadata=ctx._status_thread_metadata)
         if not result.success:
             logger.warning("Question could not be posted (session=%s): %s", ctx.session_key, result.error)
-        # Discord puts questions with and without buttons in two messages and names only one: no link then.
-        await asked.posted(ctx.source, result, exact=len({q.get("irreversible") for q in questions}) == 1)
+        # Discord gives each question with buttons its own message and names the first one only.
+        kinds = {q.get("irreversible") for q in questions}
+        await asked.posted(ctx.source, result, exact=kinds == {True} or (len(kinds) == 1 and bool(questions[0].get("blocking"))))
     return post
 
 
@@ -389,12 +390,15 @@ def post_ask(runner, questions: list[dict]) -> bool:
 
 
 def close_asks(runner, refs: list[str]) -> Optional[dict]:
-    """``clarify(close=[...])``: the asking agent settled or dropped these. None when this turn has no chat."""
+    """``clarify(close=[...])``: the asking agent settled or dropped these. None when this turn has no chat, or
+    one with nothing to close: no buttons that last and no "Needs you" list."""
     adapter = _ask_adapter(runner)
-    if not adapter:
+    if not adapter or not (adapter.asks_have_buttons or ask_store.owner_lane()):
         return None
     owner_reach.close(runner._ctx.session_key, refs)  # first: also for a question whose save failed
-    result = ask_store.close(adapter._asks_dir, refs, session_key=runner._ctx.session_key)
+    result, changed = ask_store.close(adapter._asks_dir, refs, session_key=runner._ctx.session_key)
+    if shown := [record for record in changed if record.get("message_id")]:
+        runner._schedule(adapter.redraw_asks(shown), "closed question could not be redrawn")
     for queued in getattr(runner, "_queued_asks", ()):  # asked this turn, not posted yet
         result["closed"] += [q["ref"] for q in queued if q.get("ref") in refs]
         queued[:] = [q for q in queued if q.get("ref") not in refs]
