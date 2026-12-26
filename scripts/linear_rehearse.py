@@ -2,7 +2,7 @@
 # SCHEDULE: manual (the operator runs it on copied boards before a real Linear enrolment)
 """Rehearse a whole Linear enrolment of COPIED boards against an in-process fake provider: nothing leaves the machine.
 
-HOME is a throwaway ``HERMES_HOME``: copied board files that were never enrolled, a ``config.yaml`` that routes them to
+HOME is a throwaway ``HERMES_HOME``: copied board files that are not enrolled now, a ``config.yaml`` that routes them to
 ``linear`` (each with ``recovery_checkpoint: true``, and ``withheld_texts: true`` where the real board will have it: without
 it one refused text fails the rehearsal), and the host's secret stores (``secrets/op-cache``,
 ``state/secret-served``, ``config/secret-classes.json``; links are fine, they are only read). The copies are enrolled
@@ -28,11 +28,15 @@ new cards and links), until every card has the comments it will get. One more co
 last send and its checkpoint, however fast the sync is. The checkpoint has to confirm all the same
 (``checkpoint_as_of: true``), and the rebuild from it has to name each card that had a change Linear did not have yet.
 A last sync with no writes has to send everything but the refused texts and what waits behind a refused card.
+A copy that was enrolled before and rolled back is enrolled again: the fake first gets what the earlier enrolment left in
+Linear, made from the copy's id map (``linear_rehearse_earlier.py`` says what is made up). With ``reenrol_continues: true``
+every one of those issues has to follow its card; without it a card closed since fails the rehearsal, and is named.
 ``--synthetic N`` needs no copy: it makes HOME, with 120 made-up active cards, N comments on the first, a refused title
-on the second, a refused comment on the fourth, and 2,000 closed cards.
+on the second, a refused comment on the fourth, and 2,000 closed cards. ``--enrolled-before`` gives that board an earlier
+enrolment, rolled back, and changes it since.
 
     <venv>/bin/python scripts/linear_rehearse.py HOME [--board SLUG ...] [--json REPORT.json]
-    <venv>/bin/python scripts/linear_rehearse.py HOME --synthetic 2500 --write-every 0.2
+    <venv>/bin/python scripts/linear_rehearse.py HOME --synthetic 2500 [--enrolled-before] --write-every 0.2
 
 Exit 0: every check passed (refused texts are listed, and are no failure when every reader names them); 1: a check
 failed; 2: refused to run.
@@ -74,6 +78,7 @@ SYNTHETIC = """kanban:
         recovery_checkpoint: true
         checkpoint_as_of: true
         withheld_texts: true
+        reenrol_continues: true
         real_text: {approved_ref: "12345678901234567"}
         comment_attribution: {approved_ref: "12345678901234567", team_id: team-synthetic, namespace: rehearsal-synthetic}
 """
@@ -306,7 +311,7 @@ def said(text: str) -> str:
 def boards_of(home: Path, wanted: list, launched: list) -> dict:
     """``{board: settings}`` of the copies to rehearse; :class:`Refused` for anything live, enrolled or unrouted."""
     from hermes_cli import kanban_backend_setting as kbs, kanban_db as kb, kanban_db_connect as kbc
-    from hermes_cli import kanban_linear_out as lo
+    from hermes_cli import kanban_linear_checkpoint as cp, kanban_linear_out as lo
     live = [*launched, *(root.resolve() for root in kb._production_kanban_roots())]
 
     def is_live(path: Path) -> bool:   # by file identity too: a case-insensitive volume has many spellings of one home
@@ -336,8 +341,13 @@ def boards_of(home: Path, wanted: list, launched: list) -> dict:
             if file.is_symlink() or (file.is_file() and file.stat().st_nlink != 1):
                 raise Refused(f"{board}: {file} is linked to another file; rehearse on a copy")
         with kbc.connect_closing(board=board, readonly=True) as conn:
-            if lo._owner_row(conn) is not None or lo._unenrolled_boards(conn):
-                raise Refused(f"{board}: this copy was enrolled before; the fake provider holds none of its records")
+            if lo._owner_row(conn) is not None:
+                raise Refused(f"{board}: this copy is enrolled; the fake provider holds none of its records. Rehearse a "
+                              "copy from before the enrolment, or from after its linear-unenrol")
+            witness = cp._path(real)
+            if not witness.is_file() and conn.execute("SELECT 1 FROM sqlite_master WHERE name LIKE 'kanban_linear_checkpoint_proof_%'"
+                                                      ).fetchone():
+                raise Refused(f"{board}: this copy was enrolled before with a checkpoint; copy {witness.name} too")
         found[board] = cfg
     if not found:
         raise Refused("no board in config.yaml is routed to linear")
@@ -354,7 +364,8 @@ def local_records(conn) -> dict:
     records = {("card", tid): (title, eg.strip_origin_stamp(body or ""), status, priority) for tid, title, body, status,
                priority in conn.execute("SELECT id, title, body, status, priority FROM tasks") if tid not in out}
     past = lo.comments_past_cap(conn)
-    for cid, tid, body in conn.execute("SELECT id, task_id, body FROM task_comments"):
+    for cid, tid, body in conn.execute("SELECT id, task_id, body FROM task_comments UNION ALL SELECT comment_id, task_id, "
+                                       "body FROM kanban_capture_retained WHERE comment_id NOT IN (SELECT id FROM task_comments)"):
         if ("card", tid) in records and str(cid) not in past.get(tid, ()):
             records[("comment", str(cid))] = (tid, body)
     for parent, child, kind in conn.execute("SELECT parent_id, child_id, COALESCE(kind, 'blocks') FROM task_links"):
@@ -366,11 +377,11 @@ def local_records(conn) -> dict:
 def provider_records(fake, settings: dict) -> dict:
     """The same shape, read from the fake's store and not through the transport. The boards share one fake: a board's
     records are those of its team and namespace. A stored text that is not what Linear makes of the source text is no
-    match."""
+    match, and neither is a card with two issues or a comment that no index names."""
     from hermes_cli import kanban_linear_comment_index as ci, kanban_linear_out as lo, kanban_linear_transport as lt
     from hermes_cli import kanban_linear_split_index as si
     from tests.hermes_cli.linear_fake import linear_markdown
-    records = {}
+    records, named = {}, set()
     for issue in fake.issues.values():
         if issue["team"] != settings["team_id"]:
             continue
@@ -387,12 +398,16 @@ def provider_records(fake, settings: dict) -> dict:
             stored = (card.get("title"), linear_markdown(card.get("src")), f"state-{card.get('status')}",
                       lo.priority_bucket(card.get("priority")))
             records[("card", tid)] = ((card.get("title"), card.get("src"), card.get("status"), card.get("priority"))
-                                      if shown == stored else "issue and record differ")
+                                      if shown == stored and ("card", tid) not in records else "issue and record differ")
             for key, entry in (ci.decode(index) if ci.is_encoded(index) else index).items():
+                named.add(entry["id"])
                 comment = fake.comments.get(entry["id"])
                 records[("comment", key)] = (tid, comment["body"]) if comment and comment["issue"] == issue["id"] else None
             for key, link in meta["links"].items():
-                records[("link", key)] = (link.get("state") or {}).get("kind")
+                if not link.get("deleted"):
+                    records[("link", key)] = (link.get("state") or {}).get("kind")
+            if any(c["id"] not in named for c in fake._comments_of(issue["id"])):
+                records[("unnamed comment on", tid)] = ""
     return records
 
 
@@ -585,8 +600,8 @@ def rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: P
 
 
 def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: Path, writers) -> dict:
-    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_linear_checkpoint as cp
-    from hermes_cli import kanban_linear_out as lo
+    from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_db_connect as kbc
+    from hermes_cli import kanban_linear_checkpoint as cp, kanban_linear_out as lo
     first = len(fake.http)
     report: dict = {"board": board, "syncs": [], "error": ""}
     pending: dict = {}
@@ -606,7 +621,7 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
         with kbc.connect_closing(board=board) as conn:
             enrolled = lo._owner_row(conn) is not None
             pending = unsent(conn, settings, probe) if enrolled else {}
-        if rc in (1, 2) or not enrolled:
+        if rc in (1, 2) or not enrolled or said(err).startswith("kanban: checkpoint refused"):
             report["error"] = said(err) or f"linear-sync exit {rc}"
             return report
         if not pending or set(pending) == before or (writers and n > 1 and not paced):
@@ -621,6 +636,7 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
         report["past_cap"] = {tid: len(keys) for tid, keys in sorted(lo.comments_past_cap(conn).items())}
         included, excluded, withheld, _ = lo.disposition(conn)
         conflicts = conn.execute("SELECT count(*) FROM kanban_linear_out_conflict").fetchone()[0]
+        report["left_behind"] = sorted(cap.linear_left_behind(conn))
         gate = lo.linear_gate(conn)
         refusals = Counter(gate.claim_refusal(conn, key) or "" for (kind, key), value in local.items()
                            if kind == "card" and value[2] not in ("done", "archived", "cancelled"))
@@ -696,6 +712,11 @@ def lines_of(r: dict) -> list:
                      f"requests={s['requests']} checkpoint={'confirmed' if s['confirmed'] else 'not confirmed'}"
                      + (" comments paced" if s["paced"] else "")
                      + (f" send_uncertain: {_ids(s['uncertain'])}" if s["uncertain"] else ""))
+    if "earlier" in r:
+        e = r["earlier"]
+        lines.insert(1, f"enrolled before: cards={e['cards']} comments={e['comments']} links={e['links']} are in Linear, "
+                        f"{e['most_comments']} comments on one issue; {e['made_up_texts']} card(s) with a made-up earlier text; "
+                        f"{e['unconfirmed']} id(s) never confirmed, taken as not there; could not be made: {_ids(e['not_made']) or 'none'}")
     if r["error"]:
         return [*lines, f"STOPPED: {r['error']}", "FAIL  the board did not enrol"]
     count = lambda d: ", ".join(f"{k}={n}" for k, n in sorted(d.items())) or "none"  # noqa: E731
@@ -715,6 +736,8 @@ def lines_of(r: dict) -> list:
                      f"{' STOPPED: ' + w['failed'] if w['failed'] else ''}; checkpoint confirmed in "
                      f"{w['confirmed_syncs']} of {len(r['syncs'])} syncs; the rebuild names {len(w['named'])} card(s) "
                      f"with changes not in Linear: {_ids(w['named'])}")
+    if r["left_behind"]:
+        lines.append(f"issues that no longer follow their card: {len(r['left_behind'])}: {_ids(r['left_behind'])}")
     lines.append(f"checkpoint: {r['checkpoint']}")
     for name, label in (("cold", "cold rebuild"), ("cold_no_checkpoint", "cold rebuild with no checkpoint")):
         if name in r:
@@ -746,21 +769,34 @@ def lines_of(r: dict) -> list:
     return lines + [f"{'PASS' if ok else 'FAIL'}  {name}" for name, ok in r["checks"].items()]
 
 
+def stopped(board: str, exc: Exception) -> dict:
+    """The report of a board whose rehearsal raised: the type and the place only, the message could quote a card."""
+    frame = exc.__traceback__
+    while frame.tb_next:
+        frame = frame.tb_next
+    where = f"{Path(frame.tb_frame.f_code.co_filename).name}:{frame.tb_lineno}"
+    return {"board": board, "syncs": [], "error": f"{type(exc).__name__} at {where}"}
+
+
 def main(argv: list | None = None) -> int:
     ap = argparse.ArgumentParser(description="Rehearse a Linear enrolment of copied boards, offline.")
     ap.add_argument("home", type=Path, help="throwaway HERMES_HOME with the copied boards; it is written to")
     ap.add_argument("--board", action="append", default=[], help="only this board (repeatable; default: every linear one)")
     ap.add_argument("--write-every", type=float, default=0, metavar="S", help="change the board while it syncs, every S seconds")
     ap.add_argument("--synthetic", type=int, metavar="N", help="make HOME: a made-up board with N comments on one card")
+    ap.add_argument("--enrolled-before", action="store_true", help="with --synthetic: the board was enrolled and rolled back")
     ap.add_argument("--json", type=Path, help="also write the report here; the file must not exist")
     args = ap.parse_args(argv)
+    if args.enrolled_before and args.synthetic is None:
+        ap.error("--enrolled-before needs --synthetic; a copy says itself whether it was enrolled")
     home = args.home.resolve()
     sys.path.insert(0, str(REPO))
     launched = launch_roots()
     isolate(home)
     logs = LogCount()
     logging.getLogger().addHandler(logs)
-    from hermes_cli import kanban_linear_transport as lt, linear_client as lc
+    from hermes_cli import kanban_db_connect as kbc, kanban_linear_out as lo, kanban_linear_transport as lt, linear_client as lc
+    from scripts import linear_rehearse_earlier as earlier
     from tests.hermes_cli.linear_fake import MeteredLinear
     tried = deny_network()
     try:
@@ -772,22 +808,42 @@ def main(argv: list | None = None) -> int:
     except (Refused, OSError) as exc:
         print(f"linear_rehearse: refused: {exc}", file=sys.stderr)
         return 2
-    fake, probe, build = MeteredLinear(), Probe(), lt.build
-    fake.org = next(iter(boards.values()))["workspace_id"]
-    lc.http_post, lc._OPENER = fake.post, None
-    lt.build = lambda e, **_kw: build(e, post=fake.post, token_source=lambda: "rehearsal")
+    probe, build = Probe(), lt.build
+
+    def new_fake() -> MeteredLinear:
+        fake = MeteredLinear()
+        fake.org = next(iter(boards.values()))["workspace_id"]
+        lc.http_post, lc._OPENER = fake.post, None
+        lt.build = lambda e, **_kw: build(e, post=fake.post, token_source=lambda: "rehearsal")
+        return fake
+
+    fake = new_fake()
     probe.install()
-    reports = []
+    probe.reset()
+    reports, left, failed = [], {}, {}
     with tempfile.TemporaryDirectory(prefix="linear-rehearse-", dir=home.parent) as tmp:
+        if args.enrolled_before:
+            step("default", "an earlier enrolment, rolled back")
+            earlier.enrol_and_roll_back("default", fake, verb)
+            fake = new_fake()   # and forgotten: what follows has only the copy to go by
+        for board in boards:   # all of them first: these requests are not counted
+            with kbc.connect_closing(board=board, readonly=True) as conn:
+                before = lo._unenrolled_boards(conn)
+            if before:
+                step(board, "what the earlier enrolment left in Linear")
+                try:
+                    left[board] = earlier.seed(board, fake, home, Path(tmp).resolve(), verb, at_home)
+                except earlier.NotRepeated as exc:
+                    failed[board] = {"board": board, "syncs": [], "error": str(exc)}
+                # health: allow BLE001 -- the report names its type and place and fails; its message could quote a card
+                except Exception as exc:
+                    failed[board] = stopped(board, exc)
         for board, settings in boards.items():
             try:
-                reports.append(rehearse(board, settings, fake, probe, home, Path(tmp).resolve(), args.write_every))
-            except Exception as exc:   # its message could quote a card: name the type and the place only
-                frame = exc.__traceback__
-                while frame.tb_next:
-                    frame = frame.tb_next
-                where = f"{Path(frame.tb_frame.f_code.co_filename).name}:{frame.tb_lineno}"
-                reports.append({"board": board, "syncs": [], "error": f"{type(exc).__name__} at {where}"})
+                reports.append(failed[board] if board in failed else rehearse(board, settings, fake, probe, home, Path(tmp).resolve(), args.write_every)
+                               | ({"earlier": left[board]} if board in left else {}))
+            except Exception as exc:
+                reports.append(stopped(board, exc))
             print("\n".join(lines_of(reports[-1])), flush=True)
     network = {event: n for event, n in tried.items() if event.startswith("socket.")}
     children = sum(tried.values()) - sum(network.values())

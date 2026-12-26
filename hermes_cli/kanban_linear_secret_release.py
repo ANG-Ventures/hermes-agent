@@ -101,6 +101,56 @@ def released(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str
     return row is not None and row[0] == digest and not known(conn, digest) and known_secret_classes(text) == ()
 
 
+def remembered_secret(conn: sqlite3.Connection, kind: str, key: str, field: str, digest: str) -> bool:
+    """E1, read only: a secret_pattern refusal of exactly this text is written down (an author label by its value)."""
+    return _has(conn, "kanban_linear_out_secret") and conn.execute(
+        "SELECT 1 FROM kanban_linear_out_secret WHERE kind = ? AND field = ? AND hash = ? AND (key = ? OR field = 'author')",
+        (kind, field, digest, key)).fetchone() is not None
+
+
+def _secret_remembered(conn: sqlite3.Connection, rev: Any, texts: dict, sent: Any = None) -> str:
+    """E1: the secret_pattern refusal of a text of ``rev`` about to be sent that was refused before ('' when none). A
+    row is judged again by :func:`verdict` (R1, t_a8b33652), which does not depend on the
+    process: it goes when its field now holds a different text or the unchanged text may leave, else it stays. A text
+    recorded as holding a known secret value stays refused whatever the stores hold now, and one the operator released
+    is not held. ``sent()``: ``texts`` in the form a send carries (default: as they are)."""
+    from hermes_cli import kanban_linear_out as lo
+    passed = settle(conn, rev.kind, rev.key, texts)
+    hashes = {f: lo.text_hash(t) for f, t in texts.items() if t}
+    hit, stale = [f for f, digest in hashes.items() if known(conn, digest)], []
+    # Author labels recur across comments: their rows are kept, and looked up, by value.
+    rows = conn.execute("SELECT key, field, hash FROM kanban_linear_out_secret WHERE kind = ? AND "
+                        "((key = ? AND field != 'author') OR (field = 'author' AND hash = ?))",
+                        (rev.kind, rev.key, hashes.get("author"))).fetchall() if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_secret'").fetchone() else []
+    judged = sent() if rows and sent else texts
+    for key, field, digest in rows:
+        if hashes.get(field) != digest or (field not in hit and field not in passed and not verdict(judged[field])):
+            stale.append((rev.kind, key, field))
+        elif field not in hit and field not in passed:
+            note_refused(conn, texts[field], judged[field])
+            hit.append(field)
+    if stale:
+        with kb.write_txn(conn):
+            conn.executemany("DELETE FROM kanban_linear_out_secret WHERE kind = ? AND key = ? AND field = ?", stale)
+    return f"{rev.kind} {rev.key}: {lo.SECRET_PATTERN_EGRESS}{hit[0]}" if hit else ""
+
+
+def _secret_remember(conn: sqlite3.Connection, rev: Any, texts: dict, refused: str, sent: Any = None) -> str:
+    """E1: a secret_pattern refusal of one of ``texts`` is written down (see ``kanban_linear_out.SECRET_SCHEMA``); ``refused`` back.
+    ``sent``: as in :func:`_secret_remembered`."""
+    from hermes_cli import kanban_linear_out as lo
+    field = refused.rpartition(lo.SECRET_PATTERN_EGRESS)[2] if lo.SECRET_PATTERN_EGRESS in refused else None
+    if field in texts:
+        with kb.write_txn(conn):
+            conn.execute(lo.SECRET_SCHEMA)   # a board enrolled before E1 gets the table on its first refusal
+            digest = lo.text_hash(texts[field])
+            conn.execute("INSERT OR REPLACE INTO kanban_linear_out_secret (kind, key, field, hash) VALUES (?, ?, ?, ?)",
+                         (rev.kind, digest if field == "author" else rev.key, field, digest))
+        note_refused(conn, texts[field], sent()[field] if sent else None)
+    return refused
+
+
 def settle(conn: sqlite3.Connection, kind: str, key: str, texts: dict) -> set:
     """The fields of ``texts`` (the key's current ones) a release covers now. A release whose text changed is deleted;
     one whose text turned out to hold a known value is barred for good."""
@@ -156,7 +206,7 @@ def release(conn: sqlite3.Connection, card: str, field: str, *, reason: str, ope
     for its exact current text. Raises ``LinearOutRefused`` with a fixed code; nothing is written then, but for the hash
     of a text found to hold a known secret value."""
     from agent.redact import REDACTOR_FAILED, egress_rules, known_secret_classes
-    from hermes_cli import kanban_linear_out as lo
+    from hermes_cli import kanban_linear_mask as km, kanban_linear_out as lo
     where = f"{card} {field}"
 
     def refuse(code: str, why: str) -> lo.LinearOutRefused:
@@ -186,9 +236,15 @@ def release(conn: sqlite3.Connection, card: str, field: str, *, reason: str, ope
         if classes is None or rules == REDACTOR_FAILED:
             raise refuse("linear_secret_store_unreadable", f"{where}: the secret stores or the redactor cannot be read "
                                                            "here, so the text cannot be shown to hold no real secret")
-        if not rules:
+        masked = km.sent_form(conn, kind, key, name, text) != text
+        if not (rules or masked or km.carried(conn, kind, key, name, text)):
             raise refuse("linear_not_refused", f"{where}: no secret pattern matches this text")
+        if kind == "comment" and masked:
+            raise refuse("linear_text_masked", f"{where} goes to Linear in its masked form, and a comment there is never "
+                                               "changed")
         with kb.write_txn(conn):
+            if kind == "card":
+                km.unmask(conn, card, name, text)
             conn.execute(SCHEMA)
             conn.execute(f"INSERT OR REPLACE INTO {TABLE} (kind, key, field, hash, operator, reason, released_at) "
                          "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -196,17 +252,19 @@ def release(conn: sqlite3.Connection, card: str, field: str, *, reason: str, ope
     return {"card": card, "field": field, "rules": list(rules), "length": len(text)}
 
 
-def triage(copy: sqlite3.Connection) -> list[dict]:
+def triage(copy: sqlite3.Connection, *, keep_sent: bool = False) -> list[dict]:
     """Every text of the migration set that egress refuses, or would but for its release:
-    ``{card, field, rules, known, length, state, releasable}``, never any part of the text. ``known``: the classes of
+    ``{card, field, rules, known, length, state, releasable}``, never any part of the text. ``state``: released, refused, or
+    masked (:mod:`hermes_cli.kanban_linear_mask`: Linear gets it with marked lines). ``known``: the classes of
     the known secret values in it (``recorded``: refused for one that is gone from the stores). ``copy`` is a disposable
-    clone of the board (``kanban_db_connect.linear_dry_run_copy``): a board not enrolled gets a fresh enrollment's cohort in it."""
+    clone of the board (``kanban_db_connect.linear_dry_run_copy``): a board not enrolled gets a fresh enrollment's cohort in it
+    (``keep_sent``: of a ``reenrol_continues`` board)."""
     from agent.redact import REDACTOR_FAILED, egress_rules, known_secret_classes
-    from hermes_cli import kanban_linear_out as lo
+    from hermes_cli import kanban_linear_mask as km, kanban_linear_out as lo
     with kb.write_txn(copy):
         if lo._owner_row(copy) is None:
             copy.execute("CREATE TABLE IF NOT EXISTS kanban_linear_out_excluded (card TEXT PRIMARY KEY)")
-            cap.seed_linear_exclusions(copy)
+            cap.seed_linear_exclusions(copy, keep_sent=keep_sent and _has(copy, "kanban_linear_out_sent"))
         if not _has(copy, "kanban_capture_retained"):
             copy.execute(next(s for s in cap._SCHEMA if "kanban_capture_retained" in s))
         source, excluded = cap.checkpoint_projection(copy), lo.excluded_cards(copy)
@@ -229,9 +287,12 @@ def triage(copy: sqlite3.Connection) -> list[dict]:
             raise lo.LinearOutRefused("linear_secret_store_unreadable", "the secret stores cannot be read here, and "
                                                                         "every text is refused until they can")
         classes = list(classes) or (["recorded"] if known(copy, lo.text_hash(text)) else [])
-        if rules or classes:
+        masked = not classes and km.sent_form(copy, kind, key, field, text) != text
+        if rules or classes or masked or km.carried(copy, kind, key, field, text):
             judged = rules != REDACTOR_FAILED   # else no release is made or honoured
             out.append({"card": card, "field": label, "rules": list(rules), "known": classes, "length": len(text),
-                        "state": RELEASED if judged and released(copy, kind, key, field, text) else REFUSED,
-                        "releasable": judged and not classes and not (kind == "card" and _native(copy, card))})
+                        "state": km.MASKED if masked else
+                                 RELEASED if judged and released(copy, kind, key, field, text) else REFUSED,
+                        "releasable": judged and not classes and not (
+                            _native(copy, card) if kind == "card" else masked)})
     return sorted(out, key=lambda t: (t["card"], t["field"]))

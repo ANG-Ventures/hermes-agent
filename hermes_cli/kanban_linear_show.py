@@ -25,7 +25,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any, Dict, List
 
-from hermes_cli.kanban_linear_checkpoint import AS_OF, PAST_CAP
+from hermes_cli.kanban_linear_checkpoint import AS_OF, MASKED, PAST_CAP
 from hermes_cli.kanban_linear_intake import Enrollment
 from hermes_cli.kanban_linear_stage_read import StageReadError, StageTaskNotFound, read_stage_show
 from hermes_cli.kanban_output import _err, _print_json
@@ -147,6 +147,9 @@ def format_text(view: Dict[str, Any]) -> str:
         if "withheld_texts" in rec:
             lines.append("  Withheld (refused by the send filter, not recovered): "
                          + ", ".join(f"{t['field']} ({t['code']})" for t in rec["withheld_texts"]))
+        if MASKED in rec:
+            lines.append("  Marked lines (their end was withheld by the send filter, not recovered): "
+                         + ", ".join(f"{t['field']} ({t['lines']})" for t in rec[MASKED]))
         if rec.get("stub"):
             lines.append("  Waiting behind this card, not recovered: comments "
                          + (", ".join(map(str, rec["waiting_comments"])) or "(none)")

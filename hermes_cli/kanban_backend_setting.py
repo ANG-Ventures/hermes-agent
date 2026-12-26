@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from hermes_cli.kanban_linear_checkpoint import AS_OF as AS_OF_KEY, KEY as CHECKPOINT_KEY, TEXTS as WITHHELD_TEXTS_KEY
+from hermes_cli.kanban_linear_checkpoint import MASKED as MASKED_TEXTS_KEY
 
 DEFAULT_BACKEND = "hermes"
 LINEAR = "linear"
@@ -207,6 +208,36 @@ def checkpoint_as_of(entry: Any) -> bool:
     return _switch(entry, AS_OF_KEY)
 
 
+REENROL_KEY = "reenrol_continues"
+
+
+def reenrol_continues(entry: Any) -> bool:
+    """t_3d8f660f: enrolling a board file that was enrolled before goes on with everything the earlier enrollment put in
+    Linear: a card closed meanwhile stays in scope, so its issue is closed too, and a link removed meanwhile is removed
+    there. Without it those keep the state they had, no checkpoint is certified, and ``linear-sync`` names the cards.
+    Read when the enrollment is made; it changes nothing on an enrolled board. With ``person_moves`` on as well, a kept
+    closed card whose issue a listed person moved back to Ready while the board was off is reopened by the first sync:
+    that is the person's move, applied by the dashboard's rules like any other."""
+    return _switch(entry, REENROL_KEY)
+
+
+DRIFT_CHECK_KEY = "drift_check"
+
+
+def drift_check(entry: Any) -> bool:
+    """t_45676716: ``linear-sync`` looks for issues and comments of ours that somebody deleted, trashed, archived or moved
+    in Linear, and repairs or holds them (:mod:`hermes_cli.kanban_linear_drift`). Off: nothing is asked or written for
+    it; a card held while it was on stays held until it is on again."""
+    return _switch(entry, DRIFT_CHECK_KEY)
+
+
+def masked_texts(entry: Any) -> bool:
+    """t_1e895c38: a text only a secret pattern refuses is sent with the rest of the matching line replaced by a mark
+    (:mod:`hermes_cli.kanban_linear_mask`). Turn it on as :func:`withheld_texts`: older code refuses every write to the
+    board, and takes a masked text in Linear for a person's edit."""
+    return _switch(entry, MASKED_TEXTS_KEY)
+
+
 # t_d904a88a: ``history_links: true`` shows links to finished cards that are not in Linear as attachments,
 # ``history_outcome: true`` adds their result text, ``history_base`` is the dashboard they open. Handed on as written:
 # only linear-sync reads them (kanban_linear_history), and a wrong value there is a printed line, never a refused board.
@@ -230,6 +261,13 @@ def large_enrollment(entry: Any) -> bool:
 def compact_enrollment(entry: Any) -> bool:
     """t_eb9d3edf: True only for a valid ``enrollment_profile: compact`` (every large prerequisite holds)."""
     return large_enrollment(entry) and entry[ENROLLMENT_PROFILE_KEY] == COMPACT_ENROLLMENT
+
+
+def check_switches(entry: Any) -> None:
+    """ValueError for a malformed switch of a board's entry, before ``linear-sync`` opens the board."""
+    for check in (large_enrollment, recovery_checkpoint, withheld_texts, checkpoint_as_of, reenrol_continues,
+                  drift_check, masked_texts):
+        check(entry)
 
 
 def linear_board_entry(section: dict, board: str) -> Any:
@@ -330,6 +368,9 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
         checkpoint = recovery_checkpoint(entry)
         texts = withheld_texts(entry)
         as_of = checkpoint_as_of(entry)
+        continues = reenrol_continues(entry)
+        drift = drift_check(entry)
+        masked = masked_texts(entry)
     except ValueError:
         if strict:
             raise
@@ -353,6 +394,9 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({CHECKPOINT_KEY: True} if checkpoint else {})
             | ({WITHHELD_TEXTS_KEY: True} if texts else {})
             | ({AS_OF_KEY: True} if as_of else {})
+            | ({REENROL_KEY: True} if continues else {})
+            | ({DRIFT_CHECK_KEY: True} if drift else {})
+            | ({MASKED_TEXTS_KEY: True} if masked else {})
             | {k: entry[k] for k in HISTORY_KEYS if k in entry}
             | ({ENROLLMENT_PROFILE_KEY: entry[ENROLLMENT_PROFILE_KEY]} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
