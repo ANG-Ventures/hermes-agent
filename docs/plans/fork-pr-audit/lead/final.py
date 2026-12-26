@@ -49,6 +49,9 @@ def build():
     for k, (card, ev) in rulings.POST_RULING_2026_09_27.items():
         assert out[k]['final'] == 'DROP', (k, out[k]['final'])  # the ruling flips DROP rows only
         out[k]['final'], out[k]['why'] = 'KEEP', rulings.POST_RULING_TAG + ev + f' (slice card {card})'
+    for k, (card, ev) in rulings.REVERSED.items():
+        assert out[k]['final'] == 'DROP', (k, out[k]['final'])  # back to the audit's own verdict
+        out[k]['why'] = ev + f' (slice card {card})'
     for k, x in rulings.UNRESOLVED_RULINGS.items():
         if k not in out:  # auto rows follow their code row in build_all.py
             continue
