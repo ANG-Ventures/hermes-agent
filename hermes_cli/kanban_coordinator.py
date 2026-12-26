@@ -289,6 +289,14 @@ def _release_running(db: Path, release: bool) -> list[str]:
     return running
 
 
+def _below(path: Path, root: Path) -> Path:
+    """``path`` relative to ``root``, refusing ``root`` itself: what is deleted or moved by that name is one file
+    of the board, never the home or a staging directory whole."""
+    if path == root:
+        raise MoveRefused(f"{path} is the directory itself, not a file below it")
+    return path.relative_to(root)
+
+
 def pack(root: Path, *, final: bool, release_running: bool = False, to_home: str = "", token: str = "") -> dict:
     """Old home: a consistent copy of every board database under ``kanban/coordinator-move/out``. ``final`` first
     sets the pointer to ``moving`` and deals with running cards, so nothing is written after the copy."""
@@ -309,17 +317,17 @@ def pack(root: Path, *, final: bool, release_running: bool = False, to_home: str
                 released += _release_running(db, release_running)
         dbs, beside, samples, witnessed = {}, [], {}, {}
         for db in board_dbs(root):
-            rel = db.relative_to(root)
+            rel = _below(db, root)
             (out / rel).parent.mkdir(parents=True, exist_ok=True)
             siblings = [s for s in (db.with_name(n) for n in SIBLING_DBS) if s.is_file() and s.stat().st_size]
             for source in (db, *siblings):
-                staged = out / source.relative_to(root)
+                staged = out / _below(source, root)
                 staged.unlink(missing_ok=True)
                 _snapshot_db(source, staged)
             for side in (s for s in (db.with_name(n) for n in SIDECARS) if s.is_file()):
-                shutil.copy2(side, out / side.relative_to(root))
-                beside.append(str(side.relative_to(root)))
-            beside += [str(s.relative_to(root)) for s in siblings]
+                shutil.copy2(side, out / _below(side, root))
+                beside.append(str(_below(side, root)))
+            beside += [str(_below(s, root)) for s in siblings]
             dbs[str(rel)] = _counts(out / rel)
             samples[str(rel)] = _sample(out / rel, root, rel)
             witnessed[str(rel)] = db.resolve().stat().st_ino
@@ -453,7 +461,7 @@ def _accepted(root: Path) -> Path:
 def _discard(root: Path, name: str) -> None:
     """Delete one directory of the move's own staging area (``in-<token>`` or ``replaced``), never another path."""
     path = root / "kanban" / STAGING / name
-    if path.parent.name != STAGING or not (name.startswith("in-") or name == "replaced"):
+    if Path(name).name != name or path.parent.name != STAGING or not (name.startswith("in-") or name == "replaced"):
         raise MoveRefused(f"{path} is not a staging directory of a move")
     shutil.rmtree(path, ignore_errors=True)
 
@@ -500,10 +508,10 @@ def _publish(root: Path, inbox: Path, databases: tuple) -> None:
     old += [*boards.glob("*/board.json"), *boards.glob("_archived/*/board.json")]
     (root / "kanban" / "operator-token").unlink(missing_ok=True)       # the old home may have removed its own
     files = inbox.parent / "boards"
-    new = [(f, boards / f.relative_to(files)) for f in files.rglob("*") if f.is_symlink() or not f.is_dir()]
+    new = [(f, boards / _below(f, files)) for f in files.rglob("*") if f.is_symlink() or not f.is_dir()]
     new += [(inbox / rel, root / rel) for rel in databases]
     new += [(t, root / "kanban" / "operator-token") for t in (inbox / "operator-token",) if t.is_file()]
-    for source, target in [(f, replaced / f.relative_to(root)) for f in old if f.is_file()] + new:
+    for source, target in [(f, replaced / _below(f, root)) for f in old if f.is_file()] + new:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(source, target)
 

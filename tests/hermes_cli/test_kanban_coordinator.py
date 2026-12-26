@@ -661,3 +661,16 @@ def test_a_card_is_created_from_the_old_home_as_it_was_before(hosts, monkeypatch
     kco.write_pointer(b, kco.Pointer(kco.AWAY, "c-host", "c", REMOTE_CMD, 2))
     hosts("a")
     assert "not forwarded again" in registry.get_entry("kanban_show").handler({"task_id": task})
+
+
+def test_the_move_never_deletes_or_moves_a_directory_whole(tmp_path):
+    """A file is staged, replaced or published by its name below a directory; the directory itself is refused."""
+    assert kco._below(tmp_path / "kanban.db", tmp_path) == Path("kanban.db")
+    with pytest.raises(kco.MoveRefused, match="the directory itself"):
+        kco._below(tmp_path, tmp_path)
+    kept = tmp_path / "kanban" / "boards" / "x"
+    kept.mkdir(parents=True)
+    (tmp_path / "kanban" / kco.STAGING / "in-").mkdir(parents=True)
+    with pytest.raises(kco.MoveRefused, match="not a staging directory"):
+        kco._discard(tmp_path, f"in-/../../{kco.STAGING}/..")
+    assert kept.is_dir()
