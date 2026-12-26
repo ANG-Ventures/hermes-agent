@@ -6784,6 +6784,7 @@ def admit_once(
     max_in_progress_per_profile: int | Mapping[str, Any] | None = None,
     failure_limit: int = DEFAULT_FAILURE_LIMIT,
     lock_wait_s: float = 30.0,
+    studio_loop: bool = False,
 ) -> DispatchResult:
     """``kanban admit`` (t_32e8796a): ONE ready card onto ``host`` through the
     tick's own ready lane, with host admission the only gate off. Waits up to
@@ -6792,7 +6793,10 @@ def admit_once(
     ``spillover`` is the plan the dispatcher's own builder made (None = no plan,
     exactly as a tick with none). ``admit_floor(host, plan)`` -> ``(refusal,
     payload, boards)`` runs INSIDE the lock, after every per-card gate and before
-    take/claim, so the measurement it judges is the one the launch uses."""
+    take/claim, so the measurement it judges is the one the launch uses.
+
+    While the agent start line holds, a card whose loop would run on this host is
+    refused (t_80e24f69); ``studio_loop`` is the operator's named override of that."""
     db_path = _kb.kanban_db_path(board=board)
     deadline = time.monotonic() + lock_wait_s
     while True:
@@ -6805,7 +6809,7 @@ def admit_once(
                     max_in_progress_per_profile=max_in_progress_per_profile,
                     spillover=spillover, entry="admit", only_task=task_id,
                     force_host=host, skip_host_admission=True, admission_event=admission_event,
-                    admit_floor=admit_floor, lock_window=window,
+                    admit_floor=admit_floor, lock_window=window, studio_loop=studio_loop,
                 )
                 _note_tick_lock(result, window, board=board, entry="admit")
                 return result
@@ -6843,7 +6847,7 @@ def _dispatch_once_locked(
     force_host: Optional[str] = None,
     skip_host_admission: bool = False,
     admission_event: Optional[dict] = None,
-    admit_floor=None,
+    admit_floor=None, studio_loop: bool = False,
     lock_window=None,
     defer_pool_clone: bool = False,
     defer_maintenance: bool = False,
@@ -6884,14 +6888,11 @@ def _dispatch_once_locked(
     ``board`` pins workspace/log/db resolution for this tick to a specific
     board. When omitted, the current-board resolution chain is used.
 
-    ``only_task`` / ``force_host`` / ``skip_host_admission`` /
-    ``admission_event`` are ``kanban admit``'s (t_32e8796a, via
-    :func:`admit_once`): the ready lane runs on that one card only, places it on
-    ``force_host`` or nowhere, and skips exactly one gate, HOST ADMISSION (the
-    LoadGate allowance/pause, the host-wide max_in_progress, the memory-pressure
-    brake, the pool host's band/slots). Every other gate below runs unchanged,
-    so a gate added to this loop later binds admit too. The review lane and the
-    post-loop wait bookkeeping are skipped.
+    ``only_task`` / ``force_host`` / ``skip_host_admission`` / ``admission_event`` / ``studio_loop`` are ``kanban
+    admit``'s (t_32e8796a, via :func:`admit_once`): the ready lane runs on that one card only, places it on ``force_host``
+    or nowhere, and skips exactly one gate, HOST ADMISSION (the LoadGate allowance/pause, the host-wide max_in_progress,
+    the memory-pressure brake, the pool host's band/slots). Every other gate below runs unchanged, so a gate added to
+    this loop later binds admit too. The review lane and the post-loop wait bookkeeping are skipped.
 
     ``defer_maintenance`` (the long-lived gateway tick, t_97a78e19): the terminal-workspace orphan sweep runs on
     a background thread at its cadence instead of inline; the tick books what the last finished sweep reaped.
@@ -8259,7 +8260,8 @@ def _dispatch_once_locked(
     _portable_room: set = set()
     from hermes_cli import studio_agent_pause as _sap
     _start_held: Optional[str] = None       # the start line's reason, once it held a row of this tick
-    _host_loop = functools.partial(_klh.passes_start_line, conn, lane_of=_lane_override_for, now=_tick_now)
+    _host_loop = functools.partial(_klh.passes_start_line, conn, lane_of=_lane_override_for, now=_tick_now,
+                                   capped=not _admit)
     _lw.mark("route")
     _cap_excl_on = _kce.enabled(_root_kanban_cfg())  # kanban.placement.capability_block_excludes_host (t_ab345afe)
     for row_index, row in enumerate(ready_rows):
@@ -8320,7 +8322,7 @@ def _dispatch_once_locked(
                 continue
         wait = _route_wait(route, route_arg, local_free, spillover)
         # The agent start line (t_5cacdb6f) holds a loop that runs on this host, whatever host the card is placed on: not
-        # one on its pool host (kanban_loop_host; the claim asks again for the host it got), nor an operator's `kanban admit`.
+        # one on its pool host (kanban_loop_host). The claim asks again for the host it got; `kanban admit` asks there only.
         if wait is None and force_host is None:
             _start_held = _start_held or _sap.load_hold()
             wait = None if _start_held and _host_loop(
@@ -8634,10 +8636,11 @@ def _dispatch_once_locked(
             continue
         # Booking counts this start: a burst stops inside one tick. A host loop is not a start here.
         _start_held = None if _host_loop(row, placed_host, row_assignee, fallback_selection) else _sap.load_hold(book=True)
-        if _start_held is not None and force_host is None:
+        if _start_held is not None and not studio_loop:
             if placed_host is not None:
                 spillover.release(placed_host, _rid)
-            result.placement_waits[row["id"]] = _start_held
+            result.placement_waits[row["id"]] = _klh.held_reason(
+                _start_held, _host_loop, spillover, row, row_assignee, fallback_selection, admit=force_host is not None)
             continue
         try:
             # reassigned since the gates: the claim's CAS loses (#147534)
@@ -10059,15 +10062,8 @@ def _defer_on_capacity(conn, result, task_id: str, payload: dict, book: bool, dr
     return True, None
 
 
-def running_host_loops(conn) -> int:
-    """Runs of this board whose loop is on a pool host now. ``loop_host_started`` counts a stub from before BOOKED."""
-    return conn.execute(
-        "SELECT COUNT(DISTINCT t.id) FROM tasks t JOIN task_events e ON e.run_id = t.current_run_id WHERE t.status = "
-        "'running' AND e.task_id = t.id AND e.kind IN (?, 'loop_host_started')", (_klh.BOOKED,)).fetchone()[0]
-
-
 def _book_host_loop(task, board: Optional[str], host) -> bool:
-    """Whether this claimed card starts as a stub (kanban_loop_host). If so its run says so, for the count above."""
+    """Whether this claimed card starts as a stub (kanban_loop_host). If so its run says so, for ``running_host_loops``."""
     if not _klh.wanted(task.body, host):
         return False
     with _kb.connect_closing(board=board) as conn:

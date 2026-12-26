@@ -21,6 +21,8 @@ from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_load_gate as klg
 from hermes_cli import kanban_worker_pool as kwp
 
+from tests.hermes_cli.test_agent_start_line import _line
+
 TOKEN = "op-token-test"
 GATE = {"enabled": True, "max_spawn_per_tick": 16}
 LOCAL_NAME = "admit-test-box"     # this machine's hostname in every test, whatever venue runs it
@@ -508,7 +510,7 @@ def test_cli_verb_is_wired_with_no_bulk_form(board, monkeypatch, capsys):
             root.parse_args(["kanban", "admit", "t_x", *bulk, "--host", "studio", "--reason", "r"])
     capsys.readouterr()
     assert kb_cli._HANDLERS["admit"] is ka.cmd_admit
-    monkeypatch.setattr(ka, "admit", lambda t, h, r: (_ for _ in ()).throw(ka.AdmitRefused(f"{t}: test refusal")))
+    monkeypatch.setattr(ka, "admit", lambda t, h, r, **kw: (_ for _ in ()).throw(ka.AdmitRefused(f"{t}: test refusal")))
     assert ka.cmd_admit(ns) == 1
     assert "kanban admit: REFUSED t_x: test refusal" in capsys.readouterr().err
 
@@ -683,6 +685,31 @@ def test_fwa_inputs_without_a_table_row_still_counts_the_ledger(board):
     assert limits is None and err is not None and str(lpath) in err
 
 
+def test_a_held_start_line_refuses_a_studio_loop_until_the_operator_names_it(board, monkeypatch, capsys):
+    """t_80e24f69: 154 hand admits during a hold each put a full agent loop on the Studio, on a pool host or not."""
+    _hot_local(monkeypatch, load1=10.0)
+    monkeypatch.setattr(kbd, "_default_spawn", _spawn)
+    monkeypatch.setattr(ka, "measure_remote", lambda host, signal, **kw: _remote()(host, signal))
+    load1 = _line(monkeypatch)
+    load1[0] = 90.0
+    args = argparse.ArgumentParser()
+    kb_cli.build_parser(args.add_subparsers(dest="command"))
+    tid = _card()
+
+    def run(*extra):
+        SPAWNS.clear()
+        return ka.cmd_admit(args.parse_args(["kanban", "admit", tid, "--host", "ace-ai", "--reason", "why", *extra]))
+
+    assert run() == 1 and SPAWNS == [] and _status(tid) == "ready" and _events(tid) == []
+    said = capsys.readouterr().err
+    assert "studio_load (" in said and "no pool host can run its loop" in said and "--studio-loop" in said
+    assert run("--studio-loop") == 0 and SPAWNS == [(tid, "ace-ai")]
+    assert _events(tid)[0]["studio_loop"] is True
+    load1[0] = 10.0         # nothing holds: admit is what it was
+    tid = _card()
+    assert run() == 0 and SPAWNS == [(tid, "ace-ai")] and "studio_loop" not in _events(tid)[0]
+
+
 # -- r7 (Apollo invariant): admit == the dispatcher's own route and refusal, host admission off --
 
 def _decision_sites() -> set:
@@ -750,8 +777,6 @@ NOT_A_CARD_REFUSAL = {
     "continue: record_only is not None": "the tail behind an EARLIER row's wall; admit routes one row",
     "break: spawn_budget is not None and spawned >= spawn_budget": "budget spent by EARLIER ready rows; admit routes one row",
     "continue: route_first": "budget spent by EARLIER ready rows; admit routes one row",
-    "continue: _start_held is not None and force_host is None":
-        "the agent start line holds queued cards; admit is an operator's own start and is not held (t_5cacdb6f)",
     "rows: sorted": "orders the rows; admit has one",
     "rows: bool": "the placement-record gate snapshot",
     "rows: _capabilities_unplanned": "dry-run preview only",
@@ -793,7 +818,7 @@ def test_admit_names_a_pending_pool_host_clone_and_leaves_the_card_ready(board, 
     SPAWNS.clear()
     monkeypatch.setattr(ka, "admit", functools.partial(ka.admit, spawn_fn=_spawn,
                                                        measure_remote_fn=ctx["measure_remote_fn"]))
-    ns = argparse.Namespace(task_id=tid, host="ace-ai", reason="Ace: proceed")
+    ns = argparse.Namespace(task_id=tid, host="ace-ai", reason="Ace: proceed", studio_loop=False)
     assert ka.cmd_admit(ns) == 1
     err = capsys.readouterr().err
     assert f"kanban admit: REFUSED {tid}: held: clone_pending:ace-ai" in err, err
@@ -825,7 +850,7 @@ def test_admit_names_a_worktree_pin_without_the_studio_and_leaves_the_card_ready
     monkeypatch.setattr(ka, "_dispatcher_plan", lambda c: (None, board / "fleet"))
     SPAWNS.clear()
     monkeypatch.setattr(ka, "admit", functools.partial(ka.admit, spawn_fn=_spawn))
-    ns = argparse.Namespace(task_id=tid, host="studio", reason="Ace: proceed")
+    ns = argparse.Namespace(task_id=tid, host="studio", reason="Ace: proceed", studio_loop=False)
     assert ka.cmd_admit(ns) == 1
     err = capsys.readouterr().err
     assert f"kanban admit: REFUSED {tid}: held: worktree_pin (ace-ai: no pool plan this tick)" in err, err
@@ -1022,6 +1047,10 @@ def _site_triggers():
         m.setattr(kwp, "board_fault", lambda host, board, **k: "board root unmounted")
         ctx["measure_remote_fn"] = _remote()
         return "ace-ai", "admit", "ace-ai is not eligible.*board_unhostable"
+
+    def start_line(m, ctx):
+        _line(m)[0] = 90.0
+        return "studio", "admit", "would run on the Studio"
 
     def forced_host(m, ctx):
         return "nope-box", "admit", "nope-box is not eligible"
@@ -1316,6 +1345,7 @@ def _site_triggers():
         "continue: _kb._workspace_admission_refused(conn, row['id'], result, board=board, dry_run=dry_run)":
             workspace_admission,
         "continue: _forced is not None": forced_host,
+        "continue: _start_held is not None and (not studio_loop)": start_line,
         "continue: _floor is not None": floor,
         "fail: except Exception (try: admit_floor)": floor_error,
         "continue: _only is not None and force_host.lower() not in {h.lower() for h in _only}": reach,
@@ -1494,7 +1524,7 @@ def test_admit_whose_launch_raises_releases_the_claim_and_refuses(board, monkeyp
         raise AssertionError("spawn_fn was not reached")
 
     monkeypatch.setattr(kbd, "admit_once", claim_then_raise)
-    ns = argparse.Namespace(task_id=tid, host="studio", reason="Ace: proceed")
+    ns = argparse.Namespace(task_id=tid, host="studio", reason="Ace: proceed", studio_loop=False)
     assert ka.cmd_admit(ns) == 1
     err = capsys.readouterr().err
     assert "kanban admit: REFUSED" in err and "launch failed" in err and "card is ready" in err, err
@@ -1514,7 +1544,7 @@ def test_admit_whose_spawn_returns_no_pid_keeps_the_claim_and_says_starting(boar
     _hot_local(monkeypatch)
     tid = _card()
     monkeypatch.setattr(kbd, "_default_spawn", lambda *a, **k: None)
-    ns = argparse.Namespace(task_id=tid, host="studio", reason="Ace: proceed")
+    ns = argparse.Namespace(task_id=tid, host="studio", reason="Ace: proceed", studio_loop=False)
     assert ka.cmd_admit(ns) == 0
     out = capsys.readouterr().out
     assert "may be starting" in out and "claim is kept" in out, out

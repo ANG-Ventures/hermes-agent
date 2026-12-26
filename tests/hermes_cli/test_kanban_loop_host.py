@@ -1304,7 +1304,7 @@ def test_the_start_line_lets_default_host_loops_through_up_to_the_cap(root, load
         cards = [kb.create_task(conn, title=f"c{i}", assignee="alpha", body=f"do {i}") for i in range(3)]
         res, spawned = _held_dispatch(conn)
         assert spawned == [(cards[0], True), (cards[1], True)] and _starts(root) == 0
-        assert kbd.running_host_loops(conn) == 2
+        assert loop_host.running_host_loops(conn) == 2
         assert all(res.placement_waits[t].startswith("studio_load ") for t in (out, cards[2]))
         assert _held_dispatch(conn)[1] == []                    # counted from the board, not from the tick
         kb.complete_task(conn, cards[0], summary="done")
@@ -1318,6 +1318,46 @@ def test_past_the_cap_a_quiet_host_still_starts_stubs(root, load1, monkeypatch):
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
         assert _held_dispatch(conn)[1] == [(tid, True)] and _starts(root) == 1
+
+
+def _held_admit(conn, tid, host, **kw):
+    """``kanban admit`` through the dispatcher's lane: (the wait it left, [(card, is it a stub)])."""
+    spawned = []
+
+    def spawn(task, workspace, *, board=None, placement=None):
+        spawned.append((task.id, placement is not None and kbd._book_host_loop(task, board, placement)))
+        return 4242
+
+    res = kbd.admit_once(conn, tid, host, spawn_fn=spawn, spillover=_plan(), **kw)
+    return res.placement_waits.get(tid), spawned
+
+
+def test_admit_in_a_hold_starts_a_host_loop_even_past_the_stub_cap(root, load1, monkeypatch):
+    _switch(root, monkeypatch, "ace-ai", cap=0)
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        assert _held_dispatch(conn)[1] == []
+        assert _held_admit(conn, tid, "ace-ai") == (None, [(tid, True)])
+    assert _starts(root) == 0
+
+
+@pytest.mark.parametrize("green, body, host, where", [
+    (["ace-ai"], "do it", "studio", "pool hosts that can run its loop: ace-ai."),
+    (["ace-ai"], "do it", "ci-box", "pool hosts that can run its loop: ace-ai."),       # a pool host, a loop here
+    (["ace-ai"], "do it\nloop: studio", "ace-ai", "no pool host can run its loop."),
+    ([], "do it", "ace-ai", "no pool host can run its loop."),
+])
+def test_admit_in_a_hold_refuses_a_loop_on_the_studio_and_says_where_it_could_run(
+        root, load1, monkeypatch, green, body, host, where):
+    _switch(root, monkeypatch, *green)
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body=body)
+        wait, spawned = _held_admit(conn, tid, host)
+        assert spawned == [] and kb.get_task(conn, tid).status == "ready"
+        assert wait.startswith(loop_host.ADMIT_FULL_LOOP) and "studio_load (" in wait and where in wait, wait
+        assert _held_admit(conn, tid, host, studio_loop=True) == (None, [(tid, False)])
 
 
 @pytest.mark.parametrize("default, green", [("studio", ["ci-box", "ace-ai"]), ("host", [])])

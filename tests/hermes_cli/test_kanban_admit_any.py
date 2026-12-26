@@ -20,6 +20,7 @@ from tests.hermes_cli.test_kanban_capability_block_excludes_host import _blocked
 from hermes_cli import kanban_admit as ka
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_loop_host
 from hermes_cli import kanban_worker_pool as kwp
 from hermes_cli import studio_agent_pause
 from hermes_cli.fleet_placement import alloc_client, placement
@@ -29,7 +30,8 @@ HOSTS = ("box-a", "box-b", "box-c")
 
 @pytest.fixture
 def pool(request, monkeypatch):
-    """Three idle pool hosts, kanban.placement.allocd on, and the agent start line holding every start."""
+    """Three idle pool hosts, kanban.placement.allocd on, and the agent start line holding every start whose agent loop
+    would run here. A card's loop runs on its pool host."""
     request.getfixturevalue("board")
     root = kb.kanban_home()
     (root / "fleet" / kwp.ROLES_FILE).write_text(json.dumps({"schema": 1, "hosts": {
@@ -47,6 +49,8 @@ def pool(request, monkeypatch):
     monkeypatch.setattr("hermes_cli.kanban_ops._kanban_config", lambda: cfg["kanban"])
     monkeypatch.setenv("KANBAN_UNIFIED_ADMIT", "0")     # allocd's rows decide, not the dispatcher's pre-check
     monkeypatch.setattr(studio_agent_pause, "load_hold", lambda *a, **k: "studio_load (held)")
+    monkeypatch.setattr(kanban_loop_host, "wanted", lambda body, host: True)
+    monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: True)
 
     def probe(host, **kw):
         now = time.time()
@@ -89,13 +93,24 @@ def test_any_starts_on_the_one_host_that_admits_in_one_ask(pool):
 def test_any_names_every_hosts_own_refusal_and_asks_once(pool, capsys):
     _allocd_sees({"box-a": 1.0, "box-b": 2.0})          # box-c: allocd has no sample
     tid = _card()
-    assert ka.cmd_admit(argparse.Namespace(task_id=tid, host="any", reason="ruling")) == 1
+    assert ka.cmd_admit(argparse.Namespace(task_id=tid, host="any", reason="ruling", studio_loop=False)) == 1
     head, *lines = capsys.readouterr().err.strip().splitlines()
     assert head.startswith(f"kanban admit: REFUSED {tid}: no eligible pool host admits it")
     assert [line.split(":")[0].strip() for line in lines] == list(HOSTS)
     assert "mem" in lines[0] and "mem" in lines[1] and "mem" not in lines[2]
     assert len(_asks(pool)) == 1
     assert SPAWNS == [] and _status(tid) == "ready" and not _events(tid)
+
+
+def test_any_does_not_start_a_loop_on_the_studio_while_the_start_line_holds(pool, monkeypatch):
+    """t_80e24f69: the pick is a pool host, but the card's agent loop would run on the Studio."""
+    monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: False)
+    _allocd_sees({"box-a": 1.0, "box-b": 100.0, "box-c": 1.0})
+    tid = _card()
+    with pytest.raises(ka.AdmitRefused, match="box-b was picked, then not started: .*would run on the Studio"):
+        ka.admit(tid, "any", "ruling", spawn_fn=_spawn)
+    assert SPAWNS == [] and _status(tid) == "ready" and not _events(tid)
+    assert ka.admit(tid, "any", "ruling", spawn_fn=_spawn, studio_loop=True)["host"] == "box-b"
 
 
 def test_any_refuses_a_card_no_pool_host_may_run_without_asking(pool):

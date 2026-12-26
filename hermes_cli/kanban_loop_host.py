@@ -15,7 +15,8 @@ Whatever asked for it, a loop goes to a host only if it can log in to its provid
 
 A host loop passes the agent start line (``studio_load``), which protects this host from full loops. With the switch on,
 that exemption ends at ``kanban.worker_loop_max_stubs`` running stubs of the board: past it a start asks the line like
-any other. The stub is still what starts, never a full loop in its place.
+any other. The stub is still what starts, never a full loop in its place. An operator's ``kanban admit`` is not counted
+against that number, and while the line holds it starts host loops only (:func:`held_reason`, t_80e24f69).
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
 READINESS_FILE = "loop-host-readiness.txt"
+ADMIT_FULL_LOOP = "admit_full_loop"  # placement_waits prefix: `kanban admit` of a loop that would run here, during a hold
 BOOKED = "loop_host_booked"         # on the run, written right before its stub starts
 MAX_STUBS_DEFAULT = 40
 _LOOP_LINE = re.compile(r"^loop: (host|studio)[ \t\r]*$", re.MULTILINE)
@@ -94,18 +96,25 @@ def loops_on_host(conn: sqlite3.Connection, task: Any, host: Any) -> bool:
     return not conn_is_delegations(conn) and opted_in(conn, task) and _served_there(login_url(task))
 
 
+def running_host_loops(conn: sqlite3.Connection) -> int:
+    """Runs of this board whose loop is on a pool host now. ``loop_host_started`` counts a stub from before BOOKED."""
+    return conn.execute(
+        "SELECT COUNT(DISTINCT t.id) FROM tasks t JOIN task_events e ON e.run_id = t.current_run_id WHERE t.status = "
+        "'running' AND e.task_id = t.id AND e.kind IN (?, 'loop_host_started')", (BOOKED,)).fetchone()[0]
+
+
 def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: Optional[str], fallback: Any = None, *,
                       ask: Optional[Callable[[str, str], tuple[bool, Any]]] = None,
-                      lane_of: Callable[[Optional[str]], Any], now: int) -> bool:
+                      lane_of: Callable[[Optional[str]], Any], now: int, capped: bool = True) -> bool:
     """Whether this card's start skips the agent start line: a host loop, up to the stub cap once the switch is on. It
     is judged as it will spawn: for ``assignee``, on its lane's route or the tick's ``fallback`` from a capped pool.
     Before the tick has looked for one, ``ask`` does (``(deferred, fallback)``; it probes, so only for a card that gets
-    this far). A deferred card is judged on its own route: its turn says why it waits."""
+    this far). A deferred card is judged on its own route: its turn says why it waits. ``capped=False`` (admit) leaves
+    the stub cap out: only where the loop runs."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_dispatch import running_host_loops
     if not assignee or not wanted(row["body"], host):
         return False
-    if _default_is_host() and running_host_loops(conn) >= _max_stubs():
+    if capped and _default_is_host() and running_host_loops(conn) >= _max_stubs():
         return False
     task = kb.get_task(conn, row["id"])
     if task is None:
@@ -117,3 +126,19 @@ def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: O
     if fallback is not None:
         task.model_override, task.provider_override = fallback[0]
     return loops_on_host(conn, task, host)
+
+
+def held_reason(held: str, host_loop: Callable[..., bool], plan: Any, row: Any, *route: Any, admit: bool) -> str:
+    """Why this card did not start: the start line holds (``held``) and its loop would run on this host. ``kanban admit``
+    also says where the loop could run. ``host_loop`` is the dispatcher's own :func:`passes_start_line` and ``route`` the
+    assignee and fallback it was asked with; all it asks besides :func:`wanted` is the same for every host, so one answer
+    names them all."""
+    if not admit:
+        return held
+    hosts = plan.hosts if plan is not None else {}
+    names = sorted(name for name, host in hosts.items() if wanted(row["body"], host))
+    where = (f"pool hosts that can run its loop: {', '.join(names)}" if names and host_loop(row, hosts[names[0]], *route)
+             else "no pool host can run its loop")
+    return (f"{ADMIT_FULL_LOOP}: new agent starts are held on the Studio, {held}, and this card's agent loop would run on "
+            f"the Studio, which makes that load worse; {where}. A card that really needs the Studio now: admit again "
+            "with --studio-loop")
