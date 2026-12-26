@@ -44,7 +44,8 @@ _MESSAGE_RE = re.compile(r"(?i)(?:discord|\bmsg|\bmessage)[\s:#(]{0,8}(?:msg|mes
 # A standing order cited as the RIGHT to mint, not as the request. On 200 hand-labelled merges (t_e54b05a8) skipping
 # these took the rule from 60 right of 85 to 59 right of 75.
 _AUTHORITY_RE = re.compile(r"(?i)mint authority|\bang\b.{0,12}\bloop|alerts round|goal order")
-_CLASS_RE = re.compile(r"([a-z]+(?:[ _-]+[a-z]+)*)\s*(?::\s*(\d{17,20}))?", re.IGNORECASE)
+# The id is stated, not guessed, so it may be a short Telegram one.
+_CLASS_RE = re.compile(r"([a-z]+(?:[ _-]+[a-z]+)*)\s*(?::\s*(\d{1,20}))?", re.IGNORECASE)
 
 # ``((class, message id, source) or None, the owner-notices line or None)``
 Facts = tuple[Optional[tuple[str, Optional[str], str]], Optional[str]]

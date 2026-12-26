@@ -84,6 +84,12 @@ def test_the_minter_wins_over_the_derived_class_and_the_cited_message_is_kept(bo
     assert _facts(tid)["started_by"] == "found-fault"
 
 
+def test_a_stated_short_telegram_message_id_is_kept(board):
+    tid, out = _create("'x'", "--started-by owner-fault:48884", "--owner-notices nothing")
+    assert ASK not in out
+    assert (_facts(tid)["started_by"], _facts(tid)["message_id"]) == ("owner-fault", "48884")
+
+
 def test_edit_replaces_a_fact_and_refuses_an_unknown_class(board):
     tid, _ = _create("'main red: z'")
     assert "expected one of" in kc.run_slash(f"--board default edit {tid} --started-by because")
