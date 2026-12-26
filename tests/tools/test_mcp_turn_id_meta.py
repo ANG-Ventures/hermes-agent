@@ -24,6 +24,7 @@ from mcp.shared.message import SessionMessage
     ({}, True, False, True),
     ({"send_turn_id": True}, True, True, False),
     ({"send_turn_id": True}, False, True, "revoke"),
+    ({"send_turn_id": True}, True, True, "reload"),
 ])
 def test_turn_metadata_on_wire(monkeypatch, tmp_path, config, progress, supplied, owner):
     from run_agent import AIAgent
@@ -70,6 +71,12 @@ def test_turn_metadata_on_wire(monkeypatch, tmp_path, config, progress, supplied
             return await task
 
     def run_on_loop(name, server, call, timeout):
+        if owner == "reload":
+            from tools.mcp import runtime
+
+            config.pop("send_turn_id")
+            monkeypatch.setattr(handlers._transport, "_load_mcp_config", lambda: {name: config})
+            assert runtime.reconcile_mcp_servers_with_config()["added"] == []
         if owner == "revoke":
             config.pop("send_turn_id")
             handlers.register_connected_into_current_scope({name: config})
@@ -112,7 +119,7 @@ def test_turn_metadata_on_wire(monkeypatch, tmp_path, config, progress, supplied
             expected["_meta"] = meta
         assert request.params == expected
 
-@pytest.mark.parametrize("source", ["completed", "leased", "repeated", "blank"])
+@pytest.mark.parametrize("source", ["completed", "orphan", "leased", "repeated", "blank"])
 def test_supplied_id_refused_before_loop(source, tmp_path, monkeypatch):
     from agent.turn_facade import DuplicateTurnIdError
     from plugins.blackbox import store
@@ -120,6 +127,12 @@ def test_supplied_id_refused_before_loop(source, tmp_path, monkeypatch):
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     turn_id = " " if source == "blank" else "duplicate"
+    if source == "orphan":
+        from agent.usage_pricing import CanonicalUsage
+
+        store.insert_api_call(turn_id, 1, ts=1, provider="p", model="first",
+                              usage=CanonicalUsage(10, 2), sub_key=None, attribution="wire")
+        assert store.get_turn(turn_id) is None
     if source == "completed":
         with store._connect() as conn:
             conn.execute("INSERT INTO turns(turn_id, model) VALUES (?, 'first')", (turn_id,))
@@ -148,3 +161,28 @@ def test_supplied_id_refused_before_loop(source, tmp_path, monkeypatch):
         loop.assert_not_called()
         if source == "completed":
             assert store.get_turn(turn_id)["model"] == "first"
+
+
+@pytest.mark.parametrize("aux", [False, True])
+def test_opaque_turn_backfills_only_actual_session(tmp_path, monkeypatch, aux):
+    from agent.chat_completion_helpers import _emit_api_call_record, _emit_aux_api_call_record
+    from agent.usage_pricing import CanonicalUsage
+    from plugins import blackbox
+    from plugins.blackbox import store
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(blackbox, "_config", lambda: {})
+    with store._connect() as conn:
+        conn.executemany("INSERT INTO fallback_events(ts, session_id, kind) VALUES (1, ?, 'failover')",
+                         [("actual",), ("other",)])
+    agent = SimpleNamespace(session_id="actual", _current_turn_id="other:opaque")
+    route = dict(provider="openai", model="test", api_mode="chat")
+    if aux:
+        _emit_aux_api_call_record(agent, agent._current_turn_id, task="summary",
+                                  usage=CanonicalUsage(10, 2), **route)
+    else:
+        _emit_api_call_record(agent, usage=CanonicalUsage(10, 2), dispatch=route)
+    with store._connect() as conn:
+        assert dict(conn.execute("SELECT session_id, next_call_cold FROM fallback_events")) == {
+            "actual": 1, "other": None,
+        }

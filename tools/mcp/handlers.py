@@ -1633,7 +1633,17 @@ def reconcile_adopter_utilities(servers: dict, scope: str | None) -> None:
     for key, server in borrowed:
         name = _key_name(key)
         config = servers.get(name)
-        if not config or not mcp_server_enabled(config):
+        enabled = bool(config and mcp_server_enabled(config))
+        # A consent-only reload does not rebuild the utility overlay.
+        identity = None
+        if enabled and config.get("send_turn_id") is True:
+            from tools.mcp.manager import _owner_secret_scope
+            with _owner_secret_scope():
+                identity = _adopter_identity_digest(name, config)
+        with _store.lock:
+            consent = identity is not None and identity == _store.adopted_identities.get(key, {}).get(scope)
+            _record_turn_id_consent(server, scope, config if consent else {})
+        if not enabled:
             continue
         utilities = {_schema.mcp_prefixed_tool_name(name, key_name)
                      for key_name, family in _UTILITY_CAPABILITY_ATTRS.items() if family in ("resources", "prompts")}

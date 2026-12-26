@@ -544,6 +544,10 @@ def _serving_route(agent: Any, dispatch: Optional[dict] = None) -> dict[str, str
     return _live_route(agent)
 
 
+def _accounting_session_id(agent: Any) -> str:
+    return str(getattr(agent, "session_id", "") or "")
+
+
 def _emit_api_call_record(
     agent: Any,
     *,
@@ -575,7 +579,7 @@ def _emit_api_call_record(
         # request belongs to, and the one-shot marker the compressor leaves
         # when it rewrote history on purpose. Consumed here so it tags exactly
         # the first request after the compaction.
-        session_key = str(getattr(agent, "session_id", "") or "")
+        session_id = session_key = _accounting_session_id(agent)
         # A background-review fork shares the parent's session_id; keyed
         # together, every fork request became the main lane's baseline and
         # the next main request was diffed against the fork. Give forks their
@@ -619,6 +623,7 @@ def _emit_api_call_record(
             cache_ttl_requested=_requested_cache_ttl(api_kwargs),
             call_id=call_id_of(api_kwargs),
             api_kwargs=api_kwargs if isinstance(api_kwargs, dict) else None,
+            session_id=session_id,
             session_key=session_key or None,
             prefix_reset=str(prefix_reset) if prefix_reset else None,
             prefix_compare_across_turns=not is_review_fork,
@@ -673,6 +678,7 @@ def _emit_aux_api_call_record(
             usage=usage,
             api_mode=api_mode,
             sub_key=sub_key,
+            session_id=_accounting_session_id(agent),
             attribution=f"aux:{task}",
             http_status=200,
             relay_synthetic=False,

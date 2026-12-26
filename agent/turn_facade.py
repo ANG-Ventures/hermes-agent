@@ -48,7 +48,7 @@ def _claim_turn_id(agent, turn_id: str) -> None:
 
     from hermes_constants import get_hermes_home
     from persistence_assembly import open_persistence_reader
-    from plugins.blackbox import store
+    from agent.fallback_sticky_store import default_db_path
 
     if not isinstance(turn_id, str) or not turn_id.strip():
         raise ValueError("turn_id must be a nonblank string")
@@ -60,7 +60,7 @@ def _claim_turn_id(agent, turn_id: str) -> None:
         db.execute("CREATE TABLE IF NOT EXISTS claimed (id TEXT PRIMARY KEY)")
         if not db.execute("INSERT OR IGNORE INTO claimed VALUES (?)", (turn_id,)).rowcount:
             raise DuplicateTurnIdError("turn_id already used")
-        handle = getattr(agent, "persistence", None)
+        handle = agent.persistence
         holders = ()
         if handle is not None:
             holders = handle.coordination.list_unexpired_turn_lease_holders(now=time.time())
@@ -69,8 +69,17 @@ def _claim_turn_id(agent, turn_id: str) -> None:
                 holders = reader.coordination.list_unexpired_turn_lease_holders(now=time.time())
         if any(f":turn={turn_id}:platform=" in holder for holder in holders or ()):
             raise DuplicateTurnIdError("turn_id already leased")
-        if store._db_path().exists() and store.get_turn(turn_id) is not None:
-            raise DuplicateTurnIdError("turn_id already recorded")
+        # Older turns predate the claim table. The shared fallback ledger
+        # may exist without accounting tables; never initialize it here.
+        ledger = default_db_path()
+        if ledger.exists():
+            with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as reader:
+                tables = {row[0] for row in reader.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                for table in ("turns", "turn_api_calls", "turn_tool_calls"):
+                    if table in tables and reader.execute(
+                        f"SELECT 1 FROM {table} WHERE turn_id = ? LIMIT 1", (turn_id,)
+                    ).fetchone():
+                        raise DuplicateTurnIdError("turn_id already recorded")
 
 
 class TurnFacadeMixin:
