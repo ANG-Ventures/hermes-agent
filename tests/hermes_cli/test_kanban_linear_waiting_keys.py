@@ -96,6 +96,20 @@ def test_the_other_changes_of_a_card_with_a_waiting_link_go_out(linear, slept):
     assert len(linear._comments_of(_iid(linear, good))) == len(notes)
 
 
+def test_an_older_link_from_the_refused_card_still_goes_to_the_other_cards_issue(linear, slept):
+    """Prism bddc131483a3: both ends are refused, and only the refused parent's queue has the link before its own stop."""
+    child = _card("child", "plain")
+    assert _sync()["exit"] == 0
+    _edit(child, title=BIG_TITLE)
+    parent = _card("parent", "plain")
+    note = _comment(parent, "waits")
+    _link(parent, child, kind="derived-from")
+    _edit(parent, title=BIG_TITLE)
+    _sync()
+    assert _witness()["withheld_texts"]["waiting"] == {parent: {"comments": [note], "links": []}}   # the link was sent
+    assert _idle(linear, slept)[:2] == (["Issues"], 0)
+
+
 def test_a_waiting_link_that_is_removed_leaves_nothing_behind(linear, slept):
     good, titled = _card("good", "plain"), _card(BIG_TITLE, "fine")
     _link(good, titled, kind="derived-from")

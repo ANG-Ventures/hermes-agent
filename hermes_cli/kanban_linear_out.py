@@ -1152,11 +1152,13 @@ def note_first_send(conn: Any, rev: Revision) -> None:
 
 def _flush_keys(conn: sqlite3.Connection, card: str, transport: Any) -> list:
     keys = unconfirmed(conn, card)
-    if getattr(transport, "pending_issue_ack", lambda _: False)(card) or (
-            keys and keys[0][0] != "card" and _unsent_refusal(conn, transport, card)):
-        # Repair the issue/attachment pair before an older comment can write the same attachment. A refused card with
-        # no issue stops here, before what waits behind it.
+    if getattr(transport, "pending_issue_ack", lambda _: False)(card):
+        # Repair the issue/attachment pair before an older comment can write the same attachment.
         keys.sort(key=lambda item: item[0] != "card")
+    elif keys and keys[0][0] != "card" and _unsent_refusal(conn, transport, card):
+        # The refused card stops its queue before the comments and links that would write to its issue. An older link
+        # from it to another card writes to that card's issue: it keeps its place.
+        keys.sort(key=lambda item: item[0] == "comment" or item[1].endswith(f">{card}"))
     return [(kind, key) for kind, key, _ in keys]
 
 
