@@ -51,7 +51,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Registry lint and optional tool planning diff the merge commit against its base.
-          fetch-depth: ${{ (matrix.lane == 'ptb' || (github.event_name == 'pull_request' && startsWith(matrix.lane, 'files') && vars.CI_FORK_CANARY_FULL == '')) && 2 || 1 }}
+          fetch-depth: >-
+            ${{ (matrix.lane == 'ptb' || (github.event_name == 'pull_request' && startsWith(matrix.lane, 'files') &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            startsWith(github.event.pull_request.title, 'kanban') && vars.CI_FORK_CANARY_FULL == '')) && 2 || 1 }}
       - name: Install ripgrep (prebuilt binary)
         run: bash .github/scripts/install-ci-tool.sh ripgrep
       - name: Set up locked Python and test dependencies
@@ -69,6 +72,7 @@ jobs:
         if: >-
           github.event_name == 'pull_request' && startsWith(matrix.lane, 'files') &&
           github.event.pull_request.head.repo.full_name == github.repository &&
+          startsWith(github.event.pull_request.title, 'kanban') &&
           vars.CI_FORK_CANARY_FULL == '' && env.FORK_CANARY_GATE == 'advisory'
         continue-on-error: true
         env:

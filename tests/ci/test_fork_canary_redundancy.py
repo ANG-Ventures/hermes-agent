@@ -43,9 +43,18 @@ def test_workflow_defaults_to_full():
     job = yaml.safe_load((ROOT / '.github/workflows/fork-canary-lane.yml').read_text())['jobs']['canary-lane']
     steps = {s.get('name'): s for s in job['steps']}
     choose = steps['Check canary tool dependencies']
-    assert "github.event_name == 'pull_request'" in choose['if']
-    assert 'head.repo.full_name == github.repository' in choose['if']
-    assert "vars.CI_FORK_CANARY_FULL == ''" in choose['if']
+    from tests.ci._gha_expr import condition, render
+
+    pr = {'title': 'kanban admit', 'head': {'repo': {'full_name': 'own'}}}
+    github = {'event_name': 'pull_request', 'repository': 'own', 'event': {'pull_request': pr}}
+    ctx = {'github': github, 'vars': {}, 'matrix': {'lane': 'files 1/6'}, 'env': {'FORK_CANARY_GATE': 'advisory'}}
+    depth = job['steps'][0]['with']['fetch-depth']
+    assert condition(choose['if'], ctx) and int(render(depth, ctx)) == 2
+    for other in [dict(vars={'CI_FORK_CANARY_FULL': '1'}), dict(github=github | {'repository': 'fork'}),
+                  dict(github=github | {'event_name': 'push'}), dict(github=github | {'event_name': 'workflow_dispatch'})]:
+        assert not condition(choose['if'], ctx | other)
+        assert int(render(depth, ctx | other)) == 1
+    assert not condition(choose['if'], ctx | {'env': {'FORK_CANARY_GATE': 'required'}})
     assert choose['continue-on-error'] is True
     assert "steps.tools.outputs.ink != 'omit'" in steps['Build the Ink TUI']['if']
     assert "steps.tools.outputs.apt" in steps['Install the tools the canaries need']['run']
