@@ -563,9 +563,9 @@ def test_a_file_that_is_refused_only_while_it_is_read_is_reported_as_refused(tmp
         def read(name):
             link.unlink()
             link.symlink_to(last)
-            return name
+            return b"one\ntwo\n", None
 
-        assert ops.searcher.read_judged(str(link), read) == (str(link), wanted)
+        assert refused.read_judged(ops.searcher, str(link), read)[1] is wanted
     assert ops.patch_replace(str(path), "absent text", "x")._read_refused is False
     assert ops.patch_replace(str(secret), "one", "x").error  # refused as a write target
     env = _write(tmp_path / "work" / ".env", "one\ntwo\n")
