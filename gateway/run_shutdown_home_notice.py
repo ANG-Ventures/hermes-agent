@@ -8,6 +8,7 @@ a "Gateway online" on the next boot once it was delivered.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import nullcontext
 from typing import Optional
@@ -17,6 +18,39 @@ logger = logging.getLogger("gateway.run")
 # Outcome of this stop's home-channel broadcast, read by ``_stop_persist_exit_state``.
 HOME_NOTICE_SENT = "sent"
 HOME_NOTICE_MUTED = "muted"
+
+# Bound for ALL shutdown notices of one stop, active chats and home channels together. The drain waits for
+# them and the watchdog's budget runs meanwhile: 24 chats one after the other took 11 s of 50 s (t_47b12167).
+NOTICE_BATCH_S = 3.0
+
+
+async def _send_at_once(chats: dict[tuple, list], notified: set) -> None:
+    """Send to every chat at once; return when all are settled or ``NOTICE_BATCH_S`` is over.
+
+    ``chats`` maps a delivery key to the chat's notices, tried in order until one puts the key in
+    ``notified``. A chat still sending at the bound is cancelled and logged: the drain does not wait for it.
+    """
+    async def _one_chat(key, notices):
+        for notice in notices:
+            if key in notified:
+                return
+            await notice()
+
+    tasks = {asyncio.create_task(_one_chat(key, notices)): key for key, notices in chats.items()}
+    if not tasks:
+        return
+    try:
+        done, late = await asyncio.wait(tasks, timeout=NOTICE_BATCH_S)
+    finally:
+        for task in tasks:
+            task.cancel()  # no-op for a finished one; never awaited, an adapter may hold on to its cancel
+    for task in late:
+        platform, chat_id, thread_id = tasks[task]
+        logger.warning("Shutdown notice dropped, still sending after %.1fs: %s:%s thread=%s",
+                       NOTICE_BATCH_S, platform, chat_id, thread_id)
+    for task in done:
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.warning("Shutdown notice to %s:%s failed: %s", *tasks[task][:2], error)
 
 
 def settle_home_online_notice_debt(runner) -> None:
@@ -93,13 +127,26 @@ class GatewayHomeShutdownNoticeMixin:
             if cfg.home_channel and cfg.home_channel.chat_id
         )
 
-    async def _notify_home_channels_of_shutdown(
-        self, notified: set, delivered: set, *, skip_reason: Optional[str]
+    async def _send_shutdown_notices(
+        self, chats: dict[tuple, list], notified: set, delivered: set, *, home_skip_reason: Optional[str]
     ) -> None:
-        """Tell EVERY served profile's home channel through that profile's OWN bot.
+        """Send the queued active-session notices and the home broadcast, all chats at once.
 
-        ``notified`` holds the targets the active-session pass already handled; ``delivered`` the subset
-        that really got the notice (a home among them is owed "online" like one this pass reaches). ``self.adapters`` and
+        ``delivered`` is the subset of ``notified`` that really got an active-session notice: a home among
+        them is owed "online" like one the broadcast reaches.
+        """
+        self._queue_home_channel_notices(chats, notified, skip_reason=home_skip_reason)
+        await _send_at_once(chats, notified)
+        if self._home_got_active_session_notice(delivered):
+            self._home_shutdown_notice = HOME_NOTICE_SENT
+
+    def _queue_home_channel_notices(
+        self, chats: dict[tuple, list], notified: set, *, skip_reason: Optional[str]
+    ) -> None:
+        """Queue the notice for EVERY served profile's home channel, through that profile's OWN bot.
+
+        Appended to ``chats`` behind the chat's active-session notices, so a home chat that one of them
+        reached (its key is in ``notified``) gets no second one. ``self.adapters`` and
         ``self.config`` are the launch profile's alone, so iterating them left the secondaries' channels
         silent (#118233). ``list(...)`` snapshots the adapter maps: adapter.send() can hit a fatal path
         (_handle_fatal) that pops the adapter -> "dictionary changed size during iteration".
@@ -109,24 +156,20 @@ class GatewayHomeShutdownNoticeMixin:
         from gateway.run_shutdown import _delivery_target_key
         from gateway.warning_notifications import effective_user_config, present_notification
 
-        if self._home_got_active_session_notice(delivered):
-            self._home_shutdown_notice = HOME_NOTICE_SENT
         if skip_reason is not None:
             logger.info("Home-channel shutdown broadcast suppressed: %s", skip_reason)
             return
         profile_adapters = getattr(self, "_profile_adapters", None) or {}
-        for profile, platform, platform_cfg in list(self._served_home_channel_configs()):
+        for profile, platform, platform_cfg in list(self._served_home_channel_configs()):  # ty: ignore[missing-attribute]
             home = platform_cfg.home_channel
             if not home or not home.chat_id:
                 continue
-            adapter = (self.adapters if profile is None else profile_adapters.get(profile) or {}).get(platform)
-            if adapter is None or not self._notice_allowed(platform, "home channel", platform_cfg):
+            adapter = (self.adapters if profile is None else profile_adapters.get(profile) or {}).get(platform)  # ty: ignore[missing-attribute]
+            if adapter is None or not self._notice_allowed(platform, "home channel", platform_cfg):  # ty: ignore[missing-attribute]
                 continue
             dedup_key = _delivery_target_key(platform.value, home.chat_id, home.thread_id, profile=profile)
-            if dedup_key in notified:
-                continue
             try:
-                metadata = self._thread_metadata_for_target(platform, home.chat_id, home.thread_id, adapter=adapter)
+                metadata = self._thread_metadata_for_target(platform, home.chat_id, home.thread_id, adapter=adapter)  # ty: ignore[missing-attribute]
             except Exception as e:  # health: allow BLE001 -- moved verbatim from run_shutdown.py: one bad home channel never blocks the rest of shutdown
                 logger.debug(
                     "Failed to send shutdown notification to home channel %s:%s: %s", platform.value, home.chat_id, e,
@@ -135,8 +178,8 @@ class GatewayHomeShutdownNoticeMixin:
 
             async def _send_home(adapter=adapter, home=home, platform=platform, metadata=metadata,
                                  dedup_key=dedup_key):
-                if await self._send_shutdown_notice(
-                    adapter, str(home.chat_id), self._shutdown_notice_text(active=False),
+                if await self._send_shutdown_notice(  # ty: ignore[missing-attribute]
+                    adapter, str(home.chat_id), self._shutdown_notice_text(active=False),  # ty: ignore[missing-attribute]
                     "home channel", platform.value, metadata=metadata,
                 ):
                     notified.add(dedup_key)
@@ -144,9 +187,12 @@ class GatewayHomeShutdownNoticeMixin:
 
             # present_notification reads the ACTIVE profile's display settings: bind the served one's.
             profile_home = (getattr(self, "_served_profile_homes", None) or {}).get(profile) if profile else None
-            async with _async_profile_runtime_scope(profile_home) if profile_home else nullcontext():
-                if lifecycle_notice_muted(platform, home.chat_id, effective_user_config()):  # page channel (fork)
-                    logger.info("Shutdown notice not posted to page channel %s:%s (home)", platform.value, home.chat_id)
-                    continue
-                await present_notification(_send_home, platform=platform, chat_id=home.chat_id,
-                                           thread_id=getattr(home, "thread_id", None))
+
+            async def _notice(profile_home=profile_home, send=_send_home, platform=platform, home=home):
+                async with _async_profile_runtime_scope(profile_home) if profile_home else nullcontext():
+                    if lifecycle_notice_muted(platform, home.chat_id, effective_user_config()):  # page channel (fork)
+                        logger.info("Shutdown notice not posted to page channel %s:%s (home)", platform.value, home.chat_id)
+                        return
+                    await present_notification(send, platform=platform, chat_id=home.chat_id,
+                                               thread_id=getattr(home, "thread_id", None))
+            chats.setdefault(dedup_key, []).append(_notice)
