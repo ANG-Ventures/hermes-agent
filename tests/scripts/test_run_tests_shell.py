@@ -60,6 +60,29 @@ def test_shell_runner_keeps_the_uv_link_mode_setup_pm_chose(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("name, kept", [("libeatmydata.so", True), ("libother.so", False)])
+def test_shell_runner_keeps_only_the_no_fsync_preload(tmp_path, name, kept):
+    # The CI runners preload libeatmydata so throwaway databases are not synced to the SSD; env -i dropped it and one
+    # slice wrote 7 GB (t_8a98fb9c). A path that does not exist is enough here: ld.so warns and goes on.
+    preload = str(tmp_path / name)
+    case = tmp_path / "test_runner_preload.py"
+    case.write_text(
+        "import os\n"
+        "def test_preload():\n"
+        f"    assert os.environ.get('LD_PRELOAD') == {preload if kept else None!r}\n",
+        encoding="utf-8",
+    )
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        ["bash", str(root / "scripts/run_tests.sh"), "-j", "1", str(case)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=180,
+        env={**os.environ, "HERMES_PYTHON": sys.executable, "HERMES_TEST_FILE_RETRIES": "0",
+             "LD_PRELOAD": preload},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.platforms("posix")
 def test_shell_runner_forwards_the_upgrade_suite_ref_knobs(tmp_path):
     """tests/e2e/core/upgrade reads its start, install and object-store refs inside the runner's

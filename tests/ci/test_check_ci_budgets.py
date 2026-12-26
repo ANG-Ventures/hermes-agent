@@ -37,7 +37,6 @@ EXEMPT_CI_JOBS: tuple[str, ...] = (
     # Fork jobs, or upstream jobs the fork slices under another name. The budgets were
     # calibrated on upstream's runners, so these carry none.
     "vault-page-target / chromium",
-    "Generate slices",
     "Placement",
     "Run tests ${{ matrix.slice.name }}",
     "Our runners",  # the call that runs the same slices from main's copy of the job

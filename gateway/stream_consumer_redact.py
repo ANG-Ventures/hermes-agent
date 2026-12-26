@@ -247,14 +247,15 @@ def redact_to_fixpoint(text: str) -> str:
     return text
 
 
-def redact_settled(text: str, redacted_prefix: str, *, done: bool) -> tuple[str, int]:
-    """Redact ``text`` up to its settled boundary (all of it when ``done``); returns the new text
-    and where its settled part ends. ``redacted_prefix`` is the settled part returned last time:
-    while ``text`` still starts with it, only the new text plus a bounded lookback is redacted."""
+def redact_settled(text: str, redacted_prefix: str, *, done: bool, end: int = -1) -> tuple[str, int]:
+    """Redact ``text`` up to its settled boundary (all of it when ``done``; ``end``, when given, is
+    ``settled_end(text)``); returns the new text and where its settled part ends.
+    ``redacted_prefix`` is the settled part returned last time: while ``text`` still starts with
+    it, only the new text plus a bounded lookback is redacted."""
     upto = len(redacted_prefix) if text.startswith(redacted_prefix) else 0
     # Monotonic: once settled, text stays settled. A hold rule that fires on a later character
     # (``https://a`` may start ``am_…``) only holds what follows, so frames stay prefix-stable.
-    settled = len(text) if done else max(settled_end(text), upto)
+    settled = len(text) if done else max(settled_end(text) if end < 0 else end, upto)
     if upto == settled and redacted_prefix:
         return text, settled
     start = _lookback_start(text, upto)

@@ -551,10 +551,19 @@ def _held_io_shutdown_child(home, mode, negative):
         elif negative == "no-spool":
             runner._preserve_followup_across_restart = AsyncMock(return_value=False)
         release_phase = GatewayRunner._stop_release_runtime_state
+        released = threading.Event()
         async def observed_release(self, ctx):
             print("RELEASE_PHASE", flush=True)
+            released.set()
             await release_phase(self, ctx)
         GatewayRunner._stop_release_runtime_state = observed_release
+        # The fired watchdog snapshots first: hold it there until stop() is at the phase the
+        # held I/O wedges, or a loaded host spends the 2 s leash on the phases before it.
+        snapshot = GatewayRunner._shutdown_watchdog_snapshot
+        def snapshot_once_released(self, ctx):
+            released.wait()  # never reached = the parent's deadline fails the test
+            return snapshot(self, ctx)
+        GatewayRunner._shutdown_watchdog_snapshot = snapshot_once_released
 
         entered = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -583,7 +592,7 @@ def _held_io_shutdown_child(home, mode, negative):
 
 @pytest.mark.parametrize("mode", ["acquire", "release"])
 @pytest.mark.parametrize("negative", ["", "no-watchdog", "no-mark", "no-spool"])
-def test_shutdown_watchdog_preserves_resume_and_spool(tmp_path, mode, negative):
+def test_shutdown_watchdog_preserves_resume_and_spool(tmp_path, monkeypatch, mode, negative):
     import json
     import os
     from pathlib import Path
@@ -613,7 +622,8 @@ def test_shutdown_watchdog_preserves_resume_and_spool(tmp_path, mode, negative):
                 pytest.fail(f"child did not reach registry barrier: {out} {err}")
             ready = child.stdout.readline()
         try:
-            out, err = child.communicate(timeout=12)
+            # The event is the child's exit. Only the control without a watchdog has none to wait for.
+            out, err = child.communicate(timeout=12 if negative == "no-watchdog" else 30)
             timed_out = False
         except subprocess.TimeoutExpired:
             child.kill()
@@ -632,6 +642,9 @@ def test_shutdown_watchdog_preserves_resume_and_spool(tmp_path, mode, negative):
     assert header["pid"] == child.pid
     assert header["delay_s"] == 2.0
     assert "_stop_impl" in dump
+    # Read what the next boot reads: the child's state.db. Under pytest's own HERMES_HOME this store saw
+    # only sessions.json, a mirror whose older queued write can land after the mark's.
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     store = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
     entry = store.lookup_by_session_key(build_session_key(_make_event().source))
     assert entry.resume_pending == (negative != "no-mark")

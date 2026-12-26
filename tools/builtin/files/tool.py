@@ -33,7 +33,7 @@ from tools.skill_provenance import is_background_review
 from tools.builtin.files.held_cwd import hold_cwd, unknown_cwd_error
 from tools.builtin.files.operations import ShellFileOperations
 from tools.builtin.files.models import (
-    DEFAULT_READ_LIMIT, cell_read_fields, count_conflict_blocks, directory_listing,
+    DEFAULT_READ_LIMIT, PatchResult, cell_read_fields, count_conflict_blocks, directory_listing,
     normalize_read_pagination, normalize_search_pagination, settle_tail, tail_offset,
     tail_request, tail_start)
 from tools.builtin.files.refused import SearchCall
@@ -1167,20 +1167,35 @@ def _any_read_refused(path_to_resolved: dict) -> bool:
     return any(get_read_block_error(resolved or path) for path, resolved in path_to_resolved.items())
 
 
-def _withhold_refused_content(result_dict: dict, refused: bool) -> None:
-    """Take the file's text out of a patch reply when ``refused``. The write rules let some files the read rules refuse be
-    edited (a project ``.env``, ``auth.json``), but the diff and the near-match hints quote lines around the
-    edit. An error keeps its first line and one line per file: neither holds file text."""
-    if not refused or str(result_dict.get("error")).startswith("Write denied:"):
-        return
-    for key in ("diff", "lint", "lsp_diagnostics", "_hint"):
-        result_dict.pop(key, None)
-    if error := result_dict.get("error"):
-        first, *rest = str(error).split("\n")
-        result_dict["error"] = "\n".join([first, *(row for row in rest if row.startswith("  \u2022 "))])
-    result_dict["_withheld"] = ("The diff, any matching lines and any lint or diagnostics output are left out, for "
-                                "every file of this patch: the read rules refuse the content of one of them. "
-                                "Ask the user to check that file if the edit has to be confirmed.")
+_REFUSED_REASON = (
+    "The read rules refuse the content of a file in it, so what went wrong there is not given. It can be old text that is "
+    "not there or is there more than once, new text that is already there, or a result that breaks the file's format. "
+    "Errors in the text of the other files are listed.")
+_WITHHELD = ("The reply does not show a diff or say how the text matched: the read rules refuse the content "
+             "of one of the patch's files, or a link leads to it. Ask the user to check that file if the edit has to be confirmed.")
+
+
+def _only_applied_or_not(result: PatchResult, header_refused: bool) -> PatchResult:
+    """What a patch reply may say when the read rules refuse a file of the patch (by its header, or once read):
+    whether it was applied. The write rules let some such files be edited (a project ``.env``, ``auth.json``), and
+    any reason that depends on the text, a parser's message or a match count as much as a quoted line, answers a
+    guess about it. An edit that changes nothing is one that was not applied."""
+    judged = getattr(result, "_read_refused", False) is True
+    if not (judged or header_refused) or getattr(result, "_unread", False) is True:
+        return result
+    # Refused by its header alone: which diagnostics quote that file is not known.
+    lint, lsp = (result.lint, result.lsp_diagnostics) if judged else (None, None)
+    if result.success and not result.no_change:
+        return PatchResult(
+            success=True, files_created=result.files_created, files_deleted=result.files_deleted,
+            lint=lint, lsp_diagnostics=lsp, _writes=result._writes, _withheld=_WITHHELD)
+    first = ("The patch was applied only in part: the file lists name what changed."
+             if result.files_modified or result.files_created or result.files_deleted
+             else "The patch was not applied, and no file was changed.")
+    reasons = (f"  \u2022 {reason}" for reason in dict.fromkeys(result._path_reasons))
+    return PatchResult(
+        error="\n".join([f"{first} {_REFUSED_REASON}", *reasons]), lint=lint, lsp_diagnostics=lsp, _withheld=_WITHHELD,
+        files_modified=result.files_modified, files_created=result.files_created, files_deleted=result.files_deleted)
 
 
 def patch_tool(mode: str | None = None, path: str | None = None, old_string: str | None = None,
@@ -1213,6 +1228,7 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
     _target, precheck_err = _write_targets(_paths_to_check, _content_write_paths, task_id, cross_profile)
     if precheck_err:
         return tool_error(precheck_err)
+    _read_refused = False
     try:
         # Lock paths in sorted, deduplicated order so concurrent callers with
         # overlapping multi-file patches can't deadlock (every caller locks in
@@ -1265,6 +1281,7 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
 
                 result = file_ops.patch_v4a(patch, _locate)
 
+            result = _only_applied_or_not(result, _read_refused)
             result_dict = result.to_dict()
             if stale_warnings:
                 result_dict["_warning"] = " | ".join(stale_warnings)
@@ -1306,10 +1323,9 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
                 result_dict["_hint"] = (
                     "old_string not found. Use read_file to verify the current "
                     "content, or search_files to locate the text.")
-        _withhold_refused_content(result_dict, _read_refused or getattr(result, "_read_refused", False) is True)
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
-        return tool_error(str(e))
+        return tool_error(f"The patch was not applied, or only in part. {_REFUSED_REASON}" if _read_refused else str(e))
 
 
 def _search_cwd(ops: ShellFileOperations, task_id: str) -> str:

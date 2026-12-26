@@ -66,7 +66,7 @@ def test_selection_tracks_duration_inputs_and_ties(monkeypatch, capsys, tmp_path
 
 def test_workflow_binds_arm_variable_and_keeps_e2e_x64():
     jobs = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]
-    step = next(s for s in jobs["generate"]["steps"] if s.get("id") == "matrix")
+    step = next(s for s in yaml.safe_load((ROOT / ".github/workflows/ci.yaml").read_text())["jobs"]["detect"]["steps"] if s.get("id") == "matrix")
     assert step["env"].get("CI_ARM_HOSTED_SLICES") == "${{ vars.CI_ARM_HOSTED_SLICES }}"
     assert '--arm-hosted-slices="$CI_ARM_HOSTED_SLICES"' in step["run"]
     assert "fromJSON(matrix.slice.runs_on)" in jobs["test"]["runs-on"]
@@ -144,7 +144,6 @@ def test_invalid_floor_falls_back_to_the_legacy_trial(monkeypatch, capsys, x64_m
 
 
 def test_workflow_binds_x64_floor_with_default_two():
-    jobs = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]
-    step = next(s for s in jobs["generate"]["steps"] if s.get("id") == "matrix")
+    step = next(s for s in yaml.safe_load((ROOT / ".github/workflows/ci.yaml").read_text())["jobs"]["detect"]["steps"] if s.get("id") == "matrix")
     assert step["env"].get("CI_X64_HOSTED_MIN") == "${{ vars.CI_X64_HOSTED_MIN || '2' }}"
     assert '--x64-hosted-min="$CI_X64_HOSTED_MIN"' in step["run"]

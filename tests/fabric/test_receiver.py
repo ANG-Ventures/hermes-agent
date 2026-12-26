@@ -5,10 +5,14 @@ from __future__ import annotations
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
+import urllib.request
+from http.client import HTTPConnection
 from pathlib import Path
 
 import pytest
@@ -430,6 +434,28 @@ def test_a_tail_holds_every_message_that_a_whole_session_batch_dropped_from_one_
         ("A", "A"), ("B", "B"), ("C", "C"), ("A", "A, a newer copy")]
 
 
+def test_a_whole_session_batch_with_an_older_version_of_a_row_files_the_newer_one(store):
+    """Under one host and epoch the copy holds version 2 of row 1, and a whole-session batch brings version 1 of
+    it (the host's store went back to before the edit): the conversation holds version 1, the tail version 2."""
+    host = _first_push(store, "u1")
+    first = host.history()[0]
+    host.change(1, content="u1, edited")
+    assert host.send(store)["result"] == "applied"
+    edited = host.history()[0]
+    assert _held(store) == [edited] and store.tails() == []
+
+    restored = _went_back(host, "u1")
+    assert [entry["version"] for entry in restored.batch(whole=True)["rows"]] == [1]
+    assert restored.send(store, whole=True)["result"] == "applied"
+    assert _held(store) == [first]
+    [tail] = store.tails()
+    assert (tail["host"], tail["epoch"], tail["rows"]) == ("gpu-box", 7, 1)
+    assert store.tail_rows(tail["tail_id"]) == [edited]
+
+    assert restored.send(store, whole=True)["result"] == "applied"  # the same version again files nothing more
+    assert _held(store) == [first] and store.tail_rows(tail["tail_id"]) == [edited]
+
+
 def test_a_tail_holds_every_late_message_that_one_row_id_named(store):
     """A stale host files row 3, goes back in time and files another message as row 3, then writes that one again:
     the tail has all three. A batch delivered a second time, after a newer one, changes nothing."""
@@ -708,6 +734,33 @@ def test_the_last_carry_manifest_of_each_epoch_is_returned(store):
     assert store.manifest(SESSION, 9) is None and store.manifest("no-such-session") is None
 
 
+def test_an_early_batch_delivered_again_does_not_bring_back_its_older_manifest(store):
+    """Epoch 7's host pushes late twice, each batch with the manifest of its time, and the first of the two
+    arrives once more: epoch 7's manifest is still the second's. Which came later is read from the batches'
+    ``through_version``, the host's own write counter, not from a clock."""
+    def manifest(at):
+        return dict(MANIFEST, at_ms=MANIFEST["at_ms"] + at)
+
+    old = _first_push(store, "u1")
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    assert new.send(store, whole=True)["result"] == "applied"
+
+    old.write("late-1")
+    early = old.batch(manifest=manifest(1))
+    assert store.push(early)["result"] == "tail"
+    old.write("late-2")
+    assert old.send(store, manifest=manifest(2))["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == manifest(2)
+
+    assert store.push(early)["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == manifest(2)
+    old.write("late-3")                                             # a later batch still replaces it
+    assert old.send(store, manifest=manifest(0))["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == manifest(0)
+    assert store.manifest(SESSION)["epoch"] == 8
+
+
 # ---- the door and the commands
 
 @pytest.fixture
@@ -782,7 +835,7 @@ def test_every_call_of_the_door_needs_a_credential_and_one_without_it_touches_no
              "manifest": {"session_id": SESSION}, "tails": {}, "tail": {"tail_id": 1}, "keep": {"tail_id": 1},
              "purge": {"older_than_ms": 30 * DAY_MS}}
     assert set(calls) == set(service.CALLS)
-    malformed = "credential: must be '<key_id> <at_ms> <mac>'"
+    malformed = "credential: must be '<key_id> <at_ms> <body_bytes> <body_sha256> <mac>'"
     for name, args in calls.items():
         body = json.dumps(args).encode("ascii")
         signed = wire.sign_call(name, body, clock[0], "test-1", KEYS["test-1"])
@@ -792,7 +845,10 @@ def test_every_call_of_the_door_needs_a_credential_and_one_without_it_touches_no
                 ("key_id: no such key", signed.replace("test-1", "test-9")),
                 ("signature: does not match", wire.sign_call(name, body, clock[0], "test-1", KEYS["test-2"])),
                 ("signature: does not match", wire.sign_call(name + "s", body, clock[0], "test-1", KEYS["test-1"])),
-                ("signature: does not match", wire.sign_call(name, body + b" ", clock[0], "test-1", KEYS["test-1"])),
+                ("body_bytes: is not the length of this body",
+                 wire.sign_call(name, body + b" ", clock[0], "test-1", KEYS["test-1"])),
+                ("body_sha256: is not the digest of this body",
+                 wire.sign_call(name, body[:-1] + b" ", clock[0], "test-1", KEYS["test-1"])),
                 ("at_ms: must be within 60000 ms of the clock here",
                  wire.sign_call(name, body, clock[0] - 60_001, "test-1", KEYS["test-1"])),
                 ("at_ms: must be within 60000 ms of the clock here",
@@ -805,6 +861,134 @@ def test_every_call_of_the_door_needs_a_credential_and_one_without_it_touches_no
         body = json.dumps(args).encode("ascii")
         assert _post(url, name, args, wire.sign_call(name, body, clock[0] - 60_000, "test-1", KEYS["test-1"]))[0] == 200
     assert store.position(other.session)["row_count"] == 1 and store.tails()[0]["kept"] is True
+
+
+@pytest.mark.parametrize("length, status", [
+    (None, 400), ("-1", 400), ("", 400), ("12 bytes", 400), (str(service.MAX_BODY_BYTES + 1), 413),
+    ("9" * 5000, 413)],
+    ids=["no length", "a negative length", "an empty length", "not a number", "over the limit", "5000 digits"])
+def test_the_door_refuses_a_body_of_no_stated_or_too_great_a_length_before_reading_it(store, url, length, status):
+    """No byte of a body is sent here: an answer at all means the door did not wait to read one."""
+    address, port = url.removeprefix("http://").split(":")
+    door = HTTPConnection(address, int(port), timeout=30)
+    try:
+        door.putrequest("POST", "/push")
+        if length is not None:
+            door.putheader("Content-Length", length)
+        door.endheaders()
+        response = door.getresponse()
+        assert response.status == status and "Content-Length" in json.loads(response.read())["error"]
+    finally:
+        door.close()
+    assert store.position(SESSION) is None
+    host = Host("gpu-box", 7)                                       # a body of exactly the stated length is let in
+    host.write("u1")
+    assert _ask(url, "push", host.batch(whole=True))["result"] == "applied"
+
+
+def _door(url):
+    """A connection to the door that sends only what the test writes to it."""
+    address, port = url.removeprefix("http://").split(":")
+    return socket.create_connection((address, int(port)), timeout=30)
+
+
+def _rest(door, within_s):
+    """Everything the door still sends on *door* until it closes it, which it must within *within_s*."""
+    door.settimeout(within_s)
+    received = b""
+    while True:
+        part = door.recv(65536)
+        if not part:
+            return received
+        received += part
+
+
+def test_a_caller_that_sends_nothing_is_cut_off_while_a_signed_call_beside_it_is_answered(store, url, clock):
+    """A computer with no key states a length, or half a header, and sends no more. It holds neither the door nor
+    the store: a signed call made meanwhile is answered at once, and the silent one is dropped within seconds. A
+    caller whose header verified and whose body does not come holds nothing either."""
+    body = json.dumps({"session_id": SESSION}).encode("ascii")
+    signed = wire.sign_call("position", body, clock[0], "test-1", KEYS["test-1"])
+    silent = {"half a header": b"POST /push HTTP/1.1\r\nContent-Length: 1",
+              "a length and no credential": b"POST /push HTTP/1.1\r\nContent-Length: 1000\r\n\r\n",
+              "a signed header and no body": (f"POST /position HTTP/1.1\r\nContent-Length: {len(body)}\r\n"
+                                              f"{wire.CALL_HEADER}: {signed}\r\n\r\n").encode("ascii")}
+    doors = {why: _door(url) for why in silent}
+    try:
+        started = time.monotonic()
+        for why, sent in silent.items():
+            doors[why].sendall(sent)
+        assert call(url, "position", {"session_id": SESSION}, "test-1", KEYS["test-1"], timeout_s=2) is None
+        assert _rest(doors["half a header"], 5) == b""
+        assert _rest(doors["a length and no credential"], 5).startswith(b"HTTP/1.0 401 ")
+        assert time.monotonic() - started < 5
+        doors["a signed header and no body"].sendall(body)          # it was let in: its body is still waited for
+        assert _rest(doors["a signed header and no body"], 5).endswith(b"\r\n\r\nnull")
+    finally:
+        for door in doors.values():
+            door.close()
+
+
+@pytest.mark.parametrize("credential", [None, "test-9", "another key", "a smaller body"])
+def test_a_gigabyte_from_a_caller_without_a_key_is_refused_unread(store, url, clock, credential):
+    """The door knows the caller from the header alone. No byte of the body is sent here, so an answer at all
+    means the door did not wait for one, and it reads none: a credential made for a small body, sent again in
+    front of a gigabyte, does not let the gigabyte in."""
+    gigabyte, small = 1024 ** 3, b"{}"
+    if credential == "test-9":
+        credential = wire.sign_call("push", small, clock[0], "test-9", KEYS["test-1"]).replace(" 2 ", f" {gigabyte} ")
+    elif credential == "another key":
+        credential = wire.sign_call("push", small, clock[0], "test-1", KEYS["test-2"]).replace(" 2 ", f" {gigabyte} ")
+    elif credential:
+        credential = wire.sign_call("push", small, clock[0], "test-1", KEYS["test-1"])
+    door = _door(url)
+    try:
+        header = f"{wire.CALL_HEADER}: {credential}\r\n" if credential else ""
+        door.sendall(f"POST /push HTTP/1.1\r\nContent-Length: {gigabyte}\r\n{header}\r\n".encode("ascii"))
+        assert _rest(door, 5).startswith(b"HTTP/1.0 401 ")
+    finally:
+        door.close()
+    assert store.position(SESSION) is None
+
+
+def test_calls_that_arrive_together_reach_the_store_one_at_a_time(store, url, monkeypatch):
+    """The store's one connection has one user at a time, however many callers the door is reading from."""
+    alone, together, arrived = threading.Lock(), threading.Event(), threading.Barrier(4)
+
+    def slow(store, args):
+        if not alone.acquire(blocking=False):
+            together.set()
+            return
+        try:
+            together.wait(timeout=0.05)                             # room for another caller to come in beside it
+        finally:
+            alone.release()
+
+    monkeypatch.setitem(service.CALLS, "position", slow)
+
+    def ask():
+        arrived.wait(timeout=10)
+        _ask(url, "position", {})
+
+    callers = [threading.Thread(target=ask) for _ in range(4)]
+    for caller in callers:
+        caller.start()
+    for caller in callers:
+        caller.join(timeout=30)
+    assert not together.is_set()
+
+
+def test_a_body_over_the_limit_is_refused_in_words_the_caller_reads(store, url, monkeypatch):
+    """The door's own client does not send such a body, and one sent anyway is answered 413, not a broken
+    connection: the door takes what the caller is still sending, for a few seconds, and throws it away."""
+    monkeypatch.setattr(service, "MAX_BODY_BYTES", 64 * 1024)
+    host = Host("gpu-box", 7)
+    host.write("u1", "x" * 8 * 1024 ** 2)
+    with pytest.raises(OSError, match="at most 65536 bytes"):
+        _ask(url, "push", host.batch(whole=True))
+    status, answer = _post(url, "push", host.batch(whole=True))
+    assert status == 413 and "at most 65536 bytes" in answer["error"]
+    assert store.position(SESSION) is None
 
 
 def test_the_door_listens_beyond_loopback_only_with_a_key(tmp_path, store, keys_file, capsys):

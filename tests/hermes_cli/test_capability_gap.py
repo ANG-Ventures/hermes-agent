@@ -9,6 +9,7 @@ import ast
 import json
 import os
 import socket
+import threading
 import time
 from pathlib import Path
 
@@ -377,24 +378,45 @@ def test_unwritable_ledger_keeps_block_and_row(fleet, monkeypatch):
 
 
 def test_emitter_is_fast_and_does_no_io_beyond_db_and_ledger(fleet, monkeypatch):
+    """Fast = bounded work, counted, not timed: a stopwatch here measured the host's load. One call is one
+    short write transaction holding one INSERT, plus one open of the ledger. The emitter swallows exceptions,
+    so forbidden calls are recorded, not raised."""
+    import builtins
     import subprocess
     tid, run_id = _card(monkeypatch)
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("subprocess")))
-    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: (_ for _ in ()).throw(AssertionError("net")))
     gap.fleet_host_onboard()  # module load is a one-time cost, not the emitter's
+    forbidden, opened, sql = [], [], []
+    me = threading.get_ident()  # another thread's sleep or open is not the emitter's
+
+    def record(owner, name, into, what):
+        real = getattr(owner, name)
+
+        def spy(*a, **k):
+            if threading.get_ident() == me:
+                into.append(what(a))
+            return real(*a, **k)
+
+        monkeypatch.setattr(owner, name, spy)
+
+    record(subprocess.Popen, "__init__", forbidden, lambda a: ("subprocess", a[1:]))
+    record(os, "system", forbidden, lambda a: ("subprocess", a))
+    record(socket, "create_connection", forbidden, lambda a: ("net", a))
+    record(time, "sleep", forbidden, lambda a: ("sleep", a))
+    record(os, "open", opened, lambda a: Path(a[0]))
+    record(builtins, "open", opened, lambda a: a[0])
     conn = kb.connect()
     try:
-        # Median of 7 calls, not one: a single call on a loaded CI slice (load 300+ on ci-box) took
-        # >50 ms once in 12 mirror main runs; one scheduler stall moves one sample, not the median
-        # (t_0fcbd3fa). The no-subprocess / no-network guards above stay exact.
-        took = []
-        for _ in range(7):
-            t0 = time.perf_counter()
-            gap.record_capability_gap(conn, tid, run_id=run_id, host_raw="ace-ai", profile="daedalus",
-                                      gap_class="cmd_not_found", requirement_id="C5", tool="op-cached-read",
-                                      message="m")
-            took.append(time.perf_counter() - t0)
-        assert sorted(took)[3] < 0.05, took
+        conn.set_trace_callback(sql.append)
+        assert gap.record_capability_gap(conn, tid, run_id=run_id, host_raw="ace-ai", profile="daedalus",
+                                         gap_class="cmd_not_found", requirement_id="C5", tool="op-cached-read",
+                                         message="m")
+        conn.set_trace_callback(None)
+        verbs = [s.split()[0].upper() for s in sql]
+        assert [v for v in verbs if v != "PRAGMA"] == ["BEGIN", "INSERT", "COMMIT"], sql
+        assert len(verbs) <= 10, sql  # write_txn's own constant PRAGMA checks (4 or 5 today)
+        # the board's own append-only journal is part of its commit, not the emitter's I/O
+        assert [p for p in opened if Path(p).parent.name != "kanban-journal"] == [gap.ledger_path()]
+        assert forbidden == []
     finally:
         conn.close()
 

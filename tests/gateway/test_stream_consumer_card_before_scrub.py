@@ -169,7 +169,7 @@ async def test_a_split_reply_without_message_ids_is_not_sent_again():
 async def test_a_growing_settled_line_is_card_scanned_in_bounded_pieces(monkeypatch):
     scanned, mask = [], stream_consumer.mask_reply_text
     consumer = _consumer([])
-    monkeypatch.setattr(stream_consumer, "mask_reply_text", lambda text: (scanned.append(len(text)), mask(text))[1])
+    monkeypatch.setattr(stream_consumer, "mask_reply_text", lambda text, **kw: (scanned.append(len(text)), mask(text, **kw))[1])
     for _ in range(200):  # one line, no newline, never split
         consumer._accumulated += "plain words here " * 6
         consumer._redact_settled_text(done=False)
@@ -281,8 +281,7 @@ async def test_no_chunking_shows_a_value_in_a_chat_layout(layout, transport):
 @pytest.mark.parametrize("transport", _TRANSPORTS)
 @pytest.mark.parametrize("fill", [1, 780])
 async def test_a_cvc_before_its_card_is_masked_once_the_card_arrives(transport, fill):
-    """The value is on screen before its card is known; the last frame has it masked, and the reply is not sent
-    a second time."""
+    """The value waits for its card: the last frame has it masked, and the reply is not sent a second time."""
     async def one(seed: int) -> None:
         rng = random.Random(seed)
         head = "note\n" * fill

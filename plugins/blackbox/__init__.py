@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import math
+import threading
 import time
 import uuid
 import logging
@@ -929,6 +931,28 @@ def _refresh_provisional_turn(turn_id: str) -> None:
         logger.warning("blackbox provisional refresh failed", exc_info=True)
 
 
+# Waits between late tries for a turn row the store refused. Each try also waits up to 30 s for the write lock.
+_LATE_ROW_WAITS_S = (5.0, 30.0, 60.0, 120.0, 300.0)
+
+
+def _insert_turn_late(record: TurnRecord) -> None:
+    """Keep trying a finished turn's row off the hook's thread (t_0c87f047).
+
+    12-25 04:35 another writer held turns.db for over 30 s: the insert failed once with "database is locked" and
+    the turn kept its calls and never got a row. Off the hook thread, because three hooks still running make the
+    plugin manager skip every later one. A process that exits first still loses the row; the orphan guard pages it.
+    """
+    from plugins.blackbox import store
+
+    for wait in _LATE_ROW_WAITS_S:
+        time.sleep(wait)
+        # The channel may have finished a newer turn meanwhile: never move its last-turn pointer back.
+        if store.insert_turn(record, move_last_turn=False):
+            logger.info("blackbox: turn %s recorded late", record.turn_id)
+            return
+    logger.error("blackbox: turn %s has no row, the store refused every late try", record.turn_id)
+
+
 def _on_session_end(
     session_id: str = "",
     completed: bool = True,
@@ -990,7 +1014,11 @@ def _on_session_end(
         # late refresh can never land after (and over) the real row.
         with _provisional_lock:
             _provisional_turns.pop(record.turn_id, None)
-            store.insert_turn(record)
+            written = store.insert_turn(record)
+        if not written:
+            # copy_context: the profile home is a ContextVar
+            threading.Thread(target=contextvars.copy_context().run, args=(_insert_turn_late, record),
+                             name="blackbox-late-row", daemon=True).start()
 
         try:
             duet_late.watch(record)

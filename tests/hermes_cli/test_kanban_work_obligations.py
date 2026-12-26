@@ -574,6 +574,28 @@ def test_unverifiable_worker_ancestry_fails_closed(conn, home, monkeypatch):
     assert "indeterminate" in ob.operator_refusal(ob.current_actor())
 
 
+@pytest.mark.parametrize("archived, content, complete", [
+    (True, b"", True),                          # the 2026-12-25 tombstone
+    (True, b"not a database" * 100, True),      # archived: no live runs, whatever the file holds
+    (False, b"", True),                         # live, but nothing was ever written: no runs table
+    (False, b"not a database" * 100, False),    # live and unreadable: fail closed
+], ids=["archived-empty", "archived-garbage", "live-empty", "live-garbage"])
+def test_only_an_unreadable_live_board_makes_ancestry_indeterminate(conn, home, archived, content, complete):
+    from hermes_cli import kanban_identity as ki
+
+    kb.create_board("other")
+    if archived:
+        kb.remove_board("other", archive=True)
+    db = kb.board_dir("other") / "kanban.db"
+    for sidecar in ("-wal", "-shm"):
+        db.with_name(db.name + sidecar).unlink(missing_ok=True)
+    db.write_bytes(content)
+    assert ob._live_run_rows([os.getpid()]) == ([], complete)
+    assert ki._worker_rows([os.getpid()]) == ({}, complete)
+    refusal = ob.worker_ancestry()[1]
+    assert refusal is None if complete else "a board was unreadable" in refusal
+
+
 def test_operator_profile_compare_is_byte_exact(home):
     _operator_state_db(home, "s-op")
     assert "not an operator" in ob.operator_refusal(_actor(profile="Default"))

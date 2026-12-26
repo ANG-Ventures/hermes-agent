@@ -379,6 +379,12 @@ for _test_var in HERMES_TEST_IMAGE HERMES_TEST_WORKERS HERMES_TEST_WORKERS_FORCE
     TEST_ENV+=("$_test_var=${!_test_var}")
   fi
 done
+# Our CI runners preload libeatmydata (fsync does nothing) so throwaway test databases stay in the page cache and
+# never reach the SSD. Dropped here, every test process synced them to disk (t_8a98fb9c). Only that library passes.
+case "${LD_PRELOAD:-}" in
+  *[[:space:]:]*) ;;
+  */libeatmydata.so | */libeatmydata.so.*) TEST_ENV+=("LD_PRELOAD=$LD_PRELOAD") ;;
+esac
 
 # ── Run in hermetic env ──────────────────────────────────────────────────────
 # env -i: start with empty environment, opt-in only what we need.

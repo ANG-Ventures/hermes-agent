@@ -1,0 +1,333 @@
+"""Search and pulls over the central copy (card t_8c07c089): the route finds what the source store finds, a fallback
+copy answers when the receiver is stopped and says how old it is, and it takes no write."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+import urllib.error
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+import pytest
+
+from fabric.contracts import wire
+from fabric.receiver import CentralStore, call, service
+from fabric.search import CentralReads, FallbackCopy, SearchableStore, central_reads, listen
+from fabric.search.__main__ import check
+from fabric.search.client import merge
+from persistence import ProfileScope
+from persistence.conversation.messages import NewMessage
+from persistence.conversation.search import SearchHit, SearchSort
+from persistence.sqlite import SQLiteBackend
+from persistence.sqlite.admin import SQLiteProfileRepairAdmin
+from tests.fabric.test_receiver import KEYS, T0, Host
+from tests.fixtures.storage_seed import seed_messages, seed_session
+
+KEY = ("test-1", KEYS["test-1"])
+CALL = json.dumps([{"id": "c1", "type": "function", "function": {"name": "terminal", "arguments": "{\"cmd\": \"zpool status\"}"}}])
+SESSIONS = {
+    "s-disk": ("discord", [("user", "the zebra disk on ACE-AI is full"), ("assistant", "Pruned docker images, café style")]),
+    "s-tool": ("cli", [("user", "check the concatenated pool"), ("tool", "zpool reports a degraded mirror " + "x" * 9000 + " deepneedle")]),
+    "s-cjk": ("telegram", [("user", "修改youer服务端的配置文件"), ("assistant", "已经完成服务端的修改")]),
+    "s-cron": ("cron", [("user", "nightly concatenated zebra report 服务端的修改")]),
+    "s-parts": ("cli", [("user", [{"type": "text", "text": "a giraffe picture"}, {"type": "text", "text": "chat-send v2.2"}])]),
+    "s-pack": ("cli", [("user", f"step {i} of the hippo migration") for i in range(6)]),
+    "s-child": ("cli", [("user", "a delegated walrusquery")]),
+}
+QUERIES = [
+    ("zebra", {}), ("zebra disk", {}), ('"disk on ACE-AI"', {}), ("cafe", {}), ("docker OR giraffe", {}),
+    ("zebra NOT nightly", {}), ("concat*", {}), ("catenate", {}), ("youer", {}), ("服务端的", {}), ("修改", {}),
+    ("chat-send", {}), ("v2.2", {}), ("degraded", {}), ("deepneedle", {}), ("deepneedle", {"role_filter": ["tool"]}),
+    ("hippo migration", {"sort": SearchSort.NEWEST}), ("zebra elephant", {}), ("zebra", {"exclude_sources": ["cron"]}),
+    ("alrusquer", {}), ("服务端的修改", {"source_filter": ["cron"]}), ("nosuchword", {}),
+]
+
+
+def _push(store, source, session):
+    """What a session host pushes: ``export_session_for_move`` as one whole-session batch."""
+    sent = SQLiteProfileRepairAdmin(source, read_only=True).export_session_for_move(session)
+    rows = [{"row_id": row["id"], "version": at, "row": wire.row_to_wire(row)}
+            for at, row in enumerate(sent["messages"], start=1)]
+    host = Host("gpu-box", 7, session=session)
+    answer = store.push(host.batch(whole=True, rows=rows, through_version=len(rows), row_count=len(rows),
+                                   session_export={name: sent[name] for name in wire.SESSION_EXPORT_KEYS}))
+    assert answer["result"] == "applied", answer["reason"]
+
+
+@pytest.fixture(autouse=True)
+def _own_call_table(monkeypatch):
+    """``listen`` adds its calls to the receiver's table for the life of the process; here, of the test."""
+    monkeypatch.setattr(service, "CALLS", dict(service.CALLS))
+
+
+@pytest.fixture
+def source(tmp_path):
+    path = tmp_path / "source" / "state.db"
+    path.parent.mkdir()
+    scope = ProfileScope(profile_dir=path.parent, name="default")
+    backend = SQLiteBackend({scope.hermes_home_key: path})
+    opened = backend.open(scope)
+    for session, (origin, messages) in SESSIONS.items():
+        extra = {"model_config": {"_delegate_from": "s-disk"}} if session == "s-child" else {}
+        seed_session(opened, session, origin, **extra)
+        seed_messages(opened, session, *({"role": role, "content": content} for role, content in messages))
+    seed_messages(opened, "s-tool", {"role": "assistant", "content": "", "tool_calls": json.loads(CALL)})
+    opened.messages.compact("s-pack", [NewMessage.from_live({"role": "user", "content": "summary: the hippo went well"})],
+                            carried_tail_count=0)
+    seed_messages(opened, "s-pack", {"role": "assistant", "content": "after the hippo compaction"})
+    yield path, opened
+    backend.close()
+
+
+@pytest.fixture
+def central(tmp_path, source):
+    (tmp_path / "nas").mkdir()
+    store = SearchableStore(tmp_path / "nas" / "central.db", KEYS)
+    for session in SESSIONS:
+        _push(store, source[0], session)
+    yield store
+    store.close()
+
+
+@contextmanager
+def _served(store):
+    server = listen(store, "127.0.0.1", 0)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def _copy_of(central, folder, as_of_ms, *, now_ms=T0):
+    """A page-level copy beside its as-of file, as the process that keeps a fallback leaves them."""
+    folder.mkdir()
+    path = folder / "central.db"
+    with closing(sqlite3.connect(central.path)) as conn, closing(sqlite3.connect(path)) as target:
+        conn.backup(target)
+    path.chmod(0o444)
+    (folder / "as-of.json").write_text(json.dumps({"as_of_ms": as_of_ms}))
+    return FallbackCopy(path, KEYS, folder / "as-of.json", now_ms=lambda: now_ms)
+
+
+def _now():
+    return time.time_ns() // 1_000_000
+
+
+def _reads(receiver, *copies, held=lambda session: False):
+    return CentralReads(receiver, copies, *KEY, held)
+
+
+# ---- the route finds what the source store finds
+
+@pytest.mark.parametrize("built", ["with the pushes", "over a store that held them"])
+def test_fixed_queries_find_the_source_stores_own_sessions(tmp_path, source, built):
+    """The same hits in the same order, not only the same sessions; whether the index grew with each push or was
+    built over a store the plain receiver had filled."""
+    path = tmp_path / "central.db"
+    store = (SearchableStore if built == "with the pushes" else CentralStore)(path, KEYS)
+    for session in SESSIONS:
+        _push(store, source[0], session)
+    if built != "with the pushes":
+        store.close()
+        store = SearchableStore(path, KEYS)
+    assert len(QUERIES) >= 20
+    try:
+        with _served(store) as url:
+            for query, filters in QUERIES:
+                own = source[1].search.search_messages(query, limit=50, **filters)
+                sent = {**filters, "sort": filters.get("sort", SearchSort.RELEVANCE).value}
+                found = _reads(url).search(query, (), limit=50, **sent)
+                assert not found.central.copy
+                assert [(hit.session_id, hit.role, hit.snippet, hit.timestamp, hit.source, hit.context)
+                        for hit in found.hits] == [
+                    (hit.session_id, hit.role, hit.snippet, hit.timestamp, hit.source, hit.context) for hit in own], query
+    finally:
+        store.close()
+    misses = [query for query, filters in QUERIES if not source[1].search.search_messages(query, limit=50, **filters)]
+    # past the indexed part of a tool result; in a delegate child, which the substring index leaves out; nowhere
+    assert misses == ["deepneedle", "alrusquer", "nosuchword"]
+
+
+def _whole(store):
+    """Whether both indexes hold exactly the rows of the conversations."""
+    for table in ("messages_fts", "messages_fts_trigram"):
+        store._conn.execute(f"INSERT INTO {table}({table}, rank) VALUES ('integrity-check', 1)")
+
+
+def test_the_index_follows_a_changed_a_dropped_and_a_replaced_row(tmp_path):
+    store = SearchableStore(tmp_path / "central.db", KEYS)
+    try:
+        host = Host("gpu-box", 7)
+        first, second = host.write("u1", "alpha rhino"), host.write("u2", "beta rhino")
+
+        def found(word):
+            _whole(store)
+            return [hit["snippet"] for hit in store.search({"query": word})["hits"]]
+
+        export = {"session": {"id": host.session, "source": "cli", "started_at": 1.0}}
+        assert host.send(store, session_export=export, whole=True)["result"] == "applied"
+        assert len(found("rhino")) == 2 and len(found("hin")) == 2
+        host.change(first, content="gamma lion")
+        host.send(store)
+        assert found("alpha") == [] and found("lph") == [] and len(found("lion")) == 1
+        host.change(second, active=0)       # rewound: no longer found, though its text did not change
+        host.send(store)
+        assert found("rhino") == []
+        del host.rows[second]
+        host.send(store, whole=True)
+        host.write("u3", "delta rhino")
+        host.send(store)
+        assert len(found("rhino")) == 1
+
+        new = Host("ci-box", 8, first_row_id=50)
+        new.adopt(dict(store.export_session(host.session), messages=[]))
+        new.write("u9", "epsilon lynx")
+        assert new.send(store, whole=True, session_export=export)["result"] == "applied"
+        assert found("lion") == [] and len(found("lynx")) == 1
+        tails = store.search({"query": "rhino"})["tails"]
+        assert {(tail["host"], tail["epoch"]) for tail in tails} == {("gpu-box", 7)} and "delta rhino" in str(tails)
+        assert store.search({"query": "rhino", "source_filter": ["discord"]})["tails"] == []
+        scope = {"source": "cli", "user_id": "someone", "chat_id": "c"}
+        assert store.search({"query": "rhino", "sender_scope": scope}) == {"hits": [], "tails": []}
+        store._conn.execute("VACUUM")       # an index row is found by its row's place in the store
+        assert len(found("lynx")) == 1 and found("lion") == []
+    finally:
+        store.close()
+
+
+def test_a_running_search_holds_up_no_push(central, monkeypatch):
+    inside, go = threading.Event(), threading.Event()
+    real = SearchableStore.search
+    monkeypatch.setattr(SearchableStore, "search",
+                        lambda self, args: (inside.set(), go.wait(60), real(self, args))[2])
+    with _served(central) as url:
+        searching = threading.Thread(target=call, args=(url, "search", {"query": "zebra"}, *KEY))
+        searching.start()
+        try:
+            assert inside.wait(20)
+            host = Host("ci-box", 1, session="s-new")
+            host.write("n1", "pushed during the search")
+            assert call(url, "push", host.batch(whole=True), *KEY, timeout_s=10)["result"] == "applied"
+        finally:
+            go.set()
+            searching.join()
+
+
+# ---- a fallback copy
+
+def test_with_the_receiver_stopped_a_pull_and_a_search_come_from_the_first_reachable_copy(tmp_path, central):
+    first, second = (_copy_of(central, tmp_path / name, T0 - age) for name, age in (("one", 9_000), ("two", 4_000)))
+    real = _now()
+    for copy, age in ((first, 9_000), (second, 4_000)):     # the door checks a call's time by the same clock
+        copy._now_ms = _now
+        copy._as_of.write_text(json.dumps({"as_of_ms": real - age}))
+    with _served(central) as receiver, _served(first) as gone:
+        whole = _reads(receiver).pull("s-pack")
+        assert (whole.copy, whole.age_ms, whole.door) == (False, 0, receiver)
+    with _served(second) as standing:
+        reads = _reads(receiver, gone, standing)
+        pulled, found = reads.pull("s-pack"), reads.search("hippo", ())
+        assert pulled.value == whole.value and pulled.door == found.central.door == standing
+        assert pulled.copy and 4_000 <= pulled.age_ms < 60_000
+        assert found.central.copy and 4_000 <= found.central.age_ms < 60_000
+        assert {hit.session_id for hit in found.hits} == {"s-pack"}
+        assert reads.pull("no-such-session").value is None
+        second._as_of.unlink()
+        assert reads.pull("s-pack").age_ms is None          # nothing vouches for it, and the answer says so
+    own = SearchHit(session_id="s-mine", snippet="hippo", timestamp=1.0)
+    alone = reads.search("hippo", [own])
+    assert alone.hits == (own,) and alone.central is None    # no door at all: the own store still answers
+    with pytest.raises(OSError):
+        reads.pull("s-pack")
+
+
+def test_a_write_to_a_fallback_copy_is_refused(tmp_path, central):
+    copy = _copy_of(central, tmp_path / "copy", _now(), now_ms=_now())
+    before = copy.path.read_bytes()
+    host = Host("gpu-box", 9, session="s-disk")
+    host.write("n1", "late")
+    with _served(copy) as url:
+        for name, args in (("push", host.batch(whole=True)), ("keep", {"tail_id": 1}), ("purge", {"older_than_ms": 1 << 40})):
+            with pytest.raises(urllib.error.HTTPError) as refused:
+                call(url, name, args, *KEY)
+            assert refused.value.code == 400 and b"read-only fallback copy" in refused.value.read()
+        with pytest.raises(urllib.error.HTTPError) as unsigned:
+            call(url, "search", {"query": "zebra"}, "test-1", b"x" * 32)
+        assert unsigned.value.code == 401
+    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+        copy._conn.execute("DELETE FROM copy_rows")
+    copy.close()
+    assert copy.path.read_bytes() == before
+
+
+def test_a_copy_that_lacks_a_chain_head_is_reported_behind_with_the_session(tmp_path, central):
+    host = Host("ci-box", 3, session="s-live")
+    host.write("a", "one")
+    host.send(central, whole=True)
+    copy = _copy_of(central, tmp_path / "copy", T0)
+
+    def ask(store):
+        return lambda url, name, args: {"heads": store.heads, "age": copy.age,
+                                        "behind": lambda: copy.behind(args["heads"])}[name]()
+
+    later = 2 * _now()
+    copy._as_of.write_text(json.dumps({"as_of_ms": later}))
+    assert check(ask(central), "receiver", "copy", 0) == []
+    host.write("b", "two")
+    host.send(central)
+    new = Host("ci-box", 1, session="s-new")
+    new.write("c")
+    new.send(central, whole=True)
+    lines = check(ask(central), "receiver", "copy", 0)
+    assert len(lines) == 2 and lines[0].startswith("behind: s-live: its chain does not hold the head " + host.head[:12])
+    assert lines[1] == "behind: s-new: not in the copy"
+
+    copy._as_of.write_text(json.dumps({"as_of_ms": T0}))        # an old copy: waited for, then said
+    ticks = iter(range(100))
+    lines = check(ask(central), "receiver", "copy", 3, clock=lambda: next(ticks), sleep=lambda s: None)
+    assert "s before the receiver" in lines[0] and len(lines) == 3
+
+
+# ---- merged with the own store
+
+def test_a_held_session_answers_from_the_own_store_and_any_other_from_the_central_copy():
+    def hits(*pairs):
+        return [SearchHit(session_id=session, snippet=text, timestamp=at) for session, text, at in pairs]
+    local = hits(("held", "newest row", 9.0), ("moved", "an old copy", 2.0), ("unpushed", "only here", 5.0))
+    central = hits(("held", "a push ago", 8.0), ("moved", "as it went on", 7.0), ("other", "elsewhere", 6.0))
+
+    def merged(sort, limit=10):
+        return [hit.snippet for hit in merge(local, central, lambda session: session == "held",
+                                             lambda hit: hit.session_id, lambda hit: hit.timestamp, sort, limit)]
+    assert merged("newest") == ["newest row", "as it went on", "elsewhere", "only here"]
+    assert merged("oldest") == ["only here", "elsewhere", "as it went on", "newest row"]
+    assert merged("relevance", 3) == ["newest row", "as it went on", "only here"]
+
+
+def test_lcm_grep_over_all_sessions_takes_the_same_route(central):
+    mine = {"type": "message", "store_id": 4, "session_id": "s-mine", "timestamp": 1.0, "snippet": "hippo"}
+    with _served(central) as url:
+        reads = _reads(url)
+        found = reads.lcm_grep_all({"query": "hippo", "limit": 50}, [mine])
+        assert found.hits[-1] is mine and {row["session_id"] for row in found.hits} == {"s-mine", "s-pack"}
+        assert all(row["store_id"] is None and row["type"] == "message" for row in found.hits[:-1])
+        times = sorted(row["timestamp"] for row in found.hits[:-1])
+        some = reads.lcm_grep_all({"query": "hippo", "limit": 50, "time_from": times[2], "time_to": times[4]}, [])
+        assert sorted(row["timestamp"] for row in some.hits) == [at for at in times if times[2] <= at <= times[4]]
+        with pytest.raises(ValueError, match="conversation_id"):
+            reads.lcm_grep_all({"query": "hippo", "conversation_id": "c"}, [])
+
+
+@pytest.mark.parametrize("config", [None, {}, {"placement": {"sessions": "local"}}, {"placement": {"sessions": "x"}}])
+def test_off_makes_no_client_and_no_call(config):
+    def never(*args, **options):
+        pytest.fail("a call was made")
+    assert central_reads(config, "http://nas", [], *KEY, lambda session: True, call=never) is None
+    on = central_reads({"placement": {"sessions": "fabric"}}, "http://nas", [], *KEY, lambda session: True)
+    assert isinstance(on, CentralReads)

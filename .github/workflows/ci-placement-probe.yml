@@ -50,7 +50,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # tests.yml generate's duration-cache restore, verbatim (contract-pinned).
+      # ci.yaml detect's duration-cache restore, verbatim (contract-pinned).
       # Without it LPT slices on the 2.0 s default for every file, so the
       # request/local_matrix differ from a real merge_group run's.
       - name: Restore duration cache

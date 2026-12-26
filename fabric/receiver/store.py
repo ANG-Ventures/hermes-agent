@@ -12,8 +12,8 @@ id, its ``message_uid`` and its version together: a source store that went back 
 messages, a message is written more than once, and a tail holds every one of them. Nothing replaces a row in a tail
 but the same write of the same message, sent again.
 
-Nothing applied is dropped unfiled. Rows that a whole-session batch no longer holds move to the tail of the host and
-epoch that wrote them. So do, when a new epoch starts, the rows its history does not carry and the rows the old host
+Nothing applied is dropped unfiled. Rows that a whole-session batch no longer holds, or holds in an older version
+than the copy does, move to the tail of the host and epoch that wrote them. So do, when a new epoch starts, the rows its history does not carry and the rows the old host
 wrote after the version the new history was built on (``base_version``), whether or not the new history holds an
 older copy of the same message. A history built on an epoch this copy never held names no version of it, and then
 every row of the copy is filed.
@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS copy_manifests (
     epoch INTEGER NOT NULL,
     host TEXT NOT NULL,
     manifest TEXT NOT NULL,
+    version INTEGER NOT NULL,
     PRIMARY KEY (session_id, epoch)
 );
 CREATE TABLE IF NOT EXISTS copy_tails (
@@ -243,8 +244,8 @@ class CentralStore:
         lcm_epoch = self._put_tree(conn, session_id, epoch, held.lcm_epoch if held else 0, export.pop("lcm", None))
         conn.execute("INSERT OR REPLACE INTO copy_sessions VALUES (?, ?, ?, ?, ?, ?)",
                      (session_id, host, epoch, batch["through_version"], json.dumps(export), lcm_epoch))
-        conn.execute("INSERT OR REPLACE INTO copy_manifests VALUES (?, ?, ?, ?)",
-                     (session_id, epoch, host, json.dumps(batch["manifest"])))
+        conn.execute("INSERT OR REPLACE INTO copy_manifests VALUES (?, ?, ?, ?, ?)",
+                     (session_id, epoch, host, json.dumps(batch["manifest"]), batch["through_version"]))
         conn.execute("INSERT INTO copy_chain SELECT ?, COALESCE(MAX(seq), 0) + 1, ? FROM copy_chain "
                      "WHERE session_id = ?", (session_id, wire.batch_hash(batch), session_id))
 
@@ -289,21 +290,22 @@ class CentralStore:
 
     def _set_aside(self, conn: sqlite3.Connection, held: _Held, batch: Mapping[str, Any]) -> None:
         """A whole-session batch replaces the conversation. What it no longer holds goes to the tail of the host and
-        epoch that wrote it: under the same epoch, a row the batch does not carry under its row id; under a new
+        epoch that wrote it: under the same epoch, a row the batch does not carry under its row id, and a row it
+        carries in an older version than the one held (the newer write is filed, not written over); under a new
         epoch, where row ids are another store's, a message the new history does not carry, and every row written
         after the version of this copy the new history was built on (the new host never saw that write): every
         row, when it was built on an epoch this copy never held."""
         session_id, same_epoch = batch["session_id"], held.epoch == batch["epoch"]
-        rows = {(entry["row_id"], entry["row"]["message_uid"]) for entry in batch["rows"]}
+        rows = {(entry["row_id"], entry["row"]["message_uid"]): entry["version"] for entry in batch["rows"]}
         uids = {uid for _, uid in rows}
         # A history built on an epoch this copy never held names no version of this copy: none of it counts as seen.
         built_here = batch["base_epoch"] == held.epoch
         seen = batch["base_version"] if built_here else 0
         gone = [row_id for row_id, uid, version in conn.execute(
             "SELECT row_id, message_uid, version FROM copy_rows WHERE session_id = ? AND tail_id = 0", (session_id,))
-            if ((row_id, uid) not in rows if same_epoch else uid not in uids or version > seen)]
+            if (version > rows.get((row_id, uid), 0) if same_epoch else uid not in uids or version > seen)]
         if gone:
-            why = "a whole-session batch no longer holds these rows" if same_epoch \
+            why = "a whole-session batch no longer holds these rows, or holds an older version of them" if same_epoch \
                 else f"epoch {batch['epoch']}'s history does not carry these rows" if built_here \
                 else f"epoch {batch['epoch']}'s history was built on epoch {batch['base_epoch']}, not on this copy"
             tail_id = self._tail_id(conn, session_id, held.host, held.epoch, why)
@@ -323,14 +325,18 @@ class CentralStore:
 
     def _tail(self, conn: sqlite3.Connection, batch: Mapping[str, Any], reason: str) -> tuple[str, str]:
         """File *batch* under "tail from <host>, epoch N". The carry manifest of an older epoch is kept as that
-        epoch's: it says what the computer that held it carried off."""
+        epoch's: it says what the computer that held it carried off. The one stored stays when it came with a
+        batch of a higher ``through_version``: an early batch delivered again brings an older manifest."""
         session_id, host, epoch = batch["session_id"], batch["host"], batch["epoch"]
         tail_id = self._tail_id(conn, session_id, host, epoch, reason)
         for entry in batch["rows"]:
             self._put_row(conn, session_id, tail_id, entry)
-        conn.execute("INSERT OR REPLACE INTO copy_manifests SELECT ?, ?, ?, ? WHERE ? < "
-                     "(SELECT epoch FROM copy_sessions WHERE session_id = ?)",
-                     (session_id, epoch, host, json.dumps(batch["manifest"]), epoch, session_id))
+        through = batch["through_version"]
+        conn.execute("INSERT OR REPLACE INTO copy_manifests SELECT ?, ?, ?, ?, ? WHERE ? < "
+                     "(SELECT epoch FROM copy_sessions WHERE session_id = ?) AND NOT EXISTS "
+                     "(SELECT 1 FROM copy_manifests WHERE session_id = ? AND epoch = ? AND version > ?)",
+                     (session_id, epoch, host, json.dumps(batch["manifest"]), through, epoch, session_id,
+                      session_id, epoch, through))
         return "tail", f"filed as tail {tail_id}: {reason}"
 
     def tails(self) -> list[dict[str, Any]]:
@@ -368,10 +374,11 @@ class CentralStore:
 
     # ---- the door's credential
 
-    def refuses_call(self, credential: Any, name: str, body: bytes) -> list[str]:
-        """Why the door does not let call *name* in: ``[]`` when *credential* is ``wire.sign_call``'s for this
-        name and *body*, made with a key of the keyring and fresh by this store's clock."""
-        return wire.verify_call(credential, name, body, self._keys, self._now_ms())
+    def refuses_caller(self, credential: Any, name: str, body_bytes: int) -> list[str]:
+        """Why the door does not read the body of call *name*: ``[]`` when *credential* is ``wire.sign_call``'s
+        for this name and a body of *body_bytes* bytes, made with a key of the keyring and fresh by this store's
+        clock. It touches no connection, so any thread may ask."""
+        return wire.verify_call_header(credential, name, body_bytes, self._keys, self._now_ms())
 
     @property
     def keyed(self) -> bool:

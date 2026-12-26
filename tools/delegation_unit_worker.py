@@ -12,9 +12,12 @@ CLI's resolver; 4. run the unit through the synchronous delegation path; 5. a he
 (60 s beat, 5 s card read: ``archived`` = cancelled -> hard-interrupt, write nothing, exit 0);
 6. ``append_terminal(queued_boot_id=None)`` + legacy mirror, then complete the card; 7. any
 exception after step 2 -> ``fail_attempt`` with the traceback tail. Never exits with a requeue code.
+A registry lock that stays held past the write budget leaves the result in a spill file: the card ends
+(the gateway's drain delivers the file) and the exit code is 1.
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -25,10 +28,15 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from tools.delegation_store import spill
+
 logger = logging.getLogger("tools.delegation_unit_worker")
 
 HEARTBEAT_SECONDS = 60.0
 CARD_POLL_SECONDS = 5.0
+# Below the kernel's SIGTERM -> SIGKILL grace: 5 s, the ``range(10)`` x ``sleep(0.5)`` poll in
+# ``kanban_db_dispatch._terminate_reclaimed_worker`` (no constant there; a test measures it).
+SIGNAL_RECORD_SECONDS = 4.0
 
 
 def _log(msg: str) -> None:
@@ -125,7 +133,7 @@ def read_unit(task_id: str):
     if not body.get("delegation_id") or not body.get("attempt_id"):
         raise RuntimeError(f"card {task_id} carries no delegation unit")
     home = Path(body.get("profile_home") or os.environ.get("HERMES_HOME") or "")
-    with store.locked_registry(home, write=False) as registry:
+    with store.locked_registry(home, write=False, timeout=spill.DISPATCH_BUDGET_SECONDS) as registry:
         record = registry["records"].get(body["delegation_id"])
         record = json.loads(json.dumps(record)) if isinstance(record, dict) else None
     current = (record is not None and record.get("state") == "running"
@@ -321,6 +329,42 @@ def _envelope_status(result: Dict[str, Any]) -> str:
     return classify(result)
 
 
+def _record_lanes_on_signal(parent_box: Dict[str, Any]) -> Dict[int, Any]:
+    """SIGTERM/SIGHUP: record the interrupted turn of every live lane, then die of the same signal.
+
+    The kernel signals this process when its card is archived or reclaimed. The default action ended it at once and
+    its lanes left billed calls with no ``turns`` row (12-24 17:30, card t_fe9789da: 6 lanes, t_0c87f047). Returns the
+    handlers it replaced."""
+    import signal
+
+    from agent.turn_finalizer import emit_abandoned_session_ends  # now: an import in the handler can deadlock
+
+    if threading.current_thread() is not threading.main_thread():
+        return {}
+
+    def _handler(signum, _frame):
+        for sig in previous:  # a second signal ends the process at once
+            signal.signal(sig, signal.SIG_DFL)
+        try:
+            # A helper thread: the interrupted main thread may hold a lock the record takes. copy_context: the
+            # profile home is a ContextVar.
+            recorder = threading.Thread(target=contextvars.copy_context().run, daemon=True,
+                                        name="delegation-unit-record",
+                                        args=(emit_abandoned_session_ends, [parent_box.get("parent")],
+                                              f"signal_{int(signum)}"))
+            recorder.start()
+            recorder.join(timeout=SIGNAL_RECORD_SECONDS)
+        finally:  # a record that cannot start must not swallow the signal
+            os.kill(os.getpid(), signum)
+
+    previous: Dict[int, Any] = {}
+    for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+        # An ignored signal stays ignored: a unit started under nohup survives a hangup.
+        if sig is not None and signal.getsignal(sig) is not signal.SIG_IGN:
+            previous[sig] = signal.signal(sig, _handler)
+    return previous
+
+
 def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[], Any]]] = None,
         parent_factory: Optional[Callable[[Dict[str, Any]], Any]] = None,
         code_moved: Optional[str] = None) -> int:
@@ -342,7 +386,8 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
         complete_card(task_id, "superseded", {"delegation_id": delegation_id, "outcome": "superseded"})
         return 0
     if code_moved:
-        store.fail_attempt(delegation_id, attempt_id, code_moved, profile_home=home, queued_boot_id=None)
+        store.fail_attempt(delegation_id, attempt_id, code_moved, profile_home=home, queued_boot_id=None,
+                           budget_seconds=spill.TERMINAL_BUDGET_SECONDS)
         complete_card(task_id, "error", {"delegation_id": delegation_id, "status": "error"})
         return 0
     parent_box: Dict[str, Any] = {}
@@ -358,10 +403,13 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
     beat = _Beat(task_id, _cancel)
     beat.start()
     status = "error"
+    exit_code = 0
     from tools import delegate_pool_placement
+    from hermes_cli.cron import _restore_signal_handlers
 
     child_hosts: list = []  # where each child's commands ran; the card's run names only this process's host
     delegate_pool_placement.child_host_recorder = child_hosts.append
+    replaced = _record_lanes_on_signal(parent_box)
     try:
         _isolate_process_checkpoint(task_id)
         # A fresh process: the gateway's per-home plugin manager (and its config.yaml shell hooks)
@@ -406,21 +454,30 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
                                         profile_home=home, queued_boot_id=None)
         if payload is not None:
             _mirror(payload, result, home)
+    except spill.ResultSpilled as exc:
+        _log(str(exc))
+        exit_code = 1
     except BaseException as exc:  # noqa: BLE001 -- the registry is the only channel back
         if beat.cancelled.is_set():
             _log(f"{delegation_id} cancelled (card archived) during {type(exc).__name__}")
             return 0
         tail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-2000:]
         _log(f"unit crashed: {tail}")
-        store.fail_attempt(delegation_id, attempt_id, f"{type(exc).__name__}: {exc}\n{tail}",
-                           profile_home=home, queued_boot_id=None)
         status = "error"
+        try:
+            store.fail_attempt(delegation_id, attempt_id, f"{type(exc).__name__}: {exc}\n{tail}",
+                               profile_home=home, queued_boot_id=None,
+                               budget_seconds=spill.TERMINAL_BUDGET_SECONDS)
+        except spill.ResultSpilled as kept:
+            _log(str(kept))
+            exit_code = 1
     finally:
         beat.stop.set()
+        _restore_signal_handlers(replaced)
         delegate_pool_placement.child_host_recorder = None
     complete_card(task_id, status, {"delegation_id": delegation_id, "status": status,
                                     "child_placement": [o._asdict() for o in child_hosts]})
-    return 0
+    return exit_code
 
 
 def _mirror(payload: Dict[str, Any], result: Dict[str, Any], home: Path) -> None:

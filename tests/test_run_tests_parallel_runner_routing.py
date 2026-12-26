@@ -312,9 +312,9 @@ def test_test_job_reads_the_per_slice_runs_on():
 
 def test_generate_step_forwards_both_repo_variables():
     """Both knobs must reach the script, or the split silently never happens."""
-    jobs = _tests_workflow()["jobs"]
+    jobs = yaml.safe_load((_TESTS_WORKFLOW.parent / "ci.yaml").read_text(encoding="utf-8"))["jobs"]
     step = next(
-        s for s in jobs["generate"]["steps"] if s.get("id") == "matrix"
+        s for s in jobs["detect"]["steps"] if s.get("id") == "matrix"
     )
     env = step.get("env") or {}
     assert env.get("CI_SELF_HOSTED_SLOTS") == "${{ vars.CI_SELF_HOSTED_SLOTS }}"
