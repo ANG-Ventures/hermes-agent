@@ -262,6 +262,13 @@ by `_default_spawn` with the standard worker env (owner grant pending, board pin
    died meanwhile is failed with the file's result, not an error, and a restart never re-runs a unit that has
    one. A result the registry refuses (unknown or invalid record, superseded, already settled otherwise,
    unreadable registry) moves to `unclaimed/<attempt>.<reason>.json` there, logged once, pruned after 14 days.
+9. The runner does not write the registry itself while a gateway drains the profile (`.sweep` marker under 150 s
+   old): it leaves the file of step 8 for the 5 s drain and waits up to 30 s for it to go. Runners may run at
+   nice 19 with a QoS clamp (`kanban.worker_cpu_priority: background`), where the same rewrite held the lock
+   18-68 s against 1.2 s in the gateway. Nobody took it: step 8, with a `async_delegation_handoff_not_taken`
+   line. The drain shrinks an oversized registry before it writes.
+   Snapshot reads (`locked_registry(write=False, snapshot=True)`, the runner's start-up read among them) take no
+   lock; a delivery claim and the drain's check of a refused result keep it.
 
 ### 5.4 Delivery (gateway)
 

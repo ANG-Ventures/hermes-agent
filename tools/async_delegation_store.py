@@ -38,7 +38,7 @@ from hermes_constants import get_hermes_home
 from tools.delegation_store import spill
 from tools.delegation_store.sidecars import (
     PLACEMENT_KEYS, fsync_directory, prepare_sidecar_dir, preview, preview_execution, preview_result, preview_source,
-    read_offloaded_record, sidecar_body, sidecar_path, write_sidecar,
+    read_offloaded_record, sidecar_body, sidecar_path, unlink_unreferenced, write_sidecar,
 )
 from utils import atomic_json_write
 from utils.gil import copy_json_by_item, sha256_hex
@@ -513,18 +513,22 @@ def locked_registry(
     write: bool = True,
     path: Path | None = None,
     shared: bool = False,
+    snapshot: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Lock, load, and optionally atomically persist one profile registry.
 
-    Both modes yield a private copy (``_load``); ``write=False`` drops the caller's changes. ``shared``
-    skips the copy of a ``write=False`` read, for a periodic reader of the whole registry: nothing in it may
-    be changed (t_281d31ff). ``path`` (an already-resolved
-    registry path) lets a caller that needs the path again (backup) use the very file locked here.
+    Both modes yield a private copy (``_load``); ``write=False`` drops the caller's changes. ``snapshot`` (reads
+    only) takes NO lock, so a descheduled reader keeps no dispatch out (t_c72cb596): the last committed version, for
+    a caller that may miss a write in progress; a delivery claim may not. (Windows locks: an open file cannot be
+    replaced.) ``shared`` skips the copy of a read: nothing in it may be changed (t_281d31ff). ``path``: resolved.
     """
     if path is None:
         path = registry_path(profile_home)
     elif profile_home is not None:
         raise ValueError("pass profile_home or path, not both")
+    if snapshot and not write and os.name != "nt":
+        yield _load(path, allow_invalid_records=True, shared=shared)
+        return
     lpath = path.with_suffix(".lock")  # Same captured home, even if cwd/symlink changes.
     _prepare_directory(path)
     if timeout is None:
@@ -583,17 +587,7 @@ def locked_registry(
         unlinks = registry.pop(_SIDECAR_UNLINKS_KEY, [])
         if write:
             _write(path, registry)
-            # A same-id record offloaded later in this transaction reuses the queued path; keep
-            # every sidecar the committed registry still references (Prism c41dd8d3a75b).
-            referenced = {
-                str(path.parent / r["offloaded"]["sidecar"])
-                for r in registry.get("records", {}).values()
-                if isinstance(r, dict) and isinstance(r.get("offloaded"), dict)
-                and isinstance(r["offloaded"].get("sidecar"), str)
-            }
-            for sidecar in set(unlinks) - referenced:
-                with contextlib.suppress(OSError):
-                    Path(sidecar).unlink()
+            unlink_unreferenced(path, registry, unlinks)
     finally:
         _log_lock_timing(path, write, started, acquired_at, caller)
         if acquired:
@@ -1471,6 +1465,7 @@ def append_terminal(
     queued_boot_id: Any = _OWNER_BOOT,
     budget_seconds: float | None = None,
     from_spill: bool = False,
+    hand_to_drain: bool = False,
 ) -> dict[str, Any] | None:
     """Write the attempt's terminal result + outbox event; None when the attempt is not current.
 
@@ -1482,7 +1477,9 @@ def append_terminal(
     result is in a spill file until the write lands; the lock is retried until ``budget_seconds`` (default
     ``spill.TERMINAL_BUDGET_SECONDS``) is spent; ``spill.ResultSpilled`` then names the file, which the gateway's
     drain delivers. ``budget_seconds=0``: one attempt and no spill, for a caller that comes back.
-    ``from_spill``: the unit finished before the shutdown that marked it ``recoverable``, so that state takes it."""
+    ``from_spill``: the unit finished before the shutdown that marked it ``recoverable``, so that state takes it.
+    ``hand_to_drain`` (a unit runner, often deprioritised): a live gateway writes the result from the file; None
+    then. This process writes only if none takes it, or if the result has no archive (its file lacks accounting)."""
     result = unwrap_parent_copies(result)
     # Everything that depends only on the result happens before the lock (see _redacted_output).
     output = _redacted_output(result)
@@ -1503,7 +1500,8 @@ def append_terminal(
             "result": redacted_archive if redacted_archive is not None else output}
     return spill.write_or_spill(write, spill.spill_path(path, attempt_id), kept,
                                 lock_timeout=LOCK_TIMEOUT_SECONDS, budget=budget,
-                                prepare=lambda: shrink_registry(path))
+                                prepare=lambda: shrink_registry(path),
+                                hand_to_drain_of=path if hand_to_drain and redacted_archive is not None else None)
 
 
 def _append_terminal_once(
@@ -1593,6 +1591,7 @@ def fail_attempt(
     profile_home: Path | None = None,
     queued_boot_id: Any = _OWNER_BOOT,
     budget_seconds: float = 0,
+    hand_to_drain: bool = False,
 ) -> dict[str, Any] | None:
     """End the attempt with ``error``, unless it left a spilled result: that one is written instead."""
     spilled = spill.read_spill(spill.spill_path(registry_path(profile_home), attempt_id))
@@ -1606,6 +1605,7 @@ def fail_attempt(
         queued_boot_id=queued_boot_id,
         budget_seconds=budget_seconds,
         from_spill=spilled is not None,
+        hand_to_drain=hand_to_drain,
     )
 
 
@@ -2221,7 +2221,7 @@ def claim_detached_adoptions(
         return adopted, kill
     home = registry_path(profile_home).parent.parent
     unfenced = stand_down_unknown(home) if stand_down_unknown else []
-    with locked_registry(profile_home, write=False) as snapshot:
+    with locked_registry(profile_home, write=False, snapshot=True) as snapshot:
         any_detached = any(isinstance(r, dict) and isinstance(r.get("execution"), dict)
                            and r["execution"].get("detached") for r in snapshot["records"].values())
     if not any_detached and not unfenced:
@@ -2635,7 +2635,7 @@ def admit(
 def admitted_events(profile_home: Path | None = None) -> list[dict[str, Any]]:
     """Copies of every ``admitted`` outbox event (the consumption sweeper's work list)."""
     out: list[dict[str, Any]] = []
-    with locked_registry(profile_home, write=False, shared=True) as registry:
+    with locked_registry(profile_home, write=False, shared=True, snapshot=True) as registry:
         invalid_record_ids = set(registry.get("_invalid_record_ids", []))
         for delegation_id, record in registry["records"].items():
             if str(delegation_id) in invalid_record_ids or not isinstance(record, dict):

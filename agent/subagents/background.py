@@ -449,7 +449,7 @@ def _sync_canonical_terminals(invalid_ids: Optional[set[str]]) -> frozenset:
     other writers and held the registry lock across that wait, 6-8 s every few sweeps, long enough to time out a
     dispatch-path writer (t_ad0710c9). Every mirror write is guarded by its row, so a snapshot a few ms old is safe."""
     try:
-        with _store.locked_registry(write=False, shared=True) as snapshot:
+        with _store.locked_registry(write=False, shared=True, snapshot=True) as snapshot:
             pass  # read below, never changed
         if not snapshot["records"]:
             return frozenset()
@@ -2151,7 +2151,7 @@ def _fall_back_in_process(delegation_id: str, record: dict[str, Any], launched: 
 
 
 def _durable_record(delegation_id: str, profile_home: Optional[Path]) -> Optional[dict[str, Any]]:
-    with _store.locked_registry(profile_home, write=False) as registry:
+    with _store.locked_registry(profile_home, write=False, snapshot=True) as registry:
         record = registry["records"].get(delegation_id)
         return json.loads(json.dumps(record)) if isinstance(record, dict) else None
 
