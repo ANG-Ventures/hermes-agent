@@ -792,6 +792,8 @@ _ALWAYS_STRIP_KEYS: frozenset[str] = frozenset({
     "HERMES_DASHBOARD_OIDC_CLIENT_SECRET", "HERMES_DASHBOARD_DRAIN_SECRET",
     # Local subscription-proxy caller token: grants spend access to the operator's OAuth subscription.
     "HERMES_PROXY_TOKEN",
+    # The memory store's key, as a kanban loop on a pool host gets it. It can write; the loop's own client is read-only.
+    "MEM0_HINDSIGHT_API_KEY",
     # Remote-compute / infrastructure secrets
     "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "DAYTONA_API_KEY",
 }) | _ADAPTER_SECRET_ENV | _left_core_env(secrets_only=True) | _secret_source_bootstrap_env() | DEPLOYMENT_STAMP_ENV

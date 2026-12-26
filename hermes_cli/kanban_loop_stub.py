@@ -51,13 +51,15 @@ _SPAWN_NAMES = (
     "BROWSER_LEASE_EXPIRES_AT", "BROWSER_RUN_TOKEN")
 # Never taken from the profile's .env, like every HERMES_KANBAN_* name: board authority, and what is the host's own.
 _NEVER_SENT = frozenset({
-    "KANBAN_OPERATOR_TOKEN", "KANBAN_WORKER_PLACEMENT", "HERMES_HOME", "HOME", "PATH", "PYTHONPATH", "TMPDIR"})
+    "KANBAN_OPERATOR_TOKEN", "KANBAN_WORKER_PLACEMENT", "HERMES_HOME", "HOME", "PATH", "PYTHONPATH", "TMPDIR",
+    "MEM0_CA_BUNDLE"})      # a file of the Studio's
 _SKILLS = re.compile(r"^(?:~|\$HOME|\$\{HOME\}|/Users/[^/]+)/\.hermes/skills-shared(?=/|$)")
 _HOST_SKILLS = "${HOME}/.hermes-worker/skills-shared"     # the hosts' existing one-way mirror
 MEMORY = "mem0.json"
 # A key in that file -> the variable the provider also reads it from.
 _MEMORY_KEYS = {"hindsight_api_key": "MEM0_HINDSIGHT_API_KEY", "admin_api_key": "MEM0_ADMIN_API_KEY",
                 "api_key": "MEM0_API_KEY"}
+_SECRET_ENDS = ("key", "token", "secret", "password")      # no setting that ends so is written on the host
 
 
 def runtime_commit() -> Optional[str]:
@@ -172,19 +174,20 @@ def profile_env(home: Path) -> dict[str, str]:
             if k not in _NEVER_SENT and not k.startswith("HERMES_KANBAN_")}
 
 
-def _memory_settings(home: Path) -> dict:
-    """The profile's memory settings; empty when it has none, or none that can be read."""
+def _memory_settings(home: Path) -> Optional[dict]:
+    """The profile's memory settings; None when it has none, none that can be read, or a link to a login file."""
     try:
-        cfg = json.loads((home / MEMORY).read_text(encoding="utf-8-sig"))
-        return cfg if isinstance(cfg, dict) else {}
+        path = (home / MEMORY).resolve()
+        cfg = json.loads(path.read_text(encoding="utf-8-sig")) if path.name != "auth.json" else None
+        return cfg if isinstance(cfg, dict) else None
     except (OSError, ValueError):
-        return {}
+        return None
 
 
 def memory_env(home: Path) -> dict[str, str]:
     """The key of the store that answers recall, as a variable: no key is written on the host."""
-    cfg = _memory_settings(home)
-    hindsight = (cfg.get("recall_backend") or cfg.get("backend")) == "hindsight"
+    cfg = _memory_settings(home) or {}
+    hindsight = str(cfg.get("recall_backend") or cfg.get("backend")).strip().lower() == "hindsight"
     return {name: str(cfg[key]) for key, name in _MEMORY_KEYS.items()
             if cfg.get(key) and hindsight == (key == "hindsight_api_key")}
 
@@ -195,10 +198,10 @@ def _add_memory(tar: tarfile.TarFile, home: Path) -> None:
     if not (home / MEMORY).exists():
         return
     cfg = _memory_settings(home)
-    if not cfg:
-        _log(f"not sent: {MEMORY} (not a JSON object)")
+    if cfg is None:
+        _log(f"not sent: {MEMORY} (not a JSON object, or a link to a login file)")
         return
-    cfg = {k: v for k, v in _portable(cfg).items() if k != "ca_bundle" and k not in _MEMORY_KEYS}
+    cfg = {k: v for k, v in _portable(cfg).items() if k != "ca_bundle" and not k.lower().endswith(_SECRET_ENDS)}
     _add_bytes(tar, MEMORY, json.dumps({**cfg, "read_only": True}).encode())
 
 

@@ -976,6 +976,28 @@ def test_a_host_loop_can_read_the_memory_store_and_only_read(card, home, tmp_pat
     assert client._key == "hs-key" and client.read_only
 
 
+def test_no_other_secret_of_the_memory_settings_reaches_the_host(card, home):
+    """Not a key of another service, not the login file under this name, and not the store's key in a child's
+    environment; settings that are empty are still read-only there."""
+    from terminal_backends.local import hermes_subprocess_env
+    profile = home / "profiles" / "alpha"
+    settings = profile / "mem0.json"
+    settings.write_text(json.dumps({**_MEMORY, "backend": " Hindsight", "recall_backend": None, "openai_api_key": "sk-other"}), encoding="utf-8")
+    assert not any(b"sk-other" in v for v in _sent(profile).values())
+    env = stub_mod.loop_env(profile)[0]
+    assert env["MEM0_HINDSIGHT_API_KEY"] == "hs-key"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("MEM0_HINDSIGHT_API_KEY", "hs-key")
+        for inherit in (False, True):
+            assert "hs-key" not in hermes_subprocess_env(inherit_credentials=inherit).values()
+    settings.write_text("{}", encoding="utf-8")
+    assert json.loads(_sent(profile)["mem0.json"]) == {"read_only": True}
+    settings.unlink()
+    (profile / "auth.json").write_text(json.dumps({"providers": {"x": "login-secret"}}), encoding="utf-8")
+    settings.symlink_to(profile / "auth.json")
+    assert "mem0.json" not in _sent(profile)
+
+
 @pytest.mark.parametrize("text", [None, "{not json", "[]"])
 def test_a_profile_with_no_usable_memory_settings_still_loops(card, home, capsys, text):
     profile = home / "profiles" / "alpha"
