@@ -585,8 +585,10 @@ preserve prompt caching across turns.
 
 - **Max size:** 128 entries (`agent.agent_cache.max_size`, default `_AGENT_CACHE_MAX_SIZE`).
 - **Eviction policy:** Least-recently-used (LRU via `OrderedDict`).
-- **Idle TTL:** 3600s (1h) — `agent.agent_cache.idle_ttl_secs`, enforced by
-  `_session_housekeeping_watcher`.
+- **Idle TTL:** the chat's `compression.idle_compact_after_seconds`, so the agent is released when its
+  idle compaction is due; an explicit `agent.agent_cache.idle_ttl_secs` in the profile wins, and with
+  neither set it is 3600s (1h). Stamped on the agent each turn (`run_watchers_idle.stamp_idle_policy`),
+  enforced by `_session_housekeeping_watcher`.
 - **Memory budget:** `agent.agent_cache.memory_high_mb` (default `auto`) — see below.
 - **Lock:** `_agent_cache_lock` (threading) for thread safety.
 
@@ -666,7 +668,7 @@ conversation boundaries and shutdown.
 | `agent.resume_flag_stale_clear` | `bool` | `true` | Clear stale `resume_pending` markers after `max(24h, 6 × freshness)`; set false to disable |
 | `agent.gateway_timeout` | `int` | `1800` | Agent turn timeout (30 min default) |
 | `agent.agent_cache.max_size` | `int` | `128` | LRU entry cap on cached AIAgents |
-| `agent.agent_cache.idle_ttl_secs` | `int` | `3600` | Evict agents idle this long |
+| `agent.agent_cache.idle_ttl_secs` | `int` | unset | Evict agents idle this long; unset = `compression.idle_compact_after_seconds`, or 3600 when that is off |
 | `agent.agent_cache.memory_high_mb` | `int`/`str` | `auto` | Anon-RSS budget above which LRU transcripts are shed |
 | `agent.agent_cache.max_evictions_per_pass` | `int` | `16` | Cap on sessions shed per pressure pass |
 | `agent.agent_cache.protect_recent` | `int` | `8` | MRU sessions the pressure pass never touches |
