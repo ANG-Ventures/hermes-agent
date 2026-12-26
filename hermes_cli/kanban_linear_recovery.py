@@ -7,6 +7,7 @@ snapshot of the visible records and never claim completeness or freshness.
 """
 from __future__ import annotations
 
+import functools
 import os
 import re
 import tempfile
@@ -17,6 +18,7 @@ from hermes_cli import kanban_linear_rebuild as locks
 from hermes_cli import kanban_linear_edges as edges
 from hermes_cli import kanban_linear_identity as identity
 from hermes_cli import kanban_linear_intake as intake
+from hermes_cli import kanban_linear_part_wire as pw
 from hermes_cli import kanban_linear_stage as stage
 from hermes_cli import kanban_linear_transport as lt
 from hermes_cli.kanban_linear_out import removed_kind
@@ -117,6 +119,96 @@ def _check_excluded_links(iid, tid, links, excluded_tasks):
                      f"issue {iid}: malformed excluded link state")
 
 
+def _read_comments(transport, app, checkpoint, withheld, seen_keys, seen_remote, node, comment_index):
+    """``([staged comment], how many others)`` of one issue. ``withheld``: the comment ids that are not staged."""
+    iid = node["id"]
+    live = {}
+    for comment in transport.recovery_children(node, "comments"):
+        cid = comment.get("id")
+        _checked(isinstance(cid, str) and intake._UUID_RE.fullmatch(cid) and cid not in seen_remote
+                 and isinstance(comment.get("body"), str), f"issue {iid}: malformed or repeated comment")
+        seen_remote.add(cid)
+        live[cid] = comment
+    comments, bound = [], set()
+    for key, entry in comment_index.items():
+        _checked(re.fullmatch(r"[1-9][0-9]{0,18}", key) and key not in seen_keys and isinstance(entry, dict),
+                 f"issue {iid}: malformed or repeated migrated comment key")
+        cid = entry.get("id")
+        if key in withheld:
+            seen_keys.add(key)
+            continue   # its comment, if Linear has one, is counted as unbound
+        _checked(isinstance(cid, str) and cid in live and cid not in bound,
+                 f"issue {iid}: missing or multiply bound comment")
+        comment = live[cid]
+        _checked(_actor(comment, "user") == app, f"issue {iid}: missing or mismatched comment actor")
+        body = comment["body"]
+        # t_d94d416c: attribution rides only on an exact-v1 entry, both keys, values of the label and time shape
+        # (lt.entry_attribution: the same strict parser the read-back and the upgrade use).
+        _checked(lt.COMMENT_EXACT_V1 in entry
+                 or not (lt.ATTRIBUTION_AUTHOR in entry or lt.ATTRIBUTION_TIME in entry),
+                 f"issue {iid}: attribution on a legacy comment entry")
+        try:
+            attr = lt.entry_attribution(entry)
+        except lt.TransportRefused as exc:
+            raise RecoveryRefused(f"issue {iid}: unsafe or malformed comment attribution") from exc
+        if lt.COMMENT_EXACT_V1 in entry:
+            _checked(lt.entry_is(entry, cid, body, attr),
+                     f"issue {iid}: exact comment body or index differs")
+        else:
+            # With a witness, the independent comparison covers IDs and every body byte.
+            # A legacy normalized digest is then a locator only, never the proof.
+            _checked(set(entry) == {"id", "h"} and isinstance(entry["h"], str)
+                     and re.fullmatch(r"[A-Za-z0-9_-]{43}", entry["h"])
+                     and (checkpoint or entry["h"] == lt.comment_hash(body)),
+                     f"issue {iid}: legacy comment differs or cannot be read")
+        seen_keys.add(key)
+        bound.add(cid)
+        exact = {lt.COMMENT_EXACT_V1: entry[lt.COMMENT_EXACT_V1]} if lt.COMMENT_EXACT_V1 in entry else {}
+        if attr is not None:
+            exact[lt.ATTRIBUTION_AUTHOR], exact[lt.ATTRIBUTION_TIME] = attr
+        comments.append({"id": int(key), "remote_id": cid, "body": body, **exact})
+    return sorted(comments, key=lambda c: c["id"]), len(live) - len(bound)
+
+
+class _Parts:
+    """The further parts of the cards' comments (kanban_linear_parts), kept until every card has been read: a listing
+    has no order."""
+
+    def __init__(self, prefix):
+        self.prefix, self.found = prefix, {}   # (card, part) -> (issue id, comments, unbound)
+
+    def take(self, iid, attachment, skipped, read):
+        """True when the issue is a part. Not read when its card is in ``skipped``."""
+        named, raw = pw.named_by(attachment["url"], self.prefix), attachment["metadata"]
+        if named is None and not pw.is_record(raw):
+            return False
+        _checked(pw.is_record(raw) and named == (raw.get("task_id"), raw.get("part")) and type(raw["part"]) is int
+                 and isinstance(raw.get("comments"), dict) and named not in self.found,
+                 f"issue {iid}: inconsistent or duplicate comment part")
+        if named[0] not in skipped:
+            self.found[named] = (iid, *read(raw["comments"]))
+        return True
+
+    @staticmethod
+    def named(raw, iid):
+        try:
+            return pw.listed(raw)
+        except ValueError as exc:
+            raise RecoveryRefused(f"issue {iid}: malformed list of comment parts") from exc
+
+    def join(self, seen_tasks, named_parts, details):
+        """Every part a card names must be there, as the issue it names, and every part must have its card."""
+        for tid, listed in sorted(named_parts.items()):
+            for part, iid in sorted(listed.items()):
+                _checked((tid, part) in self.found and self.found[(tid, part)][0] == iid,
+                         f"card {tid}: part {part} of its comments (issue {iid}) is missing from Linear")
+        for (tid, part), (iid, comments, unbound) in sorted(self.found.items()):
+            _checked(tid in seen_tasks, f"issue {iid}: part {part} of card {tid}, which is missing from Linear")
+            detail = details[seen_tasks[tid]]
+            detail["comments"] = sorted(detail["comments"] + comments, key=lambda c: c["id"])
+            detail["unbound_comments"] += unbound
+
+
 def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset(), withheld=None):
     """``excluded``: (task id, issue id) pairs a clean checkpoint committed by identity. Each must be read exactly
     once, as that exact pair, and is then skipped before its text is looked at (it is never staged).
@@ -134,6 +226,7 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset(), wi
     seen_excluded = set()
     excluded_tasks = {tid for tid, _ in excluded}
     pending_links = []
+    parts, named_parts = _Parts(prefix), {}
     unscoped = 0
     app = getattr(transport, "me", None)
     _checked(isinstance(app, str) and app, "viewer actor is missing or malformed")
@@ -159,6 +252,10 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset(), wi
         # record on it names exactly this issue. Anything else is not ours to recover.
         _checked(_actor(node, "creator") == app or raw.get("native") == iid,
                  f"issue {iid}: ambiguous attachment provenance")
+        read_comments = functools.partial(_read_comments, transport, app, checkpoint, withheld.comments, seen_comments,
+                                          seen_remote_comments)
+        if parts.take(iid, attachment, excluded_tasks | withheld.unread_cards, functools.partial(read_comments, node)):
+            continue
         tid = raw.get("task_id")
         card = raw.get("card")
         if isinstance(tid, str) and tid in withheld.unread_cards and candidates[0]["url"] == prefix + tid:
@@ -186,53 +283,9 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset(), wi
 
         comment_index, links = raw.get("comments"), raw.get("links")
         _checked(isinstance(comment_index, dict) and isinstance(links, dict), f"issue {iid}: missing record indexes")
-        live = {}
-        for comment in transport.recovery_children(node, "comments"):
-            cid = comment.get("id")
-            _checked(isinstance(cid, str) and intake._UUID_RE.fullmatch(cid) and cid not in seen_remote_comments
-                     and isinstance(comment.get("body"), str), f"issue {iid}: malformed or repeated comment")
-            seen_remote_comments.add(cid)
-            live[cid] = comment
-        comments, bound = [], set()
-        for key, entry in comment_index.items():
-            _checked(re.fullmatch(r"[1-9][0-9]{0,18}", key) and key not in seen_comments and isinstance(entry, dict),
-                     f"issue {iid}: malformed or repeated migrated comment key")
-            cid = entry.get("id")
-            if key in withheld.comments:
-                seen_comments.add(key)
-                continue   # its comment, if Linear has one, is counted as unbound
-            _checked(isinstance(cid, str) and cid in live and cid not in bound,
-                     f"issue {iid}: missing or multiply bound comment")
-            comment = live[cid]
-            _checked(_actor(comment, "user") == app, f"issue {iid}: missing or mismatched comment actor")
-            body = comment["body"]
-            # t_d94d416c: attribution rides only on an exact-v1 entry, both keys, values of the label and time shape
-            # (lt.entry_attribution: the same strict parser the read-back and the upgrade use).
-            _checked(lt.COMMENT_EXACT_V1 in entry
-                     or not (lt.ATTRIBUTION_AUTHOR in entry or lt.ATTRIBUTION_TIME in entry),
-                     f"issue {iid}: attribution on a legacy comment entry")
-            try:
-                attr = lt.entry_attribution(entry)
-            except lt.TransportRefused as exc:
-                raise RecoveryRefused(f"issue {iid}: unsafe or malformed comment attribution") from exc
-            if lt.COMMENT_EXACT_V1 in entry:
-                _checked(lt.entry_is(entry, cid, body, attr),
-                         f"issue {iid}: exact comment body or index differs")
-            else:
-                # With a witness, the independent comparison covers IDs and every body byte.
-                # A legacy normalized digest is then a locator only, never the proof.
-                _checked(set(entry) == {"id", "h"} and isinstance(entry["h"], str)
-                         and re.fullmatch(r"[A-Za-z0-9_-]{43}", entry["h"])
-                         and (checkpoint or entry["h"] == lt.comment_hash(body)),
-                         f"issue {iid}: legacy comment differs or cannot be read")
-            seen_comments.add(key)
-            bound.add(cid)
-            exact = {lt.COMMENT_EXACT_V1: entry[lt.COMMENT_EXACT_V1]} if lt.COMMENT_EXACT_V1 in entry else {}
-            if attr is not None:
-                exact[lt.ATTRIBUTION_AUTHOR], exact[lt.ATTRIBUTION_TIME] = attr
-            comments.append({"id": int(key), "remote_id": cid, "body": body, **exact})
-        details[iid] = {"comments": sorted(comments, key=lambda c: c["id"]),
-                        "unbound_comments": len(live) - len(bound), "removed_links": []}
+        comments, unbound = read_comments(node, comment_index)
+        details[iid] = {"comments": comments, "unbound_comments": unbound, "removed_links": []}
+        named_parts[tid] = parts.named(raw, iid)
         if tid in withheld.by_card:
             details[iid]["withheld"] = withheld.detail(tid)
         if stub:   # neither its text nor its status and priority in Linear are the card's current ones
@@ -247,6 +300,7 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset(), wi
             details[iid]["record_status"], details[iid]["record_priority"] = card["status"], card["priority"]
         pending_links.append((iid, tid, links))
 
+    parts.join(seen_tasks, named_parts, details)
     for tid, iid in withheld.issues.items():
         _checked(seen_tasks.get(tid) == iid, f"card {tid}: its issue {iid} is missing")
     for tid in sorted(withheld.stubs - set(seen_tasks)):

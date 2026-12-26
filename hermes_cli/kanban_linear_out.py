@@ -60,7 +60,8 @@ import uuid
 from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol
 
-from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_secret_release as sr
+from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_parts as pt
+from hermes_cli import kanban_linear_secret_release as sr
 from hermes_cli.kanban_linear_identity import recoverable_task_id
 
 CONFIRMED, PENDING, CONFLICT = "confirmed", "pending", "conflict"
@@ -215,8 +216,17 @@ def comment_cap(conn: sqlite3.Connection) -> int:
 def comments_past_cap(conn: sqlite3.Connection, card: Optional[str] = None) -> dict[str, set[str]]:
     """t_e4777f23: ``{card: comment ids}`` the board keeps local for good, the ones that came after a card's
     :func:`comment_cap`. They are not pending: the card is claimed and the board certified without them, and
-    ``linear-sync``, the checkpoint, the rebuild and the rebuilt ``show`` say how many there are."""
-    return cap.linear_comments_past_cap(conn, comment_cap(conn), card)
+    ``linear-sync``, the checkpoint, the rebuild and the rebuilt ``show`` say how many there are. A card whose next
+    comment has a part to go to (:mod:`hermes_cli.kanban_linear_parts`) has none."""
+    return pt.past_cap(conn, comment_cap(conn), card)
+
+
+def refresh_scope(conn: sqlite3.Connection, transport: Any) -> None:
+    """Before a sync lists what to send: reopened and newly linked cards are in, and it is known whether a card may get
+    another part for its comments."""
+    with _txn(conn):
+        refresh_excluded(conn)
+    pt.refresh(conn, transport, comment_cap(conn))
 
 
 def disposition_text(conn) -> str:
@@ -235,8 +245,10 @@ def disposition_text(conn) -> str:
 
 def past_cap_text(conn: sqlite3.Connection) -> str:
     """The line ``linear-sync`` prints for each included card with :func:`comments_past_cap`."""
+    why = pt.closed(conn) if pt.exists(conn) else ""
     return "".join(f"comments: {card} has {len(keys)} past the cap of {comment_cap(conn)} per card: they stay on this "
-                   "board, are not sent, and hold neither the card nor the checkpoint\n"
+                   "board, are not sent, and hold neither the card nor the checkpoint"
+                   + (f"; no new part for them: {why}\n" if why else "\n")
                    for card, keys in sorted(comments_past_cap(conn).items()) if included(conn, card))
 
 
@@ -567,13 +579,16 @@ def retained_comment_id(conn: sqlite3.Connection, key: str) -> bool:
     return enr is not None and row is not None and row[0] != _derived_remote_id(enr.enrollment_id, "comment", key)
 
 
-def _remote_id(conn: sqlite3.Connection, enrollment_id: str, kind: str, key: str) -> str:
-    """The key's remote id: stored before its first send, reused for every later send."""
+def _remote_id(conn: sqlite3.Connection, enrollment_id: str, kind: str, key: str, card: str = "") -> str:
+    """The key's remote id: stored before its first send, reused for every later send. With a comment's goes, in the
+    same transaction, the part of its ``card`` it is in."""
     known = conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = ? AND key = ?", (kind, key)).fetchone()
     if known:   # no write: the checkpoint guard fires on an INSERT OR IGNORE too, and a refused text asks every sync
         return str(known[0])
     rid = _derived_remote_id(enrollment_id, kind, key)
     with _txn(conn):
+        if kind == "comment" and pt.exists(conn):
+            pt.reserve(conn, card, key, comment_cap(conn), lambda name: _derived_remote_id(enrollment_id, "part", name))
         conn.execute("INSERT OR IGNORE INTO kanban_linear_out_sent (kind, key, remote_id) VALUES (?, ?, ?)",
                      (kind, key, rid))
         return str(conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = ? AND key = ?",
@@ -705,6 +720,8 @@ def _confirm(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict] = N
         guarded = _guarded(rev.payload)
         if guarded is not None:   # H1: the text part is the baseline
             _set_texts(conn, rev.key, _text_values(guarded), "hash")
+        if rev.kind == "comment":
+            pt.confirmed(conn, rev.key)
         if rev.kind == "card":   # H1: an agent release over an origin: line is spent by the confirm that follows
             _drop_issue_ack(conn, (remote or {}).get("ack_issue"))
             conn.execute("DELETE FROM kanban_linear_out_agent_release WHERE card = ?", (rev.key,))
@@ -1117,7 +1134,7 @@ def _next(conn: sqlite3.Connection, enr: cap.Enrollment, transport: Transport, c
         for end in key.split(">", 1):
             if not recoverable_task_id(end):
                 return "skip", f"link {key}: {CARD_ID}:{end}"
-    rev = Revision(kind, key, snap[0], _remote_id(conn, enr.enrollment_id, kind, key), snap[1])
+    rev = Revision(kind, key, snap[0], _remote_id(conn, enr.enrollment_id, kind, key, card), snap[1])
     refused = _refusal(conn, transport, rev)
     if refused:   # W6 F1: egress decides before any request; a refusal reads and sends nothing
         if SECRET_PATTERN_EGRESS in refused:
@@ -1184,7 +1201,7 @@ def _begin_cards(conn: sqlite3.Connection, transport: Any, cards: list, todo: di
             out[card] = Outcome(CONFLICT, "conflict_recorded")
         else:
             todo[card] = _flush_keys(conn, card, transport)
-            tally[card] = [0, 0, "", set(), False, pace, ""]
+            tally[card] = [0, 0, "", set(), False, pace, "", todo[card]]
     return out
 
 
@@ -1210,7 +1227,7 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
     out: dict[str, Outcome] = {}
     todo: dict[str, list] = {}
     # card -> [sent, confirmed, first skip reason, keys left pending, rolled back by another, comments it may still
-    # create, the limit that ended them]
+    # create, the limit that ended them, its queue in ``todo``]
     tally: dict = {}
     again: set = set()
 
@@ -1270,8 +1287,8 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
                         and tally[card][4] and card not in tally[card][3]):
                     again.add(card)   # stopped behind another revision's failed alias: once more
                     del out[card]
-                    todo[card] = [(k, key) for k, key in _flush_keys(conn, card, transport)
-                                  if key not in tally[card][3]]
+                    todo[card] = tally[card][7] = [(k, key) for k, key in _flush_keys(conn, card, transport)
+                                                   if key not in tally[card][3]]
             for card in [c for c in todo if not todo[c]]:   # after the read-back: a link it shares is settled
                 stop(card, *_settled(conn, card, tally[card][2], tally[card][5] <= 0, tally[card][6]))
     if recertify:
@@ -1295,21 +1312,41 @@ def _settled(conn: sqlite3.Connection, card: str, skipped: str, ended: bool = Fa
     return (PENDING if left else CONFIRMED), ""
 
 
-def _limited_comment(conn: sqlite3.Connection, key: str, limit: str, mine: list) -> None:
+def _limited_comment(conn: sqlite3.Connection, transport: Any, card: str, key: str, limit: str, mine: list) -> None:
     """A limit of its issue refused comment ``key``: the card (its tally ``mine``) creates no more in this run. Refused
     for good, the id reserved for it is given back, so on a card with its full count in Linear it stays local like
-    every later one."""
+    every later one, unless there may be another part: then it goes there."""
+    if limit == COMMENTS_FULL:
+        part = pt.part_of(conn, key)
+        if _give_back(conn, key) and pt.mark_full(conn, transport, card, part, comment_cap(conn)):
+            mine[7].append(("comment", key))
+            return
     mine[3].add(key)
     mine[5], mine[6] = 0, mine[6] if mine[6] == COMMENTS_FULL else limit
-    if limit == COMMENTS_FULL:
-        _give_back(conn, key)
 
 
 def _give_back(conn: sqlite3.Connection, key: str) -> bool:
     """The id reserved for comment ``key``, which is not in Linear, is free again; False when it was confirmed once."""
     with _txn(conn):
-        return conn.execute("DELETE FROM kanban_linear_out_sent WHERE kind = 'comment' AND key = ? AND NOT EXISTS (SELECT 1 "
+        free = conn.execute("DELETE FROM kanban_linear_out_sent WHERE kind = 'comment' AND key = ? AND NOT EXISTS (SELECT 1 "
                             "FROM kanban_linear_out_confirmed c WHERE c.kind = 'comment' AND c.key = ?)", (key, key)).rowcount > 0
+        if free:
+            pt.released(conn, key)
+        return free
+
+
+def _no_place(conn: sqlite3.Connection, card: str, key: str, over: dict, mine: list) -> bool:
+    """Comment ``key`` is not in Linear and its issue has more ids than it may take (a rolled-back enrolment, an older
+    cap): its id is given back. It is decided again after this batch: it goes to the next part, or stays local.
+    ``over``: ``{(card, part): how many ids too many}`` in this batch."""
+    at = (card, pt.part_of(conn, key))
+    if at not in over:
+        over[at] = pt.excess(conn, *at, comment_cap(conn))
+    if over[at] <= 0 or not _give_back(conn, key):
+        return False
+    over[at] -= 1
+    mine[7].append(("comment", key))
+    return True
 
 
 def _read_back(conn: sqlite3.Connection, transport: Any, sent: list, unsent: set) -> dict:
@@ -1349,7 +1386,7 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
             return False
         to_send: list = []   # (card, Revision, pre-read)
         held: set = set()
-        over: dict = {}   # card -> how many more of its comments have an id than its cap
+        over: dict = {}   # see _no_place
 
         def blocked(card: str, rev: Revision) -> bool:
             """A hold recorded by now (an earlier revision of this batch may have recorded one) stops it."""
@@ -1375,11 +1412,8 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
                 continue
             decided = _before_send(conn, rev, remote, comments)
             if decided is None and rev.kind == "comment" and remote is None:   # it will be created
-                if card not in over:
-                    over[card] = cap.linear_mapped_comments(conn, card) - comment_cap(conn)
-                if over[card] > 0 and _give_back(conn, rev.key):
-                    over[card] -= 1
-                    continue   # its id is from before the cap (a rolled-back enrolment, an older cap): it stays local
+                if _no_place(conn, card, rev.key, over, tally[card]):
+                    continue
                 if tally[card][5] <= 0:
                     tally[card][3].add(rev.key)
                     continue
@@ -1414,7 +1448,7 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
             if answered and i in after:
                 cp.put_back(conn, receipts, rev, after[i])
             if i in limited:
-                _limited_comment(conn, rev.key, limited[i], tally[card])
+                _limited_comment(conn, transport, card, rev.key, limited[i], tally[card])
                 continue
             if i in unsent:
                 if rev.kind == "card":

@@ -32,14 +32,14 @@ import os
 import sqlite3
 from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Optional
 
-from hermes_cli import kanban_db_capture as cap
+from hermes_cli import kanban_db_capture as cap, kanban_linear_parts as pt
 
 LOCK_SUFFIX = ".linear-sync.lock"
 _CAPTURE_TABLES = ("kanban_capture_meta", "kanban_capture_dirty", "kanban_capture_retained")
 # live across unenrol (see the module doc); W7: with the text baseline, the stored form Linear returned for it;
 # E1 (t_d94d416c Prism 8e33090d6004): the remembered secret refusals, so a re-enrol of this file still holds them
 _KEPT_OUT = ("kanban_linear_out_sent", "kanban_linear_out_text", "kanban_linear_out_stored", "kanban_linear_out_secret",
-             "kanban_linear_out_secret_release", "kanban_linear_out_secret_known")
+             "kanban_linear_out_secret_release", "kanban_linear_out_secret_known", *pt.TABLES)
 
 
 class SyncError(RuntimeError):

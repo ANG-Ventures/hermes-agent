@@ -64,6 +64,7 @@ from hermes_cli import kanban_linear_split_index as si
 from hermes_cli import kanban_mirror_egress as eg
 from hermes_cli import linear_client as lc
 from hermes_cli.kanban_linear_attribution import AttributionUpgrade
+from hermes_cli.kanban_linear_part_wire import PartWire, is_record, size
 from hermes_cli.kanban_linear_split_wire import SplitWire
 from hermes_cli.kanban_linear_write_batch import WriteBatch
 from hermes_cli.kanban_linear_token import TOKEN_EARLY, CachedToken  # noqa: F401  (TOKEN_EARLY: read by its callers here)
@@ -321,7 +322,7 @@ class Unbound:
             real_text=bool(e.get("real_text")), intake="intake_creators" in e,
             large=large, attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
             verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact, split_index=split,
-            as_of=bool(e.get(settings.AS_OF_KEY)))
+            as_of=bool(e.get(settings.AS_OF_KEY)), comment_parts=bool(e.get(settings.PARTS_KEY)))
 
     def _large(self) -> bool:
         e = self.enrollment
@@ -495,12 +496,12 @@ class _CheckpointReadback(dict):
         self.checkpoint_record, self.checkpoint_state = record, state
 
 
-class LinearTransport(SplitWire, WriteBatch, AttributionUpgrade):
+class LinearTransport(SplitWire, WriteBatch, AttributionUpgrade, PartWire):
     def __init__(self, conn: Optional[sqlite3.Connection], team_id: str, namespace: str, token_source: Callable[[], str],
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
                  real_text: bool = False, intake: bool = False, large: bool = False,
                  attribution: bool = False, verify_creator: bool = False, compact_index: bool = False,
-                 split_index: bool = False, as_of: bool = False) -> None:
+                 split_index: bool = False, as_of: bool = False, comment_parts: bool = False) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
@@ -517,6 +518,7 @@ class LinearTransport(SplitWire, WriteBatch, AttributionUpgrade):
         self.real_text = real_text   # the board's real_text approval: egress judges text by caps + secret patterns
         self.as_of = as_of   # t_721ce4c3: checkpoint_as_of approved: a card's receipt covers its status and priority too
         self.attribution = attribution   # t_d94d416c: comment_attribution approval (index entries carry a/t)
+        self.comment_parts = comment_parts   # t_aa79af1e: a full issue's next comments may go to a new sub-issue
         self.intake = intake   # t_4cc00b6b: the board owner set intake_creators: a person's issue is handed to inbound
         self.verify_creator = verify_creator   # t_b4f6da79: moratorium_intake approved: read the creator's app/active
         self.token: Optional[str] = None
@@ -588,6 +590,8 @@ class LinearTransport(SplitWire, WriteBatch, AttributionUpgrade):
     def _wire_meta(self, meta: Any, sizing: bool = False) -> Any:
         """The metadata record as it goes on the wire: the comment index encoded when this board opted in. ``sizing``: a
         split record is only measured, and its index takes the room the rest leaves."""
+        if sizing and is_record(meta):
+            return size(meta)
         if (not (self.compact_index or self.split_index) or not isinstance(meta, dict) or meta.get("schema") != SCHEMA
                 or "comments" not in meta):
             return meta
@@ -736,9 +740,11 @@ class LinearTransport(SplitWire, WriteBatch, AttributionUpgrade):
                 issues[linear_id(rev.remote_id)] = None
             elif rev.kind == "comment":
                 comments[linear_id(rev.remote_id)] = None
-                iid = self._card_iid(st["task_id"]) if st.get("task_id") else None   # none: read on its own
-                if iid:
-                    issues[iid] = None
+                # The card's issue, and the one the comment is on when that is a part. None: read on its own.
+                for iid in (self._card_iid(st["task_id"]), self._comment_home(st["task_id"], rev.key)[1]) \
+                        if st.get("task_id") else ():
+                    if iid:
+                        issues[iid] = None
             else:
                 iid = self._card_iid(rev.key.partition(">")[2])
                 if iid:
@@ -968,6 +974,8 @@ class LinearTransport(SplitWire, WriteBatch, AttributionUpgrade):
         if not isinstance(reply, dict) or not reply.get("success"):
             return
         inp = variables.get("input") or {}
+        if "parentId" in inp:
+            return   # a part has no card text, and no card's confirm would clear a receipt of it
         if self.large and op in ("IssueCreate", "IssueUpdate"):
             oid = inp.get("id") if op == "IssueCreate" else variables.get("id")
             node = reply.get("issue")
@@ -1581,10 +1589,10 @@ class LinearTransport(SplitWire, WriteBatch, AttributionUpgrade):
         st = rev.payload["state"]
         body = _project("comment", st["body"], self.real_text, released=self._released("comment", rev.key))
         card = st["task_id"]
-        issue = self._card_issue(card)
+        issue, home = self._comment_issue(card, rev.key), self._comment_home(card, rev.key)[0]
         iid, cid = issue["id"], linear_id(rev.remote_id)
         expected = comment_entry(cid, body, self._attribution(rev.key, st))
-        meta = self._comment_meta(issue, card)
+        meta = self._home_meta(issue, home)
         index = meta["comments"]
         if rev.key in index and index[rev.key] != expected:
             raise TransportRefused("comment_index_mismatch")  # legacy entries are never upgraded
@@ -1593,17 +1601,17 @@ class LinearTransport(SplitWire, WriteBatch, AttributionUpgrade):
             self._verify_comment(node, cid, iid, body)
         if self._planned_comments is not None:
             # Keep preflight cumulative without treating the simulated create as provider proof.
-            baseline, planned = self._planned_comments.get(iid, (self._comment_record_metadata(issue, card), {}))
+            baseline, planned = self._planned_comments.get(iid, (self._comment_record_metadata(issue, home), {}))
             planned = {**planned, rev.key: expected}
-            self._put_meta(iid, card, {**meta, "comments": {**index, **planned}}, check_only=True)
+            self._put_home(iid, home, {**meta, "comments": {**index, **planned}}, check_only=True)
         elif rev.key not in index:
-            self._put_meta(iid, card, {**meta, "comments": {**index, rev.key: expected}}, check_only=True)
+            self._put_home(iid, home, {**meta, "comments": {**index, rev.key: expected}}, check_only=True)
         if node is None and not self._mutate("CommentCreate", {"input": {"id": cid, "issueId": iid, "body": body}}):
             raise LinearError("CommentCreate: id appeared after read; retry with a fresh read")
         if self._planned_comments is not None:
             self._planned_comments[iid] = (baseline, planned)
         else:
-            self._publish_comment(rev, {iid: self._comment_record_metadata(issue, card)})
+            self._publish_comment(rev, {iid: self._comment_record_metadata(issue, home)})
 
     def _verified_comment_card(self, issue: dict, card: str) -> dict:
         """With a same-batch issue ack, require the exact matching card record as well as the live issue.
@@ -1634,15 +1642,15 @@ class LinearTransport(SplitWire, WriteBatch, AttributionUpgrade):
         node = self._comment(cid)
         if node is None:
             return  # no proof yet; final read/retry will leave it pending, not create a second id
-        issue = self._verify_comment(node, cid, self._card_iid(card), body)
-        meta = self._comment_meta(issue, card)
-        iid = issue["id"]
+        home, iid = self._comment_home(card, rev.key)
+        issue = self._verify_comment(node, cid, iid, body)
+        meta = self._home_meta(issue, home)
         index, expected = meta["comments"], comment_entry(cid, body, self._attribution(rev.key, st))
         if rev.key not in index:
             # A simulated index write on this issue already checked the provider base in this phase.
-            if iid not in self._sim_issues and self._comment_record_metadata(issue, card) != expected_meta[iid]:
+            if iid not in self._sim_issues and self._comment_record_metadata(issue, home) != expected_meta[iid]:
                 raise TransportRefused("comment_attachment_changed")
-            self._put_meta(iid, card, {**meta, "comments": {**index, rev.key: expected}})
+            self._put_home(iid, home, {**meta, "comments": {**index, rev.key: expected}})
         elif index[rev.key] != expected:
             raise TransportRefused("comment_index_mismatch")
 
@@ -1839,9 +1847,11 @@ class LinearTransport(SplitWire, WriteBatch, AttributionUpgrade):
             card = local["task_id"]
             released = self._released("comment", key)
             body = _project("comment", local.get("body"), self.real_text, released=released)
-            issue = self._verify_comment(node, cid, self._card_iid(card), body)
-            index = self._comment_binding(issue, card).get("comments", {})
-            if isinstance(index, dict) and key not in index:
+            home, iid = self._comment_home(card, key)
+            issue = self._verify_comment(node, cid, iid, body)
+            index = (self._comment_binding(issue, card) if home == card else self._part_record(issue, home) or {}
+                     ).get("comments", {})
+            if isinstance(index, dict) and (key not in index or not self._part_listed(card, key)):
                 return {"comment_index_missing": True}  # not confirmation; try repairing the index
             if not isinstance(index, dict):
                 raise TransportRefused("comment_index_mismatch")
@@ -1878,10 +1888,10 @@ class LinearTransport(SplitWire, WriteBatch, AttributionUpgrade):
             raise TransportRefused("comment_index_mismatch")
         return meta
 
-    def _comment_record_metadata(self, issue: dict, card: str) -> Optional[dict]:
+    def _comment_record_metadata(self, issue: dict, home: str) -> Optional[dict]:
         # Compare the unmodified wire record, not _writable_meta's link repairs or _meta's body decoding.
         return next((node["metadata"] for node in issue["attachments"]["nodes"]
-                     if node["url"] == self._url(card)), None)
+                     if node["url"] == self._url(home)), None)
 
     def _comment_attachment(self, issue: dict, card: str) -> bool:
         """Only an absent record or this card's uniquely visible app-authored record can receive an index."""
@@ -2096,6 +2106,8 @@ class LinearTransport(SplitWire, WriteBatch, AttributionUpgrade):
         app = user.get("app") if self.verify_creator and isinstance(user.get("app"), bool) else None
         active = user.get("active") if self.verify_creator and isinstance(user.get("active"), bool) else None
         meta = self._meta(n)
+        if meta is None and (card := self._part_card(n)) is not None:
+            return self._remote_part(n, card)
         if meta is None:
             hold = None
             # An issue without our record: one a person created in Linear, or our own create whose record has not

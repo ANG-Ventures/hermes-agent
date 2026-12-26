@@ -3,19 +3,20 @@ from __future__ import annotations
 
 from typing import Callable
 
-from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo
+from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo, kanban_linear_parts as pt
 
 
 class AttributionUpgrade:
     def attribution_cards(self) -> list:
         """t_d94d416c: ``[(card, [comment keys])]``, every mapped comment of every included card, grouped so the
-        upgrade writes each card's record once (sorted; an excluded card's comments are neither read nor attributed)."""
+        upgrade writes each card's record once (sorted; an excluded card's comments are neither read nor attributed).
+        The comments of a card's further part (kanban_linear_parts) are a group of their own."""
         cards: dict = {}
         for (key,) in self.conn.execute("SELECT key FROM kanban_linear_out_sent WHERE kind='comment'"):
             local = cap._state(self.conn, "comment", key)
             if local is not None and lo.included(self.conn, local["task_id"]):
-                cards.setdefault(local["task_id"], []).append(key)
-        return sorted((card, sorted(keys, key=int)) for card, keys in cards.items())
+                cards.setdefault((local["task_id"], pt.part_of(self.conn, key)), []).append(key)
+        return [(card, sorted(keys, key=int)) for (card, _), keys in sorted(cards.items())]
 
     def _issue_comments(self, iid: str) -> dict:
         """Every comment of the issue ``iid``, paged (100 a request) through the scoped ``Comments`` read: id -> node."""
@@ -70,7 +71,7 @@ class AttributionUpgrade:
         card_rid = self._sent("card", key=card)
         if card_rid is None:
             raise lt.TransportRefused("card_unmapped")
-        iid = lt.linear_id(card_rid)
+        home, iid = self._comment_home(card, keys[0])
         done, refused, want = {}, {}, {}
         for key in keys:
             local = cap._state(self.conn, "comment", key)
@@ -92,12 +93,12 @@ class AttributionUpgrade:
         if issue is None:
             raise lt.TransportRefused("issue_unreadable")
         live = self._issue_comments(iid)
-        before = self._comment_record_metadata(issue, card)
-        meta = self._comment_meta(issue, card)
+        before = self._comment_record_metadata(issue, home)
+        meta = self._home_meta(issue, home)
         index = meta["comments"]
         if not isinstance(before, dict) or before.get("comments") != index:
             raise lt.TransportRefused("comment_attachment_unproven")
-        if meta != self._meta(issue):
+        if home == card and meta != self._meta(issue):
             raise lt.TransportRefused("comment_attachment_changed")   # a pending link repair is an ordinary sync's
         writes = {}
         for key, (cid, body, attr) in want.items():
@@ -119,13 +120,13 @@ class AttributionUpgrade:
         if writes:
             # Rewrite the record exactly as read (wire form, card body under src), changing only these entries.
             expected = {**before, "comments": {**index, **writes}}
-            self._put_meta(iid, card, expected, check_only=True)   # size refusal BEFORE any receipt is dropped
+            self._put_home(iid, home, expected, check_only=True)   # size refusal BEFORE any receipt is dropped
             before_write(sorted(writes, key=int))
-            self._put_meta(iid, card, expected)
+            self._put_home(iid, home, expected)
             fresh = self._read_retry(lambda: self._issue(iid))
-            after = self._comment_record_metadata(fresh, card) if fresh is not None else None
+            after = self._comment_record_metadata(fresh, home) if fresh is not None else None
             again = self._issue_comments(iid)
-            if (after != expected or not self._comment_attachment(fresh, card)
+            if (after != expected or not self._home_proven(fresh, home)
                     or any(not lt.entry_is(after["comments"].get(k), want[k][0], want[k][1], want[k][2])
                            for k in writes)
                     or any(again.get(want[k][0], {}).get("body") != want[k][1]

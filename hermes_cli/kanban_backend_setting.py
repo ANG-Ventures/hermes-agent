@@ -207,8 +207,21 @@ def checkpoint_as_of(entry: Any) -> bool:
     return _switch(entry, AS_OF_KEY)
 
 
+PARTS_KEY = "comment_parts"
+
+
+def comment_parts(entry: Any) -> bool:
+    """t_aa79af1e: a card with more comments than its Linear issue takes gets a sub-issue for the next ones, and so on
+    (kanban_linear_parts). Only the split index can say which. The switch is about new parts: those that exist are read
+    and written all the same. Turn it on only when every process that writes the board runs code that knows them."""
+    if _switch(entry, PARTS_KEY) and entry.get(ENROLLMENT_PROFILE_KEY) != SPLIT_ENROLLMENT:
+        raise ValueError(f"{PARTS_KEY} requires {ENROLLMENT_PROFILE_KEY}: {SPLIT_ENROLLMENT}")
+    return _switch(entry, PARTS_KEY)
+
+
 def large_enrollment(entry: Any) -> bool:
     """Validate the board owner's explicit opt-in; never fall back to stock on a malformed opt-in."""
+    comment_parts(entry)
     if not isinstance(entry, dict) or ENROLLMENT_PROFILE_KEY not in entry:
         return False
     profile = entry[ENROLLMENT_PROFILE_KEY]
@@ -320,6 +333,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({CHECKPOINT_KEY: True} if checkpoint else {})
             | ({WITHHELD_TEXTS_KEY: True} if texts else {})
             | ({AS_OF_KEY: True} if as_of else {})
+            | ({PARTS_KEY: True} if comment_parts(entry) else {})
             | ({ENROLLMENT_PROFILE_KEY: entry[ENROLLMENT_PROFILE_KEY]} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
             | ({MORATORIUM_INTAKE_KEY: pinned} if MORATORIUM_INTAKE_KEY in entry else {})

@@ -290,36 +290,48 @@ def linear_enrollment_size(conn: sqlite3.Connection) -> tuple[int, int]:
     return cards, most
 
 
-def linear_mapped_comments(conn: sqlite3.Connection, card: str) -> int:
-    """How many comments of ``card`` have a Linear id, in Linear already or not."""
+def linear_mapped_comments(conn: sqlite3.Connection, card: str, only: str = "") -> int:
+    """How many comments of ``card`` have a Linear id, in Linear already or not. ``only``: one more SQL condition."""
     return conn.execute(
         "SELECT COUNT(*) FROM kanban_linear_out_sent WHERE kind = 'comment' AND key IN ("
         "SELECT CAST(id AS TEXT) FROM task_comments WHERE task_id = ? UNION "
-        "SELECT CAST(comment_id AS TEXT) FROM kanban_capture_retained WHERE task_id = ?)", (card, card)).fetchone()[0]
+        f"SELECT CAST(comment_id AS TEXT) FROM kanban_capture_retained WHERE task_id = ?){only}", (card, card)).fetchone()[0]
 
 
-def linear_comments_past_cap(conn: sqlite3.Connection, most: int, card: Optional[str] = None) -> dict[str, set[str]]:
+def linear_cards_over(conn: sqlite3.Connection, most: int, card: Optional[str] = None) -> set[str]:
+    """The cards (or whether ``card`` is one) with more than ``most`` comments, pruned ones too."""
+    where, args = ("", ()) if card is None else (" WHERE task_id = ?", (card,))
+    return {r[0] for r in conn.execute(
+        f"SELECT task_id FROM (SELECT task_id FROM task_comments{where} UNION ALL SELECT task_id "
+        f"FROM kanban_capture_retained{where}) GROUP BY task_id HAVING COUNT(*) > ?", (*args, *args, most))}
+
+
+def linear_unmapped_comments(conn: sqlite3.Connection, card: str) -> tuple[int, set[str]]:
+    """``(how many comments of card have a Linear id, the ids of the others)``. A person's comment imported from Linear
+    is in neither."""
+    ids = dict(conn.execute(
+        "SELECT CAST(c.id AS TEXT), s.key IS NOT NULL FROM (SELECT id FROM task_comments WHERE task_id = ? UNION "
+        "SELECT comment_id FROM kanban_capture_retained WHERE task_id = ?) c LEFT JOIN kanban_linear_out_sent s "
+        "ON s.kind = 'comment' AND s.key = CAST(c.id AS TEXT)", (card, card)).fetchall())
+    imported = {str(r[0]) for r in conn.execute("SELECT local_id FROM linear_in_comments WHERE external = 1")} \
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'linear_in_comments'").fetchone() \
+        else set()
+    return sum(ids.values()), {key for key, mapped in ids.items() if not mapped} - imported
+
+
+def linear_comments_past_cap(conn: sqlite3.Connection, most: int, card: Optional[str] = None,
+                             ended: Iterable[str] = ()) -> dict[str, set[str]]:
     """t_e4777f23: ``{card: comment ids}`` a board keeps local (one ``card``, or every card): on a card with ``most`` comments
     that have a Linear id, every other one. Once there they stay: an id is only taken back from a comment that is not in
     Linear (refused for good, or one more than ``most``), which then is one of them. A person's comment imported from
-    Linear is none of them."""
+    Linear is none of them. ``ended``: cards that take no more whatever their count."""
     names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if not {"kanban_linear_out_sent", "kanban_capture_retained"} <= names:
         return {}
-    where, args = ("", ()) if card is None else (" WHERE task_id = ?", (card,))
     out: dict[str, set[str]] = {}
-    for tid, in conn.execute(f"SELECT task_id FROM (SELECT task_id FROM task_comments{where} UNION ALL SELECT task_id "
-                             f"FROM kanban_capture_retained{where}) GROUP BY task_id HAVING COUNT(*) > ?",
-                             (*args, *args, most)).fetchall():
-        ids = dict(conn.execute(
-            "SELECT CAST(c.id AS TEXT), s.key IS NOT NULL FROM (SELECT id FROM task_comments WHERE task_id = ? UNION "
-            "SELECT comment_id FROM kanban_capture_retained WHERE task_id = ?) c LEFT JOIN kanban_linear_out_sent s "
-            "ON s.kind = 'comment' AND s.key = CAST(c.id AS TEXT)", (tid, tid)).fetchall())
-        if sum(ids.values()) < most:
-            continue
-        imported = {str(r[0]) for r in conn.execute("SELECT local_id FROM linear_in_comments WHERE external = 1")} \
-            if "linear_in_comments" in names else set()
-        if past := {key for key, mapped in ids.items() if not mapped} - imported:
+    for tid in sorted(linear_cards_over(conn, most, card).union(ended)):
+        mapped, past = linear_unmapped_comments(conn, tid)
+        if past and (mapped >= most or tid in ended):
             out[tid] = past
     return out
 

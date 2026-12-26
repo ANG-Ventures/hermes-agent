@@ -5882,7 +5882,7 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
                               - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set())
-                              - {kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY})
+                              - {kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY, kbs.PARTS_KEY})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
                     or (intake_on and kbs.intake_creators(enr) is None)
@@ -6064,8 +6064,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         print(f"intake: held issue {iid}{f' (id {candidate})' if candidate else ''}: {reason}")
     if tr.native_skipped:  # issues without a kanban record that this board does not take in
         print(f"native: skipped {len(tr.native_skipped)} issue(s) without a kanban record")
-    with kb.write_txn(conn):   # P2: reopened or newly linked cards are in before the cards to send are listed
-        lo.refresh_excluded(conn)
+    lo.refresh_scope(conn, tr)   # P2: reopened or newly linked cards are in before the cards to send are listed
     print(lo.disposition_text(conn))
     cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
     cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
@@ -6083,6 +6082,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         if lo.sendable(conn, card):
             todo.append(card)
     outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
+    tr.send_pointers()
     lines, failed, unsent = say.flush_report(outs, todo)
     held += failed
     sys.stdout.write(lines + lo.past_cap_text(conn))
