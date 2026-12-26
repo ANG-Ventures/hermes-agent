@@ -52,8 +52,6 @@ def _sides(conn: sqlite3.Connection, card: str, remote: dict, theirs: dict, ours
     agent = {f for f in lo.GUARDED if ours[f] != base[f]}
     if remote.get("ack_issue"):   # a split receipt: what Linear answered to our write
         return set(remote["ack_changes"]) & set(lo.GUARDED), agent
-    if None in (conf[f] for f in lo.TEXT_FIELDS):
-        return set(), agent
     person = {f for f in lo.TEXT_FIELDS if theirs[f] != base[f]}
     if conf["priority"] is not None and theirs["priority"] not in (lo._priority_base(conf, remote), sent["priority"]):
         person.add("priority")
@@ -108,6 +106,8 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
             or lo._matches(remote, rev.payload):
         return same
     state = rev.payload["state"]
+    with lo._txn(conn):   # never confirmed, but the issue is there: our own create wrote what we last sent
+        conn.execute("UPDATE kanban_linear_out_text SET hash = sent_hash WHERE card = ? AND hash IS NULL", (rev.key,))
     edits = lo._person_edits(conn, rev, remote)
     if not set(edits) <= set(lo.GUARDED) or lo.origin_in_linear(found["body"], state["body"]):
         return same

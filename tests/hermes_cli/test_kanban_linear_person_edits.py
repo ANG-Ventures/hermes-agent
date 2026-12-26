@@ -258,6 +258,32 @@ def test_a_write_whose_reply_was_lost_is_still_our_own_text(b):
     assert b.local[:2] == b.issue[:2] == (HUMAN, "alpha step two") and b.state == lo.CONFIRMED
 
 
+@pytest.mark.parametrize("mine,held,local", [
+    (("--body", "alpha step"), [], (HUMAN, "alpha step")), (("--title", AGENT), ["person_edit title"], (AGENT, "alpha note"))])
+def test_a_person_who_edits_a_new_card_we_never_confirmed_is_not_overwritten(b, mine, held, local):
+    """The card's first send landed, its reply and its read-back did not."""
+    write, read = b.fake._write_batch, b.fake._ReadBatch
+
+    def lost(v):
+        raise OSError("synthetic outage")
+
+    def then_down(query, v):
+        write(query, v)
+        b.monkeypatch.setattr(b.fake, "_ReadBatch", lost)
+        raise TimeoutError("synthetic lost reply")
+    b.monkeypatch.setattr(b.fake, "_write_batch", then_down)
+    b.card = _id(b.run("create", OLD, "--body", "alpha note", "--assignee", "lane-a", "--priority", "75", "--json"))
+    assert b.sync()["exit"] == 3
+    b.monkeypatch.setattr(b.fake, "_write_batch", write)
+    b.monkeypatch.setattr(b.fake, "_ReadBatch", read)
+    with contextlib.closing(kb.connect()) as conn:
+        b.iid = _rid(conn, "card", b.card)
+    b.fake.person_edit(b.iid, title=HUMAN)
+    b.edit(*mine)
+    assert b.sync()["exit"] == (3 if held else 0) and b.held == held
+    assert b.local[:2] == local and b.issue[0] == HUMAN
+
+
 def test_an_inline_send_that_was_not_read_back_is_a_baseline_too(tmp_path, monkeypatch, all_assignees_spawnable):
     b = Board(tmp_path, monkeypatch, send="inline")
     update, read = b.fake._IssueUpdate, b.fake._Issue

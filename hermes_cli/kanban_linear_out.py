@@ -871,7 +871,6 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
     try:
         after = transport.read(rev.kind, rev.remote_id)
     except Exception:
-        _landed(conn, transport, rev, raised)
         return PENDING, "read_failed", 1
     if not raised:
         cp.put_back(conn, receipts, rev, after)
