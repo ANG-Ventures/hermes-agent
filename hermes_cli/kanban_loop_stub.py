@@ -262,6 +262,7 @@ class Stub:
                       if s.event == "pre_tool_call"]
         self.started = False
         self.code: Optional[int] = None
+        self.code_removed = False
 
     def _event(self, kind: str, **payload: Any) -> None:
         from hermes_cli.kanban_worker_route import _append_run_event
@@ -326,8 +327,10 @@ class Stub:
         return whole
 
     def on_exit(self, msg: dict) -> None:
+        from hermes_cli.kanban_loop_remote import CODE_REMOVED
         from hermes_cli.kanban_worker_exit import write_exit_status
         self.code = int(msg["code"])
+        self.code_removed = msg.get("failure_reason") == CODE_REMOVED
         write_exit_status(self.code, msg.get("failure_reason"), exit_class=msg.get("exit_class"),
                           model_turn_completed=bool(msg.get("model_turn_completed")))
 
@@ -376,6 +379,8 @@ def serve(proc: subprocess.Popen, start: dict, stub: Stub) -> int:
         proc.kill()
         proc.wait()
         rc = 255
+    if stub.code_removed:       # after the loop's own last words: the crash line quotes the end of this log
+        _log(f"code generation {stub.commit[:12]} was removed on {stub.host} under the loop, which then exited {stub.code}")
     return stub.ended(rc) if stub.code is None else stub.code
 
 

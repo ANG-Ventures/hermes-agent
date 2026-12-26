@@ -201,6 +201,31 @@ def test_an_exit_receipt_the_stub_did_not_answer_is_reported_again(card, tmp_pat
     assert json.loads(receipt.read_text(encoding="utf-8"))["exit_code"] == 5
 
 
+@pytest.mark.parametrize("gone, code", [(True, 1), (False, 1), (True, 0)])
+def test_a_failed_exit_of_a_loop_whose_code_was_removed_says_so_last(card, tmp_path, monkeypatch, capfd, gone, code):
+    """t_65898df2: the host pruned the loop's generation; the board said only that a worker exited 1. The dispatcher
+    quotes the end of the run log, so the line comes after everything the loop printed on its way out."""
+    receipt = tmp_path / "exit.json"
+    monkeypatch.setenv("HERMES_KANBAN_EXIT_FILE", str(receipt))
+    stderr = os.dup(2)
+    os.dup2(1, 2)       # one file for the stub and ssh, as the run log is
+    got, _ = _serve(tmp_path, f"""
+        import atexit
+        r.forward_board(link)
+        link.request("hello", home="/h", transcript="/h/state.db")
+        if {gone}:
+            r.__file__ = "/no/such/gen-aaaaaaaaaaaa/checkout/hermes_cli/kanban_loop_remote.py"
+        atexit.register(lambda: print("No module named 'hermes_cli.gateway_agent'", file=sys.stderr, flush=True))
+        from hermes_cli import kanban_worker_exit
+        kanban_worker_exit.report_exit(SystemExit({code}))
+    """)
+    os.dup2(stderr, 2)
+    os.close(stderr)
+    last = capfd.readouterr().out.strip().splitlines()[-1]
+    assert got == code == json.loads(receipt.read_text(encoding="utf-8"))["exit_code"]
+    assert (f"code generation {COMMIT[:12]} was removed on pool-1 under the loop" in last) == (gone and code == 1), last
+
+
 def test_end_of_file_is_an_infrastructure_exit_until_the_fourth_loss(card, tmp_path):
     script = """
         r.forward_board(link)

@@ -29,6 +29,7 @@ TICK_SECONDS = 20.0         # one request for the operator's new comments and th
 END_GRACE_SECONDS = 30.0    # after the input closes: SIGTERM, this long to finish, SIGKILL
 REGISTRY = "usage-registry.json"
 NO_BOARD = "/dev/null/no-board-on-a-pool-host"     # a board open fails here and creates nothing
+CODE_REMOVED = "code_generation_removed"     # failure reason of a failed exit whose own source tree is gone
 
 
 class LinkClosed(Exception):
@@ -185,6 +186,8 @@ def forward_board(link: Link) -> None:
             return link.request(op, wait=3, **fields)    # may run in a signal handler that interrupted a request
 
     def exit_status(code, failure_reason=None, exit_class=None, model_turn_completed=False) -> None:
+        if code and not os.path.exists(__file__):        # every import from here on failed (t_65898df2)
+            failure_reason = CODE_REMOVED
         with contextlib.suppress(LinkClosed):            # not answered: main() reports again on its way out
             link.request("exit", wait=3, code=code, failure_reason=failure_reason, exit_class=exit_class,
                          model_turn_completed=model_turn_completed)
