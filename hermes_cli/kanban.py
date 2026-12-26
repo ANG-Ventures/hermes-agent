@@ -5928,7 +5928,7 @@ def _linear_attribution_upgrade(conn, board: str, enr: dict, capture, tr, checkp
         confirmed.update(conn.execute("SELECT key, generation FROM kanban_linear_out_confirmed WHERE kind='comment'"))
         if checkpoint_on:
             try:
-                checkpoint.invalidate(conn)
+                polled = checkpoint.invalidate(conn)
             except (checkpoint.CheckpointError, OSError) as exc:
                 print(f"attribution: refused: checkpoint: {exc}")
                 return 3
@@ -5957,7 +5957,7 @@ def _linear_attribution_upgrade(conn, board: str, enr: dict, capture, tr, checkp
         print("checkpoint: pending: an attribution write is uncertain; re-run --attribution-upgrade")
     elif checkpoint_on:
         try:
-            checkpoint.publish(conn, board, enr, capture, tr)
+            checkpoint.publish(conn, board, enr, capture, tr, polled)
             print("checkpoint: confirmed")
         except (checkpoint.CheckpointError, OSError, sqlite3.Error) as exc:
             counts["refused"] += 1
@@ -6038,14 +6038,14 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                               intake_scope_hold=kbs.intake_scope_hold(board, enr) if creators is not None else None,
                               moratorium_creator=((enr[kbs.MORATORIUM_INTAKE_KEY] or "")
                                                   if kbs.MORATORIUM_INTAKE_KEY in enr else None))
-    held, polled = 0, True
+    held, polled = 0, int(time.time())   # before the first read: a later change in Linear may be missed by this poll
     try:
         rep = li.poll(conn, inbound, tr)
         lo.reconcile_status_requests(conn, tr)
         print(f"poll: pages={rep.pages} applied={len(rep.applied)} intake={len(rep.intake)} "
               f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
     except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
-        held, polled = held + 1, False
+        held, polled = held + 1, None
         print(f"poll: failed: {type(exc).__name__}: {exc}")
         rep = li.PollReport()
     for iid, outcome, task_id, _reason in rep.intake:   # t_4cc00b6b: native intake, one line per new card
@@ -6088,12 +6088,12 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         states = list(tr.secret_texts.values())
         print(f"secret texts: released={states.count('released')} refused={states.count('refused')}")
     # publish refuses for ``refused`` and drops an older clean witness. With withheld_texts on it also decides whether
-    # what is unsent is only refused texts, and with checkpoint_as_of on it names whatever is, but only after a poll: a
-    # person's change nobody has read makes the receipts too old for a new time.
-    if checkpoint_on and (refused or (polled and enr.get(checkpoint.AS_OF))
-                          or held == (unsent if enr.get(checkpoint.TEXTS) else 0)):
+    # what is unsent is only refused texts, and with checkpoint_as_of on it names whatever is, at the time of the poll:
+    # without one it can only end the older witness.
+    if checkpoint_on and (refused or (polled is not None if enr.get(checkpoint.AS_OF)
+                                      else held == (unsent if enr.get(checkpoint.TEXTS) else 0))):
         try:
-            witness = checkpoint.publish(conn, board, enr, capture, tr)
+            witness = checkpoint.publish(conn, board, enr, capture, tr, polled)
             print(f"checkpoint: confirmed generation={witness['generation']}{say.as_of_note(witness.get(checkpoint.AS_OF))}"
                   f"{say.withheld_texts_note(witness.get(checkpoint.TEXTS))}; projected records only")
         except (checkpoint.CheckpointError, OSError) as exc:

@@ -53,7 +53,7 @@ is one of them the card is a stub: ``recovery.stub`` true, a fixed title, ``body
 and ``recovery.waiting_parents`` for what waits behind it, and ``stage.issue_id`` None when Linear has no issue for it.
 
 A card rebuilt from a ``checkpoint_as_of`` checkpoint (t_721ce4c3) also carries ``recovery.checkpoint_as_of``: ``{"at",
-"note", "missing": {"card": bool, "comments": int, "links": int}}``, its changes that were not in Linear at that time.
+"note", "missing": {"card": bool, "comments": int, "links": int}}``, its changes that were not in Linear when the checkpoint was written.
 
 Fields in ``unavailable`` are absent from the result, never defaulted or inferred (no history, placement,
 diagnostics, worker context, notifications, approval, home or boomerang state).
@@ -100,8 +100,8 @@ ATTRIBUTION_NOTE = ("informational: the comment's stored author label and create
 RECORD_NOTE = ("informational: provider record metadata captured at recovery; not current, not operational, "
                "not used for execution, scheduling or authorization")
 
-# t_721ce4c3: from a ``checkpoint_as_of`` checkpoint; ``missing``: this card's changes Linear did not have at that time.
-AS_OF_NOTE = "what Linear held at this time; anything written on the board later is not here"
+# t_721ce4c3: from a ``checkpoint_as_of`` checkpoint; ``missing``: this card's changes Linear did not have.
+AS_OF_NOTE = "what Linear held at this time and what was sent to it since; anything else written on the board later is not here"
 
 _EXPECTED_MASTER = frozenset(
     [("table", ddl.split()[2][len("main."):], ddl.split()[2][len("main."):], ddl.replace("main.", "", 1))

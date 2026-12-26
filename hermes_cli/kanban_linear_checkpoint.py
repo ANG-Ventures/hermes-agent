@@ -102,10 +102,11 @@ TEXTS = "withheld_texts"
 # t_e4777f23: the comments a split board keeps local (``kanban_linear_out.comments_past_cap``): how many per card and one
 # digest over their ids. Absent: none. Only a clean witness carries it.
 PAST_CAP = "comments_past_cap"
-# t_721ce4c3: a board that is written all the time. Such a witness says what Linear holds ``at`` one time, the end of a
-# sync, and names what the board had changed by then that is not in Linear: ``cards``, per card whether the card itself,
-# how many comments and how many links; ``unread``, the names whose content in Linear is not known, which a rebuild
-# ignores. A write on the board does not change what Linear holds, so it leaves the witness clean; before a flush sends,
+# t_721ce4c3: a board that is written all the time. Such a witness says what Linear held ``at`` one time, and what was
+# sent to it since. ``at`` is never later than the last successful poll: what a person changed in Linear after it is
+# unread. It names what the board had changed when it was written that is not in Linear: ``cards``, per card whether the
+# card itself, how many comments and how many links; ``unread``, the names whose content in Linear is not known, which a
+# rebuild ignores. A write on the board does not change what Linear holds, so it leaves the witness clean; before a flush sends,
 # it is marked pending, until the end of that flush. Its digest is over the receipts of the read-backs, not over the
 # rows: of a card that has changed since, the board has no copy of what Linear holds. Only a clean witness carries it.
 # Code from before the field refuses the witness and every write to its board, so as with :data:`TEXTS` it is written
@@ -611,7 +612,8 @@ def retire(conn, enrollment):
 
 def invalidate(conn):
     """Mark an active witness pending before a provider write that no local SQL statement covers (t_d94d416c:
-    the attribution upgrade). Caller holds the board sync lock; same lock order as every writer."""
+    the attribution upgrade). Caller holds the board sync lock; same lock order as every writer. Returns the time of
+    the :data:`AS_OF` witness it ended, for :func:`publish`."""
     from hermes_cli import kanban_db as kb
 
     if not _present(conn):
@@ -621,6 +623,7 @@ def invalidate(conn):
         obj = read(_path(db))
         _require(obj is not None and obj["state"] != "retired", "checkpoint enrollment is retired")
         _mark_pending(_path(db), obj)
+        return obj[AS_OF]["at"] if AS_OF in obj else None
 
 
 def before_send(conn, tr):
@@ -636,7 +639,7 @@ def before_send(conn, tr):
     with kb.write_txn(conn), _lock(_path(db)):
         obj = read(_path(db))
         if obj is not None and AS_OF in obj:
-            tr.ended_checkpoint = True
+            tr.ended_checkpoint = obj[AS_OF]["at"]
             return _mark_pending(_path(db), obj)
         if obj is None or TEXTS not in obj:
             return
@@ -994,6 +997,7 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
 
 
 UNSETTLED = "local changes, pause or conflicts remain"
+UNPOLLED = "no successful poll says when Linear was last read; run an ordinary linear-sync"
 
 
 def _owned(conn, board, settings, enrollment):
@@ -1115,9 +1119,10 @@ def _certify_as_of(conn, obj, refused, unsent, at):
     return {**new, "digest": digest(new, receipts=receipts)}
 
 
-def _publish_as_of(conn, board, settings, enrollment, tr):
+def _publish_as_of(conn, board, settings, enrollment, tr, at):
     """:func:`publish` for a board with :data:`AS_OF`. It reads one snapshot and holds neither the write lock nor, while
-    it reads, the witness lock that every local write takes; the board sync lock keeps every send out."""
+    it reads, the witness lock that every local write takes; the board sync lock keeps every send out. With no ``at``
+    (no poll dates what Linear holds) nothing is certified and a clean witness stands."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_linear_rebuild import unconfirmed
 
@@ -1125,12 +1130,12 @@ def _publish_as_of(conn, board, settings, enrollment, tr):
     kb._assert_not_delegated_child_mutation(str(db))
     conn.execute("BEGIN")
     try:
-        at = int(time.time())
         with _lock(_path(db)):
             now, path, obj = _owned(conn, board, settings, enrollment)
             if obj["version"] != FORMAT:
                 _mark_pending(path, obj)
                 raise CheckpointError(LEGACY_FORMAT)
+        _require(at is not None, UNPOLLED)
         unsent = {} if settings.get(TEXTS) else unconfirmed(conn, draining=True)
         refused = _refused_texts(conn, tr, unsent) if settings.get(TEXTS) else None
         try:
@@ -1146,17 +1151,18 @@ def _publish_as_of(conn, board, settings, enrollment, tr):
 
 
 def recertify(conn, tr):
-    """:data:`AS_OF`: after a flush outside linear-sync (the claim door) ended the witness by sending, the witness of now.
-    Refused, it stays pending until the next sync; so does one that was pending before, which that flush cannot settle
+    """:data:`AS_OF`: after a flush outside linear-sync (the claim door) ended the witness by sending, the witness of now,
+    still at the time of the ended one: the flush polled nothing. Refused, it stays pending until the next sync; so does one that was pending before, which that flush cannot settle
     (a sync whose poll failed, or that is still running)."""
     from hermes_cli import kanban_linear_out as lo
 
-    if not getattr(tr, "ended_checkpoint", False):
+    at, tr.ended_checkpoint = getattr(tr, "ended_checkpoint", None), None
+    if at is None:
         return
     try:
         bound = lo.linear_settings(conn)
         if bound and read(_path(_bound(conn)[0]))["state"] == "pending":
-            publish(conn, *bound, tr)
+            publish(conn, *bound, tr, at)
     except (CheckpointError, lo.LinearOutRefused, OSError, sqlite3.Error):
         pass   # no part of what was sent
 
@@ -1169,13 +1175,14 @@ def _certify(path, conn, tr, obj, excluded, refused):
     return _changed(path, obj, "clean", digest=digest(obj, rows))
 
 
-def publish(conn, board, settings, enrollment, tr):
-    """The clean witness, now or already published for this generation."""
+def publish(conn, board, settings, enrollment, tr, at=None):
+    """The clean witness, now or already published for this generation. ``at``: for :data:`AS_OF`, when the last
+    successful poll began, or a time before it."""
     from hermes_cli import kanban_db as kb, kanban_linear_out as lo
 
     if settings.get(AS_OF):
         with lo.board_sync_lock(conn), lo.sr.one_store_reading():
-            return _publish_as_of(conn, board, settings, enrollment, tr)
+            return _publish_as_of(conn, board, settings, enrollment, tr, at)
     with lo.board_sync_lock(conn), lo.sr.one_store_reading(), kb.write_txn(conn):
         db, _ = _bound(conn)
         with _lock(_path(db)):
@@ -1232,6 +1239,7 @@ def bootstrap(conn, board, settings, enrollment, tr):
                      f"{len(pairs)} mapped excluded cards exceed the bound of {EXCLUDED_MAX}; operator decision needed")
             base, revision = obj, now.revision
         # The provider read holds the board sync lock (no sync of ours can write) but not the SQLite write lock.
+        at = int(time.time())
         inventory = intake.Enrollment(settings["namespace"], settings["workspace_id"], settings["team_id"])
         try:
             _, bindings, relations, texts, details, unscoped = recovery._inventory(
@@ -1268,7 +1276,7 @@ def bootstrap(conn, board, settings, enrollment, tr):
                 next_obj["excluded"] = pairs
             # The ordinary strict projection now holds on its own receipts.
             if settings.get(AS_OF):
-                next_obj = _changed(path, _certify_as_of(conn, next_obj, refused, {}, int(time.time())), "clean")
+                next_obj = _changed(path, _certify_as_of(conn, next_obj, refused, {}, at), "clean")
             else:
                 next_obj = _certify(path, conn, tr, next_obj, {tuple(p) for p in pairs}, refused)
             kinds = Counter(json.loads(r)[0] for r in local.elements())

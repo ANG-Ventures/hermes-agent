@@ -13,10 +13,10 @@ def utc(at: int) -> str:
 def as_of_lines(as_of: dict) -> list:
     """t_721ce4c3: what a rebuild from a ``checkpoint_as_of`` checkpoint does not hold, in plain words."""
     at, cards, absent = utc(as_of["at"]), as_of["cards"], as_of["absent"]
-    lines = [f"NOT the complete board. This is what Linear held at {at}. Everything written on the board after {at} is not "
-             "in Linear and not in this rebuild.",
-             f"At {at} " + (f"{len(cards)} card(s) had changes that Linear had not confirmed yet; they are missing here:" if cards
-                            else "no card had a change that Linear had not confirmed, besides what is listed below.")]
+    lines = [f"NOT the complete board. This is what Linear held at {at}, when it was last read, and what was sent to it since. "
+             f"Everything else written on the board after {at} is not in Linear and not in this rebuild.",
+             f"{len(cards)} card(s) had changes that Linear had not confirmed yet; they are missing here:" if cards
+             else "No card had a change that Linear had not confirmed, besides what is listed below."]
     for card, (own, comments, links) in sorted(cards.items()):
         what = ["its title, text, status or priority"] * bool(own) + [f"{comments} comment(s)"] * bool(comments) \
             + [f"{links} link(s)"] * bool(links)
@@ -32,7 +32,7 @@ def as_of_note(as_of) -> str:
     if not as_of:
         return ""
     names = sorted(as_of["cards"])
-    return (f" as of {utc(as_of['at'])}, later board writes are not in Linear; not confirmed in Linear yet: {len(names)} card(s)"
+    return (f" as of {utc(as_of['at'])}, later board writes not sent yet are not in Linear; not confirmed in Linear yet: {len(names)} card(s)"
             + (f" ({', '.join(names[:20])}{', ...' if len(names) > 20 else ''})" if names else ""))
 
 

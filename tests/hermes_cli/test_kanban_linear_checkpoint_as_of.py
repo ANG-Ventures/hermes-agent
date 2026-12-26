@@ -13,7 +13,7 @@ import time
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp
+from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_linear_out as lo
 from tests.hermes_cli.test_kanban_linear_comment_index import _seed
 from tests.hermes_cli.test_kanban_linear_large_enrollment import DEFERRED, _configured
 from tests.hermes_cli.test_kanban_linear_split_index import CHECKPOINT, SPLIT, _cold
@@ -61,6 +61,18 @@ def _during_send(fake, monkeypatch, act):
     monkeypatch.setattr(fake, "_write_batch", once)
 
 
+def _down(patch, fake):
+    """Every poll fails from here on; sends and read-backs work."""
+    def down(v):
+        raise OSError("synthetic poll outage")
+    patch.setattr(fake, "_Issues", down)
+
+
+def _later(monkeypatch, seconds=3600):
+    real = time.time
+    monkeypatch.setattr(time, "time", lambda: real() + seconds)
+
+
 def _receipts():
     return set(_do(lambda conn: [tuple(r) for r in conn.execute(f"SELECT kind, key FROM {cp.PROOF}")]))
 
@@ -91,9 +103,9 @@ def test_a_sync_under_writers_certifies_what_linear_holds_and_names_the_rest(fak
     assert rebuilt["exit"] == 0 and "staged=3 comments=3" in out and "matched-to-checkpoint" not in out, rebuilt
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(witness[cp.AS_OF]["at"]))
     assert out.splitlines()[1:] == [
-        f"NOT the complete board. This is what Linear held at {at}. Everything written on the board after {at} is not in "
-        "Linear and not in this rebuild.",
-        f"At {at} 3 card(s) had changes that Linear had not confirmed yet; they are missing here:",
+        f"NOT the complete board. This is what Linear held at {at}, when it was last read, and what was sent to it since. "
+        f"Everything else written on the board after {at} is not in Linear and not in this rebuild.",
+        "3 card(s) had changes that Linear had not confirmed yet; they are missing here:",
         f"  {A}: its title, text, status or priority",
         f"  {B}: 1 comment(s), 1 link(s)",
         f"  {new[0]}: the whole card (Linear does not have it)"]
@@ -108,7 +120,7 @@ def test_a_sync_under_writers_certifies_what_linear_holds_and_names_the_rest(fak
     assert done["exit"] == 0 and "; not confirmed in Linear yet: 0 card(s); projected" in done["stdout"], done
     shutil.rmtree(tmp_path / "blank")
     rebuilt, (a, b, _), _ = _cold(tmp_path, monkeypatch, A, B, new[0])
-    assert "staged=4 comments=4" in rebuilt["stdout"] and "no card had a change" in rebuilt["stdout"], rebuilt
+    assert "staged=4 comments=4" in rebuilt["stdout"] and "No card had a change" in rebuilt["stdout"], rebuilt
     assert "NOT the complete board" in rebuilt["stdout"]
     assert a["task"]["title"] == "alpha card, second edit" and b["parents"] == [C] and len(b["comments"]) == 3
 
@@ -210,9 +222,7 @@ def test_a_failed_poll_moves_no_checkpoint(fake, monkeypatch):
     not from a claim after it."""
     clean = _witness()
     with monkeypatch.context() as m:
-        def down(v):
-            raise OSError("synthetic poll outage")
-        m.setattr(fake, "_Issues", down)
+        _down(m, fake)
         step = cli("linear-sync")
         assert step["exit"] == 3 and "poll: failed" in step["stdout"] and "checkpoint:" not in step["stdout"], step
         assert _witness() == clean                                            # nothing was sent: the last one stands
@@ -222,6 +232,67 @@ def test_a_failed_poll_moves_no_checkpoint(fake, monkeypatch):
     _do(kb.edit_task, B, title="alpha card, edited")
     assert cli("claim", B)["exit"] == 0 and _witness()["state"] == "pending"
     assert cli("linear-sync")["exit"] == 0 and _witness()["state"] == "clean"
+
+
+def test_a_claim_after_a_failed_poll_keeps_the_time_of_the_last_good_one(fake, monkeypatch):
+    """Prism 571d91620e69: nobody read what the person changed, so B's receipts are new and the time is not."""
+    clean = _witness()
+    _later(monkeypatch)
+    fake.person_edit(next(i for i in fake.issues if fake.issues[i]["description"] == "alpha"), title="a person's")
+    with monkeypatch.context() as m:
+        _down(m, fake)
+        assert "poll: failed" in cli("linear-sync")["stdout"] and _witness() == clean
+    _do(kb.edit_task, B, title="alpha card, edited")
+    assert cli("claim", B)["exit"] == 0
+    after = _witness()
+    assert after["state"] == "clean" and after["generation"] > clean["generation"]
+    assert after[cp.AS_OF]["at"] == clean[cp.AS_OF]["at"]
+    began = int(time.time())
+    assert cli("linear-sync")["exit"] == 0                                    # this one reads it
+    assert _witness()["state"] == "clean" and _witness()[cp.AS_OF]["at"] >= began
+
+
+@pytest.mark.parametrize("sends", [False, True])
+def test_a_refusal_after_a_failed_poll_ends_the_checkpoint_and_dates_none(fake, monkeypatch, sends):
+    """Prism 4d635badcf56: a refused text and a card a rebuild would refuse both reach the publication of a sync that read
+    nothing. The second is gone again by then, so nothing but the missing poll stops a new time."""
+    clean = _witness()
+    _later(monkeypatch)
+    _do(kb.add_comment, A, "lane-a", "c" * 20_001)
+    if sends:
+        _do(kb.edit_task, C, title="alpha card, edited")
+    real, seen = lo.unrecoverable_cards, []
+    monkeypatch.setattr(lo, "unrecoverable_cards", lambda conn: real(conn) if seen else seen.append(1) or ["t_x"])
+    with monkeypatch.context() as m:
+        _down(m, fake)
+        step = cli("linear-sync")
+    assert step["exit"] == 3 and seen and "checkpoint: unavailable: no successful poll" in step["stdout"], step
+    assert _witness()["state"] == "pending" if sends else _witness() == clean
+    began = int(time.time())
+    step = cli("linear-sync")
+    assert "checkpoint: confirmed" in step["stdout"] and "withheld_texts=1" in step["stdout"], step
+    assert _witness()[cp.AS_OF]["at"] >= began
+
+
+def test_the_time_is_that_of_the_poll_not_of_the_end_of_the_sync(fake, monkeypatch):
+    """A person may write in Linear while the sync sends: after its poll, so unread."""
+    _do(kb.edit_task, A, title="alpha card, edited")
+    _during_send(fake, monkeypatch, lambda: _later(monkeypatch))
+    before = int(time.time())
+    assert "checkpoint: confirmed" in cli("linear-sync")["stdout"]
+    assert before <= _witness()[cp.AS_OF]["at"] < before + 1800
+
+
+def test_an_attribution_upgrade_keeps_the_time_and_a_bootstrap_takes_that_of_its_read(fake, monkeypatch):
+    clean = _witness()
+    _later(monkeypatch)
+    step = cli("linear-sync", "--attribution-upgrade")
+    assert step["exit"] == 0 and _witness()[cp.AS_OF]["at"] == clean[cp.AS_OF]["at"], step
+    _do(cp.invalidate)
+    step = cli("linear-sync", "--attribution-upgrade")                        # no witness left to take a time from
+    assert step["exit"] == 3 and "checkpoint: pending: no successful poll" in step["stdout"] and _witness()["state"] == "pending", step
+    began = int(time.time())
+    assert cli("linear-sync", "--checkpoint-bootstrap")["exit"] == 0 and _witness()[cp.AS_OF]["at"] >= began
 
 
 def test_an_unreadable_task_id_in_a_record_is_refused_by_name(tmp_path, monkeypatch, all_assignees_spawnable):

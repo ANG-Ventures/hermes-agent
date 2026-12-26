@@ -201,7 +201,7 @@ def withheld_texts(entry: Any) -> bool:
 
 
 def checkpoint_as_of(entry: Any) -> bool:
-    """t_721ce4c3: the recovery checkpoint says what Linear held at the end of a sync and names the cards with newer
+    """t_721ce4c3: the recovery checkpoint says what Linear held at the last poll and names the cards with newer
     changes, so a board that is written all the time has one. Turn it on as :func:`withheld_texts`: older code refuses
     every write to the board."""
     return _switch(entry, AS_OF_KEY)
