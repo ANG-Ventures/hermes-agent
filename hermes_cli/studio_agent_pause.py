@@ -23,7 +23,7 @@ a pool host is no way around it, because the agent loop runs here wherever its c
 ``mode: "recording"`` (t_f906ef9e, hermes-home ``scripts/recording-mode.py``) is the pause for the hours the owner films on
 this host. Three things differ. A pool host is no way around it, for kanban runs and for delegated children alike, because
 their agent loop runs here (a card whose loop runs on its pool host still starts). And the recurring cron jobs named in the
-file's ``cron_hold`` list (job ids, script jobs too) skip their slots: :func:`held_cron_jobs`.
+file's ``cron_hold`` list (ids of script jobs) skip their slots: :func:`held_cron_jobs`.
 """
 
 from __future__ import annotations
@@ -136,7 +136,8 @@ def recording() -> Optional[dict]:
 
 
 def held_cron_jobs() -> frozenset:
-    """Ids of the recurring cron jobs that skip their slots while the owner records. Never raises."""
+    """Ids of the recurring cron jobs that skip their slots while the owner records. Never raises.
+    The list is script jobs only: recurring agent jobs are held by the pause itself and fire once when it ends."""
     ids = (recording() or {}).get("cron_hold")
     return frozenset(i for i in ids if isinstance(i, str)) if isinstance(ids, list) else frozenset()
 
