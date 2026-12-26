@@ -16,6 +16,7 @@ from agent.session_activity import format_iteration_progress
 from agent.stream_diag import turn_trace_await
 from contextlib import nullcontext, suppress
 from contextvars import copy_context
+from gateway import owner_inbox_note
 from gateway.config import Platform
 from gateway.run_topics import telegram_dm_io
 from gateway.turn_setup_io import run_store_setup
@@ -1208,6 +1209,9 @@ class GatewayTurnPrepareMixin:
             turn_sidecar_notes.insert(0, _branch_context_note)
             if not event.internal:
                 _branch_pin_commit = (context, _redact_pii, _branch_context_note)
+
+        if inbox_note := await owner_inbox_note.lookup(self, event):
+            turn_sidecar_notes.append(inbox_note)
 
         # Stage the notes (one-shot; consumed in run_sync) AFTER the early-out so an aborted turn
         # cannot leak them into the next turn.

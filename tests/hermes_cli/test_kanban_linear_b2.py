@@ -276,9 +276,10 @@ def test_p3_a_synthetic_board_keeps_its_caps(board):
     assert [c["body"] for c in fake.comments.values()] == [short]
 
 
-@pytest.mark.parametrize("field,cap", [("comment", lt.REAL_TEXT_MAX_COMMENT), ("body", lt.REAL_TEXT_MAX_BODY)])
-def test_p3_the_real_text_caps_are_20000_and_50000(field, cap):
-    assert (lt.REAL_TEXT_MAX_COMMENT, lt.REAL_TEXT_MAX_BODY) == (20_000, 50_000)
+@pytest.mark.parametrize("field,cap", [("comment", lt.REAL_TEXT_MAX_COMMENT), ("body", lt.REAL_TEXT_MAX_BODY),
+                                       ("title", lt.REAL_TEXT_MAX_TITLE)])
+def test_p3_the_real_text_caps_are_20000_50000_and_512(field, cap):
+    assert (lt.REAL_TEXT_MAX_COMMENT, lt.REAL_TEXT_MAX_BODY, lt.REAL_TEXT_MAX_TITLE) == (20_000, 50_000, 512)
     assert lt._project(field, _prose(cap), real_text=True) == _prose(cap)
     with pytest.raises(lt.TransportRefused, match=f"field_unapproved:{field}"):
         lt._project(field, _prose(cap + 1), real_text=True)

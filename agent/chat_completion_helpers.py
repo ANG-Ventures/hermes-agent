@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, Optional
 
 from hermes_cli.timeouts import get_provider_request_timeout, get_provider_stale_timeout
 from hermes_constants import PARTIAL_STREAM_STUB_ID, FINISH_REASON_LENGTH
-from agent import duet_receipt
+from agent import duet_receipt, early_tool_start
 from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
     _extract_status_code, is_read_phase_stall)
@@ -5258,8 +5258,8 @@ class _StreamingCall(StreamingWaitMonitor):
             attempt_id = int(self.stream_attempt_state["current"])
         # Attempt-local: a dead attempt's prompt progress must not mask the next load notice, and
         # its tool name (died before any text) must not label a later partial stub or retry.
-        self.provider_tool_in_flight["yes"], self.prompt_progress["progress"] = False, None
-        self.result["partial_tool_names"] = []
+        self.provider_tool_in_flight["yes"], self.prompt_progress["progress"], self.result["partial_tool_names"] = False, None, []
+        early_tool_start.withdraw(self.agent)
         return attempt_id
 
     def _stream_attempt_is_active(self, stream_attempt_id: int) -> bool:
@@ -5966,10 +5966,10 @@ class _StreamingCall(StreamingWaitMonitor):
         accumulator = relay_llm.AnthropicStreamAccumulator()
 
         def _open_anthropic_stream(next_api_kwargs: dict[str, Any]):
-            final_kwargs = dict(next_api_kwargs)
+            final_kwargs = early_tool_start.ask(self.agent, next_api_kwargs)
             sanitize_anthropic_kwargs(final_kwargs, log_prefix=getattr(self.agent, "log_prefix", ""))
             manager = _stream_context["manager"] = request_client.messages.stream(**final_kwargs)
-            opened = normalize_stream_usage(api_timed_open(self.agent, manager.__enter__))  # sends on __enter__
+            opened = normalize_stream_usage(early_tool_start.timed_open(self.agent, request_client, manager))  # sends on __enter__
             # Repair split UTF-16 surrogates in tool-input JSON fragments BENEATH the SDK
             # accumulator: accumulate_event() does ``bytes(partial_json, "utf-8")`` on every
             # input_json_delta before our loop sees it, so a relay-split emoji in tool

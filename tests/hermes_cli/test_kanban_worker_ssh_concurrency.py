@@ -86,6 +86,8 @@ WORKER = textwrap.dedent(r'''
     control_dir = Path(os.environ["TMPDIR"]) / "hermes-ssh"
     control_dir.mkdir(mode=0o700, exist_ok=True)
     ssh_backend._open_control_dir = lambda: (control_dir, False)
+    # The stand-in runs commands on this machine: no memory sampler in the login session the tests run in (t_5de799a4).
+    ssh_backend._register_scope = lambda control_scope: ""
 
     host = kwp.PoolHost(name="ci-box", ssh_host="ci-box", ssh_user="kanbanw", slots=6,
                         capacity_pct=0.8, absence="required", profiles=("daedalus",),

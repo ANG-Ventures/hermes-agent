@@ -9383,5 +9383,29 @@
     "native_tests": [
       "apps/desktop/src/app/settings/web-access-restart-label.test.tsx"
     ]
+  },
+  {
+    "feature": "A message from an owner id carries a note naming the chat's open inbox asks (gateway.owner_inbox.note), whether it opens a turn, runs as a queued follow-up, or is steered or redirected into the running turn",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_owner_inbox_note.py",
+      "tests/gateway/test_owner_inbox_note.py"
+    ],
+    "paths": [
+      "gateway/owner_inbox_note.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_*.py",
+      "gateway/run_busy.py",
+      "gateway/run_inbound.py",
+      "gateway/run_inbound_*.py",
+      "hermes_cli/config_defaults_operator.py"
+    ],
+    "why": "Ace 2026-12-25 (Discord 1586287686279503964): an ask is closed whichever way he answers it, and the session can only close an ask it knows his message may answer. Four upstream-owned files each hold one call, so a merge can drop one way in with the others green; the fleet steers, so the run_busy calls matter most. On a parity merge keep owner_inbox_note.lookup in _hmwa_prepare_turn and _run_agent_queued_followup, stage before every steer and redirect, and with_staged_note in steer_with_provenance (never in the text that fans out to subagents). Card t_ba3a77a3.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ],
+    "proposed_canary": "tests/fork_canaries/test_fork_canary_owner_inbox_note.py (RED-proven t_ba3a77a3: each of the 8 calls removed alone fails at least one case)"
   }
 ]
