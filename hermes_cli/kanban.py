@@ -1694,7 +1694,8 @@ def _show_recovered(args: argparse.Namespace, board: Optional[str]) -> Optional[
 def _cmd_records(args: argparse.Namespace) -> int:
     from hermes_cli.kanban_records import cmd_records
 
-    return cmd_records(args)
+    refusal = _web_chat_child_refusal("records")   # a browser cli.exec child, as dispatch-pause
+    return _err(refusal) if refusal else cmd_records(args)
 
 
 def _cmd_cost(args: argparse.Namespace) -> int:
@@ -6338,7 +6339,7 @@ Read-only commands are safe while an agent is running.\
 # Linear operator verbs (t_87c7b92b) run from a shell, or from chat only by a sender on the gateway's admin list.
 _CHAT_ADMIN_ONLY_ACTIONS = frozenset({"dispatch-pause", "dispatch-resume",
                                       "linear-sync", "linear-unenrol", "linear-release",
-                                      "linear-secrets", "linear-release-secret"})
+                                      "linear-secrets", "linear-release-secret", "records"})
 
 
 def chat_admin_refusal(action: str, admin_key: Optional[str] = "allow_admin_from") -> str:

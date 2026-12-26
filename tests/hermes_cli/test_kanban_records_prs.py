@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 
 import pytest
@@ -12,7 +13,9 @@ from tests.hermes_cli import test_kanban_linear_transport as wire
 from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_capture as cap
+from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_identity as ident
+from hermes_cli import kanban_journal as journal
 from hermes_cli import kanban_linear_in as lin
 from hermes_cli import kanban_linear_intake as intake
 from hermes_cli import kanban_linear_out as lo
@@ -125,6 +128,31 @@ def test_a_failing_writer_keeps_the_board_write_in_shadow_and_fails_it_in_on(hom
     assert kb.get_task(conn, b).status == "running" and _rows(conn) == []
 
 
+@pytest.mark.parametrize("door", ["comment", "approve", "triage"])
+def test_a_refused_record_leaves_no_comment_in_the_recovery_journal(home, conn, monkeypatch, door):
+    """The journal is not rolled back, and replay restores its lines: a refused write must not have reached it."""
+    def boom(*a, **kw):
+        raise sqlite3.OperationalError("boom")
+    tid = kb.create_task(conn, title="b", triage=True) if door == "triage" else _card(conn)
+    if door == "approve":   # a reviewer's approval of a named head posts its own comment
+        assert kb.request_review(conn, tid, summary="ready", reviewer="human", force=True)
+        assert kb.claim_review_task(conn, tid)
+    said = kb.list_comments(conn, tid)
+    monkeypatch.setattr(krp, "_link", boom)
+    rec.switch(home, prs="on")
+    before = list(journal.read_entries(None))
+    assert before
+    with pytest.raises(sqlite3.OperationalError):
+        if door == "comment":
+            kb.add_comment(conn, tid, "worker", _approve(OWN))
+        elif door == "triage":
+            kb.triage_resolve_task(conn, tid, to="todo", reason="ok\n" + _approve(OWN), actor="worker")
+        else:
+            kb.complete_task(conn, tid, summary="ok", metadata={"pr_url": OWN, "head_sha": "a" * 40}, force=True)
+    assert kb.list_comments(conn, tid) == said and _rows(conn) == []
+    assert [e["kind"] for e in list(journal.read_entries(None))[len(before):]] == []
+
+
 def test_a_park_on_a_successor_ends_the_closed_pr_s_row(conn):
     from hermes_cli import kanban_superseded_open as so
 
@@ -212,6 +240,78 @@ def test_pr_opened_links_the_card_its_branch_names(conn, capsys):
     assert _cli("records", "pr-opened", REPO, "12", "--head-ref", "w/t_00000000-x") != 0   # a card on no board
     _handback(conn, tid)
     assert _rows(conn) == [_row(tid, 11, source="opened")]
+
+
+def test_pr_opened_again_does_not_bring_back_a_pr_the_card_no_longer_has(conn, capsys):
+    from hermes_cli import kanban_superseded_open as so
+
+    tid = _card(conn)
+    opened = ("records", "pr-opened", REPO, "11", "--head-ref", f"w/{tid}-x")
+    assert _cli(*opened) == 0
+    _handback(conn, tid, "request_review")
+    assert so.park(conn, tid, [{"closed": OWN, "successor": MENTION, "token": "CLOSED: SUPERSEDED-BY #12"}],
+                   force=True, own_prs=[OWN])
+    before = _rows(conn)
+    assert before[0] == _row(tid, 11, source="opened", end="superseded")
+    assert _cli(*opened) == 0
+    assert _rows(conn) == before and "already ended (superseded)" in capsys.readouterr().out
+
+
+def test_a_works_on_correction_outlives_pr_opened_and_a_handback(conn, monkeypatch):
+    tid = _card(conn)
+    _operator(monkeypatch)
+    opened = ("records", "pr-opened", REPO, "11", "--head-ref", f"w/{tid}-x")
+    assert _cli(*opened) == 0
+    assert _cli("records", "pr-link", tid, OWN, "--role", "works_on") == 0
+    assert _cli(*opened) == 0
+    _handback(conn, tid)
+    assert _rows(conn) == [_row(tid, 11, "works_on", "verb")]
+    assert _cli("records", "pr-link", tid, OWN, "--role", "implements") == 0
+    assert _rows(conn) == [_row(tid, 11, source="verb")]
+
+
+def test_a_chat_sender_who_is_no_admin_writes_no_record(conn, monkeypatch, capsys):
+    """The gateway process proves operator, so the sender is checked before the verb runs."""
+    tid = _card(conn)
+    _operator(monkeypatch)
+    for verb in (f"pr-link {tid} {OWN} --role implements", f"pr-opened {REPO} 11 --head-ref w/{tid}-x"):
+        assert "/kanban records refused" in kc.run_slash(f"records {verb}", chat_admin=False)
+    monkeypatch.setenv(kc.WEB_CHAT_ENV, "1")   # a CLI child started for a browser chat
+    assert _cli("records", "pr-link", tid, OWN, "--role", "implements") != 0
+    assert "/kanban records refused" in capsys.readouterr().err and _rows(conn) == []
+    monkeypatch.delenv(kc.WEB_CHAT_ENV)
+    assert "implements" in kc.run_slash(f"records pr-link {tid} {OWN} --role implements", chat_admin=True)
+    assert _rows(conn) == [_row(tid, 11, source="verb")]
+
+
+def test_a_run_id_in_the_environment_does_not_own_the_run(conn, monkeypatch):
+    """Only a process under the worker stamped on the card's current run changes the card's role."""
+    tid = _card(conn)
+    run_id = kb.get_task(conn, tid).current_run_id
+    assert _cli("records", "pr-opened", REPO, "11", "--head-ref", f"w/{tid}-x") == 0
+    change = ("records", "pr-link", tid, OWN, "--role", "works_on")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+    monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)
+
+    def stamp(pid, started):
+        with kb.write_txn(conn):
+            conn.execute("UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
+                         (pid, started, run_id))
+    mine = kbd._process_fingerprint(os.getpid())
+    for pid, started in ((None, None), (os.getpid(), "unverified"), (os.getpid(), "other-boot|1"), (2 ** 22 + 1, mine)):
+        stamp(pid, started)
+        assert _cli(*change) != 0
+    stamp(os.getpid(), mine)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET current_run_id = NULL WHERE id = ?", (tid,))
+    assert _cli(*change) != 0
+    assert _rows(conn) == [_row(tid, 11, source="opened")]
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET current_run_id = ? WHERE id = ?", (run_id, tid))
+    assert _cli(*change) == 0
+    assert _rows(conn) == [_row(tid, 11, "works_on", "verb")]
+    assert conn.execute("SELECT run_id FROM card_prs").fetchone()[0] == run_id
 
 
 def test_only_an_operator_takes_a_pr_or_declares_a_base(conn, monkeypatch, capsys):

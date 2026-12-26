@@ -9184,6 +9184,7 @@ def _add_comment_txn(
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (task_id, author.strip(), body.strip(), run_id, session_ref, now),
             )
+        _krp.record_comment(conn, task_id, body, run_id=run_id)  # may refuse: before the journal, which keeps its lines
         receipt = None
         if grant_id is None and not _is_delegated_child():
             receipt = _persist_cron_receipt(
@@ -9232,7 +9233,6 @@ def _add_comment_txn(
             actor=author.strip(),
             run_id=run_id,
         )
-        _krp.record_comment(conn, task_id, body, run_id=run_id)
         return int(cur.lastrowid or 0)
 
 
@@ -13213,6 +13213,7 @@ def complete_task(
             _hold_in_txn(conn, task_id, f"survivor_unavailable: superseded_by_card {sup_card} is an "
                                         "unbound cover, not a copy of this workspace; recover or "
                                         "remove it by hand")
+        _krp.record_handback(conn, task_id, metadata, run_id=_current_run_id(conn, task_id), survivor_pr=survivor_pr)
         if routed_abandon:
             _append_event(conn, task_id, "routed_pr_abandoned", routed_abandon)
         if acceptance is not None and len(acceptance) > 2:
@@ -13256,7 +13257,6 @@ def complete_task(
                 summary=synth_summary,
                 metadata=synth_metadata,
             )
-        _krp.record_handback(conn, task_id, metadata, run_id=run_id, survivor_pr=survivor_pr)
         # Carry the handoff summary in the event payload so gateway
         # notifiers and dashboard WS consumers can render it without a
         # second SQL round-trip. First line only, 400 char cap — the
@@ -16644,13 +16644,13 @@ def request_changes(
                 "VALUES (?, ?, ?, ?, NULL, ?)",
                 (task_id, comment_author, coverage_body, int(current_run_id), now),
             )
+            _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))
             _append_event(
                 conn, task_id, "commented",
                 {"author": comment_author, "len": len(coverage_body)},
                 run_id=int(current_run_id),
             )
             posted.append((int(comment_cur.lastrowid or 0), int(current_run_id), now))
-            _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))
         reviewer = task_row["assignee"]
         if isinstance(reviewer, str) and reviewer.strip():
             reviewer = _canonical_assignee(reviewer)

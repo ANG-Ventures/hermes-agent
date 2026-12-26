@@ -84,20 +84,32 @@ def coverage_records(body: str) -> list[dict]:
     return out
 
 
-def caller_proof(task_id: str) -> tuple[str, str, Optional[int]]:
-    """``(who, proof, run id)`` of this process for a write about ``task_id`` (design note D1, section 3.3), worked out
-    from the process, never from a label. The run id is set only for the card's own run."""
+def caller_proof() -> tuple[str, str]:
+    """``(who, proof)`` of this process (design note D1, section 3.3), worked out from the process, never from a label."""
     from hermes_cli import kanban_identity as ident
     from hermes_cli.profiles import current_profile_name
 
     who = current_profile_name("user") or "user"
-    run_id, _session = ident.safe_comment_provenance(task_id)
     worker = ident.worker_ancestor_profile()
-    if worker or run_id is not None:
-        return worker or who, "worker_run", run_id
+    if worker:
+        return worker, "worker_run"
     if ident.is_operator_label(who):
-        return who, "operator" if ident.operator_label_proven(who) else "unverified", None
-    return who, "machine", None
+        return who, "operator" if ident.operator_label_proven(who) else "unverified"
+    return who, "machine"
+
+
+def own_run(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    """The card's current run, when this process runs under the worker the dispatcher stamped on it; else None. The
+    ``HERMES_KANBAN_*`` environment proves nothing: any process can set it. Call it under the write lock."""
+    from hermes_cli.kanban_db_dispatch import _fingerprints_agree, _process_fingerprint
+    from hermes_cli.kanban_identity import _ancestry
+
+    row = conn.execute("SELECT r.id, r.worker_pid, r.worker_started_at FROM tasks t JOIN task_runs r "
+                       "ON r.id = t.current_run_id AND r.task_id = t.id WHERE t.id = ? AND r.ended_at IS NULL",
+                       (task_id,)).fetchone()
+    if row is None or row[1] not in _ancestry() or "|" not in str(row[2]):
+        return None
+    return int(row[0]) if _fingerprints_agree(str(row[2]), _process_fingerprint(row[1])) else None
 
 
 # --- read ---------------------------------------------------------------------------------------

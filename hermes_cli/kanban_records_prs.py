@@ -72,10 +72,11 @@ def implementer_card(repo: str, number: int) -> Optional[CardPr]:
 
 # --- write: inside the caller's transaction ------------------------------------------------------
 
-def _open_role(conn: sqlite3.Connection, task_id: str, repo: str, number: int) -> Optional[str]:
-    row = conn.execute("SELECT role FROM card_prs WHERE task_id = ? AND repo = ? AND number = ? AND ended_at IS NULL",
-                       (task_id, repo, number)).fetchone()
-    return row[0] if row else None
+def _open_row(conn: sqlite3.Connection, task_id: str, repo: str, number: int) -> tuple[Optional[str], Optional[str]]:
+    """``(role, source)`` of the card's open row for the PR, or two Nones."""
+    row = conn.execute("SELECT role, source FROM card_prs WHERE task_id = ? AND repo = ? AND number = ? "
+                       "AND ended_at IS NULL", (task_id, repo, number)).fetchone()
+    return tuple(row) if row else (None, None)
 
 
 def _implementer(conn: sqlite3.Connection, repo: str, number: int) -> Optional[str]:
@@ -87,9 +88,10 @@ def _implementer(conn: sqlite3.Connection, repo: str, number: int) -> Optional[s
 def _link(conn: sqlite3.Connection, task_id: str, ref, *, role: str, source: str,
           run_id: Optional[int] = None) -> tuple[str, Optional[str]]:
     """Give the card an open row for the PR; safe to repeat. Returns ``(role it has now, the other card that already
-    implements the PR)``. A row is raised from ``works_on`` to ``implements``, never lowered."""
+    implements the PR)``. A row is raised from ``works_on`` to ``implements``, never lowered; one set by ``pr-link``
+    changes only by ``pr-link``."""
     repo, number = _key(ref.repo, ref.number)
-    have = _open_role(conn, task_id, repo, number)
+    have, set_by = _open_row(conn, task_id, repo, number)
     holder = _implementer(conn, repo, number) if role == IMPLEMENTS else None
     if holder == task_id:
         holder = None
@@ -98,7 +100,7 @@ def _link(conn: sqlite3.Connection, task_id: str, ref, *, role: str, source: str
     if have is None:
         conn.execute("INSERT INTO card_prs (task_id, repo, number, role, source, run_id, created_at) "
                      "VALUES (?, ?, ?, ?, ?, ?, ?)", (task_id, repo, number, role, source, run_id, int(time.time())))
-    elif have == WORKS_ON and role == IMPLEMENTS:
+    elif have == WORKS_ON and role == IMPLEMENTS and (source == "verb" or set_by != "verb"):
         conn.execute("UPDATE card_prs SET role = ?, source = ?, run_id = ? "
                      "WHERE task_id = ? AND repo = ? AND number = ? AND ended_at IS NULL",
                      (role, source, run_id, task_id, repo, number))
@@ -202,6 +204,12 @@ def _cmd_pr_opened(args: argparse.Namespace) -> int:
     ref = _one_ref(f"{args.repo}#{args.number}")
     with kb.connect_closing() as conn, kb.write_txn(conn):
         kb._require_task(conn, args.task_id)
+        rows = conn.execute("SELECT end_reason FROM card_prs WHERE task_id = ? AND repo = ? AND number = ? "
+                            "ORDER BY ended_at IS NOT NULL, id DESC", (args.task_id, *_key(ref.repo, ref.number)))
+        ended = rows.fetchone()
+        if ended and ended[0]:   # a late or repeated delivery: the card had this PR and no longer does
+            print(f"{args.task_id}: {ref.repo}#{ref.number} already ended ({ended[0]}), nothing written")
+            return 0
         got = _link(conn, args.task_id, ref, role=IMPLEMENTS, source="opened")
     return _say(args.task_id, ref, *got)
 
@@ -210,9 +218,10 @@ def _cmd_pr_link(args: argparse.Namespace) -> int:
     from hermes_cli import kanban_db as kb
 
     ref, base = _one_ref(args.pr), (args.base or "").strip()
-    who, proof, run_id = rec.caller_proof(args.task_id)
+    who, proof = rec.caller_proof()
     with kb.connect_closing() as conn, kb.write_txn(conn):
         kb._require_task(conn, args.task_id)
+        run_id = rec.own_run(conn, args.task_id)
         got = _correct(conn, args.task_id, ref, args.role, base, who, proof, run_id)
     return _say(args.task_id, ref, *got)
 
@@ -224,7 +233,7 @@ def _correct(conn: sqlite3.Connection, task_id: str, ref, role: str, base: str, 
     (repo, number), operator = _key(ref.repo, ref.number), proof == "operator"
     if base and not operator:
         raise ValueError(f"records pr-link: only an operator declares a base (you are {who}, {proof})")
-    have, taken = _open_role(conn, task_id, repo, number), None
+    have, taken = _open_row(conn, task_id, repo, number)[0], None
     if have not in (None, role) and not operator and run_id is None:
         raise ValueError(f"records pr-link: {task_id} already {have} this PR; only an operator or the card's own run "
                          f"changes that (you are {who}, {proof})")
