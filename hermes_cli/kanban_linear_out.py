@@ -830,7 +830,7 @@ def reconcile_status_requests(conn, transport):
             "WHERE c.kind='card' AND instr(c.reason, 'status_request ') = 1"
         ).fetchall()
         for card, rid in rows:
-            live = transport.workflow_state(linear_id(rid))
+            live = transport.workflow_state(card, linear_id(rid))
             if not live:
                 continue
             with _txn(conn):
@@ -1371,6 +1371,16 @@ def _read_back(conn: sqlite3.Connection, transport: Any, sent: list, unsent: set
     return after
 
 
+def _written_card(card: str, rev: Revision) -> str:
+    """The card whose issue ``rev``, a revision of ``card``, writes to: a link lives on its child's."""
+    return rev.key.partition(">")[2] if rev.kind == "link" else card
+
+
+def _restore_archived(transport: Any, batch: list) -> dict:
+    """t_f80c0382: each open card's archived issue is restored before anything is decided on it: ``{card: why not}``."""
+    return getattr(transport, "restore_archived", lambda _: {})([_written_card(*item) for item in batch])
+
+
 def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments: Any, tally: dict, stop: Any) -> bool:
     """One batch of :func:`flush_cards`: read, decide, send, read back. True when the reply named an alias error."""
     from hermes_cli import kanban_linear_checkpoint as cp
@@ -1378,6 +1388,7 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
     try:
         try:
             transport.prefetch([rev for _, rev in batch])
+            archived = _restore_archived(transport, batch)
         except Exception:
             for card, _ in batch:
                 stop(card, PENDING, "read_failed")
@@ -1387,13 +1398,14 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
         over: dict = {}   # card -> how many more of its comments have an id than its cap
 
         def blocked(card: str, rev: Revision) -> bool:
-            """A hold recorded by now (an earlier revision of this batch may have recorded one) stops it."""
+            """A hold recorded by now (an earlier revision of this batch may have recorded one) stops it, and so does
+            an issue that stays archived."""
             hold = conflict_hold(conn, card)
-            dest = rev.key.partition(">")[2] if rev.kind == "link" else card
-            dest_hold = conflict_hold(conn, dest) if dest != card else None
-            if hold:
+            dest = _written_card(card, rev)
+            dest_hold = archived.get(dest) or (conflict_hold(conn, dest) if dest != card else None)
+            if hold or (dest_hold and dest == card):
                 held.add(card)
-                stop(card, CONFLICT, hold)
+                stop(card, *((CONFLICT, hold) if hold else (PENDING, dest_hold)))
             elif dest_hold:
                 tally[card][2] = tally[card][2] or f"link_held ({dest}: {dest_hold})"
                 tally[card][3].add(rev.key)
@@ -1809,12 +1821,18 @@ def _blocker_refusal(conn, blockers) -> Optional[str]:
 def _observe_claim(conn, task_id, gate):
     """Read outside the write txn; recheck the local binding and generation in the atomic claim."""
     from hermes_cli.kanban_linear_transport import linear_id
+    from hermes_cli.kanban_linear_unarchive import ISSUE_ARCHIVED
     snapshot = _claim_snapshot(conn, task_id)
     if not snapshot or snapshot[0] != gate.enrollment_id:
         raise LinearOutRefused(REFUSE_PENDING, f"cannot claim {task_id}: {REFUSE_PENDING}")
     try:
         tr = gate.transport.bind(conn)
         obs = tr.observe_native(linear_id(snapshot[2]))
+        if not obs.complete and obs.reason == ISSUE_ARCHIVED:   # t_f80c0382: restored when ours, then read again
+            stays = tr.restore_archived([task_id])
+            if stays:
+                raise LinearOutRefused("linear_native_unknown", stays[task_id])
+            obs = tr.observe_native(linear_id(snapshot[2]))
     except Exception as exc:
         from agent.redact import redact_sensitive_text  # the detail reaches task events, the log and the inbox
         # Redact before flattening: some of the redactor's rules match only at the start of a line.

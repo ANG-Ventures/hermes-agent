@@ -17,7 +17,7 @@ from tests.run_agent._run_agent_helpers import _mock_response
 TUI_BODY = {"error": {
     "type": "invalid_request_error",
     "code": "safeguard_refusal",
-    "message": "the model safeguards flagged this turn; rephrase the request and retry on the same model",
+    "message": "the model safeguards flagged this turn; nothing was sent to another model. Rephrase it, or switch model on purpose",
 }}
 
 HISTORY = [
