@@ -127,6 +127,11 @@ _SCHEMA = (
     # P2: the cards a fresh enrollment left out (not active, not a required parent of an included card). Rows are
     # only ever removed (reopen, a new prerequisite): a card created later is never in it, so it is included.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_excluded (card TEXT PRIMARY KEY)",
+    # t_4ddd96ba: per card, a person's status move in Linear (kanban_linear_moves): the history entry last answered and
+    # the state it moved to; ``write_back``: the state the next send may overwrite, once; ``waiting``, ``runs``: a state
+    # no entry explains yet and how many runs have looked.
+    "CREATE TABLE IF NOT EXISTS kanban_linear_out_move (card TEXT PRIMARY KEY, entry TEXT, state TEXT,"
+    " write_back TEXT, waiting TEXT, runs INTEGER NOT NULL DEFAULT 0)",
     # t_eb9d3edf: the comment index wire format this enrollment's records are written in (plain, ci2 or ci3), written
     # once in the enrollment's owner-row transaction; never changed. No row (an older enrollment): 'plain'.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_format (singleton INTEGER PRIMARY KEY CHECK (singleton = 1),"
@@ -136,6 +141,7 @@ OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_l
               "kanban_linear_out_text", "kanban_linear_out_meta", "kanban_linear_out_excluded",
               "kanban_linear_out_stored", "kanban_linear_out_agent_release", "kanban_linear_out_secret",
               "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind", "kanban_linear_out_format",
+              "kanban_linear_out_move",
               sr.TABLE, sr.KNOWN_TABLE)   # these two are created by the first release / known value
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 REFUSE_FORMAT = "comment_index_format_mismatch"   # t_eb9d3edf
@@ -709,6 +715,7 @@ def _confirm(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict] = N
         if rev.kind == "card":   # H1: an agent release over an origin: line is spent by the confirm that follows
             _drop_issue_ack(conn, (remote or {}).get("ack_issue"))
             conn.execute("DELETE FROM kanban_linear_out_agent_release WHERE card = ?", (rev.key,))
+            spend_write_back(conn, rev.key)
         enr = cap.enrollment(conn)
         if enr is not None:
             cap.ack_in_txn(conn, [(rev.kind, rev.key, rev.generation)], namespace=enr.namespace,
@@ -776,14 +783,45 @@ def agent_released(conn: sqlite3.Connection, card: str) -> bool:
         return False
 
 
+def write_back(conn: sqlite3.Connection, card: str) -> Optional[str]:
+    """t_4ddd96ba: the Linear state the next send of ``card`` may write the local status over: a person's move there
+    that was answered (:mod:`kanban_linear_moves`). None: none, or a board from before the table."""
+    try:
+        row = conn.execute("SELECT write_back FROM kanban_linear_out_move WHERE card = ?", (card,)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return row[0] if row else None
+
+
+def spend_write_back(conn: sqlite3.Connection, card: str) -> None:
+    if write_back(conn, card) is not None:
+        conn.execute("UPDATE kanban_linear_out_move SET write_back = NULL WHERE card = ?", (card,))
+
+
 def status_request(conn, card, local, live):
-    """Record observed drift without applying a workflow transition or clearing a text hold."""
+    """Record observed drift without applying a workflow transition or clearing a text hold. None, nothing recorded:
+    the next send may write over ``live`` (:func:`write_back`)."""
+    if live == write_back(conn, card):
+        return None
     reason = f"status_request local={local} linear={live}"
     with _txn(conn):
         conn.execute("INSERT INTO kanban_linear_out_conflict (kind,key,generation,reason) VALUES ('card',?,0,?) "
-                     "ON CONFLICT(kind,key) DO UPDATE SET reason=excluded.reason "
+                     "ON CONFLICT(kind,key) DO UPDATE SET reason=excluded.reason, comment_handle=NULL "
                      "WHERE instr(reason, 'status_request ') = 1 AND reason != excluded.reason", (card, reason))
     return reason
+
+
+def status_hold(conn: sqlite3.Connection, card: str) -> str:
+    """The recorded status hold of ``card`` (both statuses); '' for none or a hold of another kind."""
+    row = conn.execute("SELECT reason FROM kanban_linear_out_conflict WHERE kind='card' AND key=? "
+                       "AND instr(reason, 'status_request ') = 1", (card,)).fetchone()
+    return row[0] if row else ""
+
+
+def drop_status_hold(conn: sqlite3.Connection, card: str) -> None:
+    """Inside the caller's transaction; a hold of another kind stays."""
+    conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind='card' AND key=? "
+                 "AND instr(reason, 'status_request ') = 1", (card,))
 
 
 def reconcile_status_requests(conn, transport):
@@ -802,8 +840,7 @@ def reconcile_status_requests(conn, transport):
             with _txn(conn):
                 state = cap._state(conn, "card", card)
                 if state and state["status"].capitalize() == live:
-                    conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind='card' AND key=? "
-                                 "AND instr(reason, 'status_request ') = 1", (card,))
+                    drop_status_hold(conn, card)
 
 
 def hold_rejected_text(conn: sqlite3.Connection, card: str, reason: str) -> None:
@@ -883,7 +920,8 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
     text about to be sent is stored first). :func:`_deliver` and every batch of :func:`flush_cards` decide here."""
     if rev.kind == "card" and remote and remote.get("status_request"):
         reason = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
-        return CONFLICT, reason
+        if reason:
+            return CONFLICT, reason
     if _matches(remote, rev.payload, _loose(conn, rev)):
         _confirm(conn, rev, remote)
         return CONFIRMED, ""
@@ -929,8 +967,11 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
     """The decision on the read-back ``remote`` of a sent revision (``raised``: the send raised, outcome unknown)."""
     reason = "send_uncertain" if raised else "readback_absent"
     if rev.kind == "card" and remote and remote.get("status_request"):
-        reason = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
-        return CONFLICT, reason
+        if not raised:   # the one write over the person's state went out: a state still off is a new request
+            with _txn(conn):
+                spend_write_back(conn, rev.key)
+        held = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
+        return (CONFLICT, held) if held else (PENDING, reason)
     if _matches(remote, rev.payload, _loose(conn, rev)):
         _confirm(conn, rev, remote)
         return CONFIRMED, ""
@@ -1484,6 +1525,14 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
         transport.end_batch()
 
 
+def mark_card(conn: sqlite3.Connection, card: str) -> None:
+    """The next flush sends ``card`` though no captured column of it changed. Inside the caller's transaction."""
+    conn.execute("UPDATE kanban_capture_meta SET revision = revision + 1")
+    conn.execute("INSERT INTO kanban_capture_dirty (kind, key, generation) SELECT 'card', ?, revision "
+                 "FROM kanban_capture_meta WHERE 1 ON CONFLICT (kind, key) DO UPDATE SET "
+                 "generation = excluded.generation", (card,))
+
+
 def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *, stands: str) -> dict:
     """Explicitly clear ``card``'s conflict once two reads of its Linear text agree; ``stands`` records which text
     stands. ``agent``: the next flush sends the agent's text over what was found. ``person``: the found text is
@@ -1536,10 +1585,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
                 conn.execute("INSERT OR IGNORE INTO kanban_linear_out_agent_release (card) VALUES (?)", (card,))
             if stands == "agent" and cap.enrollment(conn) is not None:
                 # the agent's text is sent by the next flush even when no local edit is pending (an inbound hold)
-                conn.execute("UPDATE kanban_capture_meta SET revision = revision + 1")
-                conn.execute("INSERT INTO kanban_capture_dirty (kind, key, generation) SELECT 'card', ?, revision "
-                             "FROM kanban_capture_meta WHERE 1 ON CONFLICT (kind, key) DO UPDATE SET "
-                             "generation = excluded.generation", (card,))
+                mark_card(conn, card)
             if stands == "person":
                 conn.execute("UPDATE tasks SET title = ?, body = ?, priority = CASE WHEN ? THEN ? ELSE priority END "
                              "WHERE id = ?", (found["title"], found["body"], held_priority, live["priority"], card))

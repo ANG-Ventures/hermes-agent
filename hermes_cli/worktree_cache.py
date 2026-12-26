@@ -156,8 +156,19 @@ class Settings:
     inbox_after_s: float = 86400.0
 
 
+def host_root() -> Path:
+    """The root whose config.yaml holds this host's switches. A card's loop on a pool host runs in a
+    throwaway home, ``~/.hermes-worker/runs/<run>/profiles/<name>`` (``kanban_loop_remote.make_home``),
+    whose own root carries no host settings: the host's are in ``~/.hermes-worker`` (t_b1f717cf)."""
+    from hermes_constants import get_default_hermes_root
+
+    root = get_default_hermes_root()
+    worker = Path.home() / ".hermes-worker"
+    return worker if root.parent.resolve() == (worker / "runs").resolve() else root
+
+
 def host_config() -> dict:
-    """The host's ROOT config.yaml, never a profile's (t_969164a0). ``worktree_cache`` and
+    """The config.yaml of :func:`host_root`, never a profile's (t_969164a0). ``worktree_cache`` and
     ``kanban.workspaces_root`` are host switches, and a kanban worker runs with
     ``HERMES_HOME=<root>/profiles/<name>``: on the Studio no worker profile carries either key
     (29 profiles read 2026-11-17), so a profile read left the cache off for every worker and put
@@ -165,7 +176,7 @@ def host_config() -> dict:
     try:
         from hermes_cli.config import read_host_root_config
 
-        return read_host_root_config()
+        return read_host_root_config(host_root())
     except Exception:  # noqa: BLE001 - an unreadable config means OFF
         return {}
 
@@ -200,9 +211,7 @@ def _default_templates_root(cfg: dict) -> Path:
     raw = kanban.get("workspaces_root") if isinstance(kanban, dict) else None
     if isinstance(raw, str) and raw and Path(raw).expanduser().is_absolute():
         return Path(raw).expanduser() / ".templates"
-    from hermes_constants import get_default_hermes_root
-
-    return get_default_hermes_root() / "kanban" / "workspaces" / ".templates"
+    return host_root() / "kanban" / "workspaces" / ".templates"
 
 
 def templates_roots() -> list:
