@@ -23,6 +23,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_loop_host as loop_host
 from hermes_cli import kanban_loop_stub as stub_mod
 from hermes_cli.kanban_worker_pool import PoolHost
 
@@ -1047,7 +1048,7 @@ MAIN_SPAWN_SHA256 = "926366dda19c7664b6fc94f131c4e7b0f3da41a64b304c48e0338ac9f97
 def _mains_default_spawn():
     """Main's ``_default_spawn``: the live source without the one ``loop: host`` branch, checked against main's hash."""
     source = inspect.getsource(_REAL_SPAWN)
-    found = [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.If) and "_LOOP_HOST_RE" in ast.unparse(n.test)]
+    found = [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.If) and "book_stub" in ast.unparse(n.test)]
     assert len(found) == 1, "one call site decides stub or loop"
     lines = source.splitlines(keepends=True)
     del lines[found[0].lineno - 1:found[0].end_lineno]
@@ -1121,3 +1122,136 @@ def test_the_start_line_holds_every_card_but_a_host_loop(home, load, monkeypatch
     assert [t for t, _ in spawned] == [hosted] and spawned[0][1] != "studio"
     assert res.placement_waits[plain].startswith("studio_load ")
     assert _starts(home) == 0                           # a host loop is not booked as a Studio start
+
+
+# -- group 4: the default for every card (kanban.worker_loop_default) -------------------------------------------------
+
+@pytest.fixture
+def root(request):
+    return request.getfixturevalue("home")
+
+
+@pytest.fixture
+def load1(request):
+    return request.getfixturevalue("load")
+
+
+def _switch(root, monkeypatch, *green, default="host", cap=None):
+    """Set the switch, and save a readiness table that names ``green``."""
+    monkeypatch.setattr(stub_mod, "runtime_commit", lambda: COMMIT)
+    (root / "profiles" / "alpha").mkdir(parents=True, exist_ok=True)
+    lines = [f"  worker_loop_default: {default}"] + ([] if cap is None else [f"  worker_loop_max_stubs: {cap}"])
+    (root / "config.yaml").write_text("\n".join(["kanban:", *lines, ""]), encoding="utf-8")
+    (root / "state").mkdir(exist_ok=True)
+    (root / "state" / loop_host.READINESS_FILE).write_text(
+        "| host | generation |\n|---|---|\n| red-1 | missing |\n\n"
+        f"Green in every column: {', '.join(green) or 'none'} ({len(green)} of 3)\n", encoding="utf-8")
+
+
+def _is_stub(got):
+    return "hermes_cli.kanban_loop_stub" in got["cmd"]
+
+
+@pytest.mark.parametrize("default, green, body, stub", [
+    ("host", ["ace-ai", "pool-1"], "do it", True),
+    ("host", ["ace-ai", "pool-1"], None, True),
+    ("host", ["pool-1"], "do it\nloop: studio\n", False),       # the opt-out
+    ("host", ["ace-ai", "pool-10"], "do it", False),             # this host is not green
+    ("host", [], "do it", False),
+    ("host", [], "do it\nloop: host\n", True),                  # an explicit line asks no table, as before
+    ("studio", ["pool-1"], "do it", False),
+    ("studio", ["pool-1"], "do it\nloop: host\n", True),
+    ("Pool", ["pool-1"], "do it", False),                        # an unknown value is the default
+])
+def test_the_switch_the_table_and_the_cards_line_decide(card, root, monkeypatch, tmp_path, default, green, body, stub):
+    _switch(root, monkeypatch, *green, default=default)
+    assert _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, body)) is stub
+    assert _events(card, loop_host.BOOKED) == ([{"host": "pool-1"}] if stub else [])
+    assert not _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, body, placed=False))
+
+
+def test_no_readiness_table_is_a_loop_on_this_host(card, root, monkeypatch, tmp_path):
+    _switch(root, monkeypatch, "pool-1")
+    (root / "state" / loop_host.READINESS_FILE).unlink()
+    assert not _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, "do it"))
+
+
+def test_a_delegation_unit_is_never_a_host_loop(root, monkeypatch):
+    from hermes_cli import kanban_delegations_board as kdb
+    _switch(root, monkeypatch, "ace-ai")
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        assert loop_host.loops_on_host(conn, tid, "do it", "portable")
+        monkeypatch.setattr(kdb, "conn_is_delegations", lambda conn: True)
+        assert not loop_host.loops_on_host(conn, tid, "do it", "portable")
+
+
+def _held_dispatch(conn):
+    """One tick; each start is booked the way ``_default_spawn`` books it."""
+    spawned = []
+
+    def spawn(task, workspace, *, board=None, placement=None):
+        stub = placement is not None and loop_host.book_stub(task, board, placement)
+        spawned.append((task.id, stub))
+        return 4242
+
+    plan = _plan()
+    plan.default_remote = True
+    res = kbd.dispatch_once(conn, spawn_fn=spawn, max_spawn=64, spillover=plan, reconcile_orphans=False)
+    return res, spawned
+
+
+def test_the_start_line_lets_default_host_loops_through_up_to_the_cap(root, load1, monkeypatch):
+    _switch(root, monkeypatch, "ci-box", "ace-ai", cap=2)
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        out = kb.create_task(conn, title="o", assignee="alpha", body="do it\nloop: studio")
+        cards = [kb.create_task(conn, title=f"c{i}", assignee="alpha", body=f"do {i}") for i in range(3)]
+        res, spawned = _held_dispatch(conn)
+        assert spawned == [(cards[0], True), (cards[1], True)] and _starts(root) == 0
+        assert loop_host.running_stubs(conn) == 2
+        assert all(res.placement_waits[t].startswith("studio_load ") for t in (out, cards[2]))
+        assert _held_dispatch(conn)[1] == []                    # counted from the board, not from the tick
+        kb.complete_task(conn, cards[0], summary="done")
+        assert _held_dispatch(conn)[1] == [(cards[2], True)]    # an ended run gives its place back
+        load1[0] = 10.0
+        assert _held_dispatch(conn)[1] == [(out, False)]
+
+
+def test_past_the_cap_a_quiet_host_still_starts_stubs(root, load1, monkeypatch):
+    _switch(root, monkeypatch, "ci-box", "ace-ai", cap=0)
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        assert _held_dispatch(conn)[1] == [(tid, True)] and _starts(root) == 1
+
+
+@pytest.mark.parametrize("default, green", [("studio", ["ci-box", "ace-ai"]), ("host", [])])
+def test_the_start_line_holds_a_card_that_would_loop_here(root, load1, monkeypatch, default, green):
+    _switch(root, monkeypatch, *green, default=default)
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        res, spawned = _held_dispatch(conn)
+    assert spawned == [] and res.placement_waits[tid].startswith("studio_load ")
+
+
+def test_a_card_placed_on_a_host_that_is_not_green_is_held_at_the_claim(root, load1, monkeypatch):
+    _switch(root, monkeypatch, "some-other-host")
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        res, spawned = _held_dispatch(conn)
+        assert kb.get_task(conn, tid).status == "ready"
+    assert spawned == [] and res.placement_waits[tid].startswith("studio_load ")
+
+
+@pytest.mark.parametrize("raw, cap", [("7", 7), ("0", 0), ("-1", 40), ("true", 40), ("lots", 40)])
+def test_a_cap_that_is_no_count_is_the_default(root, monkeypatch, raw, cap):
+    _switch(root, monkeypatch, cap=raw)
+    assert loop_host._max_stubs() == cap
+
+
+def test_the_switch_ships_off():
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+    assert DEFAULT_CONFIG["kanban"]["worker_loop_default"] == "studio"
+    assert DEFAULT_CONFIG["kanban"]["worker_loop_max_stubs"] == loop_host.MAX_STUBS_DEFAULT == 40
