@@ -473,6 +473,7 @@ class EngineHost:
     _owner: Callable[[], ContextOwner]
     _local: Callable[[], "ContextEngine"] | None
     _remote: StockOperations | None
+    _other_computers: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
 
     def owner(self) -> ContextOwner:
         """Return the agent this engine serves now."""
@@ -486,6 +487,11 @@ class EngineHost:
         if self._remote is None:
             raise RuntimeError("No stock compressor is bound")
         return _HostedStock(self._remote)
+
+    def with_other_computers(self, answer: dict[str, Any]) -> dict[str, Any] | None:
+        """Add what the fleet's central copy holds to an ``lcm_grep`` answer about this computer's own store. Returns
+        None when the answer stands as it is: the profile does not search other computers, or the engine is isolated."""
+        return self._other_computers(answer) if self._other_computers is not None else None
 
 logger = logging.getLogger(__name__)
 

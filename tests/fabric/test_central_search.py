@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from agent.context_engine.host import bind_engine_host
 from fabric.contracts import wire
 from fabric.receiver import CentralStore, call, service
 from fabric.search import CentralReads, FallbackCopy, SearchableStore, central_reads, listen
@@ -380,6 +381,10 @@ def own(monkeypatch):
         yield handle
 
 
+class _Agent:
+    """What ``bind_engine_host`` holds weakly; nothing here reads the owner."""
+
+
 @pytest.fixture
 def engine():
     home = get_hermes_home()
@@ -388,6 +393,9 @@ def engine():
         made._store.append_batch(session, [{"role": role, "content": text, "timestamp": AT + 100 * n + i}
                                            for i, (role, text) in enumerate(rows)])
     made._session_id = "own-old"
+    agent = _Agent()
+    agent.context_compressor = made
+    bind_engine_host(agent, lambda owner: pytest.fail("no compressor is asked for"))     # as every agent does
     yield made
     made.shutdown()
 
