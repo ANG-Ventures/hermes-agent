@@ -130,21 +130,17 @@ def requeue_refused(conn: sqlite3.Connection) -> None:
     loop on this host, so nothing is waited for: no failure, no cooldown. Runs before the crash sweep, which would book
     the stub's exit code as ``infra_unavailable``."""
     from hermes_cli import kanban_db as kb
-    for row in conn.execute(
-            "SELECT t.id, t.worker_pid, t.claim_lock, t.current_run_id, e.payload FROM tasks t JOIN task_events e "
-            "ON e.run_id = t.current_run_id AND e.task_id = t.id AND e.kind = 'loop_host_refused' "
-            "WHERE t.status = 'running' AND t.worker_pid IS NOT NULL").fetchall():
-        if not str(row["claim_lock"]).startswith(kb._host_prefix()) or kb._recorded_worker_alive(
-                conn, row["id"], row["worker_pid"], row["current_run_id"]):
+    from hermes_cli.kanban_db_dispatch import _record_task_failure
+    from hermes_cli.kanban_loop_stub import REFUSED
+    for task in kb.list_tasks(conn, status="running"):
+        run_id = task.current_run_id
+        if not (task.worker_pid and run_id and str(task.claim_lock).startswith(kb._host_prefix())):
             continue
-        said = kb._json_dict(row["payload"])
-        with kb.write_txn(conn):
-            retry_status = kb._retry_status_for_run(conn, row["id"])
-            if conn.execute(
-                    "UPDATE tasks SET status = ?, claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, "
-                    "worker_started_at = NULL WHERE id = ? AND status = 'running' AND current_run_id = ? AND worker_pid = ?",
-                    (retry_status, row["id"], row["current_run_id"], row["worker_pid"])).rowcount:
-                kb._record_reclaim(
-                    conn, row["id"], {}, error=f"{said.get('host')} refused the worker loop (rc {said.get('rc')}); the next "
-                    "run is a loop on this host. No failure counted.",
-                    payload={"reason": "loop_host_refused", "host": said.get("host"), "retry_status": retry_status})
+        refused = kb._latest_event(conn, task.id, REFUSED, run_id)
+        if refused is None or kb._recorded_worker_alive(conn, task.id, task.worker_pid, run_id):
+            continue
+        said = kb._json_dict(refused["payload"])
+        _record_task_failure(
+            conn, task.id, f"{said.get('host')} refused the worker loop (rc {said.get('rc')}); the next run is a loop on "
+            "this host. No failure counted.", outcome="reclaimed", infrastructure=True, release_claim=True, end_run=True,
+            expected_run_id=run_id)

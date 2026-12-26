@@ -1298,6 +1298,21 @@ def test_a_deploy_books_no_host_loop_until_a_table_for_its_commit_is_saved(card,
     assert _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, body))
 
 
+def _refuse(conn, tid, monkeypatch, tmp_path):
+    """The host answers the real stub of ``tid``'s run with 96, and the stub's process is gone."""
+    task = kb.get_task(conn, tid)
+    with monkeypatch.context() as worker:
+        for key, value in {"HERMES_KANBAN_TASK": tid, "HERMES_KANBAN_RUN_ID": str(task.current_run_id),
+                           "HERMES_KANBAN_CLAIM_LOCK": task.claim_lock, "HERMES_KANBAN_OWNER_PID": str(os.getpid()),
+                           "HERMES_KANBAN_DB": str(kb.kanban_db_path()), "HERMES_PROFILE": "alpha",
+                           "KANBAN_WORKER_PLACEMENT": json.dumps({"host": "ace-ai"})}.items():
+            worker.setenv(key, value)
+        code = _serve(tmp_path, "sys.exit(96)")[0]
+    monkeypatch.setattr(kb, "_recorded_worker_alive", lambda *a, **k: False)
+    monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
+    monkeypatch.setitem(kb._recent_worker_exits, 4242, (code, time.time()))
+
+
 def test_a_refused_start_is_a_studio_loop_on_the_same_tick(root, load1, monkeypatch, tmp_path):
     """The host answers 96: no cooldown, no failure, no ``infra_unavailable``. The real stub, dispatcher and guard."""
     _switch(root, monkeypatch, "ci-box", "ace-ai")
@@ -1305,24 +1320,30 @@ def test_a_refused_start_is_a_studio_loop_on_the_same_tick(root, load1, monkeypa
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
         assert _held_dispatch(conn)[1] == [(tid, True)]
-        task = kb.get_task(conn, tid)
-        with monkeypatch.context() as worker:
-            for key, value in {"HERMES_KANBAN_TASK": tid, "HERMES_KANBAN_RUN_ID": str(task.current_run_id),
-                               "HERMES_KANBAN_CLAIM_LOCK": task.claim_lock, "HERMES_KANBAN_OWNER_PID": str(os.getpid()),
-                               "HERMES_KANBAN_DB": str(kb.kanban_db_path()), "HERMES_PROFILE": "alpha",
-                               "KANBAN_WORKER_PLACEMENT": json.dumps({"host": "ace-ai"})}.items():
-                worker.setenv(key, value)
-            code = _serve(tmp_path, "sys.exit(96)")[0]
-        monkeypatch.setattr(kb, "_recorded_worker_alive", lambda *a, **k: False)
-        monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
-        monkeypatch.setitem(kb._recent_worker_exits, 4242, (code, time.time()))
+        _refuse(conn, tid, monkeypatch, tmp_path)
         res, spawned = _held_dispatch(conn)
         assert spawned == [(tid, False)] and res.respawn_guarded == [] and res.infra_unavailable == []
         task, kinds = kb.get_task(conn, tid), [e.kind for e in kb.list_events(conn, tid)]
         first = conn.execute("SELECT outcome, error FROM task_runs WHERE task_id = ? ORDER BY id", (tid,)).fetchone()
-        assert (task.status, task.consecutive_failures, task.last_failure_error) == ("running", 0, None)
+        assert (task.status, task.consecutive_failures) == ("running", 0)
     assert first["outcome"] == "reclaimed" and "ace-ai refused the worker loop (rc 96)" in first["error"]
     assert stub_mod.REFUSED in kinds and not {"infra_unavailable", "crashed", "respawn_guarded"} & set(kinds)
+
+
+def test_a_refused_start_keeps_the_requeue_that_let_it_past_its_open_pr(root, load1, monkeypatch, tmp_path):
+    """The requeue lifts the ``active_pr`` hold for one worker. A refused stub was none; the Studio loop after it is."""
+    _switch(root, monkeypatch, "ci-box", "ace-ai")
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    monkeypatch.setattr(kb._PrStateResolver, "resolve", lambda *a, **k: "OPEN")
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        kb.add_comment(conn, tid, "alpha", "https://github.com/o/r/pull/7")
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+        assert kb.requeue_task(conn, tid, actor="apollo", reason="finish the PR")[0]
+        assert _held_dispatch(conn)[1] == [(tid, True)]
+        _refuse(conn, tid, monkeypatch, tmp_path)
+        assert _held_dispatch(conn)[1] == [(tid, False)]
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
 
 
 def test_a_delegation_unit_is_never_a_host_loop(root, monkeypatch):
