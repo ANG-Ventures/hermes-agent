@@ -120,7 +120,8 @@ def test_a_value_that_is_no_json_object_or_array_keeps_its_tokens(value, cls):
 @pytest.mark.parametrize("wrap", [str, lambda pem: json.dumps({"private_key": pem}, indent=2)], ids=["bare", "json"])
 def test_pem_counts_by_its_body(sep, wrap):
     body = ["TESTONLYbody0014" * 4, "TESTONLYtail0015=="]
-    pem = sep.join(["-----BEGIN ENCRYPTED PRIVATE KEY-----", *body, "-----END ENCRYPTED PRIVATE KEY-----"])
+    edge = "-----{} ENCRYPTED PRIVATE KEY-----".format  # never a whole PEM block in this file: gitleaks reports one
+    pem = sep.join([edge("BEGIN"), *body, edge("END")])
     assert sorted(sn.needle_tokens(wrap(pem), "key", CFG)) == sorted(body)
 
 
@@ -129,6 +130,14 @@ def test_a_generated_value_counts_under_any_key_and_a_repeated_key_hides_none():
     doc = "{" + ", ".join(f'"value": "{v}"' for v in generated) + "}"
     assert sorted(sn.needle_tokens(doc, "credential", CFG)) == sorted(generated)
     assert list(sn.needle_tokens('{"pin_token": 1234567890, "n": 9876543210}', "credential", CFG)) == ["1234567890"]
+
+
+def test_a_note_inside_a_json_credential_keeps_the_notes_rules(store):
+    note = "production credentials, renewed 2026-12-26; spare TESTONLYspare0019"
+    store(json.dumps({"notesPlain": note, "card": "Testonlybank", "access": ACCESS}))
+    for text in ("production is healthy", "all credentials, renewed 2026-12-26", "a Testonlybank card"):
+        assert known_secret_classes(text) == (), text
+    assert known_secret_classes("TESTONLYspare0019") == known_secret_classes(ACCESS) == ("credential",)
 
 
 def test_deeply_nested_json_does_not_fail_the_load():

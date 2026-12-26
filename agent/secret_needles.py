@@ -169,34 +169,34 @@ def _json(text: str):
         return None
 
 
-def _names_secret(key: str, cfg: dict):
-    """True: the JSON key names a secret. None: a printable or ignored name, whose value is none. False: neither."""
+def _key_class(key: str, cfg: dict):
+    """The class a JSON key gives its value: its paged class, as a field of that name has; "password" when only its last
+    word names a secret; "" when it names none; None under a printable or ignored name, whose value is no secret."""
     cls = classify(key, cfg)
     if cls == PRINTABLE or _key(key) in {_key(x) for x in cfg.get("sweep_ignore_names", ())}:
         return None
     words = _words(key)
-    return (cls in PAGED or bool(_SECRET_KEY.fullmatch(words))) and not _ABOUT_KEY.fullmatch(words)
+    if _ABOUT_KEY.fullmatch(words):
+        return ""
+    return cls if cls in PAGED else "password" if _SECRET_KEY.fullmatch(words) else ""
 
 
-def _json_values(doc, cfg: dict, named: bool):
-    """(value, its key names a secret) of every string and number in ``doc``, but those under a printable name. An
-    array's items go by the array's key (``named``: there is none); JSON written inside a string is opened too."""
-    stack, names = [(doc, named)], {}  # no recursion: a deeply nested record must not fail the whole load
+def _json_values(doc, cfg: dict, kind: str):
+    """(value, the class its key gives it) of every string and number in ``doc``, but those under a printable name. An
+    array's items go by the array's key (``kind``: there is none); JSON written inside a string is opened too."""
+    stack = [(doc, kind)]  # no recursion: a deeply nested record must not fail the whole load
     while stack:
-        node, named = stack.pop()
+        node, kind = stack.pop()
         if isinstance(node, tuple):
-            for k, v in node:
-                if k not in names:
-                    names[k] = _names_secret(k, cfg)
-                stack.append((v, names[k]))
+            stack.extend((v, _key_class(k, cfg)) for k, v in node)
         elif isinstance(node, list):
-            stack.extend((v, named) for v in node)
+            stack.extend((v, kind) for v in node)
         elif isinstance(node, str):
             inner = _json(node)
             if inner is not None:
-                stack.append((inner, named))
-            elif named is not None:
-                yield node, named
+                stack.append((inner, kind))
+            elif kind is not None:
+                yield node, kind
 
 
 def _word_like(tok: str) -> bool:
@@ -210,15 +210,15 @@ def _word_like(tok: str) -> bool:
 def needle_tokens(value: str, cls: str, cfg: dict = NO_TABLE):
     """The tokens of a value of class ``cls`` that count as the value itself (length, noise and notes rules). Of a JSON
     object or array: those of its inner values. Under a key that names a secret (``cfg``: the class table) they count as
-    a password does; under any other key a number or a word-like token never does."""
+    a field of that class does; under any other key a number or a word-like token never does."""
     doc = _json(value)
     if doc is None:
         yield from (tok for tok in _tokens(value) if _counts(tok, cls, value))
         return
-    for text, named in _json_values(doc, cfg, cls not in PROSE):
+    for text, kind in _json_values(doc, cfg, "" if cls in PROSE else cls):
         for tok in _tokens(text):
-            if _counts(tok, "password" if named else cls, value) and (
-                    named or not (isinstance(text, _Number) or _word_like(tok))):
+            if _counts(tok, kind, text) if kind else (
+                    _counts(tok, cls, value) and not (isinstance(text, _Number) or _word_like(tok))):
                 yield tok
 
 
