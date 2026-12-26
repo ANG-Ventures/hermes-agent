@@ -63,8 +63,8 @@ def test_retirement_filters_reader_not_staged_export(store):
         conn.execute("INSERT INTO job_retired(job_id, at) VALUES (?, '1')", (J,))
         conn.execute("INSERT INTO job_retired(job_id, at, cleared_at) VALUES (?, '1', '2')", (K,))
         assert rs.effective_jobs([_definition(J), _definition(K)], rs.read_records(conn)) == ([_definition(K)], True)
-    assert rs.fold_staged_copy(store.parent)
-    assert json.loads(store.read_text())["jobs"] == [_definition(J, last_run_at=history), _definition(K)]
+    assert not rs.fold_staged_copy(store.parent)
+    assert rs.db_path(store.parent).exists()
 
 
 def test_local_key_must_match_definition(store):
@@ -169,18 +169,20 @@ def test_failed_save_undo(live, monkeypatch):
     assert cj.get_job(J)["enabled"]
 
 
-def test_kill_after_commit(live, monkeypatch):
-    import os
-    if not hasattr(os, "fork"):
-        pytest.skip("requires fork")
-    pid = os.fork()
-    if not pid:
-        monkeypatch.setattr(cj, "_save_split_unlocked", lambda *a, **kw: os._exit(31))
-        try:
-            cj.pause_job(J)
-        finally:
-            os._exit(32)
-    assert os.waitpid(pid, 0)[1] == 31 << 8
+def test_kill_after_commit(live):
+    import subprocess
+    import sys
+    child = """
+import os, sys
+os.environ['HERMES_HOME'] = sys.argv[1]
+from cron import jobs as cj
+cj._rs.overrides_mode = lambda: 'only'
+cj._save_split_unlocked = lambda *a, **kw: os._exit(31)
+cj.pause_job(sys.argv[2])
+"""
+    proc = subprocess.run([sys.executable, "-c", child, str(live.parent.parent), J],
+                          stdin=subprocess.DEVNULL, timeout=30)
+    assert proc.returncode == 31
     assert not cj.load_jobs()[0]["enabled"]
 
 
