@@ -23,6 +23,7 @@ from .externalize import (
     read_externalized_payload_metadata_prefix,
     read_externalized_payload_search_prefix,
 )
+from .central_grep import with_central_copy
 from .embedding_provider import VoyageError, default_chunk_model, resolve_provider
 from .diagnostics import (
     _has_lifecycle_fragmentation,
@@ -3732,6 +3733,7 @@ def _lcm_grep_hybrid(
     return response
 
 
+@with_central_copy
 def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
     """Search LCM history using full-text, semantic, or RRF hybrid retrieval."""
     request_started = time.monotonic()
@@ -3753,9 +3755,7 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         return json.dumps(_lcm_grep_semantic(args, engine=engine, deadline=deadline))
     if mode == "hybrid":
         return json.dumps(_lcm_grep_hybrid(args, engine=engine, deadline=deadline))
-    return json.dumps({
-        "error": "mode must be one of: full_text, semantic, hybrid",
-    })
+    return json.dumps({"error": "mode must be one of: full_text, semantic, hybrid"})
 
 
 def _lcm_recall_recency_boost(timestamp: Any, *, now: float) -> float:

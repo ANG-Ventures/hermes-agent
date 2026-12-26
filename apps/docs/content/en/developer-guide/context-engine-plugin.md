@@ -110,10 +110,11 @@ These have sensible defaults in the ABC. Override as needed:
 
 ### Owner, stock compressor and compaction outcome
 
-Hermes calls `bind_host(host)` once on each agent's engine instance, after construction and before `on_session_start()`. The `EngineHost` it receives carries two callables:
+Hermes calls `bind_host(host)` once on each agent's engine instance, after construction and before `on_session_start()`. The `EngineHost` it receives carries three callables:
 
 - `host.owner()` returns a frozen `ContextOwner`: `session_id`, `parent_session_id`, `role` (`OwnerRole.PRIMARY`, `SUBAGENT` or `BACKGROUND_REVIEW`) and `delegate_depth`. It reads the agent at the moment you call it, because a background review fork is marked after it is built. Use it instead of inspecting the call stack.
 - `host.stock_compressor()` builds a new built-in compressor configured from the user's `compression.*` section for the agent's current model. Delegate to it (for example, prepare tool results yourself and then call its `compress()`) instead of subclassing `ContextCompressor`. Request a new compressor after a model switch. Isolated engines get one active compressor per binding: creating a new one retires the previous handle. Its usage, threshold and compression calls execute in Hermes.
+- `host.with_other_computers(answer, own_last, own_rows)` serves the bundled LCM engine: it takes an `lcm_grep` answer about this computer's own store, a function that says when a session was last active in that store (`None` for one it does not have) and one that gives the first so many rows of the same search there, and returns it merged with the fleet's central copy, or `None` when the answer stands as it is. That is the case unless the profile's `placement.sessions` is `fabric`, and always for an isolated engine.
 
 `on_turn_snapshot(turn)` receives a finalized `TurnSnapshot` with message rows, usage, turn and task IDs, call count, and exit information. This hook is independent of the existing `on_turn_complete`. Both turn and compaction snapshots freeze nested lists as tuples and dictionaries as read-only mappings. Opaque runtime objects become `None`.
 

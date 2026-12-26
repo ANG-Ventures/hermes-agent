@@ -6,8 +6,8 @@
 - ``client``: what a session host asks: the receiver, else the first reachable copy, merged with its own store.
 - ``__main__``: ``python -m fabric.search serve | copy | check``.
 
-Off unless ``serve`` or ``copy`` is started and a profile's ``placement.sessions`` reads ``fabric``. No caller is
-wired yet: the session search tool and ``lcm_grep`` still read the computer's own store.
+Off unless ``serve`` or ``copy`` is started and a profile's ``placement.sessions`` reads ``fabric``. The
+callers are ``session_search`` and ``lcm_grep``, through ``tools/central_search.py``.
 """
 from .client import Answer, CentralReads, Found, Unreachable, central_reads
 from .door import FallbackCopy, SearchableStore, listen
