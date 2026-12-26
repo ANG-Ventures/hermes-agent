@@ -301,6 +301,40 @@ def test_http_reconnect_refreshes_readonly_hint_for_retry_safety(hermes_home) ->
         assert srv.faults.call_counts.get("read_item", 0) == calls_before
 
 
+def test_http_reconnect_adopts_a_changed_tool_list(hermes_home) -> None:
+    """A server restarted with other tools sends no tools/list_changed: the reconnect's own tools/list must count."""
+    from tests.waiting import wait_until
+    from tools.mcp.runtime import reconnect_mcp_server
+
+    with RunningFakeHttpMcpServer() as srv:
+        hermes_home.write_config({
+            "mcp_servers": {"house": {"url": srv.url, "trust": "full", "tools": {"exclude": ["hidden_tool"]}}}
+        })
+        discover_mcp_tools()
+        assert registry.get_entry("mcp__house__write_item") is not None
+
+        def _reconnect() -> None:
+            lists = srv.faults.methods_seen.count("tools/list")
+            assert reconnect_mcp_server("house")
+            wait_until(lambda: srv.faults.methods_seen.count("tools/list") > lists and task._ready.is_set(),
+                       timeout=10.0, what="reconnected and listed tools")
+
+        (task,) = get_runtime_store().servers.values()
+        generation = registry._generation
+        _reconnect()
+        assert registry._generation == generation  # same tools: nothing re-registered, no tools[] rebuild
+
+        srv._mcp.tool(name="self_status")(lambda: "ring idle")
+        srv._mcp.tool(name="hidden_tool")(lambda: "no")
+        srv._mcp._tool_manager._tools.pop("write_item")
+        _reconnect()
+        assert registry.get_entry("mcp__house__self_status") is not None
+        assert "ring idle" in json.dumps(_call("mcp__house__self_status"))
+        assert registry.get_entry("mcp__house__write_item") is None
+        assert registry.get_entry("mcp__house__hidden_tool") is None  # the profile's filter still applies
+        assert registry.get_entry("mcp__house__list_resources") is not None
+
+
 def _write_mtls_bundle(tmp_path) -> tuple[str, str, str, str, str]:
     import datetime as dt
     import ipaddress
