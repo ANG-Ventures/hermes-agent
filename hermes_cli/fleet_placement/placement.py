@@ -3510,25 +3510,87 @@ def _row_footprint(row: Mapping) -> Footprint:
     return Footprint(*(float(row.get(k) or 0.0) for k in FOOTPRINT_KEYS))
 
 
+#: t_bdaf6926: admissions.jsonl moves to admissions.jsonl.1 when the line being written is this much newer than its first
+#: line. The longest live reader looks back 24 h (fleet-allocation-weekly, allocate-ace-render); 7 d is ~0.7 GB, twice.
+ADMISSIONS_GEN_S = 7 * 86400.0
+ADMISSIONS_LOCK_WAIT_S = 1.0
+
+
+def _first_at(f) -> Optional[float]:
+    """`at` of the journal's first stamped line, or None (missing, unreadable, or no stamp in its first 100 lines: a
+    torn first line must not stop the rotation for ever)."""
+    try:
+        with f.open("r", encoding="utf-8") as fh:
+            for _, line in zip(range(100), fh.buffer):
+                try:
+                    at = json.loads(line).get("at")
+                except (ValueError, AttributeError):
+                    continue
+                if _num(at):
+                    return float(at)
+    except OSError:
+        pass
+    return None
+
+
+@contextlib.contextmanager
+def _journal_locked(directory, name: str):
+    """Yields True under LOCK_EX on <journal>.lock, False when it cannot be had within ADMISSIONS_LOCK_WAIT_S. A lock of
+    its own: allocd journals a refusal without the reservation flock (t_c9fd9c5e). Always the innermost lock."""
+    import fcntl
+    try:
+        fh = (directory / (name + ".lock")).open("a+")
+    except OSError:
+        yield False
+        return
+    with fh:
+        deadline, got = time.monotonic() + ADMISSIONS_LOCK_WAIT_S, False
+        while not got:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)  # process-helper: ok -- hermes-agent and the hosts get this file without file_lock.py
+                got = True
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.005)
+        yield got
+
+
+def _rotate_journal(directory, name: str, lines: List[dict]) -> None:
+    """Move a journal whose first line is ADMISSIONS_GEN_S older than the newest of ``lines`` to ``<name>.1``. The caller
+    holds _journal_locked. The rename keeps the inode, so a writer that already opened the file loses nothing. A failed
+    rename leaves the journal as it is."""
+    first = _first_at(directory / name)
+    newest = max((float(x["at"]) for x in lines if _num(x.get("at"))), default=None)
+    if first is not None and newest is not None and newest - first > ADMISSIONS_GEN_S:
+        with contextlib.suppress(OSError):
+            os.replace(name, name + ".1", src_dir_fd=directory.fd, dst_dir_fd=directory.fd)
+
+
 def _append_admissions(ap: Path, lines: List[dict], *, root=None) -> bool:
     """Append lifecycle lines DURABLY (fsync, Prism d91b204660f6) right after the fsync'd ledger write they describe.
     A failure is reported on stderr, never raised: the reservation change it describes already committed, and the
     reservation ledger (not this audit journal) is what admission accounting reads. -> True when every line is
-    journaled (nothing to write counts), False when the append failed (t_1e5701d1: a tail keeps its row on False)."""
+    journaled (nothing to write counts), False when the append failed (t_1e5701d1: a tail keeps its row on False).
+    Append and rotation share the journal's lock; an append that could not take it writes and never rotates."""
     if not lines:
         return True
     try:
         stage = _durability()._stage
-        with _ledger_directory(ap, root=root) as directory, (directory / ap.name).open("a") as fh:
-            lines = _not_yet_journaled(directory / ap.name, lines)
-            # t_1e5701d1 (5f10fec47e05): a torn earlier append left a line with no newline; start a new line rather
-            # than glue this record onto the fragment
-            lead = "" if _ends_in_newline(directory / ap.name) else "\n"
-            # Even a duplicate may be a flushed but unsynced line. Retry both fsyncs.
-            # t_2f30f5b5: the append and its fsyncs are their own stages (admissions.jsonl is ~0.5 GB on the Studio)
-            with stage("admissions_write"):
-                fh.write(lead + "".join(json.dumps(x, sort_keys=True) + "\n" for x in lines))
-                fh.flush()
+        with _ledger_directory(ap, root=root) as directory, contextlib.ExitStack() as opened:
+            with _journal_locked(directory, ap.name) as held:
+                if held:
+                    _rotate_journal(directory, ap.name, lines)
+                fh = opened.enter_context((directory / ap.name).open("a"))
+                lines = _not_yet_journaled(directory / ap.name, lines, directory / (ap.name + ".1"))
+                # t_1e5701d1 (5f10fec47e05): a torn earlier append left a line with no newline; start a new line rather
+                # than glue this record onto the fragment
+                lead = "" if _ends_in_newline(directory / ap.name, fh) else "\n"
+                # Even a duplicate may be a flushed but unsynced line. Retry both fsyncs.
+                # t_2f30f5b5: the append and its fsyncs are their own stages
+                with stage("admissions_write"):
+                    fh.write(lead + "".join(json.dumps(x, sort_keys=True) + "\n" for x in lines))
+                    fh.flush()
             with stage("admissions_fsync"):
                 os.fsync(fh.fileno())
                 os.fsync(directory.fd)
@@ -3538,15 +3600,21 @@ def _append_admissions(ap: Path, lines: List[dict], *, root=None) -> bool:
         return False
 
 
-def _ends_in_newline(f) -> bool:
+def _ends_in_newline(f, writer) -> bool:
     """True when the journal is empty or its last byte is a newline, or it cannot be read (a write-only journal
-    appends as before rather than lose the record; Prism c4e4c6980558)."""
+    appends as before rather than lose the record; Prism c4e4c6980558). False when ``f`` is no longer the file
+    ``writer`` has open: a rotation ran between the two opens (an append without the journal lock), so its end is
+    unknown and a blank line is the safe answer."""
     try:
         with f.open("r", encoding="utf-8") as fh:    # a RootFile opens "r"/"a" only; read the bytes via .buffer
+            if os.fstat(fh.fileno()).st_ino != os.fstat(writer.fileno()).st_ino:
+                return False
             if fh.buffer.seek(0, os.SEEK_END) == 0:
                 return True
             fh.buffer.seek(-1, os.SEEK_END)
             return fh.buffer.read(1) == b"\n"
+    except FileNotFoundError:
+        return False
     except OSError:
         return True
 
@@ -3559,41 +3627,59 @@ def _valid_release_line(row):
             and row.get("released_at") is not None and row.get("job_class") == COMMIT_CLASS)
 
 
-def _journal_size(ap: Path, *, root=None) -> int:
+def _journal_mark(ap: Path, *, root=None) -> dict:
+    """{_from: the journal's size, _gen: its inode} now: where a line first appended after this moment can start."""
     try:
         with _ledger_directory(ap, root=root) as directory:
-            return int((directory / ap.name).stat().st_size)
+            st = (directory / ap.name).stat()
+            return {"_from": int(st.st_size), "_gen": int(st.st_ino)}
     except OSError:
         # Audit availability must never prevent the reservation release itself.
-        return 0
+        return {"_from": 0}
 
 
-def _not_yet_journaled(f, lines: List[dict]) -> List[dict]:
+def _spans(f, older, lines: List[dict]) -> List[tuple]:
+    """[(journal file, byte to scan from)] that can hold a line marked by _journal_mark. The mark names the generation
+    it was taken in: when that one is now ``older`` (.1), the line is in its rest or anywhere in the current file. A
+    mark with no _gen (booked before t_bdaf6926) is read as before: a file shorter than _from was rotated."""
+    start = min(int(x["_from"]) for x in lines)
+    st, gens = f.stat(), {x.get("_gen") for x in lines}
+    if gens == {st.st_ino} or (gens == {None} and st.st_size >= start):
+        return [(f, start if st.st_size >= start else 0)]
+    try:
+        size = older.stat().st_size if older is not None else None
+    except OSError:
+        size = None
+    return ([] if size is None else [(older, start if size >= start else 0)]) + [(f, 0)]
+
+
+def _not_yet_journaled(f, lines: List[dict], older=None) -> List[dict]:
     """18d0f53d4c8f: a line carrying ``_from`` (a released tail's ``released`` line, kept in its durable row) is
     re-emitted by every retry and by the tail's prune; it is written only when no line with its ``line_id`` follows
     byte ``_from`` (the journal size before its first append), so a lost OR a landed-but-unacknowledged append ends as
     exactly one line. Callers hold the ledger flock, so the check and the append are one step.
     A line counts only when it parses and its ``line_id`` IS the key (t_1e5701d1, 5f10fec47e05): a torn or glued
     line that merely contains the key does not. A whole record missing only its final newline (the last line of
-    the journal) counts too: the caller's append writes that newline (0d2d170029bf, t_ffe5afaf)."""
+    the journal) counts too: the caller's append writes that newline (0d2d170029bf, t_ffe5afaf).
+    ``older`` = the generation before ``f``: a rotation since the mark can have moved the line there (_spans)."""
     once = [x for x in lines if "_from" in x]
     if not once:
         return lines
-    start = min(int(x["_from"]) for x in once)
-    with f.open("r", encoding="utf-8") as fh:
-        fh.buffer.seek(start if f.stat().st_size >= start else 0)      # a rotated journal: scan the new one whole
-        missing = {x["line_id"] for x in once}
-        for line in fh.buffer:
-            if any(json.dumps(k).encode() in line for k in missing):
-                try:
-                    got = json.loads(line)
-                except ValueError:
-                    got = None
-                if isinstance(got, dict) and isinstance(got.get("line_id"), str):
-                    missing.discard(got["line_id"])
-            if not missing:
-                break
-    return [{k: v for k, v in x.items() if k != "_from"} for x in lines
+    missing = {x["line_id"] for x in once}
+    for part, start in _spans(f, older, once):
+        with part.open("r", encoding="utf-8") as fh:
+            fh.buffer.seek(start)
+            for line in fh.buffer:
+                if any(json.dumps(k).encode() in line for k in missing):
+                    try:
+                        got = json.loads(line)
+                    except ValueError:
+                        got = None
+                    if isinstance(got, dict) and isinstance(got.get("line_id"), str):
+                        missing.discard(got["line_id"])
+                if not missing:
+                    break
+    return [{k: v for k, v in x.items() if k not in ("_from", "_gen")} for x in lines
             if "_from" not in x or x["line_id"] in missing]
 
 
@@ -4069,7 +4155,7 @@ def _release_ledger(reservation_id: str, *, path=None, now: Optional[float] = No
             if tail is not None:
                 # the tail's line rides in its durable row until the row ends (18d0f53d4c8f)
                 lines[-1] = r["release_line"] = {**lines[-1], "line_id": f"{r['id']}:released",
-                                                 "_from": _journal_size(admissions_path_for(p, admissions_path), root=root)}
+                                                 **_journal_mark(admissions_path_for(p, admissions_path), root=root)}
                 r["until"], r["released_at"] = tail, now
                 rows.append(r)
                 if commit_tail is not None:
