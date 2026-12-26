@@ -467,6 +467,12 @@ def test_skips_when_rerun():
     if ran("then-skips") > 1:
         pytest.skip("not twice")
     assert False
+
+@pytest.mark.xfail(strict=True, raises=AssertionError)
+def test_xfails_when_rerun():
+    if ran("then-xfails") == 1:
+        raise RuntimeError("not the declared failure")
+    assert False
 '''
 
 
@@ -522,6 +528,13 @@ def test_a_skip_is_never_rerun_and_never_a_way_out_of_red(tmp_path, capsys):
     assert (rc, got["flakes"]) == (1, [])
     assert got["failed_ids"] == [f"{f}::test_skipped", f"{f}::test_skips_when_rerun"]
     assert {name: len(runs) for name, runs in pids.items()} == {"skipped": 1, "then-skips": 2}
+
+
+def test_a_rerun_that_fails_as_a_strict_xfail_is_no_pass(tmp_path, capsys):
+    f = "tests/test_rerun.py"
+    rc, got, _, pids = _rerun(tmp_path, capsys, ["test_xfails_when_rerun"], "--group", "files")
+    assert (rc, got["failed_ids"], got["flakes"]) == (1, [f"{f}::test_xfails_when_rerun"], [])
+    assert len(pids["then-xfails"]) == 2
 
 
 @pytest.mark.parametrize("run,code", [(1, 3), (2, 1), (2, 3)])

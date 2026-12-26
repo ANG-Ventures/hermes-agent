@@ -330,11 +330,11 @@ def _rerun_reds(python: str, repo: Path, units: dict[str, list[str]], result: La
         trusted = data["rc"] in (0, 1) and unit not in second.failed_ids   # the unit's own name: PYTEST EXIT
         for item in items:
             line = result.reds[item]
-            if trusted and item in second.executed:
+            if trusted and second.executed.get(item) == "passed":   # a strict xfail failed again: no pass
                 result.failures.remove(line)
                 result.failed_ids.discard(item)
-                result.flakes[item] = {"first": line.removeprefix(f"RED {item}: "), "rerun": second.executed[item]}
-                result.executed[item] = second.executed[item]
+                result.flakes[item] = {"first": line.removeprefix(f"RED {item}: "), "rerun": "passed"}
+                result.executed[item] = "passed"
             else:
                 print(f"canary-lane: rerun of {item}: still RED")
 
