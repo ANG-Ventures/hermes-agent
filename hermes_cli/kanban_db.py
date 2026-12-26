@@ -19180,6 +19180,49 @@ SCHEDULED_UNWOKEN_THRESHOLD_SECONDS = 24 * 3600
 
 
 @_home_session_guarded("schedule")
+def schedule_wake_history(conn: sqlite3.Connection, task_id: str, event_id: int):
+    """Only park and timer facts known at this wake, in append order."""
+    return conn.execute(
+        "SELECT kind, payload FROM task_events WHERE task_id = ? AND id <= ? "
+        "AND kind IN ('scheduled', 'schedule_wake_set', 'schedule_elapsed') ORDER BY id",
+        (task_id, event_id),
+    ).fetchall()
+
+
+def idle_apollo_todos(conn: sqlite3.Connection, cutoff: int, limit: int,
+                      candidates: Optional[list[str]] = None) -> list[str]:
+    """Oldest quiet first. Recheck only shortlisted ids under the writer lock."""
+    if limit <= 0:
+        return []
+    sql = """
+        SELECT t.id, max(t.created_at, coalesce((
+            SELECT max(e.created_at) FROM task_events e WHERE e.task_id = t.id
+            AND e.kind NOT IN ('mechanical_wake', 'needs_operator')
+        ), t.created_at)) AS quiet_since
+        FROM tasks t WHERE t.status = 'todo' AND t.assignee = 'human:apollo'
+        AND t.next_eligible_at IS NULL AND t.created_at <= ?
+    """
+    if candidates is not None:
+        sql += " AND t.id IN (" + ",".join("?" for _ in candidates) + ")"
+    rows = conn.execute(sql + " ORDER BY quiet_since, t.id", (cutoff, *(candidates or [])))
+    ids = []
+    for row in rows:
+        if row["quiet_since"] > cutoff or len(ids) >= limit:
+            break
+        if _parents_satisfied(conn, row["id"]):
+            ids.append(row["id"])
+    return ids
+
+
+def count_idle_wakes(conn: sqlite3.Connection, since: int) -> int:
+    """Board-wide reminder usage; ordinary elapsed timers do not spend it."""
+    return conn.execute(
+        "SELECT count(*) FROM task_events WHERE kind = 'schedule_elapsed' AND created_at >= ? "
+        "AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.idle_todo') END = 1",
+        (since,),
+    ).fetchone()[0]
+
+
 def set_schedule_wake(
     conn: sqlite3.Connection,
     task_id: str,

@@ -247,16 +247,22 @@ def nonspawnable(assignee: Any) -> bool:
 
 def park_facts(conn: Any, task_id: str, event_id: Any) -> dict:
     """Why the card was parked and how many schedule_elapsed wakes it has had, for the wake that just fired."""
-    row = conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND id < ? AND kind = 'scheduled' "
-                       "ORDER BY id DESC LIMIT 1", (task_id, event_id)).fetchone()
-    try:
-        park = json.loads(row["payload"] or "{}") if row else {}
-        parked_for = park.get("reason") if isinstance(park, dict) else None
-    except ValueError:
-        parked_for = None
-    wakes = conn.execute("SELECT COUNT(*) FROM task_events WHERE task_id = ? AND id <= ? AND kind = "
-                         "'schedule_elapsed'", (task_id, event_id)).fetchone()[0]
-    return {"parked_for": _clip(parked_for, 400), "wakes": int(wakes)}
+    from hermes_cli import kanban_db as kb
+
+    parked_for = None
+    wakes = 0
+    for row in kb.schedule_wake_history(conn, task_id, event_id):
+        if row["kind"] == "schedule_elapsed":
+            wakes += 1
+            continue
+        try:
+            park = json.loads(row["payload"] or "{}")
+        except ValueError:
+            park = {}
+        reason = park.get("reason") if isinstance(park, dict) else None
+        if row["kind"] == "scheduled" or str(reason or "").strip():
+            parked_for = reason
+    return {"parked_for": _clip(parked_for, 400), "wakes": wakes}
 
 
 def is_stuck(kind: str, payload: Optional[dict]) -> bool:

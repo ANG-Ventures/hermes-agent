@@ -145,7 +145,10 @@ They also coexist inside one run. A kanban task executes in an isolated managed 
 
 The dispatcher reminds the home session about undated `human:apollo` todo cards
 with no open dependency after 24 quiet hours. A reminder starts another 24-hour
-window without changing card status. Set `kanban.apollo_idle_wake: false` in the
+window without changing card status. Longest quiet first, the dispatcher sends up to
+`kanban.apollo_idle_wake_per_tick` (default 3) reminders per tick and
+`kanban.apollo_idle_wake_per_day` (default 12) per board per calendar day in the
+configured time zone. Set `kanban.apollo_idle_wake: false` in the
 board home's `config.yaml` to disable these reminders without disabling timed wakes.
 
 

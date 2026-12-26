@@ -1297,12 +1297,45 @@ def test_apollo_wake_explains_last_park_and_orders_choices(env):
     tid = _scheduled_wake_elapses(env, "human:apollo")
     with kb.connect_closing() as conn:
         now = int(time.time())
-        assert kb.schedule_task(conn, tid, reason="vendor confirmation", wake_at=now - 1)
+        assert kb.schedule_task(conn, tid, reason="QA", wake_at=now - 1)
+        for reason in ("vendor confirmation", None):
+            assert kb.set_schedule_wake(conn, tid, actor="default", reason=reason, wake_at=now)[0]
         assert kb.wake_due_scheduled(conn, now=now) == [tid]
     text = _one_turn(env, _tick(env))
     assert 'wake 2; it was parked for: "vendor confirmation"' in text
     assert text.index("close the card") < text.index("assign it to a worker") < text.index("park it again")
     assert "leftover on its own card" in text and "name who and what" in text
+
+
+def _idle_ids(conn):
+    return [row[0] for row in conn.execute(
+        "SELECT task_id FROM task_events WHERE kind='schedule_elapsed' "
+        "AND json_extract(payload, '$.idle_todo') ORDER BY id")]
+
+
+def test_apollo_idle_empty_tick_is_read_only(env, monkeypatch):
+    with kb.connect_closing() as conn:
+        monkeypatch.setattr(kb, "write_txn", lambda conn: pytest.fail("unexpected writer"))
+        assert kb.wake_due_scheduled(conn) == []
+
+
+def test_apollo_idle_burst_oldest_first(env, monkeypatch):
+    now = int(time.time())
+    with kb.connect_closing() as conn:
+        ids = [kb.create_task(conn, title=f"quiet {i}", session_id=env["owner"].session_id,
+                              boomerang_wake=False, assignee="human:apollo") for i in range(36)]
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET created_at = ?", (now - 100000,))
+            conn.executemany("UPDATE task_events SET created_at = ? WHERE task_id = ?",
+                             [(now - 90000 + i, tid) for i, tid in enumerate(ids)])
+        for tick in range(1, 6):
+            kb.wake_due_scheduled(conn, now=now)
+            assert _idle_ids(conn) == ids[:min(3 * tick, 12)]
+        monkeypatch.setattr(kb, "_board_home_kanban_cfg", lambda: {
+            "apollo_idle_wake_per_tick": 2, "apollo_idle_wake_per_day": 15})
+        for count in (14, 15, 15):
+            kb.wake_due_scheduled(conn, now=now)
+            assert _idle_ids(conn) == ids[:count]
 
 
 def test_apollo_quiet_day_wakes_only_eligible_todo_once(env, monkeypatch):
@@ -1327,9 +1360,10 @@ def test_apollo_quiet_day_wakes_only_eligible_todo_once(env, monkeypatch):
         with monkeypatch.context() as m:
             m.setattr(kb, "_board_home_kanban_cfg", lambda: {"apollo_idle_wake": False})
             assert kb.wake_due_scheduled(conn, now=now) == []
-        assert kb.wake_due_scheduled(conn, now=now) == [tid]
+        assert kb.wake_due_scheduled(conn, now=now) == []  # not a timed transition
         assert kb.wake_due_scheduled(conn, now=now + 1) == []
         assert kb.get_task(conn, tid).status == "todo"
+        assert _idle_ids(conn) == [tid]
     text = _one_turn(env, _tick(env))
     assert tid in text and "quiet for 24 hours" in text and "close the card" in text
 
