@@ -9,13 +9,17 @@ numbered :data:`MARK`; the local text never changes. A text that holds a known s
   :func:`local_form`), so a changed rule cannot make our own text look like a person's edit.
 * **Made at a refusal only** (:func:`make`), for a text Linear does not hold. One that is there in full stays compared
   in full.
+* **A value once hidden stays hidden.** The values the rules found are kept with the record. Every line that repeats one
+  is marked too, and so is every line of a later text of the field that holds one, though no rule matches it there
+  (:func:`carried`). Where no mask can be made, that text is refused.
 * **A person's edit** of a masked title or body gets the hidden line ends back at the marks (:func:`imported`); a mark
   that is changed, missing or there twice holds the card.
 
 Named limits. Withheld whole, as before: a text that already contains something that reads as a mark, one whose matching
-value goes on in the next line (an open quote, a backslash), and one of a card taken in from a person's Linear issue. A
+value goes on in the next line or may (:func:`_goes_on`), and one of a card taken in from a person's Linear issue. A
 masked comment stays masked: comments in Linear are append-only. With the switch off again no new mask is made; the
-recorded ones stay in use.
+recorded ones stay in use. A value is followed within its own field only, and no longer than a masked text of the field
+is in Linear.
 """
 from __future__ import annotations
 
@@ -24,20 +28,31 @@ import re
 import sqlite3
 from typing import Any, Optional
 
-from hermes_cli import kanban_db as kb, kanban_linear_secret_release as sr
+from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_secret_release as sr
 
 TABLE = "kanban_linear_out_masked"
-# hidden: of a card's text, the replaced line ends, a JSON list in mark order. confirmed: read back from Linear.
+# hidden, found: of a card's text, the replaced line ends in mark order and the values the rules found in them, JSON
+# lists. confirmed: read back from Linear. A row whose hash is that of ``sent`` itself is of a text the operator released:
+# it only says what the marks still in Linear stand for (:func:`unmask`).
 SCHEMA = (f"CREATE TABLE IF NOT EXISTS {TABLE} (kind TEXT NOT NULL, key TEXT NOT NULL, field TEXT NOT NULL,"
-          " hash TEXT NOT NULL, sent TEXT NOT NULL, hidden TEXT NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0,"
+          " hash TEXT NOT NULL, sent TEXT NOT NULL, hidden TEXT NOT NULL, found TEXT NOT NULL,"
+          " confirmed INTEGER NOT NULL DEFAULT 0,"
           " PRIMARY KEY (kind, key, field, hash))")
 RULES = frozenset({"assignment", "auth_header", "url_credential"})
 MASKED = "masked"   # beside kanban_linear_secret_release.RELEASED and REFUSED
 MARK = "(rest of line withheld {} of {} by the send filter)"
 _MARK = re.compile(r"\(rest of line withheld ([0-9]+) of ([0-9]+) by the send filter\)")
-# A value that goes on in the next line (an open quote, a backslash), where the line rules do not see the rest of it.
-_OPEN = re.compile(r"""[=:]\s*(["'])(?:(?!\1).)*$|\S\\$""")
-_HEAD = 6   # the redactor's own mask leaves up to this many characters of a value readable (agent.redact._mask_token)
+# A line whose value goes on in the next one, which the line rules do not judge with it: a YAML block, an opening bracket,
+# a here-document, a trailing ``+`` or backslash, a triple quote.
+_OPEN = re.compile(r"""[:=]\s*(?:[!&]\S*\s+)*(?:[|>][-+0-9]*(?:\s+\#.*)?|[(\[{])\s*$|<<|\s\+\s*$|\S\\$|\"{3}|'{3}""")
+_APOSTROPHE = re.compile(r"(?<=\w)'(?=(?:s|t|re|ve|ll|d|m)\b)")
+_LEAD = re.compile(r"[\s>|]*")                                      # indentation, block quote, table edge
+_KEY_LEAD = re.compile(r"[\s>|]*(?:(?:[-*+]|[0-9]+[.)])\s+)*")      # and the list signs before a key
+# What the redactor puts for a value: these, or the value's first ``_HEAD`` and last ``_TAIL`` characters around ``...``.
+_SHOWN = re.compile(r"\*{3}|\.{3}|\[redacted\]")
+_HEAD, _TAIL = 6, 4   # agent.redact._mask_token
+_AROUND = "`'\"()[]{}<>,;.:!?\\ \t\r"
+_SHORT = 8            # a value shorter than this is found again only as a word of its own
 CHANGED = "mask_mark_changed_in_linear"   # the hold reason of a person's edit that changed or removed a mark
 
 
@@ -54,7 +69,7 @@ def _judged(text: str) -> str:
 def _cut(line: str, judged: str) -> int:
     """Where the matching word of ``line`` starts; 0 (the whole line) when that would leave a backtick open."""
     at = next((i for i, (a, b) in enumerate(zip(line, judged)) if a != b), min(len(line), len(judged)))
-    at = max(0, at - _HEAD)
+    at = max(0, at - _HEAD) if judged.startswith("...", at) else at
     while at and not line[at - 1].isspace():
         at -= 1
     return 0 if line[:at].count("`") % 2 else at
@@ -65,25 +80,67 @@ def _marked(lines: list, cuts: dict) -> list:
     return [line[:cuts[n]] + MARK.format(number[n], len(cuts)) if n in cuts else line for n, line in enumerate(lines)]
 
 
-def mask(text: str) -> Optional[tuple]:
-    """``(masked form, hidden line ends)``, or None: nothing matches, it may not be masked, or masking is not enough."""
+def _goes_on(line: str, after: str) -> bool:
+    """The value on ``line`` may go on in ``after``, the next line: :data:`_OPEN`, a quote that is open when a backslash
+    before a quote is read either way, or a next line indented deeper than the key."""
+    plain = _APOSTROPHE.sub("", line)
+    unescaped = re.sub(r"\\.", "", plain)
+    return (_OPEN.search(line) is not None or any(t.count(q) % 2 for t in (plain, unescaped) for q in "\"'")
+            or bool(after.strip()) and _LEAD.match(after).end() > _KEY_LEAD.match(line).end())
+
+
+def _values(line: str, judged: str) -> Optional[set]:
+    """The values the rules replaced in ``line``, without the punctuation around them; None: it cannot be told."""
+    kept, shown = _SHOWN.split(judged), _SHOWN.findall(judged)
+    if line == judged:
+        return set()
+    if not shown or not line.startswith(kept[0]) or not line.endswith(kept[-1]):
+        return None
+    out, at = set(), len(kept[0])
+    for n, (mark, rest) in enumerate(zip(shown, kept[1:]), 1):
+        end = len(line) - len(rest) if n == len(shown) else line.find(rest, at)
+        if end < at:
+            return None
+        if line[at:end] != mark:
+            value = line[max(0, at - _HEAD):end + _TAIL] if mark == "..." else line[at:end]
+            out.add(value.strip(_AROUND) or value)   # and the long parts of a cookie, a pair or a phrase
+            out.update(part for part in re.split(r"[\s=;:&,]+", value.strip(_AROUND)) if len(part) >= _SHORT)
+        at = end + len(rest)
+    return out - {""}
+
+
+def _without(text: str, values: Any) -> str:
+    """``text`` with every one of ``values`` in it replaced; ``text`` itself when it holds none."""
+    for value in sorted(values, key=len, reverse=True):
+        edges = ("", "") if len(value) >= _SHORT else (r"(?<!\w)", r"(?!\w)")
+        text = re.sub(edges[0] + re.escape(value) + edges[1], "***", text)
+    return text
+
+
+def mask(text: str, before: Any = ()) -> Optional[tuple]:
+    """``(masked form, hidden line ends, values found)``, or None: nothing matches, it may not be masked, or masking is
+    not enough. ``before``: values hidden in an older text of the field, which match like a rule."""
     from agent.redact import egress_rules, known_secret_classes
-    rules = egress_rules(text)
-    if not rules or not RULES.issuperset(rules) or known_secret_classes(text) != () or _MARK.search(text):
+    rules, found = egress_rules(text), {v for v in before if _without(text, (v,)) != text}
+    if (not (rules or found) or not RULES.issuperset(rules) or known_secret_classes(text) != ()
+            or _MARK.search(text)):
         return None
     lines, cuts = text.split("\n"), {}
-    for whole in (False, True):   # from the matching word on; then, where a rule still matches, the whole line
+    for whole in (False, True):   # from the matching word on; then, where a line still matches, all of it
         now = _marked(lines, cuts)
         judged = _judged("\n".join(now)).split("\n")
-        if len(judged) != len(lines):
+        news = [_values(a, b) for n, (a, b) in enumerate(zip(now, judged)) if n not in cuts]   # a cut one shows our mark
+        if len(judged) != len(lines) or None in news:
             return None
-        cuts.update({n: 0 if whole else _cut(a, b) for n, (a, b) in enumerate(zip(now, judged)) if a != b})
+        found = found.union(*news)
+        shown = [b if a != b else _without(a, found) for a, b in zip(now, judged)]
+        cuts.update({n: 0 if whole else _cut(a, b) for n, (a, b) in enumerate(zip(now, shown)) if a != b})
     sent = "\n".join(_marked(lines, cuts))
-    if any(_OPEN.search(lines[n].rstrip("\r")) for n in cuts if n + 1 < len(lines)):
+    if any(n + 1 < len(lines) and _goes_on(lines[n].rstrip("\r"), lines[n + 1]) for n in cuts):
         return None
-    if egress_rules(sent) or known_secret_classes(sent) != ():
+    if egress_rules(sent) or known_secret_classes(sent) != () or _without(sent, found) != sent:
         return None
-    return sent, [lines[n][cuts[n]:] for n in sorted(cuts)]
+    return sent, [lines[n][cuts[n]:] for n in sorted(cuts)], sorted(found)
 
 
 def _restored(text: str, hidden: list) -> Optional[str]:
@@ -95,19 +152,21 @@ def _restored(text: str, hidden: list) -> Optional[str]:
 
 
 def _records(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str) -> dict:
-    """``{hash of the full text: (sent, hidden)}``."""
+    """``{hash of the full text: (sent, hidden, found)}``."""
     if conn is None or not sr._has(conn, TABLE):
         return {}
-    return {h: (sent, json.loads(hidden)) for h, sent, hidden in conn.execute(
-        f"SELECT hash, sent, hidden FROM {TABLE} WHERE kind = ? AND key = ? AND field = ?", (kind, key, field))}
+    return {h: (sent, json.loads(hidden), json.loads(found)) for h, sent, hidden, found in conn.execute(
+        f"SELECT hash, sent, hidden, found FROM {TABLE} WHERE kind = ? AND key = ? AND field = ?", (kind, key, field))}
 
 
-def _record(conn: sqlite3.Connection, kind: str, key: str, field: str, text: str, sent: str, hidden: list) -> None:
+def _record(conn: sqlite3.Connection, kind: str, key: str, field: str, text: str, sent: str, hidden: list,
+            found: list) -> None:
     from hermes_cli.kanban_linear_out import text_hash
     with kb.write_txn(conn):
         conn.execute(SCHEMA)
-        conn.execute(f"INSERT INTO {TABLE} (kind, key, field, hash, sent, hidden) VALUES (?, ?, ?, ?, ?, ?)",
-                     (kind, key, field, text_hash(text), sent, json.dumps(hidden if kind == "card" else [])))
+        conn.execute(f"INSERT INTO {TABLE} (kind, key, field, hash, sent, hidden, found) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                     (kind, key, field, text_hash(text), sent,
+                      *(json.dumps(part if kind == "card" else []) for part in (hidden, found))))
 
 
 def sent_form(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str, text: Any) -> Any:
@@ -116,6 +175,16 @@ def sent_form(conn: Optional[sqlite3.Connection], kind: str, key: str, field: st
     if not isinstance(text, str) or not text:
         return text
     return _records(conn, kind, key, field).get(text_hash(text), (text,))[0]
+
+
+def carried(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str, text: Any) -> list:
+    """The values hidden in an older text of the field that ``text`` holds, when it has no masked form of its own and the
+    operator did not release it: it may not leave as it is, though no rule matches."""
+    from hermes_cli.kanban_linear_out import text_hash
+    if not isinstance(text, str) or not text or text_hash(text) in (records := _records(conn, kind, key, field)):
+        return []
+    held = sorted({v for *_, found in records.values() for v in found if _without(text, (v,)) != text})
+    return [] if held and sr.released(conn, kind, key, field, text) else held
 
 
 def outgoing(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str, text: Any) -> Any:
@@ -133,8 +202,8 @@ def local_form(conn: Optional[sqlite3.Connection], card: str, field: str, sent: 
     """The full text of ``card`` whose recorded form is exactly ``sent``, the current ``local`` one before any other;
     None: there is none."""
     from hermes_cli.kanban_linear_out import text_hash
-    full = {h: _restored(sent, hidden) for h, (form, hidden) in _records(conn, "card", card, field).items()
-            if form == sent}
+    full = {h: _restored(sent, hidden) for h, (form, hidden, _) in _records(conn, "card", card, field).items()
+            if form == sent and h != text_hash(form)}
     return full.get(text_hash(local), next(iter(full.values()), None))
 
 
@@ -159,7 +228,7 @@ def make(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str, te
     if (digest in _records(conn, kind, key, field) or sr.known(conn, digest)
             or _in_linear(conn, kind, key, field, digest) or sr.released(conn, kind, key, field, text)):
         return False
-    made = mask(text)
+    made = mask(text, carried(conn, kind, key, field, text))
     if made is not None:
         _record(conn, kind, key, field, text, *made)
     return made is not None
@@ -185,7 +254,8 @@ def confirmed(conn: sqlite3.Connection) -> list:
 
 def unmask(conn: sqlite3.Connection, card: str, field: str, text: str) -> None:
     """The operator released ``text``: the masked form in Linear becomes the plain baseline, and the card goes out
-    again, now with the full text. Inside the releasing transaction."""
+    again, now with the full text. The record stays, under the hash of the form, until Linear holds the full text: a
+    person may still edit beside the marks. Inside the releasing transaction."""
     from hermes_cli import kanban_linear_out as lo
     full, form = lo.text_hash(text), sent_form(conn, "card", card, field, text)
     if form == text:
@@ -193,8 +263,10 @@ def unmask(conn: sqlite3.Connection, card: str, field: str, text: str) -> None:
     for column in ("hash", "sent_hash"):
         conn.execute(f"UPDATE kanban_linear_out_text SET {column} = ? WHERE card = ? AND field = ? AND {column} = ?",
                      (lo.text_hash(form), card, field, full))
-    conn.execute(f"DELETE FROM {TABLE} WHERE kind = 'card' AND key = ? AND field = ? AND hash = ?", (card, field, full))
-    lo.send_again(conn, card)
+    conn.execute(f"UPDATE OR REPLACE {TABLE} SET hash = ?, confirmed = 0 WHERE kind = 'card' AND key = ? AND field = ?"
+                 " AND hash = ?", (lo.text_hash(form), card, field, full))
+    if cap.enrollment(conn) is not None:
+        lo.mark_card(conn, card)
 
 
 def imported(conn: sqlite3.Connection, card: str, values: dict, local_body: Optional[str]) -> Optional[dict]:
@@ -205,19 +277,20 @@ def imported(conn: sqlite3.Connection, card: str, values: dict, local_body: Opti
     from hermes_cli import kanban_linear_out as lo
     out, new = dict(values), []
     for field in lo.TEXT_FIELDS:
-        value = values.get(field)
-        records = _records(conn, "card", card, field)
-        text = lo._linear_text(value, local_body) if field == "body" else value
-        hidden = [records[h][1] for h in lo._rows(conn, card).get(field, ()) if h in records] if records else []
-        # not masked, or unchanged (:func:`local_form` has mapped it)
-        if not hidden or not isinstance(value, str) or not isinstance(text, str) or lo.text_hash(text) in records:
+        records = _records(conn, "card", card, field) if field in values else {}
+        held = [records[h][1:] for h in lo._rows(conn, card).get(field, ()) if h in records] if records else []
+        if not held:   # not masked
             continue
-        full = _restored(text, hidden[0]) if all(h == hidden[0] for h in hidden) else None
+        value = values[field] or ""
+        text = lo._linear_text(value, local_body) if field == "body" else value
+        if records.get(lo.text_hash(text), (text,))[0] != text:   # unchanged: :func:`local_form` has mapped it
+            continue
+        full = _restored(text, held[0][0]) if all(h == held[0] for h in held) else None
         if full is None:
             return None
         if lo.text_hash(full) not in records:
-            new.append((field, full, text, hidden[0]))
+            new.append((field, full, text, *held[0]))
         out[field] = value[:len(value) - len(text)] + full
-    for field, full, text, ends in new:
-        _record(conn, "card", card, field, full, text, ends)
+    for record in new:
+        _record(conn, "card", card, *record)
     return out

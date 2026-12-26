@@ -120,17 +120,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "max_evictions_per_pass": 16,
             "protect_recent": 8,
         },
-        # Force-interrupt budget (seconds) once gateway stop()/drain has begun (SIGTERM, and the
-        # final phase of in-band restart). 0 = interrupt immediately. Keep under systemd
-        # TimeoutStopSec or risk SIGKILL mid-cleanup; for /restart prefer restart_after_turn_timeout
-        # so turns finish BEFORE stop().
+        # Force-interrupt budget (seconds) once gateway stop()/drain has begun (SIGTERM, and the final phase of
+        # in-band restart). 0 = interrupt immediately. Keep under systemd TimeoutStopSec or risk SIGKILL
+        # mid-cleanup; for /restart prefer restart_after_turn_timeout so turns finish BEFORE stop().
         "restart_drain_timeout": 180,  # fork parity 2026-08-07: fork value (upstream 0)
-        # Floor under the stop()/drain wait (seconds) for cron jobs and api_server runs. Interrupted
-        # chat turns resume on the next message, but an interrupted cron run is recorded as a
-        # permanent failure and an interrupted /v1 run fails its waiting caller, so neither may
-        # inherit restart_drain_timeout's 0 (#82161, #132989). Clamped to the shutdown-watchdog
-        # leash minus teardown headroom (~50s unless TimeoutStopSec is raised). 0 = opt out.
+        # Floor under the stop()/drain wait (seconds) for cron jobs and api_server runs. Interrupted chat turns
+        # resume; an interrupted cron run is a permanent failure and a /v1 run fails its waiting caller, so neither
+        # may inherit restart_drain_timeout's 0 (#82161, #132989). Clamped to the shutdown-watchdog leash. 0 = opt out.
         "cron_drain_timeout": 30,
+        # With busy_drain_turns or more turns running as it begins, the whole drain (cron and api_server too) ends
+        # after busy_drain_timeout seconds: few of them finish, and the teardown needs the time. 0 turns = off.
+        "busy_drain_turns": 12, "busy_drain_timeout": 12,
         # In-band restart (/restart, SIGUSR1, `hermes update`) is "restart when idle": the gateway
         # keeps serving (new turns, notices, delegation completions) and restarts at the first moment
         # no work is in flight. Live work is never interrupted on a timer: each time this many seconds

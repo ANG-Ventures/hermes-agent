@@ -186,9 +186,10 @@ def release(conn: sqlite3.Connection, card: str, field: str, *, reason: str, ope
         if classes is None or rules == REDACTOR_FAILED:
             raise refuse("linear_secret_store_unreadable", f"{where}: the secret stores or the redactor cannot be read "
                                                            "here, so the text cannot be shown to hold no real secret")
-        if not rules:
+        masked = km.sent_form(conn, kind, key, name, text) != text
+        if not (rules or masked or km.carried(conn, kind, key, name, text)):
             raise refuse("linear_not_refused", f"{where}: no secret pattern matches this text")
-        if kind == "comment" and km.sent_form(conn, kind, key, name, text) != text:
+        if kind == "comment" and masked:
             raise refuse("linear_text_masked", f"{where} goes to Linear in its masked form, and a comment there is never "
                                                "changed")
         with kb.write_txn(conn):
@@ -235,12 +236,12 @@ def triage(copy: sqlite3.Connection) -> list[dict]:
             raise lo.LinearOutRefused("linear_secret_store_unreadable", "the secret stores cannot be read here, and "
                                                                         "every text is refused until they can")
         classes = list(classes) or (["recorded"] if known(copy, lo.text_hash(text)) else [])
-        if rules or classes:
+        masked = not classes and km.sent_form(copy, kind, key, field, text) != text
+        if rules or classes or masked or km.carried(copy, kind, key, field, text):
             judged = rules != REDACTOR_FAILED   # else no release is made or honoured
-            masked = not classes and km.sent_form(copy, kind, key, field, text) != text
             out.append({"card": card, "field": label, "rules": list(rules), "known": classes, "length": len(text),
-                        "state": RELEASED if judged and released(copy, kind, key, field, text) else
-                                 km.MASKED if masked else REFUSED,
+                        "state": km.MASKED if masked else
+                                 RELEASED if judged and released(copy, kind, key, field, text) else REFUSED,
                         "releasable": judged and not classes and not (
                             _native(copy, card) if kind == "card" else masked)})
     return sorted(out, key=lambda t: (t["card"], t["field"]))

@@ -327,7 +327,10 @@ def test_restored_pnpm_store_installs_offline_and_excludes_job_secrets(tmp_path)
     from scripts.ci.desktop_build_cache import describe_cache
 
     node = shutil.which("node")
-    assert node and shutil.which("pnpm"), "the transport integration test requires the build's Node and pnpm"
+    if not (node and shutil.which("pnpm")):
+        reason = "the transport integration test requires the build's Node and pnpm"
+        assert not os.environ.get("CI"), reason  # the CI test job installs both: a skip there hides this test
+        pytest.skip(reason)
     package = json.dumps({"name": "left-pad", "version": "1.0.0"}).encode()
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w:gz") as tar:

@@ -72,6 +72,13 @@ class MaskWire:
             return False
         return any([km.make(self.conn, rev.kind, rev.key, f, text) for f, text in texts.items()])
 
+    def _carried(self: LinearTransport, rev: lo.Revision) -> str:
+        """t_1e895c38: the refusal of a card's text that shows a value hidden in an older one, '' when none does."""
+        texts = lo._texts(rev.payload) if rev.kind == "card" else None
+        field = next((f for f, text in lo._text_values(texts or {}).items()
+                      if km.carried(self.conn, rev.kind, rev.key, f, text)), "")
+        return f"{rev.kind} {rev.key}: {lo.SECRET_PATTERN_EGRESS}{field}" if field else ""
+
     def _comment_body(self: LinearTransport, key: str, body: Any) -> str:
         """The local ``body`` of comment ``key`` as Linear is sent it, judged by egress."""
         from hermes_cli import kanban_linear_transport as lt

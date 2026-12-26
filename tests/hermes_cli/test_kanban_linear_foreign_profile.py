@@ -55,8 +55,11 @@ def test_config_less_process_cannot_claim_a_pending_card(tmp_path, monkeypatch, 
     assert _states(a, b) == [lo.PENDING, lo.PENDING]                  # written locally, left for the owner's sync
     claim = gcli("claim", a)
     assert claim["exit"] == 1 and lo.REFUSE_REPAIR in claim["stderr"], claim
-    rm = gcli("archive", "--rm", a)                                    # hard delete: refused the same way
-    assert rm["exit"] != 0 and lo.REFUSE_REPAIR in rm["stdout"] + rm["stderr"], rm
+    # Hard delete: the permanent refusal, not linear_needs_repair. With the config repaired the delete is refused just the
+    # same, so "needs repair" would send the caller after a fix that changes nothing; archive is what works from here.
+    rm = gcli("archive", "--rm", a)
+    assert rm["exit"] != 0 and f"refused: {a} is on a board enrolled in Linear, where cards are never hard-deleted; " \
+        "archive it instead" in rm["stderr"] and lo.REFUSE_REPAIR not in rm["stdout"] + rm["stderr"], rm
     with kb.connect_closing() as conn:
         assert kb.get_task(conn, a).status == "ready"
     assert fake.http[n:] == []                                         # the config-less process made no request

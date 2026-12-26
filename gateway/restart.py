@@ -58,6 +58,9 @@ DEFAULT_GATEWAY_RESTART_AFTER_TURN_TIMEOUT = float(DEFAULT_CONFIG["agent"]["rest
 # resume_pending); an interrupted *cron* run is a permanent failure in jobs.json and an interrupted
 # /v1 run fails its waiting caller — a 0s drain silently destroys work.
 DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT = float(DEFAULT_CONFIG["agent"]["cron_drain_timeout"])
+# From this many running turns on (0 = never), the ``stop()`` drain ends after that many seconds.
+DEFAULT_GATEWAY_BUSY_DRAIN_TURNS = int(DEFAULT_CONFIG["agent"]["busy_drain_turns"])
+DEFAULT_GATEWAY_BUSY_DRAIN_TIMEOUT = float(DEFAULT_CONFIG["agent"]["busy_drain_timeout"])
 # Watchdog leash held back for post-drain work (interrupt agents, kill subprocesses, mark jobs,
 # disconnect adapters). Waiting for cron past that trades a job killed *and recorded* for one
 # SIGKILLed mid-write and wedged at ``last_status=running`` forever.

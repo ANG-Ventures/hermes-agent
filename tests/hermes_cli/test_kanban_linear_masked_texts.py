@@ -96,21 +96,31 @@ def _no_secret(fake):
     (f"run `job DB_PASSWORD={VALUE}` now", _mark()),                              # an open backtick takes the line
     (f"`job` DB_PASSWORD={VALUE}", f"`job` {_mark()}"),
     (f"at postgresql://app:{VALUE}@db.example/x now", f"at {_mark()}"),
+    (f"set DB_PASSWORD={VALUE}, then\ntype {VALUE} there", f"set {_mark(1, 2)}\ntype {_mark(2, 2)}"),   # said again
+    (f"{VALUE} is DB_PASSWORD={VALUE}\nok", f"{_mark()}\nok"),
+    (f"PIN is ab1\nDB_PASSWORD=ab1!\ncab12", f"PIN is {_mark(1, 2)}\n{_mark(2, 2)}\ncab12"),
+    (f"| db | DB_PASSWORD={VALUE} |\n|---|---|\n| a | b |", f"| db | {_mark()}\n|---|---|\n| a | b |"),
+    (f"- DB_PASSWORD={VALUE} is in Ace's file\n- next", f"- {_mark()}\n- next"),
+    (f"```\nDB_PASSWORD={VALUE}\n```\nok", f"```\n{_mark()}\n```\nok"),
 ])
 def test_the_matching_word_and_the_rest_of_its_line_are_marked(board, text, want):
-    sent, hidden = km.mask(text)
+    sent, hidden, _ = km.mask(text)
     assert sent == want and km._restored(sent, hidden) == text and redact.egress_rules(sent) == ()
 
 
 @pytest.mark.parametrize("line", ['  password: "{}"', '"api_key": "{}"', "secret: '{}'"])
 def test_no_start_of_a_value_with_spaces_is_left_before_the_mark(board, line):
     text = "config:\n" + line.format("ab cd efgh ijkl mnop qrst uvwx")
-    sent, _ = km.mask(text)
+    sent, *_ = km.mask(text)
     assert sent.startswith("config:\n") and "ab" not in sent.partition("\n")[2].replace(_mark(), "")
 
 
 @pytest.mark.parametrize("text", ["plain", f"key {FAKE_SECRET}", f"DB_PASSWORD={VALUE}\n{PEM}", f"{LINE}\n{_mark()}",
-                                  f"DB_PASSWORD='{VALUE}\n{OTHER}'", f"DB_PASSWORD={VALUE}\\\n{OTHER}"])
+                                  f"DB_PASSWORD='{VALUE}\n{OTHER}'", f"DB_PASSWORD={VALUE}\\\n{OTHER}",
+                                  f'DB_PASSWORD="{VALUE}\\"x\n{OTHER}"', f"DB_PASSWORD='{VALUE}\\'x\n{OTHER}'",
+                                  f'DB_PASSWORD="""{VALUE}\n{OTHER}"""', f"password: |\n  {OTHER}",
+                                  f"password: >-  # folded\n\n  {OTHER}", f"password: !!str |\n{OTHER}",
+                                  f"password: {VALUE}\n  {OTHER}", f"DB_PASSWORD=$(cat <<EOF\n{OTHER}\nEOF\n)"])
 def test_no_mask_for_any_other_rule_a_text_that_has_a_mark_or_a_value_over_two_lines(board, text):
     assert km.mask(text) is None
 
@@ -119,7 +129,7 @@ def test_a_line_that_still_matches_is_marked_whole_and_a_text_that_still_does_is
     monkeypatch.setattr(redact, "egress_rules", lambda t: ("assignment",) if "hot" in t else ())
     monkeypatch.setattr(km, "_judged", lambda t: t.replace("hot", "***"))
     monkeypatch.setattr(km, "_cut", lambda line, judged: line.index("hot") + 3)   # a cut that leaves the match
-    assert km.mask("a\nb hot c") == (f"a\n{_mark()}", ["b hot c"])
+    assert km.mask("a\nb hot c") == (f"a\n{_mark()}", ["b hot c"], ["hot"])
     monkeypatch.setattr(km, "_judged", lambda t: t)
     assert km.mask("a\nb hot c") is None
 
@@ -252,6 +262,7 @@ def test_a_persons_edit_beside_a_mark_keeps_the_local_line(request, tmp_path, mo
     got = _body(card)
     assert got.startswith("Ace: first.") and LINE in got and f"see DB_PASSWORD={OTHER}" in got and "Then stop it." in got
     assert "withheld" not in got and _state(card) == lo.CONFIRMED and _gate(card) is None
+    assert _texts(card)[0] == f"Rotate API_TOKEN={OTHER}"
     _no_secret(fake)
     seen = len(fake.requests)
     _sync()
@@ -271,6 +282,47 @@ def test_a_persons_edit_of_the_title_keeps_a_masked_body_and_the_other_way_round
     fake.person_edit(_iid(fake, card), title=f"Soon: rotate {_mark()}")
     _sync()
     assert _texts(card) == (f"Soon: rotate API_TOKEN={OTHER}", BODY)
+
+
+@pytest.fixture
+def prefixed(fake):
+    """A card whose local body holds the hidden value in a line no rule matches any more: a person wrote before the mark."""
+    card = _card("job", f"password={VALUE}")
+    _sync()
+    fake.person_edit(_iid(fake, card), description=f"Use {_mark()}")
+    _sync()
+    assert _body(card) == f"Use password={VALUE}" and redact.egress_rules(_body(card)) == ()
+    return card
+
+
+def test_a_value_once_hidden_stays_hidden_in_a_later_local_text(fake, prefixed):
+    for more in ("\nDone.", f"\nDone.\nand {VALUE} again."):   # each from the record of the one before
+        _edit(prefixed, body=f"Use password={VALUE}{more}")
+        _sync()
+        assert _state(prefixed) == lo.CONFIRMED and "Done." in fake.issues[_iid(fake, prefixed)]["description"]
+    _no_secret(fake)
+    assert fake.issues[_iid(fake, prefixed)]["description"] == f"Use {_mark(1, 2)}\nDone.\nand {_mark(2, 2)}"
+
+
+@pytest.mark.parametrize("way", ["switch off", "no mask possible"])
+def test_a_text_with_a_hidden_value_that_gets_no_mask_is_withheld_until_it_is_released(fake, prefixed, way):
+    text = f"Use password={VALUE}\nDone."
+    if way == "switch off":
+        _config()
+    else:
+        text += f"\n{_mark()}"
+    _edit(prefixed, body=text)
+    seen = len(fake.requests)
+    for _ in range(2):
+        _sync(code=3)
+        assert not MUTATING & set(fake.ops()[seen:]) and _gate(prefixed) == lo.REFUSE_PENDING
+        assert [t[:3] for t in _witness()["withheld_texts"]["texts"]] == [[prefixed, "body", SECRET]]
+    (row,) = json.loads(cli("linear-secrets", "--json")["stdout"])["texts"]
+    assert (row["field"], row["state"], row["rules"], row["releasable"]) == ("body", "refused", [], True)
+    _no_secret(fake)
+    assert _release(prefixed)["exit"] == 0
+    _sync()
+    assert fake.issues[_iid(fake, prefixed)]["description"] == text and _state(prefixed) == lo.CONFIRMED
 
 
 @pytest.mark.parametrize("change", ["deleted", "renumbered", "twice"])
@@ -298,6 +350,43 @@ def test_a_changed_or_missing_mark_holds_the_card_and_imports_nothing(fake, chan
         _sync()
     assert _state(card) == lo.CONFIRMED
     _no_secret(fake)
+
+
+def test_a_cleared_masked_body_is_a_removed_mark(fake):
+    card = _card("job", BODY)
+    _sync()
+    with contextlib.closing(kb.connect()) as conn:
+        local = kb.get_task(conn, card).body
+        assert km.imported(conn, card, {"body": None}, local) is None
+        assert km.imported(conn, card, {"title": "new"}, local) == {"title": "new"}
+    fake.person_edit(_iid(fake, card), description=None)
+    cli("linear-sync")
+    assert _body(card) == BODY
+
+
+@pytest.mark.parametrize("edit", ["title", "body"])
+def test_a_persons_edit_between_a_release_and_its_send_keeps_the_local_line(fake, edit):
+    card = _card("job", BODY)
+    _sync()
+    iid = _iid(fake, card)
+    new = {"title": "a person's title"} if edit == "title" else {
+        "description": fake.issues[iid]["description"].replace("Then restart", "Then stop")}
+    fake.person_edit(iid, **new)
+    assert _release(card)["exit"] == 0
+    cli("linear-sync")
+    assert _gate(card) == lo.REFUSE_CONFLICT
+    step = cli("linear-release", card, "--stands", "person")
+    assert step["exit"] == 0, step
+    want = ("a person's title", BODY) if edit == "title" else ("job", BODY.replace("Then restart", "Then stop"))
+    assert _texts(card) == want
+    _sync()
+    _no_secret(fake)
+    assert _state(card) == lo.CONFIRMED and _texts(card) == want
+    (row,) = json.loads(cli("linear-secrets", "--json")["stdout"])["texts"]
+    assert (row["state"], row["releasable"]) == ("masked", True)          # the edited card is released again, or not
+    assert _release(card)["exit"] == 0
+    _sync()
+    assert fake.issues[iid]["description"] == want[1] and _state(card) == lo.CONFIRMED
 
 
 def _conflict_comment(fake, card, body):
@@ -392,6 +481,17 @@ def test_linear_secrets_lists_masked_texts_and_a_release_sends_a_body_in_full(fa
     assert fake.issues[_iid(fake, card)]["description"] == BODY and _state(card) == lo.CONFIRMED
     assert [m[1] for m in _witness()["masked_texts"]] == [f"comment:{note}"]
     assert json.loads(cli("linear-secrets", "--json")["stdout"])["released"] == 1
+
+
+def test_a_masked_text_no_rule_matches_any_more_is_still_listed_and_released(fake, monkeypatch):
+    card = _card("job", BODY)
+    _sync()
+    monkeypatch.setattr(redact, "egress_rules", lambda text: ())
+    (row,) = json.loads(cli("linear-secrets", "--json")["stdout"])["texts"]
+    assert (row["field"], row["rules"], row["state"], row["releasable"]) == ("body", [], "masked", True)
+    assert _release(card)["exit"] == 0
+    _sync()
+    assert fake.issues[_iid(fake, card)]["description"] == BODY and _state(card) == lo.CONFIRMED
 
 
 def test_a_text_released_before_the_first_send_goes_in_full(fake):
