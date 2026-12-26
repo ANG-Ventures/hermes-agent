@@ -204,3 +204,29 @@ async def test_fresh_prefetch_observes_external_env_edit_off_loop(profile_home):
 
     assert value == "externally-revoked"
     assert opens == [], f"the event loop read profile files during fresh prefetch reentry: {opens}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writes, answered", [(5, True), (10**9, False)])
+async def test_settings_saved_while_a_scope_is_prepared_delay_the_turn_and_do_not_drop_it(
+        profile_home, monkeypatch, writes, answered):
+    """Six chats' first messages each save a note to a ``config.yaml``; a turn that lost twice to those writes was
+    dropped with an error. It reads again until a read meets no write, and still gives up on writes without end."""
+    from gateway import profile_scope_prefetch, run_profile_scope
+    real, reads = run_profile_scope.prepare_profile_runtime_scope, []
+
+    def prepare(*args):
+        prepared = real(*args)
+        reads.append(1)
+        if len(reads) <= writes:
+            invalidate_env_file_cache(profile_home / ".env")
+        return prepared
+    monkeypatch.setattr(run_profile_scope, "prepare_profile_runtime_scope", prepare)
+    if not answered:
+        monkeypatch.setattr(profile_scope_prefetch, "_PREPARE_RETRY_S", 0.2)
+        with pytest.raises(profile_scope_prefetch._ScopeInvalidatedError):
+            await profile_scope_prefetch.prepare_profile_scope(profile_home)
+        return
+    async with _async_profile_runtime_scope(profile_home):
+        assert _reenter(profile_home) == "coder-secret"
+    assert len(reads) == writes + 1

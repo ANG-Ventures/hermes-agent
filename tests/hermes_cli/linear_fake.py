@@ -136,6 +136,8 @@ class FakeLinear:
             nodes = connection.get("nodes", [])
             nodes = [*nodes, data.get("issue"), (data.get("comment") or {}).get("issue")]
             for node in nodes:
+                if node and "archivedAt trashed" not in req["query"]:   # likewise: only what was selected
+                    node.pop("archivedAt", None), node.pop("trashed", None)
                 if node and "attachments" in node and not re.search(
                         r"attachments\([^)]*\)\s*\{\s*nodes\s*\{(?:[^{}]|\{[^{}]*\})*\}\s*pageInfo\s*\{\s*hasNextPage", req["query"]):
                     node["attachments"].pop("pageInfo", None)
@@ -229,6 +231,7 @@ class FakeLinear:
                 "updatedAt": i["updatedAt"], "team": {"id": i["team"]}, "creator": {"id": i["creator"]},
                 "state": {"name": state, "type": kind.get(state, "unstarted")} if state else None,
                 "attachments": {"nodes": attachments, "pageInfo": {"hasNextPage": False}},
+                "archivedAt": i.get("archivedAt"), "trashed": i.get("trashed"),
                 "history": {"nodes": [{"createdAt": at, "actor": {"id": who}} for at, who in i["history"]]},
                 "comments": self._comment_page(i["id"], None)}
 
@@ -251,7 +254,6 @@ class FakeLinear:
         result, error = self._Issue(v)
         node = result["issue"]
         if node is not None:
-            node["archivedAt"] = None
             node["state"]["id"] = self.issues[v["id"]]["state"]
             node["inverseRelations"] = {"nodes": [], "pageInfo": {"hasNextPage": False}}
         return result, error
@@ -280,9 +282,10 @@ class FakeLinear:
         return {"issue": {"id": i["id"], "team": {"id": i["team"]},
                           "comments": self._comment_page(v["id"], v["after"])}}, None
 
-    def _Issues(self, v):
-        rows = sorted((i for i in self.issues.values() if i["team"] == v["team"] and i["updatedAt"] >= v["since"]),
-                      key=lambda i: i["updatedAt"])
+    def _Issues(self, v, archived: bool = False):
+        """``archived``: the listing asked for archived issues too; Linear leaves them out otherwise."""
+        rows = sorted((i for i in self.issues.values() if i["team"] == v["team"] and i["updatedAt"] >= v["since"]
+                       and (archived or not i.get("archivedAt"))), key=lambda i: i["updatedAt"])
         start = int(v["after"] or 0)
         page = rows[start:start + v["first"]]
         more = start + v["first"] < len(rows)
@@ -317,6 +320,26 @@ class FakeLinear:
         self.issues[v["id"]].update({k if k != "stateId" else "state": x for k, x in v["input"].items()})
         self._touch(v["id"])
         return {"issueUpdate": {"success": True, "issue": self._stored(v["id"])}}, None
+
+    def _IssueArchive(self, v):
+        """``trash``: into the trash, which archives it too (Linear's public schema)."""
+        i = self.issues.get(v["id"])
+        if i is None:
+            return {"issueArchive": None}, "Entity not found: Issue"
+        if i.get("archivedAt"):
+            return {"issueArchive": None}, "Issue is already archived"
+        self._touch(v["id"])
+        i["archivedAt"], i["trashed"] = i["updatedAt"], True if v.get("trash") else None
+        return {"issueArchive": {"success": True}}, None
+
+    def _IssueUnarchive(self, v):
+        """Restores an issue from the trash as well."""
+        i = self.issues.get(v["id"])
+        if i is None:
+            return {"issueUnarchive": None}, "Entity not found: Issue"
+        self._touch(v["id"])
+        i["archivedAt"] = i["trashed"] = None
+        return {"issueUnarchive": {"success": True}}, None
 
     def _stored(self, iid: str) -> dict:
         """The issue a mutation answers with (``issue { id description }``): what Linear stored."""
@@ -373,7 +396,7 @@ class RecoveryLinear(FakeLinear):
         return result
 
     def _RecoveryIssues(self, variables):
-        result, err = self._Issues({**variables, "since": ""})
+        result, err = self._Issues({**variables, "since": ""}, archived=True)
         for node in result["issues"]["nodes"]:
             node["attachments"] = self._attachment_page(node["attachments"]["nodes"], 0)
         return result, err
