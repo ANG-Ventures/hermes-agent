@@ -63,14 +63,14 @@ def _running(conn) -> List[dict]:
     """Every running card with its current run's placement (None = local). A card whose current run started no
     worker is on no host, so it is left out."""
     rows = conn.execute(
-        f"SELECT t.id, t.assignee, t.current_run_id, r.id, {_kwp.RUN_HOST_SQL} "
+        f"SELECT t.id, t.assignee, t.current_run_id, r.id, {_pr.RUN_HOST_SQL} "
         "FROM tasks t LEFT JOIN task_runs r ON r.id = t.current_run_id WHERE t.status = 'running'"
     ).fetchall()
     out = []
     for tid, assignee, run_id, run_row, host in rows:
         if run_row is not None and host is None:
             continue
-        placed = host if run_row is not None and host != _kwp.PIN_STUDIO else None
+        placed = host if run_row is not None and host != _pr.PIN_STUDIO else None
         rule = None
         if run_id is not None:
             ev = {}
