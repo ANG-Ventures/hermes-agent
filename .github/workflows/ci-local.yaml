@@ -738,7 +738,7 @@ jobs:
   review-labels:
     name: Review label gate
     needs: [detect, repo-guards]
-    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft || vars.CI_RUN_ON_DRAFTS == '1') && (always() && needs.detect.outputs.event_name == 'pull_request' && (needs.detect.outputs.ci_review == 'true' || needs.detect.outputs.mcp_catalog == 'true' || needs.repo-guards.outputs.critical_findings == 'true')) }}
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft || vars.CI_RUN_ON_DRAFTS == '1') && (!cancelled() && needs.detect.outputs.event_name == 'pull_request' && (needs.detect.outputs.ci_review == 'true' || needs.detect.outputs.mcp_catalog == 'true' || needs.repo-guards.outputs.critical_findings == 'true')) }}
     uses: ./.github/workflows/review-labels.yml
     with:
       commit: ${{ inputs.commit }}
@@ -748,8 +748,8 @@ jobs:
       supply_chain: ${{ needs.repo-guards.outputs.critical_findings == 'true' }}
 
   # ─────────────────────────────────────────────────────────────────────
-  # Gate: runs after everything. ``if: always()`` ensures it reports a
-  # status even when some deps were skipped. Only ``success`` and a
+  # Gate: runs after everything. ``always()`` ensures it reports a
+  # status even when some deps were skipped or failed. Only ``success`` and a
   # classifier-consistent ``skipped`` result pass the gate.
   #
   #   Release (inputs.release): additionally strict — every required job must
@@ -792,7 +792,13 @@ jobs:
       # its own check. It was never required here, because it is too slow
       # to block a merge. A separate run also stops it from holding this
       # run open. That is what blocked ``gh run rerun``.
-    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft || vars.CI_RUN_ON_DRAFTS == '1') && (always()) }}
+    # On a PR a cancelled RUN (a newer push, or a cancel by hand) does not queue this
+    # job: it kept the old run alive, and the per-PR concurrency group held the new
+    # head behind it. GitHub then concludes the job `cancelled`, which never satisfies
+    # a required check. cancelled() is about the run: one job cancelled or timed out
+    # still gets a red verdict here. Keep `runs-on`: a `uses:` job in a cancelled run
+    # concludes `skipped`, which GitHub counts as passing.
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft || vars.CI_RUN_ON_DRAFTS == '1') && (always() && (github.event_name != 'pull_request' || !cancelled())) }}
     # actions: read is for the quarantine evidence gate and the timing report steps below
     # (completed jobs' cache transfer logs).
     permissions:
