@@ -1554,8 +1554,10 @@ def emit_abandoned_session_ends(agents, reason, recorded=None):
         try:
             if emit_unfinalized_session_end(agent, turn_id, abandoned_reason=reason):
                 emitted += 1
-                if recorded is not None and getattr(agent, "_turn_abandoned_ack", None) == (turn_id, True):
-                    recorded.append(str(turn_id))
+            # Also when an earlier pass wrote the row: the stop had recorded both turns 0.4 s before
+            # the watchdog reported "recorded 0 of 2" (t_f5560468).
+            if recorded is not None and getattr(agent, "_turn_abandoned_ack", None) == (turn_id, True):
+                recorded.append(str(turn_id))
         finally:
             if token is not None:
                 try:

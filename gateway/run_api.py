@@ -462,8 +462,12 @@ async def session_socket_handler():
     return (await asyncio.to_thread(importlib.import_module, _SESSION_SOCKET_MODULE)).handle_ws
 
 
-async def stop_gateway_api(handle: GatewayAPIHandle) -> None:
-    """Drain sockets without stopping the session authority or taking signals."""
+async def stop_gateway_api(handle: GatewayAPIHandle, grace: float | None = None) -> None:
+    """Drain sockets without stopping the session authority or taking signals. ``grace`` shortens the wait
+    for requests still running, after which uvicorn cancels them."""
+    if grace is not None:
+        config = handle.server.config
+        config.timeout_graceful_shutdown = min(grace, config.timeout_graceful_shutdown or grace)
     handle.server.should_exit = True
     # The bootstrap supervisor reports listener failure. Cleanup must still
     # reach adapter/worker settlement when that listener raised or was cancelled.
