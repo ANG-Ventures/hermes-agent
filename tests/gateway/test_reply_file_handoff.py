@@ -75,14 +75,15 @@ def _body(chars: int) -> str:
     return "\n".join(" ".join(f"w{i}-{j}" for j in range(10)) for i in range(chars // 70))
 
 
-async def _stream(adapter, text: str, *, step: int) -> GatewayStreamConsumer:
+async def _stream(adapter, text: str, *, step: int, final: str | None = "") -> GatewayStreamConsumer:
+    """``final=None``: the turn stopped, no final text is known."""
     consumer = GatewayStreamConsumer(adapter, "4242", config=StreamConsumerConfig(
         cursor=" ▉", edit_interval=0.01, buffer_threshold=10**9))
     task = asyncio.create_task(consumer.run())
     for pos in range(0, len(text), step):
         consumer.on_delta(text[pos:pos + step])
         await asyncio.sleep(0.003)  # health: allow HX013 -- the pace of the stream IS the behaviour (seals between deltas)
-    consumer.finish(text)
+    consumer.finish(text if final == "" else final)
     with contextlib.suppress(asyncio.CancelledError):
         await asyncio.wait_for(task, 60)
     return consumer
@@ -141,3 +142,26 @@ async def test_a_non_streamed_reply_over_the_cap_is_only_the_file():
 
     assert result.success and _kinds(adapter) == ["document"]
     assert adapter._bot.files == [text.encode("utf-8")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("upload", ["ok", "refused"])
+@pytest.mark.parametrize("step", [2_000, 10**9], ids=["file_begun_while_streaming", "file_begun_at_the_end"])
+async def test_a_stopped_reply_sent_as_a_file_masks_a_value_before_a_cut_card(step, upload):
+    adapter = _telegram(refuse_documents=upload == "refused")
+    text = f"{_body(60_000)}\nCVC: 417\nCard: 4539 1488 0343"  # a made-up number, cut short
+    consumer = await _stream(adapter, text, step=step, final=None)
+    bot = adapter._bot
+    if upload == "ok":
+        assert [f.decode() for f in bot.files] == [text.replace("CVC: 417", "CVC: XXX")]
+    shown = "\n".join([*(t for _kind, t in bot.calls), *(f.decode() for f in bot.files)])
+    assert "CVC: 417" not in shown and "CVC: XXX" in shown
+    assert consumer.delivered_final_matches(text) is True  # else the gateway sends the reply again, unmasked
+
+
+@pytest.mark.asyncio
+async def test_a_finished_reply_sent_as_a_file_keeps_a_value_before_a_number_that_is_no_card():
+    adapter = _telegram()
+    text = f"{_body(60_000)}\nCVC: 417\nOrder: 4539 1488 0343"
+    await _stream(adapter, text, step=2_000)
+    assert adapter._bot.files == [text.encode()]

@@ -7,6 +7,7 @@ ends, whatever its length, and the end-of-segment redaction must reach back to t
 
 import asyncio
 import random
+import time
 from itertools import pairwise
 from types import SimpleNamespace
 
@@ -16,7 +17,7 @@ from agent.redact import redact_for_egress
 from gateway import stream_consumer
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
-from gateway.stream_consumer_redact import redact_settled
+from gateway.stream_consumer_redact import redact_settled, settled_end
 from tests.waiting import async_wait_until
 
 _B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -169,3 +170,20 @@ def test_unlabelled_discord_mfa_token_body_is_held_until_complete():
 
     final, settled = redact_settled(preface + secret, preface, done=True)
     assert secret not in final[:settled]
+
+
+@pytest.mark.parametrize("eol", ["\n", "\r\n", "\\n", "\\r\\n"], ids=["lf", "crlf", "escaped", "escaped_crlf"])
+def test_a_putty_key_streamed_char_by_char_never_settles_its_short_last_line(eol):
+    text = eol.join(["the key:", "Private-Lines: 3", _value(64, 1), _value(64, 2), "mzqx7k"]) + eol
+    acc = prefix = ""
+    for char in text:  # a delta can end inside a line break
+        acc, settled = redact_settled(acc + char, prefix, done=False)
+        prefix = acc[:settled]
+        assert "mzq" not in prefix
+
+
+def test_blank_lines_after_a_putty_key_do_not_stall_the_gateway():
+    text = f"Private-Lines: 3\n{_value(64, 1)}\nDone" + "\n    " * 10 + "\n```"  # each blank line cost five times more
+    began = time.perf_counter()
+    settled_end(text)
+    assert time.perf_counter() - began < 1

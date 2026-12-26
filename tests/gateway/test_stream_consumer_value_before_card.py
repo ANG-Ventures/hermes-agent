@@ -317,10 +317,10 @@ async def test_nothing_waits_when_the_replies_mask_is_off(monkeypatch, transport
 ], ids=["inline_code", "glued", "bold", "expiry", "inline_code_before", "glued_before"])
 async def test_a_split_between_a_value_and_its_card_never_shows_the_value(deltas, leave, transport):
     async def one(under: int) -> None:  # the first delta ends ``under`` characters below the 3,900 of one message
-        head = 3900 - under - len(deltas[0])
+        head = 3900 - under - len(deltas[0]) - 1  # one less for the first line break
         lead = "x" * (head % 5) + "\n" + "note\n" * (head // 5)
         consumer = _consumer(frames := [], transport)
-        await leave(consumer, await _feed(consumer, [lead[:-1] + deltas[0], *deltas[1:], "a\nb\nc\nd\ne\nf\n"]))
+        await leave(consumer, await _feed(consumer, [lead + deltas[0], *deltas[1:], "a\nb\nc\nd\ne\nf\n"]))
         assert not re.search(r"417|08/29", "\n".join(frames).replace(_VISA, "")), (under, frames[-1][-60:])
 
     await asyncio.gather(*(one(under) for under in range(-1, 5)))
