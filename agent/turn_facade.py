@@ -36,6 +36,58 @@ def bind_detached_fork_origin(origin: str) -> Iterator[None]:
         _FORK_ORIGIN.reset(token)
 
 
+class DuplicateTurnIdError(ValueError):
+    """A supplied execution id is already in use or has been consumed."""
+
+
+def _active_turn_holders(agent, home):
+    import time
+    from persistence_assembly import open_persistence_reader, profile_scope, store_location
+
+    if agent.persistence is not None:
+        return agent.persistence.coordination.list_unexpired_turn_lease_holders(now=time.time())
+    path = store_location(profile_scope(home=home))
+    if path is None or not path.exists():
+        return ()
+    with open_persistence_reader(home) as reader:
+        return reader.coordination.list_unexpired_turn_lease_holders(now=time.time())
+
+
+def _claim_turn_id(agent, turn_id: str) -> None:
+    """Supplied ids are single-use per profile, even without telemetry or a session lease."""
+    import sqlite3
+    from contextlib import closing
+
+    from hermes_constants import get_hermes_home
+    from agent.fallback_sticky_store import default_db_path
+
+    if not isinstance(turn_id, str) or not turn_id.strip():
+        raise ValueError("turn_id must be a nonblank string")
+    home = get_hermes_home()
+    home.mkdir(parents=True, exist_ok=True)
+    # A check of the lease alone races admission in a second process and
+    # misses other sessions. Reserve before publishing the id to any hook.
+    with closing(sqlite3.connect(home / "supplied-turn-ids.db")) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS claimed (id TEXT PRIMARY KEY)")
+        if not db.execute("INSERT OR IGNORE INTO claimed VALUES (?)", (turn_id,)).rowcount:
+            raise DuplicateTurnIdError("turn_id already used")
+    # Commit first: even a legacy lease or ledger refusal consumes the id.
+    holders = _active_turn_holders(agent, home)
+    if any(f":turn={turn_id}:platform=" in holder for holder in holders or ()):
+        raise DuplicateTurnIdError("turn_id already leased")
+    # Older turns predate the claim table. The shared fallback ledger
+    # may exist without accounting tables; never initialize it here.
+    ledger = default_db_path()
+    if ledger.exists():
+        with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as reader:
+            tables = {row[0] for row in reader.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for table in ("turns", "turn_api_calls", "turn_tool_calls"):
+                if table in tables and reader.execute(
+                    f"SELECT 1 FROM {table} WHERE turn_id = ? LIMIT 1", (turn_id,)
+                ).fetchone():
+                    raise DuplicateTurnIdError("turn_id already recorded")
+
+
 class TurnFacadeMixin:
     """run_conversation()/chat() (see module docstring)."""
 
@@ -55,13 +107,17 @@ class TurnFacadeMixin:
         relay_metadata: Optional[dict[str, Any]] = None,
         title_user_message: Optional[str]=None,
         prelude: Optional[Generator]=None,
-        *, hold_silence_reply: bool = False,
+        *, hold_silence_reply: bool = False, turn_id: str | None = None,
     ) -> dict[str, Any]:
-        """Forwarder — see ``agent.conversation_loop.run_conversation``."""
+        """Forward to the loop. Supplied turn IDs are single-use within this profile;
+        even failed attempts consume the ID. Reuse raises DuplicateTurnIdError.
+        """
         # An agent built before a plugin began running its profile elsewhere (a cached gateway or
         # dashboard session agent) runs no further turn on this host: same refusal as ``__init__``.
         from hermes_cli.profiles_run_elsewhere import require_home_runs_here
         require_home_runs_here()
+        if turn_id is not None:
+            _claim_turn_id(self, turn_id)
         # A review shares this session_id for cache parity: fence review startup or interrupt
         # an admitted request and await its exit before opening live-turn instrumentation.
         # Foreground priority is retained if the review does not acknowledge within the bounded deadline
@@ -98,7 +154,9 @@ class TurnFacadeMixin:
             "task_id": effective_task_id,
             "platform": getattr(self, "platform", None) or "",
         }
-        relay_turn_id = f"{session_id or 'session'}:{effective_task_id}:{uuid.uuid4().hex[:8]}"
+        relay_turn_id = turn_id if turn_id is not None else (
+            f"{session_id or 'session'}:{effective_task_id}:{uuid.uuid4().hex[:8]}"
+        )
         self._relay_pending_turn_id = relay_turn_id
         relay_parent_session_id = (
             str(getattr(self, "_parent_session_id", None) or "")

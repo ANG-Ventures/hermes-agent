@@ -1354,6 +1354,7 @@ def insert_api_call(
     corrected_prompt_tokens: int | None = None,
     upstream_requests: int | None = None,
     usage_deferred: bool = False,
+    session_id: str | None = None,
 ) -> None:
     """Append one call, including zero-usage failures, without changing turn totals.
 
@@ -1404,7 +1405,10 @@ def insert_api_call(
             _refresh_turn_route(conn, turn_id)
             _refresh_context_invariant(conn, turn_id)
         if http_status in (None, 200):
-            _backfill_fallback_next_call(conn, turn_id, ts, usage)
+            # Legacy direct writers pass only a generated id.
+            if session_id is None:
+                session_id = str(turn_id).split(":", 1)[0]
+            _backfill_fallback_next_call(conn, session_id, ts, usage)
 
 
 _USAGE_SUM_COLUMNS = ("input_tokens", "output_tokens", "cache_read",
@@ -1569,13 +1573,12 @@ def insert_fallback_event(row: dict[str, Any]) -> None:
         )
 
 
-def _backfill_fallback_next_call(conn: sqlite3.Connection, turn_id: str,
+def _backfill_fallback_next_call(conn: sqlite3.Connection, session_id: str,
                                  ts: float, usage: CanonicalUsage) -> None:
     """Stamp the cache outcome of the session's first 200 call after each
     failover/recovery row (the cost of the route change). Cold = cache_read
     under half the prompt (the evidence scripts' convention)."""
     try:
-        session_id = str(turn_id).split(":", 1)[0]
         cr = int(usage.cache_read_tokens or 0)
         cw = int(usage.cache_write_tokens or 0)
         prompt = int(usage.input_tokens or 0) + cr + cw
