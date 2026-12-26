@@ -1182,10 +1182,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "turn_summary": True,
         # CLI-only: cumulative turn output tokens on the live spinner ("· ↓ 1.2k tok").
         "spinner_token_flow": True,
-        # Gateway tool-progress grouping where edits are supported: "accumulate" edits one bubble |
-        # "separate" one message per tool (noisier). Needs tool_progress enabled. Per-platform:
-        # display.platforms.<platform>.tool_progress_grouping.
+        # Gateway tool lines (need tool_progress; per-platform: display.platforms.<platform>.<key>). Grouping: "accumulate"
+        # edits one bubble | "separate" one message per tool. Early: post the line when the call starts (claude-pool relays).
         "tool_progress_grouping": "accumulate",
+        "tool_progress_early": False,
         # Custom long-running status phrases. Defaults: gateway/assets/status_phrases.yaml.
         # `path`/`paths` = HERMES_HOME-relative YAML files/dirs (or conventional status_phrases.yaml
         # / status_phrases/*.yaml). Keys: status, generic. mode: "append" (default) | "replace".

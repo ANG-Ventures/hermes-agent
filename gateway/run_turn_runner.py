@@ -714,7 +714,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         agent._notification_platform = ctx.source.platform
         # ALWAYS attached (never gated to None): its body gates each event class, and subagent-
         # failure notices must fire even with tool_progress/thinking off.
-        agent.tool_progress_callback = ctx.progress_callback
+        agent.tool_progress_callback, agent.early_tool_callback = ctx.progress_callback, self.early_tool_callback()
         # Discord's one-time voice ack and Slack's task cards both ride the authoritative start
         # callback, so neither infers identity from tool names.
         agent.tool_start_callback = (
