@@ -5481,25 +5481,14 @@ def _served_ssh_root(caps) -> frozenset:
     return _khc.served_ssh_root(caps)
 
 
-def _route_row(conn, row, plan, default_assignee: Optional[str] = None,
-               native_cache: Optional[dict] = None,
-               linked_ids: Optional[dict] = None,
-               lineage_mode: Optional[str] = None,
-               affinity_out: Optional[dict] = None,
-               unknown_out: Optional[dict] = None,
-               caps=None, caps_out: Optional[dict] = None,
-               rules_out: Optional[dict] = None,
-               access_out: Optional[dict] = None,
-               binds: Optional[dict] = None,
-               held: Optional[dict] = None,
-               worktree_out: Optional[dict] = None,
-               board: Optional[str] = None,
-               carry_out: Optional[dict] = None,
-               pause_cache: Optional[dict] = None,
-               carry_budget=None,
-               studio_on: Optional[bool] = None,
-               studio_out: Optional[dict] = None,
-               advisory_out: Optional[dict] = None) -> tuple[str, Optional[str]]:
+def _route_row(conn, row, plan, default_assignee: Optional[str] = None, native_cache: Optional[dict] = None,
+               linked_ids: Optional[dict] = None, lineage_mode: Optional[str] = None,
+               affinity_out: Optional[dict] = None, unknown_out: Optional[dict] = None,
+               caps=None, caps_out: Optional[dict] = None, rules_out: Optional[dict] = None,
+               access_out: Optional[dict] = None, binds: Optional[dict] = None, held: Optional[dict] = None,
+               worktree_out: Optional[dict] = None, board: Optional[str] = None, carry_out: Optional[dict] = None,
+               pause_cache: Optional[dict] = None, carry_budget=None, studio_on: Optional[bool] = None,
+               studio_out: Optional[dict] = None, advisory_out: Optional[dict] = None) -> tuple[str, Optional[str]]:
     """:func:`_route_row_base`, then t_9965b8d5: a ``local`` route stands only with a named Studio-only
     capability or structural fact (``studio_out[id]`` records it for the placement event); else it WAITS,
     ``studio_capability_only:<rule> (...)``. ``studio_on`` None = read the knob here (tests, one-off callers)."""
@@ -5516,6 +5505,11 @@ def _route_row(conn, row, plan, default_assignee: Optional[str] = None,
                             carry_budget=carry_budget, studio_on=studio_on, wt_hold_out=wt_hold,
                             advisory_out=advisory_out)
     route = _pinned_route(row, route, _wt_pin_hosts(row, board), wt_out.get(row["id"]), caps_out)
+    if route[0] == "local":
+        from hermes_cli.kanban_coordinator import guest_home
+        guest = guest_home()        # a board moved off the Studio: its new home starts no card on itself
+        if guest:
+            return "wait", f"board_home_not_studio ({route[1] or 'local'}; {guest})"
     if not studio_on or route[0] != "local":
         return route
     tid = row["id"]
@@ -6552,6 +6546,13 @@ def _manifest_targets(skills, assignee) -> dict:
     return manifest_targets_safe(skills, assignee)
 
 
+def _local_budget(spawn_limit) -> Optional[int]:
+    """New workers this tick may start on the dispatcher's own computer: the load gate's allowance (None = gate off),
+    and none at all on a home the board moved to (``kanban_coordinator.guest_home``): pool hosts only."""
+    from hermes_cli.kanban_coordinator import guest_home
+    return 0 if guest_home() else None if spawn_limit is None else max(0, int(spawn_limit))
+
+
 def _route_wait(route: str, arg: Optional[str], local_free: bool, plan) -> Optional[str]:
     """Why this row cannot spawn anywhere this tick, or None to proceed.
 
@@ -7187,7 +7188,7 @@ def _dispatch_once_locked(
         spawn_paused, spawn_limit, max_in_progress = None, None, None
     if spillover is None and spillover_fn is not None:
         spillover = spillover_fn(conn)
-    local_budget: Optional[int] = None if spawn_limit is None else max(0, int(spawn_limit))
+    local_budget: Optional[int] = _local_budget(spawn_limit)
     if spillover is not None:
         result.spillover = spillover.summary()
     if spawn_paused:
@@ -7247,9 +7248,8 @@ def _dispatch_once_locked(
     # the per-tick number of NEW LOCAL workers this host can absorb. It caps
     # ``local_budget`` only, never the total (a paused tick may still place).
     if local_budget == 0 and not spawn_paused:
-        result.spawn_capped = (
-            "load gate: this tick's spawn allowance for this board is 0"
-        )
+        from hermes_cli.kanban_coordinator import guest_home
+        result.spawn_capped = guest_home() or "load gate: this tick's spawn allowance for this board is 0"
 
     # Memory-pressure guard (OOF-30/OOF-77): even a well-chosen static cap
     # can't see the host's actual memory state (other tenants, bloated

@@ -52,7 +52,7 @@ _SPAWN_NAMES = (
 # Never taken from the profile's .env, like every HERMES_KANBAN_* name: board authority, and what is the host's own.
 _NEVER_SENT = frozenset({
     "KANBAN_OPERATOR_TOKEN", "KANBAN_WORKER_PLACEMENT", "HERMES_HOME", "HOME", "PATH", "PYTHONPATH", "TMPDIR"})
-_SKILLS = re.compile(r"^(?:~|\$HOME|\$\{HOME\}|/Users/[^/]+)/\.hermes/skills-shared(?=/|$)")
+_SKILLS = re.compile(r"^(?:~|\$HOME|\$\{HOME\}|/(?:Users|home)/[^/]+)/\.hermes/skills-shared(?=/|$)")
 _HOST_SKILLS = "${HOME}/.hermes-worker/skills-shared"     # the hosts' existing one-way mirror
 
 

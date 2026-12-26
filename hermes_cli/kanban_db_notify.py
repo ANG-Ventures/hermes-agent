@@ -739,6 +739,32 @@ def add_notify_sub(
     return outcome
 
 
+def subscribe_chat(task_id: str, board: Optional[str], fields: Mapping[str, Any]) -> bool:
+    """Subscribe the chat named by ``fields`` (``add_notify_sub`` keywords) to a card just created from that chat.
+    Asked of the board's home when the board is away (``kanban_coordinator.READERS``)."""
+    from hermes_cli import kanban_coordinator as kco
+    if kco.away() is not None:
+        return bool(kco.at_home("subscribe", task_id=task_id, board=board, fields=dict(fields)))
+    if board:
+        conn = _kbc.connect(board=board)
+    else:
+        # The CLI may have derived the board (--parent/--continues/--workspace-of, or a
+        # --board after the verb); the card itself says where it landed (Prism 35e770f2b096).
+        from hermes_cli import kanban_db_board_registry as _kbr
+        # locate() returns a pin raw; expand ~ as kanban_db_path() does (Prism ab54f29e6449).
+        conn = _kbc.connect(db_path=Path(_kbr.locate(task_id)[1]).expanduser())
+    try:
+        mine = (fields["platform"], fields["chat_id"], fields.get("thread_id") or "")
+        if any((sub["platform"], sub["chat_id"], sub["thread_id"] or "") == mine for sub in list_notify_subs(conn, task_id)):
+            # An idempotent create can run this path again. Keep the existing row's explicit
+            # delivery policy instead of overwriting it with the automatic notify+wake default.
+            return True
+        add_notify_sub(conn, task_id=task_id, **fields)
+        return True
+    finally:
+        conn.close()
+
+
 def dedupe_notify_subs(conn: sqlite3.Connection, *, apply: bool = False) -> list[dict]:
     """Cards holding more than one notify subscription per platform.
 

@@ -772,7 +772,9 @@ _SPECS = [
                  help="The new home: an ssh destination, or `here` to bring the board back to this computer"),
             _arg("--remote-cmd", default="hermes", help="The hermes command on the other computer (default: hermes)"),
             _arg("--reach", help="How the old home and --also computers reach the new home by ssh "
-                                 "(default: --to; with `--to here` there is none unless given)"),
+                                 "(default: --to; required with `--to here`, or pass --no-route)"),
+            _arg("--no-route", action="store_true",
+                 help="With `--to here` and no --reach: leave the old home without a route (its board calls are refused)"),
             _arg("--release-running", action="store_true",
                  help="End the runs of cards that are running and put the cards back in their queue (default: refuse)"),
             _arg("--stop-cmd", help="Shell command on the old home before the final copy (a standalone dispatcher's stop)"),
@@ -782,6 +784,7 @@ _SPECS = [
         ], help="Planned move of every board database, the attachments and the dispatcher to another computer"),
         _cmd("pack", [_arg("--final", action="store_true"), _arg("--release-running", action="store_true"),
                       _arg("--to-home", default=""), _arg("--token", default="")], help=argparse.SUPPRESS),
+        _cmd("fit", help=argparse.SUPPRESS),
         _cmd("unpack", [_arg("--token", default="")], help=argparse.SUPPRESS),
         _cmd("settle", [_arg("--token", required=True)], help=argparse.SUPPRESS),
         _cmd("point", [_arg("--state", required=True, choices=("here", "away")), _arg("--home", default=""),
@@ -789,6 +792,7 @@ _SPECS = [
                        _arg("--epoch", type=int, default=0), _arg("--token", default="")], help=argparse.SUPPRESS),
         _cmd("serve", help=argparse.SUPPRESS),
         _cmd("serve-tool", help=argparse.SUPPRESS),
+        _cmd("serve-reader", help=argparse.SUPPRESS),
     ]), help="The computer the board and its dispatcher live on: `status`, and the planned `move`"),
     # rehome (t_808bc8e6)
     _cmd("rehome", [

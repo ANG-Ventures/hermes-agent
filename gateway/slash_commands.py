@@ -623,7 +623,8 @@ class GatewaySlashCommandsMixin(
         """Handle /kanban — delegate to the shared kanban CLI (DB work in a thread pool). Allowed
         while an agent runs: the board is profile-agnostic and never touches agent state."""
         from hermes_cli.config_backend import ConfigBackendUnavailable
-        from hermes_cli.kanban import _HOME_GUARDED_ACTIONS, run_slash
+        from hermes_cli.kanban import _HOME_GUARDED_ACTIONS
+        from hermes_cli.kanban_coordinator import run_slash  # asks the board's home when the board is away
 
         # Strip the leading "/kanban" (with or without slash), leaving args.
         text = (event.text or "").strip().lstrip("/")
@@ -751,50 +752,23 @@ class GatewaySlashCommandsMixin(
 
         def _sub():
             from hermes_cli.config import load_config
-            from hermes_cli import kanban_db_connect as _kbc
             from hermes_cli import kanban_db_notify as _kbn
 
             # Match kanban_create's opt-out. Read inside the worker so config
             # I/O stays off-loop; asyncio.to_thread carries the profile scope.
             if not cfg_get(load_config(), "kanban", "auto_subscribe_on_create", default=True):
                 return False
-            if requested_board:
-                conn = _kbc.connect(board=requested_board)
-            else:
-                # The CLI may have derived the board (--parent/--continues/--workspace-of, or a
-                # --board after the verb); the card itself says where it landed (Prism 35e770f2b096).
-                from pathlib import Path
-                from hermes_cli import kanban_db_board_registry as _kbr
-                # locate() returns a pin raw; expand ~ as kanban_db_path() does (Prism ab54f29e6449).
-                conn = _kbc.connect(db_path=Path(_kbr.locate(task_id)[1]).expanduser())
-            try:
-                thread_id = _field("thread_id")
-                if any(
-                    sub["platform"] == platform_str
-                    and sub["chat_id"] == chat_id
-                    and (sub["thread_id"] or "") == (thread_id or "")
-                    for sub in _kbn.list_notify_subs(conn, task_id)
-                ):
-                    # An idempotent create can run this path again. Keep the
-                    # existing row's explicit delivery policy instead of
-                    # overwriting it with the automatic notify+wake default.
-                    return True
-                _kbn.add_notify_sub(
-                    conn, task_id=task_id, platform=platform_str, chat_id=chat_id, chat_type=chat_type,
-                    thread_id=thread_id, user_id=_field("user_id"),
-                    # The two session-key inputs user_id cannot express: build_session_key keys
-                    # the participant on ``user_id_alt or user_id`` (feishu/signal/dingtalk carry
-                    # the canonical id in the alt slot) and prefixes the Slack workspace scope
-                    # before chat_id. Persisting them is what lets the wake rebuild the creator's
-                    # OWN key instead of a second, chat-unreachable one.
-                    user_id_alt=_field("user_id_alt"),
-                    scope_id=_field("scope_id"),
-                    notifier_profile=_field("profile") or getattr(self, "_kanban_notifier_profile", None) or self._active_profile_name(),
-                    # Subscribing from chat: deliver the passive message and wake the destination agent.
-                    delivery_mode="notify+wake", delivery_metadata=delivery_metadata)
-                return True
-            finally:
-                conn.close()
+            # user_id_alt and scope_id are the two session-key inputs user_id cannot express:
+            # build_session_key keys the participant on ``user_id_alt or user_id`` (feishu/signal/
+            # dingtalk carry the canonical id in the alt slot) and prefixes the Slack workspace
+            # scope before chat_id. Persisting them lets the wake rebuild the creator's OWN key.
+            return _kbn.subscribe_chat(task_id, requested_board, {
+                "platform": platform_str, "chat_id": chat_id, "chat_type": chat_type,
+                "thread_id": _field("thread_id"), "user_id": _field("user_id"),
+                "user_id_alt": _field("user_id_alt"), "scope_id": _field("scope_id"),
+                "notifier_profile": _field("profile") or getattr(self, "_kanban_notifier_profile", None) or self._active_profile_name(),  # ty: ignore[missing-attribute]
+                # Subscribing from chat: deliver the passive message and wake the destination agent.
+                "delivery_mode": "notify+wake", "delivery_metadata": delivery_metadata})
         return await asyncio.to_thread(_sub)
 
     def _snapshot_slash_confirm_ids(self, event: MessageEvent, *keys: str) -> dict[str, str]:

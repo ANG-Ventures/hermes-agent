@@ -35,6 +35,7 @@ from hermes_cli.kanban_identity import safe_comment_provenance
 from hermes_constants import get_hermes_home
 from hermes_cli.web_read_coalescing import coalesced_read
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli.kanban_coordinator import away as _board_away, board_events, board_route_class
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_db_dispatch as kbd
@@ -48,7 +49,9 @@ from hermes_cli.kanban_status_move import (
 
 log = logging.getLogger(__name__)
 
-router = APIRouter()
+# Board routes are answered on the board's home while the board is away; these are about this computer.
+router = APIRouter(route_class=board_route_class(__file__, "/api/plugins/kanban", (
+    "/config", "/model-options", "/profiles", "/workflow", "/orchestration", "/projects", "/estimate", "/boards/import")))
 
 _BOARD_Q = Query(None, description="Kanban board slug (omit for current)")
 
@@ -1939,6 +1942,7 @@ def set_orchestration_settings(payload: OrchestrationSettingsBody):
 
 # Event tail poll interval: WAL + 300 ms polling is the simplest robust approach (negligible CPU).
 _EVENT_POLL_SECONDS = 0.3
+_AWAY_POLL_SECONDS = 5.0      # one ssh call to the board's home per poll
 
 
 def _since_param(ws: WebSocket) -> Optional[int]:
@@ -1993,28 +1997,13 @@ class _EventTail:
 
     def _latest(self) -> int:
         """The board's current tail: the cursor a client without one starts from."""
-        if self._conn is None:
-            self._conn = kbc.connect(board=self._board)
-        rows = self._conn.execute(
-            "SELECT COALESCE(MAX(id), 0) AS m FROM task_events", ()
-        ).fetchall()
-        return int(rows[0]["m"]) if rows else 0
+        return self._fetch(None)[0]
 
-    def _fetch(self, cursor: int) -> tuple[int, list[dict]]:
-        if self._conn is None:
+    def _fetch(self, cursor: Optional[int]) -> tuple[int, list[dict]]:
+        if self._conn is None and _board_away() is None:
             self._conn = kbc.connect(board=self._board)
-        rows = self._conn.execute(
-            "SELECT id, task_id, run_id, kind, payload, created_at "
-            "FROM task_events WHERE id > ? ORDER BY id ASC LIMIT 200",
-            (cursor,)).fetchall()
-        out: list[dict] = []
-        for r in rows:
-            try:
-                payload = json.loads(r["payload"]) if r["payload"] else None
-            except Exception:
-                payload = None
-            out.append({**dict(r), "payload": payload})
-        return (rows[-1]["id"] if rows else cursor), out
+        new_cursor, events = board_events(self._board, cursor, self._conn)
+        return new_cursor, events
 
     def _close(self) -> None:
         if self._conn is not None:
@@ -2069,7 +2058,7 @@ async def stream_events(ws: WebSocket):
             # Race receive() against the poll interval so a disconnect is detected even when no
             # events flow (else idle boards leak poll tasks). Other client messages are ignored.
             try:
-                msg = await asyncio.wait_for(ws.receive(), timeout=_EVENT_POLL_SECONDS)
+                msg = await asyncio.wait_for(ws.receive(), timeout=_EVENT_POLL_SECONDS if _board_away() is None else _AWAY_POLL_SECONDS)
                 if msg["type"] == "websocket.disconnect":
                     return
             except TimeoutError:
