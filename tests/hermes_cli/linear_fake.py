@@ -263,6 +263,11 @@ class FakeLinear:
                     for cid in v["comments"] or [] for c in [self.comments.get(cid)] if c]
         return {"issues": {"nodes": issues[:v["ni"]]}, "comments": {"nodes": comments[:v["nc"]]}}, None
 
+    def _PanelIssues(self, v):
+        """t_3fe03113: the live panel's read. An issue that is gone or in another team is absent, not an error."""
+        return {"issues": {"nodes": [{"id": i, "team": {"id": v["team"]}} for i in v["ids"]
+                                     if i in self.issues and self.issues[i]["team"] == v["team"]]}}, None
+
     def sent_text(self) -> str:
         return json.dumps(self.requests)
 
@@ -459,7 +464,8 @@ class FakeLinear:
         inp = v["input"]
         att = self.issues[inp["issueId"]]["attachments"]
         att[inp["url"]] = {"id": att.get(inp["url"], {}).get("id") or str(uuid.uuid4()), "url": inp["url"],
-                           "metadata": json.loads(json.dumps(inp["metadata"])), "creator": {"id": ME}}
+                           "metadata": json.loads(json.dumps(inp["metadata"])), "creator": {"id": ME},
+                           "title": inp["title"], "subtitle": inp.get("subtitle")}
         self._touch(inp["issueId"])
         return {"attachmentCreate": {"success": True}}, None
 
