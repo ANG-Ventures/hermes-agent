@@ -914,6 +914,94 @@ def test_a_restored_old_host_brings_its_newer_manifest(store):
         assert store.manifest(SESSION, 7)["manifest"] == manifest(3)
 
 
+def _retired_epoch(store, *first):
+    """gpu-box pushes under epoch 7, one batch for each manifest in *first*, and ci-box takes the session over."""
+    old = Host("gpu-box", 7)
+    batches = []
+    for number, manifest in enumerate(first or (MANIFEST,)):
+        old.write(f"u{number}")
+        batches.append(old.batch(whole=not number, manifest=manifest))
+        assert old.send(store, whole=not number, manifest=manifest)["result"] == "applied"
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    assert new.send(store, whole=True)["result"] == "applied"
+    return old, batches
+
+
+def _made(at, *files):
+    """A manifest made *at* ms after ``MANIFEST``; *files* tells apart two made in one millisecond."""
+    return dict(MANIFEST, at_ms=MANIFEST["at_ms"] + at, files=[
+        {"path": name, "size": 1, "sha256": "0" * 64} for name in files])
+
+
+def test_a_rival_host_does_not_replace_the_manifest_of_the_host_that_held_the_epoch(store):
+    """Another host pushes late under the epoch gpu-box held, once with a lower write counter and a newer manifest and
+    once with both higher: its rows are filed under its own name, and epoch 7's manifest is still gpu-box's."""
+    old, _ = _retired_epoch(store)
+    old.write("late")
+    assert old.send(store, manifest=_made(1))["result"] == "tail"
+    rival = Host("rival-box", 7, first_row_id=200)
+    for number in range(5):
+        rival.write(f"rival-{number}")
+        assert rival.send(store, whole=True, manifest=_made(2 + number))["result"] == "tail"
+        assert store.manifest(SESSION, 7) == {"session_id": SESSION, "epoch": 7, "host": "gpu-box",
+                                              "manifest": _made(1)}
+    assert {(tail["host"], tail["rows"]) for tail in store.tails()} == {("gpu-box", 1), ("rival-box", 5)}
+
+
+def test_a_restored_host_s_later_manifest_of_the_same_millisecond_replaces_its_earlier_one(store):
+    """After the restore the write counter starts again below where it was: the second manifest made after it is
+    ordered against the first one made after it, not against the counter from before the restore."""
+    old, _ = _retired_epoch(store)
+    for uid in ("late-1", "late-2", "late-3"):
+        old.write(uid)
+    before = old.batch(manifest=_made(0, "before"))
+    assert store.push(before)["result"] == "tail"
+    restored = _went_back(old, "u0", "after-1")
+    first = restored.batch(manifest=_made(1, "first"))
+    assert store.push(first)["result"] == "tail"
+    restored.write("after-2")
+    assert restored.writes < old.writes
+    assert restored.send(store, manifest=_made(1, "second"))["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == _made(1, "second")
+    for again in (before, first):
+        assert store.push(again)["result"] == "tail"
+        assert store.manifest(SESSION, 7)["manifest"] == _made(1, "second")
+
+
+@pytest.mark.parametrize("applied", [False, True], ids=["pushed late", "applied while the epoch was current"])
+def test_a_batch_delivered_again_after_the_host_s_clock_went_back_changes_no_manifest(store, applied):
+    """The later batch has the higher write counter and the earlier time. The first, delivered again, has the later
+    time of the two, and it is still the older manifest."""
+    if applied:
+        old, [first, _] = _retired_epoch(store, _made(1000), _made(0))
+    else:
+        old, _ = _retired_epoch(store)
+        old.write("late-1")
+        first = old.batch(manifest=_made(1000))
+        assert store.push(first)["result"] == "tail"
+        old.write("late-2")
+        assert old.send(store, manifest=_made(0))["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == _made(0)
+    assert store.push(first)["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == _made(0)
+
+
+def test_a_store_written_before_the_manifest_marks_keeps_the_order_of_its_manifests(store):
+    """A store from before the marks has the manifest held and its version: they are the marks to start from."""
+    old, _ = _retired_epoch(store)
+    old.write("late-1")
+    old.write("late-2")
+    last = old.batch(manifest=_made(1))
+    assert store.push(last)["result"] == "tail"
+    store._conn.execute("DELETE FROM copy_manifest_marks")
+    restored = _went_back(old, "u0", "after")
+    assert restored.writes < old.writes
+    assert restored.send(store, manifest=_made(2))["result"] == "tail"
+    assert store.push(last)["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == _made(2)
+
+
 # ---- the door and the commands
 
 @pytest.fixture

@@ -86,6 +86,13 @@ CREATE TABLE IF NOT EXISTS copy_manifests (
     version INTEGER NOT NULL,
     PRIMARY KEY (session_id, epoch)
 );
+CREATE TABLE IF NOT EXISTS copy_manifest_marks (
+    session_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (session_id, epoch)
+);
 CREATE TABLE IF NOT EXISTS copy_tails (
     tail_id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
@@ -218,6 +225,8 @@ class CentralStore:
                            (session_id,)).fetchone()
         held = _Held(*row) if row else None
         if held and epoch < held.epoch:
+            if self._is_newer_manifest(conn, batch):
+                self._put_manifest(conn, batch)
             return self._tail(conn, batch, f"epoch {epoch} is below the current epoch {held.epoch}")
         if held and epoch == held.epoch and host != held.host:
             return self._tail(conn, batch, f"epoch {epoch} is held by {held.host}")
@@ -254,8 +263,7 @@ class CentralStore:
         lcm_epoch = self._put_tree(conn, session_id, epoch, held.lcm_epoch if held else 0, export.pop("lcm", None))
         conn.execute("INSERT OR REPLACE INTO copy_sessions VALUES (?, ?, ?, ?, ?, ?)",
                      (session_id, host, epoch, batch["through_version"], json.dumps(export), lcm_epoch))
-        conn.execute("INSERT OR REPLACE INTO copy_manifests VALUES (?, ?, ?, ?, ?)",
-                     (session_id, epoch, host, json.dumps(batch["manifest"]), batch["through_version"]))
+        self._put_manifest(conn, batch)
         conn.execute("INSERT INTO copy_chain SELECT ?, COALESCE(MAX(seq), 0) + 1, ? FROM copy_chain "
                      "WHERE session_id = ?", (session_id, wire.batch_hash(batch), session_id))
 
@@ -348,6 +356,40 @@ class CentralStore:
         if not same_epoch:
             conn.execute("DELETE FROM copy_rows WHERE session_id = ? AND tail_id = 0", (session_id,))
 
+    # ---- the carry manifest
+
+    def _is_newer_manifest(self, conn: sqlite3.Connection, batch: Mapping[str, Any]) -> bool:
+        """Whether a late *batch* brings a newer manifest than the one held for its epoch, which says what the computer
+        that held the epoch carried off: another host's never does.
+
+        Neither the write counter nor the time orders them alone: a host put back from a backup counts again from a
+        lower version, and a clock can go back. But a batch delivered again is above the highest version and the
+        highest time seen (the epoch's marks) in neither, so a batch above one of them is new. So is one of the same
+        millisecond as the manifest held and a higher version than that one's own. The times are the pushing host's."""
+        row = conn.execute(
+            "SELECT m.host, m.version, json_extract(m.manifest, '$.at_ms'), k.version, k.at_ms FROM copy_manifests m "
+            "LEFT JOIN copy_manifest_marks k USING (session_id, epoch) WHERE m.session_id = ? AND m.epoch = ?",
+            (batch["session_id"], batch["epoch"])).fetchone()
+        if row is None:
+            return True
+        host, version, at_ms, top_version, top_at_ms = row
+        if top_version is None:     # stored before the marks were kept
+            top_version, top_at_ms = version, at_ms
+        through, made = batch["through_version"], batch["manifest"]["at_ms"]
+        return host == batch["host"] and (
+            through > top_version or made > top_at_ms or (made == at_ms and through > version))
+
+    def _put_manifest(self, conn: sqlite3.Connection, batch: Mapping[str, Any]) -> None:
+        """Hold *batch*'s manifest as its epoch's, and raise the epoch's marks to it."""
+        key, through = (batch["session_id"], batch["epoch"]), batch["through_version"]
+        conn.execute("INSERT OR IGNORE INTO copy_manifest_marks SELECT session_id, epoch, version, "
+                     "json_extract(manifest, '$.at_ms') FROM copy_manifests WHERE session_id = ? AND epoch = ?", key)
+        conn.execute("INSERT INTO copy_manifest_marks VALUES (?, ?, ?, ?) ON CONFLICT (session_id, epoch) DO UPDATE SET "
+                     "version = MAX(version, excluded.version), at_ms = MAX(at_ms, excluded.at_ms)",
+                     (*key, through, batch["manifest"]["at_ms"]))
+        conn.execute("INSERT OR REPLACE INTO copy_manifests VALUES (?, ?, ?, ?, ?)",
+                     (*key, batch["host"], json.dumps(batch["manifest"]), through))
+
     # ---- tails
 
     def _tail_id(self, conn: sqlite3.Connection, session_id: str, host: str, epoch: int, reason: str) -> int:
@@ -358,25 +400,13 @@ class CentralStore:
                             (session_id, host, epoch)).fetchone()[0]
 
     def _tail(self, conn: sqlite3.Connection, batch: Mapping[str, Any], reason: str) -> tuple[str, str]:
-        """File *batch* under "tail from <host>, epoch N". The carry manifest of an older epoch is kept as that
-        epoch's: it says what the computer that held it carried off. The one stored stays when it came with a
-        batch of the same or a higher ``through_version`` and was not made before this one: an early batch
-        delivered again brings an older manifest, but a host put back from a backup counts its versions again from a
-        lower one, and its manifest is newer. The times are the pushing host's."""
+        """File *batch* under "tail from <host>, epoch N"."""
         session_id, host, epoch = batch["session_id"], batch["host"], batch["epoch"]
         tail_id = self._tail_id(conn, session_id, host, epoch, reason)
         for entry in batch["rows"]:
             conn.execute(_FILE_ROW, {"session": session_id, "tail": tail_id, "row_id": entry["row_id"],
                                      "uid": entry["row"]["message_uid"], "version": entry["version"],
                                      "row": json.dumps(entry["row"])})
-        manifest, through = batch["manifest"], batch["through_version"]
-        version, at_ms = conn.execute(
-            "SELECT version, json_extract(manifest, '$.at_ms') FROM copy_manifests WHERE session_id = ? AND epoch = ?",
-            (session_id, epoch)).fetchone() or (0, 0)
-        if through > version or manifest["at_ms"] > at_ms:
-            conn.execute("INSERT OR REPLACE INTO copy_manifests SELECT ?, ?, ?, ?, ? WHERE ? < "
-                         "(SELECT epoch FROM copy_sessions WHERE session_id = ?)",
-                         (session_id, epoch, host, json.dumps(manifest), max(through, version), epoch, session_id))
         return "tail", f"filed as tail {tail_id}: {reason}"
 
     def tails(self) -> list[dict[str, Any]]:
