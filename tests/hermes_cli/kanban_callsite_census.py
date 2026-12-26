@@ -171,6 +171,10 @@ _cls("admin", "hermes_cli.kanban_linear_out.", "conflict_hold", "sendable")
 # the in-scope cards whose id cold recovery refuses, board-wide, read only (t_7cf15b0c)
 _cls("admin", "hermes_cli.kanban_linear_out.", "unrecoverable_cards")
 _cls("admin", "hermes_cli.kanban_linear_rebuild.", "unconfirmed")
+# linear-sync quota pacing (t_bffe6909): is a first enrolment still going out (read only), and the intake lines
+# of one inbound poll, moved out of kanban.py into kanban_linear_say (read only)
+_cls("admin", "hermes_cli.kanban_linear_out.", "enrolling")
+_cls("admin", "hermes_cli.kanban_linear_say.", "intake_report")
 # linear-sync builds its transport the gate's way: kanban_linear_transport.build(...).bind(conn) (t_c373b737)
 _cls("admin", "hermes_cli.kanban.", "<dynamic:unbound.bind>")
 # linear-unenrol / linear-release (t_87c7b92b): the drained unenrol with its poll run under the same sync lock hold,
