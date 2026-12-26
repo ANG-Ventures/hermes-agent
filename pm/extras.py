@@ -260,7 +260,7 @@ def _outdated(extra: str) -> str | None:
         name, _, pinned = _pin(extra).partition("==")
         installed = importlib.metadata.version(name)
         return installed if Version(installed) < Version(pinned) else None
-    except (ImportError, ValueError):  # no readable pin or version; PackageNotFoundError is an ImportError
+    except (ImportError, TypeError, ValueError):  # no readable pin or version (TypeError: a dist-info without one)
         return None
 
 
@@ -314,9 +314,14 @@ def _explain_failed_install(extra: str, outdated: str | None, exc: Exception) ->
 
     state = f"{outdated} is older than the pinned version" if outdated else "is not installed"
     # A newer generation another process published may lack the extra: restarting would change nothing.
-    remedy = ("restart Hermes to load the new one" if restart_needed(repo_root()) and _selected_holds_pin(extra)
-              # The caller goes on to import the old one, which this process then keeps.
-              else f"run: {install_command(extra)}" + (", then restart Hermes" if outdated else ""))
+    if restart_needed(repo_root()) and _selected_holds_pin(extra):
+        remedy = "restart Hermes to load the new one"
+    else:
+        command = install_command(extra)
+        # ``hermes pm install`` publishes a generation this process does not load; an in-place install is
+        # visible at once, unless the caller goes on to import the old version, which the process keeps.
+        restart = outdated or command == install_hint(extra)
+        remedy = f"run: {command}" + (", then restart Hermes" if restart else "")
     logging.getLogger(__name__).warning("%s %s (needs %s) and was not installed automatically: %s; %s",
                                         extra, state, _pin(extra), getattr(exc, "cause", exc), remedy)
 

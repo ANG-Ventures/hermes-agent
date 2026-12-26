@@ -82,6 +82,13 @@ def test_the_pinned_or_a_newer_edge_tts_is_left_alone(site, syncs, version):
     assert syncs == []
 
 
+def test_an_edge_tts_without_package_metadata_is_left_alone(site, syncs):
+    _install(site, "7.2.7")
+    (site / "edge_tts-7.2.7.dist-info" / "METADATA").unlink()
+    extras.ensure_import("edge-tts")
+    assert syncs == []
+
+
 def test_only_edge_tts_is_version_checked(site, syncs):
     """Other extras also lag their pins on long-lived hosts; a sync for each is not this change."""
     (site / "fal_client").mkdir()
@@ -110,6 +117,8 @@ def test_a_refused_install_logs_one_line_naming_the_command(site, monkeypatch, c
     assert len(lines) == 1, lines
     assert "hermes pm install --extra edge-tts" in lines[0] and PINNED in lines[0]
     assert (installed or "is not installed") in lines[0]
+    # The command publishes a new generation, which this process does not load.
+    assert lines[0].endswith(", then restart Hermes")
 
 
 def test_a_refused_upgrade_is_not_retried_on_every_speech_call(site, monkeypatch):
@@ -181,8 +190,7 @@ def test_only_a_selected_generation_that_holds_the_pin_is_worth_a_restart(
     if selected == PINNED:
         assert "restart Hermes" in line and "run:" not in line
     else:
-        assert "run: hermes pm install --extra edge-tts" in line
-        assert line.endswith(", then restart Hermes") is bool(running)
+        assert line.endswith("run: hermes pm install --extra edge-tts, then restart Hermes")
     assert "edge_tts" not in sys.modules  # the other generation is read, never imported
 
 
