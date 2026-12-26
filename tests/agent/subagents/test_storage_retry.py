@@ -3,6 +3,10 @@ record says how it may resume. On 2026-12-26, 53 of 197 children died on this er
 
 import json
 import sqlite3
+import subprocess
+import sys
+import threading
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import pytest
@@ -103,15 +107,14 @@ def test_no_model_call_is_made_on_rows_the_store_still_refuses(tmp_path):
     assert child.calls == 1
 
 
-def test_a_real_turn_refused_at_tool_start_finishes_on_the_retry_and_is_counted(tmp_path, monkeypatch):
-    """The live failure: another connection holds the write lock when a tool is about to start. Real loop, real
-    store; only the model and the tool are scripted."""
+def _real_child(tmp_path, monkeypatch, patience_s):
+    """A real agent on a real store, with a scripted tool: ``(agent, db, the tool's runs)``."""
     from tools.registry import ToolEntry, registry
 
     agent = _make_agent(tmp_path / "home")
-    path, sid = tmp_path / "state.db", "busy-child"
-    db = _attach_real_session_db(agent, path, sid)
-    raw_holder(db)._TRANSCRIPT_WRITE_PATIENCE_S = 0.3
+    db = _attach_real_session_db(agent, tmp_path / "state.db", "busy-child")
+    holder = raw_holder(db)
+    holder._TRANSCRIPT_WRITE_PATIENCE_S = holder._WRITE_PATIENCE_S = patience_s
     ran = []
     entry = ToolEntry(
         name="web_search", toolset="web", schema=_make_tool_defs("web_search")[0]["function"],
@@ -119,7 +122,14 @@ def test_a_real_turn_refused_at_tool_start_finishes_on_the_retry_and_is_counted(
         description="", emoji="")
     original = registry.get_entry
     monkeypatch.setattr(registry, "get_entry", lambda name, **kw: entry if name == entry.name else original(name, **kw))
+    return agent, db, ran
 
+
+def test_a_real_turn_refused_at_tool_start_finishes_on_the_retry_and_is_counted(tmp_path, monkeypatch):
+    """The live failure: another connection holds the write lock when a tool is about to start. Real loop, real
+    store; only the model and the tool are scripted."""
+    agent, db, ran = _real_child(tmp_path, monkeypatch, patience_s=0.3)
+    path, sid = tmp_path / "state.db", agent.session_id
     other = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
     record, held = type(db.messages).record_tool_attempt, []
 
@@ -153,6 +163,90 @@ def test_a_real_turn_refused_at_tool_start_finishes_on_the_retry_and_is_counted(
     line, = [json.loads(raw) for raw in day.read_text(encoding="utf-8").splitlines()]
     assert (line["session_id"], line["write"]) == (sid, "record_tool_attempt")
     assert 0.3 <= line["waited_s"] < 30
+
+
+@contextmanager
+def _lock_held_by_another_process(path):
+    """The store's write lock, held by a second process until the block ends."""
+    hold = ("import sqlite3, sys; c = sqlite3.connect(sys.argv[1], isolation_level=None); "
+            "c.execute('BEGIN IMMEDIATE'); print('held', flush=True); sys.stdin.read()")
+    with subprocess.Popen([sys.executable, "-c", hold, str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True) as holder:
+        try:
+            assert holder.stdout.readline().strip() == "held"
+            yield
+        finally:
+            holder.stdin.close()
+
+
+@pytest.mark.parametrize("blocked", ["tool-start write", "closing save"])
+def test_a_child_stopped_while_a_write_waits_on_the_lock_is_not_run_again(tmp_path, monkeypatch, blocked):
+    """The turn's end clears the interrupt flags, so the stop has to reach the retry through the turn's result."""
+    agent, db, ran = _real_child(tmp_path, monkeypatch, patience_s=1.0)
+    landed, lock = [], _lock_held_by_another_process(tmp_path / "state.db")
+
+    def stop_during(write):
+        """Run *write*, which waits a second for the lock, and stop the child while it waits."""
+        done = threading.Event()
+
+        def stop():
+            if not done.wait(0.2):
+                landed.append(blocked)
+                agent.hard_interrupt("stop now")
+        stopper = threading.Thread(target=stop)
+        stopper.start()
+        try:
+            return write()
+        finally:
+            done.set()
+            stopper.join()
+
+    record, save, waits = type(db.messages).record_tool_attempt, agent._persist_session, []
+
+    def record_behind_a_holder(self, *args, **kwargs):
+        lock.__enter__()
+        def write():
+            return record(self, *args, **kwargs)
+        return stop_during(write) if blocked == "tool-start write" else write()
+
+    def closing_save(*args, **kwargs):
+        return stop_during(lambda: save(*args, **kwargs)) if blocked == "closing save" else save(*args, **kwargs)
+
+    def wait(_child, _delay):  # the lock is free by the retry, so only the stop can keep the model from being called
+        waits.append(1)
+        lock.__exit__(None, None, None)
+
+    monkeypatch.setattr(type(db.messages), "record_tool_attempt", record_behind_a_holder)
+    monkeypatch.setattr(agent, "_persist_session", closing_save)
+    monkeypatch.setattr(storage_retry, "_wait", wait)
+    model = agent.client.chat.completions.create
+    model.side_effect = [
+        _mock_response(content="", finish_reason="tool_calls", tool_calls=[_mock_tool_call(call_id="call_1")]),
+        _mock_response(content="ran again after the stop"),
+    ]
+    try:
+        result = storage_retry.run_child_turn(agent, "Look it up", task_id="t")
+    finally:
+        if not waits:
+            lock.__exit__(None, None, None)
+        db.close()
+
+    assert (landed, model.call_count, waits, ran) == ([blocked], 1, [], [])
+    assert result["failure_reason"] == BUSY
+    assert (result["interrupted"], result["interrupt_message"]) == (True, "stop now")
+
+
+def test_a_child_stopped_during_its_last_retry_is_not_left_resumable():
+    class Child:
+        session_id, calls = "s", 0
+
+        def run_conversation(self, **_kw):
+            self.calls += 1
+            stop = {"late_interrupt": {}} if self.calls == 4 else {}
+            return {"failed": True, "failure_reason": BUSY, "messages": [{"role": "user", "content": "x"}], **stop}
+
+    child = Child()
+    assert storage_retry.run_child_turn(child, "x")["interrupted"] is True and child.calls == 4
 
 
 def test_the_daily_count_keeps_thirty_days(tmp_path):

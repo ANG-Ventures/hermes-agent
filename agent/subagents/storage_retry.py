@@ -34,6 +34,11 @@ def _stopped(child: Any) -> bool:
     return getattr(child, "_interrupt_requested", False) is True
 
 
+def _busy_but_stopped(child: Any, result: Any) -> bool:
+    """A busy turn whose child was stopped: since that turn ended, or during it (its end cleared the flag)."""
+    return is_storage_busy(result) and ("late_interrupt" in result or _stopped(child))
+
+
 def _wait(child: Any, delay: float) -> None:
     """Sleep *delay* seconds, or until the child is stopped. The wait is deliberate, so it reports progress: the
     hung-child detector must not reap a child for it."""
@@ -47,9 +52,11 @@ def _wait(child: Any, delay: float) -> None:
 
 
 def _interrupted(child: Any, result: dict[str, Any]) -> dict[str, Any]:
-    """A stop that lands between two turns: the run is interrupted, not failed, so nothing resumes it."""
+    """The child was stopped while its turn failed or before the retry: the run is interrupted, not failed, so
+    nothing resumes it."""
     from agent.interrupt_control import interrupt_result_fields
-    return {**result, "interrupted": True, **interrupt_result_fields(child)}
+    late = result.get("late_interrupt")
+    return {**result, "interrupted": True, **(interrupt_result_fields(child) if late is None else late)}
 
 
 def _joined(earlier: dict[str, Any], latest: Any) -> Any:
@@ -74,6 +81,8 @@ def run_child_turn(child: Any, user_message: Any, *, conversation_history: Optio
     history = {} if conversation_history is None else {"conversation_history": conversation_history}
     result = child.run_conversation(user_message=user_message, **turn, **history)
     for attempt in range(1, len(RECOVERY_DELAYS_SECONDS) + 1):
+        if _busy_but_stopped(child, result):
+            return _interrupted(child, result)
         if not is_storage_busy(result) or result.get("interrupted") or not result.get("messages"):
             return result
         delay = recovery_delay_seconds(attempt)
@@ -90,4 +99,4 @@ def run_child_turn(child: Any, user_message: Any, *, conversation_history: Optio
             return _interrupted(child, result)
         result = _joined(result, child.run_conversation(
             user_message=_nudge(attempt), **turn, conversation_history=result["messages"]))
-    return result
+    return _interrupted(child, result) if _busy_but_stopped(child, result) else result
