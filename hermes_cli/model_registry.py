@@ -85,8 +85,13 @@ def _split_prefixed(model_id: str) -> tuple[str, str]:
 
 def _bare_id(provider: str, model_id: str) -> str:
     """``claude-alr/claude-sonnet-5-5`` → ``claude-sonnet-5-5`` when the prefix is the lane."""
-    prefix, rest = _split_prefixed(model_id)
-    return rest if prefix and prefix.lower() == provider.lower() else model_id
+    # Share the parser's lane boundary, not its normalization or slot lookup:
+    # catalog and wire ids must retain case, window suffix and malformed input.
+    from hermes_cli.model_ref import _split_lane
+
+    given = provider.lower()
+    prefix, rest = _split_lane(model_id, given)
+    return rest if prefix and prefix == given and rest else model_id
 
 
 def clear_catalog_memo() -> None:
