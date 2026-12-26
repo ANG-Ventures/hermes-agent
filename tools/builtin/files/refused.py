@@ -7,6 +7,7 @@ on every row (``_read_allowed``): device and process files, and files reached th
 ``--follow`` in the user's ripgrep config).
 """
 
+import collections
 import functools
 import math
 import os
@@ -205,6 +206,34 @@ def _rg_literal(text: str) -> str:
     return re.sub(r"[\[\]*?{}\\\s]", lambda c: f"[{c[0]}]" if c[0].isascii() else f"{{{c[0]}}}", text)
 
 
+def _rg_either(texts: Iterable[str]) -> list[str]:
+    """Globs that match one of ``texts`` each and together all of them. Older rg reads no braces in braces."""
+    globs = [_rg_literal(text) for text in texts]
+    plain = [glob.replace(",", "[,]") for glob in globs if glob and "{" not in glob]
+    alone = [glob for glob in globs if not glob or "{" in glob]
+    return [*([f"{{{','.join(plain)}}}"] if len(plain) > 1 else plain), *alone]
+
+
+def _rg_together(paths: Iterable[str]) -> list[str]:
+    """Globs for ``paths`` and nothing else, few: every profile has the same places, and rg ends with ``error
+    building NFA`` on some 2,500 globs that ignore case. Paths that differ in one part are ``a/{b,c}/d``."""
+    ways: dict[str, list[tuple[str, str, str]]] = {}
+    for path in dict.fromkeys(paths):
+        parts = path.split("/")
+        ways[path] = [("".join(f"{part}/" for part in parts[:n]), part, "".join(f"/{part}" for part in parts[n + 1:]))
+                      for n, part in enumerate(parts) if part]
+    shared = collections.Counter((before, after) for found in ways.values() for before, _, after in found)
+    names: dict[tuple[str, str], list[str]] = {}
+    for found in ways.values():
+        before, name, after = max(found, key=lambda way: shared[way[0], way[2]])
+        names.setdefault((before, after), []).append(name)
+    ends: dict[tuple[str, tuple[str, ...]], list[str]] = {}
+    for (before, after), found_names in names.items():
+        ends.setdefault((before, tuple(sorted(found_names))), []).append(after)
+    return [f"{_rg_literal(before)}{name}{after}" for (before, found_names), afters in ends.items()
+            for name in _rg_either(found_names) for after in _rg_either(afters)]
+
+
 # --- names --------------------------------------------------------------------------------------
 
 
@@ -393,11 +422,11 @@ def rg_refused_args(shell: "Shell", skip: dict[str, list[str]], file_glob: Optio
     cwds = [base for base in dict.fromkeys((cwd, os.path.realpath(cwd))) if base]
     taken_back = _refused_in_glob(file_glob, _cut_spellings(shell, cwds)) if file_glob else []
     globs = [("--glob", glob) for glob in taken_back]
-    for root, places in skip.items():
-        for path in (path for place in places for path in sorted(_below(root, place))):
-            # The first ``/`` anchors the glob at the start of the path and is not part of it.
-            globs += [("--iglob" if _FOLDS_CASE else "--glob", f"!/{_rg_literal(form)}")
-                      for form in _as_rg_matches(path, cwds)]
+    forms = [form for root, places in skip.items() for place in places for path in sorted(_below(root, place))
+             for form in _as_rg_matches(path, cwds)]
+    # The first ``/`` anchors the glob at the start of the path and is not part of it.
+    globs += [("--iglob", f"!/{glob}") for glob in _rg_together(forms)] if _FOLDS_CASE else [
+        ("--glob", f"!/{_rg_literal(form)}") for form in forms]
     return [*args, *(word for flag, glob in dict.fromkeys(globs) for word in (flag, shell.quote(glob)))]
 
 
