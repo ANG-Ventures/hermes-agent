@@ -72,6 +72,40 @@ def test_hard_kill_uses_newest_target_in_this_life_only(home, monkeypatch):
     assert notice.read_planned_restart_for_sentinel(claim, home) == intent
 
 
+@pytest.mark.parametrize("mode,detail,expected", [
+    ("wrapper", "gateway-kickstart label=ai.hermes.gateway caller=test", True),
+    ("wrapper", "gateway-kickstart --no-k label=ai.hermes.gateway caller=test", False),
+    ("external", "fleet-gateway-restart idle direct kickstart", True),
+    ("self", "kickstart -k", True),
+    ("external", "full-reload", True),
+    ("external", "", False),
+])
+def test_legacy_kick_requires_stop_evidence(home, mode, detail, expected):
+    boot = sentinel(home)["started_at"]
+    end = datetime.fromisoformat(boot).timestamp()
+    claim = dict(prior_pid=123, started_at=boot, prior_unclean_exit=True)
+    kick = dict(event="kickstart", origin_mode=mode, detail=detail, pid_before=None)
+    append(home, dict(kick, epoch=end - 181), dict(kick, epoch=end - 1, pid_before=456))
+    assert notice.read_planned_restart_for_sentinel(claim, home) is None
+    append(home, dict(kick, epoch=end - 1))
+    assert bool(notice.read_planned_restart_for_sentinel(claim, home)) is expected
+    assert notice.read_planned_restart_for_sentinel(dict(claim, prior_restart_id="other"), home) is None
+
+
+@pytest.mark.parametrize("events", [
+    [("stop", "bootout"), ("reconnected", "")],
+    [("kickstart", "kickstart -k"), ("kickstart_failed", "TimeoutExpired: Command '['launchctl', 'kickstart', '-k']' timed out")],
+])
+def test_completed_stop_or_timed_out_command_still_explains_exit(home, events):
+    row = dict(event="intent", token="deploy", pid_before=os.getpid(),
+               epoch=datetime.now(timezone.utc).timestamp())
+    append(home, row, *(dict(row, event=e, detail=d) for e, d in events))
+    assert notice.in_band_restart_id("signal", home) != "deploy"
+    life.mark_exited(1, home=home)
+    life.record_startup(home)
+    assert notice.read_planned_restart_for_sentinel(sentinel(home), home)["token"] == "deploy"
+
+
 def test_no_target_never_explains_crash(home):
     boot = sentinel(home)["started_at"]
     append(home, dict(event="intent", token="other", epoch=datetime.fromisoformat(boot).timestamp() - 1))
@@ -90,21 +124,26 @@ def test_closed_intent_is_not_open(home, event):
     assert notice.read_planned_restart_for_sentinel(sentinel(home), home) is None
 
 
-def test_watchdog_site_survives_without_log(home, monkeypatch):
+@pytest.mark.parametrize("pending", [False, True])
+def test_watchdog_site_survives_without_log(home, monkeypatch, pending):
     monkeypatch.setattr(watchdog, "describe_blocked_loop_thread", lambda ident: ("example.py:12 wait", "stack"))
     monkeypatch.setattr(watchdog, "_write_watchdog_dump", lambda *a, **k: None)
     monkeypatch.setattr(watchdog, "_drain_log_queue_quietly", lambda *a: None)
     monkeypatch.setattr(watchdog, "_sample_fire_memory", lambda: {})
     intent = dict(event="intent", pid_before=os.getpid(), token="pending",
                   epoch=datetime.now(timezone.utc).timestamp())
-    append(home, intent)
+    if pending:
+        append(home, intent)
     watchdog._run_liveness_forensics(threading.Event(), strikes=3, exit_code=75,
                                      probe_interval=1, probe_timeout=1)
-    append(home, dict(intent, event="aborted_quiesce_timeout"))
+    recovery = json.loads(notice._restart_ledger_path(home).read_text().splitlines()[-1])
+    if pending:
+        append(home, dict(intent, event="aborted_quiesce_timeout"))
     life.record_startup(home)
     claim = sentinel(home)
-    planned = notice.read_planned_restart_for_sentinel(claim, home)
-    assert planned and planned["token"] == claim["prior_restart_id"] != "pending"
+    assert recovery["token"] and recovery["token"] == claim["prior_restart_id"] != "pending"
+    assert notice.read_planned_restart_for_sentinel(claim, home) is None
+    assert notice.read_planned_restart_for_sentinel(dict(claim, prior_restart_id=None), home) is None
     assert notice.read_last_event_loop_blocked_site(home) == "example.py:12 wait"
 
 

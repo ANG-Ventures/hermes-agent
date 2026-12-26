@@ -474,6 +474,17 @@ def shutdown_restart_id(current: dict, home: Optional[Path]) -> Optional[str]:
     return _as_str((row or {}).get("token"))
 
 
+def _legacy_stop(row: dict) -> bool:
+    # These writers can lose the PID probe. Only an actual stop command
+    # qualifies, never a bare intent or the wrapper's --no-k start.
+    mode = row.get("origin_mode")
+    detail = _as_str(row.get("detail")) or ""
+    if mode == "wrapper":
+        return detail.startswith("gateway-kickstart label=")
+    return mode in ("self", "external") and detail in (
+        "kickstart -k", "full-reload", "fleet-gateway-restart idle direct kickstart")
+
+
 def read_planned_restart(
     ended_at: Optional[str],
     home: Optional[Path] = None,
@@ -500,8 +511,11 @@ def read_planned_restart(
     profile = _current_profile(home)
     cancelled = set()
     finished = set()
+    stopped = set()
     reasons = {}
     candidates = []
+    legacy = []
+    reference = _iso_epoch(ended_at)
     for line in (_read_ledger_tail(home) or "").splitlines():
         try:
             row = json.loads(line)
@@ -511,6 +525,13 @@ def read_planned_restart(
             continue
         token = _as_str(row.get("token"))
         event = row.get("event")
+        # A launchctl wait can time out while the target is still draining.
+        # Close admission, but retain the actual kickstart as boot evidence.
+        if (token and event == "kickstart_failed" and _as_pid(row.get("pid_before")) == pid
+                and (_as_str(row.get("detail")) or "").startswith("TimeoutExpired:")
+                and isinstance(row.get("epoch"), (int, float)) and 0 <= end - row["epoch"] <= 180):
+            finished.add(token)
+            continue
         if token and event in (REBOOT_CANCELLED_EVENT, "aborted_quiesce_timeout", "kickstart_failed",
                                "approval_prepare_failed", "reload_prepare_failed",
                                "refused_now_no_consent", "refused_interrupt_no_consent"):
@@ -518,18 +539,26 @@ def read_planned_restart(
         if token and event in ("reconnected", "kickstart_timeout_restarted", "restore_failed",
                                "handoff_gateway_committed"):
             finished.add(token)
-        if event not in PLANNED_RESTART_EVENTS:
+        if event not in PLANNED_RESTART_EVENTS and event != "stop":
             continue
         if restart_id is not None:
             if not _as_str(restart_id) or token != restart_id:
                 continue
-        elif _as_pid(row.get("pid_before")) != pid:
-            continue
         try:
             epoch = float(row["epoch"])
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
         if not math.isfinite(epoch) or epoch > end or (start is not None and epoch < start):
+            continue
+        if restart_id is None and _as_pid(row.get("pid_before")) != pid:
+            if (not prefer_commit and not signal_intent and event == "kickstart"
+                    and row.get("pid_before") is None and reference is not None
+                    and abs(reference - epoch) <= 180 and _legacy_stop(row)):
+                legacy.append((epoch, token, row))
+            continue
+        if event == "stop":
+            if token:
+                stopped.add(token)
             continue
         if event == "intent" and token and _as_str(row.get("reason")):
             reasons[token] = row["reason"]
@@ -545,15 +574,20 @@ def read_planned_restart(
     # Later lines win ties (external writers may use whole seconds).
     best = None
     best_epoch = -math.inf
-    for epoch, token, row in candidates:
+    for epoch, token, row in candidates or legacy:
         # Completion closes the intent, not the evidence of an actual
         # kickstart or in-band commit that boot still needs to explain.
-        if token in finished and (prefer_commit or row["event"] == "intent"):
+        if token in finished and (prefer_commit or signal_intent or
+                                  (row["event"] == "intent" and token not in stopped)):
             continue
         if signal_intent and (row["event"] != "intent" or not token):
             continue
         if token not in cancelled and epoch >= best_epoch:
             best, best_epoch = row, epoch
+    # Recovery commits carry an ID for the exit stamp above, not evidence
+    # of a requested stop. Do not fall through to an older pending intent.
+    if best and best["event"] == "in_band" and best.get("initiator_profile") == "self:loop_liveness_watchdog":
+        return None
     if best and not _as_str(best.get("reason")):
         reason = reasons.get(_as_str(best.get("token")))
         if reason:
