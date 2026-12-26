@@ -1131,7 +1131,7 @@ def test_one_connection_names_the_commit(monkeypatch, tmp_path):
 
 # -- group 3: the switch --------------------------------------------------------------------------------------------
 
-# sha256 of _default_spawn at main fdfcb1146ce8, before this feature:
+# sha256 of _default_spawn at main fdfcb1146ce8, before this feature (re-pinned t_ec935137: the stub is not lowered):
 #   git show <main>:hermes_cli/kanban_db_dispatch.py, ast.get_source_segment of _default_spawn, sha256.
 # It makes "main's function" below provably main's and not a copy. A deliberate change of the spawn path re-pins it.
 MAIN_SPAWN_SHA256 = "da9ec03dbdece0d3e0eb93b6b378002be25374e9755e99406d5ac15200e7ed0a"
@@ -1192,6 +1192,21 @@ def test_switch_on_starts_the_stub_with_the_same_loop_arguments(card, monkeypatc
     assert on[at + 1:] == off[off.index("-p"):]
     # An unplaced card has no host to loop on: today's worker.
     assert "hermes_cli.kanban_loop_stub" not in _capture(_REAL_SPAWN, monkeypatch, tmp_path, body, placed=False)["cmd"]
+
+
+def test_the_stub_is_never_deprioritised(card, monkeypatch, tmp_path):
+    """t_ec935137: on a host that lowers its workers, the stub ran lowered too, and on the busy Studio its gate hook hit
+    the 10 s limit on every handback and its board writes waited minutes. It runs no command of the agent's."""
+    monkeypatch.setattr(kb, "worker_cpu_priority_config", lambda cfg=None: ("background", 19))
+    monkeypatch.setattr(kb, "worker_darwin_qos_prefix", lambda mode: ["taskpolicy"] if mode == "background" else [])
+
+    def lowered(body, placed=True):
+        cmd = _capture(_REAL_SPAWN, monkeypatch, tmp_path, body, placed)["cmd"]
+        return "19" in cmd[:cmd.index("--")] if "--" in cmd else False, "taskpolicy" in cmd
+
+    assert lowered("do it\nloop: host\n") == (False, False)
+    assert lowered("do it") == (True, True)                                     # the agent itself stays lowered
+    assert lowered("do it\nloop: host\n", placed=False) == (True, True)
 
 
 def test_the_start_line_holds_every_card_but_a_host_loop(home, load, monkeypatch):  # noqa: F811

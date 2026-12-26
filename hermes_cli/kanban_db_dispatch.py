@@ -10528,11 +10528,11 @@ def _default_spawn(
     # its first run still needs a boundary) and BEFORE Popen, so everything
     # the child writes lands after it (both descriptors are O_APPEND).
     _kb._stamp_worker_log_run_boundary(log_path)
-    # Worker CPU priority (kanban.worker_cpu_priority; default "normal" = no
-    # nice, no QoS clamp since 2026-10-19). When an operator opts a host into
-    # "background"/"idle", niceness is inherited across fork/exec, so it covers
-    # every process the worker later spawns (terminal-tool children included).
-    cpu_priority_mode, cpu_nice = _kb.worker_cpu_priority_config()
+    # Worker CPU priority (kanban.worker_cpu_priority; default "normal" = no nice, no QoS clamp since 2026-10-19).
+    # "background"/"idle" is inherited by every process the worker later spawns. Never a host loop's stub: it runs none of
+    # the agent's commands, only gate and board calls, and lowered it could not hand work back on a busy host (t_ec935137).
+    host_stub = "hermes_cli.kanban_loop_stub" in cmd
+    cpu_priority_mode, cpu_nice = ("normal", 0) if host_stub else _kb.worker_cpu_priority_config()
     # Process-table ceiling for the whole worker tree (t_368e9873): a
     # self-respawning scratch script held 9,6xx of the uid's 10,666 slots on
     # 2026-10-01 and every fork on the host failed. RLIMIT_NPROC counts the

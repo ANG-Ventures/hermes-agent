@@ -536,6 +536,24 @@ def test_candidate_query_keeps_a_definite_ambient_404_when_the_assignee_read_fai
     assert not calls.exists()
 
 
+def test_a_candidate_read_that_timed_out_is_not_read_again(kanban_home, monkeypatch):
+    """t_ec935137: GitHub did not answer the assignee's read in time. The ambient read asks the same slow GitHub, so the
+    PR counts as unreadable at once (fail-closed -> review) after ONE lookup."""
+    asked = []
+
+    def slow_gh(argv, **kw):
+        asked.append(kw["timeout"])
+        clock[0] += kw["timeout"]
+        raise op.subprocess.TimeoutExpired(argv, kw["timeout"])
+
+    clock = [1000.0]
+    monkeypatch.setattr(op.time, "monotonic", lambda: clock[0])
+    query = op.assignee_first(op.query_pr_state, lambda: (True, {"GH_TOKEN": "t"}))
+    monkeypatch.setattr(op.subprocess, "run", slow_gh)
+    assert query("o/r", 7) is None
+    assert asked == [op.STATE_TIMEOUT_SECONDS] and op.STATE_TIMEOUT_SECONDS <= 5
+
+
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("answers_for", ["daedalus-token", "launch-token"])
 def test_candidate_query_runs_as_the_assignee(kanban_home, tmp_path, monkeypatch, answers_for):
