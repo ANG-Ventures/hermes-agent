@@ -40,7 +40,7 @@ Do not use it for a separate downstream review card. A downstream card is ordina
 This skill is loaded automatically by the review dispatcher. Start with `kanban_show` before inspecting files or choosing a verdict.
 
 1. Read the task specification and the latest `review_requested` handoff.
-2. Dispatch four independent lenses in ONE delegate_task batch, inspect their raw evidence and verify decisive findings yourself.
+2. Dispatch the three independent lenses defined under Review Lenses in ONE delegate_task batch, inspect their raw evidence and verify decisive findings yourself.
 3. Choose exactly one verdict: approve, request changes, or escalate.
 4. Record ALL findings and the batch id in a current-run comment before the terminal Kanban transition.
 
