@@ -1214,6 +1214,8 @@ _SPECS = [
                                    "Explicit and idempotent: no comment is created, no issue text is written, no "
                                    "entry is overwritten; each write is confirmed by a scoped read-back")],
          help="Linear backend: one inbound poll, then flush every card with unconfirmed revisions (exit 3: pending)"),
+    _cmd("linear-watch", [], help="Linear backend: long-running owner-side doorbell; starts a board's linear-sync "
+         "seconds after a local write or a change in Linear (one instance; exit 0: no Linear board; exit 2: no login)"),
     _cmd("linear-unenrol", [
         _arg("--name", action="append", default=[], metavar="KIND:KEY|CARD",
              help="Let this unconfirmed revision or conflict go (a card id, or a raw <kind>:<key>); repeatable"),

@@ -342,6 +342,18 @@ class FakeLinear:
         return {**team, "issues": {"nodes": nodes,
                                    "pageInfo": {"hasNextPage": more, "endCursor": str(start + len(page))}}}, None
 
+    def _IssuesChanged(self, v):
+        """linear-watch's one question (t_adeb35a1), newest first. ``since`` may be a duration back from Linear's now."""
+        since = v["since"]
+        if since.startswith("-PT"):
+            at = datetime(2026, 12, 16, 10) + timedelta(seconds=self._tick - 60 * int(since[3:-1]))
+            since = f"{at:%Y-%m-%dT%H:%M:%S}.000Z"
+        rows = sorted((i for i in self.issues.values() if i["team"] in v["teams"] and i["updatedAt"] >= since),
+                      key=lambda i: i["updatedAt"], reverse=True)
+        return {"issues": {"nodes": [{"id": i["id"], "updatedAt": i["updatedAt"], "team": {"id": i["team"]}}
+                                     for i in rows[:v["first"]]],
+                           "pageInfo": {"hasNextPage": len(rows) > v["first"]}}}, None
+
     def _touch(self, iid: str, who: str = ME) -> None:
         self._old[iid] = self._node(self.issues[iid])
         at = self._now()

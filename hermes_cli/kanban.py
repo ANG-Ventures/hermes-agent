@@ -371,7 +371,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
         return _dispatch_boards(args)
 
     # `locate` reads every board read-only; it must not initialise (or depend on) any one board.
-    if action == "locate":
+    if action in ("locate", "linear-watch"):   # linear-watch: the same, for every Linear board
         return _dispatch_verb(action, args)
 
     # A records verb with nothing to write (its switch is off, or the branch names no card) needs no board.
@@ -565,8 +565,8 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 # --- Linear backend (kanban.backend.boards.<slug>: linear) ---
 
 def _dispatch_verb(action: str, args: argparse.Namespace) -> int:
-    """THE one place a ``_HANDLERS`` subcommand runs: every one goes through :func:`_run_linear_verb` (no verb list)."""
-    return _run_linear_verb(action, args, _HANDLERS[action])
+    """THE one place a ``_HANDLERS`` verb runs: all but ``linear-watch``, which writes no board, through :func:`_run_linear_verb`."""
+    return _HANDLERS[action](args) if action == "linear-watch" else _run_linear_verb(action, args, _HANDLERS[action])
 
 
 def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
@@ -6298,6 +6298,7 @@ _HANDLERS = {
     "gc": _cmd_gc, "home-lint": _cmd_home_lint, "obligation": _cmd_obligation,
     "reclaim-workspaces": _cmd_reclaim_workspaces, "linear-sync": _cmd_linear_sync,
     "linear-unenrol": _cmd_linear_unenrol, "linear-release": _cmd_linear_release,
+    "linear-watch": _lazy_handler("hermes_cli.kanban_linear_watch", "verb"),
     "linear-secrets": _cmd_linear_secrets, "linear-release-secret": _cmd_linear_release_secret,
     "records": _cmd_records,
 }
@@ -6332,9 +6333,8 @@ Read-only commands are safe while an agent is running.\
 
 # Verbs a chat surface may not run (Apollo ruling, t_af2197c9): the board-wide dispatch pause and the board-wide
 # Linear operator verbs (t_87c7b92b) run from a shell, or from chat only by a sender on the gateway's admin list.
-_CHAT_ADMIN_ONLY_ACTIONS = frozenset({"dispatch-pause", "dispatch-resume",
-                                      "linear-sync", "linear-unenrol", "linear-release",
-                                      "linear-secrets", "linear-release-secret", "records"})
+_CHAT_ADMIN_ONLY_ACTIONS = frozenset({"dispatch-pause", "dispatch-resume", "linear-sync", "linear-watch", "records",
+                                      "linear-unenrol", "linear-release", "linear-secrets", "linear-release-secret"})
 
 
 def chat_admin_refusal(action: str, admin_key: Optional[str] = "allow_admin_from") -> str:
