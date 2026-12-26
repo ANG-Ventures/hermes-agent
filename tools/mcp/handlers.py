@@ -562,7 +562,7 @@ async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str
     # A progress callback makes the SDK send ``_meta.progressToken``, the spec's opt-in for
     # ``notifications/progress``; without one the server must stay silent.
     extra = {"progress_callback": progress_callback} if progress_callback is not None else {}
-    if turn_id is not None and server._config.get("send_turn_id") is True:
+    if turn_id is not None:
         extra["meta"] = {"hermes/turn_id": turn_id}
     _session = server.session
     _call_coro = _call_tool_answering_input(_session, server_name, tool_name, args, extra)
@@ -801,13 +801,21 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             return error
         read_only = classify_retry_safety(server_name, tool_name) is RetrySafety.SAFE_READ_ONLY
         with _store.lock:
-            parallel = _caller_policy_key(server_name) in _store.parallel_safe
+            policy_key = _caller_policy_key(server_name)
+            parallel = policy_key in _store.parallel_safe
+        borrowed = _foreign_admission(server_name, server) is not None
         image_paths: list[str] = []
         report = current_tool_progress()
         # Capture before the loop hop. Generated ids include the session id, so
         # require explicit opt-in and recheck the current config on each retry.
+        def sends_turn_id():
+            if not borrowed:
+                return getattr(server, "_config", {}).get("send_turn_id") is True
+            with _store.lock:
+                return _key_scope(policy_key) in getattr(server, "_turn_id_scopes", ())
+
         turn_kwargs = {}
-        if getattr(server, "_config", {}).get("send_turn_id") is True:
+        if sends_turn_id():
             from agent.aux_accounting import get_blackbox_turn
 
             if binding := get_blackbox_turn():
@@ -837,7 +845,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 try:
                     result = await _call_tool_racing_stdio_death(
                         server, server_name, tool_name, args, _on_progress if report is not None else None,
-                        **turn_kwargs)
+                        **(turn_kwargs if turn_kwargs and sends_turn_id() else {}))
                 except Exception as exc:
                     # 404 to this call's ONLY request plus a session-refusal reply: it never ran. With more
                     # requests (answered input rounds) an earlier one may have done work: stay uncertain.
@@ -1174,6 +1182,16 @@ def _restore_server_toolset_alias(key) -> None:
         registry.register_toolset_alias(server_name, f"mcp-{server_name}")
 
 
+def _record_turn_id_consent(server, scope, config):
+    """Update the borrower's grant under the same lock as its admission."""
+    if not hasattr(server, "_turn_id_scopes"):
+        server._turn_id_scopes = set()
+    if config.get("send_turn_id") is True:
+        server._turn_id_scopes.add(scope)
+    else:
+        server._turn_id_scopes.discard(scope)
+
+
 def _remove_server_scope(key, scope: Optional[str]) -> None:
     """Remove one profile's MCP overlay for a shared live connection."""
     from tools.registry import registry
@@ -1196,6 +1214,7 @@ def _remove_server_scope(key, scope: Optional[str]) -> None:
         _store.trust_levels.pop(_server_key(server_name, scope, current=False), None)
         _store.cost_policies.pop(_server_key(server_name, scope, current=False), None)
         srv = _store.servers.get(key)
+        getattr(srv, "_turn_id_scopes", set()).discard(scope)
         adopter_tools = getattr(srv, "_adopter_tool_names", None)
         if isinstance(adopter_tools, dict) and scope is not None:
             adopter_tools.pop(scope, None)
@@ -1702,6 +1721,7 @@ def restore_adopter_overlay_for_server(
                             registry.deregister(stale, scope=scope)
                     _restore_server_toolset_alias(key)
                 with _store.lock:
+                    _record_turn_id_consent(server, scope, config)
                     _store.adopted_identities.setdefault(key, {})[scope] = resolved_id
                     adopter_tools = getattr(server, "_adopter_tool_names", None)
                     if (names or replace_view) and isinstance(adopter_tools, dict):
@@ -1772,6 +1792,7 @@ def _register_connected_into_current_scope(servers: dict) -> int:
                                               resolved_identity=resolved_ids.get(name))):
                 stale.append(key)
             elif cross_profile:
+                _record_turn_id_consent(server, scope, config)
                 _store.adopted_identities.setdefault(key, {})[scope] = resolved_ids.get(name)
     for key in stale:
         _remove_server_scope(key, scope)
@@ -1796,6 +1817,7 @@ def _register_connected_into_current_scope(servers: dict) -> int:
         key, server = shared[0]
         with _store.lock:
             _store.tool_scopes.setdefault(key, set()).add(scope)
+            _record_turn_id_consent(server, scope, config)
             _store.adopted_identities.setdefault(key, {})[scope] = resolved_ids.get(name)
         _record_scope_trust(name, config, scope)
         if registry.get_tool_names_for_toolset(f"mcp-{name}"):

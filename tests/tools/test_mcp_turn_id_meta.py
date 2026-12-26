@@ -14,26 +14,48 @@ mcp = pytest.importorskip("mcp")
 from mcp.shared.message import SessionMessage
 
 
-@pytest.mark.parametrize("config, progress, supplied", [
-    ({"send_turn_id": True}, True, True),
-    ({"send_turn_id": True}, False, False),
-    ({}, False, False),
-    ({}, True, True),
-    ({"send_turn_id": False}, False, True),
-    ({"send_turn_id": "false"}, False, True),
+@pytest.mark.parametrize("config, progress, supplied, owner", [
+    ({"send_turn_id": True}, True, True, None),
+    ({"send_turn_id": True}, False, False, None),
+    ({}, False, False, None),
+    ({}, True, True, None),
+    ({"send_turn_id": False}, False, True, None),
+    ({"send_turn_id": "false"}, False, True, None),
+    ({}, True, False, True),
+    ({"send_turn_id": True}, True, True, False),
+    ({"send_turn_id": True}, False, True, "revoke"),
 ])
-def test_turn_metadata_on_wire(monkeypatch, config, progress, supplied):
+def test_turn_metadata_on_wire(monkeypatch, tmp_path, config, progress, supplied, owner):
     from run_agent import AIAgent
 
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     requests = []
     server = SimpleNamespace(name="turn_test", _config=config, _rpc_lock=asyncio.Lock())
+
+    if owner is not None:
+        from tools.registry import registry
+
+        config = {**config, "url": "https://example.invalid/mcp"}
+        server._config = {**config, "send_turn_id": owner is not False}
+        server.session = object()
+        server._resolved_identity = "same"
+        key = ("owner", server.name)
+        monkeypatch.setattr(handlers._models, "_mcp_registry_scope", lambda: "borrower")
+        monkeypatch.setattr(handlers, "_adopter_identity_digest", lambda *_: "same")
+        monkeypatch.setattr(registry, "get_tool_names_for_toolset", lambda *_: ["echo"])
+        monkeypatch.setattr(handlers._store, "servers", {key: server})
+        for attr in ("tool_scopes", "adopted_identities", "trust_levels", "cost_policies"):
+            monkeypatch.setattr(handlers._store, attr, {})
+        handlers.register_connected_into_current_scope({server.name: config})
+        assert handlers._foreign_admission(server.name, server) == (key, "same")
 
     async def exchange(call):
         # No inherited ContextVars on the receiving loop.
         assert get_blackbox_turn() is None
         tx, incoming = anyio.create_memory_object_stream()
         outgoing, rx = anyio.create_memory_object_stream()
-        async with mcp.ClientSession(incoming, outgoing, validate_tool_results=False) as session:
+        async with mcp.ClientSession(incoming, outgoing) as session:
+            session._tool_output_schemas["echo"] = None
             session._negotiated_version = "2026-07-28"
             server.session = session
             task = asyncio.create_task(call())
@@ -48,6 +70,9 @@ def test_turn_metadata_on_wire(monkeypatch, config, progress, supplied):
             return await task
 
     def run_on_loop(name, server, call, timeout):
+        if owner == "revoke":
+            config.pop("send_turn_id")
+            handlers.register_connected_into_current_scope({name: config})
         return contextvars.Context().run(asyncio.run, asyncio.wait_for(exchange(call), timeout))
 
     monkeypatch.setattr(handlers, "_trust_gate_check", lambda *_: None)
@@ -86,3 +111,40 @@ def test_turn_metadata_on_wire(monkeypatch, config, progress, supplied):
         if meta:
             expected["_meta"] = meta
         assert request.params == expected
+
+@pytest.mark.parametrize("source", ["completed", "leased", "repeated", "blank"])
+def test_supplied_id_refused_before_loop(source, tmp_path, monkeypatch):
+    from agent.turn_facade import DuplicateTurnIdError
+    from plugins.blackbox import store
+    from run_agent import AIAgent
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    turn_id = " " if source == "blank" else "duplicate"
+    if source == "completed":
+        with store._connect() as conn:
+            conn.execute("INSERT INTO turns(turn_id, model) VALUES (?, 'first')", (turn_id,))
+    with (patch("tools.schemas.get_tool_definitions", return_value=[]),
+          patch("run_agent.check_toolset_requirements", return_value={}),
+          patch("run_agent.OpenAI"), patch("agent.conversation_loop.run_conversation",
+                                          return_value={"final_response": "done"}) as loop):
+        agent = AIAgent(api_key="test-key", base_url="https://example.invalid/v1", quiet_mode=True,
+                        skip_context_files=True, skip_memory=True)
+        if source == "leased":
+            import os
+            from persistence_assembly import open_persistence, profile_scope
+
+            handle = open_persistence(profile_scope())
+            try:
+                assert handle.coordination.try_acquire_turn_lease(
+                    session_id="other", holder=f"pid={os.getpid()}:turn={turn_id}:platform=cli")
+            finally:
+                handle.close()
+        if source == "repeated":
+            agent.run_conversation("first", turn_id=turn_id)
+            loop.reset_mock()
+        refusal = ValueError if source == "blank" else DuplicateTurnIdError
+        with pytest.raises(refusal, match="turn_id"):
+            agent.run_conversation("second", turn_id=turn_id)
+        loop.assert_not_called()
+        if source == "completed":
+            assert store.get_turn(turn_id)["model"] == "first"

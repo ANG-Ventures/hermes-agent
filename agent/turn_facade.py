@@ -36,6 +36,43 @@ def bind_detached_fork_origin(origin: str) -> Iterator[None]:
         _FORK_ORIGIN.reset(token)
 
 
+class DuplicateTurnIdError(ValueError):
+    """A supplied execution id is already in use or has been consumed."""
+
+
+def _claim_turn_id(agent, turn_id: str) -> None:
+    """Supplied ids are single-use per profile, even without telemetry or a session lease."""
+    import sqlite3
+    import time
+    from contextlib import closing
+
+    from hermes_constants import get_hermes_home
+    from persistence_assembly import open_persistence_reader
+    from plugins.blackbox import store
+
+    if not isinstance(turn_id, str) or not turn_id.strip():
+        raise ValueError("turn_id must be a nonblank string")
+    home = get_hermes_home()
+    home.mkdir(parents=True, exist_ok=True)
+    # A check of the lease alone races admission in a second process and
+    # misses other sessions. Reserve before publishing the id to any hook.
+    with closing(sqlite3.connect(home / "supplied-turn-ids.db")) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS claimed (id TEXT PRIMARY KEY)")
+        if not db.execute("INSERT OR IGNORE INTO claimed VALUES (?)", (turn_id,)).rowcount:
+            raise DuplicateTurnIdError("turn_id already used")
+        handle = getattr(agent, "persistence", None)
+        holders = ()
+        if handle is not None:
+            holders = handle.coordination.list_unexpired_turn_lease_holders(now=time.time())
+        elif (home / "state.db").exists():
+            with open_persistence_reader(home) as reader:
+                holders = reader.coordination.list_unexpired_turn_lease_holders(now=time.time())
+        if any(f":turn={turn_id}:platform=" in holder for holder in holders or ()):
+            raise DuplicateTurnIdError("turn_id already leased")
+        if store._db_path().exists() and store.get_turn(turn_id) is not None:
+            raise DuplicateTurnIdError("turn_id already recorded")
+
+
 class TurnFacadeMixin:
     """run_conversation()/chat() (see module docstring)."""
 
@@ -57,11 +94,15 @@ class TurnFacadeMixin:
         prelude: Optional[Generator]=None,
         *, hold_silence_reply: bool = False, turn_id: str | None = None,
     ) -> dict[str, Any]:
-        """Forwarder — see ``agent.conversation_loop.run_conversation``."""
+        """Forward to the loop. Supplied turn IDs are single-use within this profile;
+        even failed attempts consume the ID. Reuse raises DuplicateTurnIdError.
+        """
         # An agent built before a plugin began running its profile elsewhere (a cached gateway or
         # dashboard session agent) runs no further turn on this host: same refusal as ``__init__``.
         from hermes_cli.profiles_run_elsewhere import require_home_runs_here
         require_home_runs_here()
+        if turn_id is not None:
+            _claim_turn_id(self, turn_id)
         # A review shares this session_id for cache parity: fence review startup or interrupt
         # an admitted request and await its exit before opening live-turn instrumentation.
         # Foreground priority is retained if the review does not acknowledge within the bounded deadline
