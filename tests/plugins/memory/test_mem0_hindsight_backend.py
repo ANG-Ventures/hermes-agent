@@ -623,6 +623,64 @@ def test_a_forget_hides_one_fact_and_a_restore_brings_back_that_one(stores, turn
         (nas, "turn"), (ups, "turn")}
 
 
+@pytest.mark.parametrize("whole", [True, False])
+def test_the_restore_of_a_turn_names_every_fact_it_brings_back(stores, turn, whole):
+    """Also the one that was forgotten on its own before, whether or not the rest of the turn was forgotten too."""
+    p, hs, ids = turn
+    nas, ups = ids["the NAS is at .10"], ids["the UPS is a PR3000"]
+    _call(p, "mem0_forget", memory_id=nas)
+    if whole:
+        assert _call(p, "mem0_forget", memory_id="turn")["results"][0]["facts"] == 1
+    out = _call(p, "mem0_forget", memory_id="turn", restore=True)
+    assert out["result"] == "restored" and len(hs.live("turn")) == 2
+    assert set(out["facts_restored"]) == ({nas, ups} if whole else {nas})
+    assert _ledger(stores[2])[-1]["facts_restored"] == out["facts_restored"]
+    assert _call(p, "mem0_forget", memory_id=nas)["forgotten"] == 1 and hs.live("turn") == ["the UPS is a PR3000"]
+
+
+@pytest.mark.parametrize("curate", [True, False])
+@pytest.mark.parametrize("whole", [True, False])
+@pytest.mark.parametrize("fails_at", [1, 2])
+def test_a_restore_that_stops_halfway_names_the_facts_that_are_back(stores, make, monkeypatch, curate, whole, fails_at):
+    """The same call again names only the rest, so the first reply must name what it did."""
+    _, hs, home = stores
+    hs.retain({"document_id": "turn", "content": "one\ntwo\nthree\nfour"})
+    p, real, asked = make("hindsight", hindsight_curate=curate), hs.handle, []
+    ids = [f"fact:{k}" for k in hs.facts]
+    _call(p, "mem0_forget", memory_id="turn")
+    if not whole:   # one fact is live: the other way through the restore
+        next(iter(hs.facts.values()))["state"] = "valid"
+        ids = ids[1:]
+    before = len(_ledger(home))
+
+    def one_fails(method, path, *a):
+        if method == "PATCH":
+            asked.append(path)
+            if len(asked) == fails_at:
+                return 500, {"detail": "boom"}
+        return real(method, path, *a)
+    monkeypatch.setattr(hs, "handle", one_fails)
+    out, rows = _call(p, "mem0_forget", memory_id="turn", restore=True), _ledger(home)[before:]
+    assert "error" in out
+    if not curate:
+        assert set(out) == {"error"} and rows == []
+        return
+    back, unknown, rest = ids[:fails_at - 1], ids[fails_at - 1:fails_at], ids[fails_at:]
+    assert (out.get("facts_restored", []), out["facts_unknown"], out["facts_not_restored"]) == (back, unknown, rest)
+    assert (rows[-1]["op"], rows[-1]["outcome"], rows[-1].get("facts_restored", [])) == ("restore", "partial" if back else "fail", back)
+    again = _call(p, "mem0_forget", memory_id="turn", restore=True)
+    assert again["facts_restored"] == unknown + rest and len(hs.live("turn")) == 4
+
+
+def test_a_restore_without_the_switch_answers_as_before(stores, make):
+    _, hs, _ = stores
+    hs.retain({"document_id": "turn", "content": "the NAS is at .10\nthe UPS is a PR3000"})
+    p = make("hindsight")
+    _call(p, "mem0_forget", memory_id="turn")
+    assert "facts_restored" not in _call(p, "mem0_forget", memory_id="turn", restore=True) and len(hs.live("turn")) == 2
+    assert "facts_restored" not in _ledger(stores[2])[-1]
+
+
 def test_a_delete_takes_one_fact_live_or_forgotten_and_a_document_id_what_is_left(turn):
     p, hs, ids = turn
     nas, ups = ids.values()
