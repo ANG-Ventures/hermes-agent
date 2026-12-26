@@ -505,6 +505,10 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
         if lo.included(conn, task.id):
             if it.status_request:
                 lo.status_request(conn, task.id, task.status, it.status_request)
+            elif it.native_record and lo.status_hold(conn, task.id):
+                # back on the state the card was taken in with, which is not the local one: reconcile cannot see that
+                with kb.write_txn(conn):
+                    lo.drop_status_hold(conn, task.id)
 
     try:
         if _pending(conn, task.id):

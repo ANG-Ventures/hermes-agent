@@ -27,7 +27,7 @@ REMEMBER_SCHEMA = {
     "name": "mem0_remember",
     "description": (
         "Background review only. Store ONE durable fact about the user or their stable environment "
-        "in long-term memory (mem0), verbatim. Durable = a preference, a standing decision or "
+        "in long-term memory (mem0); the store may reword it. Durable = a preference, a standing decision or "
         "correction, an account/device/service pointer (never the secret), topology, a long-lived "
         "plan or constraint, still true next week. Never save work-narration, status, PR/commit "
         "numbers, speculation, one-off requests or transient events. One fact per call, as a "

@@ -1,0 +1,263 @@
+"""``card_prs``: which PRs belong to a card (ontology D1, slice A1; switch ``records.prs``).
+
+Rows are written at four moments: a PR opens on a card's branch (``records pr-opened``), a hand-back, an approval that
+names a PR nobody recorded, and a correction by hand (``records pr-link``). A PR only mentioned in prose gets no row.
+
+One card per board ``implements`` a PR. A second card that claims it gets ``works_on`` and a ``card_pr_conflict``
+event. ``source`` says where a row came from; the table has no ``proof`` column, so the two facts that need an
+operator (taking a PR from another card, declaring its base) are checked when they are written, and a correction's
+``card_pr_linked`` event keeps its proof.
+"""
+from __future__ import annotations
+
+import argparse
+import sqlite3
+import time
+from dataclasses import dataclass
+from typing import Iterable, Optional
+
+from hermes_cli import kanban_records as rec
+
+IMPLEMENTS, WORKS_ON = "implements", "works_on"
+_APPROVE = ("approve", "approved")
+
+
+@dataclass(frozen=True)
+class CardPr:
+    id: int
+    task_id: str
+    repo: str
+    number: int
+    role: str
+    source: str
+    base_ref: Optional[str]
+    run_id: Optional[int]
+    created_at: int
+    ended_at: Optional[int]
+    end_reason: Optional[str]
+    board: str
+
+
+class AmbiguousOwner(RuntimeError):
+    """Two boards each hold an ``implements`` row for one PR. ``cards`` are those rows."""
+
+    def __init__(self, cards: list):
+        self.cards = cards
+        super().__init__("more than one implementing card: " + ", ".join(f"{c.task_id} ({c.board})" for c in cards))
+
+
+def _key(repo: str, number: int) -> tuple[str, int]:
+    """A PR as the table stores it: GitHub repository names fold case, rows are lower case."""
+    return repo.strip().lower(), int(number)
+
+
+# --- read: every board, or RecordsUnreadable -----------------------------------------------------
+
+def prs_for_card(task_id: str, *, open_only: bool = True) -> list[CardPr]:
+    tail = "WHERE task_id = ?" + (" AND ended_at IS NULL" if open_only else "") + " ORDER BY id"
+    return rec.read_everywhere(CardPr, "card_prs", tail, (task_id,))
+
+
+def cards_for_pr(repo: str, number: int, *, open_only: bool = True) -> list[CardPr]:
+    tail = "WHERE repo = ? AND number = ?" + (" AND ended_at IS NULL" if open_only else "") + " ORDER BY id"
+    return rec.read_everywhere(CardPr, "card_prs", tail, _key(repo, number))
+
+
+def implementer_card(repo: str, number: int) -> Optional[CardPr]:
+    cards = [c for c in cards_for_pr(repo, number) if c.role == IMPLEMENTS]
+    if len(cards) > 1:
+        raise AmbiguousOwner(cards)
+    return cards[0] if cards else None
+
+
+# --- write: inside the caller's transaction ------------------------------------------------------
+
+def _open_row(conn: sqlite3.Connection, task_id: str, repo: str, number: int) -> tuple[Optional[str], Optional[str]]:
+    """``(role, source)`` of the card's open row for the PR, or two Nones."""
+    row = conn.execute("SELECT role, source FROM card_prs WHERE task_id = ? AND repo = ? AND number = ? "
+                       "AND ended_at IS NULL", (task_id, repo, number)).fetchone()
+    return tuple(row) if row else (None, None)
+
+
+def _implementer(conn: sqlite3.Connection, repo: str, number: int) -> Optional[str]:
+    row = conn.execute("SELECT task_id FROM card_prs WHERE repo = ? AND number = ? AND role = 'implements' "
+                       "AND ended_at IS NULL", (repo, number)).fetchone()
+    return row[0] if row else None
+
+
+def _link(conn: sqlite3.Connection, task_id: str, ref, *, role: str, source: str,
+          run_id: Optional[int] = None) -> tuple[str, Optional[str]]:
+    """Give the card an open row for the PR; safe to repeat. Returns ``(role it has now, the other card that already
+    implements the PR)``. A row is raised from ``works_on`` to ``implements``, never lowered; one set by ``pr-link``
+    changes only by ``pr-link``."""
+    repo, number = _key(ref.repo, ref.number)
+    have, set_by = _open_row(conn, task_id, repo, number)
+    holder = _implementer(conn, repo, number) if role == IMPLEMENTS else None
+    if holder == task_id:
+        holder = None
+    if holder:
+        role = WORKS_ON
+    if have is None:
+        conn.execute("INSERT INTO card_prs (task_id, repo, number, role, source, run_id, created_at) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?)", (task_id, repo, number, role, source, run_id, int(time.time())))
+    elif have == WORKS_ON and role == IMPLEMENTS and (source == "verb" or set_by != "verb"):
+        conn.execute("UPDATE card_prs SET role = ?, source = ?, run_id = ? "
+                     "WHERE task_id = ? AND repo = ? AND number = ? AND ended_at IS NULL",
+                     (role, source, run_id, task_id, repo, number))
+    else:
+        role = have
+    if holder:
+        _conflict(conn, task_id, f"{repo}#{number}", holder, source, run_id)
+    return role, holder
+
+
+def _conflict(conn, task_id: str, pr: str, holder: str, source: str, run_id: Optional[int]) -> None:
+    """Once per card, PR and holder: a card hands the same PR back many times."""
+    from hermes_cli import kanban_db as kb
+
+    if conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'card_pr_conflict' AND json_valid(payload) "
+                    "AND json_extract(payload, '$.pr') = ? AND json_extract(payload, '$.held_by') = ?",
+                    (task_id, pr, holder)).fetchone():
+        return
+    kb._append_event(conn, task_id, "card_pr_conflict", {"pr": pr, "held_by": holder, "source": source}, run_id=run_id)
+
+
+def record_handback(conn: sqlite3.Connection, task_id: str, metadata: Optional[dict], *, run_id: Optional[int],
+                    survivor_pr=None, superseded: Iterable[str] = ()) -> None:
+    """The hand-back's own PRs, by the one rule that fills ``own_prs``. ``superseded``: PRs the hand-back replaced."""
+    if not metadata and not survivor_pr:
+        return
+
+    def rows() -> None:
+        from hermes_cli.kanban_open_pr import extract_pr_refs, own_pr_slugs
+
+        for ref in extract_pr_refs(*superseded):
+            conn.execute("UPDATE card_prs SET ended_at = ?, end_reason = 'superseded' "
+                         "WHERE task_id = ? AND repo = ? AND number = ? AND ended_at IS NULL",
+                         (int(time.time()), task_id, *_key(ref.repo, ref.number)))
+        for ref in extract_pr_refs(*own_pr_slugs(metadata, survivor_pr=survivor_pr)):
+            _link(conn, task_id, ref, role=IMPLEMENTS, source="handback", run_id=run_id)
+    rec.write(conn, "prs", rows)
+
+
+def record_comment(conn: sqlite3.Connection, task_id: str, body: str, *, run_id: Optional[int]) -> None:
+    """An approval that names a fleet PR this board has no row for: the card works on it."""
+    if "review_coverage:" not in body:
+        return
+
+    def rows() -> None:
+        from hermes_cli.kanban_open_pr import extract_pr_refs, split_fleet
+
+        named = [str(r["pr"]) for r in rec.coverage_records(body)
+                 if r.get("pr") and str(r.get("verdict")).strip().lower() in _APPROVE]
+        for ref in split_fleet(extract_pr_refs(*named))[0]:
+            if not conn.execute("SELECT 1 FROM card_prs WHERE repo = ? AND number = ?",
+                                _key(ref.repo, ref.number)).fetchone():
+                _link(conn, task_id, ref, role=WORKS_ON, source="stamp", run_id=run_id)
+    rec.write(conn, "prs", rows)
+
+
+# --- hermes kanban records pr-opened | pr-link ---------------------------------------------------
+
+def setup_parser(sub) -> None:
+    p = sub.add_parser("pr-opened", help="A PR was opened: link it to the card its branch names. Safe to repeat")
+    p.add_argument("repo", metavar="OWNER/REPO")
+    p.add_argument("number", type=int)
+    p.add_argument("--head-ref", required=True, help="The PR's branch; a card id at the start of its last segment")
+    p.set_defaults(records_switch="prs", records_off_rc=0, records_prepare=_card_of_branch, records_run=_cmd_pr_opened)
+    p = sub.add_parser("pr-link", help="Correct which card has a PR")
+    p.add_argument("task_id", metavar="CARD")
+    p.add_argument("pr", metavar="OWNER/REPO#N", help="Or the PR's URL")
+    p.add_argument("--role", required=True, choices=(IMPLEMENTS, WORKS_ON),
+                   help="An operator's 'implements' takes the PR from the card that has it")
+    p.add_argument("--base", help="Operator only: the base branch the card declares for this PR")
+    p.set_defaults(records_switch="prs", records_off_rc=1, records_run=_cmd_pr_link)
+
+
+def _one_ref(text: str):
+    from hermes_cli.kanban_open_pr import extract_pr_refs
+
+    refs = extract_pr_refs(text)
+    if len(refs) != 1:
+        raise ValueError(f"{text!r} does not name one PR (owner/repo#N or its URL)")
+    return refs[0]
+
+
+def _card_of_branch(args: argparse.Namespace) -> Optional[tuple[int, str]]:
+    from hermes_cli.kanban_db import _CARD_ID_OWNER_RE
+
+    card = _CARD_ID_OWNER_RE.match(args.head_ref.rsplit("/", 1)[-1])
+    if card is None:
+        return 0, f"{args.head_ref}: no card id in the branch name, nothing written"
+    args.task_id = card[0]
+    return None
+
+
+def _say(task_id: str, ref, role: str, holder: Optional[str]) -> int:
+    print(f"{task_id} {role} {ref.repo}#{ref.number}" + (f" ({holder} implements it)" if holder else ""))
+    return 0
+
+
+def _cmd_pr_opened(args: argparse.Namespace) -> int:
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_superseded_open import superseded_prs
+
+    ref = _one_ref(f"{args.repo}#{args.number}")
+    pr = "{}#{}".format(*_key(ref.repo, ref.number))
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        kb._require_task(conn, args.task_id)
+        rows = conn.execute("SELECT end_reason FROM card_prs WHERE task_id = ? AND repo = ? AND number = ? "
+                            "ORDER BY ended_at IS NOT NULL, id DESC", (args.task_id, *_key(ref.repo, ref.number)))
+        # A late or repeated delivery: the card had this PR and no longer does. A park made before the PR had a row
+        # is only in the card's events.
+        ended = (rows.fetchone() or (None,))[0] or ("superseded" if pr in superseded_prs(conn, args.task_id) else None)
+        if ended:
+            print(f"{args.task_id}: {ref.repo}#{ref.number} already ended ({ended}), nothing written")
+            return 0
+        got = _link(conn, args.task_id, ref, role=IMPLEMENTS, source="opened")
+    return _say(args.task_id, ref, *got)
+
+
+def _cmd_pr_link(args: argparse.Namespace) -> int:
+    from hermes_cli import kanban_db as kb
+
+    ref, base = _one_ref(args.pr), (args.base or "").strip()
+    who, proof = rec.caller_proof()
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        kb._require_task(conn, args.task_id)
+        run_id = rec.own_run(conn, args.task_id)
+        got = _correct(conn, args.task_id, ref, args.role, base, who, proof, run_id)
+    return _say(args.task_id, ref, *got)
+
+
+def _correct(conn: sqlite3.Connection, task_id: str, ref, role: str, base: str, who: str, proof: str,
+             run_id: Optional[int]) -> tuple[str, Optional[str]]:
+    from hermes_cli import kanban_db as kb
+
+    (repo, number), operator = _key(ref.repo, ref.number), proof == "operator"
+    if base and not operator:
+        raise ValueError(f"records pr-link: only an operator declares a base (you are {who}, {proof})")
+    have, taken = _open_row(conn, task_id, repo, number)[0], None
+    if have not in (None, role) and not operator and run_id is None:
+        raise ValueError(f"records pr-link: {task_id} already {have} this PR; only an operator or the card's own run "
+                         f"changes that (you are {who}, {proof})")
+    if operator and role == IMPLEMENTS:
+        taken = _implementer(conn, repo, number)
+        if taken == task_id:
+            taken = None
+        if taken:
+            conn.execute("UPDATE card_prs SET ended_at = ?, end_reason = 'reassigned' WHERE task_id = ? AND repo = ? "
+                         "AND number = ? AND ended_at IS NULL", (int(time.time()), taken, repo, number))
+    if have and role == WORKS_ON:   # also a row that says so already: from here on it is the correction's
+        conn.execute("UPDATE card_prs SET role = ?, source = 'verb', run_id = ? WHERE task_id = ? AND repo = ? "
+                     "AND number = ? AND ended_at IS NULL", (role, run_id, task_id, repo, number))
+        got: tuple = (role, None)
+    else:
+        got = _link(conn, task_id, ref, role=role, source="verb", run_id=run_id)
+    if base:
+        conn.execute("UPDATE card_prs SET base_ref = ? WHERE task_id = ? AND repo = ? AND number = ? "
+                     "AND ended_at IS NULL", (base, task_id, repo, number))
+    kb._append_event(conn, task_id, "card_pr_linked", {
+        "pr": f"{repo}#{number}", "role": got[0], "by": who, "proof": proof,
+        **({"base_ref": base} if base else {}), **({"taken_from": taken} if taken else {})}, run_id=run_id)
+    return got

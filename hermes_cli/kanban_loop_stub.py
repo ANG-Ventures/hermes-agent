@@ -83,27 +83,40 @@ def opted_in(conn, task: Any) -> bool:
 
 
 def login_url(task: Any) -> Optional[str]:
-    """Base URL of the provider ``task`` runs on, when its loop can log in there with what it is sent: a key that is a
-    variable of the profile's ``.env``. None for every other login (``auth.json``, OAuth, a key command, a cloud SDK, a
-    key typed into the config) and for a provider that does not resolve: that loop runs here."""
-    from hermes_cli.auth import resolve_api_key_provider_credentials
+    """Base URL ``task``'s worker will call, when its loop can log in there with what it is sent: the profile's config
+    and ``.env``. The worker's own resolver answers from those two (so ``model.base_url`` counts), and the key it finds
+    has to be a value of that ``.env``. None for a provider with any login in ``auth.json``, which the worker could pick
+    and which is never sent, for OAuth, a key command or a cloud SDK, and for a provider that does not resolve: that
+    loop runs here."""
+    from agent.credential_pool import custom_provider_pool_key_candidates
+    from agent.credential_pool.seeding import has_stored_login, without_pools
+    from hermes_cli.auth_plugin_providers import registry_lookup
     from hermes_cli.config import load_config
     from hermes_cli.config_backend import ConfigBackendUnavailable
     from hermes_cli.config_providers import find_provider_entry
     from hermes_cli.kanban_db_dispatch import _worker_profile_scope
-    from hermes_cli.kanban_provider_health import effective_provider
+    from hermes_cli.kanban_provider_health import effective_provider, model_override
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
-    provider = effective_provider(task)
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    provider = (effective_provider(task) or "").strip().lower()
     if not provider:
         return None
     try:
         home = resolve_profile_env(normalize_profile_name(task.assignee))
         with _worker_profile_scope(home):
-            if (find_provider_entry(load_config().get("providers"), provider)[1] or {}).get("key_cmd"):
-                return None         # resolving it would run the command
-            login = resolve_api_key_provider_credentials(provider)
-        return login["base_url"] if profile_env(Path(home)).get(login["source"]) else None
-    except (OSError, RuntimeError, ValueError, ConfigBackendUnavailable) as exc:
+            entry = find_provider_entry(load_config().get("providers"), provider)[1] or {}
+            known = registry_lookup(provider)       # OpenRouter has no row there
+            by_key = known.auth_type == "api_key" if known else bool(entry) or provider == "openrouter"
+            if entry.get("key_cmd") or not by_key:
+                return None         # resolving it would run the command, or refresh an OAuth login
+            with without_pools():
+                runtime = resolve_runtime_provider(requested=provider, target_model=model_override(task)[0])
+            key, url = runtime["api_key"], runtime["base_url"]
+            pools = {provider, *(str(k).strip().lower() for k in custom_provider_pool_key_candidates(url, provider) if k)}
+            if not key or key not in profile_env(Path(home)).values() or any(map(has_stored_login, pools)):
+                return None
+        return url
+    except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- a provider plugin can raise anything; it must not end the tick
         logger.info("%s: no login for %s to send to a pool host: %s", task.id, provider, exc)
         return None
 

@@ -41,6 +41,7 @@ from tools.registry import tool_error
 from .temporal_parse import created_at_in_window, parse_temporal_window
 from . import gbrain_recall
 from . import history_hint
+from . import save_text
 from .rerank_guard import (
     RERANK_BUILTIN,
     RERANK_OFF,
@@ -810,8 +811,8 @@ class _DirectRestMem0Client:
 PROFILE_SCHEMA = {
     "name": "mem0_profile",
     "description": (
-        "Retrieve all stored memories about the user — preferences, facts, "
-        "project context. Fast, no reranking. Use at conversation start."
+        "List stored memories about the user — preferences, facts, project context. One page, not "
+        "everything stored (20 on a self-hosted store). Fast, no reranking. Use at conversation start."
     ),
     "parameters": {"type": "object", "properties": {}, "required": []},
 }
@@ -819,8 +820,7 @@ PROFILE_SCHEMA = {
 SEARCH_SCHEMA = {
     "name": "mem0_search",
     "description": (
-        "Search memories by meaning. Returns relevant facts ranked by similarity. "
-        "Reranking follows the configured profile."
+        "Search memories by meaning. Returns relevant facts, best match first."
     ),
     "parameters": {
         "type": "object",
@@ -829,33 +829,6 @@ SEARCH_SCHEMA = {
             "top_k": {"type": "integer", "description": "Max results (default: 10, max: 50)."},
         },
         "required": ["query"],
-    },
-}
-
-CONCLUDE_SCHEMA = {
-    "name": "mem0_conclude",
-    "description": (
-        "Deliberately store ONE durable fact about the user or their stable environment, "
-        "verbatim (no LLM extraction). This is the PRIMARY way memories get saved — auto-capture "
-        "is off, so a fact is only remembered across sessions if you call this. Save proactively "
-        "the moment you learn something durable; do not wait to be asked.\n"
-        "SAVE when you learn: a preference or taste; a standing decision or directive; a correction "
-        "to something previously believed; an account / device / service / credential pointer "
-        "(not the secret itself); durable environment or topology (hosts, IPs, paths, tools, how "
-        "things are wired); a long-lived plan, goal, or constraint. One fact per call; phrase it as "
-        "a standalone declarative fact that will still make sense months from now.\n"
-        "Do NOT save: work-narration or what you did this turn (built, ran, tested, committed, "
-        "pushed, deployed, verified, reviewed); status / progress / ETA / cost / token counts; "
-        "PR / issue / commit / SHA / phase-done / task-state; transient state that will be stale in "
-        "a week; anything already obvious from a stable doc. When in doubt between a durable user "
-        "fact and session exhaust, save the fact and skip the exhaust."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "conclusion": {"type": "string", "description": "The single durable fact to store, as a standalone declarative sentence."},
-        },
-        "required": ["conclusion"],
     },
 }
 
@@ -870,8 +843,7 @@ FORGET_SCHEMA = {
         "data must genuinely not exist. By-id (read-before-forget); a gated by-filter "
         "path requires a dry-run then a confirm_token. restore=true un-forgets.\n"
         "CAVEAT (self-host): forget = reversible REDACTION, not erasure. The original "
-        "content is retained verbatim in the row's plaintext metadata (original_text) in "
-        "the shared store, and recall-hiding is client-side. For anything that must "
+        "content stays in the shared store as plaintext. For anything that must "
         "genuinely NOT EXIST (secrets, wrong/sensitive data), use mem0_delete — it is the "
         "only true removal."
     ),
@@ -1798,7 +1770,7 @@ class Mem0MemoryProvider(MemoryProvider):
 
         write_kind (F1, 2026-06-21): provenance of HOW this row was written —
         "auto" (per-turn sync_turn extraction, infer=True) vs "deliberate"
-        (mem0_conclude / seeders / backfills, verbatim). Stamped on EVERY write
+        (mem0_conclude / seeders / backfills; infer=False, which only mem0 honours). Stamped on EVERY write
         regardless of pin_user_id, so the capture-flip-lag drift detector can
         count auto-writes exactly. Rows WITHOUT this key are legacy/pre-deploy =
         unknown, NEVER inferred as auto (absence-of-stamp != auto).
@@ -2103,7 +2075,7 @@ class Mem0MemoryProvider(MemoryProvider):
         return bool(self._drop_forgotten(hits))
 
     def _land_queued_conclude(self, payload: Dict[str, Any]) -> None:
-        """The direct verbatim POST for a queued conclude: infer=false, no gate, no model."""
+        """The direct POST for a queued conclude: no gate. infer=false keeps mem0 from extracting; Hindsight extracts."""
         self._check_queued_host(payload)
         self._get_client().add(
             [{"role": "user", "content": payload["text"]}],
@@ -2210,23 +2182,7 @@ class Mem0MemoryProvider(MemoryProvider):
             return self._temporal_executor
 
     def system_prompt_block(self) -> str:
-        if self._read_only:
-            return (
-                "# Mem0 Memory\n"
-                f"Active, read-only. User: {self._user_id}.\n"
-                "Recall with mem0_search; mem0_profile for an overview. This profile cannot save memories: "
-                "put a durable fact the user should keep in your reply or handoff instead."
-            )
-        return (
-            "# Mem0 Memory\n"
-            f"Active. User: {self._user_id}.\n"
-            "Recall with mem0_search; mem0_profile for an overview. Auto-capture is OFF, so "
-            "memories persist across sessions ONLY when you deliberately save them with "
-            "mem0_conclude. When you learn something durable about the user or their environment "
-            "— a preference, a standing decision or correction, an account/device/topology fact, a "
-            "long-lived plan or constraint — save it with mem0_conclude in that turn, proactively, "
-            "without being asked. Do NOT save work-narration, status, or transient state."
-        )
+        return save_text.prompt_block(self._user_id, read_only=self._read_only, capturing=self._captures_turns())
 
     def _gbrain_pointers(self, query: str, *, limit: int, deadline_s: float) -> list:
         """Run the read-only gbrain document leg (Phase 2b). Returns
@@ -2672,6 +2628,12 @@ class Mem0MemoryProvider(MemoryProvider):
         except Exception:
             return self._capture
 
+    def _captures_turns(self) -> bool:
+        """Whether sync_turn queues a turn now; the prompt block and mem0_conclude's description say the same."""
+        if self._read_only or not capture_is_on(self._live_capture()):
+            return False
+        return self._capture_router_config_error() is None  # router enabled but unconfigured: queues nothing
+
     def _build_capture_router(self):
         """Build the Arm-B two-pass capture router from the `mem0_capture_router` sub-block of
         mem0.json, or return None if the flag is absent/off (default OFF -> byte-identical to today).
@@ -2879,10 +2841,8 @@ class Mem0MemoryProvider(MemoryProvider):
         Reads the LIVE capture flag (self._live_capture) so an off->on/on->off flip takes effect
         without a restart (flip-lag footgun).
         """
-        if self._read_only or not capture_is_on(self._live_capture()):
+        if not self._captures_turns():
             return
-        if self._capture_router_config_error() is not None:
-            return  # router enabled but unconfigured: queue nothing (see the method's docstring)
         # SIZE CAP (Greptile P1: don't drop a user fact just because the ASSISTANT side is large).
         # The poison case the provider rejects (HTTP 502 "provider rejected as malformed") is a giant
         # *input* — a pasted multi-KB review/system/tool-dump prompt with no durable user facts. That
@@ -2940,7 +2900,7 @@ class Mem0MemoryProvider(MemoryProvider):
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
         if self._read_only:
             return [PROFILE_SCHEMA, SEARCH_SCHEMA]
-        schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, CONCLUDE_SCHEMA]
+        schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, save_text.conclude_schema(self._captures_turns())]
         if self._destructive_enabled:
             schemas += [FORGET_SCHEMA, DELETE_SCHEMA]
         return schemas

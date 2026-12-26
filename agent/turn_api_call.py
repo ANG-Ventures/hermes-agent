@@ -124,7 +124,7 @@ def perform_api_call(
     _call_route = _live_route(agent)
     # A response this dispatch edge does not serve (middleware short-circuit, a cached reply, a raised
     # dispatch) leaves no model a sign grant could bind: never an earlier call's (Prism e306c1d110a0).
-    agent._dispatched_model = None
+    agent._dispatched_model = agent._answered_call = None
     _dispatch_record: dict = {}
     _dispatched_pressure = 0
     if isinstance(api_kwargs, dict) and isinstance(api_kwargs.get("model"), str) and api_kwargs["model"]:

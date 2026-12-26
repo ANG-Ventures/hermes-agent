@@ -46,6 +46,7 @@ never guess past an epoch they cannot prove.
 """
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import time
@@ -304,6 +305,15 @@ def linear_purged_parent_removal(conn: sqlite3.Connection, parent: str, child: s
         " AND NOT EXISTS (SELECT 1 FROM task_links WHERE parent_id = :parent AND child_id = :child)",
         {"key": f"{parent}>{child}", "parent": parent, "child": child},
     ).fetchone() is not None
+
+
+def linear_last_claim_refusal(conn: sqlite3.Connection, card: str) -> tuple[str, int]:
+    """``(reason, when)`` of the card's newest claim if it was refused, else ``("", 0)``."""
+    row = conn.execute("SELECT kind, payload, created_at FROM task_events WHERE task_id = ? AND kind IN "
+                       "('claimed', 'claim_rejected') ORDER BY id DESC LIMIT 1", (card,)).fetchone()
+    if row is None or row[0] == "claimed":
+        return "", 0
+    return str((json.loads(row[1] or "{}") or {}).get("reason") or ""), int(row[2])
 
 
 def linear_enrollment_size(conn: sqlite3.Connection) -> tuple[int, int]:

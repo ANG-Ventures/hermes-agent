@@ -1270,6 +1270,8 @@ def _site_triggers():
                 run_id = conn.execute("SELECT current_run_id FROM tasks WHERE id = ?", (tid,)).fetchone()[0]
                 with kb.write_txn(conn):
                     kb._append_event(conn, tid, "worker_allocated", {"host": "ace-ai"}, run_id=run_id)
+                    kb._append_event(conn, tid, "spawned", {"pid": 1}, run_id=run_id)
+                    conn.execute("UPDATE task_runs SET host='ace-ai' WHERE id=?", (run_id,))
                 assert kb.block_task(conn, tid, reason="ace-ai lacks it", kind="capability")
                 assert kb.unblock_task(conn, tid)
         real = ka._dispatcher_plan

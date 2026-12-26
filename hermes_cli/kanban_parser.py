@@ -34,6 +34,12 @@ def _cmd(name: str, args=(), *, children=None, setup=None, **parser_kw):
     return (name, parser_kw, tuple(args), children, setup)
 
 
+def _records_setup(p: argparse.ArgumentParser) -> None:
+    from hermes_cli.kanban_records import setup_parser
+
+    setup_parser(p)
+
+
 def _add_arguments(p: argparse.ArgumentParser, args) -> None:
     for flags, kw in args:
         if flags == "__group__":
@@ -759,6 +765,31 @@ _SPECS = [
     ], help="Dispatcher-only pause: no new card is placed from the next tick; running workers, cron and gateway "
             "turns continue. Undo: `kanban dispatch-resume`"),
     _cmd("dispatch-resume", [], help="Lift `kanban dispatch-pause`: placement resumes on the next dispatcher tick"),
+    _cmd("coordinator", children=("coordinator_action", [
+        _cmd("status", help="Where the board lives, as this computer knows it (kanban/coordinator.json)"),
+        _cmd("move", [
+            _arg("--to", required=True, metavar="<ssh destination>|here",
+                 help="The new home: an ssh destination, or `here` to bring the board back to this computer"),
+            _arg("--remote-cmd", default="hermes", help="The hermes command on the other computer (default: hermes)"),
+            _arg("--reach", help="How the old home and --also computers reach the new home by ssh "
+                                 "(default: --to; with `--to here` there is none unless given)"),
+            _arg("--release-running", action="store_true",
+                 help="End the runs of cards that are running and put the cards back in their queue (default: refuse)"),
+            _arg("--stop-cmd", help="Shell command on the old home before the final copy (a standalone dispatcher's stop)"),
+            _arg("--start-cmd", help="Shell command on the new home once it has the board (its dispatcher's start)"),
+            _arg("--also", action="append", metavar="<ssh destination>",
+                 help="Another computer whose `hermes kanban` calls must follow the board; repeatable"),
+        ], help="Planned move of every board database, the attachments and the dispatcher to another computer"),
+        _cmd("pack", [_arg("--final", action="store_true"), _arg("--release-running", action="store_true"),
+                      _arg("--to-home", default=""), _arg("--token", default="")], help=argparse.SUPPRESS),
+        _cmd("unpack", [_arg("--token", default="")], help=argparse.SUPPRESS),
+        _cmd("settle", [_arg("--token", required=True)], help=argparse.SUPPRESS),
+        _cmd("point", [_arg("--state", required=True, choices=("here", "away")), _arg("--home", default=""),
+                       _arg("--ssh", default=""), _arg("--remote-cmd", default=""),
+                       _arg("--epoch", type=int, default=0), _arg("--token", default="")], help=argparse.SUPPRESS),
+        _cmd("serve", help=argparse.SUPPRESS),
+        _cmd("serve-tool", help=argparse.SUPPRESS),
+    ]), help="The computer the board and its dispatcher live on: `status`, and the planned `move`"),
     # rehome (t_808bc8e6)
     _cmd("rehome", [
         _arg("task_id"),
@@ -1196,6 +1227,7 @@ _SPECS = [
         _arg("--reason", required=True, help="Why it is no secret (at least 20 characters); kept with the release"),
     ], help="Operator-only: release ONE text the secret redactor refuses by mistake, for its exact current bytes (an edit "
             "voids it). A text holding a value a secret store knows is refused. Needs KANBAN_OPERATOR_TOKEN"),
+    _cmd("records", setup=_records_setup, help="Typed card records: link a PR to its card (config records.<name>)"),
     _cmd("session-closeout", [
         _arg("session_ids", nargs="+", metavar="SESSION_ID",
              help="Session id(s) whose cards (tasks.session_id) are closed out; pass every id of the chat lineage"),
