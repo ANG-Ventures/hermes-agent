@@ -34,12 +34,11 @@ from tools.skill_provenance import is_background_review
 from tools.builtin.files.held_cwd import hold_cwd, unknown_cwd_error
 from tools.builtin.files.operations import Shell, ShellFileOperations
 from tools.builtin.files.models import (
-    DEFAULT_READ_LIMIT, PatchResult, cell_read_fields, count_conflict_blocks, directory_listing,
+    DEFAULT_READ_LIMIT, PatchResult, cell_read_fields, count_conflict_blocks, directory_listing, named_files,
     normalize_read_pagination, normalize_search_pagination, settle_tail, tail_offset,
     tail_request, tail_start)
 from tools.builtin.files.links import lead_to
 from tools.builtin.files.refused import SearchCall
-from tools.builtin.files.search import named_files
 from tools.builtin.files import state as file_state
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text

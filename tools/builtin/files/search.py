@@ -32,7 +32,8 @@ from terminal_backends.local import (
 )
 from tools import context as tool_interrupt
 from tools.builtin.files.held_cwd import unknown_cwd_error
-from tools.builtin.files.models import ExecuteResult, SearchMatch, SearchResult, normalize_search_pagination
+from tools.builtin.files.models import (
+    ExecuteResult, SearchMatch, SearchResult, named_files, normalize_search_pagination)
 from tools.builtin.files.refused import (
     _SEARCH_SECONDS, SearchCall, _allowed_before, _read_allowed, _Rows, engine_seconds, find_refused_prune,
     refused_name_globs, rg_refused_args)
@@ -662,30 +663,6 @@ def _unreadable_rows_warning(count: int, warning: Optional[str]) -> Optional[str
         return warning
     note = f"{count} result row(s) could not be read and were left out."
     return f"{warning} {note}" if warning else note
-
-
-# The names a hint or note lists: at most this many, and at most this many bytes of them.
-_NAMED_FILES = 5
-_NAMED_BYTES = 1000
-
-
-def named_files(paths: list[str], number: bool = True) -> str:
-    """The first of ``paths`` for a note, bounded in count and bytes (a path can be 4 KB), and how
-    many are not shown (``number=False``: only that there are more, for a list that was cut). A first
-    name too long by itself keeps its end, which tells files apart."""
-    shown: list[str] = []
-    room = _NAMED_BYTES
-    for path in paths[:_NAMED_FILES]:
-        raw = path.encode("utf-8", "replace")
-        if len(raw) > room:
-            if not shown:
-                shown.append("..." + raw[-(room - 3):].decode("utf-8", "ignore"))
-            break
-        shown.append(path)
-        room -= len(raw) + 2
-    extra = len(paths) - len(shown)
-    more = f" (+{extra} more)" if number else " (and more)"
-    return ", ".join(shown) + (more if extra > 0 else "")
 
 
 _HIDDEN_MATCH_BOUND = 1000  # files; a list this long proves nothing about the rest
