@@ -13,7 +13,7 @@ Only on a board whose owner lists people in ``kanban.linear.boards.<slug>.person
 * **Not seen yet**: Linear may show the history entry late. The hold stays; after :data:`LOOKS` runs the move is answered.
 
 A run killed after the verb finds both sides equal and only drops the hold; one killed after the answer finds no hold,
-and the flush writes back.
+and the flush writes back, unless the issue was moved to the same state again since (:func:`_moved_again`).
 """
 from __future__ import annotations
 
@@ -48,11 +48,36 @@ def settle(conn: sqlite3.Connection, tr: Any, movers: Iterable[str], *, dry_run:
             "JOIN kanban_linear_out_sent s ON s.kind = c.kind AND s.key = c.key "
             "WHERE c.kind = 'card' AND instr(c.reason, 'status_request ') = 1 AND c.comment_handle IS NULL")
             if lo.included(conn, card)}
-        found = tr.status_moves({card: iid for card, (iid, _) in held.items()}) if held else {}
+        # answered by an earlier run that did not get to send: the leave to write is for that one entry
+        unsent = {card: linear_id(rid) for card, rid in conn.execute(
+            "SELECT m.card, s.remote_id FROM kanban_linear_out_move m "
+            "JOIN kanban_linear_out_sent s ON s.kind = 'card' AND s.key = m.card "
+            "WHERE m.write_back IS NOT NULL AND m.entry IS NOT NULL") if card not in held and lo.included(conn, card)}
+        asked = unsent | {card: iid for card, (iid, _) in held.items()}
+        found = tr.status_moves(asked) if asked else {}
+        for card, iid in unsent.items():
+            hold = _moved_again(conn, card, found.get(card), dry_run)
+            if hold:
+                held[card] = (iid, hold)
+            else:
+                found.pop(card, None)
     lines = []
     for card, move in sorted(found.items()):   # not under the lock: a verb may take minutes, and a claim waits for it
         lines += _settle_card(conn, card, *held[card], move, frozenset(movers), dry_run)
     return lines
+
+
+def _moved_again(conn: sqlite3.Connection, card: str, move: Any, dry_run: bool) -> str:
+    """The new hold of a card whose issue was moved again to the state the next send may write over; '' = it was not."""
+    entry, state = _row(conn, card)[:2]
+    task = kb.get_task(conn, card)
+    if task is None or move is None or move.request != state or move.entry in (None, entry):
+        return ""
+    if dry_run:
+        return f"status_request local={task.status} linear={state}"
+    with kb.write_txn(conn):
+        lo.spend_write_back(conn, card)
+    return lo.status_request(conn, card, task.status, state)
 
 
 def _settle_card(conn: sqlite3.Connection, card: str, iid: str, hold: str, move: Any, movers: frozenset,
@@ -78,7 +103,7 @@ def _settle_card(conn: sqlite3.Connection, card: str, iid: str, hold: str, move:
         return []
     if move.entry is None or answered:   # an answered entry says nothing about a move made after it
         looks = prior.runs + 1 if prior.waiting == state else 1
-        if looks < LOOKS or dry_run:
+        if looks < LOOKS:
             if not dry_run:
                 with kb.write_txn(conn):
                     conn.execute(
@@ -108,7 +133,7 @@ def _refusal(move: Any, local: str, movers: frozenset) -> str:
     target = move.state.lower()
     if move.automated or move.actor not in movers:
         return NOT_LISTED
-    if "running" in (local, target, move.sent):
+    if "running" in (local, target, move.sent, move.was):
         return RUNNING
     if local != move.sent:
         return MOVED_MEANWHILE
@@ -149,11 +174,11 @@ def _answer(conn: sqlite3.Connection, card: str, iid: str, hold: str, entry: Opt
         task = kb.get_task(conn, card)
         if task is None or task.status != local or lo.status_hold(conn, card) != hold:
             return False
-        note = kb.add_comment(conn, card, AUTHOR, f"The move to {name} in Linear was not applied. {why} "
-                                                  f"The card is {shown} on the board. {after}")
+        kb.add_comment(conn, card, AUTHOR, f"The move to {name} in Linear was not applied. {why} "
+                                           f"The card is {shown} on the board. {after}")
         if state == DUPLICATE:
             _save(conn, card, iid, entry, state)
-            _keep_answered(conn, card, hold, note)
+            _keep_answered(conn, card, hold)
         else:
             _save(conn, card, iid, entry, state, write_back=state)
             lo.drop_status_hold(conn, card)
@@ -161,9 +186,9 @@ def _answer(conn: sqlite3.Connection, card: str, iid: str, hold: str, entry: Opt
     return True
 
 
-def _keep_answered(conn: sqlite3.Connection, card: str, hold: str, note: int = 0) -> None:
-    conn.execute("UPDATE kanban_linear_out_conflict SET comment_handle = ? WHERE kind = 'card' AND key = ? "
-                 "AND reason = ?", (f"person_move:{note}", card, hold))
+def _keep_answered(conn: sqlite3.Connection, card: str, hold: str) -> None:
+    conn.execute("UPDATE kanban_linear_out_conflict SET comment_handle = 'person_move' WHERE kind = 'card' AND key = ? "
+                 "AND reason = ?", (card, hold))
 
 
 class _Row(NamedTuple):

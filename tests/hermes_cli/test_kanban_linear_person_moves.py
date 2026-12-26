@@ -278,6 +278,7 @@ def test_a_move_nobody_can_be_named_for_is_undone_after_five_runs(tmp_path, monk
     fake.late_moves = 99
     for _ in range(moves.LOOKS - 1):
         assert _sync()["exit"] == 3
+    assert f"would be refused: {moves.UNSEEN}" in cli("linear-sync", "--dry-run")["stdout"]
     _assert_undone(fake, card, iid, "ready", moves.UNSEEN, _sync())
 
 
@@ -311,6 +312,32 @@ def test_a_run_killed_half_way_is_finished_by_the_next(tmp_path, monkeypatch, ds
         _assert_undone(fake, card, iid, "ready", moves.RUNNING, _sync())
 
 
+@pytest.mark.parametrize("who", [PERSON, "user-stranger"])
+def test_an_unsent_answer_does_not_write_over_a_newer_move_to_the_same_state(tmp_path, monkeypatch, who):
+    fake, card, iid = _board(tmp_path, monkeypatch)
+    fake.person_edit(iid, state="state-blocked", who="user-stranger")
+
+    class Killed(BaseException):
+        pass
+
+    def die(*_a, **_k):
+        raise Killed
+    with monkeypatch.context() as crash:
+        crash.setattr(lo, "reconcile_status_requests", die)
+        with pytest.raises(Killed):
+            _sync()
+    assert len(_look(card)["answers"]) == 1
+    fake.person_edit(iid, state="state-ready", who=who)
+    fake.person_edit(iid, state="state-blocked", who=who)
+    dry = cli("linear-sync", "--dry-run")["stdout"]
+    assert ("would be applied" if who == PERSON else "would be refused") in dry and len(_look(card)["answers"]) == 1
+    assert _sync()["exit"] == 0
+    got = _look(card)
+    status, answers = ("blocked", 1) if who == PERSON else ("ready", 2)
+    assert (got["status"], got["hold"], got["out"], len(got["answers"])) == (status, "", lo.CONFIRMED, answers)
+    assert fake.issues[iid]["state"] == f"state-{status}"
+
+
 # --- the key, the cost, a native issue, a dry run -------------------------------------------------------------------------
 
 @pytest.mark.parametrize("value", ["user-person", "[1]", "['bad id']", "{}", ""])
@@ -322,6 +349,14 @@ def test_a_malformed_list_refuses_the_sync(tmp_path, monkeypatch, value):
     step = _sync()
     assert step["exit"] == 2 and "person_moves must be a list" in step["stderr"], step
     assert "Issues" not in fake.http[since:] and _look(card)["status"] == "ready"
+
+
+def test_a_board_whose_answers_could_not_be_sent_refuses_the_key(tmp_path, monkeypatch):
+    fake = FakeLinear()
+    _linear_home(tmp_path, monkeypatch, fake)
+    _config(f"person_moves: [{PERSON}]")
+    step = _sync()
+    assert step["exit"] == 2 and "person_moves requires an approved real_text" in step["stderr"], step
 
 
 def test_without_the_key_the_move_is_held_and_its_history_never_read(tmp_path, monkeypatch):
@@ -340,8 +375,8 @@ def test_an_idle_run_costs_two_requests(tmp_path, monkeypatch):
     assert len(fake.http) - since == 2, fake.http[since:]
 
 
-@pytest.mark.parametrize("dst", ["ready", "running"])
-def test_a_later_move_of_an_issue_created_in_linear_counts(tmp_path, monkeypatch, dst):
+@pytest.mark.parametrize("taken_in,dst", [("todo", "ready"), ("todo", "running"), ("running", "ready")])
+def test_a_later_move_of_an_issue_created_in_linear_counts(tmp_path, monkeypatch, taken_in, dst):
     fake = FakeLinear()
     _linear_home(tmp_path, monkeypatch, fake)
     _config(REAL_TEXT)
@@ -349,13 +384,14 @@ def test_a_later_move_of_an_issue_created_in_linear_counts(tmp_path, monkeypatch
     _config("intake_scope: dedicated-team")
     _config(f"person_moves: [{PERSON}]")
     _native(fake)
+    fake.issues[NATIVE]["state"] = f"state-{taken_in}"
     assert _sync()["exit"] == 0
     with contextlib.closing(kb.connect()) as conn:
         card = _candidate(conn)
     assert _look(card)["status"] == "triage"
     fake.person_edit(NATIVE, state=f"state-{dst}")
     step = _sync()
-    if dst == "running":
+    if "running" in (taken_in, dst):
         _assert_undone(fake, card, NATIVE, "triage", moves.RUNNING, step)
     else:
         assert step["exit"] == 0 and _look(card)["status"] == "ready" and _look(card)["out"] == lo.CONFIRMED

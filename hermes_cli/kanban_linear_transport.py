@@ -199,8 +199,8 @@ def linear_id(remote_id: str) -> str:
 
 
 SECRET_PATTERN = sr.PATTERN   # a real-text field with a secret pattern or a known secret value in it
-# B2: the caps on a real_text board (Linear accepts far more); a synthetic board keeps the mirror egress caps
-REAL_TEXT_MAX_BODY, REAL_TEXT_MAX_COMMENT = 50_000, 20_000
+# The caps on a real_text board (title: Linear's own, as third parties quote it); a synthetic one keeps the egress caps
+REAL_TEXT_MAX_BODY, REAL_TEXT_MAX_COMMENT, REAL_TEXT_MAX_TITLE = 50_000, 20_000, 512
 LARGE_BODY_CHARS = 62_616
 # Measured synthetic KAN envelope, not an advertised provider limit or quota guarantee.
 LARGE_METADATA_BYTES, LARGE_REQUEST_BYTES = 261_077, 261_457
@@ -224,16 +224,16 @@ def _no_secret(field: str, value: str, released: Optional[Callable[[str, str], b
 def _project(field: str, text: Any, real_text: bool = False, *, large: bool = False,
              released: Optional[Callable[[str, str], bool]] = None) -> str:
     """The egress projection of one text field (``kanban_mirror_egress._text`` with its caps). ``real_text`` (the
-    board's ``real_text`` approval): any text within the real-text caps (body :data:`REAL_TEXT_MAX_BODY`, comment
-    :data:`REAL_TEXT_MAX_COMMENT`, title the egress cap) passes unless :func:`_no_secret` refuses it (a pattern of the
-    runtime's one redactor, or a known secret value; fail closed). A refusal names the field, never the value.
+    board's approval): any text within the ``REAL_TEXT_MAX_*`` caps passes unless :func:`_no_secret` refuses it (a pattern
+    of the runtime's one redactor, or a known secret value; fail closed). A refusal names the field, never the value.
     ``released(field, value)``: did the operator release exactly this value (:meth:`LinearTransport._released`)."""
     caps = {"title": eg.MAX_TITLE, "body": eg.MAX_BODY, "comment": eg.MAX_COMMENT}
     value = eg.strip_origin_stamp(text) if field == "body" else text
     if field == "body" and lo.origin_led(value):   # H1: an origin: line never reaches Linear by our hand
         raise TransportRefused(lo.ORIGIN_LINE_EGRESS)
     if real_text:
-        caps = {**caps, "body": LARGE_BODY_CHARS if large else REAL_TEXT_MAX_BODY, "comment": REAL_TEXT_MAX_COMMENT}
+        caps = {"title": REAL_TEXT_MAX_TITLE, "body": LARGE_BODY_CHARS if large else REAL_TEXT_MAX_BODY,
+                "comment": REAL_TEXT_MAX_COMMENT}
         value = "" if value is None and field == "body" else value
         if not isinstance(value, str) or len(value) > caps[field] or (not value and field != "body"):
             raise TransportRefused(f"egress:{eg.FIELD_UNAPPROVED}:{field}")
@@ -497,6 +497,8 @@ class StatusMove:
     state: Optional[str]    # Linear's state now
     request: Optional[str]  # that state when it is a person's to ask for (:meth:`LinearTransport._status_request`)
     sent: str               # the local status Linear was last sent
+    was: str                # Linear's state before the request, as last recorded: ``sent``, or the one an issue created
+                            # in Linear was taken in with
     entry: Optional[str]    # the history entry of the move to ``state``; None: not visible (yet)
     actor: Optional[str]    # its Linear user id
     automated: bool         # made by this app or by an integration
@@ -804,9 +806,11 @@ class LinearTransport(SplitWire, WriteBatch):
                 last = max(entries, key=lambda h: h.get("createdAt") or "", default={})
                 seen = bool(last.get("id")) and "botActor" in last and last["toStateId"] == state.get("id")
                 ack = self._issue_ack(node["id"])   # our state write landed and the record did not
+                sent = ack[2].lower() if ack and "stateId" in ack[4].split() else meta["card"]["status"]
+                kept = meta.get("native_kept") if meta.get("native") == node["id"] else None
                 found[card] = StatusMove(
-                    state=state.get("name"), request=self._status_request(node, meta, local["status"]),
-                    sent=ack[2].lower() if ack and "stateId" in ack[4].split() else meta["card"]["status"],
+                    state=state.get("name"), request=self._status_request(node, meta, local["status"]), sent=sent,
+                    was=str((kept or {}).get("status", sent)).lower(),
                     entry=str(last["id"]) if seen else None,
                     actor=last.get("actorId") if seen else None,
                     automated=seen and (last["botActor"] is not None or last.get("actorId") == self.me))

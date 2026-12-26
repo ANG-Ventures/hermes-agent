@@ -249,14 +249,19 @@ def person_moves(entry: Any) -> Optional[tuple]:
     """t_4ddd96ba: ``kanban.linear.boards.<slug>.person_moves``, the Linear user ids whose status moves in Linear
     ``linear-sync`` applies through the dashboard's rules, as a sorted tuple. Present (possibly empty): every other move
     is answered with a comment and undone in Linear. Absent: None, a move is held as before. Malformed: None too, and
-    ``linear-sync`` refuses to run (:func:`person_moves_malformed`)."""
+    ``linear-sync`` refuses to run (:func:`person_moves_refusal`)."""
     return _linear_users(entry, PERSON_MOVES_KEY)
 
 
-def person_moves_malformed(board: str) -> bool:
-    """The board owner's config writes ``person_moves`` for ``board`` and it is no list of Linear user ids."""
+def person_moves_refusal(board: str) -> str:
+    """Why ``person_moves`` in the board owner's config for ``board`` cannot be used; '' = absent or usable."""
     entry = linear_board_entry(_board_owner_kanban_section(), board)
-    return isinstance(entry, dict) and PERSON_MOVES_KEY in entry and person_moves(entry) is None
+    if not isinstance(entry, dict) or PERSON_MOVES_KEY not in entry:
+        return ""
+    if person_moves(entry) is None:
+        return "must be a list of Linear user ids"
+    # the send filter of a synthetic-text board keeps every answer local: the move would be undone without a word
+    return "" if real_text_approved(entry) else "requires an approved real_text"
 
 
 def intake_creators(entry: Any) -> Optional[tuple]:

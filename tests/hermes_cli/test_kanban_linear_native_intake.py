@@ -724,6 +724,29 @@ def test_native_egress_preflight_refuses_real_text_before_mint(tmp_path, monkeyp
     assert not {"IssueCreate", "IssueUpdate"} & set(fake.ops())
 
 
+@pytest.mark.parametrize("size,real_text", [(230, True), (512, True), (201, False)])
+def test_a_long_title_a_person_wrote_is_taken_in_on_a_real_text_board_only(tmp_path, monkeypatch, size, real_text):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    _board(tmp_path, monkeypatch, creators=[PERSON])
+    if real_text:
+        cfg = kb.kanban_home() / "config.yaml"
+        cfg.write_text(cfg.read_text() + '        real_text: {approved_ref: "12345678901234567"}\n')
+    title = ("alpha " * 100)[:size - 1] + "7"          # synthetic words: only the length can refuse it
+    _native(fake, title=title)
+    step = cli("linear-sync")
+    with contextlib.closing(kb.connect()) as conn:
+        if not real_text:
+            assert step["exit"] == 3 and f"held issue {NATIVE}: egress:field_unapproved:title" in step["stdout"], step
+            assert _cards(conn) == []
+            return
+        card = _candidate(conn)
+        assert step["exit"] == 0 and _cards(conn) == [card], step
+        task = kb.get_task(conn, card)
+        assert kli.decode_card(task.title, task.body) == (title, DESC) and lo.card_state(conn, card) == lo.CONFIRMED
+    assert fake.issues[NATIVE]["title"] == title
+
+
 def test_native_egress_checks_a_staged_card_before_late_promotion(tmp_path, monkeypatch):
     fake = FakeLinear()
     _inject(monkeypatch, fake)
