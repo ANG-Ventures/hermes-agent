@@ -964,7 +964,10 @@ def _on_session_end(
     final_response: str = "",
     turn_usage: dict[str, Any] | None = None,
     **kwargs: Any,
-) -> None:
+) -> Optional[bool]:
+    """Record the finished turn. Returns True once its row is written, False when the store refused it (a late
+    retry is running), None when there is no row to write (a gateway's exit counts only True)."""
+    written: Optional[bool] = None
     try:
         cfg = _config()
         if cfg is None:
@@ -975,7 +978,7 @@ def _on_session_end(
                     _sessions.pop(session_id or "", None)
             except Exception:
                 pass
-            return
+            return None
         from plugins.blackbox import store
 
         if turn_usage is None and interrupted and kwargs.get("turn_id"):
@@ -1005,7 +1008,7 @@ def _on_session_end(
             kwargs=kwargs,
         )
         if record is None:
-            return
+            return None
         # Loud, never hidden: requested fork + actual not fork is impossible since t_cbd87e59.
         check_route_pair(record.inherit_route_requested, record.inherit_route, session_id)
 
@@ -1050,15 +1053,15 @@ def _on_session_end(
         # The turn is always recorded above (visible to /cost and /context);
         # alerts_enabled only gates the proactive card PUSH to the channel.
         if not bool(cfg.get("alerts_enabled", True)):
-            return
+            return written
         should_alert = (
             bool(cfg.get("always_card"))
             or (record.cost_usd is not None and record.cost_usd >= threshold and not record.interrupted)
         )
         if not should_alert:
-            return
+            return written
         if record.interrupted and not bool(cfg.get("always_card")):
-            return
+            return written
         if store.mark_alerted(record.turn_id):
             record.alerted = True
             routing.send_card(
@@ -1071,7 +1074,8 @@ def _on_session_end(
         # Telemetry must never break a user turn, but a silent failure defeats
         # the purpose of telemetry — log it (the gateway loop still proceeds).
         logger.warning("blackbox on_session_end failed", exc_info=True)
-        return
+        return written
+    return written
 
 
 def register(ctx) -> None:
