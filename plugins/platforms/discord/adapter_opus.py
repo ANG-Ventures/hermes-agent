@@ -24,7 +24,7 @@ _probed = False
 
 def load_opus_codec() -> None:
     """Try bundled (Windows) opus, then ``ctypes.util.find_library``, then Homebrew paths
-    (find_library misses Homebrew libs on macOS); warn once if none loads."""
+    (on macOS find_library can miss them or return the wrong architecture); warn only if none loads."""
     global _probed
     import ctypes.util
 
@@ -41,19 +41,25 @@ def load_opus_codec() -> None:
         opus_path = ctypes.util.find_library("opus")
         if opus_path:
             opus_candidates.append(opus_path)
-        elif sys.platform == "darwin":
+        if sys.platform == "darwin":
             for _hp in ("/opt/homebrew/lib/libopus.dylib", "/usr/local/lib/libopus.dylib"):  # Apple Silicon, Intel
-                if os.path.isfile(_hp):
+                if _hp not in opus_candidates and os.path.isfile(_hp):
                     opus_candidates.append(_hp)
-                    break
+        failures = []
         for opus_path in opus_candidates:
             try:
                 discord.opus.load_opus(opus_path)
                 if discord.opus.is_loaded():
                     break
-            except Exception:
-                logger.warning("Opus codec found at %s but failed to load", opus_path, exc_info=True)
-        if not discord.opus.is_loaded():
+            except Exception as exc:
+                failures.append((opus_path, exc))
+        loaded = discord.opus.is_loaded()
+        for opus_path, exc in failures:
+            if loaded:
+                logger.info("Opus codec found at %s but failed to load, used another copy: %s", opus_path, exc)
+            else:
+                logger.warning("Opus codec found at %s but failed to load", opus_path, exc_info=exc)
+        if not loaded:
             logger.warning("Opus codec not found — voice channel playback disabled")
 
 
