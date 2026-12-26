@@ -6617,13 +6617,14 @@ class GatewayRunner(
             else "gateway_shutdown"
         )
         # Passed by reference, never called here: the hook chain can price an
-        # unaccepted billed call (a model-metadata fetch), so it must run on
-        # the housekeeping pool, not the loop.
+        # unaccepted billed call (a model-metadata fetch). On its own thread: queued
+        # behind housekeeping, the timeout would cancel it unstarted (rows lost).
         from agent.turn_finalizer import emit_abandoned_session_ends
+        from gateway.turn_setup_io import run_in_own_thread
 
         try:
             emitted = await asyncio.wait_for(
-                self._run_housekeeping_in_executor(emit_abandoned_session_ends, agents, reason),
+                run_in_own_thread(emit_abandoned_session_ends, agents, reason),
                 timeout=timeout,
             )
             if emitted:

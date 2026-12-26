@@ -24,7 +24,7 @@ from typing import Any, Callable, Dict, Optional
 from agent.i18n import t
 from gateway.config import PLATFORMS_WITHOUT_MESSAGING_INGRESS, Platform
 from gateway.restart import (
-    DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_SERVICE_RESTART_EXIT_CODE,
+    DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_SERVICE_RESTART_EXIT_CODE, LAUNCHD_WATCHDOG_DUMP_MARGIN_S,
     effective_stop_drain_timeout, effective_stop_watchdog_delay, resolve_cron_drain_budget,
     resolve_armed_shutdown_watchdog_delay, resolve_elapsed_adjusted_drain,
     resolve_max_actionable_teardown_reserve_s, resolve_stop_drain_deadline_s,
@@ -2468,10 +2468,12 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
                 self._shutdown_event.set()
             raise
         ctx.disarm_watchdogs()
-        if (ctx.started_at is not None and getattr(self, "_stop_requested_by_signal", False)
-                and getattr(self, "_launchd_exit_timeout_s", None)):
+        _wall = getattr(self, "_launchd_exit_timeout_s", None)
+        if ctx.started_at is not None and getattr(self, "_stop_requested_by_signal", False) and _wall:
             from gateway.run_exit_backstop import exit_no_later_than  # launchd's SIGKILL does not wait for us
-            exit_no_later_than(ctx.started_at + (_armed_watchdog_delay(self) if _armed is None else float(_armed)))
+            exit_no_later_than(
+                ctx.started_at + (_armed_watchdog_delay(self) if _armed is None else float(_armed)),
+                ctx.started_at + float(_wall) - LAUNCHD_WATCHDOG_DUMP_MARGIN_S)
 
     async def stop(
         self, *, restart: bool = False, detached_restart: bool = False, service_restart: bool = False

@@ -172,8 +172,33 @@ def test_the_post_teardown_grace_ends_by_the_stop_deadline(monkeypatch):
     from gateway import run_exit_backstop as backstop
 
     monkeypatch.setattr(backstop, "_exit_deadline", None)
+    monkeypatch.setattr(backstop, "_kill_deadline", None)
     assert backstop._default_grace() == backstop.POST_TEARDOWN_EXIT_GRACE_S
     backstop.exit_no_later_than(backstop.time.monotonic() + 3.0)
     assert 2.0 < backstop._default_grace() <= 3.0
     backstop.exit_no_later_than(backstop.time.monotonic() - 5.0)
     assert backstop._default_grace() == 1.0
+    backstop.exit_no_later_than(backstop.time.monotonic(), backstop.time.monotonic() + 8.0)
+    assert 7.0 < backstop._default_cleanup_timeout() <= 8.0, "queued message writes may use launchd's last seconds"
+
+
+@pytest.mark.asyncio
+async def test_busy_housekeeping_workers_do_not_cancel_the_turn_records(monkeypatch):
+    """Prism 69f923bbad05: queued behind four busy workers, the 1 s wait cancelled the write before it began."""
+    import asyncio
+    import threading
+
+    from gateway.run import GatewayRunner
+
+    runner, release, recorded = object.__new__(GatewayRunner), threading.Event(), threading.Event()
+    runner._restart_requested = False
+    runner._abandonable_agents = lambda _active: [object()]
+    monkeypatch.setattr("agent.turn_finalizer.emit_abandoned_session_ends", lambda *_a: recorded.set() or 1)
+    busy = [asyncio.ensure_future(runner._run_housekeeping_in_executor(release.wait)) for _ in range(4)]
+    await asyncio.sleep(0.1)
+    try:
+        await runner._emit_abandoned_turn_session_ends({}, timeout=1.0)
+        assert recorded.is_set()
+    finally:
+        release.set()
+        await asyncio.gather(*busy)

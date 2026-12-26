@@ -40,6 +40,15 @@ def run_pool_io(pool, func, /, *args, **kwargs):
         raise
 
 
+def run_in_own_thread(func, /, *args):
+    """Start ``func`` at once on a thread of its own: a caller that stops waiting cannot cancel it unstarted."""
+    pool = ThreadPoolExecutor(1, thread_name_prefix="hermes-gateway-own")
+    try:
+        return run_pool_io(pool, func, *args)
+    finally:
+        pool.shutdown(wait=False)
+
+
 async def run_setup_io(runner, func, /, *args, **kwargs):
     return await _offload(runner, "_turn_setup_executor", func, *args, **kwargs)
 
