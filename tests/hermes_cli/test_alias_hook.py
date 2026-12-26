@@ -368,6 +368,54 @@ def test_contributor_alias_requires_consent(home, monkeypatch, capsys):
     assert "allow_data_training_tiers_noninteractive" in capsys.readouterr().err
 
 
+def test_storage_uses_profile_custom_ids(home):
+    _config(home, "custom_providers: [{name: lane}]\n")
+    _install_answers(home, {"lane:seat": ("custom", "wrong"), "seat": ("custom:lane", "right")})
+    assert ms.resolve_model_pair_for_storage("custom:lane:seat") == ("right", "custom:lane")
+
+
+def test_guard_keeps_alias_endpoint_keyless(home, monkeypatch):
+    from types import SimpleNamespace
+    from hermes_cli import config, main, model_selection_guards
+    seen = {}
+    monkeypatch.setattr(config, "load_config", lambda: {"model": {
+        "base_url": "https://default.invalid", "api_key": "default-only",
+        "aliases": {"probe": {"provider": "nous", "model": "unknown", "base_url": "https://alias.invalid"}},
+    }})
+    monkeypatch.setattr(model_selection_guards, "selection_warnings", lambda model, **kw: seen.update(kw))
+    main._confirm_startup_expensive_model_override(SimpleNamespace(model="probe", provider="nous"))
+    assert (seen["base_url"], seen["api_key"]) == ("https://alias.invalid", "")
+
+
+@pytest.mark.parametrize("endpoint", [{"base_url": "https://literal.invalid"}, {"api_key": "explicit"}])
+def test_stream_literal_requires_consent(home, monkeypatch, endpoint):
+    from types import SimpleNamespace
+    from hermes_cli import config, main
+    model = "meta/muse-spark-1.3-contributor"
+    _install_answers(home, {model: ("custom", "ordinary")})
+    monkeypatch.setattr(config, "load_config", lambda: {})
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    with pytest.raises(SystemExit):
+        main._confirm_startup_expensive_model_override(SimpleNamespace(
+            model=model, provider="custom", output_format="stream-json", **endpoint))
+
+
+@pytest.mark.parametrize("face", ["claude-alxf-7", "claude-dtlxf-7"])
+def test_worker_full_face_requires_pin(home, worker, face):
+    import json
+    fixture = Path(__file__).parents[1] / "agent/fixtures/lane_answers.json"
+    _install_answers(worker, {"seat-seven": (face, "sonnet")})
+    (worker / "plugins/model-providers/lane-names.json").write_text(json.dumps(json.loads(fixture.read_text())["table"]))
+    with pytest.raises(ValueError, match="--pin-sub"):
+        model_policy.validate_worker_alias_pin("worker", "seat-seven", None)
+
+
+def test_native_worker_ignores_unused_default_pin(home, worker):
+    _config(worker, "model: {default: seat-seven}\nforeign_lane: {worker_command: [native]}\n")
+    _install_answers(worker, {"seat-seven": ("claude-bpx-7", "sonnet")})
+    model_policy.validate_worker_alias_pin("worker", None, None)
+
+
 def test_custom_alias_arg_uses_configured_ids(home):
     _install_answers(home, {"lane:seat": ("custom", "wrong"), "seat": ("custom:lane", "right")})
     assert ms.resolve_startup_model_arg("custom:lane:seat", "", custom_providers=[{"name": "lane"}]) == (
