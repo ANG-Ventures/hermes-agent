@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from cron import jobs as cj
 from cron import runtime_state as rs
 
 J = "jjjjjjjjjjjj"
@@ -102,3 +103,128 @@ def test_unreadable_pause_raises(store):
                      "VALUES (?, 'pause', 'broken', '1', 'old')", (J,))
         with pytest.raises(ValueError):
             rs.read_records(conn)
+
+
+@pytest.fixture
+def live(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
+    monkeypatch.setattr(rs, "overrides_mode", lambda: "only", raising=False)
+    path = tmp_path / "cron/jobs.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"jobs": [_definition(J)]}))
+    return path
+
+
+def test_pause_writes_override_and_leaves_definitions_unchanged(live):
+    original = live.read_bytes()
+    assert cj.pause_job(J, reason="hold")
+    assert live.read_bytes() == original
+    assert not cj.get_job(J)["enabled"]
+    cj.maybe_flush_runtime_mirror(force=True)
+    assert json.loads(live.with_name("jobs.runtime.json").read_text())["_overrides"] == "only"
+    with rs.connect(live.parent) as conn:
+        assert rs.read_records(conn).overrides[J]["pause"]["reason"] == "hold"
+
+
+def test_pause_replaces_standing_enable(live):
+    with rs.transaction(live.parent) as conn:
+        conn.execute('INSERT INTO job_override(job_id, "group", value_json, at, base_digest) '
+                     "VALUES (?, 'pause', ?, '1', 'old')", (J, json.dumps({"enabled": True})))
+    assert cj.pause_job(J)
+    with rs.connect(live.parent) as conn:
+        assert not rs.effective_jobs([_definition(J)], rs.read_records(conn))[0][0]["enabled"]
+
+
+def test_save_unapplies_local_and_stale_override(live):
+    cj.save_jobs([_definition(J), _definition(K), _definition("local")])
+    cj.pause_job(J)
+    live.write_text(json.dumps({"jobs": [_definition(J, state="changed"), _definition(K)]}))
+    jobs = cj.load_jobs()
+    jobs[1]["prompt"] = "changed"
+    cj.save_jobs(jobs)
+    assert json.loads(live.read_text())["jobs"] == [_definition(J, state="changed"), _definition(K, prompt="changed")]
+    assert jobs[0][rs.STALE_KEY] == ["pause"] and jobs[2]["id"] == "local"
+    assert cj.remove_job(K)
+    with rs.connect(live.parent) as conn:
+        assert conn.execute("SELECT definition_json FROM job_local WHERE job_id=?", (K,)).fetchone()
+        assert K in rs.read_records(conn).retired
+
+
+def test_json_store_neither_reads_nor_writes_records(live, monkeypatch):
+    monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", "json")
+    assert cj._record_mode() == "0"
+    assert cj.pause_job(J) and not cj.load_jobs()[0]["enabled"]
+    assert not rs.db_path(live.parent).exists()
+
+
+def test_failed_save_undo(live, monkeypatch):
+    def fail(*args, **kwargs):
+        with rs.connect(live.parent) as conn:
+            assert J in rs.read_records(conn).overrides
+        raise OSError("failed save")
+    monkeypatch.setattr(cj, "_save_split_unlocked", fail)
+    with pytest.raises(OSError, match="failed save"):
+        cj.pause_job(J)
+    assert cj.get_job(J)["enabled"]
+
+
+def test_kill_after_commit(live, monkeypatch):
+    import os
+    if not hasattr(os, "fork"):
+        pytest.skip("requires fork")
+    pid = os.fork()
+    if not pid:
+        monkeypatch.setattr(cj, "_save_split_unlocked", lambda *a, **kw: os._exit(31))
+        try:
+            cj.pause_job(J)
+        finally:
+            os._exit(32)
+    assert os.waitpid(pid, 0)[1] == 31 << 8
+    assert not cj.load_jobs()[0]["enabled"]
+
+
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("wedged", [False, True])
+def test_finished_oneshot_keeps_no_definition(live, local, wedged):
+    job = _definition(J, schedule={"kind": "once"}, repeat={"times": 1, "completed": 1})
+    if not wedged:
+        job.update(enabled=False, state="completed", last_run_at="2020-01-01T00:00:00Z")
+    live.write_text(json.dumps({"jobs": [] if local else [job]}))
+    if local:
+        cj.save_jobs([job])
+    if wedged:
+        assert not cj.claim_dispatch(J)
+    else:
+        cj.get_due_jobs()
+    assert not cj.load_jobs()
+    with rs.connect(live.parent) as conn:
+        assert not conn.execute("SELECT * FROM job_local").fetchall()
+        assert conn.execute("SELECT reason FROM job_retired").fetchall() == ([] if local else [("finished",)])
+        assert not rs.read_row(conn, J)
+    assert bool(json.loads(live.read_text())["jobs"]) != local
+
+
+@pytest.mark.parametrize("staged", [True, False])
+def test_local_prevents_database_retirement(live, staged):
+    with rs.transaction(live.parent) as conn:
+        conn.execute("INSERT INTO job_local(job_id, definition_json, at) VALUES (?, ?, '1')",
+                     (K, json.dumps(_definition(K))))
+    if staged:
+        assert not rs.fold_staged_copy(live.parent)
+    else:
+        with pytest.raises(cj.RuntimeRetireRefused):
+            cj.export_runtime_to_json(retire=True)
+    assert rs.db_path(live.parent).exists()
+
+
+def test_bad_local_and_unreadable_pause_isolate_once(live, caplog):
+    with rs.transaction(live.parent) as conn:
+        conn.execute("INSERT INTO job_local(job_id, definition_json, at) VALUES (?, ?, '1')",
+                     (K, json.dumps(_definition(J))))
+        conn.execute('INSERT INTO job_override(job_id, "group", value_json, at, base_digest) '
+                     "VALUES (?, 'pause', 'bad', '1', 'old')", (J,))
+    live.write_text(json.dumps({"jobs": [_definition(J), _definition("healthy")]}))
+    for _ in range(2):
+        assert [j["id"] for j in cj.load_jobs()] == ["healthy"]
+    assert caplog.text.count("job_local") == caplog.text.count("job_override") == 1
