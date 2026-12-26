@@ -8,7 +8,8 @@
 ``--keys`` is a JSON object, key id -> the key in hex: the fleet keys that sign lease grants. ``serve`` checks every
 grant and every call against them; a ``tails`` command signs its call with the file's first key. ``--listen`` with no
 host is 127.0.0.1, and a host other than loopback is refused when the key file is empty. A purge reaches no tail
-filed within the last day. Nothing here starts by itself: without ``serve`` no file is opened and no port is bound.
+filed within the last day. ``serve`` does not start on a SQLite with the WAL-reset bug. Nothing here starts by
+itself: without ``serve`` no file is opened and no port is bound.
 """
 from __future__ import annotations
 
@@ -19,6 +20,8 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+
+from sqlite_support import WalUnsupportedError
 
 from .service import call, listen
 from .store import CentralStore
@@ -102,7 +105,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args: Any = _parser().parse_args(argv)
     try:
         return args.run(args)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, WalUnsupportedError) as error:
         print(f"{args.verb}: {error}", file=sys.stderr)
         return 1
 
