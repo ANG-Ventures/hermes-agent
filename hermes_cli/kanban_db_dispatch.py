@@ -8635,10 +8635,9 @@ def _dispatch_once_locked(
                 result.placed.append((row["id"], placed_host.name))
             else:
                 local_spawned += 1
-            # Increment per-profile counter even in dry_run so the cap
-            # check sees the would-be spawn on subsequent iterations.
-            # Without this, dry_run reports every task as spawnable and
-            # under-reports the capped subset (#21582).
+            # Increment per-profile counter even in dry_run so the cap check sees the would-be spawn on subsequent
+            # iterations. Without this, dry_run reports every task as spawnable and under-reports the capped subset
+            # (#21582).
             if _per_profile_cap is not None and row_assignee:
                 _per_profile_running[row_assignee] = (
                     _per_profile_running.get(row_assignee, 0) + 1

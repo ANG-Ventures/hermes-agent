@@ -58,12 +58,12 @@ def call(name, args):
 """
 
 
-def _profile(home, name="alpha", config=None, env="RIG_KEY=sk-rig-0123456789abcdef\n"):
+def _profile(root, name="alpha", config=None, env="RIG_KEY=sk-rig-0123456789abcdef\n"):
     """A worker profile whose provider logs in with a variable of its ``.env``, unless ``config`` says otherwise."""
-    root = home / "profiles" / name
-    root.mkdir(parents=True, exist_ok=True)
-    root.joinpath(".env").write_text(env, encoding="utf-8")
-    root.joinpath("config.yaml").write_text(json.dumps(config or {
+    at = root / "profiles" / name
+    at.mkdir(parents=True, exist_ok=True)
+    at.joinpath(".env").write_text(env, encoding="utf-8")
+    at.joinpath("config.yaml").write_text(json.dumps(config or {
         "model": {"default": "y", "provider": "rig"},
         "providers": {"rig": {"base_url": "http://rig.test/v1", "key_env": "RIG_KEY"}}}), encoding="utf-8")
 
