@@ -27,7 +27,7 @@ from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_create_warnings import brief_warnings
 from hermes_cli.kanban_db_project_link import same_dir_workspace
-from hermes_cli.kanban_coordinator import tool_door
+from hermes_cli import kanban_coordinator
 from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA, KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENT_READ_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
     KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA, KANBAN_LINK_SCHEMA,
@@ -1787,8 +1787,8 @@ def _handle_attachment_read(args: dict, **kw) -> str:
 
 def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:
     """Return a session id only when it is present in this profile's state.db."""
-    if not session_id:
-        return None
+    if not session_id or session_id in kanban_coordinator.vouched_sessions:
+        return session_id or None
     with ExitStack() as handles:
         try:
             from hermes_constants import get_hermes_home
@@ -1800,6 +1800,17 @@ def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:
             logger.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
             return None
         return session_id if state.sessions.get(session_id) else None
+
+
+def caller_sessions(args: dict) -> tuple[str, list[str]]:
+    """For a board on another computer: the calling session as ``_handle_create`` resolves it, and the sessions named by
+    the call that this computer's state.db has. The board's home cannot look them up."""
+    from agent.subagents.background import _current_origin_session_id  # health: allow PLC0415 -- it imports this module's callers
+    from gateway.session_context import get_session_env  # health: allow PLC0415 -- the gateway package, not loaded by every tool user
+    current = next(filter(None, map(_persisted_session_id, (
+        _current_origin_session_id(), _current_session_id(), get_session_env("HERMES_SESSION_ID", "")))), "")
+    named = _persisted_session_id(args.get("session_id"))
+    return current or _current_session_id() or "", [s for s in (current, named) if s]
 
 
 def _slot_note(requested, stored) -> Optional[str]:
@@ -2475,7 +2486,7 @@ _TOOLS = (
 
 for _name, _sch, _handler, _emoji in _TOOLS:
     _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _check_kanban_mode
-    _handler = tool_door(_name, _with_linear(_handler))
+    _handler = kanban_coordinator.tool_door(_name, _with_linear(_handler))
     registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,
                       check_fn=_gate, compat_args=_UNDECLARED_ARGS.get(_name, ()),
                       # _kanban_handler rejects unknown keys before anything else and each handler

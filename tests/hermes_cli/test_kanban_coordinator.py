@@ -228,9 +228,10 @@ def test_a_worker_key_written_for_another_home_resolves_under_this_one(monkeypat
 def test_an_unreadable_pointer_is_not_read_as_here(hosts):
     a = hosts("a")
     _card_with_file()
-    kco.pointer_path(a).write_text('{"state": "elsewhere"}')
-    with pytest.raises(ValueError, match="elsewhere"):
-        kbc.connect()
+    for text in ('{"state": "elsewhere"}', "{}", "[]"):
+        kco.pointer_path(a).write_text(text)
+        with pytest.raises(ValueError, match="is not here, moving or away"):
+            kbc.connect()
 
 
 def _cli(*argv: str, stdin: str = "") -> subprocess.CompletedProcess:
@@ -448,7 +449,8 @@ def test_a_forwarded_call_keeps_the_callers_input_identity_and_limits(hosts, mon
 def test_the_receiver_drops_its_own_identity(monkeypatch):
     for name in (*kco.FORWARDED_ENV, "HERMES_KANBAN_TASK"):
         monkeypatch.setenv(name, "the receiver's")
-    kco._as_caller({"HERMES_PROFILE": "alpha", "PATH": "/not/taken"})
+    monkeypatch.setattr(kco, "vouched_sessions", frozenset())
+    kco._as_caller({"env": {"HERMES_PROFILE": "alpha", "PATH": "/not/taken"}})
     assert {n: os.environ.get(n) for n in kco.FORWARDED_ENV if os.environ.get(n)} == {"HERMES_PROFILE": "alpha"}
     assert "HERMES_KANBAN_TASK" not in os.environ and os.environ["PATH"] != "/not/taken"
 
@@ -513,3 +515,149 @@ def test_move_to_the_other_computer_work_the_card_there_and_move_back(hosts, mon
     assert row.stored_path.startswith(str(a)) and Path(row.stored_path).read_bytes() == b"the attached report"
     assert kco.read_pointer(b).state == kco.AWAY
     assert _cli("show", task, "--json").returncode == 0
+
+
+@needs_rsync
+def test_boards_as_they_are_on_a_live_home_move(hosts, tmp_path, monkeypatch):
+    """Archived boards (closed, their rows naming the old directory), rows whose file is long gone, a linked board."""
+    a = hosts("a")
+    kept, gone = _card_with_file(), _card_with_file()
+    Path(_attachment(gone)[0].stored_path).unlink()
+    for slug in ("old", "linked"):
+        kb.create_board(slug, name=slug)
+    old, linked = _card_with_file(board="old"), _card_with_file(board="linked")
+    kb.remove_board("old", archive=True)
+    shutil.move(a / "kanban" / "boards" / "linked", tmp_path / "elsewhere")
+    (a / "kanban" / "boards" / "linked").symlink_to(tmp_path / "elsewhere")
+    with kbc.connect_closing() as conn:
+        kb.create_task(conn, title="in a project", assignee="alpha", workspace_kind="dir", workspace_path=str(tmp_path / "p"))
+    there = kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD))
+    archived = next(rel for rel in there["dbs"] if "_archived" in rel)
+    assert there["dbs"][archived]["sample_opened"] == there["dbs"]["kanban.db"]["sample_opened"] == 1
+    assert len(there["dbs"]["kanban.db"]["cards_whose_directory_is_not_here"]) == 1
+    b = hosts("b")
+    with contextlib.closing(sqlite3.connect(b / archived)) as conn:
+        assert Path(conn.execute("SELECT stored_path FROM task_attachments WHERE task_id = ?", (old,)).fetchone()[0]).is_file()
+    assert Path(_attachment(linked, board="linked")[0].stored_path).read_bytes() == b"the attached report"
+    assert Path(_attachment(kept)[0].stored_path).is_file()
+
+
+@needs_rsync
+def test_a_home_without_a_board_yet_moves_and_a_pinned_board_outside_it_does_not(hosts, tmp_path, monkeypatch):
+    a = hosts("a")
+    with monkeypatch.context() as pinned:
+        pinned.setattr(kb, "raw_db_pin", lambda: str(tmp_path / "custom.db"))
+        with pytest.raises(kco.MoveRefused, match="HERMES_KANBAN_DB"):
+            kco.pack(a, final=False)
+    assert kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD))["dbs"] == {}
+    assert kco.read_pointer(a).state == kco.AWAY
+
+
+def test_a_new_home_is_closed_to_writes_before_its_own_board_is_looked_for(hosts, monkeypatch):
+    a = hosts("a")
+    _card_with_file()
+    kco.pack(a, final=True, token="one")
+    b = hosts("b")
+    shutil.copytree(a / "kanban" / kco.STAGING / "out", b / "kanban" / kco.STAGING / "in-one" / "db")
+
+    def checks(*_args):
+        with pytest.raises(kco.KanbanBoardAway):
+            kbc.connect()
+        raise kco.MoveRefused("a check failed")
+    with monkeypatch.context() as patched:
+        patched.setattr(kco, "_check_copies", checks)
+        with pytest.raises(kco.MoveRefused, match="a check failed"):
+            kco.unpack(b, "one")
+    kbc.connect().close()                       # refused: open again, as it was
+    (b / "kanban-archive.db").write_bytes(b"history of cards deleted here")
+    with pytest.raises(kco.MoveRefused, match="board of its own"):
+        kco.unpack(b, "one")
+
+
+def test_the_answer_to_settle_outlives_the_next_move(hosts):
+    a = hosts("a")
+    _card_with_file()
+    kco.pack(a, final=True, token="one")
+    b = hosts("b")
+    shutil.copytree(a / "kanban" / "attachments", b / "kanban" / "attachments")
+    shutil.copytree(a / "kanban" / kco.STAGING / "out", b / "kanban" / kco.STAGING / "in-one" / "db")
+    kco.unpack(b, "one")
+    kco.pack(b, final=True, token="two")
+    kco.point(b, state=kco.AWAY, home="c-host", epoch=2, token="two")
+    assert kco.settle(b, "one") == {"taken": True, "epoch": 1, "dbs": {}}
+    assert kco.settle(b, "three") == {"taken": False}
+
+
+@needs_rsync
+def test_a_board_with_a_linear_checkpoint_is_writable_on_the_new_home(hosts, tmp_path, monkeypatch):
+    from tests.hermes_cli.test_kanban_linear_checkpoint import setup
+    from hermes_cli import kanban_linear_checkpoint as cp
+    _fake, card, *_rest = setup(tmp_path, monkeypatch)
+    home = kb.kanban_home()
+    Path(os.environ["FAKE_SSH_HOSTS"], "enrolled").write_text(str(home))
+    (tmp_path / "b" / "config.yaml").write_bytes((home / "config.yaml").read_bytes())
+    kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD))
+    b = hosts("b")
+    with kbc.connect_closing() as conn:
+        conn.execute("UPDATE tasks SET title = 'edited on b' WHERE id = ?", (card,))
+        conn.commit()
+    # a copy that no move made is still refused
+    shutil.copy2(b / "kanban.db", b / "copy.db")
+    os.replace(b / "copy.db", b / "kanban.db")
+    kb._INITIALIZED_PATHS.clear()
+    witness = cp.read(cp._path((b / "kanban.db").resolve()))
+    cp.rebind_moved(b / "kanban.db", inode=1)
+    assert cp.read(cp._path((b / "kanban.db").resolve())) == witness
+
+
+def test_only_the_argument_that_names_the_file_is_replaced():
+    swap = kco._with_file
+    assert swap(["create", "n.md", "--body-file", "n.md"], "--body-file", "n.md", "/t/n.md") == \
+        ["create", "n.md", "--body-file", "/t/n.md"]
+    assert swap(["complete", "t", "--js=@f", "--result", "@f"], "--json", "@f", "@/t/f") == \
+        ["complete", "t", "--js=@/t/f", "--result", "@f"]
+    assert swap(["attach", "t", "r.txt", "--name", "r.txt"], "", "r.txt", "/t/r.txt") == \
+        ["attach", "t", "/t/r.txt", "--name", "r.txt"]
+
+
+@needs_rsync
+def test_a_card_is_created_from_the_old_home_as_it_was_before(hosts, monkeypatch):
+    import tools.kanban_tools as kt
+    from tools.registry import registry
+    a = hosts("a")
+    task = _card_with_file()
+    kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD))
+    create = registry.get_entry("kanban_create").handler
+    for home in ("a", "b"):
+        (a.parent / home / "profiles" / "alpha").mkdir(parents=True, exist_ok=True)
+        (a.parent / home / "profiles" / "alpha" / "config.yaml").write_text("{}\n")
+    monkeypatch.setenv("HERMES_SESSION_ID", "20261226_000000_chat")
+    monkeypatch.setattr(kt, "_persisted_session_id", lambda sid: sid or None)      # a's state.db has the session
+    made = json.loads(create({"title": "from a chat", "assignee": "alpha", "board": "default"}))
+    named = json.loads(create({"title": "for another chat", "assignee": "alpha", "board": "default",
+                               "session_id": "20261225_000000_other"}))
+    monkeypatch.setattr(kt, "_persisted_session_id", lambda sid: None)
+    monkeypatch.delenv("HERMES_SESSION_ID")
+    monkeypatch.delenv(kb.ALLOW_UNHOMED_CREATE_ENV, raising=False)
+    assert "refused create" in create({"title": "from nowhere", "assignee": "alpha", "board": "default"})
+    # typed by a person: a warning there, not a refusal; and a browser chat's mark goes along
+    monkeypatch.setenv("HERMES_KANBAN_WEB_CHAT", "1")
+    monkeypatch.setattr(kb, "classify_create_origin", lambda: kb.CREATE_ORIGIN_HAND)
+    caller = kco._caller()
+    assert caller["hand"] and caller["env"]["HERMES_KANBAN_WEB_CHAT"] == "1"
+    del caller["env"]["HERMES_KANBAN_WEB_CHAT"]
+    pointer = kco.read_pointer(a)
+    typed = {"argv": ["--board", "default", "create", "typed", "--assignee", "alpha"], "stdin": "", "files": [], **caller}
+    done = kco._send(pointer, "serve", typed, capture=True)
+    assert done.returncode == 0, done.stderr
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(a / "kanban.db"))
+    assert "names a file of this computer" in _cli("comment", task, "x").stderr
+    monkeypatch.delenv("HERMES_KANBAN_DB")
+    # b has given the board on: what it still holds is not an answer
+    b = hosts("b")
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, made["task_id"]).session_id == "20261226_000000_chat", made
+        assert kb.get_task(conn, named["task_id"]).session_id == "20261225_000000_other", named
+    kco.write_pointer(b, kco.Pointer(kco.AWAY, "c-host", "c", REMOTE_CMD, 2))
+    hosts("a")
+    assert "not forwarded again" in registry.get_entry("kanban_show").handler({"task_id": task})
