@@ -5,7 +5,6 @@ Commands are only passed to the guards, never run. The errors are forced where a
 calls the guards with little stack left.
 """
 
-import _thread
 import contextvars
 import itertools
 import json
@@ -274,13 +273,16 @@ def test_a_base_interpreter_that_could_not_be_read_is_not_a_missing_one(error, m
 @pytest.mark.parametrize("start", ["dies", "refused"])
 def test_a_guard_thread_that_cannot_run_is_a_refusal_at_once(start, monkeypatch, tmp_path):
     """The thread had no memory for its first call, and Thread.start() waited for it without limit."""
-    real = _thread.start_new_thread
-    dies = {"dies": lambda function, args: real(lambda: None, ()), "refused": _raiser(RuntimeError("can't start new thread"))}
-    monkeypatch.setattr(deadline, "_thread", SimpleNamespace(start_new_thread=dies[start]), raising=False)
-    answers = []
-    caller = threading.Thread(target=lambda: answers.append(_pre_exec("ls", str(tmp_path))), daemon=True)
-    caller.start()
-    monkeypatch.setattr(threading.Thread, "_bootstrap", _raiser(MemoryError()))  # only threads started from here on
+    answers, patched = [], threading.Event()
+    caller = threading.Thread(
+        target=lambda: patched.wait(10) and answers.append(_pre_exec("ls", str(tmp_path))), daemon=True)
+    caller.start()  # before the patches: only threads started from here on fail
+    if start == "dies":
+        monkeypatch.setattr(threading.Thread, "_bootstrap", _raiser(MemoryError()))
+    else:
+        new_thread = "_start_joinable_thread" if hasattr(threading, "_start_joinable_thread") else "_start_new_thread"
+        monkeypatch.setattr(threading, new_thread, _raiser(RuntimeError("can't start new thread")))
+    patched.set()
     caller.join(10)
     assert answers == [True]
 

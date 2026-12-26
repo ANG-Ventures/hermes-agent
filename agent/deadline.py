@@ -16,7 +16,6 @@ as :class:`BoundedResult`); a timeout here is OUR deadline, not the provider's (
 
 from __future__ import annotations
 
-import _thread
 import asyncio
 import contextvars
 from contextlib import contextmanager
@@ -326,6 +325,63 @@ async def run_bounded_async(
 # --- Bounded execution — sync flavor -------------------------------------------
 
 
+class _StartSignal(threading.Event):
+    """``Thread.start()`` waits on this, with no limit, until the new thread says it runs. A thread that has no
+    memory for its first call ends without a word, so this wait also ends with the thread, or at the deadline."""
+
+    def __init__(self, deadline: float):
+        super().__init__()
+        self.deadline = deadline
+        self.boot: Optional[weakref.ref] = None  # the new thread's first call; only that thread keeps it alive
+
+    def thread_ended(self) -> bool:
+        return self.boot is None or self.boot() is None
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        while not self.is_set() and not self.thread_ended():
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            super().wait(min(_BOUNDED_SYNC_WAIT_SLICE_S, remaining))
+        return self.is_set()
+
+
+class _BoundedWorker(threading.Thread):
+    """A daemon thread whose ``start()`` cannot hang, and that never stays listed as alive after it failed."""
+
+    def __init__(self, target: Callable[[], None], name: str, deadline: float):
+        super().__init__(target=target, name=name, daemon=True)
+        self._started = _StartSignal(deadline)
+        self._starter = threading.get_ident()
+
+    @property
+    def _bootstrap(self) -> Callable[[], None]:
+        boot = super()._bootstrap  # ty: ignore[missing-attribute]
+        self._started.boot = weakref.ref(boot, self._on_thread_end)
+        return boot
+
+    def start(self) -> None:
+        try:
+            super().start()
+        finally:
+            if self.ended():
+                self.unlist()
+
+    def ended(self) -> bool:
+        return self._started.thread_ended()
+
+    def _on_thread_end(self, _boot: object) -> None:
+        if threading.get_ident() != self._starter:  # else never launched, and Thread.start() is still at work
+            self.unlist()
+
+    def unlist(self) -> None:
+        """Drop what a thread that died in its start leaves in ``threading``; a normal end leaves nothing."""
+        with threading._active_limbo_lock:  # ty: ignore[missing-attribute]
+            threading._limbo.pop(self, None)  # ty: ignore[missing-attribute]
+            if threading._active.get(self.ident) is self:  # ty: ignore[missing-attribute]
+                del threading._active[self.ident]  # ty: ignore[missing-attribute]
+
+
 def run_bounded_sync(
     fn: Callable[[], Any],
     timeout: Optional[float],
@@ -353,27 +409,24 @@ def run_bounded_sync(
 
     def _worker() -> None:
         try:
-            threading.current_thread().name = f"deadline-{label}"
             box["value"] = ctx.run(fn)
         except BaseException as exc:  # re-raised in caller; must not vanish
             box["exc"] = exc
         finally:
             done.set()
 
-    # Not a ``threading.Thread``: its start() waits, with no limit, until the new thread says it runs, and a
-    # thread that has no memory for its first call ends without a word. Only the thread keeps ``_worker``.
-    worker = weakref.ref(_worker)
+    deadline = start + timeout_s
+    worker = _BoundedWorker(_worker, f"deadline-{label}", deadline)
     try:
-        _thread.start_new_thread(_worker, ())
+        worker.start()
     except RuntimeError as exc:  # the OS has no room for one more thread
         raise MemoryError(f"{label}: {exc}") from None
-    del _worker
-    deadline = start + timeout_s
     while not done.is_set():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        if worker() is None and not done.is_set():
+        if worker.ended() and not done.is_set():
+            worker.unlist()
             raise MemoryError(f"{label}: the worker thread ended without a result")
         done.wait(min(_BOUNDED_SYNC_WAIT_SLICE_S, remaining))
 

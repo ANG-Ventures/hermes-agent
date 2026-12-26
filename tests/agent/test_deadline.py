@@ -14,6 +14,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import os
 import signal
 import subprocess
@@ -23,6 +24,7 @@ import time
 
 import pytest
 
+from agent import deadline
 from agent.deadline import (
     MAX_SAFE_TIMEOUT_S,
     clamp_timeout,
@@ -313,6 +315,116 @@ class TestRunBoundedSync:
 # ---------------------------------------------------------------------------
 # run_bounded_async
 # ---------------------------------------------------------------------------
+
+
+def _listed() -> set:
+    """Every thread ``threading`` calls alive: running (``_active``) or starting (``_limbo``)."""
+    return set(threading.enumerate())
+
+
+class TestBoundedWorkerThread:
+    """The worker is a real ``Thread`` that leaves no record behind, whatever ends it (t_8750f504)."""
+
+    def test_worker_is_a_named_joinable_thread(self):
+        worker = run_bounded_sync(threading.current_thread, 5.0, label="t").value
+        assert worker.name == "deadline-t" and worker.daemon
+        worker.join(5)
+        assert not worker.is_alive()
+        assert worker not in _listed()
+
+    @pytest.mark.parametrize("callers", [1, 16])
+    def test_finished_workers_are_not_listed(self, callers):
+        """On 3.11 a thread not started by ``Thread`` stays listed as alive after its end."""
+        before = _listed()
+        stop = threading.Event()
+
+        def others():  # their idents are reused, as in a busy gateway
+            while not stop.wait(0.001):
+                threading.Thread(target=threading.current_thread).start()
+
+        def calls():
+            for n in range(1600 // callers):
+                assert run_bounded_sync(lambda: n, 30.0, label="t").value == n
+
+        noise = threading.Thread(target=others)
+        noise.start()
+        try:
+            with concurrent.futures.ThreadPoolExecutor(callers) as pool:
+                for call in [pool.submit(calls) for _ in range(callers)]:
+                    call.result()
+        finally:
+            stop.set()
+            noise.join()
+        assert poll_until(lambda: _listed() <= before, 5, 0.01), _listed() - before
+
+    @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+    @pytest.mark.parametrize("dies", ["before it says it runs", "after it says it runs"])
+    def test_a_worker_that_dies_in_its_start_is_a_memory_error_and_not_listed(self, dies, monkeypatch):
+        def bootstrap(self):
+            if dies == "after it says it runs":
+                getattr(self, "_set_tstate_lock", lambda: None)()  # 3.11 and 3.12 do this first
+                self._started._flag = True  # the caller is never notified
+                started.wait(10)
+            raise MemoryError
+
+        def only_the_caller_has_room(self):
+            if threading.get_ident() != caller:
+                raise MemoryError
+            unlist(self)
+
+        def start(self):
+            whole(self)
+            started.set()
+
+        started, whole = threading.Event(), deadline._BoundedWorker.start
+        before, caller, unlist = _listed(), threading.get_ident(), deadline._BoundedWorker.unlist
+        monkeypatch.setattr(deadline._BoundedWorker, "start", start)
+        monkeypatch.setattr(deadline._BoundedWorker, "unlist", only_the_caller_has_room)
+        monkeypatch.setattr(threading.Thread, "_bootstrap", bootstrap)
+        with pytest.raises(MemoryError, match="ended without a result"):
+            run_bounded_sync(lambda: 7, 30.0, label="t")
+        assert _listed() == before
+
+    @pytest.mark.parametrize(("stop", "seen"), [
+        (RuntimeError("can't start new thread"), MemoryError), (KeyboardInterrupt(), KeyboardInterrupt)])
+    def test_a_worker_that_was_never_launched_is_not_listed(self, stop, seen, monkeypatch):
+        """``Thread.start()`` takes the thread off the list itself only for an ``Exception`` from the launch."""
+        def refuse(*args, **kwargs):
+            del args, kwargs  # as in C: the traceback does not keep the new thread's first call
+            raise stop
+
+        before = _listed()
+        new_thread = "_start_joinable_thread" if hasattr(threading, "_start_joinable_thread") else "_start_new_thread"
+        monkeypatch.setattr(threading, new_thread, refuse)
+        with pytest.raises(seen, match=str(stop) or None):
+            run_bounded_sync(lambda: 7, 30.0, label="t")
+        assert _listed() == before
+
+    @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+    def test_a_worker_that_cannot_take_itself_off_the_list_is_taken_off(self, monkeypatch):
+        def no_room(self):
+            raise MemoryError
+
+        before = _listed()
+        monkeypatch.setattr(threading.Thread, "_delete", no_room)
+        assert run_bounded_sync(lambda: 7, 30.0, label="t").value == 7
+        assert poll_until(lambda: _listed() == before, 5, 0.01), _listed() - before
+
+    def test_a_start_slower_than_the_deadline_times_out(self, monkeypatch):
+        """The late worker is abandoned like any other, and still cleans up after itself."""
+        release, whole = threading.Event(), threading.Thread._bootstrap
+
+        def slow(self):
+            release.wait(30)
+            whole(self)
+
+        before = _listed()
+        monkeypatch.setattr(threading.Thread, "_bootstrap", slow)
+        try:
+            assert run_bounded_sync(lambda: 7, 0.2, label="t").timed_out
+        finally:
+            release.set()
+        assert poll_until(lambda: _listed() == before, 5, 0.01), _listed() - before
 
 
 class TestRunBoundedAsync:
