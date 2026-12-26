@@ -1345,7 +1345,7 @@ def _site_triggers():
         "continue: _kb._workspace_admission_refused(conn, row['id'], result, board=board, dry_run=dry_run)":
             workspace_admission,
         "continue: _forced is not None": forced_host,
-        "continue: _start_held is not None and (not studio_loop)": start_line,
+        "continue: _start_held is not None": start_line,
         "continue: _floor is not None": floor,
         "fail: except Exception (try: admit_floor)": floor_error,
         "continue: _only is not None and force_host.lower() not in {h.lower() for h in _only}": reach,

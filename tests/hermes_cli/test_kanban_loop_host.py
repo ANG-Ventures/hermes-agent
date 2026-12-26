@@ -26,9 +26,12 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_graph
+from hermes_cli import kanban_headroom
 from hermes_cli import kanban_loop_host as loop_host
 from hermes_cli import kanban_loop_stub as stub_mod
+from hermes_cli import kanban_pause_hold
 from hermes_cli import studio_agent_pause
+from hermes_cli.fleet_placement.placement import PlacementError
 from hermes_cli.kanban_worker_pool import PoolHost
 
 from tests.hermes_cli.test_agent_start_line import _starts, load  # noqa: F401  (fixture)
@@ -1362,13 +1365,65 @@ def test_admit_in_a_hold_refuses_a_loop_on_the_studio_and_says_where_it_could_ru
         assert _held_admit(conn, tid, host, studio_loop=True) == (None, [(tid, False)])
 
 
-def test_a_refusal_during_a_recording_does_not_offer_the_load_override(root, load1, monkeypatch):
+def _pause_agents(root, monkeypatch, mode):
+    (root / "state" / studio_agent_pause.MARKER_NAME).write_text(json.dumps(
+        {"reason": "filming", "by": "ace", "at": time.time(), "until": None, "mode": mode}), encoding="utf-8")
+
+
+def _hold_studio(root, monkeypatch):
+    now = int(time.time())
+    monkeypatch.setattr(kanban_pause_hold, "local_names", lambda: ["studio-x"])
+    holds = root / "state" / "fwa" / "holds" / "studio-x"
+    holds.mkdir(parents=True)
+    (holds / "h1.json").write_text(json.dumps({
+        "schema": 1, "id": "h1", "host": "studio-x", "kind": "pause", "lanes": ["kanban"], "owner": "card:t_x",
+        "drive": True, "by": "apollo", "card": "t_x", "reason": "bios", "since": now - 60, "until": now + 3600,
+        "end": {"kind": "time", "until": now + 3600}}), encoding="utf-8")
+
+
+def _pause_kind(root, monkeypatch, exc=None):
+    def paused():
+        if exc is not None:
+            raise exc
+        return "kind_paused:kanban@all p1"
+    monkeypatch.setattr(kanban_headroom, "local_kind_pause", paused)
+
+
+_OTHER_HOLDS = [
+    pytest.param(lambda r, m: _pause_agents(r, m, "recording"), "studio_agent_pause (by ace: filming)", id="recording"),
+    pytest.param(lambda r, m: _pause_agents(r, m, "manual"), "studio_agent_pause (by ace: filming)", id="agent-pause"),
+    pytest.param(_hold_studio, "pause_hold (studio-x:fwa:pause:h1 ", id="fwa-hold"),
+    pytest.param(_pause_kind, "kind_paused:kanban@all p1", id="kind-pause"),
+    pytest.param(lambda r, m: _pause_kind(r, m, PlacementError("bad json")), "kind pause unreadable: bad json",
+                 id="kind-pause-unreadable"),
+]
+
+
+@pytest.mark.parametrize("load_now", [10.0, 90.0])
+@pytest.mark.parametrize("hold, named", _OTHER_HOLDS)
+def test_the_studio_loop_override_is_for_the_load_hold_only(root, load1, monkeypatch, hold, named, load_now):
+    """Prism 2ddd717c38f6: the flag also started a full Studio loop on a pool host while the owner was filming."""
     _switch(root, monkeypatch, "ace-ai")
-    monkeypatch.setattr(studio_agent_pause, "load_hold", lambda **kw: f"{studio_agent_pause.CODE} (by ace: filming)")
+    load1[0] = load_now
+    hold(root, monkeypatch)
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        wait, spawned = _held_admit(conn, tid, "ci-box", studio_loop=True)
+        assert spawned == [] and kb.get_task(conn, tid).status == "ready" and _starts(root) == 0
+        assert wait.startswith(loop_host.ADMIT_FULL_LOOP) and named in wait and "--studio-loop" not in wait, wait
+        assert _held_admit(conn, tid, "ace-ai", studio_loop=True) == (None, [(tid, True)])  # its loop runs over there
+
+
+@pytest.mark.parametrize("hold, named", _OTHER_HOLDS)
+def test_a_load_refusal_offers_the_override_only_when_nothing_else_holds(root, load1, monkeypatch, hold, named):
+    _switch(root, monkeypatch, "ace-ai")
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        assert "--studio-loop" in _held_admit(conn, tid, "ci-box")[0]
+        hold(root, monkeypatch)
         wait, spawned = _held_admit(conn, tid, "ci-box")
-    assert spawned == [] and "filming" in wait and "--host any" in wait and "--studio-loop" not in wait
+    assert spawned == [] and "--host any" in wait and "--studio-loop" not in wait
 
 
 @pytest.mark.parametrize("default, green", [("studio", ["ci-box", "ace-ai"]), ("host", [])])

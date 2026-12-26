@@ -6796,7 +6796,7 @@ def admit_once(
     take/claim, so the measurement it judges is the one the launch uses.
 
     While the agent start line holds, a card whose loop would run on this host is
-    refused (t_80e24f69); ``studio_loop`` is the operator's named override of that."""
+    refused (t_80e24f69); ``studio_loop`` is the operator's named override of that load hold only."""
     db_path = _kb.kanban_db_path(board=board)
     deadline = time.monotonic() + lock_wait_s
     while True:
@@ -8505,7 +8505,7 @@ def _dispatch_once_locked(
                 _only, _prefer = _only.fallback, tuple(_only)
             _pref_kw = {"prefer": _prefer} if _prefer and not _any_host else {}
             _only = _klh.admit_hosts(_only, spillover, _host_loop, row, row_assignee, fallback_selection,
-                                     route=route, force_host=force_host, studio_loop=studio_loop)
+                                     route=route, force_host=force_host, studio_loop=studio_loop, cache=_pause_cache)
             # FWA destination fence (Prism 71b4b90b5c73): a live fwa hold on lane kanban closes a host to NEW work
             # whatever the card's origin. A pin to it waits; a portable pick skips it.
             _held_dest = _kph.held_destinations(list(spillover.hosts), _pause_cache)
@@ -8635,13 +8635,13 @@ def _dispatch_once_locked(
                     _per_profile_running.get(row_assignee, 0) + 1
                 )
             continue
-        # Booking counts this start: a burst stops inside one tick. A host loop is not a start here.
-        _start_held = None if _host_loop(row, placed_host, row_assignee, fallback_selection) else _sap.load_hold(book=True)
-        if _start_held is not None and not studio_loop:
+        _start_held = (None if _host_loop(row, placed_host, row_assignee, fallback_selection)  # no start here
+                       else _klh.start_hold(studio_loop, _pause_cache, book=True))
+        if _start_held is not None:
             if placed_host is not None:
                 spillover.release(placed_host, _rid)
             result.placement_waits[row["id"]] = _klh.held_reason(
-                _start_held, _host_loop, spillover, row, row_assignee, fallback_selection, force_host=force_host)
+                _start_held, _host_loop, spillover, row, row_assignee, fallback_selection, force_host=force_host, cache=_pause_cache)
             continue
         try:
             # reassigned since the gates: the claim's CAS loses (#147534)

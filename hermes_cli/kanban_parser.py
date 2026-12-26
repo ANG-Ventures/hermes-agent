@@ -1153,7 +1153,8 @@ _SPECS = [
              help="Why (required; quote the ruling). Recorded on the admission_override event"),
         _arg("--studio-loop", dest="studio_loop", action="store_true",
              help="Only for a card that needs the Studio: start it although its agent loop runs there and the "
-                  "agent start line (studio_load) holds. Recorded on the event"),
+                  "agent start line (studio_load) holds. No other hold is overridden (a recording, a pause). "
+                  "Recorded on the event"),
     ], help="Operator-only: spawn ONE ready card on ONE host now, skipping the load gate "
             "and the host admission band (never the measured-danger floor or eligibility). While the agent start "
             "line holds, only a card whose agent loop runs on a pool host starts. "

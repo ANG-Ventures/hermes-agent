@@ -131,6 +131,19 @@ def test_any_in_a_hold_asks_only_for_hosts_that_can_run_the_loop(pool, monkeypat
     assert _asks(pool) == [["box-c"], list(HOSTS), list(HOSTS)] and stubs == [True, False, False]
 
 
+def test_any_with_the_override_during_a_recording_still_starts_only_a_stub(pool, monkeypatch):
+    """Prism 2ddd717c38f6: --studio-loop overrides the load hold, so a recording still narrows the ask to box-c."""
+    monkeypatch.setattr(studio_agent_pause, "wait_reason", lambda: "studio_agent_pause (by ace: filming)")
+    monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: host.name == "box-c")
+    _allocd_sees({"box-a": 120.0, "box-b": 1.0, "box-c": 60.0})
+    assert ka.admit(_card(), "any", "ruling", spawn_fn=_spawn, studio_loop=True)["host"] == "box-c"
+    monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: False)
+    tid = _card()
+    with pytest.raises(ka.AdmitRefused, match="filming.*no pool host eligible for this card can run its loop"):
+        ka.admit(tid, "any", "ruling", spawn_fn=_spawn, studio_loop=True)
+    assert _status(tid) == "ready"
+
+
 def test_any_in_a_hold_keeps_to_the_cards_eligible_hosts(pool, monkeypatch):
     """box-a can run the loop but is excluded for this card: the hold must not bring it back."""
     monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: host.name == "box-a")

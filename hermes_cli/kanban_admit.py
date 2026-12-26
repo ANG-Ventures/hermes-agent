@@ -15,7 +15,8 @@ While the agent start line (``studio_load``) holds, admit starts a card only whe
 its agent loop will run on a pool host (a stub here); a full loop on the Studio is
 refused, because it makes the load that caused the hold worse (t_80e24f69: 154 such
 admits in one night took the load from 160 to 380). ``--studio-loop`` is the named
-override for a card that needs the Studio; the event records it.
+override for a card that needs the Studio; the event records it. It overrides that
+load hold only: a recording, an agent pause or any other hold on the Studio refuses.
 
 The pool plan is the dispatcher's own (``GateTickBuilder.build_pool_plan``:
 pool files, signal, the real probe with ``kanban.workspaces_root``); None when
