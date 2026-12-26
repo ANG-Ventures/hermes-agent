@@ -36,11 +36,6 @@
    "source_sha": "7dc8ecffa3a7309480b1db8109ff28b28acf6afc",
    "source_path": "scripts/lib/lint_scope.py",
    "sha256": "a19498c13dfc3532f217d8ccecf89aa3a22c6240f357d3f9ca87044f7551e7df"
-  },
-  "../../plugins/memory/mem0/ruling_citation_lint.py": {
-   "source_sha": "f3849e9d5c806a22a1b72d6d2fa7aba2c6f23dcc",
-   "source_path": "scripts/lints/ruling-citation-lint.py",
-   "sha256": "2127ba70accfa6d669fcf11f17ef7815b9629ddbad56c086bc554c65f0cc484b"
   }
  }
 }

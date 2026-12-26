@@ -131,8 +131,6 @@ EXCLUDED_FILES = {
     "hermes_cli/fleet_placement/alloc_client.py",
     "hermes_cli/fleet_placement/placement.py",
     "hermes_cli/fleet_placement/work_estimate.py",
-    # The same, pinned by .github/router-core/PIN.json (t_7fde7d9b); the plugin calls only its text matcher.
-    "plugins/memory/mem0/ruling_citation_lint.py",
 }
 
 

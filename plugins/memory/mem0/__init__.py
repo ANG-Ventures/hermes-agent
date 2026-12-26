@@ -1899,6 +1899,7 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def remember(self, fact: str, *, supersedes: str = "") -> Dict[str, Any]:
         """Write one reviewer fact through the ladder; returns ``{"result", "verdict", ...}``."""
+        supersedes = owner_rule.unlabelled(supersedes or "")
         if self._read_only:
             return {"error": "Memory is read-only for this profile. Nothing was stored.", "verdict": "refused"}
         if not str((self._config or {}).get("user_id") or "").strip():
