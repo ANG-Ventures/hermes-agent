@@ -216,6 +216,26 @@ def test_a_board_with_more_ids_than_places_is_enrolled_again(tmp_path, monkeypat
     assert fake.refused_comments == {"cap": 0, "rate": 0}
 
 
+def test_ids_past_the_cap_go_to_a_part_in_the_sync_that_gives_them_back(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    """The same with no comment that has no id yet: only giving the ids back shows that the card needs a part."""
+    fake = _board(tmp_path, monkeypatch, [9], extra=ATTR + CHECKPOINT)
+    with monkeypatch.context() as m:
+        m.setattr(lo, "SPLIT_MAX_COMMENTS", 7)
+        assert cli("linear-sync")["exit"] == 0
+        with contextlib.closing(kb.connect()) as conn:
+            enrollment = lo.cap.enrollment(conn).enrollment_id
+            for key in sorted(lo.comments_past_cap(conn)[HOT], key=int):
+                lo._remote_id(conn, enrollment, "comment", key, HOT)
+        assert cli("linear-unenrol", "--name", HOT)["exit"] == 0
+    first = set(fake.comments)
+    assert len(first) == 7 and _sql("SELECT COUNT(*) FROM kanban_linear_out_sent WHERE kind = 'comment'") == [(9,)]
+    _switch(True)
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"] and "past the cap" not in step["stdout"], step
+    _complete(fake, {1: 7, 2: 2})
+    assert {c["id"] for c in _ours(fake, _parts(fake)[1])} == first
+
+
 # --- a process killed after any step ------------------------------------------------------------------------------
 def _kill_after(monkeypatch, fake, n):
     """The process dies once the ``n``-th thing of the run is done: a reservation, a write that Linear applied, or an
@@ -432,6 +452,18 @@ def test_a_removed_part_is_never_made_again_empty(tmp_path, monkeypatch, all_ass
     assert step["exit"] == 3 and f"comment_part_missing:{HOT}/part-2" in step["stdout"] and len(fake.issues) == 1, step
 
 
+def test_a_removed_record_of_a_part_is_never_made_again_empty(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    """The issue is there, its index is not: a new one would name the next comments only and hide the loss."""
+    fake = _board(tmp_path, monkeypatch, [7])
+    assert cli("linear-sync")["exit"] == 0
+    second = _parts(fake)[2]
+    second["attachments"].clear()
+    _add(1)
+    step = cli("linear-sync")
+    assert step["exit"] == 3 and f"comment_part_missing:{HOT}/part-2" in step["stdout"], step
+    assert not second["attachments"] and len(_ours(fake, second)) == 2
+
+
 @pytest.mark.parametrize("last_first", [True, False])
 def test_the_rebuild_joins_parts_in_any_order(tmp_path, monkeypatch, all_assignees_spawnable, small, last_first):
     fake = _board(tmp_path, monkeypatch, [12, 1])
@@ -456,6 +488,21 @@ def test_the_parts_of_an_excluded_card_are_skipped_with_it(tmp_path, monkeypatch
     rebuilt, (view,), _ = _cold(tmp_path, monkeypatch, "t_00000001")
     assert "staged=1 comments=7" in rebuilt["stdout"] and "excluded=1" in rebuilt["stdout"], rebuilt
     assert _shown(view) == _local("t_00000001")
+
+
+def test_an_excluded_card_gets_no_pointer(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    """One that was still due when the card left the board's scope: nothing is read or written on its issues."""
+    fake = _board(tmp_path, monkeypatch, [7, 1])
+    with monkeypatch.context() as m:
+        m.setattr(pt, "pointers_due", lambda conn: [])
+        assert cli("linear-sync")["exit"] == 0
+    assert cli("linear-unenrol")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", (HOT,))
+    start = len(fake.requests)
+    step = cli("linear-sync")
+    assert "excluded=1" in step["stdout"], step
+    assert not _pointers(fake) and "PartPointer" not in [op for op, _ in fake.requests[start:]]
 
 
 # --- the board's own rows -----------------------------------------------------------------------------------------

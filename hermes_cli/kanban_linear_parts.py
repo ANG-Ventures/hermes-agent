@@ -205,10 +205,12 @@ def mark_full(conn: sqlite3.Connection, transport: Any, card: str, part: int, mo
 
 
 def pointers_due(conn: sqlite3.Connection) -> list[tuple[str, int]]:
-    """``(card, part)`` of every part with a next one in Linear and no answer yet whether it gets a pointer."""
+    """``(card, part)`` of every part of an included card with a next one in Linear and no answer yet whether it gets a
+    pointer."""
     return [(str(c), int(p)) for c, p in conn.execute(
         f"SELECT a.card, a.part FROM {PARTS} a JOIN {PARTS} b ON b.card = a.card AND b.part = a.part + 1 AND b.made = 1 "
-        "WHERE a.pointer IS NULL ORDER BY a.card, a.part")] if exists(conn) else []
+        "WHERE a.pointer IS NULL ORDER BY a.card, a.part").fetchall() if cap.linear_card_included(conn, c)] \
+        if exists(conn) else []
 
 
 def pointer_fits(conn: sqlite3.Connection, card: str, part: int) -> bool:

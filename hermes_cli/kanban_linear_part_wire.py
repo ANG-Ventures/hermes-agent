@@ -149,9 +149,9 @@ class PartWire:
             return parent
         part = pt.part_of(self.conn, key)
         issue = self._read_retry(lambda: self._issue(iid))
+        if (issue is None or self._part_record(issue, home) is None) and pt.is_made(self.conn, card, part):
+            raise TransportRefused(f"{MISSING}:{home}")   # somebody removed it or its index: never an empty one instead
         if issue is None:
-            if pt.is_made(self.conn, card, part):   # somebody removed it, with its comments: never an empty one instead
-                raise TransportRefused(f"{MISSING}:{home}")
             if self.part_refusal():
                 raise TransportRefused(REFUSED)
             if parent["id"] not in self.owned or parent["id"] != self._card_iid(card):

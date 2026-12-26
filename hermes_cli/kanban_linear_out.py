@@ -1335,15 +1335,18 @@ def _give_back(conn: sqlite3.Connection, key: str) -> bool:
         return free
 
 
-def _no_place(conn: sqlite3.Connection, card: str, key: str, over: dict, mine: list) -> bool:
+def _no_place(conn: sqlite3.Connection, transport: Any, card: str, key: str, over: dict, mine: list) -> bool:
     """Comment ``key`` is not in Linear and its issue has more ids than it may take (a rolled-back enrolment, an older
     cap): its id is given back. It is decided again after this batch: it goes to the next part, or stays local.
     ``over``: ``{(card, part): how many ids too many}`` in this batch."""
     at = (card, pt.part_of(conn, key))
-    if at not in over:
+    first = at not in over
+    if first:
         over[at] = pt.excess(conn, *at, comment_cap(conn))
     if over[at] <= 0 or not _give_back(conn, key):
         return False
+    if first:   # when every comment had an id, nothing showed before this that the card needs a part
+        pt.refresh(conn, transport, comment_cap(conn))
     over[at] -= 1
     mine[7].append(("comment", key))
     return True
@@ -1412,7 +1415,7 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
                 continue
             decided = _before_send(conn, rev, remote, comments)
             if decided is None and rev.kind == "comment" and remote is None:   # it will be created
-                if _no_place(conn, card, rev.key, over, tally[card]):
+                if _no_place(conn, transport, card, rev.key, over, tally[card]):
                     continue
                 if tally[card][5] <= 0:
                     tally[card][3].add(rev.key)
