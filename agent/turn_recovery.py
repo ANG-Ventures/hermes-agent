@@ -55,11 +55,11 @@ from utils import base_url_host_matches
 
 logger = logging.getLogger("agent.conversation_loop")
 
-# A Claude bridge/relay ``safeguard_refusal`` (t_997efe88, Ace ruling 2026-10-02): another model
-# must never answer the turn, so the hint names the one recovery that is allowed.
+# A Claude bridge/relay ``safeguard_refusal`` (t_997efe88) never falls back to another model on
+# its own (Ace, Discord 1555798701384007701). The user may switch on purpose (1586282405030002771).
 _SAFEGUARD_REFUSAL_RECOVERY_HINT = (
-    "safeguard_refusal: rephrase the request and retry on the same model "
-    "(do not switch model)."
+    "safeguard_refusal: the request was flagged; nothing was sent to another model. "
+    "Rephrase it, or switch model on purpose."
 )
 
 def _runtime_uses_ascii_encoding() -> bool:
@@ -1161,8 +1161,8 @@ def nonretryable_client_error_result(
         _clean = history_before_current_turn(messages, current_turn_user_idx, conversation_history, agent=agent)
         _boundary = refused_turn_boundary_row_id(messages, current_turn_user_idx, agent=agent)
         if is_safeguard_refusal(classified):
-            # A Claude bridge/relay ``safeguard_refusal`` (t_997efe88, #1660): another model must
-            # never answer the turn, so the copy names the one allowed recovery, and kanban
+            # A Claude bridge/relay ``safeguard_refusal`` (t_997efe88, #1660) never falls back
+            # on its own, so the copy says so and names what the user can do, and kanban
             # workers park the card needs_input on it (hermes_cli/kanban_worker_exit.py).
             _policy_result = _content_policy_blocked_result(
                 _clean, api_call_count,
