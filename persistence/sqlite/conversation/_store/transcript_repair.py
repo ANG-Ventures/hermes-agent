@@ -9,7 +9,7 @@ from session_rules.turns import (
     ABSORBED_MESSAGE_UIDS, MESSAGE_UID, ORIGIN, TOOL_CALL_UIDS, TYPED_ASK, _DB_PERSISTED_MARKER, message_uid_or_none, is_content_blank,
 )
 from persistence.sqlite.conversation._store.sql_common import _id_chunks, _placeholders
-from persistence.sqlite.conversation._store.identity import _fill_missing_tool_call_uids, _restore_row_identity
+from persistence.sqlite.conversation._store.identity import _fill_missing_tool_call_uids, _restore_row_identity, _uid_list
 from persistence.sqlite.conversation._store.messages import _loaded_view_content, _reasoning_json_text
 from persistence.sqlite.conversation._store.messages_sql import _MESSAGE_WRITE_COLUMNS
 from persistence.sqlite.conversation._store.rules import (
@@ -341,7 +341,7 @@ def _rewrite_row(
     values = [serialized[column] for column in _OWNED_COLUMNS]
     if target_row["role"] == "tool" and target_row["content"] != serialized["content"]:
         assignments += ", api_content = NULL"  # replay would send the old bytes instead of the rewrite
-    if serialized["absorbed_message_uids"] and serialized["absorbed_message_uids"] != target_row["absorbed_message_uids"]:
+    if not set(_uid_list(serialized["absorbed_message_uids"])) <= set(_uid_list(target_row["absorbed_message_uids"])):
         # The rewrite folded another message in, so the live dict's origin (none, when the two differ) is the true one.
         assignments += ", origin = ?"
         values.append(serialized[ORIGIN])

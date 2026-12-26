@@ -219,6 +219,15 @@ def test_repair_keeps_the_stored_origin_unless_it_folds_another_row_in(db):
     assert is_human(get_messages_as_conversation(db, SID)[-1])
 
 
+def test_a_reordered_absorbed_list_is_not_a_new_fold(db):
+    append_messages_batch(db, SID, [_user("one", "wake", _absorbed_message_uids=["a" * 32, "b" * 32])])
+    held = get_messages_as_conversation(db, SID, repair_alternation=True)[0]
+    edited = {k: v for k, v in held.items() if k != "origin"} | {
+        "content": "one, redacted", "_absorbed_message_uids": ["b" * 32, "a" * 32]}
+    append_messages_batch(db, SID, [edited])
+    assert get_messages(db, SID)[0]["content"] == "one, redacted" and _column(db) == ["wake"]
+
+
 @pytest.mark.parametrize("own, folded, content, left", [
     ("wake", "wake", "x", "wake"), ("wake", "human", "x", None), ("human", None, "x", None), ("wake", "human", " ", "wake")])
 def test_a_fold_keeps_an_origin_only_when_it_is_true_of_the_whole_row(own, folded, content, left):

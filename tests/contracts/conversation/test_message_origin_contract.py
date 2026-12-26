@@ -66,3 +66,15 @@ def test_a_rewrite_in_place_keeps_it_until_another_message_is_folded_in(store):
     store.messages.append_batch(SID, [folded])
     # CONTRACT: the row now holds two authors' words, so it takes the caller's origin: none.
     assert _origins(store) == [None]
+
+
+def test_reordering_the_absorbed_uids_folds_nothing_in(store):
+    a, b, c = "a" * 32, "b" * 32, "c" * 32
+    row = NewMessage("user", "one", timestamp=1.0, origin="wake", absorbed_message_uids=(a, b))
+    outcome = store.messages.append_batch(SID, [row]).outcomes[0]
+    edit = NewMessage("user", "one, redacted", repair_target=outcome.id, db_row_snapshot=outcome.db_row_snapshot,
+                      message_uid=outcome.message_uid, absorbed_message_uids=(b, a))
+    outcome = store.messages.append_batch(SID, [edit]).outcomes[0]
+    assert outcome.disposition is RowDisposition.REPAIRED and _origins(store) == ["wake"]
+    store.messages.append_batch(SID, [replace(edit, db_row_snapshot=outcome.db_row_snapshot, absorbed_message_uids=(b, a, c))])
+    assert _origins(store) == [None]
