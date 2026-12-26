@@ -999,7 +999,7 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
         st = rev.payload.get("state") or {}
         texts = {"comment": st.get("body"), "author": st.get("author")}
         if wired:   # t_1e895c38: a masked body leaves in its masked form
-            sent = lambda: {**texts, "comment": leaves()["state"]["body"]}   # noqa: E731
+            sent = lambda: {**texts, "comment": leaves()["state"]["body"]}
     texts = texts or {}
     return _secret_remembered(conn, rev, texts, sent) or _secret_remember(conn, rev, texts, decide(rev) or "", sent)
 

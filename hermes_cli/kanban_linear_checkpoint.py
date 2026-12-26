@@ -181,7 +181,7 @@ def _masked_ok(masked):
             and all(isinstance(m, list) and len(m) == 4 and all(isinstance(x, str) for x in m[:3])
                     and _TASK.fullmatch(m[0]) and re.fullmatch(r"title|body|comment:[1-9][0-9]{0,18}", m[1])
                     and _HASH.fullmatch(m[2]) and type(m[3]) is int and m[3] >= 1 for m in masked)
-            and all(a[:2] < b[:2] for a, b in zip(masked, masked[1:])))
+            and all(a[:2] < b[:2] for a, b in itertools.pairwise(masked)))
 
 
 def _past_cap_ok(past):
