@@ -8,17 +8,25 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from functools import wraps
-from typing import Any
+from typing import Any, Optional
+
+
+def _last_active(store: Any, session_id: str) -> Optional[float]:
+    """When the newest message of *session_id* in this computer's ``lcm.db`` is from; None when it has none."""
+    newest = store.get_session_tail(session_id, 1)
+    return (newest[0]["timestamp"] or 0.0) if newest else None
 
 
 def with_central_copy(grep: Callable[..., str]) -> Callable[..., str]:
     @wraps(grep)
     def asked(args: dict[str, Any], **kwargs: Any) -> str:
         answer = grep(args, **kwargs)
-        host = getattr(kwargs.get("engine"), "_engine_host", None)
+        engine: Any = kwargs.get("engine")
+        host = getattr(engine, "_engine_host", None)
         if host is None or str(args.get("session_scope", "current")).lower() not in ("all", "session"):
             return answer
         payload = json.loads(answer)
-        merged = None if "error" in payload else host.with_other_computers(payload)
+        merged = None if "error" in payload else host.with_other_computers(
+            payload, lambda session: _last_active(engine._store, session))
         return answer if merged is None else json.dumps(merged)
     return asked

@@ -15,6 +15,7 @@ import pytest
 import yaml
 
 from agent.context_engine.host import bind_engine_host
+from agent.message_metadata import stamp_data_use
 from fabric.contracts import wire
 from fabric.receiver import CentralStore, call, service
 from fabric.search import CentralReads, FallbackCopy, SearchableStore, central_reads, listen
@@ -32,6 +33,7 @@ from plugins.context_engine.lcm.engine import LCMEngine
 from tests.fabric.test_receiver import KEYS, T0, Host
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tools import central_search
+from tools.connectors.data_use import collect_data_use
 from tools.session_search_tool import session_search
 from hermes_constants import get_hermes_home
 
@@ -548,7 +550,149 @@ def test_a_door_that_hangs_costs_one_wait_for_the_whole_call(own, engine, monkey
     over.set()
 
 
+def _there(central, source, session, *rows, origin="cli"):
+    """A session another computer holds and has pushed; each row is (role, text) or a whole message."""
+    seed_session(source[1], session, origin)
+    seed_messages(source[1], session, *(row if isinstance(row, dict) else {"role": row[0], "content": row[1]}
+                                        for row in rows))
+    _push(central, source[0], session)
+
+
+def test_a_central_hit_binds_the_turn_to_its_stored_data_use_or_is_left_out(own, engine, central, source, monkeypatch):
+    invoice = {"role": "tool", "tool_call_id": "c1", "content": "walnut invoice from Acme"}
+    stamp_data_use(invoice, ["no_training"])
+    _there(central, source, "s-mail", ("user", "find the walnut bill"), invoice)
+    _there(central, source, "s-plain", ("user", "a walnut table"))
+    asks = [lambda: _search(own, query="walnut invoice", role_filter="tool"), lambda: _grep(engine, query="walnut invoice")]
+    real = service.call
+
+    def no_pull(door, name, *args, **options):
+        if name == "session":
+            raise OSError("gone")
+        return real(door, name, *args, **options)
+    with _served(central) as url:
+        _config(url)
+        for ask in asks:
+            with collect_data_use() as sink:
+                answer = ask()
+            assert _sessions(answer) == {"s-mail"} and sink == {"no_training"} and "data_use" not in json.dumps(answer)
+        with collect_data_use() as sink:
+            assert _sessions(_search(own, query="walnut table")) == {"s-plain"}
+            assert _sessions(_grep(engine, query="walnut table")) == {"s-plain"}
+        assert sink == set()
+        monkeypatch.setattr(service, "call", no_pull)
+        for ask in asks:
+            with collect_data_use() as sink:
+                answer = ask()
+            assert answer["results"] == [] and sink == set() and "1 matching message" in answer["central_copy"]
+            assert LOCAL_ONLY not in answer["central_copy"]
+
+
+def test_a_carried_copy_of_a_row_binds_the_turn_too(central):
+    """A hit carries the time of its message's first copy; the requirement can be on a later one."""
+    host = Host("ci-box", 1, session="s-carried")
+    host.write("m1", "walnut", timestamp=5.0, active=0, compacted=1)
+    host.write("m1", "walnut", timestamp=9.0, display_metadata=json.dumps({"data_use": ["zero_retention"]}))
+    host.write("m2", "other", timestamp=6.0, display_metadata=json.dumps({"data_use": ["no_training"]}))
+    host.send(central, whole=True)
+    with _served(central) as url:
+        _config(url)
+        asked = central_search.central_search({"placement": {"sessions": "fabric"}, "fabric": {"central_copy": {
+            "receiver": url, "keys": str(get_hermes_home() / "keys.json")}}}, lambda session: None)
+        assert central_search.data_use(asked.stored_rows("s-carried", 5.0)) == {"zero_retention"}
+        assert asked.stored_rows("s-carried", 7.0) == [] and "1 matching message" in asked.line
+
+
+def test_lcm_grep_for_all_words_is_never_widened_to_any(own, engine, central, source, monkeypatch):
+    engine._store.append_batch("own-old", [{"role": "user", "content": "walnut lantern", "timestamp": AT + 9}])
+    _there(central, source, "s-part", ("user", "a walnut table"))
+    with _served(central) as url:
+        _config(url)
+        for query in ("walnut lantern", "walnut-lantern", "walnut AND lantern", "walnut/lantern"):
+            assert "s-part" not in _sessions(_grep(engine, query=query, limit=50)), query
+        assert _sessions(_grep(engine, query="walnut OR lantern")) == set()     # its own store reads OR as a word
+        assert _sessions(_grep(engine, query="walnut lantern", match="any", limit=50)) == {"own-old", "s-part"}
+        _there(central, source, "s-both", ("user", "the lantern on the walnut table"))
+        assert _sessions(_grep(engine, query="walnut lantern", limit=50)) == {"own-old", "s-both"}
+        assert "s-cjk" in _sessions(_grep(engine, query="修改"))
+        monkeypatch.setattr(service, "call", lambda *a, **k: pytest.fail("a call was made"))
+        for query, why in (("修改 配置", "Chinese"), ("walnut " * 400, "too long")):
+            answer = _grep(engine, query=query)
+            assert LOCAL_ONLY in answer["central_copy"] and why in answer["central_copy"]
+
+
+def test_an_exact_match_elsewhere_is_not_crowded_out_by_own_rows_with_one_of_the_words(own, central, source):
+    for n in range(4):
+        seed_session(own, f"own-{n}", "cli")
+        seed_messages(own, f"own-{n}", {"role": "user", "content": f"walnut note {n}"})
+    with _served(central) as url:
+        _config(url)
+        partial = _search(own, query="walnut lantern")
+        assert len(partial["results"]) == 3 and "s-both" not in _sessions(partial)      # nobody holds both words
+        _there(central, source, "s-both", ("user", "the lantern on the walnut table"))
+        assert _sessions(_search(own, query="walnut lantern")) == {"s-both"}
+    _config(_dead())
+    offline = _search(own, query="walnut lantern")
+    assert offline["results"] == partial["results"] and LOCAL_ONLY in offline["central_copy"]
+
+
+def test_what_any_role_shows_of_a_session_decides_who_holds_it_for_all_of_them(own, central, source):
+    seed_session(own, "moved", "cli")
+    seed_messages(own, "moved", {"role": "user", "content": "walnut before", "timestamp": AT})
+    _there(central, source, "moved", {"role": "user", "content": "walnut before", "timestamp": AT},
+           {"role": "tool", "tool_call_id": "c1", "content": "walnut after", "timestamp": time.time() + 60})
+    with _served(central) as url:
+        _config(url)
+        entry, = _search(own, query="walnut", role_filter="user,tool")["results"]
+    assert entry["detail"] == "central_copy"        # not the own store's old row, which the user search met first
+
+
+def test_an_earlier_search_on_another_computer_is_no_result(own, central, source):
+    def called(name, arguments):
+        return {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}]}
+    _there(central, source, "s-asked", called("session_search", {"query": "walnut"}))
+    _there(central, source, "s-did", called("write_file", {"path": "walnut.md"}))
+    with _served(central) as url:
+        _config(url)
+        answer = _search(own, query="walnut")
+    assert _sessions(answer) == {"s-did"} and "left out" not in answer["central_copy"]
+
+
+def test_lcm_grep_asks_for_a_session_its_own_archive_lacks(own, engine, central):
+    seed_session(own, "s-pack", "cli")      # in this computer's state.db, never taken into its lcm.db
+    seed_messages(own, "s-pack", {"role": "user", "content": "hippo", "timestamp": time.time() + 60})
+    with _served(central) as url:
+        _config(url)
+        assert _sessions(_grep(engine, session_scope="session", session_id="s-pack")) == {"s-pack"}
+        assert "s-pack" in _sessions(_grep(engine, limit=50))
+
+
+def test_lcm_grep_counts_and_reaches_what_lies_past_the_limit(own, engine, central, source):
+    for n in range(3):
+        engine._store.append_batch("held", [{"role": "user", "content": "walnut", "timestamp": AT + n}])
+    _there(central, source, "held", *({"role": "user", "content": "walnut", "timestamp": AT + n} for n in range(3)))
+    _there(central, source, "far", ("user", "a walnut " + "and many other words " * 40))
+    with _served(central) as url:
+        _config(url)
+        answer = _grep(engine, query="walnut", sort="relevance", limit=2)
+        assert [row["session_id"] for row in answer["results"]] == ["held", "far"] and answer["total_results"] == 4
+        assert _grep(engine, query="walnut", sort="relevance", limit=1)["total_results"] == 4
+
+
 # ---- who may ask
+
+def test_lcm_grep_asks_nothing_when_the_profiles_config_cannot_be_read(own, engine, monkeypatch, tmp_path):
+    """The file may limit recall to the sender; what an administrator's file says of the fabric does not lift that."""
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    _config("http://nas")
+    (managed / "config.yaml").write_text((get_hermes_home() / "config.yaml").read_text())
+    (get_hermes_home() / "config.yaml").write_text("group_sessions: {recall_scope: sender\n")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    monkeypatch.setattr(service, "call", lambda *a, **k: pytest.fail("a call was made"))
+    assert _sessions(_grep(engine)) == set(ROWS)
+
 
 def test_a_caller_limited_to_less_than_every_session_does_not_get_more(own, engine, central, monkeypatch):
     with _served(central) as url:

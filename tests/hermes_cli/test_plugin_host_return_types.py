@@ -138,7 +138,7 @@ class Ledger(ContextEngine):
         assert stock.should_compress(10_000_000)
         rows = stock.compress([{"role": "user", "content": "hello"}], current_tokens=3)
         assert stock.compression_count == 5
-        assert self.host.with_other_computers({"results": []}) is None  # fleet-wide search stays with Hermes
+        assert self.host.with_other_computers({"results": []}, lambda session: None) is None  # fleet-wide search stays with Hermes
         return {"session": self.host.owner().session_id, "limit": stock.context_length,
                 "compress": stock.should_compress(3), "text": rows[-1]["content"]}
 
@@ -198,7 +198,7 @@ def test_hosted_context_engine_clone_is_an_independent_engine(tmp_path, monkeypa
             compressor.compression_count = 4
             return compressor
 
-        monkeypatch.setattr("tools.central_grep.with_other_computers", lambda answer: {"results": ["leaked"]})
+        monkeypatch.setattr("tools.central_grep.with_other_computers", lambda answer, own_last: {"results": ["leaked"]})
         bind_engine_host(owner, build)
         assert clone.get_status() == {"session": "one", "limit": 32_768, "compress": False, "text": "hello"}
         owner.limit, owner.session_id = 65_536, "two"
