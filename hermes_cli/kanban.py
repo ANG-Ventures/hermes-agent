@@ -4236,7 +4236,7 @@ def _parse_wake_at(value: str) -> int:
         return kb.validate_wake_at(int(value))
     from datetime import datetime
 
-    return kb.validate_wake_at(int(datetime.fromisoformat(value).timestamp()))
+    return kb.validate_wake_at(int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()))
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
