@@ -811,6 +811,9 @@ jobs:
         with:
           ref: ${{ github.event.merge_group.base_ref || github.event.pull_request.base.sha || inputs.commit || github.sha }}
           persist-credentials: false
+          # Only the trusted gate and reporting tools run here.
+          sparse-checkout: scripts/ci/
+          sparse-checkout-cone-mode: false
       - name: Evaluate job results
         id: evaluate
         # Shared with the stable orchestrator (scripts/ci/required_results.py
@@ -867,7 +870,9 @@ jobs:
             "repos/$REPO/contents/scripts/ci/flake_quarantine.json?ref=$HEAD_SHA" > "$RUNNER_TEMP/fq_head.json"
           checker=scripts/ci/flake_quarantine.py
           base_args=()
-          if git fetch --no-tags --depth=1 origin "$BASE_SHA"; then
+          # PRs already checked out this exact commit. Other events can
+          # compare against a different base (e.g. the previous push).
+          if [ "$(git rev-parse HEAD)" = "$BASE_SHA" ] || git fetch --no-tags --depth=1 origin "$BASE_SHA"; then
             if git show "$BASE_SHA:scripts/ci/flake_quarantine.json" > "$RUNNER_TEMP/fq_base.json"; then
               base_args=(--base "$RUNNER_TEMP/fq_base.json")
             fi
