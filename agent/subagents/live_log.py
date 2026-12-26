@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 
 from agent.subagents import results_folder
 from agent.subagents.redaction import mask_numeric_fields, redact_summary
+from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
 
@@ -96,10 +97,6 @@ def _redact(text: str) -> str:
 
 def _joined(*parts: str) -> str:
     return " ".join(filter(None, parts))
-
-
-def _dump_json(path: Path, payload: dict[str, Any]) -> None:
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 class LiveTranscriptWriter:
@@ -297,6 +294,18 @@ def _manifest_path(delegation_id: str, home: Optional[Path] = None) -> Path:
     return live_transcript_root(home) / delegation_id / "manifest.json"
 
 
+@contextmanager
+def _locked_manifest(delegation_id: str, home: Optional[Path]):
+    """Its path, locked from the read to the write: a unit and the parent that settles it are separate processes."""
+    from tools.skill_usage import skill_file_lock  # health: allow PLC0415 -- the skills catalog, needed only at a write
+
+    mp = _manifest_path(delegation_id, home)
+    if not mp.exists():  # the lock would create its folder
+        raise FileNotFoundError(mp)
+    with skill_file_lock(mp.with_suffix(".lock")):
+        yield mp
+
+
 def _write_manifest(delegation_id: str, task_list: list[dict[str, Any]],
                     paths: list[str], model: Optional[str] = None,
                     provider: Optional[str] = None, model_requested: Optional[str] = None,
@@ -307,7 +316,7 @@ def _write_manifest(delegation_id: str, task_list: list[dict[str, Any]],
             # A detached/recovered child re-writes the manifest its dispatch made; keep the retired id it recorded.
             with _best_effort("manifest read"):
                 model_requested = json.loads(mp.read_text(encoding="utf-8-sig")).get("model_requested")
-        _dump_json(mp, {
+        atomic_json_write(mp, {
             "delegation_id": delegation_id, "started": time.strftime(_TIME_FMT),
             "task_count": len(task_list), "model": model, "provider": provider,
             **({"model_requested": model_requested} if model_requested else {}),
@@ -344,8 +353,7 @@ def update_manifest_statuses(delegation_id: Optional[str],
     summary was cut to the parent's budget."""
     if not delegation_id:
         return
-    with _best_effort("manifest update"):
-        mp = _manifest_path(delegation_id, home)
+    with _best_effort("manifest update"), _locked_manifest(delegation_id, home) as mp:
         manifest = json.loads(mp.read_text(encoding="utf-8-sig"))
         by_index = {r.get("task_index"): r for r in results if isinstance(r, dict)}
         for task in manifest.get("tasks", []):
@@ -367,7 +375,7 @@ def update_manifest_statuses(delegation_id: Optional[str],
             manifest["model"] = next((t["model"] for t in manifest.get("tasks", []) if t.get("model")), None)
         if completed:
             manifest["completed"] = time.strftime(_TIME_FMT)
-        _dump_json(mp, manifest)
+        atomic_json_write(mp, manifest)
 
 
 def settle_unfinished(delegation_id: str, status: Any, error: Any, home: Optional[Path], *,
@@ -376,10 +384,8 @@ def settle_unfinished(delegation_id: str, status: Any, error: Any, home: Optiona
 
     A unit that finishes normally wrote its own manifest, so this finds nothing to do. One that crashed, was killed
     or failed before its children ran did not. ``results``: per-task outcomes the record does have."""
-    with _best_effort("manifest settle"):
-        mp = _manifest_path(delegation_id, home)
-        if not mp.exists():
-            return
+    # Locked over the update below too: a unit that finishes meanwhile writes after it, and its own outcome stays.
+    with _best_effort("manifest settle"), _locked_manifest(delegation_id, home) as mp:
         known = {r.get("task_index"): r for r in results or [] if isinstance(r, dict) and r.get("status")}
         rest = {"status": "failed" if status == "error" else str(status), "error": error, "summary": summary}
         entries = [known.get(t["index"]) or {**rest, "task_index": t["index"]}

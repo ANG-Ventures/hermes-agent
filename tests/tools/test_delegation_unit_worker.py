@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent.subagents import background as ad
+from agent.subagents import live_log
 from agent.subagents.live_log import create_live_transcripts, live_transcript_root, update_manifest_statuses
 from tools import async_delegation_kanban as akb
 from tools import async_delegation_store as store
@@ -222,6 +223,25 @@ def test_a_unit_that_never_finished_settles_its_manifest(unit, home, ending, sta
     assert task["status"] == status and reason in task["error"] and manifest["completed"]
     assert reason in Path(task["result"]).read_text(encoding="utf-8")
     assert settled["status"] == "rejected" and "error" not in settled
+
+
+def test_a_stop_does_not_replace_the_answer_of_a_unit_that_finishes_meanwhile(unit, home, monkeypatch):
+    """The stop has read the task as ``running`` when the unit writes its answer: the answer is what stays."""
+    create_live_transcripts([{"goal": "g"}], delegation_id=unit.did, home=home)
+    done = {"task_index": 0, "status": "completed", "summary": "the full answer"}
+    finish = threading.Thread(target=update_manifest_statuses, args=(unit.did, [done]), kwargs={"home": home})
+
+    def settle_while_the_unit_finishes(*args, **kwargs):
+        finish.start()
+        finish.join(1)  # the unit's write either lands here or waits for the stop's
+        update_manifest_statuses(*args, **kwargs)
+
+    monkeypatch.setattr(live_log, "update_manifest_statuses", settle_while_the_unit_finishes)
+    assert store.cancel_matching(parent_session_id="parent-1", reason="/stop") == 1
+    finish.join(30)
+    [task] = json.loads((live_transcript_root(home) / unit.did / "manifest.json").read_text(encoding="utf-8"))["tasks"]
+    assert task["status"] == "completed" and "error" not in task
+    assert "the full answer" in Path(task["result"]).read_text(encoding="utf-8")
 
 
 def test_without_a_card_env_the_runner_refuses(monkeypatch):
