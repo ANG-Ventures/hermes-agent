@@ -19179,7 +19179,6 @@ def set_task_priority(
 SCHEDULED_UNWOKEN_THRESHOLD_SECONDS = 24 * 3600
 
 
-@_home_session_guarded("schedule")
 def schedule_wake_history(conn: sqlite3.Connection, task_id: str, event_id: int):
     """Only park and timer facts known at this wake, in append order."""
     return conn.execute(
@@ -19223,6 +19222,7 @@ def count_idle_wakes(conn: sqlite3.Connection, since: int) -> int:
     ).fetchone()[0]
 
 
+@_home_session_guarded("schedule")
 def set_schedule_wake(
     conn: sqlite3.Connection,
     task_id: str,
