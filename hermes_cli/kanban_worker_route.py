@@ -293,7 +293,7 @@ def _fallback_flagship_unauthorized(to_model) -> bool:
             from hermes_constants import get_default_hermes_root
 
             path = get_default_hermes_root() / "config.yaml"
-            if path.exists() and path.stat().st_size:
+            if path.exists() and path.stat().st_size:  # config-reader: ok — byte size only: a host policy that did not read must refuse
                 return True     # the host policy exists but did not read: fail closed
         if not any(is_firepower_model(to_model, cfg) for cfg in (load_config(), host)):
             return False

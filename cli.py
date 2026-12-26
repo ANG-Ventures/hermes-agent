@@ -1619,15 +1619,15 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
             db = getattr(self, "_session_db", None) or (
                 getattr(self.agent, "_session_db", None) if self.agent else None
             )
+            query = {"source": "cli", "within_seconds": 24 * 3600}  # a day: a long-stale interrupt must not nag forever
             if db is None:
-                from hermes_state import SessionDB
-                db = SessionDB()
-            if not hasattr(db, "most_recent_interrupt_close_session"):
+                from persistence_assembly import open_persistence, profile_scope
+                with open_persistence(profile_scope()) as store:
+                    hit = store.fork.most_recent_interrupt_close_session(**query)
+            elif not hasattr(db, "most_recent_interrupt_close_session"):
                 return
-            # Bound to a day so a long-stale interrupt doesn't nag forever.
-            hit = db.most_recent_interrupt_close_session(
-                source="cli", within_seconds=24 * 3600
-            )
+            else:
+                hit = db.most_recent_interrupt_close_session(**query)
             if not hit:
                 return
             title = (hit.get("title") or "").strip()

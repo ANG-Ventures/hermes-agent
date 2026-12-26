@@ -2,6 +2,8 @@
 
 A merge that takes upstream's step drops one of these without a conflict or a red job, so each is read here.
 """
+import re
+import runpy
 import tomllib
 from pathlib import Path
 
@@ -22,13 +24,25 @@ def _step(name: str, title: str) -> dict:
 
 
 @pytest.mark.parametrize("title", [
-    "Run static guards the fork does not enforce yet (report only)",
     "Ratchet the PR against the base branch tip",
     "Run ruff + ty diff gate",
 ])
 def test_the_new_lint_gates_report_and_do_not_block(title):
     # Ruling 2026-12-22: the code-health ratchet and the ty diff are advisory on the fork.
     assert _step("lint.yml", title)["continue-on-error"] is True
+
+
+def test_every_static_guard_blocks_in_ci():
+    # t_176d02e9: nine guards ran in a continue-on-error step, so main collected findings behind a green job.
+    guards = runpy.run_path(str(ROOT / "scripts" / "check"))["_GUARDS"]
+    lint = _step("lint.yml", "Run static guards")
+    assert "--full" in lint["run"]  # a push to main judges the whole tree, not the diff
+    blocking = [str(s.get("run", "")) for name in ("lint.yml", "repo-guards.yml") for job in _jobs(name).values()
+                for s in job.get("steps", []) if not s.get("continue-on-error")]
+    ran = {name for name, argv in guards.items()
+           if name in re.split(r"[\s,']+", lint["run"]) or any(argv[0] in run for run in blocking)}
+    assert ran == set(guards)
+    assert not lint.get("continue-on-error")
 
 
 def test_blob_size_and_prompt_surface_run_on_a_manual_run_only():

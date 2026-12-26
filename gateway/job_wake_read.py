@@ -70,7 +70,7 @@ def _job_handled(job: dict, session_id: str) -> Optional[str]:
     ``already-read``: after the job ended the session called a tool naming the job, and THAT call's result shows the
     job's last log line. ``pr-already-merged``: the job only waited for one PR's checks, and since it was queued the
     result of the session's own ``operator-approve`` call has the line ``MERGED <repo>#<n> <sha>``."""
-    from hermes_state import _default_db_path
+    from persistence_assembly import profile_scope, store_location
     from sqlite_support import read_only_db_uri
 
     last = " ".join(job["last"].split())
@@ -82,7 +82,7 @@ def _job_handled(job: dict, session_id: str) -> Optional[str]:
     named = re.compile(r"(?<![\w.-])%s(?![\w-])" % re.escape(job["name"]))
     calls: set = set()
     lands: set = set()
-    with closing(sqlite3.connect(read_only_db_uri(_default_db_path()), uri=True, timeout=5)) as conn:
+    with closing(sqlite3.connect(read_only_db_uri(store_location(profile_scope())), uri=True, timeout=5)) as conn:
         rows = conn.execute(
             "SELECT role, content, tool_calls, tool_call_id, timestamp FROM messages WHERE session_id = ? "
             "AND timestamp >= ? AND role IN ('assistant', 'tool') ORDER BY id", (session_id, since))

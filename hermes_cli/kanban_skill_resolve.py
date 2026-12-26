@@ -66,8 +66,10 @@ def _read_external_dirs(home: Path) -> list[Path]:
     ``${VAR}``, relative entries resolved against the home, missing dirs
     dropped. Returns ``[]`` when there is no readable config.
     """
+    from hermes_cli.config_backend import config_exists
+
     cfg_path = home / "config.yaml"
-    if not cfg_path.is_file():
+    if not config_exists(cfg_path):
         return []
     # Raw read of ANOTHER profile's file (a raw-file diagnostic): no defaults
     # merge, matching what the worker's own skill_utils reads for external_dirs.

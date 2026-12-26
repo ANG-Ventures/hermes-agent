@@ -24,6 +24,7 @@ import shlex
 import subprocess
 from typing import Callable, Dict, List, Mapping, MutableMapping, Optional, Tuple
 
+from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_worker_pool import PLACED_EVENT, PoolHost, _ssh_argv, identity_args, worker_guarded  # noqa: F401
 from hermes_cli.kanban_workspace_policy import WorkspaceUnavailable
 
@@ -312,8 +313,7 @@ def _run_ident_probe(profile: str, workspace: str, env: Mapping[str, str], *, wi
     if without_profile_git:
         argv.append("--without-profile-git")
     child_env = dict(env)
-    # The code that decides is the code that probes: pin the child to this dispatcher's tree.
-    child_env["PYTHONPATH"] = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    child_env["PYTHONPATH"] = project_root_str()  # the code that decides is the code that probes
     try:
         proc = runner(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
                       timeout=_IDENT_PROBE_TIMEOUT_SECONDS, stdin=subprocess.DEVNULL, env=child_env,

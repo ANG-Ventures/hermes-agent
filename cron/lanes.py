@@ -98,16 +98,16 @@ _knob_lock = threading.Lock()
 def knob_enabled(home=None) -> bool:
     """``cron.script_runner.enabled`` from the PROCESS home's ``config.yaml`` (never the per-tick
     profile scope), or from *home*'s when given, True only for a YAML boolean ``true``. Missing
-    file, missing key, a string, a number or a parse failure all read False. Cached on the file's
-    (mtime, size)."""
+    file, missing key, a string, a number or a parse failure all read False. Cached on the config's
+    version."""
     try:
+        from hermes_cli.config_backend import config_version
         from hermes_constants import get_process_hermes_home
 
         path = (Path(home) if home is not None else get_process_hermes_home()) / "config.yaml"
-        st = path.stat()
+        sig = config_version(path)
     except (OSError, ValueError):
         return False
-    sig = (st.st_mtime_ns, st.st_size)
     key = str(path)
     with _knob_lock:
         hit = _knob_cache.get(key)
@@ -436,7 +436,9 @@ _UNSET = object()
 
 
 def _runtime_tree() -> Path:
-    return Path(__file__).resolve().parents[1]
+    from hermes_cli._startup_fast import project_root_str
+
+    return Path(project_root_str())
 
 
 def code_contains_s1(code_sha, *, tree=None, s1_sha: Any = _UNSET) -> bool:

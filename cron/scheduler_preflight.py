@@ -164,7 +164,7 @@ def _routes_source_signature(primary_home) -> tuple:
     sig: list = [(get_config_backend().name, config_cache_version_or_none(primary_home / "config.yaml"))]
     for path in [primary_home / ".env"] + ([managed_dir / "config.yaml"] if managed_dir is not None else []):
         try:
-            sig.append((str(path), file_signature(path.stat())))
+            sig.append((str(path), file_signature(path.stat())))  # config-reader: ok — .env and the managed overlay
         except OSError:
             sig.append((str(path), None))
     return tuple(sig)

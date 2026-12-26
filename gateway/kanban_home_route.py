@@ -119,15 +119,11 @@ def read_session_row(session_id: str) -> Optional[dict]:
     ``None`` = the read worked and no such session exists. A failed read raises
     :class:`SessionLookupError`, so a locked state.db never looks like no home."""
     try:
-        from hermes_state import SessionDB
+        from persistence_assembly import open_persistence_reader, profile_scope
 
-        db = SessionDB(read_only=True)
-        try:
-            return db.get_session(session_id)
-        finally:
-            close = getattr(db, "close", None)
-            if callable(close):
-                close()
+        with open_persistence_reader(profile_scope().profile_dir) as store:
+            record = store.sessions.get(session_id)
+            return None if record is None else record.as_session_row()
     except Exception as exc:
         raise SessionLookupError(f"state.db lookup for {session_id} failed: {exc}") from exc
 

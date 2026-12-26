@@ -1752,8 +1752,7 @@ def read_host_root_config(root: Optional[Path] = None) -> dict[str, Any]:
     from hermes_constants import get_default_hermes_root
 
     try:
-        with open((root or get_default_hermes_root()) / "config.yaml", encoding="utf-8-sig") as f:
-            data = fast_safe_load(f) or {}
+        data = read_config_doc((root or get_default_hermes_root()) / "config.yaml") or {}
     except Exception:  # noqa: BLE001 - an unreadable host config reads as empty
         return {}
     return _expand_env_vars(data) if isinstance(data, dict) else {}
@@ -3150,7 +3149,7 @@ def _render_config_set(config_path: Path, key: str, value: Any, new_config: dict
     """
     from utils.files import roundtrip_yaml_render
 
-    original = config_path.read_text(encoding="utf-8-sig") if config_path.exists() else ""
+    original = config_path.read_text(encoding="utf-8-sig") if config_path.exists() else ""  # config-reader: ok — file tooling, the caller gates on supports_file_tooling()
     if original.strip():
         edited = _targeted_config_edit(original, key, value, new_config)
         if edited is not None:
@@ -3188,7 +3187,7 @@ def _write_config_set_text(config_path: Path, key: str, value: Any, user_config:
     from utils import atomic_write_text
     from hermes_cli.observability.shared_metrics_disabled import recording_raw_config_write
 
-    original_text = config_path.read_text(encoding="utf-8-sig") if config_path.exists() else ""
+    original_text = config_path.read_text(encoding="utf-8-sig") if config_path.exists() else ""  # config-reader: ok — file tooling, the caller gates on supports_file_tooling()
     new_text = _render_config_set(config_path, key, value, user_config)
     dropped = _yaml_comment_lines(original_text) - _yaml_comment_lines(new_text)
     if dropped and not force:
@@ -3219,7 +3218,7 @@ def _write_config_set_text(config_path: Path, key: str, value: Any, user_config:
         backup = config_path.with_name(
             f"{config_path.name}.bak-configset-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
         )
-        shutil.copy2(config_path, backup)
+        shutil.copy2(config_path, backup)  # config-reader: ok — file tooling, the caller gates on supports_file_tooling()
     recording_raw_config_write(
         config_path, user_config,
         lambda path, _cfg: atomic_write_text(path, new_text, preserve_mode=True))

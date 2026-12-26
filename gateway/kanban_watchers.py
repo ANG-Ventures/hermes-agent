@@ -225,18 +225,14 @@ def _resolve_home_line(session_id: Optional[str]) -> str:
         return ""
     row = None
     try:
-        from hermes_state import SessionDB
+        from persistence_assembly import open_persistence_reader, profile_scope
 
-        # Read-only: a writable SessionDB runs schema init and waits up to
+        # Read-only: a writable store runs schema init and waits up to
         # _WRITE_PATIENCE_S on a locked state.db for a pure lookup, once per
         # subscription per tick, after the cursor has advanced (FleetReview #987).
-        db = SessionDB(read_only=True)
-        try:
-            row = db.get_session(sid)
-        finally:
-            close = getattr(db, "close", None)
-            if callable(close):
-                close()
+        with open_persistence_reader(profile_scope().profile_dir) as store:
+            record = store.sessions.get(sid)
+            row = None if record is None else record.as_session_row()
     except Exception:
         row = None
     return format_home_line(sid, row)
@@ -249,7 +245,7 @@ class _SessionOriginReader:
     lock); the notifier used to do that once per actor per subscription per tick. The handle comes
     from ``hermes_state_registry.acquire``, the process-wide registry the gateway's session store
     also opens through, so in a gateway it is the runner's own writer and nothing new is opened.
-    The path is resolved per call (``_default_db_path`` follows the context-local HERMES_HOME),
+    The path is resolved per call (``profile_scope`` follows the context-local HERMES_HOME),
     the handle is dropped when the file at the path was replaced or a read fails, and ``close()``
     returns every reference when the watcher stops.
     """
@@ -316,9 +312,9 @@ class _SessionOriginReader:
             logger.debug("kanban notifier: origin reader release failed", exc_info=True)
 
     def get_session(self, session_id: str):
-        from hermes_state import _default_db_path
+        from persistence_assembly import profile_scope, store_location
 
-        key = str(_default_db_path())
+        key = str(store_location(profile_scope()))
         db, owned = self._handle(key)
         try:
             return db.get_session(session_id)
@@ -348,7 +344,7 @@ def _session_origin(session_id: str) -> Optional[dict]:
     """The ``origin_json`` dict a session was opened from, or None.
 
     Blocking state.db lookup; call from a worker thread only. Inside the notifier watcher the
-    lookup reuses its ``_SessionOriginReader``; elsewhere it opens (and closes) one SessionDB.
+    lookup reuses its ``_SessionOriginReader``; elsewhere it opens (and closes) one store handle.
     """
     row = None
     try:
@@ -356,15 +352,11 @@ def _session_origin(session_id: str) -> Optional[dict]:
         if reader is not None:
             row = reader.get_session(session_id)
         else:
-            from hermes_state import SessionDB
+            from persistence_assembly import open_persistence, profile_scope
 
-            db = SessionDB()
-            try:
-                row = db.get_session(session_id)
-            finally:
-                close = getattr(db, "close", None)
-                if callable(close):
-                    close()
+            with open_persistence(profile_scope()) as store:
+                record = store.sessions.get(session_id)
+                row = None if record is None else record.as_session_row()
     except Exception:
         return None
     raw = (row or {}).get("origin_json")

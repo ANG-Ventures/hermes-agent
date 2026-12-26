@@ -1277,8 +1277,8 @@ def _live_kanban_root() -> Optional[Path]:
     global _LIVE_KANBAN_ROOT_MEMO
     if _LIVE_KANBAN_ROOT_MEMO is None:
         # The shared deny-list names the account's native root first; the storage backend is not imported here.
-        from hermes_state import _production_state_roots
-        _LIVE_KANBAN_ROOT_MEMO = (next(iter(_production_state_roots()), None),)
+        from persistence_assembly import production_state_roots
+        _LIVE_KANBAN_ROOT_MEMO = (next(iter(production_state_roots()), None),)
     return _LIVE_KANBAN_ROOT_MEMO[0]
 
 
@@ -3054,7 +3054,7 @@ class LiveBoardWriteRefused(RuntimeError):
 def _production_kanban_roots() -> list[Path]:
     """The Hermes roots whose ``kanban.db`` is the LIVE board.
 
-    Delegates to :func:`hermes_state._production_state_roots` rather than
+    Delegates to :func:`persistence_assembly.production_state_roots` rather than
     computing its own answer. That list is the fleet's single definition of
     "this is production": the platform-default root resolved WITHOUT
     ``Path.home()`` / ``hermes_constants`` (both of which tests monkeypatch),
@@ -3069,8 +3069,8 @@ def _production_kanban_roots() -> list[Path]:
     guard class uses, which is how the first member got fixed while this one
     kept leaking.
     """
-    from hermes_state import _production_state_roots
-    roots = list(_production_state_roots())
+    from persistence_assembly import production_state_roots
+    roots = production_state_roots()
     # A container drill that redirected HERMES_HOME still must see /opt/data
     # as live (Prism round 2, #1873); identity comes from the board on disk.
     account_board = _account_home_board_root()
@@ -23888,10 +23888,10 @@ def _read_shim_model_cap(hermes_home: Optional[str]) -> Optional[str]:
         # Presence-sensitive read of ANOTHER profile's file (unset = no cap),
         # so the raw owner primitive + env expansion, not load_config() (which
         # reads this process's home and merges defaults).
-        from hermes_cli.config import _expand_env_vars, read_user_config_raw
+        from hermes_cli.config import _expand_env_vars, config_exists, read_user_config_raw
 
         path = Path(hermes_home) / "config.yaml"
-        if not path.is_file():
+        if not config_exists(path):
             return None
         cfg = _expand_env_vars(read_user_config_raw(path))
         # Not a kanban.* key: a profile's foreign_lane section. The local name

@@ -209,7 +209,8 @@ def _jobs(names: list[str], base: str | None, head: str | None,
             argv += ["--head", head] if head else []
             jobs[name] = _Job(argv, root, env)
         elif name == "ruff":
-            jobs[name] = _Job([*resolve_ruff(root), "check", "--config", str(root / "ruff.toml"), "."], root, env)
+            # Fork: CI blocks on pyproject's [tool.ruff]; ruff.toml (upstream's rules) is only its advisory diff.
+            jobs[name] = _Job([*resolve_ruff(root), "check", "--config", str(root / "pyproject.toml"), "."], root, env)
         else:
             # The ratchet reads both sides from git. It runs from `root` like every other job, so
             # in a snapshot its engine, rules and policy files (profile_scope_patterns.json, the
@@ -304,7 +305,7 @@ def _scoped_jobs(names: list[str], base: str | None, head: str | None, root: Pat
         elif not files:
             continue
         elif name == "ruff":
-            argv = [*resolve_ruff(root), "check", "--config", str(root / "ruff.toml"), "--force-exclude", "--", *files]
+            argv = [*resolve_ruff(root), "check", "--config", str(root / "pyproject.toml"), "--force-exclude", "--", *files]
         elif name in SCOPED_PY_GUARD_SCRIPTS:
             argv = [sys.executable, "scripts/code_health/guard_runner.py", "--root", str(root), "--only", name,
                     "--", *files]

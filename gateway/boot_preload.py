@@ -35,9 +35,11 @@ import time
 from pathlib import Path
 from typing import Iterator
 
+from hermes_cli._startup_fast import project_root_str
+
 logger = logging.getLogger(__name__)
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_PROJECT_ROOT = Path(project_root_str())
 
 PRELOAD_ENV = "HERMES_GATEWAY_BOOT_PRELOAD"  # 0/false/no/off disables; default on
 

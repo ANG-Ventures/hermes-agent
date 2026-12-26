@@ -511,7 +511,7 @@ def plan_checks(
     jobs: list[CheckJob] = []
     ruff_files = [p for p in existing_sorted if p.endswith(RUFF_SUFFIXES)]
     if ruff_needs_full(changed) or ruff_files:
-        ruff = [*(ruff_cmd if ruff_cmd is not None else resolve_ruff(repo)), "check", "--config", str(repo / "ruff.toml")]
+        ruff = [*(ruff_cmd if ruff_cmd is not None else resolve_ruff(repo)), "check", "--config", str(repo / "pyproject.toml")]
         if ruff_needs_full(changed):  # a config, pin or ignore-file edit reaches every file
             jobs.append(CheckJob("ruff (whole tree)", (*ruff, "."), repo))
         else:
