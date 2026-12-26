@@ -44,6 +44,8 @@ _SECRET_KEY = re.compile(r"(?:.* )?(?:pass(?:word|wd|phrase|code)?|pwd|secret|to
 _ABOUT_KEY = re.compile(r".* (?:type|ur[il]|endpoint|method|name|id|at|in|expiry|expires|version|status|scope)s?")
 # authorized_user, user:inference, default_claude_max_20x
 _WORDS = re.compile(r"[A-Za-z]+(?:[-_.:/][A-Za-z]+)*(?:[-_.:/]\d{1,3}[a-z]?)?")
+# 2026-12-26T12:34:56.789+00:00, and the time alone: "2026-12-26 12:34:56" is cut at its space
+_TIME = re.compile(r"(?:\d{4}-\d{2}-\d{2}T)?\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
 RECORD = re.compile(r"[0-9a-f]{64}\.json")  # op-cached-read's record name (sha256 of the ref)
 MAX_RECORD_BYTES = 1024 * 1024  # secret_served._MAX_RECORD_BYTES: a larger record is skipped and counted
 
@@ -204,7 +206,7 @@ def _word_like(tok: str) -> bool:
     t = tok.strip(_PUNCT)
     if "://" in t or all(re.search(c, t) for c in ("[a-z]", "[A-Z]", r"\d")) or len(re.findall("[a-z][A-Z]", t)) > 2:
         return False  # a URL here may hold a login; the rest looks generated
-    return bool(_WORDS.fullmatch(t)) or _noise(tok)
+    return bool(_WORDS.fullmatch(t) or _TIME.fullmatch(t)) or _noise(tok)
 
 
 def needle_tokens(value: str, cls: str, cfg: dict = NO_TABLE):

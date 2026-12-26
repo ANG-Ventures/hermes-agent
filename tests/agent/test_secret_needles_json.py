@@ -140,6 +140,14 @@ def test_a_note_inside_a_json_credential_keeps_the_notes_rules(store):
     assert known_secret_classes("TESTONLYspare0019") == known_secret_classes(ACCESS) == ("credential",)
 
 
+@pytest.mark.parametrize("when", ["2026-12-26T12:34:56+00:00", "2026-12-26T12:34:56.789012-0800", "2026-12-26T12:34:56Z",
+                                  "2026-12-26 12:34:56", "2026-12-26 12:34:56.789+00:00"])
+def test_a_timestamp_in_a_json_credential_is_no_secret(store, when):
+    store(json.dumps({"access": ACCESS, "expiry": when}))
+    assert known_secret_classes(f"it expires at {when}") == ()
+    assert known_secret_classes(ACCESS) == ("credential",)
+
+
 def test_deeply_nested_json_does_not_fail_the_load():
     deep = "[" * 3000 + '"TESTONLYdeep0018"' + "]" * 3000
     assert any("TESTONLYdeep0018" in t for t in sn.needle_tokens(deep, "credential", CFG))
