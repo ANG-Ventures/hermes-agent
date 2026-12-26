@@ -80,7 +80,7 @@ def _last(conn: sqlite3.Connection, card: str) -> tuple[int, bool, bool]:
 
 
 def is_made(conn: sqlite3.Connection, card: str, part: int) -> bool:
-    """Linear held a comment in that part once: it is never made again, whatever a read says now."""
+    """This enrolment saw a comment of ours in that part: it is not made again, whatever a read says now."""
     row = conn.execute(f"SELECT made FROM {PARTS} WHERE card = ? AND part = ?", (card, part)).fetchone()
     return bool(row and row[0])
 
@@ -202,6 +202,61 @@ def mark_full(conn: sqlite3.Connection, transport: Any, card: str, part: int, mo
                      "ON CONFLICT (card, part) DO UPDATE SET full = 1 WHERE full = 0", (card, part))
     refresh(conn, transport, most)
     return not closed(conn)
+
+
+def limited_comment(conn: sqlite3.Connection, transport: Any, card: str, key: str, limit: str, mine: list) -> None:
+    """A limit of its issue refused comment ``key``: the card (its tally ``mine``) creates no more in this run. Refused
+    for good, the id reserved for it is given back, so on a card with its full count in Linear it stays local like
+    every later one, unless there may be another part: then it goes there."""
+    from hermes_cli.kanban_linear_out import COMMENTS_FULL, comment_cap
+    if limit == COMMENTS_FULL:
+        part = part_of(conn, key)
+        if give_back(conn, key) and mark_full(conn, transport, card, part, comment_cap(conn)):
+            mine[7].append(("comment", key))
+            return
+    mine[3].add(key)
+    mine[5], mine[6] = 0, mine[6] if mine[6] == COMMENTS_FULL else limit
+
+
+def give_back(conn: sqlite3.Connection, key: str) -> bool:
+    """The id reserved for comment ``key``, which is not in Linear, is free again; False when it was confirmed once."""
+    with kb.write_txn(conn):
+        free = conn.execute("DELETE FROM kanban_linear_out_sent WHERE kind = 'comment' AND key = ? AND NOT EXISTS (SELECT 1 "
+                            "FROM kanban_linear_out_confirmed c WHERE c.kind = 'comment' AND c.key = ?)", (key, key)).rowcount > 0
+        if free:
+            released(conn, key)
+        return free
+
+
+def no_place(conn: sqlite3.Connection, transport: Any, card: str, key: str, over: dict, mine: list) -> bool:
+    """Comment ``key`` is not in Linear and its issue has more ids than it may take (a rolled-back enrolment, an older
+    cap): its id is given back. It is decided again after this batch: it goes to the next part, or stays local.
+    ``over``: ``{(card, part): how many ids too many}`` in this batch."""
+    from hermes_cli.kanban_linear_out import comment_cap
+    at = (card, part_of(conn, key))
+    first = at not in over
+    if first:
+        over[at] = excess(conn, *at, comment_cap(conn))
+    if over[at] <= 0 or not give_back(conn, key):
+        return False
+    if first:   # when every comment had an id, nothing showed before this that the card needs a part
+        refresh(conn, transport, comment_cap(conn))
+    over[at] -= 1
+    mine[7].append(("comment", key))
+    return True
+
+
+def unenrolled(conn: sqlite3.Connection) -> None:
+    """The enrolment ends (the caller's transaction): what it saw of the parts in Linear is forgotten, where each comment
+    belongs is not. The next one makes a part again that somebody deleted there, and finds one that is still there.
+    A part Linear called full gets no pointer: it may have no place for one."""
+    if exists(conn):
+        conn.execute(f"UPDATE {PARTS} SET made = (part = 1), full = 0, pointer = CASE WHEN full = 1 THEN '' END")
+
+
+def cards_with_parts(conn: sqlite3.Connection) -> int:
+    """How many cards have a second part, in Linear or about to be."""
+    return conn.execute(f"SELECT COUNT(*) FROM {PARTS} WHERE part = 2").fetchone()[0] if exists(conn) else 0
 
 
 def pointers_due(conn: sqlite3.Connection) -> list[tuple[str, int]]:

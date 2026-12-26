@@ -1402,46 +1402,6 @@ def _settled(conn: sqlite3.Connection, card: str, skipped: str, ended: bool = Fa
     return (PENDING if left else CONFIRMED), ""
 
 
-def _limited_comment(conn: sqlite3.Connection, transport: Any, card: str, key: str, limit: str, mine: list) -> None:
-    """A limit of its issue refused comment ``key``: the card (its tally ``mine``) creates no more in this run. Refused
-    for good, the id reserved for it is given back, so on a card with its full count in Linear it stays local like
-    every later one, unless there may be another part: then it goes there."""
-    if limit == COMMENTS_FULL:
-        part = pt.part_of(conn, key)
-        if _give_back(conn, key) and pt.mark_full(conn, transport, card, part, comment_cap(conn)):
-            mine[7].append(("comment", key))
-            return
-    mine[3].add(key)
-    mine[5], mine[6] = 0, mine[6] if mine[6] == COMMENTS_FULL else limit
-
-
-def _give_back(conn: sqlite3.Connection, key: str) -> bool:
-    """The id reserved for comment ``key``, which is not in Linear, is free again; False when it was confirmed once."""
-    with _txn(conn):
-        free = conn.execute("DELETE FROM kanban_linear_out_sent WHERE kind = 'comment' AND key = ? AND NOT EXISTS (SELECT 1 "
-                            "FROM kanban_linear_out_confirmed c WHERE c.kind = 'comment' AND c.key = ?)", (key, key)).rowcount > 0
-        if free:
-            pt.released(conn, key)
-        return free
-
-
-def _no_place(conn: sqlite3.Connection, transport: Any, card: str, key: str, over: dict, mine: list) -> bool:
-    """Comment ``key`` is not in Linear and its issue has more ids than it may take (a rolled-back enrolment, an older
-    cap): its id is given back. It is decided again after this batch: it goes to the next part, or stays local.
-    ``over``: ``{(card, part): how many ids too many}`` in this batch."""
-    at = (card, pt.part_of(conn, key))
-    first = at not in over
-    if first:
-        over[at] = pt.excess(conn, *at, comment_cap(conn))
-    if over[at] <= 0 or not _give_back(conn, key):
-        return False
-    if first:   # when every comment had an id, nothing showed before this that the card needs a part
-        pt.refresh(conn, transport, comment_cap(conn))
-    over[at] -= 1
-    mine[7].append(("comment", key))
-    return True
-
-
 def _read_back(conn: sqlite3.Connection, transport: Any, sent: list, unsent: set) -> dict:
     """``{index in sent: what Linear holds}`` after a batch, read again while a revision not in ``unsent`` differs. For
     one its card's refused text turned away nothing went out: its pre-read stands. One that still differed when the
@@ -1494,7 +1454,7 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
             return False
         to_send: list = []   # (card, Revision, pre-read)
         held: set = set()
-        over: dict = {}   # see _no_place
+        over: dict = {}   # see kanban_linear_parts.no_place
 
         def blocked(card: str, rev: Revision) -> bool:
             """A hold recorded by now (an earlier revision of this batch may have recorded one) stops it, and so does
@@ -1521,7 +1481,7 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
                 continue
             decided = _before_send(conn, rev, remote, comments)
             if decided is None and rev.kind == "comment" and remote is None:   # it will be created
-                if _no_place(conn, transport, card, rev.key, over, tally[card]):
+                if pt.no_place(conn, transport, card, rev.key, over, tally[card]):
                     continue
                 if tally[card][5] <= 0:
                     tally[card][3].add(rev.key)
@@ -1557,7 +1517,7 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
             if answered and i in after:
                 cp.put_back(conn, receipts, rev, after[i])
             if i in limited:
-                _limited_comment(conn, transport, card, rev.key, limited[i], tally[card])
+                pt.limited_comment(conn, transport, card, rev.key, limited[i], tally[card])
                 continue
             if i in unsent:
                 if rev.kind == "card":

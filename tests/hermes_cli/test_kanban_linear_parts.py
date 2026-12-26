@@ -115,6 +115,13 @@ def _shown(view):
     return {c["id"]: (c["body"], c["author"], c["created_at"]) for c in view["comments"]}
 
 
+def _delete(fake, *issues):
+    """Deleted for good, with the comments on it."""
+    for iid in [i["id"] for i in issues]:
+        del fake.issues[iid]
+        fake.comments = {k: c for k, c in fake.comments.items() if c["issue"] != iid}
+
+
 def _local(card=HOT):
     return {k: (body, author, at) for k, body, author, at in _sql(
         "SELECT id, body, author, created_at FROM task_comments WHERE task_id = ?", card)}
@@ -130,7 +137,7 @@ def test_comments_past_the_cap_go_to_parts_and_come_back(tmp_path, monkeypatch, 
     start = len(fake.requests)
     idle = cli("linear-sync")
     assert idle["exit"] == 0 and "checkpoint: confirmed" in idle["stdout"], idle
-    assert {op for op, _ in fake.requests[start:]} <= {"Viewer", "Issues", "Comments"}
+    assert {op for op, _ in fake.requests[start:]} <= {"Viewer", "Issues", "Comments", "TeamSettings"}
     rebuilt, (view,), (text,) = _cold(tmp_path, monkeypatch, HOT)
     assert "staged=2 comments=14" in rebuilt["stdout"] and "matched-to-checkpoint" in rebuilt["stdout"], rebuilt
     assert _shown(view) == _local() and "past the per-card cap" not in text
@@ -379,6 +386,22 @@ def test_no_part_while_the_team_closes_parents(tmp_path, monkeypatch, all_assign
     _complete(fake, {1: 5, 2: 3})
 
 
+@pytest.mark.parametrize("on", [True, False])
+def test_a_board_with_parts_is_warned_while_the_team_closes_parents(tmp_path, monkeypatch, all_assignees_spawnable, small, on):
+    """Turned on after the parts were made, with ``comment_parts`` on or off."""
+    fake = _board(tmp_path, monkeypatch, [7])
+    assert "warning" not in cli("linear-sync")["stdout"]
+    _switch(on)
+    fake.auto_close_parents = True
+    for _ in range(2):
+        step = cli("linear-sync")
+        assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
+        assert step["stdout"].count("warning: 1 card(s) have comment parts") == 1
+        assert step["stdout"].count("autoCloseParentIssues") == 1
+    fake.auto_close_parents = False
+    assert "warning" not in cli("linear-sync")["stdout"]
+
+
 def test_a_team_setting_that_cannot_be_read_makes_no_part(tmp_path, monkeypatch, all_assignees_spawnable, small):
     fake = _board(tmp_path, monkeypatch, [8])
     with monkeypatch.context() as m:
@@ -465,6 +488,42 @@ def test_a_removed_part_is_never_made_again_empty(tmp_path, monkeypatch, all_ass
     assert step["exit"] == 3 and f"comment_part_missing:{HOT}/part-2" in step["stdout"] and len(fake.issues) == 1, step
 
 
+@pytest.mark.parametrize("filled", [False, True], ids=["at our cap", "called full by Linear"])
+@pytest.mark.parametrize("count, gone, sizes", [(7, (2,), {1: 5, 2: 3}), (11, (2,), {1: 5, 2: 5, 3: 2}),
+                                                (11, (1, 2, 3), {1: 5, 2: 5, 3: 2})],
+                         ids=["the last part", "a part between two", "every issue"])
+def test_what_was_deleted_for_good_comes_back_with_a_new_enrolment(tmp_path, monkeypatch, all_assignees_spawnable, small,
+                                                                    count, gone, sizes, filled):
+    """The way out of ``comment_part_missing``: ``linear-unenrol --name <card>``, then ``linear-sync``."""
+    fake = _board(tmp_path, monkeypatch, [count])
+    assert cli("linear-sync")["exit"] == 0
+    if filled:   # people had written there too
+        with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+            conn.execute(f"UPDATE {pt.PARTS} SET full = 1 WHERE part < ?", (len(sizes),))
+            conn.execute(f"UPDATE {pt.PARTS} SET pointer = '' WHERE full = 1")
+        fake.comments = {k: c for k, c in fake.comments.items() if c not in _pointers(fake)}
+    parts = _parts(fake)
+    for iid in [parts[n]["id"] for n in gone]:
+        del fake.issues[iid]
+        fake.comments = {k: c for k, c in fake.comments.items() if c["issue"] != iid}
+    _add(1)
+    if len(sizes) in gone:   # the new comment belongs where nothing is any more
+        for _ in range(2):
+            step = cli("linear-sync")
+            assert step["exit"] == 3 and (len(gone) > 1 or f"comment_part_missing:{HOT}/part-2" in step["stdout"]), step
+        assert cli("linear-unenrol")["exit"] == 2
+    step = cli("linear-unenrol", "--name", HOT)
+    assert step["exit"] == 0, step
+    kept = set(fake.comments)
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"] and "past the cap" not in step["stdout"], step
+    _complete(fake, sizes)
+    links = [] if filled else [_parts(fake)[n]["id"] for n in sizes if n + 1 in sizes]
+    assert kept <= set(fake.comments) and sorted(c["issue"] for c in _pointers(fake)) == sorted(links)
+    rebuilt, (view,), _ = _cold(tmp_path, monkeypatch, HOT)
+    assert "matched-to-checkpoint" in rebuilt["stdout"] and _shown(view) == _local(), rebuilt
+
+
 def test_a_removed_record_of_a_part_is_never_made_again_empty(tmp_path, monkeypatch, all_assignees_spawnable, small):
     """The issue is there, its index is not: a new one would name the next comments only and hide the loss."""
     fake = _board(tmp_path, monkeypatch, [7])
@@ -539,16 +598,50 @@ def test_an_excluded_card_gets_no_pointer(tmp_path, monkeypatch, all_assignees_s
 def test_the_parts_outlive_unenrol(tmp_path, monkeypatch, all_assignees_spawnable, small):
     fake = _board(tmp_path, monkeypatch, [7])
     assert cli("linear-sync")["exit"] == 0
-    rows = [_sql(f"SELECT * FROM {t}") for t in pt.TABLES[:2]]
+    rows = [_sql(f"SELECT {what} FROM {t}") for what, t in (("card, part, remote_id", pt.PARTS), ("*", pt.PLACED))]
     step = cli("linear-unenrol")
-    assert step["exit"] == 0 and [_sql(f"SELECT * FROM {t}") for t in pt.TABLES[:2]] == rows, step
+    assert step["exit"] == 0 and rows == [
+        _sql(f"SELECT {what} FROM {t}") for what, t in (("card, part, remote_id", pt.PARTS), ("*", pt.PLACED))], step
     _add(2)
     start = len(fake.requests)
     step = cli("linear-sync")
     assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
     _complete(fake, {1: 5, 2: 4})
-    ops = [op for op, _ in fake.requests[start:]]
-    assert ops.count("CommentCreate") == 2 and "IssueCreate" not in ops
+    assert "IssueCreate" not in [op for op, _ in fake.requests[start:]]
+    assert len(fake.issues) == 2 and len(fake.comments) == 10 and len(_pointers(fake)) == 1
+
+
+def test_enrolled_again_with_the_switch_off_existing_parts_go_on(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    fake = _board(tmp_path, monkeypatch, [7])
+    assert cli("linear-sync")["exit"] == 0 and cli("linear-unenrol")["exit"] == 0
+    _switch(False)
+    _add(2)
+    steps = [cli("linear-sync") for _ in range(2)]
+    assert steps[1]["exit"] == 0 and "checkpoint: confirmed" in steps[1]["stdout"], steps
+    _complete(fake, {1: 5, 2: 4})
+
+
+def test_enrolled_again_a_part_people_filled_is_found_full_again(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    monkeypatch.setattr(lo, "SPLIT_MAX_COMMENTS", 10)
+    fake = _board(tmp_path, monkeypatch, [12])
+    assert cli("linear-sync")["exit"] == 0
+    second = _parts(fake)[2]["id"]
+    for n in range(9):
+        fake.person_comment(second, f"00000000-0000-4000-8000-{n:012x}", "a person's note")
+    fake.issue_comments = 12                                                  # 11 on part 1 with its pointer, 11 here
+    _add(3)
+    step = cli("linear-sync")
+    assert step["exit"] == 0, step
+    _complete(fake, {1: 10, 2: 3, 3: 2})
+    assert cli("linear-unenrol")["exit"] == 0
+    _add(1)
+    before = set(fake.comments)
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
+    _complete(fake, {1: 10, 2: 3, 3: 3})
+    assert len(set(fake.comments) - before) == 1
+    start = len(fake.requests)
+    assert cli("linear-sync")["exit"] == 0 and "PartPointer" not in [op for op, _ in fake.requests[start:]]
 
 
 def test_the_checkpoint_guards_the_part_tables(tmp_path, monkeypatch, all_assignees_spawnable, small):

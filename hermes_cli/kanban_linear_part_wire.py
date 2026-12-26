@@ -8,6 +8,9 @@ nothing else of the card. Its one attachment is its record::
 and the card's own record names the issue of every part (``parts: {"<n>": <issue id>}``), so a part that is gone is missed
 by name. A run writes the issue, its record, the comments, the card's record and then the index of the part, every one
 under an id that is known before: a run that dies in between is finished by the next one.
+
+A part somebody deleted in Linear is refused by name (``comment_part_missing``) and not made again behind their back. To
+have it made again with all its comments: ``linear-unenrol --name <card>``, then ``linear-sync``.
 """
 from __future__ import annotations
 
@@ -50,22 +53,31 @@ class PartWire:
     ``<card>/part-<n>``."""
 
     comment_parts = False
-    _part_refusal: Optional[str] = None
+    _closes_parents: Any = None   # see _team_closes_parents; None = not asked yet
 
-    def part_refusal(self: Any) -> str:
-        """Why this board may not get a new part, '' when it may. The team is asked once per run."""
+    def _team_closes_parents(self: Any) -> Any:
+        """The team's autoCloseParentIssues, asked once per run; '' when it could not be read."""
         from hermes_cli.kanban_linear_transport import LinearError, TransportRefused
-        if not self.comment_parts:
-            return pt.OFF
-        if self._part_refusal is None:
+        if self._closes_parents is None:
             try:
                 data, err, _ = self._request("TeamSettings", _TEAM, {"id": self.team_id})
             except (LinearError, TransportRefused, lc.TokenRefused, lc.TokenPaced, OSError):
                 data, err = {}, "no reply"
             team = data.get("team")
             value = team.get("autoCloseParentIssues") if not err and isinstance(team, dict) else None
-            self._part_refusal = {True: AUTO_CLOSE, False: ""}[value] if type(value) is bool else UNREADABLE
-        return self._part_refusal
+            self._closes_parents = value if type(value) is bool else ""
+        return self._closes_parents
+
+    def part_refusal(self: Any) -> str:
+        """Why this board may not get a new part, '' when it may."""
+        if not self.comment_parts:
+            return pt.OFF
+        return {True: AUTO_CLOSE, False: ""}.get(self._team_closes_parents(), UNREADABLE)
+
+    def parts_warning(self: Any) -> str:
+        """The line ``linear-sync`` prints when a board that has parts is in a team that closes their cards."""
+        cards = pt.cards_with_parts(self.conn)
+        return f"warning: {cards} card(s) have comment parts, and {AUTO_CLOSE}\n" if cards and self._team_closes_parents() else ""
 
     def _comment_home(self: Any, card: str, key: str) -> tuple[str, Optional[str]]:
         """``(home, issue id)`` of comment ``key``."""
