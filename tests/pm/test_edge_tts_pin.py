@@ -154,15 +154,36 @@ def test_a_supervised_checkout_is_told_the_in_place_command(site, syncs, monkeyp
     assert ("restart Hermes" in line) is bool(installed)
 
 
-def test_an_upgrade_only_a_restart_can_load_says_so(site, monkeypatch, caplog):
-    """The gateway already spoke with the old version, so the new environment waits for the next process."""
-    _install(site, "7.2.7")
-    monkeypatch.setattr(client, "sync_venv", _refuse([]))
+@pytest.mark.parametrize("selected", [None, "7.2.7", "no metadata", PINNED])
+@pytest.mark.parametrize("running", [None, "7.2.7"])
+def test_only_a_selected_generation_that_holds_the_pin_is_worth_a_restart(
+        site, tmp_path, monkeypatch, caplog, running, selected):
+    """Another process published a generation after this one started. A restart loads whatever that
+    generation holds, so it is the remedy only when edge-tts at the pin is in there."""
+    from pm.environments import site_packages
+
+    venv = tmp_path / "generation" / "venv"
+    site_packages(venv).mkdir(parents=True)
+    if selected == "no metadata":
+        (site_packages(venv) / f"edge_tts-{PINNED}.dist-info").mkdir()
+    elif selected:
+        _install(site_packages(venv), selected)
+    if running:
+        _install(site, running)
+    else:
+        monkeypatch.setattr(extras, "available", lambda _extra: False)
+    monkeypatch.setattr("pm.environments.selected_venv", lambda _root: venv)
     monkeypatch.setattr("pm.environments_adopt.restart_needed", lambda _root: "a newer generation was published")
-    with caplog.at_level(logging.WARNING, logger="pm.extras"):
-        tts_tool._import_edge_tts()
+    monkeypatch.setattr(client, "sync_venv", _refuse([]))
+    with caplog.at_level(logging.WARNING, logger="pm.extras"), pytest.raises(pm.InstallError):
+        extras.ensure_import("edge-tts")
     (line,) = [record.getMessage() for record in caplog.records if record.name == "pm.extras"]
-    assert "restart Hermes" in line and "run:" not in line
+    if selected == PINNED:
+        assert "restart Hermes" in line and "run:" not in line
+    else:
+        assert "run: hermes pm install --extra edge-tts" in line
+        assert line.endswith(", then restart Hermes") is bool(running)
+    assert "edge_tts" not in sys.modules  # the other generation is read, never imported
 
 
 def test_the_tool_error_names_the_same_command_as_the_log(site, monkeypatch):

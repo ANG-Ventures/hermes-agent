@@ -264,6 +264,25 @@ def _outdated(extra: str) -> str | None:
         return None
 
 
+def _selected_holds_pin(extra: str) -> bool:
+    """Does the selected environment, which this process may not run from, hold the extra at its pin or
+    newer? Read from package metadata, never imported; anything unreadable is a no."""
+    import importlib.metadata
+
+    from pm.environments import selected_venv, site_packages
+    from pm.paths import repo_root
+
+    try:
+        from packaging.version import Version
+
+        name, _, pinned = _pin(extra).partition("==")
+        path = [str(site_packages(selected_venv(repo_root())))]
+        return any(Version(dist.version) >= Version(pinned)
+                   for dist in importlib.metadata.distributions(name=name, path=path))
+    except (ImportError, TypeError, ValueError):  # TypeError: a dist-info that names no version
+        return False
+
+
 def install_command(extra: str) -> str:
     """The command that gives *this install* a ``_PIN_IS_MINIMUM`` extra.
 
@@ -294,7 +313,8 @@ def _explain_failed_install(extra: str, outdated: str | None, exc: Exception) ->
     from pm.paths import repo_root
 
     state = f"{outdated} is older than the pinned version" if outdated else "is not installed"
-    remedy = ("restart Hermes to load the new one" if restart_needed(repo_root())
+    # A newer generation another process published may lack the extra: restarting would change nothing.
+    remedy = ("restart Hermes to load the new one" if restart_needed(repo_root()) and _selected_holds_pin(extra)
               # The caller goes on to import the old one, which this process then keeps.
               else f"run: {install_command(extra)}" + (", then restart Hermes" if outdated else ""))
     logging.getLogger(__name__).warning("%s %s (needs %s) and was not installed automatically: %s; %s",
