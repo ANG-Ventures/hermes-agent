@@ -234,13 +234,17 @@ _EXPLAINED: set[str] = set()
 
 
 def _pin(extra: str) -> str:
-    """The extra's one ``name==version`` requirement in pyproject.toml."""
+    """The extra's one ``name==version`` requirement in pyproject.toml, or its bare name when that
+    cannot be read: the pin words a message about a failed install and must not replace its error."""
     import tomllib
 
     from pm.paths import repo_root
 
-    with (repo_root() / "pyproject.toml").open("rb") as f:
-        return tomllib.load(f)["project"]["optional-dependencies"][extra][0]
+    try:
+        with (repo_root() / "pyproject.toml").open("rb") as f:
+            return tomllib.load(f)["project"]["optional-dependencies"][extra][0]
+    except (OSError, KeyError, ValueError):
+        return extra
 
 
 def _outdated(extra: str) -> str | None:
@@ -256,7 +260,7 @@ def _outdated(extra: str) -> str | None:
         name, _, pinned = _pin(extra).partition("==")
         installed = importlib.metadata.version(name)
         return installed if Version(installed) < Version(pinned) else None
-    except (ImportError, OSError, KeyError, ValueError):  # PackageNotFoundError is an ImportError
+    except (ImportError, ValueError):  # no readable pin or version; PackageNotFoundError is an ImportError
         return None
 
 
@@ -291,7 +295,8 @@ def _explain_failed_install(extra: str, outdated: str | None, exc: Exception) ->
 
     state = f"{outdated} is older than the pinned version" if outdated else "is not installed"
     remedy = ("restart Hermes to load the new one" if restart_needed(repo_root())
-              else f"run: {install_command(extra)}")
+              # The caller goes on to import the old one, which this process then keeps.
+              else f"run: {install_command(extra)}" + (", then restart Hermes" if outdated else ""))
     logging.getLogger(__name__).warning("%s %s (needs %s) and was not installed automatically: %s; %s",
                                         extra, state, _pin(extra), getattr(exc, "cause", exc), remedy)
 
@@ -325,9 +330,16 @@ def _install(extra: str, outdated: str | None) -> None:
             f"(gate: {marker!r}); the adapter degrades without it",
         )
     if extra in _PIN_IS_MINIMUM:
-        # The PM worker refuses this too, but starting it may first download PM's own runtime.
+        from pm.environments import _checkout_venv
         from pm.install import _refuse_python_move
+        from pm.package import InstallError
+        from pm.paths import repo_root
 
+        if (owned := _checkout_venv(repo_root())) is not None:
+            # A sync would publish an environment this process never imports from, and look like success.
+            raise InstallError("venv", f"the supervisor that started Hermes owns {owned}",
+                               f"run: {install_command(extra)}")
+        # The PM worker refuses this too, but starting it may first download PM's own runtime.
         _refuse_python_move()
     import sys
     from pm.package import InstallError

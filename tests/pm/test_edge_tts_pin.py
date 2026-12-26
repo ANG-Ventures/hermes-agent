@@ -136,6 +136,24 @@ def test_an_install_pm_would_move_to_another_python_is_told_the_in_place_command
     assert "hermes pm install" not in line
 
 
+@pytest.mark.parametrize("installed", ["7.2.7", None])
+def test_a_supervised_checkout_is_told_the_in_place_command(site, syncs, monkeypatch, caplog, installed):
+    """Such a process always imports from its supervisor's venv, so a sync would publish an environment
+    nothing loads and report success. An old version it goes on to import also needs a restart."""
+    venv = site.parent / "venv"
+    monkeypatch.setattr("pm.environments._checkout_venv", lambda _root: venv)
+    if installed:
+        _install(site, installed)
+    else:
+        monkeypatch.setattr(extras, "available", lambda _extra: False)
+    with caplog.at_level(logging.WARNING, logger="pm.extras"), pytest.raises(pm.InstallError):
+        extras.ensure_import("edge-tts")
+    assert syncs == []
+    (line,) = [record.getMessage() for record in caplog.records if record.name == "pm.extras"]
+    assert f"uv pip install --python {venv}" in line and PIN in line
+    assert ("restart Hermes" in line) is bool(installed)
+
+
 def test_an_upgrade_only_a_restart_can_load_says_so(site, monkeypatch, caplog):
     """The gateway already spoke with the old version, so the new environment waits for the next process."""
     _install(site, "7.2.7")
