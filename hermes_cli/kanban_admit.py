@@ -382,11 +382,11 @@ def admit(task_id: str, host_word: str, reason: str, *, kanban_cfg: Optional[dic
             raise AdmitRefused(f"{task_id}: board tick lock held for {_LOCK_WAIT_SECONDS:.0f}s by "
                                f"{kb.format_dispatch_lock_skip(res.lock_holder)}")
         spawned = [x for x in res.spawned if x[0] == task_id]
+        after = kb.get_task(conn, task_id)
         if not spawned:
             released = _release_failed_launch_claim(conn, task_id, "admit: not spawned")
-            why = any_refusal(conn, res, plan, task_id, board) if any_host else refusal_from(res, task_id)
+            why = any_refusal(res, plan, after, board) if any_host else refusal_from(res, task_id)
             raise AdmitRefused(f"{task_id}: {why}{released}")
-        after = kb.get_task(conn, task_id)
     if any_host:
         host = payload["host"] = dict(res.placed)[task_id]
     out = {"task_id": task_id, "host": host, "pid": getattr(after, "worker_pid", None),
@@ -512,33 +512,33 @@ def refusal_from(res, task_id: str) -> str:
     return "the dispatcher did not spawn it (card no longer ready/unclaimed?)"
 
 
-def any_refusal(conn, res, plan, task_id: str, board: Optional[str]) -> str:
+def any_refusal(res, plan, task, board: Optional[str]) -> str:
     """``--host any`` did not start the card: the dispatcher's reason, then one line per pool host when the
     pool take is what refused. A host picked and then refused (the start door, the claim) is named instead."""
-    why = refusal_from(res, task_id)
+    why = refusal_from(res, task.id)
     if plan is None or plan.refusal is None:
         picked = getattr(plan, "last_pick", None)
         return f"{picked} was picked, then not started: {why}" if picked else why
     if plan.refusal.startswith("pin_"):
         return why           # a pinned card has one eligible host and the refusal names it
-    lines = host_refusals(conn, plan, kb.get_task(conn, task_id), board)
+    lines = host_refusals(plan, task, board)
     head = "no eligible pool host admits it" if set(lines.values()) - {NOT_ELIGIBLE} else "no pool host is eligible"
-    return "\n".join([f"{head} ({_pr.take_refusal_code(plan.refusal)})",
+    # A narrowed card (worktree pin, capability exclusion) waits with its own reason: that one comes first.
+    own = [] if res.placement_waits.get(task.id) == plan.refusal else [why]
+    return "\n".join([*own, f"{head} ({_pr.take_refusal_code(plan.refusal)})",
                       *(f"  {h}: {r}" for h, r in lines.items())])
 
 
 NOT_ELIGIBLE = "not eligible for this card"
 
 
-def host_refusals(conn, plan, task, board: Optional[str]) -> dict:
+def host_refusals(plan, task, board: Optional[str]) -> dict:
     """``{pool host: why it did not take the card}`` after a refused unpinned take: the per-card and structural
     holds ``take()`` drops a host for, then the ONE rule's pre-check, then the allocator's own row."""
-    from hermes_cli import kanban_capability_exclude as kce
     from hermes_cli import kanban_pause_hold as kph
     from hermes_cli import kanban_worker_pool as kwp
 
     held = kph.held_destinations(list(plan.hosts), {})
-    failed = kce.failed_host(conn, task.id) if kce.enabled(kbd._root_kanban_cfg()) else None
     excluded = plan.excluded(plan.hosts)
     slug = kb._normalize_board_slug(board) or kb.get_current_board()
     asked, class_held = plan.class_ask
@@ -549,8 +549,6 @@ def host_refusals(conn, plan, task, board: Optional[str]) -> dict:
         if name in asked:            # only a take with a placement table asks
             row = rows.get(name if table is None else table.resolve(name) or name)
             return class_held.get(name) or row or _closed(plan, name) or plan.refusal
-        if failed is not None and failed[0].lower() == name.lower():
-            return f"run {failed[1]} blocked kind=capability there"
         hold = kwp.structural_hold(plan, name)
         return (held.get(name) or (hold and hold[1]) or excluded.get(name) or plan.board_refusal(name, slug)
                 or (None if task.assignee in host.profiles else f"does not serve {task.assignee}")

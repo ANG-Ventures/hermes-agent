@@ -13,11 +13,13 @@ import time
 import pytest
 
 from tests.hermes_cli.test_kanban_admit import (  # noqa: F401  (fixture)
-    GATE, SPAWNS, _card, _events, _spawn, _status, board,
+    GATE, SPAWNS, _browser_spawn, _card, _events, _spawn, _status, board,
 )
 from tests.hermes_cli.test_kanban_allocd_route import FakeAllocd
+from tests.hermes_cli.test_kanban_capability_block_excludes_host import _blocked_on
 from hermes_cli import kanban_admit as ka
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_worker_pool as kwp
 from hermes_cli import studio_agent_pause
 from hermes_cli.fleet_placement import alloc_client, placement
@@ -125,3 +127,40 @@ def test_any_names_the_host_when_the_start_door_refuses_the_pick(pool):
     with pytest.raises(ka.AdmitRefused, match="box-b was picked, then not started: held: queued_behind"):
         ka.admit(tid, "any", "ruling", spawn_fn=lambda task, ws, *, board=None, placement=None: held())
     assert len(_asks(pool)) == 1 and _status(tid) == "ready"
+
+
+def test_any_starts_a_browser_joined_card_on_the_pool_host_its_lease_is_cut_for(pool, monkeypatch):
+    """A pinned card's join is cut for its pin; a portable card's for the Studio, which any never starts on."""
+    joined_on = {}
+    leased = []
+
+    def gate(conn, rows, result, *a, **k):
+        for r in rows:
+            result.browser_joins[r["id"]] = {"plans": [{"host": "ci-box"}], "source_host": joined_on[r["id"]]}
+
+    def lease(conn, claimed, join, host):
+        leased.append((claimed.id, host.name))
+        return {"X": "1"}, None
+    monkeypatch.setattr(kbd, "_browser_gate", gate)
+    monkeypatch.setattr(kbd, "_browser_join_lease", lease)
+    _allocd_sees(dict.fromkeys(HOSTS, 100.0))
+    tid, portable = _card(body="host: box-c\n"), _card()
+    joined_on.update({tid: "box-c", portable: "studio"})
+    assert ka.admit(tid, "any", "ruling", spawn_fn=_browser_spawn)["host"] == "box-c"
+    with pytest.raises(ka.AdmitRefused, match="no pool host is eligible .*join cut for studio.*eligible: studio"):
+        ka.admit(portable, "any", "ruling", spawn_fn=_browser_spawn)
+    assert leased == SPAWNS == [(tid, "box-c")] and _status(portable) == "ready"
+
+
+def test_any_leads_with_the_dispatchers_own_reason_for_a_narrowed_card(pool):
+    """A capability exclusion (a worktree pin takes the same path) is why a host is out: say it first."""
+    _allocd_sees({"box-a": 100.0, "box-b": 1.0, "box-c": 1.0})
+    with kb.connect_closing() as conn:
+        tid = _blocked_on(conn, "box-a")
+    with pytest.raises(ka.AdmitRefused) as exc:
+        ka.admit(tid, "any", "ruling", spawn_fn=_spawn)
+    own, head, *lines = str(exc.value).splitlines()
+    assert own.startswith(f"{tid}: held: capability_host_excluded (box-a: run ")
+    assert head.startswith("no eligible pool host admits it (")
+    assert [line.split(":")[0].strip() for line in lines] == list(HOSTS)
+    assert _asks(pool) == [["box-b", "box-c"]] and SPAWNS == [] and _status(tid) == "ready"

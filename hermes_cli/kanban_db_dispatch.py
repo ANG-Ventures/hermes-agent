@@ -28,6 +28,7 @@ from typing import Optional
 from typing import TYPE_CHECKING
 from hermes_cli import kanban_loop_host as _klh
 from hermes_cli import kanban_orphan_scan
+from hermes_cli._startup_fast import project_root_str
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 if TYPE_CHECKING:
@@ -6762,7 +6763,7 @@ def _forced_host_refusal(route: str, arg, host: str, plan, cap_only,
         eligible = [e for e in eligible if e.lower() == _FORCE_LOCAL]
         why = f"{why}; no pool plan: pool_unavailable"
     names = {e.lower() for e in eligible}
-    if host.lower() in names or (host == ADMIT_ANY and join_host is None and names - {_FORCE_LOCAL}):
+    if host.lower() in names or (host == ADMIT_ANY and names - {_FORCE_LOCAL}):
         return None
     who = "no pool host is" if host == ADMIT_ANY else f"{host} is not"
     return (f"{ADMIT_INELIGIBLE}: {who} eligible for this card ({why}); "
@@ -9598,7 +9599,7 @@ def _propagate_module_import_root(cmd: list[str], env: dict[str, str]) -> None:
         return
     from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
 
-    pin_hermes_tree_on_pythonpath(env, Path(__file__).resolve().parents[1])
+    pin_hermes_tree_on_pythonpath(env, Path(project_root_str()))
 
 
 def _absolute_hermes_path(path: str) -> str:
@@ -10513,12 +10514,12 @@ def _default_spawn(
         # Pin the runner to the tree THIS dispatcher imports, so the code that
         # chose the native path is the code that runs it. The runner drops it
         # again before it starts the lane.
-        env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
+        env["PYTHONPATH"] = project_root_str()
     elif placement is not None and _book_host_loop(task, board, placement):
         # The same worker command, run on the host behind a stub with this pid.
         from hermes_cli.kanban_loop_stub import stub_argv
         cmd = stub_argv(cmd[len(_resolve_hermes_argv()):])
-        env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
+        env["PYTHONPATH"] = project_root_str()
     log_path = _kb.worker_log_path(task.id, board=board)
     # Rotates, then opens for append (a re-run on unblock never overwrites) with a private mode.
     log_f = _open_worker_log(task, board)
