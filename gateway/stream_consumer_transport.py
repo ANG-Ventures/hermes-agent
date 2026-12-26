@@ -32,6 +32,7 @@ class StreamTransportMixin:
     adapter: Any
     cfg: Any
     _text_held: Any
+    _withdraw_requested: Any
     _publish_held_text: Any
 
     async def _edit_message(self, *, message_id: str, content: str, finalize: bool = False):
@@ -236,7 +237,10 @@ class StreamTransportMixin:
         indicator stays forever and armed interception state leaks into the next turn.
         Never sets delivery flags. The edit transport has no draft to seal, but its preview still
         ends in the live cursor: re-edit the text already on screen without it. Text held back for a
-        card goes out first, on every transport; True when it landed in a real message."""
+        card goes out first, on every transport; True when it landed in a real message. A withdrawn
+        turn's preview or draft is left as it stands, see withdraw()."""
+        if self._withdraw_requested:
+            return False
         held = self._text_held()
         seals = self._use_draft_streaming and getattr(type(self.adapter), "abandon_open_draft", None) is not None
         landed = await self._publish_held_text(seal_follows=seals)

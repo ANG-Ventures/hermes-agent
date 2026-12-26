@@ -897,13 +897,14 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         full_response = ""
         _start = time.time()
         saw_done = False
+        finish_reason: Any = None
 
         def _consume_sse_line(line: str) -> bool:
             """Parse one SSE line into full_response; True when the terminal ``[DONE]`` was seen.
 
             Malformed frames (bad JSON, ``choices: [null]``, non-dict deltas) are skipped —
             one bad chunk must not abort the whole stream."""
-            nonlocal full_response
+            nonlocal full_response, finish_reason
             line = line.strip()
             if not line.startswith("data: "):
                 return False
@@ -912,6 +913,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 return True
             try:
                 choices = json.loads(data).get("choices") or []
+                finish_reason = (choices[0].get("finish_reason") if choices else None) or finish_reason
                 content = choices[0].get("delta", {}).get("content", "") if choices else ""
             except (json.JSONDecodeError, TypeError, AttributeError, IndexError):
                 return False
@@ -973,7 +975,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # Partial response — return what we got
         finally:
             if _stream_consumer:
-                _stream_consumer.finish()
+                # The remote also ends a failed or cut-off turn with [DONE], after another finish_reason.
+                _stream_consumer.finish(completed=saw_done and finish_reason in (None, "stop"))
             if stream_task:
                 try:
                     await asyncio.wait_for(stream_task, timeout=5.0)
