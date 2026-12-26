@@ -270,7 +270,7 @@ def test_a_rejected_request_is_in_both_logs():
     body = json.dumps({"operationName": "Viewer", "query": "", "variables": {}}).encode()
     fake.request_cap = len(body) - 1
     assert fake.post("", body, {}, 1)[0] == 413
-    fake.hourly = 1
+    fake.drain(0)
     assert fake.post("", body, {}, 1)[0] == 400
     assert fake.http == ["Viewer"] * 2 and len(fake.sizes) == 2
 

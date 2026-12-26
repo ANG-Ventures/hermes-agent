@@ -62,6 +62,7 @@ from typing import Any, Optional, Protocol
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_secret_release as sr
 from hermes_cli.kanban_linear_identity import recoverable_task_id
+from hermes_cli.kanban_linear_quota import PACED
 
 CONFIRMED, PENDING, CONFLICT = "confirmed", "pending", "conflict"
 REFUSE_PENDING, REFUSE_CONFLICT = "linear_pending", "linear_conflict"
@@ -1127,6 +1128,14 @@ def _next(conn: sqlite3.Connection, enr: cap.Enrollment, transport: Transport, c
     return "send", rev
 
 
+def enrolling(conn: sqlite3.Connection, cards: list) -> bool:
+    """One of ``cards`` was on the board when it was enrolled (the snapshot is generation 1) and was never sent."""
+    waiting = {r[0] for r in conn.execute(
+        "SELECT d.key FROM kanban_capture_dirty d WHERE d.kind = 'card' AND d.generation = 1 AND NOT EXISTS ("
+        "SELECT 1 FROM kanban_linear_out_sent s WHERE s.kind = 'card' AND s.key = d.key)")}
+    return not waiting.isdisjoint(cards)
+
+
 def _flush_keys(conn: sqlite3.Connection, card: str, transport: Any) -> list:
     keys = unconfirmed(conn, card)
     if getattr(transport, "pending_issue_ack", lambda _: False)(card):
@@ -1201,7 +1210,8 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
     not confirmed, as in :func:`flush`. When a reply named an alias error, a card stopped without one of its own (a
     server that stops executing a request at its first failed alias) is taken once more in a later batch. At most
     :data:`NEW_COMMENTS_PER_RUN` comments of a card are created; those, or a limit Linear names, end the card's comments
-    for this run and nothing else of it (PENDING :data:`COMMENTS_WAIT`: later runs go on with them).
+    for this run and nothing else of it (PENDING :data:`COMMENTS_WAIT`: later runs go on with them). Asked before each
+    batch, ``transport.quota_hold`` ends the run for every card not done yet (PENDING :data:`PACED`).
     ``{card: Outcome}``; a transport without ``send_batch`` is flushed card by card. ``recertify``: no sync follows
     that would publish the checkpoint again (``kanban_linear_checkpoint.recertify``)."""
     cards = list(dict.fromkeys(cards))
@@ -1215,6 +1225,9 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
     again: set = set()
 
     def stop(card: str, status: str, reason: str) -> None:
+        paced = getattr(transport, "quota_paced", None)
+        if paced and reason == "read_failed":
+            reason = str(paced)   # not read because nothing is sent now
         if card not in out:
             out[card] = Outcome(status, reason, *tally.get(card, (0, 0))[:2])
         todo.pop(card, None)
@@ -1232,6 +1245,7 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
             if first:
                 first = False
                 out.update(_begin_cards(conn, transport, cards, todo, tally))
+            _stop_for_quota(transport, todo, stop)
             batch: list = []   # (card, Revision)
             # A rolled-back retry drains in batches of its own, never behind untried work whose own failed alias
             # could roll it back a second time (Prism a1d46460fda0, round 3).
@@ -1280,6 +1294,13 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
     return out
 
 
+def _stop_for_quota(transport: Any, todo: dict, stop: Any) -> None:
+    """Before a batch: while the transport may send nothing more, every card left in ``todo`` waits for a later run."""
+    hold = getattr(transport, "quota_hold", lambda: "")() if todo else ""
+    for card in [*todo] if hold else ():
+        stop(card, PENDING, hold)
+
+
 def _settled(conn: sqlite3.Connection, card: str, skipped: str, ended: bool = False, limit: str = "") -> tuple[str, str]:
     """A card with nothing left to send: pending with its first skip reason, pending for comments that wait for a later
     run (``ended``: this one created no more; ``limit``: why) or for a write committed after its snapshot (a newer
@@ -1313,13 +1334,16 @@ def _give_back(conn: sqlite3.Connection, key: str) -> bool:
 
 
 def _read_back(conn: sqlite3.Connection, transport: Any, sent: list, unsent: set) -> dict:
-    """``{index in sent: what Linear holds}`` after a batch, read again while a revision not in ``unsent`` differs."""
+    """``{index in sent: what Linear holds}`` after a batch, read again while a revision not in ``unsent`` differs. One
+    that still differed when the reads were cut short is left out: an old read is no proof of a conflict."""
     after: dict = {}
     waiting = list(range(len(sent)))
     for attempt in range(transport.read_attempts()):
         try:
             transport.prefetch([sent[i][1] for i in waiting], attempt=attempt)
         except Exception:   # health: allow BLE001 -- whatever stopped the read, the caller says read_failed
+            for i in waiting:
+                after.pop(i, None)
             break
         still = []
         for i in waiting:
@@ -1726,14 +1750,15 @@ def _flush_bounded(path: str, gate: Gate, cards: Any, limit: Optional[int] = Non
                 return
             # the real transport works on the board's OUT tables: bound to THIS connection, only when there is work
             bind = getattr(gate.transport, "bind", None)
-            transport = bind(conn) if bind else gate.transport
+            transport: Any = bind(conn) if bind else gate.transport
+            transport.waits = False
             outs = flush_cards(conn, todo, transport, enrollment_id=gate.enrollment_id, recertify=True)   # B1: in batches
             for card in todo:
                 out = outs[card]
                 if out.status != CONFIRMED:
                     found.append((out.status, f"{card}: {out.reason or 'newer_write'}"))
         except Exception as exc:
-            found.append((PENDING, f"flush_failed: {type(exc).__name__}"))
+            found.append((PENDING, str(exc) if getattr(exc, "code", "") == PACED else f"flush_failed: {type(exc).__name__}"))
         finally:
             conn.close()
 
@@ -1779,8 +1804,11 @@ def _observe_claim(conn, task_id, gate):
         raise LinearOutRefused(REFUSE_PENDING, f"cannot claim {task_id}: {REFUSE_PENDING}")
     try:
         tr = gate.transport.bind(conn)
+        tr.waits = False
         obs = tr.observe_native(linear_id(snapshot[2]))
     except Exception as exc:
+        if getattr(exc, "code", "") == PACED:
+            raise LinearOutRefused(PACED, f"cannot claim {task_id}: {exc}", getattr(exc, "detail", "")) from exc
         from agent.redact import redact_sensitive_text  # the detail reaches task events, the log and the inbox
         # Redact before flattening: some of the redactor's rules match only at the start of a line.
         message = " ".join(redact_sensitive_text(str(exc), force=True, redact_url_credentials=True).split())
@@ -1800,16 +1828,21 @@ def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Any, *, build: An
     """The one claim door on a linear board (reached through ``kanban_db.gated_claim``). In order: a recorded conflict
     on the card, then on a gating parent, refuses with no flush started; unconfirmed revisions (the card's, a gating
     parent's) are flushed once, bounded, so a revision the caller itself just wrote is confirmed before the claim is
-    judged; then ``claim`` runs with the gate. A refusal raises :class:`LinearOutRefused` with its typed reason."""
+    judged; then ``claim`` runs with the gate. A refusal raises :class:`LinearOutRefused` with its typed reason;
+    :data:`PACED` (and until when) says that Linear's request quota held it, and a later dispatch tick asks again."""
     gate = linear_gate(conn, build=build)
     if gate is None:
         return claim(conn, task_id, **kw)
     from hermes_cli.kanban_db import _assert_not_delegated_child_mutation
     _assert_not_delegated_child_mutation(board_path(conn))  # no pre-claim I/O from a fenced caller
+    paced = ""
     if gate.claim_refusal(conn, task_id) in (REFUSE_PENDING, REFUSE_PARENT_PENDING):
         cards = [c for c in (task_id, *_gating_parents(conn, task_id)) if card_state(conn, c) == PENDING]
-        _flush_bounded(board_path(conn), gate, cards)
+        left = _flush_bounded(board_path(conn), gate, cards)
+        paced = next((why.partition(f"{PACED}: ")[2] for _, why in left if f"{PACED}: " in why), "")
     refusal, detail = gate.claim_refusal(conn, task_id), ""
+    if paced and refusal in (REFUSE_PENDING, REFUSE_PARENT_PENDING):
+        refusal, detail = PACED, paced
     if not refusal:
         try:
             gate = _observe_claim(conn, task_id, gate)
@@ -1820,7 +1853,8 @@ def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Any, *, build: An
     task = claim(conn, task_id, linear_out=gate, **kw)
     refusal = None if task is not None else gate.claim_refusal(conn, task_id)
     if refusal:
-        raise LinearOutRefused(refusal, f"cannot claim {task_id}: {refusal}", detail)
+        raise LinearOutRefused(refusal, f"cannot claim {task_id}: {refusal}" + (f" {detail}" if refusal == PACED else ""),
+                               detail)
     return task
 
 
