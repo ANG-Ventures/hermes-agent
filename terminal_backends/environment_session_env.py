@@ -86,6 +86,14 @@ def _cwd_marker(session_id: str) -> str:
     return f"__HERMES_CWD_{session_id}__"
 
 
+def _marker_format(marker: str) -> str:
+    """*marker* as the wrapper script spells it in a ``printf`` format: first character as an octal escape.
+    The script is the shell's own command line, so ``ps`` / ``pgrep -af`` print it from inside a command; spelled
+    out there, each marker read as a second (forged) report and as a cwd fallback (t_b19b70b9). Only printf's
+    output holds the marker itself."""
+    return f"\\{ord(marker[0]):03o}{marker[1:]}"
+
+
 # Repository-selecting git variables whose presence in the session shell a policy hook cannot see from
 # the command text (card t_20695198). The marker line reports which are SET after each command.
 SESSION_GIT_ENV_NAMES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
@@ -174,7 +182,7 @@ def _cd_with_fallback(quoted_cwd: str, fallback_marker: str) -> str:
         '  case $__hermes_d in /*/*|[!/]*/*) __hermes_d=${__hermes_d%/*};; /?*) __hermes_d=/;; *) __hermes_d=;; esac\n'
         'done\n'
         '[ -n "$__hermes_d" ] || builtin cd -- "$HOME" 2>/dev/null || builtin cd / || exit 126\n'
-        f"printf '\\n{fallback_marker}%s{fallback_marker}\\n' \"$(pwd -P)\"; }}")
+        f"printf '\\n{_marker_format(fallback_marker)}%s{_marker_format(fallback_marker)}\\n' \"$(pwd -P)\"; }}")
 
 
 def _pipe_marker(session_id: str) -> str:
@@ -188,7 +196,8 @@ def _pipe_marker_printf(marker: str) -> str:
     passed. The array holds each segment's own status and is captured before anything
     else runs.
     """
-    return f"printf '\\n{marker}%s{marker}\\n' \"${{__hermes_ps[*]-}}\""
+    spelled = _marker_format(marker)
+    return f"printf '\\n{spelled}%s{spelled}\\n' \"${{__hermes_ps[*]-}}\""
 
 
 def _eval_capturing_pipestatus(escaped: str) -> str:
@@ -233,13 +242,14 @@ def _cwd_marker_printf(marker: str) -> str:
     After the ``git:`` flags, `` cfg:`` carries the config-selecting digests (``_git_cfg_digest_script``,
     card t_ad553a56); the line is printed only when they were computed (``__hermes_cm``)."""
     flags = "".join(f"${{{name}+ {name}=1}}" for name in SESSION_GIT_ENV_NAMES)
+    spelled = _marker_format(marker)
     return "\n".join([
         "POSIXLY_CORRECT=y 2>/dev/null",
         "\\unset -f builtin printf pwd unalias 2>/dev/null && \\unalias -a 2>/dev/null && __hermes_mk=1 "
         "|| __hermes_mk=0",
         _git_cfg_digest_script(),
         f"[[ $__hermes_mk == 1 && $__hermes_cm == 1 && :$SHELLOPTS: == *:posix:* ]] && "
-        f"\\builtin printf '\\n{marker}%s{marker}{_GIT_ENV_TAG} seq=%s%s {_GIT_CFG_TAG}%s\\n' "
+        f"\\builtin printf '\\n{spelled}%s{spelled}{_GIT_ENV_TAG} seq=%s%s {_GIT_CFG_TAG}%s\\n' "
         f"\"$(\\builtin pwd -P)\" \"${{{_SEQ_NOW}-0}}\" \"{flags}\" \"$__hermes_cfg\""])
 
 
