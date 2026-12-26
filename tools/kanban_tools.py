@@ -22,6 +22,7 @@ from agent.delegation_context import owned_kanban_task
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
 from hermes_cli.kanban_identity import safe_comment_provenance
+from tools.kanban_attach_source import Unreadable, read_attach_path
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_create_warnings import brief_warnings
@@ -1561,40 +1562,6 @@ def _store_attachment(board, tid, filename, data, content_type, **extra: Any) ->
         return _ok(task_id=tid, attachment_id=att_id, size=len(data), **extra)
 
 
-def _read_attach_source_path(raw: str, max_bytes: int) -> bytes:
-    """Read a ``kanban_attach`` source file from the host filesystem: absolute path
-    (after ``~`` expansion) to a regular file, so the result never depends on the
-    process cwd. Reads at most ``max_bytes + 1`` bytes: an oversize file is then
-    rejected by ``store_attachment_bytes``'s own cap without being buffered whole."""
-    # Never strip: ``/tmp/report `` and ``/tmp/report`` are different files,
-    # and stripping would attach the second while reporting success (C6).
-    expanded = os.path.expanduser(raw)
-    if not os.path.isabs(expanded):
-        raise ValueError(f"path must be absolute: {raw!r}")
-    if not os.path.isfile(expanded):
-        raise ValueError(f"not a regular file: {expanded}")
-    with open(expanded, "rb") as fh:
-        return fh.read(max_bytes + 1)
-
-
-def _read_attach_backend_path(raw: str, max_bytes: int, task_id: str) -> bytes:
-    """Read a ``kanban_attach`` source file where the agent's terminal runs (ssh pool host,
-    container), through the environment ``read_file`` uses. The agent host is never read: the
-    same path there may be a different file."""
-    import tempfile
-    from pathlib import Path
-    from tools.builtin.files.tool import _get_file_ops
-
-    ops = _get_file_ops(task_id)
-    expanded = ops._expand_path(raw)
-    if not expanded.startswith("/"):
-        raise ValueError(f"path must be absolute: {raw!r}")
-    with tempfile.TemporaryDirectory(prefix="hermes-attach-") as tmp:
-        dest = Path(tmp) / "file"
-        ops.env.fetch_file(expanded, dest, max_bytes=max_bytes)
-        return dest.read_bytes()
-
-
 @_kanban_handler("kanban_attach")
 def _handle_attach(args: dict, **kw) -> str:
     """Attach a file to a task, read byte-exact from ``path`` or decoded from base64."""
@@ -1618,20 +1585,10 @@ def _handle_attach(args: dict, **kw) -> str:
         # The bytes never pass through the model: a model re-emitting a file as
         # base64 transcribes it token by token and drops or invents characters on
         # larger payloads (t_31148bf8).
-        backend = "local"
         try:
-            # The terminal's own resolver: per-turn profile scope, config.yaml bridge, kanban
-            # placement. It raises when the profile's policy refuses a terminal.
-            from tools.terminal_tool import _get_env_config
-            backend = _get_env_config()["env_type"]
-            if backend == "local":
-                data = _read_attach_source_path(source_path, kb.KANBAN_ATTACHMENT_MAX_BYTES)
-            else:
-                data = _read_attach_backend_path(
-                    source_path, kb.KANBAN_ATTACHMENT_MAX_BYTES, kw.get("task_id") or "default")
-        except Exception as e:  # a backend that cannot start raises its own types
-            where = "" if backend == "local" else f" on the {backend!r} terminal backend"
-            raise _Reject(f"kanban_attach: cannot read path{where}: {e}; nothing stored")
+            data = read_attach_path(source_path, kw.get("task_id"))
+        except Unreadable as e:
+            raise _Reject(f"kanban_attach: {e}")
         filename = args.get("filename") or os.path.basename(os.path.expanduser(source_path))
     else:
         filename = args.get("filename")
