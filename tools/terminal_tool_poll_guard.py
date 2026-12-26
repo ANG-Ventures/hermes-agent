@@ -324,7 +324,7 @@ def _simple_command_findings(words: list[_Word], redirs: list[_Redir], in_loop: 
 
 
 def _analyse(src: str, in_loop: bool = False, worker: bool = False) -> list[str]:
-    """Foreground poll findings in ``src`` (``in_loop``: nested inside a loop)."""
+    """Collect foreground poll findings, or CI and sleep markers for a worker call."""
     tokens = _tokenise(src)
     stack = [_Frame("top")]
     words: list[_Word] = []
@@ -417,10 +417,17 @@ def _ci_read(name: str, args: list[str]) -> bool:
     if name != "gh" or not args:
         return False
     if args[0] == "api":
-        return any(re.match(r"(?:https://api\.github\.com/|/)?repos/[^/]+/[^/]+/"
+        if any(a.startswith(("--method=", "-X")) and a not in {"-X", "-XGET", "--method=GET"} for a in args):
+            return False
+        if any(a in {"-X", "--method"} and method.upper() != "GET"
+               for a, method in zip(args, args[1:])):
+            return False
+        return any(re.match(r"(?:https://api\.github\.com/|/)?repos/(?:[^/]+/[^/]+|\$[\w{}]+)/"
                             r"(?:actions/runs|(?:commits|check-suites)/[^/]+/check-runs|check-runs)(?:[/?]|$)", a)
                    for a in args[1:])
-    return args[0] == "run" or args[:2] in (["pr", "checks"], ["pr", "view"])
+    if args[0] == "run":
+        return not {"cancel", "delete", "rerun"}.intersection(args[1:])
+    return args[:2] in (["pr", "checks"], ["pr", "view"])
 
 
 def _worker_ci_wait(command: str) -> bool:
@@ -435,6 +442,10 @@ def _worker_ci_wait(command: str) -> bool:
 
 
 def _worker_ci_wait_guidance(command: str) -> str | None:
+    """Disable immediately with `touch ~/.hermes/worker-ci-wait.off` on the worker host.
+
+    The shared Hermes root covers all profiles; remove the marker to re-enable.
+    """
     from agent.delegation_context import owns_kanban_worker_authority
     from hermes_constants import get_default_hermes_root
 

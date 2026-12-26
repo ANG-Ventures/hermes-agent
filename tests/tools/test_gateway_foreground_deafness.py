@@ -134,6 +134,7 @@ def worker(monkeypatch, cli_turn, tmp_path):
     'for i in 1 2 3; do sleep 130; S=$(gh api "repos/O/R/commits/abc/check-runs"); done',
     INCIDENT_LOOP,
     "gh run list && sleep 60",
+    'sleep 60; gh api "repos/$repo/actions/runs/123"',
     "sleep 1m; gh pr checks 14",
     "while true; do ./pr-checks-wait 14; sleep 5; done",
 ])
@@ -148,6 +149,7 @@ def test_worker_ci_wait(worker, command):
     "sleep 240; echo", "sleep 239; python3 t96_ci.py",
     "gh api 'repos/ANG-Ventures/hermes-home/commits/abc/check-runs?per_page=100'",
     "gh api repos/ANG-Ventures/hermes-home/pulls/123",
+    "sleep 60; gh run cancel 123", "sleep 60; gh api -X POST repos/O/R/actions/runs/1/cancel",
     "sleep 59; gh run view 14", "echo 'sleep 120'; gh run list",
     "sleep 60; echo 'gh pr view 978'", "sleep 60; gh pr create --body 'check-runs'",
     "sleep 60; gh api repos/O/R/issues/1 --jq '.message | contains(\"/check-runs\")'",
