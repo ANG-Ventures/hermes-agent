@@ -361,8 +361,9 @@ class ProfileRepairAdmin(Protocol):
         """A reader of those versions on its own read-only connection, going on from ``marks``; ``PermanentStoreError`` for a store not prepared."""
         ...
 
-    def import_moved_session(self, payload: Mapping[str, Any], *, profile_name: str) -> Literal["present", "imported"]:
-        """Import a moved session; ``present`` when it is already here."""
+    def import_moved_session(self, payload: Mapping[str, Any], *, profile_name: str,
+                             replace: bool = False) -> Literal["present", "imported", "replaced"]:
+        """Import a moved session; ``present`` when it is already here, or with ``replace`` its row, messages and usage become the payload's (``replaced``)."""
         ...
 
     def delete_moved_session(self, session_id: str) -> bool:

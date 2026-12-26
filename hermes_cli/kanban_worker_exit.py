@@ -179,12 +179,13 @@ def block_on_rail_absent(message: str) -> bool:
 def block_on_safeguard_refusal(result) -> bool:
     """Park this worker's card as ``needs_input`` when its turn was refused.
 
-    Ace ruling 2026-10-02 (t_997efe88): a Claude bridge/relay safeguard refusal
-    is never answered by another model, and a respawn would re-send the same
-    flagged content. The card goes ``needs_input`` with the refusal line as the
-    block reason, so the EXISTING needs_input pager (#1612) posts it to the
-    card's origin chat, where the request gets rephrased. Only the owning
-    worker of a running card acts; anything else is a no-op. Never raises.
+    A Claude bridge/relay safeguard refusal never falls back to another model on
+    its own (Ace, Discord 1555798701384007701); moving the card to another model
+    on purpose is fine (Ace, Discord 1586282405030002771). A respawn would only
+    re-send the same flagged content. The card goes ``needs_input`` with the refusal
+    line as the block reason, so the EXISTING needs_input pager (#1612) posts it to
+    the card's origin chat, where someone rewords it or picks another model. Only the
+    owning worker of a running card acts; anything else is a no-op. Never raises.
     """
     try:
         if not (isinstance(result, dict) and result.get("failed")):
@@ -206,9 +207,9 @@ def block_on_safeguard_refusal(result) -> bool:
             return False
         detail = error.replace("content_policy_blocked:", "", 1).strip()[:400]
         reason = (
-            "safeguard_refusal: the model's safeguards refused this card's turn "
-            "(no other model answers it, by ruling). Rephrase the card body/request "
-            f"and unblock. Refusal: {detail}"
+            "safeguard_refusal: the model's safeguards refused this card's turn. "
+            "Nothing falls back on its own. Reword the card, or move it to another "
+            f"model on purpose (`set-model`), then unblock. Refusal: {detail}"
         )
         conn = kb.connect()
         try:
