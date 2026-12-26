@@ -49,6 +49,7 @@ def idle_chat(monkeypatch):
     agent.context_compressor.threshold_tokens = 150_000
     owner = make_turn_owner(agent, None, cached=False)
     owner._idle_compact_after_for_source.return_value = IDLE_AFTER
+    owner._stamp_idle_policy = GatewayRunner._stamp_idle_policy.__get__(owner)
     owner._stamp_idle_gap_anchor = GatewayRunner._stamp_idle_gap_anchor
     return owner, agent, events
 

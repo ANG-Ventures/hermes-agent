@@ -22,7 +22,6 @@ from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.run_config_loaders import provider_routing_agent_kwargs
-from gateway.run_watchers_idle import stamp_idle_policy
 from gateway.session_api_turn import api_runtime_locked
 from gateway.session_policy import active_policy
 from gateway.turn_context import TurnAbandoned, TurnContext, turn_abandoned
@@ -297,5 +296,5 @@ class GatewaySessionAgentMixin:
             logger.debug("Created new agent for session %s (sig=%s)", ctx.session_key, sig)
         # The chat's idle policy (a channel override, else the global key), read every turn: a cached
         # agent keeps whatever its build saw, and the background idle run reads this value.
-        stamp_idle_policy(agent, runner._idle_compact_after_for_source(ctx.source, ctx.user_config))
+        runner._stamp_idle_policy(agent, ctx.source, ctx.user_config)
         return agent, found.reused
