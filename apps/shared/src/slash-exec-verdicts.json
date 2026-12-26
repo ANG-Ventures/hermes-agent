@@ -36,6 +36,7 @@
   "/handoff": false,
   "/help": true,
   "/history": false,
+  "/host": false,
   "/image": false,
   "/init": true,
   "/insights": true,

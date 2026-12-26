@@ -15,7 +15,8 @@ from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_l
 from hermes_cli import kanban_linear_out as lo, kanban_linear_split_index as si, kanban_linear_transport as lt
 from tests.hermes_cli.linear_fake import Clock
 from tests.hermes_cli.test_kanban_linear_comment_attribution import ATTR
-from tests.hermes_cli.test_kanban_linear_comment_index import MIXED, _index, _ops, _seed, _set_profile
+from tests.hermes_cli.linear_busiest_card import MIXED, _ops, _seed
+from tests.hermes_cli.test_kanban_linear_comment_index import _index, _set_profile
 from tests.hermes_cli.test_kanban_linear_large_enrollment import DEFERRED, _configured
 from tests.hermes_cli.test_kanban_linear_transport import NS
 from tests.hermes_cli.test_kanban_linear_w5 import cli

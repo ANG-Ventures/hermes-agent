@@ -2687,7 +2687,7 @@ class GatewayBusySessionMixin:
         "bundles", "debug", "title", "resume", "branch", "rollback", "diff", "goal",
         "loop", "refine", "review", "voice", "curator",
         # fork-only session commands (handlers in gateway/slash_commands.py)
-        "redo", "merge", "resume-handoff",
+        "redo", "merge", "resume-handoff", "host",
     )
 
     def _command_handler_table(self, names) -> dict[str, Any]:

@@ -186,6 +186,37 @@ def resolve_json(value: Optional[str], flag: str = "--json") -> tuple[Optional[d
     return obj, None
 
 
+def metadata_object(raw: Optional[str]) -> Optional[dict]:
+    """``--metadata`` as an object, None when absent. Raises ``ValueError`` (the caller words the refusal)."""
+    if not raw:
+        return None
+    metadata = json.loads(raw)
+    if not isinstance(metadata, dict):
+        raise ValueError("must be a JSON object")
+    return metadata
+
+
+def apply_home_flags(args) -> Optional[str]:
+    """Fold ``create``'s ``--unhomed`` / ``--home`` into ``args.session``; returns the refusal, or None."""
+    from hermes_cli import kanban_db as kb
+
+    named = getattr(args, "session", None) is not None
+    home = (getattr(args, "home", None) or "").strip()
+    if getattr(args, "unhomed", False):
+        if named or home:
+            return "kanban: --unhomed is exclusive with --session/--home"
+        args.session = "none"
+    elif home:
+        if named:
+            return "kanban: --home and --session are mutually exclusive"
+        if home == "operator":
+            home = kb.OPERATOR_HOME_SESSION
+        if not kb.is_operator_home(home):
+            return f"kanban: --home: expected 'operator' or 'operator:<name>', got {home!r}"
+        args.session = home
+    return None
+
+
 # ------------------------------------------------------------------ coverage builder
 def _lens_states(specs: list) -> tuple[dict, list]:
     lenses: dict = {}

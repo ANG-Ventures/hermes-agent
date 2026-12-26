@@ -41,10 +41,12 @@ from gateway.relay import register_relay_adapter
 from gateway.relay.adapter import RelayAdapter
 from gateway.relay.ws_transport import _event_from_wire
 from gateway.session import SessionSource
+from plugins.platforms.telegram import telegram_status_indicator
 from tests.fabric.test_connector_inbound import SECRET, record_keys, session_host_keys
 from tests.fabric.test_connector_ownership import KEY, KEY_ID, KEYS, A, B, Host
 from tests.fakes.platforms.telegram_standin import BOT_ID, TelegramStandin
 from tests.waiting import async_wait_until
+from hermes_constants import get_hermes_home
 
 RECORDED = json.loads((Path(__file__).parent / "telegram_inbound_events.json").read_text())["events"]
 USER = 42
@@ -83,6 +85,11 @@ class FakeTelegram(TelegramStandin):
 
     def _m_createForumTopic(self, params):
         return {"message_thread_id": 77, "name": params["name"], "icon_color": 1}
+
+    def command(self, text):
+        """A command as a client marks it: the adapter hands it over at once, not from a batch."""
+        return self._inbound({"id": USER, "type": "private", "first_name": "S"}, USER, text=text,
+                             entities=[{"type": "bot_command", "offset": 0, "length": len(text)}])
 
     def kept(self):
         """The updates Telegram still has: nobody confirmed them."""
@@ -144,7 +151,7 @@ class Holder:
         made = await TelegramHost.dial(SimpleNamespace(server=self.server), host_id)
         grant = wire.sign_grant({"session_id": session, "host": host_id, "epoch": epoch, "coordinator_epoch": 1,
                                  "expires_at_ms": 1_800_000_060_000, "held_until_ms": 0, "hold_reason": ""}, KEY_ID, KEY)
-        assert await made.hold(grant, chat={"scope_id": None, "chat_id": str(chat)}) == {session: ""}
+        assert await made.hold(grant, chat={"scope_id": f"agent:main:telegram:dm:{chat}", "chat_id": str(chat)}) == {session: ""}
         return made
 
 
@@ -334,6 +341,32 @@ def test_an_update_lost_with_its_connection_is_read_again():
     assert offsets.read(5, [5, 6]) == {5, 6}
 
 
+def test_an_interrupted_update_stays_owed_when_it_is_read_again():
+    """A host has it from the first reading. The second makes no event, and must not confirm it in the host's place."""
+    offsets = UpdateOffsets(lambda: False)
+    offsets.read(None, [42])
+    offsets.begin(42)
+    event = offsets.hand([42])
+    offsets.interrupted(42)
+    assert offsets.offset(0) == 42
+    assert offsets.read(42, [42]) == {42}
+    offsets.begin(42)
+    offsets.end(42)
+    assert offsets.offset(43) == 42
+    offsets.acknowledged(event)
+    assert offsets.offset(43) == 43
+
+
+def test_an_update_given_up_when_it_was_interrupted_does_not_hold_the_offset(monkeypatch):
+    monkeypatch.setattr(offsets_module, "FAILED_AGAIN_S", ())
+    offsets = UpdateOffsets(lambda: False)
+    offsets.read(None, [42])
+    offsets.begin(42)
+    offsets.failed(42)
+    offsets.interrupted(42)
+    assert offsets.offset(43) == 43
+
+
 def test_an_answer_the_library_never_got_is_read_again():
     offsets = UpdateOffsets(lambda: False)
     offsets.read(None, [5])
@@ -401,6 +434,211 @@ async def test_an_update_the_adapter_fails_on_is_read_again(bot_api, holders, mo
     assert tries == [[sent["update_id"]]] * (2 if fails == 1 else 3), "Telegram was told to forget it"
     assert (f"update {sent['update_id']} is given up" in caplog.text) == (fails == 9)
     await host.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batched", [True, False])
+@pytest.mark.parametrize("buffered", [False, True])
+async def test_a_handover_that_fails_is_tried_again_unless_the_buffer_has_it(
+        bot_api, holders, monkeypatch, batched, buffered):
+    monkeypatch.setattr(offsets_module, "FAILED_AGAIN_S", (0.01, 0.01))
+    holder = await holders()
+    holder.adapter._backlog_cutoff -= 60  # it has been connected for a while
+    host = await holder.host()
+    take, tries = holder.own.take, []
+
+    async def failing_take(event):
+        tries.append(bot_api.kept())
+        if buffered or len(tries) > 1:
+            await take(event)
+        if len(tries) == 1:
+            raise OSError("no space left")
+    holder.own.take = failing_take
+    sent = bot_api.dm(USER, "hello") if batched else bot_api.command("/status")
+    await async_wait_until(lambda: host.inbound, what="the message")
+    await host.ack(host.inbound[0][1])
+    await async_wait_until(lambda: not bot_api.kept(), what="Telegram to be told")
+    assert tries == [[sent["update_id"]]] * (1 if buffered else 2), "Telegram was told to forget it"
+    assert host.messages() == [str(sent["message"]["message_id"])]
+    assert holder.inbound._handed == {}
+    await host.close()
+
+
+async def failing_once(holder):
+    """*holder* with its first handover failing before the buffer has the event. Returns the texts it tried."""
+    take, tries = holder.own.take, []
+
+    async def failing_take(event):
+        tries.append(event.wire["text"])
+        if len(tries) == 1:
+            raise OSError("no space left")
+        await take(event)
+    holder.own.take = failing_take
+    holder.adapter._backlog_cutoff -= 60  # it has been connected for a while
+    return tries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batched", [True, False])
+async def test_a_later_message_does_not_overtake_one_whose_handover_is_tried_again(
+        bot_api, holders, monkeypatch, batched):
+    monkeypatch.setattr(offsets_module, "FAILED_AGAIN_S", (0.5, 0.5))
+    holder = await holders()
+    host = await holder.host()
+    tries = await failing_once(holder)
+    first = bot_api.dm(USER, "hello") if batched else bot_api.command("/new")
+    await async_wait_until(lambda: tries, what="the first try")
+    second = bot_api.command("/status")
+    await async_wait_until(lambda: len(host.inbound) == 2, what="both messages")
+    assert host.messages() == [str(sent["message"]["message_id"]) for sent in (first, second)]
+    await host.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_a_moved_live_location_whose_handover_fails_is_not_lost(bot_api, holders, monkeypatch, cancelled):
+    """The adapter compares a position with the last one it noted, so a second reading would be no news to it."""
+    monkeypatch.setattr(offsets_module, "FAILED_AGAIN_S", (0.5, 0.5) if cancelled else (0.01, 0.01))
+    holder = await holders()
+    host = await holder.host()
+    pin = bot_api._inbound({"id": USER, "type": "private", "first_name": "S"}, USER,
+                           location={"latitude": 0.0, "longitude": 0.0, "live_period": 900})
+    await async_wait_until(lambda: host.inbound, what="the pin")
+    await host.ack(host.inbound[0][1])
+    tries = await failing_once(holder)
+    share, handling = holder.inbound._share, []
+
+    async def noted_share(event):
+        handling.append(asyncio.current_task())
+        return await share(event)
+    holder.inbound._share = noted_share
+    message = pin["message"]
+    bot_api._push({"update_id": next(bot_api._update_ids), "edited_message": {
+        **message, "edit_date": message["date"] + 5,
+        "location": {"latitude": 0.0, "longitude": 0.001, "live_period": 900}}})
+    if cancelled:
+        await async_wait_until(lambda: tries, what="the first try")
+        handling[0].cancel()
+    await async_wait_until(lambda: tries and (len(host.inbound) == 2 or not bot_api.kept()), what="the move")
+    assert len(host.inbound) == 2, "Telegram was told to forget it"
+    assert "longitude: 0.001" in tries[-1]
+    await host.ack(host.inbound[1][1])
+    await async_wait_until(lambda: not bot_api.kept(), what="Telegram to be told")
+    await host.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during", ["_share", "the wait for another try"])
+async def test_a_message_cancelled_before_its_handover_is_read_again(bot_api, holders, monkeypatch, during):
+    """The adapter holds a cancelled batch itself, but not a command, which it hands over at once."""
+    monkeypatch.setattr(offsets_module, "FAILED_AGAIN_S", (0.01, 0.01) if during == "_share" else (0.5, 0.5))
+    holder = await holders()
+    holder.adapter._backlog_cutoff -= 60
+    host = await holder.host()
+    share, handling = holder.inbound._share, []
+    tries = await failing_once(holder) if during != "_share" else None
+
+    async def slow_share(event):
+        handling.append(asyncio.current_task())
+        if len(handling) == 1 and tries is None:
+            await asyncio.Event().wait()
+        return await share(event)
+    holder.inbound._share = slow_share
+    bot_api.command("/status")
+    await async_wait_until(lambda: handling and tries != [], what="the first try")
+    handling[0].cancel()
+    await async_wait_until(lambda: host.inbound, what="the command, again")
+    await host.ack(host.inbound[0][1])
+    await async_wait_until(lambda: not bot_api.kept(), what="Telegram to be told")
+    await host.close()
+
+
+def fail_to_send(adapter, how, times):
+    """*adapter*'s first *times* sends fail. Returns the texts it was asked to send."""
+    send, asked = adapter.send, []
+
+    async def failing_send(chat_id, text, **kwargs):
+        asked.append(text)
+        if len(asked) > times:
+            return await send(chat_id, text, **kwargs)
+        if how == "raises":
+            raise OSError("no route")
+        return SendResult(success=False, error=how, **{
+            "in doubt": {"raw_response": {"delivery_uncertain": True}}, "flood": {"retry_after": 0.5},
+            "long flood": {"retry_after": 600.0}}.get(how, {}))
+    adapter.send = failing_send
+    return asked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how, times", [("raises", 1), ("refused", 1), ("raises", 9)])
+@pytest.mark.parametrize("line", [TOO_LATE_LINE, TOO_LARGE_LINE], ids=["too-late", "too-large"])
+async def test_a_notice_that_fails_is_tried_again_and_then_given_up(
+        bot_api, holders, monkeypatch, caplog, how, times, line):
+    monkeypatch.setattr(offsets_module, "FAILED_AGAIN_S", (0.01, 0.01))
+    holder = await holders()
+    if line == TOO_LARGE_LINE:
+        monkeypatch.setattr("fabric.connector.core.contract.MAX_FRAME_BYTES", 2000)
+    else:
+        holder.adapter._backlog_cutoff += 60  # a command sent now was sent before it connected
+    asked = fail_to_send(holder.adapter, how, times)
+    sent = bot_api.dm(USER, "x" * 3000 if line == TOO_LARGE_LINE else "/new")
+    await async_wait_until(lambda: asked and not bot_api.kept(), what="Telegram to be told")
+    assert asked == [line] * (2 if times == 1 else 3)
+    assert len(bot_api.visible(USER)) == (times == 1)
+    assert (f"message {sent['message']['message_id']} was not told" in caplog.text) == (times == 9)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how, sends, told", [("in doubt", 1, True), ("long flood", 1, False), ("flood", 2, True)])
+async def test_a_notice_waits_out_a_flood_and_is_not_repeated_in_doubt(
+        bot_api, holders, monkeypatch, caplog, how, sends, told):
+    monkeypatch.setattr(offsets_module, "FAILED_AGAIN_S", (0.0, 0.0))
+    monkeypatch.setattr("fabric.connector.core.contract.MAX_FRAME_BYTES", 2000)
+    holder = await holders()
+    asked, began = fail_to_send(holder.adapter, how, 1), asyncio.get_running_loop().time()
+    bot_api.dm(USER, "x" * 3000)
+    await async_wait_until(lambda: asked and not bot_api.kept(), what="Telegram to be told")
+    assert asked == [TOO_LARGE_LINE] * sends
+    assert ("was not told" in caplog.text) == (not told)
+    assert how != "flood" or asyncio.get_running_loop().time() - began >= 0.5
+
+
+@pytest.mark.asyncio
+async def test_a_command_that_ran_is_not_called_unread_after_a_restart(bot_api, holders):
+    """An older update is still owed, so the next holder reads the acknowledged command again."""
+    holder = await holders()
+    holder.adapter._backlog_cutoff -= 60
+    host = await holder.host()
+    bot_api.dm(USER + 1, "a chat no host has")
+    bot_api.command("/new")
+    await async_wait_until(lambda: host.inbound, what="the command")
+    await host.ack(host.inbound[0][1])
+    await async_wait_until(lambda: len(holder.inbound._handed) == 1, what="the acknowledgement")
+    await host.close()
+    await holder.stop()
+    await holders()
+    await async_wait_until(lambda: bot_api.visible(USER), what="the notice")
+    [notice] = [message.text for message in bot_api.visible(USER)]
+    assert "not read" not in notice and "may already have been carried out" in notice
+
+
+@pytest.mark.asyncio
+async def test_only_the_receipts_do_not_outlive_the_holder(bot_api, holders):
+    """Telegram's flood waits and the bot's own description are in the profile home, as without the connector."""
+    holder = await holders()
+    host = await holder.host()
+    bot_api.dm(USER, "acknowledged")
+    await async_wait_until(lambda: host.inbound, what="the message")
+    await host.ack(host.inbound[0][1])
+    holder.adapter._record_send_flood_cooldown(USER, 60)
+    telegram_status_indicator._save_entry(holder.adapter, "bot", {"original": "mine"})
+    await host.close()
+    await holder.stop()
+    following = (await holders()).adapter
+    assert following._send_flood_cooldown_remaining(USER) > 0
+    assert telegram_status_indicator._captures(following) == {"bot": {"original": "mine"}}
+    assert not list(get_hermes_home().glob("telegram_update_receipts_*"))
 
 
 @pytest.mark.asyncio

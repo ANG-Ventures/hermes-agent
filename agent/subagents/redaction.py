@@ -151,6 +151,12 @@ def redact_child_value(value: Any, *, force: bool = True, _depth: int = 0) -> An
     return REDACTION_UNAVAILABLE
 
 
+def mask_numeric_fields(text: str) -> str:
+    """Mask bare numbers under credential keys (``"api_key": 1234`` becomes ``"***"``); JSON stays parseable.
+    ``redact_child_value`` keeps every number, so a structured answer written to a file needs this as well."""
+    return _redact._NUMERIC_FIELD_RE.sub(_redact._redact_numeric_field, text)
+
+
 def redact_summary(summary: Any, structured: bool, force: bool) -> Any:
     """Structured (schema) summaries are redacted per value and re-serialized: a text
     pass can eat JSON delimiters (``KEY=***`` swallowing the closing quote and comma)

@@ -1277,15 +1277,15 @@ def _resolve_target_transport(
     else:
         # Relay-fronted platforms have NO standalone fallback (the connector owns the credential),
         # so surface that instead of the native configured/enabled gate, which misdiagnoses them.
-        from gateway.relay import relay_fronted_platforms
-        if platform_name in relay_fronted_platforms():
+        from gateway.relay import holder_switch, relay_fronted_platforms
+        own = holder_switch.send_only(config.platforms.get(platform))  # the holder has the connection, we the token
+        if own is None and platform_name in relay_fronted_platforms():
             return None, (
                 f"platform '{platform_name}' is relay-fronted and has no "
-                "live gateway transport; start the gateway (its ticker "
-                "owns relay-fronted delivery and will fire the job on "
-                "schedule)"
+                "live gateway transport; start the gateway (its ticker owns "
+                "relay-fronted delivery and will fire the job on schedule)"
             )
-        pconfig = config.platforms.get(platform)
+        pconfig = own or config.platforms.get(platform)
         runtime_adapter = None
 
     if transport is not None and (transport.is_relay or pconfig is None):

@@ -193,6 +193,8 @@ COMMAND_REGISTRY: list[CommandDef] = [
     # Configuration
     CommandDef("config", "Show current configuration", "Configuration",
                cli_only=True),
+    CommandDef("host", "Show or set the computer this conversation runs on", "Configuration",
+               gateway_only=True, args_hint="[name [--chat] | clear]", desktop="messaging"),
     CommandDef("model", "Switch model (session-scoped; --global to persist)", "Configuration", aliases=("m",),
                args_hint="[model|reset] [--provider name] [--reasoning level] [--global|--session] [--refresh] | --runtime [auto|codex_app_server]",
                gateway_args_hint="[model|reset] [--provider name] [--global|--session] [--refresh] | --runtime [auto|codex_app_server]",

@@ -87,7 +87,7 @@ def _junit_nodes(api: fq.ApiLike, repo: str, run_id: int, attempt: int) -> tuple
     pat = re.compile(fq.SLICE_ARTIFACT_RE.format(attempt=attempt))
     failed: set[str] = set()
     passed: set[str] = set()
-    arts = api.get_json(f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100").get("artifacts") or []
+    arts = fq.run_artifacts(api, repo, run_id)
     for art in arts:
         if not pat.match(art.get("name") or "") or art.get("expired"):
             continue

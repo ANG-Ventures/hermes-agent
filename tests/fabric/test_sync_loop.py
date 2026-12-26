@@ -18,7 +18,10 @@ import pytest
 
 from fabric.contracts import wire
 from fabric.receiver import CentralStore, call, listen
-from fabric.sync import Source, StateLocked, SyncLoop, SyncState, granted, pull_session, pulled, sender, single_writer
+from fabric.sync import (
+    Source, StateLocked, SyncLoop, SyncState, UnpushedRows, acked, arrive, granted, home_lock, pull_session, pulled,
+    sender, single_writer)
+from fabric.sync import pull as pull_module
 from fabric.sync.__main__ import _loop, _source, main
 from fabric.sync.tree import next_piece
 from persistence import PermanentStoreError, ProfileScope
@@ -77,7 +80,8 @@ class Rig:
 
     def start(self, name="sync.db"):
         self.state = SyncState(self.tmp / name)
-        self.source = Source("home", SQLiteProfileRepairAdmin(self.host.db), self.tree)
+        self.source = Source("home", SQLiteProfileRepairAdmin(self.host.db), self.tree,
+                             lock=lambda: home_lock(self.host.home), acked=lambda *a: acked(self.host.home, *a))
         self.loop = SyncLoop([self.source], self.state, self.send, self.leases, clock=lambda: self.now, **self.options)
 
     def stop(self):
@@ -543,7 +547,6 @@ def test_a_pulled_session_goes_on_under_the_new_epoch_and_comes_back_whole(rig):
         assert rig.copy() == there.rows() and len(rig.copy()) == 3
 
         seed_messages(rig.host.store, SID, said("user", "the old computer wrote this after the move"))
-        rig.loop._leases, rig.source.pulled = _granted("ci-box", 3), lambda sid: pulled(rig.host.home, sid)
         seed_session(rig.host.store, "a-child", "cli", parent_session_id=SID)
         seed_session(rig.host.store, "a-parent", "cli")
         rig.host.sql("UPDATE sessions SET parent_session_id = 'a-parent' WHERE id = ?", SID)   # "there" has no such row
@@ -554,6 +557,15 @@ def test_a_pulled_session_goes_on_under_the_new_epoch_and_comes_back_whole(rig):
                 " source_ids TEXT, source_type TEXT);"
                 f"INSERT INTO summary_nodes VALUES (7, '{SID}', 'node 7', '[]', 'messages');")
         nodes = lambda: [n for n, in sqlite3.connect(rig.host.home / "lcm.db").execute("SELECT node_id FROM summary_nodes")]
+        late = rig.host.rows()
+        # Card t_8ce58cd5 (Prism ae6eb08d4d8f, 4588e20842f7): its loop has not sent that row, so a pull replaces nothing.
+        with pytest.raises(UnpushedRows):
+            arrive(rig.host.home, SID, 3, lambda _sid: _pulled_copy(rig), profile_name="default", wait_s=0)
+        assert rig.host.rows() == late and pulled(rig.host.home, SID) is None
+        rig.run(20)     # the loop, under the grant this computer held last: the receiver files the row beside the copy
+        filed = [row["content"] for tail in rig.central.tails() for row in rig.central.tail_rows(tail["tail_id"])]
+        assert filed == ["the old computer wrote this after the move"] and rig.copy() == there.rows()
+        rig.loop._leases, rig.source.pulled = _granted("ci-box", 3), lambda sid: pulled(rig.host.home, sid)
         with pytest.raises(PermanentStoreError):     # a pull that fails leaves no note for the loop to start the epoch on
             pull_session(rig.host.home, {**_pulled_copy(rig), "messages": [{}]}, profile_name="default")
         assert pulled(rig.host.home, SID) is None and nodes() == [7]     # and the old rows keep their tree
@@ -562,6 +574,9 @@ def test_a_pulled_session_goes_on_under_the_new_epoch_and_comes_back_whole(rig):
         with closing(sqlite3.connect(f"file:{rig.host.db}?mode=ro", uri=True)) as conn:  # a parent that is not here
             assert conn.execute("SELECT parent_session_id FROM sessions WHERE id = ?", (SID,)).fetchone() == (None,)
         rig.host.sql("UPDATE sessions SET parent_session_id = 'a-parent' WHERE id = ?", SID)
+        with pytest.raises(UnpushedRows):   # what the last pull brought and that change are not sent yet either
+            pull_session(rig.host.home, _pulled_copy(rig), profile_name="default")
+        rig.run(20)
         pull_session(rig.host.home, _pulled_copy(rig), profile_name="default")
         assert nodes() == []
         assert [row["content"] for row in rig.host.rows()] == [row["content"] for row in there.rows()]
@@ -572,11 +587,160 @@ def test_a_pulled_session_goes_on_under_the_new_epoch_and_comes_back_whole(rig):
         rig.run(20)
         held = rig.central.position(SID)
         assert (held["host"], held["epoch"]) == ("ci-box", 3) and rig.same() and len(rig.copy()) == 4
-        assert rig.central.tails() == []
+        # Nothing was lost. The second tail is this test's doing: it pulled again under one epoch after the loop had
+        # sent the rows, so they were written anew and the receiver filed the ones it held (``arrive`` pulls once).
+        assert [(tail["epoch"], [row["content"] for row in rig.central.tail_rows(tail["tail_id"])])
+                for tail in rig.central.tails()] == [
+            (1, ["the old computer wrote this after the move"]), (3, ["u1", "a1", "written on the new computer"])]
     finally:
         loop.close()
         state.close()
         there.backend.close()
+
+
+@pytest.mark.parametrize("dies_at", ["before the rows", "between the rows and the tree", "between the rows and the note"])
+def test_a_pull_that_dies_pushes_nothing_over_the_copy_and_the_next_start_pulls_again(rig, monkeypatch, caplog, dies_at):
+    """Card t_8ce58cd5: the pull replaces the rows, commits the summary tree, then notes the copy's position. Killed
+    before the rows, the home keeps what an earlier stay left; after them, it has the copy's rows, with the old tree
+    when the tree's commit was still to come. None has the note of this pull."""
+    _begin(rig)
+    rig.run(1)
+    there = Computer(rig.tmp / "there")
+    seed_session(there.store, SID, "cli", system_prompt="sys")
+    seed_messages(there.store, SID, said("user", "left here by an earlier stay; the receiver has it as a tail"))
+    stale = there.rows()
+    with closing(sqlite3.connect(there.home / "lcm.db")) as conn, conn:     # the tree that earlier stay left
+        conn.executescript(
+            "CREATE TABLE messages (store_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, content TEXT);"
+            "CREATE TABLE summary_nodes (node_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, summary TEXT,"
+            " source_ids TEXT, source_type TEXT);"
+            f"INSERT INTO summary_nodes VALUES (7, '{SID}', 'node 7', '[]', 'messages');")
+    nodes = lambda: [n for n, in sqlite3.connect(there.home / "lcm.db").execute("SELECT node_id FROM summary_nodes")]
+    state = SyncState(rig.tmp / "there.db")
+    source = Source("there", SQLiteProfileRepairAdmin(there.db), pulled=lambda sid: pulled(there.home, sid),
+                    lock=lambda: home_lock(there.home), acked=lambda *a: acked(there.home, *a))
+    loop = SyncLoop([source], state, rig.send, _granted("gpu-box", 1), clock=lambda: rig.now)
+    for _ in range(20):                     # its loop sent that row under the grant it held last
+        loop.tick()
+        rig.now += 1
+    assert len(rig.central.tails()) == 1
+    loop._leases = _granted("gpu-box", 2)
+    copy, before = _pulled_copy(rig), _pulled_copy(rig)
+    rows, note = SQLiteProfileRepairAdmin.import_moved_session, pull_module._note
+
+    def dies(*_args, **_more):
+        raise OSError("killed")
+
+    def dies_after_the_rows(admin, payload, **more):
+        rows(admin, payload, **more)
+        raise OSError("killed")
+
+    def dies_at_the_note(home, session_id, value, *more, **named):
+        if value is not True:       # True: the mark that the pull began, written before anything is replaced
+            raise OSError("killed")
+        note(home, session_id, value, *more, **named)
+    try:
+        with monkeypatch.context() as killed:
+            if dies_at == "before the rows":
+                killed.setattr(SQLiteProfileRepairAdmin, "import_moved_session", dies)
+            elif dies_at == "between the rows and the tree":
+                killed.setattr(SQLiteProfileRepairAdmin, "import_moved_session", dies_after_the_rows)
+            else:
+                killed.setattr(pull_module, "_note", dies_at_the_note)
+            with pytest.raises(OSError):
+                arrive(there.home, SID, 2, lambda _sid: copy, profile_name="default")
+        assert pulled(there.home, SID) is None
+        if dies_at == "before the rows":
+            assert there.rows() == stale and nodes() == [7]
+        else:
+            assert [row["content"] for row in there.rows()] == [row["content"] for row in rig.host.rows()]
+            assert nodes() == ([7] if dies_at == "between the rows and the tree" else [])
+        sent = len(rig.pushes())
+        for _ in range(400):                # past a sweep, which offers every session of the store again
+            loop.tick()
+            rig.now += 1
+        assert len(rig.pushes()) == sent, "the loop pushed for a session whose pull did not finish"
+        assert _pulled_copy(rig) == before
+        # Rows the store did not have before are offered, and held back; with none changed there is nothing to offer.
+        assert ("held back" in caplog.text) == (dies_at != "before the rows")
+        # The epoch was not recorded as arrived, so the next turn's start pulls again, and only once.
+        assert arrive(there.home, SID, 2, lambda _sid: copy, profile_name="default", wait_s=0) is True
+        assert [row["content"] for row in there.rows()] == [row["content"] for row in rig.host.rows()]
+        assert pulled(there.home, SID) == copy["position"] and nodes() == []
+        assert arrive(there.home, SID, 2, lambda _sid: pytest.fail("pulled twice"), profile_name="default") is False
+        seed_messages(there.store, SID, said("user", "written on the new computer"))
+        for _ in range(20):
+            loop.tick()
+            rig.now += 1
+        held = rig.central.position(SID)
+        assert (held["host"], held["epoch"]) == ("gpu-box", 2) and rig.copy() == there.rows()
+    finally:
+        loop.close()
+        state.close()
+        there.backend.close()
+
+
+def test_a_pull_that_dies_while_this_computers_older_grant_is_in_force_pushes_nothing(rig, monkeypatch):
+    """07194fd6bbdd: a returning computer keeps the grant it held last published until ``arrive`` returns. The copy
+    is still of that epoch here, so the receiver would apply the half-pulled rows under it."""
+    _begin(rig)
+    rig.source.pulling = lambda sid: pull_module.pulling(rig.host.home, sid)
+    rig.run(1)
+    before, sent = _pulled_copy(rig), len(rig.pushes())
+    rows = SQLiteProfileRepairAdmin.import_moved_session
+
+    def dies_after_the_rows(admin, payload, **more):
+        rows(admin, payload, **more)
+        raise OSError("killed")
+    with monkeypatch.context() as killed:
+        killed.setattr(SQLiteProfileRepairAdmin, "import_moved_session", dies_after_the_rows)
+        with pytest.raises(OSError):
+            arrive(rig.host.home, SID, 3, lambda _sid: _pulled_copy(rig), profile_name="default")
+    rig.run(400)                # the loop, with the epoch-1 grant, past a sweep
+    assert len(rig.pushes()) == sent and _pulled_copy(rig) == before
+    assert arrive(rig.host.home, SID, 3, lambda _sid: _pulled_copy(rig), profile_name="default", wait_s=0) is True
+    assert not pull_module.pulling(rig.host.home, SID)
+
+
+def test_a_pull_whose_arrived_epoch_could_not_be_written_is_pulled_again_not_refused_as_unsent(rig, monkeypatch):
+    """4351ca25aeda: on a computer that never held the session, the imported rows look like unsent local writes; the
+    mark that the pull began stays until the epoch is recorded."""
+    _begin(rig)
+    rig.run(1)
+    there, note = Computer(rig.tmp / "there"), pull_module._note
+
+    def arrived_is_not_written(home, session_id, value, name=pull_module.PULLED_FILE, **named):
+        if name == pull_module.ARRIVED_FILE:
+            raise OSError("disk full")
+        note(home, session_id, value, name, **named)
+    try:
+        with monkeypatch.context() as full:
+            full.setattr(pull_module, "_note", arrived_is_not_written)
+            with pytest.raises(OSError):
+                arrive(there.home, SID, 2, lambda _sid: _pulled_copy(rig), profile_name="default")
+        assert arrive(there.home, SID, 2, lambda _sid: _pulled_copy(rig), profile_name="default", wait_s=0) is True
+        assert arrive(there.home, SID, 2, lambda _sid: pytest.fail("pulled twice"), profile_name="default") is False
+        # Died after the epoch was recorded, before the mark was cleared: the next start clears it and pulls nothing.
+        note(there.home, SID, True, pull_module.PULLING_FILE)
+        assert arrive(there.home, SID, 2, lambda _sid: pytest.fail("pulled twice"), profile_name="default") is True
+        assert not pull_module.pulling(there.home, SID)
+    finally:
+        there.backend.close()
+
+
+def test_the_pull_notes_keep_the_newest_thousand_and_the_arrived_epochs_keep_all(tmp_path):
+    """Operator note on card t_8ce58cd5: a note is read until the first push of its epoch; an arrived epoch that was
+    forgotten would pull over a session that is at home here."""
+    position = {"v": 1, "host": "ci-box", "epoch": 1, "head": "h", "version": 1, "row_count": 1}
+    for number in range(pull_module.KEEP_PULLED + 5):
+        pull_module._note(tmp_path, f"s{number}", position, keep=pull_module.KEEP_PULLED)
+        pull_module._note(tmp_path, f"s{number}", 1, pull_module.ARRIVED_FILE)
+    assert pulled(tmp_path, "s4") is None and pulled(tmp_path, "s5") == position
+    pull_module._note(tmp_path, "s5", position, keep=pull_module.KEEP_PULLED)     # noted again, it is the newest
+    pull_module._note(tmp_path, "s-new", position, keep=pull_module.KEEP_PULLED)
+    assert pulled(tmp_path, "s5") == position and pulled(tmp_path, "s6") is None
+    assert len(json.loads((tmp_path / pull_module.PULLED_FILE).read_text())) == pull_module.KEEP_PULLED
+    assert len(json.loads((tmp_path / pull_module.ARRIVED_FILE).read_text())) == pull_module.KEEP_PULLED + 5
 
 
 def test_a_session_with_no_grant_waits_and_the_lease_clients_file_gives_one(rig):
@@ -606,6 +770,22 @@ def test_the_loop_process_takes_the_grants_file_in_place_of_single_writer(rig):
     finally:
         loop.close()
         state.close()
+
+
+def test_arrive_reads_the_copy_again_after_it_waited_for_unsent_rows(tmp_path, monkeypatch):
+    """34119e62953b: the rows the loop sent during the wait may be in the copy itself; the copy read before is stale."""
+    from fabric.sync import pull
+    copies, pulled = [{"n": 1}, {"n": 2}], []
+
+    def pull_session(_home, copy, **_options):
+        if not pulled:
+            pulled.append("refused")
+            raise pull.UnpushedRows("unsent")
+        pulled.append(copy)
+    monkeypatch.setattr(pull, "pull_session", pull_session)
+    monkeypatch.setattr(pull.time, "sleep", lambda _s: None)
+    assert pull.arrive(tmp_path, SID, 2, lambda _sid: copies.pop(0), profile_name="default")
+    assert pulled == ["refused", {"n": 2}]
 
 
 # ---- the summary tree and the carry hook
