@@ -91,8 +91,25 @@ def test_a_numbered_or_indented_ppk_in_nested_json_shows_no_body_line(dumps, gut
             shown = json.loads(shown)["stdout"]  # the closing quotes survive
 
 
+@pytest.mark.parametrize("eol", _BREAKS.values(), ids=_BREAKS)
+@pytest.mark.parametrize("gutter", ["", "{n:6d}|", "{n:6d}\t"])
+def test_a_block_half_masked_by_an_earlier_pass_is_finished(eol, gutter):
+    """A stream tick can mask the lines it has; the rest of the key arrives after the marker."""
+    text, body = _ppk(3, eol, 8)
+    lines = [gutter.format(n=n) + line for n, line in enumerate(text.split(eol), 1)]
+    for arrived in (7, 8):  # one or both full lines
+        out = redact_for_egress(redact_for_egress(eol.join(lines[:arrived]) + eol) + eol.join(lines[arrived:]))
+        assert not [line for line in body if line in out], arrived
+        assert out.count(_MARK) == 1 and out.endswith("after")
+    masked = f"{_LINES}3{eol}{_MARK}"
+    for tail in ("", eol, f"{eol}done{eol}", f"{eol}done{eol}Private-Notes: x"):
+        assert redact_for_egress(masked + tail) == masked + tail
+    # The marker stands for an unknown number of lines, so the count says nothing about the next word.
+    assert redact_for_egress(f"{masked}{eol}{body[0]}{eol}{body[1]}{eol}done{eol}") == f"{masked}{eol}done{eol}"
+
+
 @pytest.mark.parametrize("blank", ["\n    ", "\r\n\t", "\\n    ", "\\\\n", "\\", "\n12|", "\n1", " ", "\\t", "\\\\t",
-                                   "\n\\t", "\\n12\\t", '\\"'])
+                                   "\n\\t", "\\n12\\t", '\\"', "\n[REDACTED PRIVATE KEY]"])
 @pytest.mark.parametrize("repeat", [30, 40_000])
 def test_blank_lines_after_the_block_scan_in_linear_time(blank, repeat):
     text, _ = _ppk(3, "\n", 6)
