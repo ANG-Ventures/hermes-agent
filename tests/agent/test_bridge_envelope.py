@@ -193,13 +193,19 @@ def _compacted_history() -> list[dict]:
 
 
 def test_a_compacted_history_names_every_row(lanes, provider):
-    rows = _envelope(lanes, _agent(), _compacted_history())["messages"]
+    history = _compacted_history()
+    body = _request(_agent(), history)["messages"]
+    rows = _accepts(lanes[BRIDGE].seen[-1][ENVELOPE_KEY], body)["messages"]
     assert [r["kind"] for r in rows] == ["compaction_summary", "human", "model", "tool_result", "tool_result", "model",
                                          "human"]
     assert rows[1]["absorbed"] == [uid(3)]
     assert [r["call_id"] for r in rows if r["kind"] == "model"] == [CALL_ID, None]
-    assert rows[2]["tool_call_uids"] == {"call_x": [uid(14), uid(15)]}
+    # The repeated id is renamed on the wire; the map follows the ids of the body, the stored one stays as it was.
+    sent = [call["id"] for call in body[rows[2]["i"]]["tool_calls"]]
+    assert len(set(sent)) == 2 and sent == [body[r["i"]]["tool_call_id"] for r in rows[3:5]]
+    assert rows[2]["tool_call_uids"] == dict(zip(sent, [uid(14), uid(15)]))
     assert [r["tool_call_uid"] for r in rows[3:5]] == [uid(14), uid(15)]
+    assert history == _compacted_history()
 
 
 def test_rows_folded_on_the_request_copy_keep_every_uid_or_lose_the_envelope(lanes, provider):
@@ -368,6 +374,27 @@ def test_the_answering_attempts_call_id_survives_a_reload(lanes, provider, tmp_p
     _agent(session_id="S", persistence=db).run_conversation("go on", conversation_history=reloaded)
     rows = _envelopes(lanes, provider)[-1]["messages"]
     assert [r["call_id"] for r in rows if r["kind"] == "model"] == sent
+
+
+@pytest.mark.parametrize("cached", [lambda r: r, copy.deepcopy], ids=["same object", "copy"])
+def test_a_reply_middleware_took_from_a_cache_has_no_call_id(lanes, provider, tmp_path, monkeypatch, cached):
+    db, cache = storage_handle(tmp_path), []
+
+    def execute(request, call, **_):
+        if not cache:
+            response = call(request)
+            cache.append(cached(response))
+            return response
+        return cache[0]
+
+    monkeypatch.setattr("hermes_cli.middleware.run_llm_execution_middleware", execute)
+    agent = _agent(session_id="S", persistence=db)
+    provider.replies = [_reply("the answer")]
+    agent.run_conversation("one")
+    agent.run_conversation("two", conversation_history=_reload(db, "S"))
+    [request] = provider.requests
+    assert [reply_call_id(m) for m in _reload(db, "S") if m["role"] == "assistant"] == [
+        request["extra_headers"][relay_headers.CALL_ID_HEADER], None]
 
 
 def test_a_streamed_reply_over_http_carries_the_header_it_was_sent_with(lanes, tmp_path, monkeypatch):

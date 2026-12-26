@@ -59,6 +59,7 @@ from agent.process_transport import waits_like_local
 from session_rules.turns import flatten_message_text
 from agent.message_metadata import (
     PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, data_use_requirement, stamp_message_timestamp, stamp_reply_call_id,
+    take_answered_call_id,
 )
 from agent.message_sanitization import (
     _sanitize_messages_surrogates, _sanitize_surrogates, _SurrogateSplicer, _splice_surrogates,
@@ -731,8 +732,7 @@ def _record_successful_api_call(
         response._api_call_success_recorded = True
     except Exception:
         pass  # a frozen response type cannot carry the stamp; recording still proceeds
-    with contextlib.suppress(Exception):  # same: the reply row then has no call id
-        response._answered_call_id = call_id_of(api_kwargs)
+    agent._answered_call = (response, call_id_of(api_kwargs))  # read by take_answered_call_id
     from agent.fallback_wall_budget import disarm
     disarm(agent)
     # Registered BEFORE the pooled-header guard below: a response whose ledger
@@ -4677,7 +4677,7 @@ def _summary_text(agent, response, **normalize_kwargs) -> str:
         # Router failure in a 200 envelope (#68396): an empty summary takes the retry slot.
         logger.warning("Iteration summary returned a router timeout shim; retrying")
         return ""
-    agent._last_response_call_id = getattr(response, "_answered_call_id", None)
+    take_answered_call_id(agent, response)
     normalized = agent._get_transport().normalize_response(response, **normalize_kwargs)
     # getattr: transport doubles / minimal normalized shapes carry only ``content``.
     if getattr(normalized, "tool_calls", None):

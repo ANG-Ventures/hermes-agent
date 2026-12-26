@@ -185,6 +185,13 @@ def stamp_reply_call_id(message: MutableMapping[str, Any], call_id: Any) -> None
         _set_display_metadata_key(message, REPLY_CALL_ID, call_id)
 
 
+def take_answered_call_id(agent: Any, response: Any) -> None:
+    """Publish the call id of the attempt that produced *response* for the rows it becomes. The attempt is kept on
+    the agent, not on the response: one that middleware serves again from a cache answers no attempt of this call."""
+    answered, agent._answered_call = getattr(agent, "_answered_call", None), None
+    agent._last_response_call_id = answered[1] if isinstance(answered, tuple) and answered[0] is response else None
+
+
 def reply_call_id(message: Any) -> Optional[str]:
     """The call id stamped on *message*, else None."""
     return _display_metadata_str(message, REPLY_CALL_ID)
