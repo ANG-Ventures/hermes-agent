@@ -27,6 +27,7 @@ from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_create_warnings import brief_warnings
 from hermes_cli.kanban_db_project_link import same_dir_workspace
 from hermes_cli.kanban_lazy import Module
+from hermes_cli.kanban_off_turn import OffTurn
 from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA,
     KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENT_READ_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
@@ -668,31 +669,18 @@ def _goal_gate(tool_name: str, task, tid: str, evidence: str, *, conn=None) -> N
 
 
 # --- Runtime-activity → board bridges (auto-heartbeat, live comment injection) ---
-# The dispatcher watchdog reads ``tasks.last_heartbeat_at``, not the agent's in-process
-# activity timestamp, so normal work is mirrored onto the board here (``kanban_heartbeat``
-# stays for notes / pre-extending a claim). Best-effort: never raise into the agent loop;
-# rate-limited per process (a race costs one harmless extra write); no-op outside a
-# dispatcher-spawned worker.
-
-# --------------------------------------------------------------------------- Runtime-activity →
-# board-heartbeat bridge (#31752)
-# --------------------------------------------------------------------------- When the agent ticks
-# ``_touch_activity`` during normal work (between tool calls, mid-stream chunks, etc.), we want the kanban
-# board's ``last_heartbeat_at`` columns to reflect that liveness so the dispatcher watchdog (which reads
-# ``tasks.last_heartbeat_at``, not the agent's in-process timestamp) doesn't reclaim an actively-running
-# worker as stale. The model is not required to call the explicit ``kanban_heartbeat`` tool for this to work
-# — that tool stays available for workers that want to attach a note or pre-emptively extend a claim across
-# a known-long op. Constraints: - Best-effort: never raise. The agent loop must not care if the bridge fails
-# (board missing, DB locked, etc.). - Rate-limited to one DB write per 60s per-process; runtime activity can
-# tick on every chunk/tool result and we don't need that resolution. - No-op outside dispatcher-spawned
-# worker context (no ``HERMES_KANBAN_TASK``). - No durable note on these auto-heartbeats; that's reserved
-# for the explicit tool which carries a model-supplied note.
+# The dispatcher watchdog reads ``tasks.last_heartbeat_at``, not the agent's in-process activity
+# timestamp, so ``_touch_activity`` mirrors normal work onto the board here (#31752); the explicit
+# ``kanban_heartbeat`` tool stays for notes / pre-extending a claim. Best-effort: never raise into the
+# agent loop; rate-limited per process; no-op outside a dispatcher-spawned worker.
 _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS = 60.0
 # -inf, not 0.0: the limiter compares against time.monotonic(), whose origin is
 # host boot on Linux. On a freshly booted host/CI microVM (uptime < interval) a
 # 0.0 seed reads as "attempted just now" and silently drops the first write.
 _auto_heartbeat_last_attempt: float = float("-inf")
 _auto_heartbeat_fence_warned = False
+_auto_heartbeat_progress_at: Optional[float] = None     # the newest, also for a write already waiting its turn
+_auto_heartbeat = OffTurn("kanban-heartbeat")           # the write must not hold the turn (t_49f10888)
 
 
 def _throttled(last_attempt: float, now: float, interval: float) -> bool:
@@ -722,31 +710,43 @@ def register_current_worker_from_env() -> bool:
         return True
 
 
-def heartbeat_current_worker_from_env(progress_at: Optional[float] = None) -> bool:
+def _off_turn(write: Callable[[], bool]) -> Callable[..., bool]:
+    """``write`` when a heartbeat is due, off the turn; True iff it succeeded while the turn waited."""
+    def heartbeat(progress_at: Optional[float] = None) -> bool:
+        global _auto_heartbeat_last_attempt, _auto_heartbeat_progress_at
+        if not os.environ.get("HERMES_KANBAN_TASK") or _is_delegated_child_context():
+            # An in-process delegate child's activity is not the worker's liveness; checked before
+            # stamping the window so a chatty child cannot starve the worker's own heartbeat.
+            return False
+        if not _is_dispatcher_owned_worker() and not _delegation_ctx(
+                "is_delegated_child_process_context", False):
+            # A cron run fired in-process from the worker is not the worker's liveness either.
+            return False
+        _auto_heartbeat_progress_at = progress_at
+        now = time.monotonic()
+        if _auto_heartbeat.busy or _throttled(
+                _auto_heartbeat_last_attempt, now, _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS):
+            return False
+        _auto_heartbeat_last_attempt = now
+        return _auto_heartbeat.run(write) is True
+    return heartbeat
+
+
+@_off_turn
+def heartbeat_current_worker_from_env() -> bool:
     """Claim extension + board heartbeat for the current worker; True iff both writes
     succeed. ``HERMES_KANBAN_RUN_ID`` pins the run row so a reclaimed stale run is not
     heartbeated; ``HERMES_KANBAN_CLAIM_LOCK`` absent -> default claimer (local workers)."""
-    global _auto_heartbeat_last_attempt, _auto_heartbeat_fence_warned
-    tid = os.environ.get("HERMES_KANBAN_TASK")
-    now = time.monotonic()
-    if not tid or _throttled(_auto_heartbeat_last_attempt, now, _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS):
-        return False
-    if _is_delegated_child_context():
-        # An in-process delegate child's activity is not the worker's liveness; checked before
-        # stamping the window so a chatty child cannot starve the worker's own heartbeat.
-        return False
-    if not _is_dispatcher_owned_worker() and not _delegation_ctx(
-            "is_delegated_child_process_context", False):
-        # A cron run fired in-process from the worker is not the worker's liveness either.
-        return False
-    _auto_heartbeat_last_attempt = now
+    global _auto_heartbeat_fence_warned
+    tid = os.environ["HERMES_KANBAN_TASK"]
     try:
         from hermes_cli import kanban_db_dispatch as kbd
         with _board(None, verb="worker", card_ids=(tid,), quiet_close=True) as (kb, conn):
             ops: tuple[tuple[str, Callable[[], Any]], ...] = (
                 ("heartbeat_claim", lambda: kb.heartbeat_claim(conn, tid, claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"))),
                 ("heartbeat_worker", lambda: kbd.heartbeat_worker(
-                    conn, tid, note=None, expected_run_id=_worker_run_id(tid), progress_at=progress_at)),
+                    conn, tid, note=None, expected_run_id=_worker_run_id(tid),
+                    progress_at=_auto_heartbeat_progress_at)),
             )
             succeeded = True
             for op, call_op in ops:
