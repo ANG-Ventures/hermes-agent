@@ -33,7 +33,8 @@ that keeps answering through its holder keeps its chat. The clock counts the tim
 
 **Home.** With *home*, the computer of that name gets every chat no session holds, and may speak without a frame header
 in every chat another computer does not hold: a gateway that runs the bot's sessions itself, with no lease. Without
-it, a chat no session holds waits for a hold.
+it, a chat no session holds waits for a hold. ``DiscordHolder`` gives a home and no keys, so there no other computer
+can hold a chat. Before one process gets both, a restart must keep the home out of the chats that were held.
 
 Who holds what is in memory. A holder that restarts hears each host's next hold; its own lease and its move are FAB-H4.
 """
@@ -275,6 +276,8 @@ class ChatOwnership:
             chats = {chat for chat in self.buffer.chats() if self.owner(chat) == host}
             for entry in self.buffer.unacked(chats):
                 if entry.sent_on is link or self.buffer.get(entry.buffer_id) is not entry:
+                    continue
+                if self.owner(entry.chat) != host:  # the chat went to another computer during a write
                     continue
                 try:
                     written = await self._server.deliver(host, entry.event, entry.buffer_id)

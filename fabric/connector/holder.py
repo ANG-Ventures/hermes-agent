@@ -7,7 +7,7 @@ The holder reads the same settings as the gateway: a home with a copy of the pro
 with ``DISCORD_BOT_TOKEN``, the ``DISCORD_*`` and ``GATEWAY_ALLOW*`` lines (who may talk to the bot is decided here,
 the gateway does not ask again) and ``GATEWAY_RELAY_SECRET``. It listens where
 ``platforms.discord.holder.url`` points, on this computer's loopback; the gateway's computer reaches it by an ssh
-forward of the same port. In that home it keeps ``connector/holder.db``: messages of the chats, mode 0600.
+forward of the same port. In that home it keeps ``connector/holder-<bot_id>.db``: messages of the chats, mode 0600.
 
 After a restart it sends what the gateway had not taken, and reads each recent channel's history for what was sent
 while it was down, by the adapter's own restart sweep (``Taken`` is the transcript that sweep asks). On a first start
@@ -136,9 +136,10 @@ async def _always() -> bool:
     return True
 
 
-def open_buffer(home: Path) -> tuple[Buffer, bool]:
-    """The holder's file in *home*, and whether this is its first start."""
-    path = home / "connector" / "holder.db"
+def open_buffer(home: Path, bot_id: str) -> tuple[Buffer, bool]:
+    """The holder's file for the bot in *home*, and whether this is its first start. Another bot put in the same home
+    gets a file of its own: it may not hand on what was said to the first."""
+    path = home / "connector" / f"holder-{bot_id}.db"
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     first_start = not path.exists()
     return Buffer(path=path), first_start

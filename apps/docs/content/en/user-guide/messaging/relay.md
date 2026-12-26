@@ -171,7 +171,7 @@ whether Discord and the gateway are connected and how many messages wait.
 
 To switch over, start the holder, wait for `"discord_ready": true`, set `connection` and restart the gateway at once.
 No message is lost; one sent while both are connected is answered twice. To go back, set `local`, restart the
-gateway, then stop the holder and delete its `connector/holder.db`, which may still hold messages.
+gateway, then stop the holder and delete its `connector/holder-<bot_id>.db`, which may still hold messages.
 
 A `connection` that cannot work (a missing value, no secret, a relay URL already in use) is logged as an error and
 the gateway connects to Discord itself. Voice channels, new slash commands and reading a channel's history need

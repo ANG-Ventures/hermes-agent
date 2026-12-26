@@ -182,7 +182,8 @@ def _adapter_for_subscription(runner: Any, platform: Any, sub: dict, owner_profi
     config = getattr(runner, "config", None)
     if not getattr(config, "multiplex_profiles", False):
         return adapter
-    primary = runner.adapters.get(platform)
+    # The primary's relay is the primary bot too: what it borrows it to passes the route gate below.
+    primary = runner.adapters.get(platform) or runner._fronting_relay(platform, None)
     if adapter is not None and adapter is not primary:
         return adapter
     profile = owner_profile or getattr(runner, "_kanban_notifier_profile", None)

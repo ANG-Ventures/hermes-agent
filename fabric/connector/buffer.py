@@ -41,10 +41,11 @@ class Entry:
 
 class Buffer:
     def __init__(self, max_entries: int = MAX_ENTRIES, path: Optional[Path] = None) -> None:
-        self._max, self._next = max_entries, 1
+        self._max = max_entries
         self._entries: dict[str, Entry] = {}  # in arrival order
         if path is not None:  # the file holds messages of the chats: its owner reads it, nobody else
             os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+            os.chmod(path, 0o600)  # one that was there already, from a backup say, has the mode it came with
         self._db = sqlite3.connect(path or ":memory:")
         with self._db:
             self._db.execute("CREATE TABLE IF NOT EXISTS entry (id INTEGER PRIMARY KEY AUTOINCREMENT, "

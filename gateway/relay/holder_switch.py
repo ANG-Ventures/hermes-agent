@@ -89,7 +89,8 @@ def discord_holder(*, log: bool = False) -> Optional[Holder]:
         if holder is None:
             return None
         gateway: Any = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
-        if os.environ.get("GATEWAY_RELAY_URL", "").strip() or gateway.get("relay_url"):
+        relay = PlatformConfig.from_dict(platform_blocks(home, "relay")[1])
+        if os.environ.get("GATEWAY_RELAY_URL", "").strip() or gateway.get("relay_url") or relay.extra.get("relay_url"):
             raise ValueError("a relay URL is set, and a gateway has one relay link")
         if relay_explicitly_disabled():
             raise ValueError("platforms.relay.enabled is false")
@@ -107,7 +108,7 @@ def discord_holder(*, log: bool = False) -> Optional[Holder]:
 
 def connects_elsewhere(config: Any) -> bool:
     """Whether *config* (Discord's ``PlatformConfig``) is off only because a holder has the connection."""
-    return config is not None and config.disabled_by_relay and config.extra.get("connection") == "holder"
+    return getattr(config, "disabled_by_relay", False) and config.extra.get("connection") == "holder"
 
 
 def send_only(config: Any) -> Any:

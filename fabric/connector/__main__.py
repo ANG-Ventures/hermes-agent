@@ -1,6 +1,6 @@
 """``HERMES_HOME=DIR python -m fabric.connector``: hold the Discord connection of the profile in DIR.
 
-Exits 0 at once when DIR's config.yaml does not say ``platforms.discord.connection: holder``. See
+Exits 0 at once when DIR's config.yaml does not say ``platforms.discord.connection: holder``, or has Discord off. See
 ``fabric.connector.holder`` for what DIR holds, and ``gateway.relay.holder_switch`` for the settings.
 
 Exit: 0 switched off or stopped by a signal | 1 the connection failed: start it again | 2 a bad config.
@@ -31,13 +31,13 @@ async def hold() -> int:
     config = load_gateway_config()
     holder, discord = discord_holder(), config.platforms.get(Platform.DISCORD)
     if holder is None or discord is None:
-        if discord is not None and discord.extra.get("connection", "local") != "local":
+        if discord is not None and discord.enabled and discord.extra.get("connection", "local") != "local":
             return 2  # load_gateway_config logged the reason
-        print("platforms.discord.connection is not holder: nothing to do")
+        print("platforms.discord.connection is not holder, or Discord is off: nothing to do")
         return 0
     discord.extra.setdefault("group_sessions_per_user", config.group_sessions_per_user)
     discord.extra.setdefault("thread_sessions_per_user", config.thread_sessions_per_user)
-    buffer, first_start = open_buffer(get_hermes_home())
+    buffer, first_start = open_buffer(get_hermes_home(), holder.bot_id)
     # The commands Discord lists are the gateway's, with its skills and plugins; this home has neither.
     os.environ["DISCORD_COMMAND_SYNC_POLICY"] = "off"
     adapter = platform_registry.create_adapter("discord", adapter_config(discord, first_start=first_start))

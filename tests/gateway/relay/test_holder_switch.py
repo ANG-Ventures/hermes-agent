@@ -1,4 +1,6 @@
 """``platforms.discord.connection: holder``: which connection the loader leaves on, and who still finds Discord."""
+import asyncio
+import json
 import os
 from types import SimpleNamespace
 
@@ -6,11 +8,14 @@ import pytest
 import hermes_yaml as yaml
 
 from cron.scheduler_delivery import _resolve_target_transport
+from fabric.connector.__main__ import hold
 from gateway import relay
 from gateway.authz_mixin import GatewayAuthorizationMixin
 from gateway.config import Platform, load_gateway_config
 from gateway.kanban_watchers_notifier import _adapter_for_subscription, live_platform_names
+from gateway.outbound import send
 from gateway.outbound.send import _resolve_platform_config
+from gateway.profile_routing import parse_profile_routes
 
 URL = "http://127.0.0.1:18840"
 HOLDER = {"url": URL, "bot_id": "999", "gateway_id": "aegis"}
@@ -24,8 +29,8 @@ def load(tmp_path, monkeypatch):
     monkeypatch.setenv("GATEWAY_RELAY_SECRET", "s" * 64)
     monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
 
-    def write_and_load(discord):
-        (tmp_path / "config.yaml").write_text(yaml.safe_dump({"platforms": {"discord": discord}}))
+    def write_and_load(discord, **others):
+        (tmp_path / "config.yaml").write_text(yaml.safe_dump({"platforms": {"discord": discord, **others}}))
         return load_gateway_config()
     return write_and_load
 
@@ -62,10 +67,18 @@ def test_a_relay_in_use_stays_the_relay(load, monkeypatch):
     assert relay.relay_url() == "wss://connector.example"
 
 
+def test_a_relay_named_in_the_platforms_block_stays_the_relay(load):
+    config = load({"connection": "holder", "holder": HOLDER},
+                  relay={"enabled": True, "extra": {"relay_url": "wss://connector.example"}})
+    assert config.platforms[Platform.RELAY].extra["relay_url"] == "wss://connector.example"
+    assert config.platforms[Platform.DISCORD].enabled
+
+
 def test_a_switched_off_discord_stays_off(load):
     config = load({"enabled": False, "connection": "holder", "holder": HOLDER})
     assert not config.platforms[Platform.DISCORD].enabled
     assert relay.relay_url() is None
+    assert asyncio.run(hold()) == 0   # and the holder process has nothing to do, which is no error
 
 
 def test_a_script_and_a_cron_job_send_with_the_token_as_before(load):
@@ -75,6 +88,36 @@ def test_a_script_and_a_cron_job_send_with_the_token_as_before(load):
     resolved, error = _resolve_target_transport({"id": "job"}, Platform.DISCORD, "discord", {"chat_id": "13"}, {}, config)
     assert error is None
     assert (resolved[1].enabled, resolved[1].token) == (True, "test-token")
+
+
+def test_a_send_reaches_a_channel_this_gateway_never_talked_in(load, monkeypatch):
+    sent = []
+
+    async def deliver(_platform, pconfig, chat_id, message, **_kwargs):
+        sent.append((pconfig.token, chat_id, message))
+        return {"success": True}
+    monkeypatch.setattr(send, "_send_pinned_to_platform", deliver)
+    load({"connection": "holder", "holder": HOLDER})
+    result = json.loads(send._handle_send({"target": "discord:123456789012345678", "message": "hi"}))
+    assert result.get("success"), result
+    assert sent == [("test-token", "123456789012345678", "hi")]
+
+
+def test_a_chat_routed_to_one_profile_gets_no_kanban_line_of_another_through_the_relay(load, monkeypatch):
+    monkeypatch.setattr("gateway.run._multiplex_profile_homes", lambda _config: [("default", None), ("ops", None)])
+
+    class Runner(GatewayAuthorizationMixin):
+        config = load({"connection": "holder", "holder": HOLDER})
+        config.multiplex_profiles = True
+        config.profile_routes = parse_profile_routes([{"platform": "discord", "chat_id": "13", "profile": "ops"}])
+        through = SimpleNamespace(fronts_platform=lambda platform: platform is Platform.DISCORD,
+                                  _transport=SimpleNamespace(_identities=[("discord", "999")]))
+        adapters, _profile_adapters, _primary_profile_name = {Platform.RELAY: through}, {"ops": {}}, "default"
+
+    def adapter(chat_id, profile):
+        return _adapter_for_subscription(Runner(), Platform.DISCORD, {"chat_id": chat_id}, profile)
+    assert (adapter("13", "default"), adapter("14", "ops")) == (None, None)
+    assert (adapter("13", "ops"), adapter("14", "default")) == (Runner.through, Runner.through)
 
 
 def test_the_kanban_notifier_finds_discord_behind_the_relay(load):

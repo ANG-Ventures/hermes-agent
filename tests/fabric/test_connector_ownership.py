@@ -17,6 +17,7 @@ import pytest_asyncio
 from fabric.connector.buffer import Buffer
 from fabric.connector.core import MAX_FRAME_BYTES, ConnectorServer
 from fabric.connector.discord.inbound import discord_descriptor
+from fabric.connector.holder import open_buffer
 from fabric.connector.ownership import (
     COORDINATOR_DOWN_LINE,
     FENCED,
@@ -358,6 +359,26 @@ async def test_the_home_gets_and_answers_every_chat_no_other_computer_holds(dial
 
 
 @pytest.mark.asyncio
+async def test_a_chat_that_goes_to_another_computer_during_a_write_takes_the_rest_with_it(dial_home, monkeypatch):
+    rig, dial = dial_home
+    b = await dial(B)
+    await rig.message(1)
+    await rig.message(2)                  # both wait for the home
+    deliver, written = rig.server.deliver, []
+
+    async def slow(host, event, buffer_id):
+        written.append((host, event["message_id"]))
+        if len(written) == 1:
+            await b.hold(rig.grant("s1", B, 1))
+        return await deliver(host, event, buffer_id)
+    monkeypatch.setattr(rig.server, "deliver", slow)
+    home = await dial(A)
+    await async_wait_until(lambda: b.messages() == ["1", "2"], what="the chat's new computer has both")
+    await home.call(op="get_chat_info", chat_id="13")
+    assert (home.messages(), [message for host, message in written if host == A]) == (["1"], ["1"])
+
+
+@pytest.mark.asyncio
 async def test_a_hold_that_leaves_its_chat_out_is_refused(rig, dial):
     a = await dial(A)
     held = await a.call(op="fabric_hold", holds=[{"grant": rig.grant("s1", A, 1)}])
@@ -378,6 +399,25 @@ def test_what_nobody_acknowledged_outlives_the_holder(tmp_path):
     assert after.files() == [("abc", "/cache/notes.txt")]
     assert after.add(chat, {"text": "new"}).buffer_id != owed.buffer_id
     assert path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.platforms("posix")
+def test_a_file_others_could_read_is_closed_to_them(tmp_path):
+    path = tmp_path / "holder.db"
+    path.touch()
+    path.chmod(0o644)
+    Buffer(path=path)
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_another_bot_in_the_same_home_gets_nothing_of_the_first(tmp_path):
+    chat = ("discord", "", "13")
+    first, first_start = open_buffer(tmp_path, "1")
+    first.add(chat, {"text": "to the first bot"})
+    second, second_start = open_buffer(tmp_path, "2")
+    assert (first_start, second_start, second.chats()) == (True, True, set())
+    again, first_start = open_buffer(tmp_path, "1")
+    assert (first_start, again.chats()) == (False, {chat})
 
 
 # ---- the key on outbound frames -------------------------------------------------------------------------------------
