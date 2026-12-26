@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, Optional
 from agent.i18n import t
 from gateway.config import PLATFORMS_WITHOUT_MESSAGING_INGRESS, Platform
 from gateway.restart import (
+    DEFAULT_GATEWAY_BUSY_DRAIN_TIMEOUT, DEFAULT_GATEWAY_BUSY_DRAIN_TURNS,
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_SERVICE_RESTART_EXIT_CODE, LAUNCHD_WATCHDOG_DUMP_MARGIN_S,
     effective_stop_drain_timeout, effective_stop_watchdog_delay, resolve_cron_drain_budget,
     resolve_armed_shutdown_watchdog_delay, resolve_elapsed_adjusted_drain,
@@ -211,6 +212,7 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
         # ones a restart counts as stuck. Taken before the interrupt, while each marker is still held.
         stuck_strikes: dict = dataclasses.field(default_factory=dict)
         drain_elapsed: float = 0.0
+        drain_cut: bool = False  # ended early for the number of turns running (agent.busy_drain_turns)
         # API-server runs still live when the adapters were released; the adapter map is empty by the
         # time the SessionDB close gate runs, so the count has to be taken before ``adapters.clear()``.
         api_live: int = 0
@@ -1373,40 +1375,6 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
                 agent._memory_manager.shutdown_all()
         self._release_evicted_agent_soft(agent)
 
-    def _cleanup_agent_resources(self, agent: Any) -> None:
-        """Best-effort cleanup for temporary or cached agent instances."""
-        if agent is None:
-            return
-        with suppress(Exception):
-            if hasattr(agent, "shutdown_memory_provider"):
-                # Drain queued memory writes BEFORE teardown: shutdown_all() gives the single serialized
-                # worker only ~5s and cancels the rest, so a /reset or rotation could drop writes and the
-                # next session loads stale memory (#73297). Bounded, like the CLI exit path; never blocks.
-                # The teardown claim comes first: a /new that stops waiting on this job evicts the agent,
-                # and that soft release must leave extraction + provider shutdown to us.
-                _mm = getattr(agent, "_memory_manager", None)
-                if _mm is not None:
-                    with suppress(Exception):
-                        _mm.claim_teardown(session_end=True)
-                    with suppress(Exception):
-                        _mm.flush_pending(timeout=10)
-                # Pass the real transcript so ``on_session_end`` hooks don't see the empty default.
-                # ``_session_messages`` may be absent on ``object.__new__`` test stubs, hence getattr (#15165).
-                session_messages = getattr(agent, "_session_messages", None)
-                if isinstance(session_messages, list):
-                    agent.shutdown_memory_provider(session_messages)
-                else:
-                    agent.shutdown_memory_provider()
-        # Close tool resources (sandboxes, browser daemons, background processes, httpx clients).
-        with suppress(Exception):
-            if hasattr(agent, "close"):
-                agent.close()
-        # Auxiliary async clients live in a process-global cache created from worker threads; drop
-        # entries whose event loop is dead so httpx transports don't accumulate across turns.
-        with suppress(Exception):
-            from agent.auxiliary_client import cleanup_stale_async_clients
-            cleanup_stale_async_clients()
-
     # Stuck-loop (restart failure) counters
     def _stuck_loop_counts_path(self) -> Path:
         return self._restart_failure_counts_path()
@@ -1840,6 +1808,19 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
             timeout, _cron_drain_cfg, watchdog_delay=_cron_leash, elapsed=_drain_elapsed_at_fit,
             deadline_s=_stop_deadline_s,
         )
+        # Fork (t_85d36f38): with this many turns running the drain ends early, cron floor included. Few of them
+        # finish in it (6 of 99 on the six such stops of 12-23 to 12-25), and what follows needs the time.
+        _turns_at_start = self._running_agent_count() + managed_turn_count(self)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        _busy_turns = getattr(self, "_busy_drain_turns", DEFAULT_GATEWAY_BUSY_DRAIN_TURNS)
+        if 0 < _busy_turns <= _turns_at_start:
+            _busy_s = getattr(self, "_busy_drain_timeout", DEFAULT_GATEWAY_BUSY_DRAIN_TIMEOUT)
+            _uncut = max(timeout, _cron_timeout) if _cron_at_start or _api_at_start or _deleg_at_start else timeout
+            timeout, _cron_timeout = min(timeout, _busy_s), min(_cron_timeout, _busy_s)
+            if _uncut > _busy_s:
+                ctx.drain_cut = True
+                logger.warning(
+                    "Shutdown drain cut to %.1fs (from %.1fs): %d turn(s) running at its start "
+                    "(agent.busy_drain_turns=%d)", _busy_s, _uncut, _turns_at_start, _busy_turns)
         if (_cron_at_start or _api_at_start or _deleg_at_start) and _cron_timeout > timeout:
             logger.info(
                 "Shutdown drain: %d in-flight cron job(s), %d api_server run(s), %d background delegation(s) "
@@ -2288,9 +2269,12 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
                     _teardown_elapsed,
                     total_shutdown_seconds=ctx.elapsed(),
                     drain_seconds=ctx.drain_elapsed,
-                    # Only a stop that ran under the supervisor's deadline predicts the next SIGTERM.
+                    # Only a stop that ran under the supervisor's deadline predicts the next SIGTERM. Not one
+                    # whose drain was cut: its teardown spreads over the time that freed, and reserving that
+                    # would shorten the next stop's drain however few turns it has.
                     budgeted=bool(
-                        getattr(self, "_stop_requested_by_signal", False)
+                        not ctx.drain_cut
+                        and getattr(self, "_stop_requested_by_signal", False)
                         and getattr(self, "_launchd_exit_timeout_s", None) is not None
                     ),
                 )

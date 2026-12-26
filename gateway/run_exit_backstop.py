@@ -68,20 +68,21 @@ def exit_after_turn_records(future: Future, missing: Callable[[], list[str]]) ->
 
 
 def wait_for_turn_records() -> None:
-    """Wait for the write as long as the exit's cleanup may run, then say how many turns have no row: the
-    write is still running, it failed, or it finished without an acknowledgement for them."""
+    """Wait for the write as long as the exit's cleanup may run, then say how many turns' rows nothing has
+    acknowledged: the write is still running, it failed, or it finished without an answer for them. A late
+    retry may still have written such a row."""
     if _turn_records is None:
         return
     future, missing = _turn_records
     started = time.monotonic()
     pending = wait([future], timeout=max(0.0, _default_cleanup_timeout() - _AFTER_TURN_RECORDS_S)).not_done
     error = None if pending or future.cancelled() else future.exception()
-    unrecorded = missing()
-    if unrecorded or error is not None:
-        logger.warning("Exiting with %d in-flight turn(s) still unrecorded after a last %.1fs wait (write %s): %s",
-                       len(unrecorded), time.monotonic() - started,
+    unacknowledged = missing()
+    if unacknowledged or error is not None:
+        logger.warning("Exiting with %d in-flight turn(s) still unacknowledged after a last %.1fs wait (write %s): %s",
+                       len(unacknowledged), time.monotonic() - started,
                        "still running" if pending else "failed" if error is not None else "over",
-                       " ".join(unrecorded) or "none", exc_info=error)
+                       " ".join(unacknowledged) or "none", exc_info=error)
 
 
 def _graceful_exit(code: int) -> None:

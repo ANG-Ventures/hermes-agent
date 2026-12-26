@@ -6575,8 +6575,9 @@ class GatewayRunner(
         self._watchdog_pre_exit_progress = None
         agents = self._abandonable_agents()
         finalizing: list = []
-        ids, recorded = in_flight_turn_ids(agents, finalizing), []
-        self._watchdog_pre_exit_progress = (ids, recorded, finalizing)
+        owners: list = []
+        ids, recorded = in_flight_turn_ids(agents, finalizing, owners), []
+        self._watchdog_pre_exit_progress = (owners, recorded, finalizing)
         logger.warning(
             "PHASE=watchdog_pre_exit recording %d in-flight turn(s): %s", len(ids), " ".join(ids)
         )
@@ -6589,15 +6590,12 @@ class GatewayRunner(
         progress = getattr(self, "_watchdog_pre_exit_progress", None)
         if not progress:
             return "in-flight turns not yet listed"
-        ids, recorded = list(progress[0]), set(progress[1])
-        # A turn in its own final write counts once that write's hook returned;
-        # until then it is unconfirmed and named apart (Prism #1126 aa4da913768d).
-        pending = []
-        for agent, tid in list(progress[2]):
-            if getattr(agent, "_session_end_done_turn_id", None) == tid:
-                recorded.add(tid)
-            else:
-                pending.append(tid)
+        ids, recorded = [tid for _agent, tid in progress[0]], set(progress[1])
+        # A turn that writes its own row counts once that write was acknowledged, as in the exit's report
+        # (_start_turn_records); its hook returning is not enough. Until then one in its own final write is
+        # unconfirmed and named apart (Prism #1126 aa4da913768d).
+        recorded.update(tid for agent, tid in progress[0] if getattr(agent, "_session_end_row_turn_id", None) == tid)
+        pending = [tid for _agent, tid in progress[2] if tid not in recorded]
         missed = [t for t in ids if t not in recorded]
         line = "recorded %d of %d in-flight turn(s); not recorded: %s" % (
             len(ids) - len(missed), len(ids), " ".join(missed) or "none",

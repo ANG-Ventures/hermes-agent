@@ -1411,6 +1411,15 @@ agent:
   # /v1 runs on restart_drain_timeout like before.
   # cron_drain_timeout: 30
 
+  # A stop that begins its drain with busy_drain_turns or more turns running
+  # ends the whole drain, cron and /v1 runs included, after busy_drain_timeout
+  # seconds: so many turns rarely finish in it, and the teardown needs the time
+  # before the service manager kills the process. Interrupted turns are marked
+  # and resumed as usual. It never lengthens a drain. 0 turns = off. Read at
+  # gateway start.
+  # busy_drain_turns: 12
+  # busy_drain_timeout: 12
+
   # In-band restart wait (seconds) for active turns to finish BEFORE stop()
   # begins. /restart and SIGUSR1 refuse new work, then wait up to this cap for
   # in-flight agent, cron and API runs to complete so the requesting turn is

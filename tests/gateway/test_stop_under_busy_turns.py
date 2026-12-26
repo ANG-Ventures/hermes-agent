@@ -34,7 +34,7 @@ CHILD = textwrap.dedent(
 
     TURNS = int(sys.argv[1])
     OPTS = {"exit_timeout_s": 30.0, "drain_s": 30.0, "api_grace_s": 60, "memory_s": 30.0, "row_s": 0.0,
-            "record_wait_s": 10.0, "sweep_hangs": True, "reserve_s": None, **json.loads(sys.argv[2])}
+            "record_wait_s": 10.0, "sweep_hangs": True, "reserve_s": None, "busy": None, **json.loads(sys.argv[2])}
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(name)s %(message)s")
     home = Path(os.environ["HERMES_HOME"])
 
@@ -94,6 +94,8 @@ CHILD = textwrap.dedent(
         adapter.disconnect = _noop
         runner.session_store = store = SessionStore(sessions_dir=home / "sessions", config=GatewayConfig())
         runner._restart_drain_timeout = OPTS["drain_s"]
+        if OPTS["busy"]:
+            runner._busy_drain_turns, runner._busy_drain_timeout = OPTS["busy"]
         runner._launchd_exit_timeout_s = OPTS["exit_timeout_s"]
         runner._stop_requested_by_signal = runner._signal_initiated_shutdown = True
         runner._notify_active_sessions_of_shutdown = _noop
@@ -202,8 +204,73 @@ def test_the_exit_waits_for_turn_rows_the_stop_left_behind(tmp_path):
     assert _recorded_rows(tmp_path) == sorted(marks["stop_turn_ids"]), log
 
 
+@pytest.mark.platforms("linux", "macos")
+def test_a_stop_with_many_turns_cuts_its_drain(tmp_path):
+    """12-25 14:42: 13 turns at the drain's start, none finished in its last 16 s, 2 s left before the watchdog."""
+    log, code, marks = _stop_in_child(
+        tmp_path, exit_timeout_s=60.0, drain_s=30.0, api_grace_s=1, memory_s=0.0, sweep_hangs=False,
+        busy=[TURNS, 1.0])
+
+    assert code == 0, log
+    assert log.count(f"Shutdown drain cut to 1.0s (from 30.0s): {TURNS} turn(s) running at its start") == 1, log
+    assert f"with {TURNS} active agent(s)" in log, "the turns are interrupted as after a full drain\n" + log
+    assert marks["stop"] < 30.0, log
+    entries = json.loads((tmp_path / "sessions" / "sessions.json").read_text(encoding="utf-8"))
+    assert sum(1 for e in entries.values() if isinstance(e, dict) and e.get("resume_pending")) == TURNS
+    assert _recorded_rows(tmp_path) == sorted(marks["stop_turn_ids"]), log
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("limit", "cron", "expected"), [
+    (3, 0, (0.2, 0.2)), (3, 1, (0.2, 0.2)), (4, 0, (0.5, 0.7)), (4, 1, (0.5, 0.7)), (0, 0, (0.5, 0.7))])
+async def test_only_a_busy_stop_cuts_its_drain(monkeypatch, tmp_path, caplog, limit, cron, expected):
+    """Three turns run, through the real stop: a higher limit, or 0, leaves its drain as it was. A cut stop's
+    teardown is not kept as what the next stop must reserve: that would shorten every later drain."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from gateway.lifecycle_ledger import get_teardown_timing_path
+    from gateway.run import GatewayRunner
+    from tests.gateway.restart_test_helpers import make_restart_runner
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    runner, adapter = make_restart_runner()
+    adapter.disconnect = AsyncMock()
+    runner._stop_requested_by_signal, runner._launchd_exit_timeout_s = True, 60.0
+    runner._restart_drain_timeout, runner._cron_drain_timeout = 0.5, 0.7
+    runner._busy_drain_turns, runner._busy_drain_timeout = limit, 0.2
+    runner._active_cron_job_count = lambda: cron
+    runner._running_agents = {f"agent:main:telegram:dm:{n}": MagicMock(_session_messages=None) for n in range(3)}
+    drains, drain = [], runner._drain_active_agents
+
+    async def spy(timeout, cron_timeout=None):
+        drains.append((timeout, cron_timeout))
+        return await drain(timeout, cron_timeout)
+
+    monkeypatch.setattr(runner, "_drain_active_agents", spy)
+    monkeypatch.setattr(GatewayRunner, "_post_interrupt_grace_timeout", lambda _self: 0.0)
+    await runner.stop()
+    assert drains == [expected]
+    cut = expected[0] == 0.2
+    was = "0.7" if cron else "0.5"
+    assert (f"Shutdown drain cut to 0.2s (from {was}s): 3 turn(s) running" in caplog.text) == cut
+    assert ("Shutdown drain cut" in caplog.text) == cut
+    assert get_teardown_timing_path().exists() == (not cut)
+
+
+@pytest.mark.parametrize(("agent_yaml", "expected"), [
+    ("", (12, 12.0)), ("  busy_drain_turns: 20\n  busy_drain_timeout: 7.5\n", (20, 7.5)),
+    ("  busy_drain_turns: 0\n", (0, 12.0)), ("  busy_drain_turns: many\n  busy_drain_timeout: -1\n", (12, 12.0))])
+def test_the_drain_cut_is_read_from_config_yaml(monkeypatch, tmp_path, agent_yaml, expected):
+    import gateway.run as gateway_run
+
+    (tmp_path / "config.yaml").write_text("agent:\n  max_turns: 9\n" + agent_yaml, encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    assert gateway_run.GatewayRunner._load_busy_drain() == expected
+
+
 @pytest.mark.parametrize("ending", ["still running", "over", "failed"])
-def test_the_exit_says_how_many_turns_it_leaves_unrecorded(monkeypatch, caplog, ending):
+def test_the_exit_says_how_many_turns_it_leaves_unacknowledged(monkeypatch, caplog, ending):
     from concurrent.futures import Future
 
     from gateway import run_exit_backstop as backstop
@@ -218,7 +285,7 @@ def test_the_exit_says_how_many_turns_it_leaves_unrecorded(monkeypatch, caplog, 
     elif ending == "failed":
         writing.set_exception(OSError("ledger is gone"))
     backstop.wait_for_turn_records()
-    assert "Exiting with 2 in-flight turn(s) still unrecorded" in caplog.text
+    assert "Exiting with 2 in-flight turn(s) still unacknowledged" in caplog.text
     assert f"(write {ending}): s1:t:a s2:t:b" in caplog.text
     assert ("ledger is gone" in caplog.text) == (ending == "failed")
 
@@ -343,7 +410,7 @@ async def test_a_stalled_transcript_flush_does_not_hold_back_the_turn_records(mo
     runner, recorded, seen = object.__new__(GatewayRunner), threading.Event(), []
     runner._abandonable_agents = lambda _active: [object()]
     monkeypatch.setattr("agent.turn_finalizer.emit_abandoned_session_ends", lambda *_a: recorded.set() or 1)
-    # The flush runs on the loop: it returns only once the rows are written, or after 10 s.
+    # The flush returns only once the rows are written, or after 10 s.
     monkeypatch.setattr(GatewayRunner, "_flush_agent_transcript_at_shutdown",
                         staticmethod(lambda _agent: seen.append(recorded.wait(10.0))))
 
@@ -352,7 +419,7 @@ async def test_a_stalled_transcript_flush_does_not_hold_back_the_turn_records(mo
 
     for name in ("_finalize_session_off_loop", "_deliver_session_end_messages", "_cleanup_agent_resources_off_loop"):
         monkeypatch.setattr(GatewayRunner, name, nothing)
-    await runner._finalize_shutdown_agents({"k": object()})
+    await runner._finalize_shutdown_agents({"k": _RecordingAgent("s")})
     assert seen == [True]
 
 
@@ -508,3 +575,42 @@ async def test_a_transcript_the_store_refused_is_kept_and_tried_again(monkeypatc
     await runner._finalize_shutdown_agents({"k": agent})
     assert agent.flushes == [1, 1]
     assert kept == [("s", 1)]
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_recovery_snapshot_holds_back_no_other_first_flush(monkeypatch):
+    """Prism on 1620: a refused flush wrote its snapshot on the loop, before the next agent's first flush."""
+    import threading
+
+    refused, second = _RecordingAgent("refused"), _RecordingAgent("second")
+    second_flushed, release, waited = threading.Event(), threading.Event(), []
+    write, write_second = refused._flush_messages_to_session_db, second._flush_messages_to_session_db
+    refused._flush_messages_to_session_db = lambda messages: (write(messages), False)[1]
+    second._flush_messages_to_session_db = lambda messages: (write_second(messages), second_flushed.set())[0]
+
+    def stalled_snapshot(_session_id, _messages):
+        waited.append(second_flushed.wait(5.0))
+        waited.append(release.wait(5.0))
+
+    monkeypatch.setattr("gateway.shutdown_flush.flush_agent_history_to_file", stalled_snapshot)
+    runner = _runner_that_cleans_up(monkeypatch, lambda _session_id: None)
+    monkeypatch.setattr(type(runner), "_FINALIZE_TIMEOUT_S", 0.3)
+    try:
+        assert await runner._finalize_shutdown_agents({"a": refused, "b": second}) == 2
+        assert waited[0] is True, "the second transcript waited for the first one's snapshot"
+        assert False not in waited, "the stop waited for the stalled snapshot"
+        assert second.flushes == [1]
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_transcripts_are_flushed_without_a_thread_to_spare(monkeypatch):
+    def no_thread(*_a, **_k):
+        raise RuntimeError("can't start new thread")
+
+    agents = [_RecordingAgent(str(n)) for n in range(2)]
+    runner = _runner_that_cleans_up(monkeypatch, lambda _session_id: None)
+    monkeypatch.setattr(type(runner), "_get_or_create_pool", no_thread)
+    await runner._finalize_shutdown_agents({a.session_id: a for a in agents})
+    assert [a.flushes for a in agents] == [[1], [1]]
