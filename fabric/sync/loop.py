@@ -29,6 +29,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from functools import partial
 from itertools import islice
+from pathlib import Path
 from typing import Any, Optional
 
 from fabric.contracts import wire
@@ -54,8 +55,10 @@ _SLOWEST_BYTES_PER_S = 2 * 1024 * 1024      # how long a big batch may take befo
 Send = Callable[[str, Mapping[str, Any], int], Any]
 #: ``before_push(session id) -> its carry manifest``, or None for an empty one. Card FAB-L1's hook.
 BeforePush = Callable[[str], Optional[dict[str, Any]]]
-#: ``leases(session id) -> the grant it is pushed under``.
-Leases = Callable[[str], Mapping[str, Any]]
+#: ``leases(session id) -> the grant it is pushed under``, or None: this computer holds no grant for it, and it waits.
+Leases = Callable[[str], Optional[Mapping[str, Any]]]
+#: ``pulled(session id) -> the copy_position its history here was imported at`` (``pull.pulled``), or None.
+Pulled = Callable[[str], Optional[Mapping[str, Any]]]
 
 
 def _now_ms() -> int:
@@ -71,6 +74,18 @@ def single_writer(host: str, key_id: str, key: bytes, now_ms: Callable[[], int] 
     return lease
 
 
+def granted(path: Path, otherwise: Leases = lambda _session_id: None) -> Leases:
+    """Leases from the file the lease client keeps (``LeaseClient``'s ``grants_file``), read at each push: the
+    coordinator's grant of a session this computer holds, and *otherwise*'s answer for any other session."""
+    def lease(session_id: str) -> Optional[Mapping[str, Any]]:
+        try:
+            held = json.loads(path.read_text(encoding="utf-8")).get(session_id)
+        except FileNotFoundError:   # the lease client has not held a session yet
+            held = None
+        return held or otherwise(session_id)
+    return lease
+
+
 def sender(url: str, key_id: str, key: bytes) -> Send:
     """A ``send`` to the receiver at *url*."""
     def send(name: str, args: Mapping[str, Any], size: int) -> Any:
@@ -82,11 +97,13 @@ def sender(url: str, key_id: str, key: bytes) -> Send:
 
 
 class Source:
-    """One profile's store, and where its sessions' summary trees are read (*tree*: ``export_session_tree``)."""
+    """One profile's store, where its sessions' summary trees are read (*tree*: ``export_session_tree``), and which
+    of its sessions were imported from the copy (*pulled*)."""
 
     def __init__(self, name: str, admin: ProfileRepairAdmin,
-                 tree: Callable[[str], Optional[dict[str, Any]]] = lambda _session_id: None) -> None:
-        self.name, self.tree, self._admin = name, tree, admin
+                 tree: Callable[[str], Optional[dict[str, Any]]] = lambda _session_id: None,
+                 pulled: Pulled = lambda _session_id: None) -> None:
+        self.name, self.tree, self.pulled, self._admin = name, tree, pulled, admin
         self._open: Optional[tuple[ExitStack, SessionCopyReader]] = None
         self.seen: Optional[int] = None     # the version up to which writes were noticed
         self._marks: SessionCopyMarks = ()
@@ -274,6 +291,9 @@ class SyncLoop:
     def _push(self, source: Source, session_id: str, waited_s: float) -> bool:
         """Send the next batch of what the copy lacks; whether there is more to send."""
         lease = self._leases(session_id)
+        if lease is None:
+            logger.warning("push session=%s: skipped, this computer holds no grant for it", session_id)
+            return False
         sent = self._state.get(session_id)
         if sent is not None and sent.home != source.name:
             logger.error("push session=%s: skipped, the copy is of the one in %s, not of %s", session_id, sent.home,
@@ -348,8 +368,14 @@ class SyncLoop:
             found = same or fresh
             found.sure, found.tail, found.tree_due = True, True, False
             return found
+        base = source.pulled(session_id)
+        if base is not None and base["epoch"] == position["epoch"]:
+            # The history here was imported from the copy at ``base``, and the copy is still of that epoch: the new
+            # epoch starts on it. One batch: the receiver files what a whole-session batch does not carry.
+            fresh.base_epoch, fresh.base_version, fresh.replaces = base["epoch"], base["version"], True
+            return fresh
         logger.error("push session=%s: held back, the copy is of epoch %d: import it here first", session_id,
-                     position["epoch"])     # card FAB-S2's grants lead here; ``single_writer``'s never do
+                     position["epoch"])     # a grant of a later epoch for a history that was not pulled
         return None
 
     def _read(self, source: Source, session_id: str, sent: Sent) -> Optional[SessionCopyDelta]:
@@ -394,13 +420,14 @@ class SyncLoop:
                     if piece is not _NO_TREE:
                         old_tree = moved_tree = False
         batch = {"v": wire.VERSION, "session_id": session_id, "host": lease["host"], "epoch": sent.epoch,
-                 "base_epoch": 0, "base_version": 0, "prev_hash": sent.head,
+                 "base_epoch": sent.base_epoch, "base_version": sent.base_version, "prev_hash": sent.head,
                  "after_version": sent.version, "through_version": max(delta.through, sent.version),
                  "row_count": sent.rows + delta.new, "rows": rows, "session_export": export,
                  "manifest": self._manifest(session_id), "grant": dict(lease)}
         after = Sent(sent.home, sent.epoch, sent.head, batch["through_version"], batch["row_count"],
                      delta.version if delta.complete else source.marks[0][0], digests, tree, tree_due, tail=sent.tail,
-                     old_tree=old_tree, moved_tree=moved_tree)
+                     old_tree=old_tree, moved_tree=moved_tree, base_epoch=sent.base_epoch,
+                     base_version=sent.base_version)
         return batch, after, more
 
     def _tree_piece(self, source: Source, session_id: str, sent: Optional[dict[str, Any]],

@@ -4,6 +4,7 @@ Each computer is a home with its own ``lcm.db``. The live message list is what t
 """
 import copy
 import json
+import re
 import sqlite3
 
 import pytest
@@ -11,7 +12,8 @@ import pytest
 from plugins.context_engine.lcm import engine as lcm_engine
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.dag import SummaryNode
-from plugins.context_engine.lcm.session_move import export_session_tree, import_session_tree
+from plugins.context_engine.lcm.session_move import (
+    export_session_tree, import_session_tree, renumber_live_summaries)
 from plugins.context_engine.lcm.tools import lcm_describe, lcm_expand
 
 SID = "moved"
@@ -93,6 +95,22 @@ def test_the_tree_answers_as_before_and_survives_the_next_compaction(pair):
     # Rows alone are not enough: without the tree this compaction drops the summary of questions 1 to 53.
     text = str(b.talk(copy.deepcopy(live), 60))
     assert f"node {new_top})" in text and "SUMMARY from question 1\\n" in text
+
+
+def test_the_live_summary_headings_name_the_new_computers_numbers(pair):
+    a, b = pair
+    live = a.talk(a.talk([], 1), 20)
+    named = lambda rows: sorted(set(map(int, re.findall(r" Summary \(d\d+, node (\d+)\)\]", str(rows)))))
+    old = named(live)
+    quoted = {"role": "user", "content": f"[Recent Summary (d0, node {old[0]})] was archived", "active": 0}
+    numbers = move(a, b)
+    b.start()
+    assert old and any("error" in json.loads(lcm_expand({"node_id": node}, engine=b.engine)) for node in old)
+    *moved, kept = renumber_live_summaries([*live, quoted], numbers)
+    assert named(moved) == [numbers[node] for node in old] and kept == quoted
+    assert [{**row, "content": None} for row in moved] == [{**row, "content": None} for row in live]
+    for node in named(moved):
+        assert "error" not in json.loads(lcm_expand({"node_id": node}, engine=b.engine))
 
 
 def test_a_deep_tree_moves_there_and_back(pair):

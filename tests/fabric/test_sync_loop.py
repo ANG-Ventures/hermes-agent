@@ -18,8 +18,8 @@ import pytest
 
 from fabric.contracts import wire
 from fabric.receiver import CentralStore, call, listen
-from fabric.sync import Source, StateLocked, SyncLoop, SyncState, sender, single_writer
-from fabric.sync.__main__ import _source, main
+from fabric.sync import Source, StateLocked, SyncLoop, SyncState, granted, pull_session, pulled, sender, single_writer
+from fabric.sync.__main__ import _loop, _source, main
 from fabric.sync.tree import next_piece
 from persistence import PermanentStoreError, ProfileScope
 from persistence.conversation.messages import NewMessage
@@ -518,6 +518,72 @@ def test_a_session_that_moved_away_is_filed_as_a_tail_and_one_that_came_back_is_
     seed_messages(rig.host.store, SID, said("user", "granted again, but g1 was never imported here"))
     rig.run(20)
     assert rig.central.position(SID) == before and rig.loop.counts()[0]["behind"] == 1
+
+
+def _pulled_copy(rig, session=SID):
+    return json.loads(json.dumps(rig.central.export_session(session)))
+
+
+def test_a_pulled_session_goes_on_under_the_new_epoch_and_comes_back_whole(rig):
+    _begin(rig)
+    rig.run(1)
+    there = Computer(rig.tmp / "there")
+    state = SyncState(rig.tmp / "there.db")
+    source = Source("there", SQLiteProfileRepairAdmin(there.db), pulled=lambda sid: pulled(there.home, sid))
+    loop = SyncLoop([source], state, rig.send, _granted("gpu-box", 2), clock=lambda: rig.now)
+    try:
+        position = pull_session(there.home, _pulled_copy(rig), profile_name="default")
+        assert position == rig.central.position(SID) and there.rows() == rig.host.rows()
+        seed_messages(there.store, SID, said("user", "written on the new computer"))
+        for _ in range(20):
+            loop.tick()
+            rig.now += 1
+        held = rig.central.position(SID)
+        assert (held["host"], held["epoch"]) == ("gpu-box", 2) and rig.central.tails() == []
+        assert rig.copy() == there.rows() and len(rig.copy()) == 3
+
+        seed_messages(rig.host.store, SID, said("user", "the old computer wrote this after the move"))
+        rig.loop._leases, rig.source.pulled = _granted("ci-box", 3), lambda sid: pulled(rig.host.home, sid)
+        pull_session(rig.host.home, _pulled_copy(rig), profile_name="default")
+        assert [row["content"] for row in rig.host.rows()] == [row["content"] for row in there.rows()]
+        seed_messages(rig.host.store, SID, said("user", "back on the first computer"))
+        rig.run(20)
+        held = rig.central.position(SID)
+        assert (held["host"], held["epoch"]) == ("ci-box", 3) and rig.same() and len(rig.copy()) == 4
+        assert rig.central.tails() == []
+    finally:
+        loop.close()
+        state.close()
+        there.backend.close()
+
+
+def test_a_session_with_no_grant_waits_and_the_lease_clients_file_gives_one(rig):
+    grants = rig.tmp / "grants.json"
+    rig.loop._leases = granted(grants)
+    _begin(rig)
+    rig.run(20)
+    assert rig.pushes() == []
+    grants.write_text(json.dumps({SID: _granted("ci-box", 4)(SID)}))
+    rig.run(400)                        # the next sweep offers it again
+    assert rig.central.position(SID)["epoch"] == 4 and rig.same()
+    other = granted(grants, single_writer("ci-box", "test-1", KEYS["test-1"]))("a-session-with-no-lease")
+    assert other is not None and other["epoch"] == 1
+
+
+def test_the_loop_process_takes_the_grants_file_in_place_of_single_writer(rig):
+    for wrong in ({"single_writer": False}, {"single_writer": False, "grants": ""}):
+        with pytest.raises(ValueError, match="single_writer"):
+            _loop(json.loads(_config(rig.tmp, "http://127.0.0.1:9", [rig.host.home], **wrong).read_text()), [rig.host.home])
+    grants = rig.tmp / "grants.json"
+    grants.write_text(json.dumps({SID: _granted("ci-box", 7)(SID)}))
+    config = json.loads(_config(rig.tmp, "http://127.0.0.1:9", [rig.host.home], single_writer=False,
+                                grants=str(grants)).read_text())
+    loop, state = _loop(config, [rig.host.home])
+    try:
+        assert loop._leases(SID)["epoch"] == 7 and loop._leases("another") is None
+    finally:
+        loop.close()
+        state.close()
 
 
 # ---- the summary tree and the carry hook

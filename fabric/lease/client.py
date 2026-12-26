@@ -15,6 +15,8 @@ The rules (spec 4.3, and the model check of it on card t_32033cf3):
   stopped keeps working past 45 s. It stays frozen until its own renewal is answered or the holder is lost.
 * **Moved**: the coordinator answered that the session is held under a later epoch. It stops and is dropped.
 * **Release** is sent only for a session whose loop has ended (``ended``).
+* **The grants are readable**: ``grant`` gives a held session's grant as last renewed, and with ``grants_file`` every
+  change of them is written to that file, for the sync loop, which is another process (``fabric.sync.granted``).
 
 ``on_stop(session_id, reason)`` is where the gateway ends the session's work: no new model call, no new tool call,
 running commands killed within ``ORPHAN_GRACE_S``.
@@ -24,9 +26,11 @@ from __future__ import annotations
 import enum
 import json
 import logging
+import os
 import threading
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from fabric.contracts import wire
@@ -83,9 +87,9 @@ class LeaseClient:
     def __init__(self, host: str, post: Post, *, clock: Optional[Callable[[], float]] = None,
                  holder_word: Callable[[str], HolderWord] = lambda _session_id: HolderWord.NOTHING,
                  on_stop: Callable[[str, str], None] = lambda _session_id, _reason: None,
-                 keys: Optional[Mapping[str, bytes]] = None):
+                 keys: Optional[Mapping[str, bytes]] = None, grants_file: Optional[Path] = None):
         self.host, self._post, self._clock = host, post, clock or sleep_counting_clock()
-        self._holder_word, self._on_stop, self._keys = holder_word, on_stop, keys
+        self._holder_word, self._on_stop, self._keys, self._grants_file = holder_word, on_stop, keys, grants_file
         self._held: dict[str, _Held] = {}
         self._lock = threading.Lock()
         self._renewed_at = self._clock()
@@ -100,6 +104,24 @@ class LeaseClient:
             raise ValueError(f"the grant is for {grant['host']}, not {self.host}")
         with self._lock:
             self._held[grant["session_id"]] = _Held(dict(grant), sent_at, self._clock())
+        self._publish()
+
+    def grant(self, session_id: str) -> Optional[dict]:
+        """The grant this computer holds *session_id* under, as last renewed; None for a session it does not hold.
+        A stopped session still has one: its last rows are pushed under it."""
+        with self._lock:
+            held = self._held.get(session_id)
+            return dict(held.grant) if held is not None else None
+
+    def _publish(self) -> None:
+        """Write every held grant to ``grants_file``, whole, under a new name first."""
+        if self._grants_file is None:
+            return
+        with self._lock:
+            grants = {session_id: held.grant for session_id, held in self._held.items()}
+            fresh = self._grants_file.with_name(self._grants_file.name + ".new")
+            fresh.write_text(json.dumps(grants), encoding="utf-8")
+            os.replace(fresh, self._grants_file)
 
     def confirm(self, sessions: Mapping[str, Optional[int]]) -> None:
         """The gateway, from the loop that runs them: these sessions are in a live process. Each value is the
@@ -147,6 +169,7 @@ class LeaseClient:
         if released:
             with self._lock:
                 self._held.pop(session_id, None)
+            self._publish()
         return released
 
     def _check(self, session_id: str, stop: str = "") -> bool:
@@ -215,6 +238,7 @@ class LeaseClient:
                         held.stopped = ""
                 else:
                     logger.warning("lease renewal refused for one session: %s", item.get("reason", "not its grant"))
+        self._publish()
         for session_id in moved:
             self._on_stop(session_id, "moved")
         if progress:

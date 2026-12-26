@@ -1,6 +1,6 @@
 """One session's LCM data, out of one computer's ``lcm.db`` and into another's (fork-only; t_bd6e93fb).
 
-Nothing calls this yet; the fabric's session move will. Why it is needed: the summary
+The fabric's session move calls it (``fabric/sync/pull.py``). Why it is needed: the summary
 text in a moved session's live rows is scaffolding to the engine, which rebuilds it from the tree at each compaction.
 Without the tree, the first compaction on the new computer drops every earlier summary.
 
@@ -15,6 +15,7 @@ computer either), and data the engine derives again (embeddings, rollups, teleme
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from bisect import bisect_right
 from contextlib import closing
@@ -110,6 +111,20 @@ def import_session_tree(db_path: str | Path, payload_dir: str | Path, payload: d
             raise
     below = {i for n in of_nodes for i in sources[n]}
     return {old: node[old] for old in sources if old not in below}
+
+
+#: The heading the engine gives each summary in the live text (``engine.py``, where the summary message is built).
+_HEADING = re.compile(r"(\[[^\[\]\n]* Summary \(d\d+, node )(\d+)(\)\])")
+
+
+def renumber_live_summaries(rows: list[dict[str, Any]], numbers: dict[int, int]) -> list[dict[str, Any]]:
+    """*rows* (the state.db rows of the moved session) with the node numbers in the summary headings of the live
+    ones replaced by *numbers*, ``import_session_tree``'s answer. The agent reads those headings and passes the
+    number to ``lcm_expand``, which knows only this store's. A number that is not in *numbers* stays."""
+    def new(found: re.Match[str]) -> str:
+        return f"{found[1]}{numbers.get(int(found[2]), found[2])}{found[3]}"
+    return [{**row, "content": _HEADING.sub(new, row["content"])}
+            if row.get("active", 1) and isinstance(row.get("content"), str) else row for row in rows]
 
 
 def _import_lifecycle(conn: GuardedConnection, row: dict[str, Any], store: dict[int, int]) -> None:

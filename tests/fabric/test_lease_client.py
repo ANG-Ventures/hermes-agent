@@ -6,6 +6,7 @@ lives in hermes-home (scripts/allocd.py); ``Coordinator`` here is its rule and n
 and another computer gets a session no sooner than 75 s after the holder computer's last renewal and, for a chat,
 45 s after the chat's holder last heard it.
 """
+import json
 import threading
 import time
 
@@ -337,6 +338,21 @@ def test_a_release_is_refused_until_the_loop_has_ended_and_then_frees_the_sessio
     assert [path for path, _who, _body in coordinator.calls] == ["/session/release"]
     assert "s1" not in a.client.sessions()
     assert b.ask("s1") is not None and b.client.sessions()["s1"]["epoch"] == 2    # 20 s in, no 75 s wait
+
+
+def test_the_held_grants_are_readable_and_kept_in_a_file_for_the_sync_loop(world, coordinator, tmp_path):
+    held = tmp_path / "grants.json"
+    a = Computer("ace-ai", world, coordinator, grants_file=held)
+    first = a.ask("s1")
+    assert a.client.grant("s1") == first and a.client.grant("s2") is None
+    assert json.loads(held.read_text()) == {"s1": first}
+    for world.real in range(1, 17):
+        a.second()
+    renewed = a.client.grant("s1")
+    assert renewed["expires_at_ms"] > first["expires_at_ms"] and json.loads(held.read_text()) == {"s1": renewed}
+    a.client.ended("s1")
+    assert a.client.grant("s1") == renewed      # its last rows are pushed under it
+    assert a.client.release("s1") and json.loads(held.read_text()) == {}
 
 
 def test_a_session_whose_loop_has_ended_is_not_renewed(world, coordinator):
