@@ -139,7 +139,7 @@ def test_gh_unreadable_passes_with_event(kanban_home, monkeypatch):
 
 def test_unreadable_pr_event_says_why_per_pr(kanban_home, monkeypatch):
     """The real reader: each PR's gh failure reaches the event as one redacted line (t_4bbb5a3b)."""
-    token = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+    body = "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
     repo = "ANG-Ventures/hermes-agent"
 
     def gh(argv, **_kw):
@@ -148,15 +148,16 @@ def test_unreadable_pr_event_says_why_per_pr(kanban_home, monkeypatch):
             raise subprocess.TimeoutExpired("gh", 10)
         rc, out, err = {
             "1": (3, "", "usage noise\ngh-shim: REFUSED: profile has no lane\n"),
-            "2": (1, "", f"bad credentials for {token}"),
+            "2": (1, "", f"bad credentials for ghp_{body}"),
             "3": (0, "[]", ""),
+            "5": (1, "", f"bad credentials for ghp_\n{body}\n"),  # wrapped after the prefix
         }[number]
         return subprocess.CompletedProcess(argv, rc, out, err)
 
     monkeypatch.setattr(hh.subprocess, "run", gh)
     with kb.connect() as conn:
         tid, run = _handoff(conn, monkeypatch, hh.read_pr, "")
-        prs = [f"{repo}#{n}" for n in (1, 2, 3, 4)]
+        prs = [f"{repo}#{n}" for n in (1, 2, 3, 4, 5)]
         ok, reason = kb.request_review(
             conn, tid, summary=f"{' '.join(prs)} head b78653d4", reviewer="argus",
             expected_run_id=run, with_reason=True)
@@ -165,7 +166,8 @@ def test_unreadable_pr_event_says_why_per_pr(kanban_home, monkeypatch):
     assert event["prs"] == prs == list(event["why"])
     why = [event["why"][pr] for pr in prs]
     assert why[0] == "gh rc=3: gh-shim: REFUSED: profile has no lane"
-    assert why[1].startswith("gh rc=1: bad credentials for") and token not in why[1]
+    assert why[1].startswith("gh rc=1: bad credentials for")
+    assert body not in json.dumps(event)
     assert "not with a PR" in why[2]
     assert "timed out" in why[3]
 
