@@ -9,7 +9,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli import kanban_journal, kanban_slow_write
+from hermes_cli import kanban_journal
 from hermes_cli.kanban_lock_time import heartbeat_txn
 
 SLOW_FSYNC = 0.15
@@ -46,32 +46,43 @@ def _settings(conn):
     return [conn.execute(f"PRAGMA {name}").fetchone()[0] for name in ("synchronous", "wal_autocheckpoint")]
 
 
-def test_a_heartbeat_on_a_loaded_board_holds_the_lock_under_100_ms(board, slow_disk, monkeypatch):
+@pytest.mark.requires_wal
+def test_heartbeats_on_a_loaded_board_make_no_fsync_under_the_lock(board, monkeypatch):
     conn, _ = board
     cards = [_running_card(conn, f"w{i}") for i in range(8)]
-    holds, ended = [], kanban_slow_write.TxnClock.ended
+    here = threading.local()        # the connection whose transaction this thread has open
+    commits, under_lock, failed = [], [], []
+    boundary, fsync = kbc._execute_boundary_with_retry, os.fsync
 
-    def timed(clock):
-        if clock._begun:
-            holds.append(time.monotonic() - clock._begun)
-        ended(clock)
+    def at_boundary(own, sql):
+        if sql == "COMMIT":
+            commits.append(_settings(own))      # what decides whether SQLite syncs inside this COMMIT
+        boundary(own, sql)
+        here.conn = own
 
-    monkeypatch.setattr(kanban_slow_write.TxnClock, "ended", timed)
-    failed = []
+    def counted(fd):
+        if here.conn.in_transaction:
+            under_lock.append(fd)
+        fsync(fd)
+
+    monkeypatch.setattr(kbc, "_execute_boundary_with_retry", at_boundary)
+    monkeypatch.setattr(os, "fsync", counted)
 
     def beat(i):
         for _ in range(13):
             with kbc.connect_closing() as own:
+                here.conn = own
                 if not (kb.heartbeat_claim(own, cards[i], claimer=f"w{i}") and kbd.heartbeat_worker(own, cards[i])):
                     failed.append(i)
 
     threads = [threading.Thread(target=beat, args=(i,)) for i in range(8)]
     [t.start() for t in threads]
     [t.join(120) for t in threads]
-    assert not failed and len(holds) == 8 * 13 * 2
-    assert sorted(holds)[int(len(holds) * 0.99) - 1] < 0.1
+    assert not failed and under_lock == []
+    assert commits == [[1, 0]] * (8 * 13 * 2)       # NORMAL and no checkpoint: no WAL sync
 
 
+@pytest.mark.requires_wal
 def test_a_heartbeat_commits_without_an_fsync_and_the_next_write_has_one_again(board):
     conn, tid = board
     before = _settings(conn)
@@ -83,6 +94,51 @@ def test_a_heartbeat_commits_without_an_fsync_and_the_next_write_has_one_again(b
         with heartbeat_txn(conn):
             raise KeyError(tid)
     assert _settings(conn) == before
+
+
+class _Faulty(sqlite3.Connection):
+    """Raises ``fault[1]`` once, right after running a statement equal to ``fault[0]`` (before it, for a sqlite error)."""
+    fault = None
+
+    def execute(self, sql, *args):
+        if self.fault is None or sql != self.fault[0]:
+            return super().execute(sql, *args)
+        (_, exc), self.fault = self.fault, None
+        if not isinstance(exc, sqlite3.Error):
+            super().execute(sql, *args)
+        raise exc
+
+
+@pytest.fixture
+def wal_conn(tmp_path):
+    conn = sqlite3.connect(tmp_path / "kanban.db", isolation_level=None, factory=_Faulty)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=FULL")
+    conn.execute("PRAGMA wal_autocheckpoint=100")
+    conn.execute("CREATE TABLE beats (n)")
+    yield conn
+    conn.close()
+
+
+@pytest.mark.parametrize("sql", ["PRAGMA synchronous=NORMAL", "PRAGMA wal_autocheckpoint=0", "BEGIN IMMEDIATE",
+                                 "INSERT INTO beats VALUES (1)", "COMMIT"])
+def test_an_interrupted_heartbeat_leaves_the_connection_as_it_was(wal_conn, sql):
+    wal_conn.fault = (sql, KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        with heartbeat_txn(wal_conn):
+            wal_conn.execute("INSERT INTO beats VALUES (1)")
+    assert not wal_conn.in_transaction and _settings(wal_conn) == [2, 100]
+
+
+@pytest.mark.parametrize("sql", ["PRAGMA synchronous=FULL", "PRAGMA wal_autocheckpoint=100"])
+@pytest.mark.parametrize("exc", [sqlite3.OperationalError("disk I/O error"), KeyboardInterrupt()])
+def test_a_connection_that_cannot_be_restored_is_closed(wal_conn, sql, exc):
+    wal_conn.fault = (sql, exc)
+    with pytest.raises(type(exc)):
+        with heartbeat_txn(wal_conn):
+            wal_conn.execute("INSERT INTO beats VALUES (1)")
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        wal_conn.execute("SELECT 1")
 
 
 def test_a_rollback_journal_board_keeps_its_fsync(tmp_path):
@@ -107,8 +163,14 @@ def test_the_dispatcher_sees_the_heartbeat_at_once_and_keeps_the_claim(board):
                                   "AND kind = 'heartbeat'", (tid, row["current_run_id"])).fetchone()[0] == 1
 
 
-def test_a_comment_is_journaled_under_the_lock_and_synced_once_after_it(board, slow_disk, monkeypatch):
+@pytest.mark.parametrize("mode, synced_under_lock", [
+    ("wal", [False]),               # one fsync for both lines, before add_comment returned
+    ("delete", [True, True]),       # each before COMMIT: a power loss can still undo a commit there
+])
+def test_a_comment_is_journaled_under_the_lock_and_synced_by_journal_mode(
+        board, slow_disk, monkeypatch, mode, synced_under_lock):
     conn, tid = board
+    assert conn.execute(f"PRAGMA journal_mode={mode}").fetchone()[0] == mode
     appended, real = [], kanban_journal.append
 
     def append(*args, **kw):
@@ -118,7 +180,7 @@ def test_a_comment_is_journaled_under_the_lock_and_synced_once_after_it(board, s
     monkeypatch.setattr(kanban_journal, "append", append)
     kb.add_comment(conn, tid, "ace", "hello")
     assert appended == [True, True]     # the event and the body, in commit order
-    assert slow_disk == [False]         # one fsync for both, before add_comment returned
+    assert slow_disk == synced_under_lock
     assert [e["kind"] for e in kanban_journal.read_entries(kb._journal_board_slug(conn))][-2:] == [
         "commented", "comment_body"]
 
