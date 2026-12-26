@@ -74,8 +74,9 @@ class TodoStore:
                 existing[validated["id"]] = validated
                 self._items.append(validated)
                 continue
-            if t.get("content"):
-                cur["content"] = self._cap_content(str(t["content"]).strip())
+            content = str(t.get("content") or "").strip()
+            if content:
+                cur["content"] = self._cap_content(content)
             if t.get("status") and str(t["status"]).strip().lower() in VALID_STATUSES:
                 cur["status"] = str(t["status"]).strip().lower()
             if "parent" in t:
