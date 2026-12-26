@@ -93,8 +93,10 @@ async def test_a_finished_proxied_reply_does_not_bring_back_its_hidden_thinking(
 @pytest.mark.parametrize("held", ["The CVC: 123 is on the back.\n", "Authorization\n"], ids=["value", "secret_label"])
 @pytest.mark.parametrize("leave", [_loop_error, _turn_reset, _cancel, _cancel_nothing_acked],
                          ids=lambda f: f.__name__.strip("_"))
-async def test_a_withdrawn_turn_publishes_no_held_text_however_it_ends(leave, held, transport):
+@pytest.mark.parametrize("cursor", ["", " \u2589"], ids=["no_cursor", "cursor"])
+async def test_a_withdrawn_turn_publishes_no_held_text_however_it_ends(cursor, leave, held, transport):
     consumer = _consumer(frames := [], transport)
+    consumer.cfg.cursor = cursor
     task = await _feed(consumer, ["hello there\n", held])
     before = len(frames)
     # Set without its queue item: the loop dies, or finds the turn replaced, before it sees the withdrawal.

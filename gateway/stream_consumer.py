@@ -1452,18 +1452,15 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         return self._message_id is None and not previews and only_opens_code(text)
 
     def _text_held(self) -> bool:
-        """Whether the last frame left text out, for a card that may come or for a first line of code. Never after
-        withdraw(): nothing more goes out."""
-        if self._withdraw_requested:
-            return False
+        """Whether the last frame left text out, for a card that may come or for a first line of code."""
         return self._value_held or self._waits_for_first_code_line(self._accumulated[:len(self._redacted_prefix)])
 
     async def _publish_held_text(self, *, seal_follows: bool = False) -> bool:
         """The stream stopped while text was held back (_text_held): put it on screen, masked as at a segment's end.
         ``seal_follows``: the caller seals the draft with that text, so no frame is needed. True when all of it
-        landed in real messages. Never raises."""
+        landed in real messages. A withdrawn turn publishes nothing. Never raises."""
         self._stopped = not self._final_text_known
-        if not (self._text_held() and self._accumulated):
+        if self._withdraw_requested or not (self._text_held() and self._accumulated):
             return False
         self._value_held, self._publishing_held = False, True
         tick = _Tick(got_segment_break=True)
