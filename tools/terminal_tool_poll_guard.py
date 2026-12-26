@@ -286,22 +286,29 @@ def _command_name(words: list[_Word]) -> tuple[str, list[str]]:
     return os.path.basename(texts[idx]), texts[idx + 1:]
 
 
-def _simple_command_findings(words: list[_Word], redirs: list[_Redir], in_loop: bool) -> list[str]:
+def _simple_command_findings(words: list[_Word], redirs: list[_Redir], in_loop: bool, worker: bool) -> list[str]:
     findings: list[str] = []
     for w in words:
         for sub in w.subs:
-            findings += _analyse(sub, in_loop)
+            findings += _analyse(sub, in_loop, worker)
     for r in redirs:
         if r.target is not None:
             for sub in r.target.subs:
-                findings += _analyse(sub, in_loop)
+                findings += _analyse(sub, in_loop, worker)
     texts = [w.text for w in words]
     if "setsid" in map(os.path.basename, texts) and ("-f" in texts or "--fork" in texts):
         return findings  # `setsid -f` detaches; only its argv substitutions ran here
     name, args = _command_name(words)
     if name in _SHELLS and "-c" in args[:-1]:
-        findings += _analyse(args[args.index("-c") + 1], in_loop)
-    if name == "watch":
+        findings += _analyse(args[args.index("-c") + 1], in_loop, worker)
+    if worker:
+        if _ci_read(name, args):
+            findings.append("ci")
+        if name == "sleep" and args and (m := _SLEEP_ARG_RE.fullmatch(args[0])):
+            seconds = float(m[1]) * _SLEEP_UNITS[m[2].lower()]
+            if seconds >= 60 or (in_loop and seconds > 0):
+                findings.append("wait")
+    elif name == "watch":
         findings.append("watch")
     elif name == "tail" and any(_TAIL_FOLLOW_RE.match(a) for a in args):
         findings.append("tail -f")
@@ -312,11 +319,11 @@ def _simple_command_findings(words: list[_Word], redirs: list[_Redir], in_loop: 
     if name in _SHELL_STDIN_CONSUMERS:
         for r in redirs:
             if r.heredoc_body is not None:
-                findings += _analyse(r.heredoc_body, in_loop)
+                findings += _analyse(r.heredoc_body, in_loop, worker)
     return findings
 
 
-def _analyse(src: str, in_loop: bool = False) -> list[str]:
+def _analyse(src: str, in_loop: bool = False, worker: bool = False) -> list[str]:
     """Foreground poll findings in ``src`` (``in_loop``: nested inside a loop)."""
     tokens = _tokenise(src)
     stack = [_Frame("top")]
@@ -331,7 +338,7 @@ def _analyse(src: str, in_loop: bool = False) -> list[str]:
     def end_simple():
         nonlocal words, redirs
         if words or redirs:
-            stack[-1].pending += _simple_command_findings(words, redirs, looping())
+            stack[-1].pending += _simple_command_findings(words, redirs, looping(), worker)
         words, redirs = [], []
 
     def close(kind: str):
@@ -390,7 +397,7 @@ def _analyse(src: str, in_loop: bool = False) -> list[str]:
         end_simple()
         if op == ")":
             close("subshell")
-        elif op == "&":
+        elif op == "&" and not worker:
             stack[-1].pending = []  # the whole and-or list runs in the background
         elif op in (";", "\n", ";;", ";&", ";;&"):
             top = stack[-1]
@@ -402,6 +409,41 @@ def _analyse(src: str, in_loop: bool = False) -> list[str]:
     if len(stack) != 1 or skip_for_header or funcdef:
         raise _ParseError("unterminated compound command")
     return stack[0].committed + stack[0].pending
+
+
+def _ci_read(name: str, args: list[str]) -> bool:
+    if name in {"pr-checks-wait", "pr-checks-wait.sh", "pr-checks-wait.py"}:
+        return True
+    if name != "gh" or not args:
+        return False
+    if args[0] == "api":
+        return any(re.match(r"(?:https://api\.github\.com/|/)?repos/[^/]+/[^/]+/"
+                            r"(?:actions/runs|(?:commits|check-suites)/[^/]+/check-runs|check-runs)(?:[/?]|$)", a)
+                   for a in args[1:])
+    return args[0] == "run" or args[:2] in (["pr", "checks"], ["pr", "view"])
+
+
+def _worker_ci_wait(command: str) -> bool:
+    # Treat a positive sleep inside a loop as polling: its trip count is unknown.
+    if "sleep" not in command or ("gh" not in command and "pr-checks-wait" not in command):
+        return False
+    try:
+        findings = _analyse(command, worker=True)
+    except (_ParseError, RecursionError):
+        return False
+    return "wait" in findings and "ci" in findings
+
+
+def _worker_ci_wait_guidance(command: str) -> str | None:
+    from agent.delegation_context import owns_kanban_worker_authority
+    from hermes_constants import get_default_hermes_root
+
+    if not owns_kanban_worker_authority() or not _worker_ci_wait(command):
+        return None
+    if (get_default_hermes_root() / "worker-ci-wait.off").exists():
+        return None
+    return ("Refused: Kanban worker waiting on CI; push, post the run id in your handback, "
+            "hand back; the pipeline lands it on green CI")
 
 
 def _gateway_polling_loop_guidance(command: str) -> str | None:

@@ -1457,7 +1457,7 @@ from tools.terminal_tool_background import _YIELDED_NOTE, spawn_background_proce
 from tools.terminal_tool_result import _cwd_fallback_note, finalize_foreground_result
 
 
-from tools.terminal_tool_poll_guard import _gateway_polling_loop_guidance
+from tools.terminal_tool_poll_guard import _gateway_polling_loop_guidance, _worker_ci_wait_guidance
 
 
 def _resolve_notification_flag_conflict(*, notify_on_complete: bool, watch_patterns, background: bool) -> tuple:
@@ -1806,6 +1806,9 @@ def _plan_execution(
     # value is truthy and would fire an immediate "-Ns" timeout.
     if timeout is not None and timeout <= 0:
         raise _Rejected(tool_error(f"timeout must be a positive number of seconds (got {timeout})."))
+    guidance = _worker_ci_wait_guidance(command)
+    if guidance:
+        raise _Rejected(_error_json(guidance, status="error"))
     promoted = None
     fg_max, gw_capped = FOREGROUND_MAX_TIMEOUT, False
     if not background:
