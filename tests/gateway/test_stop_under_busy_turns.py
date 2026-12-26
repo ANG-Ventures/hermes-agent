@@ -252,6 +252,8 @@ def test_a_turn_that_wrote_its_own_row_is_not_reported_missing(monkeypatch):
     _future, missing = backstop._turn_records
     assert missing() == ["a", "b"]
     finishes._session_end_emitted_turn_id = finishes._session_end_done_turn_id = "a"
+    assert missing() == ["a", "b"], "its hook returned, but nothing said the row was written"
+    finishes._session_end_row_turn_id = "a"
     assert missing() == ["b"]
 
 
@@ -417,7 +419,8 @@ async def test_a_tool_round_of_an_agent_the_budget_skips_is_flushed(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_a_stalled_second_flush_holds_up_neither_the_loop_nor_the_other_transcripts(monkeypatch):
+@pytest.mark.parametrize("stalled_first", [True, False])
+async def test_a_stalled_second_flush_holds_up_neither_the_loop_nor_the_other_transcripts(monkeypatch, stalled_first):
     import threading
 
     from gateway import run_shutdown_agent_cleanup as cleanup
@@ -433,8 +436,43 @@ async def test_a_stalled_second_flush_holds_up_neither_the_loop_nor_the_other_tr
         return 0
 
     monkeypatch.setattr(cleanup.GatewayAgentCleanupMixin, "_clean_up_until", staticmethod(out_of_time))
+    agents = [stalled, waiting] if stalled_first else [waiting, stalled]
     try:  # returns at all only if the stalled write is off the loop and bounded
-        assert await runner._finalize_shutdown_agents({"a": stalled, "b": waiting}, deadline=0.0) == 0
+        assert await runner._finalize_shutdown_agents({a.session_id: a for a in agents}, deadline=0.0) == 0
         assert (stalled.flushes, waiting.flushes) == ([1], [1, 2])
     finally:
         release.set()
+
+
+@pytest.mark.asyncio
+async def test_a_late_flush_does_not_wait_for_a_turn_worker(monkeypatch):
+    """Turns that outlived the drain can hold every worker of a capped turn pool."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    first, second = _RecordingAgent("first"), _RecordingAgent("second")
+    runner = _runner_that_cleans_up(monkeypatch, lambda session_id: (
+        second._session_messages.append({"role": "tool"}) if session_id == "first" else None))
+    release, runner._executor = threading.Event(), ThreadPoolExecutor(1)
+    runner._executor.submit(release.wait)
+    monkeypatch.setattr(type(runner), "_get_executor", lambda self: self._executor)
+    monkeypatch.setattr(type(runner), "_FINALIZE_TIMEOUT_S", 2.0)
+    try:
+        await runner._finalize_shutdown_agents({"a": first, "b": second})
+        assert second.flushes == [1, 2]
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_a_transcript_the_store_refused_is_kept_and_tried_again(monkeypatch):
+    """The real flush answers False, it does not raise, when the store is locked."""
+    kept: list = []
+    monkeypatch.setattr("gateway.shutdown_flush.flush_agent_history_to_file", lambda sid, m: kept.append((sid, len(m))))
+    agent = _RecordingAgent("s")
+    write, answers = agent._flush_messages_to_session_db, [False, True]
+    agent._flush_messages_to_session_db = lambda messages: (write(messages), answers.pop(0))[1]
+    runner = _runner_that_cleans_up(monkeypatch, lambda _session_id: None)
+    await runner._finalize_shutdown_agents({"k": agent})
+    assert agent.flushes == [1, 1]
+    assert kept == [("s", 1)]

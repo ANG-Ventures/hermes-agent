@@ -1317,7 +1317,7 @@ def emit_session_end(
                 agent._turn_abandoned_ack = (turn_id, any(a is True for a in _acks or ()))
                 return True
             agent._session_end_emitted_turn_id = turn_id
-            _invoke_hook(
+            _acks = _invoke_hook(
                 "on_session_end",
                 session_id=agent.session_id,
                 task_id=effective_task_id,
@@ -1349,6 +1349,10 @@ def emit_session_end(
                 reasoning_effort=turn_reasoning_effort(agent, _turn_calls),
                 **(failure_fields or {}),
             )
+            # A callback returns True once the turn's row is written, as above. A hook that only returned may
+            # have left the row to a late retry the exit does not wait for.
+            if any(a is True for a in _acks or ()):
+                agent._session_end_row_turn_id = turn_id
             # The marker above is set before the write; this one after it, so the
             # watchdog exit report can tell a turn still in its own final write
             # from a finished one (t_7bc6400c, Prism #1126 aa4da913768d).
@@ -1475,14 +1479,15 @@ def emit_unfinalized_session_end(agent, turn_id, *, result=None, exc=None, aband
         return False
 
 
-def in_flight_turn_ids(agents, finalizing=None):
+def in_flight_turn_ids(agents, finalizing=None, owners=None):
     """Turn ids in flight on ``agents`` and their live subagents, lock-free.
 
     For the watchdog's exit log only: it must name the turns even when the
     record below is stuck, so it takes no lock (a child list is copied as is).
     A turn whose own ``on_session_end`` has started but not returned (its real
     write may be the one blocked) stays listed, and ``(agent, turn_id)`` goes
-    to ``finalizing`` when given. Never raises."""
+    to ``finalizing`` when given. ``owners``, when given, gets ``(agent, turn_id)``
+    for every id returned. Never raises."""
     ids, seen, stack = [], set(), list(agents or ())
     while stack:
         agent = stack.pop()
@@ -1501,6 +1506,8 @@ def in_flight_turn_ids(agents, finalizing=None):
             continue
         if turn_id and turn_id not in ids:
             ids.append(str(turn_id))
+            if owners is not None:
+                owners.append((agent, str(turn_id)))
     return ids
 
 

@@ -31,11 +31,12 @@ class GatewayAgentCleanupMixin:
     """Transcript flush and bounded finalize/cleanup of the agents a stop leaves behind."""
 
     @staticmethod
-    def _flush_agent_transcript_at_shutdown(agent: Any) -> None:
+    def _flush_agent_transcript_at_shutdown(agent: Any) -> bool:
         """Persist an in-flight transcript before teardown.
 
         A force-interrupted agent may never reach finalize_turn (the only mid-turn flush), so its
         tool rounds would vanish on resume. Idempotent; gracefully finished agents re-flush nothing.
+        False when the store did not take it: then a recovery snapshot is kept, and it is worth another try.
         """
         from gateway.run_shutdown import _log_suppressed
         with _log_suppressed(logging.DEBUG, "Shutdown transcript flush failed: %s"):
@@ -52,7 +53,7 @@ class GatewayAgentCleanupMixin:
             _flush = getattr(agent, "_flush_messages_to_session_db", None)
             _session_messages = getattr(agent, "_session_messages", None)
             if not (callable(_flush) and isinstance(_session_messages, list) and _session_messages):
-                return
+                return True
             # Strip empty-response retry scaffolding from the tail first (as ``_persist_session``
             # does) so a resumed turn doesn't replay synthetic recovery nudges.
             _strip = getattr(agent, "_drop_trailing_empty_response_scaffolding", None)
@@ -60,7 +61,9 @@ class GatewayAgentCleanupMixin:
                 with suppress(Exception):
                     _strip(_session_messages)
             try:
-                _flush(_session_messages)
+                if _flush(_session_messages) is not False:
+                    return True
+                raise RuntimeError("the session store refused the rows")  # it answers False, e.g. when it is locked
             except Exception as _flush_err:
                 # Transcript could not be persisted (e.g. FTS/SQLite corruption): dump the live history
                 # to a JSON recovery snapshot rather than lose it. Non-fatal.
@@ -70,18 +73,20 @@ class GatewayAgentCleanupMixin:
                 )
                 from gateway.shutdown_flush import flush_agent_history_to_file
                 flush_agent_history_to_file(getattr(agent, "session_id", None), _session_messages)
+        return False
 
     def _flush_and_note(self, agent: Any, flushed: dict[int, tuple[Any, int]]) -> None:
-        """Flush ``agent``'s transcript and note in ``flushed`` which list it was, and how long."""
+        """Flush ``agent``'s transcript and, unless that failed, note in ``flushed`` which list it was, and how long."""
         messages = getattr(agent, "_session_messages", None)
         size = len(messages) if isinstance(messages, list) else 0  # before the flush: a later message counts as new
-        self._flush_agent_transcript_at_shutdown(agent)
-        flushed[id(agent)] = (messages, size)
+        if self._flush_agent_transcript_at_shutdown(agent) is not False:
+            flushed[id(agent)] = (messages, size)
 
     async def _flush_changed_transcripts(self, agents: list[Any], flushed: dict[int, tuple[Any, int]],
                                          deadline: Optional[float]) -> None:
         """Flush again what changed since ``flushed``: an interrupted turn can still record a tool round while the
-        stop is busy with another agent. Off the loop, so a write that stalls costs no more than ``deadline`` allows."""
+        stop is busy with another agent. Off the loop, so a write that stalls costs no more than ``deadline`` allows,
+        and each on a thread of its own, so it holds back no other."""
         def _changed(agent: Any) -> bool:
             messages = getattr(agent, "_session_messages", None)
             seen, size = flushed.get(id(agent), (None, -1))
@@ -91,18 +96,18 @@ class GatewayAgentCleanupMixin:
         if not changed:
             return
 
-        def _write() -> None:
-            for agent in changed:
-                self._flush_and_note(agent, flushed)
-
         bound: float = self._FINALIZE_TIMEOUT_S  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
         if deadline is not None:
             bound = min(bound, max(_TURN_RECORD_MIN_S, deadline - time.monotonic()))
         try:
-            await asyncio.wait_for(self._run_in_executor_with_context(_write), timeout=bound)  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
+            pool = self._get_or_create_pool("_transcript_flush_executor")  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
+            writes = [asyncio.wrap_future(pool.submit(copy_context().run, self._flush_and_note, agent, flushed))
+                      for agent in changed]
+            await asyncio.wait(writes, timeout=bound)
         except Exception:
-            logger.warning("Shutdown: %d transcript(s) that changed during the stop may miss their last messages",
-                           len(changed), exc_info=True)
+            logger.warning("Shutdown: flushing the changed transcripts failed", exc_info=True)
+        if missed := sum(map(_changed, changed)):
+            logger.warning("Shutdown: %d transcript(s) that changed during the stop may miss their last messages", missed)
 
     @staticmethod
     async def _clean_up_until(deadline: Optional[float], label: str, steps: list[Callable[[], Awaitable[Any]]]) -> int:
@@ -136,15 +141,17 @@ class GatewayAgentCleanupMixin:
         from agent.turn_finalizer import emit_abandoned_session_ends, in_flight_turn_ids
         from gateway.run_exit_backstop import exit_after_turn_records
 
-        finalizing: list = []  # these turns write their own row
+        owners: list[tuple[Any, str]] = []
         recorded: list[str] = []
-        ids = set(in_flight_turn_ids(agents, finalizing)) - {turn_id for _agent, turn_id in finalizing}
+        in_flight_turn_ids(agents, owners=owners)
         reason = "gateway_restart" if getattr(self, "_restart_requested", False) else "gateway_shutdown"
         # The hook chain can price an unaccepted billed call (a model-metadata fetch): never on the loop.
         pool = self._get_or_create_pool("_turn_record_executor")  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
         future = pool.submit(copy_context().run, emit_abandoned_session_ends, agents, reason, recorded)
-        # A turn that finished by itself since then wrote its own row and is no longer in flight.
-        exit_after_turn_records(future, lambda: sorted(ids.intersection(in_flight_turn_ids(agents)).difference(recorded)))
+        # A turn that finishes by itself writes its own row; only an acknowledged one counts.
+        exit_after_turn_records(future, lambda: sorted(
+            turn_id for agent, turn_id in owners
+            if turn_id not in recorded and getattr(agent, "_session_end_row_turn_id", None) != turn_id))
         return future
 
     async def _await_turn_records(self, future: Future, timeout: Optional[float]) -> None:
@@ -200,6 +207,6 @@ class GatewayAgentCleanupMixin:
         done = await GatewayAgentCleanupMixin._clean_up_until(
             halfway_to(deadline), "agent cleanup",
             [functools.partial(_finalize_one, key, agent) for key, agent in active_agents.items()])
-        # The agents without a finished cleanup. The one it stopped at goes last: its own flush may be what stalled.
-        await self._flush_changed_transcripts(list(active_agents.values())[done:][::-1], flushed, halfway_to(deadline))
+        # The agents without a finished cleanup.
+        await self._flush_changed_transcripts(list(active_agents.values())[done:], flushed, halfway_to(deadline))
         return done
