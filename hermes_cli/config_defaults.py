@@ -2300,6 +2300,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Auto-subscribe the originating gateway/TUI session to completion + block events when
         # kanban_create is called from a session with a persistent delivery channel. Disable for
         # profiles that prefer explicit kanban_notify-subscribe calls per task.
+        "apollo_idle_wake": True,
         "workspaces_root": None,
         "workspaces_root_require_mount": False,
         "studio_pin_requires_reason": "notice",

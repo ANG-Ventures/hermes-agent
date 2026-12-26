@@ -129,9 +129,10 @@ def wake_due_scheduled(conn: sqlite3.Connection, *, now: Optional[int] = None) -
     (``recompute_ready`` does not wake parks: one card event, one turn). Each card
     goes through ``unblock_task`` (same parent re-gate, same ``unblocked`` event,
     same stale-run recovery as the operator verb), then gets a ``schedule_elapsed``
-    event naming the wake time so the audit trail says WHY it moved. Cards with
+    event naming the wake time so the audit trail says WHY it moved. Scheduled cards with
     ``next_eligible_at IS NULL`` are never touched: they wait on an event, and
-    ``find_unwoken_scheduled`` reports them instead. Returns the woken ids.
+    ``find_unwoken_scheduled`` reports them instead. Also remind Apollo about undated todo cards
+    after a quiet day without changing status. Returns the woken ids.
     """
     from hermes_cli import kanban_db as _kb
 
@@ -152,6 +153,22 @@ def wake_due_scheduled(conn: sqlite3.Connection, *, now: Optional[int] = None) -
                 {"wake_at": int(row["next_eligible_at"]), "woken_at": now},
             )
         woken.append(row["id"])
+    # An undated Apollo todo has no timer. The reminder itself resets the quiet
+    # window, so check eligibility and append under the same dispatcher lock.
+    if _kb._board_home_kanban_cfg().get("apollo_idle_wake", True):
+        cutoff = now - 86400
+        with _kb.write_txn(conn):
+            idle = conn.execute(
+                "SELECT t.id FROM tasks t WHERE t.status = 'todo' AND t.assignee = 'human:apollo' "
+                "AND t.next_eligible_at IS NULL AND t.created_at <= ? AND NOT EXISTS ("
+                "SELECT 1 FROM task_events e WHERE e.task_id = t.id AND e.created_at > ? "
+                "AND e.kind NOT IN ('mechanical_wake', 'needs_operator')) ORDER BY t.id",
+                (cutoff, cutoff),
+            ).fetchall()
+            for row in idle:
+                if _kb._parents_satisfied(conn, row["id"]):
+                    _kb._append_event(conn, row["id"], "schedule_elapsed", {"woken_at": now, "idle_todo": True})
+                    woken.append(row["id"])
     return woken
 
 

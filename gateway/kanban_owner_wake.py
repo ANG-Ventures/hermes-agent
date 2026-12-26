@@ -245,6 +245,20 @@ def nonspawnable(assignee: Any) -> bool:
     return exists is not None and not exists(str(assignee))
 
 
+def park_facts(conn: Any, task_id: str, event_id: Any) -> dict:
+    """Why the card was parked and how many timed wakes it has had, for the wake that just fired."""
+    row = conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND id < ? AND kind = 'scheduled' "
+                       "ORDER BY id DESC LIMIT 1", (task_id, event_id)).fetchone()
+    try:
+        park = json.loads(row["payload"] or "{}") if row else {}
+        parked_for = park.get("reason") if isinstance(park, dict) else None
+    except ValueError:
+        parked_for = None
+    wakes = conn.execute("SELECT COUNT(*) FROM task_events WHERE task_id = ? AND id <= ? AND kind = "
+                         "'schedule_elapsed'", (task_id, event_id)).fetchone()[0]
+    return {"parked_for": _clip(parked_for, 400), "wakes": int(wakes)}
+
+
 def is_stuck(kind: str, payload: Optional[dict]) -> bool:
     if kind in STUCK_KINDS:
         return True
@@ -428,8 +442,17 @@ def describe(item: dict) -> str:
         out = (f"done, and it was the last blocker of {kids}; those children are now "
                "unblocked: arm or dispatch them")
     elif trig == TRIGGER_WOKE_NONSPAWNABLE:
-        return (f"scheduled wake elapsed; card is assigned to {item.get('assignee') or '?'} and cannot "
-                "auto-spawn — decide: reassign to a worker or do it")
+        prefix = f"scheduled wake elapsed; card is assigned to {item.get('assignee') or '?'} and cannot auto-spawn"
+        if item.get("assignee") != "human:apollo":
+            return prefix + " — decide: reassign to a worker or do it"
+        if item.get("idle_todo"):
+            prefix = "undated human:apollo todo has been quiet for 24 hours"
+        reason = json.dumps(item.get("parked_for") or "no reason given", ensure_ascii=False)
+        return (f"{prefix}. This is wake {item.get('wakes') or 1}; it was parked for: "
+                f"{reason}. Take the first that fits. "
+                "(1) What was asked for is done: close the card and put any leftover on its own card. "
+                "(2) The next step is ours: assign it to a worker or do it in this turn. "
+                "(3) Someone outside the fleet owes the next move: park it again and name who and what")
     elif trig == TRIGGER_RED_HANDBACK:
         out = f"handed back for review but the PR cannot land ({item.get('pr_state')})"
     elif trig == TRIGGER_REVIEW_DEADMAN:
@@ -1105,6 +1128,8 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
                         (r["task_id"], r["id"])).fetchone():
             return None   # another home's dispatcher on a shared board claimed it after the wake
         item.update(trigger=TRIGGER_WOKE_NONSPAWNABLE, assignee=str(r["assignee"]))
+        if r["assignee"] == "human:apollo":
+            item.update(idle_todo=bool((payload or {}).get("idle_todo")), **park_facts(conn, r["task_id"], r["id"]))
     elif kind == "review_requested":
         # t_54f4fde6: a handback parked on the review-hold lane is no decision yet; the hand-off to the
         # operator writes a fresh review_requested that wakes as usual.

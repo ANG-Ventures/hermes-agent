@@ -143,6 +143,12 @@ They also coexist inside one run. A kanban task executes in an isolated managed 
 
 ## Core concepts
 
+The dispatcher reminds the home session about undated `human:apollo` todo cards
+with no open dependency after 24 quiet hours. A reminder starts another 24-hour
+window without changing card status. Set `kanban.apollo_idle_wake: false` in the
+board home's `config.yaml` to disable these reminders without disabling timed wakes.
+
+
 - **Board** — a standalone queue of tasks with its own SQLite DB, workspaces
   directory, and dispatcher loop. A single install can have many boards
   (e.g. one per project, repo, or domain); see [Boards (multi-project)](#boards-multi-project)
