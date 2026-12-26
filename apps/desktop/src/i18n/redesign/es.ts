@@ -254,8 +254,8 @@ export const esRedesign: RedesignOverlay = {
       },
       webAccess: {
         notRunningDetail: 'Inícialo para abrir Hermes desde otro dispositivo. Esto reinicia Hermes.',
-        pendingOn: 'Guardado. Hermes servirá la aplicación web cuando esté inactivo y se reinicie.',
-        pendingOff: 'Desactivado, pero Hermes sigue sirviendo la aplicación web hasta que esté inactivo y se reinicie.',
+        pendingOn: 'Guardado. Hermes servirá la aplicación web cuando elijas «Reiniciar Hermes».',
+        pendingOff: 'Desactivado, pero Hermes sigue sirviendo la aplicación web hasta que elijas «Reiniciar Hermes».',
         unavailableDetail: reason => `Hermes no pudo servir la aplicación web: ${reason}`,
         restartBusy:
           'Guardado. Hay un chat en curso, así que el cambio espera a que Hermes esté inactivo. Elige «Reiniciar Hermes» cuando termine el chat.',

@@ -328,8 +328,8 @@ export const enRedesign: RedesignOverlay = {
       },
       webAccess: {
         notRunningDetail: 'Start it to open Hermes from another device. This restarts Hermes.',
-        pendingOn: 'Saved. The web app will be available after Hermes is idle and restarts.',
-        pendingOff: 'Turned off. The web app stays available until Hermes is idle and restarts.',
+        pendingOn: 'Saved. The web app will be available after you choose Restart Hermes.',
+        pendingOff: 'Turned off. The web app stays available until you choose Restart Hermes.',
         unavailableDetail: reason => `Hermes couldn't start the web app: ${reason}`,
         restartBusy:
           'Saved. A chat is running, so the change waits for Hermes to be idle. Choose Restart Hermes once the chat ends.',

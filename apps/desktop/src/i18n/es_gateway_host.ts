@@ -33,8 +33,8 @@ export const esGatewayHost: GatewayHostTranslations = {
     runningPublic: 'Servido a través de tu URL.',
     runningLocal:
       'Solo este ordenador puede abrirla. Detenla y vuelve a iniciarla para abrirla desde otros dispositivos.',
-    pendingOn: 'Guardado. El gateway servirá la aplicación web cuando esté inactivo y se reinicie.',
-    pendingOff: 'Desactivado, pero el gateway sigue sirviendo la aplicación web hasta que esté inactivo y se reinicie.',
+    pendingOn: 'Guardado. El gateway servirá la aplicación web cuando elijas «Reiniciar gateway».',
+    pendingOff: 'Desactivado, pero el gateway sigue sirviendo la aplicación web hasta que elijas «Reiniciar gateway».',
     unavailableDetail: reason => `El gateway no pudo servir la aplicación web: ${reason}`,
     restartBusy:
       'Guardado. Hay un chat en curso, así que el cambio espera a que el gateway esté inactivo. Elige «Reiniciar gateway» cuando termine el chat.',
