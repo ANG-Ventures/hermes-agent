@@ -412,18 +412,11 @@ def _set_origin(conn: sqlite3.Connection, task_id: str, name: str, value: str, *
                  "VALUES (?, ?, ?, 'soft', ?, ?, ?, ?)", (task_id, name, value, source, message, by, now))
 
 
-def record_card_origin(conn: sqlite3.Connection, card: Mapping[str, Any],
-                       stated: tuple[Optional[str], Optional[str]]) -> None:
-    """Store what started a new card and what the owner will notice (t_959718ee; caller's transaction). What the minter said wins over what is derived."""
-    said, by = origin.parse(stated[0]), card.get("created_by")
-    if said:
-        cited = origin.owner_message_id(card.get("body")) if said[0].startswith("owner-") else None
-        known = (said[0], said[1] or cited, "flag")
-    else:
-        known = origin.derive(card)
+def record_card_origin(conn: sqlite3.Connection, card: Mapping[str, Any], facts: origin.Facts) -> None:
+    """Store :func:`kanban_started_by.facts` of a new card (t_959718ee; caller's transaction)."""
+    (known, line), by = facts, card.get("created_by")
     if known:
         _set_origin(conn, card["id"], origin.STARTED_BY, known[0], source=known[2], message=known[1], by=by)
-    line = origin.notice(stated[1])
     if line:
         _set_origin(conn, card["id"], origin.OWNER_NOTICES, line, source="flag", by=by)
 

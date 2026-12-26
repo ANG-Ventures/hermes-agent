@@ -1,6 +1,7 @@
 """A card records what started it and what the owner will notice; a create without them asks once and still succeeds."""
 import json
 import re
+import time
 from pathlib import Path
 
 import pytest
@@ -148,3 +149,35 @@ def test_a_long_notice_is_kept_whole(board):
     line = "word " * 80 + "end"
     tid, _ = _create("'x'", f"--owner-notices '{line}'")
     assert _facts(tid)["owner_notices"] == line
+
+
+@pytest.mark.parametrize("scan", [
+    lambda: ksb.owner_message_id("discord" + " " * 16_000 + "x"),
+    lambda: ksb.owner_message_id("mint authority " * 2_000 + f"msg {MESSAGE} " * 2_000),
+    lambda: ksb.parse("a" + " " * 1_000 + "!"),
+    lambda: ksb.parse("a " * 8_000 + "!"),
+])
+def test_a_hostile_text_is_read_in_linear_time(scan):
+    started = time.thread_time()  # CPU time: a busy runner does not fail it
+    assert scan() is None
+    assert time.thread_time() - started < 0.5
+
+
+def test_a_create_reads_the_text_before_it_takes_the_write_lock(board, monkeypatch):
+    locked = []
+    with kbc.connect_closing() as conn:
+        real = ksb.facts
+        monkeypatch.setattr(ksb, "facts", lambda *a: locked.append(conn.in_transaction) or real(*a))
+        tid = kb.create_task(conn, title="x", body=f"Discord {MESSAGE}")
+    assert locked == [False]
+    assert _facts(tid)["message_id"] == MESSAGE
+
+
+def test_a_create_that_returns_an_existing_card_says_the_facts_were_not_stored(board):
+    same = "--idempotency-key k --started-by upkeep --owner-notices"
+    tid, out = _create("'x'", same, "nothing")
+    assert ASK not in out
+    again, out = _create("'x'", same, "'faster pages'")
+    assert again == tid and _facts(tid)["owner_notices"] == "nothing"
+    assert "already existed and what you gave was not stored" in out
+    assert "--owner-notices" in out and "--started-by" not in out

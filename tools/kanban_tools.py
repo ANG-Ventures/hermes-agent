@@ -2001,7 +2001,7 @@ def _handle_create(args: dict, **kw) -> str:
         placement = preview_line(conn, new_tid)  # t_0a5740f3: where it will run, which line decided it
         from hermes_cli.kanban_requires_inherit import not_inherited_note
         not_inherited = not_inherited_note(conn, new_tid)  # t_41763e36: the caller sees it here
-        origin_ask = _ksb.ask_line(_krs.card_origin(conn, new_tid), new_tid, origin["started_by"])
+        origin_ask = _ksb.ask_line(_krs.card_origin(conn, new_tid), new_tid, *origin.values())
         # ``wake_route``: whether any chat will actually be woken (never assumed).
         return _ok(task_id=new_tid, **landed, **gate, subscribed=subscribed,
                    wake_route=wake_route(conn, new_tid),

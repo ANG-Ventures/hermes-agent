@@ -6385,15 +6385,14 @@ def _insert_task_row(conn, fields):
     """
     if not conn.in_transaction:
         raise RuntimeError('task insert requires write transaction')
-    from hermes_cli import kanban_started_by as _ksb
-    fields, stated_origin = _ksb.split(fields)
+    facts = (fields := dict(fields)).pop('card_origin', None) or _krs.origin.facts(fields)
     columns = tuple(fields)
     allowed = {r[1] for r in conn.execute('PRAGMA table_info(tasks)')}
     if not columns or not set(columns) <= allowed:
         raise ValueError('unknown task column')
     conn.execute('INSERT INTO tasks (' + ','.join(columns) + ') VALUES (' +
                  ','.join('?' for _ in columns) + ')', tuple(fields.values()))
-    _krs.record_card_origin(conn, fields, stated_origin)
+    _krs.record_card_origin(conn, fields, facts)
 
 
 def create_task(
@@ -6854,6 +6853,8 @@ def create_task(
     from hermes_cli.kanban_db_workspace import refuse_runtime_tree_workspace
     refuse_runtime_tree_workspace(workspace_kind, workspace_path)
 
+    card_origin = _krs.origin.facts({'title': title, 'body': body, 'created_by': created_by, 'signature': signature,
+                                     'idempotency_key': idempotency_key}, started_by, owner_notices)  # before the lock
     # Retry once on the extremely unlikely id collision.
     for attempt in range(2):
         task_id = _new_task_id() if _fixed_id is None else _fixed_id.task_id
@@ -7109,8 +7110,7 @@ def create_task(
                     'workspace_of': workspace_of,
                     'boomerang_wake': 1 if boomerang_wake else 0,
                     'signature': signature,
-                    'started_by': started_by,
-                    'owner_notices': owner_notices,
+                    'card_origin': card_origin,
                     'next_eligible_at': int(until) if until is not None else None,
                 })
                 for pid in parents:

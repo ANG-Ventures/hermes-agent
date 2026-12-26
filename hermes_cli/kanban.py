@@ -1281,7 +1281,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
             from hermes_cli.kanban_boomerang_default import wake_route
             route = wake_route(conn, task_id)
             card_origin = _krs.card_origin(conn, task_id)
-            origin_ask = _ksb.ask_line(card_origin, task_id, getattr(args, "started_by", None))
+            origin_ask = _ksb.ask_line(card_origin, task_id, getattr(args, "started_by", None),
+                                       getattr(args, "owner_notices", None))
             from hermes_cli.kanban_create_placement import preview_line
             placement_line = None if getattr(args, "json", False) else preview_line(conn, task_id)
     except ValueError as exc:

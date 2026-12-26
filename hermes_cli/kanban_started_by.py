@@ -38,16 +38,21 @@ _CI_KEY_RE = re.compile(r"(?:main-red|main-tip-red|main-tip-red-rollup|main-gree
                         r"ci-fail-owner-route|ci-advisory-landed)[:-]")
 _CI_TITLE_RE = re.compile(r"(?i)\bmain(?:[- ]|\s+ci\s+)red\b")
 # "Discord 1586290210092748841", "Discord msg 158...", "msg158...". A bare, thread or channel number is not a message.
-_MESSAGE_RE = re.compile(r"(?i)(?:discord|\bmsg|\bmessage)[\s:#(]*(?:msg|message|id)?[\s:#]*(\d{17,20})(?!\d)")
+# The runs are bounded: this reads every new card's body, and two open runs are quadratic on a long gap.
+_MESSAGE_RE = re.compile(r"(?i)(?:discord|\bmsg|\bmessage)[\s:#(]{0,8}(?:msg|message|id)?[\s:#]{0,8}"
+                         r"(\d{17,20})(?!\d)")
 # A standing order cited as the RIGHT to mint, not as the request. On 200 hand-labelled merges (t_e54b05a8) skipping
 # these took the rule from 60 right of 85 to 59 right of 75.
 _AUTHORITY_RE = re.compile(r"(?i)mint authority|\bang\b.{0,12}\bloop|alerts round|goal order")
-_CLASS_RE = re.compile(r"\s*([a-z][a-z _-]*?)\s*(?::\s*(\d{17,20}))?\s*", re.IGNORECASE)
+_CLASS_RE = re.compile(r"([a-z]+(?:[ _-]+[a-z]+)*)\s*(?::\s*(\d{17,20}))?", re.IGNORECASE)
+
+# ``((class, message id, source) or None, the owner-notices line or None)``
+Facts = tuple[Optional[tuple[str, Optional[str], str]], Optional[str]]
 
 
 def parse(value: Optional[str]) -> Optional[tuple[str, Optional[str]]]:
     """``(class, message id)`` of a ``CLASS[:MESSAGE_ID]`` value; None when it names no known class."""
-    match = _CLASS_RE.fullmatch(value or "")
+    match = _CLASS_RE.fullmatch((value or "").strip())
     name = re.sub(r"[ _]+", "-", match.group(1).lower()) if match else ""
     return (name, match.group(2)) if match and name in CLASSES else None
 
@@ -68,8 +73,9 @@ def owner_message_id(body: Optional[str]) -> Optional[str]:
     for line in (body or "").splitlines():
         if line.lower().startswith("origin:"):
             continue
+        authority = _AUTHORITY_RE.search(line)
         for match in _MESSAGE_RE.finditer(line):
-            if not _AUTHORITY_RE.search(line[:match.start()]):
+            if not authority or match.start() < authority.start():
                 return match.group(1)
     return None
 
@@ -84,10 +90,14 @@ def derive(card: Mapping[str, Any]) -> Optional[tuple[str, Optional[str], str]]:
     return (OWNER_ASK, message, "body") if message else None
 
 
-def split(fields: Mapping[str, Any]) -> tuple[dict, tuple[Optional[str], Optional[str]]]:
-    """Take the two facts out of a new card's fields: ``(task columns, (started_by, owner_notices))``."""
-    row = dict(fields)
-    return row, (row.pop(STARTED_BY, None), row.pop(OWNER_NOTICES, None))
+def facts(card: Mapping[str, Any], started_by: Optional[str] = None, owner_notices: Optional[str] = None) -> Facts:
+    """What to store for a new card; what the minter said wins over what is derived. It scans the whole body, so
+    ``create_task`` calls it before it takes the board write lock."""
+    said = parse(started_by)
+    if not said:
+        return derive(card), notice(owner_notices)
+    cited = owner_message_id(card.get("body")) if said[0].startswith("owner-") else None
+    return (said[0], said[1] or cited, "flag"), notice(owner_notices)
 
 
 def check_edit(started_by: Optional[str], owner_notices: Optional[str]) -> None:
@@ -99,17 +109,23 @@ def check_edit(started_by: Optional[str], owner_notices: Optional[str]) -> None:
         raise ValueError("kanban edit: --owner-notices is empty (say 'nothing' when the owner will notice nothing)")
 
 
-def ask_line(have: Mapping[str, Optional[str]], task_id: str, given: Optional[str] = None) -> Optional[str]:
-    """The one line a create prints when ``have`` lacks a fact. ``given``: the ``started_by`` the caller typed."""
+def ask_line(have: Mapping[str, Optional[str]], task_id: str, given: Optional[str] = None,
+             given_notice: Optional[str] = None) -> Optional[str]:
+    """The one line a create prints when ``have`` lacks a fact. ``given`` / ``given_notice``: what the caller typed.
+    They differ from ``have`` when the create returned an existing card (idempotency key, signature)."""
     flags = []
-    unknown = bool(given) and parse(given) is None
-    if unknown or not have[STARTED_BY]:
+    said, line = parse(given), notice(given_notice)
+    unknown = bool(given) and said is None
+    lost_start = said is not None and (said[0] != have[STARTED_BY] or said[1] not in (None, have["message_id"]))
+    lost_notice = line is not None and line != have[OWNER_NOTICES]
+    if unknown or lost_start or not have[STARTED_BY]:
         flags.append(f"--started-by <{'|'.join(CLASSES)}>")
-    if not have[OWNER_NOTICES]:
+    if lost_notice or not have[OWNER_NOTICES]:
         flags.append('--owner-notices "<one line, or nothing>"')
     if not flags:
         return None
     return ((f"started-by {given!r} is not a known class; " if unknown else "")
+            + ("this card already existed and what you gave was not stored; " if lost_start or lost_notice else "")
             + "please say what started this card and what the owner will notice: "
             + f"hermes kanban edit {task_id} {' '.join(flags)}")
 
