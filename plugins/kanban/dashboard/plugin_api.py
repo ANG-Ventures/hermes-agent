@@ -36,6 +36,7 @@ from hermes_constants import get_hermes_home
 from hermes_cli.web_read_coalescing import coalesced_read
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
+from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kd
@@ -332,7 +333,6 @@ def _channel_display_names() -> dict[tuple[str, str], str]:
 
 def _linear_settings(conn: sqlite3.Connection) -> Optional[tuple[bool, str]]:
     """``(deferred, repair code or "")`` when the open file is enrolled for Linear, else None."""
-    from hermes_cli import kanban_linear_out as lo
     try:
         found = lo.linear_settings(conn)
     except lo.LinearOutRefused as exc:
@@ -358,7 +358,6 @@ def _linear_receipt(conn: sqlite3.Connection, mark: Optional[tuple[int, bool, st
     if mark is None:
         return None
     from hermes_cli import kanban_db_capture as cap
-    from hermes_cli import kanban_linear_out as lo
     since, deferred, repair = mark
     try:
         if since is None:   # enrollment unreadable before the write: pending unless the file is now plainly not enrolled
@@ -383,7 +382,6 @@ def _linear_card_state(conn: sqlite3.Connection, task_id: str) -> Optional[dict]
     """The card's Linear state for the drawer (``{"status": confirmed|pending|conflict}``), read from the board file
     only; None when the file is not enrolled or the enrollment excludes the card. Never confirmed unless Linear
     confirmed every captured revision of the card."""
-    from hermes_cli import kanban_linear_out as lo
     try:
         settings = _linear_settings(conn)
     except Exception:
@@ -1017,10 +1015,9 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
 @router.delete("/tasks/{task_id}")
 def delete_task(task_id: str, board: Optional[str] = Query(None), force: bool = Query(False)):
     with _board_conn(board) as (board, conn):
-        from hermes_cli.kanban_linear_out import LinearOutRefused
         try:   # 409: a live worker owns this row, or the board is enrolled in Linear (``code``: the UI offers archive)
             ok = kanban_db.delete_task(conn, task_id, force=force)
-        except (kanban_db.TaskRunningError, LinearOutRefused) as e:
+        except (kanban_db.TaskRunningError, lo.LinearOutRefused) as e:
             return JSONResponse({"detail": str(e), **({"code": e.code} if hasattr(e, "code") else {})}, 409)
         if not ok:
             raise HTTPException(status_code=404, detail=f"task {task_id} not found")

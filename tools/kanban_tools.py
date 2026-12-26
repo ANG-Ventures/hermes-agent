@@ -1030,9 +1030,8 @@ def _handle_show(args: dict, **kw) -> str:
         spans: dict = {}
         out: dict[str, Any] = {
             "latest_review": _latest_review(kb, conn, tid, runs),
-            "task": {**_fields(task, _TASK_FIELDS),
-                     "artifact_pointer": _read_pointer(getattr(task, "artifact_pointer", None)),
-                     **klh.field(klh.holds(conn, [task]).get(tid))},
+            "task": {**_fields(task, _TASK_FIELDS), **klh.field(klh.holds(conn, [task]).get(tid)),
+                     "artifact_pointer": _read_pointer(getattr(task, "artifact_pointer", None))},
             "parents": store.parent_ids(tid),
             # Non-terminal parents; on a running card this means the dependency
             # gate is not holding it and kanban_complete will refuse.
@@ -1118,7 +1117,8 @@ def _handle_list(args: dict, **kw) -> str:
     _check(limit >= 1, "limit must be >= 1")
     _check(limit <= KANBAN_LIST_MAX_LIMIT, f"limit must be <= {KANBAN_LIST_MAX_LIMIT}")
     with _board(args.get("board"), verb="list", card_ids=()) as (kb, conn):
-        # Match CLI list: show dependencies cleared since the last dispatcher tick.
+        # Match CLI list: dependencies cleared since the last dispatcher tick
+        # should be visible to orchestrators immediately.
         store = kb.SqliteRecordStore(conn)
         promoted = store.recompute_ready()
         # One extra row lets the output report truncation without dumping the board.
