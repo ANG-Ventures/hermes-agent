@@ -174,6 +174,31 @@ def linear_included_cards(conn: sqlite3.Connection) -> set[str]:
     return {r[0] for r in conn.execute("SELECT id FROM tasks" + out)}
 
 
+def linear_panel_cards(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """The cards Linear is confirmed to hold: id, status, assignee, current run and remote id, by id."""
+    return conn.execute("SELECT t.id, t.status, t.assignee, t.current_run_id, s.remote_id FROM tasks t"
+                        " JOIN kanban_linear_out_sent s ON s.kind = 'card' AND s.key = t.id"
+                        " JOIN kanban_linear_out_confirmed c ON c.kind = 'card' AND c.key = t.id ORDER BY t.id").fetchall()
+
+
+def linear_panel_run(conn: sqlite3.Connection, card: str, open_run: Optional[int],
+                     nobody: tuple[str, str]) -> Optional[sqlite3.Row]:
+    """Who holds ``card`` (its ``open_run``), else who had it last: profile, host, and when that run started or ended.
+    ``nobody``: the ``no_worker_class`` values of a run that never had a worker."""
+    if open_run is not None:
+        return conn.execute("SELECT profile, host, started_at AS at FROM task_runs WHERE id = ?", (open_run,)).fetchone()
+    return conn.execute("SELECT profile, host, ended_at AS at FROM task_runs WHERE task_id = ? AND ended_at IS NOT NULL"
+                        " AND COALESCE(no_worker_class, '') NOT IN (?, ?) ORDER BY id DESC LIMIT 1",
+                        (card, *nobody)).fetchone()
+
+
+def linear_panel_block(conn: sqlite3.Connection, card: str) -> Optional[sqlite3.Row]:
+    """The newest event (kind, payload) that blocked ``card``, lifted its block or gave up on its worker."""
+    return conn.execute("SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN ('blocked',"
+                        " 'block_loop_detected', 'unblocked', 'triage_resolved', 'gave_up') ORDER BY id DESC LIMIT 1",
+                        (card,)).fetchone()
+
+
 def refresh_linear_exclusions(conn: sqlite3.Connection) -> None:
     """Drop from the excluded table every card that is active again or a required parent, at any distance, of an
     included card (a reopen, a new prerequisite). Inside the caller's write transaction."""

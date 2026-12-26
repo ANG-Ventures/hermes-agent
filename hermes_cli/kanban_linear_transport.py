@@ -526,7 +526,7 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
         self.secret_texts: dict = {}   # t_a8b33652: (kind, key, field) -> released | refused, this run's decisions
         self.last_refusal = ""  # why the last send raised: the caller's pending reason
         self._expect: dict = {}  # (kind, remote id) -> (payload sent, loose fields): read() waits for it
-        self._states: dict = {}
+        self._states, self.read_at = {}, {}   # read_at: issue id -> the updatedAt this poll read; "": the poll's since
         self.native_skipped: set = set()  # issue ids seen without our metadata record: not taken in
         self._pre: Optional[dict] = None   # B1: {"issue": {id: node | None}, "comment": {id: node | None}} read now
         self._collect: Optional[list] = None   # B1: mutations queued, not sent, while a batch is put together
@@ -2195,9 +2195,9 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
         conn_ = data.get("issues")
         if err or not isinstance(conn_, dict) or not isinstance(conn_.get("nodes"), list):
             raise LinearError("Issues: read failed")
-        top, out = c["max"], []
+        top, out, self.read_at[""] = c["max"], [], c["since"]
         for n in conn_["nodes"]:
-            revision = n.get("updatedAt")
+            revision = self.read_at[n.get("id")] = n.get("updatedAt") or ""
             if isinstance(revision, str) and (not self.intake or intake.valid_revision(revision)):
                 top = max(top, revision)
             try:

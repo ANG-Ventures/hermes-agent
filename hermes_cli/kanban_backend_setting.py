@@ -152,14 +152,29 @@ def comment_attribution_approved(entry: Any) -> bool:
     digit id>", team_id: <this entry's team_id>, namespace: <this entry's namespace>}``: bound to the enrolled
     destination it names, independent of ``real_text`` (neither implies the other). Absent, malformed or naming another
     destination: False (default off). Restored attribution is informational, never authorization."""
-    if not isinstance(entry, dict):
-        return False
-    ca = entry.get(ATTRIBUTION_KEY)
-    return (isinstance(ca, dict) and set(ca) == {"approved_ref", "team_id", "namespace"}
-            and isinstance(ca["approved_ref"], str) and _APPROVED_REF.fullmatch(ca["approved_ref"]) is not None
-            and isinstance(entry.get("team_id"), str) and entry["team_id"] and ca["team_id"] == entry["team_id"]
-            and isinstance(entry.get("namespace"), str) and entry["namespace"]
-            and ca["namespace"] == entry["namespace"])
+    return _destination_approved(entry, ATTRIBUTION_KEY)
+
+
+LIVE_PANEL_KEY = "live_panel"
+
+
+def live_panel_approved(entry: Any) -> bool:
+    """t_3fe03113: True when ``entry`` carries the owner's separate approval to show each card's worker, host, PR links
+    and block reason on its Linear issue (``kanban_linear_panel``). ``live_panel``, in :func:`comment_attribution_approved`'s
+    exact form, and only on a ``real_text`` board. Absent, malformed or naming another destination: False (default off)."""
+    return real_text_approved(entry) and _destination_approved(entry, LIVE_PANEL_KEY)
+
+
+def approved_keys(entry: Any) -> set:
+    """The keys of ``entry`` that carry one of the two approvals above, for the exact-keys check of a first enrollment."""
+    return {k for k, ok in ((ATTRIBUTION_KEY, comment_attribution_approved), (LIVE_PANEL_KEY, live_panel_approved)) if ok(entry)}
+
+
+def _destination_approved(entry: Any, key: str) -> bool:
+    ok = entry.get(key) if isinstance(entry, dict) else None
+    return (isinstance(ok, dict) and set(ok) == {"approved_ref", "team_id", "namespace"}
+            and isinstance(ok["approved_ref"], str) and _APPROVED_REF.fullmatch(ok["approved_ref"]) is not None
+            and all(isinstance(entry.get(k), str) and entry[k] and ok[k] == entry[k] for k in ("team_id", "namespace")))
 
 
 SEND_INLINE, SEND_DEFERRED = "inline", "deferred"
@@ -317,6 +332,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
     return ({k: entry[k] for k in LINEAR_KEYS} | ({"real_text": True} if real_text_approved(entry) else {})
             | ({"send": SEND_DEFERRED} if send_deferred(entry) else {})
             | ({ATTRIBUTION_KEY: True} if comment_attribution_approved(entry) else {})
+            | ({LIVE_PANEL_KEY: True} if live_panel_approved(entry) else {})
             | ({CHECKPOINT_KEY: True} if checkpoint else {})
             | ({WITHHELD_TEXTS_KEY: True} if texts else {})
             | ({AS_OF_KEY: True} if as_of else {})

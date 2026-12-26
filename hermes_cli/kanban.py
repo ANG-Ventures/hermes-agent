@@ -5870,14 +5870,13 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                 return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
             keys = ("namespace", "team_id", "workspace_id")
             real = kbs.real_text_approved(enr)
-            attributed = kbs.comment_attribution_approved(enr)
             send = isinstance(enr, dict) and "send" in enr   # B2: optional, inline (absent) or deferred
             intake_on = isinstance(enr, dict) and kbs.INTAKE_KEY in enr   # t_4cc00b6b: optional
             scope = isinstance(enr, dict) and kbs.INTAKE_SCOPE_KEY in enr
             mi = isinstance(enr, dict) and kbs.MORATORIUM_INTAKE_KEY in enr   # t_b4f6da79: optional, never required
             if (not isinstance(enr, dict)
                     or (set(enr) - ({"real_text"} if real else set()) - ({"send"} if send else set())
-                        - ({kbs.ATTRIBUTION_KEY} if attributed else set())
+                        - kbs.approved_keys(enr)
                         - ({kbs.ENROLLMENT_PROFILE_KEY} if large else set())
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
@@ -5977,7 +5976,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     import sqlite3
     from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
-    from hermes_cli import kanban_linear_say as say, kanban_mirror_sender as kms, linear_client as lc
+    from hermes_cli import kanban_linear_panel as panel, kanban_linear_say as say, kanban_mirror_sender as kms, linear_client as lc
 
     def _fail(msg: str, rc: int = 1):
         return _err(msg, rc), None
@@ -6100,6 +6099,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                   f"{say.withheld_texts_note(witness.get(checkpoint.TEXTS))}; projected records only")
         except (checkpoint.CheckpointError, OSError) as exc:
             print(f"checkpoint: unavailable: {exc}")
+    panel.sync(conn, tr, enr, capture, rep, dry_run=dry_run)   # t_3fe03113: display only, never the rc
     return (3 if held else 0), tr
 
 
