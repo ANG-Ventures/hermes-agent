@@ -2281,21 +2281,21 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
                  and (type(initial_priority) is int or lin != out_priority((local or {}).get("priority"))))
         kept = moved and not by_other
         request = self._status_request(n, meta, local.get("status")) if rid and local else None
-        edited = by_other or ((native or self.live_panel) and li.text_moved(
-            n, card, native, self._ours("card", n["id"], n.get("description") or "", card.get("body"))))
-        if not native and not edited and not comments and not kept and not request:
+        title, description, priority = None, None, _PRIORITY_IN.get(lin) if moved else None
+        edited = by_other or (native and (n.get("title") != card.get("title") or not self._ours(
+            "card", n["id"], n.get("description") or "", card.get("body"))))
+        if edited or (self.live_panel and not native):
+            title = self._unwire(task, local or {}, "title", self._live_title(n, card, native))
+            desc = (self._body(n, card, (local or {}).get("body")) if card else (n.get("description") or ""))
+            description = self._unwire(task, local or {}, "body", desc)
+        if not edited and not li.text_moved(self.conn, task, title, description, (local or {}).get("body")):
+            title = description = None
+        if not native and not edited and title is None and not comments and not kept and not request:
             return None  # a native record also rechecks its staged admission and local identity
-        title, description, priority = None, None, _PRIORITY_IN.get(lin) if kept else None
         if kept or (self.live_panel and not by_other):
             actor = next((h["actor"]["id"] for h in sorted(history, key=lambda h: h.get("createdAt") or "",
                                                             reverse=True)
                           if (h.get("actor") or {}).get("id") not in (None, self.me)), None)
-        if edited:
-            title = self._unwire(task, local or {}, "title", self._live_title(n, card, native))
-            desc = (self._body(n, card, (local or {}).get("body")) if card else (n.get("description") or ""))
-            description = self._unwire(task, local or {}, "body", desc)
-            if moved:
-                priority = _PRIORITY_IN.get(lin)
         revision = n.get("updatedAt")
         return li.RemoteIssue(issue_id=n["id"], workspace_id=self.workspace or "", team_id=self.team_id,
                               updated_at=(revision or "") if native else (revision or EPOCH),

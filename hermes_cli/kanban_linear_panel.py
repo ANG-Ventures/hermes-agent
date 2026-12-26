@@ -11,8 +11,8 @@ next run.
   the open cards only; a card that closes after it had a panel gets one last one.
 * **A person's edit is never lost to one.** Linear records us as the issue's last editor when we write an attachment, so
   on a board with panels the poll goes by the text, not by the last editor (``kanban_linear_in.text_moved``).
-* **One team.** Each batch first asks which of its issues are in the approved team. Linear has no conditional write, so
-  a write is sent once, at once: a rate-limited one is not waited for, the next run asks again.
+* **One team.** Right before each request its issues are looked up in the approved team. Linear has no conditional
+  write, so nothing comes between the two: a rate-limited write is not waited for, the next run asks again.
 * **Every text** passes the send path's secret check, whole, before it is cut; a refused one is shown as withheld.
 """
 from __future__ import annotations
@@ -24,7 +24,7 @@ import time
 from typing import Any, Iterator, Optional
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_out as lo
-from hermes_cli import kanban_linear_secret_release as sr, kanban_linear_transport as lt, linear_client as lc
+from hermes_cli import kanban_linear_secret_release as sr, kanban_linear_transport as lt
 from hermes_cli import kanban_linear_in as li
 from hermes_cli.kanban_backend_setting import LIVE_PANEL_KEY
 from hermes_cli.kanban_human_ask import _UNBLOCK_WHEN
@@ -183,47 +183,53 @@ def _send(conn: sqlite3.Connection, tr: lt.LinearTransport, enrollment_id: str, 
         enr = cap.enrollment(conn)
         if enr is None or enr.enrollment_id != enrollment_id:
             raise lt.TransportRefused("enrollment_changed")
-        issues = _read(tr, [one["issue"] for one in batch])
-        gone = [one for one in batch if one["issue"] not in issues]
-        if gone:   # nothing to show it on; asked again when the card changes, not on every run
-            print(f"panels: no issue in the team for {', '.join(one['card'] for one in gone)}")
-            _keep(conn, gone)
-        ready = [one for one in batch if one["issue"] in issues]
         queued = [("AttachmentCreate", {"input": {"issueId": one["issue"], "url": one["url"], **_render(conn, one["facts"])}})
-                  for one in ready]
-        for _, variables in queued:
-            lc.check_team_pin("AttachmentCreate", variables, tr.team_id, issues, ())
-        for landed, refused, why in _write(tr, queued, list(range(len(queued)))) if queued else ():
-            failed += [f"{ready[n]['card']}: {why}" for n in refused]
-            yield [ready[n] for n in landed]
+                  for one in batch]
+        for landed, gone, refused, why in _write(tr, queued, list(range(len(queued)))):
+            if gone:   # nothing to show it on; asked again when the card changes, not on every run
+                print(f"panels: no issue in the team for {', '.join(batch[n]['card'] for n in gone)}")
+                _keep(conn, [batch[n] for n in gone])
+            failed += [f"{batch[n]['card']}: {why}" for n in refused]
+            yield [batch[n] for n in landed]
 
 
-def _read(tr: lt.LinearTransport, ids: list) -> dict:
+def _in_team(tr: lt.LinearTransport, ids: list) -> set:
     data, err, _ = tr._request("PanelIssues", _ISSUES, {"ids": ids, "team": tr.team_id, "first": len(ids)})
     nodes = (data.get("issues") or {}).get("nodes")
     if err or not isinstance(nodes, list):
         raise lt.LinearError("PanelIssues: read failed")
-    return {node["id"]: node for node in nodes if (node.get("team") or {}).get("id") == tr.team_id}
+    return {node["id"] for node in nodes if (node.get("team") or {}).get("id") == tr.team_id}
 
 
-def _write(tr: lt.LinearTransport, queued: list, order: list, *, retry: bool = True) -> Iterator[tuple[list, list, str]]:
-    """Per request ``(written, refused, why)``, as indexes in ``queued``. Linear undoes a request with a refused write in
-    it and names that write: the others go once more without it. An error that names none, or a second one, raises."""
+def _write(tr: lt.LinearTransport, queued: list, order: list, *,
+           retry: bool = True) -> Iterator[tuple[list, list, list, str]]:
+    """Per request ``(written, gone, refused, why)``, as indexes in ``queued``. Right before each one its issues are
+    looked up in the approved team: those not there are ``gone``. Linear undoes a request with a refused write in it and
+    names that write: the others go once more without it. An error that names none, or a second one, raises."""
     doc, variables, alias_of = tr._batch_document(queued, order)
     if len(order) > 1 and lt._request_size("WriteBatch", doc, variables) > lt.LARGE_REQUEST_BYTES:
         mid = len(order) // 2
         yield from _write(tr, queued, order[:mid], retry=retry)
         yield from _write(tr, queued, order[mid:], retry=retry)
         return
+    issue = {n: queued[n][1]["input"]["issueId"] for n in order}
+    there = _in_team(tr, list(issue.values()))
+    gone = [n for n in order if issue[n] not in there]
+    if gone:
+        yield [], gone, [], ""
+        order = [n for n in order if n not in gone]
+        if not order:
+            return
+        doc, variables, alias_of = tr._batch_document(queued, order)
     data, err, paths = tr._request("WriteBatch", doc, variables)
     if not err:
         landed = [n for alias, n in alias_of.items() if (data.get(alias) or {}).get("success") is True]
-        yield landed, [n for n in order if n not in landed], "no success in the reply"
+        yield landed, [], [n for n in order if n not in landed], "no success in the reply"
         return
     refused = [n for alias, n in alias_of.items() if alias in paths]
     if not refused or not retry:
         raise lt.LinearError(f"WriteBatch: {_cut(err, LINE_MAX)}")
-    yield [], refused, _cut(err, LINE_MAX)
+    yield [], [], refused, _cut(err, LINE_MAX)
     rest = [n for n in order if n not in refused]
     if rest:
         yield from _write(tr, queued, rest, retry=False)

@@ -32,12 +32,12 @@ def _config(old: str, new: str = "") -> None:
     cfg.write_text(text.replace(old, new) if old else text + new, encoding="utf-8")
 
 
-def _board(tmp_path, monkeypatch, *, cards=1, panel=PANEL, deferred=True, fake=None):
+def _board(tmp_path, monkeypatch, *, cards=1, panel=PANEL, deferred=True, fake=None, checkpoint=True, body="synthetic note"):
     fake = fake or RecoveryLinear()
     _inject(monkeypatch, fake)
     with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as conn:
-        _config("", REAL + "        recovery_checkpoint: true\n" + ("        send: deferred\n" if deferred else "") + panel)
-        ids = [kb.create_task(conn, title=f"card {n}", body="synthetic note", assignee=WORKER) for n in range(cards)]
+        _config("", REAL + ("        recovery_checkpoint: true\n" if checkpoint else "") + ("        send: deferred\n" if deferred else "") + panel)
+        ids = [kb.create_task(conn, title=f"card {n}", body=body, assignee=WORKER) for n in range(cards)]
     return fake, ids
 
 
@@ -292,7 +292,8 @@ def test_a_request_over_the_byte_limit_is_split(tmp_path, monkeypatch):
     fake, cards = _board(tmp_path, monkeypatch, cards=8)
     monkeypatch.setattr(lt, "LARGE_REQUEST_BYTES", 3000)
     assert "panels: sent=8" in _sync()
-    assert all(_panel(fake, c) for c in cards) and fake.http.count("PanelIssues") == 1
+    panels = [op for op in fake.http if op == "PanelIssues"]
+    assert all(_panel(fake, c) for c in cards) and len(panels) > 1   # each request asks for its own issues
 
 
 def test_the_first_run_fills_open_cards_only(tmp_path, monkeypatch):
@@ -438,6 +439,35 @@ def test_an_edit_made_between_two_pages_of_the_poll_is_imported(tmp_path, monkey
             c: "edited behind the poll" if c == pages[0] else "edited ahead of it" for c in cards}
 
 
+def test_a_title_put_back_just_before_a_panel_write_is_imported(tmp_path, monkeypatch):
+    """Without checkpoints our record keeps the first title, so it cannot say that the title moved back to it."""
+    fake, (card,) = _board(tmp_path, monkeypatch, panel="", checkpoint=False)
+    _sync()
+    iid = _issue(fake, card)["id"]
+    fake.person_edit(iid, title="another title")
+    _sync()
+    assert _issue(fake, card)["attachments"][f"{lt.URL_ROOT}{NS}/{card}"]["metadata"]["card"]["title"] == "card 0"
+    _config("", PANEL)
+    _at_the_first_panel_write(monkeypatch, fake, lambda: fake.person_edit(iid, title="card 0"))
+    assert "panels: sent=1" in _sync()
+    _sync()
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.get_task(conn, card).title == "card 0"
+
+
+def test_a_sign_flipped_in_a_diff_just_before_a_panel_write_is_imported(tmp_path, monkeypatch):
+    fake, (card,) = _board(tmp_path, monkeypatch, panel="", body="```diff\n+ enable backups\n```")
+    _sync()
+    _config("", PANEL)
+    iid = _issue(fake, card)["id"]
+    _at_the_first_panel_write(monkeypatch, fake, lambda: fake.person_edit(
+        iid, description=fake.issues[iid]["description"].replace("+ enable", "- enable")))
+    assert "panels: sent=1" in _sync()
+    _sync()
+    with contextlib.closing(kb.connect()) as conn:
+        assert "\n- enable backups\n" in kb.get_task(conn, card).body
+
+
 def test_a_panel_does_not_import_linears_own_rewriting(tmp_path, monkeypatch):
     _board(tmp_path, monkeypatch, cards=0, fake=RewritingLinear())
     body = "# heading\nsee https://example.com/a_b\n* one\n    more"
@@ -461,6 +491,26 @@ def test_a_rate_limited_panel_is_not_sent_into_another_team(tmp_path, monkeypatc
     _at_the_first_panel_write(monkeypatch, fake, lambda: issue.update(team=OTHER_TEAM), limited=True)
     assert "rate limited" in _sync() and not _panel(fake, card)
     assert "no issue in the team" in _sync() and not _panel(fake, card)
+
+
+def test_an_issue_that_moved_before_the_resend_gets_no_panel(tmp_path, monkeypatch):
+    fake, cards = _board(tmp_path, monkeypatch, cards=2, panel="")
+    _sync()
+    _config("", PANEL)
+    refused, moved = sorted(cards)
+    fake.atomic = True
+    fake.fail_alias["AttachmentCreate"] = "synthetic refusal"
+    write = fake._write_batch
+
+    def then_move(query, v):
+        reply = write(query, v)
+        _issue(fake, moved)["team"] = OTHER_TEAM
+        return reply
+
+    monkeypatch.setattr(fake, "_write_batch", then_move)
+    out = _sync()
+    assert f"{refused}: synthetic refusal" in out and f"no issue in the team for {moved}" in out
+    assert not _panel(fake, moved)
 
 
 def test_a_failed_poll_sends_no_panel(tmp_path, monkeypatch):

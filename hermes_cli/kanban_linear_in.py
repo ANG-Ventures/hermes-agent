@@ -147,16 +147,15 @@ class PollReport:
     comments: list = field(default_factory=list)         # (task_id, comment_id, local comment id)
 
 
-def text_moved(issue: dict, record: dict, native: bool, ours: bool) -> bool:
-    """Title or description of ``issue`` is off our ``record`` of the card, whoever edited the issue last. ``ours``: the
-    description is the form Linear stored of the record's. On an issue this app created (asked only on a board with live
-    panels, t_3fe03113: a panel written after a person's edit hides who edited, never the edit) a difference that
-    ``normalize`` folds is no edit."""
-    from hermes_cli.kanban_linear_out import normalize
-    if native:
-        return issue.get("title") != record.get("title") or not ours
-    return bool(record) and (normalize(issue.get("title")) != normalize(record.get("title"))
-                             or not (ours or normalize(issue.get("description")) == normalize(record.get("body"))))
+def text_moved(conn, card: str, title: Optional[str], body: Optional[str], local_body: Optional[str]) -> bool:
+    """t_3fe03113, asked on a board with live panels, where this app is often an issue's last editor: ``title`` and
+    ``body``, as a poll would import them, are not the texts last confirmed on both sides, so a person changed them. Exact,
+    like the send path's collision check (``kanban_linear_out._person_edits``). None: not asked."""
+    from hermes_cli import kanban_linear_out as lo
+    if title is None:
+        return False
+    live = lo._text_values({"title": title, "body": body}, local_body, remote=True)
+    return any(lo.confirmed_guard(conn, card, f) not in (None, lo.text_hash(v)) for f, v in live.items())
 
 
 def board_path(conn) -> str:
