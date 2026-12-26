@@ -1028,6 +1028,16 @@ def _declared_app_offerable(server_name: str) -> bool:
 _SCOPE_REFRESH_LOCKS = tuple(threading.RLock() for _ in range(16))
 
 _UTILITY_ORIGIN_PREFIX = "generated utility "
+
+
+def _tool_origin(tool_name: str) -> str:
+    return f"tool {tool_name!r}"
+
+
+def _utility_origin(handler_key: str) -> str:
+    return f"{_UTILITY_ORIGIN_PREFIX}{handler_key!r}"
+
+
 _UTILITY_HANDLER_FACTORIES = {
     "list_resources": _make_list_resources_handler, "read_resource": _make_read_resource_handler,
     "list_prompts": _make_list_prompts_handler, "get_prompt": _make_get_prompt_handler,
@@ -1315,7 +1325,7 @@ def _tool_candidates(name: str, tools: Iterable[Any], should_register: Callable[
         _schema._scan_mcp_description(name, t.name, t.description or "")
         schema = _schema._convert_mcp_schema(name, t)
         handler = _make_tool_handler(name, t.name, tool_timeout, native_images=True)
-        out.append(_Candidate(schema["name"], f"tool {t.name!r}", schema, handler))
+        out.append(_Candidate(schema["name"], _tool_origin(t.name), schema, handler))
     return out
 
 
@@ -1325,7 +1335,7 @@ def _utility_candidates(name: str, entries: Iterable[Any], tool_timeout) -> list
     for raw in entries:
         schema, key = (raw.get("schema"), raw.get("handler_key")) if isinstance(raw, dict) else (None, None)
         if isinstance(schema, dict) and key in _UTILITY_HANDLER_FACTORIES and schema.get("name"):
-            out.append(_Candidate(schema["name"], f"{_UTILITY_ORIGIN_PREFIX}{key!r}", schema,
+            out.append(_Candidate(schema["name"], _utility_origin(key), schema,
                                   _UTILITY_HANDLER_FACTORIES[key](name, tool_timeout)))
     return out
 
@@ -1363,6 +1373,12 @@ def _resolve_name_collisions(name: str, candidates: list[_Candidate]) -> list[_C
         logger.error("MCP server '%s': name normalization collision for '%s' from %s; skipping every colliding "
                      "entry instead of choosing an arbitrary handler", name, registry_name, ", ".join(origins))
     return [c for c in unique if c.registry_name not in ambiguous and (c.registry_name, c.origin) not in shadowed]
+
+
+def _origins_of(candidates: list[_Candidate], names: Iterable[str]) -> dict[str, str]:
+    """Registry name -> origin of the candidates that landed as *names*."""
+    landed = set(names)
+    return {c.registry_name: c.origin for c in candidates if c.registry_name in landed}
 
 
 def _register_candidates(name: str, candidates: list[_Candidate], *, check_fn: Callable,
@@ -1684,8 +1700,8 @@ def restore_adopter_overlay_for_server(
                     check_fn=_make_check_fn(name), scope=lambda: scope, lazy=False, key=key,
                     execution_timeout=config.get("timeout"))
                 if replace_view:
-                    previous = server._adopter_tool_names.get(scope, set())
-                    for stale in previous - set(names):
+                    previous = server._adopter_tool_names.get(scope, {})
+                    for stale in previous.keys() - set(names):
                         if registry.get_toolset_for_tool(stale) == f"mcp-{name}":
                             registry.deregister(stale, scope=scope)
                     _restore_server_toolset_alias(key)
@@ -1693,7 +1709,7 @@ def restore_adopter_overlay_for_server(
                     _store.adopted_identities.setdefault(key, {})[scope] = resolved_id
                     adopter_tools = getattr(server, "_adopter_tool_names", None)
                     if (names or replace_view) and isinstance(adopter_tools, dict):
-                        adopter_tools[scope] = set(names)
+                        adopter_tools[scope] = _origins_of(resolved_candidates, names)
                     if names:
                         server._registered_tool_names = sorted(
                             set(getattr(server, "_registered_tool_names", []) or ()) | set(names))
@@ -1791,8 +1807,9 @@ def _register_connected_into_current_scope(servers: dict) -> int:
         candidates = _tool_candidates(name, server._tools, _make_tool_filter(name, config), server.tool_timeout)
         candidates += _utility_candidates(
             name, _select_utility_schemas(name, server, config), server.tool_timeout)
+        resolved_candidates = _resolve_name_collisions(name, candidates)
         names = _register_candidates(
-            name, _resolve_name_collisions(name, candidates),
+            name, resolved_candidates,
             check_fn=_make_check_fn(name), scope=lambda: scope, lazy=False, key=key,
             execution_timeout=config.get("timeout"))
         if names:
@@ -1800,7 +1817,7 @@ def _register_connected_into_current_scope(servers: dict) -> int:
             with _store.lock:
                 adopter_tools = getattr(server, "_adopter_tool_names", None)
                 if isinstance(adopter_tools, dict):
-                    adopter_tools[scope] = set(names)
+                    adopter_tools[scope] = _origins_of(resolved_candidates, names)
                 server._registered_tool_names = sorted(
                     set(getattr(server, "_registered_tool_names", []) or ()) | set(names))
     return registered_servers
