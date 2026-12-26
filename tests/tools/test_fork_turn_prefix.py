@@ -75,6 +75,11 @@ def _strip_cc(o):
     return [_strip_cc(v) for v in o] if isinstance(o, list) else o
 
 
+def _marked_rows(messages):
+    """Indexes of the wire messages that hold a cache breakpoint: where the provider writes an entry."""
+    return [i for i, m in enumerate(messages) if '"cache_control"' in json.dumps(m, default=str)]
+
+
 def _row_hash(row):
     return json.dumps(row, sort_keys=True, default=str)
 
@@ -109,7 +114,7 @@ def _drive(parent, history, seq, *, user=_GOAL_TEXT, on_tool=None, compact_after
            tool_result="no such file"):
     """Run one parent turn. ``seq`` is the list of provider responses (callables). At every tool round a
     delegate fork child and a busy-wake view are cut from the live parent. Returns a record."""
-    rec = {"sent": [], "rounds": [], "captures": [], "first_capture_hashes": None, "hash_checks": []}
+    rec = {"sent": [], "marks": [], "rounds": [], "captures": [], "first_capture_hashes": None, "hash_checks": []}
     real_prep = CL.prepare_iteration
 
     def _check_first_capture(where):
@@ -136,6 +141,7 @@ def _drive(parent, history, seq, *, user=_GOAL_TEXT, on_tool=None, compact_after
 
     def create(kwargs, **_kw):
         rec["sent"].append(_strip_cc(copy.deepcopy(kwargs["messages"])))
+        rec["marks"].append(_marked_rows(kwargs["messages"]))
         return seq[len(rec["sent"]) - 1]()
 
     def tool(*a, **k):
@@ -395,6 +401,70 @@ def test_mid_turn_compaction_child_gets_a_finished_turn_prefix_either_side(tmp_p
         _close(rec, parent)
 
 
+def test_first_request_after_a_mid_turn_compaction_writes_a_cache_entry_at_the_fork_cut(tmp_path):
+    """t_444f25a0 (16 misses on 12-25 and 12-26): a provider writes a cache entry only at a breakpoint. The first request
+    after a mid-turn compaction must hold one at the row a fork is cut at; once it is served the usual two newest rows
+    are marked again. revert-fails: that request marks only its last rows, and the child's breakpoint finds nothing."""
+    hist = []
+    for i in range(12):
+        hist += [{"role": "user", "content": f"turn {i} " + "content " * 300},
+                 {"role": "assistant", "content": f"reply {i} " + "answer " * 300}]
+    parent = _parent(tmp_path, "compact_marks")
+    parent.compression_in_place = True
+    parent.context_compressor.protect_last_n = 4
+
+    def reply(i):
+        note_main_turn_served_by(parent, parent.provider, {_POOL_SERVED_BY_HEADER: _SEAT})
+        return _tool_use(i)
+
+    seq = [functools.partial(reply, i) for i in range(1, 5)] + [lambda: _anthropic_response("done")]
+    rec = _drive(parent, hist, seq, compact_after_round=2)
+    try:
+        assert rec.get("compacted") and len(rec["sent"][2]) < len(rec["sent"][1])
+        child_request = _child_first_request(rec["rounds"][2]["child"])   # cut after the compacted request was served
+        cut = len(child_request["messages"]) - 2
+        assert _strip_cc(child_request["messages"][: cut + 1]) == rec["sent"][2][: cut + 1]
+        assert cut in _marked_rows(child_request["messages"])
+        assert rec["marks"][2] == [cut, len(rec["sent"][2]) - 1]
+        assert len(rec["marks"][1]) == 2 and cut not in rec["marks"][3]   # only while no cache holds the cut
+        assert "_fork_cut_row" not in json.dumps(rec["sent"])
+    finally:
+        _close(rec, parent)
+
+
+def test_busy_wake_waits_while_a_compaction_has_the_prompt_and_the_rows_apart(tmp_path):
+    """t_444f25a0: a compaction rebuilds the system prompt (a skill's index line changed on disk) before the next
+    request captures the compacted rows. A wake in between took the old rows under the new prompt, which no cache
+    holds. revert-fails: the view is cut there."""
+    from agent import conversation_compression as CC
+
+    parent = _parent(tmp_path, "compact_race")
+    parent.compression_in_place = True
+    parent.context_compressor.protect_last_n = 4
+    real, during = CC._rebuild_system_prompt_at_boundary, []
+
+    @functools.wraps(real)
+    def rebuild(agent, *a, **kw):
+        agent._cached_system_prompt = real(agent, *a, **kw) + "\n- new-skill: appeared on disk."
+        during.append(ah._busy_fork_parent(agent))
+        return agent._cached_system_prompt
+
+    def reply(i):
+        note_main_turn_served_by(parent, parent.provider, {_POOL_SERVED_BY_HEADER: _SEAT})
+        return _tool_use(i)
+
+    hist = [{"role": r, "content": f"{r} {i} " + "content " * 300} for i in range(12) for r in ("user", "assistant")]
+    with patch.object(CC, "_rebuild_system_prompt_at_boundary", rebuild):
+        rec = _drive(parent, hist, [functools.partial(reply, i) for i in (1, 2, 3)] + [lambda: _anthropic_response("done")],
+                     compact_after_round=1)
+    try:
+        assert rec.get("compacted") and during == [None]
+        assert [r["view"] is not None for r in rec["rounds"]] == [True, True, True]   # before it, and once served
+        assert "new-skill" in rec["rounds"][1]["view"]._cached_system_prompt
+    finally:
+        _close(rec, parent)
+
+
 @pytest.mark.parametrize("history", ["no_finished_answer", "finished_answer"])
 def test_busy_wake_after_a_compaction_that_left_no_finished_answer_is_a_fork(tmp_path, history):
     """t_cba09fbc: one long tool-calling turn is compacted and the summary swallows the turn's opening ask, so no
@@ -443,7 +513,7 @@ def test_busy_wake_after_a_compaction_that_left_no_finished_answer_is_a_fork(tmp
     try:
         assert rec.get("compacted") and sorted(resolved) == list(range(compact_at + 1, rounds + 1))
         modes = [r["child_mode"] for r in rec["rounds"]]
-        assert [v is None for v in unserved] == [history == "no_finished_answer"]
+        assert unserved == [None]   # t_444f25a0: nor for a surviving answer, whose rows moved under the summary
         if history == "no_finished_answer":
             assert modes[:compact_at] == ["turn_complete"] * compact_at   # nothing finished, nothing compacted
         assert modes[compact_at:] == ["fork"] * (rounds - compact_at)

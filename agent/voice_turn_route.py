@@ -13,8 +13,9 @@ delegations are not voice turns in this sense: the live model already owns the v
 delegates real work to the session's model, which keeps its model and gets no spoken-style note (the
 voice-live note already rides the delegation). They still wait on the reply out loud, so a surface
 marks them ``agent._voice_reasoning_only_pending = True``: the turn takes the voice effort (shipped
-``none``, the lowest valid level where off is refused) and the session's effort comes back after it.
-Reasoning off costs native Anthropic a cache split between voice and typed turns; ``""`` inherits.
+``""``: the session's; ``none`` is the lowest valid level where off is refused) and the session's effort
+comes back after it. Any other effort costs Anthropic a cache split between voice and typed turns, and
+makes every fork cut around the voice turn miss (t_444f25a0).
 """
 
 from __future__ import annotations

@@ -74,8 +74,8 @@ def test_voice_turn_routes_then_restores(tmp_path, monkeypatch, voice_window_ok)
         if voice_window_ok:
             assert voice_models == ["voice-model"]
             assert "stream_options" in voice.main_requests()[0]
-            # Unconfigured voice effort: the voice turn goes out with reasoning off, the main turns untouched.
-            assert voice.main_requests()[0]["reasoning_effort"] == "none"
+            # Unconfigured voice effort: the session's, on the voice turn too (fork default, t_444f25a0).
+            assert voice.main_requests()[0]["reasoning_effort"] == "high"
             assert {r["reasoning_effort"] for r in main.main_requests()} == {"high"}
             assert main_models == ["fake-model", "fake-model"]
             assert spoken["model"] == "voice-model"
@@ -167,7 +167,7 @@ def test_mid_voice_turn_reports_the_sessions_own_route(tmp_path, monkeypatch, se
         agent._voice_turn_pending = True
         begin_voice_turn_route(agent, [{"role": "user", "content": "hi"}], "system")
         try:
-            sent = voice_effort or "none"  # the shipped voice effort
+            sent = voice_effort or "high"  # unset: the session's
             expected = {"enabled": False} if sent == "none" else {"enabled": True, "effort": sent}
             assert agent.reasoning_config == expected
             wire = build_api_kwargs(agent, [{"role": "user", "content": "hi"}], [])
@@ -224,7 +224,7 @@ def test_live_voice_delegation_takes_only_the_voice_reasoning(tmp_path, monkeypa
 
     with FakeLLMServer([Text("one"), Text("two"), Text("three")]) as main, FakeLLMServer([]) as voice:
         home = write_hermes_home(tmp_path / ".hermes", main.base_url, extra_config=(
-            "auxiliary:\n  voice_chat:\n    provider: custom\n"
+            "auxiliary:\n  voice_chat:\n    provider: custom\n    reasoning_effort: none\n"
             f"    base_url: {voice.base_url}\n    model: voice-model\n    api_key: sk-fake-voice\n"))
         monkeypatch.setenv("HERMES_HOME", str(home))
         agent = _agent(home, main.base_url)

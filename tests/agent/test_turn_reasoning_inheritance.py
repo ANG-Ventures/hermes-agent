@@ -25,7 +25,7 @@ def _agent(url, reasoning):
 
 
 @pytest.mark.parametrize("reasoning", [None, {"enabled": True, "effort": "high"}, {"enabled": False}])
-@pytest.mark.parametrize("config,voice_effort", [("", "none"), ('auxiliary:\n  voice_chat:\n    reasoning_effort: ""\n', None)])
+@pytest.mark.parametrize("config,voice_effort", [("", None), ("auxiliary:\n  voice_chat:\n    reasoning_effort: none\n", "none")])
 def test_alternating_voice_text_keeps_request_settings(tmp_path, monkeypatch, reasoning, config, voice_effort):
     with FakeLLMServer([Text("answer") for _ in range(5)]) as server:
         home = write_hermes_home(tmp_path / ".hermes", server.base_url, extra_config=config)
@@ -53,8 +53,9 @@ def test_alternating_voice_text_keeps_request_settings(tmp_path, monkeypatch, re
     ("claude-sonnet-4-6", {"type": "disabled"}),  # accepts the disable
     ("claude-opus-5-5", None),                     # mandatory thinking: the lowest level instead
 ])
-def test_default_voice_turns_anthropic_thinking_off_then_restores(tmp_path, monkeypatch, model, voice_thinking):
-    home = write_hermes_home(tmp_path / ".hermes", "http://127.0.0.1:9/v1")
+def test_voice_effort_none_turns_anthropic_thinking_off_then_restores(tmp_path, monkeypatch, model, voice_thinking):
+    home = write_hermes_home(tmp_path / ".hermes", "http://127.0.0.1:9/v1",
+                            extra_config="auxiliary:\n  voice_chat:\n    reasoning_effort: none\n")
     monkeypatch.setenv("HERMES_HOME", str(home))
     # Exercise the real merged defaults and voice route, then the native wire builder.
     assert load_config_readonly()["auxiliary"]["voice_chat"]
