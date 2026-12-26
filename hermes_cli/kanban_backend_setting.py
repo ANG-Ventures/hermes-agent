@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from hermes_cli.kanban_linear_checkpoint import AS_OF as AS_OF_KEY, KEY as CHECKPOINT_KEY, TEXTS as WITHHELD_TEXTS_KEY
+from hermes_cli.kanban_linear_checkpoint import MASKED as MASKED_TEXTS_KEY
 
 DEFAULT_BACKEND = "hermes"
 LINEAR = "linear"
@@ -207,6 +208,13 @@ def checkpoint_as_of(entry: Any) -> bool:
     return _switch(entry, AS_OF_KEY)
 
 
+def masked_texts(entry: Any) -> bool:
+    """t_1e895c38: a text only a secret pattern refuses is sent with the rest of the matching line replaced by a mark
+    (:mod:`hermes_cli.kanban_linear_mask`). Turn it on as :func:`withheld_texts`: older code refuses every write to the
+    board, and takes a masked text in Linear for a person's edit."""
+    return _switch(entry, MASKED_TEXTS_KEY)
+
+
 def large_enrollment(entry: Any) -> bool:
     """Validate the board owner's explicit opt-in; never fall back to stock on a malformed opt-in."""
     if not isinstance(entry, dict) or ENROLLMENT_PROFILE_KEY not in entry:
@@ -297,6 +305,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
         checkpoint = recovery_checkpoint(entry)
         texts = withheld_texts(entry)
         as_of = checkpoint_as_of(entry)
+        masked = masked_texts(entry)
     except ValueError:
         if strict:
             raise
@@ -320,6 +329,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({CHECKPOINT_KEY: True} if checkpoint else {})
             | ({WITHHELD_TEXTS_KEY: True} if texts else {})
             | ({AS_OF_KEY: True} if as_of else {})
+            | ({MASKED_TEXTS_KEY: True} if masked else {})
             | ({ENROLLMENT_PROFILE_KEY: entry[ENROLLMENT_PROFILE_KEY]} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
             | ({MORATORIUM_INTAKE_KEY: pinned} if MORATORIUM_INTAKE_KEY in entry else {})

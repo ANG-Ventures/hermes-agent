@@ -60,7 +60,8 @@ import uuid
 from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol
 
-from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_secret_release as sr
+from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_mask as km
+from hermes_cli import kanban_linear_secret_release as sr
 from hermes_cli.kanban_linear_identity import recoverable_task_id
 
 CONFIRMED, PENDING, CONFLICT = "confirmed", "pending", "conflict"
@@ -68,6 +69,7 @@ REFUSE_PENDING, REFUSE_CONFLICT = "linear_pending", "linear_conflict"
 REFUSE_PARENT_PENDING, REFUSE_PARENT_CONFLICT = "linear_parent_pending", "linear_parent_conflict"
 REFUSE_HARD_DELETE = "linear_no_hard_delete"
 REFUSE_ORIGIN_LINE = "linear_origin_line"   # H1: release --stands person over a Linear text led by ``origin:``
+REFUSE_MARK = "linear_mask_mark"   # t_1e895c38: release --stands person over a Linear text with a changed mark
 ORIGIN_LINE = "origin_line_in_linear"        # H1: the hold reason of a Linear description led by ``origin:``
 REFUSE_REPAIR = "linear_needs_repair"   # enrolled for Linear, but its outbound state belongs to no live enrollment
 TEXT_FIELDS = ("title", "body")  # body = the Linear description
@@ -135,7 +137,7 @@ OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_l
               "kanban_linear_out_text", "kanban_linear_out_meta", "kanban_linear_out_excluded",
               "kanban_linear_out_stored", "kanban_linear_out_agent_release", "kanban_linear_out_secret",
               "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind", "kanban_linear_out_format",
-              sr.TABLE, sr.KNOWN_TABLE)   # these two are created by the first release / known value
+              sr.TABLE, sr.KNOWN_TABLE, km.TABLE)   # created by the first release / known value / masked text
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 REFUSE_FORMAT = "comment_index_format_mismatch"   # t_eb9d3edf
 # The inbound temporary trigger embeds the same fixed selector inside the verb transaction.
@@ -524,6 +526,17 @@ def unconfirmed(conn: sqlite3.Connection, card: str) -> list[tuple[str, str, int
             and (k != "comment" or key not in past)]
 
 
+def _holds_claim(conn: sqlite3.Connection, card: str) -> bool:
+    """t_1e895c38: something of ``card`` is :func:`unconfirmed`, other than a comment the send filter withholds: one
+    whose exact text or author label is a recorded secret refusal the operator has not released."""
+    def withheld(key: str) -> bool:
+        state = cap._state(conn, "comment", key) or {}
+        return any(text and (remembered_secret(conn, "comment", key, field, text_hash(text)) or sr.known(conn, text_hash(text)))
+                   and not sr.released(conn, "comment", key, field, text)
+                   for field, text in (("comment", state.get("body")), ("author", state.get("author"))))
+    return any(kind != "comment" or not withheld(key) for kind, key, _ in unconfirmed(conn, card))
+
+
 def _conflicted(conn: sqlite3.Connection, card: str) -> bool:
     """Card field and workflow conflicts hold claims; comment and link mismatches stay pending."""
     return conn.execute("SELECT 1 FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?",
@@ -705,6 +718,9 @@ def _confirm(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict] = N
         guarded = _guarded(rev.payload)
         if guarded is not None:   # H1: the text part is the baseline
             _set_texts(conn, rev.key, _text_values(guarded), "hash")
+        if rev.kind != "link" and (state := rev.payload.get("state")):
+            km.confirm(conn, rev.kind, rev.key, _text_values({f: state.get(f) for f in TEXT_FIELDS})
+                       if rev.kind == "card" else {"comment": state.get("body")})
         if rev.kind == "card":   # H1: an agent release over an origin: line is spent by the confirm that follows
             _drop_issue_ack(conn, (remote or {}).get("ack_issue"))
             conn.execute("DELETE FROM kanban_linear_out_agent_release WHERE card = ?", (rev.key,))
@@ -824,18 +840,22 @@ def _hold_reason(rev: Revision, remote: Optional[dict], fields: list) -> str:
 
 
 def _hold(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict], reason: str, comments: Any) -> None:
-    """Record the conflict, then append ONE comment with the intended and the found text (card revisions)."""
+    """Record the conflict, then append ONE comment with the intended and the found text (card revisions), each as
+    Linear is sent it: without the local header, a masked text in its masked form."""
     with _txn(conn):
         conn.execute("INSERT OR REPLACE INTO kanban_linear_out_conflict (kind, key, generation, reason) "
                      "VALUES (?, ?, ?, ?)", (rev.kind, rev.key, rev.generation, reason))
     intended, found = _texts(rev.payload), _texts(remote)
     if comments is None or intended is None:
         return
+    local = intended["body"]
+    intended, found = ({f: km.sent_form(conn, "card", rev.key, f, text) for f, text in texts.items()} for texts in (
+        _text_values(intended), _text_values(found or {}, local, remote=True)))
     parts = [f"kanban: held ({reason}). The agent's write and the text in Linear differ; Linear is left as found."]
     for f in TEXT_FIELDS:
         label = "description" if f == "body" else f
         parts += [f"--- {label}, intended by the agent:", intended[f] or "",
-                  f"--- {label}, found in Linear:", (found or {}).get(f) or ""]
+                  f"--- {label}, found in Linear:", found.get(f) or ""]
     try:
         handle = getattr(comments.begin(rev.remote_id, "\n".join(parts), worker_id=COMMENT_WORKER), "handle", None)
     except Exception:
@@ -973,6 +993,8 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
         # refusal of it is remembered and held by its hash like the body's, whatever the board's opt-in says now.
         st = rev.payload.get("state") or {}
         texts = {"comment": st.get("body"), "author": st.get("author")}
+        if wired:   # t_1e895c38: a masked body leaves in its masked form
+            sent = lambda: {**texts, "comment": wired(rev).payload["state"]["body"]}   # noqa: E731
     texts = texts or {}
     return _secret_remembered(conn, rev, texts, sent) or _secret_remember(conn, rev, texts, decide(rev) or "", sent)
 
@@ -1443,6 +1465,15 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
         transport.end_batch()
 
 
+def send_again(conn: sqlite3.Connection, card: str) -> None:
+    """A new captured generation of ``card``, though no local field changed. Inside the caller's transaction."""
+    if cap.enrollment(conn) is not None:
+        conn.execute("UPDATE kanban_capture_meta SET revision = revision + 1")
+        conn.execute("INSERT INTO kanban_capture_dirty (kind, key, generation) SELECT 'card', ?, revision "
+                     "FROM kanban_capture_meta WHERE 1 ON CONFLICT (kind, key) DO UPDATE SET "
+                     "generation = excluded.generation", (card,))
+
+
 def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *, stands: str) -> dict:
     """Explicitly clear ``card``'s conflict once two reads of its Linear text agree; ``stands`` records which text
     stands. ``agent``: the next flush sends the agent's text over what was found. ``person``: the found text is
@@ -1480,6 +1511,13 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
         if stands == "person" and origin:
             raise LinearOutRefused(REFUSE_ORIGIN_LINE, f"refused: {card}'s Linear description begins with an "
                                    "'origin:' line; change that first line in Linear, then release again")
+        if stands == "person":   # t_1e895c38: the local line ends back at the marks of a masked text
+            found = km.imported(conn, card, found, local)
+            if found is None:
+                raise LinearOutRefused(REFUSE_MARK, f"refused: a '{km.MARK.format('N', 'M')}' mark in {card}'s Linear "
+                                       "text was changed or removed; put it back in Linear, then release again, "
+                                       "or let the agent's text stand")
+            live = {**live, **found}
         with _txn(conn):
             if first.get("ack_issue"):
                 observed = first.get("ack_observed")
@@ -1493,12 +1531,8 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             _set_texts(conn, card, baseline, "hash")
             if stands == "agent" and origin:   # H1: this release, and only it, lets the agent's text over the line
                 conn.execute("INSERT OR IGNORE INTO kanban_linear_out_agent_release (card) VALUES (?)", (card,))
-            if stands == "agent" and cap.enrollment(conn) is not None:
-                # the agent's text is sent by the next flush even when no local edit is pending (an inbound hold)
-                conn.execute("UPDATE kanban_capture_meta SET revision = revision + 1")
-                conn.execute("INSERT INTO kanban_capture_dirty (kind, key, generation) SELECT 'card', ?, revision "
-                             "FROM kanban_capture_meta WHERE 1 ON CONFLICT (kind, key) DO UPDATE SET "
-                             "generation = excluded.generation", (card,))
+            if stands == "agent":
+                send_again(conn, card)   # by the next flush, even when no local edit is pending (an inbound hold)
             if stands == "person":
                 conn.execute("UPDATE tasks SET title = ?, body = ?, priority = CASE WHEN ? THEN ? ELSE priority END "
                              "WHERE id = ?", (found["title"], found["body"], held_priority, live["priority"], card))
@@ -1568,9 +1602,9 @@ class Gate:
             return CARD_ID
         if not all(recoverable_task_id(p) for p in parents):
             return PARENT_CARD_ID
-        if unconfirmed(conn, task_id):
+        if _holds_claim(conn, task_id):
             return REFUSE_PENDING
-        return REFUSE_PARENT_PENDING if any(unconfirmed(conn, p) for p in parents) else None
+        return REFUSE_PARENT_PENDING if any(_holds_claim(conn, p) for p in parents) else None
 
     def rejection(self, refusal: str) -> dict:
         """The ``claim_rejected`` payload for ``refusal``: the fixed reason, plus the exception behind it if any."""
@@ -1766,7 +1800,7 @@ def _blocker_refusal(conn, blockers) -> Optional[str]:
         parent = rows[0][0]
         if not recoverable_task_id(parent):
             return PARENT_CARD_ID
-        if (cap._state(conn, "card", parent) or {}).get("status") != "done" or conflict_hold(conn, parent) or unconfirmed(conn, parent):
+        if (cap._state(conn, "card", parent) or {}).get("status") != "done" or conflict_hold(conn, parent) or _holds_claim(conn, parent):
             return "linear_native_blocked"
     return None
 

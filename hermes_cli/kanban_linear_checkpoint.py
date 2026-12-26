@@ -112,7 +112,11 @@ PAST_CAP = "comments_past_cap"
 # Code from before the field refuses the witness and every write to its board, so as with :data:`TEXTS` it is written
 # only where the board's config has this same key ``true``.
 AS_OF = "checkpoint_as_of"
-_CLEAN_ONLY = ("withheld", TEXTS, PAST_CAP, AS_OF)
+# t_1e895c38: the texts Linear holds with the rest of some lines withheld (:mod:`hermes_cli.kanban_linear_mask`):
+# ``[card, field, sha256 of the local text, marked lines]``, the field as in :data:`TEXTS`. The rows carry the masked
+# form. Absent: none. Written only where the board's config has this same key ``true``, as :data:`TEXTS` is.
+MASKED = "masked_texts"
+_CLEAN_ONLY = ("withheld", TEXTS, PAST_CAP, AS_OF, MASKED)
 MAX_BYTES, TEXTS_MAX_BYTES = 4096, 262_144
 _FIELD = re.compile(r"title|body|(?:comment|author|created_at):[1-9][0-9]{0,18}")
 _CODE = re.compile(r"egress:[a-z_]+")
@@ -172,6 +176,14 @@ def _texts_ok(held):
                and w["links"] == sorted(set(w["links"])) for card, w in held["waiting"].items())
 
 
+def _masked_ok(masked):
+    return (isinstance(masked, list) and masked
+            and all(isinstance(m, list) and len(m) == 4 and all(isinstance(x, str) for x in m[:3])
+                    and _TASK.fullmatch(m[0]) and re.fullmatch(r"title|body|comment:[1-9][0-9]{0,18}", m[1])
+                    and _HASH.fullmatch(m[2]) and type(m[3]) is int and m[3] >= 1 for m in masked)
+            and all(a[:2] < b[:2] for a, b in zip(masked, masked[1:])))
+
+
 def _past_cap_ok(past):
     return (isinstance(past, dict) and set(past) == {"cards", "digest"} and isinstance(past["cards"], dict)
             and past["cards"] and all(_TASK.fullmatch(card) and type(n) is int and n >= 1
@@ -201,7 +213,7 @@ def _as_of_ok(as_of):
 
 
 def _size_ok(obj, size):
-    return size <= (TEXTS_MAX_BYTES if isinstance(obj, dict) and (TEXTS in obj or PAST_CAP in obj or AS_OF in obj)
+    return size <= (TEXTS_MAX_BYTES if isinstance(obj, dict) and obj.keys() & {TEXTS, PAST_CAP, AS_OF, MASKED}
                     else MAX_BYTES)
 
 
@@ -243,6 +255,7 @@ def read(path):
              and (TEXTS not in obj or (obj.get("state") == "clean" and _texts_ok(obj[TEXTS])))
              and (PAST_CAP not in obj or (obj.get("state") == "clean" and _past_cap_ok(obj[PAST_CAP])))
              and (AS_OF not in obj or (obj.get("state") == "clean" and _as_of_ok(obj[AS_OF])))
+             and (MASKED not in obj or (obj.get("state") == "clean" and _masked_ok(obj[MASKED])))
              and set(obj) - {"previous", "excluded", *_CLEAN_ONLY} == {
                  "version", "scope", "incarnation", "file", "generation", "state", "digest", "serial"}
              and obj["version"] in (1, FORMAT) and isinstance(obj["scope"], list) and len(obj["scope"]) == 4
@@ -474,7 +487,7 @@ def prepare(conn, board, settings, enrollment):
                          "checkpoint enrollment retired or local generation went backwards")
                 _require(obj["state"] != "clean" or not _disagrees(obj, now.revision),
                          "clean checkpoint and local generation disagree")
-                if any(key in obj and not settings.get(key) for key in (TEXTS, AS_OF)):
+                if any(key in obj and not settings.get(key) for key in (TEXTS, AS_OF, MASKED)):
                     _mark_pending(path, obj)   # switched off again: the next sync drops the field
                 return True
             if obj is not None and obj["state"] == "retired":
@@ -836,6 +849,22 @@ def _past_cap(conn):
         [DOMAIN, PAST_CAP, sorted(key for keys in past.values() for key in keys)])).hexdigest()}} if past else {}
 
 
+def _masked(conn, tr, refused, unread=None):
+    """The witness's :data:`MASKED` field; {} when a rebuild gets no masked text. What the other fields say a rebuild does
+    not take from Linear is not named here."""
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_out as lo
+
+    if not tr.masking:
+        return {}
+    gone, names = Withheld(refused, {"unread": unread} if unread else None), []
+    for kind, key, field, value, marks in km.confirmed(conn):
+        card = key if kind == "card" else (cap._state(conn, kind, key) or {}).get("task_id")
+        if (card and lo.included(conn, card) and card not in gone.unread_cards
+                and (card not in gone.stubs if kind == "card" else key not in gone.comments)):
+            names.append([card, field if kind == "card" else f"comment:{key}", value, marks])
+    return {MASKED: sorted(names)} if names else {}
+
+
 def _sent_comments(conn, comments):
     """``comments`` without the ones a split board keeps local: those have no row, only the field above."""
     from hermes_cli import kanban_linear_out as lo
@@ -859,7 +888,7 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
     text is judged again, and one that would be refused today refuses the checkpoint.
     """
     from hermes_cli import kanban_db as kb, kanban_db_capture as cap
-    from hermes_cli import kanban_linear_transport as lt, kanban_linear_out as lo
+    from hermes_cli import kanban_linear_mask as km, kanban_linear_transport as lt, kanban_linear_out as lo
 
     # Read all supported projections from this exact SQLite snapshot. The
     # outbound observations are receipts, not a source for building the rows.
@@ -930,7 +959,7 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
             continue
         _require(rid, f"comment {key}: missing confirmed identity")
         try:
-            body = projected("comment", key, "comment", body)
+            body = projected("comment", key, "comment", km.sent_form(conn, "comment", key, "comment", body))
         except lt.TransportRefused as exc:
             raise CheckpointError(f"comment {key}: unsupported projection ({exc.code})") from exc
         comments.add(key)
@@ -1106,7 +1135,7 @@ def _unsent_by_card(unsent):
     return cards
 
 
-def _certify_as_of(conn, obj, refused, unsent, at):
+def _certify_as_of(conn, tr, obj, refused, unsent, at):
     """``obj`` as the clean :data:`AS_OF` witness of this snapshot."""
     receipts, unread, held = _receipts(conn, obj, refused, unsent)
     named = _unsent_by_card(unsent)
@@ -1114,7 +1143,7 @@ def _certify_as_of(conn, obj, refused, unsent, at):
         if f"link:{key}" not in unsent:
             named.setdefault(key.partition(">")[2], [0, 0, 0])[2] += 1
     new = {**{k: v for k, v in obj.items() if k not in _CLEAN_ONLY}, **({"withheld": held} if held else {}),
-           **({TEXTS: refused} if refused else {}), **_past_cap(conn),
+           **({TEXTS: refused} if refused else {}), **_past_cap(conn), **_masked(conn, tr, refused, unread),
            AS_OF: {"at": at, "cards": named, "unread": unread}}
     return {**new, "digest": digest(new, receipts=receipts)}
 
@@ -1139,7 +1168,7 @@ def _publish_as_of(conn, board, settings, enrollment, tr, at):
         unsent = {} if settings.get(TEXTS) else unconfirmed(conn, draining=True)
         refused = _refused_texts(conn, tr, unsent) if settings.get(TEXTS) else None
         try:
-            new = _certify_as_of(conn, {**obj, "generation": now.revision}, refused, unsent, at)
+            new = _certify_as_of(conn, tr, {**obj, "generation": now.revision}, refused, unsent, at)
         except CheckpointError:
             with _lock(path):
                 _mark_pending(path, read(path))
@@ -1171,7 +1200,8 @@ def _certify(path, conn, tr, obj, excluded, refused):
     """Publish ``obj`` clean: the strict projection's rows and withheld sets, from one snapshot, under one digest."""
     held = {}
     rows = list(_rows(conn, tr, excluded, withheld=held, refused=refused))
-    obj = {**obj, **({"withheld": held} if held else {}), **({TEXTS: refused} if refused else {}), **_past_cap(conn)}
+    obj = {**obj, **({"withheld": held} if held else {}), **({TEXTS: refused} if refused else {}), **_past_cap(conn),
+           **_masked(conn, tr, refused)}
     return _changed(path, obj, "clean", digest=digest(obj, rows))
 
 
@@ -1195,7 +1225,8 @@ def publish(conn, board, settings, enrollment, tr, at=None):
                 if now.revision != obj["generation"]:
                     _mark_pending(path, obj)
                     raise CheckpointError("clean checkpoint and local generation disagree")
-                if obj.get(TEXTS, {}) == (refused or {}):
+                if obj.get(TEXTS, {}) == (refused or {}) and {MASKED: obj.get(MASKED)} == (
+                        _masked(conn, tr, refused) or {MASKED: None}):
                     return obj
                 obj = _changed(path, obj, "pending")   # a release moves no generation: certify today's names
             return _certify(path, conn, tr, {**obj, "generation": now.revision}, excluded_pairs(obj), refused)
@@ -1276,7 +1307,7 @@ def bootstrap(conn, board, settings, enrollment, tr):
                 next_obj["excluded"] = pairs
             # The ordinary strict projection now holds on its own receipts.
             if settings.get(AS_OF):
-                next_obj = _changed(path, _certify_as_of(conn, next_obj, refused, {}, at), "clean")
+                next_obj = _changed(path, _certify_as_of(conn, tr, next_obj, refused, {}, at), "clean")
             else:
                 next_obj = _certify(path, conn, tr, next_obj, {tuple(p) for p in pairs}, refused)
             kinds = Counter(json.loads(r)[0] for r in local.elements())
@@ -1298,6 +1329,8 @@ def digest(witness, rows=(), receipts=None):
         head += [TEXTS, witness[TEXTS]]
     if PAST_CAP in witness:
         head += [PAST_CAP, witness[PAST_CAP]]
+    if MASKED in witness:
+        head += [MASKED, witness[MASKED]]
     if AS_OF in witness:
         head += [AS_OF, witness[AS_OF]]
         lines = [r.encode("ascii") for r in (map(projection_proof, rows) if receipts is None else receipts)]

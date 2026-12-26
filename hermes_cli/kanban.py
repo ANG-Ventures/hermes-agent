@@ -449,6 +449,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
                 kbs.recovery_checkpoint(kbs.linear_board_entry(section, board))
                 kbs.withheld_texts(kbs.linear_board_entry(section, board))
                 kbs.checkpoint_as_of(kbs.linear_board_entry(section, board))
+                kbs.masked_texts(kbs.linear_board_entry(section, board))
             except ValueError as exc:
                 return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
             # Recovery owns only a sidecar; do not initialize the execution DB or flush pending writes.
@@ -5882,7 +5883,7 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
                               - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set())
-                              - {kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY})
+                              - {kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY, kbs.MASKED_TEXTS_KEY})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
                     or (intake_on and kbs.intake_creators(enr) is None)
@@ -6088,7 +6089,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     sys.stdout.write(lines + lo.past_cap_text(conn))
     if tr.secret_texts:   # t_a8b33652: this run's decisions; a refused card counts its first refused text
         states = list(tr.secret_texts.values())
-        print(f"secret texts: released={states.count('released')} refused={states.count('refused')}")
+        print(f"secret texts: released={states.count('released')} refused={states.count('refused')}"
+              + (f" masked={states.count('masked')}" if "masked" in states else ""))
     # publish refuses for ``refused`` and drops an older clean witness. With withheld_texts on it also decides whether
     # what is unsent is only refused texts, and with checkpoint_as_of on it names whatever is, at the time of the poll:
     # without one it can only end the older witness.
@@ -6223,7 +6225,7 @@ def _cmd_linear_secrets(args: argparse.Namespace) -> int:
     refusal = _web_chat_child_refusal("linear-secrets")
     if refusal:
         return _err(refusal)
-    from hermes_cli import kanban_linear_out as lo, kanban_linear_secret_release as sr
+    from hermes_cli import kanban_linear_mask as km, kanban_linear_out as lo, kanban_linear_secret_release as sr
     if not kb.kanban_db_path().exists():
         return _err("kanban: linear-secrets: no board database to read", 2)
     try:
@@ -6231,14 +6233,15 @@ def _cmd_linear_secrets(args: argparse.Namespace) -> int:
             texts = sr.triage(copy)
     except lo.LinearOutRefused as exc:
         return _err(f"kanban: linear-secrets: {exc.code}: {exc}", 2)
-    counts = {s: sum(t["state"] == s for t in texts) for s in (sr.RELEASED, sr.REFUSED)}
+    counts = {s: sum(t["state"] == s for t in texts) for s in (sr.RELEASED, sr.REFUSED, km.MASKED)}
     if getattr(args, "json", False):
         print(json.dumps({**counts, "texts": texts}, indent=2))
         return 0
     for t in texts:
         print(f"{t['card']} {t['field']} rules={','.join(t['rules']) or '-'} known={','.join(t['known']) or '-'} "
               f"length={t['length']} {t['state']} releasable={'yes' if t['releasable'] else 'no'}")
-    print(f"secret texts: released={counts[sr.RELEASED]} refused={counts[sr.REFUSED]}; no text is shown, read the card")
+    print(f"secret texts: released={counts[sr.RELEASED]} refused={counts[sr.REFUSED]} masked={counts[km.MASKED]}; "
+          "no text is shown, read the card")
     return 0
 
 

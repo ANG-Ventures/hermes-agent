@@ -156,7 +156,7 @@ def release(conn: sqlite3.Connection, card: str, field: str, *, reason: str, ope
     for its exact current text. Raises ``LinearOutRefused`` with a fixed code; nothing is written then, but for the hash
     of a text found to hold a known secret value."""
     from agent.redact import REDACTOR_FAILED, egress_rules, known_secret_classes
-    from hermes_cli import kanban_linear_out as lo
+    from hermes_cli import kanban_linear_mask as km, kanban_linear_out as lo
     where = f"{card} {field}"
 
     def refuse(code: str, why: str) -> lo.LinearOutRefused:
@@ -188,7 +188,12 @@ def release(conn: sqlite3.Connection, card: str, field: str, *, reason: str, ope
                                                            "here, so the text cannot be shown to hold no real secret")
         if not rules:
             raise refuse("linear_not_refused", f"{where}: no secret pattern matches this text")
+        if kind == "comment" and km.sent_form(conn, kind, key, name, text) != text:
+            raise refuse("linear_text_masked", f"{where} goes to Linear in its masked form, and a comment there is never "
+                                               "changed")
         with kb.write_txn(conn):
+            if kind == "card":
+                km.unmask(conn, card, name, text)
             conn.execute(SCHEMA)
             conn.execute(f"INSERT OR REPLACE INTO {TABLE} (kind, key, field, hash, operator, reason, released_at) "
                          "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -198,11 +203,12 @@ def release(conn: sqlite3.Connection, card: str, field: str, *, reason: str, ope
 
 def triage(copy: sqlite3.Connection) -> list[dict]:
     """Every text of the migration set that egress refuses, or would but for its release:
-    ``{card, field, rules, known, length, state, releasable}``, never any part of the text. ``known``: the classes of
+    ``{card, field, rules, known, length, state, releasable}``, never any part of the text. ``state``: released, refused, or
+    masked (:mod:`hermes_cli.kanban_linear_mask`: Linear gets it with marked lines). ``known``: the classes of
     the known secret values in it (``recorded``: refused for one that is gone from the stores). ``copy`` is a disposable
     clone of the board (``kanban_db_connect.linear_dry_run_copy``): a board not enrolled gets a fresh enrollment's cohort in it."""
     from agent.redact import REDACTOR_FAILED, egress_rules, known_secret_classes
-    from hermes_cli import kanban_linear_out as lo
+    from hermes_cli import kanban_linear_mask as km, kanban_linear_out as lo
     with kb.write_txn(copy):
         if lo._owner_row(copy) is None:
             copy.execute("CREATE TABLE IF NOT EXISTS kanban_linear_out_excluded (card TEXT PRIMARY KEY)")
@@ -231,7 +237,10 @@ def triage(copy: sqlite3.Connection) -> list[dict]:
         classes = list(classes) or (["recorded"] if known(copy, lo.text_hash(text)) else [])
         if rules or classes:
             judged = rules != REDACTOR_FAILED   # else no release is made or honoured
+            masked = not classes and km.sent_form(copy, kind, key, field, text) != text
             out.append({"card": card, "field": label, "rules": list(rules), "known": classes, "length": len(text),
-                        "state": RELEASED if judged and released(copy, kind, key, field, text) else REFUSED,
-                        "releasable": judged and not classes and not (kind == "card" and _native(copy, card))})
+                        "state": RELEASED if judged and released(copy, kind, key, field, text) else
+                                 km.MASKED if masked else REFUSED,
+                        "releasable": judged and not classes and not (
+                            _native(copy, card) if kind == "card" else masked)})
     return sorted(out, key=lambda t: (t["card"], t["field"]))

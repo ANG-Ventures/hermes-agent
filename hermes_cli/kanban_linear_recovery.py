@@ -367,9 +367,14 @@ def rebuild(path, enrollment, transport=None, *, bind=None, board=None, settings
                 for detail in details.values():
                     detail.pop("checkpoint_stored_description", None)   # a stub has none
                 past = witness.get(cp.PAST_CAP, {}).get("cards", {})   # t_e4777f23: the rebuilt card says so itself
+                masked = {}   # t_1e895c38: and which of its texts have marked lines
+                for card, field, _, lines in witness.get(cp.MASKED, ()):
+                    masked.setdefault(card, []).append([field, lines])
                 for binding in bindings:
                     if binding.task_id in past:
                         details[binding.issue_id][cp.PAST_CAP] = past[binding.task_id]
+                    if binding.task_id in masked:
+                        details[binding.issue_id][cp.MASKED] = masked[binding.task_id]
                     if as_of:
                         details[binding.issue_id][cp.AS_OF] = [as_of["at"], *as_of["cards"].get(binding.task_id, (0, 0, 0))]
             # t_d94d416c: attribution provenance is the checkpoint comparison above, nothing else: certified only when
