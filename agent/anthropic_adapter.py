@@ -814,10 +814,13 @@ def _build_anthropic_client_with_bearer_hook(
     # _auth_style) belongs in x-api-key; OAuth tokens and Azure/third-party routes keep Bearer. The
     # auth header follows each mint, the OAuth identity below the first one: a key_cmd switching
     # between OAuth and a Console key mid-session needs a client rebuild.
-    kwargs["http_client"] = build_bearer_http_client(
-        token_provider, timeout=kwargs["timeout"],
+    from agent.fork_ext.relay_headers import loopback_lane, loopback_lane_http_client
+    build_http = functools.partial(
+        build_bearer_http_client, token_provider, timeout=kwargs["timeout"],
         sends_as_api_key=(lambda token: not _is_oauth_token(token)) if is_native_anthropic_host(base_url) else None,
     )
+    lane = loopback_lane(base_url, provider, requested_provider)
+    kwargs["http_client"] = loopback_lane_http_client(lane, sdk, build_http) if lane else build_http()
     kwargs["auth_token"] = "entra-id-bearer-via-http-hook"
     betas = _common_betas_for_base_url(normalized_base_url, drop_context_1m_beta=drop_context_1m_beta)
     if anthropic_route_is_oauth(base_url, token_provider, provider=provider):
@@ -867,7 +870,7 @@ def _new_sdk_client(sdk, kwargs: dict[str, Any], headers: dict[str, str], route:
     if merged:
         kwargs["default_headers"] = merged
     client = install_llm_response_hook(sdk.Anthropic(**kwargs))
-    if "http_client" in kwargs:  # the caller's transport (Entra bearer) keeps its own redirect policy
+    if "http_client" in kwargs:  # the caller's transport (Entra bearer, loopback lane) keeps its own redirect policy
         return client
     return _refuse_cross_origin_redirects(client)
 
@@ -921,6 +924,8 @@ def build_anthropic_client(
     ``provider`` is the route's provider id, so the wire auth style agrees with
     :func:`anthropic_route_is_oauth` for the same route; with ``requested_provider`` it names the
     custom entry whose ``extra_headers`` the client sends."""
+    from agent.fork_ext.relay_headers import loopback_lane, loopback_lane_http_client, require_loopback_lane
+    require_loopback_lane(base_url, provider, requested_provider)
     sdk = _require_sdk("the Anthropic provider")
     # A kimi-oauth access token is a 15-minute JWT. Every rebuild site (agent init, /model
     # switch, fallback activation, credential rotation, auxiliary clients) funnels through
@@ -936,6 +941,9 @@ def build_anthropic_client(
         )
     normalize_proxy_env_vars()
     normalized_base_url, kwargs = _base_client_kwargs(base_url, timeout)
+    if lane := loopback_lane(base_url, provider, requested_provider):
+        from httpx import Client
+        kwargs["http_client"] = loopback_lane_http_client(lane, sdk, Client, timeout=kwargs["timeout"])
     if "default_query" in kwargs:  # historical: this path also strips a stray trailing slash on Azure
         kwargs["base_url"] = normalized_base_url.rstrip("/")
     common_betas = _common_betas_for_base_url(normalized_base_url, drop_context_1m_beta=drop_context_1m_beta)

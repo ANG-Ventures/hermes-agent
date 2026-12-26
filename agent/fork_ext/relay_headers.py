@@ -175,6 +175,7 @@ def _provider_base_url(name):
 
 def reset_affinity_relay_origins() -> None:
     _origins_cache.clear()
+    _loopback_lane_origins.clear()
 
 
 def _relay_origins_of(names: frozenset) -> frozenset:
@@ -678,6 +679,80 @@ _ELR_SEAT_RES = {
     "gemini-elr": re.compile(rf"^gemini-credit:{_ELR_KEY}$"),
 }
 ELR_ROUTE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+# gemini-elr is bundled and its registered endpoint follows GEMINI_ELR_BASE_URL, so "dials its registered
+# origin" alone would trust an off-host override. Its relay is on this machine: loopback only, like claude-duet.
+_LOOPBACK_ONLY_ELR = frozenset({"gemini-elr"})
+# Origins require_loopback_lane has admitted, so a caller that holds only the URL (an async rebuild, an
+# auxiliary task on the main runtime's endpoint) still finds the lane when the relay is on another port.
+_loopback_lane_origins: dict[str, str] = {}
+
+
+def require_loopback_lane(base_url, *names) -> None:
+    """Raise when one of ``names`` is a loopback-only credit lane and ``base_url`` is not on this machine.
+
+    Called before a client is built, so the caller key and the prompt never leave the host. ``ValueError``, not
+    ``AuthError``: a misconfigured endpoint, which no resolution fallback should paper over."""
+    lane = next((n for n in (str(name or "").strip().lower() for name in names) if n in _LOOPBACK_ONLY_ELR), "")
+    if not lane:
+        return
+    try:
+        parts = urlsplit(str(base_url or "").strip())
+        host = parts.hostname or ""
+    except ValueError:
+        parts, host = None, ""
+    if parts is not None and parts.scheme in ("http", "https") and host in _LOOPBACK_HOSTS:
+        _loopback_lane_origins[_relay_origin(base_url)] = lane
+        return
+    env_var = lane.upper().replace("-", "_") + "_BASE_URL"
+    raise ValueError(f"{lane} serves only a relay on this machine, but its base URL points at "
+                     f"{host or 'no readable host'!r}. Nothing was sent. Unset {env_var} (or the base_url "
+                     "configured for this provider), or set it to a loopback address.")
+
+
+def loopback_lane(base_url, *names) -> str:
+    """The loopback-only credit lane that ``names`` or the origin of ``base_url`` belongs to, else ``""``."""
+    lane = next((n for n in (str(name or "").strip().lower() for name in names) if n in _LOOPBACK_ONLY_ELR), "")
+    origin = "" if lane else _relay_origin(base_url)
+    if not origin or urlsplit(origin).hostname not in _LOOPBACK_HOSTS:
+        return lane
+    return _loopback_lane_origins.get(origin) or next(
+        (n for n in sorted(_LOOPBACK_ONLY_ELR) if _profile_origin(n) == origin), "")
+
+
+def loopback_lane_http_client(lane, sdk, build, **kwargs):
+    """``build(**kwargs)``, an httpx client that dials ``lane``'s relay directly and accepts no redirect.
+
+    An environment proxy or a redirect target would receive the caller key and the prompt. A 3xx answer raises
+    ``sdk``'s own error type (the SDK would wrap any other as a retryable connection error)."""
+    import httpx
+
+    from agent.anthropic_adapter import _redirect_refused_type
+
+    def refuse(response):
+        if 300 <= response.status_code < 400:
+            raise _redirect_refused_type(sdk)(
+                f"{lane}: the relay on this machine answered HTTP {response.status_code}, a redirect. It was not "
+                "followed: this lane talks only to its own relay.", response.request, body=None)
+
+    async def refuse_async(response):
+        refuse(response)
+
+    client = build(trust_env=False, follow_redirects=False, **kwargs)
+    hooks = client.event_hooks
+    hook = refuse_async if isinstance(client, httpx.AsyncClient) else refuse
+    client.event_hooks = {**hooks, "response": [*hooks["response"], hook]}
+    return client
+
+
+def loopback_lane_openai_http_client(lane, *, async_mode=False, **kwargs):
+    """:func:`loopback_lane_http_client` for the OpenAI SDK, with ``build_keepalive_http_client``'s limits."""
+    import httpx
+    import openai
+
+    return loopback_lane_http_client(
+        lane, openai, httpx.AsyncClient if async_mode else httpx.Client,
+        limits=httpx.Limits(max_keepalive_connections=20, max_connections=100, keepalive_expiry=20.0),
+        timeout=httpx.Timeout(connect=15.0, read=None, write=15.0, pool=10.0), **kwargs)
 
 
 def _registered_origin(name) -> str:
@@ -689,6 +764,13 @@ def _registered_origin(name) -> str:
     return next(iter(origins)) if len(origins) == 1 else ""
 
 
+def _elr_origin_ok(provider, origin) -> bool:
+    """``origin`` is ``provider``'s registered relay origin, and loopback where the lane requires it."""
+    if not origin or origin != _registered_origin(provider):
+        return False
+    return provider not in _LOOPBACK_ONLY_ELR or urlsplit(origin).hostname in _LOOPBACK_HOSTS
+
+
 def credit_seat_ok(provider, seat) -> bool:
     """``seat`` is the role-scoped seat grammar of ``provider``'s own credit relay."""
     rx = _ELR_SEAT_RES.get(str(provider or "").strip().lower())
@@ -697,16 +779,16 @@ def credit_seat_ok(provider, seat) -> bool:
 
 def credit_receipt_trusted(provider, base_url=None) -> bool:
     """A credit lane dialing its registered relay endpoint. openai-elr / gemini-elr need BOTH a
-    registered endpoint and a matching origin. claude-elr keeps its name-based contract only where the
-    origin cannot be checked (no base_url, or no registry entry for it here); a known mismatch is untrusted."""
+    registered endpoint and a matching origin; gemini-elr's must also be loopback. claude-elr keeps its
+    name-based contract only where the origin cannot be checked (no base_url, or no registry entry for it
+    here); a known mismatch is untrusted."""
     p = str(provider or "").strip().lower()
     if p not in _ELR_SEAT_RES:
         return False
     origin = _relay_origin(base_url) if isinstance(base_url, str) and base_url.strip() else ""
-    registered = _registered_origin(p)
-    if p == _CREDIT_LANE and (not origin or not registered):
+    if p == _CREDIT_LANE and (not origin or not _registered_origin(p)):
         return True
-    return bool(origin) and origin == registered
+    return _elr_origin_ok(p, origin)
 
 
 def receipt_relay_class(provider, base_url=None) -> str:
@@ -771,7 +853,7 @@ class _AuxRoute:
     def _trusted_relay(self, provider):
         p = str(provider or "").strip().lower()
         if p in _ELR_SEAT_RES:
-            return bool(self.origin) and self.origin == _registered_origin(p)
+            return _elr_origin_ok(p, self.origin)
         return registry_relay_receipt(p, self.origin)
 
     def id_for(self, provider):

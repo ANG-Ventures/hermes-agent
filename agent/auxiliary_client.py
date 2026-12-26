@@ -177,6 +177,11 @@ _WARNED_KEEPALIVE_IMPORT_SKEW = False
 
 def _openai_http_client_kwargs(base_url: Optional[str], *, async_mode: bool = False) -> dict[str, Any]:
     """Inject keepalive httpx client with env-only proxy (not macOS system proxy)."""
+    if lane := loopback_lane(base_url):
+        from agent.fork_ext.relay_headers import anote_aux_http_response, note_aux_http_response
+        return {"http_client": loopback_lane_openai_http_client(
+            lane, async_mode=async_mode, verify=_resolve_aux_verify(base_url),
+            event_hooks={"response": [anote_aux_http_response if async_mode else note_aux_http_response]})}
     try:
         from agent.process_bootstrap import build_keepalive_http_client
         # S7 D1 (t_ebbae2c8 / t_d5f71d8e): the aux route id is recorded from what the WIRE saw
@@ -1012,6 +1017,8 @@ def _fast_model_from_catalog(provider_id: str) -> str:
         base_url = base_url.rstrip("/")
         if not base_url:
             return ""
+        if loopback_lane(base_url, provider_id):
+            return ""  # a fixed model list: no catalog request carries the caller key
         base_url = base_url.removesuffix("/v1")
         # Nous-only args must match the pickers' or the seeded cache loses sale chrome and
         # policy-catalog expiry.
@@ -1264,6 +1271,9 @@ from agent.portal_tags import nous_portal_tags as _nous_portal_tags
 from agent.fork_ext.relay_headers import (  # S7 D1 aux route id
     aux_route_headers as _aux_route_headers,
     aux_route_scope as _aux_route_scope,
+    loopback_lane,
+    loopback_lane_openai_http_client,
+    require_loopback_lane,
 )
 
 
@@ -2500,6 +2510,11 @@ def _resolve_api_key_provider() -> tuple[Optional[OpenAI], Optional[str]]:
         logger.debug("Auxiliary text client: %s (%s)%s", pconfig.name, model, via)
         # Provider-owned native transport (e.g. Gemini), else OpenAI-wire + Anthropic rewrap.
         base_url = _to_openai_base_url(raw_base_url)
+        try:
+            require_loopback_lane(base_url, provider_id)
+        except ValueError as exc:  # discovery: this lane is out, the next provider may still serve
+            logger.warning("Auxiliary api-key chain: skipping %s: %s", provider_id, exc)
+            continue
         aux_profile_client = _api_key_profile_supplied_client(
             provider_id, api_key=api_key, base_url=base_url, auxiliary_chain=True,
         )
@@ -5630,6 +5645,7 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
     if not custom_base:
         logger.warning("resolve_provider_client: named custom provider %r has no base_url", provider)
         return None, None
+    require_loopback_lane(custom_base, provider)
     from hermes_cli.config import normalize_extra_headers
     entry_headers = normalize_extra_headers(custom_entry.get("extra_headers"))
     final_model = _normalize_resolved_model(
@@ -5753,6 +5769,7 @@ def _resolve_api_key_branch(req: _ResolveRequest, pconfig: Any, resolve_creds: C
     # Explicit base_url override: a fallback_model/custom_providers entry pointing a built-in name elsewhere.
     if req.explicit_base_url and provider != "actual":
         base_url = _to_openai_base_url(req.explicit_base_url.strip().rstrip("/"))
+    require_loopback_lane(base_url, provider)
     final_model = _normalize_resolved_model(req.model or _get_aux_model_for_provider(provider), provider)
     # Consulted before the built-in OpenAI ladder so a registered native transport wins (#112384).
     profile_client = _api_key_profile_supplied_client(provider, api_key=api_key, base_url=base_url)
