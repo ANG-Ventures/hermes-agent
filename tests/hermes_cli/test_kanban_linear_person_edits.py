@@ -198,6 +198,84 @@ def test_a_write_that_landed_unread_is_not_taken_for_the_persons(b):
     assert b.local[:2] == b.issue[:2] == (HUMAN, "alpha step two") and b.state == lo.CONFIRMED
 
 
+def test_a_write_that_did_not_land_is_no_base_for_the_other_field(b):
+    """The agent's title and body never reached Linear, then a person wrote that same title and another body: the equal
+    title is no proof that the send landed, so the body is a collision."""
+    write = b.fake._write_batch
+
+    def down(query, v):
+        raise OSError("synthetic outage")
+    b.monkeypatch.setattr(b.fake, "_write_batch", down)
+    b.edit("--title", HUMAN, "--body", "alpha step")
+    assert b.sync()["exit"] == 3 and b.issue[:2] == (OLD, "alpha note")
+    b.monkeypatch.setattr(b.fake, "_write_batch", write)
+    b.fake.person_edit(b.iid, title=HUMAN, description="bravo step")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit body"] and len(b.said()) == 1
+    assert (b.local[1], b.issue[1]) == ("alpha step", "bravo step")
+
+
+@pytest.mark.parametrize("read_back", [True, False])
+def test_a_person_who_restores_the_old_values_after_our_write_is_followed(b, read_back):
+    """Linear accepted our write, so what it held before is a person's change like any other, also when our read-back
+    failed."""
+    b.edit("--title", AGENT, "--body", "alpha step", "--priority", "40")
+    write, read = b.fake._write_batch, b.fake._ReadBatch
+
+    def lost(v):
+        raise OSError("synthetic outage")
+
+    def then_person(query, v):
+        b.monkeypatch.setattr(b.fake, "_write_batch", write)
+        reply = write(query, v)
+        assert b.issue == (AGENT, "alpha step", 3)
+        b.fake.person_edit(b.iid, title=OLD, priority=2)
+        if not read_back:
+            b.monkeypatch.setattr(b.fake, "_ReadBatch", lost)
+        return reply
+    b.monkeypatch.setattr(b.fake, "_write_batch", then_person)
+    assert b.sync()["exit"] == 3 and b.held == []
+    b.monkeypatch.setattr(b.fake, "_ReadBatch", read)
+    assert b.sync()["exit"] == 0 and b.held == []
+    assert b.local == (OLD, "alpha step", 70) and b.issue == (OLD, "alpha step", 2) and b.state == lo.CONFIRMED
+
+
+def test_a_stale_read_back_is_not_taken_for_a_person_who_undid_our_write(b):
+    b.edit("--title", AGENT, "--priority", "40")
+    before, write, read = b.fake._node(b.fake.issues[b.iid]), b.fake._write_batch, b.fake._Issue
+
+    def then_stale(query, v):
+        b.monkeypatch.setattr(b.fake, "_Issue", lambda v: ({"issue": before}, None))
+        return write(query, v)
+    b.monkeypatch.setattr(b.fake, "_write_batch", then_stale)
+    for _ in range(2):   # the next sync still reads the old row first
+        assert b.sync()["exit"] == 3 and b.held == [] and b.local == (AGENT, "alpha note", 40)
+    b.monkeypatch.setattr(b.fake, "_write_batch", write)
+    b.monkeypatch.setattr(b.fake, "_Issue", read)
+    assert b.sync()["exit"] == 0 and b.held == []
+    assert b.local == (AGENT, "alpha note", 40) and b.issue == (AGENT, "alpha note", 3) and b.state == lo.CONFIRMED
+
+
+def test_an_agent_release_leaves_the_persons_other_field_on_a_split_receipt(tmp_path, monkeypatch, all_assignees_spawnable):
+    """The issue took the agent's body and its record failed. The person changes the body (held), then the title: the
+    release settles the body alone, and the next sync takes the title."""
+    b = Board(tmp_path, monkeypatch, split=True)
+    fake, attach = b.fake, b.fake._AttachmentCreate
+    monkeypatch.setattr(fake, "_stored", lambda iid: {k: fake._node(fake.issues[iid])[k] for k in (
+        "id", "title", "description", "priority", "state", "team")})
+    monkeypatch.setattr(fake, "_AttachmentCreate", lambda v: ({"attachmentCreate": None}, "synthetic failure"))
+    b.edit("--body", LARGE_SOURCE)
+    assert b.sync()["exit"] == 3 and b.rows("SELECT COUNT(*) FROM kanban_linear_out_issue_ack") == [(1,)]
+    monkeypatch.setattr(fake, "_AttachmentCreate", attach)
+    fake.person_edit(b.iid, description="bravo step")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit body"]
+    fake.person_edit(b.iid, title=HUMAN, priority=1)
+    step = b.run("linear-release", b.card, "--stands", "agent")
+    assert step["exit"] == 0, step
+    step = b.sync()
+    assert step["exit"] == 0 and b.held == [], step
+    assert b.local == (HUMAN, LARGE_SOURCE, 90) and b.issue == (HUMAN, LARGE_SOURCE, 1) and b.state == lo.CONFIRMED
+
+
 def test_a_write_whose_record_did_not_land_still_merges(tmp_path, monkeypatch, all_assignees_spawnable):
     """The issue took the agent's text (too long for one request with its record) and the record failed, so what Linear
     answered then is what a person's edit is measured against: another field merges, the field just written is held."""
@@ -296,6 +374,16 @@ def test_the_persons_priority_wins_and_the_event_has_both(b):
     assert b.sync()["exit"] == 0 and b.issue[2] == 4
 
 
+@pytest.mark.parametrize("verb", ["linear-sync", "claim"])
+def test_a_priority_only_the_person_changed_is_taken_in_the_same_step(b, verb):
+    b.edit("--title", AGENT)
+    b.fake.person_edit(b.iid, priority=1)
+    step = b.sync() if verb == "linear-sync" else b.run("claim", b.card)
+    assert step["exit"] == 0 and b.held == [], step
+    assert b.local == (AGENT, "alpha note", 90) and b.issue == (AGENT, "alpha note", 1)
+    assert b.events("linear_priority_kept") == []                  # the agent had not touched it
+
+
 # --- 3. a hold is said in Linear --------------------------------------------------------------------------------------
 
 def test_a_hold_is_said_once_on_the_issue_with_the_way_out(b):
@@ -343,6 +431,26 @@ def test_a_board_text_that_may_not_leave_is_not_in_the_comment(b):
     assert b.sync()["exit"] == 3
     (said,) = b.said()
     assert "alpha" not in said and "linear-release" in said
+
+
+def test_a_text_only_linear_may_hold_is_not_in_the_comment(tmp_path, monkeypatch, all_assignees_spawnable):
+    """A title that came from Linear stands on the card although this board may not send it. A comment is a send."""
+    b = Board(tmp_path, monkeypatch)
+    b.fake.person_edit(b.iid, title="Quarterly plan for Dana")
+    assert b.sync()["exit"] == 0 and b.local[0] == "Quarterly plan for Dana"
+    b.edit("--title", AGENT)
+    b.fake.person_edit(b.iid, title=HUMAN)
+    real = b.fake._CommentCreate
+
+    def down(v):
+        raise OSError("synthetic outage")
+    monkeypatch.setattr(b.fake, "_CommentCreate", down)
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] and b.said() == []
+    monkeypatch.setattr(b.fake, "_CommentCreate", real)
+    b.edit("--title", "Quarterly plan for Dana")
+    assert b.sync()["exit"] == 3
+    (said,) = b.said()
+    assert "Dana" not in said and "linear-release" in said
 
 
 # --- 4. comments ------------------------------------------------------------------------------------------------------
@@ -395,6 +503,20 @@ def test_a_put_back_that_fails_is_tried_again(b):
     step = b.sync()
     assert step["exit"] == 3 and b.card in step["stdout"] and b.fake.comments[cid]["body"] == "their plan", step
     assert b.sync()["exit"] == 0 and b.fake.comments[cid]["body"] == "alpha comment"
+
+
+def test_every_text_a_put_back_overwrites_is_kept(b):
+    cid = _our_comment(b)
+    b.fake.person_comment_edit(cid, "their plan A")
+    b.fake.fail_alias["CommentUpdate"] = "synthetic failure"
+    assert b.sync()["exit"] == 3
+    assert b.fake.comments[cid]["body"] == "their plan A"
+    b.fake.person_comment_edit(cid, "their plan B")
+    assert b.sync()["exit"] == 0 and b.fake.comments[cid]["body"] == "alpha comment"
+    assert [e["found"] for e, _ in b.events("linear_comment_put_back")] == ["their plan A", "their plan B"]
+    b.fake.person_comment_edit(cid, "their plan B")                # the same words again are another edit
+    assert b.sync()["exit"] == 0 and b.fake.comments[cid]["body"] == "alpha comment"
+    assert len(b.events("linear_comment_put_back")) == 3
 
 
 def test_a_deleted_comment_of_ours_is_left_to_its_own_check(b):

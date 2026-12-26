@@ -25,14 +25,14 @@ MOVED = "newer_write"                     # the card changed on the board while 
 DURING_SEND = "person_edit_during_send"   # the next flush merges it
 _UNSAID = "unsaid:"                       # + the id of a hold's comment that Linear has not confirmed
 _SHOWN = 6000                             # characters of a board text shown in a hold's comment
-_ACK = {"title": ("title_hash", 0), "body": ("body_hash", 1), "priority": ("priority", 3)}   # issue_ack column, place
+_ACK = {"title": ("title_hash", 0), "body": ("body_hash", 1), "status": ("status", 2), "priority": ("priority", 3)}
 
 
 @dataclass(frozen=True)
 class CommentChanges:
     """What a read of an issue shows of its known comments."""
     withdrawn: tuple = ()   # Linear ids of people's comments that are gone
-    ours: tuple = ()        # (local comment id, text found) of ours that no longer hold what we sent
+    ours: tuple = ()        # local ids of comments of ours that no longer hold what we sent
 
 
 # --- fields -----------------------------------------------------------------------------------------------------------
@@ -42,17 +42,38 @@ def _guards(values: dict) -> dict:
 
 
 def _sides(conn: sqlite3.Connection, card: str, remote: dict, theirs: dict, ours: dict) -> tuple[set, set]:
-    """The guarded fields a person changed in Linear and the ones the board changed, since both last held the same."""
+    """The guarded fields a person changed in Linear and the ones the board changed, since both last held the same. Each
+    field on its own: one that holds what an unproven send carried says nothing of the others (:func:`landed`)."""
     rows = lo._rows(conn, card)
     conf = {f: rows.get(f, (None, None))[0] for f in lo.GUARDED}
     sent = {f: rows.get(f, (None, None))[1] for f in lo.GUARDED}
-    # One field in Linear that only our last send had: that send landed whole, so it is the base of every field.
-    landed = any(sent[f] not in (None, conf[f]) and theirs[f] == sent[f] for f in lo.GUARDED)
-    base = {f: sent[f] if landed and sent[f] is not None else conf[f] for f in lo.GUARDED}
+    base = {f: sent[f] if theirs[f] == sent[f] else conf[f] for f in lo.GUARDED}
+    agent = {f for f in lo.GUARDED if ours[f] != base[f]}
+    if remote.get("ack_issue"):   # a split receipt: what Linear answered to our write
+        return set(remote["ack_changes"]) & set(lo.GUARDED), agent
+    if None in (conf[f] for f in lo.TEXT_FIELDS):
+        return set(), agent
     person = {f for f in lo.TEXT_FIELDS if theirs[f] != base[f]}
     if conf["priority"] is not None and theirs["priority"] not in (lo._priority_base(conf, remote), sent["priority"]):
         person.add("priority")
-    return person, {f for f in lo.GUARDED if ours[f] != base[f]}
+    return person, agent
+
+
+def landed(conn: sqlite3.Connection, rev: lo.Revision) -> None:
+    """Linear accepted the send of ``rev`` and its read-back did not confirm it: a person's edit is from now on measured
+    against what was sent, so a field they set back to its older value is a change too."""
+    guarded = lo._guarded(rev.payload)
+    if rev.kind == "card" and guarded is not None:
+        with lo._txn(conn):
+            lo._set_texts(conn, rev.key, lo._text_values(guarded), "hash")
+
+
+def settle_ack(conn: sqlite3.Connection, remote: dict, fields: Any) -> None:
+    """A split receipt takes what Linear holds now for ``fields`` only; another field a person changed still shows."""
+    for field in fields:
+        column, at = _ACK[field]
+        conn.execute(f"UPDATE kanban_linear_out_issue_ack SET {column} = ? WHERE linear_id = ?",
+                     (remote["ack_observed"][at], remote["ack_issue"]))
 
 
 def _take(conn: sqlite3.Connection, card: str, seen: dict, values: dict, actor: str) -> bool:
@@ -83,15 +104,17 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
     same = rev, remote, None
     found, mine = lo._guarded(remote), lo._guarded(rev.payload)
     if rev.kind != "card" or not remote or found is None or mine is None or remote.get("status_request") \
-            or lo._matches(remote, rev.payload, lo._loose(conn, rev)):
+            or lo._matches(remote, rev.payload):
         return same
     state = rev.payload["state"]
     edits = lo._person_edits(conn, rev, remote)
-    if not edits or not set(edits) <= set(lo.GUARDED) or lo.origin_in_linear(found["body"], state["body"]):
+    if not set(edits) <= set(lo.GUARDED) or lo.origin_in_linear(found["body"], state["body"]):
         return same
     live = lo._text_values(found, state["body"], remote=True)
     theirs, ours = _guards(live), _guards(lo._text_values(mine))
     person, agent = _sides(conn, rev.key, remote, theirs, ours)
+    if not person and not edits:
+        return same
     clash = {f for f in lo.TEXT_FIELDS if f in person & agent and theirs[f] != ours[f]}
     take = {f: found[f] for f in lo.GUARDED if f in person - clash and theirs[f] != ours[f]}
     if take:
@@ -104,10 +127,7 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
     with kb.write_txn(conn):
         lo._set_texts(conn, rev.key, settled, "hash")
         if remote.get("ack_issue"):
-            for field in person - clash:
-                column, at = _ACK[field]
-                conn.execute(f"UPDATE kanban_linear_out_issue_ack SET {column} = ? WHERE linear_id = ?",
-                             (remote["ack_observed"][at], remote["ack_issue"]))
+            settle_ack(conn, remote, person - clash)
         if "priority" in take and "priority" in agent:
             kb._append_event(conn, rev.key, "linear_priority_kept",
                              {"person": take["priority"], "agent": state["priority"]})
@@ -168,7 +188,7 @@ def _hold_text(conn: sqlite3.Connection, transport: Any, card: str, rid: str, re
     if not fields or state is None:
         return text
     rev = lo.Revision("card", card, 0, rid, lo._payload("card", card, state))
-    if lo._refusal(conn, transport, rev):
+    if lo._refusal(conn, transport, rev) or transport.refusal(rev):   # the second judges a confirmed text as well
         return text   # the board's text may not leave the board
     texts = lo._text_values(lo._texts(transport._wired(rev).payload) or {})
     for f in fields:
@@ -183,10 +203,10 @@ def announce(conn: sqlite3.Connection, transport: Any) -> None:
     from hermes_cli.kanban_linear_transport import LinearError, TransportRefused
     rows = conn.execute(
         "SELECT c.key, c.reason, c.comment_handle, s.remote_id FROM kanban_linear_out_conflict c JOIN "
-        "kanban_linear_out_sent s ON s.kind = c.kind AND s.key = c.key WHERE c.kind = 'card' AND (c.comment_handle IS NULL "
-        f"OR c.comment_handle LIKE '{_UNSAID}%') AND (c.reason LIKE 'person_edit%' OR c.reason = 'readback_mismatch') "
-        "ORDER BY c.key").fetchall()
+        "kanban_linear_out_sent s ON s.kind = c.kind AND s.key = c.key WHERE c.kind = 'card' ORDER BY c.key").fetchall()
     for card, reason, handle, rid in rows:
+        if not reason.startswith(("person_edit", "readback_mismatch")) or (handle and not handle.startswith(_UNSAID)):
+            continue   # not a collision, or said
         cid = handle.removeprefix(_UNSAID) if handle else str(uuid.uuid4())
 
         def store(value: str, card: str = card) -> None:
@@ -212,10 +232,12 @@ def _last_seen(conn: sqlite3.Connection, card: str) -> dict:
     """``{Linear comment id: (first local id, author, what the board was last told, notes)}`` of people's comments. A note
     is a row of the same map, under ``<Linear id>:<n>:<digest of the text, or 'withdrawn'>``."""
     seen: dict = {}
-    for cid, local, author, body in conn.execute(
-            "SELECT m.comment_id, m.local_id, COALESCE(c.author, r.author), COALESCE(c.body, r.body) FROM linear_in_comments m "
-            "LEFT JOIN task_comments c ON c.id = m.local_id LEFT JOIN kanban_capture_retained r ON r.comment_id = m.local_id "
-            "WHERE m.task_id = ? AND m.external = 1 ORDER BY m.local_id", (card,)):
+    rows = conn.execute(
+        "SELECT m.comment_id, m.local_id, r.author, r.body FROM linear_in_comments m LEFT JOIN kanban_capture_retained r "
+        "ON r.comment_id = m.local_id WHERE m.task_id = ? AND m.external = 1 ORDER BY m.local_id", (card,)).fetchall()
+    live = {c.id: (c.author, c.body) for c in kb.list_comments(conn, card)} if rows else {}
+    for cid, local, *retained in rows:
+        author, body = live.get(local, retained)
         first, _, note = cid.partition(":")
         if not note:
             seen[first] = (local, author, None if body is None else _digest(body), 0)
@@ -243,13 +265,12 @@ def note_changes(conn: sqlite3.Connection, enr: Any, it: Any, card: str, report:
 
 
 def put_back(conn: sqlite3.Connection, card: str, ours: tuple) -> None:
-    """Our confirmed comments that a person edited are unsent again, so the next flush writes their text back. What the
-    person had written stays in the event."""
+    """Our confirmed comments that a person edited are unsent again, so the next flush writes their text back."""
     if not ours or not lo.included(conn, card):
         return
     from hermes_cli import kanban_linear_checkpoint as cp
     with kb.write_txn(conn):
-        for key, found in ours:
+        for key in ours:
             if not conn.execute("SELECT 1 FROM kanban_linear_out_confirmed WHERE kind = 'comment' AND key = ?", (key,)).fetchone() \
                     or conn.execute("SELECT 1 FROM kanban_capture_dirty WHERE kind = 'comment' AND key = ?", (key,)).fetchone():
                 continue
@@ -257,8 +278,16 @@ def put_back(conn: sqlite3.Connection, card: str, ours: tuple) -> None:
             conn.execute("INSERT INTO kanban_capture_dirty (kind, key, generation) SELECT 'comment', ?, revision "
                          "FROM kanban_capture_meta", (key,))
             cp.forget(conn, "comment", [key])
-            kb._append_event(conn, card, "linear_comment_put_back",
-                             {"comment_id": int(key), "found": found})
+
+
+def keep_overwritten(conn: sqlite3.Connection, rev: lo.Revision, found: str) -> None:
+    """Before ``rev``, our comment, is written over a person's ``found``: their text goes into an event, once for each
+    text of each put-back, also when an earlier try failed and they wrote something else since."""
+    card = rev.payload["state"]["task_id"]
+    event = {"comment_id": int(rev.key), "found": found, "generation": rev.generation}
+    if not any(e.kind == "linear_comment_put_back" and e.payload == event for e in kb.list_events(conn, card)):
+        with kb.write_txn(conn):
+            kb._append_event(conn, card, "linear_comment_put_back", event)
 
 
 class PersonEdits:
@@ -302,7 +331,7 @@ class PersonEdits:
         for c in listed:
             key, digest = sent.get(c["id"], (None, None))
             if digest and (c.get("user") or {}).get("id") == self.me and digest != _comment_digest(c.get("body") or ""):
-                ours.append((key, c.get("body") or ""))
+                ours.append(key)
         there = {c["id"] for c in listed}
         gone = tuple(cid for cid, (*_, last, _n) in _last_seen(self.conn, card).items()
                      if cid not in there and last != "withdrawn")

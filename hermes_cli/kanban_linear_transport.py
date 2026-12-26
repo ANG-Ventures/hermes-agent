@@ -1860,7 +1860,7 @@ class LinearTransport(SplitWire, WriteBatch, PersonEdits):
                 raise TransportRefused("comment_index_mismatch")
         except TransportRefused as exc:
             if self.person_edits and exc.code == "comment_body_mismatch" and self._comment_edited(node, key, cid, card, body):
-                return {"comment_edited": True}
+                return {"comment_edited": node.get("body") or ""}
             return {"comment_refusal": exc.code}
         payload = lo._payload("comment", key, local)
         if not exact:

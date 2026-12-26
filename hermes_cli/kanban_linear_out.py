@@ -871,6 +871,7 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
     try:
         after = transport.read(rev.kind, rev.remote_id)
     except Exception:
+        _landed(conn, transport, rev, raised)
         return PENDING, "read_failed", 1
     if not raised:
         cp.put_back(conn, receipts, rev, after)
@@ -880,13 +881,20 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
     return status, reason, 1
 
 
+def _landed(conn: sqlite3.Connection, transport: Any, rev: Revision, raised: bool) -> None:
+    if not raised and getattr(transport, "person_edits", False):
+        from hermes_cli import kanban_linear_person as person
+        person.landed(conn, rev)
+
+
 def _decide(conn: sqlite3.Connection, transport: Any, rev: Revision, remote: Optional[dict],
             comments: Any) -> tuple[Revision, Optional[dict], Optional[tuple[str, str]]]:
     """:func:`_before_send`, on a ``person_edits`` board after what a person changed in Linear is merged into the card:
     ``(revision to send, its pre-read, decision)``. Our comment that a person edited is sent, to put its text back."""
     if getattr(transport, "person_edits", False):
         from hermes_cli import kanban_linear_person as person
-        if rev.kind == "comment" and remote and remote.get("comment_edited"):
+        if rev.kind == "comment" and remote and "comment_edited" in remote:
+            person.keep_overwritten(conn, rev, remote["comment_edited"])
             return rev, remote, None
         rev, remote, stop = person.merge(conn, transport, rev, remote)
         if stop is not None:
@@ -958,6 +966,8 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
     if merges and not (raised and remote == before):
         from hermes_cli import kanban_linear_person as person
         if person.edited_during_send(rev, remote, _loose(conn, rev)):
+            if not raised and remote != before:   # equal: a stale read, which must not look like a person's undo later
+                person.landed(conn, rev)
             return PENDING, person.DURING_SEND
     if remote and remote.get("ack_changes"):
         _hold(conn, rev, remote, _hold_reason(rev, remote, remote["ack_changes"]), comments)
@@ -1456,6 +1466,7 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
                     tally[card][3].add(rev.key)
                 continue
             if i not in after:
+                _landed(conn, transport, rev, i in raised or alias_error)
                 stop(card, PENDING, "read_failed")
                 continue
             # a reply naming another alias's error may have applied none of this one (live Linear rolls the whole
@@ -1515,18 +1526,19 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             raise LinearOutRefused(REFUSE_ORIGIN_LINE, f"refused: {card}'s Linear description begins with an "
                                    "'origin:' line; change that first line in Linear, then release again")
         with _txn(conn):
-            if first.get("ack_issue"):
-                observed = first.get("ack_observed")
-                if not observed:
-                    raise LinearOutRefused("linear_conflict_unstable", "missing issue state at release")
-                conn.execute("UPDATE kanban_linear_out_issue_ack SET title_hash=?, body_hash=?, status=?, priority=? "
-                             "WHERE linear_id=?", (*observed, first["ack_issue"]))
+            if first.get("ack_issue") and not first.get("ack_observed"):
+                raise LinearOutRefused("linear_conflict_unstable", "missing issue state at release")
             baseline = _text_values(live, local, remote=True)
             if not held_priority and "initial_priority" in first:
                 baseline.pop("priority", None)
             if getattr(transport, "person_edits", False):
                 from hermes_cli import kanban_linear_person as person
                 found, baseline = person.release(conn, card, reason, found, state, baseline, stands)
+                if first.get("ack_issue"):
+                    person.settle_ack(conn, first, {"status", *baseline})
+            elif first.get("ack_issue"):
+                conn.execute("UPDATE kanban_linear_out_issue_ack SET title_hash=?, body_hash=?, status=?, priority=? "
+                             "WHERE linear_id=?", (*first["ack_observed"], first["ack_issue"]))
             _set_texts(conn, card, baseline, "hash")
             if stands == "agent" and origin:   # H1: this release, and only it, lets the agent's text over the line
                 conn.execute("INSERT OR IGNORE INTO kanban_linear_out_agent_release (card) VALUES (?)", (card,))
