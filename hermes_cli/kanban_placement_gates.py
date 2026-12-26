@@ -248,25 +248,33 @@ FROM task_runs r
 WHERE r.ended_at >= :since AND r.ended_at < :until AND {_kwp.RUN_HOST_SQL} <> 'studio'
 """
 _R10_EVENTS = (_gap.EVENT_KIND, "placement_reroute", "placement_custody_hold")
+_R10_BLOCK_EVENTS = ("blocked", "block_loop_detected", "dependency_wait")  # what block_task writes, one per block
 
 
-def missing_capability_runs(conn: sqlite3.Connection, since: float, until: float) -> List[dict]:
+def missing_capability_runs(conn: sqlite3.Connection, since: float, until: float,
+                            unknown: Optional[list[int]] = None) -> List[dict]:
     """Remote runs ended in [since, until) that failed, or completed half-done,
     for a missing capability (R10): a rail/capability event on the run, or a
     missing-capability string in a failed run's error/summary or a completed
-    run's error (never a completed run's summary)."""
+    run's error (never a completed run's summary).
+
+    A blocked run whose text matches but whose block event gc pruned may have been
+    a question to the operator: it is no hit, its id is appended to ``unknown``."""
     out = []
     marks = ",".join("?" * len(_R10_EVENTS))
+    blocks = ",".join("?" * len(_R10_BLOCK_EVENTS))
     for rid, tid, outcome, ended, err, summary, host in conn.execute(
             _R10_SQL, {"since": int(since), "until": int(until)}):
         ev = conn.execute(
-            f"SELECT kind, kind IN ({marks}) AS gap FROM task_events WHERE run_id = ? AND (gap OR "
-            "(kind IN ('blocked', 'block_loop_detected') AND json_extract(payload,'$.kind') = 'needs_input')) "
-            "ORDER BY gap DESC LIMIT 1", (*_R10_EVENTS, rid)).fetchone()
+            f"SELECT kind, kind IN ({marks}) AS gap, kind IN ({blocks}) AND "
+            "json_extract(payload,'$.kind') = 'needs_input' AS asked FROM task_events "
+            f"WHERE run_id = ? AND (gap OR kind IN ({blocks})) ORDER BY gap DESC, asked DESC LIMIT 1",
+            (*_R10_EVENTS, *_R10_BLOCK_EVENTS, rid, *_R10_BLOCK_EVENTS)).fetchone()
+        kind_lost = outcome == "blocked" and ev is None
         # A question to the operator may name a file (turns.db): text alone is no gap.
         # A placement refusal parked needs_input opens with its *_ABSENT line: still a gap.
         if ev is not None and not ev[1]:
-            if not _pff.parse_absent(summary):
+            if ev[2] and not _pff.parse_absent(summary):
                 continue
             ev = None
         # A COMPLETED run is half-done only on positive evidence: a capability
@@ -277,6 +285,10 @@ def missing_capability_runs(conn: sqlite3.Connection, since: float, until: float
         if ev is None and hit is None:
             continue
         if ev is None and outcome not in ("blocked", "gave_up", "crashed", "completed"):
+            continue
+        if kind_lost and not _pff.parse_absent(summary):
+            if unknown is not None:
+                unknown.append(rid)
             continue
         out.append({"run_id": rid, "task_id": tid, "host": host, "outcome": outcome,
                     "ended_at": ended, "half_done": outcome == "completed",
@@ -289,20 +301,22 @@ def r10_report(conn: sqlite3.Connection, *, days: int, now: Optional[float] = No
     now = time.time() if now is None else now
     day0 = now - days * 86400
     per_day = []
+    unknown: list[int] = []  # reported, never counted: see missing_capability_runs
     for d in range(days):
         a, b = day0 + d * 86400, day0 + (d + 1) * 86400
-        hits = missing_capability_runs(conn, a, b)
+        hits = missing_capability_runs(conn, a, b, unknown)
         per_day.append({"day": time.strftime("%Y-%m-%d", time.localtime(a)), "n": len(hits),
                         "runs": [h["run_id"] for h in hits]})
     mean = sum(p["n"] for p in per_day) / max(1, days)
+    base = {"days": per_day, "mean": round(mean, 3), "unknown": len(unknown), "unknown_runs": unknown}
     if baseline_daily is None:
         # The trigger must come from the PRE-flip window; deriving it from the
         # window under test lets a steady bad rate set its own bar.
-        return {"days": per_day, "mean": round(mean, 3), "trigger": None, "tripped": [],
+        return {**base, "trigger": None, "tripped": [],
                 "green": False, "red": ["no pre-flip baseline: pass --baseline-daily"]}
     trigger = max(ROLLBACK_TRIGGER_PER_DAY, 2 * baseline_daily)
     tripped = [p for p in per_day if p["n"] > trigger]
-    return {"days": per_day, "mean": round(mean, 3), "trigger": trigger,
+    return {**base, "trigger": trigger,
             "tripped": [p["day"] for p in tripped], "green": not tripped}
 
 

@@ -151,6 +151,39 @@ def test_refused_run_is_on_no_host_in_any_reader(conn, host):
     assert ka._running_host(conn, kb.get_task(conn, tid)) == "?"
 
 
+def test_r10_counts_a_block_whose_event_was_pruned_as_unknown(conn):
+    """Prism 67bf7bd684df: gc prunes the block kind, the run keeps the text. An operator question naming
+    turns.db is then no capability hit; a kept capability event or an ``*_ABSENT`` line still is one."""
+    question = "Which turns.db retention do you want?"
+
+    def block(kind, reason):
+        tid = kb.create_task(conn, title="t", assignee="alpha")
+        rid = kb.claim_task(conn, tid).current_run_id
+        conn.execute("UPDATE task_runs SET host = 'ace-ai' WHERE id = ?", (rid,))
+        kb._append_event(conn, tid, "spawned", {"pid": 1}, run_id=rid)
+        conn.commit()
+        assert kb.block_task(conn, tid, kind=kind, reason=reason)
+        return tid, rid
+
+    asked = [block("needs_input", question) for _ in range(gates.ROLLBACK_TRIGGER_PER_DAY + 1)]
+    rail = block("needs_input", "BROWSER_RAIL_ABSENT: no browser session on ace-ai")
+    pruned = [tid for tid, _ in (*asked, rail)]
+    marks = ",".join("?" * len(pruned))
+    conn.execute(f"UPDATE tasks SET status = 'done' WHERE id IN ({marks})", pruned)
+    conn.execute(f"UPDATE task_events SET created_at = 1 WHERE task_id IN ({marks})", pruned)
+    conn.commit()
+    assert kb.gc_events(conn)
+    kept = block("capability", "turns.db not on this host")
+    gap = block("needs_input", question)
+    kb._append_event(conn, gap[0], "worker_capability_gap", {}, run_id=gap[1])
+    conn.commit()
+
+    assert sorted(r for r, _ in _r10(conn)) == sorted([rail[1], kept[1], gap[1]])
+    rep = gates.r10_report(conn, days=1, now=time.time() + 1, baseline_daily=0)
+    assert rep["green"] and rep["days"][0]["n"] == 3, rep
+    assert (rep["unknown"], sorted(rep["unknown_runs"])) == (len(asked), sorted(r for _, r in asked))
+
+
 def test_view_still_shows_rule_and_reason_from_the_events(conn):
     tid, rid = _run(conn, "zeta-box")
     kb._append_event(conn, tid, "worker_allocated", {"host": "ignored", "reason": "pin"}, run_id=rid)
