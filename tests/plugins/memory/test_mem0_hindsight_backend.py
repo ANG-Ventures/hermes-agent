@@ -623,6 +623,30 @@ def test_a_forget_hides_one_fact_and_a_restore_brings_back_that_one(stores, turn
         (nas, "turn"), (ups, "turn")}
 
 
+@pytest.mark.parametrize("whole", [True, False])
+def test_the_restore_of_a_turn_names_every_fact_it_brings_back(stores, turn, whole):
+    """Also the one that was forgotten on its own before, whether or not the rest of the turn was forgotten too."""
+    p, hs, ids = turn
+    nas, ups = ids["the NAS is at .10"], ids["the UPS is a PR3000"]
+    _call(p, "mem0_forget", memory_id=nas)
+    if whole:
+        assert _call(p, "mem0_forget", memory_id="turn")["results"][0]["facts"] == 1
+    out = _call(p, "mem0_forget", memory_id="turn", restore=True)
+    assert out["result"] == "restored" and len(hs.live("turn")) == 2
+    assert set(out["facts_restored"]) == ({nas, ups} if whole else {nas})
+    assert _ledger(stores[2])[-1]["facts_restored"] == out["facts_restored"]
+    assert _call(p, "mem0_forget", memory_id=nas)["forgotten"] == 1 and hs.live("turn") == ["the UPS is a PR3000"]
+
+
+def test_a_restore_without_the_switch_answers_as_before(stores, make):
+    _, hs, _ = stores
+    hs.retain({"document_id": "turn", "content": "the NAS is at .10\nthe UPS is a PR3000"})
+    p = make("hindsight")
+    _call(p, "mem0_forget", memory_id="turn")
+    assert "facts_restored" not in _call(p, "mem0_forget", memory_id="turn", restore=True) and len(hs.live("turn")) == 2
+    assert "facts_restored" not in _ledger(stores[2])[-1]
+
+
 def test_a_delete_takes_one_fact_live_or_forgotten_and_a_document_id_what_is_left(turn):
     p, hs, ids = turn
     nas, ups = ids.values()

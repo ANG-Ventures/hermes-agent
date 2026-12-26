@@ -463,7 +463,10 @@ class HindsightClient(_DirectRestMem0Client):
         except Exception as e:
             e.queued_save_dropped = dropped   # that much was done
             raise
-        return {"id": memory_id, "facts": len(changed), **({"queued_save_dropped": True} if dropped else {})}
+        # A restore of a document takes every fact a forget hid, also one that was forgotten on its own before.
+        named = self._curate and one is None and change["state"] == "valid"
+        return {"id": memory_id, "facts": len(changed), **({"queued_save_dropped": True} if dropped else {}),
+                **({"facts_restored": [f"{_FACT}{f['id']}" for f in changed]} if named else {})}
 
     @staticmethod
     def _split(facts: List[dict], changed: List[dict], at: int, e: Exception) -> Dict[str, List[str]]:

@@ -205,7 +205,9 @@ On `backend: hindsight` (`hindsight_backend.py`):
   waiting save. By document id it drops the save before it asks the store: in an outage the reply is a failure that says the
   save is dropped and the stored copy is not forgotten, and it counts against the hourly cap. When only some facts of a
   document could be hidden, the outcome is `partial`, and `facts_hidden`, `facts_not_hidden` and `facts_unknown` name them;
-  the same call again finishes it, `restore: true` undoes it, and it counts once. A captured turn that waits and is
+  the same call again finishes it, `restore: true` undoes it, and it counts once. With `hindsight_curate` the restore of a
+  whole document names every fact it brought back (`facts_restored`), because one that was forgotten on its own before comes
+  back too: forget that one again by its id. A captured turn that waits and is
   not stored yet is "not_found" without `hindsight_curate`, "still being written" with it. They return ids and counts, never
   stored text (the by-filter preview too).
   A delete also takes the document's forgotten and superseded facts, which Hindsight's own document delete leaves
