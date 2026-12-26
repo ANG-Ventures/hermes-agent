@@ -19,6 +19,7 @@ from hermes_cli.runtime_provider_missing_key import NO_KEY_PLACEHOLDER
 from agent.served_model import install_llm_response_hook
 from hermes_cli.timeouts import get_provider_request_timeout
 from hermes_cli.auth_xai import apply_xai_grok_proxy_headers
+from agent.message_metadata import fold_request_copy
 from agent.message_sanitization import _FULL_ARGS_LOG_BOUND, coerce_tool_name
 from session_rules.turns import coalesce_tool_call_id, tool_call_id_variants, tool_result_id_variants
 from agent.cache_bounds import publish_lru
@@ -928,12 +929,10 @@ def drop_thinking_only_and_merge_users(
         content = _UNMERGEABLE
         if prev is not None and prev.get("role") == "user" and m.get("role") == "user":
             content = _merge_user_content(prev.get("content", ""), m.get("content", ""))
-        if content is _UNMERGEABLE:
+        if prev is None or content is _UNMERGEABLE:
             merged.append(m)  # Keep unknown shapes separate rather than failing the send.
         else:
-            merged[-1] = {**prev, "content": content}  # copy so caller dicts are never mutated  # sidecar-exempt: wire copy, the sidecar was substituted before
-            if m.get("_delegated_brief"):  # prefill can end on a user row
-                merged[-1]["_delegated_brief"] = True
+            merged[-1] = fold_request_copy(prev, m, content)
             merges += 1
     if dropped == 0 and merges == 0:
         return messages
