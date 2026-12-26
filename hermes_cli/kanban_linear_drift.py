@@ -4,8 +4,9 @@ The poll lists the team's changed issues. An issue that was deleted, trashed, ar
 that list, and a deleted comment is no change of the board's. Without this check the sync stays green while the card
 cannot be claimed and a cold rebuild refuses the whole board.
 
-Off unless the board's config says ``drift_check: true``. Turned off again, a card it held stays held (:func:`hold`,
-``kanban_linear_out.drift_stop``) until it is on and finds the issue in order.
+Off unless the board's config says ``drift_check: true``. Turned off again, nothing new is looked for, but a card it held
+stays held (:func:`hold`, ``kanban_linear_out.drift_stop``) until it is on and finds the issue in order, and an issue or
+comment it had begun to send again is still sent: it is in the board's outbound queue, and :func:`settle` ends the repair.
 
 ``linear-sync`` asks for up to :data:`WINDOW` of the board's issues and as many of its comments by id, inside its first
 ``Issues`` request: no request more than without it. A bigger board is walked a window a run. Only when something is
@@ -22,6 +23,8 @@ missing or in another team does it read once more (``DriftRead``), because a rea
 - A person's own issue that the board took in is never created, moved, restored or written here: the card is held.
 - A comment is checked whatever became of its issue, because a rebuild reads the comments of an archived or trashed one
   too. One that cannot be sent there leaves its card unconfirmed, so no checkpoint promises it.
+- A pause for Linear's request quota ends the check where it is (``Found.paced``). That is no finding and no failure: the
+  same window is looked at again in the next run, and until then no checkpoint is certified.
 """
 from __future__ import annotations
 
@@ -31,6 +34,7 @@ from typing import Any, Optional
 
 from hermes_cli import kanban_db_capture as cap, kanban_linear_checkpoint as cp, kanban_linear_out as lo
 from hermes_cli import linear_client as lc
+from hermes_cli.kanban_linear_request import LinearError, QuotaPaced
 
 WINDOW = 250   # the most ids of one kind in a request (Linear's page limit)
 DELETED, TRASHED = "linear_issue_deleted", "linear_issue_trashed"
@@ -80,7 +84,15 @@ class Window:
 class Found:
     lines: dict = field(default_factory=dict)   # card -> (pending | conflict, code)
     unread: str = ""
+    paced: Optional[QuotaPaced] = None   # the quota pause that ended the check
     team: dict = field(default_factory=dict)
+
+    def outcome(self, held: int, paced: Optional[QuotaPaced], polled: Optional[int]) -> tuple:
+        """``linear-sync``'s ``(held, paced, polled)`` with this check counted. What was not checked is never certified
+        (``polled`` None); that Linear did not answer is a failure of the run, a pause is not."""
+        if self.unread:
+            return held + 1, paced, None
+        return (held, self.paced, None) if self.paced else (held, paced, polled)
 
 
 def _known(conn: sqlite3.Connection) -> dict:
@@ -155,7 +167,6 @@ class DriftRead:
     def _first_page(self: Any, doc: str, variables: dict) -> tuple[dict, str]:
         """The page, with the window's question in the same request the first time. When Linear refuses that request (it
         is bigger than the plain one) the plain one is sent, so a refused check never stops the poll."""
-        from hermes_cli.kanban_linear_transport import LinearError
         w = self.drift
         if w is not None and w.reply is None and not w.unread:
             asked = {"driftIssues": sorted(w.issues.values()), "driftComments": sorted(w.comments.values()),
@@ -178,7 +189,6 @@ class DriftRead:
 
 
 def _nodes(data: dict, issues: str, comments: str) -> tuple[dict, dict]:
-    from hermes_cli.kanban_linear_transport import LinearError
     found = []
     for name in (issues, comments):
         nodes = (data.get(name) or {}).get("nodes")
@@ -223,7 +233,7 @@ def _look_again(conn: sqlite3.Connection, tr: Any, w: Window, reply: tuple) -> t
         data, err, _ = tr._request("DriftRead", _READ, {"issues": i, "comments": c, "ni": max(1, len(i)),
                                                         "nc": max(1, len(c))})
         if err:
-            raise lt.LinearError("DriftRead: read failed")
+            raise LinearError("DriftRead: read failed")
         got = _nodes(data, "issues", "comments")
         nodes.update(got[0])
         there.update(got[1])
@@ -270,15 +280,18 @@ def _move_back(tr: Any, card: str, iid: str, node: dict) -> bool:
     lc.check_team_pin("IssueUpdate", variables, tr.team_id, {iid}, ("IssueUpdate",))
     try:
         data, err, _ = tr._request("IssueUpdate", lt.DOCS["IssueUpdate"], variables)
-    except lt.LinearError:
+    except QuotaPaced:
+        raise   # not sent, which is not "not moved": :func:`check` ends here
+    except LinearError:
         return False   # not known: the next run looks again
     return not err and (data.get("issueUpdate") or {}).get("success") is True
 
 
 def _stays_archived(tr: Any, card: str) -> bool:
-    from hermes_cli.kanban_linear_transport import LinearError
     try:
         return bool(tr.restore_archived([card]))
+    except QuotaPaced:
+        raise
     except LinearError:
         return True   # not known: the next run looks again
 
@@ -322,7 +335,10 @@ def check(conn: sqlite3.Connection, tr: Any) -> Found:
     with lo.board_sync_lock(conn):
         try:
             nodes, lost = _look_again(conn, tr, w, w.reply)
-        except (lt.LinearError, lt.TransportRefused, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
+        except QuotaPaced as exc:
+            found.paced = exc
+            return found
+        except (LinearError, lt.TransportRefused, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
             found.unread = f"{type(exc).__name__}: {exc}"
             return found
         known, out = _known(conn), lo.excluded_cards(conn)
@@ -333,7 +349,12 @@ def check(conn: sqlite3.Connection, tr: Any) -> Found:
                 continue
             code = _code(nodes.get(iid), tr.team_id)
             if code:
-                if status := _handle(conn, tr, card, iid, nodes.get(iid), code):
+                try:
+                    status = _handle(conn, tr, card, iid, nodes.get(iid), code)
+                except QuotaPaced as exc:
+                    found.paced = exc
+                    return found
+                if status:
                     found.lines[card] = status, code
             elif known.get(card, (DELETED, 0)) != (DELETED, 0):
                 _note(conn, card)
@@ -349,11 +370,13 @@ def check(conn: sqlite3.Connection, tr: Any) -> Found:
     return found
 
 
-def settle(conn: sqlite3.Connection, tr: Any) -> None:
+def settle(conn: sqlite3.Connection, tr: Any) -> bool:
     """After the flush, before the checkpoint: an issue that was sent again has a new record, without the marks of links
     removed before. The board forgets those too, or its checkpoint would promise marks no rebuild can find, and a removal
-    still to be sent would wait for ever for the link it removes."""
+    still to be sent would wait for ever for the link it removes. False: a new record could not be read (a pause for the
+    quota, say), so no checkpoint may be certified yet; the next run goes on."""
     from hermes_cli import kanban_linear_transport as lt
+    done = True
     for card, (code, stops) in _known(conn).items():
         if code != DELETED or stops:
             continue
@@ -364,10 +387,11 @@ def settle(conn: sqlite3.Connection, tr: Any) -> None:
             if removed:
                 try:
                     record = tr._meta(tr._issue(tr._card_iid(card)))
-                except (lt.LinearError, lt.TransportRefused):
+                except (LinearError, lt.TransportRefused):
                     record = None
                 if record is None:
-                    continue   # the next run
+                    done = False
+                    continue
                 removed = [key for key in removed if key not in record["links"]]
             with lo._txn(conn):
                 conn.executemany("DELETE FROM kanban_capture_dirty WHERE kind = ? AND key = ? AND generation = ?",
@@ -375,6 +399,7 @@ def settle(conn: sqlite3.Connection, tr: Any) -> None:
                 for table in ("kanban_linear_out_sent", "kanban_linear_out_confirmed"):
                     conn.executemany(f"DELETE FROM {table} WHERE kind = 'link' AND key = ?", [(key,) for key in removed])
             _note(conn, card)
+    return done
 
 
 def report(found: Found) -> str:

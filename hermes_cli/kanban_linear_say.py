@@ -1,9 +1,10 @@
 """What ``linear-sync`` and its ``--rebuild`` print about a checkpoint and about what is not in Linear."""
 from __future__ import annotations
 
+import sys
 import time
 
-from hermes_cli import kanban_db as kb, kanban_linear_intake as kli, kanban_linear_out as lo
+from hermes_cli import kanban_db as kb, kanban_linear_intake as kli, kanban_linear_out as lo, kanban_linear_quota as lq
 
 
 def utc(at: int) -> str:
@@ -42,6 +43,12 @@ def withheld_texts_note(texts) -> str:
             + ", ".join(f"{code}={n}" for code, n in sorted(texts["codes"].items())) + ")") if texts else ""
 
 
+def secret_texts_note(decisions: dict) -> str:
+    """t_a8b33652: this run's decisions; a refused card counts its first refused text."""
+    states = list(decisions.values())
+    return f"secret texts: released={states.count('released')} refused={states.count('refused')}\n" if states else ""
+
+
 def not_recovered(as_of, past: dict, texts) -> str:
     """What a rebuild does not hold, by name: ``as_of`` changes, comments ``past`` a card's cap, refused ``texts``."""
     lines = as_of_lines(as_of) if as_of else []
@@ -56,16 +63,22 @@ def not_recovered(as_of, past: dict, texts) -> str:
 
 def flush_report(outs: dict, cards: list) -> tuple[str, int, int]:
     """``(lines, cards that failed, those of them still to be sent)``. Comments that wait for a later run keep Linear's
-    pace: printed, and no failure of this one (t_721ce4c3)."""
-    lines, failed, unsent = "", 0, 0
+    pace: printed, and no failure of this one (t_721ce4c3). Cards that wait for the quota are counted in one line, and
+    :func:`quota_report` decides whether that is a failure."""
+    lines, failed, unsent, waiting = "", 0, 0, 0
     for card in cards:
         out = outs[card]
         if out.status == lo.CONFIRMED:
+            continue
+        if out.reason.startswith(f"{lq.PACED}:"):
+            waiting += 1
             continue
         lines += f"{out.status} {card}: {out.reason or 'newer local change'}\n"
         if not out.reason.startswith(f"{lo.COMMENTS_WAIT}:"):
             failed += 1
             unsent += out.status == lo.PENDING
+    if waiting:
+        lines += f"quota: {waiting} card(s) wait for a later run\n"
     return lines, failed, unsent
 
 
@@ -85,3 +98,24 @@ def intake_report(conn, rep, skipped) -> tuple[str, int]:
     if skipped:
         lines.append(f"native: skipped {len(skipped)} issue(s) without a kanban record")
     return "".join(f"{line}\n" for line in lines), len(rep.intake_promotion_held) + len(rep.intake_held)
+
+
+def quota_exit(paced, board: str, args) -> int:
+    """The exit code of a linear-sync that could not even ask whose token it has, its reason printed. A short pause is no
+    failure of an ordinary tick, the next one goes on; what an operator asked for by name (``args``) did not run."""
+    lines, failed = quota_report(paced.quota, board, paced)
+    sys.stdout.write(lines)
+    asked = any(getattr(args, name, False) for name in ("dry_run", "checkpoint_bootstrap", "attribution_upgrade"))
+    return 3 if failed or asked else 0
+
+
+def quota_report(quota: lq.Quota, board: str, paced, moved: bool = False) -> tuple[str, bool]:
+    """``(lines, failed)`` at the end of a linear-sync of ``board``: what is left of the quota, and when ``paced`` (the
+    transport's ``QuotaPaced``) lets the next request go. Only a long pause fails the sync."""
+    lines, failed = "", quota.long_pause(board, paced.until if paced else 0.0, moved)
+    if paced:
+        lines = f"{'poll: failed: ' if failed else ''}quota paused {paced.detail}; what is not sent stays pending\n"
+    left = quota.left()
+    if left:
+        lines += f"quota: {int(left[0])} of {int(left[1])} left\n"
+    return lines, failed

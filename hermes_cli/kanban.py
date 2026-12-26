@@ -5975,8 +5975,9 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     import sqlite3
     from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
-    from hermes_cli import kanban_linear_drift as drift, kanban_linear_moves as moves
+    from hermes_cli import kanban_linear_drift as drift, kanban_linear_moves as moves, kanban_linear_quota as lq
     from hermes_cli import kanban_linear_say as say, kanban_mirror_sender as kms, linear_client as lc
+    from hermes_cli.kanban_linear_request import QuotaPaced
 
     def _fail(msg: str, rc: int = 1):
         return _err(msg, rc), None
@@ -5989,6 +5990,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         tr = unbound.bind(conn, dry_run=dry_run)
     except klt.TransportRefused as exc:
         return _fail(f"kanban: refused: {exc.code}", 2)
+    except QuotaPaced as exc:
+        return say.quota_exit(exc, enr["namespace"], args), None
     except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
         print(f"viewer: failed: {type(exc).__name__}: {exc}")
         return 3, None
@@ -6039,7 +6042,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                               intake_scope_hold=kbs.intake_scope_hold(board, enr) if creators is not None else None,
                               moratorium_creator=((enr[kbs.MORATORIUM_INTAKE_KEY] or "")
                                                   if kbs.MORATORIUM_INTAKE_KEY in enr else None))
-    held, polled = 0, int(time.time())   # before the first read: a later change in Linear may be missed by this poll
+    held, paced, polled = 0, None, int(time.time())   # before the first read: this poll may miss a later change in Linear
+    tr.reserve = 0.0 if dry_run else lq.SYNC_RESERVE   # a dry run counts the whole board, or says that it did not
     found, tr.drift = drift.Found(), drift.window(conn) if enr.get(kbs.DRIFT_CHECK_KEY) else None
     try:
         rep = li.poll(conn, inbound, tr)
@@ -6050,12 +6054,13 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         moves.reconcile_status_requests(conn, tr)
         print(f"poll: pages={rep.pages} applied={len(rep.applied)} intake={len(rep.intake)} "
               f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
+    except QuotaPaced as exc:
+        paced, polled, rep = exc, None, li.PollReport()
     except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
         held, polled = held + 1, None
         print(f"poll: failed: {type(exc).__name__}: {exc}")
         rep = li.PollReport()
-    if found.unread:   # what the board holds as confirmed was not checked: no checkpoint is certified from it
-        held, polled = held + 1, None
+    held, paced, polled = found.outcome(held, paced, polled)
     lines, failed = say.intake_report(conn, rep, tr.native_skipped)
     held += failed
     sys.stdout.write(lines + drift.report(found))
@@ -6077,25 +6082,28 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
             continue
         if lo.sendable(conn, card):
             todo.append(card)
+    if tr.reserve and lo.enrolling(conn, todo):
+        tr.reserve = lq.ENROL_RESERVE
     outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
-    drift.settle(conn, tr)
+    polled = polled if drift.settle(conn, tr) else None
     lines, failed, unsent = say.flush_report(outs, todo)
     held += failed
-    sys.stdout.write(lines + lo.past_cap_text(conn))
-    if tr.secret_texts:   # t_a8b33652: this run's decisions; a refused card counts its first refused text
-        states = list(tr.secret_texts.values())
-        print(f"secret texts: released={states.count('released')} refused={states.count('refused')}")
+    quota_lines, failed = say.quota_report(tr.quota, enr["namespace"], tr.quota_paced or paced,
+                                           any(o.sent for o in outs.values()))
+    held += failed or (dry_run and bool(tr.quota_paced or paced))
+    sys.stdout.write(lines + lo.past_cap_text(conn) + say.secret_texts_note(tr.secret_texts))
     # publish refuses for ``refused`` and drops an older clean witness. With withheld_texts on it also decides whether
     # what is unsent is only refused texts, and with checkpoint_as_of on it names whatever is, at the time of the poll:
     # without one it can only end the older witness.
-    if checkpoint_on and (refused or (polled is not None if enr.get(checkpoint.AS_OF)
-                                      else held == (unsent if enr.get(checkpoint.TEXTS) else 0))):
+    if checkpoint_on and (refused or polled is not None and (
+            enr.get(checkpoint.AS_OF) or held == (unsent if enr.get(checkpoint.TEXTS) else 0))):
         try:
             witness = checkpoint.publish(conn, board, enr, capture, tr, polled)
             print(f"checkpoint: confirmed generation={witness['generation']}{say.as_of_note(witness.get(checkpoint.AS_OF))}"
                   f"{say.withheld_texts_note(witness.get(checkpoint.TEXTS))}; projected records only")
         except (checkpoint.CheckpointError, OSError) as exc:
             print(f"checkpoint: unavailable: {exc}")
+    sys.stdout.write(quota_lines)
     return (3 if held or found.lines else 0), tr
 
 

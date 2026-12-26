@@ -81,10 +81,12 @@ def rebuild(board: str, scratch: Path) -> tuple[bool, str]:
     allowed = promised(board)
     home = kb.kanban_home()
     witness = cp._path(cp.operational_path(kb.kanban_db_path(board)))
-    tokens = home / "cache" / "linear-token"   # the login linear-sync keeps: one more a day could end the one in use
-    tokens.mkdir(parents=True, exist_ok=True, mode=0o700)
     (scratch / "cache").mkdir(parents=True, mode=0o700)
-    (scratch / "cache" / "linear-token").symlink_to(tokens, target_is_directory=True)
+    # Shared with linear-sync: the login it keeps (one more a day could end the one in use), and what is left of the
+    # request quota, so that a pause holds this rebuild and a refusal of this rebuild holds everybody.
+    for kind in ("linear-token", "linear-quota"):
+        (home / "cache" / kind).mkdir(parents=True, exist_ok=True, mode=0o700)
+        (scratch / "cache" / kind).symlink_to(home / "cache" / kind, target_is_directory=True)
     shutil.copyfile(home / "config.yaml", scratch / "config.yaml")
     with at_home(scratch):
         dest = cp._path(kb.kanban_db_path(board))

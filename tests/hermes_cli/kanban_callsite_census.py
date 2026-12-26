@@ -171,6 +171,10 @@ _cls("admin", "hermes_cli.kanban_linear_out.", "conflict_hold", "sendable")
 # the in-scope cards whose id cold recovery refuses, board-wide, read only (t_7cf15b0c)
 _cls("admin", "hermes_cli.kanban_linear_out.", "unrecoverable_cards")
 _cls("admin", "hermes_cli.kanban_linear_rebuild.", "unconfirmed")
+# linear-sync quota pacing (t_bffe6909): is a first enrolment still going out (read only), and the intake lines
+# of one inbound poll, moved out of kanban.py into kanban_linear_say (read only)
+_cls("admin", "hermes_cli.kanban_linear_out.", "enrolling")
+_cls("admin", "hermes_cli.kanban_linear_say.", "intake_report")
 _cls("admin", "hermes_cli.kanban_linear_moves.", "settle", "reconcile_status_requests")   # a person's status moves, in linear-sync (t_4ddd96ba)
 _cls("admin", "hermes_cli.kanban_linear_out.", "status_hold")
 # linear-sync builds its transport the gate's way: kanban_linear_transport.build(...).bind(conn) (t_c373b737)
@@ -201,7 +205,6 @@ _cls("admin", "hermes_cli.kanban_linear_secret_release.", "release")
 # linear-sync: what somebody did in Linear to the board's issues and comments, board-wide (t_45676716)
 _cls("admin", "hermes_cli.kanban_linear_drift.", "window", "check", "settle")
 _cls("admin", "hermes_cli.kanban_linear_out.", "drift_stop")
-_cls("admin", "hermes_cli.kanban_linear_say.", "intake_report")
 
 
 def classify(callee: str) -> str:

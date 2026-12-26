@@ -140,6 +140,9 @@ def _kanban_dispatch_allowed() -> bool:
     else:
         if check_paused("kanban", logger):
             return False
+    from hermes_cli.kanban_coordinator import away
+    if away() is not None:  # the board lives on another computer: its dispatcher places the cards (t_5eb5b001)
+        return False
     try:
         from hermes_cli.kanban_dispatch_pause import check as dispatch_paused
     except ImportError:

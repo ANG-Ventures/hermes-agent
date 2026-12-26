@@ -541,18 +541,92 @@ def test_a_switch_that_is_no_boolean_refuses_the_sync(board, value):
     assert not board.ops(n)
 
 
+# --- a pause for Linear's request quota ------------------------------------------------------------------------------
+
+RATELIMITED = json.dumps({"errors": [{"message": "Rate limit exceeded", "extensions": {"code": "RATELIMITED"}}]}).encode()
+
+
+def _pause(monkeypatch, *ops: str) -> list:
+    """Linear refuses the next request of ``ops`` for the hour's quota, once; the run that sent it sends nothing more."""
+    post, left = RecoveryLinear.post, [*ops]
+
+    def limited(self, url, raw, headers, timeout):
+        if json.loads(raw)["operationName"] not in left:
+            return post(self, url, raw, headers, timeout)
+        left.clear()
+        self.http.append("paused")
+        return 429, {"retry-after": "120"}, RATELIMITED
+    monkeypatch.setattr(RecoveryLinear, "post", limited)
+    return left
+
+
+@pytest.mark.parametrize("as_of", [False, True])
+@pytest.mark.parametrize("change, code, op", [
+    (_delete_comment, drift.COMMENT_DELETED, "DriftRead"), (_delete_issue, drift.DELETED, "DriftRead"),
+    (_move, drift.MOVED, "IssueUpdate"), (_archive, drift.ARCHIVED, "IssueUnarchive")])
+def test_a_pause_in_the_check_is_no_finding_and_no_failure_and_the_next_run_goes_on(
+        tmp_path, monkeypatch, all_assignees_spawnable, change, code, op, as_of):
+    board = Board(tmp_path, monkeypatch, extra="        checkpoint_as_of: true\n" * as_of)
+    change(board)
+    _pause(monkeypatch, op)
+    step = board.sync()
+    assert step["exit"] == 0 and not _lines(step) and "quota paused until " in step["stdout"], step
+    assert "drift:" not in step["stdout"] and "poll: pages=" in step["stdout"] and board.fake.http[-1] == "paused"
+    assert "checkpoint: confirmed" not in step["stdout"]   # what the check did not see is not certified
+    with board.open() as conn:
+        assert drift.hold(conn, board.card) is None and lo.card_state(conn, board.card) == lo.CONFIRMED
+    step = board.sync()
+    assert step["exit"] == 3 and _lines(step) == [f"pending {board.card}: {code}"], step
+    assert board.sync()["exit"] == 0
+    step = board.rebuild()
+    assert step["exit"] == 0 and "staged=4 comments=4 active_links=1" in step["stdout"], step
+
+
+@pytest.mark.parametrize("as_of", [False, True])
+def test_a_pause_at_the_end_of_a_repair_certifies_no_checkpoint(tmp_path, monkeypatch, all_assignees_spawnable, as_of):
+    board = Board(tmp_path, monkeypatch, extra="        checkpoint_as_of: true\n" * as_of)
+    with board.open() as conn:
+        assert kb.unlink_tasks(conn, board.parent, board.card)
+    assert board.sync()["exit"] == 0
+    _delete_issue(board)
+    settle, refused = drift.settle, _pause(monkeypatch)
+    with monkeypatch.context() as once:
+        once.setattr(drift, "settle", lambda conn, tr: (refused.append("Issue"), settle(conn, tr))[1])
+        step = board.sync()
+    assert board.fake.http[-1] == "paused" and _lines(step) == [f"pending {board.card}: {drift.DELETED}"], step
+    assert "checkpoint: confirmed" not in step["stdout"], step
+    assert "checkpoint: confirmed" in board.sync()["stdout"]
+    step = board.rebuild()
+    assert step["exit"] == 0 and "staged=4 comments=4 active_links=0" in step["stdout"], step
+
+
+@pytest.mark.parametrize("change, code", [(_delete_comment, drift.COMMENT_DELETED), (_delete_issue, drift.DELETED)])
+def test_a_repair_that_was_begun_is_finished_after_the_switch_is_off(board, monkeypatch, change, code):
+    change(board)
+    _pause(monkeypatch, "WriteBatch")
+    step = board.sync()   # found, and the sending of it paused
+    assert f"pending {board.card}: {code}" in _lines(step) and board.fake.http[-1] == "paused", step
+    config = kb.kanban_home() / "config.yaml"
+    config.write_text(config.read_text(encoding="utf-8").replace(SWITCH, ""), encoding="utf-8")
+    step = board.sync()
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
+    with board.open() as conn:
+        assert drift.hold(conn, board.card) is None and lo.card_state(conn, board.card) == lo.CONFIRMED
+    step = board.rebuild()
+    assert step["exit"] == 0 and "staged=4 comments=4 active_links=1" in step["stdout"], step
+
+
 @pytest.mark.parametrize("status", [400, 429])
 def test_a_refusal_for_quota_is_the_polls_own_and_is_not_asked_again_without_the_check(board, monkeypatch, status):
     """Linear answers HTTP 400 with the code RATELIMITED when the hour's requests are used up."""
-    asked, body = [], {"errors": [{"message": "Rate limit exceeded", "extensions": {"code": "RATELIMITED"}}]}
-    post = RecoveryLinear.post
+    asked, post = [], RecoveryLinear.post
 
     def limited(self, url, raw, headers, timeout):
         request = json.loads(raw)
         if request["operationName"] != "Issues":
             return post(self, url, raw, headers, timeout)
         asked.append("driftIssues" in request["variables"])
-        return status, {"retry-after": "0"}, json.dumps(body).encode()
+        return status, {"retry-after": "0"}, RATELIMITED
 
     monkeypatch.setattr(RecoveryLinear, "post", limited)
     step = board.sync()

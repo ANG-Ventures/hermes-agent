@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -9,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from hermes_cli import env_loader, kanban_db as kb, kanban_linear_transport as lt
+from hermes_cli import env_loader, kanban_db as kb, kanban_linear_quota as lq, kanban_linear_transport as lt
 from tests.hermes_cli.test_kanban_linear_drift import Board
 from tests.hermes_cli.test_kanban_linear_w5 import cli
 
@@ -84,6 +85,23 @@ def test_a_lost_checkpoint_is_less_than_promised(tmp_path, monkeypatch, run):
     next(kb.kanban_home().glob("*linear-checkpoint.json")).unlink()
     rc, said = run()
     assert rc == 1 and "completeness=unknown, promised matched-to-checkpoint" in said, said
+
+
+def test_a_pause_for_the_quota_is_shared_with_linear_sync_both_ways(tmp_path, monkeypatch, run):
+    real, board = lt.build, Board(tmp_path, monkeypatch)
+    source = lt.CachedToken("client-synthetic", "secret-synthetic", lambda: ("token-synthetic", 1e9))
+    monkeypatch.setattr(lt, "build", lambda e, **_: real(e, post=lambda *a: door[-1](*a), token_source=source))
+    door, quota, n = [board.fake.post], lq.Quota(source), len(board.fake.http)
+    quota.refused({"retry-after": "120"})   # by another process
+    rc, said = run()
+    assert rc == 1 and "linear_quota_paced: until " in said and len(board.fake.http) == n, said
+    quota.file.path().unlink()
+    limited = json.dumps({"errors": [{"extensions": {"code": "RATELIMITED"}}]}).encode()
+    door.append(lambda *_: (429, {"retry-after": "120"}, limited))
+    assert run()[0] == 1 and quota.wait_until() > lq.now()   # what the next linear-sync reads
+    door.pop()
+    quota.file.path().unlink()
+    assert run()[0] == 0 and quota.left()
 
 
 def test_what_cannot_be_checked_is_refused_and_no_linear_board_is_no_failure(tmp_path, monkeypatch, run):

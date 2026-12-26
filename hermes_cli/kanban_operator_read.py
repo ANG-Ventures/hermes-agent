@@ -23,6 +23,9 @@ from typing import Optional
 # 72a7ee9fbdd033a1806b65137011bb4ed46462e1 (t_90d8166f): the marker counts ANYWHERE in the body unless a backtick or
 # a quote (' " and the curly forms) sits directly before it. The approver, the lander and the handback hold read it.
 REQUIRED_RE = re.compile(r"(?i)(?<![`'\"\u2018\u2019\u201c\u201d])operator-read:\s*required\b")
+# hermes-home scripts/lib/operator_read.py NAMED, copied verbatim (hermes-home#20550, t_79b50dbb): the line with a
+# reason holds the PR whatever paths it changes, in every repo; the bare line holds only kept-class paths.
+NAMED_RE = re.compile(REQUIRED_RE.pattern + r"[ \t]*(?:--|\u2014)[^\n]*[^\W_]")
 # Same placement rule as REQUIRED_RE (t_f231642e). Safe because REQUIRED_RE equals FLAG: whenever the approver sees
 # `required`, this check sees it too and refuses "carries both", so a not-needed match can never let a body through
 # that the approver holds. The quote guard keeps a quoted example from passing as the declaration.
