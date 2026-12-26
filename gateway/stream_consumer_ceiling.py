@@ -23,6 +23,7 @@ import logging
 from types import SimpleNamespace
 from typing import Any, Optional
 
+from agent.redact_cards import mask_reply_text
 from gateway.platforms.helpers import reply_message_cap, send_reply_as_file
 
 logger = logging.getLogger("gateway.stream_consumer")
@@ -152,6 +153,11 @@ class StreamCeilingMixin:
         self._handoff_final = final_raw
         return True
 
+    def _reply_file_text(self, raw: str) -> str:
+        """The reply ``raw`` as a file shows it: a stopped one with a CVC or expiry masked before a card number cut
+        short, as its last message would be."""
+        return self._clean_for_display(mask_reply_text(raw, cut_short=True, stopped=True) if self._stopped else raw)
+
     async def _deliver_reply_file(self, text: str) -> bool:
         """Upload ``text`` whole; once it is confirmed, delete this reply's messages and record the
         file as the turn's delivery (the gateway's normal final send then does nothing)."""
@@ -193,7 +199,7 @@ class StreamCeilingMixin:
         await self._notify_before_finalize()
         final = self._handoff_final if self._handoff_final is not None else self._stream_ledger
         final = self._final_marker_strip(final)  # the display cleaner keeps a closing NO_REPLY line
-        if await self._deliver_reply_file(self._clean_for_display(final)):
+        if await self._deliver_reply_file(self._reply_file_text(final)):
             return True
         return await self._resume_as_messages(final, tick, is_turn_final=True)
 
@@ -227,7 +233,7 @@ class StreamCeilingMixin:
         if not getattr(self, "_ceiling_hit", False):
             return
         tick = tick or SimpleNamespace(got_done=False, got_segment_break=True, update_visible=False)
-        if not await self._deliver_reply_file(self._clean_for_display(self._stream_ledger)):
+        if not await self._deliver_reply_file(self._reply_file_text(self._stream_ledger)):
             await self._resume_as_messages(self._stream_ledger, tick, is_turn_final=False)
 
     async def _ceiling_finish(self, tick: Any) -> bool:
@@ -267,7 +273,7 @@ class StreamCeilingMixin:
         if self._reply_cap is None or self._ceiling_opened() + len(chunks) <= self._reply_cap:
             return False
         whole = self._stream_ledger if self._turn_split_delivery and self._stream_ledger else text
-        if not await self._deliver_reply_file(self._clean_for_display(whole)):
+        if not await self._deliver_reply_file(self._reply_file_text(whole)):
             return False
         self._fallback_final_send, self._fallback_prefix = False, ""
         return True

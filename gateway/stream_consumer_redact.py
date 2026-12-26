@@ -70,9 +70,11 @@ _PEM_HEADER_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")  # an END
 # A BEGIN header still being typed, or a closed one naming a block the redactor masks (PEM and
 # PGP private keys). A certificate or public key header releases the hold.
 _PEM_HOLD_RE = re.compile(r"-----BEGIN(?:[A-Z0-9 ]*-{0,4}\Z|[A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----)")
+# Possessive: blank lines cannot make it backtrack. It may end in a line break cut in half.
 _PPK_OPEN_RE = re.compile(
-    r"Private-Lines:[ \t]*\d*[ \t]*"
-    r"(?:(?:\r?\n|\\r\\n|\\n)[ \t]*(?:\d+[|:\t][ \t]*)?[A-Za-z0-9+/=]*[ \t]*)*")
+    r"Private-Lines:[ \t]*+\d*+[ \t]*+"
+    r"(?:(?:\r?\n|\\r\\n|\\n)[ \t]*+(?:\d++[|:\t][ \t]*+)?[A-Za-z0-9+/=]*+[ \t]*+)*+"
+    r"(?:\r|\\(?:r\\?)?)?")
 # A token run broken only by control/zero-width characters: the redactor joins it (#77484).
 _CONTROL_SPLIT_RUN_RE = re.compile(
     r"[A-Za-z0-9_./\-\x00-\x1f\u200b-\u200f\u2028-\u202f\u2060\ufeff]*"

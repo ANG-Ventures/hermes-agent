@@ -248,13 +248,14 @@ async def test_a_cancel_masks_a_cvc_and_expiry_shown_before_their_card(leave, tr
 async def test_a_skipped_whole_reply_pass_is_logged_without_the_text(caplog):
     frames = []
     consumer = _consumer(frames)
+    consumer._turn_id = "turn-one"  # a random id can hold the digits looked for below
     task = await _feed(consumer, ["hello there\n", f"Card: {_VISA}\n", "CVC: 417"])
     consumer._stream_ledger = "something else"
     await _cancel(consumer, task)
     assert not _shown(frames)  # the incremental mask still covers it
     lines = [r.getMessage() for r in caplog.records if "whole-reply pass skipped" in r.getMessage()]
     assert len(lines) == 1
-    assert "chat=chat" in lines[0] and "transport=edit" in lines[0]
+    assert "chat=chat" in lines[0] and "turn=turn-one" in lines[0] and "transport=edit" in lines[0]
     assert "417" not in lines[0] and _VISA[-4:] not in lines[0]
 
 
