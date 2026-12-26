@@ -320,6 +320,49 @@ def closed_round_prefix(messages: list[dict[str, Any]]) -> Optional[list[dict[st
     return None
 
 
+#: Marks the fork cut on the request copy of its row, between build_api_messages and the cache plan.
+FORK_CUT_KEY = "_fork_cut_row"
+
+
+def _last_served(parent: Any) -> float:
+    on = getattr(parent, "last_served_on", None)   # OpenAI-seat and direct lanes stamp this one
+    return max(getattr(parent, "last_served_at", None) or 0.0, on[1] if isinstance(on, tuple) else 0.0)
+
+
+def served_since_compaction(parent: Any) -> bool:
+    """A main-turn call was served after the first request that followed the last compaction was prepared."""
+    return _last_served(parent) >= getattr(parent, "_fork_compacted_at", 0.0)
+
+
+def mark_fork_cut(parent: Any, rows: list[dict[str, Any]], finished: int) -> list[dict[str, Any]]:
+    """The *rows* of the request being built, a copy of the one a fork would be cut at (among the first *finished*)
+    carrying :data:`FORK_CUT_KEY` when the request must put a cache breakpoint there. t_444f25a0: a cache entry exists only where a breakpoint
+    was sent. A turn's first request marks the last answer, but a compaction inside the turn rewrites the rows
+    under it, and the next request marks only its own newest rows: every fork of that turn then read nothing.
+    A lane that never records a serve has no forks and keeps its usual breakpoints."""
+    if not _last_served(parent) or served_since_compaction(parent):
+        return rows
+    cut = len(fork_prefix_messages(rows[:finished]) or ()) - 1
+    return rows if cut < 0 else [*rows[:cut], {**rows[cut], FORK_CUT_KEY: True}, *rows[cut + 1:]]
+
+
+def take_fork_cut(api_messages: list[dict[str, Any]]) -> Optional[int]:
+    """Pop :data:`FORK_CUT_KEY` from the request rows; the index of the row that carried it, or None."""
+    found = None
+    for idx, row in enumerate(api_messages):
+        if row.pop(FORK_CUT_KEY, None):
+            found = idx
+    return found
+
+
+def cut_is_cached(view: Any, turns: Any) -> bool:
+    """Whether a cache can hold the rows *turns* captured mid-turn under the prompt of *view*, a snapshot of the busy
+    parent. t_444f25a0: a compaction rebuilds the system prompt first, the next request captures the new rows, and
+    only its answer means they are cached. A cut in between reads nothing."""
+    prompt = getattr(view, "_fork_turn_prompt", None) if isinstance(turns, list) else None
+    return served_since_compaction(view) and prompt in (None, getattr(view, "_cached_system_prompt", None))
+
+
 def fork_cut(parent: Any, history: Any) -> tuple[Optional[list[dict[str, Any]]], bool]:
     """``(prefix, compacted)``: the rows a fork of *parent* inherits. ``history`` is the caller's ONE read of
     ``_parent_history`` (the finalizer may clear the capture). Its last finished turn when there is one; else,
@@ -329,9 +372,7 @@ def fork_cut(parent: Any, history: Any) -> tuple[Optional[list[dict[str, Any]]],
     if prefix:
         return prefix, False
     compacted = getattr(parent, "_fork_compacted_prefix", None)
-    on = getattr(parent, "last_served_on", None)   # OpenAI-seat and direct lanes stamp this one
-    served = max(getattr(parent, "last_served_at", None) or 0.0, on[1] if isinstance(on, tuple) else 0.0)
-    if isinstance(compacted, list) and compacted and served >= getattr(parent, "_fork_compacted_at", 0.0):
+    if isinstance(compacted, list) and compacted and served_since_compaction(parent):
         return compacted, True
     return None, False
 

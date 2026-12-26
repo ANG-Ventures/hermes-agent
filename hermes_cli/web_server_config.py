@@ -940,7 +940,7 @@ def _apply_aux_assignment_sync(cfg: dict, provider: str, model: str, task: str, 
         elif not keeps_old_url:
             slot_cfg.pop("base_url", None)
         if effort is None:
-            # "Inherit" is an explicit "" where the slot ships a default (voice_chat: none); popping
+            # "Inherit" is an explicit "" where the slot ships a default; popping
             # the key would bring that default straight back.
             if _aux_default_effort(slot):
                 slot_cfg["reasoning_effort"] = ""

@@ -308,6 +308,8 @@ class AIAgent(
         "have been dropped to keep the conversation alive. See issue #15236.]"
     )
     _fork_turn_prefix = None   # t_e2e44436: finished-turn rows of the turn in flight, set per iteration
+    _fork_turn_prompt = None   # t_444f25a0: the system prompt _fork_turn_prefix was captured with
+    _fork_cut_row = None   # t_444f25a0: row of the request being sent that must hold a cache breakpoint
     _fork_compacted_prefix = None   # t_cba09fbc: compacted rows this turn's request was built from (fork cut fallback)
     _fork_compacted_at = 0.0   # t_cba09fbc: when those rows were captured, before their request was sent
     _fork_compaction_pending = False   # t_cba09fbc: a compaction committed; the next prepare_iteration captures its rows

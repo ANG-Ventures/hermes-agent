@@ -30,6 +30,7 @@ def unset_config(tmp_path, monkeypatch):
     ("fallback.still_waiting_notice_seconds", 120),
     ("runtime.malloc_arena_max", 0),
     ("voice.voice_chat_mode", "chained"),
+    ("auxiliary.voice_chat.reasoning_effort", ""),
     ("tts.openai.voice", "alloy"),
     ("model_catalog.url", "https://hermes-agent.nousresearch.com/docs/api/model-catalog.json"),
 ])

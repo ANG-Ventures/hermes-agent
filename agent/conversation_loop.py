@@ -1441,7 +1441,7 @@ def _redecorate_prompt_cache_for_provider(
             cache_ttl=effective_cache_ttl(agent._cache_ttl, provider=agent.provider, model=agent.model,
                                           base_url=getattr(agent, "base_url", "") or "",
                                           auto=getattr(agent, "_cache_ttl_auto", False)),
-            native_anthropic=agent._use_native_cache_layout,
+            native_anthropic=agent._use_native_cache_layout, anchor=getattr(agent, "_fork_cut_row", None),
             static_system_prefix=static if isinstance(static, str) else None,
             session_system_prompt=session_tail_split_prompt(agent),
             direct_native_tool_cache=getattr(

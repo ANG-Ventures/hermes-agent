@@ -89,6 +89,7 @@ def plan_request_cache(agent: Any, api_messages: Any, tools: Any) -> Any:
         tool_part_markers=envelope_tool_part_cache_markers_supported(
             getattr(agent, "provider", ""), getattr(agent, "base_url", "")
         ),
+        anchor=getattr(agent, "_fork_cut_row", None),
     )
 
 def assemble_api_request(
@@ -204,6 +205,9 @@ def assemble_api_request(
     # the canonical tool registry stays undecorated. Marked ``content`` becomes text
     # blocks the whitespace pass skips, so the same row's bytes vary across turns.
     tools_for_api = agent.tools
+    from tools.delegate_tool_fork import take_fork_cut
+
+    agent._fork_cut_row = take_fork_cut(api_messages)
     if agent._use_prompt_caching and agent.provider != "moa":
         _initial_cache_plan = plan_request_cache(agent, api_messages, tools_for_api)
         api_messages = _initial_cache_plan.messages

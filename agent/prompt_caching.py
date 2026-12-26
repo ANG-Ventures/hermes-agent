@@ -510,21 +510,27 @@ def _completed_transaction_endpoint_indexes(messages: list[dict[str, Any]], *, n
     return endpoints
 
 
+def _with_anchor(chosen: list[int], anchor: int | None) -> list[int]:
+    """*chosen* message breakpoints with the older one moved to *anchor* (a row before them); the count is unchanged."""
+    return [anchor, *chosen[1:]] if anchor is not None and len(chosen) > 1 and anchor < chosen[0] else chosen
+
+
 def build_prompt_cache_plan(
     api_messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, *,
     cache_ttl: str = "5m", native_anthropic: bool = False, static_system_prefix: str | None = None,
     direct_native_tool_cache: bool = False, tool_part_markers: bool = True,
-    session_system_prompt: str | None = None,
+    session_system_prompt: str | None = None, anchor: int | None = None,
 ) -> PromptCachePlan:
     """Build copy-on-write cache sections for one resolved request destination
-    (``tool_part_markers=False`` keeps markers off role:tool parts on LiteLLM-style routes)."""
+    (``tool_part_markers=False`` keeps markers off role:tool parts on LiteLLM-style routes).
+    ``anchor``: a message index that must hold a breakpoint (the fork cut, t_444f25a0)."""
     planned_tools = strip_anthropic_tool_cache_control(tools)
     if not direct_native_tool_cache or not planned_tools:
         # apply_anthropic_cache_control re-canonicalises prior decoration itself.
         planned_messages = apply_anthropic_cache_control(
             list(api_messages or []), cache_ttl=cache_ttl, native_anthropic=native_anthropic,
             static_system_prefix=static_system_prefix, tool_part_markers=tool_part_markers,
-            session_system_prompt=session_system_prompt)
+            session_system_prompt=session_system_prompt, anchor=anchor)
         return PromptCachePlan(messages=planned_messages, tools=planned_tools)
 
     messages = _strip_prior_decoration(list(api_messages or []))
@@ -536,7 +542,7 @@ def build_prompt_cache_plan(
         _apply_system_cache_markers(messages[0], marker, static_system_prefix,
                                     native_anthropic=True, mark_suffix=False, fallback_to_whole=False)
     planned_tools[-1]["cache_control"] = dict(marker)
-    for endpoint in _completed_transaction_endpoint_indexes(messages, native_anthropic=True)[-2:]:
+    for endpoint in _with_anchor(_completed_transaction_endpoint_indexes(messages, native_anthropic=True)[-2:], anchor):
         messages[endpoint] = copy.deepcopy(messages[endpoint])
         _apply_cache_marker(messages[endpoint], marker, native_anthropic=True)
     _split_unmarked_scaffolds(messages)
@@ -547,7 +553,7 @@ def build_prompt_cache_plan(
 def apply_anthropic_cache_control(
     api_messages: list[dict[str, Any]], cache_ttl: str = "5m", native_anthropic: bool = False,
     static_system_prefix: str | None = None, tool_part_markers: bool = True,
-    session_system_prompt: str | None = None,
+    session_system_prompt: str | None = None, anchor: int | None = None,
 ) -> list[dict[str, Any]]:
     """Apply Anthropic cache-control markers to API messages.
 
@@ -574,7 +580,7 @@ def apply_anthropic_cache_control(
         breakpoints_used = _apply_system_cache_markers(
             messages[0], marker, static_system_prefix, native_anthropic=native_anthropic,
             session_system_prompt=session_system_prompt, mark_session_end=len(non_sys) < 2)
-    for idx in non_sys[-(4 - breakpoints_used):]:
+    for idx in _with_anchor(non_sys[-(4 - breakpoints_used):], anchor if anchor in non_sys else None):
         messages[idx] = copy.deepcopy(messages[idx])
         _apply_cache_marker(messages[idx], marker, native_anthropic=native_anthropic, tool_part_markers=tool_part_markers)
     _split_unmarked_scaffolds(messages)

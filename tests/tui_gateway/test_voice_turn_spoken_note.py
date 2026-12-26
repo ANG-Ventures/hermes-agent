@@ -60,7 +60,7 @@ def test_live_voice_delegation_runs_reasoning_off_on_the_session_model(tmp_path,
     voice effort on the session's own model; the next typed submit sends the session's effort."""
     with FakeLLMServer([Text("one"), Text("two")]) as llm, FakeLLMServer([]) as voice:
         home = write_hermes_home(tmp_path / ".hermes", llm.base_url, extra_config=(
-            "auxiliary:\n  voice_chat:\n    provider: custom\n"
+            "auxiliary:\n  voice_chat:\n    provider: custom\n    reasoning_effort: none\n"
             f"    base_url: {voice.base_url}\n    model: voice-model\n    api_key: sk-fake-voice\n"))
         monkeypatch.setenv("HERMES_HOME", str(home))
         agent = AIAgent(
