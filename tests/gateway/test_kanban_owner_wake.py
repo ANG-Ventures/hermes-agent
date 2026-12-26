@@ -1293,6 +1293,47 @@ def test_scheduled_wake_on_human_card_wakes_owner_once(env):
     assert _tick(env) == [], "the second tick must not re-wake"
 
 
+def test_apollo_wake_explains_last_park_and_orders_choices(env):
+    tid = _scheduled_wake_elapses(env, "human:apollo")
+    with kb.connect_closing() as conn:
+        now = int(time.time())
+        assert kb.schedule_task(conn, tid, reason="vendor confirmation", wake_at=now - 1)
+        assert kb.wake_due_scheduled(conn, now=now) == [tid]
+    text = _one_turn(env, _tick(env))
+    assert 'wake 2; it was parked for: "vendor confirmation"' in text
+    assert text.index("close the card") < text.index("assign it to a worker") < text.index("park it again")
+    assert "leftover on its own card" in text and "name who and what" in text
+
+
+def test_apollo_quiet_day_wakes_only_eligible_todo_once(env, monkeypatch):
+    now = int(time.time())
+    cutoff = now - 86400
+    with kb.connect_closing() as conn:
+        def card(owner="human:apollo", **kwargs):
+            return kb.create_task(conn, title="idle", session_id=env["owner"].session_id,
+                                  boomerang_wake=False, assignee=owner, **kwargs)
+
+        tid = card()
+        parent = card("human:ace")
+        card(parents=[parent])
+        active = card()
+        dated = card()
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET created_at = ?", (cutoff,))
+            conn.execute("UPDATE task_events SET created_at = ?", (cutoff,))
+            conn.execute("UPDATE tasks SET next_eligible_at = ? WHERE id = ?", (now + 60, dated))
+            kb._append_event(conn, active, "commented", {})
+        assert kb.wake_due_scheduled(conn, now=now - 1) == []
+        with monkeypatch.context() as m:
+            m.setattr(kb, "_board_home_kanban_cfg", lambda: {"apollo_idle_wake": False})
+            assert kb.wake_due_scheduled(conn, now=now) == []
+        assert kb.wake_due_scheduled(conn, now=now) == [tid]
+        assert kb.wake_due_scheduled(conn, now=now + 1) == []
+        assert kb.get_task(conn, tid).status == "todo"
+    text = _one_turn(env, _tick(env))
+    assert tid in text and "quiet for 24 hours" in text and "close the card" in text
+
+
 def test_scheduled_wake_claimed_by_another_home_does_not_wake(env):
     """Prism 7523c52873b5: this home's kanban.dispatch_profiles refuses `default`, but another home's
     dispatcher on the shared board claimed the card after the wake; the owner must not be told it cannot
