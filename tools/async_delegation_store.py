@@ -528,15 +528,19 @@ def locked_registry(
 ) -> Iterator[dict[str, Any]]:
     """Lock, load, and optionally atomically persist one profile registry.
 
-    ``write=False`` yields the process-wide cached registry: it is READ-ONLY (every in-tree
-    write=False caller only reads, or copies before handing data out). ``write=True`` yields a
-    private copy, so a writer can never mutate the cache in place. ``path`` (an already-resolved
+    ``write=False`` yields a private snapshot and takes NO lock: the file is only ever replaced
+    atomically, so one open reads one whole committed version. A reader holding the lock kept every
+    dispatch out while it was descheduled (22 s in a nice-19 unit runner, t_c72cb596). Windows keeps
+    the lock: an open file cannot be replaced there. ``path`` (an already-resolved
     registry path) lets a caller that needs the path again (backup) use the very file locked here.
     """
     if path is None:
         path = registry_path(profile_home)
     elif profile_home is not None:
         raise ValueError("pass profile_home or path, not both")
+    if not write and os.name != "nt":
+        yield _load(path, allow_invalid_records=True)
+        return
     lpath = path.with_suffix(".lock")  # Same captured home, even if cwd/symlink changes.
     _prepare_directory(path)
     if timeout is None:
@@ -1483,6 +1487,7 @@ def append_terminal(
     queued_boot_id: Any = _OWNER_BOOT,
     budget_seconds: float | None = None,
     from_spill: bool = False,
+    hand_to_drain: bool = False,
 ) -> dict[str, Any] | None:
     """Write the attempt's terminal result + outbox event; None when the attempt is not current.
 
@@ -1494,7 +1499,9 @@ def append_terminal(
     result is in a spill file until the write lands; the lock is retried until ``budget_seconds`` (default
     ``spill.TERMINAL_BUDGET_SECONDS``) is spent; ``spill.ResultSpilled`` then names the file, which the gateway's
     drain delivers. ``budget_seconds=0``: one attempt and no spill, for a caller that comes back.
-    ``from_spill``: the unit finished before the shutdown that marked it ``recoverable``, so that state takes it."""
+    ``from_spill``: the unit finished before the shutdown that marked it ``recoverable``, so that state takes it.
+    ``hand_to_drain`` (a unit runner, often a deprioritised process): a live gateway writes the result from the
+    file at its own priority; None then. This process takes the lock only if no gateway picks the file up."""
     result = unwrap_parent_copies(result)
     # Everything that depends only on the result happens before the lock (see _redacted_output).
     output = _redacted_output(result)
@@ -1515,7 +1522,8 @@ def append_terminal(
             "result": redacted_archive if redacted_archive is not None else output}
     return spill.write_or_spill(write, spill.spill_path(path, attempt_id), kept,
                                 lock_timeout=LOCK_TIMEOUT_SECONDS, budget=budget,
-                                prepare=lambda: shrink_registry(path))
+                                prepare=lambda: shrink_registry(path),
+                                hand_to_drain_of=path if hand_to_drain else None)
 
 
 def _append_terminal_once(
@@ -1605,6 +1613,7 @@ def fail_attempt(
     profile_home: Path | None = None,
     queued_boot_id: Any = _OWNER_BOOT,
     budget_seconds: float = 0,
+    hand_to_drain: bool = False,
 ) -> dict[str, Any] | None:
     """End the attempt with ``error``, unless it left a spilled result: that one is written instead."""
     spilled = spill.read_spill(spill.spill_path(registry_path(profile_home), attempt_id))
@@ -1618,6 +1627,7 @@ def fail_attempt(
         queued_boot_id=queued_boot_id,
         budget_seconds=budget_seconds,
         from_spill=spilled is not None,
+        hand_to_drain=hand_to_drain,
     )
 
 
