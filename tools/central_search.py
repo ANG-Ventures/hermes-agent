@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -27,7 +26,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 from agent.message_metadata import DATA_USE
-from agent.redact import redact_derived_text
 from fabric.contracts import wire
 from fabric.receiver import service
 from fabric.search import Answer, CentralReads, Found, central_reads
@@ -40,8 +38,6 @@ WAIT_S = 10.0
 _FAILED = (AttributeError, OSError, HTTPException, KeyError, TypeError, ValueError)
 #: No word of any language. A row that does hold it (a transcript of this file) is missed by ``exact_query``.
 _NO_WORD = "zq7notaword4xk"
-_MARK = re.compile(r">>>(.*?)<<<", re.DOTALL)
-_CUT_HEAD, _CUT_TAIL = re.compile(r"^[!-~]{8,}"), re.compile(r"[!-~]{8,}$")
 
 
 def exact_query(units: Iterable[str]) -> Optional[str]:
@@ -62,18 +58,14 @@ def data_use(rows: Iterable[Mapping[str, Any]]) -> set[str]:
     return {need for row in rows for need in _requires(row)}
 
 
-def shown_snippet(snippet: Any) -> str:
-    """A central row's snippet as the model may see it. The row itself is not here to be masked before it is cut, so a
-    long word at a cut edge goes: it can be a piece of a key too short for the redactor to know."""
-    stored = str(snippet or "")
-    plain, marked = _MARK.sub(r"\1", stored), _MARK.search(stored) is not None
-    head, tail = plain.startswith("..."), plain.endswith("...")
-    plain = plain.removeprefix("...").removesuffix("...")
-    if head or not marked:      # a substring hit's snippet is cut without a sign
-        plain = _CUT_HEAD.sub("...", plain)
-    if tail or not marked:
-        plain = _CUT_TAIL.sub("...", plain)
-    return redact_derived_text(("..." if head else "") + plain + ("..." if tail else ""))
+def _unmarked(text: Any) -> str:
+    """*text* without the characters of the store's highlight marks, which a row's own text can hold too."""
+    return str(text or "").replace(">", "").replace("<", "")
+
+
+def _holds(row: Mapping[str, Any], snippet: Any) -> bool:
+    cut = _unmarked(snippet).removeprefix("...").removesuffix("...")
+    return any(cut in _unmarked(row.get(name)) for name in ("content", "tool_calls", "tool_name"))
 
 
 def _age_line(answer: Answer) -> str:
@@ -92,7 +84,8 @@ class CentralSearch:
         self._newest: dict[str, float] = {}
         self._end: Optional[float] = None
         self._said, self._closed = "", False
-        self._pulled: dict[str, list[dict[str, Any]]] = {}
+        self._doors: set[str] = set()
+        self._pulled: dict[str, tuple[str, list[dict[str, Any]]]] = {}
         self._left_out: set[tuple[str, Optional[float]]] = set()
 
     @property
@@ -122,27 +115,32 @@ class CentralSearch:
             self.close(f"none reachable within {WAIT_S:g} s")
             return None
         self._said = next(filter(None, map(_age_line, answers)), "")
+        self._doors = {answer.door for answer in answers}
         return found
 
-    def stored_rows(self, session_id: str, timestamp: Optional[float]) -> list[dict[str, Any]]:
-        """The stored rows behind a hit of *session_id* at *timestamp*. A hit says neither its row's ``data_use`` nor
-        its tool calls, so the session is pulled, once per tool call and within its ``WAIT_S``. A hit carries the time of
-        its message's first copy: the message's other copies are given too. Empty when they could not be read. Such a
-        hit must not be shown, and ``line`` counts it."""
+    def stored_rows(self, session_id: str, timestamp: Optional[float], snippet: Any) -> list[dict[str, Any]]:
+        """The stored rows behind a hit of *session_id* at *timestamp*, first the one *snippet* was cut from. A hit says
+        neither its row's ``data_use`` nor its tool calls, so the session is pulled, once per tool call and within its
+        ``WAIT_S``. A hit carries the time of its message's first copy: the message's other copies are given too. Empty
+        when they could not be read from the door that gave the hit, or none has its text: another door's row may be an
+        older one. Such a hit must not be shown, and ``line`` counts it."""
         if session_id not in self._pulled:
             try:
-                rows = self._reads().pull(session_id).value["messages"]
+                pulled = self._reads().pull(session_id)
+                door, rows = pulled.door, pulled.value["messages"]
                 data_use(rows)      # one that cannot be read fails here
             except _FAILED as error:
                 logger.warning("session %s not pulled: %s: %s", session_id, type(error).__name__, error)
-                rows = []
-            self._pulled[session_id] = rows
-        rows = self._pulled[session_id]
+                door, rows = "", []
+            self._pulled[session_id] = door, rows
+        door, rows = self._pulled[session_id]
         messages = {row.get("message_uid") for row in rows if row.get("timestamp") == timestamp} - {None}
         found = [row for row in rows if row.get("timestamp") == timestamp or row.get("message_uid") in messages]
-        if not found:
+        shown = next((row for row in found if _holds(row, snippet)), None)
+        if shown is None or self._doors != {door}:
             self._left_out.add((session_id, timestamp))
-        return found
+            return []
+        return [shown, *(row for row in found if row is not shown)]
 
     def _reads(self) -> CentralReads:
         if self._end is None:

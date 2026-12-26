@@ -30,7 +30,7 @@ from persistence import MessageId, RowVisibility
 from persistence.conversation.messages import MessageRecord, MessageStorageState, TranscriptRead, TranscriptRow, TranscriptView
 from persistence.conversation.search import SearchHit, SearchSort, SenderScope
 from persistence.conversation.sessions import BOUNDARY_END_REASONS, PREVIEW_MAX_CHARS, RecentBrowseQuery, SessionRecord
-from tools.central_search import CentralSearch, central_search, data_use, exact_query, shown_snippet
+from tools.central_search import CentralSearch, central_search, data_use, exact_query
 from tools.connectors.data_use import record_data_use
 from gateway.session_context import get_session_env
 from hermes_cli.config import cfg_get
@@ -563,19 +563,16 @@ _SNIPPET_MARK_RE = re.compile(r">>>(.*?)<<<", re.DOTALL)
 _SNIPPET_BEFORE, _SNIPPET_AFTER = 100, 200
 
 
-def _derived_snippet(fts_snippet: Any, anchor: Optional[MessageRecord]) -> str:
-    """Rebuild the hit snippet from the strictly-redacted anchor message.
+def derived_snippet(fts_snippet: Any, content: Any, calls: Any) -> str:
+    """Rebuild the hit snippet from the strictly-redacted *content* and tool *calls* of its message.
 
     FTS ``snippet()`` output can't be redacted after the fact: a highlight marker inside a
     token (``>>>ghp<<<_...``) or the window crop (``...<token body>``) breaks the vendor-prefix
     patterns. So the FTS row only contributes its highlighted terms; the text comes from the
     redacted anchor body (or tool-call arguments), windowed and re-highlighted here (#113165).
     """
-    if not anchor:
-        return ""
     terms = [t for t in dict.fromkeys(_SNIPPET_MARK_RE.findall(str(fts_snippet or ""))) if t.strip()]
-    sources = [_content_text(_redact_derived_value(anchor.content))]
-    calls = anchor.tool_calls
+    sources = [_content_text(_redact_derived_value(content))]
     if calls:
         calls = _redact_tool_calls(calls)
         sources.append(calls if isinstance(calls, str) else json.dumps(calls, ensure_ascii=False))
@@ -637,8 +634,7 @@ def _merged_legs(central: CentralSearch, legs: list, query: str, groups: list[li
     if found is None:
         return None
     own = {id(hit) for leg in legs for hit in leg}
-    return [[hit if id(hit) in own else replace(hit, message_id=None, snippet=shown_snippet(hit.snippet))
-             for hit in one.hits] for one in found]
+    return [[hit if id(hit) in own else replace(hit, message_id=None) for hit in one.hits] for one in found]
 
 
 def _central_note(central: Optional[CentralSearch], results: list[dict[str, Any]]) -> dict[str, str]:
@@ -654,22 +650,32 @@ def _no_evidence(persistence, hit: SearchHit, central: Optional[CentralSearch]) 
     """``_is_search_echo`` for a hit of either store; also true for a central hit whose stored row could not be read."""
     if central is None or hit.message_id is not None:
         return _is_search_echo(persistence, hit)
-    rows = central.stored_rows(str(hit.session_id), hit.timestamp)
+    rows = central.stored_rows(str(hit.session_id), hit.timestamp, hit.snippet)
     return not rows or (hit.role == "assistant" and all(map(_is_stored_echo, rows)))
 
 
 def _is_stored_echo(row: dict[str, Any]) -> bool:
-    calls = None if _content_text(row.get("content")).strip() else _quiet(
-        lambda: _json_or_value(row.get("tool_calls")), None, "stored tool calls unreadable")
+    calls = None if _content_text(row.get("content")).strip() else _stored_calls(row)
     return bool(calls) and isinstance(calls, list) and all(map(_is_recall_only_call, calls))
 
 
+def _stored_calls(row: dict[str, Any]) -> Any:
+    return _quiet(lambda: _json_or_value(row.get("tool_calls")), None, "stored tool calls unreadable")
+
+
+def central_snippet(snippet: Any, row: dict[str, Any]) -> str:
+    """A central hit's snippet, cut from its stored *row* (the first of ``stored_rows``) after that is masked."""
+    return derived_snippet(snippet, row.get("content"), _stored_calls(row))
+
+
 def _central_entry(hit: SearchHit, central: CentralSearch) -> dict[str, Any]:
+    rows = central.stored_rows(str(hit.session_id), hit.timestamp, hit.snippet)     # not empty: ``_no_evidence``
     entry = _discovery_entry(
         None, session_id=hit.session_id, when=_format_timestamp(hit.session_started), source=hit.source,
-        model=hit.model or "unknown", title=None, matched_role=hit.role, match_message_id=None, snippet=hit.snippet,
+        model=hit.model or "unknown", title=None, matched_role=hit.role, match_message_id=None,
+        snippet=central_snippet(hit.snippet, rows[0]),
         bookend_start=[], messages=[], bookend_end=[], messages_before=0, messages_after=0, detail="central_copy")
-    entry[DATA_USE] = sorted(data_use(central.stored_rows(str(hit.session_id), hit.timestamp)))     # for ``_ok``
+    entry[DATA_USE] = sorted(data_use(rows))     # for ``_ok``
     return entry
 
 
@@ -696,7 +702,7 @@ def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: 
         model=(session_meta and session_meta.model) or hit.model or "unknown",
         title=redact_derived_text(session_meta.title if session_meta else None) or None,
         matched_role=hit.role, match_message_id=msg_id,
-        snippet=_derived_snippet(hit.snippet, anchor),
+        snippet=derived_snippet(hit.snippet, anchor.content, anchor.tool_calls) if anchor else "",
         bookend_start=_bookend(view.bookend_start) if full else [],
         messages=[_shape_message(m, anchor_id=msg_id, max_content_len=4000, derived=True)
                   for m in view.window if full or m.id == msg_id],

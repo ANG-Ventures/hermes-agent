@@ -473,7 +473,7 @@ class EngineHost:
     _owner: Callable[[], ContextOwner]
     _local: Callable[[], "ContextEngine"] | None
     _remote: StockOperations | None
-    _other_computers: Callable[[dict[str, Any], Callable[[str], float | None]], dict[str, Any] | None] | None = None
+    _other_computers: Callable[..., dict[str, Any] | None] | None = None
 
     def owner(self) -> ContextOwner:
         """Return the agent this engine serves now."""
@@ -488,12 +488,13 @@ class EngineHost:
             raise RuntimeError("No stock compressor is bound")
         return _HostedStock(self._remote)
 
-    def with_other_computers(self, answer: dict[str, Any],
-                             own_last: Callable[[str], float | None]) -> dict[str, Any] | None:
+    def with_other_computers(self, answer: dict[str, Any], own_last: Callable[[str], float | None],
+                             own_rows: Callable[[int], list[dict[str, Any]]]) -> dict[str, Any] | None:
         """Add what the fleet's central copy holds to an ``lcm_grep`` answer about this computer's own store.
-        ``own_last`` says when a session was last active in that store, None for one it does not have. Returns None
-        when the answer stands as it is: the profile does not search other computers, or the engine is isolated."""
-        return self._other_computers(answer, own_last) if self._other_computers is not None else None
+        ``own_last`` says when a session was last active in that store, None for one it does not have; ``own_rows``
+        gives the first so many rows of the same search there. Returns None when the answer stands as it is: the
+        profile does not search other computers, or the engine is isolated."""
+        return self._other_computers(answer, own_last, own_rows) if self._other_computers is not None else None
 
 logger = logging.getLogger(__name__)
 

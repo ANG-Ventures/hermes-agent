@@ -599,19 +599,41 @@ def test_a_carried_copy_of_a_row_binds_the_turn_too(central):
         _config(url)
         asked = central_search.central_search({"placement": {"sessions": "fabric"}, "fabric": {"central_copy": {
             "receiver": url, "keys": str(get_hermes_home() / "keys.json")}}}, lambda session: None)
-        assert central_search.data_use(asked.stored_rows("s-carried", 5.0)) == {"zero_retention"}
-        assert asked.stored_rows("s-carried", 7.0) == [] and "1 matching message" in asked.line
+        asked.ask(lambda reads: [reads.search("walnut", ())])
+        assert central_search.data_use(asked.stored_rows("s-carried", 5.0, ">>>walnut<<<")) == {"zero_retention"}
+        assert asked.stored_rows("s-carried", 7.0, "walnut") == [] and "1 matching message" in asked.line
+        assert asked.stored_rows("s-carried", 5.0, "the row's earlier text") == [] and "2 matching message" in asked.line
+
+
+def test_a_hit_is_left_out_when_another_door_gave_its_row(tmp_path, own, engine, central, source, monkeypatch):
+    """That door's row can be an older one, from before the row said what its text may be used for."""
+    _there(central, source, "s-mail", ("user", "the walnut bill"))
+    copy = _copy_of(central, tmp_path / "copy", T0)
+    copy._now_ms = _now
+    real = service.call
+    with _served(central) as receiver, _served(copy) as fallback:
+        _config(receiver, fallback)
+
+        def gone_after_the_search(door, name, *args, **options):
+            if name == "session" and door == receiver:
+                raise OSError("gone")
+            return real(door, name, *args, **options)
+        monkeypatch.setattr(service, "call", gone_after_the_search)
+        for answer in (_search(own, query="walnut"), _grep(engine, query="walnut")):
+            assert answer["results"] == [] and "1 matching message" in answer["central_copy"]
 
 
 def test_lcm_grep_for_all_words_is_never_widened_to_any(own, engine, central, source, monkeypatch):
     engine._store.append_batch("own-old", [{"role": "user", "content": "walnut lantern", "timestamp": AT + 9}])
-    _there(central, source, "s-part", ("user", "a walnut table"))
+    _there(central, source, "s-part", ("user", "a walnut table"), ("tool", "a walnut stool"))
     with _served(central) as url:
         _config(url)
         for query in ("walnut lantern", "walnut-lantern", "walnut AND lantern", "walnut/lantern"):
             assert "s-part" not in _sessions(_grep(engine, query=query, limit=50)), query
         assert _sessions(_grep(engine, query="walnut OR lantern")) == set()     # its own store reads OR as a word
+        assert _sessions(_grep(engine, query="walnut OR lantern", role="tool")) == set()      # the tool route too
         assert _sessions(_grep(engine, query="walnut lantern", match="any", limit=50)) == {"own-old", "s-part"}
+        assert _sessions(_grep(engine, query="walnut NOT table", match="any", limit=50)) == {"own-old", "s-part"}
         _there(central, source, "s-both", ("user", "the lantern on the walnut table"))
         assert _sessions(_grep(engine, query="walnut lantern", limit=50)) == {"own-old", "s-both"}
         assert "s-cjk" in _sessions(_grep(engine, query="修改"))
@@ -631,6 +653,8 @@ def test_an_exact_match_elsewhere_is_not_crowded_out_by_own_rows_with_one_of_the
         assert len(partial["results"]) == 3 and "s-both" not in _sessions(partial)      # nobody holds both words
         _there(central, source, "s-both", ("user", "the lantern on the walnut table"))
         assert _sessions(_search(own, query="walnut lantern")) == {"s-both"}
+        _there(central, source, "s-tooled", ("tool", "lantern and walnut, both on the bill"))
+        assert _sessions(_search(own, query="walnut lantern", role_filter="user,tool")) == {"s-both", "s-tooled"}
     _config(_dead())
     offline = _search(own, query="walnut lantern")
     assert offline["results"] == partial["results"] and LOCAL_ONLY in offline["central_copy"]
@@ -680,6 +704,17 @@ def test_lcm_grep_counts_and_reaches_what_lies_past_the_limit(own, engine, centr
         assert _grep(engine, query="walnut", sort="relevance", limit=1)["total_results"] == 4
 
 
+def test_an_own_row_past_the_limit_takes_the_place_of_a_session_that_moved(own, engine, central, source):
+    rows = [{"role": "user", "content": f"walnut {n}", "timestamp": AT + 10 + n} for n in range(2)]
+    engine._store.append_batch("moved", rows)
+    engine._store.append_batch("stayed", [{"role": "user", "content": "walnut", "timestamp": AT}])
+    _there(central, source, "moved", {"role": "user", "content": "walnut elsewhere", "timestamp": AT + 50})
+    with _served(central) as url:
+        _config(url)
+        answer = _grep(engine, query="walnut", limit=2)
+    assert [row["session_id"] for row in answer["results"]] == ["moved", "stayed"] and answer["total_results"] == 2
+
+
 # ---- who may ask
 
 def test_lcm_grep_asks_nothing_when_the_profiles_config_cannot_be_read(own, engine, monkeypatch, tmp_path):
@@ -711,12 +746,15 @@ def test_a_caller_limited_to_less_than_every_session_does_not_get_more(own, engi
         assert _sessions(_search(own, query="hippo", limit=10)) == set()
 
 
-@pytest.mark.parametrize("stored, shown", [
-    ("...Zq8vN2kLmT4xWc7RbY1pHs6D is the >>>hippo<<< key...", "...... is the hippo key..."),
-    (">>>hippo<<< feeding at noon", "hippo feeding at noon"),
-    ("...修改>>>服务端<<<的配置...", "...修改服务端的配置..."), (None, ""),
+@pytest.mark.parametrize("role, text, secret", [
+    ("tool", "DB_PASSWORD=" + " " * 45 + "VioletCabin73! walnut", "VioletCabin73"),
+    ("user", "walnut token ghp_" + "A1b2C3d4" * 5 + " end", "A1b2C3d4"),
 ])
-def test_a_central_snippet_shows_no_piece_of_a_cut_key(stored, shown):
-    assert central_search.shown_snippet(stored) == shown
-    whole = "token >>>ghp<<<_" + "A1b2C3d4" * 5 + " end"
-    assert "A1b2C3d4A1b2" not in central_search.shown_snippet(whole)
+def test_a_central_snippet_is_cut_from_the_masked_row(own, engine, central, source, role, text, secret):
+    """The store cuts its snippet from the row as it is, so a cut can take the label off a key."""
+    _there(central, source, "s-key", {"role": role, "content": text, **({"tool_call_id": "c1"} if role == "tool" else {})})
+    with _served(central) as url:
+        _config(url)
+        for answer in (_search(own, query="walnut", role_filter=role), _grep(engine, query="walnut", role=role)):
+            assert _sessions(answer) == {"s-key"} and "walnut" in answer["results"][0]["snippet"]
+            assert secret not in json.dumps(answer)

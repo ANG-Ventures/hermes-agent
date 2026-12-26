@@ -25,8 +25,11 @@ def with_central_copy(grep: Callable[..., str]) -> Callable[..., str]:
         host = getattr(engine, "_engine_host", None)
         if host is None or str(args.get("session_scope", "current")).lower() not in ("all", "session"):
             return answer
+
+        def own_rows(limit: int) -> list[dict[str, Any]]:
+            return json.loads(grep({**args, "limit": limit, "hit_window_chars": 0}, **kwargs)).get("results", [])
         payload = json.loads(answer)
         merged = None if "error" in payload else host.with_other_computers(
-            payload, lambda session: _last_active(engine._store, session))
+            payload, lambda session: _last_active(engine._store, session), own_rows)
         return answer if merged is None else json.dumps(merged)
     return asked
