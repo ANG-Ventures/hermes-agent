@@ -1399,19 +1399,21 @@ _OTHER_HOLDS = [
 ]
 
 
+@pytest.mark.parametrize("studio_loop", [False, True])
 @pytest.mark.parametrize("load_now", [10.0, 90.0])
 @pytest.mark.parametrize("hold, named", _OTHER_HOLDS)
-def test_the_studio_loop_override_is_for_the_load_hold_only(root, load1, monkeypatch, hold, named, load_now):
-    """Prism 2ddd717c38f6: the flag also started a full Studio loop on a pool host while the owner was filming."""
+def test_admit_starts_no_studio_loop_through_another_hold(root, load1, monkeypatch, hold, named, load_now, studio_loop):
+    """Prism 2ddd717c38f6, 108a02394ffa: with the flag, and at normal load without it, admit started a full Studio loop
+    for a card on a pool host while the owner was filming."""
     _switch(root, monkeypatch, "ace-ai")
     load1[0] = load_now
     hold(root, monkeypatch)
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
-        wait, spawned = _held_admit(conn, tid, "ci-box", studio_loop=True)
+        wait, spawned = _held_admit(conn, tid, "ci-box", studio_loop=studio_loop)
         assert spawned == [] and kb.get_task(conn, tid).status == "ready" and _starts(root) == 0
         assert wait.startswith(loop_host.ADMIT_FULL_LOOP) and named in wait and "--studio-loop" not in wait, wait
-        assert _held_admit(conn, tid, "ace-ai", studio_loop=True) == (None, [(tid, True)])  # its loop runs over there
+        assert _held_admit(conn, tid, "ace-ai", studio_loop=studio_loop) == (None, [(tid, True)])  # its loop runs there
 
 
 @pytest.mark.parametrize("hold, named", _OTHER_HOLDS)

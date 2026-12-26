@@ -135,12 +135,12 @@ def other_hold(cache: dict) -> Optional[str]:
         return f"kind pause unreadable: {exc}"
 
 
-def start_hold(studio_loop: bool, cache: dict, *, book: bool = False) -> Optional[str]:
-    """Why a start whose loop would run on this host waits, or None. The operator's ``--studio-loop`` overrides the start
-    line's load hold and nothing else: every :func:`other_hold` refuses it, by name. ``book`` counts this start on the
-    line, so that a burst stops inside one tick."""
+def start_hold(manual: bool, studio_loop: bool, cache: dict, *, book: bool = False) -> Optional[str]:
+    """Why a start whose loop would run on this host waits, or None. Every :func:`other_hold` refuses a ``manual`` start
+    (``kanban admit``), by name; its ``--studio-loop`` overrides the start line's load hold and nothing else. ``book``
+    counts this start on the line, so that a burst stops inside one tick."""
     from hermes_cli import studio_agent_pause
-    other = other_hold(cache) if studio_loop else None
+    other = other_hold(cache) if manual else None
     if other is not None:
         return other
     held = studio_agent_pause.load_hold(book=book)
@@ -152,7 +152,7 @@ def admit_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: Any, 
     """The hosts ``kanban admit --host any`` asks the allocator for: while :func:`start_hold` holds, those of the card's
     eligible hosts ``only`` (None = every pool host) that can run its loop, so that a pick is a start. With none of them,
     ``only`` as it was: the pick is then refused with :func:`held_reason`. ``how`` is the assignee and the fallback."""
-    if force_host != ADMIT_ANY or route != "portable" or start_hold(studio_loop, cache) is None:
+    if force_host != ADMIT_ANY or route != "portable" or start_hold(True, studio_loop, cache) is None:
         return only
     names = {str(h).lower() for h in (plan.hosts if only is None else only)}
     return [n for n, host in plan.hosts.items() if n.lower() in names and host_loop(row, host, *how)] or only

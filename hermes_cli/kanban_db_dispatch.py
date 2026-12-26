@@ -8636,7 +8636,7 @@ def _dispatch_once_locked(
                 )
             continue
         _start_held = (None if _host_loop(row, placed_host, row_assignee, fallback_selection)  # no start here
-                       else _klh.start_hold(studio_loop, _pause_cache, book=True))
+                       else _klh.start_hold(force_host is not None, studio_loop, _pause_cache, book=True))
         if _start_held is not None:
             if placed_host is not None:
                 spillover.release(placed_host, _rid)

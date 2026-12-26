@@ -144,6 +144,16 @@ def test_any_with_the_override_during_a_recording_still_starts_only_a_stub(pool,
     assert _status(tid) == "ready"
 
 
+def test_any_in_an_agent_pause_at_normal_load_asks_only_for_hosts_that_can_run_the_loop(pool, monkeypatch):
+    """Prism 108a02394ffa: no load hold and no flag; the pause alone narrows the ask to box-c."""
+    monkeypatch.setattr(studio_agent_pause, "load_hold", lambda *a, **k: None)
+    monkeypatch.setattr(studio_agent_pause, "wait_reason", lambda: "studio_agent_pause (by ace: filming)")
+    monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: host.name == "box-c")
+    _allocd_sees({"box-a": 120.0, "box-b": 1.0, "box-c": 60.0})
+    assert ka.admit(_card(), "any", "ruling", spawn_fn=_spawn)["host"] == "box-c"
+    assert _asks(pool) == [["box-c"]]
+
+
 def test_any_in_a_hold_keeps_to_the_cards_eligible_hosts(pool, monkeypatch):
     """box-a can run the loop but is excluded for this card: the hold must not bring it back."""
     monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: host.name == "box-a")
