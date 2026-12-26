@@ -189,13 +189,16 @@ async def test_busy_housekeeping_workers_do_not_cancel_the_turn_records(monkeypa
     import threading
 
     from gateway.run import GatewayRunner
+    from tests.waiting import async_wait_until
 
     runner, release, recorded = object.__new__(GatewayRunner), threading.Event(), threading.Event()
     runner._restart_requested = False
     runner._abandonable_agents = lambda _active: [object()]
     monkeypatch.setattr("agent.turn_finalizer.emit_abandoned_session_ends", lambda *_a: recorded.set() or 1)
-    busy = [asyncio.ensure_future(runner._run_housekeeping_in_executor(release.wait)) for _ in range(4)]
-    await asyncio.sleep(0.1)
+    started: list = []
+    busy = [asyncio.ensure_future(runner._run_housekeeping_in_executor(lambda: started.append(1) or release.wait()))
+            for _ in range(4)]
+    await async_wait_until(lambda: len(started) == 4, timeout=10.0)
     try:
         await runner._emit_abandoned_turn_session_ends({}, timeout=1.0)
         assert recorded.is_set()
