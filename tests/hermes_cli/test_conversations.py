@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -25,8 +27,8 @@ def _upsert(source=None, *, key="agent:main:discord:group:C1", session="s1", pro
     return store.upsert(source or _source(), profile=profile, session_key=key, session_id=session)
 
 
-def _cli(session: str) -> str:
-    return _upsert(_source("cli", Platform.LOCAL, "dm"), key=None, session=session)
+def _cli(session: str, profile="default") -> str:
+    return _upsert(_source("cli", Platform.LOCAL, "dm"), key=None, session=session, profile=profile)
 
 
 def _rows(sql: str, *args) -> list[tuple]:
@@ -91,6 +93,75 @@ def test_after_a_resume_elsewhere_both_chats_run_the_session():
     second = _upsert(_source("C2"), key="k2", session="s1")
     assert store.get(first).current_session_id == store.get(second).current_session_id == "s1"
     assert store.of_session("s1") == second, "a session leads to the last chat that ran it"
+
+
+def test_profile_rename_keeps_the_id_of_a_conversation_without_a_key():
+    cid = _cli("s1", "work")
+    assert store.rekey(cid, None, profile="renamed")
+    assert (store.get(cid).profile, store.get(cid).session_key) == ("renamed", None)
+    assert _cli("s1", "renamed") == cid
+    assert store.of_session("s1", profile="work") is None
+
+
+def test_a_keyed_conversation_never_loses_its_key_in_a_rekey():
+    cid = _upsert()
+    for profile in (None, "new"):
+        with pytest.raises(ValueError, match="key"):
+            store.rekey(cid, None, profile=profile)
+    assert (store.get(cid).profile, store.get(cid).session_key) == ("default", "agent:main:discord:group:C1")
+
+
+def test_a_keyless_move_never_makes_two_chats_of_one_session():
+    moving, there = _cli("s1", "old"), _cli("s1", "new")
+    # The session index names another chat in both profiles, so only the rows themselves show the clash.
+    for profile in ("old", "new"):
+        _upsert(key="k", profile=profile, session="s1")
+    with pytest.raises(store.ConversationConflict) as refused:
+        store.rekey(moving, None, profile="new")
+    assert (refused.value.conversation_id, refused.value.holder_id) == (moving, there)
+    assert store.get(moving).profile == "old"
+
+
+def test_a_local_chat_keeps_its_id_after_a_gateway_chat_resumes_its_session():
+    local = _cli("s1")
+    gateway = _upsert(session="s1")
+    assert store.of_session("s1") == gateway
+    assert _cli("s1") == local
+    assert store.of_session("s1") == local, "a session leads to the last chat that ran it"
+    assert _upsert(session="s1") == gateway
+
+
+def test_a_merged_local_chat_leads_to_its_survivor_after_a_resume_elsewhere():
+    local, survivor = _cli("s1"), _cli("s2")
+    store.merge(local, survivor)
+    _upsert(session="s1")
+    assert _cli("s1") == survivor
+
+
+def test_a_local_resume_of_a_gateway_session_leads_to_the_gateway_chat():
+    gateway = _upsert(session="s1")
+    assert _cli("s1") == gateway
+    row = store.get(gateway)
+    assert (row.platform, row.chat_id, row.session_key) == ("discord", "C1", "agent:main:discord:group:C1")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_only_the_owner_can_read_the_store():
+    path = store.conversations_db_path()
+
+    def modes():
+        return {p.name: stat.S_IMODE(p.stat().st_mode) for p in path.parent.glob("conversations.db*")}
+
+    old_umask = os.umask(0o022)
+    try:
+        with store._write(create=True):  # open, so the sidecars exist too
+            assert set(modes().values()) == {0o600} and "conversations.db" in modes()
+        cid = _upsert()
+        path.chmod(0o644)  # a restored copy
+        assert store.rekey(cid, "k2")
+        assert set(modes().values()) == {0o600}
+    finally:
+        os.umask(old_umask)
 
 
 @pytest.mark.parametrize("per_user", [False, True])

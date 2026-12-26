@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Iterator, Literal, Optional
 
 from gateway.session_identity import transport_profile_of
-from sqlite_support import open_db, read_only_db_uri
+from sqlite_support import open_db, read_only_db_uri, secure_db_files
 from hermes_cli.sqlite_safe_read import connect_tracked
 from hermes_cli.sqlite_util import write_txn
 from hermes_constants import fleet_home_for, get_process_hermes_home
@@ -121,6 +121,8 @@ def _write(*, create: bool = False) -> Iterator[sqlite3.Connection]:
     with _available(path):
         if not create and not path.exists():
             raise FileNotFoundError("no conversation store")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        secure_db_files(path, create_main=create)  # before the first row: it holds every profile's chat addresses
         with contextlib.closing(
             open_db(path, db_label="conversations.db", busy_timeout_ms=int(_BUSY_TIMEOUT_S * 1000))
         ) as conn, write_txn(conn):
@@ -133,6 +135,18 @@ def _live_id(conn: sqlite3.Connection, conversation_id: str) -> Optional[str]:
     row = conn.execute(
         "SELECT COALESCE(merged_into, conversation_id) FROM conversations WHERE conversation_id = ?",
         (conversation_id,)).fetchone()
+    return row[0] if row else None
+
+
+def _keyless_id(conn: sqlite3.Connection, profile: str, platform: Optional[str], session_id: str) -> Optional[str]:
+    """The conversation of the CLI or TUI chat that runs *session_id*, or the survivor it was merged into.
+
+    Its own row says so. The session index cannot: it follows a /resume of the session into another chat.
+    """
+    row = conn.execute(
+        "SELECT COALESCE(merged_into, conversation_id) FROM conversations WHERE profile = ? "
+        "AND session_key IS NULL AND platform = ? AND current_session_id = ? ORDER BY state = 'live' DESC",
+        (profile, platform, session_id)).fetchone()
     return row[0] if row else None
 
 
@@ -203,25 +217,27 @@ def _refuse(conn: sqlite3.Connection, wanted: dict, conversation_id: Optional[st
 def upsert(source: SessionSource, *, profile: str, session_key: Optional[str], session_id: str) -> str:
     """Record that *session_key*'s conversation now runs *session_id*; returns the conversation's id.
 
-    Without a key (CLI, TUI) the session itself finds the row, so repeating the call gives one id.
+    Without a key (CLI, TUI) the session itself finds the row, so repeating the call gives one id, also after
+    another chat resumed the session. A session that only a keyed chat has run leads to that chat.
     Raises :class:`ConversationConflict` when another conversation holds the address: that route needs
     :func:`rekey` or :func:`merge`, not a second row.
     """
     session_key = session_key or None
     with _write(create=True) as conn:
+        row = _describe(source, session_key)
         if session_key is None:
-            listed = conn.execute(
+            conversation_id = _keyless_id(conn, profile, row["platform"], session_id)
+            known = (conversation_id,) if conversation_id else conn.execute(
                 "SELECT conversation_id FROM conversation_sessions WHERE profile = ? AND session_id = ?",
                 (profile, session_id)).fetchone()
-            if listed:
-                return listed[0]
-        row = _describe(source, session_key)
-        known = conn.execute(
-            "SELECT conversation_id FROM conversations WHERE profile = ? AND session_key = ?",
-            (profile, session_key)).fetchone()
+        else:
+            known = conn.execute(
+                "SELECT conversation_id FROM conversations WHERE profile = ? AND session_key = ?",
+                (profile, session_key)).fetchone()
         if known:
             conversation_id = known[0]
-            _update(conn, conversation_id, current_session_id=session_id, **row)
+            if session_key is not None:
+                _update(conn, conversation_id, current_session_id=session_id, **row)
         else:
             conversation_id, now = f"cnv_{secrets.token_hex(8)}", int(time.time())
             wanted = {"conversation_id": conversation_id, "profile": profile, "session_key": session_key, **row,
@@ -242,20 +258,30 @@ def upsert(source: SessionSource, *, profile: str, session_key: Optional[str], s
         return conversation_id
 
 
-def rekey(conversation_id: str, new_key: str, *, profile: Optional[str] = None) -> bool:
+def rekey(conversation_id: str, new_key: Optional[str], *, profile: Optional[str] = None) -> bool:
     """Give the conversation a new session key; False when there is no such conversation.
 
     A profile rename also passes the new *profile*, which moves the row and its sessions. A key, address or
     session that another conversation holds there raises :class:`ConversationConflict`; this never merges.
+    A conversation without a key moves with *new_key* None and stays without one.
     """
-    if not new_key:
-        raise ValueError("rekey needs a session key")
+    new_key = new_key or None
+    if new_key is None and not profile:
+        raise ValueError("rekey needs a session key or a profile")
     with _write() as conn:
         live = _live_id(conn, conversation_id)
         if live is None:
             return False
-        old_profile = conn.execute(
-            "SELECT profile FROM conversations WHERE conversation_id = ?", (live,)).fetchone()[0]
+        old_profile, old_key, platform, session_id = conn.execute(
+            "SELECT profile, session_key, platform, current_session_id FROM conversations "
+            "WHERE conversation_id = ?", (live,)).fetchone()
+        if new_key is None:
+            if old_key is not None:
+                raise ValueError(f"{live} has a session key: its move needs the new one")
+            # No index guards a row without a key, and the session index may name another chat.
+            holder = _keyless_id(conn, profile or old_profile, platform, session_id)
+            if holder not in (None, live):
+                raise ConversationConflict(f"session {session_id}", live, holder)
         _update(conn, live, session_key=new_key, profile=profile or old_profile)
         if profile and profile != old_profile:
             taken = conn.execute(
