@@ -840,17 +840,22 @@ def _hold_reason(rev: Revision, remote: Optional[dict], fields: list) -> str:
 
 
 def _hold(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict], reason: str, comments: Any) -> None:
-    """Record the conflict, then append ONE comment with the intended and the found text (card revisions), each as
-    Linear is sent it: without the local header, a masked text in its masked form."""
+    """Record the conflict, then append ONE comment with the intended and the found text (card revisions), a masked
+    text in its masked form."""
     with _txn(conn):
         conn.execute("INSERT OR REPLACE INTO kanban_linear_out_conflict (kind, key, generation, reason) "
                      "VALUES (?, ?, ?, ?)", (rev.kind, rev.key, rev.generation, reason))
     intended, found = _texts(rev.payload), _texts(remote)
     if comments is None or intended is None:
         return
-    local = intended["body"]
-    intended, found = ({f: km.sent_form(conn, "card", rev.key, f, text) for f, text in texts.items()} for texts in (
-        _text_values(intended), _text_values(found or {}, local, remote=True)))
+
+    def quoted(values: dict, texts: dict) -> dict:
+        forms = {f: km.sent_form(conn, "card", rev.key, f, text) for f, text in texts.items()}
+        return {f: values[f] if form == texts[f] else form for f, form in forms.items()}
+
+    found = found or {}
+    intended, found = (quoted(intended, _text_values(intended)),
+                       quoted(found, _text_values(found, intended["body"], remote=True)))
     parts = [f"kanban: held ({reason}). The agent's write and the text in Linear differ; Linear is left as found."]
     for f in TEXT_FIELDS:
         label = "description" if f == "body" else f

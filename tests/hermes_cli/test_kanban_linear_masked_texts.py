@@ -300,11 +300,9 @@ def test_a_changed_or_missing_mark_holds_the_card_and_imports_nothing(fake, chan
     _no_secret(fake)
 
 
-def test_a_conflict_comment_quotes_the_masked_form(fake):
-    card = _card("job", BODY)
-    _sync()
+def _conflict_comment(fake, card, body):
     fake.person_edit(_iid(fake, card), title="a person's title")
-    _edit(card, body=f"{BODY}\nAPI_TOKEN={OTHER}")
+    _edit(card, body=body)
     said = []
 
     class Comments:
@@ -316,8 +314,25 @@ def test_a_conflict_comment_quotes_the_masked_form(fake):
         out = lo.flush(conn, card, gate.transport.bind(conn), comments=Comments())
     assert (out.status, out.reason) == (lo.CONFLICT, "person_edit")
     (text,) = said
+    return text
+
+
+def test_a_conflict_comment_quotes_the_masked_form(fake):
+    card = _card("job", BODY)
+    _sync()
+    text = _conflict_comment(fake, card, f"{BODY}\nAPI_TOKEN={OTHER}")
     assert VALUE not in text and OTHER not in text and "Then restart it." in text
     assert _mark(1, 2) in text and _mark(2, 2) in text and _mark() in text        # intended, and as found
+
+
+def test_a_conflict_comment_without_a_masked_text_quotes_the_whole_local_body(unswitched):
+    card = _card("job", "plain")
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        header = lo.split_body(kb.get_task(conn, card).body)[0]
+    text = _conflict_comment(unswitched, card, f"{header}plain, edited")
+    assert header and text.endswith(f"description, intended by the agent:\n{header}plain, edited\n"
+                                    f"--- description, found in Linear:\n{header}plain")
 
 
 # --- claims: no switch needed -------------------------------------------------------------------------------------
