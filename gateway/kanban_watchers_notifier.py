@@ -168,9 +168,17 @@ def _platform_names(mapping: Any) -> set[str]:
     return {getattr(platform, "value", str(platform)).lower() for platform in mapping}
 
 
+def live_platform_names(runner: Any) -> set[str]:
+    """The platforms *runner* can post to with the primary's adapters, one behind its relay included."""
+    from gateway.config import Platform
+    from gateway.relay.obligation_replay import relay_fronted_platforms
+    relay = runner.adapters.get(Platform.RELAY)
+    return _platform_names(runner.adapters) | _platform_names(relay_fronted_platforms(relay))
+
+
 def _adapter_for_subscription(runner: Any, platform: Any, sub: dict, owner_profile: Optional[str]) -> Any:
     """Resolve a durable route without turning a missing secondary bot into primary authority."""
-    adapter = runner._authorization_adapter(platform, owner_profile)
+    adapter = runner._authorization_adapter(platform, owner_profile) or runner._fronting_relay(platform, owner_profile)
     config = getattr(runner, "config", None)
     if not getattr(config, "multiplex_profiles", False):
         return adapter
@@ -315,7 +323,7 @@ class _Collector:
         # Include every platform any secondary profile has live. This is only a
         # coarse pre-filter; exact destination authorization runs before claim
         # and again at delivery, rewinding if the route or adapter changed.
-        self.active_platforms = _platform_names(runner.adapters).union(
+        self.active_platforms = live_platform_names(runner).union(
             *(_platform_names(m) for m in self.profile_adapters.values()))
 
     def collect(self) -> list[dict]:

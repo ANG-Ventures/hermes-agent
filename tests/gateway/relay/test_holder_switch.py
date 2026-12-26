@@ -1,0 +1,90 @@
+"""``platforms.discord.connection: holder``: which connection the loader leaves on, and who still finds Discord."""
+import os
+from types import SimpleNamespace
+
+import pytest
+import hermes_yaml as yaml
+
+from cron.scheduler_delivery import _resolve_target_transport
+from gateway import relay
+from gateway.authz_mixin import GatewayAuthorizationMixin
+from gateway.config import Platform, load_gateway_config
+from gateway.kanban_watchers_notifier import _adapter_for_subscription, live_platform_names
+from gateway.outbound.send import _resolve_platform_config
+
+URL = "http://127.0.0.1:18840"
+HOLDER = {"url": URL, "bot_id": "999", "gateway_id": "aegis"}
+
+
+@pytest.fixture
+def load(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    for key in [key for key in os.environ if key.startswith(("GATEWAY_RELAY_", "DISCORD_"))]:
+        monkeypatch.delenv(key)
+    monkeypatch.setenv("GATEWAY_RELAY_SECRET", "s" * 64)
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+
+    def write_and_load(discord):
+        (tmp_path / "config.yaml").write_text(yaml.safe_dump({"platforms": {"discord": discord}}))
+        return load_gateway_config()
+    return write_and_load
+
+
+def test_holder_turns_the_native_connection_off_and_the_relay_on(load):
+    config = load({"connection": "holder", "holder": HOLDER, "group_sessions_per_user": False})
+    discord, through = config.platforms[Platform.DISCORD], config.platforms[Platform.RELAY]
+    assert (discord.enabled, discord.disabled_by_relay, through.enabled) == (False, True, True)
+    assert through.extra["group_sessions_per_user"] is False   # the same chat keeps its session
+    assert relay.relay_url() == URL
+    assert relay.relay_platform_identities() == [("discord", "999")]
+    assert relay.relay_connection_auth()[0] == "aegis"
+
+
+@pytest.mark.parametrize("discord, secret", [
+    ({}, "s"),
+    ({"connection": "local", "holder": HOLDER}, "s"),
+    ({"connection": "Holder", "holder": HOLDER}, "s"),
+    ({"connection": "holder"}, "s"),
+    ({"connection": "holder", "holder": {**HOLDER, "url": "http://10.0.0.5:18840"}}, "s"),
+    ({"connection": "holder", "holder": HOLDER}, ""),
+], ids=["absent", "local", "mistyped", "no-holder", "plain-http", "no-secret"])
+def test_anything_else_leaves_discord_to_this_gateway(load, monkeypatch, discord, secret):
+    monkeypatch.setenv("GATEWAY_RELAY_SECRET", secret)
+    config = load(discord)
+    assert config.platforms[Platform.DISCORD].enabled
+    assert Platform.RELAY not in config.platforms or not config.platforms[Platform.RELAY].enabled
+    assert relay.relay_url() is None
+
+
+def test_a_relay_in_use_stays_the_relay(load, monkeypatch):
+    monkeypatch.setenv("GATEWAY_RELAY_URL", "wss://connector.example")
+    load({"connection": "holder", "holder": HOLDER})
+    assert relay.relay_url() == "wss://connector.example"
+
+
+def test_a_switched_off_discord_stays_off(load):
+    config = load({"enabled": False, "connection": "holder", "holder": HOLDER})
+    assert not config.platforms[Platform.DISCORD].enabled
+    assert relay.relay_url() is None
+
+
+def test_a_script_and_a_cron_job_send_with_the_token_as_before(load):
+    config = load({"connection": "holder", "holder": HOLDER})
+    _platform, pconfig, _entry, error = _resolve_platform_config("discord", config)
+    assert (error, pconfig.enabled, pconfig.token) == (None, True, "test-token")
+    resolved, error = _resolve_target_transport({"id": "job"}, Platform.DISCORD, "discord", {"chat_id": "13"}, {}, config)
+    assert error is None
+    assert (resolved[1].enabled, resolved[1].token) == (True, "test-token")
+
+
+def test_the_kanban_notifier_finds_discord_behind_the_relay(load):
+    class Runner(GatewayAuthorizationMixin):
+        config = load({"connection": "holder", "holder": HOLDER})
+        through = SimpleNamespace(fronts_platform=lambda platform: platform is Platform.DISCORD,
+                                  _transport=SimpleNamespace(_identities=[("discord", "999")]))
+        adapters, _profile_adapters, _primary_profile_name = {Platform.RELAY: through}, {}, "aegis"
+
+    runner = Runner()
+    assert "discord" in live_platform_names(runner)
+    assert _adapter_for_subscription(runner, Platform.DISCORD, {"chat_id": "13"}, "aegis") is Runner.through
+    assert _adapter_for_subscription(runner, Platform.DISCORD, {"chat_id": "13"}, "another") is None

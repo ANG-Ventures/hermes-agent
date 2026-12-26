@@ -23,8 +23,12 @@ class MediaShelf:
         while self._files and next(iter(self._files.values()))[1] <= now:
             del self._files[next(iter(self._files))]
         media_id = secrets.token_hex(16)
-        self._files[media_id] = (Path(path), now + self._keep_s)
+        self.put_back(media_id, path)
         return media_id
+
+    def put_back(self, media_id: str, path: str | Path) -> None:
+        """*path* under an id given out before: an event kept over a restart still names it."""
+        self._files[media_id] = (Path(path), self._now() + self._keep_s)
 
     def get(self, media_id: str) -> Path | None:
         path, expires = self._files.get(media_id, (None, 0.0))

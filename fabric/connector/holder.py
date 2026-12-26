@@ -1,0 +1,144 @@
+"""The holder as a process: one bot's Discord connection, on another computer than the gateway that answers.
+
+It is our Discord adapter behind ``ConnectorServer``. What the adapter admits is written to the holder's own file,
+then to the gateway, and forgotten when the gateway has taken it; what the gateway says goes out through the adapter.
+
+The holder reads the same settings as the gateway: a home with a copy of the profile's ``config.yaml`` and a ``.env``
+with ``DISCORD_BOT_TOKEN``, the ``DISCORD_*`` and ``GATEWAY_ALLOW*`` lines (who may talk to the bot is decided here,
+the gateway does not ask again) and ``GATEWAY_RELAY_SECRET``. It listens where
+``platforms.discord.holder.url`` points, on this computer's loopback; the gateway's computer reaches it by an ssh
+forward of the same port. In that home it keeps ``connector/holder.db``: messages of the chats, mode 0600.
+
+After a restart it sends what the gateway had not taken, and reads each recent channel's history for what was sent
+while it was down, by the adapter's own restart sweep (``Taken`` is the transcript that sweep asks). On a first start
+there is nothing to compare the history with, and the sweep is off.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Mapping
+from urllib.parse import urlsplit
+
+from aiohttp import web
+
+from fabric.connector.buffer import Buffer
+from fabric.connector.core.server import ConnectorServer
+from fabric.connector.discord.inbound import DiscordInbound, discord_descriptor
+from fabric.connector.discord.outbound import DISCORD_OPS, DiscordOutbound
+from fabric.connector.ownership import ChatOwnership
+from gateway.relay.holder_switch import Holder
+
+logger = logging.getLogger(__name__)
+
+STATUS_PATH = "/fabric/holder"
+
+
+class HolderFailed(RuntimeError):
+    """The process cannot go on; whoever supervises it starts it again."""
+
+
+class Taken:
+    """The session store the adapter's restart sweep asks "was this message handled?", answered from the buffer."""
+
+    _entries = {"taken": SimpleNamespace(session_id="taken")}
+
+    def __init__(self, buffer: Buffer) -> None:
+        self._buffer = buffer
+
+    def _ensure_loaded(self) -> None:
+        """All there is, is there."""
+
+    def _generate_session_key(self, _source: Any) -> str:
+        return "taken"
+
+    def has_platform_message_id_answerable(self, _session_id: str, message_id: str) -> tuple[bool, bool]:
+        return True, self._buffer.has_taken(message_id)
+
+
+def adapter_config(discord: Any, *, first_start: bool) -> Any:
+    """*discord*, the profile's ``PlatformConfig``, as the holder runs it."""
+    extra = {**discord.extra, "missed_message_backfill": {"enabled": False}}  # it looks for the answers of a session
+    if first_start:
+        extra["restart_backfill"] = False
+    return replace(discord, enabled=True, disabled_by_relay=False, extra=extra)
+
+
+class DiscordHolder:
+    """*adapter* is a ``DiscordAdapter`` that is not connected yet."""
+
+    def __init__(self, adapter: Any, holder: Holder, secret: str, buffer: Buffer) -> None:
+        self._adapter, self._holder, self._buffer = adapter, holder, buffer
+        self._failed: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        self.server = ConnectorServer(lambda gateway_id: [secret] if gateway_id == holder.gateway_id else [],
+                                      public_url=holder.url)
+        for media_id, path in buffer.files():
+            self.server.media.put_back(media_id, path)
+        self.server.front(holder.bot_id, discord_descriptor(adapter.MAX_MESSAGE_LENGTH, DISCORD_OPS))
+        out = DiscordOutbound(adapter, self.server)
+        # No session host shows a grant yet, so no key is known and every chat is the gateway's.
+        self.ownership = ChatOwnership(self.server, {}, out.handle, say=self._say, coordinator_up=_always,
+                                       home=holder.gateway_id, buffer=buffer)
+        DiscordInbound(adapter, self._share_file, out.answering(self.ownership.take))
+        adapter.set_session_store(Taken(buffer))
+        adapter.set_fatal_error_handler(self._on_fatal_error)
+        self.server.app.router.add_get(STATUS_PATH, self._status)
+
+    async def run(self) -> None:
+        """Until cancelled. Raises :class:`HolderFailed` when Discord is lost for good."""
+        at = urlsplit(self._holder.url)
+        await self.server.start("127.0.0.1", at.port or (443 if at.scheme == "https" else 80))
+        try:
+            if not await self._adapter.connect():
+                raise HolderFailed(self._adapter.fatal_error_message or "no connection to Discord")
+            user_id = str(self._adapter._client.user.id)
+            if user_id != self._holder.bot_id:
+                raise HolderFailed(f"the token is bot {user_id}'s, platforms.discord.holder.bot_id says "
+                                   f"{self._holder.bot_id}")
+            logger.info("holder: bot %s connected, waiting for gateway %s on %s", user_id, self._holder.gateway_id,
+                        self._holder.url)
+            raise HolderFailed(await self._failed)
+        finally:
+            await self._adapter.disconnect()
+            await self.server.stop()
+
+    def _on_fatal_error(self, adapter: Any) -> None:
+        if not self._failed.done():
+            self._failed.set_result(adapter.fatal_error_message or "the connection to Discord is lost")
+
+    def _share_file(self, path: str) -> str:
+        url = self.server.share_file(path)
+        self._buffer.note_file(url.rpartition("/")[2], path)
+        return url
+
+    async def _say(self, event: Mapping[str, Any], line: str) -> None:
+        source = event["source"]
+        thread_id = source.get("thread_id")
+        result = await self._adapter.send(source["chat_id"], line, metadata={"thread_id": thread_id} if thread_id else None)
+        if not result.success:
+            logger.error("holder: not said in chat %s: %s", source["chat_id"], result.error)
+
+    async def _status(self, _request: web.Request) -> web.Response:
+        """For the operator on this computer: is Discord connected, is the gateway, and what waits for it."""
+        client = self._adapter._client
+        return web.json_response({
+            "bot_id": self._holder.bot_id, "discord_ready": client is not None and client.is_ready(),
+            "gateway_id": self._holder.gateway_id,
+            "gateway_connected": self.server.link_for(self._holder.gateway_id) is not None,
+            "held": len(self._buffer.unacked(self._buffer.chats()))})
+
+
+async def _always() -> bool:
+    return True
+
+
+def open_buffer(home: Path) -> tuple[Buffer, bool]:
+    """The holder's file in *home*, and whether this is its first start."""
+    path = home / "connector" / "holder.db"
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    first_start = not path.exists()
+    return Buffer(path=path), first_start

@@ -14,6 +14,7 @@ import aiohttp
 import pytest
 import pytest_asyncio
 
+from fabric.connector.buffer import Buffer
 from fabric.connector.core import MAX_FRAME_BYTES, ConnectorServer
 from fabric.connector.discord.inbound import discord_descriptor
 from fabric.connector.ownership import (
@@ -21,6 +22,7 @@ from fabric.connector.ownership import (
     FENCED,
     QUIET_CALL,
     QUIET_PATH,
+    TOO_LARGE_LINE,
     ChatOwnership,
 )
 from fabric.contracts import wire
@@ -45,13 +47,13 @@ FABRIC_ON = {"placement": {"sessions": "fabric"}}
 class Rig:
     """A holder on loopback: its platform, its coordinator and its clocks are the test's."""
 
-    def __init__(self):
+    def __init__(self, home=""):
         self.clock, self.wall_ms, self.coordinator = 1000.0, NOW_MS, True
         self.sent, self.said, self.platform_result = [], [], {"success": True}
         self.server = ConnectorServer(lambda host: [SECRET] if host in (A, B) else [])
         self.server.front("999", discord_descriptor(2000, ["send", "edit", "typing"]))
         self.own = ChatOwnership(self.server, KEYS, self._send, say=self._say, coordinator_up=self._coordinator_up,
-                                 clock=lambda: self.clock, wall_ms=lambda: self.wall_ms)
+                                 home=home, clock=lambda: self.clock, wall_ms=lambda: self.wall_ms)
 
     async def _send(self, _link, frame):
         self.sent.append(frame["action"])
@@ -146,6 +148,21 @@ async def rig():
     made = Rig()
     await made.server.start("127.0.0.1", 0)
     yield made
+    await made.server.stop()
+
+
+@pytest_asyncio.fixture
+async def dial_home():
+    """A holder whose home is A, and how to dial it."""
+    made, hosts = Rig(home=A), []
+    await made.server.start("127.0.0.1", 0)
+
+    async def dial_one(host_id):
+        hosts.append(await Host.dial(made, host_id))
+        return hosts[-1]
+    yield made, dial_one
+    for host in hosts:
+        await host.close()
     await made.server.stop()
 
 
@@ -317,6 +334,50 @@ async def test_an_event_too_large_for_one_frame_is_dropped_and_what_follows_it_s
     assert a.messages() == ["2"]
     assert rig.own.buffer.unacked({("discord", "1", "13")})[0].event["message_id"] == "2"
     assert "dropped" in caplog.text
+    assert rig.said == [("13", TOO_LARGE_LINE)]
+
+
+# ---- the home gateway, and what outlives the holder -----------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_the_home_gets_and_answers_every_chat_no_other_computer_holds(dial_home):
+    rig, dial = dial_home
+    home, b = await dial(A), await dial(B)
+    await rig.message(1)
+    await async_wait_until(lambda: home.messages() == ["1"], what="the home has the message")
+    assert (await home.call(op="send", chat_id="13", content="no header"))["success"]
+    assert (await b.call(op="send", chat_id="13", content="not the home"))["code"] == FENCED
+
+    await b.hold(rig.grant("s1", B, 1))
+    await rig.message(2)
+    await async_wait_until(lambda: b.messages() == ["1", "2"], what="the new holder of the chat has its messages")
+    assert (await home.call(op="send", chat_id="13", content="too late"))["code"] == FENCED
+    assert (await home.call(op="send", chat_id="12", content="x", metadata={"thread_id": "13"}))["code"] == FENCED
+    assert (await home.call(op="send", chat_id="14", content="another chat"))["success"]
+    assert [sent["content"] for sent in rig.sent] == ["no header", "another chat"]
+
+
+@pytest.mark.asyncio
+async def test_a_hold_that_leaves_its_chat_out_is_refused(rig, dial):
+    a = await dial(A)
+    held = await a.call(op="fabric_hold", holds=[{"grant": rig.grant("s1", A, 1)}])
+    assert "name the session's chat" in held["held"]["s1"]
+    assert rig.own.owner(("discord", "1", "13")) is None
+
+
+def test_what_nobody_acknowledged_outlives_the_holder(tmp_path):
+    chat, path = ("discord", "1", "13"), tmp_path / "holder.db"
+    before = Buffer(path=path)
+    before.ack(before.add(chat, {"text": "taken"}, ["1", "2"]).buffer_id)
+    owed = before.add(chat, {"text": "owed"}, ["3"])
+    before.note_file("abc", "/cache/notes.txt")
+
+    after = Buffer(path=path)
+    assert [(entry.buffer_id, entry.event) for entry in after.unacked({chat})] == [(owed.buffer_id, {"text": "owed"})]
+    assert [after.has_taken(message_id) for message_id in ("1", "2", "3", "4")] == [True, True, True, False]
+    assert after.files() == [("abc", "/cache/notes.txt")]
+    assert after.add(chat, {"text": "new"}).buffer_id != owed.buffer_id
+    assert path.stat().st_mode & 0o777 == 0o600
 
 
 # ---- the key on outbound frames -------------------------------------------------------------------------------------

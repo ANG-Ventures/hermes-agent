@@ -20,6 +20,7 @@ from gateway.outbound.senders import (
     _optional_sender_kwargs, _plugin_standalone_sender, _registry_standalone_send, _resolve_slack_user_target,
     _sanitize_error_text, _send_matrix_via_adapter)
 from gateway.platforms.docker_media_paths import stage_docker_media
+from gateway.relay.holder_switch import send_only
 from tools.context import run_async
 from tools.registry import tool_error
 from hermes_cli.profile_env import load_env_file
@@ -505,7 +506,7 @@ def _resolve_platform_config(platform_name, config):
         return None, None, None, err
     pconfig = config.platforms.get(platform)
     if not pconfig or not pconfig.enabled:
-        pconfig = _send_only_pconfig(entry, pconfig)
+        pconfig = send_only(pconfig) or _send_only_pconfig(entry, pconfig)
     if pconfig is None:
         return None, None, None, _not_configured_error(platform_name, platform, entry)
     return platform, pconfig, entry, None

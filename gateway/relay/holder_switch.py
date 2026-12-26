@@ -1,0 +1,116 @@
+"""``platforms.discord.connection``: who holds this bot's Discord connection.
+
+``local`` (the default): this gateway, as ever. ``holder``: a holder process on another computer
+(``python -m fabric.connector``); this gateway dials it over the relay and opens no Discord connection of its own::
+
+    platforms:
+      discord:
+        connection: holder
+        holder:
+          url: http://127.0.0.1:18840   # where this gateway reaches the holder: TLS, or loopback (an ssh forward)
+          bot_id: "1234"                # the bot's Discord user id
+          gateway_id: aegis             # this gateway's name at the holder
+
+The secret both sides share is ``GATEWAY_RELAY_SECRET`` in ``.env``. The ``holder`` block and the secret do nothing
+while ``connection`` is not ``holder``. A switch that cannot work (a value missing, another relay in use) is logged
+as an error and the connection stays local: a mistyped key must not leave the bot deaf.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from dataclasses import dataclass, replace
+from typing import Any, Mapping, Optional
+
+from hermes_cli.urllib_security import require_tls_or_loopback
+
+logger = logging.getLogger("gateway.relay")
+
+
+@dataclass(frozen=True)
+class Holder:
+    url: str
+    bot_id: str
+    gateway_id: str
+
+
+def parse_holder(discord: Mapping[str, Any]) -> Optional[Holder]:
+    """The holder *discord* (the platform's settings) names; None for ``local``. ValueError says what is wrong."""
+    connection = discord.get("connection", "local")
+    if connection == "local":
+        return None
+    if connection != "holder":
+        raise ValueError(f"connection must be local or holder, not {connection!r}")
+    block = discord.get("holder")
+    block = block if isinstance(block, dict) else {}
+    missing = [name for name in ("url", "bot_id", "gateway_id") if not str(block.get(name) or "").strip()]
+    if missing:
+        raise ValueError("holder: " + ", ".join(missing) + " not set")
+    require_tls_or_loopback(str(block["url"]))
+    return Holder(str(block["url"]).strip().rstrip("/"), str(block["bot_id"]).strip(), str(block["gateway_id"]).strip())
+
+
+def platform_blocks(home: Any, name: str) -> tuple[dict, dict]:
+    """``(config, block)``: *home*'s YAML (user or managed) and the merged settings of platform *name* in it, by the
+    gateway loader's own steps minus its env and plugin side effects."""
+    from gateway.config import Platform
+    from gateway.config_loader import bridge_platform_shared_keys, merge_platform_sections, read_yaml_layers
+
+    cfg = read_yaml_layers(home)
+    if not isinstance(cfg, dict):
+        return {}, {}
+    gateway: Any = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
+    platforms = merge_platform_sections(cfg, gateway, {})
+    bridge_platform_shared_keys(cfg, gateway.get("platforms"), {}, platforms, [Platform(name)])
+    block = platforms.get(name)
+    return cfg, block if isinstance(block, dict) else {}
+
+
+def discord_holder(*, log: bool = False) -> Optional[Holder]:
+    """The holder this gateway's Discord goes through, or None for a connection of its own. *log* says why a switch
+    that is on has no effect."""
+    from gateway.config import PlatformConfig
+    from gateway.config_loader import with_yaml_fallback
+    from gateway.relay import relay_explicitly_disabled
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+
+    def read() -> tuple[dict, PlatformConfig]:
+        cfg, block = platform_blocks(home, "discord")
+        return cfg, PlatformConfig.from_dict(block)
+
+    cfg, config = with_yaml_fallback(home, read, lambda: ({}, PlatformConfig()))
+    if "connection" not in config.extra or (config.extra.get("_enabled_explicit") and not config.enabled):
+        return None
+    try:
+        holder = parse_holder(config.extra)
+        if holder is None:
+            return None
+        gateway: Any = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
+        if os.environ.get("GATEWAY_RELAY_URL", "").strip() or gateway.get("relay_url"):
+            raise ValueError("a relay URL is set, and a gateway has one relay link")
+        if relay_explicitly_disabled():
+            raise ValueError("platforms.relay.enabled is false")
+        if not (os.environ.get("GATEWAY_RELAY_SECRET", "").strip() or gateway.get("relay_secret")):
+            raise ValueError("GATEWAY_RELAY_SECRET is not set")
+        from agent.secret_scope import override_names_routed_home
+        if override_names_routed_home():
+            raise ValueError("only the profile the gateway was started for can use a holder")
+        return holder
+    except ValueError as exc:
+        if log:
+            logger.error("platforms.discord.connection has no effect, this gateway connects to Discord itself: %s", exc)
+        return None
+
+
+def connects_elsewhere(config: Any) -> bool:
+    """Whether *config* (Discord's ``PlatformConfig``) is off only because a holder has the connection."""
+    return config is not None and config.disabled_by_relay and config.extra.get("connection") == "holder"
+
+
+def send_only(config: Any) -> Any:
+    """*config*, enabled, for a send that needs the bot's token and no connection (a script, a cron job, the
+    ``send_message`` tool); None unless a holder has the connection and the token is here."""
+    return replace(config, enabled=True) if connects_elsewhere(config) and config.token else None
