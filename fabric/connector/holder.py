@@ -10,8 +10,8 @@ the gateway does not ask again) and ``GATEWAY_RELAY_SECRET``. It listens where
 forward of the same port. In that home it keeps ``connector/holder-<bot_id>.db``: messages of the chats, mode 0600.
 
 After a restart it sends what the gateway had not taken, and reads each recent channel's history for what was sent
-while it was down, by the adapter's own restart sweep (``Taken`` is the transcript that sweep asks). On a first start
-there is nothing to compare the history with, and the sweep is off.
+while it was down, by the adapter's own restart sweep (``Taken`` is the transcript that sweep asks). It does the same
+after a lost Discord connection. What was sent before the holder's very first start was the gateway's to answer.
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ from gateway.relay.holder_switch import Holder
 logger = logging.getLogger(__name__)
 
 STATUS_PATH = "/fabric/holder"
+_DISCORD_EPOCH_MS = 1_420_070_400_000
 
 
 class HolderFailed(RuntimeError):
@@ -59,7 +60,8 @@ class Taken:
         return "taken"
 
     def has_platform_message_id_answerable(self, _session_id: str, message_id: str) -> tuple[bool, bool]:
-        return True, self._buffer.has_taken(message_id)
+        sent_at = ((int(message_id) >> 22) + _DISCORD_EPOCH_MS) / 1000  # a Discord id begins with its time
+        return True, sent_at < self._buffer.since or self._buffer.has_taken(message_id)
 
 
 class KeptShelf(MediaShelf):
@@ -80,11 +82,9 @@ class KeptShelf(MediaShelf):
         return Path(path) if path is not None and Path(path).is_file() else None
 
 
-def adapter_config(discord: Any, *, first_start: bool) -> Any:
+def adapter_config(discord: Any) -> Any:
     """*discord*, the profile's ``PlatformConfig``, as the holder runs it."""
     extra = {**discord.extra, "missed_message_backfill": {"enabled": False}}  # it looks for the answers of a session
-    if first_start:
-        extra["restart_backfill"] = False
     return replace(discord, enabled=True, disabled_by_relay=False, extra=extra)
 
 
@@ -92,7 +92,7 @@ class DiscordHolder:
     """*adapter* is a ``DiscordAdapter`` that is not connected yet."""
 
     def __init__(self, adapter: Any, holder: Holder, secret: str, buffer: Buffer) -> None:
-        self._adapter, self._holder, self._buffer = adapter, holder, buffer
+        self._adapter, self._holder, self._buffer, self._is_our_bot = adapter, holder, buffer, False
         self._failed: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self.server = ConnectorServer(lambda gateway_id: [secret] if gateway_id == holder.gateway_id else [],
                                       public_url=holder.url)
@@ -128,10 +128,13 @@ class DiscordHolder:
             self._failed.set_result(adapter.fatal_error_message or "the connection to Discord is lost")
 
     def _check_bot(self) -> None:
+        if self._is_our_bot:  # one adapter, one token; its client is gone while a last batch is still handed over
+            return
         user_id = str(self._adapter._client.user.id)
         if user_id != self._holder.bot_id:
             raise HolderFailed(f"the token is bot {user_id}'s, platforms.discord.holder.bot_id says "
                                f"{self._holder.bot_id}")
+        self._is_our_bot = True
 
     async def _take(self, inbound: InboundEvent) -> None:
         self._check_bot()  # Discord sends messages before ``connect`` has returned
@@ -140,7 +143,8 @@ class DiscordHolder:
     async def _say(self, event: Mapping[str, Any], line: str) -> None:
         source = event["source"]
         thread_id = source.get("thread_id")
-        result = await self._adapter.send(source["chat_id"], line, metadata={"thread_id": thread_id} if thread_id else None)
+        result = await self._adapter.send(source["chat_id"], line,
+                                          metadata={"thread_id": thread_id} if thread_id else None)
         if not result.success:
             logger.error("holder: not said in chat %s: %s", source["chat_id"], result.error)
 
@@ -158,10 +162,9 @@ async def _always() -> bool:
     return True
 
 
-def open_buffer(home: Path, bot_id: str) -> tuple[Buffer, bool]:
-    """The holder's file for the bot in *home*, and whether this is its first start. Another bot put in the same home
-    gets a file of its own: it may not hand on what was said to the first."""
+def open_buffer(home: Path, bot_id: str) -> Buffer:
+    """The holder's file for the bot in *home*. Another bot put in the same home gets a file of its own: it may not
+    hand on what was said to the first."""
     path = home / "connector" / f"holder-{bot_id}.db"
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    first_start = not path.exists()
-    return Buffer(path=path), first_start
+    return Buffer(path=path)

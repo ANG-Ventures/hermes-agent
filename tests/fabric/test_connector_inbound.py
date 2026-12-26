@@ -37,7 +37,7 @@ from fabric.connector.core import (
     verify_token,
 )
 from fabric.connector.discord.inbound import DiscordInbound, discord_descriptor
-from fabric.connector.holder import DiscordHolder, HolderFailed
+from fabric.connector.holder import DiscordHolder, HolderFailed, Taken, adapter_config
 from fabric.connector.ownership import ChatOwnership, chat_of
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platform_registry import platform_registry
@@ -224,6 +224,22 @@ async def test_the_holder_and_a_placed_session_name_the_same_chat(adapter, make,
     assert own.buffer.chats() == {chat_of("discord", held)}
 
 
+def test_only_what_came_since_the_holders_first_start_can_be_missed(tmp_path, monkeypatch):
+    """The adapter's sweep recovers what ``Taken`` calls not handled, after a restart and after a lost connection."""
+    def sent(at):                                    # a Discord message id begins with its time
+        return str((int(at * 1000) - 1_420_070_400_000) << 22)
+    start = 1_800_000_000.0
+    clock = SimpleNamespace(time=lambda: start)
+    monkeypatch.setattr("fabric.connector.buffer.time", clock)
+    buffer = Buffer(path=tmp_path / "holder.db")
+    buffer.add(("discord", "key", "13"), {"text": "taken"}, [sent(start + 5)])
+    clock.time = lambda: start + 60
+    for one in (buffer, Buffer(path=tmp_path / "holder.db")):
+        handled = [Taken(one).has_platform_message_id_answerable("", sent(at))
+                   for at in (start - 5, start + 5, start + 9)]
+        assert handled == [(True, True), (True, True), (True, False)]
+
+
 @pytest.mark.asyncio
 async def test_a_message_to_another_bot_than_the_configured_one_is_not_kept(adapter, tmp_path):
     buffer = Buffer(path=tmp_path / "holder.db")
@@ -244,6 +260,7 @@ async def test_a_message_to_another_bot_than_the_configured_one_is_not_kept(adap
         await run_as("111")
     assert buffer.chats() == set()
 
+    assert adapter_config(PlatformConfig()).extra.get("restart_backfill", True)   # a first start may lose its link too
     running = asyncio.ensure_future(run_as("999"))
     await async_wait_until(buffer.chats, what="the message to the configured bot")
     running.cancel()

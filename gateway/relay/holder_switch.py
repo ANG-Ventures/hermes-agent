@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass, replace
 from typing import Any, Mapping, Optional
 
@@ -50,6 +51,8 @@ def parse_holder(discord: Mapping[str, Any]) -> Optional[Holder]:
     missing = [name for name in ("url", "bot_id", "gateway_id") if not str(block.get(name) or "").strip()]
     if missing:
         raise ValueError("holder: " + ", ".join(missing) + " not set")
+    if not re.fullmatch("[0-9]+", str(block["bot_id"]).strip()):
+        raise ValueError(f"holder.bot_id must be the bot's Discord user id, a number, not {block['bot_id']!r}")
     require_tls_or_loopback(str(block["url"]))
     return Holder(str(block["url"]).strip().rstrip("/"), str(block["bot_id"]).strip(), str(block["gateway_id"]).strip())
 

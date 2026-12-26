@@ -37,10 +37,10 @@ async def hold() -> int:
         return 0
     discord.extra.setdefault("group_sessions_per_user", config.group_sessions_per_user)
     discord.extra.setdefault("thread_sessions_per_user", config.thread_sessions_per_user)
-    buffer, first_start = open_buffer(get_hermes_home(), holder.bot_id)
+    buffer = open_buffer(get_hermes_home(), holder.bot_id)
     # The commands Discord lists are the gateway's, with its skills and plugins; this home has neither.
     os.environ["DISCORD_COMMAND_SYNC_POLICY"] = "off"
-    adapter = platform_registry.create_adapter("discord", adapter_config(discord, first_start=first_start))
+    adapter = platform_registry.create_adapter("discord", adapter_config(discord))
     if adapter is None:
         logger.error("no Discord adapter: see the lines above")
         return 2

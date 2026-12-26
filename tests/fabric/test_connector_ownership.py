@@ -447,12 +447,9 @@ def test_a_file_others_could_read_is_closed_to_them(tmp_path):
 
 def test_another_bot_in_the_same_home_gets_nothing_of_the_first(tmp_path):
     chat = ("discord", "", "13")
-    first, first_start = open_buffer(tmp_path, "1")
-    first.add(chat, {"text": "to the first bot"})
-    second, second_start = open_buffer(tmp_path, "2")
-    assert (first_start, second_start, second.chats()) == (True, True, set())
-    again, first_start = open_buffer(tmp_path, "1")
-    assert (first_start, again.chats()) == (False, {chat})
+    open_buffer(tmp_path, "1").add(chat, {"text": "to the first bot"})
+    assert open_buffer(tmp_path, "2").chats() == set()
+    assert open_buffer(tmp_path, "1").chats() == {chat}
 
 
 # ---- the key on outbound frames -------------------------------------------------------------------------------------

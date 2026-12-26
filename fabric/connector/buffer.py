@@ -53,7 +53,11 @@ class Buffer:
             self._db.execute("CREATE TABLE IF NOT EXISTS taken (message_id TEXT PRIMARY KEY, at REAL NOT NULL)")
             self._db.execute("CREATE TABLE IF NOT EXISTS file (media_id TEXT PRIMARY KEY, path TEXT NOT NULL, "
                              "at REAL NOT NULL)")
+            self._db.execute("CREATE TABLE IF NOT EXISTS born (one INTEGER PRIMARY KEY CHECK (one = 1), at REAL NOT NULL)")
+            self._db.execute("INSERT OR IGNORE INTO born VALUES (1, ?)", (time.time(),))
             self._forget_old()
+        #: When this buffer first existed. It cannot say of an earlier message whether it was handled.
+        self.since: float = self._db.execute("SELECT at FROM born").fetchone()[0]
         for number, chat, event in self._db.execute("SELECT id, chat, event FROM entry ORDER BY id"):
             platform, scope_id, chat_id = json.loads(chat)
             self._entries[str(number)] = Entry(str(number), (platform, scope_id, chat_id), json.loads(event))

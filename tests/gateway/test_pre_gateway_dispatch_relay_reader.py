@@ -291,6 +291,24 @@ async def test_passthrough_read_before_stop_but_decoded_after_is_fenced(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_a_message_that_comes_before_the_gateway_registered_the_relay_waits(tmp_path, monkeypatch):
+    """At boot adapters are registered once every platform has connected; a connector sends what it held at once."""
+    from tests.waiting import async_wait_until
+
+    async with _relay(tmp_path, monkeypatch) as (adapter, ws, outgoing, authority, _admissions):
+        adapters, asked, owning = authority.runner.adapters, [], authority.runner._owning_profile
+        monkeypatch.setattr(authority.runner, "_owning_profile", lambda *args: asked.append(args) or owning(*args))
+        del adapters[Platform.RELAY]
+        await ws.send(json.dumps({"type": "inbound", "event": _inbound("held"), "bufferId": "buf-1"}) + "\n")
+        await async_wait_until(lambda: len(asked) > 2, timeout=20, what="admission waits for the registration")
+        assert _acked(outgoing) == []
+        adapters[Platform.RELAY] = adapter
+        await async_wait_until(lambda: _acked(outgoing), timeout=20, what="buf-1 acknowledged")
+        rows = raw_holder(authority.persistence)._read_all("SELECT request_id FROM session_admissions")
+    assert [row["request_id"] for row in rows] == ["held"]
+
+
+@pytest.mark.asyncio
 async def test_a_hook_that_sends_a_reply_gets_its_outbound_result_and_the_ack_follows_the_commit(
         tmp_path, monkeypatch):
     from tests.waiting import async_wait_until

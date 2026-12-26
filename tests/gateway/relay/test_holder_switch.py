@@ -53,8 +53,9 @@ def test_holder_turns_the_native_connection_off_and_the_relay_on(load):
     ({"connection": "Holder", "holder": HOLDER}, "s"),
     ({"connection": "holder"}, "s"),
     ({"connection": "holder", "holder": {**HOLDER, "url": "http://10.0.0.5:18840"}}, "s"),
+    ({"connection": "holder", "holder": {**HOLDER, "bot_id": "aegis"}}, "s"),
     ({"connection": "holder", "holder": HOLDER}, ""),
-], ids=["absent", "local", "mistyped", "no-holder", "plain-http", "no-secret"])
+], ids=["absent", "local", "mistyped", "no-holder", "plain-http", "bot-name", "no-secret"])
 def test_anything_else_leaves_discord_to_this_gateway(load, monkeypatch, discord, secret):
     monkeypatch.setenv("GATEWAY_RELAY_SECRET", secret)
     config = load(discord)
