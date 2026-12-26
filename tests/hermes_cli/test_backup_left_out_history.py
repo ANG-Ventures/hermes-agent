@@ -65,6 +65,17 @@ def test_automatic_full_backup_carries_the_same_record(home, tmp_path):
         assert b"profiles/work/state.db" in zf.comment
 
 
+@pytest.mark.platforms("linux")
+def test_a_control_character_in_a_profile_name_leaves_the_archive_readable(home, tmp_path):
+    """The bytes PK 05 06 in the comment would be taken for the zip's end record."""
+    _db(home / "profiles" / "workPK\x05\x06\n\udcff" / "state.db")
+    out = tmp_path / "b.zip"
+    assert run_backup(Namespace(output=str(out))) is True
+    with zipfile.ZipFile(out) as zf:
+        assert "config.yaml" in zf.namelist()
+        assert zf.comment.decode().split("\n")[1:] == [r"profiles/workPK\x05\x06\n\udcff/state.db"]
+
+
 def test_nothing_left_out_means_no_notice(home, tmp_path, capsys):
     out = tmp_path / "b.zip"
     assert run_backup(Namespace(output=str(out))) is True

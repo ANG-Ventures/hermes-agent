@@ -433,10 +433,14 @@ _LEFT_OUT_HEADER = "Not in this backup: conversation history of named profiles"
 
 def left_out_record(hermes_root: Path) -> bytes:
     """The conversation stores a full backup of *hermes_root* leaves out, as the archive's zip comment; ``b""`` for
-    none. A comment, not a member: every release's import would write a member into the restored home."""
+    none. A comment, not a member: every release's import would write a member into the restored home.
+
+    Unprintable characters are escaped: raw ``PK\\x05\\x06`` in a comment reads as the zip's end record, and the
+    whole archive is then refused."""
     stores = sorted(path.relative_to(hermes_root).as_posix() for name in PROFILE_HISTORY_STORES
                     for path in hermes_root.glob(f"profiles/[!.]*/{name}") if path.is_file())
-    return "\n".join((_LEFT_OUT_HEADER, *stores)).encode("utf-8", "replace") if stores else b""
+    lines = ("".join(c if c.isprintable() else ascii(c)[1:-1] for c in store) for store in stores)
+    return "\n".join((_LEFT_OUT_HEADER, *lines)).encode() if stores else b""
 
 
 def print_left_out(record: bytes) -> None:
