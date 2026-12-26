@@ -37,7 +37,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from hermes_cli.kanban_linear_checkpoint import KEY as CHECKPOINT_KEY, TEXTS as WITHHELD_TEXTS_KEY
+from hermes_cli.kanban_linear_checkpoint import AS_OF as AS_OF_KEY, KEY as CHECKPOINT_KEY, TEXTS as WITHHELD_TEXTS_KEY
 
 DEFAULT_BACKEND = "hermes"
 LINEAR = "linear"
@@ -200,6 +200,13 @@ def withheld_texts(entry: Any) -> bool:
     return _switch(entry, WITHHELD_TEXTS_KEY)
 
 
+def checkpoint_as_of(entry: Any) -> bool:
+    """t_721ce4c3: the recovery checkpoint says what Linear held at the end of a sync and names the cards with newer
+    changes, so a board that is written all the time has one. Turn it on as :func:`withheld_texts`: older code refuses
+    every write to the board."""
+    return _switch(entry, AS_OF_KEY)
+
+
 def large_enrollment(entry: Any) -> bool:
     """Validate the board owner's explicit opt-in; never fall back to stock on a malformed opt-in."""
     if not isinstance(entry, dict) or ENROLLMENT_PROFILE_KEY not in entry:
@@ -289,6 +296,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
         large = large_enrollment(entry)
         checkpoint = recovery_checkpoint(entry)
         texts = withheld_texts(entry)
+        as_of = checkpoint_as_of(entry)
     except ValueError:
         if strict:
             raise
@@ -311,6 +319,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({ATTRIBUTION_KEY: True} if comment_attribution_approved(entry) else {})
             | ({CHECKPOINT_KEY: True} if checkpoint else {})
             | ({WITHHELD_TEXTS_KEY: True} if texts else {})
+            | ({AS_OF_KEY: True} if as_of else {})
             | ({ENROLLMENT_PROFILE_KEY: entry[ENROLLMENT_PROFILE_KEY]} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
             | ({MORATORIUM_INTAKE_KEY: pinned} if MORATORIUM_INTAKE_KEY in entry else {})

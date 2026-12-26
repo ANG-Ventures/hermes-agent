@@ -25,7 +25,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any, Dict, List
 
-from hermes_cli.kanban_linear_checkpoint import PAST_CAP
+from hermes_cli.kanban_linear_checkpoint import AS_OF, PAST_CAP
 from hermes_cli.kanban_linear_intake import Enrollment
 from hermes_cli.kanban_linear_stage_read import StageReadError, StageTaskNotFound, read_stage_show
 from hermes_cli.kanban_output import _err, _print_json
@@ -136,6 +136,12 @@ def format_text(view: Dict[str, Any]) -> str:
                      for c in view["comments"])
         removed = [{"id": link["id"], "kind": link["kind"] or "kind unavailable"} for link in rec["removed_links"]]
         lines.append("  Removed parents: " + _links(removed))
+        if AS_OF in rec:
+            gone = rec[AS_OF]["missing"]
+            what = ["the card's own title, text, status or priority"] * gone["card"] + [
+                f"{gone[k]} {k}" for k in ("comments", "links") if gone[k]]
+            lines.append(f"  As of {rec[AS_OF]['at']}: {rec[AS_OF]['note']}")
+            lines.append("  Newer already then, not recovered: " + (", ".join(what) or "(nothing on this card)"))
         if PAST_CAP in rec:
             lines.append(f"  Newer comments past the per-card cap, never sent to Linear, not recovered: {rec[PAST_CAP]}")
         if "withheld_texts" in rec:

@@ -1,0 +1,86 @@
+"""The transport's write requests of one batch, and what a limit of Linear on one issue's comments ends (t_721ce4c3).
+
+Linear takes 2,000 comments on an issue and 200 new ones a minute. When a write request goes over either, it names the
+first comment that did and undoes the request. The comments of that issue then wait for a later run; everything else of the
+request goes again without them, once.
+"""
+from __future__ import annotations
+
+import re
+from collections import deque
+from typing import Any
+
+from hermes_cli import kanban_linear_out as lo
+
+_FULL_ERROR, _RATE_ERROR = re.compile(r"maximum of \d+ comments"), re.compile(r"rate ?limit")   # Linear's own words
+
+
+class WriteBatch:
+    """Mixed into ``LinearTransport``."""
+
+    @staticmethod
+    def comment_limited(reason: str) -> str:
+        """``lo.COMMENTS_FULL`` or ``lo.COMMENTS_WAIT`` when a limit of its issue refused the comment, else ''."""
+        code = reason.partition(": ")[2]
+        return code if code in (lo.COMMENTS_FULL, lo.COMMENTS_WAIT) else ""
+
+    @staticmethod
+    def _limited_comments(queued: list, named: list, unsent: list, err: str, undone: bool) -> dict:
+        """``{index in queued: code}`` of the comment creates that end here because a limit of their issue refused the
+        ``named`` one: that one, and when Linear undid the request (it then names only the first) the other creates of
+        the issue in ``unsent``. Those before the first one past the issue's maximum had room and stay."""
+        named = [n for n in named if queued[n][0] == "CommentCreate"]
+        code = lo.COMMENTS_WAIT if _RATE_ERROR.search(err) else lo.COMMENTS_FULL if _FULL_ERROR.search(err) else ""
+        if not named or not code:
+            return {}
+        if not undone:
+            return dict.fromkeys(named, code)
+        issue, first = queued[named[0]][1]["input"]["issueId"], unsent.index(named[0])
+        return {n: code for at, n in enumerate(unsent) if (at >= first or code == lo.COMMENTS_WAIT)
+                and queued[n][0] == "CommentCreate" and queued[n][1]["input"]["issueId"] == issue}
+
+    def _write_batch(self: Any, revs: list, failed: dict, owners: list, queued: list) -> bool:
+        from hermes_cli.kanban_linear_transport import _mutation_order
+        if not queued:
+            return False
+        queued, owners, order = self._split_records(queued, owners, _mutation_order(queued, large=self.large))
+        requests = deque(self._write_requests(queued, order))
+        while requests:
+            op, doc, variables, alias_of = requests.popleft()
+            data, err, paths = self._request(op, doc, variables)
+            unsent = [*alias_of.values(), *(n for request in requests for n in request[3].values())]
+            limited = self._limited_comments(queued, [alias_of[a] for a in alias_of if a in paths], unsent, err, not data)
+            for n, code in limited.items():
+                failed.setdefault(owners[n], f"comment {revs[owners[n]].key}: {code}")
+            if limited and not data:   # undone: the rest goes again
+                unsent = [n for n in unsent if n not in limited]
+                requests = deque(self._write_requests(queued, unsent) if unsent else ())
+                continue
+            if self.large:
+                err, paths = self._not_applied(op, data, err, paths, alias_of)
+            for alias, n in alias_of.items():
+                if not err:   # W7: any error may have rolled back this request
+                    self._keep_stored(*queued[n], (data or {}).get(alias))
+                if alias in paths:
+                    self._name_failed(revs, failed, owners, queued, n)
+            if err:
+                # Don't send later chunks built on this one's possibly unapplied writes. Read back what landed.
+                return True
+        return False
+
+    @staticmethod
+    def _not_applied(op: str, data: Any, err: str, paths: Any, alias_of: dict) -> tuple:
+        """A large board's ``(err, paths)``: missing or unsuccessful results cannot be prerequisites for a later chunk."""
+        if err:
+            return err, paths if op == "WriteBatch" else set(alias_of)
+        unsuccessful = {a for a in alias_of if not isinstance(data.get(a), dict) or data[a].get("success") is not True}
+        return ("mutation not applied", unsuccessful) if unsuccessful else (err, paths)
+
+    @staticmethod
+    def _name_failed(revs: list, failed: dict, owners: list, queued: list, n: int) -> None:
+        """Write ``n`` failed: so did its revision, and with an issue's record every revision that writes the record."""
+        mine = {owners[n]} if queued[n][0] != "AttachmentCreate" else {
+            owners[m] for m, (op, v) in enumerate(queued)
+            if op == "AttachmentCreate" and v["input"]["issueId"] == queued[n][1]["input"]["issueId"]}
+        for i in mine:
+            failed.setdefault(i, f"{revs[i].kind} {revs[i].key}: {queued[n][0]} not applied")

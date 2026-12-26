@@ -19,9 +19,17 @@ it, so the output also says what a host with no checkpoint would get back.
 Output: counts, seconds, card ids, field names and refusal codes. Never a card's text. The transport's HTTP layer is
 the fake, and an audit hook refuses (and counts) every socket connect, lookup or datagram and every child process
 (plugin loading asks git for a version: refused too, and no failure).
-The fake answers at once, so the seconds are this machine's own work; a real run adds the provider's reply time.
+The fake answers at once, so the seconds are this machine's own work; a real run adds the provider's reply time. It
+refuses the 2,001st comment on an issue and the 201st new one in a minute, as Linear does; the syncs are a minute apart on
+its clock, not on yours.
+
+``--write-every S`` changes the board while it syncs, one write every S seconds (comments, titles, statuses, assignees,
+new cards and links), until every card has the comments it will get: the checkpoint has to confirm all the same
+(``checkpoint_as_of: true``), and the rebuild from it has to name each card that had a change Linear did not have yet.
+``--synthetic N`` needs no copy: it makes HOME, with 120 made-up active cards, N comments on the first, and 2,000 closed.
 
     <venv>/bin/python scripts/linear_rehearse.py HOME [--board SLUG ...] [--json REPORT.json]
+    <venv>/bin/python scripts/linear_rehearse.py HOME --synthetic 2500 --write-every 0.2
 
 Exit 0: every check passed (refused texts are listed, and are no failure when every reader names them); 1: a check
 failed; 2: refused to run.
@@ -38,6 +46,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from collections import Counter
 from dataclasses import replace
@@ -48,7 +57,23 @@ DENIED = frozenset({
     "socket.connect", "socket.sendto", "socket.sendmsg", "socket.getaddrinfo", "socket.gethostbyname",
     "socket.gethostbyaddr", "socket.getnameinfo", "subprocess.Popen", "os.system", "os.exec", "os.posix_spawn",
     "os.fork", "os.forkpty"})
-MAX_SYNCS = 6   # per board; the loop ends earlier when nothing is pending or a run moved nothing more
+MAX_SYNCS = 40   # per board; the loop ends earlier when nothing is pending or a run moved nothing more
+SYNTHETIC = """kanban:
+  backend: {boards: {default: linear}}
+  linear:
+    boards:
+      default:
+        namespace: rehearsal-synthetic
+        team_id: team-synthetic
+        workspace_id: space-synthetic
+        enrollment_profile: split
+        send: deferred
+        recovery_checkpoint: true
+        checkpoint_as_of: true
+        withheld_texts: true
+        real_text: {approved_ref: "12345678901234567"}
+        comment_attribution: {approved_ref: "12345678901234567", team_id: team-synthetic, namespace: rehearsal-synthetic}
+"""
 _CODE = re.compile(r"egress:[a-z_]+(?::[a-z_]+)?|[a-z]+(?:_[a-z]+)+|[A-Z][A-Za-z]*(?:Error|Refused)")
 # A refused field, and the harmless value that takes its place so the next refused field of the same record shows.
 NEUTRAL = {"title": ("title", "card"), "body": ("body", ""), "status": ("status", "todo"),
@@ -119,6 +144,74 @@ class Probe:
             finally:
                 self.seconds[step].append(time.perf_counter() - start)
         return call
+
+
+class Writers(threading.Thread):
+    """The board's own agents: one write every ``every`` seconds until :meth:`stop`."""
+
+    def __init__(self, board: str, every: float) -> None:
+        super().__init__(daemon=True)
+        from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_linear_out as lo
+        self.every, self.halt, self.writes, self.failed = every, threading.Event(), 0, ""
+        self.db = kb.kanban_db_path(board)
+        with contextlib.closing(kbc.connect(self.db)) as conn:
+            out = lo.excluded_cards(conn)
+            cards = {tid: 0 for tid, in conn.execute("SELECT id FROM tasks WHERE status NOT IN ('done', 'archived', "
+                                                     "'cancelled') ORDER BY id") if tid not in out}
+            cards |= {tid: n for tid, n in conn.execute("SELECT task_id, COUNT(*) FROM task_comments GROUP BY task_id")
+                      if tid in cards}
+        self.cards = sorted(cards, key=lambda tid: -cards[tid])[:50]   # the busiest cards too
+
+    def run(self) -> None:
+        from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
+        try:
+            with contextlib.closing(kbc.connect(self.db)) as conn:
+                while not self.halt.wait(self.every):
+                    n, card = self.writes, self.cards[self.writes * 7 % len(self.cards)]
+                    if n % 10 < 6:
+                        kb.add_comment(conn, card, "rehearsal-writer", f"written during a sync, number {n}")
+                    elif n % 10 == 6:
+                        kb.edit_task(conn, card, title=f"retitled during a sync, number {n}")
+                    elif n % 10 == 7:
+                        new = kb.create_task(conn, title=f"made during a sync, number {n}")
+                        kb.link_tasks(conn, new, card, kind="derived-from")
+                    else:
+                        with kb.write_txn(conn):
+                            conn.execute("UPDATE tasks SET status = CASE status WHEN 'ready' THEN 'todo' ELSE 'ready' END "
+                                         "WHERE id = ?" if n % 10 == 8 else
+                                         "UPDATE tasks SET assignee = 'lane-' || abs(random() % 9) WHERE id = ?", (card,))
+                    self.writes += 1
+        # health: allow BLE001 -- the report names its type and fails; its message could quote a card
+        except Exception as exc:
+            self.failed = type(exc).__name__
+
+    def stop(self) -> None:
+        self.halt.set()
+        self.join()
+
+
+def make_synthetic(home: Path, comments: int, launched: list) -> None:
+    """A made-up home: one routed board, :data:`SYNTHETIC`."""
+    if home.exists() or any(root == home or root in home.parents for root in launched):
+        raise Refused(f"{home} exists or is in a home this shell uses; --synthetic makes a new one")
+    (home / "secrets" / "op-cache").mkdir(parents=True)
+    (home / "config").mkdir()
+    (home / "config" / "secret-classes.json").write_text("{}", encoding="utf-8")
+    (home / "config.yaml").write_text(SYNTHETIC, encoding="utf-8")
+    from hermes_cli import kanban_db as kb
+    kb.init_db()
+    active, closed = [f"t_{i:08x}" for i in range(120)], [f"t_c{i:07x}" for i in range(2_000)]
+    done = set(closed)
+    counts = {card: 0 if n % 3 else n % 40 for n, card in enumerate(active)} | dict.fromkeys(closed, 3) | {active[0]: comments}
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.executemany("INSERT INTO tasks (id, title, body, status, created_at) VALUES (?, ?, ?, ?, 0)",
+                         ((card, f"synthetic card {card}", "## Made up\nsee https://example.com/a_b [draft]\n- one\n- two",
+                           "done" if card in done else "ready") for card in counts))
+        conn.executemany("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'lane-a', ?, ?)",
+                         ((card, f"synthetic note {n} " + "x" * 300, 1_790_000_000 + n) for card, most in counts.items()
+                          for n in range(most)))
+        conn.executemany("INSERT INTO task_links (parent_id, child_id, kind) VALUES (?, ?, 'derived-from')",
+                         [*zip(active[::5], active[1::5]), *zip(closed[:60], active[60:]), *zip(closed[100::2], closed[101::2])])
 
 
 def launch_roots() -> list:
@@ -216,13 +309,15 @@ def boards_of(home: Path, wanted: list, launched: list) -> dict:
 
 
 def local_records(conn) -> dict:
-    """What Linear must end up holding, read from the board's own rows: ``{(kind, key): value}``, included cards only."""
+    """What Linear must end up holding, read from the board's own rows: ``{(kind, key): value}``, included cards only,
+    without the comments past the cap of their card."""
     from hermes_cli import kanban_linear_out as lo, kanban_mirror_egress as eg
     out = lo.excluded_cards(conn)
     records = {("card", tid): (title, eg.strip_origin_stamp(body or ""), status, priority) for tid, title, body, status,
                priority in conn.execute("SELECT id, title, body, status, priority FROM tasks") if tid not in out}
+    past = lo.comments_past_cap(conn)
     for cid, tid, body in conn.execute("SELECT id, task_id, body FROM task_comments"):
-        if ("card", tid) in records:
+        if ("card", tid) in records and str(cid) not in past.get(tid, ()):
             records[("comment", str(cid))] = (tid, body)
     for parent, child, kind in conn.execute("SELECT parent_id, child_id, COALESCE(kind, 'blocks') FROM task_links"):
         if ("card", parent) in records and ("card", child) in records:
@@ -329,13 +424,15 @@ def cold_rebuild(board: str, home: Path, blank: Path, fake, *, checkpoint: bool)
     got = re.search(r"staged=(\d+) .*completeness=([a-z-]+);", out)
     return {"exit": rc, "seconds": time.perf_counter() - start, "requests": len(fake.http) - requests,
             "staged": int(got[1]) if got else 0, "completeness": got[2] if got else "unknown", "refusal": said(err),
-            "named": sorted(list(m) for m in re.findall(r"^withheld text: (\S+) (\S+) ([a-z_:]+)", out, re.M))}
+            "named": sorted(list(m) for m in re.findall(r"^withheld text: (\S+) (\S+) ([a-z_:]+)", out, re.M)),
+            "unsent": sorted(re.findall(r"^  (t_[0-9a-f]+): ", out, re.M))}
 
 
 def check_shows(board: str, blank: Path, local: dict, pending: dict, refused: list) -> dict:
     """``show`` of every included card in the rebuilt home, by CLI and by the worker tool; ids of the ones that are
     absent, differ between the two, or differ from the source board. ``pending`` is what Linear was never sent and
-    ``refused`` the texts among it: such a comment must be absent, such a card a stub, and the card must name both."""
+    ``refused`` the texts among it: such a comment must be absent, such a card a stub, and the card must name both. A
+    card that is pending with no refusal was written after its last send: it may be older there, or not there yet."""
     from tools import kanban_tools  # noqa: F401  (registers kanban_show)
     from tools.registry import registry
     comments: dict = {}
@@ -353,47 +450,81 @@ def check_shows(board: str, blank: Path, local: dict, pending: dict, refused: li
             result["cards"] += 1
             rc, out, _ = verb("--board", board, "show", tid, "--json")
             worker = json.loads(registry.dispatch("kanban_show", {"board": board, "task_id": tid}))
+            newer = ("card", tid) in pending and not pending[("card", tid)][1]
             if rc or "task" not in worker:
-                result["absent"].append(tid)
+                if not newer:
+                    result["absent"].append(tid)
                 if not rc or "task" in worker:
                     result["cli_worker_differ"].append(tid)
                 continue
             view = json.loads(out)
             if view != worker:
                 result["cli_worker_differ"].append(tid)
-            stub = ("card", tid) in pending
+            stub = ("card", tid) in pending and not newer
             shown = (view["task"]["title"], view["task"]["body"] or "") if not stub else view["recovery"].get("stub")
-            if (view["task"]["id"] != tid or shown != (True if stub else local[("card", tid)][:2])
+            if (view["task"]["id"] != tid or (not newer and shown != (True if stub else local[("card", tid)][:2]))
                     or view["recovery"].get("withheld_texts", []) != names.get(tid, [])
                     or {c["id"]: c["body"] for c in view["comments"]} != comments.get(tid, {})):
                 result["source_differ"].append(tid)
     return {**result, "seconds": time.perf_counter() - start}
 
 
-def rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: Path) -> dict:
+def unsent_cards(conn, until: int) -> tuple[set, set]:
+    """The cards with a change Linear does not have: those whose change is as old as board revision ``until``, and all."""
+    from hermes_cli import kanban_linear_rebuild as klr
+    at = {f"{kind}:{key}": rev for kind, key, rev in conn.execute("SELECT kind, key, generation FROM kanban_capture_dirty")}
+    pending = {ref: {ref.rpartition(">")[2]} if ref.startswith("link:") else set(cards)
+               for ref, cards in klr.unconfirmed(conn).items()}
+    return ({c for ref, cards in pending.items() if at[ref] <= until for c in cards},
+            {c for cards in pending.values() for c in cards})
+
+
+def rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: Path, every: float = 0) -> dict:
     from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_linear_checkpoint as cp
     from hermes_cli import kanban_linear_out as lo
     probe.reset()
+    writers = Writers(board, every) if every else None
+    if writers:
+        writers.start()
+    try:
+        return _rehearse(board, settings, fake, probe, home, work, writers)
+    finally:
+        if writers:
+            writers.stop()
+
+
+def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: Path, writers) -> dict:
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_linear_checkpoint as cp
+    from hermes_cli import kanban_linear_out as lo
     first = len(fake.http)
     report: dict = {"board": board, "syncs": [], "error": ""}
     pending: dict = {}
     for n in range(1, MAX_SYNCS + 1):
         step(board, f"sync {n}")
         start, requests, busy, before = time.perf_counter(), len(fake.http), fake.seconds, set(pending)
-        rc, _out, err = verb("--board", board, "linear-sync")
-        report["syncs"].append({"exit": rc, "seconds": time.perf_counter() - start, "fake_seconds": fake.seconds - busy,
-                                "requests": len(fake.http) - requests})
+        rc, out, err = verb("--board", board, "linear-sync")
+        paced = "issue_comments_paced" in out
+        report["syncs"].append({
+            "exit": rc, "seconds": time.perf_counter() - start, "fake_seconds": fake.seconds - busy,
+            "requests": len(fake.http) - requests, "confirmed": "checkpoint: confirmed" in out, "paced": paced,
+            "uncertain": sorted(re.findall(r"^pending (\S+): send_uncertain", out, re.M))})
+        fake.skipped += 60
         with kbc.connect_closing(board=board) as conn:
             enrolled = lo._owner_row(conn) is not None
             pending = unsent(conn, settings, probe) if enrolled else {}
         if rc in (1, 2) or not enrolled:
             report["error"] = said(err) or f"linear-sync exit {rc}"
             return report
-        if not pending or set(pending) == before:   # done, or a whole run moved nothing more
-            break
-    report["still_moving"] = bool(pending) and set(pending) != before
+        if not pending or set(pending) == before or (writers and n > 1 and not paced):
+            break   # done, or a whole run moved nothing more, or only what the writers do is left
+    report["still_moving"] = bool(pending) and set(pending) != before and (writers is None or paced)
+    if writers:
+        writers.stop()
+        with kbc.connect_closing(board=board) as conn:   # with what was written after the last sync
+            pending = unsent(conn, settings, probe)
     with kbc.connect_closing(board=board) as conn:
         local = local_records(conn)
+        report["past_cap"] = {tid: len(keys) for tid, keys in sorted(lo.comments_past_cap(conn).items())}
         included, excluded, withheld, _ = lo.disposition(conn)
         conflicts = conn.execute("SELECT count(*) FROM kanban_linear_out_conflict").fetchone()[0]
         gate = lo.linear_gate(conn)
@@ -413,6 +544,7 @@ def rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: P
                        for field, code in found),
         waiting=dict(Counter(kind for (kind, _), (_, found) in pending.items() if not found)),
         readback_differ=differ, checkpoint=witness["state"] if witness else "missing",
+        most_comments=max((len(fake._comments_of(iid)) for iid in fake.issues), default=0),
         enrol_seconds=probe.seconds["enrol"][0], publish_seconds=sum(probe.seconds["publish"]))
     blank = work / f"cold-{board}"
     report["cold"] = cold_rebuild(board, home, blank, fake, checkpoint=True)
@@ -423,14 +555,28 @@ def rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: P
     sizes = range(first, len(fake.http))
     biggest = max(sizes, key=lambda i: fake.sizes[i])
     report["requests"] = {"total": len(sizes), "largest_bytes": fake.sizes[biggest], "largest_op": fake.http[biggest]}
-    shows = report["shows"]
+    shows, whole = report["shows"], "partial-as-of-checkpoint" if settings.get(cp.AS_OF) else "matched-to-checkpoint"
     report["checks"] = {
         "readback exact": not differ and not conflicts and not report["still_moving"],
-        "cold rebuild matched-to-checkpoint": (report["cold"]["completeness"] == "matched-to-checkpoint"
-                                               and report["cold"]["staged"] == included),
+        f"cold rebuild {whole}": (report["cold"]["completeness"] == whole and report["cold"]["staged"] == included - len(
+            {tid for kind, tid in pending if kind == "card" and not pending[(kind, tid)][1]
+             and ("card", tid) not in remote})),
+        "no send of unknown outcome": not report["syncs"][-1]["uncertain"],
         "every refused text named by the rebuild": report["cold"]["named"] == report["refused"],
         "CLI show == worker show, every card": not (shows["absent"] or shows["cli_worker_differ"]
                                                      or shows["source_differ"])}
+    if writers:
+        with kbc.connect_closing(board=board) as conn:
+            by_then, now = unsent_cards(conn, witness["generation"])
+        named = set(report["cold"]["unsent"])
+        rc, out, _ = verb("--board", board, "linear-sync")
+        report["writers"] = {"writes": writers.writes, "failed": writers.failed, "named": sorted(named),
+                             "confirmed_syncs": sum(s["confirmed"] for s in report["syncs"])}
+        report["checks"] |= {
+            "every sync confirmed the checkpoint while the board was written": (
+                not writers.failed and all(s["confirmed"] for s in report["syncs"])),
+            "the rebuild names each card with a change not in Linear": by_then <= named <= now,
+            "one quiet sync sends the rest": rc == 0 and "checkpoint: confirmed" in out and "pending " not in out}
     return report
 
 
@@ -443,7 +589,9 @@ def lines_of(r: dict) -> list:
     lines = [f"== {r['board']}"]
     for n, s in enumerate(r["syncs"], 1):
         lines.append(f"sync {n}: exit={s['exit']} seconds={s['seconds']:.1f} (fake provider {s['fake_seconds']:.1f}) "
-                     f"requests={s['requests']}")
+                     f"requests={s['requests']} checkpoint={'confirmed' if s['confirmed'] else 'not confirmed'}"
+                     + (" comments paced" if s["paced"] else "")
+                     + (f" send_uncertain: {_ids(s['uncertain'])}" if s["uncertain"] else ""))
     if r["error"]:
         return [*lines, f"STOPPED: {r['error']}", "FAIL  the board did not enrol"]
     count = lambda d: ", ".join(f"{k}={n}" for k, n in sorted(d.items())) or "none"  # noqa: E731
@@ -455,6 +603,13 @@ def lines_of(r: dict) -> list:
         f"({r['requests']['largest_op']})",
         f"refused: {count(r['refusal_codes'])}"]
     lines += [f"  {card} {field}: {code}" for card, field, code in r["refused"]]
+    lines.append(f"most comments on one issue: {r['most_comments']}")
+    lines += [f"  {tid}: {n} more comment(s) past the cap, kept on the board only" for tid, n in r["past_cap"].items()]
+    if "writers" in r:
+        w = r["writers"]
+        lines.append(f"writers: writes={w['writes']}{' STOPPED: ' + w['failed'] if w['failed'] else ''}; checkpoint confirmed "
+                     f"in {w['confirmed_syncs']} of {len(r['syncs'])} syncs; the rebuild names {len(w['named'])} card(s) "
+                     f"with changes not in Linear: {_ids(w['named'])}")
     lines.append(f"checkpoint: {r['checkpoint']}")
     for name, label in (("cold", "cold rebuild"), ("cold_no_checkpoint", "cold rebuild with no checkpoint")):
         if name in r:
@@ -487,6 +642,8 @@ def main(argv: list | None = None) -> int:
     ap = argparse.ArgumentParser(description="Rehearse a Linear enrolment of copied boards, offline.")
     ap.add_argument("home", type=Path, help="throwaway HERMES_HOME with the copied boards; it is written to")
     ap.add_argument("--board", action="append", default=[], help="only this board (repeatable; default: every linear one)")
+    ap.add_argument("--write-every", type=float, default=0, metavar="S", help="change the board while it syncs, every S seconds")
+    ap.add_argument("--synthetic", type=int, metavar="N", help="make HOME: a made-up board with N comments on one card")
     ap.add_argument("--json", type=Path, help="also write the report here; the file must not exist")
     args = ap.parse_args(argv)
     home = args.home.resolve()
@@ -499,6 +656,8 @@ def main(argv: list | None = None) -> int:
     from tests.hermes_cli.linear_fake import MeteredLinear
     tried = deny_network()
     try:
+        if args.synthetic is not None:
+            make_synthetic(home, args.synthetic, launched)
         boards = boards_of(home, args.board, launched)
         # A new file, made before the run: an existing path may be, or link to, a live board.
         report_file = args.json.open("x", encoding="utf-8") if args.json else None
@@ -514,7 +673,7 @@ def main(argv: list | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="linear-rehearse-", dir=home.parent) as tmp:
         for board, settings in boards.items():
             try:
-                reports.append(rehearse(board, settings, fake, probe, home, Path(tmp).resolve()))
+                reports.append(rehearse(board, settings, fake, probe, home, Path(tmp).resolve(), args.write_every))
             except Exception as exc:   # its message could quote a card: name the type and the place only
                 frame = exc.__traceback__
                 while frame.tb_next:

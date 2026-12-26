@@ -8,12 +8,15 @@ SQLite statement can finish. Rollbacks may leave a conservative pending state.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import logging
 import os
 import re
+import sqlite3
 import stat
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -99,6 +102,16 @@ TEXTS = "withheld_texts"
 # t_e4777f23: the comments a split board keeps local (``kanban_linear_out.comments_past_cap``): how many per card and one
 # digest over their ids. Absent: none. Only a clean witness carries it.
 PAST_CAP = "comments_past_cap"
+# t_721ce4c3: a board that is written all the time. Such a witness says what Linear holds ``at`` one time, the end of a
+# sync, and names what the board had changed by then that is not in Linear: ``cards``, per card whether the card itself,
+# how many comments and how many links; ``unread``, the names whose content in Linear is not known, which a rebuild
+# ignores. A write on the board does not change what Linear holds, so it leaves the witness clean; before a flush sends,
+# it is marked pending, until the end of that flush. Its digest is over the receipts of the read-backs, not over the
+# rows: of a card that has changed since, the board has no copy of what Linear holds. Only a clean witness carries it.
+# Code from before the field refuses the witness and every write to its board, so as with :data:`TEXTS` it is written
+# only where the board's config has this same key ``true``.
+AS_OF = "checkpoint_as_of"
+_CLEAN_ONLY = ("withheld", TEXTS, PAST_CAP, AS_OF)
 MAX_BYTES, TEXTS_MAX_BYTES = 4096, 262_144
 _FIELD = re.compile(r"title|body|(?:comment|author|created_at):[1-9][0-9]{0,18}")
 _CODE = re.compile(r"egress:[a-z_]+")
@@ -107,9 +120,10 @@ STUB_TITLE = "[withheld: the send filter refuses this card's title or body]"
 
 
 class Withheld:
-    """The names in a witness's :data:`TEXTS` field (``None``: no names), for both sides of the comparison."""
+    """The names in a witness's :data:`TEXTS` field (``None``: no names), for both sides of the comparison, and for a
+    rebuild the ``unread`` ones of :data:`AS_OF`."""
 
-    def __init__(self, held=None):
+    def __init__(self, held=None, as_of=None):
         held = held or {"texts": [], "waiting": {}, "issues": {}}
         self.waiting, self.issues = held["waiting"], held["issues"]
         self.by_card, self.stubs, self.comments = {}, set(), set()
@@ -121,6 +135,10 @@ class Withheld:
                 self.comments.add(field.partition(":")[2])
         self.comments |= {str(c) for w in self.waiting.values() for c in w["comments"]}
         self.links = {f"{parent}>{card}" for card, w in self.waiting.items() for parent in w["links"]}
+        unread = as_of["unread"] if as_of else {"cards": [], "comments": [], "links": []}
+        self.unread_cards = set(unread["cards"])
+        self.comments |= {str(c) for c in unread["comments"]}
+        self.links |= set(unread["links"])
 
     def detail(self, card):
         """What the rebuilt ``card`` says about itself; None when nothing of it is withheld."""
@@ -160,8 +178,30 @@ def _past_cap_ok(past):
             and isinstance(past["digest"], str) and _HASH.fullmatch(past["digest"]))
 
 
+def _as_of_ok(as_of):
+    def increasing(names, ok):
+        return isinstance(names, list) and all(map(ok, names)) and all(a < b for a, b in itertools.pairwise(names))
+
+    def task(name):
+        return isinstance(name, str) and _TASK.fullmatch(name)
+
+    def count(n):
+        return type(n) is int and n >= 0
+
+    return (isinstance(as_of, dict) and set(as_of) == {"at", "cards", "unread"} and count(as_of["at"])
+            and isinstance(as_of["cards"], dict) and all(
+                task(card) and isinstance(n, list) and len(n) == 3 and all(map(count, n)) and any(n)
+                for card, n in as_of["cards"].items())
+            and isinstance(as_of["unread"], dict) and set(as_of["unread"]) == {"cards", "comments", "links"}
+            and increasing(as_of["unread"]["cards"], task)
+            and increasing(as_of["unread"]["comments"], lambda c: count(c) and c > 0)
+            and increasing(as_of["unread"]["links"], lambda key: isinstance(key, str) and len(key.split(">")) == 2
+                           and all(map(task, key.split(">")))))
+
+
 def _size_ok(obj, size):
-    return size <= (TEXTS_MAX_BYTES if isinstance(obj, dict) and (TEXTS in obj or PAST_CAP in obj) else MAX_BYTES)
+    return size <= (TEXTS_MAX_BYTES if isinstance(obj, dict) and (TEXTS in obj or PAST_CAP in obj or AS_OF in obj)
+                    else MAX_BYTES)
 
 
 # Version 2 digests bind the informational record rows (status/priority). A version 1 witness, written before them,
@@ -201,7 +241,8 @@ def read(path):
              and ("withheld" not in obj or (obj.get("state") == "clean" and _withheld_ok(obj["withheld"])))
              and (TEXTS not in obj or (obj.get("state") == "clean" and _texts_ok(obj[TEXTS])))
              and (PAST_CAP not in obj or (obj.get("state") == "clean" and _past_cap_ok(obj[PAST_CAP])))
-             and set(obj) - {"previous", "excluded", "withheld", TEXTS, PAST_CAP} == {
+             and (AS_OF not in obj or (obj.get("state") == "clean" and _as_of_ok(obj[AS_OF])))
+             and set(obj) - {"previous", "excluded", *_CLEAN_ONLY} == {
                  "version", "scope", "incarnation", "file", "generation", "state", "digest", "serial"}
              and obj["version"] in (1, FORMAT) and isinstance(obj["scope"], list) and len(obj["scope"]) == 4
              and all(isinstance(x, str) and x for x in obj["scope"])
@@ -240,9 +281,8 @@ def _changed(path, obj, state, **fields):
     new = {**obj, **fields, "state": state, "serial": uuid.uuid4().hex}
     if state != "clean":
         new["digest"] = None
-        new.pop("withheld", None)
-        new.pop(TEXTS, None)
-        new.pop(PAST_CAP, None)
+        for field in _CLEAN_ONLY:
+            new.pop(field, None)
     if state != "pending":
         new.pop("previous", None)
     _store(path, new)
@@ -366,7 +406,8 @@ def bind_writer(conn, db):
             obj = read(path)
             obj = _check_owner(path, obj, incarnation, json.loads(scoped), list(opened))
             _require(obj["state"] != "retired", "checkpoint enrollment is retired")
-            _mark_pending(path, obj)
+            if AS_OF not in obj:
+                _mark_pending(path, obj)
         return 1
 
     def dirty(incarnation, scoped):
@@ -394,6 +435,12 @@ def _guard_intact(conn):
     _require(all(have.get(n) == sql for n, sql in TRIGGERS.items()), "checkpoint writer triggers missing or changed")
 
 
+def _disagrees(obj, revision):
+    """The clean witness ``obj`` was not written for this file at ``revision``. Local writes leave an :data:`AS_OF` one
+    as it is, so there only a revision before it (a restored file) says so."""
+    return revision < obj["generation"] if AS_OF in obj else revision != obj["generation"]
+
+
 def prepare(conn, board, settings, enrollment):
     """Called before any poll or flush. The activation commit comes after durable pending."""
     from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_out as lo
@@ -411,7 +458,7 @@ def prepare(conn, board, settings, enrollment):
             obj = read(path)
             if (obj is not None and obj["state"] == "clean" and obj["scope"] == expected_scope
                     and (not _same_file(obj, opened) or obj["incarnation"] != now.enrollment_id
-                         or obj["generation"] != now.revision or not _present(conn))):
+                         or _disagrees(obj, now.revision) or not _present(conn))):
                 # A restored/replaced operational file cannot republish the
                 # old generation; once observed, cold recovery must refuse it too.
                 _mark_pending(path, obj)
@@ -424,9 +471,9 @@ def prepare(conn, board, settings, enrollment):
                 obj = _check_owner(path, obj, now.enrollment_id, expected_scope, opened)
                 _require(obj["state"] != "retired" and now.revision >= obj["generation"],
                          "checkpoint enrollment retired or local generation went backwards")
-                _require(obj["state"] != "clean" or now.revision == obj["generation"],
+                _require(obj["state"] != "clean" or not _disagrees(obj, now.revision),
                          "clean checkpoint and local generation disagree")
-                if TEXTS in obj and not settings.get(TEXTS):
+                if any(key in obj and not settings.get(key) for key in (TEXTS, AS_OF)):
                     _mark_pending(path, obj)   # switched off again: the next sync drops the field
                 return True
             if obj is not None and obj["state"] == "retired":
@@ -579,7 +626,8 @@ def invalidate(conn):
 def before_send(conn, tr):
     """Before a flush sends: mark a clean witness pending unless its names are still exactly what is refused. A release
     moves no generation, and a send that then fails changes no guarded row. A witness without names needs no look: it is
-    clean only while nothing is unsent. Caller holds the board sync lock."""
+    clean only while nothing is unsent. One :data:`AS_OF` a time ends here: :func:`recertify` or the sync's own
+    :func:`publish` writes the next. Caller holds the board sync lock."""
     from hermes_cli import kanban_db as kb
 
     if not _present(conn) or not hasattr(tr, "refused_texts"):   # a transport that could not be built sends nothing
@@ -587,6 +635,8 @@ def before_send(conn, tr):
     db, _ = _bound(conn)
     with kb.write_txn(conn), _lock(_path(db)):
         obj = read(_path(db))
+        if obj is not None and AS_OF in obj:
+            return _mark_pending(_path(db), obj)
         if obj is None or TEXTS not in obj:
             return
         try:
@@ -606,15 +656,44 @@ def forget(conn, kind, keys):
         conn.executemany(f"DELETE FROM {PROOF} WHERE kind=? AND key=?", [(kind, key) for key in keys])
 
 
+def take_receipts(conn, tr, revs):
+    """:data:`AS_OF` boards, right before ``revs`` go out: their receipts, taken out of the board. Until a read-back
+    proves the new content (:func:`confirm`) or the old one (:func:`put_back`) nobody knows which of the two Linear
+    holds, also after a crash, and :func:`publish` certifies neither."""
+    from hermes_cli import kanban_db as kb
+
+    if not getattr(tr, "as_of", False) or not _present(conn):
+        return {}
+    keys = [(kind, rev.key) for rev in revs for kind in (("card", "record") if rev.kind == "card" else (rev.kind,))]
+    with kb.write_txn(conn):
+        taken = {k: tuple(row) for k in keys if (row := conn.execute(
+            f"SELECT generation, digest FROM {PROOF} WHERE kind=? AND key=?", k).fetchone())}
+        conn.executemany(f"DELETE FROM {PROOF} WHERE kind=? AND key=?", taken)
+    return taken
+
+
+def put_back(conn, taken, rev, remote):
+    """``rev`` was not applied and Linear said so: when the read-back is what its receipts were for, they stand."""
+    from hermes_cli import kanban_db as kb
+
+    now = {rev.kind: getattr(remote, "checkpoint_record", None), "record": getattr(remote, "checkpoint_state", None)}
+    mine = {kind: taken[(kind, rev.key)] for kind in now if (kind, rev.key) in taken}
+    if mine and all(now[kind] and projection_proof(now[kind]) == value for kind, (_, value) in mine.items()):
+        with kb.write_txn(conn):
+            conn.executemany(f"INSERT OR REPLACE INTO {PROOF} VALUES (?, ?, ?, ?)",
+                             [(kind, rev.key, *row) for kind, row in mine.items()])
+
+
 def projection_proof(record):
     return hashlib.sha256(_json([DOMAIN, "readback", record])).hexdigest()
 
 
-def confirm(conn, kind, key, generation, record):
-    """Only called by outbound confirmation, and atomically with its generation CAS."""
+def confirm(conn, kind, key, generation, record, state=None):
+    """Only called by outbound confirmation, and atomically with its generation CAS. ``state``: on an :data:`AS_OF`
+    board, the card's status and priority row."""
     if _present(conn):
-        conn.execute(f"INSERT OR REPLACE INTO {PROOF} VALUES (?, ?, ?, ?)",
-                     (kind, key, generation, projection_proof(record)))
+        conn.executemany(f"INSERT OR REPLACE INTO {PROOF} VALUES (?, ?, ?, ?)",
+                         [(k, key, generation, projection_proof(r)) for k, r in ((kind, record), ("record", state)) if r])
 
 
 def _stored_form(conn, iid, body):
@@ -674,11 +753,12 @@ def _withheld(links, excluded, cards, sent, known):
     return {"kinds": kinds, "digest": hashlib.sha256(_json([DOMAIN, "withheld", sorted(keys)])).hexdigest()}
 
 
-def _refused_texts(conn, tr):
+def _refused_texts(conn, tr, unsent=None):
     """The witness's :data:`TEXTS` field; {} when Linear has confirmed every local change.
 
     Each unconfirmed key must be a refused text, or a comment or link that a card's refused title or body stops. Anything
-    else unconfirmed (a failed send, a refusal that is not of a text) refuses the checkpoint.
+    else unconfirmed (a failed send, a refusal that is not of a text, a newer change) refuses the checkpoint, or goes to
+    ``unsent`` when that is a dict: ``{"kind:key": its cards}``.
     """
     from collections import Counter
     from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo, kanban_linear_transport as lt
@@ -687,12 +767,13 @@ def _refused_texts(conn, tr):
     pending, judged, texts, waiting = unconfirmed(conn, draining=True), {}, set(), {}
     if not pending:
         return {}
-    excluded = lo.excluded_cards(conn)
     issues = {card: lt.linear_id(rid) for card, rid in conn.execute(
         "SELECT key, remote_id FROM kanban_linear_out_sent JOIN kanban_linear_out_confirmed USING (kind, key) "
         "WHERE kind = 'card'")}
-    order = {(kind, key): (rev, kind, key) for kind, key, rev in conn.execute(
-        "SELECT kind, key, generation FROM kanban_capture_dirty")}
+
+    def order(kind, key):
+        return (*conn.execute("SELECT generation FROM kanban_capture_dirty WHERE kind=? AND key=?", (kind, key)).fetchone(),
+                kind, key)
 
     def refused(kind, key, state):
         if (kind, key) not in judged:
@@ -712,21 +793,25 @@ def _refused_texts(conn, tr):
         Not stopped and still unsent: its own send failed."""
         return (card not in issues or f"card:{card}" not in pending or tr.pending_issue_ack(card)
                 or any(lo.sr.known(conn, lo.confirmed_guard(conn, card, f) or "") for f in lo.TEXT_FIELDS)
-                or all(f"card:{end}" in pending and order[ref] > order[("card", end)] and card_texts(end) for end in ends))
+                or all(f"card:{end}" in pending and order(*ref) > order("card", end) and card_texts(end) for end in ends))
 
     for ref in sorted(pending):
         kind, _, key = ref.partition(":")
         if kind == "link":
             parent, _, card = key.partition(">")
             mine, wait = [], ("links", parent)
-            _require(not lo.link_scope(conn, key, excluded=excluded, allow_removed=True), UNSETTLED)
+            settled = not lo.link_scope(conn, key, allow_removed=True)
         else:
             state = cap._state(conn, kind, key)
             card = key if kind == "card" else (state or {}).get("task_id")
-            mine, wait = refused(kind, key, state), ("comments", int(key) if kind == "comment" else 0)
+            mine, wait, settled = refused(kind, key, state), ("comments", int(key) if kind == "comment" else 0), True
         if not mine:
-            mine = card_texts(card) if card and kind != "card" else []
-            _require(mine and stopped(card, (kind, key), key.split(">") if kind == "link" else [card]), UNSETTLED)
+            mine = card_texts(card) if settled and card and kind != "card" else []
+            settled = mine and stopped(card, (kind, key), key.split(">") if kind == "link" else [card])
+            if not settled and unsent is not None:
+                unsent[ref] = pending[ref]
+                continue
+            _require(settled, UNSETTLED)
             waiting.setdefault(card, {"comments": [], "links": []})[wait[0]].append(wait[1])
         texts.update((card, *text) for text in mine)
     if not texts:
@@ -742,8 +827,7 @@ def _past_cap(conn):
     """The witness's :data:`PAST_CAP` field; {} when no included card has such comments."""
     from hermes_cli import kanban_linear_out as lo
 
-    out = lo.excluded_cards(conn)
-    past = {tid: keys for tid, keys in lo.comments_past_cap(conn).items() if tid not in out}
+    past = {tid: keys for tid, keys in lo.comments_past_cap(conn).items() if lo.included(conn, tid)}
     return {PAST_CAP: {"cards": {tid: len(keys) for tid, keys in past.items()}, "digest": hashlib.sha256(_json(
         [DOMAIN, PAST_CAP, sorted(key for keys in past.values() for key in keys)])).hexdigest()}} if past else {}
 
@@ -911,11 +995,9 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
 UNSETTLED = "local changes, pause or conflicts remain"
 
 
-def _ready(conn, board, settings, enrollment, tr):
-    """Inside the board sync lock and a write transaction: (capture, witness path, witness, refused texts). The last is
-    None without the :data:`TEXTS` switch: then every local change must be confirmed."""
+def _owned(conn, board, settings, enrollment):
+    """Inside the board sync lock, a transaction and the witness lock: (capture, witness path, witness)."""
     from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo
-    from hermes_cli.kanban_linear_rebuild import unconfirmed
 
     now = cap._verify(conn, enrollment.namespace, enrollment.enrollment_id)
     _guard_intact(conn)
@@ -929,10 +1011,148 @@ def _ready(conn, board, settings, enrollment, tr):
     if refused:   # t_7cf15b0c: a rebuild would refuse this board, also when an older run certified it clean
         _mark_pending(path, obj)
         raise CheckpointError("; ".join(f"card {card}: {lo.CARD_ID}" for card in refused))
-    named = settings.get(TEXTS)
-    _require(not now.paused and (named or not unconfirmed(conn, draining=True))
-             and not conn.execute("SELECT 1 FROM kanban_linear_out_conflict LIMIT 1").fetchone(), UNSETTLED)
-    return now, path, obj, _refused_texts(conn, tr) if named else None
+    held = now.paused or conn.execute("SELECT 1 FROM kanban_linear_out_conflict LIMIT 1").fetchone()
+    if held and AS_OF in obj:   # no local write says so there: Linear may hold another text than at that time
+        _mark_pending(path, obj)
+    _require(not held, UNSETTLED)
+    return now, path, obj
+
+
+def _ready(conn, board, settings, enrollment, tr):
+    """:func:`_owned` and the refused texts, once every other local change is confirmed. They are None without the
+    :data:`TEXTS` switch: then there may be none either."""
+    from hermes_cli.kanban_linear_rebuild import unconfirmed
+
+    owned, named = _owned(conn, board, settings, enrollment), settings.get(TEXTS)
+    _require(named or not unconfirmed(conn, draining=True), UNSETTLED)
+    return *owned, _refused_texts(conn, tr) if named else None
+
+
+def _receipts(conn, obj, refused, unsent):
+    """:data:`AS_OF`: ``(digests, unread, withheld)`` of this snapshot. ``digests``: the receipt of everything Linear is
+    known to hold, by its last read-back, also of a card in ``unsent``. ``unread``: the names a send may have put in
+    Linear with no receipt since. A card whose earlier content is in doubt refuses the checkpoint: its next send
+    settles it."""
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_transport as lt
+
+    named, allowed, scope_ = Withheld(refused), dict(excluded_pairs(obj)), cap.linear_included_cards(conn)
+    have = {(kind, key): (rev, value) for kind, key, rev, value in conn.execute(
+        f"SELECT kind,key,generation,digest FROM {PROOF}")}
+    confirmed = {(kind, key): rev for kind, key, rev in conn.execute("SELECT * FROM kanban_linear_out_confirmed")}
+    sent = {(kind, key): rid for kind, key, rid in conn.execute("SELECT * FROM kanban_linear_out_sent")}
+    removed = {key: value for key, value in conn.execute(
+        f"SELECT key, digest FROM {REMOVALS}")} if _has_table(conn, REMOVALS) else {}
+    stamps = dict(conn.execute(f"SELECT key, kind FROM {LINK_STAMPS}")) if _has_table(conn, LINK_STAMPS) else {}
+    out, unread = [], {"card": [], "comment": [], "link": []}
+
+    def receipt(kind, key):
+        """Is there one, of the confirmed content?"""
+        ok = (kind, key) in have and have[(kind, key)][0] == confirmed.get((kind, key))
+        never = (kind, key) not in confirmed
+        _require(ok or (f"{kind}:{key}" in unsent and (kind != "card" or never)),
+                 f"{kind} {key}: no exact read-back of what Linear holds")
+        if ok:
+            out.append(have[(kind, key)][1])
+        else:
+            unread[kind].append(key)
+        return ok
+
+    mapped = {key: lt.linear_id(rid) for (kind, key), rid in sent.items() if kind == "card" and key not in scope_}
+    _require(mapped == allowed, "a mapped card is missing or excluded")
+    there = set(named.stubs)
+    for (kind, key) in sent:
+        if kind == "card" and key not in allowed and key not in named.stubs and receipt("card", key):
+            there.add(key)
+            rev, value = have.get(("record", key), (None, None))
+            if rev != confirmed[("card", key)]:   # confirmed before the board had the switch: the card is what was sent
+                _require(f"card:{key}" not in unsent, f"card {key}: no exact read-back of its status")
+                now = cap._state(conn, "card", key) or {}
+                value = projection_proof(["record", key, now.get("status"), now.get("priority")])
+            out.append(value)
+    _require(there, "no supported cards")
+    skipped = cap.linear_comment_ids(conn, {*allowed, *unread["card"]})
+    for (kind, key) in sent:
+        parent, _, child = key.partition(">")
+        if kind == "comment" and key not in named.comments and key not in skipped:
+            receipt("comment", key)
+        elif kind == "link":
+            _require((parent in allowed) == (child in allowed), f"link {key}: crosses the excluded identity set")
+            if child in allowed or child in unread["card"] or key in named.links:
+                continue
+            if ("link", key) not in confirmed and key in removed and f"link:{key}" not in unsent:
+                out.append(removed[key])   # a typed removal proven by a retired same-scope incarnation
+            elif parent not in there and stamps.get(key, "").startswith("active:"):
+                unread["link"].append(key)   # a rebuild has no card to hang it on
+            else:
+                receipt("link", key)
+    links = cap.linear_crossing_links(conn)
+    ends = {end for parent, child, _ in links for end in (parent, child)}
+    return out, {"cards": sorted(unread["card"]), "comments": sorted(map(int, unread["comment"])),
+                 "links": sorted(unread["link"])}, _withheld(links, ends - scope_, scope_, sent, ends | scope_)
+
+
+def _unsent_by_card(unsent):
+    """``{card: [1 when the card itself changed, comments, links]}``; a link is its child's."""
+    cards = {}
+    for ref, touched in unsent.items():
+        kind, _, key = ref.partition(":")
+        for card in [key.partition(">")[2]] if kind == "link" else touched:
+            cards.setdefault(card, [0, 0, 0])[("card", "comment", "link").index(kind)] += 1
+    return cards
+
+
+def _certify_as_of(conn, obj, refused, unsent, at):
+    """``obj`` as the clean :data:`AS_OF` witness of this snapshot."""
+    receipts, unread, held = _receipts(conn, obj, refused, unsent)
+    new = {**{k: v for k, v in obj.items() if k not in _CLEAN_ONLY}, **({"withheld": held} if held else {}),
+           **({TEXTS: refused} if refused else {}), **_past_cap(conn),
+           AS_OF: {"at": at, "cards": _unsent_by_card(unsent), "unread": unread}}
+    return {**new, "digest": digest(new, receipts=receipts)}
+
+
+def _publish_as_of(conn, board, settings, enrollment, tr):
+    """:func:`publish` for a board with :data:`AS_OF`. It reads one snapshot and holds neither the write lock nor, while
+    it reads, the witness lock that every local write takes; the board sync lock keeps every send out."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_linear_rebuild import unconfirmed
+
+    db, _ = _bound(conn)
+    kb._assert_not_delegated_child_mutation(str(db))
+    conn.execute("BEGIN")
+    try:
+        at = int(time.time())
+        with _lock(_path(db)):
+            now, path, obj = _owned(conn, board, settings, enrollment)
+            if obj["version"] != FORMAT:
+                _mark_pending(path, obj)
+                raise CheckpointError(LEGACY_FORMAT)
+        unsent = {} if settings.get(TEXTS) else unconfirmed(conn, draining=True)
+        refused = _refused_texts(conn, tr, unsent) if settings.get(TEXTS) else None
+        try:
+            new = _certify_as_of(conn, {**obj, "generation": now.revision}, refused, unsent, at)
+        except CheckpointError:
+            with _lock(path):
+                _mark_pending(path, read(path))
+            raise
+    finally:
+        conn.execute("ROLLBACK")
+    with _lock(path):   # local writes may have marked it pending or renumbered its device since; nothing else can
+        return _changed(path, {**new, "file": read(path)["file"]}, "clean")
+
+
+def recertify(conn, tr):
+    """:data:`AS_OF`: after a flush outside linear-sync (the claim door) sent something, the witness of now. Refused, it
+    stays pending until the next sync."""
+    from hermes_cli import kanban_linear_out as lo
+
+    if not getattr(tr, "as_of", False) or not _present(conn):
+        return
+    try:
+        bound = lo.linear_settings(conn)
+        if bound and read(_path(_bound(conn)[0]))["state"] == "pending":
+            publish(conn, *bound, tr)
+    except (CheckpointError, lo.LinearOutRefused, OSError, sqlite3.Error):
+        pass   # no part of what was sent
 
 
 def _certify(path, conn, tr, obj, excluded, refused):
@@ -947,6 +1167,9 @@ def publish(conn, board, settings, enrollment, tr):
     """The clean witness, now or already published for this generation."""
     from hermes_cli import kanban_db as kb, kanban_linear_out as lo
 
+    if settings.get(AS_OF):
+        with lo.board_sync_lock(conn), lo.sr.one_store_reading():
+            return _publish_as_of(conn, board, settings, enrollment, tr)
     with lo.board_sync_lock(conn), lo.sr.one_store_reading(), kb.write_txn(conn):
         db, _ = _bound(conn)
         with _lock(_path(db)):
@@ -1033,14 +1256,15 @@ def bootstrap(conn, board, settings, enrollment, tr):
             _require(now.revision == revision and obj == base and again == refused,
                      "board changed before checkpoint publication")
             next_obj = {**obj, "version": FORMAT, "generation": now.revision}
-            next_obj.pop("excluded", None)
-            next_obj.pop("withheld", None)
-            next_obj.pop(TEXTS, None)
-            next_obj.pop(PAST_CAP, None)
+            for field in ("excluded", *_CLEAN_ONLY):
+                next_obj.pop(field, None)
             if pairs:
                 next_obj["excluded"] = pairs
             # The ordinary strict projection now holds on its own receipts.
-            next_obj = _certify(path, conn, tr, next_obj, {tuple(p) for p in pairs}, refused)
+            if settings.get(AS_OF):
+                next_obj = _changed(path, _certify_as_of(conn, next_obj, refused, {}, int(time.time())), "clean")
+            else:
+                next_obj = _certify(path, conn, tr, next_obj, {tuple(p) for p in pairs}, refused)
             kinds = Counter(json.loads(r)[0] for r in local.elements())
             return {"generation": now.revision, "already_clean": False, "cards": kinds["card"],
                     "comments": kinds["comment"], "links": kinds["active"] + kinds["removed"],
@@ -1048,7 +1272,8 @@ def bootstrap(conn, board, settings, enrollment, tr):
                     "withheld": withheld_count(next_obj), TEXTS: next_obj.get(TEXTS)}
 
 
-def digest(witness, rows):
+def digest(witness, rows=(), receipts=None):
+    """``receipts``: of the rows, where the publisher of an :data:`AS_OF` witness has no rows."""
     h = hashlib.sha256()
     head = [DOMAIN, witness["scope"], witness["incarnation"], witness["generation"]]
     if "excluded" in witness:   # the excluded identity set is committed with the rows, separately from them
@@ -1059,7 +1284,12 @@ def digest(witness, rows):
         head += [TEXTS, witness[TEXTS]]
     if PAST_CAP in witness:
         head += [PAST_CAP, witness[PAST_CAP]]
+    if AS_OF in witness:
+        head += [AS_OF, witness[AS_OF]]
+        lines = [r.encode("ascii") for r in (map(projection_proof, rows) if receipts is None else receipts)]
+    else:
+        lines = map(_json, rows)
     h.update(_json(head) + b"\n")
-    for row in sorted(_json(r) for r in rows):
+    for row in sorted(lines):
         h.update(row + b"\n")
     return h.hexdigest()

@@ -55,6 +55,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import sys
 import uuid
 from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol
@@ -189,25 +190,33 @@ def link_scope(conn: sqlite3.Connection, key: str, *, excluded: Optional[set[str
     return LINK_WITHHELD
 
 
-LARGE_MAX_CARDS, LARGE_MAX_COMMENTS = 336, 1492
+# t_721ce4c3: Linear refuses the 2,001st comment on an issue and the 201st new one in a minute (read live on 2026-12-25).
+# The 100 left under the first are for what people write in Linear and for a comment that landed unrecorded. Half of the
+# second: two runs may fall in one minute.
+MAX_ISSUE_COMMENTS, NEW_COMMENTS_PER_RUN = 1900, 100
+COMMENTS_FULL, COMMENTS_WAIT = "issue_comments_full", "issue_comments_paced"   # why such a comment was not sent
+LARGE_MAX_CARDS, LARGE_MAX_COMMENTS = 336, 1492   # the plain index's bytes end below Linear's limit
 # t_eb9d3edf: a large enrollment whose comment index travels compact (kanban_linear_comment_index). Measured at
 # the maximum body: 2,154 attributed comments with mixed labels = 237,831 metadata bytes (cap 261,077).
-COMPACT_MAX_CARDS, COMPACT_MAX_COMMENTS = 675, 2154
-# t_e4777f23: a large enrollment whose index may span attachments (kanban_linear_split_index). Both are choices, not
-# byte limits: a card's 10,000 entries take 4 attachments. A card that grows past it: :func:`comments_past_cap`.
-SPLIT_MAX_CARDS, SPLIT_MAX_COMMENTS = 1500, 10_000
+COMPACT_MAX_CARDS, COMPACT_MAX_COMMENTS = 675, MAX_ISSUE_COMMENTS
+# t_e4777f23: a large enrollment whose index may span attachments (kanban_linear_split_index).
+SPLIT_MAX_CARDS, SPLIT_MAX_COMMENTS = 1500, MAX_ISSUE_COMMENTS
 
 
-def comments_past_cap(conn: sqlite3.Connection, card: Optional[str] = None) -> dict[str, set[str]]:
-    """t_e4777f23: ``{card: comment ids}`` a split board keeps local for good, the ones that came after a card's
-    :data:`SPLIT_MAX_COMMENTS`. They are not pending: the card is claimed and the board certified without them, and
-    ``linear-sync``, the checkpoint, the rebuild and the rebuilt ``show`` say how many there are. No other board has
-    any."""
+def comment_cap(conn: sqlite3.Connection) -> int:
+    """The most comments of one card this board puts in Linear, by its comment index format."""
     try:
         row = conn.execute("SELECT comment_index FROM kanban_linear_out_format").fetchone()
     except sqlite3.OperationalError:   # an enrollment from before the table
-        return {}
-    return cap.linear_comments_past_cap(conn, SPLIT_MAX_COMMENTS, card) if row and row[0] == SPLIT_FORMAT else {}
+        row = None
+    return {SPLIT_FORMAT: SPLIT_MAX_COMMENTS, "ci2": COMPACT_MAX_COMMENTS}.get(row and row[0], LARGE_MAX_COMMENTS)
+
+
+def comments_past_cap(conn: sqlite3.Connection, card: Optional[str] = None) -> dict[str, set[str]]:
+    """t_e4777f23: ``{card: comment ids}`` the board keeps local for good, the ones that came after a card's
+    :func:`comment_cap`. They are not pending: the card is claimed and the board certified without them, and
+    ``linear-sync``, the checkpoint, the rebuild and the rebuilt ``show`` say how many there are."""
+    return cap.linear_comments_past_cap(conn, comment_cap(conn), card)
 
 
 def disposition_text(conn) -> str:
@@ -226,14 +235,15 @@ def disposition_text(conn) -> str:
 
 def past_cap_text(conn: sqlite3.Connection) -> str:
     """The line ``linear-sync`` prints for each included card with :func:`comments_past_cap`."""
-    return "".join(f"comments: {card} has {len(keys)} past the cap of {SPLIT_MAX_COMMENTS} per card: they stay on this "
+    return "".join(f"comments: {card} has {len(keys)} past the cap of {comment_cap(conn)} per card: they stay on this "
                    "board, are not sent, and hold neither the card nor the checkpoint\n"
                    for card, keys in sorted(comments_past_cap(conn).items()) if included(conn, card))
 
 
 def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: bool = False,
                   attribution: bool = False, split: bool = False) -> Optional[str]:
-    """Refuse a fresh enrollment over its profile's active-first count limits, never truncate.
+    """Refuse a fresh enrollment over its profile's active-first count limits. A card with more comments than Linear
+    takes is no reason: no profile could hold it, so what is past the cap stays local (:func:`comments_past_cap`).
     The tentative exclusion rows used to count the cohort are rolled back."""
     from hermes_cli import kanban_mirror_egress as eg
     conn.execute("BEGIN IMMEDIATE")
@@ -253,8 +263,6 @@ def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: boo
                 "author) AS a FROM (SELECT task_id, author FROM task_comments UNION ALL SELECT task_id, author "
                 "FROM kanban_capture_retained) WHERE task_id NOT IN (SELECT card FROM kanban_linear_out_excluded) "
                 "GROUP BY task_id)").fetchone()
-        if split and stored_index_format(conn) == SPLIT_FORMAT:
-            most = min(most, SPLIT_MAX_COMMENTS)   # a re-enrollment: what is past the cap stays local, as before
     finally:
         conn.execute("ROLLBACK")
     if (compact or split) and not large:
@@ -262,7 +270,7 @@ def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: boo
     card_cap, comment_cap = ((SPLIT_MAX_CARDS, SPLIT_MAX_COMMENTS) if split
                              else (COMPACT_MAX_CARDS, COMPACT_MAX_COMMENTS) if compact
                              else (LARGE_MAX_CARDS, LARGE_MAX_COMMENTS) if large else (eg.MAX_CARDS, eg.MAX_COMMENTS))
-    if cards > card_cap or most > comment_cap:
+    if cards > card_cap or (most > comment_cap and not (compact or split)):
         return (f"refused ({REFUSE_TOO_LARGE}): {cards} active card(s) (cap {card_cap}) and up to {most} "
                 f"comment(s) on one of them (cap {comment_cap}); nothing enrolled, nothing sent")
     if compact and attribution:
@@ -612,7 +620,9 @@ def _matches(remote: Optional[dict], sent: dict, loose: Any = ()) -> bool:
         loose = ()
     if remote.get("initial_priority") == _guard("priority", remote["state"]["priority"]):
         loose = (*loose, "priority")
-    strip = lambda p: {**p, "state": {k: v for k, v in p["state"].items() if k not in GUARDED}}  # noqa: E731
+    # The assignee never leaves the board: a read takes it from the local row, which may be newer than ``sent`` by now.
+    strip = lambda p: {**p, "state": {k: v for k, v in p["state"].items()   # noqa: E731
+                                      if k not in GUARDED and k != "assignee"}}
     wire = {k: v for k, v in remote.items()
             if k not in ("record_stale", "partial_record", "record_status", "initial_priority", "record_priority",
                          "ack_issue", "ack_changes", "ack_observed", "ack_priority")}
@@ -687,7 +697,7 @@ def _confirm(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict] = N
                      (rev.kind, rev.key, rev.generation))
         if evidence := getattr(remote, "checkpoint_record", None):
             from hermes_cli.kanban_linear_checkpoint import confirm
-            confirm(conn, rev.kind, rev.key, rev.generation, evidence)
+            confirm(conn, rev.kind, rev.key, rev.generation, evidence, getattr(remote, "checkpoint_state", None))
         if rev.kind == "link" and rev.remote_id:
             conn.execute(_LINK_BASELINE)
             conn.execute("INSERT OR REPLACE INTO kanban_linear_out_link_kind VALUES (?, ?, ?)",
@@ -848,6 +858,7 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
     if decided is not None:
         return (*decided, 0)
     raised = False
+    receipts = cp.take_receipts(conn, transport, [rev])
     try:
         transport.send(rev)
     except Exception:
@@ -856,6 +867,8 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
         after = transport.read(rev.kind, rev.remote_id)
     except Exception:
         return PENDING, "read_failed", 1
+    if not raised:
+        cp.put_back(conn, receipts, rev, after)
     status, reason = _after_send(conn, rev, remote, after, raised, comments)
     if raised and status == PENDING and rev.kind in ("comment", "link"):
         reason = getattr(transport, "last_refusal", "") or reason
@@ -1159,8 +1172,24 @@ def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments
         return Outcome(PENDING if unconfirmed(conn, card) else CONFIRMED, "", sent, done)
 
 
+def _begin_cards(conn: sqlite3.Connection, transport: Any, cards: list, todo: dict, tally: dict) -> dict[str, Outcome]:
+    """:func:`flush_cards`, first batch: the keys and the tally of each card; the outcome of one already in conflict."""
+    pace = NEW_COMMENTS_PER_RUN if getattr(transport, "paced", True) else sys.maxsize
+    pending_ack = getattr(transport, "pending_issue_ack", None)
+    if pending_ack and getattr(transport, "large", False):
+        cards.sort(key=lambda key: not pending_ack(key))
+    out = {}
+    for card in cards:
+        if _conflicted(conn, card):
+            out[card] = Outcome(CONFLICT, "conflict_recorded")
+        else:
+            todo[card] = _flush_keys(conn, card, transport)
+            tally[card] = [0, 0, "", set(), False, pace, ""]
+    return out
+
+
 def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, comments: Any = None,
-                enrollment_id: Optional[str] = None) -> dict[str, Outcome]:
+                enrollment_id: Optional[str] = None, recertify: bool = False) -> dict[str, Outcome]:
     """B1: :func:`flush` for many cards at O(revisions / batch) requests, the sync lock held for each batch. The cards'
     unconfirmed keys, each card's oldest first, are taken through :func:`_next` (the same local decision) into
     batches of ``transport.batch_size()``. Per batch: ONE read of all of them (``transport.prefetch``); per revision, in
@@ -1170,14 +1199,19 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
     own matching read-back, so one failed alias leaves only its revision (and its card) pending; a request with no
     reply leaves the whole batch pending, resent next time under the same ids. A card stops at its first revision
     not confirmed, as in :func:`flush`. When a reply named an alias error, a card stopped without one of its own (a
-    server that stops executing a request at its first failed alias) is taken once more in a later batch.
-    ``{card: Outcome}``; a transport without ``send_batch`` is flushed card by card."""
+    server that stops executing a request at its first failed alias) is taken once more in a later batch. At most
+    :data:`NEW_COMMENTS_PER_RUN` comments of a card are created; those, or a limit Linear names, end the card's comments
+    for this run and nothing else of it (PENDING :data:`COMMENTS_WAIT`: later runs go on with them).
+    ``{card: Outcome}``; a transport without ``send_batch`` is flushed card by card. ``recertify``: no sync follows
+    that would publish the checkpoint again (``kanban_linear_checkpoint.recertify``)."""
     cards = list(dict.fromkeys(cards))
     if not hasattr(transport, "send_batch"):
         return {c: flush(conn, c, transport, comments=comments, enrollment_id=enrollment_id) for c in cards}
     out: dict[str, Outcome] = {}
     todo: dict[str, list] = {}
-    tally: dict = {}   # card -> [sent, confirmed, first skip reason, keys left pending, rolled back by another]
+    # card -> [sent, confirmed, first skip reason, keys left pending, rolled back by another, comments it may still
+    # create, the limit that ended them]
+    tally: dict = {}
     again: set = set()
 
     def stop(card: str, status: str, reason: str) -> None:
@@ -1197,15 +1231,7 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
                 break
             if first:
                 first = False
-                pending_ack = getattr(transport, "pending_issue_ack", None)
-                if pending_ack and getattr(transport, "large", False):
-                    cards.sort(key=lambda key: not pending_ack(key))
-                for card in cards:
-                    if _conflicted(conn, card):
-                        out[card] = Outcome(CONFLICT, "conflict_recorded")
-                    else:
-                        todo[card] = _flush_keys(conn, card, transport)
-                        tally[card] = [0, 0, "", set(), False]
+                out.update(_begin_cards(conn, transport, cards, todo, tally))
             batch: list = []   # (card, Revision)
             # A rolled-back retry drains in batches of its own, never behind untried work whose own failed alias
             # could roll it back a second time (Prism a1d46460fda0, round 3).
@@ -1215,6 +1241,9 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
                     kind, key = queue.pop(0)
                     if any(rev.kind == kind and rev.key == key for _, rev in batch):
                         continue   # a link is a key of both its cards: once per batch (settled by the read-back)
+                    if kind == "comment" and tally[card][5] <= 0:   # before an id is reserved for it
+                        tally[card][3].add(key)
+                        continue
                     if kind != "card" and getattr(transport, "pending_issue_ack", lambda _: False)(
                             key.partition(">")[2] if kind == "link" else card):
                         if batch:
@@ -1244,16 +1273,62 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
                     todo[card] = [(k, key) for k, key in _flush_keys(conn, card, transport)
                                   if key not in tally[card][3]]
             for card in [c for c in todo if not todo[c]]:   # after the read-back: a link it shares is settled
-                stop(card, *_settled(conn, card, tally[card][2]))
+                stop(card, *_settled(conn, card, tally[card][2], tally[card][5] <= 0, tally[card][6]))
+    if recertify:
+        from hermes_cli import kanban_linear_checkpoint as cp
+        cp.recertify(conn, transport)
     return out
 
 
-def _settled(conn: sqlite3.Connection, card: str, skipped: str) -> tuple[str, str]:
-    """A card with nothing left to send: pending with its first skip reason, pending for a write committed after
-    its snapshot (a newer generation), else confirmed."""
+def _settled(conn: sqlite3.Connection, card: str, skipped: str, ended: bool = False, limit: str = "") -> tuple[str, str]:
+    """A card with nothing left to send: pending with its first skip reason, pending for comments that wait for a later
+    run (``ended``: this one created no more; ``limit``: why) or for a write committed after its snapshot (a newer
+    generation), else confirmed."""
     if skipped:
         return PENDING, skipped
-    return (PENDING if unconfirmed(conn, card) else CONFIRMED), ""
+    left = unconfirmed(conn, card)
+    waiting = sum(kind == "comment" for kind, _, _ in left) if ended else 0
+    if waiting and limit == COMMENTS_FULL and card not in comments_past_cap(conn, card):
+        return PENDING, f"{COMMENTS_FULL}: Linear takes no more on this card's issue; {waiting} comment(s) not sent"
+    if waiting:
+        return PENDING, f"{COMMENTS_WAIT}: {waiting} comment(s) go out in later runs"
+    return (PENDING if left else CONFIRMED), ""
+
+
+def _limited_comment(conn: sqlite3.Connection, key: str, limit: str, mine: list) -> None:
+    """A limit of its issue refused comment ``key``: the card (its tally ``mine``) creates no more in this run. Refused
+    for good, the id reserved for it is given back, so on a card with its full count in Linear it stays local like
+    every later one."""
+    mine[3].add(key)
+    mine[5], mine[6] = 0, mine[6] if mine[6] == COMMENTS_FULL else limit
+    if limit == COMMENTS_FULL:
+        with _txn(conn):
+            conn.execute("DELETE FROM kanban_linear_out_sent WHERE kind = 'comment' AND key = ? AND NOT EXISTS (SELECT 1 "
+                         "FROM kanban_linear_out_confirmed c WHERE c.kind = 'comment' AND c.key = ?)", (key, key))
+
+
+def _read_back(conn: sqlite3.Connection, transport: Any, sent: list, unsent: set) -> dict:
+    """``{index in sent: what Linear holds}`` after a batch, read again while a revision not in ``unsent`` differs."""
+    after: dict = {}
+    waiting = list(range(len(sent)))
+    for attempt in range(transport.read_attempts()):
+        try:
+            transport.prefetch([sent[i][1] for i in waiting], attempt=attempt)
+        except Exception:   # health: allow BLE001 -- whatever stopped the read, the caller says read_failed
+            break
+        still = []
+        for i in waiting:
+            rev = sent[i][1]
+            try:
+                after[i] = transport.read(rev.kind, rev.remote_id)
+            except Exception:   # health: allow BLE001 -- the same
+                after.pop(i, None)
+            if i not in unsent and not _matches(after.get(i), rev.payload, _loose(conn, rev)):
+                still.append(i)
+        waiting = still
+        if not waiting:
+            break
+    return after
 
 
 def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments: Any, tally: dict, stop: Any) -> bool:
@@ -1293,6 +1368,11 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
                 stop(card, PENDING, "read_failed")
                 continue
             decided = _before_send(conn, rev, remote, comments)
+            if decided is None and rev.kind == "comment" and remote is None:   # it will be created
+                if tally[card][5] <= 0:
+                    tally[card][3].add(rev.key)
+                    continue
+                tally[card][5] -= 1
             if decided is None:
                 to_send.append((card, rev, remote))
             elif decided[0] == CONFIRMED:
@@ -1307,33 +1387,25 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
             return False
         alias_error = False
         own: set = set()   # revisions that failed on their own (their alias, or a refusal): not resent this flush
+        receipts, answered = cp.take_receipts(conn, transport, [rev for _, rev, _ in to_send]), True
         try:
             raised, alias_error = transport.send_batch([rev for _, rev, _ in to_send])
             own = set(raised)
         except Exception as exc:   # no usable reply: every revision of the batch is uncertain
+            answered = False
             raised = {i: f"send_uncertain: {type(exc).__name__}" for i in range(len(to_send))}
+        limited = {i: code for i in own if (code := getattr(transport, "comment_limited", lambda _: "")(raised[i]))}
+        unsent = {i for i in own if i in limited or getattr(transport, "size_refused", lambda _: False)(raised[i])}
         for card, _rev, _ in to_send:
             tally[card][0] += 1
-        after: dict = {}
-        waiting = list(range(len(to_send)))
-        for attempt in range(transport.read_attempts()):
-            try:
-                transport.prefetch([to_send[i][1] for i in waiting], attempt=attempt)
-            except Exception:
-                break
-            still = []
-            for i in waiting:
-                try:
-                    after[i] = transport.read(to_send[i][1].kind, to_send[i][1].remote_id)
-                except Exception:
-                    after.pop(i, None)
-                if not _matches(after.get(i), to_send[i][1].payload, _loose(conn, to_send[i][1])):
-                    still.append(i)
-            waiting = still
-            if not waiting:
-                break
+        after = _read_back(conn, transport, to_send, unsent)
         for i, (card, rev, before) in enumerate(to_send):
-            if i in own and getattr(transport, "size_refused", lambda _: False)(raised[i]):
+            if answered and i in after:
+                cp.put_back(conn, receipts, rev, after[i])
+            if i in limited:
+                _limited_comment(conn, rev.key, limited[i], tally[card])
+                continue
+            if i in unsent:
                 if rev.kind == "card":
                     stop(card, PENDING, raised[i])
                 else:
@@ -1644,7 +1716,7 @@ def _flush_bounded(path: str, gate: Gate, cards: Any, limit: Optional[int] = Non
             # the real transport works on the board's OUT tables: bound to THIS connection, only when there is work
             bind = getattr(gate.transport, "bind", None)
             transport = bind(conn) if bind else gate.transport
-            outs = flush_cards(conn, todo, transport, enrollment_id=gate.enrollment_id)   # B1: in batches
+            outs = flush_cards(conn, todo, transport, enrollment_id=gate.enrollment_id, recertify=True)   # B1: in batches
             for card in todo:
                 out = outs[card]
                 if out.status != CONFIRMED:

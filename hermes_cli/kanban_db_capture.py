@@ -170,7 +170,8 @@ def linear_excluded_cards(conn: sqlite3.Connection) -> set[str]:
 
 def linear_included_cards(conn: sqlite3.Connection) -> set[str]:
     """Every stored card id in the Linear scope, on the caller's snapshot; the complement of the exclusions."""
-    return {r[0] for r in conn.execute("SELECT id FROM tasks")} - linear_excluded_cards(conn)
+    out = f" WHERE id NOT IN ({LINEAR_EXCLUDED_SELECT})" if has_linear_exclusion_table(conn) else ""
+    return {r[0] for r in conn.execute("SELECT id FROM tasks" + out)}
 
 
 def refresh_linear_exclusions(conn: sqlite3.Connection) -> None:
@@ -226,6 +227,46 @@ def link_endpoints(conn: sqlite3.Connection, parent: str, child: str) -> tuple[b
     return bool(row[0]), bool(row[1])
 
 
+def linear_dirty_in_scope(conn: sqlite3.Connection, since: int, *, sent_links: bool) -> Iterable[tuple]:
+    """``(kind, key, {its cards}, {those out of scope})`` of every dirty key newer than ``since``, without the ones
+    wholly out of scope: a board keeps those for good, a hundred for each key that will be sent (t_721ce4c3).
+    ``sent_links``: a link out of scope is listed all the same when it was sent once."""
+    out = LINEAR_EXCLUDED_SELECT if has_linear_exclusion_table(conn) else "SELECT NULL WHERE 0"
+    is_out = "{} IN (SELECT card FROM out)".format
+    ends = ("substr(key, 1, instr(key, '>') - 1)", "substr(key, instr(key, '>') + 1)")
+    was_sent = "EXISTS (SELECT 1 FROM kanban_linear_out_sent s WHERE s.kind = 'link' AND s.key = keys.key)"
+    for kind, key, a, b, a_out, b_out in conn.execute(
+            f"WITH out(card) AS MATERIALIZED ({out}), keys AS ("
+            " SELECT kind, key, key AS a, NULL AS b FROM kanban_capture_dirty WHERE kind = 'card' AND generation > :since"
+            f" UNION ALL SELECT kind, key, {ends[0]}, {ends[1]} FROM kanban_capture_dirty"
+            "  WHERE kind = 'link' AND generation > :since"
+            " UNION ALL SELECT d.kind, d.key, c.task_id, r.task_id FROM kanban_capture_dirty d"
+            "  LEFT JOIN task_comments c ON c.id = CAST(d.key AS INTEGER)"
+            "  LEFT JOIN kanban_capture_retained r ON r.comment_id = CAST(d.key AS INTEGER)"
+            "  WHERE d.kind = 'comment' AND d.generation > :since)"
+            f" SELECT kind, key, a, b, {is_out('a')}, {is_out('b')} FROM keys WHERE COALESCE(a, b) IS NULL"
+            f" OR (a IS NOT NULL AND NOT {is_out('a')}) OR (b IS NOT NULL AND NOT {is_out('b')})"
+            + (f" OR (kind = 'link' AND {was_sent})" if sent_links else "") + " ORDER BY kind, key",
+            {"since": since}):
+        yield kind, key, {x for x in (a, b) if x is not None}, {x for x, gone in ((a, a_out), (b, b_out)) if gone}
+
+
+def linear_comment_ids(conn: sqlite3.Connection, cards: Iterable[str]) -> set[str]:
+    """The ids of every comment of ``cards``, pruned ones too."""
+    return {str(cid) for card in cards for cid, in conn.execute(
+        "SELECT id FROM task_comments WHERE task_id = ? UNION "
+        "SELECT comment_id FROM kanban_capture_retained WHERE task_id = ?", (card, card))}
+
+
+def linear_crossing_links(conn: sqlite3.Connection) -> list[tuple]:
+    """``(parent, child, kind)`` of every link with exactly one end out of scope."""
+    if not has_linear_exclusion_table(conn):
+        return []
+    ends = [f"({end} IN (SELECT card FROM out))" for end in ("parent_id", "child_id")]
+    return [tuple(r) for r in conn.execute(f"WITH out(card) AS MATERIALIZED ({LINEAR_EXCLUDED_SELECT}) SELECT parent_id, "
+                                           f"child_id, kind FROM task_links WHERE {ends[0]} != {ends[1]}")]
+
+
 def linear_purged_parent_removal(conn: sqlite3.Connection, parent: str, child: str) -> bool:
     """A mapped link to a purged parent, with the child present and no local edge row."""
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
@@ -250,9 +291,9 @@ def linear_enrollment_size(conn: sqlite3.Connection) -> tuple[int, int]:
 
 
 def linear_comments_past_cap(conn: sqlite3.Connection, most: int, card: Optional[str] = None) -> dict[str, set[str]]:
-    """t_e4777f23: ``{card: comment ids}`` a split board keeps local (one ``card``, or every card): on a card with ``most``
-    comments that have a Linear id, every other one. Which they are never changes, since an id is never taken back. A
-    person's comment imported from Linear is none of them."""
+    """t_e4777f23: ``{card: comment ids}`` a board keeps local (one ``card``, or every card): on a card with ``most`` comments
+    that have a Linear id, every other one. Once there they stay: an id is only taken back from a comment that Linear
+    refused for good, which then is one of them. A person's comment imported from Linear is none of them."""
     names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if not {"kanban_linear_out_sent", "kanban_capture_retained"} <= names:
         return {}

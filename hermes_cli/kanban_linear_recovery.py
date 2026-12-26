@@ -103,6 +103,20 @@ def _actor(node, field):
     return value.get("id") if isinstance(value, dict) and isinstance(value.get("id"), str) else None
 
 
+def _check_excluded_links(iid, tid, links, excluded_tasks):
+    """The child owns the edge. Skipping its text must not hide an included parent."""
+    _checked(isinstance(links, dict), f"issue {iid}: missing excluded link index")
+    for key, entry in links.items():
+        parent, _, child = key.partition(">")
+        _checked(parent in excluded_tasks and child == tid and parent != tid
+                 and isinstance(entry, dict) and entry.get("key") == key and entry.get("kind") == "link",
+                 f"issue {iid}: missing endpoint in excluded set")
+        if "deleted" not in entry:
+            state = entry.get("state")
+            _checked(isinstance(state, dict) and (state.get("parent_id"), state.get("child_id")) == (parent, tid),
+                     f"issue {iid}: malformed excluded link state")
+
+
 def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset(), withheld=None):
     """``excluded``: (task id, issue id) pairs a clean checkpoint committed by identity. Each must be read exactly
     once, as that exact pair, and is then skipped before its text is looked at (it is never staged).
@@ -147,24 +161,15 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset(), wi
                  f"issue {iid}: ambiguous attachment provenance")
         tid = raw.get("task_id")
         card = raw.get("card")
+        if tid in withheld.unread_cards and candidates[0]["url"] == prefix + tid:
+            continue   # its create has no known outcome: the checkpoint names it, unread
         _checked(raw.get("schema") == lt.SCHEMA and isinstance(tid, str) and candidates[0]["url"] == prefix + tid
                  and isinstance(card, dict) and card.get("id") == tid and tid not in seen_tasks
                  and not any(tid == t for t, _ in seen_excluded),
                  f"issue {iid}: inconsistent or duplicate migrated identity")
         if tid in excluded_tasks:
             _checked((tid, iid) in excluded, f"issue {iid}: excluded identity bound to another issue")
-            # The child owns the edge. Skipping its text must not hide an included parent.
-            skipped = raw.get("links")
-            _checked(isinstance(skipped, dict), f"issue {iid}: missing excluded link index")
-            for key, entry in skipped.items():
-                parent, _, child = key.partition(">")
-                _checked(parent in excluded_tasks and child == tid and parent != tid
-                         and isinstance(entry, dict) and entry.get("key") == key and entry.get("kind") == "link",
-                         f"issue {iid}: missing endpoint in excluded set")
-                if "deleted" not in entry:
-                    state = entry.get("state")
-                    _checked(isinstance(state, dict) and (state.get("parent_id"), state.get("child_id")) == (parent, tid),
-                             f"issue {iid}: malformed excluded link state")
+            _check_excluded_links(iid, tid, raw.get("links"), excluded_tasks)
             seen_excluded.add((tid, iid))
             continue
         stub = tid in withheld.stubs
@@ -351,7 +356,9 @@ def rebuild(path, enrollment, transport=None, *, bind=None, board=None, settings
             transport = bind()
         excluded = cp.excluded_pairs(witness)
         issues, bindings, relations, texts, details, unscoped = _inventory(
-            transport, enrollment, witness is not None, excluded, cp.Withheld((witness or {}).get(cp.TEXTS)))
+            transport, enrollment, witness is not None, excluded,
+            cp.Withheld((witness or {}).get(cp.TEXTS), (witness or {}).get(cp.AS_OF)))
+        as_of = (witness or {}).get(cp.AS_OF)
         with tempfile.TemporaryDirectory(prefix=".linear-rebuild-", dir=path.parent) as scratch:
             candidate = Path(scratch) / "records.db"
             if witness is not None:
@@ -363,6 +370,8 @@ def rebuild(path, enrollment, transport=None, *, bind=None, board=None, settings
                 for binding in bindings:
                     if binding.task_id in past:
                         details[binding.issue_id][cp.PAST_CAP] = past[binding.task_id]
+                    if as_of:
+                        details[binding.issue_id][cp.AS_OF] = [as_of["at"], *as_of["cards"].get(binding.task_id, (0, 0, 0))]
             # t_d94d416c: attribution provenance is the checkpoint comparison above, nothing else: certified only when
             # the witness digest (which binds author and created_at) matched; otherwise only an uncertified record.
             for detail in details.values():
@@ -385,7 +394,9 @@ def rebuild(path, enrollment, transport=None, *, bind=None, board=None, settings
                     os.link(candidate, path)  # atomically publish without clobbering a newly created destination
     return (result, sum(len(d["comments"]) for d in details.values()),
             sum(len(d["removed_links"]) for d in details.values()), unscoped,
-            "matched-to-checkpoint" if witness is not None else "unknown", len(excluded),
+            "partial-as-of-checkpoint" if as_of else "matched-to-checkpoint" if witness is not None else "unknown",
+            len(excluded),
             cp.withheld_count(witness) if witness is not None else "unknown",
             witness.get(cp.TEXTS) if witness is not None else "unknown",
-            (witness or {}).get(cp.PAST_CAP, {}).get("cards", {}))
+            (witness or {}).get(cp.PAST_CAP, {}).get("cards", {}),
+            as_of and {**as_of, "absent": set(as_of["cards"]) - {b.task_id for b in bindings}})

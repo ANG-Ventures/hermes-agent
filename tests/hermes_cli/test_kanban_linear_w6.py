@@ -10,6 +10,7 @@ boards and text in ``tmp_path``; no network, no credentials.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import stat
@@ -236,6 +237,7 @@ def _record(fake, iid) -> dict:
 
 def test_a_card_with_300_comments_keeps_its_record_under_40kb_and_confirms_every_comment(board_w1):
     conn, fake, tr = board_w1
+    fake.clock = itertools.count(0, 0.5).__next__   # two comments a second, inside Linear's 200 a minute
     a = kb.create_task(conn, title="alpha card", body=eg.synthetic_text(1, 12))
     bodies = [eg.synthetic_text(100 + i, 60) for i in range(300)]
     for body in bodies:

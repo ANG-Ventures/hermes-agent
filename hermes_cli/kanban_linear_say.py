@@ -1,0 +1,66 @@
+"""What ``linear-sync`` and its ``--rebuild`` print about a checkpoint and about what is not in Linear."""
+from __future__ import annotations
+
+import time
+
+from hermes_cli import kanban_linear_out as lo
+
+
+def utc(at: int) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+
+
+def as_of_lines(as_of: dict) -> list:
+    """t_721ce4c3: what a rebuild from a ``checkpoint_as_of`` checkpoint does not hold, in plain words."""
+    at, cards, absent = utc(as_of["at"]), as_of["cards"], as_of["absent"]
+    lines = [f"NOT the complete board. This is what Linear held at {at}. Everything written on the board after {at} is not "
+             "in Linear and not in this rebuild.",
+             f"At {at} " + (f"{len(cards)} card(s) had changes that were not in Linear yet; they are missing here:" if cards
+                            else "no card had a change that was not in Linear, besides what is listed below.")]
+    for card, (own, comments, links) in sorted(cards.items()):
+        what = ["its title, text, status or priority"] * bool(own) + [f"{comments} comment(s)"] * bool(comments) \
+            + [f"{links} link(s)"] * bool(links)
+        lines.append(f"  {card}: " + ("the whole card (Linear does not have it)" if card in absent else ", ".join(what)))
+    return lines
+
+
+def as_of_note(as_of) -> str:
+    """For a checkpoint line: the time it speaks of and the cards it names; '' for a checkpoint of the whole board."""
+    if not as_of:
+        return ""
+    names = sorted(as_of["cards"])
+    return (f" as of {utc(as_of['at'])}, later board writes are not in Linear; not sent yet: {len(names)} card(s)"
+            + (f" ({', '.join(names[:20])}{', ...' if len(names) > 20 else ''})" if names else ""))
+
+
+def withheld_texts_note(texts) -> str:
+    """`` withheld_texts=N (code=n, ...)`` for a checkpoint line; '' when Linear holds every text."""
+    return (f" withheld_texts={len(texts['texts'])} ("
+            + ", ".join(f"{code}={n}" for code, n in sorted(texts["codes"].items())) + ")") if texts else ""
+
+
+def not_recovered(as_of, past: dict, texts) -> str:
+    """What a rebuild does not hold, by name: ``as_of`` changes, comments ``past`` a card's cap, refused ``texts``."""
+    lines = as_of_lines(as_of) if as_of else []
+    lines += [f"comments past the cap of {card}: {n}, kept on the board only" for card, n in sorted(past.items())]
+    if texts and texts != "unknown":   # t_21816ec3: every text Linear was never sent
+        lines += [f"withheld text: {card} {field} {code}" + ("; the card is a stub" if field in ("title", "body") else "")
+                  for card, field, code, _ in texts["texts"]]
+        lines += [f"withheld behind {card}: comments={len(w['comments'])} links={len(w['links'])}"
+                  for card, w in sorted(texts["waiting"].items())]
+    return "".join(f"{line}\n" for line in lines)
+
+
+def flush_report(outs: dict, cards: list) -> tuple[str, int, int]:
+    """``(lines, cards that failed, those of them still to be sent)``. Comments that wait for a later run keep Linear's
+    pace: printed, and no failure of this one (t_721ce4c3)."""
+    lines, failed, unsent = "", 0, 0
+    for card in cards:
+        out = outs[card]
+        if out.status == lo.CONFIRMED:
+            continue
+        lines += f"{out.status} {card}: {out.reason or 'newer local change'}\n"
+        if not out.reason.startswith(f"{lo.COMMENTS_WAIT}:"):
+            failed += 1
+            unsent += out.status == lo.PENDING
+    return lines, failed, unsent
