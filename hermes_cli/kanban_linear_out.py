@@ -241,6 +241,10 @@ def left_behind(conn: sqlite3.Connection) -> dict[str, str]:
         f"AND (t.id IS NULL OR s.key IN ({_EXCLUDED})) ORDER BY s.key")}
 
 
+def first_ids(cards: list[str]) -> str:
+    return ", ".join(cards[:20]) + (f" and {len(cards) - 20} more" if len(cards) > 20 else "")
+
+
 def left_behind_text(conn: sqlite3.Connection) -> str:
     """The line ``linear-sync`` adds for :func:`left_behind`; '' when every issue follows its card."""
     left = left_behind(conn)
@@ -264,7 +268,8 @@ def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: boo
     conn.execute("BEGIN IMMEDIATE")
     try:
         conn.execute(next(s for s in _SCHEMA if "kanban_linear_out_excluded" in s))
-        cap.seed_linear_exclusions(conn, keep_sent=continues and bool(_unenrolled_boards(conn)))
+        keep_sent = continues and bool(_unenrolled_boards(conn))
+        cap.seed_linear_exclusions(conn, keep_sent=keep_sent)
         cards, most = cap.linear_enrollment_size(conn)
         labels = 0
         if compact or split:
@@ -278,6 +283,11 @@ def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: boo
                 "author) AS a FROM (SELECT task_id, author FROM task_comments UNION ALL SELECT task_id, author "
                 "FROM kanban_capture_retained) WHERE task_id NOT IN (SELECT card FROM kanban_linear_out_excluded) "
                 "GROUP BY task_id)").fetchone()
+        without, kept = cards, []
+        if keep_sent:   # what the switch adds, to say it in the refusal
+            cap.seed_linear_exclusions(conn)
+            without, _ = cap.linear_enrollment_size(conn)
+            kept = [card for card, status in left_behind(conn).items() if status != "deleted"]
     finally:
         conn.execute("ROLLBACK")
     if (compact or split) and not large:
@@ -287,7 +297,9 @@ def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: boo
                              else (LARGE_MAX_CARDS, LARGE_MAX_COMMENTS) if large else (eg.MAX_CARDS, eg.MAX_COMMENTS))
     if cards > card_cap or (most > comment_cap and not (compact or split)):
         return (f"refused ({REFUSE_TOO_LARGE}): {cards} active card(s) (cap {card_cap}) and up to {most} "
-                f"comment(s) on one of them (cap {comment_cap}); nothing enrolled, nothing sent")
+                f"comment(s) on one of them (cap {comment_cap}); nothing enrolled, nothing sent"
+                + (f". Without reenrol_continues: {without}; it keeps these closed cards, which have an issue: "
+                   + first_ids(kept) if kept else ""))
     if compact and attribution:
         from hermes_cli import kanban_linear_comment_index as ci
         if labels > ci.MAX_LABELS:

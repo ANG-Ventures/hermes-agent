@@ -999,8 +999,7 @@ def _left_behind(conn):
     from hermes_cli import kanban_linear_out as lo
 
     left = list(lo.left_behind(conn))
-    return ("a mapped card is missing or excluded" + (f": {', '.join(left[:20])}" if left else "")
-            + (f" and {len(left) - 20} more" if len(left) > 20 else ""))
+    return "a mapped card is missing or excluded" + (f": {lo.first_ids(left)}" if left else "")
 
 
 UNSETTLED = "local changes, pause or conflicts remain"

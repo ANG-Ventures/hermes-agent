@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import time
 from typing import Any, List, Optional, Tuple
 
 from agent.i18n import t
@@ -42,6 +43,36 @@ from hermes_cli.queue_verbs import QueueOp, parse_queue_payload
 logger = logging.getLogger(__name__)
 
 _PREVIEW = 60
+
+# Log-only: a producer re-offering one refused event every poll logged a line pair per lap
+# (t_b3a7666c: 305 pairs in 24 min). Per (line, session key): the first refusal logs, then at most
+# one line per window carrying the count it stood for. Delivery decisions never read this.
+_REFUSAL_LOG_WINDOW_S = 60.0
+
+
+def _refusal_log_suffix(runner: Any, kind: str, session_key: str) -> Optional[str]:
+    """None = suppress this refusal's log line; otherwise the suffix to append ("" on the first)."""
+    state = runner.__dict__.setdefault("_refusal_log_state", {})
+    now = time.monotonic()
+    entry = state.get((kind, session_key))
+    if entry is None:
+        if len(state) >= 1024:
+            state.clear()
+        state[(kind, session_key)] = [now, 0]
+        return ""
+    if now - entry[0] < _REFUSAL_LOG_WINDOW_S:
+        entry[1] += 1
+        return None
+    suppressed, elapsed = entry[1], now - entry[0]
+    entry[0], entry[1] = now, 0
+    return f" ({suppressed} more refusals in {elapsed:.0f} s)" if suppressed else ""
+
+
+def _refusal_log_reset(runner: Any, kind: str, session_key: str) -> None:
+    """The refusal episode is over: the next refusal logs at once."""
+    state = runner.__dict__.get("_refusal_log_state")
+    if state:
+        state.pop((kind, session_key), None)
 
 
 def is_system_event(runner: Any, event: Any) -> bool:
@@ -105,7 +136,7 @@ def record_steer_place(runner: Any, key: Optional[str], adapter: Any, event: Any
             pass
 
 
-def leftover_steer_index(runner: Any, key: Optional[str], items: List[Any], *, generation: Any = None) -> int:
+def leftover_steer_index(runner: Any, key: Optional[str], items: list[Any], *, generation: Any = None) -> int:
     """Where an unread leftover steer goes in *items*. With a place recorded (by the ending turn's
     generation, when given): right after the last item marked by ``record_steer_place``, else 0 (the
     steer came before everything queued). With no place recorded (a steer that bypassed
@@ -174,14 +205,14 @@ def log_items(runner: Any, op: str, key: str, items: Any, *, with_preview: bool 
         logger.debug("queue_mgmt item log failed for %s (%s)", key, op, exc_info=True)
 
 
-def held_list(runner: Any, key: str) -> Optional[List[Any]]:
+def held_list(runner: Any, key: str) -> Optional[list[Any]]:
     state = runner._peek_session_state(key)
     return getattr(state.conversation, "held_queue", None) if state else None
 
 
-def active_items(runner: Any, key: str, adapter: Any) -> List[Any]:
+def active_items(runner: Any, key: str, adapter: Any) -> list[Any]:
     slot = getattr(adapter, "_pending_messages", None) if adapter is not None else None
-    items: List[Any] = []
+    items: list[Any] = []
     if isinstance(slot, dict) and slot.get(key) is not None:
         items.append(slot[key])
     items.extend(runner._overflow_queue(key) or ())
@@ -206,7 +237,7 @@ def people_ahead(runner: Any, key: str, adapter: Any, event: Any) -> int:
     return ahead
 
 
-def rewrite_active(runner: Any, key: str, adapter: Any, items: List[Any], *, arm: Optional[bool] = True) -> bool:
+def rewrite_active(runner: Any, key: str, adapter: Any, items: list[Any], *, arm: Optional[bool] = True) -> bool:
     """Replace the active store with ``items`` in order; mutates the overflow list in place (I5b).
     Refuses, mutating nothing, when the adapter has no slot dict.
 
@@ -416,14 +447,14 @@ def reclaim_inflight(runner: Any, key: str, *, only: Any = None) -> int:
 
 # --------------------------------------------------------------------------- verbs
 
-def _store_for_verbs(runner: Any, key: str, adapter: Any) -> Tuple[str, List[Any]]:
+def _store_for_verbs(runner: Any, key: str, adapter: Any) -> tuple[str, list[Any]]:
     held = held_list(runner, key)
     if held:
         return "held", list(held)
     return "active", active_items(runner, key, adapter)
 
 
-def _write_store(runner: Any, key: str, adapter: Any, which: str, items: List[Any]) -> bool:
+def _write_store(runner: Any, key: str, adapter: Any, which: str, items: list[Any]) -> bool:
     if which == "held":
         held = runner._session_state(key).conversation.held_queue
         del held[:]
@@ -450,7 +481,7 @@ def format_list(runner: Any, key: str, adapter: Any) -> str:
     return "\n".join(lines)
 
 
-def _refuse_system(runner: Any, items: List[Any], *indices: int) -> Optional[str]:
+def _refuse_system(runner: Any, items: list[Any], *indices: int) -> Optional[str]:
     for idx in indices:
         if 1 <= idx <= len(items) and is_system_event(runner, items[idx - 1]):
             return t("gateway.queue.refused_system", index=idx)
@@ -564,7 +595,7 @@ def release_mode(runner: Any) -> str:
     return "merged" if mode == "merged" else "per_item"
 
 
-def merge_user_events(events: List[Any]) -> Any:
+def merge_user_events(events: list[Any]) -> Any:
     """One event carrying every user prompt of ``events`` in order (follow-up spec D3): texts joined
     by a blank line, media concatenated, the FIRST item's identity/reply anchor kept. The merged
     event is a shallow copy of the first item (source/thread metadata survive) with fresh media
@@ -785,7 +816,7 @@ def end_reset_note(runner: Any, key: str) -> None:
         logger.debug("queue_mgmt end_reset_note failed for %s", key, exc_info=True)
 
 
-def before_scope_clear(runner: Any, key: str, reason: str) -> Optional[List[Any]]:
+def before_scope_clear(runner: Any, key: str, reason: str) -> Optional[list[Any]]:
     """Called by ``_clear_conversation_scope`` before it resets ConversationState. Returns the held
     items to restore afterwards (automatic resets), records the drop count (user resets)."""
     # This runs inside THE conversation-boundary funnel: it must never raise, or a /new would fail

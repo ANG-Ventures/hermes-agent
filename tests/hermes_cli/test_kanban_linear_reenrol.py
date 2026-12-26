@@ -154,11 +154,20 @@ def test_a_card_deleted_while_out_is_named(rolled_back):
     assert f"a mapped card is missing or excluded: {CLOSED}\n" in step["stdout"], step
 
 
-def test_the_kept_cards_count_against_the_cap(rolled_back, monkeypatch):
+def test_over_the_cap_with_the_kept_cards_is_refused_by_name_before_anything_is_sent(rolled_back, monkeypatch):
+    fake, requests, tables = rolled_back, len(rolled_back.http), _rows("SELECT name FROM sqlite_master ORDER BY name")
     _status(CLOSED, "done")
+    _status(REOPENED, "ready")
     monkeypatch.setattr(lo, "SPLIT_MAX_CARDS", 6)
     step = cli("linear-sync")
-    assert step["exit"] == 2 and "7 active card(s) (cap 6)" in step["stderr"], step
+    assert step["exit"] == 2 and "WriteBatch" not in fake.http[requests:], step
+    assert "refused (linear_enrol_too_large): 7 active card(s) (cap 6)" in step["stderr"], step
+    assert ("nothing enrolled, nothing sent. Without reenrol_continues: 6; it keeps these closed cards, which have an "
+            f"issue: {CLOSED}\n") in step["stderr"], step
+    assert _rows("SELECT name FROM sqlite_master ORDER BY name") == tables
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text().replace(CONTINUES, ""))                   # the other way in: it fits, and is named
+    assert f"out of scope here: {CLOSED} (done)" in cli("linear-sync")["stdout"]
 
 
 def test_the_dry_run_says_what_the_enrolment_will_send(rolled_back):

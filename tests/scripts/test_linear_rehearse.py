@@ -112,7 +112,7 @@ def test_report_of_a_clean_board_and_one_with_refused_texts(home):
         good, closed = card("good"), card("closed")
         big = card("big", body=MARK + "x" * 62_616)                    # over the compact profile's body cap
         behind = kb.add_comment(conn, big, "lane-a", f"{MARK} waits for its card")
-        both = card("t" * 200, body=f"{MARK} key {FAKE_SECRET}")       # title over the cap AND a pattern match
+        both = card("t" * 512, body=f"{MARK} key {FAKE_SECRET}")       # title over the cap AND a pattern match
         child = card("child")
         key = kb.add_comment(conn, good, "lane-a", f"{MARK} token {FAKE_SECRET}")
         long = kb.add_comment(conn, good, "lane-a", MARK + "x" * 20_000)   # over the comment cap
@@ -171,8 +171,9 @@ def test_one_refused_comment_stops_the_checkpoint_of_the_whole_board(home, rewri
         assert shows["source_differ"] == [child]
 
 
-def test_a_card_past_linears_limit_and_writers_that_never_stop(tmp_path):
-    """t_721ce4c3, small: more comments than a card may create in one run, while the board is written ten times a second."""
+def test_a_card_past_linears_limit_refused_texts_and_writers_that_never_stop(tmp_path):
+    """t_721ce4c3, small: more comments than a card may create in one run, while the board is written ten times a second.
+    t_a37f8f66: with a refused title and a refused comment, every check still passes, and none by looking away."""
     home = tmp_path / "made"
     done, report = _rehearse(home, "--synthetic", "230", "--write-every", "0.1")
     assert done.returncode == 0, done.stdout + done.stderr
@@ -181,9 +182,77 @@ def test_a_card_past_linears_limit_and_writers_that_never_stop(tmp_path):
     assert [s["paced"] for s in board["syncs"]][:2] == [True, True] and board["excluded"] == 2_000
     writers = board["writers"]
     assert writers["confirmed_syncs"] == writers["before_checkpoint"] == len(board["syncs"]), done.stdout
+    # The second sync's own write changes the title-refused card, so the third tries its comments before the card: each is
+    # refused with the card's code, and is still no refused text of its own.
+    (title, comment), stub = board["refused"], "t_00000001"
+    assert title == [stub, "title", "egress:field_unapproved"], done.stdout
+    assert comment[0] == "t_00000003" and comment[2] == "egress:secret_pattern", done.stdout
+    assert board["cold"]["named"] == board["refused"] and list(board["cold"]["behind"]) == [stub]
+    comments, links = board["cold"]["behind"][stub]
+    assert 126 < comments <= board["waiting"]["comment"] and links == board["waiting"]["link"] == 1, done.stdout
+    assert not {stub, comment[0]} & set(writers["not_named"]) and writers["quiet_sync"] == [], done.stdout
     (home.parent / "report.json").unlink()
     again = _run(home, "--synthetic", "1")
     assert again.returncode == 2 and "--synthetic makes a new one" in again.stderr
+
+
+TITLE, TOKEN = [("title", "egress:field_unapproved")], [("comment", "egress:secret_pattern")]
+REFUSED = {("card", "t_01"): ("t_01", TITLE), ("comment", "7"): ("t_03", TOKEN)}
+BEHIND = {("comment", "5"): ("t_01", []), ("link", "t_00>t_01"): ("t_01", [])}
+QUIET = ["pending t_00: link t_00>t_01: egress:field_unapproved:title", "pending t_01: comment 5: egress:field_unapproved:title",
+         "pending t_03: comment 7: egress:secret_pattern:comment", "checkpoint: confirmed generation=9"]
+
+
+def test_what_a_rebuild_has_to_name_of_a_board_with_refused_texts():
+    """By the revision of its checkpoint: a later write may be named, an earlier one has to be, a refused one is listed
+    as a text and what waits for its card is listed behind it."""
+    pending = REFUSED | BEHIND | {("comment", "9"): ("t_01", []), ("comment", "8"): ("t_03", []), ("card", "t_04"): ("t_04", [])}
+    with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE kanban_capture_dirty (kind, key, generation)")
+        conn.executemany("INSERT INTO kanban_capture_dirty VALUES (?, ?, ?)",
+                         [(*ref, 11 if ref in {("comment", "9"), ("card", "t_04")} else 10) for ref in pending])
+        assert _script().missing(conn, pending, 10) == (
+            {"t_01": {"comment": [5], "link": ["t_00"]}}, {"t_03"}, {"t_03", "t_04"})
+
+
+@pytest.mark.parametrize("rc, out, after, fault", [
+    (3, QUIET, REFUSED | BEHIND, []),
+    (3, QUIET, REFUSED | BEHIND | {("comment", "8"): ("t_03", [])}, ["comment 8: not sent"]),
+    (3, [*QUIET, "pending t_04: newer local change"], REFUSED | BEHIND, ["pending t_04: other"]),
+    (3, [*QUIET, "pending t_03: send_uncertain: LinearError"], REFUSED | BEHIND, ["pending t_03: LinearError"]),
+    (3, [*QUIET, "conflict t_03: readback_mismatch"], REFUSED | BEHIND, ["conflict t_03: readback_mismatch"]),
+    (3, QUIET[:2] + QUIET[3:], REFUSED | BEHIND, ["t_03: its refused text is not printed"]),
+    (3, QUIET, BEHIND | {("card", "t_01"): ("t_01", TITLE)}, ["the refused texts are not the ones from before",
+                                                              "pending t_03: comment 7: egress:secret_pattern:comment"]),
+    # Right card and code, wrong record; right record, wrong card; a waiting record with a code its card does not have.
+    (3, [*QUIET[:2], "pending t_03: comment 8: egress:secret_pattern:comment", QUIET[3]], REFUSED | BEHIND,
+     ["pending t_03: comment 8: egress:secret_pattern:comment"]),
+    (3, [*QUIET, "pending t_01: comment 7: egress:secret_pattern:comment"], REFUSED | BEHIND,
+     ["pending t_01: comment 7: egress:secret_pattern:comment"]),
+    (3, [*QUIET, "pending t_01: comment 5: egress:secret_pattern:comment"], REFUSED | BEHIND,
+     ["pending t_01: comment 5: egress:secret_pattern:comment"]),
+    (3, [*QUIET, "pending t_02: link t_00>t_01: egress:field_unapproved:title"], REFUSED | BEHIND,
+     ["pending t_02: link t_00>t_01: egress:field_unapproved:title"]),
+    (3, [*QUIET, "pending t_01: link t_00>t_01: egress:field_unapproved:title"], REFUSED | BEHIND, []),   # its other end
+    (3, QUIET[:3], REFUSED | BEHIND, ["no confirmed checkpoint"]),
+    (0, QUIET, REFUSED | BEHIND, ["exit 0"]),
+])
+def test_a_quiet_sync_may_leave_the_refused_texts_and_nothing_else(rc, out, after, fault):
+    assert _script().quiet_sync_faults(rc, "\n".join(out), REFUSED | BEHIND, after) == fault
+
+
+def test_a_quiet_sync_of_a_board_with_no_refused_text_leaves_nothing():
+    faults = _script().quiet_sync_faults
+    assert faults(0, QUIET[3], {("comment", "8"): ("t_03", [])}, {}) == []
+    assert faults(3, QUIET[3], {}, {}) == ["exit 3"]
+
+
+def test_a_record_that_is_sent_and_differs_in_linear_is_named():
+    """What the quiet sync confirmed on the board has to be in the provider's own store too."""
+    local = {("comment", "7"): ("t_03", "a"), ("comment", "8"): ("t_03", "b"), ("card", "t_01"): "c", ("card", "t_02"): "d"}
+    remote = {("comment", "8"): ("t_03", "old"), ("card", "t_02"): "d", ("link", "t_01>t_02"): "blocks"}
+    assert _script().differing(local, remote, {("card", "t_01"): ("t_01", TITLE)}) == [
+        "comment 7", "comment 8", "link t_01>t_02"]
 
 
 def test_writers_on_a_board_without_checkpoint_as_of_are_a_failure(home):
@@ -205,7 +274,8 @@ def test_a_board_enrolled_before_and_rolled_back(tmp_path):
     (board,) = report["boards"]
     assert len(board["checks"]) == 8 and all(board["checks"].values()) and board["left_behind"] == [], done.stdout
     earlier = board["earlier"]
-    assert (earlier["cards"], earlier["links"], earlier["unconfirmed"], earlier["made_up_texts"]) == (120, 24, 40, 10)
+    # without the card whose title is refused and its link; that card, that link and the refused comment have an id each
+    assert (earlier["cards"], earlier["links"], earlier["unconfirmed"], earlier["made_up_texts"]) == (119, 23, 43, 10)
     assert earlier["not_made"] == [] and earlier["comments"] < board["sent"]["comment"], done.stdout
     assert board["requests"]["total"] < 300, done.stdout                     # 120 issues are read, not made again
 
@@ -216,6 +286,8 @@ def test_a_rolled_back_copy_whose_closed_card_is_out_of_scope_fails_and_is_named
     fake, build = MeteredLinear(), lt.build
     fake.org = "space-one"
     monkeypatch.setattr(lt, "build", lambda e, **_kw: build(e, post=fake.post, token_source=lambda: "synthetic"))
+    with contextlib.closing(kb.connect(board="side-board")) as conn, kb.write_txn(conn):
+        conn.execute("DELETE FROM task_comments WHERE id = (SELECT MAX(id) FROM task_comments)")   # retained: Linear keeps it
     assert _script().verb("--board", "side-board", "linear-unenrol")[0] == 0
     with contextlib.closing(kb.connect(board="side-board")) as conn:
         kb.edit_task(conn, parent, body=f"{MARK} another text")
