@@ -49,6 +49,7 @@ _SELECT_TIMEOUT_S = 120.0   # it reads every text of the bank once
 _DELETE_WAIT_S = 30.0   # one tool call waits this long for writes of the memories it deletes (a retain takes 7 s at p50)
 _DELETE_POLL_S = 0.5
 _DELETE_CALL_S = 300.0  # one tool call starts no delete after this; the tools are given 420 s
+_HOLD_S = 300.0         # a delete that died gives the queued write it held back after this; longer than any one request to the store
 _FACT = "fact:"         # what the id of one fact starts with (hindsight/ext/fleet_curate.py's own form)
 
 
@@ -509,73 +510,78 @@ class HindsightClient(_DirectRestMem0Client):
                     raise NotApplied("not applied, retry: this memory is still being written")
                 time.sleep(_DELETE_POLL_S)
                 limits["wait"] -= time.monotonic() - began
-        dropped = self._drop_queued(memory_id, erase=True)
-        self._delete_document(memory_id)
-        return {"queued_save_dropped": True} if dropped else {}
+        held = self._hold_queued(memory_id, erase=True)
+        if held is None:
+            raise RuntimeError("this memory is still being written: try again in a few minutes")
+        try:
+            self._delete_document(memory_id)
+        except Exception as e:
+            self._end_hold_after(e, memory_id, held)
+            raise
+        self._end_hold(memory_id, held, keep=False)
+        return {"queued_save_dropped": True} if held else {}
 
     def _delete_now(self, memory_id: str, doc: str, *, erase: bool, terms: Dict[str, Any]) -> Any:
         """One try: the memory, and the writes of its document that are queued here; the store's answer. False: a write
-        is on its way, here or in the store, and nothing was changed. The queued rows are out while the store answers, so
-        no worker sends one in between. They go back when nothing was deleted, and stay out when that is not known: the
-        store may have deleted it, and a queued write must not bring it back. The queue is never locked during the
+        is on its way, here or in the store, and nothing was changed. The queued row is held while the store answers, so
+        no worker sends it in between (_hold_queued). It goes back when nothing was deleted, and is dropped when that is not
+        known: the store may have deleted it, and a queued write must not bring it back. The queue is never locked during the
         request. ``terms``: what the store checks as it deletes. A write of a ``linked`` memory that is queued here says that
         it is still wanted: it is not taken out, and the memory is left alone."""
-        from .capture_drain import _classify_add_error
-        self._require_writable()  # the queue holds other profiles' saves too
+        self._require_writable()
         if terms.get("linked") and self.has_queued(doc):
             raise KeptLive
-        queued = [] if terms.get("linked") else self._drop_rows(doc, erase=erase)
-        if queued is None:
+        held = 0.0 if terms.get("linked") else self._hold_queued(doc, erase=erase)
+        if held is None:
             return False
         try:
             done = self._request("POST", "/ext/fleet/memory-delete", body={"bank_id": self.bank, "id": memory_id, **terms},
                                  missing_ok=True, busy_ok=True)
         except Exception as e:
-            if getattr(e, "not_applied", False) or getattr(e, "rejected", False) or _classify_add_error(e) == "not_sent":
-                self._put_back(queued)
-            elif queued:
-                e.queued_save_dropped = True   # for the reply and the ledger
-                logger.error("hindsight: a delete may have been applied; %d queued write(s) of that memory stay dropped", len(queued))
+            self._end_hold_after(e, doc, held)
             raise
         if done is None and memory_id.startswith(_FACT):
             # Its document was written anew since: the same words may be live under another id.
-            self._put_back(queued)
+            self._end_hold(doc, held, keep=True)
             raise FactGone
-        if done is False:
-            self._put_back(queued)
-            return False
-        return {**(done or {}), **({"queued_save_dropped": True} if queued else {})}
+        self._end_hold(doc, held, keep=done is False)
+        return done if done is False else {**(done or {}), **({"queued_save_dropped": True} if held else {})}
 
-    @staticmethod
-    def _put_back(queued: List[dict]) -> None:
-        if not queued:
-            return
-        conn = sqlite3.connect(default_queue_path(), timeout=30.0, isolation_level=None)
-        try:
-            conn.executemany(f"INSERT OR IGNORE INTO capture_queue ({', '.join(queued[0])}) "
-                             f"VALUES ({', '.join('?' * len(queued[0]))})", [tuple(r.values()) for r in queued])
-        finally:
-            conn.close()
-
-    def _drop_rows(self, doc: str, *, erase: bool) -> Optional[List[dict]]:
-        """Take the queued writes of ``doc`` out (all with ``erase``, else the deliberate ones) and return them.
-        None, and nothing taken, when one is left: being sent, or a turn that may not be dropped."""
+    def _hold_queued(self, doc: str, *, erase: bool) -> Optional[float]:
+        """Keep the queued write of ``doc`` (any with ``erase``, else a deliberate one) from the workers while the store is asked:
+        leased, until the time returned. It leaves the queue only after the store's answer (``_end_hold``); if this process dies
+        before that, the queue's reaper gives it back when the lease ends. 0: none is queued. None, and nothing held, when it is
+        being sent, or is a turn that may not be dropped."""
+        self._require_writable()  # the queue holds other profiles' saves too
         if not os.path.exists(path := default_queue_path()):
-            return []
+            return 0.0
         conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        ours = {"doc": doc, "target": self._target}
+        until = time.time() + _HOLD_S
         try:
             conn.execute("BEGIN IMMEDIATE")
-            rows = [dict(r) for r in conn.execute("SELECT * " + self._QUEUED + "status IN ('pending','inflight')", ours)]
-            if any(r["status"] != "pending" or not (erase or r["kind"] == KIND_CONCLUDE) for r in rows):
-                conn.execute("ROLLBACK")
-                return None
-            conn.execute("DELETE " + self._QUEUED + "status='pending'", ours)
+            row = conn.execute("SELECT status, kind " + self._QUEUED + "status IN ('pending','inflight')",
+                               {"doc": doc, "target": self._target}).fetchone()   # idem_key is the primary key
+            free = row and row[0] == "pending" and (erase or row[1] == KIND_CONCLUDE)
+            if free:
+                conn.execute("UPDATE capture_queue SET status='inflight', leased_until=?, model_verdict=NULL WHERE idem_key=?", (until, doc))
             conn.execute("COMMIT")
-            return rows
+            return until if free else None if row else 0.0
         finally:
             conn.close()
+
+    def _end_hold(self, doc: str, until: float, *, keep: bool) -> None:
+        if until:
+            self._on_queue(doc, ("UPDATE capture_queue SET status='pending', leased_until=NULL" if keep else "DELETE FROM capture_queue")
+                           + " WHERE idem_key=:doc AND status='inflight' AND leased_until=:until", until=until)
+
+    def _end_hold_after(self, e: Exception, doc: str, until: float) -> None:
+        """The delete failed: the write goes back when nothing was deleted, and stays out when that is not known."""
+        from .capture_drain import _classify_add_error
+        keep = getattr(e, "not_applied", False) or getattr(e, "rejected", False) or _classify_add_error(e) == "not_sent"
+        self._end_hold(doc, until, keep=keep)
+        if until and not keep:
+            e.queued_save_dropped = True   # for the reply and the ledger
+            logger.error("hindsight: a delete may have been applied; the queued write of that memory stays dropped")
 
     def linked(self, memory_id: str) -> Optional[dict]:
         """The memories this one replaced, over every step, the last link first: ``ids``, and the counts of

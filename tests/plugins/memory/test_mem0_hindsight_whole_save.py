@@ -4,10 +4,16 @@ revert-fails: yes -- without the plugin change every test but the one about anot
 """
 
 import json
+import os
+import subprocess
+import sys
+import threading
+import time
 
 import pytest
 
 from plugins.memory.mem0 import capture_pipeline as cp
+from plugins.memory.mem0 import hindsight_backend
 from plugins.memory.mem0.capture_queue import CaptureQueue
 from tests.plugins.memory import test_mem0_hindsight_backend as backend
 from tests.plugins.memory.test_mem0_hindsight_backend import _call, _drain, _ledger, _waiting
@@ -108,3 +114,65 @@ def test_a_delete_in_an_outage_drops_the_waiting_save_and_says_what_is_left(stor
     hs.start()
     _drain(p._get_capture_pipeline())
     assert hs.docs == {}
+
+
+def test_a_delete_confirmed_in_one_version_leaves_a_save_that_waits_for_the_deleted_memory(stores, make):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=True)
+    p._replay_at, hs.version["turn"] = 1.0, "v1"   # a held delete, replayed: its document has gone since, and was saved again
+    left = _waiting(p._get_client()._target)
+    hs.waiting.add("turn")
+    out = json.loads(p._delete_ids(p._get_client(), ["turn"], False, held={"versions": {"turn": "v1"}}))
+    assert out["results"] == [{"id": "turn", "outcome": "not_found"}] and left() == 1 and hs.waiting == {"turn"}
+
+
+def test_a_stopped_delete_drops_no_waiting_save(stores, make, monkeypatch):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=True)
+    left = _waiting(p._get_client()._target)
+    hs.fail_status = 503
+    monkeypatch.setattr(hindsight_backend, "is_interrupted", lambda: True)
+    row, = _call(p, "mem0_delete", memory_id="turn")["results"]
+    assert row["outcome"] == "fail" and "queued_save_dropped" not in row and left() == 1
+
+
+_DELETES = """
+import sys
+from plugins.memory.mem0 import Mem0MemoryProvider, capture_pipeline
+from plugins.memory.mem0.capture_drain import CaptureDrainWorker
+capture_pipeline._DEFAULT_QUEUE_PATH = sys.argv[1]
+CaptureDrainWorker.start = lambda self: None
+p = Mem0MemoryProvider()
+p.initialize("session")
+p.handle_tool_call("mem0_delete", {"memory_id": "turn"})
+"""
+
+
+@pytest.mark.parametrize("curate", [True, False])
+def test_a_process_that_dies_during_a_delete_loses_no_queued_write(stores, make, monkeypatch, curate):
+    _, hs, home = stores
+    p = make("hindsight", hindsight_curate=curate)
+    hs.retain({"document_id": "turn", "content": "one"})
+    pipe = p._get_capture_pipeline()
+    pipe.enqueue_conclude("turn", {**p._conclude_payload("two"), "text": "two"})
+    asked, end, real = threading.Event(), threading.Event(), hs.handle
+
+    def never_answered(method, path, *a):
+        if path == "/ext/fleet/memory-delete" or method == "DELETE":
+            asked.set()
+            end.wait(30)
+            return 503, {}
+        return real(method, path, *a)
+    monkeypatch.setattr(hs, "handle", never_answered)
+    child = subprocess.Popen([sys.executable, "-c", _DELETES, cp.default_queue_path()], env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+    try:
+        assert asked.wait(60)
+        assert pipe._queue.lease_one() is None   # no worker sends it while the store is asked
+    finally:
+        child.kill()
+        child.wait()
+        end.set()
+    monkeypatch.setattr(hs, "handle", real)
+    assert sum(pipe._queue.reap().values()) == 0   # the lease has not ended
+    assert pipe._queue.reap(now=time.time() + hindsight_backend._HOLD_S + 1)["requeued_env"] == 1
+    assert pipe._queue.counts()["pending"] == 1 and hs.live("turn") == ["one"]

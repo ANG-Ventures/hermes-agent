@@ -3516,6 +3516,9 @@ class Mem0MemoryProvider(MemoryProvider):
         forget does: it would land first when the store is back."""
         if self._backend != "hindsight" or not client.save_waits(mid):
             return False
+        from .hindsight_backend import is_interrupted
+        if is_interrupted():   # the caller was already told that the call is cancelled
+            return False
         entry = {"op": "delete", "mode": "id", "id": mid, "queued_save_dropped": True}
         self._ledger_append({**entry, "outcome": "pending"})
         if dropped := client.drop_waiting_save(mid):
@@ -3592,7 +3595,8 @@ class Mem0MemoryProvider(MemoryProvider):
             try:
                 m = self._read_before(client, mid)
                 stored, m = bool(m), m or {}
-                if not stored and not self._asks_anyway(client, mid):
+                # confirmed in one version, and that is gone: a save that waits is not what was confirmed
+                if not stored and (confirmed.get(mid) or not self._asks_anyway(client, mid)):
                     results.append({"id": mid, "outcome": "not_found"})
                     continue
                 original = m.get("memory", "")
