@@ -79,7 +79,6 @@ class Host(Side):
 
     def __init__(self, root: Path) -> None:
         super().__init__(root)
-        self.stops: list[list[str]] = []
         self.stop, self.threads, self.engines, self.agents = threading.Event(), [], {}, []
         self.imported: dict[str, dict[str, Any]] = {}
         lcm_engine.summarize_with_escalation = _summary
@@ -102,8 +101,8 @@ class Host(Side):
             (path / "config.yaml").write_text(json.dumps(self.config))      # JSON is YAML
             self.stores[home] = open_persistence(profile_scope(home=path), eager=True)
             expect(sync_main(["prepare", "--home", str(path)]) == 0, f"{home} could not be prepared")
-        lease = lease_client(self.config, name, http_post(doors["coordinator"]), keys={KEY_ID: self.key},
-                             on_stop=lambda session, reason: self.stops.append([session, reason]))
+        self.coordinator = http_post(doors["coordinator"], doors["token"])
+        lease = lease_client(self.config, name, self.coordinator, keys={KEY_ID: self.key})
         assert lease is not None
         self.lease: LeaseClient = lease
         self._thread(self._gateway)
@@ -285,16 +284,15 @@ class Host(Side):
     def grant(self, session: str) -> dict[str, Any]:
         sent = self.lease.now()
         try:
-            answer = http_post(self.doors["coordinator"])("/session/grant", {"session_id": session, "host": self.name})
+            answer = self.coordinator("/session/grant", {"session_id": session, "host": self.name})
         except urllib.error.HTTPError as error:
             return json.loads(error.read())
         self.lease.adopt(answer["grant"], sent)
         return answer["grant"]
 
     def held(self, session: str) -> dict[str, Any]:
-        """The grant as it was last renewed, and whether the session may work."""
-        held = self.lease._held.get(session)
-        return {"grant": held.grant if held else None, "may_work": self.lease.may_work(session), "stops": self.stops}
+        """The grant as it was last renewed."""
+        return self.lease._held[session].grant
 
     def give_back(self, session: str) -> bool:
         self.lease.ended(session)
@@ -318,7 +316,7 @@ class Host(Side):
 
     def old_grant(self, session: str, grant: dict[str, Any]) -> dict[str, Any]:
         """Show the coordinator and the receiver a grant this computer held before the move."""
-        post, shown = http_post(self.doors["coordinator"]), {"v": wire.VERSION, "host": self.name, "grants": [grant]}
+        post, shown = self.coordinator, {"v": wire.VERSION, "host": self.name, "grants": [grant]}
         answers = {"renew": post("/session/renew", shown)["answers"][0]["result"],
                    "release": post("/session/release", shown)["released"]}
         self.lease.adopt(grant, self.lease.now())       # as a computer that slept through the move still holds it

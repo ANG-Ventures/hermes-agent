@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -63,7 +64,7 @@ class Side:
 class Link:
     """A side in a process of its own, here or behind ssh."""
 
-    def __init__(self, kind: str, where: str, scratch: str, ssh: str) -> None:
+    def __init__(self, kind: str, where: str, scratch: str) -> None:
         host, _, checkout = where.partition(":")
         root = f"{scratch}/fab-int1-{secrets.token_hex(4)}"
         tree, python = (checkout, f"{checkout}/.venv/bin/python") if host else (str(REPO), sys.executable)
@@ -73,7 +74,7 @@ class Link:
         argv = ["env", "-i", "-C", tree, *(f"{name}={value}" for name, value in env.items()), python, "-m",
                 "tests.fabric.rig.side", kind, root]
         self.kind = kind
-        self.process = subprocess.Popen([ssh, host, " ".join(argv)] if host else argv, stdin=subprocess.PIPE,
+        self.process = subprocess.Popen(["ssh", host, shlex.join(argv)] if host else argv, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, text=True)
         self.computer = self._read()
 
@@ -104,7 +105,7 @@ def serve_side(kind: str, root: Path) -> int:
     """Answer the driver until it hangs up; then nothing of this side is left."""
     answers = os.fdopen(os.dup(1), "w", encoding="utf-8")
     os.dup2(2, 1)               # whatever a tool prints is not an answer
-    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    root.mkdir(parents=True, mode=0o700)        # it is removed below, so it must be new
     logging.basicConfig(filename=root / "side.log", level=logging.WARNING)
     side: Any = getattr(importlib.import_module(f"tests.fabric.rig.{kind}"), kind.capitalize())(root)
 

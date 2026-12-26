@@ -54,6 +54,7 @@ def _cuts(central: Any, a: Any, b: Any, say: Callable[[str], None]) -> None:
     central.cut_next("request")
     a.talk("home-2", "a-other", "bigpush", turns=1, pad=BIG)
     central.cut_done()
+    expect(central.stored("a-other", "topic-bigpush") == 0, "rows of a push that was read by half are in the store")
     found = b.find("topic-movedone")
     for tool, answer in found.items():
         expect(MOVED in answer["sessions"], f"with the receiver down, {tool} on B does not find A's text: {answer}")
@@ -64,6 +65,8 @@ def _cuts(central: Any, a: Any, b: Any, say: Callable[[str], None]) -> None:
     central.cut_next("answer")
     a.talk("home-1", MOVED, "lostanswer", turns=1)
     central.cut_done()
+    stored = central.stored(MOVED, "topic-lostanswer")
+    expect(stored == 4, f"the push whose answer was withheld left {stored} of its 4 rows in the store")
     central.receiver_up()
     a.settled([])
     expect(a.ask("tails") == [], f"a tail was filed: {a.ask('tails')}")
@@ -80,7 +83,7 @@ def _move(a: Any, b: Any, say: Callable[[str], None], gap: Callable[[str, Any], 
         refused = b.grant(session)
         expect(refused.get("refused"), f"B was granted {session} while A holds it: {refused}")
     a.settled([])
-    before = {"history": a.history("home-1", MOVED), "grant": a.held(MOVED)["grant"],
+    before = {"history": a.history("home-1", MOVED), "grant": a.held(MOVED),
               "summaries": _summaries(a.ask("session", session_id=MOVED))}
     expect(before["summaries"], "A's session has no summary tree to move")
     for session in (MOVED, PROBE):
@@ -145,7 +148,7 @@ def drive(args: argparse.Namespace) -> int:
         print(f"GAP {len(gaps)}: {what}: {saw}", flush=True)
     try:
         for kind, where in (("central", args.central), ("host", ""), ("host", args.b)):
-            links.append(Link(kind, where, args.scratch, args.ssh))
+            links.append(Link(kind, where, args.scratch))
         central, a, b = links
         doors = central.start(args.address, args.hermes_home)
         for host, name, homes in ((a, "host-a", ["home-1", "home-2"]), (b, "host-b", ["home-1"])):
@@ -163,7 +166,7 @@ def drive(args: argparse.Namespace) -> int:
             expect(MOVED in answer["sessions"] and "allback" not in answer["note"], f"{tool} on B: {answer}")
         say("session_search and lcm_grep on B find the text only A wrote, from the receiver")
         _cuts(central, a, b, say)
-        wait_until(lambda: a.held(MOVED)["grant"]["expires_at_ms"] > first["expires_at_ms"], 60, 1.0, "a renewal")
+        wait_until(lambda: a.held(MOVED)["expires_at_ms"] > first["expires_at_ms"], 60, 1.0, "a renewal")
         before = _move(a, b, say, gap)
         _after(a, b, before, say, gap)
         totals = [a.settled([MOVED, PROBE]), b.settled([])]
@@ -189,7 +192,6 @@ def main() -> int:
     parser.add_argument("--central", default="", metavar="HOST:CHECKOUT")
     parser.add_argument("--address", default="127.0.0.1")
     parser.add_argument("--scratch", default="/srv/ci/scratch", help="on every computer (default: %(default)s)")
-    parser.add_argument("--ssh", default="ssh")
     args = parser.parse_args()
     return drive(args)
 

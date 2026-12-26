@@ -1,9 +1,11 @@
 """The central computer: the receiver with search, a fallback copy, the coordinator, and the TLS front before them."""
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -32,15 +34,27 @@ def _free_port() -> int:
 
 # ---- the front: TLS on the network, the plain door behind it on loopback
 
+def certificate(where: Path, address: str) -> Path:
+    """A certificate for *address*, good for a day, with its key beside it in key.pem."""
+    cert = where / "cert.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                    "-days", "1", "-subj", "/CN=fabric-rig", "-addext", f"subjectAltName=IP:{address}", "-keyout",
+                    cert.with_name("key.pem"), "-out", cert], check=True, capture_output=True, timeout=60)
+    return cert
+
+
 class Front(socketserver.ThreadingTCPServer):
-    """Passes each HTTP call to 127.0.0.1:*port*. ``cut`` set to "request" passes half of the next big push on, and
-    "answer" passes the next push on and withholds its answer; both then call ``on_cut`` and hang up."""
+    """Passes each HTTP call to 127.0.0.1:*port*; with a *token*, only one that shows it, for a door that checks no
+    credential itself. ``cut`` set to "request" passes half of the next big push on, and "answer" passes pushes on and
+    withholds the first answer that says "applied"; both then call ``on_cut`` and hang up."""
 
     daemon_threads, allow_reuse_address = True, True
 
-    def __init__(self, address: str, port: int, cert: Path, on_cut: Callable[[], None] = lambda: None) -> None:
+    def __init__(self, address: str, port: int, cert: Path, on_cut: Callable[[], None] = lambda: None,
+                 token: str = "") -> None:
         super().__init__((address, 0), _Relay)
         self.port, self.on_cut, self.cut, self.was_cut = port, on_cut, "", threading.Event()
+        self.credential = f"Bearer {token}".encode() if token else b""
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls.load_cert_chain(cert, cert.with_name("key.pem"))
         self.url = f"https://{address}:{self.server_address[1]}"
@@ -48,6 +62,11 @@ class Front(socketserver.ThreadingTCPServer):
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         """A caller or a door that is gone is what the rig is about."""
+
+
+def _applied(answer: bytes) -> bool:
+    head, _, body = answer.partition(b"\r\n\r\n")
+    return head.split(b" ", 2)[1] == b"200" and json.loads(body)["result"] == "applied"
 
 
 class _Relay(socketserver.BaseRequestHandler):
@@ -61,6 +80,10 @@ class _Relay(socketserver.BaseRequestHandler):
                     return
                 head += line
             length = int(re.search(rb"(?i)content-length: (\d+)", head)[1])
+            shown = re.search(rb"(?i)\r\nauthorization: ([^\r]*)\r\n", head)
+            if front.credential and not (shown and hmac.compare_digest(shown[1], front.credential)):
+                sent.read(min(length, 1 << 16))         # closing on unread bytes would reset the connection
+                return caller.sendall(b"HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
             push = head.startswith(b"POST /push ")
             half = push and front.cut == "request" and length > BIG // 2
             with socket.create_connection(("127.0.0.1", front.port), timeout=60) as door:
@@ -68,7 +91,7 @@ class _Relay(socketserver.BaseRequestHandler):
                 if half:
                     return self.hang_up(front)
                 answer = b"".join(iter(lambda: door.recv(1 << 16), b""))
-            if push and front.cut == "answer":
+            if push and front.cut == "answer" and _applied(answer):
                 return self.hang_up(front)
             caller.sendall(answer)
 
@@ -83,18 +106,15 @@ class Central(Side):
     """The receiver, a fallback copy of its store, and the coordinator."""
 
     def start(self, address: str, hermes_home: str) -> dict[str, Any]:
-        cert = self.root / "cert.pem"
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-                        "-days", "1", "-subj", "/CN=fabric-rig", "-addext", f"subjectAltName=IP:{address}", "-keyout",
-                        cert.with_name("key.pem"), "-out", cert], check=True, capture_output=True, timeout=60)
+        cert = certificate(self.root, address)
         self.port, coordinator, copy = _free_port(), _free_port(), _free_port()
         key = self._start_coordinator(Path(hermes_home), coordinator)
         (self.root / "keys.json").write_text(json.dumps({KEY_ID: key}))
         self.receiver_up()
         self.front = Front(address, self.port, cert, lambda: self.end("receiver", signal.SIGKILL))
-        self.copy_port = copy
+        self.copy_port, token = copy, secrets.token_hex(16)
         return {"receiver": self.front.url, "copy": Front(address, copy, cert).url, "key": key,
-                "coordinator": Front(address, coordinator, cert).url, "cert": cert.read_text()}
+                "coordinator": Front(address, coordinator, cert, token=token).url, "token": token, "cert": cert.read_text()}
 
     def _start_coordinator(self, tree: Path, port: int) -> str:
         """allocd itself over a fleet root of its own, with session leases switched on. Its signing key, in hex."""
@@ -146,3 +166,9 @@ class Central(Side):
 
     def cut_done(self) -> None:
         expect(self.front.was_cut.wait(SETTLE_S), "no push came to be cut")
+
+    def stored(self, session: str, text: str) -> int:
+        """How many rows of *session* with *text* the store has on disk; for when the receiver is down."""
+        with closing(sqlite3.connect(f"file:{self.root}/central.db?mode=ro", uri=True)) as store:
+            return store.execute("SELECT COUNT(*) FROM copy_rows WHERE session_id = ? AND tail_id = 0 "
+                                 "AND instr(row, ?)", (session, text)).fetchone()[0]
