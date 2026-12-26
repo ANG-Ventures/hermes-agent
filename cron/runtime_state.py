@@ -1092,9 +1092,12 @@ def retirement_rows(db_file: Path) -> Dict[str, List[tuple]]:
 def put_retirement_rows(conn: sqlite3.Connection, rows: Dict[str, List[tuple]]) -> None:
     """Put *rows* (``retirement_rows`` of the store that was here) over the records of a restored one: a
     restore neither brings a retired job back nor retires one again that was cleared since."""
+    for jid in {row[0] for row in rows.get("job_local", ())}:  # not a mix with the older copy's overrides
+        conn.execute("DELETE FROM job_override WHERE job_id=?", (jid,))
     for table, found in rows.items():
         for row in found:
             conn.execute(f"INSERT OR REPLACE INTO {table} VALUES ({','.join('?' * len(row))})", row)
+    conn.execute(f"DELETE FROM job_runtime WHERE job_id IN {STANDING}")
     mark_records_changed(conn)
 
 

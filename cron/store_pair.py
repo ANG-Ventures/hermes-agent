@@ -390,15 +390,7 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                 old_jobs = jobs_file.read_bytes() if _regular_member(jobs_file, "restore") else None
                 try:
                     if has_db:
-                        restored_db = (_restore_db(db_src, db_file) if had_db
-                                       else _copy_db(db_src, db_file))
-                        if not restored_db:
-                            raise PairRefused(f"{db_src} failed its integrity check or could not "
-                                              "be restored; live store unchanged")
-                        retired = _rs.retirement_rows(rollback) if had_db else {}
-                        if any(retired.values()):
-                            with cj._runtime_txn() as conn:
-                                _rs.put_retirement_rows(conn, retired)
+                        _replace_db(cj, db_src, db_file, rollback if had_db else None)
                     elif touches_db:
                         with cj._runtime_txn() as conn:
                             conn.execute("DELETE FROM job_runtime")
@@ -422,6 +414,18 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                    else "jobs.json only; live rows kept (snapshot db capture failed)" if db_failed
                    else "jobs.json only; live rows cleared")
     return [JOBS_NAME, DB_NAME] if has_db else [JOBS_NAME]
+
+
+def _replace_db(cj, db_src: Path, db_file: Path, live_copy: Optional[Path]) -> None:
+    """*db_src* over the live db, which *live_copy* (None = there was none) was taken from; the live
+    retirements stay."""
+    if not (_restore_db(db_src, db_file) if live_copy is not None else _copy_db(db_src, db_file)):
+        raise PairRefused(f"{db_src} failed its integrity check or could not "
+                          "be restored; live store unchanged")
+    retired = _rs.retirement_rows(live_copy) if live_copy is not None else {}
+    if any(retired.values()):
+        with cj._runtime_txn() as conn:
+            _rs.put_retirement_rows(conn, retired)
 
 
 def _publish_jobs(cj, jobs_file: Path, raw: bytes) -> None:
@@ -470,13 +474,13 @@ def remove(home: Path) -> None:
     that carries no cron store). A stray copy beside the db is kept. A store with retirements becomes an
     empty one that keeps them."""
     live = Path(home) / CRON_DIR
-    kept: Dict[str, List[tuple]] = {}
-    with contextlib.suppress(sqlite3.Error):  # an unreadable database keeps nothing: removed as before
-        kept = _rs.retirement_rows(live / DB_NAME) if (live / DB_NAME).exists() else {}
-    if any(kept.values()):
-        restore_members({JOBS_NAME: lambda: io.BytesIO(b'{"jobs": []}')}, home)
-        return
     with lock(home):
+        kept: Dict[str, List[tuple]] = {}
+        with contextlib.suppress(sqlite3.Error):  # an unreadable database keeps nothing: removed as before
+            kept = _rs.retirement_rows(live / DB_NAME) if (live / DB_NAME).exists() else {}
+        if any(kept.values()):
+            restore_members({JOBS_NAME: lambda: io.BytesIO(b'{"jobs": []}')}, home)
+            return
         with contextlib.suppress(FileNotFoundError):
             (live / JOBS_NAME).unlink()
         _unlink_created_db(live / DB_NAME)

@@ -1776,7 +1776,8 @@ def load_jobs() -> list[dict[str, Any]]:
         return []
 
     try:
-        data, _strict_retry = ({"jobs": []}, False) if missing else _parse_jobs_file(jobs_file)
+        no_definitions: Any = {"jobs": []}
+        data, _strict_retry = (no_definitions, False) if missing else _parse_jobs_file(jobs_file)
     except OSError as e:
         logger.error("IOError reading jobs.json: %s", e)
         raise RuntimeError(f"Failed to read cron database: {e}") from e

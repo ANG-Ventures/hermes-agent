@@ -1027,7 +1027,7 @@ def test_override_records_are_in_the_backup_and_the_restore(home, tmp_path, monk
     monkeypatch.setenv("HERMES_CRON_OVERRIDES", "only")
     cj.pause_job(a, reason="r")
     cj.remove_job(b)
-    local = _job(cj, "local", 0)
+    _job(cj, "local", 0)
     want, shown = _records(home / "cron"), cj.load_jobs()
     assert all(want.values())
     store_pair.capture(home, tmp_path / "snap")
@@ -1169,7 +1169,9 @@ def test_no_restore_brings_back_a_job_retired_since(home, tmp_path, monkeypatch,
     monkeypatch.setenv("HERMES_CRON_OVERRIDES", "only")
     gone, back, stays = (_job(cj, n, 1) for n in ("gone", "back", "stays"))
     cj.remove_job(back)
+    cj.pause_job(gone, reason="only in the older copy")
     store_pair.capture(home, tmp_path / "snap")
+    cj.resume_job(gone)
     cj.clear_retired_job(back, by="ace", why="w")
     cj.update_job(gone, {"prompt": "v2"})
     cj.remove_job(gone)
@@ -1180,7 +1182,7 @@ def test_no_restore_brings_back_a_job_retired_since(home, tmp_path, monkeypatch,
     store_pair.restore(tmp_path / "snap", home)
     assert {j["id"] for j in cj.load_jobs()} == {back, stays} and cj.get_job(gone) is None
     cj.clear_retired_job(gone, by="ace", why="w")
-    assert cj.get_job(gone)["prompt"] == "v2"
+    assert (cj.get_job(gone)["prompt"], cj.get_job(gone)["enabled"]) == ("v2", True)
 
 
 def test_remove_without_a_retirement_deletes_both_halves(home):
