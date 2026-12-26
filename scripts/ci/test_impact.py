@@ -4,17 +4,22 @@
 Maps a PR's changed paths to the test files that can observe them, so the PR
 run is a fast pre-filter instead of a second copy of the full suite.
 
-SAFETY MODEL. This is a PRE-FILTER, never a gate. The merge_group run (the
-only required gate — the ruleset has no PR status checks) and push:main always
-run the full matrix. A false narrow here therefore costs a queue eviction, never a
-broken main. The CLI returns full for every event but ``pull_request``.
+SAFETY MODEL. This is a PRE-FILTER, never a gate. push:main and merge_group always
+run the full matrix: the CLI returns full for every event but ``pull_request``.
+main has had no merge queue since 2026-12, so a test this file leaves out first
+runs after the merge, and a red one is a red main, not a queue eviction.
 Even so, every ambiguity widens:
 
 * a changed path in ``_FULL_TRIGGERS`` (conftest, pytest/uv config, the test
   runner, workflows) -> ``None`` (caller runs the full matrix);
 * a changed ``tests/**/conftest.py`` -> every test under that directory;
 * a changed source module with no dependent test -> ``None``;
-* a selection above ``_MAX_SHARE`` of the suite's duration -> ``None``.
+* a selection above ``--max-pct`` of the suite's duration (``_MAX_SHARE``) -> ``None``.
+
+WHAT A NARROWED RUN LEAVES OUT, and the full run on main catches: a test that reaches the
+changed module only through an import inside a function of another module, or only through a
+subprocess, the CLI or a plugin loader without naming the file. The share does not change
+these rules: a wide selection leaves out the same kinds of tests as a small one.
 
 MAPPING. A test file depends on module M when M is in the transitive closure of
 what it references:
@@ -28,7 +33,7 @@ what it references:
   deliberately NOT followed: this codebase imports its god-modules lazily
   almost everywhere, and following those edges makes every module depend on
   every other (measured 2026-07-01: fan-in 1502/1935), i.e. selection
-  degenerates to "always full". The full merge_group run covers those edges.
+  degenerates to "always full". The full push:main run covers those edges.
 * importing ``a.b.c`` also depends on ``a`` and ``a.b`` (their ``__init__``
   runs), and ``from a.b import c`` may name submodule ``a.b.c``.
 * any changed path whose repo-relative path or basename appears verbatim in a
@@ -82,8 +87,11 @@ _FULL_TRIGGERS: tuple[str, ...] = (
 )
 
 # A selection costing more than this share of the whole suite is not worth a
-# narrowed matrix: run the full one.
-_MAX_SHARE = 0.6
+# narrowed matrix: run the full one. 0.6 until 2026-12-26 (t_3f9dff15): 7 of 20 PR runs
+# selected 65 to 84% of the suite and ran all of it. ci.yaml sets it from
+# vars.CI_PR_TEST_IMPACT_MAX_PCT; 60 restores the old cut-off.
+_MAX_SHARE = 0.9
+_OLD_MAX_SHARE = 0.6
 
 _DEFAULT_DURATION = 2.0
 _SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".worktrees"}
@@ -94,6 +102,18 @@ _DOTTED_RE = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$")
 _TREE_WALK_RE = re.compile(
     r"\.rglob\(|\bos\.walk\(|\.glob\(\s*[rf]?[\"'][^\"'\n]*\*\*|[\"']ls-files[\"']"
 )
+
+
+def _max_share(pct: str) -> float:
+    """``--max-pct`` as a share. Empty is the default; a value that is no percentage falls back to
+    the old, lower cut-off, which runs the full suite more often."""
+    if not pct.strip():
+        return _MAX_SHARE
+    try:
+        share = float(pct) / 100
+    except ValueError:
+        return _OLD_MAX_SHARE
+    return share if 0 <= share <= 1 else _OLD_MAX_SHARE
 
 
 def _scans_repo(text: str) -> bool:
@@ -295,6 +315,7 @@ def select(
     repo_root: Path,
     durations: dict[str, float] | None = None,
     index: _Index | None = None,
+    max_share: float = _MAX_SHARE,
 ) -> tuple[list[str] | None, str]:
     """Return ``(selected_test_files, reason)``; ``None`` means run the full suite."""
     paths = sorted({p.strip() for p in changed_paths if p.strip()})
@@ -353,8 +374,8 @@ def select(
     total = sum(durations.get(t, _DEFAULT_DURATION) for t in idx.test_files) or 1.0
     chosen = sum(durations.get(t, _DEFAULT_DURATION) for t in selected)
     share = chosen / total
-    if share > _MAX_SHARE:
-        return None, f"selection is {share:.0%} of suite duration (> {_MAX_SHARE:.0%})"
+    if share > max_share:
+        return None, f"selection is {share:.0%} of suite duration (> {max_share:.0%})"
     return sorted(selected), f"{len(selected)} files, {share:.1%} of suite duration"
 
 
@@ -390,6 +411,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Slice count of the full matrix; the narrowed matrix scales from it.",
     )
     parser.add_argument(
+        "--max-pct",
+        default="",
+        help="Run the full suite when the selection is above this percentage of it (default: 90).",
+    )
+    parser.add_argument(
         "--files-out",
         default=None,
         help="Write the selected test files here, one per line (only when narrowed).",
@@ -399,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     if args.event != "pull_request":
-        # merge_group and push:main are the gate: never narrowed.
+        # merge_group and push:main are never narrowed.
         files, reason, slices = None, f"event {args.event!r} always runs full", 0
     else:
         changed = args.changed or sys.stdin.read().splitlines()
@@ -407,7 +433,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.durations and Path(args.durations).is_file():
             durations = json.loads(Path(args.durations).read_text(encoding="utf-8-sig"))
         idx = _Index(Path(args.repo_root))
-        files, reason = select(changed, idx.root, durations, idx)
+        files, reason = select(changed, idx.root, durations, idx, _max_share(args.max_pct))
         slices = 0
         if files is not None:
             total = sum(durations.get(t, _DEFAULT_DURATION) for t in idx.test_files)

@@ -17,15 +17,12 @@ import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_comment_index as ci, kanban_linear_out as lo
 from hermes_cli import kanban_linear_transport as lt
-from tests.hermes_cli.linear_fake import Clock
+from tests.hermes_cli.linear_busiest_card import COMPACT, MIXED, _ops, _seed, _stored_meta
 from tests.hermes_cli.test_kanban_linear_comment_attribution import ATTR
-from tests.hermes_cli.test_kanban_linear_large_enrollment import DEFERRED, PROFILE, _configured
+from tests.hermes_cli.test_kanban_linear_large_enrollment import DEFERRED, _configured
 from tests.hermes_cli.test_kanban_linear_w5 import cli
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
-
-READS = {"Viewer", "Team", "Issues", "Issue", "Comment", "Comments", "ReadBatch", "IssueNativeObservation",
-         "RecoveryIssues", "RecoveryAttachments"}
 
 
 # --- the codec ---------------------------------------------------------------------------------------------------
@@ -39,9 +36,6 @@ def _index(n, *, labels=None, seed=7, sparse=True):
         attr = (labels[rnd.randrange(len(labels))], rnd.randrange(1_600_000_000, 1_790_000_000)) if labels else None
         out[str(k)] = lt.comment_entry(str(uuid.UUID(int=rnd.getrandbits(128), version=4)), f"c{k}", attr)
     return out
-
-
-MIXED = ["a", "synthetic-lane-alpha", "u" * 64, "ops.lane:7", "x9", "Agent_B", "w/a-b", "M" * 33, "zz", "q1"]
 
 
 @pytest.mark.parametrize("labels", [None, MIXED])
@@ -124,94 +118,11 @@ def test_compact_requires_large():
         lt.LinearTransport(None, "team", "ns", lambda: "t", "org", post=lambda *a: None, compact_index=True)
 
 
-# --- end to end through the real CLI and the recording fake ------------------------------------------------------
-COMPACT = "        enrollment_profile: compact\n"
-
-
 def _set_profile(value):
     """Rewrite the board's enrollment_profile line in place (config drift after enrollment)."""
     cfg = kb.kanban_home() / "config.yaml"
     lines = [ln for ln in cfg.read_text().splitlines(keepends=True) if "enrollment_profile:" not in ln]
     cfg.write_text("".join(lines) + (f"        enrollment_profile: {value}\n" if value else ""))
-
-
-def _seed(conn, counts, *, authors=("synthetic-lane-alpha",), body_first="x" * 1000):
-    with kb.write_txn(conn):
-        conn.executemany("INSERT INTO tasks (id, title, body, status, created_at) VALUES (?, 'alpha card', ?, "
-                         "'ready', 0)", ((f"t_{i:08x}", body_first if i == 0 else "") for i in range(len(counts))))
-        rows, n = [], 0
-        for i, c in enumerate(counts):
-            for _ in range(c):
-                rows.append((10**18 + n, f"t_{i:08x}", authors[n % len(authors)], 1_790_000_000 - (n * 37) % 9973))
-                n += 1
-        conn.executemany("INSERT INTO task_comments (id, task_id, author, body, created_at) "
-                         "VALUES (?, ?, ?, 'alpha comment', ?)", rows)
-
-
-def _ops(fake, start=0):
-    subs = fake.requests[start:]
-    return [(op, v) for op, v in subs if op not in READS]
-
-
-def _stored_meta(fake):
-    (issue,) = fake.issues.values()
-    (record,) = issue["attachments"].values()
-    return record["metadata"]
-
-
-_SLOW = pytest.mark.slow_test(480, reason="busiest-card enrollment of 1,795-1,900 comments through the real CLI and "
-                               "fake provider, 100 a run; the largest case ran past the 60 s default on msa2-2 (t_eb9d3edf)")
-
-
-@pytest.mark.parametrize("n,attributed", [pytest.param(1795, True, marks=_SLOW), pytest.param(1795, False, marks=_SLOW),
-                                          pytest.param(1900, True, marks=_SLOW)])
-def test_busiest_card_enrolls_and_retry_is_read_only(tmp_path, monkeypatch, all_assignees_spawnable, n, attributed):
-    conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + COMPACT + (ATTR if attributed else ""))
-    with contextlib.closing(conn):
-        _seed(conn, [n], authors=tuple(MIXED[:7]) if attributed else ("synthetic-lane-alpha",))
-    r1, runs = Clock.install(monkeypatch).sync(cli)
-    assert runs == -(-n // lo.NEW_COMMENTS_PER_RUN) and fake.refused_comments == {"cap": 0, "rate": 0}
-    w1 = _ops(fake)
-    cc1 = [v["input"]["id"] for op, v in w1 if op == "CommentCreate"]
-    assert r1["exit"] == 0, r1["stderr"][-600:]
-    assert len(cc1) == len(set(cc1)) == n == len(fake.comments)
-    meta = _stored_meta(fake)
-    assert ci.is_encoded(meta["comments"])                                   # compact on the wire (stored form)
-    assert len(json.dumps(meta).encode()) <= lt.LARGE_METADATA_BYTES
-    index = ci.decode(meta["comments"])
-    with contextlib.closing(kb.connect()) as c:
-        local = {str(r[0]): r for r in c.execute("SELECT id, author, created_at FROM task_comments")}
-        sent = dict(c.execute("SELECT key, remote_id FROM kanban_linear_out_sent WHERE kind='comment'").fetchall())
-        assert lo.card_state(c, "t_00000000") == "confirmed" and not lo.unconfirmed(c, "t_00000000")
-    assert set(index) == set(local) == set(sent)                            # same identities, nothing dropped
-    for k, e in index.items():
-        assert lt.linear_id(sent[k]) == e["id"]
-        if attributed:
-            assert (e["a"], e["t"]) == (local[k][1], local[k][2])
-        else:
-            assert set(e) == {"id", "1"}
-    stored_before, issues_before = json.dumps(fake.issues, sort_keys=True, default=str), dict(fake.comments)
-    start = len(fake.requests)
-    r2 = cli("linear-sync")
-    assert r2["exit"] == 0 and _ops(fake, start) == []                       # retry: reads only, zero writes
-    assert json.dumps(fake.issues, sort_keys=True, default=str) == stored_before and fake.comments == issues_before
-
-
-@pytest.mark.slow_test(180, reason="seeds and enrolls a large card; 52 s alone, past 60 s under load on ci-box")
-def test_default_large_unchanged_attributed_refusal(tmp_path, monkeypatch, all_assignees_spawnable):
-    """Without the compact index the large profile behaves as before: plain dict on the wire, 1,537 of 1,795."""
-    monkeypatch.setattr(lo, "LARGE_MAX_CARDS", 647)
-    monkeypatch.setattr(lo, "LARGE_MAX_COMMENTS", 2154)
-    conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + PROFILE + ATTR)
-    with contextlib.closing(conn):
-        _seed(conn, [1795])
-    clock = Clock.install(monkeypatch)
-    r1, _ = clock.sync(cli)
-    clock.sleep(60)
-    assert r1["exit"] == 3 and len(fake.comments) == 1537
-    assert isinstance(_stored_meta(fake)["comments"], dict)
-    start = len(fake.requests)
-    assert cli("linear-sync")["exit"] == 3 and _ops(fake, start) == []
 
 
 def test_malformed_remote_index_fails_closed(tmp_path, monkeypatch, all_assignees_spawnable):

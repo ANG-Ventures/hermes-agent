@@ -351,6 +351,14 @@ def _good_world():
     return api, evidence
 
 
+def test_a_slice_result_past_the_first_hundred_artifacts_is_read():
+    api, _ = _good_world()
+    first = f"repos/{REPO}/actions/runs/501/artifacts?per_page=100"
+    api.json[first + "&page=2"] = api.json[first]
+    api.json[first] = {"artifacts": [{"id": n, "name": f"test-durations-slice-{n}"} for n in range(100)]}
+    assert fq._node_outcome(api, REPO, 501, 1, NODE) == "failed"
+
+
 def test_good_evidence_passes():
     api, ev = _good_world()
     assert fq.verify_evidence(_entry(evidence=ev), api, REPO, NOW) == []

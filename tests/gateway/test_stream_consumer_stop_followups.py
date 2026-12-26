@@ -15,7 +15,7 @@ from tests.gateway.test_proxy_mode import (
 from tests.gateway.test_stream_consumer_card_before_scrub import _GROUPED, _VISA
 from tests.gateway.test_stream_consumer_held_card_exits import (
     _TRANSPORTS, _cancel, _cancel_nothing_acked, _consumer, _feed, _loop_error, _turn_reset)
-from tests.gateway.test_stream_consumer_value_before_card import _screen
+from tests.gateway.stream_stops import _screen
 
 
 # ── A proxied reply that is finished ────────────────────────────────────────
