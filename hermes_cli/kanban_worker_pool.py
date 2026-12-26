@@ -58,6 +58,8 @@ from typing import Any, Callable, Collection, Dict, Iterable, List, Mapping, Opt
 from hermes_cli import kanban_placement_reasons as _reasons
 from hermes_cli import placement_ledger as _ledger
 from hermes_cli import allocation_policy as _policy
+from hermes_cli.config_backend import config_exists
+from hermes_cli.kanban_coordinator import key_here
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +110,7 @@ HOST_BOUND_SKILLS = ("fleet-host-diagnosis", "ssh-machines", "unifi", "local-dns
                      "media-homelab-servarr")
 DEFAULT_CAPACITY = 0.80
 PLACED_EVENT = _reasons.WORKER_PLACED_EVENT
+RUN_HOST_SQL = _reasons.RUN_HOST_SQL
 PROBE_TIMEOUT_SECONDS = 8
 
 _PLAIN_RE = re.compile(r"[a-z][a-z0-9-]{0,62}")
@@ -140,7 +143,7 @@ PIN_LINE_RE = re.compile(
 # per-host ``aliases`` a pin may use (t_229d6bca).
 FLEET_HOSTS_FILE = "fleet-hosts.json"
 PIN_ANY = "any"
-PIN_STUDIO = "studio"
+PIN_STUDIO = _reasons.PIN_STUDIO
 STUDIO_HOST = "mac-studio"
 # kanban.placement.default is RETIRED (t_82b4db80, Ace 2026-10-19 21:2x): every
 # portable row is offered to the pool (admission by measured headroom over every
@@ -344,14 +347,12 @@ def _ssh_user_ok(user) -> bool:
 
 
 def worker_login(sidecar: Mapping, hid: str) -> Tuple[Optional[str], Optional[str]]:
-    """``(login, key)`` a worker on ``hid`` uses: the row's value, else the top-level one. A login that
-    is absent or the retired kanbanw is None, as is an absent key: the caller does not place the host
-    (t_aad02bc5). Never returns kanbanw."""
+    """``(login, key)`` of a worker on ``hid``: the row's, else the top-level one; None (absent, kanbanw): not placed."""
     row = (sidecar.get("hosts") or {}).get(hid) or {}
     user = row.get("ssh_user", sidecar.get("ssh_user"))
     ident = row.get("ssh_identity", sidecar.get("ssh_identity"))
     return (user if _ssh_user_ok(user) and user != SSH_USER else None,
-            ident if _ssh_identity_ok(ident) else None)
+            key_here(ident) if _ssh_identity_ok(ident) else None)
 
 
 def validate_sidecar(doc) -> List[str]:
@@ -414,7 +415,7 @@ def derived_profiles(profiles_dir: Path, studio_only: Iterable[str]) -> Tuple[st
     deny = {s.strip().lower() for s in studio_only or ()}
     try:
         names = sorted(p.name for p in Path(profiles_dir).iterdir()
-                       if not p.name.startswith(".") and (p / "config.yaml").is_file())
+                       if not p.name.startswith(".") and config_exists(p / "config.yaml"))
     except OSError:
         return ()
     return tuple(n for n in names if n.lower() not in deny)
@@ -2420,21 +2421,21 @@ def _band_reason(text: str) -> str:
 
 
 def running_by_host(conn) -> Dict[str, int]:
-    """Running tasks whose CURRENT run carries a ``worker_placed`` event, per host."""
+    """Running tasks whose CURRENT run is on a pool host (:data:`RUN_HOST_SQL`), per host."""
     counts: Dict[str, int] = {}
-    for row in conn.execute(
-        "SELECT e.payload FROM task_events e JOIN tasks t ON t.id = e.task_id "
-        f"WHERE t.status = 'running' AND e.kind IN ({_reasons.kind_marks(PLACED_EVENT)}) "
-        "AND e.run_id IS NOT NULL AND e.run_id = t.current_run_id",
-        _reasons.kind_names(PLACED_EVENT),
+    for (name,) in conn.execute(
+        f"SELECT {RUN_HOST_SQL} FROM tasks t JOIN task_runs r ON r.id = t.current_run_id "
+        "WHERE t.status = 'running'"
     ).fetchall():
-        try:
-            name = json.loads(row[0] or "{}").get("host")
-        except (TypeError, ValueError, AttributeError):
-            continue
-        if name:
+        if name and name != PIN_STUDIO:
             counts[name] = counts.get(name, 0) + 1
     return counts
+
+
+def run_host(conn, run_id: Optional[int]) -> Optional[str]:
+    """:data:`RUN_HOST_SQL` of one run; None also for an unknown run."""
+    row = conn.execute(f"SELECT {RUN_HOST_SQL} FROM task_runs r WHERE r.id = ?", (run_id,)).fetchone()
+    return row[0] if row else None
 
 
 @dataclass
@@ -2451,13 +2452,13 @@ class SpilloverPlan:
     band: Optional[str] = None           # the Studio gate band this tick
     spill_reason: Optional[str] = None
     pins_only: bool = False              # admitting band, worker_pool.overflow off: remote PINS only
-    # kanban.placement.default == remote this tick (spec v0.3 §3.1): every
-    # portable row is offered to take() before a local slot.
+    # kanban.placement.default == remote this tick (spec v0.3 §3.1): every portable row asks take() before a local slot.
     default_remote: bool = False
     signal: Optional[TargetSignal] = None  # None = KWLB v0.1 (read_signal false)
     taken: Dict[str, int] = field(default_factory=dict)  # this tick's takes, per host
     last_pick: Optional[str] = None      # hysteresis for placement.choose()
     last_decision: Any = None            # the placement.Decision behind the last take()
+    class_ask: Tuple[Sequence[str], Mapping[str, str]] = ((), {})  # last unified_filter(): (asked, {host: refusal})
     last_reservation: Optional[str] = None  # the headroom reservation the last take() wrote
     dry_run: bool = False                # True = choose() only, never write the ledger
     # Per pool host, one entry per take, newest last: the reservation id that

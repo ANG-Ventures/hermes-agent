@@ -17,6 +17,7 @@ import subprocess
 import sys
 import sysconfig
 import textwrap
+import threading
 import time
 from pathlib import Path
 
@@ -190,6 +191,36 @@ def test_one_tick_beats_and_brings_the_operators_note(card, tmp_path, monkeypatc
     assert len(seen["notes"]) == 1 and "use the other door" in seen["notes"][0]
     with kb.connect_closing() as conn:
         assert kb.get_task(conn, card).last_heartbeat_at
+
+
+def test_a_late_tick_does_not_hold_the_turn_and_its_note_is_delivered_later(card, tmp_path):
+    """t_49f10888: the Studio's board was locked, the stub answered minutes later, and the loop's turn waited for it."""
+    class Late(stub_mod.Stub):
+        ticks = 0
+
+        def on_tick(self, msg):
+            self.ticks += 1
+            threading.Event().wait(5)       # health: allow HX013 -- the late answer is the behaviour under test
+            return ["late note"]
+
+    stub = Late(COMMIT)
+    _, seen = _serve(tmp_path, """
+        import threading, time
+        r.forward_board(link)
+        class Agent:
+            got = []
+            def steer(self, text): self.got.append(text); return True
+        seen["longest"], end = 0, time.monotonic() + 60
+        while not Agent.got and time.monotonic() < end:
+            began = time.monotonic()
+            kt.inject_new_comments_from_env(Agent())
+            seen["longest"] = max(seen["longest"], time.monotonic() - began)
+            threading.Event().wait(0.05)
+        seen["notes"] = Agent.got
+        save()
+    """, stub)
+    assert seen["notes"] == ["late note"] and stub.ticks == 1
+    assert seen["longest"] < 4.5
 
 
 def test_an_exit_receipt_the_stub_did_not_answer_is_reported_again(card, tmp_path, monkeypatch):
@@ -1103,7 +1134,7 @@ def test_one_connection_names_the_commit(monkeypatch, tmp_path):
 # sha256 of _default_spawn at main fdfcb1146ce8, before this feature:
 #   git show <main>:hermes_cli/kanban_db_dispatch.py, ast.get_source_segment of _default_spawn, sha256.
 # It makes "main's function" below provably main's and not a copy. A deliberate change of the spawn path re-pins it.
-MAIN_SPAWN_SHA256 = "926366dda19c7664b6fc94f131c4e7b0f3da41a64b304c48e0338ac9f97d3d0c"
+MAIN_SPAWN_SHA256 = "da9ec03dbdece0d3e0eb93b6b378002be25374e9755e99406d5ac15200e7ed0a"
 
 
 def _mains_default_spawn():
@@ -1370,3 +1401,67 @@ def test_an_unassigned_card_is_judged_as_the_default_assignee(root, load1, monke
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="c", assignee=None, body="do it")
         assert _held_dispatch(conn, default_assignee="alpha")[1] == [(tid, True)]
+
+
+def _oauth_row(**row):
+    return {"id": "a1", "label": "mine", "auth_type": "oauth", "priority": 0, "source": "manual:pkce",
+            "access_token": "sk-ant-oat01-stored-login-0001-cdef", "refresh_token": "r", "expires_at_ms": 4102444800000, **row}
+
+
+def _builtin(provider, **model):
+    return {"model": {"default": "y", "provider": provider, **model}}
+
+
+@pytest.mark.parametrize("config, env, pool, url", [
+    # The runtime puts a matching model.base_url before the provider's own URL (50d4eba3f272).
+    (_builtin("minimax", base_url="http://127.0.0.1:7002/anthropic"), "MINIMAX_API_KEY=sk-mm-0123456789-cdef", {},
+     "http://127.0.0.1:7002/anthropic"),
+    # It asks the login store before .env (dd3a7a4abb99).
+    (_builtin("anthropic"), "ANTHROPIC_API_KEY=sk-ant-api03-0123456789-cdef", {}, "https://api.anthropic.com"),
+    (_builtin("anthropic"), "ANTHROPIC_API_KEY=sk-ant-api03-0123456789-cdef", {"anthropic": [_oauth_row()]}, None),
+    (_provider(key_env="RIG_KEY"), "RIG_KEY=sk-rig-0123456789-cdef",
+     {"custom:rig": [_oauth_row(auth_type="api_key", source="manual", access_token="sk-rig-stored-0001-cdef",
+                                base_url="http://rig.test/v1")]}, None),
+    # The same key stored with another URL: auth.json is not sent, so the host would call the .env one (7dcdf6b3a7eb).
+    (_builtin("minimax"), "MINIMAX_API_KEY=sk-mm-same-key-in-both-cdef\nMINIMAX_BASE_URL=http://127.0.0.1:7002/anthropic",
+     {"minimax": [_oauth_row(auth_type="api_key", source="manual", access_token="sk-mm-same-key-in-both-cdef",
+                             base_url="http://127.0.0.1:7001/anthropic")]}, None),
+    # Loading or picking would delete this long-dead login from auth.json (befb8fe05b05).
+    (_builtin("minimax"), "MINIMAX_API_KEY=sk-mm-the-live-one-cdef",
+     {"minimax": [_oauth_row(auth_type="api_key", source="manual", access_token="sk-mm-the-dead-one-cdef",
+                             last_status="dead", last_status_at=1.0)]}, None),
+    (_provider(key_env="RIG_KEY"), "RIG_KEY=sk-rig-only-in-the-env-file-cdef",
+     {"custom:rig": [{"id": "e1", "label": "RIG_KEY", "auth_type": "api_key", "priority": 0, "source": "env:RIG_KEY"}]},
+     "http://rig.test/v1"),
+    # OpenRouter has no row in the provider registry (51d5186fa6d1).
+    (_builtin("openrouter"), "OPENROUTER_API_KEY=sk-or-v1-0123456789-cdef", {}, "https://openrouter.ai/api/v1"),
+    (_builtin("openrouter"), "EMPTY=", {}, None),
+])
+def test_the_login_and_the_url_are_the_ones_the_worker_would_use(root, config, env, pool, url):
+    from types import SimpleNamespace
+    _profile(root, config=config, env=env + "\n")
+    store = root / "profiles" / "alpha" / "auth.json"
+    store.write_text(json.dumps({"version": 1, "providers": {}, "credential_pool": pool}), encoding="utf-8")
+    task = SimpleNamespace(id="t", assignee="alpha", model_override=None, provider_override=None)
+    assert stub_mod.login_url(task) == url
+    assert json.loads(store.read_text(encoding="utf-8"))["credential_pool"] == pool     # asked about: nothing written
+
+
+def test_a_held_card_is_judged_on_the_fallback_its_capped_provider_gives_it(root, load1, monkeypatch):
+    """3173eec2d742: the start line asked about the capped primary, whose door no pool host has."""
+    from hermes_cli import kanban_provider_health as health
+    _switch(root, monkeypatch, "ci-box", "ace-ai")
+    capped = {"model": {"default": "y", "provider": "rig"},
+              "providers": {"rig": {"key_env": "RIG_KEY", "base_url": "http://127.0.0.1:7002/v1"},
+                            "spare": {"key_env": "RIG_KEY", "base_url": "http://127.0.0.1:7001/v1"}}}
+    _profile(root, config=capped)
+    monkeypatch.setattr(health, "configured_probes", lambda: {"rig": "http://probe.test/health"})
+    monkeypatch.setattr(health, "_fetch", lambda url, cache, provider: {"eligible_count": 0} if "probe.test" in url else None)
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        res, spawned = _held_dispatch(conn)                 # no rung to fall back to: held here, no capacity verdict booked
+        assert spawned == [] and res.placement_waits[tid].startswith("studio_load ") and res.respawn_guarded == []
+        assert not [e for e in kb.list_events(conn, tid) if e.kind == "deferred"]
+        _profile(root, config={**capped, "fallback_providers": [{"provider": "spare", "model": "z"}]})
+        assert _held_dispatch(conn)[1] == [(tid, True)] and _starts(root) == 0

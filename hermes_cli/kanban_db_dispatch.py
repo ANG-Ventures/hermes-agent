@@ -26,8 +26,8 @@ from typing import Iterable
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
-from hermes_cli import kanban_loop_host as _klh
-from hermes_cli import kanban_orphan_scan
+from hermes_cli import kanban_loop_host as _klh, kanban_orphan_scan
+from hermes_cli._startup_fast import project_root_str
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 if TYPE_CHECKING:
@@ -6734,7 +6734,7 @@ def _resolve_default_assignee(default_assignee: Optional[str]) -> Optional[str]:
     return name
 
 
-from hermes_cli.kanban_dispatch_defaults import ADMISSION_EVENT
+from hermes_cli.kanban_dispatch_defaults import ADMISSION_EVENT, ADMIT_ANY, admission_record
 ADMIT_INELIGIBLE = "admit_host_ineligible"
 ADMIT_FLOOR = "admit_floor"  # the measured-danger floor refused (placement_waits prefix)
 _FORCE_LOCAL = "studio"  # kanban_worker_pool.PIN_STUDIO: the dispatcher's own host
@@ -6742,11 +6742,10 @@ _FORCE_LOCAL = "studio"  # kanban_worker_pool.PIN_STUDIO: the dispatcher's own h
 
 def _forced_host_refusal(route: str, arg, host: str, plan, cap_only,
                          join_host: Optional[str] = None) -> Optional[str]:
-    """``kanban admit``: why ``host`` is not one the card's FINAL route allows, or
-    None. The route is the dispatcher's own (``_route_row``, then the pause hold
-    and the browser gate); admit never widens it. A browser-joined row keeps the
-    host its lease was cut for, as the take branch keeps it (Prism 3716538264e3);
-    with no pool plan nothing is placed remotely (Prism d18e71bf0dca)."""
+    """``kanban admit``: why ``host`` (ADMIT_ANY = some pool host) is not one the card's FINAL route
+    allows, or None. The route is the dispatcher's own (``_route_row``, then the pause hold and the
+    browser gate); admit never widens it. A browser-joined row keeps the host its lease was cut for
+    (Prism 3716538264e3); with no pool plan nothing is placed remotely (Prism d18e71bf0dca)."""
     pool = list(plan.hosts) if plan is not None else []
     if route == "wait":
         return None  # the dispatcher's own _route_wait refuses it, with its own reason
@@ -6762,9 +6761,11 @@ def _forced_host_refusal(route: str, arg, host: str, plan, cap_only,
     if plan is None and host.lower() != _FORCE_LOCAL:
         eligible = [e for e in eligible if e.lower() == _FORCE_LOCAL]
         why = f"{why}; no pool plan: pool_unavailable"
-    if host.lower() in {e.lower() for e in eligible}:
+    names = {e.lower() for e in eligible}
+    if host.lower() in names or (host == ADMIT_ANY and names - {_FORCE_LOCAL}):
         return None
-    return (f"{ADMIT_INELIGIBLE}: {host} is not eligible for this card ({why}); "
+    who = "no pool host is" if host == ADMIT_ANY else f"{host} is not"
+    return (f"{ADMIT_INELIGIBLE}: {who} eligible for this card ({why}); "
             f"eligible: {', '.join(sorted(eligible)) or 'none'}")
 
 
@@ -7835,7 +7836,7 @@ def _dispatch_once_locked(
         admitted_routes[task.id] = pool_key(fallback[1])
         return fallback, payload
 
-    def provider_admission(task_id, assignee):
+    def provider_admission(task_id, assignee, book=True):       # book=False: the start line only asks
         if (not health_probes and not any(pool_urls.values()) and not box_health
                 and not circuits and not cooling):
             return False, None
@@ -7909,15 +7910,11 @@ def _dispatch_once_locked(
             else:
                 payload = {**payload, "pin": route_provider,
                            "pin_fallback": pool if task.pin_sub_fallback else "wait"}
-                result.respawn_guarded.append((task_id, payload["reason"]))
                 _kb._log.info(
                     "PHASE=kanban_dispatch_pin_held task=%s pin=%s reason=%s fallback=%s",
                     task_id, route_provider, payload["reason"], payload["pin_fallback"],
                 )
-                if not dry_run:
-                    with _kbc.write_txn(conn):
-                        _kb._append_deferred_event_once(conn, task_id, payload)
-                return True, None
+                return _defer_on_capacity(conn, result, task_id, payload, book, dry_run)
         skipped: list = []
         fallback = available_profile_fallback(
             task, health_probes, health_cache, min_eligible=min_eligible,
@@ -7942,18 +7939,13 @@ def _dispatch_once_locked(
         if fallback is not None:
             admitted_routes[task_id] = pool_key(fallback[1])
             return False, (fallback, payload)
-        result.respawn_guarded.append((task_id, payload["reason"]))
         if skipped:
-            # Every rung is capped or cooling: HOLD (deferred, no spawn, no
-            # run, so no rate_limited close and no backoff stamp).
+            # Every rung is capped or cooling: HOLD (no spawn, no run, so no rate_limited close and no backoff stamp).
             _kb._log.info(
                 "PHASE=kanban_dispatch_fallback_held task=%s from=%s reason=%s skipped=%s",
                 task_id, route_provider, payload["reason"], _kb._format_skipped_rungs(skipped),
             )
-        if not dry_run:
-            with _kbc.write_txn(conn):
-                _kb._append_deferred_event_once(conn, task_id, payload)
-        return True, None
+        return _defer_on_capacity(conn, result, task_id, payload, book, dry_run)
 
     def note_lane_route(claimed, source):
         """Record the lane-override route on the run (in-memory only on the
@@ -8327,13 +8319,13 @@ def _dispatch_once_locked(
                 result.placement_waits[row["id"]] = _forced
                 continue
         wait = _route_wait(route, route_arg, local_free, spillover)
-        # The agent start line (t_5cacdb6f): the worker's loop runs on this host whatever host it is placed on, so
-        # this holds every route. `kanban admit` is an operator's own start and is never held.
-        # Except a card whose loop runs on its pool host (kanban_loop_host); the claim asks again for the host it got.
+        # The agent start line (t_5cacdb6f) holds a loop that runs on this host, whatever host the card is placed on: not
+        # one on its pool host (kanban_loop_host; the claim asks again for the host it got), nor an operator's `kanban admit`.
         if wait is None and force_host is None:
             _start_held = _start_held or _sap.load_hold()
             wait = None if _start_held and _host_loop(
-                row, route, row["assignee"] or (_default_assignee if _default_assignee_resolved else None)) else _start_held
+                row, route, row["assignee"] or (_default_assignee if _default_assignee_resolved else None),
+                ask=functools.partial(provider_admission, book=False)) else _start_held
         if wait is not None:
             result.placement_waits[row["id"]] = wait
             continue
@@ -8483,19 +8475,17 @@ def _dispatch_once_locked(
         _rid = None
         _take_refusal = None
         _cap_only = _caps_out.get("only", {}).get(row["id"])
-        # A browser join is cut for the host _browser_gate saw (the Studio for a
-        # portable row): remote-first would move it and the lease refuses
-        # BROWSER_JOIN_HOST_MOVED every tick, so a joined row keeps that host.
-        _forced_remote = force_host is not None and force_host != _FORCE_LOCAL
-        if _forced_remote or (force_host is None and (route in ("pin", "origin") or (
+        # A browser join is cut for the host _browser_gate saw (the Studio for a portable row): remote-first would
+        # move it and the lease refuses BROWSER_JOIN_HOST_MOVED every tick, so a joined row keeps that host.
+        _any_host = force_host == ADMIT_ANY  # an ordinary unpinned take: every gate stands, never a local spawn
+        _forced_remote = force_host not in (None, _FORCE_LOCAL, ADMIT_ANY)
+        if _forced_remote or _any_host or (force_host is None and (route in ("pin", "origin") or (
                 route == "portable" and _portable_goes_remote(local_free, _cap_only, spillover,
                                                               row["id"] in result.browser_joins,
                                                               continuity=row["id"] in _carry_rows)))):
-            # A refused take() NEVER falls through to a local spawn (I-11),
-            # except a portable row under kanban.placement.default: remote,
-            # which spawns locally as the LAST RESORT (spec v0.3 §3.1 step 2).
-            # A host-bound portable card only lands on a host the reach
-            # matrix proves (t_1e9ea7e9); None = any pool host.
+            # A refused take() NEVER falls through to a local spawn (I-11), except a portable row under
+            # kanban.placement.default: remote, which spawns locally as the LAST RESORT (spec v0.3 §3.1 step 2).
+            # A host-bound portable card only lands on a host the reach matrix proves (t_1e9ea7e9); None = any.
             _only = None
             _job = None
             _excluded = None
@@ -8507,11 +8497,12 @@ def _dispatch_once_locked(
                     # by policy or by continuity; a refused take then waits named, never back to that host.
                     # `kanban admit --host` is the operator's choice, like a pin, and is not narrowed.
                     _only, _job, _excluded = _kce.exclude(conn, row, _only, _job, list(spillover.hosts))
-            # A prose preference is soft (Prism 77c519869eff): ``_prefer`` is tried first, ``_only`` is the hard set.
+            # A prose preference is soft (Prism 77c519869eff): ``_prefer`` is tried first, ``_only`` is the hard set
+            # (admit's any-host asks the allocator ONCE, over the hard set).
             _prefer = None
             if isinstance(_only, _ProsePreferred):
                 _only, _prefer = _only.fallback, tuple(_only)
-            _pref_kw = {"prefer": _prefer} if _prefer else {}
+            _pref_kw = {"prefer": _prefer} if _prefer and not _any_host else {}
             # FWA destination fence (Prism 71b4b90b5c73): a live fwa hold on lane kanban closes a host to NEW work
             # whatever the card's origin. A pin to it waits; a portable pick skips it.
             _held_dest = _kph.held_destinations(list(spillover.hosts), _pause_cache)
@@ -8532,8 +8523,7 @@ def _dispatch_once_locked(
             _take_kw = {} if getattr(getattr(spillover, "signal", None), "placement_table", None) is None \
                 else {"job_id": row["id"], **({"job": _job} if _job is not None else {})}
             if _forced_remote:
-                # kanban admit: that host or nothing, its band/slots skipped
-                # (host admission); reach, profile, board root and state bind.
+                # kanban admit: that host or nothing, band/slots skipped; reach, profile, board root and state bind.
                 if _only is not None and force_host.lower() not in {h.lower() for h in _only}:
                     result.placement_waits[row["id"]] = (
                         f"{ADMIT_INELIGIBLE}: {force_host} is not eligible for this card "
@@ -8560,7 +8550,7 @@ def _dispatch_once_locked(
                     # t_ab345afe: no other host takes it; wait named, never the last-resort spawn.
                     result.placement_waits[row["id"]] = _kce.wait_reason(row["id"], _excluded, _refusal)
                     continue
-                if not _last_resort_allowed(route, local_free, _cap_only, spillover):
+                if _any_host or not _last_resort_allowed(route, local_free, _cap_only, spillover):
                     _wt_pin = _caps_out.get("wt_pin", {}).get(row["id"])
                     result.placement_waits[row["id"]] = (_pr.worktree_pin(_wt_pin, _refusal) if _wt_pin
                                                          else _refusal)
@@ -8974,7 +8964,7 @@ def _dispatch_once_locked(
             require_flagship_verdict(claimed)
             if admission_event is not None:
                 with _kbc.write_txn(conn):
-                    _kb._append_event(conn, claimed.id, ADMISSION_EVENT, admission_event,
+                    _kb._append_event(conn, claimed.id, ADMISSION_EVENT, admission_record(admission_event, placed_host),
                                       run_id=claimed.current_run_id)
             outcome = _launch_claimed(
                 conn, claimed, str(workspace), board=board, spawn=_spawn,
@@ -9608,7 +9598,7 @@ def _propagate_module_import_root(cmd: list[str], env: dict[str, str]) -> None:
         return
     from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
 
-    pin_hermes_tree_on_pythonpath(env, Path(__file__).resolve().parents[1])
+    pin_hermes_tree_on_pythonpath(env, Path(project_root_str()))
 
 
 def _absolute_hermes_path(path: str) -> str:
@@ -10058,6 +10048,15 @@ def _pool_clone_job(task_id: str, branch_name, host, wt_port, workspace, board: 
 
     key = _kwt.clone_key(task_id, host.name, str(workspace), wt_port[0], mirror, branch, push, carry)
     return key, job, _kwt.clone_lock_path(_kb.board_dir(board) / "clone-locks", key)
+
+
+def _defer_on_capacity(conn, result, task_id: str, payload: dict, book: bool, dry_run: bool) -> tuple:
+    if book:
+        result.respawn_guarded.append((task_id, payload["reason"]))
+    if book and not dry_run:
+        with _kbc.write_txn(conn):
+            _kb._append_deferred_event_once(conn, task_id, payload)
+    return True, None
 
 
 def running_host_loops(conn) -> int:
@@ -10514,12 +10513,12 @@ def _default_spawn(
         # Pin the runner to the tree THIS dispatcher imports, so the code that
         # chose the native path is the code that runs it. The runner drops it
         # again before it starts the lane.
-        env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
+        env["PYTHONPATH"] = project_root_str()
     elif placement is not None and _book_host_loop(task, board, placement):
         # The same worker command, run on the host behind a stub with this pid.
         from hermes_cli.kanban_loop_stub import stub_argv
         cmd = stub_argv(cmd[len(_resolve_hermes_argv()):])
-        env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
+        env["PYTHONPATH"] = project_root_str()
     log_path = _kb.worker_log_path(task.id, board=board)
     # Rotates, then opens for append (a re-run on unblock never overwrites) with a private mode.
     log_f = _open_worker_log(task, board)

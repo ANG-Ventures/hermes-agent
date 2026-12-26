@@ -95,9 +95,12 @@ def loops_on_host(conn: sqlite3.Connection, task: Any, host: Any) -> bool:
 
 
 def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: Optional[str], fallback: Any = None, *,
+                      ask: Optional[Callable[[str, str], tuple[bool, Any]]] = None,
                       lane_of: Callable[[Optional[str]], Any], now: int) -> bool:
     """Whether this card's start skips the agent start line: a host loop, up to the stub cap once the switch is on. It
-    is judged as it will spawn: for ``assignee``, on its lane's route or the tick's ``fallback`` from a capped pool."""
+    is judged as it will spawn: for ``assignee``, on its lane's route or the tick's ``fallback`` from a capped pool.
+    Before the tick has looked for one, ``ask`` does (``(deferred, fallback)``; it probes, so only for a card that gets
+    this far). A deferred card is judged on its own route: its turn says why it waits."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_dispatch import running_host_loops
     if not assignee or not wanted(row["body"], host):
@@ -109,6 +112,8 @@ def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: O
         return False
     task.assignee = assignee
     kb.apply_lane_model_override(task, lane_of(assignee), now=now)
+    if ask is not None:
+        fallback = ask(row["id"], assignee)[1]
     if fallback is not None:
         task.model_override, task.provider_override = fallback[0]
     return loops_on_host(conn, task, host)
