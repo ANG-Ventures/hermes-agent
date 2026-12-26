@@ -977,7 +977,7 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
     if texts is not None and origin_led(split_body(texts["body"])[1]):
         sr.settle(conn, rev.kind, rev.key, _text_values(texts))   # this edit voids a release too
         return f"card {rev.key}: {ORIGIN_LINE_EGRESS}"   # H1: never put an origin: line in Linear, whatever is held
-    decide, wired, sent = getattr(transport, "refusal", None), getattr(transport, "_wired", None), None
+    decide, wired, sent = getattr(transport, "refusal", None), getattr(transport, "_masked_wired", None), None
     if decide is None:
         return ""
     if texts is not None:

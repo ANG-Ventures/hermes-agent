@@ -131,16 +131,15 @@ def local_form(conn: Optional[sqlite3.Connection], card: str, field: str, sent: 
 
 
 def _in_linear(conn: sqlite3.Connection, kind: str, key: str, field: str, digest: str) -> bool:
-    """The full text of this hash was confirmed in Linear or sent there."""
+    """Linear may hold this text in full: a card's of this hash was confirmed or sent, or the comment was ever confirmed,
+    by this enrollment or an archived one (a comment there never changes)."""
     from hermes_cli import kanban_linear_out as lo
     if kind == "card":
         return digest in lo._rows(conn, key).get(field, ())
-    # A comment mapped by an earlier enrollment: its confirmation is archived, and only a remembered refusal says it
-    # was never sent.
-    return (lo.retained_comment_id(conn, key) and not lo.remembered_secret(conn, kind, key, field, digest)) or conn.execute(
-        "SELECT 1 FROM kanban_linear_out_confirmed c WHERE c.kind = ? AND c.key = ? AND NOT EXISTS (SELECT 1 FROM "
-        "kanban_capture_dirty d WHERE d.kind = c.kind AND d.key = c.key AND d.generation > c.generation)",
-        (kind, key)).fetchone() is not None
+    return any(conn.execute(f'SELECT 1 FROM "{table}" WHERE kind = ? AND key = ?', (kind, key)).fetchone()
+               for (table,) in conn.execute(
+                   "SELECT name FROM sqlite_master WHERE type = 'table' AND (name = 'kanban_linear_out_confirmed'"
+                   " OR name GLOB 'kanban_linear_out_unenrolled_*_confirmed')").fetchall())
 
 
 def make(conn: sqlite3.Connection, kind: str, key: str, field: str, text: Any) -> bool:
