@@ -145,15 +145,17 @@ async def finalize_final_obligation(adapter: Any, obligation_id: str, result: An
             await asyncio.to_thread(mark_delivered, obligation_id)
             return
         error = str(getattr(result, "error", "") or "")
-        await asyncio.to_thread(mark_failed, obligation_id, error)
-        if is_reconnect_only(error):
+        kind = getattr(result, "error_kind", None)
+        await asyncio.to_thread(mark_failed, obligation_id, error, error_kind=kind,
+                                retry_after=getattr(result, "retry_after", None))
+        if not kind and is_reconnect_only(error):
             redeliver = getattr(
                 adapter.gateway_runner, "_redeliver_failed_obligations_for_platform", None)
             live = adapter._final_delivery_adapter(event.source)
             if live is not delivery_adapter and callable(redeliver):
                 await redeliver(event.source.platform,
                                 profile=getattr(delivery_adapter, "_owner_profile", None))
-        elif classify_dead_error(error) is None:  # a dead chat is never retried: no timer to wake
+        elif kind or classify_dead_error(error) is None:  # pending_retries filters terminal kinds
             schedule = getattr(adapter.gateway_runner, "_schedule_flood_redelivery", None)
             if callable(schedule):
                 schedule(event.source.platform,

@@ -34,6 +34,22 @@ async def test_typed_wait_survives_boot_and_runtime_claim(text):
     assert dl.pending_retries()[0]["not_before"] == read("wait")["updated_at"] + 15
 
 
+@pytest.mark.asyncio
+async def test_replay_replaces_previous_failure():
+    from tests.gateway.test_delivery_ledger import TestGatewayRedeliverySweep, _record
+
+    _record()
+    dl.mark_failed("ob-1", "send_path_degraded")
+    claimed = dl.sweep_failed_for_runtime("slack")
+    adapter = TestGatewayRedeliverySweep._adapter()
+    adapter.send.return_value = SendResult(success=False, error="new refusal",
+                                           error_kind="rate_limited", retry_after=95)
+    runner = TestGatewayRedeliverySweep._runner(adapter)
+    runner._schedule_flood_redelivery = Mock()
+    await runner._redeliver_claimed_obligations(claimed)
+    assert dl.pending_retries()[0]["not_before"] == read("ob-1")["updated_at"] + 95
+
+
 def test_discord_channel_missing_is_terminal():
     dl.record_obligation(obligation_id="gone", session_key="s", platform="discord",
                          chat_id="123", thread_id=None, content="reply")

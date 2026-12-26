@@ -157,8 +157,10 @@ def _raw_flood_wait(text: str) -> Optional[float]:
         return None
 
 
-def is_flood_error(error: Any) -> bool:
+def is_flood_error(error: Any, error_kind: Optional[str] = None) -> bool:
     """A flood refusal: the adapters' ``flood_control:<seconds>`` result, or the platform's own flood wording."""
+    if error_kind:
+        return error_kind == "rate_limited"
     text = str(error or "").strip().lower()
     return text.startswith(_FLOOD_ERROR_PREFIX) or _raw_flood_wait(text) is not None
 
@@ -178,12 +180,15 @@ def _flood_wait_seconds(error: Any) -> float:
     return wait if wait > 0 else _FLOOD_RETRY_DEFAULT_SECONDS
 
 
-def flood_not_before(updated_at: Any, last_error: Any) -> float:
+def flood_not_before(updated_at: Any, last_error: Any, error_kind: Optional[str] = None,
+                     retry_after: Optional[float] = None) -> float:
     """The earliest resend of a flood-refused row: its ``updated_at`` plus the platform's wait."""
     try:
         stamp = float(updated_at or 0.0)
     except (TypeError, ValueError):
         stamp = 0.0
+    if error_kind:
+        return stamp + (retry_after if retry_after is not None and retry_after >= 0 else _FLOOD_RETRY_DEFAULT_SECONDS)
     return stamp + _flood_wait_seconds(last_error)
 
 
@@ -475,6 +480,8 @@ class FailedObligationRow:
     last_error: Optional[str]
     attempts: int
     created_at: float
+    error_kind: Optional[str] = None
+    retry_after: Optional[float] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -485,6 +492,8 @@ class RetryCandidate:
     updated_at: float
     last_error: Optional[str]
     attempts: int
+    error_kind: Optional[str] = None
+    retry_after: Optional[float] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -496,6 +505,8 @@ class RetryDue:
     last_error: Optional[str]
     attempts: int
     not_before: float
+    error_kind: Optional[str] = None
+    retry_after: Optional[float] = None
 
 
 @runtime_checkable
@@ -649,7 +660,8 @@ class CoordinationRepository(SubagentLedger, UndeliveredChatReads, Protocol):
         """State ``delivered``, ``updated_at`` now, error cleared."""
         ...
 
-    def mark_obligation_failed(self, *, obligation_id: str, error: str = '') -> None:
+    def mark_obligation_failed(self, *, obligation_id: str, error: str = "",
+                               error_kind: Optional[str] = None, retry_after: Optional[float] = None) -> None:
         """State ``failed``, ``updated_at`` now, ``last_error`` ``error[:500]`` or NULL."""
         ...
 

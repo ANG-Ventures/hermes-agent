@@ -33,7 +33,7 @@ __all__ = ["ObligationLedger"]
 def _unresendable(row: dict[str, Any]) -> bool:
     return row["state"] == "abandoned" or (
         row["state"] == "failed" and is_unresendable(
-            row["platform"], row["last_error"], row["attempts"], max_attempts=OBLIGATION_MAX_ATTEMPTS))
+            row["platform"], row["last_error"], row["attempts"], max_attempts=OBLIGATION_MAX_ATTEMPTS, error_kind=row.get("error_kind")))
 
 
 def _prune_rank(row: dict[str, Any]) -> int:
@@ -108,10 +108,12 @@ class ObligationLedger:
             "created_at": now, "updated_at": now, "owner_pid": None, "owner_started_at": None,
             "last_error": None, "adapter_profile": _profile(adapter_profile)}
 
-    def _update_state(self, obligation_id: str, state: str, error: str = "") -> None:
+    def _update_state(self, obligation_id: str, state: str, error: str = "",
+                      error_kind: Optional[str] = None, retry_after: Optional[float] = None) -> None:
         row = self._obligations().get(obligation_id)
         if row is not None:
-            row.update(state=state, updated_at=time.time(), last_error=error[:500] if error else None)
+            row.update(state=state, updated_at=time.time(), last_error=error[:500] if error else None,
+                       error_kind=error_kind, retry_after=retry_after)
 
     def mark_obligation_attempting(self, *, obligation_id: str) -> None:
         self._update_state(obligation_id, "attempting")
@@ -119,8 +121,9 @@ class ObligationLedger:
     def mark_obligation_delivered(self, *, obligation_id: str) -> None:
         self._update_state(obligation_id, "delivered")
 
-    def mark_obligation_failed(self, *, obligation_id: str, error: str = '') -> None:
-        self._update_state(obligation_id, "failed", error)
+    def mark_obligation_failed(self, *, obligation_id: str, error: str = "",
+                               error_kind: Optional[str] = None, retry_after: Optional[float] = None) -> None:
+        self._update_state(obligation_id, "failed", error, error_kind, retry_after)
 
     def release_runtime_obligation_claim(self, *, obligation_id: str, error: str = '', owner: OwnerStamp) -> bool:
         if owner.started_at is None:
@@ -128,6 +131,8 @@ class ObligationLedger:
         row = self._obligations().get(obligation_id)
         if row is None or row["state"] != "attempting" or not _stamped(row, owner):
             return False
+        if row.get("error_kind") != "rate_limited":
+            row.update(error_kind=None, retry_after=None)
         row.update(state="failed", attempts=max(0, row["attempts"] - 1), updated_at=time.time(), last_error=error[:500] if error else None)
         return True
 
@@ -137,7 +142,8 @@ class ObligationLedger:
         for row in [row for row in self._obligations().values() if row["state"] in ("pending", "attempting", "failed")]:
             if RecordedOwner(row["owner_pid"], row["owner_started_at"]) not in dead_owners:
                 continue
-            if _exhausted(row, now):
+            if _exhausted(row, now) or (row["state"] == "failed" and row["platform"] == "discord"
+                                         and row.get("error_kind") == "not_found"):
                 row.update(state="abandoned", updated_at=now)
                 continue
             if ((deliverable_platforms is not None and row["platform"] not in deliverable_platforms)
@@ -149,14 +155,14 @@ class ObligationLedger:
     @staticmethod
     def _recover_row(row: dict[str, Any], now: float, owner: OwnerStamp) -> ClaimedObligation:
         """One dead owner's row: adopted inside a flood wait, else claimed to ``attempting``. The claim's owner guard always holds here: the backend lock admits no writer between the read and this write."""
-        flood_row = row["state"] == "failed" and is_flood_error(row["last_error"])
+        flood_row = row["state"] == "failed" and is_flood_error(row["last_error"], row.get("error_kind"))
         profile = row["adapter_profile"] or "default"
-        if flood_row and now < flood_not_before(row["updated_at"], row["last_error"]):
+        if flood_row and now < flood_not_before(row["updated_at"], row["last_error"], row.get("error_kind"), row.get("retry_after")):
             row.update(owner_pid=owner.pid, owner_started_at=owner.started_at, adapter_profile=profile)
             return ClaimedObligation(
                 obligation_id=row["obligation_id"], session_key=row["session_key"], platform=row["platform"], chat_id=row["chat_id"],
                 thread_id=row["thread_id"], content=row["content"], profile=profile, attempts=row["attempts"], adopted=True,
-                not_before=flood_not_before(row["updated_at"], row["last_error"]))
+                not_before=flood_not_before(row["updated_at"], row["last_error"], row.get("error_kind"), row.get("retry_after")))
         claimed = _claimed_row(row, profile, needs_marker=row["state"] != "pending" or row["attempts"] > 0, flood=flood_row,
                                last_error=row["last_error"])
         row.update(owner_pid=owner.pid, owner_started_at=owner.started_at, attempts=row["attempts"] + 1, updated_at=now,
@@ -174,7 +180,8 @@ class ObligationLedger:
             row = rows.get(item.obligation_id)
             if (row is None or row["state"] != "failed" or row["platform"] != platform or row["adapter_profile"] != expected_profile
                     or not _stamped(row, owner) or row["updated_at"] != item.updated_at or row["last_error"] != item.last_error
-                    or row["attempts"] != item.attempts):
+                    or row["attempts"] != item.attempts or row.get("error_kind") != item.error_kind
+                    or row.get("retry_after") != item.retry_after):
                 continue
             if _exhausted(row, now):
                 row.update(state="abandoned", updated_at=now)
@@ -182,7 +189,7 @@ class ObligationLedger:
             if now < item.not_before:
                 continue
             last_error = row["last_error"]
-            claimed.append(_claimed_row(row, row["adapter_profile"], needs_marker=True, runtime=True, flood=is_flood_error(last_error), last_error=last_error))
+            claimed.append(_claimed_row(row, row["adapter_profile"], needs_marker=True, runtime=True, flood=is_flood_error(last_error, row.get("error_kind")), last_error=last_error))
             row.update(state="attempting", attempts=row["attempts"] + 1, updated_at=now, last_error=None)
         return tuple(claimed)
 
@@ -192,7 +199,8 @@ class ObligationLedger:
         if owner.started_at is None:
             return ()
         return tuple(FailedObligationRow(platform=row["platform"], adapter_profile=row["adapter_profile"], updated_at=row["updated_at"],
-                                         last_error=row["last_error"], attempts=row["attempts"], created_at=row["created_at"])
+                                         last_error=row["last_error"], attempts=row["attempts"], created_at=row["created_at"],
+                                         error_kind=row.get("error_kind"), retry_after=row.get("retry_after"))
                      for row in self._obligations().values() if row["state"] == "failed" and _stamped(row, owner))
 
     def list_undelivered_chats(self, *, since: float) -> tuple[UndeliveredChat, ...]:
@@ -212,7 +220,8 @@ class ObligationLedger:
         if owner.started_at is None:
             return ()
         expected_profile = "default" if not profile or profile == "default" else str(profile)
-        return tuple(RetryCandidate(obligation_id=row["obligation_id"], updated_at=row["updated_at"], last_error=row["last_error"], attempts=row["attempts"])
+        return tuple(RetryCandidate(obligation_id=row["obligation_id"], updated_at=row["updated_at"], last_error=row["last_error"], attempts=row["attempts"],
+                                    error_kind=row.get("error_kind"), retry_after=row.get("retry_after"))
                      for row in self._obligations().values()
                      if row["state"] == "failed" and row["platform"] == platform and row["adapter_profile"] == expected_profile and _stamped(row, owner))
 
