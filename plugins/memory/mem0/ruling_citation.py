@@ -1,6 +1,6 @@
 """Which sentences say the owner ruled something, and which of them name their source.
 
-The text matcher of hermes-home's ``scripts/lints/ruling-citation-lint.py`` at f3849e9d5c80, which checks kanban cards,
+The text matcher of hermes-home's ``scripts/lints/ruling-citation-lint.py`` as of its PR 20782, which checks kanban cards,
 without that file's board, git and command-line parts. Change a pattern there first, then here: a card and a memory must
 judge the same sentence alike. One difference: a card may cite a mem0 id, a memory may not, because a memory does not
 prove another one. ``tests/plugins/memory/test_mem0_owner_rule.py`` holds its self-test cases.
@@ -22,9 +22,9 @@ _DATE = r"\d{4}-\d{2}-\d{2}"
 CLAIM_RE = re.compile(
     r"(?:"
     + _ACE + r"(?:'s|’s)\s+(?:call|ruling|decision|words|rule)\b"
-    + r"|" + _ACE + r"\s+(?:said|says|told|ruled|rules|decided|decides|wants|wanted|approved|instructed|ruling)\b"
+    + r"|" + _ACE + r"\s+(?:has\s+)?(?:said|says|told|ruled|rules|decided|decides|wants|wanted|approved|instructed|ruling)\b"
     + r"|" + _OWNER + r"(?:'s|’s)\s+(?:ruling|words|rule)\b"
-    + r"|" + _OWNER + r"\s+(?:said|told|ruled|decided|wants|wanted|approved|instructed|ruling)\b"
+    + r"|" + _OWNER + r"\s+(?:has\s+)?(?:said|told|ruled|decided|wants|wanted|approved|instructed|ruling)\b"
     + r"|\b(?:ruling|ruled|decided|decision|call)\s+(?:by|from)\s+(?:ace|the\s+owner)\b"
     + r"|\bper\s+(?:ace|the\s+owner)\b"
     + r"|\(\s*(?:ace|the\s+owner)\s*,?\s+" + _DATE
@@ -32,16 +32,25 @@ CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 MSG_ID_RE = re.compile(r"(?<!\d)\d{17,20}(?!\d)")
-LINK_RE = re.compile(r"https?://(?:[\w.-]*\.)?(?:discord(?:app)?\.com/channels/|t\.me/|[\w-]+\.slack\.com/archives/)\S+",
-                     re.IGNORECASE)
+# A t.me link names a message only with its number: t.me/<chat>/<n>, t.me/c/<id>/<n>, or either with a topic number before
+# <n>; not a bare t.me/<chat>, nor t.me/<chat>/<n>-draft.
+_TG_MSG = r"t\.me/(?:c/\d+|(?!c/)\w+)(?:/\d+){1,2}(?![/.-]*\w)"
+LINK_RE = re.compile(r"https?://(?:[\w.-]*\.)?(?:discord(?:app)?\.com/channels/[^/\s]+/\d+/\d|" + _TG_MSG
+                     + r"|[\w-]+\.slack\.com/archives/\S)\S*", re.IGNORECASE)
+# A link to a channel or a chat names no message, and an id in it can be as long as a message id: dropped before
+# MSG_ID_RE reads the text.
+CHANNEL_LINK_RE = re.compile(r"\bdiscord(?:app)?\.com/channels/[^/\s]+(?:/\d+)?(?![\d]|/\d)|\b(?!" + _TG_MSG + r")t\.me/\S+",
+                             re.IGNORECASE)
 # Telegram numbers messages per chat from 1, so a bare short number proves nothing: require the platform word and
 # "msg"/"message" beside it (Agora 2026-12-13: every card citing an owner ruling given in a Telegram DM was refused).
 TELEGRAM_MSG_RE = re.compile(r"\btelegram\b[^\n]{0,24}?\b(?:msg|message)[ \t]*#?[ \t]*\d{1,12}\b", re.IGNORECASE)
 REGISTER_ID_RE = re.compile(r"\bsr_[a-z0-9_]{3,60}\b")
 REGISTER = os.path.join("config", "owner-rules.jsonl")  # written by scripts/settled.py record, which checks the quote
-_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+_FENCE_RE = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)*(```|~~~)")  # a fence may open on a list item's own line
 _INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 _QUOTES = "\"'“”‘’"
+# Group 1 is a full stop that ends a sentence; an abbreviation's ("Dr.", "e.g.", "vs.", "No. 5") is consumed before it.
+_SENTENCE_END_RE = re.compile(r"\b(?:Dr|Mrs?|Ms|Prof|[Vv]s|[Cc]f|[Ee]\.g|[Ii]\.e)\.|\bNo\.(?=\s*\d)|([.!?])(?=\s|$)")
 
 
 def _strip_code(text: str, inline: bool = True) -> list:
@@ -50,7 +59,7 @@ def _strip_code(text: str, inline: bool = True) -> list:
     for line in str(text or "").splitlines():
         m = _FENCE_RE.match(line)
         if fence is not None:
-            if m and m.group(1) == fence:
+            if line.lstrip().startswith(fence):
                 fence = None
             out.append("")
             continue
@@ -81,6 +90,7 @@ def registered(rule_id: str, root: str) -> bool:
 
 def direct_citation(window: str, root: str) -> bool:
     """A message id (Discord, or a named Telegram one), a message link or a register id in this text."""
+    window = CHANNEL_LINK_RE.sub(" ", window)
     return bool(MSG_ID_RE.search(window) or LINK_RE.search(window) or TELEGRAM_MSG_RE.search(window)
                 or any(registered(i, root) for i in REGISTER_ID_RE.findall(window)))
 
@@ -91,40 +101,73 @@ _CONDITIONAL_RE = re.compile(r"\b(?:if|unless|whether|should|ask|asks|asked)\s+$
 _TEMPORAL_RE = re.compile(r"\b(?:until|once|when|whenever)\s+$", re.IGNORECASE)
 # A ruling that is still to come: `needs the owner's ruling`, `waiting for the owner's words`.
 _PENDING_RE = re.compile(r"\b(?:needs?|awaits?|awaiting|pending|without|(?:wait|waits|waiting|ask|asks|asked)\s+for)\s+$", re.IGNORECASE)
+# `once Ace has approved it`: still to come, unlike `when Ace said`.
+_PERFECT_PENDING_RE = re.compile(r"\b(?:until|once|when|whenever|after|before)\s+$", re.IGNORECASE)
 _PAST_RE = re.compile(r"\b(?:said|told|ruled|decided|wanted|approved|instructed)\b", re.IGNORECASE)
 
 
-def _is_mention(line: str, m) -> bool:
+def _is_mention(line: str, m, prev: str = "") -> bool:
     """The bare phrase wrapped in quotes ("Ace said") is the phrase named, not a claim; `if Ace wants it`,
-    `ask Ace`, `when Ace wants it` are conditions, not an attribution."""
+    `ask Ace`, `when Ace wants it` are conditions, not an attribution. prev: the line this one continues."""
     before = line[m.start() - 1] if m.start() > 0 else ""
     after = line[m.end()] if m.end() < len(line) else ""
     if before and after and before in _QUOTES and after in _QUOTES:
         return True
-    head = line[:m.start()]
+    head = prev + "\n" + line[:m.start()]
     if _CONDITIONAL_RE.search(head):
+        return True
+    if _PERFECT_PENDING_RE.search(head) and re.search(r"\shas\s", m.group(0), re.IGNORECASE):
         return True
     if _PENDING_RE.search(head) and m.group(0).lower().startswith("the"):
         return True
     return bool(_TEMPORAL_RE.search(head)) and not _PAST_RE.search(m.group(0))
 
 
+_ITEM_RE = re.compile(r"^(\s*)(?:[-*+]|\d+[.)])\s+")
+_NEW_BLOCK_RE = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|#|>|\||$)")
+# Text that opens with a citation: `(Discord msg 1568...)`, `Source: https://discord...`, `[message](https://discord...)`.
+# A date may stand before or after the label; a date alone, or a link to another site, is not a citation.
+_CITE_FIRST_RE = re.compile(r"^[\s(\[<*_`]*(?:(?:(?:source|see|discord|telegram|slack|dm|msg|message|id|link|mem0)\b|" + _DATE + r")[\s,:#`*<(]*)*"
+                            r"(?:(?!" + _DATE + r")\d|(?:\[[^\]\n]*\]\()?" + LINK_RE.pattern + r"|sr_|[0-9a-f]{8}-)", re.IGNORECASE)
+
+
+def _next_line(cited: list, i: int) -> str:
+    """The line after line i when it can cite a claim on line i, else "". The next table row cannot, nor the next item
+    of the same list, unless that item opens with the citation."""
+    nxt = cited[i + 1] if i + 1 < len(cited) else ""
+    if nxt.lstrip().startswith("|") and cited[i].lstrip().startswith("|"):
+        return ""
+    item, own = _ITEM_RE.match(nxt), _ITEM_RE.match(cited[i])
+    if item and not _CITE_FIRST_RE.match(nxt[item.end():]):
+        indent = len(cited[i]) - len(cited[i].lstrip())
+        if len(item.group(1)) < indent or (own and len(item.group(1)) == indent):
+            return ""
+    return nxt
+
+
 def claims(text: str) -> list:
-    """[(line_no 1-based, phrase, window)] for every attribution claim outside code."""
+    """[(line_no 1-based, phrase, window)] for every attribution claim outside code. A phrase that a soft wrap splits
+    (`Ace` / `ruled that`) is a claim on its first line."""
     lines = _strip_code(text)
     cited = _strip_code(text, inline=False)  # same columns; an id inside backticks still cites
     out = []
     for i, line in enumerate(lines):
-        for m in CLAIM_RE.finditer(line):
-            if _is_mention(line, m):
+        wraps = i + 1 < len(lines) and not _NEW_BLOCK_RE.match(lines[i + 1])
+        para = line + "\n" + lines[i + 1] if wraps else line
+        prev = lines[i - 1] if i and not _NEW_BLOCK_RE.match(line) and not lines[i - 1].lstrip().startswith("#") else ""
+        for m in CLAIM_RE.finditer(para):
+            if m.start() >= len(line) or _is_mention(para, m, prev):
                 continue
-            # Only this sentence or the immediately following line can cite a claim.
+            split = m.end() > len(line)
+            here, src = (para, cited[i] + "\n" + cited[i + 1]) if split else (line, cited[i])
+            # Only this sentence, a citation right after it, or the immediately following line can cite a claim.
             # URL hostname dots are not followed by whitespace, so do not split them.
-            boundaries = [x.end() for x in re.finditer(r"[.!?](?=\s|$)", line)]
+            boundaries = [x.end() for x in _SENTENCE_END_RE.finditer(here) if x.group(1)]
             start = max([0] + [b for b in boundaries if b <= m.start()])
-            end = min([len(line)] + [b for b in boundaries if b >= m.end()])
-            nxt = cited[i + 1] if i + 1 < len(cited) else ""
-            out.append((i + 1, m.group(0), cited[i][start:end] + "\n" + nxt))
+            end = min([len(here)] + [b for b in boundaries if b >= m.end()])
+            if _CITE_FIRST_RE.match(src[end:]):
+                end = min([len(here)] + [b for b in boundaries if b > end])
+            out.append((i + 1, " ".join(m.group(0).split()), src[start:end] + "\n" + _next_line(cited, i + split)))
     return out
 
 

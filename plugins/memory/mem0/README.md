@@ -212,7 +212,7 @@ the message that proves it. The matcher, `ruling_citation.py`, is the text part 
   asked for an id.
 - **Recall.** A row that states such a rule and names no message anywhere in its text is labelled `no source message, not proof of a rule`: as
   `owner_rule` in a `mem0_search` result, in brackets after the line in `mem0_profile` and the automatic recall. A row
-  whose id is only in its metadata shows `source: <id>` there. `supersedes` takes a line with or without that bracket. Nothing is changed or deleted in the store.
+  whose text lacks an id kept in its metadata shows `source: <ids>` there. `supersedes` takes a line with or without that bracket. Nothing is changed or deleted in the store.
   `"owner_rule_label": false` in `mem0.json` (default `true`, read when a provider is built) turns the label off.
 
 ## Capture router

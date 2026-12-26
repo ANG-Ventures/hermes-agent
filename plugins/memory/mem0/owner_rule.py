@@ -39,6 +39,7 @@ def metadata(text: str) -> dict[str, str]:
     Every id is kept, in text order: one may be what the rule is about, and only the reader can tell it from the source."""
     root, found = _root(), {}
     for _, _, window in lint.claims(text):
+        window = lint.CHANNEL_LINK_RE.sub(" ", window)  # its ids name no message
         ids = [(m.start(), m.group(0)) for m in lint.REGISTER_ID_RE.finditer(window) if lint.registered(m.group(0), root)]
         for rx in (lint.LINK_RE, lint.TELEGRAM_MSG_RE, lint.MSG_ID_RE):
             ids += [(m.start(), m.group(0).rstrip(".,;)")) for m in rx.finditer(window)]
@@ -48,16 +49,17 @@ def metadata(text: str) -> dict[str, str]:
 
 
 def note(row: Any, config: Any) -> str:
-    """What recall says beside a row that states an owner rule and names no message, else ""."""
+    """What recall says beside a row that states an owner rule and does not name its source, else ""."""
     if not _truthy((config or {}).get("owner_rule_label", True)):
         return ""
     text, root = row.get("memory") or "", _root()
+    # The kept source shows even when the extraction reworded the claim ("Ace requires ...") past the matcher, or when
+    # the text names another message (what the rule is about).
+    if source := (row.get("metadata") or {}).get(SOURCE_KEY):
+        return "" if all(i in text for i in source.split(", ")) else f"source: {source}"
     # An id anywhere in the row counts: Hindsight's extraction moves it to the end ("... | Where: Discord <id>").
     if lint.direct_citation(text, root):
         return ""
-    # The kept source shows even when the extraction reworded the claim ("Ace requires ...") past the matcher.
-    if source := (row.get("metadata") or {}).get(SOURCE_KEY):
-        return f"source: {source}"
     return LABEL if lint.unsourced(text, root) else ""
 
 

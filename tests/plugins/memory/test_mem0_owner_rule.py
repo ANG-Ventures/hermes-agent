@@ -111,10 +111,22 @@ def test_recall_shows_a_kept_source_when_the_claim_was_reworded(stores, make):
     (f"Ace ruled to pin Telegram msg 4184 (source: Discord msg {MSG}).", f"Telegram msg 4184, {MSG}"),
     (f"Ace ruled it in Discord {MSG}, about Telegram msg 4184.", f"{MSG}, Telegram msg 4184"),
     (f"Ace ruled it (https://discord.com/channels/1/2/{MSG}).", f"https://discord.com/channels/1/2/{MSG}"),
+    (f"Ace ruled it in https://discord.com/channels/{MSG}/{MSG} (Telegram msg 4184).", "Telegram msg 4184"),
     (f"The NAS thread is {MSG}.", None),
 ])
 def test_a_save_keeps_every_id_of_the_claim_in_text_order(text, kept):
     assert owner_rule.metadata(text).get(owner_rule.SOURCE_KEY) == kept
+
+
+def test_recall_shows_a_kept_source_when_the_text_names_only_another_message(stores, make):
+    _, hs, _ = stores
+    text = "Ace ruled to pin Telegram msg 4184."
+    _fact(hs, "other", text, owner_rule_source=f"Telegram msg 4184, {MSG}")
+    _fact(hs, "whole", CITED, owner_rule_source=MSG)
+    rows, profile, auto = _recall(make("hindsight"))
+    label = f"source: Telegram msg 4184, {MSG}"
+    assert {r["id"]: r.get("owner_rule") for r in rows} == {"other": label, "whole": None}
+    assert f"{text} [{label}]" in profile and f"{text} [{label}]" in auto
 
 
 def test_the_switch_turns_the_label_off(stores, make):
@@ -134,7 +146,7 @@ def test_a_correction_may_copy_the_labelled_line(stores, make, label):
     assert out["retired"] == {"id": "old", "facts": 1}
 
 
-# hermes-home's self-test cases at f3849e9d5c80, less the mem0 id one: a card and a memory judge a sentence alike.
+# hermes-home's self-test cases as of its PR 20782, less the mem0 id one: a card and a memory judge a sentence alike.
 @pytest.mark.parametrize("text, uncited", [
     ("Ace said ship it", 1),
     ("Ace said ship it (Discord msg 1568681380928295105)", 0),
@@ -165,6 +177,44 @@ def test_a_correction_may_copy_the_labelled_line(stores, make, label):
     ("Ace said ship it (`1568681380928295105`)", 0),
     ("Ace said ship it.\nsource: `1568681380928295105`", 0),
     ("Ace said ship it (sr_no_such_rule_here)", 1),
+    ("Ace has ruled that every deploy waits", 1),
+    ("ship it once Ace has approved it; wait until the owner has ruled", 0),
+    ("we agreed that Ace\nruled that every deploy waits", 1),
+    ("we agreed that Ace\nruled that every deploy waits.\nDiscord 1568681380928295105", 0),
+    ("we wait if Ace\nwants it", 0),
+    ("approved by Ace\n\nsaid nobody", 0),
+    ("- Ace said deploy\n- Ace said document it (Discord msg 1568681380928295105)", 1),
+    ("- Ace said deploy\n  (Discord msg 1568681380928295105)\n- next", 0),
+    ("- Ace said deploy\n  - Discord msg 1568681380928295105", 0),
+    ("- Ace said deploy\n- Source: Discord msg 1568681380928295105", 0),
+    ("- notes\n  Ace said deploy\n- other (Discord msg 1568681380928295105)", 1),
+    ("Ace said deploy (https://discord.com/channels/1441102728820588706/1581347303300538419)", 1),
+    ("Ace said deploy (https://discord.com/channels/1441102728820588706/1581347303300538419/1586311889003217016)", 0),
+    ("Ace said ship it. https://discord.com/channels/1/2/3 Then more.", 0),
+    ("Ace said ship it. (Discord msg 1568681380928295105)", 0),
+    ("Ace said ship it. Kitty wrote back (Discord msg 1568681380928295105)", 1),
+    ("- ```\n  run it\n  ```\nAce ruled that it waits", 1),
+    ("Deploy once\nAce has approved it.", 0),
+    ("Never press submit until\nAce says submit", 0),
+    ("Never press submit until\n\nAce says submit", 1),
+    ("Ace ruled that it waits. 2026-12-26: Ace approved the docs (Discord msg 1568681380928295105).", 1),
+    ("Ace ruled that it waits. (2026-12-26, Discord msg 1568681380928295105)", 0),
+    ("Ace ruled that it waits. [Discord message](https://discord.com/channels/1/2/3)", 0),
+    ("Ace ruled that it waits. (Source: 2026-12-26, Discord msg 1568681380928295105)", 0),
+    ("Ace ruled that it waits. [Notes](https://example.com/n) say Ace approved the docs (Discord msg 1568681380928295105).", 1),
+    ("## When to ask\nAce said ship it.", 1),
+    ("| Policy | Ace ruled that it waits. |\n| Notes | Discord msg 1568681380928295105 |", 1),
+    ("Ace said ship it, https://t.me/somechat", 1),
+    ("Ace said ship it, https://t.me/c/1234567890", 1),
+    ("Ace said ship it, https://t.me/somechat/4184", 0),
+    ("Ace said ship it, https://t.me/c/1234567890/4184", 0),
+    ("Ace said Dr. Lee signs it (Discord 1568681380928295105)", 0),
+    ("Ace wants a cache, e.g. Redis vs. Valkey, as No. 1 (Discord 1568681380928295105)", 0),
+    ("Ace said no. Seen in Discord 1568681380928295105", 1),
+    ("Ace said ship it, https://t.me/somechat/4184-draft", 1),
+    ("Ace said ship it, https://t.me/somechat/4184/draft", 1),
+    ("Ace said ship it: https://t.me/somebot?start=1568681380928295105", 1),
+    ("Ace said ship it, https://t.me/c/1234567890/7/4184?single.", 0),
 ])
 def test_the_matcher_judges_as_the_card_check_does(tmp_path, text, uncited):
     assert len(ruling_citation.unsourced(text, str(tmp_path))) == uncited
