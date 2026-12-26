@@ -12,6 +12,7 @@ See: https://github.com/NousResearch/hermes-agent/issues/56634
 
 import pathlib
 import re
+import subprocess
 
 import pytest
 
@@ -171,3 +172,36 @@ def test_background_command_keeps_spawn_path_dirs_a_login_profile_resets(tmp_pat
     entries = path_line.removeprefix("PATH=").split(":")
     assert entries[0] == str(profile_bin)
     assert entries.index("/bin") < entries.index(str(parent_bin))
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("background", [False, True])
+def test_worker_bin_stays_first_after_the_owner_profile(tmp_path, monkeypatch, background):
+    """On a pool host the owner's rc files put ``~/.local/bin`` first, where the owner's own
+    ``hermes`` lives; a worker's bare ``hermes`` must still be the managed one, while every
+    other login-PATH dir keeps its precedence over the spawn PATH."""
+    from terminal_backends.local import _append_dropped_path_entries
+
+    owner_bin, worker_bin = tmp_path / ".local" / "bin", tmp_path / ".hermes-worker" / "bin"
+    for d in (owner_bin, worker_bin):
+        d.mkdir(parents=True)
+    for d, label in ((owner_bin, "owner"), (worker_bin, "worker")):
+        (d / "hermes").write_text(f"#!/bin/sh\necho {label}\n", encoding="utf-8")
+        (d / "hermes").chmod(0o755)
+    _managed_setup(tmp_path, monkeypatch, profile_body=f'PATH="{owner_bin}:$PATH"\n')
+    spawn_path = f"{worker_bin}:/usr/bin:/bin"
+    if background:  # the prelude ProcessRegistry.spawn_local puts before a background command
+        script = _append_dropped_path_entries('hermes; printf "%s" "$PATH"', spawn_path)
+        out = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], capture_output=True, text=True,
+                             env={"PATH": f"{owner_bin}:{spawn_path}"}, timeout=30, check=True).stdout
+        who, path = out.split("\n", 1)
+        entries = path.split(":")
+    else:
+        env = LocalEnvironment(cwd=str(tmp_path), env={"PATH": spawn_path})
+        try:
+            entries = _snapshot_path_value(env)
+            who = env.execute("hermes")["output"].strip()
+        finally:
+            env.cleanup()
+    assert who == "worker"
+    assert entries[:2] == [str(worker_bin), str(owner_bin)]

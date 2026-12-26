@@ -1113,6 +1113,9 @@ def _prepend_shell_init(cmd_string: str, files: list[str]) -> str:
     return "\n".join(prelude) + "\n" + cmd_string
 
 
+_WORKER_BIN_SUFFIX = "/.hermes-worker/bin"  # first on PATH in every pool-host worker session
+
+
 def _append_dropped_path_entries(cmd_string: str, parent_path: str) -> str:
     """Prepend a line that re-appends *parent_path* dirs the login profile dropped.
 
@@ -1123,6 +1126,9 @@ def _append_dropped_path_entries(cmd_string: str, parent_path: str) -> str:
     the login PATH in parent order, so a command that resolved before still resolves
     to the same binary (the user's nvm/pyenv keep precedence); only commands that had
     no match gain one. Present entries are never duplicated; missing absolute dirs are skipped.
+    The one exception is a pool-host worker's own bin dir, which goes back in front: the
+    owner's rc files put ``~/.local/bin`` first, and an owner's own ``hermes`` there refuses
+    to run on a worker's per-run home (t_947b7c8e).
     Background commands (``ProcessRegistry.spawn_local``, ``bash -lic``, no snapshot) use
     this same prelude so the two paths cannot diverge."""
     if _IS_WINDOWS:
@@ -1135,6 +1141,9 @@ def _append_dropped_path_entries(cmd_string: str, parent_path: str) -> str:
     restore = (f"for __hermes_p in {' '.join(shlex.quote(d) for d in entries)}; do "
                'case ":$PATH:" in *":$__hermes_p:"*) ;; *) PATH="${PATH:+$PATH:}$__hermes_p" ;; esac; '
                "done; unset __hermes_p; export PATH")
+    worker_bin = next((shlex.quote(d) for d in entries if d.endswith(_WORKER_BIN_SUFFIX)), None)
+    if worker_bin:
+        restore += f'; case "$PATH:" in {worker_bin}:*) ;; *) PATH={worker_bin}:"$PATH" ;; esac'
     return restore + "\n" + cmd_string
 
 
