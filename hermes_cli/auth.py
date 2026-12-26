@@ -104,7 +104,7 @@ from hermes_cli.auth_qwen import (
     _refresh_qwen_cli_tokens, _save_qwen_cli_tokens, get_qwen_auth_status,
     resolve_qwen_runtime_credentials)
 from hermes_cli.auth_constants import (
-    _decode_jwt_claims, jwt_expiring, AUTH_STORE_VERSION, CLI_LOGIN_REFUSAL_CODES, AUTH_LOCK_TIMEOUT_SECONDS, DEFAULT_NOUS_PORTAL_URL,
+    _decode_jwt_claims, jwt_expiring, AUTH_STORE_VERSION, CLI_LOGIN_REFUSAL_CODES, AUTH_LOCK_TIMEOUT_SECONDS, AuthLockTimeout, DEFAULT_NOUS_PORTAL_URL,
     DEFAULT_NOUS_INFERENCE_URL, DEFAULT_NOUS_CLIENT_ID, NOUS_BILLING_MANAGE_SCOPE,
     DEFAULT_NOUS_SCOPE, NOUS_DEVICE_CODE_SOURCE, NOUS_AUTH_PATH_INVOKE_JWT,
     ACCESS_TOKEN_REFRESH_SKEW_SECONDS, NOUS_INVOKE_JWT_MIN_TTL_SECONDS, DEFAULT_CODEX_BASE_URL,
@@ -771,7 +771,7 @@ def _file_lock(
                         raise
                     if time.monotonic() >= deadline:
                         hint = _lock_holder_hint(lock_path)
-                        raise TimeoutError(f"{timeout_message}; {hint}" if hint else timeout_message)
+                        raise AuthLockTimeout(f"{timeout_message}; {hint}" if hint else timeout_message)
                     time.sleep(0.05)
 
         holder.depth, holder.lock_file = 1, lock_file

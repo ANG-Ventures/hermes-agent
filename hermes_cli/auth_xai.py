@@ -828,6 +828,7 @@ def _xai_base_url_override() -> str:
 
 def resolve_xai_http_credentials(
     *, force_refresh: bool = False, api_key_hint: Optional[str] = None, prefer_api_key: bool = False,
+    probe: bool = False,
 ) -> dict[str, str]:
     """Resolve bearer credentials for direct xAI HTTP endpoints.
 
@@ -837,7 +838,9 @@ def resolve_xai_http_credentials(
     without citations, TTS 403s). Both branches honor ``HERMES_XAI_BASE_URL``/``XAI_BASE_URL``
     behind the same origin-pinning validation. ``force_refresh=True`` forces an OAuth refresh;
     pass the rejected bearer as ``api_key_hint`` so a multi-account pool refreshes the issuing
-    entry, not whichever its strategy selects first.
+    entry, not whichever its strategy selects first. ``probe=True`` (an availability check, which no
+    request follows) reads the pool without counting a use, refreshing a token or saving: a counted
+    pick rewrites the whole auth store under its cross-process lock, and every process probes every 30 s.
 
     Prefers Hermes-managed xAI OAuth credentials when available, then falls back to ``XAI_API_KEY`` resolved
     via ``hermes_cli.config.get_env_value`` so keys stored in ``~/.hermes/.env`` (the standard Hermes
@@ -860,7 +863,8 @@ def resolve_xai_http_credentials(
     try:
         from agent.credential_pool import load_pool
         pool = load_pool("xai-oauth")
-        entry = pool.try_refresh_matching(api_key_hint) if force_refresh else pool.select()
+        entry = pool.try_refresh_matching(api_key_hint) if force_refresh else (
+            pool.choose() if probe else pool.select())
         if force_refresh and entry is None:
             # A rejected refresh may quarantine the issuing entry; continue with
             # the next healthy account rather than resurrecting the stale row.

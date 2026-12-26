@@ -445,7 +445,7 @@ class XAIStreamer(StreamingTTSProvider):
             from hermes_cli.auth_xai import resolve_xai_http_credentials  # health: allow PLC0415 -- inside the try: an auth failure reads as xAI unavailable
             # Same ordering as the sync path: the subscription OAuth bearer
             # authorizes but 403s on metered TTS, so an explicit key wins (#87045).
-            return bool(str(resolve_xai_http_credentials(prefer_api_key=True).get("api_key") or "").strip())
+            return bool(str(resolve_xai_http_credentials(prefer_api_key=True, probe=True).get("api_key") or "").strip())
         except Exception:
             return False
 

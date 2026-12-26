@@ -28,6 +28,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from agent.subagents.auth_lock_retry import with_auth_lock_retry
 from tools.delegation_store import spill
 
 logger = logging.getLogger("tools.delegation_unit_worker")
@@ -264,15 +265,15 @@ def build_parent(record: Dict[str, Any]):
     execution = record.get("execution") or {}
     route = execution.get("route") or {}
     session_route = record.get("route") or {}
-    runtime = resolve_runtime_provider(
+    runtime = with_auth_lock_retry(lambda: resolve_runtime_provider(
         requested=route.get("requested_provider") or None,
         target_model=route.get("model") or execution.get("model") or None,
-        explicit_base_url=route.get("explicit_base_url") or None)
+        explicit_base_url=route.get("explicit_base_url") or None))
     cfg = load_config() or {}
     pr = cfg.get("provider_routing") or {}
     kwargs: Dict[str, Any] = {
-        "api_key": _delegation_api_key(execution, cfg) or _parent_own_key(
-            execution, route, runtime, record.get("delegation_id")),
+        "api_key": _delegation_api_key(execution, cfg) or with_auth_lock_retry(
+            lambda: _parent_own_key(execution, route, runtime, record.get("delegation_id"))),
         "base_url": runtime.get("base_url"),
         "provider": runtime.get("provider"), "requested_provider": runtime.get("requested_provider"),
         "api_mode": runtime.get("api_mode"), "command": runtime.get("command"),
