@@ -58,6 +58,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "temporal_search": _BOOL + _STR,
     "temporal_tz": _STR,
     "temporal_overfetch": _NUM,
+    "show_learned_date": _BOOL + _STR,  # default false; README "When a fact was learned"
     "retrieval_kill": _DICT,
     "hindsight_kill": _DICT,
     "prefetch_relevance_floor": _DICT,

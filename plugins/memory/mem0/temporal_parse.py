@@ -298,24 +298,33 @@ def _resolve_window(query: str, ref: date, tz: ZoneInfo) -> Optional[UTCWindow]:
     return None
 
 
+def _parse_utc(stamp: Optional[str]) -> Optional[datetime]:
+    """An ISO-8601 string as aware UTC (no offset = UTC); None when missing or unparseable."""
+    s = str(stamp or "").strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def local_date(stamp: Optional[str], tz_name: str) -> str:
+    """The calendar day of an ISO-8601 string in ``tz_name``, YYYY-MM-DD; "" when it has none."""
+    dt = _parse_utc(stamp)
+    try:
+        return dt.astimezone(ZoneInfo(tz_name)).date().isoformat() if dt else ""
+    except (KeyError, ValueError, OSError, OverflowError):  # an unknown zone: the UTC day
+        return dt.date().isoformat()
+
+
 def created_at_in_window(created_at: Optional[str], window: UTCWindow) -> bool:
     """True if an ISO-8601 ``created_at`` string falls in the half-open UTC window.
 
     Tolerant of the store's ``+00:00`` / ``-00:00`` / ``Z`` suffixes and a missing
     offset (treated as UTC). Unparseable / missing → False (out of window).
     """
-    if not created_at:
-        return False
-    s = created_at.strip()
-    if s.endswith("Z"):
-        s = s[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(s)
-    except ValueError:
-        return False
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    else:
-        dt = dt.astimezone(timezone.utc)
+    dt = _parse_utc(created_at)
     start, end = window
-    return start <= dt < end
+    return dt is not None and start <= dt < end

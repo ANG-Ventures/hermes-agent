@@ -104,6 +104,15 @@ session; the capture itself follows at once.
 `read_only` is a lock in this client. The Hindsight API key is one key with full rights, so whoever can read `mem0.json`
 can still write with another client. The store logs every search under the profile's `agent_id`, read-only or not.
 
+### When a fact was learned
+
+| key | default | |
+|---|---|---|
+| `show_learned_date` | `false` | `true`: each recalled fact carries the day it was learned, in `temporal_tz`. The automatic recall shows `- (learned 2026-12-22) <fact>`, `mem0_search` adds `"learned": "2026-12-22"` to each result. The day is the store's `created_at` (Hindsight: the fact's `mentioned_at`, for a captured turn the day of the turn, for an imported memory the day mem0 stored it). A fact without a date shows none |
+
+Some facts already end in `| When: <date>`. That is the day of the event they tell of, written by the extraction, and not every
+fact has one. Ranking does not change.
+
 **What a background review may save.** Two `mem0.json` keys, read when a provider is built. Both leave today's behaviour
 when absent, and neither touches a foreground save or a replayed fact.
 

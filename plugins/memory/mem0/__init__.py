@@ -38,7 +38,7 @@ from agent.secret_scope import UnscopedSecretError, get_secret
 from agent.daemon_pool import DaemonThreadPoolExecutor
 from tools.registry import tool_error
 
-from .temporal_parse import created_at_in_window, parse_temporal_window
+from .temporal_parse import created_at_in_window, local_date, parse_temporal_window
 from . import gbrain_recall
 from . import history_hint
 from . import save_text
@@ -918,6 +918,7 @@ class Mem0MemoryProvider(MemoryProvider):
         self._rerank_incidents = None
         self._temporal_search = False
         self._temporal_tz = _TEMPORAL_DEFAULT_TZ
+        self._show_learned_date = False
         self._temporal_overfetch = _TEMPORAL_DEFAULT_OVERFETCH
         self._capture = "auto"
         self._capture_provenance = False
@@ -1691,6 +1692,8 @@ class Mem0MemoryProvider(MemoryProvider):
         self._temporal_tz = str(
             self._config.get("temporal_tz", _TEMPORAL_DEFAULT_TZ) or _TEMPORAL_DEFAULT_TZ
         ).strip()
+        # show_learned_date (default OFF): the day each recalled fact was learned, in temporal_tz
+        self._show_learned_date = self._truthy(self._config.get("show_learned_date", False))
         try:
             self._temporal_overfetch = max(
                 1, int(self._config.get("temporal_overfetch", _TEMPORAL_DEFAULT_OVERFETCH))
@@ -2389,6 +2392,10 @@ class Mem0MemoryProvider(MemoryProvider):
         mem0_block = f"## Mem0 Memory\n{result}" if result else ""
         return gbrain_recall.join_blocks(mem0_block, docs_block)
 
+    def _learned(self, row: Dict[str, Any]) -> str:
+        """The day the row's fact was learned; "" = not shown (switch off, or the store gave no date)."""
+        return local_date(row.get("created_at"), self._temporal_tz) if self._show_learned_date else ""
+
     def _mem0_prefetch_leg(self, query: str, *, on_answer: Optional[Callable[[], None]] = None,
                            deadline: Optional[float] = None, log_qtext: bool = True) -> str:
         """The mem0 half of a prefetch: Gate A, one /search, L2, L3. Returns the memory
@@ -2458,6 +2465,13 @@ class Mem0MemoryProvider(MemoryProvider):
         # by a preceding prefetch() (a double queue_prefetch could otherwise leave a
         # prior query's stale block; Greptile #212 P2).
         lines = [r.get("memory", "") for r in results if r.get("memory")] if results else []
+        if self._show_learned_date:
+            # One line per text, with its latest day: memory_context drops only byte-identical repeats.
+            days: Dict[str, str] = {}
+            for r in results or []:
+                if r.get("memory"):
+                    days[r["memory"]] = max(days.get(r["memory"], ""), self._learned(r))
+            lines = [f"(learned {day}) {m}" if day else m for m, day in days.items()]
         text = "\n".join(f"- {l}" for l in lines)
         _injected = len(lines)
         # Final "what recall actually injected this turn" line — fires on EVERY
@@ -3047,7 +3061,8 @@ class Mem0MemoryProvider(MemoryProvider):
                         return json.dumps(out)
                     return json.dumps({"result": "No relevant memories found."})
                 items = [{"id": self._mem_id(r), "memory": r.get("memory", ""),
-                          "score": r.get("score", 0)} for r in results]
+                          "score": r.get("score", 0), **({"learned": day} if (day := self._learned(r)) else {})}
+                         for r in results]
                 out = {"results": items, "count": len(items)}
                 if docs:
                     out["docs"] = docs
