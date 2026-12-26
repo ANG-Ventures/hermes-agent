@@ -406,24 +406,34 @@ def test_bound_native_rejected_description_survives_status_revert(tmp_path, monk
             assert row[0] == reason
 
 
-def test_local_rewrite_after_intake_does_not_conflict_or_overwrite_workflow(tmp_path, monkeypatch):
+@pytest.mark.parametrize("moved", [False, True])
+def test_local_rewrite_after_intake_never_overwrites_workflow_and_holds_a_later_move(tmp_path, monkeypatch, moved):
+    """The state the issue was taken in with is no request; a person's later move is one (t_4ddd96ba: it was lost)."""
     fake = FakeLinear()
     _inject(monkeypatch, fake)
     _board(tmp_path, monkeypatch, creators=[PERSON])
     _native(fake)
     assert cli("linear-sync")["exit"] == 0
-    fake.person_edit(NATIVE, state="state-running", priority=1)
+    state = "state-running" if moved else "state-todo"
+    fake.person_edit(NATIVE, state=state, priority=1)
     with contextlib.closing(kb.connect()) as conn:
         card = _candidate(conn)
         kb.edit_task(conn, card, title="bravo charlie card", body="synthetic fixture note\n")
     step = cli("linear-sync")
-    assert step["exit"] == 0, step
+    assert step["exit"] == (3 if moved else 0), step
+    assert (f"{card}: status_request local=triage linear=Running" in step["stdout"]) == moved
     updates = [v["input"] for op, v in fake.requests if op == "IssueUpdate"]
-    assert updates == [{"title": "bravo charlie card", "description": "synthetic fixture note\n"}]
-    assert (fake.issues[NATIVE]["state"], fake.issues[NATIVE]["priority"]) == ("state-running", 1)
+    assert updates == ([] if moved else [{"title": "bravo charlie card", "description": "synthetic fixture note\n"}])
+    assert (fake.issues[NATIVE]["state"], fake.issues[NATIVE]["priority"]) == (state, 1)
     with contextlib.closing(kb.connect()) as conn:
-        assert kb.get_task(conn, card).priority == 0
-        assert lo.card_state(conn, card) == lo.CONFIRMED
+        assert (kb.get_task(conn, card).status, kb.get_task(conn, card).priority) == ("triage", 0)
+        assert lo.card_state(conn, card) == (lo.CONFLICT if moved else lo.CONFIRMED)
+    if moved:   # back on the state it was taken in with: the hold goes and the text is sent
+        fake.person_edit(NATIVE, state="state-todo")
+        assert cli("linear-sync")["exit"] == 0
+        with contextlib.closing(kb.connect()) as conn:
+            assert lo.card_state(conn, card) == lo.CONFIRMED
+        assert fake.issues[NATIVE]["title"] == "bravo charlie card"
 
 
 def test_recorded_native_rechecks_admission_but_still_imports_comments(tmp_path, monkeypatch):
