@@ -290,10 +290,19 @@ def linear_enrollment_size(conn: sqlite3.Connection) -> tuple[int, int]:
     return cards, most
 
 
+def linear_mapped_comments(conn: sqlite3.Connection, card: str) -> int:
+    """How many comments of ``card`` have a Linear id, in Linear already or not."""
+    return conn.execute(
+        "SELECT COUNT(*) FROM kanban_linear_out_sent WHERE kind = 'comment' AND key IN ("
+        "SELECT CAST(id AS TEXT) FROM task_comments WHERE task_id = ? UNION "
+        "SELECT CAST(comment_id AS TEXT) FROM kanban_capture_retained WHERE task_id = ?)", (card, card)).fetchone()[0]
+
+
 def linear_comments_past_cap(conn: sqlite3.Connection, most: int, card: Optional[str] = None) -> dict[str, set[str]]:
     """t_e4777f23: ``{card: comment ids}`` a board keeps local (one ``card``, or every card): on a card with ``most`` comments
-    that have a Linear id, every other one. Once there they stay: an id is only taken back from a comment that Linear
-    refused for good, which then is one of them. A person's comment imported from Linear is none of them."""
+    that have a Linear id, every other one. Once there they stay: an id is only taken back from a comment that is not in
+    Linear (refused for good, or one more than ``most``), which then is one of them. A person's comment imported from
+    Linear is none of them."""
     names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if not {"kanban_linear_out_sent", "kanban_capture_retained"} <= names:
         return {}

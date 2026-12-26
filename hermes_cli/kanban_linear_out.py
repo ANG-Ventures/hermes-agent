@@ -1288,7 +1288,7 @@ def _settled(conn: sqlite3.Connection, card: str, skipped: str, ended: bool = Fa
         return PENDING, skipped
     left = unconfirmed(conn, card)
     waiting = sum(kind == "comment" for kind, _, _ in left) if ended else 0
-    if waiting and limit == COMMENTS_FULL and card not in comments_past_cap(conn, card):
+    if waiting and limit == COMMENTS_FULL:
         return PENDING, f"{COMMENTS_FULL}: Linear takes no more on this card's issue; {waiting} comment(s) not sent"
     if waiting:
         return PENDING, f"{COMMENTS_WAIT}: {waiting} comment(s) go out in later runs"
@@ -1302,9 +1302,14 @@ def _limited_comment(conn: sqlite3.Connection, key: str, limit: str, mine: list)
     mine[3].add(key)
     mine[5], mine[6] = 0, mine[6] if mine[6] == COMMENTS_FULL else limit
     if limit == COMMENTS_FULL:
-        with _txn(conn):
-            conn.execute("DELETE FROM kanban_linear_out_sent WHERE kind = 'comment' AND key = ? AND NOT EXISTS (SELECT 1 "
-                         "FROM kanban_linear_out_confirmed c WHERE c.kind = 'comment' AND c.key = ?)", (key, key))
+        _give_back(conn, key)
+
+
+def _give_back(conn: sqlite3.Connection, key: str) -> bool:
+    """The id reserved for comment ``key``, which is not in Linear, is free again; False when it was confirmed once."""
+    with _txn(conn):
+        return conn.execute("DELETE FROM kanban_linear_out_sent WHERE kind = 'comment' AND key = ? AND NOT EXISTS (SELECT 1 "
+                            "FROM kanban_linear_out_confirmed c WHERE c.kind = 'comment' AND c.key = ?)", (key, key)).rowcount > 0
 
 
 def _read_back(conn: sqlite3.Connection, transport: Any, sent: list, unsent: set) -> dict:
@@ -1344,6 +1349,7 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
             return False
         to_send: list = []   # (card, Revision, pre-read)
         held: set = set()
+        over: dict = {}   # card -> how many more of its comments have an id than its cap
 
         def blocked(card: str, rev: Revision) -> bool:
             """A hold recorded by now (an earlier revision of this batch may have recorded one) stops it."""
@@ -1369,6 +1375,11 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
                 continue
             decided = _before_send(conn, rev, remote, comments)
             if decided is None and rev.kind == "comment" and remote is None:   # it will be created
+                if card not in over:
+                    over[card] = cap.linear_mapped_comments(conn, card) - comment_cap(conn)
+                if over[card] > 0 and _give_back(conn, rev.key):
+                    over[card] -= 1
+                    continue   # its id is from before the cap (a rolled-back enrolment, an older cap): it stays local
                 if tally[card][5] <= 0:
                     tally[card][3].add(rev.key)
                     continue

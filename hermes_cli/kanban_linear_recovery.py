@@ -161,7 +161,7 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset(), wi
                  f"issue {iid}: ambiguous attachment provenance")
         tid = raw.get("task_id")
         card = raw.get("card")
-        if tid in withheld.unread_cards and candidates[0]["url"] == prefix + tid:
+        if isinstance(tid, str) and tid in withheld.unread_cards and candidates[0]["url"] == prefix + tid:
             continue   # its create has no known outcome: the checkpoint names it, unread
         _checked(raw.get("schema") == lt.SCHEMA and isinstance(tid, str) and candidates[0]["url"] == prefix + tid
                  and isinstance(card, dict) and card.get("id") == tid and tid not in seen_tasks

@@ -636,6 +636,7 @@ def before_send(conn, tr):
     with kb.write_txn(conn), _lock(_path(db)):
         obj = read(_path(db))
         if obj is not None and AS_OF in obj:
+            tr.ended_checkpoint = True
             return _mark_pending(_path(db), obj)
         if obj is None or TEXTS not in obj:
             return
@@ -1104,9 +1105,13 @@ def _unsent_by_card(unsent):
 def _certify_as_of(conn, obj, refused, unsent, at):
     """``obj`` as the clean :data:`AS_OF` witness of this snapshot."""
     receipts, unread, held = _receipts(conn, obj, refused, unsent)
+    named = _unsent_by_card(unsent)
+    for key in unread["links"]:   # one in Linear whose parent is not: a rebuild lacks it too
+        if f"link:{key}" not in unsent:
+            named.setdefault(key.partition(">")[2], [0, 0, 0])[2] += 1
     new = {**{k: v for k, v in obj.items() if k not in _CLEAN_ONLY}, **({"withheld": held} if held else {}),
            **({TEXTS: refused} if refused else {}), **_past_cap(conn),
-           AS_OF: {"at": at, "cards": _unsent_by_card(unsent), "unread": unread}}
+           AS_OF: {"at": at, "cards": named, "unread": unread}}
     return {**new, "digest": digest(new, receipts=receipts)}
 
 
@@ -1141,11 +1146,12 @@ def _publish_as_of(conn, board, settings, enrollment, tr):
 
 
 def recertify(conn, tr):
-    """:data:`AS_OF`: after a flush outside linear-sync (the claim door) sent something, the witness of now. Refused, it
-    stays pending until the next sync."""
+    """:data:`AS_OF`: after a flush outside linear-sync (the claim door) ended the witness by sending, the witness of now.
+    Refused, it stays pending until the next sync; so does one that was pending before, which that flush cannot settle
+    (a sync whose poll failed, or that is still running)."""
     from hermes_cli import kanban_linear_out as lo
 
-    if not getattr(tr, "as_of", False) or not _present(conn):
+    if not getattr(tr, "ended_checkpoint", False):
         return
     try:
         bound = lo.linear_settings(conn)

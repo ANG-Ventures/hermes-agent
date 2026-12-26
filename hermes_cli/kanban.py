@@ -6038,14 +6038,14 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                               intake_scope_hold=kbs.intake_scope_hold(board, enr) if creators is not None else None,
                               moratorium_creator=((enr[kbs.MORATORIUM_INTAKE_KEY] or "")
                                                   if kbs.MORATORIUM_INTAKE_KEY in enr else None))
-    held = 0
+    held, polled = 0, True
     try:
         rep = li.poll(conn, inbound, tr)
         lo.reconcile_status_requests(conn, tr)
         print(f"poll: pages={rep.pages} applied={len(rep.applied)} intake={len(rep.intake)} "
               f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
     except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
-        held += 1
+        held, polled = held + 1, False
         print(f"poll: failed: {type(exc).__name__}: {exc}")
         rep = li.PollReport()
     for iid, outcome, task_id, _reason in rep.intake:   # t_4cc00b6b: native intake, one line per new card
@@ -6088,8 +6088,9 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         states = list(tr.secret_texts.values())
         print(f"secret texts: released={states.count('released')} refused={states.count('refused')}")
     # publish refuses for ``refused`` and drops an older clean witness. With withheld_texts on it also decides whether
-    # what is unsent is only refused texts, and with checkpoint_as_of on it names whatever is.
-    if checkpoint_on and (refused or enr.get(checkpoint.AS_OF)
+    # what is unsent is only refused texts, and with checkpoint_as_of on it names whatever is, but only after a poll: a
+    # person's change nobody has read makes the receipts too old for a new time.
+    if checkpoint_on and (refused or (polled and enr.get(checkpoint.AS_OF))
                           or held == (unsent if enr.get(checkpoint.TEXTS) else 0)):
         try:
             witness = checkpoint.publish(conn, board, enr, capture, tr)
@@ -6208,7 +6209,7 @@ def _cmd_linear_release(args: argparse.Namespace) -> int:
             print(f"released {card}: the agent's text stands; the next flush sends it over Linear's")
             return 0
         print(f"released {card}: the person's text in Linear stands and is now the card's")
-        out = lo.flush(conn, card, tr, enrollment_id=capture.enrollment_id)
+        out = lo.flush_cards(conn, [card], tr, enrollment_id=capture.enrollment_id, recertify=True)[card]
         print(f"flush: {out.status} sent={out.sent} confirmed={out.confirmed}"
               + (f" ({out.reason})" if out.reason else ""))
     return 0 if out.status == lo.CONFIRMED else 3

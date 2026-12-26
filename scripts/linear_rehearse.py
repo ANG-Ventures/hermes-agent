@@ -204,9 +204,10 @@ def make_synthetic(home: Path, comments: int, launched: list) -> None:
     done = set(closed)
     counts = {card: 0 if n % 3 else n % 40 for n, card in enumerate(active)} | dict.fromkeys(closed, 3) | {active[0]: comments}
     with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
-        conn.executemany("INSERT INTO tasks (id, title, body, status, created_at) VALUES (?, ?, ?, ?, 0)",
-                         ((card, f"synthetic card {card}", "## Made up\nsee https://example.com/a_b [draft]\n- one\n- two",
-                           "done" if card in done else "ready") for card in counts))
+        for card in counts:
+            kb._insert_task_row(conn, {
+                "id": card, "title": f"synthetic card {card}", "status": "done" if card in done else "ready", "created_at": 0,
+                "body": "## Made up\nsee https://example.com/a_b [draft]\n- one\n- two"})
         conn.executemany("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'lane-a', ?, ?)",
                          ((card, f"synthetic note {n} " + "x" * 300, 1_790_000_000 + n) for card, most in counts.items()
                           for n in range(most)))
@@ -569,6 +570,7 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
         with kbc.connect_closing(board=board) as conn:
             by_then, now = unsent_cards(conn, witness["generation"])
         named = set(report["cold"]["unsent"])
+        now |= {key.partition(">")[2] for key in witness.get(cp.AS_OF, {"unread": {"links": []}})["unread"]["links"]}
         rc, out, _ = verb("--board", board, "linear-sync")
         report["writers"] = {"writes": writers.writes, "failed": writers.failed, "named": sorted(named),
                              "confirmed_syncs": sum(s["confirmed"] for s in report["syncs"])}

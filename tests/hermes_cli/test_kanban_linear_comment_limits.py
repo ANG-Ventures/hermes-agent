@@ -178,3 +178,49 @@ def test_a_card_reassigned_while_it_is_sent_is_no_conflict(tmp_path, monkeypatch
     step = cli("linear-sync")
     assert _states()[HOT] != lo.CONFLICT, step["stdout"]
     assert cli("linear-sync")["exit"] == 0
+
+
+def test_a_full_issue_is_said_also_on_a_card_past_its_cap(tmp_path, monkeypatch, all_assignees_spawnable, clock):
+    """People's comments took the room below our cap, and the card has more than the cap: waiting frees nothing."""
+    monkeypatch.setattr(lo, "SPLIT_MAX_COMMENTS", 20)
+    fake = _board(tmp_path, monkeypatch, [2, 19, 2])
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        rid = conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?", (HOT,)).fetchone()
+    fake.issue_comments = 30
+    for n in range(11):
+        fake.person_comment(lt.linear_id(rid[0]), f"00000000-0000-4000-8000-{n:012x}", "a person's note")
+    _note(HOT), _note(HOT)
+    for _ in range(2):
+        step = cli("linear-sync")
+        assert step["exit"] == 3 and f"pending {HOT}: issue_comments_full: " in step["stdout"], step
+
+
+def test_an_id_reserved_before_the_cap_creates_nothing_past_it(tmp_path, monkeypatch, all_assignees_spawnable, clock):
+    """As :func:`test_ids_reserved_past_what_linear_took_are_given_back`, on an issue with room left in Linear."""
+    fake = _board(tmp_path, monkeypatch, [2, 20, 2])
+    assert cli("linear-sync")["exit"] == 0
+    _note(HOT), _note(HOT)
+    with contextlib.closing(kb.connect()) as conn:
+        for kind, key, _ in lo.unconfirmed(conn, HOT):
+            lo._remote_id(conn, lo.cap.enrollment(conn).enrollment_id, kind, key)
+    monkeypatch.setattr(lo, "SPLIT_MAX_COMMENTS", 21)                        # room for one of the two
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
+    assert _comments(fake, HOT) == 21 and f"{HOT} has 1 past the cap of 21" in step["stdout"], step
+
+
+def test_a_release_keeps_the_pace_of_its_cards_comments(tmp_path, monkeypatch, all_assignees_spawnable, clock):
+    monkeypatch.setattr(lo, "NEW_COMMENTS_PER_RUN", 5)
+    fake = _board(tmp_path, monkeypatch, [2, 3, 2])
+    assert cli("linear-sync")["exit"] == 0
+    iid = next(c["issue"] for c in fake.comments.values() if len(fake._comments_of(c["issue"])) == 3)
+    fake.person_edit(iid, title="a person's title")
+    with contextlib.closing(kb.connect()) as conn:
+        kb.edit_task(conn, HOT, title="the agent's title")
+    cli("linear-sync")
+    assert _states()[HOT] == lo.CONFLICT
+    for _ in range(12):
+        _note(HOT)
+    step = cli("linear-release", HOT, "--stands", "person")
+    assert "issue_comments_paced: 7 comment(s)" in step["stdout"] and _comments(fake, HOT) == 8, step

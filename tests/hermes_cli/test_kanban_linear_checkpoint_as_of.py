@@ -14,7 +14,9 @@ import time
 import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp
-from tests.hermes_cli.test_kanban_linear_split_index import _cold
+from tests.hermes_cli.test_kanban_linear_comment_index import _seed
+from tests.hermes_cli.test_kanban_linear_large_enrollment import DEFERRED, _configured
+from tests.hermes_cli.test_kanban_linear_split_index import CHECKPOINT, SPLIT, _cold
 from tests.hermes_cli.test_kanban_linear_split_index import _board as _split_board
 from tests.hermes_cli.test_kanban_linear_w5 import cli
 
@@ -29,7 +31,7 @@ def fake(tmp_path, monkeypatch, all_assignees_spawnable):
     """Three cards in Linear, B with two comments, and a clean checkpoint."""
     fake = _split_board(tmp_path, monkeypatch, [1, 2, 0], extra=SWITCH + "        withheld_texts: true\n")
     first = cli("linear-sync")
-    assert first["exit"] == 0 and "; not sent yet: 0 card(s); projected" in first["stdout"], first
+    assert first["exit"] == 0 and "; not confirmed in Linear yet: 0 card(s); projected" in first["stdout"], first
     return fake
 
 
@@ -76,7 +78,7 @@ def test_a_sync_under_writers_certifies_what_linear_holds_and_names_the_rest(fak
     _during_send(fake, monkeypatch, writers)
     before = int(time.time())
     step = cli("linear-sync")
-    assert f"; not sent yet: 3 card(s) ({A}, {B}, {new[0]}); projected" in step["stdout"], step
+    assert f"; not confirmed in Linear yet: 3 card(s) ({A}, {B}, {new[0]}); projected" in step["stdout"], step
     witness = _witness()
     assert witness["state"] == "clean" and before <= witness[cp.AS_OF]["at"] <= time.time()
     assert witness[cp.AS_OF]["cards"] == {A: [1, 0, 0], B: [0, 1, 1], new[0]: [1, 0, 0]}
@@ -91,7 +93,7 @@ def test_a_sync_under_writers_certifies_what_linear_holds_and_names_the_rest(fak
     assert out.splitlines()[1:] == [
         f"NOT the complete board. This is what Linear held at {at}. Everything written on the board after {at} is not in "
         "Linear and not in this rebuild.",
-        f"At {at} 3 card(s) had changes that were not in Linear yet; they are missing here:",
+        f"At {at} 3 card(s) had changes that Linear had not confirmed yet; they are missing here:",
         f"  {A}: its title, text, status or priority",
         f"  {B}: 1 comment(s), 1 link(s)",
         f"  {new[0]}: the whole card (Linear does not have it)"]
@@ -103,7 +105,7 @@ def test_a_sync_under_writers_certifies_what_linear_holds_and_names_the_rest(fak
     assert a["recovery"][cp.AS_OF]["at"] == at and f"As of {at}" in text and "Newer already then, not recovered: the card" in text
 
     done = cli("linear-sync")                                                 # nobody writes: the next one has it all
-    assert done["exit"] == 0 and "; not sent yet: 0 card(s); projected" in done["stdout"], done
+    assert done["exit"] == 0 and "; not confirmed in Linear yet: 0 card(s); projected" in done["stdout"], done
     shutil.rmtree(tmp_path / "blank")
     rebuilt, (a, b, _), _ = _cold(tmp_path, monkeypatch, A, B, new[0])
     assert "staged=4 comments=4" in rebuilt["stdout"] and "no card had a change" in rebuilt["stdout"], rebuilt
@@ -161,7 +163,7 @@ def test_an_edit_linear_refuses_keeps_the_card_as_it_was(fake, tmp_path, monkeyp
     _do(kb.edit_task, A, title="alpha card, edited")
     fake.fail_alias = {"IssueUpdate": "synthetic refusal"}
     step = cli("linear-sync")
-    assert step["exit"] == 3 and f"not sent yet: 1 card(s) ({A})" in step["stdout"], step
+    assert step["exit"] == 3 and f"not confirmed in Linear yet: 1 card(s) ({A})" in step["stdout"], step
     rebuilt, (shown,), _ = _cold(tmp_path, monkeypatch, A)
     assert rebuilt["exit"] == 0 and shown["task"]["title"] == "alpha card", rebuilt
 
@@ -179,13 +181,13 @@ def test_what_may_have_landed_with_no_proof_is_named_and_left_out(fake, tmp_path
         return real(query, v)
     monkeypatch.setattr(fake, "_write_batch", blind)
     step = cli("linear-sync")
-    assert f"not sent yet: 3 card(s) ({B}, {C}, {new})" in step["stdout"], step
+    assert f"not confirmed in Linear yet: 3 card(s) ({B}, {C}, {new})" in step["stdout"], step
     assert _witness()[cp.AS_OF]["unread"] == {"cards": [new], "comments": [cid], "links": [f"{new}>{C}"]}
     assert len(fake.issues) == 4
     fake.fail_readback = False
     rebuilt, (b, c), _ = _cold(tmp_path, monkeypatch, B, C)
     assert rebuilt["exit"] == 0 and "staged=3" in rebuilt["stdout"], rebuilt
-    assert f"  {new}: the whole card (Linear does not have it)" in rebuilt["stdout"]
+    assert f"  {new}: the whole card (no read-back says whether Linear has it)" in rebuilt["stdout"]
     assert len(b["comments"]) == 2 and c["parents"] == []
 
 
@@ -199,6 +201,39 @@ def test_a_link_to_a_card_linear_does_not_have_is_named(fake, tmp_path, monkeypa
     assert _witness()[cp.AS_OF]["unread"] == {"cards": [parent], "comments": [], "links": [f"{parent}>{C}"]}
     rebuilt, (shown,), _ = _cold(tmp_path, monkeypatch, C)
     assert rebuilt["exit"] == 0 and shown["parents"] == [], rebuilt
+    assert f"  {C}: 1 link(s)" in rebuilt["stdout"]                           # confirmed, and still not in the rebuild
+    assert shown["recovery"][cp.AS_OF]["missing"] == {"card": False, "comments": 0, "links": 1}
+
+
+def test_a_failed_poll_moves_no_checkpoint(fake, monkeypatch):
+    """What a person changed in Linear is then unread, so the old receipts get no later time: not from that sync, and
+    not from a claim after it."""
+    clean = _witness()
+    with monkeypatch.context() as m:
+        def down(v):
+            raise OSError("synthetic poll outage")
+        m.setattr(fake, "_Issues", down)
+        step = cli("linear-sync")
+        assert step["exit"] == 3 and "poll: failed" in step["stdout"] and "checkpoint:" not in step["stdout"], step
+        assert _witness() == clean                                            # nothing was sent: the last one stands
+        _do(kb.edit_task, A, title="alpha card, edited")
+        step = cli("linear-sync")
+        assert "checkpoint:" not in step["stdout"] and _witness()["state"] == "pending", step
+    _do(kb.edit_task, B, title="alpha card, edited")
+    assert cli("claim", B)["exit"] == 0 and _witness()["state"] == "pending"
+    assert cli("linear-sync")["exit"] == 0 and _witness()["state"] == "clean"
+
+
+def test_an_unreadable_task_id_in_a_record_is_refused_by_name(tmp_path, monkeypatch, all_assignees_spawnable):
+    """With the plain comment index; an encoded one refuses such a record before."""
+    conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + SPLIT.replace("split", "large") + CHECKPOINT + SWITCH)
+    with contextlib.closing(conn):
+        _seed(conn, [1], body_first="alpha")
+    assert "checkpoint: confirmed" in cli("linear-sync")["stdout"]
+    (issue,) = fake.issues.values()
+    next(iter(issue["attachments"].values()))["metadata"]["task_id"] = [A]
+    rebuilt, _, _ = _cold(tmp_path, monkeypatch)
+    assert rebuilt["exit"] == 3 and "inconsistent or duplicate migrated identity" in rebuilt["stderr"], rebuilt
 
 
 def test_a_held_card_leaves_no_checkpoint(fake, tmp_path, monkeypatch):
@@ -263,7 +298,7 @@ def test_only_a_board_with_the_switch_has_any_of_it(tmp_path, monkeypatch, all_a
     _do(kb.edit_task, B, title="alpha card, edited twice")
     _during_send(fake, monkeypatch, lambda: _do(kb.add_comment, C, "lane-a", "late"))
     step = cli("linear-sync")
-    assert f"not sent yet: 1 card(s) ({C})" in step["stdout"], step
+    assert f"not confirmed in Linear yet: 1 card(s) ({C})" in step["stdout"], step
     rebuilt, _, _ = _cold(tmp_path, monkeypatch)
     assert rebuilt["exit"] == 0 and "partial-as-of-checkpoint" in rebuilt["stdout"], rebuilt
     cfg.write_text(cfg.read_text().replace(SWITCH, ""))
@@ -279,7 +314,7 @@ def test_a_refused_text_keeps_its_own_name(fake, tmp_path, monkeypatch):
     _during_send(fake, monkeypatch, lambda: _status(B, "running"))
     _do(kb.edit_task, C, title="alpha card, edited")
     step = cli("linear-sync")
-    assert f"not sent yet: 1 card(s) ({B}) withheld_texts=2" in step["stdout"], step
+    assert f"not confirmed in Linear yet: 1 card(s) ({B}) withheld_texts=2" in step["stdout"], step
     rebuilt, (stub,), _ = _cold(tmp_path, monkeypatch, big)
     assert rebuilt["exit"] == 0 and stub["recovery"]["stub"] is True, rebuilt
     assert f"withheld text: {A} comment:{note} " in rebuilt["stdout"] and f"  {B}: its title" in rebuilt["stdout"]

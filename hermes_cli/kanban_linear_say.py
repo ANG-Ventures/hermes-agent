@@ -15,12 +15,15 @@ def as_of_lines(as_of: dict) -> list:
     at, cards, absent = utc(as_of["at"]), as_of["cards"], as_of["absent"]
     lines = [f"NOT the complete board. This is what Linear held at {at}. Everything written on the board after {at} is not "
              "in Linear and not in this rebuild.",
-             f"At {at} " + (f"{len(cards)} card(s) had changes that were not in Linear yet; they are missing here:" if cards
-                            else "no card had a change that was not in Linear, besides what is listed below.")]
+             f"At {at} " + (f"{len(cards)} card(s) had changes that Linear had not confirmed yet; they are missing here:" if cards
+                            else "no card had a change that Linear had not confirmed, besides what is listed below.")]
     for card, (own, comments, links) in sorted(cards.items()):
         what = ["its title, text, status or priority"] * bool(own) + [f"{comments} comment(s)"] * bool(comments) \
             + [f"{links} link(s)"] * bool(links)
-        lines.append(f"  {card}: " + ("the whole card (Linear does not have it)" if card in absent else ", ".join(what)))
+        if card in absent:
+            what = ["the whole card (" + ("no read-back says whether Linear has it" if card in as_of["unread"]["cards"]
+                                          else "Linear does not have it") + ")"]
+        lines.append(f"  {card}: " + ", ".join(what))
     return lines
 
 
@@ -29,7 +32,7 @@ def as_of_note(as_of) -> str:
     if not as_of:
         return ""
     names = sorted(as_of["cards"])
-    return (f" as of {utc(as_of['at'])}, later board writes are not in Linear; not sent yet: {len(names)} card(s)"
+    return (f" as of {utc(as_of['at'])}, later board writes are not in Linear; not confirmed in Linear yet: {len(names)} card(s)"
             + (f" ({', '.join(names[:20])}{', ...' if len(names) > 20 else ''})" if names else ""))
 
 
