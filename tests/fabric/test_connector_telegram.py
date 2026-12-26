@@ -22,14 +22,23 @@ import plugins.platforms.telegram.adapter as telegram_platform
 from fabric.connector.core import ConnectorServer
 from fabric.connector.ownership import ChatOwnership
 from fabric.connector.telegram import offsets as offsets_module
-from fabric.connector.telegram.inbound import TOO_LARGE_LINE, TelegramInbound, telegram_descriptor
+from fabric.connector.telegram.inbound import (
+    NOT_SHARED_LINE,
+    TOO_LARGE_LINE,
+    TelegramInbound,
+    _update_ids,
+    telegram_descriptor,
+)
 from fabric.connector.telegram.offsets import UpdateOffsets
 from fabric.connector.telegram.outbound import TELEGRAM_OPS, TelegramOutbound
 from fabric.contracts import wire
 from gateway.config import Platform, PlatformConfig
 from gateway.platform_registry import platform_registry
-from gateway.platforms.event import MessageEvent, ProcessingOutcome
+from gateway.platforms.base import SendResult
+from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.relay import register_relay_adapter
+from gateway.relay.adapter import RelayAdapter
+from gateway.relay.ws_transport import _event_from_wire
 from gateway.session import SessionSource
 from tests.fabric.test_connector_inbound import SECRET, record_keys, session_host_keys
 from tests.fabric.test_connector_ownership import KEY, KEY_ID, KEYS, A, B, Host
@@ -292,21 +301,20 @@ def test_an_update_waits_for_every_event_it_went_into():
     assert offsets.offset(None) is None
     assert offsets.read(None, [5, 6, 7]) == {5, 6, 7}
     assert offsets.offset(8) == 5, "read, not yet handled"
-    for number, chat in ((5, "a"), (6, "a"), (7, "b")):
-        offsets.begin(number, chat)
+    for number in (5, 6, 7):
+        offsets.begin(number)
         offsets.end(number)
     batching[0] = True
     assert offsets.offset(8) == 5, "5 and 6 wait to be joined"
-    offsets.hand(100, "a", 5)  # one event of both
+    joined = offsets.hand([5, 6])
     batching[0] = False
     assert offsets.offset(8) == 5
     assert offsets.read(5, [5, 6, 7, 8]) == {8}
-    offsets.begin(8, "a")
+    offsets.begin(8)
     offsets.end(8)
-    offsets.hand(101, "a", 8)
-    offsets.acknowledged(101)
+    offsets.acknowledged(offsets.hand([8]))
     assert offsets.offset(9) == 5, "a later one was acknowledged first"
-    offsets.acknowledged(100)
+    offsets.acknowledged(joined)
     assert offsets.offset(9) == 9
     assert not offsets.holding
 
@@ -314,9 +322,13 @@ def test_an_update_waits_for_every_event_it_went_into():
 def test_an_update_lost_with_its_connection_is_read_again():
     offsets = UpdateOffsets(lambda: False)
     offsets.read(None, [5, 6])
-    offsets.begin(5, "a")  # 6 was still queued when the connection was replaced; the new one asks from the start
+    offsets.begin(5)  # 6 was still queued when the connection was replaced; the new one asks from the start
     assert offsets.offset(0) == 0
     assert offsets.read(0, [5, 6]) == {6}
+    offsets.interrupted(5)  # the application stopped while it was handled
+    assert offsets.offset(7) == 5
+    assert offsets.offset(0) == 0
+    assert offsets.read(0, [5, 6]) == {5, 6}
 
 
 @pytest.mark.asyncio
@@ -344,6 +356,105 @@ async def test_a_full_window_is_reported_once(caplog):
     for _ in range(3):
         assert json.loads(await offsets._answer(101, 1, 200, full))["result"] == []
     assert caplog.text.count("wait behind update 1,") == 1
+
+
+def host_ids(taken):
+    """What the session host's own relay adapter tells repeats by."""
+    return [RelayAdapter._inbound_dedupe_key(None, _event_from_wire(event.wire)) for event in taken]
+
+
+async def read_together(raws, delay=0.05):
+    """The events a connector makes of *raws* when they are read in one go, and its offsets."""
+    one = build()
+    one._text_batch_delay_seconds = delay
+    taken = []
+
+    async def take(event):
+        taken.append(event)
+    inbound = TelegramInbound(one, str, SimpleNamespace(take=take))
+    bot = SimpleNamespace(id=BOT_ID, username="bot", defaults=None)
+    inbound.offsets.read(None, [raw["update_id"] for raw in raws])
+    for raw in raws:
+        inbound.offsets.begin(raw["update_id"])
+        await one._handle_text_message(telegram.Update.de_json(raw, bot), None)
+        inbound.offsets.end(raw["update_id"])
+    await async_wait_until(lambda: taken and not inbound._batching(), what="the events")
+    return taken, inbound
+
+
+PRIVATE = {"id": USER, "type": "private", "first_name": "S"}
+
+
+@pytest.mark.asyncio
+async def test_messages_joined_on_a_second_reading_are_no_repeat():
+    """A host has message 11 and drops it when it comes again. Joined with 12, which it does not have, it must not."""
+    one, two = update(11, PRIVATE, text="eleven"), update(12, PRIVATE, text="twelve")
+    alone, _ = await read_together([one])
+    joined, inbound = await read_together([one, two])
+    assert [event.wire["text"] for event in joined] == ["eleven\ntwelve"]
+    assert host_ids(alone) == ["telegram:42:11"] and host_ids(joined) != host_ids(alone)
+    assert host_ids((await read_together([one, two]))[0]) == host_ids(joined), "the same again is a repeat"
+    assert inbound.offsets.offset(13) == 11
+    inbound._ownership.buffer.add(("telegram", "", CHAT), joined[0].wire)
+    inbound._ownership.buffer.ack("1")
+    assert inbound.offsets.offset(13) == 13
+
+
+@pytest.mark.asyncio
+async def test_an_edit_is_no_repeat_of_its_message():
+    sent = update(11, PRIVATE, text="red")
+    edited = {"update_id": 12, "edited_message": {**sent["message"], "text": "blue", "edit_date": 1_800_000_001}}
+    [first], [second] = (await read_together([sent]))[0], (await read_together([edited]))[0]
+    assert second.wire["text"] == "blue"
+    assert host_ids([first]) != host_ids([second])
+
+
+@pytest.mark.asyncio
+async def test_an_acknowledged_command_does_not_confirm_a_text_still_waiting_for_its_photo():
+    """A comment in one topic waits for its photo while a command from another topic is taken and acknowledged."""
+    inbound = (await read_together([update(9, PRIVATE, text="x")]))[1]
+    comment, photo = (inbound._adapter._build_message_event(
+        telegram.Update.de_json(update(n, PRIVATE, text=str(n)), None).message, MessageType.TEXT, update_id=n)
+        for n in (10, 12))
+    offsets = UpdateOffsets(lambda: False)
+    offsets.read(None, [10, 11, 12])
+    for number in (10, 11, 12):
+        offsets.begin(number)
+        offsets.end(number)
+    offsets.acknowledged(offsets.hand([11]))
+    photo.absorb_reply_expected(comment)
+    offsets.hand(_update_ids(photo))
+    assert offsets.offset(13) == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [1, 9])
+async def test_a_message_whose_file_cannot_be_shared(fails, monkeypatch):
+    """It is tried again while Telegram keeps it. Given up, its sender is told."""
+    monkeypatch.setattr("fabric.connector.telegram.inbound.SHARE_AGAIN_S", (0, 0))
+    one, taken, kept = build(), [], []
+
+    def share(path):
+        kept.append(inbound.offsets.offset(2))
+        if len(kept) <= fails:
+            raise OSError("no space left")
+        return f"http://holder/{Path(path).name}"
+
+    async def take(event):
+        taken.append(event)
+    inbound = TelegramInbound(one, share, SimpleNamespace(take=take))
+    one.send = AsyncMock(return_value=SendResult(success=True))
+    inbound.offsets.read(None, [1])
+    inbound.offsets.begin(1)
+    event = one._build_message_event(
+        telegram.Update.de_json(update(1, PRIVATE, text="look"), None).message, MessageType.TEXT, update_id=1)
+    event.media_urls, event.media_types = ["/tmp/a.jpg"], ["image/jpeg"]
+    inbound.offsets.end(1)
+    await one.handle_message(event)
+    assert set(kept) == {1}, "Telegram was told to forget it"
+    assert len(taken) == (fails == 1)
+    assert [call.args[1] for call in one.send.await_args_list] == ([] if taken else [NOT_SHARED_LINE])
+    assert inbound.offsets.offset(2) == (1 if taken else 2)
 
 
 # ---- one reader -----------------------------------------------------------------------------------------------------
@@ -506,7 +617,8 @@ async def test_no_edit_is_skipped_or_cut_short(bot_api, relay):
     for text in ("one two", "one two three"):
         assert (await host.edit_message(CHAT, sent.message_id, text)).success
     assert [message.text for message in bot_api.visible(CHAT)] == ["one two three"]
-    assert not (await host.edit_message(CHAT, sent.message_id, "word " * 1500)).success
+    for too_long in ("word " * 1500, "# **x**\n" * 600 + "END"):  # the second fits once it is formatted
+        assert not (await host.edit_message(CHAT, sent.message_id, too_long)).success
 
 
 @pytest.mark.asyncio
@@ -518,6 +630,45 @@ async def test_a_send_that_may_have_landed_is_not_sent_again(relay):
     holder.adapter._bot.send_message.reset_mock()
     assert not (await host._send_with_retry(CHAT, "maybe")).success
     assert holder.adapter._bot.send_message.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_lost_answer_stays_in_doubt_when_the_rest_lands(relay):
+    holder, host = relay
+    landed = SimpleNamespace(message_id=2)
+    holder.adapter._bot = SimpleNamespace(
+        send_message=AsyncMock(side_effect=[telegram.error.TimedOut(), landed, landed]), send_chat_action=AsyncMock())
+    answer = await host._transport.send_outbound({"op": "send", "chat_id": CHAT, "content": "word " * 1500})
+    assert holder.adapter._bot.send_message.await_count > 1
+    assert (answer["success"], answer["ambiguous"]) == (False, True)
+
+
+@pytest.mark.asyncio
+async def test_an_upload_telegram_puts_off_is_not_reported_as_failed(relay, tmp_path):
+    holder, host = relay
+    holder.adapter.send_document = AsyncMock(return_value=SendResult(
+        success=False, error="flood_control:6", raw_response={"deferred_upload": True, "failure_notice_sent": True}))
+    (tmp_path / "a.pdf").write_bytes(b"a")
+    result = await host.send_document(CHAT, str(tmp_path / "a.pdf"))
+    assert result.success and result.raw_response["ambiguous"]
+
+
+@pytest.mark.asyncio
+async def test_a_path_on_the_holder_is_not_sent(bot_api, relay, tmp_path):
+    _, host = relay
+    (tmp_path / "private.gif").write_bytes(b"GIF89a")
+    answer = await host._transport.send_outbound({
+        "op": "send_media", "chat_id": CHAT, "media_kind": "image", "source_url": str(tmp_path / "private.gif")})
+    assert not answer["success"]
+    assert bot_api.did() == []
+
+
+@pytest.mark.asyncio
+async def test_a_reply_to_a_marked_id_reaches_the_message(bot_api, relay):
+    _, host = relay
+    assert (await host.send(CHAT, "yes", reply_to="90~0123456789ab")).success
+    [(_, params)] = bot_api.did()
+    assert params["reply_parameters"]["message_id"] == 90
 
 
 @pytest.mark.asyncio

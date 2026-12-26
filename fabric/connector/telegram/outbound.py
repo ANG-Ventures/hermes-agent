@@ -22,6 +22,7 @@ from aiohttp import web
 
 from fabric.connector.core.auth import LinkRefused
 from fabric.connector.core.server import ConnectorServer, Frame, Link
+from fabric.connector.telegram.inbound import ID_MARK
 from gateway.platforms.base import SendResult
 from gateway.platforms.event import clean_attachment_filename
 from gateway.relay.media import MEDIA_MAX_BYTES
@@ -38,7 +39,7 @@ _MEDIA_PATH = "/relay/media/"
 _UPLOAD_KEEP_S = 3600.0
 #: What a host's stream reads from a result besides success, message_id and error.
 _DETAILS = ("partial_overflow", "delivered_chunks", "total_chunks", "last_message_id", "continuation_message_ids",
-            "delivery_uncertain")
+            "delivery_uncertain", "deferred_upload", "failure_notice_sent")
 
 
 def _failed(error: str) -> dict[str, Any]:
@@ -48,10 +49,18 @@ def _failed(error: str) -> dict[str, Any]:
 def _answer(result: SendResult) -> dict[str, Any]:
     raw = result.raw_response if isinstance(result.raw_response, dict) else {}
     answer = {name: raw[name] for name in _DETAILS if name in raw}
-    if not result.success and (raw.get("delivery_uncertain") or raw.get("partial_overflow")):
-        answer["ambiguous"] = True  # all or part of it may be in the chat: the same frame must not post it again
+    if not result.success and any(map(raw.get, ("delivery_uncertain", "partial_overflow", "deferred_upload"))):
+        # All or part of it may be in the chat, or the adapter sends the file itself once Telegram's flood wait is
+        # over: the same frame must not post it again.
+        answer["ambiguous"] = True
     error = _TELEGRAM_DOWN if result.error == "send_path_degraded" else result.error
     return {**answer, "success": result.success, "message_id": result.message_id, "error": error}
+
+
+def _native_ids(fields: Frame) -> dict[str, Any]:
+    """*fields* with Telegram's own message ids: an inbound event may carry a marked one (``inbound._wire_id``)."""
+    return {name: value.partition(ID_MARK)[0] if isinstance(value, str) and (
+        name == "reply_to" or name.endswith("message_id")) else value for name, value in fields.items()}
 
 
 class TelegramOutbound:
@@ -68,7 +77,9 @@ class TelegramOutbound:
         server.app.router.add_post("/relay/media", self._receive_file)
 
     async def handle(self, _link: Link, frame: Frame) -> dict[str, Any]:
-        action = frame["action"]
+        action = _native_ids(frame["action"])
+        if action.get("metadata"):
+            action["metadata"] = _native_ids(action["metadata"])
         carry_out = self._ops.get(str(action.get("op")))
         if carry_out is None:
             return _failed(f"unsupported op {action.get('op')}")
@@ -82,14 +93,18 @@ class TelegramOutbound:
         where: dict[str, Any] = {"reply_to": action.get("reply_to"), "metadata": action.get("metadata")}
         result = await adapter.send(chat_id, action["content"], **where)
         if not result.success:  # the rest of a split text, when it is certain that it never left
-            result = await adapter._resume_partial_send(chat_id, result, **where) or result
+            rest = await adapter._resume_partial_send(chat_id, result, **where)
+            # A part whose answer was lost stays in doubt, whatever became of the parts after it.
+            if rest is not None and not (result.raw_response or {}).get("delivery_uncertain"):
+                result = rest
         return _answer(result)
 
     async def _edit(self, action: Frame) -> dict[str, Any]:
         # The frame does not say whether this is the last edit. The adapter would cut an oversized preview short and
         # report success; refused, the host sends the text it has not shown yet as a new message.
         adapter, chat_id, content = self._adapter, action["chat_id"], action["content"]
-        if adapter.message_len_fn(adapter.format_message(content)) > adapter.MAX_MESSAGE_LENGTH:
+        # It measures the text as it came, and Telegram the formatted one.
+        if max(map(adapter.message_len_fn, (content, adapter.format_message(content)))) > adapter.MAX_MESSAGE_LENGTH:
             return _failed("the edit does not fit one Telegram message")
         # For the same reason it waits for the chat's next slot, where the adapter would skip a preview.
         while (wait_s := adapter._chat_outbound_slot_remaining(chat_id)) > 0:
@@ -139,6 +154,8 @@ class TelegramOutbound:
         if not uploaded:
             if kind != "image":
                 return _failed(f"{kind} by public URL is not supported")
+            if urlsplit(source).scheme not in {"http", "https"}:  # the library would read it as a file of ours
+                return _failed("source_url is neither an uploaded file nor a public URL")
             send = adapter.send_animation if adapter._is_animation_url(source) else adapter.send_image
             return _answer(await send(chat_id, source, caption, **where))
         path = self._server.media.get(media_id)

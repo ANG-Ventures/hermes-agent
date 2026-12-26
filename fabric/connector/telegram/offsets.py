@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import itertools
 import json
 import logging
 from dataclasses import dataclass, field
@@ -30,10 +31,8 @@ ASK_AGAIN_S = 1.0
 
 @dataclass(eq=False)
 class _Update:
-    chat: str = ""
     begun: bool = False
     over: bool = False
-    handed: bool = False
     owed: set[int] = field(default_factory=set)  # the handed events that carry it and are not acknowledged
 
 
@@ -47,29 +46,29 @@ class UpdateOffsets:
     def __init__(self, batching: Callable[[], bool]) -> None:
         self._batching = batching
         self._known: dict[int, _Update] = {}
+        self._events = itertools.count(1)
         self._changed = asyncio.Event()
         self._refused = self._full = False
 
     # -- the adapter's side -------------------------------------------------------------------------------------------
-    def begin(self, update_id: int, chat: str) -> None:
-        update = self._known.setdefault(update_id, _Update())
-        update.begun, update.chat = True, chat
+    def begin(self, update_id: int) -> None:
+        self._known.setdefault(update_id, _Update()).begun = True
 
     def end(self, update_id: int) -> None:
         self._known[update_id].over = True
         self._changed.set()
 
-    def forget(self, update_id: int) -> None:
-        """Its handling was cut short: the next reader starts it anew."""
-        self._known.pop(update_id, None)
+    def interrupted(self, update_id: int) -> None:
+        """Its handling was cut short, as when the application stops: Telegram keeps it for the next connection."""
+        self._known[update_id].begun = False
 
-    def hand(self, event: int, chat: str, update_id: Optional[int]) -> None:
-        """*event* goes to a session host. It carries *update_id*, and what else of its chat went into no event yet:
-        the adapter joins the parts of a long text, an album, and a comment with the file it is about."""
-        for known_id, update in self._known.items():
-            if known_id == update_id or (update.begun and not update.handed and update.chat == chat):
-                update.handed = True
-                update.owed.add(event)
+    def hand(self, update_ids: Iterable[int]) -> int:
+        """An event made of *update_ids* goes to a session host. Returns what to give :meth:`acknowledged`."""
+        event = next(self._events)
+        for update_id in update_ids:
+            if update_id in self._known:
+                self._known[update_id].owed.add(event)
+        return event
 
     def acknowledged(self, event: int) -> None:
         for update in self._known.values():

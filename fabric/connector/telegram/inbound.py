@@ -5,7 +5,8 @@ downloads, joining split texts and albums, and its rules for messages sent while
 ``handle_message``, is replaced, and Telegram's offset waits for the session host (``offsets``).
 
 A holder that restarts reads again from the oldest update no host had acknowledged. What a host did acknowledge
-after that one comes to it twice, and its relay adapter drops it by message id.
+after that one comes to it twice, and its relay adapter drops it by message id. The adapter may join other messages
+the second time, and an edit has its message's id, so such an event gets an id of its own (:func:`_wire_id`).
 
 Not carried: group messages the bot was not addressed in, which the native adapter can keep in the session's store
 (``observe_unmentioned_group_messages``). The holder has no such store. And without a gateway's pairing list, a tap is
@@ -14,10 +15,12 @@ taken only from users the bot's own allowlists name, unless the holder sets ``ad
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import logging
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from agent.i18n import t
 from fabric.connector.buffer import Buffer
@@ -33,6 +36,11 @@ from gateway.relay.descriptor import CapabilityDescriptor
 
 logger = logging.getLogger(__name__)
 
+#: Between a Telegram message id and the mark that tells two events with that id apart.
+ID_MARK = "~"
+#: The waits before a message whose file could not be shared is tried again.
+SHARE_AGAIN_S = (0.5, 2.0)
+NOT_SHARED_LINE = "The file in this message could not be passed on, so the message was not read. Please send it again."
 TOO_LARGE_LINE = "This message is too large to pass on, so it was not read. Send it in smaller parts, or as a file."
 
 
@@ -47,6 +55,32 @@ def telegram_descriptor(max_message_length: int, supported_ops: Iterable[str]) -
         contract_version=CONTRACT_VERSION, platform="telegram", label="Telegram",
         max_message_length=max_message_length, supports_draft_streaming=False, supports_edit=True,
         supports_threads=True, markdown_dialect="markdown_v2", len_unit="utf16", emoji="✈️", supported_ops=ops)
+
+
+class _JoinedEvent(MessageEvent):
+    """An event that notes which updates it is made of. The adapter joins the parts of a long text, an album, and a
+    comment with its file, in different places; each of them calls the kept event's ``absorb_reply_expected``."""
+
+    def absorb_reply_expected(self, other: MessageEvent) -> None:
+        mine = _update_ids(self)
+        self.__dict__["_connector_updates"] = [*mine, *(i for i in _update_ids(other) if i not in mine)]
+        super().absorb_reply_expected(other)
+
+
+def _update_ids(event: MessageEvent) -> list[int]:
+    """The updates *event* was made of, in the order they were joined."""
+    joined = event.__dict__.get("_connector_updates")
+    return joined or ([event.platform_update_id] if event.platform_update_id is not None else [])
+
+
+def _wire_id(event: MessageEvent) -> Optional[str]:
+    """The id a session host tells repeats by. It names what is in the event: an edit, or several messages joined,
+    is not a repeat of the message whose id it carries. ``TelegramOutbound`` takes the mark off again."""
+    updates = _update_ids(event)
+    if len(updates) < 2 and not event.edit_revision:
+        return event.message_id
+    mark = hashlib.sha256(repr((updates, event.edit_revision)).encode()).hexdigest()[:12]
+    return f"{event.message_id}{ID_MARK}{mark}"
 
 
 class _Buffer(Buffer):
@@ -71,7 +105,8 @@ class TelegramInbound:
     def __init__(self, adapter: Any, share_file: Callable[[str], str], ownership: ChatOwnership) -> None:
         self._adapter, self._share_file, self._ownership = adapter, share_file, ownership
         self.offsets = UpdateOffsets(self._batching)
-        ownership.buffer = _Buffer(lambda wire: self.offsets.acknowledged(id(wire)))
+        self._handed: dict[int, int] = {}  # by id() of a wire event, which the buffer keeps alive
+        ownership.buffer = _Buffer(lambda wire: self.offsets.acknowledged(self._handed.pop(id(wire))))
         self._native_tap, self._app = adapter._handle_callback_query, None
         adapter.handle_message, adapter._handle_callback_query = self._take, self._on_tap
         adapter._start_webhook_mode = self._refuse_webhook
@@ -81,6 +116,7 @@ class TelegramInbound:
         adapter._update_receipt_dir = Path(tempfile.mkdtemp(prefix="connector-telegram-"))
         self._hold_offset()
         self._follow_updates()
+        self._follow_joins()
 
     # -- the offset ---------------------------------------------------------------------------------------------------
     def _batching(self) -> bool:
@@ -117,17 +153,25 @@ class TelegramInbound:
                 __slots__ = ()
 
                 async def process_update(self, update: Any) -> None:
-                    chat = getattr(update, "effective_chat", None)
-                    offsets.begin(update.update_id, str(chat.id) if chat else "")
+                    offsets.begin(update.update_id)
                     try:
                         await super().process_update(update)
                     except BaseException:
-                        offsets.forget(update.update_id)
+                        offsets.interrupted(update.update_id)
                         raise
                     offsets.end(update.update_id)
 
             app.__class__ = FollowedApplication
         self._adapter._wire_plugin_handlers = wire_and_follow
+
+    def _follow_joins(self) -> None:
+        build = self._adapter._build_message_event
+
+        def build_and_follow(*args: Any, **kwargs: Any) -> MessageEvent:
+            event = build(*args, **kwargs)
+            event.__class__ = _JoinedEvent
+            return event
+        self._adapter._build_message_event = build_and_follow
 
     @staticmethod
     async def _refuse_webhook(*_: Any, **__: Any) -> None:
@@ -136,19 +180,22 @@ class TelegramInbound:
 
     # -- events -------------------------------------------------------------------------------------------------------
     async def _take(self, event: MessageEvent) -> None:
-        adapter, source = self._adapter, event.source
+        adapter = self._adapter
         event._gateway_accepted = False
         adapter._accept_update()
         if adapter._drop_unresolved(event):
             return
         key = adapter._event_session_key(event)
-        wire = event_to_wire(event, self._share_file)
+        handed = self.offsets.hand(_update_ids(event))  # before any wait: from here on Telegram keeps it
         try:
-            encode_frame({"type": "inbound", "event": wire, "bufferId": "0" * 20})
-        except FrameTooLarge as too_large:  # no link can ever carry it
-            logger.error("connector: Telegram message %s is dropped: %s", event.message_id, too_large)
-            return await self._say_too_large(event)
-        self.offsets.hand(id(wire), str(source.chat_id), event.platform_update_id)
+            wire = await self._share(event)
+        except asyncio.CancelledError:
+            self.offsets.acknowledged(handed)  # the adapter holds the event, and brings it again
+            raise
+        if isinstance(wire, str):
+            await self._say(event, wire)
+            return self.offsets.acknowledged(handed)
+        self._handed[id(wire)] = handed
         try:
             await self._ownership.take(InboundEvent(key, event, wire))
         except Exception:
@@ -156,8 +203,26 @@ class TelegramInbound:
             raise
         event._gateway_accepted = True
 
-    async def _say_too_large(self, event: MessageEvent) -> None:
-        said = await self._adapter.send(event.source.chat_id, TOO_LARGE_LINE, reply_to=event.message_id,
+    async def _share(self, event: MessageEvent) -> dict[str, Any] | str:
+        """*event*'s wire form, or what to tell its sender when no host can have it."""
+        for wait_s in (*SHARE_AGAIN_S, None):
+            try:
+                wire = event_to_wire(event, self._share_file)
+                wire["message_id"] = _wire_id(event)
+                encode_frame({"type": "inbound", "event": wire, "bufferId": "0" * 20})
+                return wire
+            except FrameTooLarge as too_large:  # no link can ever carry it
+                logger.error("connector: Telegram message %s is dropped: %s", event.message_id, too_large)
+                return TOO_LARGE_LINE
+            except Exception:
+                logger.exception("connector: Telegram message %s cannot be shared%s", event.message_id,
+                                 "; it is dropped" if wait_s is None else "")
+            if wait_s is not None:
+                await asyncio.sleep(wait_s)
+        return NOT_SHARED_LINE
+
+    async def _say(self, event: MessageEvent, line: str) -> None:
+        said = await self._adapter.send(event.source.chat_id, line, reply_to=event.message_id,
                                         metadata=_thread_metadata_for_source(event.source, event.message_id))
         if not said.success:
             logger.error("connector: the sender of %s was not told: %s", event.message_id, said.error)
