@@ -19,6 +19,11 @@ new starts by itself while this host's run queue is long. Only those two: their 
 delegated child, a wake child or a review fork has no such queue, so the line never holds one. The rule, its numbers and its kill switch are ``fleet_placement/admission.py``
 ``admit_start`` and hermes-home ``fleet/allocation-policy.json`` ``agent_start_line``. Two differences from the pause:
 a pool host is no way around it, because the agent loop runs here wherever its commands run; and it ends by itself.
+
+``mode: "recording"`` (t_f906ef9e, hermes-home ``scripts/recording-mode.py``) is the pause for the hours the owner films on
+this host. Three things differ. A pool host is no way around it, for kanban runs and for delegated children alike, because
+their agent loop runs here (a card whose loop runs on its pool host still starts). And the recurring cron jobs named in the
+file's ``cron_hold`` list (ids of script jobs) skip their slots: :func:`held_cron_jobs`.
 """
 
 from __future__ import annotations
@@ -40,6 +45,7 @@ logger = logging.getLogger(__name__)
 
 #: Code of the wait reason (``studio_agent_pause (<detail>)``, the kanban placement-wait grammar).
 CODE = "studio_agent_pause"
+RECORDING = "recording"
 MARKER_NAME = "studio-agent-pause.json"
 WAITING_DIR_NAME = "studio-agent-waiting"
 _READ_CAP = 64 * 1024
@@ -123,10 +129,28 @@ def wait_reason() -> Optional[str]:
     return f"{CODE} ({text[:200].replace('(', '[').replace(')', ']')})"
 
 
+def recording() -> Optional[dict]:
+    """The live pause record when it is a recording, else None. Never raises."""
+    doc = state()
+    return doc if doc is not None and doc.get("mode") == RECORDING else None
+
+
+def held_cron_jobs() -> frozenset:
+    """Ids of the recurring cron jobs that skip their slots while the owner records. Never raises.
+    The list is script jobs only: recurring agent jobs are held by the pause itself and fire once when it ends."""
+    ids = (recording() or {}).get("cron_hold")
+    return frozenset(i for i in ids if isinstance(i, str)) if isinstance(ids, list) else frozenset()
+
+
 def load_hold(*, book: bool = False) -> Optional[str]:
     """``studio_load (<why>)`` while new starts wait for this host's run queue to shorten, else None. Never raises.
+    During a recording it is :func:`wait_reason`: no start whose loop runs here, whatever the load.
 
     ``book=True`` counts one start when the answer is None: ask it right before the start, once per start."""
+    if recording() is not None:
+        why = wait_reason()
+        if why is not None:             # None: it ended between the two reads
+            return why
     from hermes_cli.fleet_placement import admission
     return admission.admit_start(_state_dir().parent, book=book)
 

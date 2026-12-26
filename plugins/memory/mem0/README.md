@@ -97,6 +97,10 @@ Two more `mem0.json` keys, read when a provider is built (a new session):
 | `read_only` | `false` | `true`: `mem0_search`, `mem0_profile` and the automatic recall work, nothing is saved. The save, forget and delete tools and the background reviewer's `mem0_remember` are not offered, turns are not captured, the shared capture queue is neither filled nor drained, and the client sends no request that writes. It wins over `capture`, `MEM0_CAPTURE` and `destructive_tools_enabled`. Any value that is not a plain "no" counts as `true` |
 | `auto_recall` | `true` | `false`: no lookup at turn start and nothing injected; the model searches with the tools. For a session whose first message says nothing to search for (a kanban worker's is `work kanban task <id>`) |
 
+The prompt block and `mem0_conclude`'s description say whether turns are captured now (`capture`, `MEM0_CAPTURE`,
+`read_only`). A session keeps the text it started with until it is compacted, so a changed `capture` shows in the next
+session; the capture itself follows at once.
+
 `read_only` is a lock in this client. The Hindsight API key is one key with full rights, so whoever can read `mem0.json`
 can still write with another client. The store logs every search under the profile's `agent_id`, read-only or not.
 

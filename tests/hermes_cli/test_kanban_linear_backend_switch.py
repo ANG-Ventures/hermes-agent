@@ -863,7 +863,7 @@ def test_every_cli_subcommand_goes_through_the_linear_wrapper(tmp_path, monkeypa
     monkeypatch.setattr(kb, "linear_backend_configured", lambda: True)
     monkeypatch.setattr(lo, "verb_marks", lambda *target: marked.append(list(ran)) or [])
     # filesystem/git-only verbs with no board record (the documented dispatch before any board is opened)
-    unrecorded = {"boards", "repair", "clone", "base-check"}
+    unrecorded = {"boards", "repair", "clone", "base-check", "coordinator"}
     missed = []
     for action in actions:
         ran.clear(), marked.clear()

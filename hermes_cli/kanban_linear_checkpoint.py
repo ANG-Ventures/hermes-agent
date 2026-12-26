@@ -407,6 +407,23 @@ def _check_owner(path, obj, incarnation, expected_scope, file):
     return obj if obj["file"] == file else _changed(path, obj, obj["state"], file=file)
 
 
+def rebind_moved(board, inode):
+    """A planned move put a verified copy of the board at ``board`` while no home could write: its witness, written for
+    the old home's file ``inode``, is now this file's. A witness of any other file is left, and refuses as before."""
+    db = operational_path(board)
+    path = _path(db)
+    if not path.is_file():
+        return
+    with _lock(path):
+        try:
+            obj = read(path)
+        except CheckpointError as exc:
+            _log.warning("linear checkpoint of the moved board %s was not readable: %s", db, exc)
+            return
+        if obj["file"][1] == inode:
+            _changed(path, obj, obj["state"], file=_file(db))
+
+
 def bind_writer(conn, db):
     # Bound by the connection factory, never by a SQL argument. The trigger's
     # parameters only attest to the enrollment of the already-open file.
