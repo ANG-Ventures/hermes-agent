@@ -413,36 +413,40 @@ def interrupt_drain_cap(row: Optional[Dict[str, Any]]) -> float:
     return min(cap, INTERRUPT_DRAIN_CAP_MAX_S)
 
 
+def in_band_restart_id(requester: str, home: Optional[Path] = None) -> str:
+    """Bind once at admission: ledger timestamps can tie across the drain."""
+    if requester == "signal" or requester.startswith("restart_signal_handler@run.py:"):
+        from gateway.lifecycle_ledger import get_lifecycle_sentinel_path, _read_json
+
+        current = _read_json(get_lifecycle_sentinel_path(home)) or {}
+        if current.get("pid") == os.getpid() and current.get("started_at"):
+            intent = read_planned_restart(
+                datetime.now(timezone.utc).isoformat(), home,
+                prior_pid=os.getpid(), prior_started_at=current["started_at"],
+                signal_intent=True)
+            if intent:
+                return intent["token"]
+    return uuid.uuid4().hex
+
+
 def record_in_band_restart(
     requester: str,
     *,
     detail: str = "",
     home: Optional[Path] = None,
-    requested_at: Optional[float] = None,
+    restart_id: Optional[str] = None,
 ) -> bool:
     """Append an ``in_band`` row so the next boot reads the restart as planned."""
     try:
         from datetime import datetime as _dt
 
-        from gateway.lifecycle_ledger import get_lifecycle_sentinel_path, _read_json
+        token = restart_id or in_band_restart_id(requester, home)
 
-        # Only SIGUSR1 can be carrying out a ledger intent. A /restart or idle
-        # restart is independent, even if that intent targets this same PID.
-        token = None
-        if requester == "signal" or requester.startswith("restart_signal_handler@run.py:"):
-            current = _read_json(get_lifecycle_sentinel_path(home)) or {}
-            if current.get("pid") == os.getpid() and current.get("started_at"):
-                cutoff = time.time() if requested_at is None else requested_at
-                intent = read_planned_restart(
-                    _dt.fromtimestamp(cutoff, timezone.utc).isoformat(), home,
-                    prior_pid=os.getpid(), prior_started_at=current["started_at"],
-                    signal_intent=True)
-                token = _as_str((intent or {}).get("token"))
         rec = {
             "ts": _dt.now().isoformat(timespec="seconds"),
             "epoch": time.time(),
             "event": "in_band",
-            "token": token or uuid.uuid4().hex,
+            "token": token,
             "target_profile": _current_profile(home),
             "initiator_profile": f"self:{requester or 'unknown'}",
             "origin_mode": "in_band",
@@ -495,6 +499,7 @@ def read_planned_restart(
         return None
     profile = _current_profile(home)
     cancelled = set()
+    finished = set()
     reasons = {}
     candidates = []
     for line in (_read_ledger_tail(home) or "").splitlines():
@@ -507,8 +512,12 @@ def read_planned_restart(
         token = _as_str(row.get("token"))
         event = row.get("event")
         if token and event in (REBOOT_CANCELLED_EVENT, "aborted_quiesce_timeout", "kickstart_failed",
-                               "approval_prepare_failed", "refused_interrupt_no_consent"):
+                               "approval_prepare_failed", "reload_prepare_failed",
+                               "refused_now_no_consent", "refused_interrupt_no_consent"):
             cancelled.add(token)
+        if token and event in ("reconnected", "kickstart_timeout_restarted", "restore_failed",
+                               "handoff_gateway_committed"):
+            finished.add(token)
         if event not in PLANNED_RESTART_EVENTS:
             continue
         if restart_id is not None:
@@ -532,15 +541,17 @@ def read_planned_restart(
     for _, token, row in reversed(candidates):
         if prefer_commit and row["event"] == "in_band" and token:
             return row
-        if signal_intent and row["event"] == "intent" and token:
-            return row
-    if signal_intent:
-        return None
 
     # Later lines win ties (external writers may use whole seconds).
     best = None
     best_epoch = -math.inf
     for epoch, token, row in candidates:
+        # Completion closes the intent, not the evidence of an actual
+        # kickstart or in-band commit that boot still needs to explain.
+        if token in finished and (prefer_commit or row["event"] == "intent"):
+            continue
+        if signal_intent and (row["event"] != "intent" or not token):
+            continue
         if token not in cancelled and epoch >= best_epoch:
             best, best_epoch = row, epoch
     if best and not _as_str(best.get("reason")):

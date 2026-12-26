@@ -79,10 +79,11 @@ def test_no_target_never_explains_crash(home):
     assert notice.read_planned_restart_for_sentinel(claim, home) is None
 
 
-def test_aborted_intent_is_not_open(home):
+@pytest.mark.parametrize("event", ["aborted_quiesce_timeout", "reconnected", "handoff_gateway_committed"])
+def test_closed_intent_is_not_open(home, event):
     row = dict(event="intent", pid_before=os.getpid(), token="aborted",
                epoch=datetime.now(timezone.utc).timestamp())
-    append(home, row, dict(row, event="aborted_quiesce_timeout"))
+    append(home, row, dict(row, event=event))
     life.mark_exited(1, home=home)
     assert not sentinel(home).get("restart_id")
     life.record_startup(home)
@@ -134,7 +135,7 @@ def test_independent_restart_keeps_its_commit(home, requester):
     assert claim["prior_restart_id"] == committed["token"]
 
 
-@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("cancel", ["never", "before", "during", "after", "finished"])
 @pytest.mark.asyncio
 async def test_external_signal_commit_survives_drain(home, cancel):
     from unittest.mock import AsyncMock
@@ -147,17 +148,30 @@ async def test_external_signal_commit_survives_drain(home, cancel):
     intent = dict(event="intent", pid_before=os.getpid(), token="external", reason="deploy",
                   epoch=datetime.now(timezone.utc).timestamp())
     append(home, intent)
+    aborted = dict(intent, event="aborted_quiesce_timeout")
+    if cancel == "before":
+        append(home, aborted)
+    elif cancel == "finished":
+        append(home, dict(intent, event="reconnected"))
     _start_gateway_make_restart_signal_handler(runner)()
+    if cancel == "during":
+        append(home, aborted)  # same epoch as intent, but appended after admission
     append(home, dict(intent, token="later", epoch=datetime.now(timezone.utc).timestamp()))
     await runner._restart_task
     committed = json.loads(notice._restart_ledger_path(home).read_text().splitlines()[-1])
-    assert committed["token"] == "external"
-    if cancel:
-        append(home, dict(intent, event="aborted_quiesce_timeout"))
+    assert committed["event"] == "in_band"
+    if cancel == "after":
+        append(home, aborted)
     life.mark_exited(1, home=home)
+    assert sentinel(home)["restart_id"] == committed["token"]
     life.record_startup(home)
     planned = notice.read_planned_restart_for_sentinel(sentinel(home), home)
-    assert planned == (None if cancel else dict(committed, reason="deploy"))
+    if cancel in ("before", "finished"):
+        assert committed["token"] and committed["token"] not in ("external", "later")
+        assert planned == committed
+    else:
+        assert committed["token"] == "external"
+        assert planned == (dict(committed, reason="deploy") if cancel == "never" else None)
 
 
 def test_external_signal_does_not_create_a_second_identity(home):
