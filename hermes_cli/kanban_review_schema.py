@@ -10,7 +10,9 @@ from __future__ import annotations
 
 # Lenses a rework verdict must cover. Each is ``done`` or
 # ``n/a: <applicability reason>`` in the coverage record.
-REQUIRED_REVIEW_LENSES: tuple[str, ...] = ("contract", "execution", "cross-vendor", "mutation")
+# ``cross-vendor`` was removed: a read by another vendor's model is never owed (Ace 2026-12-25, Discord
+# 1586246749952155750, t_42514be2). A record that still carries it, or any other extra lens, is accepted.
+REQUIRED_REVIEW_LENSES: tuple[str, ...] = ("contract", "execution", "mutation")
 
 # Coverage fields the gate requires besides ``lenses``.
 REQUIRED_COVERAGE_FIELDS: tuple[str, ...] = ("findings", "items", "review_minutes", "batch_id", "head_sha")

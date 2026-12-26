@@ -54,21 +54,21 @@ This skill is loaded automatically by the review dispatcher. Start with `kanban_
 
 A requested-changes transition returns the task to its original implementer. When that implementer requests review again without naming a reviewer, the persisted reviewer provenance routes the re-review back to the same reviewer profile.
 
-## Review Lenses — all four on every round
+## Review Lenses — all three on every round
 
-Launch ONE `delegate_task(tasks=[...])` batch with four independent briefs:
-contract + cold artifact, execution + base/head differential, cross-vendor +
-aliases/entry points, mutation + test-of-test. Inspect raw traces and reconcile
+Launch ONE `delegate_task(tasks=[...])` batch with three independent briefs:
+contract + cold artifact, execution + base/head differential + aliases/entry
+points, mutation + test-of-test. Inspect raw traces and reconcile
 ALL findings before one verdict; never serialize lenses across review rounds.
 Record the actual delegate batch id in a card comment. If delegation itself is
-unavailable, do all four personally in the same round and name the limitation;
+unavailable, do all three personally in the same round and name the limitation;
 `batch_id` is then `"n/a: <reason>"` (e.g. `"n/a: delegate_task not in this
-toolset, four lenses run personally"`), never an invented id.
+toolset, three lenses run personally"`), never an invented id.
 
 Before EVERY `kanban_request_changes`, post a current-run comment containing
 a single JSON line:
 
-`review_coverage: {"lenses":{"contract":"done","execution":"done","cross-vendor":"done","mutation":"done"},"findings":1,"items":["BEHAVIOUR: reproducible finding"],"review_minutes":12,"battery":"battery-v1.zip","batch_id":"delegate batch id","head_sha":"9f3c2a1b7e4d"}`
+`review_coverage: {"lenses":{"contract":"done","execution":"done","mutation":"done"},"findings":1,"items":["BEHAVIOUR: reproducible finding"],"review_minutes":12,"battery":"battery-v1.zip","batch_id":"delegate batch id","head_sha":"9f3c2a1b7e4d"}`
 
 Each lens is `done` or `n/a: <applicability reason>`; inability to run a lens
 requires `kanban_block(kind=capability)`, not n/a. An n/a reason containing an
