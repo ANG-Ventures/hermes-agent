@@ -1769,13 +1769,14 @@ def load_jobs() -> list[dict[str, Any]]:
     # Stamp BEFORE reading (fail-safe, see _record_load_stamp): a racing write then forces the
     # merge.
     pre_read_stamp = _jobs_file_stamp(jobs_file)
-    if not jobs_file.exists():
+    missing = not jobs_file.exists()
+    if missing and not _store_defines_jobs():
         _record_load_stamp(None)
         _record_load_baseline([])
         return []
 
     try:
-        data, _strict_retry = _parse_jobs_file(jobs_file)
+        data, _strict_retry = ({"jobs": []}, False) if missing else _parse_jobs_file(jobs_file)
     except OSError as e:
         logger.error("IOError reading jobs.json: %s", e)
         raise RuntimeError(f"Failed to read cron database: {e}") from e
@@ -1837,6 +1838,8 @@ def load_jobs() -> list[dict[str, Any]]:
     records: Optional[_rs.Records] = None  # HERMES_CRON_OVERRIDES (t_a2471a11)
     unshown = persist_records = False
     split = _rs.enabled()
+    if not split and _recorded_only_in_file():
+        split = True  # takes the retirements in below; the database then folds like any other
     if not split and _runtime_db_path().exists() and not _kill_switch_orphans_only():
         # Kill switch: fold the rows back BEFORE any repair save, and from the RAW file: the
         # export validates the payload itself and refuses (raises) on a missing or jobless store,
@@ -1845,17 +1848,19 @@ def load_jobs() -> list[dict[str, Any]]:
             with _jobs_lock():
                 return load_jobs()
         if _destructive_ok():
-            export_runtime_to_json(keep_orphans=True)
-            if _runtime_db_path().exists():
-                # Only rows with no definition are left (kept, never dropped silently): remember
-                # the db's identity so later loads do not re-fold it, and say so once.
-                _note_kill_switch_orphans_only()
-                _warn_json_mode_with_runtime_db()
-            return load_jobs()  # re-read the folded file
+            with contextlib.suppress(RuntimeRecordsUnshown):  # shown below, then folded
+                export_runtime_to_json(keep_orphans=True)
+                if _runtime_db_path().exists():
+                    # Only rows with no definition are left (kept, never dropped silently): remember
+                    # the db's identity so later loads do not re-fold it, and say so once.
+                    _note_kill_switch_orphans_only()
+                    _warn_json_mode_with_runtime_db()
+                return load_jobs()  # re-read the folded file
+        else:
+            _warn_degraded_fold_once()
         # R1: the fold retires rows, which a degraded lock forbids, so the database stays. R3:
         # json mode is in effect only once the fold has happened; until then this store is read
         # (and written, see _split_store) exactly as in sqlite mode.
-        _warn_degraded_fold_once()
         split = True
     if split:
         # jobs.json is a read-only MIRROR of the merged view (see cron/runtime_state.py): a job
@@ -1906,9 +1911,6 @@ def load_jobs() -> list[dict[str, Any]]:
         # would read every row's absence as "cleared" and overwrite the rows with {}.
         jobs = [_rs.overlay_row(job, rows[str(job.get("id"))])
                 if str(job.get("id")) in rows else job for job in jobs]
-        if records is not None and repair:
-            file_jobs = [_rs.overlay_row(job, rows[str(job.get("id"))])
-                         if str(job.get("id")) in rows else job for job in file_jobs]
         # The row is the authority for repeat.completed now: apply the same normalization the
         # file value got above, to the merged value (Prism a73bd19ead9a). In memory only: the
         # next runtime save of that job persists the normalized value through the row.
@@ -1936,13 +1938,15 @@ def load_jobs() -> list[dict[str, Any]]:
                 save_jobs(jobs, replace=replace,
                           prune_runtime=False)  # a repair never deletes rows (see save_jobs)
             else:  # the file as it is, repaired: the records say nothing about its shape
-                _save_split_unlocked(file_jobs, replace=replace)
+                _save_split_unlocked(file_jobs, replace=replace, write_rows=False)
             logger.warning("Auto-repaired jobs.json (%s)", repair)
             pre_read_stamp = None
         except OSError as exc:  # repaired in memory; the next load retries the persist
             store_health.note_unwritable(exc, f"jobs.json repair ({repair}) not persisted", "load")
     if records is not None and persist_records and _persist_records(
             jobs, file_jobs, records, unshown, overrides_mode):
+        if not _rs.enabled():
+            return load_jobs()  # json mode: the file shows the records now, so the fold can run
         pre_read_stamp = None
     _record_load_stamp(pre_read_stamp)
     _record_load_baseline(jobs)
@@ -1994,8 +1998,32 @@ def _retired_entries() -> list[dict[str, Any]]:
     return entries
 
 
-def _new_retirements(records: _rs.Records) -> list[dict[str, Any]]:
-    return [e for e in _retired_entries() if (e["id"], e["retired_at"]) not in records.retirements]
+def _new_retirements(records: _rs.Records, mode: str) -> list[dict[str, Any]]:
+    """The entries that have no record yet. Mode ``0`` takes only the ``recorded`` ones: retirements that
+    a portable copy brought along, not new removals."""
+    return [e for e in _retired_entries() if (mode != "0" or e.get("recorded") is True)
+            and (e["id"], e["retired_at"]) not in records.retirements]
+
+
+def _recorded_only_in_file() -> bool:
+    """Whether a portable copy's ``retired.json`` holds a retirement this store has no record of."""
+    if not any(e.get("recorded") is True for e in _retired_entries()):
+        return False
+    with contextlib.suppress(sqlite3.Error, ValueError), \
+            _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
+        return bool(_new_retirements(_read_records(conn) if conn is not None else _rs.Records(), "0"))
+    return True  # unreadable records: the load raises
+
+
+def _store_defines_jobs() -> bool:
+    """``only`` with live-made jobs: a missing jobs.json is then an empty definition list."""
+    if _rs.overrides_mode() != "only":
+        return False
+    try:
+        with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
+            return conn is not None and bool(_read_records(conn).local)
+    except (sqlite3.Error, ValueError) as exc:
+        raise RuntimeError(f"cron override records in {_runtime_db_path()} cannot be read: {exc}") from exc
 
 
 def _read_records(conn) -> _rs.Records:
@@ -2009,18 +2037,18 @@ def _read_records(conn) -> _rs.Records:
 def _records_for_load(mode: str, file_jobs: list[dict[str, Any]],
                       locked: bool) -> tuple[Optional[_rs.Records], bool]:
     """``(records, needs the jobs lock)``. ``None`` = nothing to apply: mode ``0``, no record left from
-    another mode and no standing retirement. In ``both``/``only`` new ``retired.json`` entries become records here, under the lock.
+    another mode and no standing retirement. New ``retired.json`` entries (see ``_new_retirements``)
+    become records here, under the lock.
     Raises RuntimeError when the store cannot be read: without its records a paused job would run."""
     cron_dir = _current_cron_store().cron_dir
     try:
         with _rs.connect(cron_dir, create=False) as conn:
-            if mode == "0" and (conn is None or not _rs.overrides_state(conn)[0]):
+            if mode == "0" and not _recorded_only_in_file() and (
+                    conn is None or not _rs.overrides_state(conn)[0]):
                 return None, False
             records = _read_records(conn) if conn is not None else _rs.Records()
-        if mode == "0":
-            return records, False
-        entries = _new_retirements(records)
-        if not entries and records.live:
+        entries = _new_retirements(records, mode)
+        if not entries and (records.live or mode == "0"):
             return records, False
         if not locked:
             return records, True
@@ -2051,7 +2079,8 @@ def _persist_records(jobs: list[dict[str, Any]], file_jobs: list[dict[str, Any]]
     """Write the effective *jobs* to jobs.json when it does not show every record (*unshown*); in mode
     ``0`` then drop the records it shows. True when the file was written. A section that may not write
     changes nothing: the caller already has the effective jobs, and the next locked load tries again.
-    A retired job leaves the file (*file_jobs*) here, so its definition is kept for a clear."""
+    A retired job leaves the file (*file_jobs*) here, so its definition is kept for a clear, unless the
+    retirement already keeps one. No runtime row is written; a retired job's is deleted."""
     if not _runtime_write_allowed() or not _destructive_ok():
         return False
     try:
@@ -2063,7 +2092,7 @@ def _persist_records(jobs: list[dict[str, Any]], file_jobs: list[dict[str, Any]]
         if unshown:
             _jobs_lock_state.load_baseline = None  # ours, not a caller's earlier load, is the truth
             _record_load_stamp(None)
-            _save_split_unlocked(jobs, removed_ids=records.retired)
+            _save_split_unlocked(jobs, removed_ids=records.retired, write_rows=False)
         if mode == "0" and _destructive_ok():
             with _runtime_txn() as conn:
                 _rs.fold_records(conn, [str(j["id"]) for j in jobs if isinstance(j, dict) and j.get("id")])
@@ -2133,9 +2162,11 @@ def _effective_for_cache(jobs: list[Any], mode: str) -> tuple[list[Any], bool]:
     except (sqlite3.Error, ValueError):
         return jobs, False  # load_jobs raises the readable error
     jobs, unshown = _rs.effective_jobs(jobs, records)
+    if _new_retirements(records, mode):
+        return jobs, False
     if mode == "0":
         return jobs, not unshown and not _rs.foldable(records, jobs)
-    return jobs, records.live and not _new_retirements(records) and not (unshown and mode == "both")
+    return jobs, records.live and not (unshown and mode == "both")
 
 
 def clear_retired_job(job_id: str, *, by: str, why: str) -> list[str]:
@@ -2714,8 +2745,8 @@ def _flush_runtime_mirror_locked(store) -> bool:
             _rs.MIRROR_WRITES += 1
             if data is None or _rs.file_has_runtime(data) or (
                     isinstance(data, dict) and "runtime_gen" in data):
-                if mode == "only" and isinstance(data, dict):
-                    jobs = data["jobs"]  # the file keeps its own definitions, no override
+                if mode == "only":  # the file keeps its own definitions (none when it is missing)
+                    jobs = data["jobs"] if isinstance(data, dict) else []
                 _save_jobs_unlocked(jobs, overlay=_strip_runtime_list, definitions_only=True)
             else:
                 # jobs.json is not a mirror any more: certify the definitions file the mirror was
@@ -2892,6 +2923,16 @@ class RuntimeOrphansRefused(RuntimeRetireRefused):
             "--drop-orphans to discard them")
 
 
+class RuntimeRecordsUnshown(RuntimeRetireRefused):
+    """``runtime-export`` refused: jobs.json does not show every override record yet."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            f"{_rs.DB_NAME} holds live changes (overrides, live-made or retired jobs) that are not in "
+            f"jobs.json yet; refusing to export (nothing written). Set {_rs.ENV_OVERRIDES}=0, restart the "
+            "gateway so its first load writes them there, then export")
+
+
 def _retire_runtime_rows(conn, folded: dict[str, str]) -> list[str]:
     """Compare-and-delete the rows folded into jobs.json (caller checked ``_destructive_ok()``,
     R1): ``folded`` maps each job id to the row text the export snapshot read. A row a
@@ -2967,10 +3008,9 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
             raise RuntimeRetireRefused(
                 f"{retirements} retirement record(s) in {_rs.DB_NAME} keep removed jobs from running again; "
                 "refusing to drop it (nothing written). Pass --drop-orphans to discard them")
-        file_jobs, unshown = jobs, False
         if records is not None:
-            jobs, unshown = _rs.effective_jobs(file_jobs, records)
-            jobs = [_rs.drop_marks(j) for j in jobs]
+            if _rs.effective_jobs(jobs, records)[1]:
+                raise RuntimeRecordsUnshown()
             rows = {jid: row for jid, row in rows.items() if jid not in records.retired}
         if unreadable and retire and not keep_orphans:
             raise RuntimeError(
@@ -2991,15 +3031,6 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
         if unreadable:
             logger.error("cron runtime-state: %d unreadable runtime row(s) kept in %s: %s",
                          len(unreadable), _rs.DB_NAME, ", ".join(unreadable))
-        if records is not None:
-            # Nothing refuses any more: the file first shows every record (t_a2471a11), then takes the rows.
-            if not _persist_records(jobs, file_jobs, records, unshown,
-                                    "0" if retire else "both") and unshown:
-                raise RuntimeExportNotWritten(jobs)
-            _record_load_baseline(jobs)
-            with _rs.connect(cron_dir) as conn:  # that save may have rewritten a row we read
-                _, _, now, _, texts = _export_snapshot(conn)
-            rows = {jid: now[jid] for jid in rows if jid in now}
         applied = 0
         merged: list[Any] = []
         for job in jobs:
@@ -3019,6 +3050,8 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
             with _runtime_txn() as conn:
                 changed = _retire_runtime_rows(
                     conn, {j: texts[j] for j in rows if j not in kept and j in texts})
+                if records is not None:
+                    _rs.fold_records(conn, file_ids)  # the file shows these records (checked above)
         if retire and changed:
             # A sibling wrote these rows after our snapshot: jobs.json carries the older value,
             # so the database (still the source of truth for them) is kept.
@@ -3053,7 +3086,9 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
             # and, under R4, a contended one refuses before writing. The txn only gives the check
             # a consistent read.
             with _runtime_txn() as conn:
-                left = [r[0] for r in conn.execute("SELECT job_id FROM job_runtime").fetchall()]
+                left = [r[0] for r in conn.execute("SELECT job_id FROM job_runtime" + (
+                    "" if drop_orphans else " UNION SELECT job_id FROM job_override UNION SELECT job_id"
+                    " FROM job_local UNION SELECT job_id FROM job_retired")).fetchall()]
             if left:
                 msg = (f"{len(left)} runtime row(s) appeared while exporting "
                        f"({', '.join(left)}); {_rs.DB_NAME} kept (not folded into jobs.json). "
@@ -3092,11 +3127,11 @@ def _cached_definition(job_id: Any) -> tuple[bool, Optional[dict[str, Any]], boo
         token = _rs.published_token(conn) if conn is not None else None
         live, rev = _rs.overrides_state(conn) if conn is not None else (False, 0.0)
     overrides_mode = _rs.overrides_mode()
-    if overrides_mode != "0":  # the cached definitions are effective ones: key on the records too
+    # The cached definitions are effective ones: key on the records too.
+    live = live or overrides_mode != "0" or _recorded_only_in_file()
+    if live:
         retired_file = _current_cron_store().cron_dir / _rs.RETIRED_NAME
         token = (token, overrides_mode, rev, _jobs_file_stamp(retired_file))
-    elif live:
-        token = (token, overrides_mode, rev)
     stamp = (stamp, token)
     key = str(jobs_file)
     with _defs_cache_lock:
@@ -3116,7 +3151,7 @@ def _cached_definition(job_id: Any) -> tuple[bool, Optional[dict[str, Any]], boo
                 by_id: dict[str, dict[str, Any]] = {}
                 # A pending two-phase generation needs the full load_jobs() recovery first.
                 usable = not strict_retry and isinstance(jobs, list) and not _runtime_pending()
-                if usable and (live or overrides_mode != "0"):
+                if usable and live:
                     jobs, usable = _effective_for_cache(jobs, overrides_mode)
                 for job in jobs if isinstance(jobs, list) else ():
                     if not isinstance(job, dict) or not job.get("id") or str(job["id"]) in by_id:
@@ -3759,7 +3794,7 @@ def _save_jobs_unlocked(
 def _save_split_unlocked(
     jobs: list[dict[str, Any]], *, removed_ids: Optional[Collection[str]] = None,
     replace: bool = False, prune_runtime: bool = False,
-    file_plan: Optional[_rs.RecordPlan] = None,
+    file_plan: Optional[_rs.RecordPlan] = None, write_rows: bool = True,
 ) -> None:
     """sqlite-mode save (caller holds ``_jobs_lock``): runtime fields -> one row per CHANGED job;
     jobs.json -> rewritten only when a definition changed (or ids were added/removed/reordered),
@@ -3773,7 +3808,8 @@ def _save_split_unlocked(
     staged under a generation id, jobs.json renamed carrying that id, then rows applied;
     ``_recover_pending_runtime`` rolls a crash forward or back on next load.
 
-    ``file_plan`` (``HERMES_CRON_OVERRIDES=only``): jobs.json gets ITS definitions, not *jobs*'."""
+    ``file_plan`` (``HERMES_CRON_OVERRIDES=only``): jobs.json gets ITS definitions, not *jobs*'.
+    ``write_rows=False``: only definitions change, so no runtime row is written whatever *jobs* carry."""
     # A sibling that crashed after its rename left a generation the file names: roll it forward
     # BEFORE we replace the file (a write without its runtime_gen would orphan it).
     _recover_pending_now()
@@ -3804,7 +3840,9 @@ def _save_split_unlocked(
     if file_plan is not None:
         defs, defs_unchanged = file_plan.file_defs, not file_plan.file_changed
         base_defs = None  # planned from the file as it is now, under this lock: nothing to reconcile
-    if replace:
+    if not write_rows:
+        changed = {}
+    elif replace:
         changed = dict(runtime_rows)  # wholesale: the supplied runtime is authoritative
     else:
         changed = {jid: row for jid, row in runtime_rows.items()

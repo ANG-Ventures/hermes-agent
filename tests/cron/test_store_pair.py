@@ -1032,12 +1032,7 @@ def test_override_records_are_in_the_backup_and_the_restore(home, tmp_path, monk
     assert all(want.values())
     store_pair.capture(home, tmp_path / "snap")
     assert _records(tmp_path / "snap") == want
-    store_pair.capture(home, tmp_path / "folded", fold=True)
-    folded = json.loads((tmp_path / "folded" / "jobs.json").read_text())["jobs"]
-    assert {j["id"]: j["enabled"] for j in folded} == {a: False, c: True, local: True}
-
     cj.resume_job(a)
-    cj.remove_job(local)
     store_pair.restore(tmp_path / "snap", home)
     assert _records(home / "cron") == want and cj.load_jobs() == shown
 
@@ -1091,15 +1086,21 @@ def test_another_profiles_process_leaves_its_records_alone(tmp_path, monkeypatch
     assert {n: (pdir / "cron" / n).read_bytes() for n in files} == files
 
 
-def test_a_profile_export_carries_which_retirements_were_cleared(tmp_path, monkeypatch):
+@pytest.mark.parametrize("switch", [True, False])
+def test_a_profile_export_carries_which_retirements_were_cleared(tmp_path, monkeypatch, switch):
+    """The copy also gets an older jobs.json with the retired job: it stays out with the switch off too."""
     from cron import jobs as cj
 
     profiles, pdir = _profile(tmp_path, monkeypatch)
-    (pdir / ".env").write_text("HERMES_CRON_DEFINITIONS_ONLY=1\nHERMES_CRON_OVERRIDES=only\n")
     with cj.use_cron_store(pdir):
         back, gone, live = (_job(cj, n, 1) for n in ("back", "gone", "live"))
+        (pdir / ".env").write_text("HERMES_CRON_DEFINITIONS_ONLY=1\nHERMES_CRON_OVERRIDES=only\n")
         (pdir / "cron" / "retired.json").write_text(json.dumps([
             {"id": jid, "name": "n", "retired_at": "2026-12-25T10:00:00Z", "card": "t_x"} for jid in (back, gone)]))
+        defs = json.loads((pdir / "cron" / "jobs.json").read_text())
+        older = next(j for j in defs["jobs"] if j["id"] == gone)
+        defs["jobs"] = [j for j in defs["jobs"] if j["id"] != gone]  # nothing left that a clear would need
+        (pdir / "cron" / "jobs.json").write_text(json.dumps(defs))
         assert {j["id"] for j in cj.load_jobs()} == {live}
         cj.clear_retired_job(back, by="ace", why="needed")
         cj.remove_job(live)
@@ -1112,7 +1113,81 @@ def test_a_profile_export_carries_which_retirements_were_cleared(tmp_path, monke
     entries = json.loads((new / "cron" / "retired.json").read_text())
     assert {e["id"]: e.get("cleared_by") for e in entries} == {back: "ace", gone: None, live: "ace"}
     assert len(entries) == 3 and entries[0]["card"] == "t_x"
-    (new / ".env").write_text("HERMES_CRON_DEFINITIONS_ONLY=1\nHERMES_CRON_OVERRIDES=only\n")
+    if switch:
+        (new / ".env").write_text("HERMES_CRON_DEFINITIONS_ONLY=1\nHERMES_CRON_OVERRIDES=only\n")
+    old = {"jobs": [*json.loads((new / "cron" / "jobs.json").read_text())["jobs"], older]}
+    (new / "cron" / "jobs.json").write_text(json.dumps(old))
     with cj.use_cron_store(new):
         assert {j["id"] for j in cj.load_jobs()} == {back, live}
         assert {r[0]: r[6] for r in _records(new / "cron")["job_retired"]} == {back: "ace", gone: None, live: "ace"}
+
+
+@pytest.mark.parametrize("leg", ["export", "capture_fold", "paused_copy", "paused_copy_nothing_kept"])
+def test_a_portable_copy_that_would_lose_what_a_retired_job_keeps_refuses(tmp_path, monkeypatch, leg):
+    """Prism ba331e200dc4."""
+    from cron import jobs as cj
+    from cron import store_pair
+    from hermes_cli.backup_keep_host.policy import pause_staged_pair
+
+    profiles, pdir = _profile(tmp_path, monkeypatch)
+    (pdir / ".env").write_text("HERMES_CRON_DEFINITIONS_ONLY=1\nHERMES_CRON_OVERRIDES=only\n")
+    with cj.use_cron_store(pdir):
+        _job(cj, "stays", 1)
+        if leg == "paused_copy_nothing_kept":
+            gone, why = "gone", "retirement records"
+            (pdir / "cron" / "retired.json").write_text(json.dumps(
+                [{"id": gone, "retired_at": "2026-12-25T10:00:00Z"}]))
+            cj.load_jobs()
+        else:
+            gone = why = _job(cj, "gone", 1)
+            cj.remove_job(gone)
+    files = {n: (pdir / "cron" / n).read_bytes() for n in ("jobs.json", "jobs.runtime.json")}
+    want = _records(pdir / "cron")
+    assert want["job_retired"]
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match=why):
+        if leg == "export":
+            profiles.export_profile("p", str(out / "export.tar.gz"))
+        elif leg == "capture_fold":
+            store_pair.capture(pdir, out, fold=True)
+        else:
+            store_pair.capture(pdir, out / "cron")
+            pause_staged_pair(out, [])
+    if leg in ("export", "capture_fold"):
+        assert not out.exists() or not list(out.iterdir()), "nothing exported"
+    assert _records(pdir / "cron") == want
+    assert {n: (pdir / "cron" / n).read_bytes() for n in files} == files
+
+
+@pytest.mark.parametrize("leg", ["pair", "remove"])
+@pytest.mark.parametrize("value", ["only", "0"])
+def test_no_restore_brings_back_a_job_retired_since(home, tmp_path, monkeypatch, leg, value):
+    from cron import jobs as cj
+    from cron import store_pair
+
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", "only")
+    gone, back, stays = (_job(cj, n, 1) for n in ("gone", "back", "stays"))
+    cj.remove_job(back)
+    store_pair.capture(home, tmp_path / "snap")
+    cj.clear_retired_job(back, by="ace", why="w")
+    cj.update_job(gone, {"prompt": "v2"})
+    cj.remove_job(gone)
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", value)
+    if leg == "remove":
+        store_pair.remove(home)
+        assert cj.load_jobs() == []
+    store_pair.restore(tmp_path / "snap", home)
+    assert {j["id"] for j in cj.load_jobs()} == {back, stays} and cj.get_job(gone) is None
+    cj.clear_retired_job(gone, by="ace", why="w")
+    assert cj.get_job(gone)["prompt"] == "v2"
+
+
+def test_remove_without_a_retirement_deletes_both_halves(home):
+    from cron import jobs as cj
+    from cron import store_pair
+
+    _job(cj, "a", 1)
+    assert (home / "cron" / "runtime_state.db").exists()
+    store_pair.remove(home)
+    assert not (home / "cron" / "runtime_state.db").exists() and not (home / "cron" / "jobs.json").exists()

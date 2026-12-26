@@ -31,10 +31,12 @@ copy/move/rename/open-for-write of either half outside this module and the store
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import logging
 import os
 import shutil
+import sqlite3
 import stat
 import tempfile
 from pathlib import Path
@@ -46,6 +48,7 @@ logger = logging.getLogger(__name__)
 
 JOBS_NAME = "jobs.json"
 DB_NAME = _rs.DB_NAME
+RETIRED_NAME = _rs.RETIRED_NAME
 CRON_DIR = "cron"
 JOBS_REL = f"{CRON_DIR}/{JOBS_NAME}"
 DB_REL = f"{CRON_DIR}/{DB_NAME}"
@@ -54,6 +57,10 @@ _DB_SIDECARS = ("-wal", "-shm", "-journal")
 # Keys of a jobs.json payload that describe a specific database (pending generation id, mirror
 # seq/epoch). A json-only restore drops them: the database they describe is not restored with it.
 _DB_BOUND_KEYS = ("runtime_gen", _rs.MIRROR_SEQ_KEY, _rs.MIRROR_EPOCH_KEY)
+
+
+_KEPT_HINT = ("nothing exported. Clear those retirements, or discard them for good with `hermes cron "
+              "runtime-export --to-json --retire --drop-orphans`")
 
 
 class PairRefused(ValueError):
@@ -208,7 +215,12 @@ def capture(home: Path, dest: Path, *, fold: bool = False,
     if identity is not None:
         identity.append(read_from)
     if fold and DB_NAME in written:
-        if not _rs.fold_staged_copy(dest):
+        try:
+            folded = _rs.fold_staged_copy(dest)
+        except _rs.RetiredJobsNotPortable as exc:
+            _discard(dest)
+            raise PairRefused(f"{db_src}: {exc}; {_KEPT_HINT}") from exc
+        if not folded:
             _discard(dest)
             raise PairRefused(f"{db_src} cannot be folded in full into {jobs_src} (a row with "
                               "no definition, or an unreadable row); the database would ship "
@@ -328,7 +340,8 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
 
     * ``src/jobs.json`` is required (a lone db has no definitions: refused).
     * ``src/runtime_state.db`` present: it replaces the live db (page-level restore, so a live
-      connection sees it), rows AND pending generations; ``jobs.json`` then replaces the file.
+      connection sees it), rows AND pending generations; ``jobs.json`` then replaces the file. The
+      live retirements stay, cleared or not, with what a clear needs: a restore brings none back.
     * no db in *src* (json-only snapshot or archive): the live rows, pending generations, mirror
       bookkeeping, overrides and local jobs are cleared, then the file replaces jobs.json; its
       runtime fields are adopted on the next load. Retirements stay, with the saved definition and
@@ -382,6 +395,10 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                         if not restored_db:
                             raise PairRefused(f"{db_src} failed its integrity check or could not "
                                               "be restored; live store unchanged")
+                        retired = _rs.retirement_rows(rollback) if had_db else {}
+                        if any(retired.values()):
+                            with cj._runtime_txn() as conn:
+                                _rs.put_retirement_rows(conn, retired)
                     elif touches_db:
                         with cj._runtime_txn() as conn:
                             conn.execute("DELETE FROM job_runtime")
@@ -450,8 +467,15 @@ def restore_members(members: Dict[str, Callable[[], IO[bytes]]], home: Path, *,
 
 def remove(home: Path) -> None:
     """Remove *home*'s store, BOTH halves, under its lock (``hermes import --keep-host`` of an archive
-    that carries no cron store). A stray copy beside the db is kept."""
+    that carries no cron store). A stray copy beside the db is kept. A store with retirements becomes an
+    empty one that keeps them."""
     live = Path(home) / CRON_DIR
+    kept: Dict[str, List[tuple]] = {}
+    with contextlib.suppress(sqlite3.Error):  # an unreadable database keeps nothing: removed as before
+        kept = _rs.retirement_rows(live / DB_NAME) if (live / DB_NAME).exists() else {}
+    if any(kept.values()):
+        restore_members({JOBS_NAME: lambda: io.BytesIO(b'{"jobs": []}')}, home)
+        return
     with lock(home):
         with contextlib.suppress(FileNotFoundError):
             (live / JOBS_NAME).unlink()
@@ -469,7 +493,11 @@ def scrub(staged_root: Path, *, what: str = "export") -> None:
     for dirpath, dirnames, filenames in os.walk(staged_root, followlinks=False):
         here = Path(dirpath)
         if here.name == CRON_DIR and DB_NAME in filenames and not (here / DB_NAME).is_symlink():
-            if not _rs.fold_staged_copy(here):
+            try:
+                folded = _rs.fold_staged_copy(here)
+            except _rs.RetiredJobsNotPortable as exc:
+                raise PairRefused(f"refusing {what}: {here.relative_to(staged_root)}: {exc}; {_KEPT_HINT}") from exc
+            if not folded:
                 raise PairRefused(
                     f"refusing {what}: {here.relative_to(staged_root)} has a {DB_NAME} that "
                     "cannot be folded in full into readable jobs.json definitions (the database "

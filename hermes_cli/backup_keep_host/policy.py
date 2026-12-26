@@ -784,6 +784,9 @@ def pause_staged_pair(stage: Path, names: list[str]) -> list[str]:
     cron_dir = stage / store_pair.CRON_DIR
     if (cron_dir / store_pair.DB_NAME).exists():
         store_pair.scrub(stage, what="routines pause")
+        if (cron_dir / store_pair.RETIRED_NAME).exists():  # written by the fold; a paused copy is jobs.json alone
+            raise store_pair.PairRefused("refusing routines pause: the cron store has retirement records, and "
+                                         "without them removed jobs would run again")
     return [store_pair.JOBS_NAME]
 
 

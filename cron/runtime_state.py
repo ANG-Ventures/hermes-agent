@@ -61,9 +61,11 @@ Effective job = definition (jobs.json, else job_local), then override, then runt
   ``both``  a change goes to its record AND to jobs.json; a record jobs.json does not show is written there.
   ``only``  a change goes to its record; jobs.json is not written. Needs definitions-only mode.
 Retirements stand in EVERY mode, until cleared. A portable copy (``fold_staged_copy``) carries them in
-retired.json, where an entry with ``cleared_at`` is a retirement that was already cleared.
-The switch belongs to the profile that owns the store: set it in that profile's ``.env``, never in one
-shell only. A process of another profile reads it there, not from its own environment.
+retired.json as entries with ``recorded: true``, which mode ``0`` takes in as well; ``cleared_at`` marks
+one that was already cleared. The definition a retirement keeps is never replaced by an older one.
+The switch belongs to the profile that owns the store: set it in that profile's ``.env``, together with
+``HERMES_CRON_DEFINITIONS_ONLY``, never in one shell only. A process of another profile reads both there,
+not from its own environment.
 
 Callers hold ``cron.jobs._jobs_lock()`` around every write, exactly as they did for jobs.json, so
 the SQLite transaction only has to be atomic, not the serialization point.
@@ -232,17 +234,17 @@ MIRROR_WRITES = 0
 
 
 def _store_setting(name: str) -> str:
-    """Setting *name* for the ACTIVE store. ``ENV_OVERRIDES`` is always the store owner's; the two
-    settings it builds on are too once the owner sets it, else they are read as before."""
+    """Setting *name* for the ACTIVE store. ``ENV_OVERRIDES`` is always the store owner's. Once the owner
+    turns it on, the two settings it builds on are too, and one the owner leaves out has its default,
+    never this process's value. Else they are read as before."""
     from cron.env_settings import cron_env_setting, foreign_store_env
     from cron.jobs import _current_cron_store
 
     env = foreign_store_env(_current_cron_store().cron_dir.parent)
     if env is None:
         return cron_env_setting(name)
-    if name == ENV_OVERRIDES:
-        return env.get(name) or ""
-    return (env.get(name) if env.get(ENV_OVERRIDES) else None) or cron_env_setting(name)
+    owners = name == ENV_OVERRIDES or (env.get(ENV_OVERRIDES) or "").strip().lower() in ("both", "only")
+    return (env.get(name) or "") if owners else cron_env_setting(name)
 
 
 def mode() -> str:
@@ -270,8 +272,17 @@ class OverridesModeRefused(RuntimeError):
 _BAD_MODE_WARNED: set = set()
 
 
+def _use_0(key: Any, why: str) -> str:
+    if key not in _BAD_MODE_WARNED:
+        _BAD_MODE_WARNED.add(key)
+        logger.error("cron: %s; using 0", why)
+    return "0"
+
+
 def overrides_mode() -> str:
-    """``0`` (default), ``both`` or ``only``. json mode has no database, so it is always ``0``."""
+    """``0`` (default), ``both`` or ``only``. json mode has no database, so it is always ``0``. ``only``
+    without definitions-only mode refuses in the owner's process; another profile's process takes the
+    store as switched off."""
     raw = _store_setting(ENV_OVERRIDES).strip().lower()
     if raw in ("", "0") or not enabled():
         return "0"
@@ -279,14 +290,17 @@ def overrides_mode() -> str:
         return raw
     if raw == "only":
         if not definitions_only():
+            from cron.env_settings import foreign_store_env
+            from cron.jobs import _current_cron_store
+
+            home = _current_cron_store().cron_dir.parent
+            if foreign_store_env(home) is not None:
+                return _use_0(home, f"{home}/.env sets {ENV_OVERRIDES}=only without {ENV_DEFINITIONS_ONLY}=1")
             raise OverridesModeRefused(
                 f"{ENV_OVERRIDES}=only needs {ENV_DEFINITIONS_ONLY}=1: without {RUNTIME_MIRROR_NAME} no "
                 "reader outside this database could see an override. Nothing was read or written")
         return raw
-    if raw not in _BAD_MODE_WARNED:
-        _BAD_MODE_WARNED.add(raw)
-        logger.error("cron: %s=%r is not 0, both or only; using 0", ENV_OVERRIDES, raw)
-    return "0"
+    return _use_0(raw, f"{ENV_OVERRIDES}={raw!r} is not 0, both or only")
 
 
 def file_has_runtime(data: Any) -> bool:
@@ -975,9 +989,12 @@ def mark_records_changed(conn: sqlite3.Connection) -> None:
 
 
 def keep_definitions(conn: sqlite3.Connection, definitions: Dict[str, Dict[str, Any]], actor: str) -> None:
+    """Store *definitions*. What a standing retirement already keeps is never overwritten: a definition of
+    that job can only come from an older file."""
     for jid, definition in definitions.items():
         conn.execute("INSERT INTO job_local(job_id, definition_json, actor, at) VALUES (?,?,?,?)"
-                     " ON CONFLICT(job_id) DO UPDATE SET definition_json=excluded.definition_json",
+                     " ON CONFLICT(job_id) DO UPDATE SET definition_json=excluded.definition_json"
+                     f" WHERE job_id NOT IN {STANDING}",
                      (jid, json.dumps(definition, ensure_ascii=False), actor, utc_now()))
 
 
@@ -986,8 +1003,8 @@ def write_records(conn: sqlite3.Connection, plan: RecordPlan, actor: str) -> Non
     now = utc_now()
     for jid in sorted(jid for jid in plan.local if jid not in plan.retire and conn.execute(
             "SELECT 1 FROM job_retired WHERE job_id=? AND cleared_at IS NULL", (jid,)).fetchone()):
-        logger.warning("cron job %s was saved but is retired; it does not run until its retirement is "
-                       "cleared (cron.jobs.clear_retired_job)", jid)
+        logger.warning("cron job %s is retired: this save does not change it, and it does not run until "
+                       "its retirement is cleared (cron.jobs.clear_retired_job)", jid)
     for jid in plan.forget:
         conn.execute("DELETE FROM job_override WHERE job_id=?", (jid,))
         conn.execute("DELETE FROM job_local WHERE job_id=?", (jid,))
@@ -1013,15 +1030,17 @@ def import_retirements(conn: sqlite3.Connection, entries: Iterable[Dict[str, Any
     definitions to keep."""
     for entry in entries:
         jid = entry["id"]
-        new = conn.execute(
-            "INSERT OR IGNORE INTO job_retired(job_id, name, actor, reason, at, cleared_at, cleared_by,"
+        if conn.execute("SELECT 1 FROM job_retired WHERE job_id=? AND at=?", (jid, entry["retired_at"])).fetchone():
+            continue
+        if jid in last_defs and not entry.get("cleared_at"):
+            keep_definitions(conn, {jid: last_defs[jid]}, RETIRED_NAME)  # before this retirement stands
+        conn.execute(
+            "INSERT INTO job_retired(job_id, name, actor, reason, at, cleared_at, cleared_by,"
             " cleared_why) VALUES (?,?,?,?,?,?,?,?)",
             (jid, entry.get("name"), entry.get("by") or RETIRED_NAME, " ".join(
                 str(entry[k]) for k in ("reason", "card") if entry.get(k)) or None, entry["retired_at"],
-             *(str(entry[k]) if entry.get(k) else None for k in CLEARED_KEYS))).rowcount
-        if new and not entry.get("cleared_at"):
-            if jid in last_defs:
-                keep_definitions(conn, {jid: last_defs[jid]}, RETIRED_NAME)
+             *(str(entry[k]) if entry.get(k) else None for k in CLEARED_KEYS)))
+        if not entry.get("cleared_at"):
             conn.execute("DELETE FROM job_runtime WHERE job_id=?", (jid,))
     mark_records_changed(conn)
 
@@ -1055,6 +1074,28 @@ def drop_replaced_records(conn: sqlite3.Connection) -> None:
     restore). Retirements stay, with the definition and overrides a clear needs."""
     for table in ("job_override", "job_local"):
         conn.execute(f"DELETE FROM {table} WHERE job_id NOT IN {STANDING}")
+
+
+def retirement_rows(db_file: Path) -> Dict[str, List[tuple]]:
+    """Every retirement in the database copy *db_file*, and what the standing ones keep."""
+    conn = sqlite3.connect(f"{Path(db_file).resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='job_retired'").fetchone():
+            return {}
+        return {"job_retired": conn.execute("SELECT * FROM job_retired").fetchall(),
+                **{t: conn.execute(f"SELECT * FROM {t} WHERE job_id IN {STANDING}").fetchall()
+                   for t in ("job_override", "job_local")}}
+    finally:
+        conn.close()
+
+
+def put_retirement_rows(conn: sqlite3.Connection, rows: Dict[str, List[tuple]]) -> None:
+    """Put *rows* (``retirement_rows`` of the store that was here) over the records of a restored one: a
+    restore neither brings a retired job back nor retires one again that was cleared since."""
+    for table, found in rows.items():
+        for row in found:
+            conn.execute(f"INSERT OR REPLACE INTO {table} VALUES ({','.join('?' * len(row))})", row)
+    mark_records_changed(conn)
 
 
 def mirror_overrides_mode(mirror_file: Path) -> Optional[str]:
@@ -1308,6 +1349,10 @@ def overlay_row(job: Dict[str, Any], row: Dict[str, Any]) -> Dict[str, Any]:
     return merged
 
 
+class RetiredJobsNotPortable(ValueError):
+    """A portable copy cannot hold what a retirement keeps to bring its job back."""
+
+
 def fold_staged_copy(cron_dir: Path) -> bool:
     """For a STAGED copy of a cron dir (profile export): rewrite its jobs.json as the merged view
     and delete the database + sidecars, so the archive carries runtime text only inside jobs.json,
@@ -1317,7 +1362,8 @@ def fold_staged_copy(cron_dir: Path) -> bool:
     JSON object, or a row's job is not in jobs.json (dropping the db would lose it, and keeping it
     would ship it unscrubbed). jobs.json is replaced atomically before the database is removed. The
     retirements go into the staged retired.json, cleared ones marked: the copy must not retire a job
-    again that was brought back here."""
+    again that was brought back here. A definition or override that a standing retirement keeps has no
+    place in it: raises ``RetiredJobsNotPortable``, nothing written."""
     cron_dir = Path(cron_dir)
     jobs_file = cron_dir / "jobs.json"
     if not db_path(cron_dir).exists():
@@ -1341,6 +1387,10 @@ def fold_staged_copy(cron_dir: Path) -> bool:
         retired = _portable_retirements(cron_dir)
     except (OSError, ValueError, sqlite3.Error):
         return False
+    kept = retirement_rows(db_path(cron_dir))
+    if ids := sorted({row[0] for table in ("job_override", "job_local") for row in kept.get(table, ())}):
+        raise RetiredJobsNotPortable(
+            f"the definition or overrides kept for {len(ids)} retired job(s) would be lost ({', '.join(ids)})")
     payload = dict(data) if isinstance(data, dict) else {}
     for key in ("runtime_gen", MIRROR_SEQ_KEY, MIRROR_EPOCH_KEY):  # they describe the dropped db
         payload.pop(key, None)
@@ -1374,7 +1424,7 @@ def _portable_retirements(cron_dir: Path) -> List[Any]:
         with contextlib.suppress(KeyError, TypeError, ValueError, OverflowError):
             known[(entry["id"], retirement_at(entry))] = i
     for jid, at, name, actor, reason, *cleared in found:
-        marks = dict(zip(CLEARED_KEYS, cleared)) if cleared[0] else {}
+        marks = {"recorded": True, **(dict(zip(CLEARED_KEYS, cleared)) if cleared[0] else {})}
         if (jid, at) in known:
             out[known[jid, at]] = {**out[known[jid, at]], **marks}
         else:

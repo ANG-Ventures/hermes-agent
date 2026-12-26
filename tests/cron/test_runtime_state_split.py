@@ -3531,11 +3531,11 @@ def test_a_refused_export_changes_neither_the_file_nor_a_record(records_home, ba
     from cron import runtime_state as rs
 
     home, mode = records_home
-    cj = mode("only")
+    cj = mode("both")
     cj.pause_job(J, reason="r")
     if bad == "orphan_override":
         cj.pause_job(K, reason="r")
-        _write_definitions(home, [_definition(J)])
+        _write_definitions(home, [_file_jobs(home)[J]])
     with rs.transaction(home / "cron") as conn:
         conn.execute("DELETE FROM job_runtime WHERE job_id=?", (K,))
         if bad != "orphan_override":
@@ -3606,3 +3606,151 @@ def test_a_retired_at_out_of_range_skips_that_entry_only(records_home):
     home, mode = records_home
     _retired_json(home, (K, "0001-01-01T00:00:00+14:00"), (J, "2026-12-25T10:00:00Z"))
     assert {j["id"] for j in mode("only").load_jobs()} == {K}
+
+
+def _portable_retired(home, *entries, **marks):
+    """``retired.json`` as a portable export writes it: recorded retirements, not new ones."""
+    (home / "cron" / "retired.json").write_text(json.dumps([
+        {"id": jid, "name": "n", "retired_at": at, "by": "ace", "reason": None, "recorded": True, **marks}
+        for jid, at in entries]), encoding="utf-8")
+
+
+@pytest.mark.parametrize("store", ["sqlite", "json"])
+def test_a_recorded_retirement_from_a_portable_copy_stands_with_the_switch_off(records_home, monkeypatch, store):
+    """Prism 4916e64de0c9: the copy has no database, so the record is only in ``retired.json``."""
+    home, mode = records_home
+    monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", store)
+    _portable_retired(home, (J, "2026-12-25T10:00:00+00:00"))
+    cj = mode("0")
+    assert cj.get_job(J) is None and cj.claim_job_for_fire(J) is False
+    assert [j["id"] for j in cj.load_jobs()] == [K]
+    cj.pause_job(K, reason="r")  # a save keeps it out too, and does not lose what a clear needs
+    assert [j["id"] for j in cj.load_jobs()] == [K]
+    assert cj.clear_retired_job(J, by="ace", why="w") == ["2026-12-25T10:00:00+00:00"]
+    assert cj.get_job(J)["prompt"] == "do it" and cj.get_job(K)["enabled"] is False
+    assert {j["id"] for j in cj.load_jobs()} == {J, K}, "the entry that is still listed was cleared here"
+
+
+def test_a_standing_retirement_applies_under_the_json_kill_switch(records_home, monkeypatch):
+    home, mode = records_home
+    old = _jobs_file(home).read_bytes()
+    mode("only").remove_job(J)
+    monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", "json")
+    cj = mode("only")
+    assert [j["id"] for j in cj.load_jobs()] == [K]
+    _jobs_file(home).write_bytes(old)
+    assert [j["id"] for j in cj.load_jobs()] == [K] and cj.claim_job_for_fire(J) is False
+
+
+def test_mode_0_ignores_a_new_entry_and_a_cleared_one(records_home):
+    home, mode = records_home
+    _retired_json(home, (J, "2026-12-25T10:00:00Z"))
+    cj = mode("0")
+    assert {j["id"] for j in cj.load_jobs()} == {J, K} and cj.get_job(J)
+    _portable_retired(home, (J, "2026-12-25T10:00:00Z"), cleared_at="2026-12-26T10:00:00+00:00")
+    assert {j["id"] for j in cj.load_jobs()} == {J, K} and cj.get_job(J)
+
+
+def test_live_made_jobs_fire_while_jobs_json_is_missing(records_home):
+    """Prism 054addd497d7."""
+    home, mode = records_home
+    _write_definitions(home, [])
+    cj = mode("only")
+    made = cj.create_job(prompt="x", schedule="every 5m", name="made", provider="prov-a", model="model-a")["id"]
+    cj.maybe_flush_runtime_mirror(force=True)
+    _jobs_file(home).unlink()
+    assert _due_ids(cj, home) == {made}
+    _jobs_file(home).unlink(missing_ok=True)
+    cj.pause_job(made, reason="r")
+    _jobs_file(home).unlink(missing_ok=True)
+    cj.maybe_flush_runtime_mirror(force=True)
+    assert [(j["id"], j["enabled"]) for j in cj.load_jobs()] == [(made, False)]
+    assert not _jobs_file(home).exists() or _file_jobs(home) == {}, "no live-made job in the definitions"
+
+
+@pytest.mark.parametrize("value", ["both", "only", "0"])
+@pytest.mark.parametrize("again", [False, True])
+def test_an_older_definition_never_replaces_the_one_a_retirement_kept(records_home, value, again):
+    """Prism 34606e35f40a, and the same through a second retirement that arrives with the old file."""
+    home, mode = records_home
+    old = _jobs_file(home).read_bytes()
+    cj = mode("both")
+    cj.update_job(J, {"prompt": "v2"})
+    cj.remove_job(J)
+    cj = mode(value)
+    _jobs_file(home).write_bytes(old)
+    if again:
+        _retired_json(home, (J, "2036-12-25T10:00:00Z"))
+    assert [j["id"] for j in cj.load_jobs()] == [K]
+    _write_definitions(home, [_definition(K)])
+    cj.clear_retired_job(J, by="ace", why="w")
+    assert cj.get_job(J)["prompt"] == "v2"
+
+
+@pytest.mark.parametrize("retire", [False, True])
+@pytest.mark.parametrize("drop_orphans", [False, True])
+def test_an_export_with_unshown_records_refuses_and_keeps_every_row(records_home, retire, drop_orphans):
+    """Prism d8a41ce7f23e: it wrote ``{}`` over every runtime row."""
+    home, mode = records_home
+    cj = mode("only")
+    cj.mark_job_run(J, True)
+    cj.mark_job_run(K, True)
+    cj.pause_job(J, reason="r")
+    tables = ("job_runtime", "job_override", "job_local", "job_retired")
+    before = _snapshot(_jobs_file(home)), {t: _table(home, t) for t in tables}
+    assert len(before[1]["job_runtime"]) == 2
+    with pytest.raises(cj.RuntimeRetireRefused, match="not in jobs.json yet"):
+        cj.export_runtime_to_json(retire=retire, drop_orphans=drop_orphans)
+    assert (_snapshot(_jobs_file(home)), {t: _table(home, t) for t in tables}) == before
+
+
+@pytest.mark.parametrize("leg", ["kill_switch", "mode_0", "both"])
+def test_showing_the_records_and_the_export_after_it_keep_the_run_state(records_home, monkeypatch, leg):
+    """The two ways out of that refusal, and the automatic fold of the json kill switch."""
+    home, mode = records_home
+    cj = mode("only")
+    for jid in (J, K):
+        cj.mark_job_run(jid, True)
+    cj.pause_job(J, reason="r")
+    ran = {j["id"]: j["last_run_at"] for j in cj.load_jobs()}
+    rows = {r["job_id"]: r["fields"] for r in _table(home, "job_runtime")}
+    assert all(ran.values()) and len(rows) == 2
+    if leg == "kill_switch":
+        monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", "json")
+        cj.load_jobs()
+    else:
+        cj = mode({"mode_0": "0"}.get(leg, leg))
+        cj.load_jobs()
+        assert {r["job_id"]: r["fields"] for r in _table(home, "job_runtime")} == rows
+        assert cj.export_runtime_to_json() == 2
+        assert {jid: j["last_run_at"] for jid, j in _file_jobs(home).items()} == ran
+    assert {j["id"]: (j["last_run_at"], j["enabled"]) for j in cj.load_jobs()} == {
+        J: (ran[J], False), K: (ran[K], True)}
+
+
+@pytest.mark.parametrize("env,want", [
+    ("HERMES_CRON_OVERRIDES=only\n", ("0", False)),
+    ("HERMES_CRON_OVERRIDES=only\nHERMES_CRON_DEFINITIONS_ONLY=1\n", ("only", True)),
+    ("HERMES_CRON_OVERRIDES=both\n", ("both", False)),
+    ("HERMES_CRON_OVERRIDES=0\n", ("0", True)),
+    ("", ("0", True)),
+])
+@pytest.mark.parametrize("host_store", ["sqlite", "json"])
+def test_another_profiles_store_never_takes_the_hosts_prerequisites(
+        records_home, tmp_path, monkeypatch, caplog, env, want, host_store):
+    """Prism 713093d830ff. The host has definitions-only on, and its own switch in ``only``."""
+    from cron import runtime_state as rs
+
+    cj = records_home[1]("only")
+    monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", host_store)
+    other = tmp_path / "other"
+    (other / "cron").mkdir(parents=True)
+    (other / ".env").write_text(env)
+    opted_in = "only" in env.split("\n")[0] or "both" in env
+    if host_store == "json" and not opted_in:
+        want = ("0", False)  # as before this switch: the host's settings
+    with cj.use_cron_store(other):
+        assert [(rs.overrides_mode(), rs.definitions_only()) for _ in range(2)] == [want] * 2
+        assert rs.enabled() is (opted_in or host_store == "sqlite")
+    said = [r for r in caplog.records if "HERMES_CRON_DEFINITIONS_ONLY" in r.getMessage()]
+    assert len(said) == (1 if env == "HERMES_CRON_OVERRIDES=only\n" else 0)
