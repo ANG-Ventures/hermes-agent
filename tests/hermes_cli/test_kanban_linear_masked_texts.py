@@ -105,8 +105,9 @@ def test_no_start_of_a_value_with_spaces_is_left_before_the_mark(board):  # noqa
     assert sent.startswith("config:\n") and "ab" not in sent.partition("\n")[2].replace(_mark(), "")
 
 
-@pytest.mark.parametrize("text", ["plain", f"key {FAKE_SECRET}", f"DB_PASSWORD={VALUE}\n{PEM}", f"{LINE}\n{_mark()}"])
-def test_no_mask_for_any_other_rule_or_a_text_that_has_a_mark(board, text):  # noqa: F811
+@pytest.mark.parametrize("text", ["plain", f"key {FAKE_SECRET}", f"DB_PASSWORD={VALUE}\n{PEM}", f"{LINE}\n{_mark()}",
+                                  f"DB_PASSWORD='{VALUE}\n{OTHER}'", f"DB_PASSWORD={VALUE}\\\n{OTHER}"])
+def test_no_mask_for_any_other_rule_a_text_that_has_a_mark_or_a_value_over_two_lines(board, text):  # noqa: F811
     assert km.mask(text) is None
 
 

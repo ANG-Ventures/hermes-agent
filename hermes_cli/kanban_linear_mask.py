@@ -12,9 +12,10 @@ numbered :data:`MARK`; the local text never changes. A text that holds a known s
 * **A person's edit** of a masked title or body gets the hidden line ends back at the marks (:func:`imported`); a mark
   that is changed, missing or there twice holds the card.
 
-Named limits: a text that already contains something that reads as a mark is withheld whole, and so is one of a card
-taken in from a person's Linear issue. A masked comment stays masked: comments in Linear are append-only. With the
-switch off again no new mask is made; the recorded ones stay in use.
+Named limits. Withheld whole, as before: a text that already contains something that reads as a mark, one whose matching
+value goes on in the next line (an open quote, a backslash), and one of a card taken in from a person's Linear issue. A
+masked comment stays masked: comments in Linear are append-only. With the switch off again no new mask is made; the
+recorded ones stay in use.
 """
 from __future__ import annotations
 
@@ -26,7 +27,7 @@ from typing import Any, Optional
 from hermes_cli import kanban_db as kb, kanban_linear_secret_release as sr
 
 TABLE = "kanban_linear_out_masked"
-# hidden: of a card's text, the replaced line ends, a JSON list in mark order. confirmed: Linear was read back to hold it.
+# hidden: of a card's text, the replaced line ends, a JSON list in mark order. confirmed: read back from Linear.
 SCHEMA = (f"CREATE TABLE IF NOT EXISTS {TABLE} (kind TEXT NOT NULL, key TEXT NOT NULL, field TEXT NOT NULL,"
           " hash TEXT NOT NULL, sent TEXT NOT NULL, hidden TEXT NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0,"
           " PRIMARY KEY (kind, key, field, hash))")
@@ -34,6 +35,8 @@ RULES = frozenset({"assignment", "auth_header", "url_credential"})
 MASKED = "masked"   # beside kanban_linear_secret_release.RELEASED and REFUSED
 MARK = "(rest of line withheld {} of {} by the send filter)"
 _MARK = re.compile(r"\(rest of line withheld ([0-9]+) of ([0-9]+) by the send filter\)")
+# A value that goes on in the next line (an open quote, a backslash), where the line rules do not see the rest of it.
+_OPEN = re.compile(r"""[=:]\s*(["'])(?:(?!\1).)*$|\S\\$""")
 _HEAD = 6   # the redactor's own mask leaves up to this many characters of a value readable (agent.redact._mask_token)
 CHANGED = "mask_mark_changed_in_linear"   # the hold reason of a person's edit that changed or removed a mark
 
@@ -76,6 +79,8 @@ def mask(text: str) -> Optional[tuple]:
             return None
         cuts.update({n: 0 if whole else _cut(a, b) for n, (a, b) in enumerate(zip(now, judged)) if a != b})
     sent = "\n".join(_marked(lines, cuts))
+    if any(_OPEN.search(lines[n].rstrip("\r")) for n in cuts if n + 1 < len(lines)):
+        return None
     if egress_rules(sent) or known_secret_classes(sent) != ():
         return None
     return sent, [lines[n][cuts[n]:] for n in sorted(cuts)]
@@ -126,12 +131,13 @@ def local_form(conn: Optional[sqlite3.Connection], card: str, field: str, sent: 
     """The full text of ``card`` whose recorded form is exactly ``sent``, the current ``local`` one before any other;
     None: there is none."""
     from hermes_cli.kanban_linear_out import text_hash
-    full = {h: _restored(sent, hidden) for h, (form, hidden) in _records(conn, "card", card, field).items() if form == sent}
+    full = {h: _restored(sent, hidden) for h, (form, hidden) in _records(conn, "card", card, field).items()
+            if form == sent}
     return full.get(text_hash(local), next(iter(full.values()), None))
 
 
 def _in_linear(conn: sqlite3.Connection, kind: str, key: str, field: str, digest: str) -> bool:
-    """Linear may hold this text in full: a card's of this hash was confirmed or sent, or the comment was ever confirmed,
+    """Linear may hold this text in full: a card's of this hash was confirmed or sent, or the comment was confirmed once,
     by this enrollment or an archived one (a comment there never changes)."""
     from hermes_cli import kanban_linear_out as lo
     if kind == "card":
@@ -148,8 +154,8 @@ def make(conn: sqlite3.Connection, kind: str, key: str, field: str, text: Any) -
     if not isinstance(text, str) or not text:
         return False
     digest = text_hash(text)
-    if (digest in _records(conn, kind, key, field) or sr.known(conn, digest) or _in_linear(conn, kind, key, field, digest)
-            or sr.released(conn, kind, key, field, text)):
+    if (digest in _records(conn, kind, key, field) or sr.known(conn, digest)
+            or _in_linear(conn, kind, key, field, digest) or sr.released(conn, kind, key, field, text)):
         return False
     made = mask(text)
     if made is not None:
@@ -176,8 +182,8 @@ def confirmed(conn: sqlite3.Connection) -> list:
 
 
 def unmask(conn: sqlite3.Connection, card: str, field: str, text: str) -> None:
-    """The operator released ``text``: the masked form in Linear becomes the plain baseline, and the card goes out again,
-    now with the full text. Inside the releasing transaction."""
+    """The operator released ``text``: the masked form in Linear becomes the plain baseline, and the card goes out
+    again, now with the full text. Inside the releasing transaction."""
     from hermes_cli import kanban_linear_out as lo
     full, form = lo.text_hash(text), sent_form(conn, "card", card, field, text)
     if form == text:
@@ -190,16 +196,16 @@ def unmask(conn: sqlite3.Connection, card: str, field: str, text: str) -> None:
 
 
 def imported(conn: sqlite3.Connection, card: str, values: dict, local_body: Optional[str]) -> Optional[dict]:
-    """``values`` read from Linear (the local header still on the body) as the local card may take them: in a field whose
-    confirmed or last sent text is masked, the hidden line ends are back at the marks, and Linear's text is recorded as
-    the form of the result. None: a mark was changed or removed, or it is not clear which text the marks stand for."""
+    """``values`` read from Linear (the local header still on the body) as the local card may take them: in a field
+    whose confirmed or last sent text is masked, the hidden line ends are back at the marks, and Linear's text is
+    recorded as the form of the result. None: a mark was changed or removed, or it is not clear which text the marks stand for."""
     from hermes_cli import kanban_linear_out as lo
     out, new = dict(values), []
     for field in lo.TEXT_FIELDS:
         value = values.get(field)
         records = _records(conn, "card", card, field) if isinstance(value, str) else {}
         text = lo._linear_text(value, local_body) if field == "body" else value
-        hidden = [records[h][1] for h in lo._rows(conn, card).get(field, ()) if h in records]
+        hidden = [records[h][1] for h in lo._rows(conn, card).get(field, ()) if h in records] if records else []
         if not hidden or lo.text_hash(text) in records:   # not masked, or unchanged: :func:`local_form` has mapped it
             continue
         full = _restored(text, hidden[0]) if all(h == hidden[0] for h in hidden) else None

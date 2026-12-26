@@ -531,8 +531,8 @@ def _holds_claim(conn: sqlite3.Connection, card: str) -> bool:
     whose exact text or author label is a recorded secret refusal the operator has not released."""
     def withheld(key: str) -> bool:
         state = cap._state(conn, "comment", key) or {}
-        return any(text and (remembered_secret(conn, "comment", key, field, text_hash(text)) or sr.known(conn, text_hash(text)))
-                   and not sr.released(conn, "comment", key, field, text)
+        return any(text and not sr.released(conn, "comment", key, field, text) and (
+                       sr.known(conn, text_hash(text)) or remembered_secret(conn, "comment", key, field, text_hash(text)))
                    for field, text in (("comment", state.get("body")), ("author", state.get("author"))))
     return any(kind != "comment" or not withheld(key) for kind, key, _ in unconfirmed(conn, card))
 
@@ -977,15 +977,19 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
     if texts is not None and origin_led(split_body(texts["body"])[1]):
         sr.settle(conn, rev.kind, rev.key, _text_values(texts))   # this edit voids a release too
         return f"card {rev.key}: {ORIGIN_LINE_EGRESS}"   # H1: never put an origin: line in Linear, whatever is held
-    decide, wired, sent = getattr(transport, "refusal", None), getattr(transport, "_masked_wired", None), None
+    decide, wired, sent = getattr(transport, "refusal", None), getattr(transport, "_wired", None), None
     if decide is None:
         return ""
+
+    def leaves() -> dict:   # t_1e895c38: masked first when it may be: a remembered refusal may be older than the switch
+        getattr(transport, "_make_masks", lambda _: False)(rev)
+        return wired(rev).payload
     if texts is not None:
         held = dict(conn.execute("SELECT field, hash FROM kanban_linear_out_text WHERE card = ?",
                                  (rev.key,)).fetchall())
         texts = _text_values(texts)   # H1: the body as Linear's text, the local header off
         if wired:   # a card taken in from Linear is stored encoded: what leaves is the text itself
-            sent = lambda: _text_values(_texts(wired(rev).payload))   # noqa: E731
+            sent = lambda: _text_values(_texts(leaves()))   # noqa: E731
         if all(held.get(f) == text_hash(texts[f]) for f in TEXT_FIELDS):   # E1: a send still carries the text
             return _secret_remembered(conn, rev, texts, sent) or decide(rev, texts=False) or ""
     elif rev.kind == "comment":
@@ -994,7 +998,7 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
         st = rev.payload.get("state") or {}
         texts = {"comment": st.get("body"), "author": st.get("author")}
         if wired:   # t_1e895c38: a masked body leaves in its masked form
-            sent = lambda: {**texts, "comment": wired(rev).payload["state"]["body"]}   # noqa: E731
+            sent = lambda: {**texts, "comment": leaves()["state"]["body"]}   # noqa: E731
     texts = texts or {}
     return _secret_remembered(conn, rev, texts, sent) or _secret_remember(conn, rev, texts, decide(rev) or "", sent)
 

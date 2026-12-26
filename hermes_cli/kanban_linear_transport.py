@@ -1370,12 +1370,6 @@ class LinearTransport(SplitWire, WriteBatch):
             return False
         return any([km.make(self.conn, rev.kind, rev.key, f, text) for f, text in texts.items()])
 
-    def _masked_wired(self, rev: lo.Revision) -> lo.Revision:
-        """:meth:`_wired` for a text whose refusal is remembered, masked first when it may be: the refusal may be older
-        than the board's switch."""
-        self._make_masks(rev)
-        return self._wired(rev)
-
     def _comment_body(self, key: str, body: Any) -> str:
         """The local ``body`` of comment ``key`` as Linear is sent it, judged by egress."""
         return _project("comment", km.sent_form(self.conn, "comment", key, "comment", body), self.real_text,
