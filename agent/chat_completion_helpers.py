@@ -89,6 +89,8 @@ from agent.fork_ext.relay_headers import (
     RECEIPT_OPAQUE,
     RECEIPT_SEAT,
     ROUTE_ID_RE,
+    POOL_HEADER_NAMES,
+    cpa_trace_fields,
     credit_seat_ok,
     receipt_relay_class,
     route_id_of,
@@ -146,24 +148,6 @@ _PROVIDER_STREAM_ERROR_FINISH_REASONS = {"error", "error_finish"}
 _PROVIDER_STREAM_SSE_FIELDS = {"event", "data", "id", "retry"}
 _PROVIDER_STREAM_ERROR_TEXT_LIMIT = 4096
 
-_POOL_HEADER_NAMES = (
-    "x-pool-served-by",
-    "x-pool-route-id",
-    "x-pool-unreachable",
-    # claude-pool #193: "gave_up" = the relay already retried an empty-content
-    # 200 on the same seat AND one other seat (t_9d411670).
-    "x-pool-empty-content-retried",
-    # t_6eddafcd: the seats the relay's empty-content ladder tried, in order.
-    "x-pool-empty-content-attempts",
-    # t_9783560a: the ladder rung of each attempt (none / drop_fgts /
-    # drop_fgts+rotate), same order as the attempts header. Optional.
-    "x-pool-empty-content-perturbations",
-    # t_c706fd1e / t_a782a840: upstream request id of each billed empty
-    # attempt; feeds fallback_events.request_ids. Optional.
-    "x-pool-empty-content-request-ids",
-)
-
-
 # Relay-pool providers whose responses carry the x-pool-* attribution headers.
 _POOLED_PROVIDERS = frozenset({"claude-apr", "claude-alr", "claude-alrs", "claude-alrf", "claude-dalrs", "claude-dalrf", "claude-bpr"})
 
@@ -189,13 +173,13 @@ _API_CALL_FAILURE_LOCK = threading.Lock()
 
 
 def _snapshot_pool_headers(response: Any) -> dict[str, str]:
-    """Copy only relay-minted attribution headers from an httpx response."""
+    """Copy only relay- or CPA-minted attribution headers from an httpx response."""
     source = getattr(response, "headers", None)
     if source is None:
         return {}
     note_relay_streaming(response)
     snapshot: dict[str, str] = {}
-    for name in _POOL_HEADER_NAMES:
+    for name in POOL_HEADER_NAMES:
         try:
             value = source.get(name)
         except Exception:
@@ -616,6 +600,7 @@ def _emit_api_call_record(
             # Relay-minted on pooled lanes; harness-minted on pinned lanes.
             route_id=_receipt_route_id(pool_headers, receipt_class, api_kwargs, agent),
             served_by_receipt=_served_by_receipt(pool_headers, receipt_class),
+            **cpa_trace_fields(pool_headers),
             cache_ttl_requested=_requested_cache_ttl(api_kwargs),
             call_id=call_id_of(api_kwargs),
             api_kwargs=api_kwargs if isinstance(api_kwargs, dict) else None,
@@ -677,6 +662,7 @@ def _emit_aux_api_call_record(
             http_status=200,
             relay_synthetic=False,
             route_id=route_id,
+            **cpa_trace_fields(pool_headers),
         )
     except Exception:
         _note_api_call_recording_failure(agent)
@@ -830,6 +816,7 @@ def _emit_composite_api_call_records(
                 "http_status": call.get("http_status", 200),
                 "route_id": _receipt_route_id(
                     headers, receipt_relay_class(provider.strip().lower()), None, agent),
+                **cpa_trace_fields(headers),
             })
         from plugins.blackbox import record_composite_calls
 
