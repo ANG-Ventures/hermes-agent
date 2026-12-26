@@ -7836,7 +7836,7 @@ def _dispatch_once_locked(
         admitted_routes[task.id] = pool_key(fallback[1])
         return fallback, payload
 
-    def provider_admission(task_id, assignee):
+    def provider_admission(task_id, assignee, book=True):       # book=False: the start line only asks
         if (not health_probes and not any(pool_urls.values()) and not box_health
                 and not circuits and not cooling):
             return False, None
@@ -7910,15 +7910,11 @@ def _dispatch_once_locked(
             else:
                 payload = {**payload, "pin": route_provider,
                            "pin_fallback": pool if task.pin_sub_fallback else "wait"}
-                result.respawn_guarded.append((task_id, payload["reason"]))
                 _kb._log.info(
                     "PHASE=kanban_dispatch_pin_held task=%s pin=%s reason=%s fallback=%s",
                     task_id, route_provider, payload["reason"], payload["pin_fallback"],
                 )
-                if not dry_run:
-                    with _kbc.write_txn(conn):
-                        _kb._append_deferred_event_once(conn, task_id, payload)
-                return True, None
+                return _defer_on_capacity(conn, result, task_id, payload, book, dry_run)
         skipped: list = []
         fallback = available_profile_fallback(
             task, health_probes, health_cache, min_eligible=min_eligible,
@@ -7943,18 +7939,13 @@ def _dispatch_once_locked(
         if fallback is not None:
             admitted_routes[task_id] = pool_key(fallback[1])
             return False, (fallback, payload)
-        result.respawn_guarded.append((task_id, payload["reason"]))
         if skipped:
-            # Every rung is capped or cooling: HOLD (deferred, no spawn, no
-            # run, so no rate_limited close and no backoff stamp).
+            # Every rung is capped or cooling: HOLD (no spawn, no run, so no rate_limited close and no backoff stamp).
             _kb._log.info(
                 "PHASE=kanban_dispatch_fallback_held task=%s from=%s reason=%s skipped=%s",
                 task_id, route_provider, payload["reason"], _kb._format_skipped_rungs(skipped),
             )
-        if not dry_run:
-            with _kbc.write_txn(conn):
-                _kb._append_deferred_event_once(conn, task_id, payload)
-        return True, None
+        return _defer_on_capacity(conn, result, task_id, payload, book, dry_run)
 
     def note_lane_route(claimed, source):
         """Record the lane-override route on the run (in-memory only on the
@@ -8328,13 +8319,13 @@ def _dispatch_once_locked(
                 result.placement_waits[row["id"]] = _forced
                 continue
         wait = _route_wait(route, route_arg, local_free, spillover)
-        # The agent start line (t_5cacdb6f): the worker's loop runs on this host whatever host it is placed on, so
-        # this holds every route. `kanban admit` is an operator's own start and is never held.
-        # Except a card whose loop runs on its pool host (kanban_loop_host); the claim asks again for the host it got.
+        # The agent start line (t_5cacdb6f) holds a loop that runs on this host, whatever host the card is placed on: not
+        # one on its pool host (kanban_loop_host; the claim asks again for the host it got), nor an operator's `kanban admit`.
         if wait is None and force_host is None:
             _start_held = _start_held or _sap.load_hold()
             wait = None if _start_held and _host_loop(
-                row, route, row["assignee"] or (_default_assignee if _default_assignee_resolved else None)) else _start_held
+                row, route, row["assignee"] or (_default_assignee if _default_assignee_resolved else None),
+                ask=functools.partial(provider_admission, book=False)) else _start_held
         if wait is not None:
             result.placement_waits[row["id"]] = wait
             continue
@@ -10057,6 +10048,15 @@ def _pool_clone_job(task_id: str, branch_name, host, wt_port, workspace, board: 
 
     key = _kwt.clone_key(task_id, host.name, str(workspace), wt_port[0], mirror, branch, push, carry)
     return key, job, _kwt.clone_lock_path(_kb.board_dir(board) / "clone-locks", key)
+
+
+def _defer_on_capacity(conn, result, task_id: str, payload: dict, book: bool, dry_run: bool) -> tuple:
+    if book:
+        result.respawn_guarded.append((task_id, payload["reason"]))
+    if book and not dry_run:
+        with _kbc.write_txn(conn):
+            _kb._append_deferred_event_once(conn, task_id, payload)
+    return True, None
 
 
 def running_host_loops(conn) -> int:

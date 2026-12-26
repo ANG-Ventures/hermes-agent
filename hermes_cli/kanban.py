@@ -5978,8 +5978,9 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     import sqlite3
     from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
-    from hermes_cli import kanban_linear_moves as moves
-    from hermes_cli import kanban_linear_say as say, kanban_mirror_sender as kms, linear_client as lc
+    from hermes_cli import kanban_linear_moves as moves, kanban_linear_quota as lq, kanban_linear_say as say
+    from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
+    from hermes_cli.kanban_linear_request import QuotaPaced
 
     def _fail(msg: str, rc: int = 1):
         return _err(msg, rc), None
@@ -5992,6 +5993,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         tr = unbound.bind(conn, dry_run=dry_run)
     except klt.TransportRefused as exc:
         return _fail(f"kanban: refused: {exc.code}", 2)
+    except QuotaPaced as exc:
+        return say.quota_exit(exc, enr["namespace"], args), None
     except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
         print(f"viewer: failed: {type(exc).__name__}: {exc}")
         return 3, None
@@ -6042,7 +6045,9 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                               intake_scope_hold=kbs.intake_scope_hold(board, enr) if creators is not None else None,
                               moratorium_creator=((enr[kbs.MORATORIUM_INTAKE_KEY] or "")
                                                   if kbs.MORATORIUM_INTAKE_KEY in enr else None))
-    held, polled = 0, int(time.time())   # before the first read: a later change in Linear may be missed by this poll
+    held, paced, polled = 0, None, int(time.time())   # before the first read: this poll may miss a later change in Linear
+    if not dry_run:   # a dry run counts the whole board, or says that it did not
+        tr.reserve = lq.SYNC_RESERVE
     try:
         rep = li.poll(conn, inbound, tr)
         if kbs.PERSON_MOVES_KEY in enr:   # t_4ddd96ba: a person's status moves, applied or answered before the flush
@@ -6051,24 +6056,15 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         lo.reconcile_status_requests(conn, tr)
         print(f"poll: pages={rep.pages} applied={len(rep.applied)} intake={len(rep.intake)} "
               f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
+    except QuotaPaced as exc:
+        paced, polled, rep = exc, None, li.PollReport()
     except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
         held, polled = held + 1, None
         print(f"poll: failed: {type(exc).__name__}: {exc}")
         rep = li.PollReport()
-    for iid, outcome, task_id, _reason in rep.intake:   # t_4cc00b6b: native intake, one line per new card
-        if outcome == kli.CREATED:
-            status = kb.get_task(conn, task_id).status if kb.get_task(conn, task_id) else "missing"
-            print(f"intake: created {task_id} ({status}) from issue {iid}")
-    for iid, task_id, why in rep.intake_staged:
-        print(f"intake: staged {task_id}: {why}")
-    for iid, task_id, why in rep.intake_promotion_held:   # bound evidence changed or missing: stays staged
-        held += 1
-        print(f"intake: promotion held {task_id} (issue {iid}): {why}")
-    for iid, reason, candidate in rep.intake_held:   # a collision or tombstone: never mapped onto another card
-        held += 1
-        print(f"intake: held issue {iid}{f' (id {candidate})' if candidate else ''}: {reason}")
-    if tr.native_skipped:  # issues without a kanban record that this board does not take in
-        print(f"native: skipped {len(tr.native_skipped)} issue(s) without a kanban record")
+    lines, failed = say.intake_report(conn, rep, tr.native_skipped)
+    held += failed
+    sys.stdout.write(lines)
     with kb.write_txn(conn):   # P2: reopened or newly linked cards are in before the cards to send are listed
         lo.refresh_excluded(conn)
     print(lo.disposition_text(conn))
@@ -6087,24 +6083,27 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
             continue
         if lo.sendable(conn, card):
             todo.append(card)
+    if tr.reserve and lo.enrolling(conn, todo):
+        tr.reserve = lq.ENROL_RESERVE
     outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
     lines, failed, unsent = say.flush_report(outs, todo)
     held += failed
-    sys.stdout.write(lines + lo.past_cap_text(conn))
-    if tr.secret_texts:   # t_a8b33652: this run's decisions; a refused card counts its first refused text
-        states = list(tr.secret_texts.values())
-        print(f"secret texts: released={states.count('released')} refused={states.count('refused')}")
+    quota_lines, failed = say.quota_report(tr.quota, enr["namespace"], tr.quota_paced or paced,
+                                           any(o.sent for o in outs.values()))
+    held += failed or (dry_run and bool(tr.quota_paced or paced))
+    sys.stdout.write(lines + lo.past_cap_text(conn) + say.secret_texts_note(tr.secret_texts))
     # publish refuses for ``refused`` and drops an older clean witness. With withheld_texts on it also decides whether
     # what is unsent is only refused texts, and with checkpoint_as_of on it names whatever is, at the time of the poll:
     # without one it can only end the older witness.
-    if checkpoint_on and (refused or (polled is not None if enr.get(checkpoint.AS_OF)
-                                      else held == (unsent if enr.get(checkpoint.TEXTS) else 0))):
+    if checkpoint_on and (refused or polled is not None and (
+            enr.get(checkpoint.AS_OF) or held == (unsent if enr.get(checkpoint.TEXTS) else 0))):
         try:
             witness = checkpoint.publish(conn, board, enr, capture, tr, polled)
             print(f"checkpoint: confirmed generation={witness['generation']}{say.as_of_note(witness.get(checkpoint.AS_OF))}"
                   f"{say.withheld_texts_note(witness.get(checkpoint.TEXTS))}; projected records only")
         except (checkpoint.CheckpointError, OSError) as exc:
             print(f"checkpoint: unavailable: {exc}")
+    sys.stdout.write(quota_lines)
     return (3 if held else 0), tr
 
 

@@ -303,17 +303,12 @@ def measure_remote(host, signal, workspaces_root: Optional[str] = None) -> Measu
 
 def _running_host(conn, task, canon: Callable[[str], str] = lambda w: w) -> str:
     """The host the card's current run is on, canonicalised like ``--host``."""
-    row = conn.execute(
-        "SELECT payload FROM task_events WHERE task_id = ? AND kind IN (?, ?) AND run_id = ? "
-        "ORDER BY id DESC LIMIT 1", (task.id, "worker_placed", "worker_allocated", task.current_run_id)).fetchone()
-    if row is not None:
-        try:
-            import json
-            host = json.loads(row[0]).get("host")
-            if host:
-                return canon(str(host))
-        except Exception:
-            pass
+    from hermes_cli import kanban_worker_pool as kwp
+    host = kwp.run_host(conn, task.current_run_id)
+    if host and host != kwp.PIN_STUDIO:
+        return canon(host)
+    if host is None and task.current_run_id is not None:
+        return "?"                           # the run started no worker: on no host
     word = (task.claim_lock or "").split(":", 1)[0]
     return canon(word) if word else "?"
 

@@ -128,6 +128,7 @@ def forward_board(link: Link) -> None:
     from agent import turn_finalizer
     from gateway.session_context import resolve_current_session_id
     from hermes_cli import kanban_worker_exit
+    from hermes_cli.kanban_off_turn import OffTurn
     from tools import kanban_tools as kt
     from tools.registry import registry, tool_error
 
@@ -162,10 +163,15 @@ def forward_board(link: Link) -> None:
 
     state: dict[str, Any] = {"due": 0.0, "progress_at": None}
     notes: list[str] = []
+    off_turn = OffTurn("kanban-tick")
 
     def heartbeat(progress_at: Optional[float] = None) -> bool:
         state["progress_at"] = progress_at
         return False
+
+    def ask() -> None:
+        with contextlib.suppress(LinkClosed):
+            notes.extend(link.request("tick", wait=0, progress_at=state["progress_at"]))
 
     def tick(agent: Any) -> bool:
         if not hasattr(agent, "steer") or not kt._is_dispatcher_owned_worker():
@@ -173,11 +179,11 @@ def forward_board(link: Link) -> None:
         now = time.monotonic()
         if now >= state["due"]:
             state["due"] = now + TICK_SECONDS
-            with contextlib.suppress(LinkClosed):
-                notes.extend(link.request("tick", wait=0, progress_at=state["progress_at"]))
-        if not notes or not agent.steer("\n\n".join(notes)):
+            off_turn.run(ask)                            # a late answer is steered in at a later activity
+        fresh = list(notes)                              # a late answer may add more while these are steered
+        if not fresh or not agent.steer("\n\n".join(fresh)):
             return False                                 # refused between turns: offered again at the next activity
-        notes.clear()
+        del notes[:len(fresh)]
         return True
 
     vars(kt).update(heartbeat_current_worker_from_env=heartbeat, inject_new_comments_from_env=tick)
