@@ -147,6 +147,8 @@ def _placed_block(conn, body, reason, host="ci-box"):
     if host:
         with kb.write_txn(conn):
             kb._append_event(conn, tid, "worker_allocated", {"host": host, "reason": "band_spilling"}, run_id=run_id)
+            kb._append_event(conn, tid, "spawned", {"pid": 1}, run_id=run_id)
+            conn.execute("UPDATE task_runs SET host=? WHERE id=?", (host, run_id))
     assert kb.block_task(conn, tid, reason=reason, kind="capability")
     return tid
 

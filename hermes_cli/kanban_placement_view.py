@@ -60,13 +60,18 @@ def wait_code(payload: Mapping) -> Optional[str]:
 # -- board reads ------------------------------------------------------------
 
 def _running(conn) -> List[dict]:
-    """Every running card with its current run's placement (None = local)."""
+    """Every running card with its current run's placement (None = local). A card whose current run started no
+    worker is on no host, so it is left out."""
     rows = conn.execute(
-        "SELECT t.id, t.assignee, t.current_run_id FROM tasks t WHERE t.status = 'running'"
+        f"SELECT t.id, t.assignee, t.current_run_id, r.id, {_kwp.RUN_HOST_SQL} "
+        "FROM tasks t LEFT JOIN task_runs r ON r.id = t.current_run_id WHERE t.status = 'running'"
     ).fetchall()
     out = []
-    for tid, assignee, run_id in rows:
-        placed = rule = None
+    for tid, assignee, run_id, run_row, host in rows:
+        if run_row is not None and host is None:
+            continue
+        placed = host if run_row is not None and host != _kwp.PIN_STUDIO else None
+        rule = None
         if run_id is not None:
             ev = {}
             for kind, raw in conn.execute(
@@ -78,8 +83,6 @@ def _running(conn) -> List[dict]:
                 ev[_pr.normalize_kind(kind)] = _payload(raw)
             wp = ev.get(_pr.WORKER_PLACED_EVENT)
             pl = ev.get(_pr.PLACEMENT_EVENT) or {}
-            if wp is not None:
-                placed = wp.get("host")
             rule = pl.get("rule") or (wp or {}).get("reason")
         out.append({"task_id": tid, "assignee": assignee, "run_id": run_id,
                     "host": placed or None, "rule": rule})

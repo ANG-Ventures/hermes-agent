@@ -38,7 +38,10 @@ replay recorded GraphQL replies and never touch the network.
   replies to writes carrying text can record a card's sent/stored hashes; see :meth:`LinearTransport._ours`.
   Comments do not use mutation replies: their index binds the projected source bytes to the remote ID, and
   confirmation requires the app's comment and that exact index on read-back.
-* **Viewer and Team** are read once per process and token (:data:`_MEMO`), not once per verb.
+* **Viewer and Team** are read once per process and token (:data:`_MEMO`), not once per verb; across processes the
+  viewer reply is kept with the cached token and the team's workflow states for five minutes.
+* **Quota** (t_bffe6909). Every reply says how much of the hourly quota is left (:mod:`kanban_linear_quota`). A request
+  refused for the quota is not repeated here: :class:`QuotaPaced`, and nobody sends until then.
 """
 from __future__ import annotations
 
@@ -64,6 +67,7 @@ from hermes_cli import kanban_linear_split_index as si
 from hermes_cli import kanban_mirror_egress as eg
 from hermes_cli import linear_client as lc
 from hermes_cli.kanban_linear_relations import NativeBlock, NativeObservation
+from hermes_cli.kanban_linear_request import LinearError, Requests
 from hermes_cli.kanban_linear_split_wire import SplitWire
 from hermes_cli.kanban_linear_unarchive import ISSUE_ARCHIVED, ISSUE_ID_OPS, RestoreArchived
 from hermes_cli.kanban_linear_write_batch import WriteBatch
@@ -79,7 +83,7 @@ _PRIORITY_IN = {1: 90, 2: 70, 3: 40, 4: 10, 0: 0}
 _DUPLICATE = ("already exists", "conflict on insert")
 BATCH = 25   # revisions per batch: one read, one mutation and one read-back request each (B1)
 SPLIT_BATCH = 50   # t_e4777f23: a split board's, for half the requests
-_MEMO: dict = {}   # (post, token, what) -> the Viewer / Team reply: read once per process and token
+_MEMO: dict = {}   # (post, token, what) -> the Viewer / Team reply; a Team one with the time it was read (``at``)
 # t_4cc00b6b: the attachment listing carries its pageInfo (a record on a later page is never read as "no record") and
 # the state its type (a person's issue in a completed/canceled state is never admitted to active triage).
 _ISSUE = ("id title description priority updatedAt team { id } creator { id } state { name type }"
@@ -90,6 +94,7 @@ _ISSUE_CREATOR, _ISSUE_CREATOR_VERIFIED = "creator { id } state {", "creator { i
 # t_f80c0382: a read by id also finds an archived issue (in the trash or not); the poll's listing leaves them out
 _ISSUE_WITH_LINK_SOURCE = _ISSUE.replace("id url metadata", "id url metadata creator { id }") + " archivedAt trashed"
 _COMMENTS = "nodes { id body user { id } } pageInfo { hasNextPage endCursor }"
+_NOT_MINE = "filter: { user: { id: { neq: $me } } }"   # the inbound poll alone: this app's own comments are not news
 _ATTACHMENTS = "nodes { id url metadata creator { id } } pageInfo { hasNextPage endCursor }"
 _RECOVERY_ISSUES = ("query RecoveryIssues($team: ID!, $first: Int!, $after: String) { issues(first: $first,"
                     " after: $after, includeArchived: true, filter: { team: { id: { eq: $team } } }) {"
@@ -115,10 +120,10 @@ DOCS = {
     "Issue": f"query Issue($id: String!) {{ issue(id: $id) {{ {_ISSUE_WITH_LINK_SOURCE} }} }}",
     "Comment": ("query Comment($id: String!) { comment(id: $id) { id body user { id } "
                 f"issue {{ {_ISSUE_WITH_LINK_SOURCE} }} }} }}"),
-    "Issues": ("query Issues($team: ID!, $since: DateTimeOrDuration!, $first: Int!, $after: String) { issues(first:"
+    "Issues": ("query Issues($team: ID!, $since: DateTimeOrDuration!, $first: Int!, $after: String, $me: ID!) { issues(first:"
                " $first, after: $after, orderBy: updatedAt, filter: { team: { id: { eq: $team } }, updatedAt: { gte:"
                f" $since }} }}) {{ nodes {{ {_ISSUE} history(first: 20) {{ nodes {{ createdAt actor {{ id }} }} }}"
-               f" comments(first: 100) {{ {_COMMENTS} }} }} pageInfo {{ hasNextPage endCursor }} }} }}"),
+               f" comments(first: 100, {_NOT_MINE}) {{ {_COMMENTS} }} }} pageInfo {{ hasNextPage endCursor }} }} }}"),
     "Comments": (f"query Comments($id: String!, $after: String) {{ issue(id: $id) {{ id team {{ id }} comments(first:"
                  f" 100, after: $after) {{ {_COMMENTS} }} }} }}"),
     "IssueCreate": ("mutation IssueCreate($input: IssueCreateInput!) { issueCreate(input: $input) { success"
@@ -130,8 +135,10 @@ DOCS = {
                          " { success } }"),
     "IssueUnarchive": "mutation IssueUnarchive($id: String!) { issueUnarchive(id: $id) { success } }",
 }
+POLL_COMMENTS = DOCS["Comments"].replace("$after: String)", "$after: String, $me: ID!)").replace(
+    "after: $after)", f"after: $after, {_NOT_MINE})")
 # B2: the first inbound page of a process also reads the team's workflow states (the Team reply), so an idle sync
-# tick costs two requests (Viewer, this), not three. Same operation name: the reply is Issues' plus ``team``.
+# tick costs this one request (and Viewer, once per token). Same operation name: the reply is Issues' plus ``team``.
 ISSUES_WITH_TEAM = DOCS["Issues"].replace(
     "query Issues($team: ID!, ", "query Issues($team: ID!, $teamId: String!, ").replace(
     ") { issues(first:", ") { team(id: $teamId) { id states(first: 100) { nodes { id name } } } issues(first:", 1)
@@ -141,6 +148,11 @@ READ_BATCH = ("query ReadBatch($issues: [ID!], $comments: [ID!], $ni: Int!, $nc:
               f" nodes {{ {_ISSUE_WITH_LINK_SOURCE} }} }}"
               " comments(first: $nc, includeArchived: true, filter: { id: { in: $comments } }) {"
               " nodes { id body user { id } issue { id team { id } } } } }")
+# t_4ddd96ba: who moved the held cards' issues. The issue as every read has it, with its state's id and its history.
+STATUS_MOVES = ("query StatusMoves($issues: [ID!], $n: Int!) { issues(first: $n, includeArchived: true,"
+                " filter: { id: { in: $issues } }) { nodes { "
+                + _ISSUE_WITH_LINK_SOURCE.replace("state { name type }", "state { id name type }")
+                + " history(first: 10) { nodes { id createdAt actorId botActor { id } toStateId } } } } }")
 _WIRE_BODY = "src"   # the card body's key in the metadata record as Linear holds it (see _put_meta)
 _MUTATION = re.compile(r"\s*(?:#[^\n]*\n\s*)*mutation\b")
 # W7: what a mutation answers with (the stored form of the text it wrote); a batch alias asks for the same
@@ -186,10 +198,6 @@ class TransportRefused(RuntimeError):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
-
-
-class LinearError(RuntimeError):
-    """A request had no usable answer (transport failure, HTTP error, GraphQL error): the outcome is unknown."""
 
 
 def linear_id(remote_id: str) -> str:
@@ -305,6 +313,8 @@ class Unbound:
     """A board's Linear settings and credentials, tied to no connection yet. ``bind(conn)`` makes the transport on
     the connection the flush runs on (one viewer query)."""
 
+    waits = True   # ``LinearTransport.waits`` from its first request on, the viewer query
+
     def __init__(self, enrollment: dict, token_source: Callable[[], str], post: Callable) -> None:
         self.enrollment, self.token_source, self.post = dict(enrollment), token_source, post
 
@@ -324,7 +334,7 @@ class Unbound:
             real_text=bool(e.get("real_text")), intake="intake_creators" in e,
             large=large, attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
             verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact, split_index=split,
-            as_of=bool(e.get(settings.AS_OF_KEY)))
+            as_of=bool(e.get(settings.AS_OF_KEY)), waits=self.waits)
 
     def _large(self) -> bool:
         e = self.enrollment
@@ -464,6 +474,19 @@ def comment_record(card: str, cid: int, remote_id: str, body: str, attr: Optiona
     return ["comment", card, cid, remote_id, body, *(attr or ())]
 
 
+@dataclass(frozen=True)
+class StatusMove:
+    """What :meth:`LinearTransport.status_moves` read of one held card, nothing decided."""
+    state: Optional[str]    # Linear's state now
+    request: Optional[str]  # that state when it is a person's to ask for (:meth:`LinearTransport._status_request`)
+    sent: str               # the local status Linear was last sent
+    was: str                # Linear's state before the request, as last recorded: ``sent``, or the one an issue created
+                            # in Linear was taken in with
+    entry: Optional[str]    # the history entry of the move to ``state``; None: not visible (yet)
+    actor: Optional[str]    # its Linear user id
+    automated: bool         # made by this app or by an integration
+
+
 class _CheckpointReadback(dict):
     """Local-only proof alongside normal matching fields, not part of the wire payload."""
 
@@ -472,16 +495,16 @@ class _CheckpointReadback(dict):
         self.checkpoint_record, self.checkpoint_state = record, state
 
 
-class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
+class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
     def __init__(self, conn: Optional[sqlite3.Connection], team_id: str, namespace: str, token_source: Callable[[], str],
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
                  real_text: bool = False, intake: bool = False, large: bool = False,
                  attribution: bool = False, verify_creator: bool = False, compact_index: bool = False,
-                 split_index: bool = False, as_of: bool = False) -> None:
+                 split_index: bool = False, as_of: bool = False, waits: bool = True) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
-        self.post, self.sleep = post, sleep
+        self.post, self.sleep, self.waits = post, sleep, waits
         if large and not real_text:
             raise TransportRefused("large_enrollment_requires_real_text")
         if (compact_index or split_index) and not large:
@@ -497,6 +520,7 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
         self.intake = intake   # t_4cc00b6b: the board owner set intake_creators: a person's issue is handed to inbound
         self.verify_creator = verify_creator   # t_b4f6da79: moratorium_intake approved: read the creator's app/active
         self.token: Optional[str] = None
+        self._init_requests(token_source, team_id)
         self.owned: set = set()  # issue ids read inside the team or created there: the only write targets
         self.secret_texts: dict = {}   # t_a8b33652: (kind, key, field) -> released | refused, this run's decisions
         self.last_refusal = ""  # why the last send raised: the caller's pending reason
@@ -518,19 +542,6 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
             raise TransportRefused("workspace_mismatch: the token is not of the configured workspace")
 
     # --- one request -----------------------------------------------------------------------------------------
-    def _memo(self, what: str, op: str, variables: dict) -> dict:
-        """The reply of a read that only depends on the token (Viewer, Team), once per process and token. Only a
-        clean reply that carries its object is kept: an error or a null ``viewer`` / ``team`` is read again."""
-        if self.token is None:
-            self.token = self.token_source()
-        key = (self.post, self.token, what)
-        if key not in _MEMO:
-            data, err = self._call(op, variables)
-            if self.token is not None and not err and data.get(what.partition(":")[0]):
-                _MEMO[key] = data   # an auth failure dropped the token: nothing is kept for it
-            return data
-        return _MEMO[key]
-
     def _mutation_doc(self, op: str) -> str:
         doc = DOCS[op]
         return (doc.replace(_RETURNS[op], _ISSUE_ACK_RETURNS)
@@ -624,42 +635,6 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
             raise TransportRefused(f"{REQUEST_TOO_LARGE} (cap {LARGE_REQUEST_BYTES})")
         return self.post(url, body, headers, timeout)
 
-    def _request(self, op: str, doc: str, variables: dict) -> tuple[dict, str, frozenset]:
-        """The one network request: ``(data, lower-cased error text, first path element of every error)``."""
-        if self.verify_creator:   # t_b4f6da79: the issue node's creator (``... creator { id } state {``) only
-            doc = doc.replace(_ISSUE_CREATOR, _ISSUE_CREATOR_VERIFIED)
-        variables = self._wire_variables(variables)
-        for _ in range(3):
-            if self.token is None:
-                self.token = self.token_source()
-            try:
-                r = lc.graphql(self._post if self.large else self.post, LINEAR_API_URL, self.token,
-                               op, doc, variables, 30.0)
-            except TransportRefused:
-                raise
-            except Exception as exc:
-                raise LinearError(f"{op}: no reply ({type(exc).__name__})") from None
-            if 300 <= r.status < 400:
-                raise LinearError(f"{op}: redirect refused")
-            if r.auth_failed:
-                drop = getattr(self.token_source, "invalidate", None)
-                if drop is not None:
-                    drop(self.token)   # a cached token Linear refused is never used again
-                self.token = None
-                raise LinearError(f"{op}: auth failed")
-            # A limit that names an alias is on that write alone (t_721ce4c3): the same batch again only spends more of it.
-            if r.limited and not (r.data is not None and r.paths and is_mutation(doc)):
-                self.sleep(lc.retry_after(r.headers, 5.0))
-                continue
-            if r.data is None:
-                raise LinearError(f"{op}: no answer (HTTP {r.status})")
-            if self.compact_index:
-                self._decode_reply(r.data)
-            elif self.split_index:
-                self._join_reply(r.data)
-            return r.data, r.error, r.paths
-        raise LinearError(f"{op}: rate limited")
-
     # --- B1: batches -------------------------------------------------------------------------------------------
     def _served(self, op: str, variables: dict) -> Optional[tuple[dict, str]]:
         """An ``Issue`` / ``Comment`` read answered with no request: from the queued writes' copy, then from the
@@ -737,6 +712,45 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
             if isinstance(node, dict) and node.get("id") in comments:
                 comments[node["id"]] = node
         self._pre = {"issue": issues, "comment": comments}
+
+    def status_moves(self, cards: dict) -> dict:
+        """t_4ddd96ba: ``{card: StatusMove}`` for ``{card: issue id}``, one read per :meth:`batch_size` cards: the live
+        state, our record and the newest history entry that changed the state, all from one answer. A card whose issue or
+        record does not read is left out. The entry counts only when it leads to the live state: an older one says who
+        made an earlier move, and Linear may show the newest late."""
+        found: dict = {}
+        order = sorted(cards)
+        for at in range(0, len(order), self.batch_size()):
+            part = order[at:at + self.batch_size()]
+            data, err, _paths = self._request("StatusMoves", STATUS_MOVES,
+                                              {"issues": [cards[c] for c in part], "n": len(part)})
+            nodes = (data.get("issues") or {}).get("nodes")
+            if err or not isinstance(nodes, list):
+                raise LinearError("StatusMoves: read failed")
+            by_id = {n["id"]: n for n in nodes if isinstance(n, dict) and n.get("id")}
+            for card in part:
+                node, local = by_id.get(cards[card]), cap._state(self.conn, "card", card)
+                try:
+                    meta = self._card_record(self._scoped(node), card) if node and local else None
+                except TransportRefused:
+                    continue   # moved out of the team
+                if meta is None:
+                    continue
+                state = node.get("state") or {}
+                entries = [h for h in (node.get("history") or {}).get("nodes") or []
+                           if isinstance(h, dict) and h.get("toStateId")]
+                last = max(entries, key=lambda h: h.get("createdAt") or "", default={})
+                seen = bool(last.get("id")) and "botActor" in last and last["toStateId"] == state.get("id")
+                ack = self._issue_ack(node["id"])   # our state write landed and the record did not
+                sent = ack[2].lower() if ack and "stateId" in ack[4].split() else meta["card"]["status"]
+                kept = meta.get("native_kept") if meta.get("native") == node["id"] else None
+                found[card] = StatusMove(
+                    state=state.get("name"), request=self._status_request(node, meta, local["status"]), sent=sent,
+                    was=str((kept or {}).get("status", sent)).lower(),
+                    entry=str(last["id"]) if seen else None,
+                    actor=last.get("actorId") if seen else None,
+                    automated=seen and (last["botActor"] is not None or last.get("actorId") == self.me))
+        return found
 
     def end_batch(self) -> None:
         """Reads go to Linear again."""
@@ -1039,7 +1053,7 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
         first inbound page, :data:`ISSUES_WITH_TEAM`), kept as the Team reply; no request is made for it."""
         if not self._states:
             if data is not None and data.get("team") and self.token is not None:
-                _MEMO.setdefault((self.post, self.token, f"team:{self.team_id}"), {"team": data["team"]})
+                self._keep(f"team:{self.team_id}", data)
             team = (data if data is not None else self._memo(f"team:{self.team_id}", "Team", {"id": self.team_id})
                     ).get("team") or {}
             self._states = {s["name"]: s["id"] for s in ((team.get("states") or {}).get("nodes") or [])}
@@ -1396,11 +1410,9 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
         """A native state off both the last projection and the local target is a request."""
         live = self._native_values(issue)[0]
         prior = (meta.get("card") or {}).get("status")
+        # Native intake retains the person's workflow: the state it was taken in with is no request, a later one is.
+        # The claim door still requires the actual state to match local execution.
         kept = meta.get("native_kept") if meta.get("native") == issue.get("id") else None
-        if kept and "status" in kept and local == prior:
-            # Native intake retains the person's workflow. Text-only updates omit stateId;
-            # the claim door still requires the actual state to match local execution.
-            return None
         baseline = (kept or {}).get("status", str(prior).capitalize())
         if not isinstance(live, str) or not live.strip():
             return "unknown"
@@ -1505,6 +1517,12 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
                     ("status", "priority"), ("stateId", "priority"), self._native_values(issue),
                     (str(st["status"]).capitalize(), fields["priority"])):
                 if field not in kept:
+                    continue
+                if field == "status" and live is not None and live == lo.write_back(self.conn, rev.key):
+                    # t_4ddd96ba: a person's move that was answered: the local status goes over it
+                    if fields[wire] is None:
+                        raise TransportRefused(f"workflow_state_missing:{st['status']}")
+                    del kept[field]
                     continue
                 if st[field] == previous["card"][field] or (
                         field == "priority" and out_priority(st[field]) == out_priority(previous["card"][field])):
@@ -2159,12 +2177,13 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
     def list_issues(self, cursor: Optional[str]) -> li.Page:
         """One page of the team's issues updated at or after the cursor's ``since``; the next cursor moves
         ``since`` to the newest ``updatedAt`` seen only once the last page is read (watermarks make replays no-ops)."""
+        self._check_quota(self.reserve)
         c = json.loads(cursor) if cursor else {"since": EPOCH, "after": None, "max": EPOCH}
-        variables = {"team": self.team_id, "since": c["since"], "first": PAGE, "after": c["after"]}
-        if self._states or (self.post, self.token, f"team:{self.team_id}") in _MEMO:
+        variables = {"team": self.team_id, "since": c["since"], "first": PAGE, "after": c["after"], "me": self.me}
+        if self._states or self._known(f"team:{self.team_id}"):
             self.setup()
             data, err = self._call("Issues", variables)
-        else:   # B2: the team's states come in the same request; an idle tick is Viewer + this
+        else:   # B2: the team's states come in the same request; an idle tick is this one (and Viewer, once per token)
             data, err = self._request("Issues", ISSUES_WITH_TEAM, {**variables, "teamId": self.team_id})[:2]
             if not err:
                 self.setup(data)
@@ -2284,11 +2303,12 @@ class LinearTransport(SplitWire, WriteBatch, RestoreArchived):
                               state_type=state.get("type") if isinstance(state.get("type"), str) else None)
 
     def _all_comments(self, n: dict) -> list:
-        """The issue's comments paged to the end: an issue counts as read only with every comment read."""
+        """What others wrote on the issue, paged to the end: an issue counts as read only with all of it read."""
         conn_ = n.get("comments") or {}
         nodes = list(conn_.get("nodes") or [])
         while (conn_.get("pageInfo") or {}).get("hasNextPage"):
-            data, err = self._call("Comments", {"id": n["id"], "after": conn_["pageInfo"].get("endCursor")})
+            data, err, _ = self._request("Comments", POLL_COMMENTS, {
+                "id": n["id"], "after": conn_["pageInfo"].get("endCursor"), "me": self.me})
             if err or not isinstance(data.get("issue"), dict):
                 raise LinearError("Comments: read failed")  # an error is never read as a team move
             conn_ = self._scoped(data["issue"]).get("comments")  # the issue may have moved team meanwhile

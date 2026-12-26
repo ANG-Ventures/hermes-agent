@@ -86,6 +86,12 @@
     return body || raw;
   }
 
+  // A delete refused because the board is enrolled in Linear (t_88264f0a): the server's ``code`` beside ``detail``.
+  // The host's ApiError keeps the raw body; an older host puts it in the message.
+  function linearDeleteRefused(err) {
+    return /"code":\s*"linear_no_hard_delete"/.test(String((err && (err.body || err.message)) || ""));
+  }
+
   // Linear (t_a57ce071): on a board enrolled for Linear a write commits locally and the server's
   // ``linear`` field says Linear has not confirmed it yet (pending) or holds a conflict. Never success
   // text: only the card's detail state ``confirmed`` means Linear has it.
@@ -1458,6 +1464,28 @@
       writeTaskLink(selectedTaskId, board);
     }, [selectedTaskId, board, taskLinkHold]);
 
+    // The refused delete's own sentence, with the removal the board does allow as the confirm button.
+    const offerArchive = useCallback(function (ids, err) {
+      return kanbanDialogs.request({
+        kind: "confirm",
+        title: tx(t, "trash.archiveInsteadTitle", "Archive instead?"),
+        description: parseApiErrorMessage(err),
+        confirmLabel: tx(t, "archive", "Archive"),
+        destructive: false,
+      }).then(function (r) {
+        if (!r.confirmed) return null;
+        return SDK.fetchJSON(withBoard(`${API}/tasks/bulk`, board), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids: ids, archive: true }),
+        }).then(function (res) {
+          const failed = ((res && res.results) || []).filter(function (x) { return !x.ok; });
+          loadBoard();
+          if (failed.length) setError(failed.map(function (x) { return x.id + ": " + x.error; }).join("; "));
+        }).catch(function (e) { setError(parseApiErrorMessage(e)); });
+      });
+    }, [board, loadBoard, t, kanbanDialogs]);
+
    const deleteTask = useCallback(function (taskId) {
      return kanbanDialogs.request({
        kind: "confirm",
@@ -1476,9 +1504,12 @@
            next.delete(taskId);
            return next;
          });
-       }).catch(function (e) { setError(String(e.message || e)); });
+       }).catch(function (e) {
+         if (linearDeleteRefused(e)) return offerArchive([taskId], e);
+         setError(String(e.message || e));
+       });
      }).catch(function () { /* cancelled */ });
-   }, [board, loadBoard, t, kanbanDialogs]);
+   }, [board, loadBoard, t, kanbanDialogs, offerArchive]);
 
     const deleteSelected = useCallback(function (count) {
       if (selectedIds.size === 0) return Promise.resolve();
@@ -1496,9 +1527,12 @@
           return SDK.fetchJSON(withBoard(`${API}/tasks/${encodeURIComponent(id)}`, board), { method: "DELETE" });
         })).then(function () {
           loadBoard();
-        }).catch(function (e) { setError(String(e.message || e)); });
+        }).catch(function (e) {
+          if (linearDeleteRefused(e)) return offerArchive(ids, e);
+          setError(String(e.message || e));
+        });
       }).catch(function () { /* cancelled */ });
-    }, [selectedIds, board, loadBoard, t, kanbanDialogs]);
+    }, [selectedIds, board, loadBoard, t, kanbanDialogs, offerArchive]);
 
     // --- render -------------------------------------------------------------
     const renderMd = !config || config.render_markdown !== false;

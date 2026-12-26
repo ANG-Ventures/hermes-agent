@@ -166,7 +166,7 @@ def test_the_slice_plan_runs_after_the_lanes_are_decided(workflow):
     [first, tree] = [i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith(CHECKOUT)]
     ids = [s.get("id") for s in steps]
     assert first < ids.index("classify") < ids.index("gate-lanes") < tree
-    plan = {"matrix", "own_matrix", "request_digest"}
+    plan = {"matrix", "request_digest"}
     for name, value in job["outputs"].items():
         read = re.findall(r"steps\.([\w-]+)\.", value)
         assert all((ids.index(i) > tree) == (name in plan) for i in read), (name, value)
