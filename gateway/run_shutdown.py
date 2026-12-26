@@ -1982,6 +1982,9 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
             with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart: %s"):
                 await self._launch_detached_restart_command()
         _deadline = GatewayShutdownMixin._adapter_teardown_deadline(self, ctx)
+        if _deadline is not None:
+            from gateway.run_exit_backstop import transcripts_may_run_until
+            transcripts_may_run_until(_deadline + _POST_ADAPTER_TEARDOWN_RESERVE_S)
         _done = await self._finalize_shutdown_agents(ctx.active_agents, deadline=_deadline)
         logger.info("Shutdown phase: %s of %d agent(s) finalized at +%.2fs", _done, len(ctx.active_agents), ctx.elapsed())
         # Idle cached agents too: their MemoryProviders may never have seen on_session_end().

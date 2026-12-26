@@ -54,7 +54,7 @@ def _default_cleanup_timeout() -> float:
     if all(write.done() for write in _transcript_writes):
         return POST_TEARDOWN_CLEANUP_TIMEOUT_S
     # No supervisor's clock: a transcript still being written has what the stop's own watchdog had left.
-    return max(POST_TEARDOWN_CLEANUP_TIMEOUT_S, _transcript_deadline - time.monotonic())
+    return max(POST_TEARDOWN_CLEANUP_TIMEOUT_S, _transcript_deadline + _AFTER_TURN_RECORDS_S - time.monotonic())
 
 
 # The stop's write of the rows of turns still in flight, and what names the turns it has not written yet.
@@ -73,11 +73,15 @@ def exit_after_turn_records(future: Future, missing: Callable[[], list[str]]) ->
     _turn_records = (future, missing)
 
 
-def exit_after_transcripts(writes: list[Future], deadline: Optional[float]) -> None:
+def exit_after_transcripts(writes: list[Future]) -> None:
     """Make the exit wait for ``writes`` too: one the stop went on without can be the only copy of a transcript."""
-    global _transcript_deadline
     _transcript_writes.extend(writes)
-    _transcript_deadline = max(_transcript_deadline, deadline or 0.0)
+
+
+def transcripts_may_run_until(deadline: float) -> None:
+    """``deadline``: when the stop's watchdog would have ended the process, not the earlier one of a stop phase."""
+    global _transcript_deadline
+    _transcript_deadline = deadline
 
 
 def wait_for_shutdown_writes() -> None:

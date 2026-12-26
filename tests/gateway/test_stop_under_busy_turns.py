@@ -234,6 +234,41 @@ def test_the_exit_waits_for_the_recovery_snapshots_the_stop_left_behind(tmp_path
     assert {k["session_id"] for k in kept} == {turn_id.split(":")[0] for turn_id in marks["stop_turn_ids"]}, log
 
 
+@pytest.mark.asyncio
+async def test_a_transcript_may_be_written_until_the_watchdog_would_have_fired(monkeypatch):
+    """Prism b3b971fbae42 on 1665: with no launchd the exit gave up at the adapter teardown's deadline, 3 s before
+    the stop's watchdog, and kept 1 s more of it for the logs."""
+    import threading
+    from types import SimpleNamespace
+
+    from gateway import run_exit_backstop as backstop
+    from gateway.run import GatewayRunner
+    from gateway.run_shutdown import GatewayShutdownMixin
+
+    for name, value in (("_kill_deadline", None), ("_turn_records", None), ("_transcript_writes", []),
+                        ("_transcript_deadline", 0.0)):
+        monkeypatch.setattr(backstop, name, value)
+    release, waits, agent = threading.Event(), [], _RecordingAgent("s")
+    agent._flush_messages_to_session_db = lambda _messages: release.wait(30.0)
+    runner = _runner_that_cleans_up(monkeypatch, lambda _session_id: None)
+    runner._restart_requested, runner.adapters, runner._armed_shutdown_deadline_s = False, {}, 60.0
+    monkeypatch.setattr(GatewayRunner, "_FINALIZE_TIMEOUT_S", 0.1)
+    ctx = GatewayShutdownMixin._StopContext(deferred_count=lambda: 0)
+    ctx.started_at, ctx.active_agents = backstop.time.monotonic(), {"k": agent}
+
+    def wait(writes, timeout):
+        waits.append((bool(writes), backstop.time.monotonic() + timeout))
+        return SimpleNamespace(not_done=set())
+
+    monkeypatch.setattr(backstop, "wait", wait)
+    try:
+        await GatewayRunner._stop_finalize_agents_and_adapters(runner, ctx)
+        backstop.wait_for_shutdown_writes()
+    finally:
+        release.set()
+    assert waits == [(True, pytest.approx(ctx.started_at + 60.0, abs=0.5))]
+
+
 @pytest.mark.platforms("linux", "macos")
 def test_a_stop_with_many_turns_cuts_its_drain(tmp_path):
     """12-25 14:42: 13 turns at the drain's start, none finished in its last 16 s, 2 s left before the watchdog."""
@@ -346,10 +381,11 @@ def test_the_exit_names_the_transcripts_it_leaves_unwritten(monkeypatch, caplog)
         monkeypatch.setattr(backstop, name, value)
     written, writing = Future(), Future()
     written.set_result(None)
-    backstop.exit_after_transcripts([written], backstop.time.monotonic() + 30.0)
+    backstop.transcripts_may_run_until(backstop.time.monotonic() + 30.0)
+    backstop.exit_after_transcripts([written])
     assert backstop._default_cleanup_timeout() == backstop.POST_TEARDOWN_CLEANUP_TIMEOUT_S, "nothing to wait for"
-    backstop.exit_after_transcripts([writing], None)
-    assert 20.0 < backstop._default_cleanup_timeout() <= 30.0
+    backstop.exit_after_transcripts([writing])
+    assert 20.0 < backstop._default_cleanup_timeout() - backstop._AFTER_TURN_RECORDS_S <= 30.0
     monkeypatch.setattr(backstop, "_AFTER_TURN_RECORDS_S", 60.0)  # no wait
     backstop.wait_for_shutdown_writes()
     assert "Exiting with 1 transcript write(s) still running" in caplog.text

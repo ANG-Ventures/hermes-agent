@@ -145,7 +145,7 @@ class GatewayAgentCleanupMixin:
         try:
             pool = self._get_or_create_pool("_transcript_flush_executor")  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
             writes = [pool.submit(copy_context().run, self._flush_and_note, agent, flushed) for agent in changed]
-            exit_after_transcripts(writes, deadline)
+            exit_after_transcripts(writes)
             await asyncio.wait([asyncio.wrap_future(write) for write in writes], timeout=bound)
         except Exception:  # e.g. the process can start no more threads
             logger.warning("Shutdown: flushing the transcripts off the loop failed", exc_info=True)
