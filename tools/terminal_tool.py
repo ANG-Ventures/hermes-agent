@@ -40,7 +40,7 @@ def _redact_terminal_error_text(value: Any) -> str:
     return redact_sensitive_text("" if value is None else str(value), force=True)
 
 
-from agent.deadline import run_bounded_sync
+from agent.deadline import WorkerNotStarted, run_bounded_sync
 from agent.delegation_context import is_delegated_child_context
 from tools.context import acting_for_tid
 from tools.registry import tool_error
@@ -2018,6 +2018,11 @@ def _run_foreground(
             )
             break
         except Exception as e:
+            if isinstance(e, MemoryError) and not isinstance(e, WorkerNotStarted):
+                logger.error("Out of memory while running a command; not retried - Command: %s - Task: %s, Backend: %s",
+                             _safe_command_preview(command), eff, env_type)
+                return _error_json("Out of memory while the command ran, and its result is lost. The command may have run, and "
+                                   "may still be running: check what it did before running it again.", status="error")
             # A backend exception (e.g. an SSH connect timeout) never reached an exit status, so it
             # is not a terminal outcome; Hermes' own deadline arrives as ``hermes_timed_out``.
             if "timeout" in str(e).lower():

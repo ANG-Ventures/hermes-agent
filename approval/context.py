@@ -5,10 +5,12 @@ unattended predicates, and the ``approvals.*`` config readers used by every
 gate in :mod:`approval.gate`.
 """
 
+import contextlib
 import contextvars
 import logging
 import os
 import re
+import sys
 from typing import Any
 
 from agent.i18n import t
@@ -451,7 +453,8 @@ def _get_approval_mode() -> str:
     A subagent routed to another profile runs as that profile, but the room policy was signed for the
     room MEMBER's profile: under the profile route's own mark the stricter of the two modes governs.
     The routed profile's own mode is never loosened by the member's, and a turn another installation
-    dispatched never runs at ``off`` (the catalog refuses an ``off`` room policy for that reason)."""
+    dispatched never runs at ``off`` (the catalog refuses an ``off`` room policy for that reason).
+    A policy that cannot be read asks a person (``manual``): the profile's own mode may be looser."""
     mode = None
     try:
         from gateway.hosted_room_execution_policy import current_room_execution_policy, profile_routed
@@ -459,8 +462,12 @@ def _get_approval_mode() -> str:
             if not profile_routed():
                 return room_policy.approval_mode
             mode = room_policy.approval_mode
-    except Exception:
-        pass
+    except Exception as e:
+        # A policy module that is not installed was never imported, so it holds no policy.
+        if not isinstance(e, ImportError) or "gateway.hosted_room_execution_policy" in sys.modules:
+            with contextlib.suppress(MemoryError, RecursionError):
+                logger.warning("Hosted-room approval policy unreadable (%s); asking a person", type(e).__name__)
+            return "manual"
     own = _normalize_approval_mode(_get_approval_config().get("mode", "manual"))
     return own if mode is None else min(mode, own, key=_VALID_MODES.index)
 

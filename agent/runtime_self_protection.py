@@ -88,9 +88,13 @@ def _normalize_path(raw: str) -> str:
         path = path[1:-1]
     try:
         path = os.path.expandvars(os.path.expanduser(path))
+    except (MemoryError, RecursionError):
+        raise  # an unresolved path compares unequal, and _protected_snapshot would keep it
     except Exception:
         try:
             path = os.path.expanduser(path)
+        except (MemoryError, RecursionError):
+            raise
         except Exception:
             pass
     if os.name == "nt":
@@ -103,6 +107,8 @@ def _normalize_path(raw: str) -> str:
         return lexical  # a hosted agent's sandbox path: never resolved against this host
     try:
         return os.path.normcase(os.path.realpath(os.path.normpath(path)))
+    except (MemoryError, RecursionError):
+        raise
     except Exception:
         return os.path.normcase(os.path.normpath(path))
 
@@ -111,6 +117,8 @@ def _pyvenv_home(prefix: str) -> str:
     """The ``home =`` base-interpreter directory from ``<prefix>/pyvenv.cfg``."""
     try:
         lines = (Path(prefix) / "pyvenv.cfg").read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except (MemoryError, RecursionError):
+        raise
     except Exception:
         return ""
     for line in lines:

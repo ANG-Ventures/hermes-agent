@@ -289,11 +289,8 @@ def _resolve_safe_cwd(cwd: str) -> str:
 def _apply_profile_home(env: dict) -> None:
     """Bridge the context-local HERMES_HOME override, then the subprocess HOME contract."""
     from hermes_constants import apply_subprocess_home_env, get_hermes_home_override
-    try:
-        if value := get_hermes_home_override():
-            env["HERMES_HOME"] = value
-    except Exception:
-        pass
+    if value := get_hermes_home_override():  # a failure raises: without it the child gets the LAUNCH profile's home
+        env["HERMES_HOME"] = value
     apply_subprocess_home_env(env)
 
 
