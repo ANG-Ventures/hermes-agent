@@ -24,7 +24,7 @@
       },
       "order": {
         "default": "discovery",
-        "description": "File search only: 'discovery' is fast bounded traversal order; 'modified' is exact global newest-first and may scan the full tree.",
+        "description": "File search only: 'discovery' is by path, fast and bounded; 'modified' is exact global newest-first and may scan the full tree.",
         "enum": [
           "discovery",
           "modified"

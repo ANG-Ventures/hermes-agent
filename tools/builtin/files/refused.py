@@ -20,11 +20,13 @@ from agent.file_safety import (
     read_rules_for_pass)
 
 if TYPE_CHECKING:
+    from tools.builtin.files.models import ExecuteResult
     from tools.builtin.files.operations import Shell
     from tools.builtin.files.search import Searcher
 
 _SEARCH_SECONDS = 60
-_CHECK_SECONDS = 1  # what a long engine run leaves, to check the rows of a run that was cut short
+_CHECK_SECONDS = 1  # what a long engine run leaves, to end it and to check the rows it had
+_LONG_COMMAND = 30_000  # characters; past this a command is sent as stdin
 _FOLDS_CASE = sys.platform in ("darwin", "win32")  # as ``deny_key`` compares
 
 
@@ -63,6 +65,10 @@ class SearchCall:
     def expired(self) -> bool:
         return time.monotonic() >= self.deadline
 
+    def too_late(self) -> bool:
+        """Whether an engine started now could not be killed, and its rows checked, in time."""
+        return time.monotonic() + _CHECK_SECONDS >= self.deadline
+
     def seconds(self, limit: float) -> int:
         """How long a command may take that would get ``limit`` on its own."""
         return max(1, math.ceil(min(limit, self.deadline - time.monotonic())))
@@ -74,9 +80,19 @@ class SearchCall:
         return self._below[root]
 
 
-def engine_seconds(deadline: float, limit: float) -> int:
+def engine_seconds(deadline: float, limit: float) -> float:
     """How long an engine run may take when it and its read checks must end by ``deadline``, ``limit`` in all."""
-    return max(1, math.ceil(deadline - time.monotonic() - (_CHECK_SECONDS if limit > 10 else 0)))
+    left = deadline - time.monotonic()
+    return max(1, left - _CHECK_SECONDS if limit > 10 else math.ceil(left))
+
+
+def run_command(shell: "Shell", command: str, timeout: float, cwd: Optional[str] = None) -> "ExecuteResult":
+    """``shell.run`` for a command that names refused places, however many: Linux takes 128 KiB in one argument,
+    and the command is one of bash (quoted again, and so longer, over ssh). A backend takes whole seconds."""
+    timeout = math.ceil(timeout)
+    if len(command) <= _LONG_COMMAND:
+        return shell.run(command, cwd=cwd, timeout=timeout)
+    return shell.run('eval "$(cat)"', cwd=cwd, timeout=timeout, stdin_data=command)
 
 
 # --- rows ---------------------------------------------------------------------------------------
@@ -105,14 +121,14 @@ def _allowed_before(deadline: float, records: list[tuple[str, str]], call: Searc
     return allowed, True
 
 
-def _read_allowed(run: Callable[[int, int], _Rows], split: Callable[[str], tuple[list[tuple[str, str]], int]],
+def _read_allowed(run: Callable[[int, float], _Rows], split: Callable[[str], tuple[list[tuple[str, str]], int]],
                   limit: int, call: SearchCall) -> tuple[_Rows, list[tuple[str, str]], int]:
     """``(last run, its first ``limit`` records the read rules allow, records left out as unreadable)``.
     ``run(fetch, timeout)`` runs the engine for its first ``fetch`` records. Refused ones (few: the engine
     skips what ``refused_below`` lists) are dropped before anything is counted or cut, and a longer
     list is read when they took places in it: whether a refused file matches must not show in a total, a page
     or a "truncated". The engine runs and the read checks together end by the call's deadline."""
-    if call.expired():
+    if call.too_late():
         return _Rows("", "", 124, "search_timeout"), [], 0
     fetch = limit
     while True:
@@ -301,10 +317,46 @@ def _names_in_both(tokens: list[str], spelling: tuple[str, ...]) -> set[tuple[st
     return set(meet(0, 0))
 
 
-def _refused_in_glob(file_glob: str) -> list[str]:
+def _files_in(shell: "Shell", folder: str, spellings: list[tuple[str, ...]]) -> list[bool]:
+    """Whether ``folder`` holds a file each of ``spellings`` matches; True where that cannot be told."""
+    if not spellings:
+        return []
+    if shell.host_fs:
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return [True] * len(spellings)
+        return [any(re.fullmatch("".join(f"[{re.escape(chars)}]" for chars in spelling), name)
+                    and not os.path.isdir(os.path.join(folder, name)) for name in names) for spelling in spellings]
+    asked = "; ".join(
+        f"__k=-; for __f in {_name_glob(spelling)}; do if [ -d \"$__f\" ]; then :; "
+        f"elif [ -e \"$__f\" ] || [ -L \"$__f\" ]; then __k=f; fi; done; echo \"place {n} $__k\""
+        for n, spelling in enumerate(spellings))
+    reply = shell.run(f"cd {shell.quote(folder)} && {{ {asked}; }}", cwd=shell.lookup_cwd(), timeout=10)
+    none = set(re.findall(r"^place (\d+) -\r?$", reply.stdout or "", re.MULTILINE))
+    return [str(n) not in none for n in range(len(spellings))]
+
+
+def _cut_spellings(shell: "Shell", cwds: Iterable[str]) -> list[tuple[str, ...]]:
+    """What rg holds of the refused names that go on from its own directory's (``_as_rg_matches``): from
+    ``/p/.env``, ``/p/.env.production`` is ``.production``. So is ``/p/.env/.production``: while there is such a
+    file, in any case, the name is not listed, and the refused one is left to the check on every row."""
+    found: dict[tuple[str, ...], bool] = {}
+    for cwd in cwds:
+        cut = []
+        start = os.path.basename(cwd.rstrip("/"))
+        for spelling in _refused_spellings():
+            if start and len(start) < len(spelling) and all(char in chars for char, chars in zip(start, spelling)):
+                cut.append(spelling[len(start):])
+        for rest, there in zip(cut, _files_in(shell, cwd, cut)):
+            found[rest] = found.get(rest, False) or there
+    return [rest for rest, there in found.items() if not there]
+
+
+def _refused_in_glob(file_glob: str, cut: Iterable[tuple[str, ...]] = ()) -> list[str]:
     """rg globs that take back the refused names ``file_glob`` selects, and nothing else: a ``file_glob``
-    outranks a file type. The last one lets the folders ``file_glob`` had selected in again, since no glob
-    can mean files only."""
+    outranks a file type. ``cut``: see ``_cut_spellings``. The last one lets the folders ``file_glob`` had
+    selected in again, since no glob can mean files only."""
     # rg reads a glob as a line of a .gitignore, without the spaces at its end.
     line = file_glob if file_glob.endswith("\\ ") else file_glob.rstrip()
     if not line or line[0] in "!#" or line[-1] == "/":
@@ -315,11 +367,14 @@ def _refused_in_glob(file_glob: str) -> list[str]:
     for tokens in texts or ():
         split = len(tokens) - tokens[::-1].index("/") if "/" in tokens else 0
         folder = ("/" if anchored else "/**/" if split else "") + "".join(tokens[:split])
-        for spelling in _refused_spellings():
-            globs.update((f"!{folder}{_name_glob(both).encode('latin-1').decode('utf-8')}", None)
+        held = [(folder, spelling) for spelling in _refused_spellings()]
+        if tokens[:split] in ([], ["**", "/"]):
+            held += [("/", spelling) for spelling in cut]
+        for start, spelling in held:
+            globs.update((f"!{start}{_name_glob(both).encode('latin-1').decode('utf-8')}", None)
                          for both in sorted(_names_in_both(tokens[split:], spelling)))
     if texts is None or len(globs) > _MOST_GLOBS:
-        globs = dict.fromkeys(f"!{name}" for name in refused_name_globs())
+        globs = dict.fromkeys(f"!{name}" for name in (*refused_name_globs(), *(f"/{_name_glob(rest)}" for rest in cut)))
     return [*globs, f"{line}/"] if globs else []
 
 
@@ -334,9 +389,10 @@ def rg_refused_args(shell: "Shell", skip: dict[str, list[str]], file_glob: Optio
     # The names are a file type, not a glob: a glob would also skip a readable folder of that name.
     args = [*(f"--type-add {shell.quote(f'refusedenv:{name}')}" for name in refused_name_globs()),
             "--type-not refusedenv"]
-    globs = [("--glob", glob) for glob in _refused_in_glob(file_glob or "")]
     cwd = cwd or shell.lookup_cwd() or shell.cwd
     cwds = [base for base in dict.fromkeys((cwd, os.path.realpath(cwd))) if base]
+    taken_back = _refused_in_glob(file_glob, _cut_spellings(shell, cwds)) if file_glob else []
+    globs = [("--glob", glob) for glob in taken_back]
     for root, places in skip.items():
         for path in (path for place in places for path in sorted(_below(root, place))):
             # The first ``/`` anchors the glob at the start of the path and is not part of it.
@@ -345,12 +401,20 @@ def rg_refused_args(shell: "Shell", skip: dict[str, list[str]], file_glob: Optio
     return [*args, *(word for flag, glob in dict.fromkeys(globs) for word in (flag, shell.quote(glob)))]
 
 
+def find_operand(root: str) -> str:
+    """``root`` as find takes it for a place to search: ``-x``, ``(`` and ``!`` would be parts of its expression."""
+    return f"./{root}" if root.startswith("-") or root in ("(", ")", "!", ",") else root
+
+
 def find_refused_prune(shell: "Shell", skip: dict[str, list[str]]) -> str:
     """find clause that skips every refused name and, for each root in ``skip``, its refused places."""
-    flag = "-ipath" if _FOLDS_CASE else "-path"
-    paths = [re.sub(r"([\[\]*?\\])", r"\\\1", path)
-             for root, places in skip.items() for place in places for path in sorted(_below(root, place))]
-    refused_paths = "".join(f"{flag} {shell.quote(path)} -o " for path in paths)
+    i = "i" if _FOLDS_CASE else ""
+    by_name: dict[str, list[str]] = {}
+    for path in (path for root, places in skip.items() for place in places for path in sorted(_below(root, place))):
+        path = re.sub(r"([\[\]*?\\])", r"\\\1", path)
+        by_name.setdefault(path.rpartition("/")[2], []).append(f"-{i}path {shell.quote(path)}")
+    # By name first: every profile has the same few, and find would try thousands of paths on each file.
+    refused_paths = "".join(f"-{i}name {shell.quote(name)} \\( {' -o '.join(paths)} \\) -o " for name, paths in by_name.items())
     names = " -o ".join(f"-name {shell.quote(name)}" for name in refused_name_globs())
     return f"\\( {refused_paths}! -type d \\( {names} \\) \\) -prune"
 

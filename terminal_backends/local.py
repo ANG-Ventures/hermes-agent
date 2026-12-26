@@ -1365,7 +1365,7 @@ def _leader_is_ours(pgid, expected_start) -> bool:
         return True
 
 
-def _kill_process_group_posix(proc) -> None:
+def _kill_process_group_posix(proc, term_grace_s: float = 1.0) -> None:
     """TERM the group, wait, KILL, then sweep setsid escapees. Descendants are
     snapshotted BEFORE the first signal — once the wrapper dies they reparent to
     init — and we wait on the group, not the wrapper, which can exit before
@@ -1374,7 +1374,7 @@ def _kill_process_group_posix(proc) -> None:
     time still matches the spawn-time baseline — a recycled PGID is never killed."""
     pending = _start_posix_group_term(proc)
     if pending is not None:
-        _finish_posix_group_kills([pending])
+        _finish_posix_group_kills([pending], term_grace_s=term_grace_s)
 
 
 def _kill_known_pids(proc, descendants) -> None:
