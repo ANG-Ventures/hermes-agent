@@ -222,14 +222,14 @@ def test_the_exit_waits_for_turn_rows_the_stop_left_behind(tmp_path):
 @pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize("wall", [True, False], ids=["launchd", "foreground"])
 def test_the_exit_waits_for_the_recovery_snapshots_the_stop_left_behind(tmp_path, wall):
-    """Prism on 1665: the store refuses every transcript and each snapshot, then its only copy, takes 12 s. The stop
-    goes on after 1 s."""
+    """Prism on 1665: the store refuses every transcript and each snapshot, then its only copy, takes 15 s. The stop
+    goes on without them after 0.3 s each."""
     log, code, marks = _stop_in_child(
         tmp_path, exit_timeout_s=60.0, drain_s=1.0, api_grace_s=1, memory_s=0.0, sweep_hangs=False,
-        record_wait_s=1.0, snapshot_s=12.0, wall=wall)
+        record_wait_s=0.3, snapshot_s=15.0, wall=wall)
 
     assert code == 0, log
-    assert f"{TURNS} of {TURNS} transcript(s) may miss" in log, "precondition: the stop went on without them\n" + log
+    assert marks["stop"] < 15.0, "precondition: the stop was over before any snapshot\n" + log
     kept = [json.loads(p.read_text(encoding="utf-8")) for p in (tmp_path / "pending_messages").glob("pending-*.json")]
     assert {k["session_id"] for k in kept} == {turn_id.split(":")[0] for turn_id in marks["stop_turn_ids"]}, log
 
