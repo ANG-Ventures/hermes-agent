@@ -45,9 +45,17 @@ def conversation_id(agent: Any) -> str:
     (the cache scope's walk, plus ``--source tool`` rotations), so compression rotation keeps it while
     ``/new`` and ``/branch`` start a new one. A delegated child or review fork reports its parent's, stamped
     at spawn. Memoized per physical id."""
+    return inherited_conversation_id(agent) or own_conversation_id(agent)
+
+
+def inherited_conversation_id(agent: Any) -> Optional[str]:
+    """The parent's conversation id stamped on a fork or a delegated child at spawn, else None."""
     inherited = getattr(agent, "_inherited_conversation_id", None)
-    if isinstance(inherited, str) and inherited:
-        return inherited
+    return inherited if isinstance(inherited, str) and inherited else None
+
+
+def own_conversation_id(agent: Any) -> str:
+    """:func:`conversation_id` read from ``agent.session_id``'s own chain, whatever a parent stamped."""
     sid = str(getattr(agent, "session_id", None) or "")
     memo = getattr(agent, "_conversation_id_memo", None)
     if isinstance(memo, tuple) and len(memo) == 2 and memo[0] == sid:

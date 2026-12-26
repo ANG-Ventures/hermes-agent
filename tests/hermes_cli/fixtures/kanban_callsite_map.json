@@ -17,19 +17,23 @@
    "hermes_cli.kanban_linear_checkpoint.publish",
    "hermes_cli.kanban_linear_in._run",
    "hermes_cli.kanban_linear_in.poll",
+   "hermes_cli.kanban_linear_moves.settle",
    "hermes_cli.kanban_linear_out.board_sync_lock",
    "hermes_cli.kanban_linear_out.clear_conflict",
    "hermes_cli.kanban_linear_out.conflict_hold",
    "hermes_cli.kanban_linear_out.disposition_text",
    "hermes_cli.kanban_linear_out.enroll",
+   "hermes_cli.kanban_linear_out.enrolling",
    "hermes_cli.kanban_linear_out.flush_cards",
    "hermes_cli.kanban_linear_out.past_cap_text",
    "hermes_cli.kanban_linear_out.reconcile_status_requests",
    "hermes_cli.kanban_linear_out.refresh_excluded",
    "hermes_cli.kanban_linear_out.sendable",
+   "hermes_cli.kanban_linear_out.status_hold",
    "hermes_cli.kanban_linear_out.unrecoverable_cards",
    "hermes_cli.kanban_linear_rebuild.unconfirmed",
    "hermes_cli.kanban_linear_rebuild.unenrol",
+   "hermes_cli.kanban_linear_say.intake_report",
    "hermes_cli.kanban_linear_secret_release.release",
    "hermes_cli.kanban_open_pr.find_done_with_open_pr",
    "hermes_cli.kanban_placement_view.task_block",
@@ -79,6 +83,7 @@
    "hermes_cli.kanban_db_notify.rehome_card",
    "hermes_cli.kanban_db_notify.remove_notify_sub",
    "hermes_cli.kanban_db_workspace.set_workspace_path",
+   "hermes_cli.kanban_linear_holds.holds",
    "hermes_cli.kanban_notify_thread.resolve_subscribe_thread",
    "hermes_cli.kanban_notify_thread.resolve_unsubscribe_thread",
    "hermes_cli.kanban_pause_hold.clear_card",
@@ -96,11 +101,9 @@
    "hermes_cli.goals.kanban_handoff_rejection",
    "hermes_cli.kanban_db._validate_comment_args",
    "hermes_cli.kanban_db.enforce_operator_flag_gate",
-   "hermes_cli.kanban_db.linear_board_file",
    "hermes_cli.kanban_db.resolve_signature",
    "hermes_cli.kanban_handback_new_head.bounce_receipt",
    "hermes_cli.kanban_handback_new_head.bounced_note",
-   "hermes_cli.kanban_linear_out.linear_gate",
    "hermes_cli.kanban_linear_out.linear_settings",
    "hermes_cli.kanban_live_comments.handback_refusal",
    "hermes_cli.kanban_live_comments.poster_receipt",
@@ -173,7 +176,6 @@
    "hermes_cli.kanban._linear_attribution_upgrade",
    "hermes_cli.kanban._linear_bound",
    "hermes_cli.kanban._linear_dry_run",
-   "hermes_cli.kanban._linear_out",
    "hermes_cli.kanban._linear_sync_run",
    "hermes_cli.kanban._maybe_cli_auto_subscribe",
    "hermes_cli.kanban._operator_review_run_id",
@@ -207,7 +209,6 @@
   "hermes_cli.kanban._linear_attribution_upgrade": "surface_helper",
   "hermes_cli.kanban._linear_bound": "surface_helper",
   "hermes_cli.kanban._linear_dry_run": "surface_helper",
-  "hermes_cli.kanban._linear_out": "surface_helper",
   "hermes_cli.kanban._linear_sync_run": "surface_helper",
   "hermes_cli.kanban._maybe_cli_auto_subscribe": "surface_helper",
   "hermes_cli.kanban._operator_review_run_id": "surface_helper",
@@ -255,7 +256,6 @@
   "hermes_cli.kanban_db.known_assignees": "record",
   "hermes_cli.kanban_db.latest_run": "record",
   "hermes_cli.kanban_db.latest_summary": "record",
-  "hermes_cli.kanban_db.linear_board_file": "local_policy",
   "hermes_cli.kanban_db.link_tasks": "record",
   "hermes_cli.kanban_db.list_attachments": "record",
   "hermes_cli.kanban_db.list_comments": "record",
@@ -323,23 +323,27 @@
   "hermes_cli.kanban_linear_checkpoint.invalidate": "admin",
   "hermes_cli.kanban_linear_checkpoint.prepare": "admin",
   "hermes_cli.kanban_linear_checkpoint.publish": "admin",
+  "hermes_cli.kanban_linear_holds.holds": "local_only",
   "hermes_cli.kanban_linear_in._run": "admin",
   "hermes_cli.kanban_linear_in.poll": "admin",
+  "hermes_cli.kanban_linear_moves.settle": "admin",
   "hermes_cli.kanban_linear_out.board_sync_lock": "admin",
   "hermes_cli.kanban_linear_out.clear_conflict": "admin",
   "hermes_cli.kanban_linear_out.conflict_hold": "admin",
   "hermes_cli.kanban_linear_out.disposition_text": "admin",
   "hermes_cli.kanban_linear_out.enroll": "admin",
+  "hermes_cli.kanban_linear_out.enrolling": "admin",
   "hermes_cli.kanban_linear_out.flush_cards": "admin",
-  "hermes_cli.kanban_linear_out.linear_gate": "local_policy",
   "hermes_cli.kanban_linear_out.linear_settings": "local_policy",
   "hermes_cli.kanban_linear_out.past_cap_text": "admin",
   "hermes_cli.kanban_linear_out.reconcile_status_requests": "admin",
   "hermes_cli.kanban_linear_out.refresh_excluded": "admin",
   "hermes_cli.kanban_linear_out.sendable": "admin",
+  "hermes_cli.kanban_linear_out.status_hold": "admin",
   "hermes_cli.kanban_linear_out.unrecoverable_cards": "admin",
   "hermes_cli.kanban_linear_rebuild.unconfirmed": "admin",
   "hermes_cli.kanban_linear_rebuild.unenrol": "admin",
+  "hermes_cli.kanban_linear_say.intake_report": "admin",
   "hermes_cli.kanban_linear_secret_release.release": "admin",
   "hermes_cli.kanban_live_comments.handback_refusal": "local_policy",
   "hermes_cli.kanban_live_comments.poster_receipt": "local_policy",
@@ -391,12 +395,6 @@
  "surfaces": {
   "hermes_cli/kanban.py": {
    "_cmd_archive": [
-    {
-     "callee": "hermes_cli.kanban._linear_out",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
     {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 3,
@@ -1227,6 +1225,12 @@
      "mode": "positional"
     },
     {
+     "callee": "hermes_cli.kanban_linear_holds.holds",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
      "callee": "hermes_cli.kanban_db.connect_closing",
      "count": 1,
      "kind": "open"
@@ -1824,6 +1828,12 @@
      "mode": "positional"
     },
     {
+     "callee": "hermes_cli.kanban_linear_holds.holds",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
      "callee": "hermes_cli.kanban_placement_view.task_block",
      "count": 1,
      "kind": "handle",
@@ -2190,20 +2200,6 @@
      "mode": "positional"
     }
    ],
-   "_linear_out": [
-    {
-     "callee": "hermes_cli.kanban_db.linear_board_file",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_linear_out.linear_gate",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    }
-   ],
    "_linear_sync_run": [
     {
      "callee": "hermes_cli.kanban.<dynamic:unbound.bind>",
@@ -2214,12 +2210,6 @@
     {
      "callee": "hermes_cli.kanban._linear_attribution_upgrade",
      "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.get_task",
-     "count": 2,
      "kind": "handle",
      "mode": "positional"
     },
@@ -2260,6 +2250,12 @@
      "mode": "positional"
     },
     {
+     "callee": "hermes_cli.kanban_linear_moves.settle",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
      "callee": "hermes_cli.kanban_linear_out.conflict_hold",
      "count": 1,
      "kind": "handle",
@@ -2273,6 +2269,12 @@
     },
     {
      "callee": "hermes_cli.kanban_linear_out.enroll",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_out.enrolling",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -2314,6 +2316,12 @@
      "mode": "positional"
     },
     {
+     "callee": "hermes_cli.kanban_linear_out.status_hold",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
      "callee": "hermes_cli.kanban_linear_out.unrecoverable_cards",
      "count": 1,
      "kind": "handle",
@@ -2321,6 +2329,12 @@
     },
     {
      "callee": "hermes_cli.kanban_linear_rebuild.unconfirmed",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_say.intake_report",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -2787,8 +2801,14 @@
      "mode": "positional"
     },
     {
+     "callee": "hermes_cli.kanban_linear_holds.holds",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
      "callee": "tools.kanban_tools._task_summary_dict",
-     "count": 2,
+     "count": 1,
      "kind": "handle",
      "mode": "positional_1"
     },
@@ -2922,6 +2942,12 @@
     },
     {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_holds.holds",
      "count": 1,
      "kind": "handle",
      "mode": "positional"

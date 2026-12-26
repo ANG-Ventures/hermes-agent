@@ -264,21 +264,54 @@ def test_a_stop_after_registration_starts_no_child(rig, monkeypatch):
     assert ad.active_count() == 0
 
 
+class _SubmitLock:
+    """The starter's submit lock, which also tells when a stop came to it and whether the stop had to wait."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.stop_came = threading.Event()
+        self.stop_waited = None
+
+    def __enter__(self):
+        free = self._lock.acquire(blocking=False)
+        if threading.current_thread().name == "session-stop":
+            self.stop_waited = not free
+            self.stop_came.set()
+        if not free:
+            self._lock.acquire()
+
+    def __exit__(self, *exc):
+        self._lock.release()
+
+
 def test_a_stop_during_a_submission_waits_for_it_and_then_reaches_the_child(rig, monkeypatch):
     r = rig("fork")
-    submit, stops, stopped_before_submit = ChildStarter.future, [], []
+    lock = _SubmitLock()
+    stop = threading.Thread(target=ad.interrupt_for_session, kwargs={"session_key": "k"}, name="session-stop")
+    init, submit, build = ChildStarter.__init__, ChildStarter.future, r.dt._build_child_agent
+    stopped_before_submit = []
+
+    def init_with_lock(self, *args, **kw):
+        init(self, *args, **kw)
+        self._submit_lock = lock
 
     def stop_while_submitting(self, i, task, child):
-        if not stops:
-            stops.append(threading.Thread(target=ad.interrupt_for_session, kwargs={"session_key": "k"}))
-            stops[0].start()
-            stops[0].join(0.5)
+        if stop.ident is None:
+            stop.start()
+            lock.stop_came.wait(30)  # an ending session does ledger work first, which has no time limit here
             stopped_before_submit.extend(r.stopped)
         return submit(self, i, task, child)
 
+    def build_last_after_the_stop(*, task_index, **kw):
+        if task_index == len(GOALS) - 1:
+            stop.join(30)
+        return build(task_index=task_index, **kw)
+
+    monkeypatch.setattr(ChildStarter, "__init__", init_with_lock)
     monkeypatch.setattr(ChildStarter, "future", stop_while_submitting)
+    monkeypatch.setattr(r.dt, "_build_child_agent", build_last_after_the_stop)
     out = r.call(background=True)
-    stops[0].join(10)
+    assert lock.stop_waited is True, "the stop did not wait for the submission"
     assert stopped_before_submit == []
     assert (out["status"], out["reason"], out["started"]) == ("rejected", "stopped", True)
     assert 0 in r.stopped

@@ -1,8 +1,9 @@
-"""Claude bridge/relay safeguard refusals never switch model (t_997efe88).
+"""Claude bridge/relay safeguard refusals never fall back on their own (t_997efe88).
 
 Ace ruling 2026-10-02 21:28 + amendment 22:19: a turn the model's safeguards
-refused on a bridge lane is never answered by another model, never retried
-unchanged, and surfaces in the chat that owns the turn ("rephrase and retry").
+refused on a bridge lane never falls back to another model, is never retried
+unchanged, and surfaces in the chat that owns the turn. Rephrasing it or switching
+model on purpose is the user's choice (Ace, Discord 1586282405030002771).
 A kanban worker's refused turn parks the card ``needs_input`` with the refusal
 line as the reason, so the existing needs_input pager (#1612) posts it to the
 card's origin chat.
@@ -28,8 +29,8 @@ from agent.error_classifier import (
 )
 
 SDK_BODY = {"error": {
-    "message": "[safeguard_refusal: the request content was flagged; rephrase the request and retry on "
-               "the SAME model (never switch model); model=claude-opus-5-5 category=cyber] Claude Code "
+    "message": "[safeguard_refusal: the request content was flagged; nothing was sent to another model. "
+               "Rephrase it, or switch model on purpose; model=claude-opus-5-5 category=cyber] Claude Code "
                "returned an error result: API Error: Opus 5.5's safeguards flagged this session",
     "type": "invalid_request_error",
     "error_code": "safeguard_refusal",
@@ -37,7 +38,7 @@ SDK_BODY = {"error": {
 TUI_BODY = {"error": {
     "type": "invalid_request_error",
     "code": "safeguard_refusal",
-    "message": "the model safeguards flagged this turn; rephrase the request and retry on the same model",
+    "message": "the model safeguards flagged this turn; nothing was sent to another model. Rephrase it, or switch model on purpose",
 }}
 
 
@@ -57,7 +58,7 @@ def test_bridge_safeguard_refusal_never_falls_back(body):
     err = _APIError(msg, status_code=400, body=body)
     c = classify_api_error(err, provider="claude-btpr", model="claude-opus-5-5")
     assert c.reason == FailoverReason.content_policy_blocked
-    assert c.should_fallback is False, "a refused turn must never be answered by another model"
+    assert c.should_fallback is False, "a refused turn must never fall back to another model on its own"
     assert c.retryable is False
     assert c.should_compress is False
     assert is_safeguard_refusal(c) is True
@@ -82,9 +83,11 @@ def test_other_content_policy_blocks_keep_their_fallback():
     assert is_safeguard_refusal(c) is False
 
 
-def test_recovery_hint_names_same_model_retry():
+def test_recovery_hint_offers_rephrase_or_deliberate_switch():
     from agent import conversation_loop as cl
-    assert "same model" in cl._SAFEGUARD_REFUSAL_RECOVERY_HINT
+    # An earlier model may already have seen the turn, so the copy only speaks for what follows the refusal.
+    assert "no other model was tried after this refusal" in cl._SAFEGUARD_REFUSAL_RECOVERY_HINT
+    assert "Rephrase it, or switch model on purpose" in cl._SAFEGUARD_REFUSAL_RECOVERY_HINT
     assert "fallback" not in cl._SAFEGUARD_REFUSAL_RECOVERY_HINT.lower()
     assert "safeguard_refusal" in cl._SAFEGUARD_REFUSAL_RECOVERY_HINT
 
@@ -130,7 +133,8 @@ def test_worker_refusal_blocks_card_needs_input(tmp_path, monkeypatch):
         conn.close()
     assert reason.startswith("safeguard_refusal:")
     assert "model=claude-opus-5-5 category=cyber" in reason
-    assert "Rephrase" in reason
+    assert "Nothing falls back on its own" in reason
+    assert "Reword the card, or move it to another model on purpose" in reason
 
 
 def test_worker_refusal_hook_ignores_other_failures(monkeypatch):
@@ -248,5 +252,5 @@ def test_nonretryable_terminal_result_carries_the_refusal_contract():
     )
     assert result["error_code"] == "safeguard_refusal"
     assert result["failure_reason"] == "content_policy_blocked"
-    assert "same model" in result["final_response"]
+    assert "switch model on purpose" in result["final_response"]
     assert "fallback add" not in result["final_response"]

@@ -810,8 +810,8 @@ class _DirectRestMem0Client:
 PROFILE_SCHEMA = {
     "name": "mem0_profile",
     "description": (
-        "Retrieve all stored memories about the user — preferences, facts, "
-        "project context. Fast, no reranking. Use at conversation start."
+        "List stored memories about the user — preferences, facts, project context. One page, not "
+        "everything stored (20 on a self-hosted store). Fast, no reranking. Use at conversation start."
     ),
     "parameters": {"type": "object", "properties": {}, "required": []},
 }
@@ -819,8 +819,7 @@ PROFILE_SCHEMA = {
 SEARCH_SCHEMA = {
     "name": "mem0_search",
     "description": (
-        "Search memories by meaning. Returns relevant facts ranked by similarity. "
-        "Reranking follows the configured profile."
+        "Search memories by meaning. Returns relevant facts, best match first."
     ),
     "parameters": {
         "type": "object",
@@ -832,12 +831,15 @@ SEARCH_SCHEMA = {
     },
 }
 
+# Not "verbatim": on ``backend: hindsight`` a save is rewritten into facts (README "Saves"). Card t_93ecfcc0 changes that
+# behaviour; when it is live, this text and mem0_remember's can promise it again.
 CONCLUDE_SCHEMA = {
     "name": "mem0_conclude",
     "description": (
-        "Deliberately store ONE durable fact about the user or their stable environment, "
-        "verbatim (no LLM extraction). This is the PRIMARY way memories get saved — auto-capture "
-        "is off, so a fact is only remembered across sessions if you call this. Save proactively "
+        "Deliberately store ONE durable fact about the user or their stable environment. The store may "
+        "rewrite it into one or more facts, so it can come back in other words and an exact id, path "
+        "or number can be lost. This is the PRIMARY way memories get saved — auto-capture may be off "
+        "and keeps only part of a conversation, so do not count on it. Save proactively "
         "the moment you learn something durable; do not wait to be asked.\n"
         "SAVE when you learn: a preference or taste; a standing decision or directive; a correction "
         "to something previously believed; an account / device / service / credential pointer "
@@ -870,8 +872,7 @@ FORGET_SCHEMA = {
         "data must genuinely not exist. By-id (read-before-forget); a gated by-filter "
         "path requires a dry-run then a confirm_token. restore=true un-forgets.\n"
         "CAVEAT (self-host): forget = reversible REDACTION, not erasure. The original "
-        "content is retained verbatim in the row's plaintext metadata (original_text) in "
-        "the shared store, and recall-hiding is client-side. For anything that must "
+        "content stays in the shared store as plaintext. For anything that must "
         "genuinely NOT EXIST (secrets, wrong/sensitive data), use mem0_delete — it is the "
         "only true removal."
     ),
@@ -1798,7 +1799,7 @@ class Mem0MemoryProvider(MemoryProvider):
 
         write_kind (F1, 2026-06-21): provenance of HOW this row was written —
         "auto" (per-turn sync_turn extraction, infer=True) vs "deliberate"
-        (mem0_conclude / seeders / backfills, verbatim). Stamped on EVERY write
+        (mem0_conclude / seeders / backfills; infer=False, which only mem0 honours). Stamped on EVERY write
         regardless of pin_user_id, so the capture-flip-lag drift detector can
         count auto-writes exactly. Rows WITHOUT this key are legacy/pre-deploy =
         unknown, NEVER inferred as auto (absence-of-stamp != auto).
@@ -2103,7 +2104,7 @@ class Mem0MemoryProvider(MemoryProvider):
         return bool(self._drop_forgotten(hits))
 
     def _land_queued_conclude(self, payload: Dict[str, Any]) -> None:
-        """The direct verbatim POST for a queued conclude: infer=false, no gate, no model."""
+        """The direct POST for a queued conclude: no gate. infer=false keeps mem0 from extracting; Hindsight extracts."""
         self._check_queued_host(payload)
         self._get_client().add(
             [{"role": "user", "content": payload["text"]}],
@@ -2220,10 +2221,10 @@ class Mem0MemoryProvider(MemoryProvider):
         return (
             "# Mem0 Memory\n"
             f"Active. User: {self._user_id}.\n"
-            "Recall with mem0_search; mem0_profile for an overview. Auto-capture is OFF, so "
-            "memories persist across sessions ONLY when you deliberately save them with "
-            "mem0_conclude. When you learn something durable about the user or their environment "
-            "— a preference, a standing decision or correction, an account/device/topology fact, a "
+            "Recall with mem0_search; mem0_profile for an overview. Auto-capture may be off and "
+            "keeps only part of a conversation: what must persist across sessions, save "
+            "deliberately with mem0_conclude. When you learn something durable about the user or "
+            "their environment — a preference, a standing decision or correction, an account/device/topology fact, a "
             "long-lived plan or constraint — save it with mem0_conclude in that turn, proactively, "
             "without being asked. Do NOT save work-narration, status, or transient state."
         )

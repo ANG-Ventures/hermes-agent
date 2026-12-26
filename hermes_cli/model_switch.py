@@ -11,10 +11,10 @@ import os
 import re
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any, NamedTuple, Optional
+from typing import Any, Collection, NamedTuple, Optional
 
 from hermes_cli.providers import (
-    LLAMACPP_ALIASES, ProviderDef, custom_provider_aliases, determine_api_mode, get_label,
+    LLAMACPP_ALIASES, ProviderDef, custom_provider_aliases, custom_provider_ids, determine_api_mode, get_label,
     host_mandated_api_mode, is_aggregator, normalize_provider, overlay_profile_id, resolve_provider_full)
 from hermes_cli import provider_seam
 from hermes_cli.model_normalize import is_known_vendor_namespace, normalize_model_for_provider
@@ -207,6 +207,7 @@ class DirectAlias(NamedTuple):
     base_url: str
     api_key: str = ""
     key_env: str = ""
+    from_plugin: bool = False  # a provider plugin's answer, not a config row or built-in
 
 
 # Built-in direct aliases (extended via config.yaml model_aliases:)
@@ -315,6 +316,31 @@ def _ensure_direct_aliases() -> None:
     _DIRECT_ALIAS_LOADED = dict(fresh)
 
 
+def direct_alias_for(name: str, cfg: Optional[dict] = None, *, of: Collection[str] = ()) -> Optional[DirectAlias]:
+    """What *name* means to the bound profile: its config row (read from *cfg* when given) or a built-in, else a
+    provider plugin's answer (``providers.register_model_alias_hook``); *of* accepts only those providers' answers."""
+    from providers import resolve_model_alias
+    if cfg is None:
+        _ensure_direct_aliases()
+    row = (DIRECT_ALIASES if cfg is None else _load_direct_aliases(cfg)[0]).get(_clean(name).lower())
+    if row is None and (answer := resolve_model_alias(name, of)):
+        row = DirectAlias(model=answer[1], provider=answer[0], base_url="", from_plugin=True)
+    return row
+
+
+def startup_alias_for(raw: str, cfg: Optional[dict] = None, custom_ids: Optional[set[str]] = None) -> Optional[DirectAlias]:
+    """What ``-m raw`` runs: *raw* itself as an alias, else a plugin's alias typed behind ONE provider qualifier
+    (``openai-codex/seat-b7``) and answered by that provider. Startup, stored pins and the flagship check all ask here."""
+    from hermes_cli.models import normalize_provider as canonical, parse_model_input
+    if (hit := direct_alias_for(raw, cfg)) is not None:
+        return hit
+    provider, name = parse_model_input(raw, "", custom_ids=custom_ids)
+    if not provider:
+        provider, name = (part.strip() for part in (*re.split("[:/]", raw, maxsplit=1), "")[:2])
+    hit = direct_alias_for(name, cfg, of={provider.lower(), canonical(provider)}) if provider and name else None
+    return hit if hit and hit.from_plugin else None  # a config row behind a qualifier: the callers' rule, as before
+
+
 def direct_alias_api_key(alias: DirectAlias) -> str:
     """Resolve a direct alias's own credential, or "" when it has none.
 
@@ -387,36 +413,21 @@ def resolve_startup_model_route(
     if not raw:
         return None
 
-    if alias_config is None:
-        _ensure_direct_aliases()
-    aliases = DIRECT_ALIASES if alias_config is None else _load_direct_aliases(alias_config)[0]
-    direct = aliases.get(raw.lower())
+    custom_ids = custom_provider_ids(user_providers, custom_providers)
+    direct = startup_alias_for(raw, alias_config, custom_ids)
     if direct is not None:
-        if explicit_provider:
-            # An explicit --provider wins over the alias's own label; the alias contributes
-            # model/base_url only.
+        if explicit_provider:  # wins over the alias's own label; the alias gives model/base_url only
             return StartupModelRoute(model=direct.model, provider=explicit_provider, base_url=direct.base_url)
-        # Same owner as the interactive /model and oneshot paths: credential for the alias HOST.
-        # Resolve through the SAME owner the interactive /model and oneshot paths use: a URL-bearing alias
-        # must resolve its credential for the alias HOST, never for its provider label — a label like
-        # ``anthropic`` on a foreign URL would otherwise reach that provider's explicit-runtime branch and
-        # put the live vendor token on the foreign wire (#28660).
+        # Same owner as the interactive /model and oneshot paths: credential for the alias HOST (#28660).
         alias_provider, alias_key = direct_alias_runtime_request(direct)
         return StartupModelRoute(
             model=direct.model, provider=alias_provider, base_url=direct.base_url, api_key=alias_key or "")
 
     if explicit_provider:
         return None
-    # ``custom:<name>:<model>`` / ``<provider>:<model>`` — the same qualified form ``/model``
-    # accepts. Left undecoded, the configured default provider receives the unsplit string as
-    # the model name and the whole prompt goes to its endpoint before it 404s (#73943). The
-    # configured ids come from the caller's config, the same source the ``/`` branch below uses.
-    from hermes_cli.models import parse_model_input
-    from hermes_cli.providers import custom_provider_slug
-    custom_ids = {custom_provider_slug(str(entry.get("name") or key), str(key))
-                  for key, entry in (user_providers or {}).items() if isinstance(entry, dict)}
-    custom_ids.update(custom_provider_slug(str(entry.get("name") or ""))
-                      for entry in (custom_providers or []) if isinstance(entry, dict) and _clean(entry.get("name")))
+    # ``custom:<name>:<model>`` / ``<provider>:<model>``, as ``/model`` accepts it. Undecoded, the default provider
+    # gets the whole prompt under the unsplit name, then 404s (#73943). The ids come from the caller's config.
+    from hermes_cli.models import normalize_provider as catalog_id, parse_model_input
     qualified_provider, qualified_model = parse_model_input(raw, "", custom_ids=custom_ids)
     if qualified_provider:
         return StartupModelRoute(model=qualified_model, provider=qualified_provider)
@@ -441,19 +452,9 @@ def resolve_startup_model_route(
         f"custom:{entry.get('name', '').strip().lower()}"
         for entry in (custom_providers or [])
         if isinstance(entry, dict) and _clean(entry.get("name")))
-    try:
-        from hermes_cli.models import normalize_provider
-        canonical = normalize_provider(prefix)
-    except Exception:
-        canonical = prefix.lower()
-
-    if prefix.lower() in configured:
-        provider = prefix
-    elif canonical.lower() in configured:
-        provider = canonical
-    else:
-        return None
-    return None if is_aggregator(canonical) else StartupModelRoute(model=model, provider=provider)
+    canonical = catalog_id(prefix)
+    provider = next((p for p in (prefix, canonical) if p.lower() in configured), None)
+    return None if provider is None or is_aggregator(canonical) else StartupModelRoute(model=model, provider=provider)
 
 
 _AGGREGATOR_VENDOR_NAMESPACES = {
@@ -604,7 +605,7 @@ def resolve_startup_model_arg(
     carries no provider information (plain model id, or ``moa:`` which the
     caller handles first). Never raises: any resolution failure returns the
     input unchanged so the existing provider-side validation still runs.
-    Only DIRECT aliases (config-declared exact mappings) are honored here —
+    Only DIRECT aliases (exact mappings: config rows, plugin answers) are honored here —
     the catalog-search alias ladder needs network/credentials and belongs to
     the interactive ``/model`` path.
     """
@@ -618,6 +619,9 @@ def resolve_startup_model_arg(
     _typed = re.split(r"[:/]", raw, maxsplit=1)
     provider_seam.refresh("typed", _typed[0] if len(_typed) > 1 else raw)
     try:
+        direct = startup_alias_for(raw)
+        if direct is not None and direct.from_plugin:
+            return direct.provider, direct.model
         inline = _parse_inline_provider_model(
             raw, current_provider or "", user_providers, custom_providers
         )
@@ -632,16 +636,12 @@ def resolve_startup_model_arg(
             head = raw.split("/", 1)[0].split(":", 1)[0].strip().lower()
             if is_known_vendor_namespace(head):
                 return None, raw_model
-            # the right-hand side may itself be a direct alias (``xai:grok``)
-            _ensure_direct_aliases()
-            da = DIRECT_ALIASES.get(model.strip().lower())
+            da = DIRECT_ALIASES.get(model.strip().lower())  # it may itself be a direct alias (``xai:grok``)
             if da is not None and da.provider == provider:
                 model = da.model
             return provider, model
-        _ensure_direct_aliases()
-        da = DIRECT_ALIASES.get(raw.lower())
-        if da is not None:
-            return (da.provider or None), da.model
+        if direct is not None:
+            return (direct.provider or None), direct.model
     except Exception:  # pragma: no cover - resolution must never block startup
         logger.debug("startup -m alias resolution failed for %r", raw, exc_info=True)
     return None, raw_model
@@ -1071,9 +1071,7 @@ def resolve_alias(raw_input: str, current_provider: str, user_providers: Optiona
     :class:`AmbiguousAliasError` when several catalog models match."""
     key = raw_input.strip().lower()
 
-    _ensure_direct_aliases()
-    direct = DIRECT_ALIASES.get(key)
-    if direct is not None:
+    if (direct := direct_alias_for(key)) is not None:
         return (direct.provider, direct.model, key)
 
     # Reverse lookup so full names ("kimi-k2.5") route through direct aliases instead of
@@ -1588,7 +1586,9 @@ def _route_explicit_provider(st: _Switch) -> Optional[ModelSwitchResult]:
                 f"Specify the model explicitly: /model <model-name> --provider {st.explicit_provider}")
 
     try:
-        alias_result = resolve_alias(st.new_model, st.target_provider, st.user_providers, st.custom_providers)
+        da = direct_alias_for(st.new_model, of={st.target_provider.lower()})  # this provider's own answer first
+        alias_result = (da.provider, da.model, st.new_model.strip().lower()) if da else resolve_alias(
+            st.new_model, st.target_provider, st.user_providers, st.custom_providers)
     except AmbiguousAliasError as err:
         return st.fail(_ambiguous_alias_message(err), target_provider=st.target_provider)
     if alias_result is not None:
