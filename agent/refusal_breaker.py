@@ -18,7 +18,7 @@ of a false block instead:
   30 min, a validated answer from the same provider/model = cleared;
 * a changed history prefix (/compress, /undo, /new) drops the entry; another provider/model has
   its own key; an entry with no refusal for 6 h is dropped;
-* it never switches model and never falls back (2026-10-02 never-switch-model ruling).
+* it never switches model or falls back by itself; the user may switch with /model (:data:`NOTICE`).
 
 Kill switch: ``fallback.refusal_breaker: false`` (default on); nothing is recorded or checked.
 State is in-process memory only; a restart clears it.
