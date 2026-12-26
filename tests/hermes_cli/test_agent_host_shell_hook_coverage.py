@@ -45,6 +45,8 @@ AGENT_CONSTRUCTION_HOSTS: dict[str, str] = {
     "batch_runner.py": EXEMPT + ": standalone trajectory-generation runner, not a profile agent host",
     "cron/scheduler.py": CRON,
     "docs/boomerang-v2/evidence/qa-output/inv1_probe.py": EXEMPT + ": archived QA probe (#2156) against a scratch home, never imported",
+    "fabric/session/host.py": "fabric session process: main() registers the home's hooks (register_gate) before "
+                              "it takes a turn; tests/fabric/test_session_host.py",
     "gateway/kanban_boomerang_wake.py": GATEWAY + "; the boomerang-wake summary parent runs on the gateway's kanban ticker",
     "gateway/platforms/api_server.py": GATEWAY,
     "gateway/run_background.py": GATEWAY,
@@ -120,7 +122,7 @@ def test_every_aiagent_construction_site_has_a_hook_registering_host():
 @pytest.fixture
 def startup_spy(monkeypatch):
     """Record hook registration; neutralise plugin + MCP discovery side effects."""
-    import hermes_cli.mcp_startup as mcp_startup
+    from hermes_cli import mcp_startup
     import hermes_cli.plugins as plugins_mod
     import tools.mcp.manager as mcp_tool_discovery
 

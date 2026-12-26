@@ -107,6 +107,16 @@ def test_recall_shows_a_kept_source_when_the_claim_was_reworded(stores, make):
     assert profile == f"{text} [source: {MSG}]" and profile in auto
 
 
+def test_a_result_shown_fact_by_fact_labels_each_fact(stores, make):
+    _, hs, _ = stores
+    _fact(hs, "turn", f"{PLAIN}\n{UNCITED}\n{CITED}")
+    _fact(hs, "saved", "Ace requires a source for every decision.", owner_rule_source=MSG)
+    rows = _call(make("hindsight", hindsight_curate=True), "mem0_search", query="which rules")["results"]
+    shown = {f["memory"]: f.get("owner_rule") for r in rows for f in (r, *r.get("same_document", []))}
+    assert shown == {PLAIN: None, UNCITED: owner_rule.LABEL, CITED: None,
+                     "Ace requires a source for every decision.": f"source: {MSG}"}
+
+
 @pytest.mark.parametrize("text, kept", [
     (f"Ace ruled to pin Telegram msg 4184 (source: Discord msg {MSG}).", f"Telegram msg 4184, {MSG}"),
     (f"Ace ruled it in Discord {MSG}, about Telegram msg 4184.", f"{MSG}, Telegram msg 4184"),

@@ -75,6 +75,13 @@ def _insert(conn: GuardedConnection, table: str, rows: list[dict[str, Any]]) -> 
                      [row[name] for name in columns])
 
 
+def make_store(home: Path) -> None:
+    """*home*'s ``lcm.db``, made as the engine makes it when it first opens it: a pulled tree needs its tables."""
+    from .config import LCMConfig       # the engine imports this module's neighbours: not at import time
+    from .engine import LCMEngine
+    LCMEngine(config=LCMConfig(database_path=str(home / "lcm.db")), hermes_home=str(home))
+
+
 def import_session_tree(db_path: str | Path, payload_dir: str | Path, payload: dict[str, Any], *,
                         then: Optional[Callable[[dict[int, int]], None]] = None) -> dict[int, int]:
     """Make *payload* this store's whole record of its session, in one transaction, replacing what an earlier stay

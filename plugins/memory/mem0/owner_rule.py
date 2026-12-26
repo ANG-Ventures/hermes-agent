@@ -61,6 +61,12 @@ def note(row: Any, config: Any) -> str:
     return LABEL if lint.unsourced(text, root) else ""
 
 
+def noted(shown: dict, metadata: Any, config: Any) -> dict:
+    """One fact as mem0_search shows it: judged by its own text; a kept source is its whole document's."""
+    label = note({"memory": shown["memory"], "metadata": metadata}, config)
+    return {**shown, "owner_rule": label} if label else shown
+
+
 def line(row: Any, config: Any) -> str:
     """The row's text as the profile and the automatic recall show it."""
     label = note(row, config)

@@ -62,10 +62,12 @@ from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_in as li
 from hermes_cli import kanban_linear_intake as intake
 from hermes_cli import kanban_linear_out as lo
-from hermes_cli import kanban_linear_secret_release as sr
+from hermes_cli import kanban_linear_mask as km, kanban_linear_secret_release as sr
 from hermes_cli import kanban_linear_split_index as si
 from hermes_cli import kanban_mirror_egress as eg
 from hermes_cli import linear_client as lc
+from hermes_cli.kanban_linear_drift import DriftRead
+from hermes_cli.kanban_linear_mask_wire import MaskWire
 from hermes_cli.kanban_linear_request import LinearError, Requests
 from hermes_cli.kanban_linear_split_wire import SplitWire
 from hermes_cli.kanban_linear_unarchive import ISSUE_ARCHIVED, ISSUE_ID_OPS, RestoreArchived
@@ -333,7 +335,8 @@ class Unbound:
             real_text=bool(e.get("real_text")), intake="intake_creators" in e,
             large=large, attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
             verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact, split_index=split,
-            as_of=bool(e.get(settings.AS_OF_KEY)), waits=self.waits)
+            as_of=bool(e.get(settings.AS_OF_KEY)), waits=self.waits, live_panel=li.goes_by_text(conn, e),
+            masking=bool(e.get(settings.MASKED_TEXTS_KEY)))
 
     def _large(self) -> bool:
         e = self.enrollment
@@ -520,12 +523,13 @@ class _CheckpointReadback(dict):
         self.checkpoint_record, self.checkpoint_state = record, state
 
 
-class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
+class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, RestoreArchived, DriftRead):
     def __init__(self, conn: Optional[sqlite3.Connection], team_id: str, namespace: str, token_source: Callable[[], str],
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
                  real_text: bool = False, intake: bool = False, large: bool = False,
                  attribution: bool = False, verify_creator: bool = False, compact_index: bool = False,
-                 split_index: bool = False, as_of: bool = False, waits: bool = True) -> None:
+                 split_index: bool = False, as_of: bool = False, waits: bool = True, live_panel: bool = False,
+                 masking: bool = False) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
@@ -541,16 +545,18 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
         self._init_split(split_index)
         self.real_text = real_text   # the board's real_text approval: egress judges text by caps + secret patterns
         self.as_of = as_of   # t_721ce4c3: checkpoint_as_of approved: a card's receipt covers its status and priority too
+        self.masking = masking and real_text   # t_1e895c38: masked_texts approved: new masks are made
+        self._masked_ahead: set = set()   # the cards :meth:`_mask_ahead` has been through
         self.attribution = attribution   # t_d94d416c: comment_attribution approval (index entries carry a/t)
         self.intake = intake   # t_4cc00b6b: the board owner set intake_creators: a person's issue is handed to inbound
         self.verify_creator = verify_creator   # t_b4f6da79: moratorium_intake approved: read the creator's app/active
         self.token: Optional[str] = None
         self._init_requests(token_source, team_id)
         self.owned: set = set()  # issue ids read inside the team or created there: the only write targets
-        self.secret_texts: dict = {}   # t_a8b33652: (kind, key, field) -> released | refused, this run's decisions
+        self.secret_texts: dict = {}   # t_a8b33652: (kind, key, field) -> released | refused | masked, in this run
         self.last_refusal = ""  # why the last send raised: the caller's pending reason
         self._expect: dict = {}  # (kind, remote id) -> (payload sent, loose fields): read() waits for it
-        self._states: dict = {}
+        self._states, self.live_panel = {}, live_panel   # t_3fe03113: this app writes panels, so it is often the last editor
         self.native_skipped: set = set()  # issue ids seen without our metadata record: not taken in
         self._pre: Optional[dict] = None   # B1: {"issue": {id: node | None}, "comment": {id: node | None}} read now
         self._collect: Optional[list] = None   # B1: mutations queued, not sent, while a batch is put together
@@ -1256,30 +1262,6 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
         event = intake.IssueCreated(self.workspace, self.team_id, iid, *original)
         return (intake._title(event), intake._body(enr, event, iid)), original
 
-    def _wire(self, card: str, title: Any, body: Any) -> tuple:
-        """Decode only the exact receipt-bound staged values, not strings that resemble the encoding."""
-        bound = self._native_text(card)
-        if bound is None:
-            return title, body
-        (staged_title, staged_body), (plain_title, plain_body) = bound
-        head, rest = lo.split_body(body)
-        return (plain_title if title == staged_title else title,
-                head + plain_body if rest == staged_body else body)
-
-    def _unwire(self, card: str, local: dict, field: str, value: Any) -> Any:
-        """Map the receipt's original provider text back only while its encoding is the local/confirmed value."""
-        bound = self._native_text(card)
-        if bound is None:
-            return value
-        encoded, plain = bound
-        i = 0 if field == "title" else 1
-        head = "" if field == "title" else _prefix(local.get("body"))
-        confirmed = lo.confirmed_guard(self.conn, card, field)
-        if value == head + plain[i] and (local.get(field) == head + encoded[i]
-                                       or confirmed == lo.text_hash(encoded[i])):
-            return head + encoded[i]
-        return value
-
     def _card_record(self, issue: dict, task: Optional[str]) -> Optional[dict]:
         """A scoped binding needs the card entry, not just an index with a matching schema/URL."""
         meta = self._meta(issue)
@@ -1335,8 +1317,14 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
         """The egress decision for ``rev`` with no request (W6 F1): '' when every text and kind of it may leave, else
         the pending reason (also kept in ``last_refusal``). ``kanban_linear_out.flush`` asks it before any read or
         send of the revision. ``texts=False``: a card's title and description are not judged (Linear holds them)."""
-        self.last_refusal = egress_refusal(self._wired(rev), texts=texts, real_text=self.real_text, large=self.large,
-                                           attribution_on=self.attribution, released=self._released(rev.kind, rev.key))
+        def judge() -> str:
+            return egress_refusal(self._wired(rev), texts=texts, real_text=self.real_text, large=self.large,
+                                  attribution_on=self.attribution, released=self._released(rev.kind, rev.key)) \
+                or (self._carried(rev) if texts else "")
+        self._mask_ahead(rev)
+        self.last_refusal = judge()
+        while self.last_refusal and self._make_masks(rev):   # a mask of one text can call for one of another
+            self.last_refusal = judge()
         if not self.last_refusal:
             if rev.kind == "link":
                 reason = lo.link_scope(self.conn, rev.key, allow_removed=rev.payload.get("deleted") is True)
@@ -1358,11 +1346,11 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
         released = self._released(kind, key)
         if kind == "card":
             local = lo._text_values({f: state.get(f) for f in lo.TEXT_FIELDS})
-            wire = dict(zip(lo.TEXT_FIELDS, self._wire(key, state.get("title"), state.get("body"))))
+            wire = self._outgoing(kind, key, {f: state.get(f) for f in lo.TEXT_FIELDS})
             judged = tuple(local) if pending else ()
         else:
-            local = wire = {"comment": state.get("body"), "author": state.get("author"),
-                            "created_at": state.get("created_at")}
+            local = {"comment": state.get("body"), "author": state.get("author"), "created_at": state.get("created_at")}
+            wire = self._outgoing(kind, key, local)
             judged = tuple(local) if self.attribution else ("comment",)
         out = []
         for field, text in local.items():
@@ -1379,7 +1367,9 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
                         attribution(text, 1, released)
                     else:
                         _project(field, wire[field], self.real_text, large=self.large, released=released)
-                elif text and lo.remembered_secret(self.conn, kind, key, field, digest):
+                        if km.carried(self.conn, kind, key, field, text):
+                            code = f"egress:{SECRET_PATTERN}"
+                elif text and sr.remembered_secret(self.conn, kind, key, field, digest):
                     _no_secret(field, wire_text(field, wire[field]), released)
             except TransportRefused as exc:
                 if f":{sr.UNREADABLE}:" in exc.code:
@@ -1398,15 +1388,6 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
                 self.secret_texts[(kind, key, field)] = sr.RELEASED
             return ok
         return ask
-
-    def _wired(self, rev: lo.Revision) -> lo.Revision:
-        """``rev`` with a card's title and body in their Linear form (:meth:`_wire`): what egress judges."""
-        st = rev.payload.get("state") if rev.kind == "card" else None
-        if not isinstance(st, dict) or self._native_issue(rev.key) is None:
-            return rev
-        title, body = self._wire(rev.key, st.get("title"), st.get("body"))
-        return lo.Revision(rev.kind, rev.key, rev.generation, rev.remote_id,
-                           {**rev.payload, "state": {**st, "title": title, "body": body}})
 
     def send(self, rev: lo.Revision) -> None:
         if self.large and self._collect is None:
@@ -1599,7 +1580,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
 
     def _send_comment(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
-        body = _project("comment", st["body"], self.real_text, released=self._released("comment", rev.key))
+        body = self._comment_body(rev.key, st["body"])
         card = st["task_id"]
         issue = self._card_issue(card)
         iid, cid = issue["id"], linear_id(rev.remote_id)
@@ -1650,7 +1631,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
     def _publish_comment(self, rev: lo.Revision, expected_meta: dict) -> None:
         st = rev.payload["state"]
         card, cid = st["task_id"], linear_id(rev.remote_id)
-        body = _project("comment", st["body"], self.real_text, released=self._released("comment", rev.key))
+        body = self._comment_body(rev.key, st["body"])
         node = self._comment(cid)
         if node is None:
             return  # no proof yet; final read/retry will leave it pending, not create a second id
@@ -1858,7 +1839,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
         try:
             card = local["task_id"]
             released = self._released("comment", key)
-            body = _project("comment", local.get("body"), self.real_text, released=released)
+            body = self._comment_body(key, local.get("body"))
             issue = self._verify_comment(node, cid, self._card_iid(card), body)
             index = self._comment_binding(issue, card).get("comments", {})
             if isinstance(index, dict) and key not in index:
@@ -1913,15 +1894,15 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
         refuses it. Only the code is returned, never the label."""
         rev = lo.Revision("comment", key, 0, "", lo._payload("comment", key, local))
         texts = {"comment": local.get("body"), "author": local.get("author")}
-        held = lo._secret_remembered(self.conn, rev, texts)
+        held = sr._secret_remembered(self.conn, rev, texts)
         if held:
             return held.rpartition(": ")[2]
         try:
             released = self._released("comment", key)
-            _project("comment", local.get("body"), self.real_text, released=released)
+            self._comment_body(key, local.get("body"))
             attribution(local.get("author"), local.get("created_at"), released)
         except TransportRefused as exc:
-            lo._secret_remember(self.conn, rev, texts, f"comment {key}: {exc.code}")
+            sr._secret_remember(self.conn, rev, texts, f"comment {key}: {exc.code}")
             return exc.code
         return ""
 
@@ -1960,7 +1941,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
                 refused[key] = code
                 continue
             released = self._released("comment", key)
-            want[key] = (linear_id(rid), _project("comment", local["body"], self.real_text, released=released),
+            want[key] = (linear_id(rid), self._comment_body(key, local["body"]),
                          attribution(local["author"], local["created_at"], released))
         if not want:
             return done, refused
@@ -2206,9 +2187,9 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
         variables = {"team": self.team_id, "since": c["since"], "first": PAGE, "after": c["after"], "me": self.me}
         if self._states or self._known(f"team:{self.team_id}"):
             self.setup()
-            data, err = self._call("Issues", variables)
+            data, err = self._first_page(DOCS["Issues"], variables)
         else:   # B2: the team's states come in the same request; an idle tick is this one (and Viewer, once per token)
-            data, err = self._request("Issues", ISSUES_WITH_TEAM, {**variables, "teamId": self.team_id})[:2]
+            data, err = self._first_page(ISSUES_WITH_TEAM, {**variables, "teamId": self.team_id})
             if not err:
                 self.setup(data)
         conn_ = data.get("issues")
@@ -2227,8 +2208,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
                 out.append(it)
         page = conn_.get("pageInfo") or {}
         more = bool(page.get("hasNextPage")) and bool(page.get("endCursor"))
-        nxt = ({"since": c["since"], "after": page["endCursor"], "max": top} if more
-               else {"since": top, "after": None, "max": top})
+        nxt = {"since": c["since"] if more else top, "after": page["endCursor"] if more else None, "max": top}
         return li.Page(tuple(out), json.dumps(nxt, sort_keys=True), more)
 
     def _remote(self, n: dict) -> Optional[li.RemoteIssue]:
@@ -2300,21 +2280,21 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
                  and (type(initial_priority) is int or lin != out_priority((local or {}).get("priority"))))
         kept = moved and not by_other
         request = self._status_request(n, meta, local.get("status")) if rid and local else None
-        if not native and not by_other and not comments and not kept and not request:
-            return None  # a native record also rechecks its staged admission and local identity
-        title = description = priority = None
-        if kept:
-            priority = _PRIORITY_IN.get(lin)
-            actor = next((h["actor"]["id"] for h in sorted(history, key=lambda h: h.get("createdAt") or "",
-                                                            reverse=True)
-                          if (h.get("actor") or {}).get("id") not in (None, self.me)), None)
-        if by_other or (native and (n.get("title") != card.get("title") or not self._ours(
-                "card", n["id"], n.get("description") or "", card.get("body")))):
+        title, description, priority = None, None, _PRIORITY_IN.get(lin) if moved else None
+        edited = by_other or (native and (n.get("title") != card.get("title") or not self._ours(
+            "card", n["id"], n.get("description") or "", card.get("body"))))
+        if edited or (self.live_panel and not native):
             title = self._unwire(task, local or {}, "title", self._live_title(n, card, native))
             desc = (self._body(n, card, (local or {}).get("body")) if card else (n.get("description") or ""))
             description = self._unwire(task, local or {}, "body", desc)
-            if moved:
-                priority = _PRIORITY_IN.get(lin)
+        if not edited and not li.text_moved(self.conn, task, title, description, (local or {}).get("body")):
+            title = description = None
+        if not native and not edited and title is None and not comments and not kept and not request:
+            return None  # a native record also rechecks its staged admission and local identity
+        if kept or (self.live_panel and not by_other):
+            actor = next((h["actor"]["id"] for h in sorted(history, key=lambda h: h.get("createdAt") or "",
+                                                            reverse=True)
+                          if (h.get("actor") or {}).get("id") not in (None, self.me)), None)
         revision = n.get("updatedAt")
         return li.RemoteIssue(issue_id=n["id"], workspace_id=self.workspace or "", team_id=self.team_id,
                               updated_at=(revision or "") if native else (revision or EPOCH),

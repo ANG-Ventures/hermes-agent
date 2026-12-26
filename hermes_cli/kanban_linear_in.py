@@ -45,6 +45,8 @@ from hermes_cli.kanban_linear_rebuild import board_sync_lock   # the one per-boa
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_intake as intake
+from hermes_cli import kanban_linear_mask as km
+from hermes_cli.kanban_backend_setting import LIVE_PANEL_KEY
 
 _DDL = (
     "CREATE TABLE IF NOT EXISTS linear_in_state (singleton INTEGER PRIMARY KEY CHECK (singleton = 1),"
@@ -145,6 +147,23 @@ class PollReport:
     rejected: list = field(default_factory=list)         # (task_id or issue_id, reason)
     out_of_scope: list = field(default_factory=list)     # (task_id or issue_id, workspace_id, team_id): untouched
     comments: list = field(default_factory=list)         # (task_id, comment_id, local comment id)
+
+
+def goes_by_text(conn, enrollment: dict) -> bool:
+    """t_3fe03113: whether a poll asks :func:`text_moved` on this board: it has live panels, or had them. A panel sent
+    before the key was removed may hide a person's edit that no poll has read yet."""
+    return bool(enrollment.get(LIVE_PANEL_KEY)) or (conn is not None and cap.linear_panels_written(conn))
+
+
+def text_moved(conn, card: str, title: Optional[str], body: Optional[str], local_body: Optional[str]) -> bool:
+    """t_3fe03113, asked only where :func:`goes_by_text`, since this app is often the last editor there: ``title`` and
+    ``body``, as a poll would import them, are not the texts last confirmed on both sides, so a person changed them. Exact,
+    like the send path's collision check (``kanban_linear_out._person_edits``). None: not asked."""
+    from hermes_cli import kanban_linear_out as lo
+    if title is None:
+        return False
+    live = lo._text_values({"title": title, "body": body}, local_body, remote=True)
+    return any(lo.confirmed_guard(conn, card, f) not in (None, lo.text_hash(v)) for f, v in live.items())
 
 
 def board_path(conn) -> str:
@@ -249,6 +268,15 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
                 lo.hold_rejected_text(conn, task.id, lo.ORIGIN_LINE)
         report.rejected.append((task.id, lo.ORIGIN_LINE))
         return
+    restored = km.imported(conn, task.id, given, task.body)
+    if restored is None:   # t_1e895c38: which local line ends the person's text keeps is not known: nothing is imported
+        with kb.write_txn(conn):
+            if _pending(conn, task.id):
+                raise _Pending()
+            lo.hold_rejected_text(conn, task.id, km.CHANGED)
+        report.rejected.append((task.id, km.CHANGED))
+        return
+    given = restored
     # Native priority on the local bucket can still be a move from the bound provider baseline. Schedule a
     # metadata refresh inside the same guarded transaction even if capture sees no changed card fields.
     changes = {k: v for k, v in given.items() if getattr(task, k) != v or (it.native_record and k == "priority")}

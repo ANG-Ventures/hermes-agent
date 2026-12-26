@@ -21,7 +21,8 @@ import sqlite3
 from types import SimpleNamespace
 from typing import Any, Iterable, NamedTuple, Optional
 
-from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_status_move as status_move
+from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_out as lo
+from hermes_cli import kanban_status_move as status_move
 from hermes_cli.kanban_workflow import ARCHIVED, DEFAULT_STATUSES, DEFAULT_WORKFLOW
 
 LOOKS = 5
@@ -65,6 +66,30 @@ def settle(conn: sqlite3.Connection, tr: Any, movers: Iterable[str], *, dry_run:
     for card, move in sorted(found.items()):   # not under the lock: a verb may take minutes, and a claim waits for it
         lines += _settle_card(conn, card, *held[card], move, frozenset(movers), dry_run)
     return lines
+
+
+def reconcile_status_requests(conn: sqlite3.Connection, transport: Any) -> None:
+    """The cursor cannot signal local convergence. Recheck just the held cards under the sync lock."""
+    from hermes_cli.kanban_linear_transport import TransportRefused, linear_id
+    with lo.board_sync_lock(conn):
+        rows = conn.execute(
+            "SELECT c.key, s.remote_id FROM kanban_linear_out_conflict c "
+            "JOIN kanban_linear_out_sent s ON s.kind=c.kind AND s.key=c.key "
+            "WHERE c.kind='card' AND instr(c.reason, 'status_request ') = 1"
+        ).fetchall()
+        for card, rid in rows:
+            try:
+                live = transport.workflow_state(card, linear_id(rid))
+            except TransportRefused:   # in another team by now: its state there says nothing about this board
+                if transport.drift is None:
+                    raise
+                continue
+            if not live:
+                continue
+            with lo._txn(conn):
+                state = cap._state(conn, "card", card)
+                if state and state["status"].capitalize() == live:
+                    lo.drop_status_hold(conn, card)
 
 
 def _moved_again(conn: sqlite3.Connection, card: str, move: Any, dry_run: bool) -> str:

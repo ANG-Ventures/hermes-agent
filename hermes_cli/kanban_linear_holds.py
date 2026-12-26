@@ -126,9 +126,11 @@ class _Reader:
         return self._unsent[card]
 
     def hold(self, card: str, status: str) -> Optional[Hold]:
-        from hermes_cli import kanban_linear_out as lo
+        from hermes_cli import kanban_linear_drift as drift, kanban_linear_out as lo
         if (reason := self.conflicts.get(card)) is not None:
             return Hold(lo.REFUSE_CONFLICT, _CONFLICT_TEXT.get(reason.split(" ")[0], _CONFLICT_OTHER), reason)
+        if (drifted := drift.hold(self.conn, card)) is not None:   # t_45676716: what the last sync found done in Linear
+            return Hold(*drifted)
         parents = [] if status in CLOSED else lo._gating_parents(self.conn, card)
         if stuck := [p for p in parents if p in self.conflicts]:
             return Hold(lo.REFUSE_PARENT_CONFLICT, "A parent card is held in Linear, so this card cannot be claimed or "
@@ -140,7 +142,7 @@ class _Reader:
             return self._withheld(card, unsent) or Hold(
                 lo.REFUSE_PENDING, "The newest change to this card is not confirmed in Linear yet, and the card cannot "
                                    "be claimed before linear-sync or the claim itself confirms it.")
-        if late := [p for p in parents if self.unsent(p)]:
+        if late := [p for p in parents if self.unsent(p) and lo._holds_claim(self.conn, p)]:
             return Hold(lo.REFUSE_PARENT_PENDING, "A parent card's newest change is not confirmed in Linear yet, so this "
                                                   "card cannot be claimed.", ", ".join(late))
         return self._last_claim(card) if status in CLAIMABLE else None
@@ -159,7 +161,7 @@ class _Reader:
                 return Hold(lo.ORIGIN_LINE_EGRESS, "The card's text begins with an 'origin:' line of its own, which is "
                                                    "never sent to Linear, so the card waits until that line is changed.")
             digest = lo.text_hash(text)
-            if sr.known(self.conn, digest) or (lo.remembered_secret(self.conn, kind, key, name, digest)
+            if sr.known(self.conn, digest) or (sr.remembered_secret(self.conn, kind, key, name, digest)
                                                and not self._released(kind, key, name, digest)):
                 return Hold(f"{lo.SECRET_PATTERN_EGRESS}{label}", "This text looks like it holds a secret, so it is kept "
                             "out of Linear until it is edited or the operator releases a false match.")

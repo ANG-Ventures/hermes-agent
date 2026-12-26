@@ -143,6 +143,15 @@ They also coexist inside one run. A kanban task executes in an isolated managed 
 
 ## Core concepts
 
+The dispatcher reminds the home session about undated `human:apollo` todo cards
+with no open dependency after 24 quiet hours. A reminder starts another 24-hour
+window without changing card status. Longest quiet first, the dispatcher sends up to
+`kanban.apollo_idle_wake_per_tick` (default 3) reminders per tick and
+`kanban.apollo_idle_wake_per_day` (default 12) per board per calendar day in the
+configured time zone. Set `kanban.apollo_idle_wake: false` in the
+board home's `config.yaml` to disable these reminders without disabling timed wakes.
+
+
 - **Board** — a standalone queue of tasks with its own SQLite DB, workspaces
   directory, and dispatcher loop. A single install can have many boards
   (e.g. one per project, repo, or domain); see [Boards (multi-project)](#boards-multi-project)
@@ -413,6 +422,19 @@ After the move, `<home>/kanban/coordinator.json` on the old computer names the n
 For a suspected database problem, `hermes kanban --board restored repair` checks integrity. This can **modify the board**: for supported index-only corruption it backs up the damaged database and rebuilds the affected indexes. It reports other corruption without repairing it.
 
 For a multi-line task, use `hermes kanban create "Review the report" --body-file brief.md` or `--body-file -` to read stdin instead of `--body`. When subscribing with `hermes kanban notify-subscribe`, `--notifier-profile` selects the agent that delivers the notification, not the worker assigned to the card. It defaults to the active agent.
+
+### What started a card
+
+Two optional facts say why a card exists and what its result is worth to you. They are for measurement only: nothing is
+gated, ordered or refused by them, and a create without them succeeds and prints one line asking for them.
+
+- `--started-by`: `owner-ask`, `owner-fault`, `found-fault`, `pipeline-repair`, `upkeep` or `agent-idea`. Add the message
+  id for the first two (`owner-ask:<id>`). When it is absent, a card from a main-red or CI producer is recorded as
+  `pipeline-repair`, and a card whose body cites a Discord message id as `owner-ask`.
+- `--owner-notices`: one line on what you will notice when it is done, or `nothing`.
+
+`hermes kanban edit <id>` takes the same flags, the `kanban_create` tool takes `started_by` and `owner_notices`, and
+`hermes kanban show <id>` prints both.
 
 ## File attachments
 
@@ -1443,6 +1465,7 @@ hermes kanban create "<title>" [--body ...] [--assignee <profile>]
                                 [--max-retries N]
                                 [--goal] [--goal-max-turns N]
                                 [--skill <name>]...
+                                [--started-by CLASS[:MESSAGE_ID]] [--owner-notices "<one line>"]
                                 [--json]
 hermes kanban list [--mine] [--assignee P] [--status S] [--tenant T] [--archived]
         [--workflow-template-id <id>] [--current-step-key <key>]

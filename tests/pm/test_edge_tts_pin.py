@@ -194,6 +194,33 @@ def test_only_a_selected_generation_that_holds_the_pin_is_worth_a_restart(
     assert "edge_tts" not in sys.modules  # the other generation is read, never imported
 
 
+@pytest.mark.parametrize("broken, error", [
+    ("install_command", RuntimeError("the committed selection is broken")),
+    ("_selected_holds_pin", PermissionError("the selected environment is unreadable")),
+])
+def test_a_failed_explanation_never_replaces_the_install_error(site, monkeypatch, caplog, broken, error):
+    def fail(_extra):
+        raise error
+
+    _install(site, "7.2.7")
+    refused = pm.InstallError("venv", "lazy installs are disabled")
+
+    def sync(_names=None):
+        raise refused
+
+    monkeypatch.setattr(client, "sync_venv", sync)
+    monkeypatch.setattr("pm.environments_adopt.restart_needed",
+                        lambda _root: "newer" if broken == "_selected_holds_pin" else None)
+    monkeypatch.setattr(extras, broken, fail)
+    with caplog.at_level(logging.WARNING, logger="pm.extras"), pytest.raises(pm.InstallError) as raised:
+        extras.ensure_import("edge-tts")
+    assert raised.value is refused
+    (record,) = [record for record in caplog.records if record.name == "pm.extras"]
+    assert record.levelno == logging.WARNING
+    line = record.getMessage()
+    assert "edge-tts 7.2.7 is older" in line and "lazy installs are disabled" in line
+
+
 def test_the_tool_error_names_the_same_command_as_the_log(site, monkeypatch):
     monkeypatch.setattr(tts_tool, "_import_edge_tts", lambda: importlib.import_module("no_such_edge_tts"))
     monkeypatch.setattr(tts_tool, "_check_neutts_available", lambda: False)
