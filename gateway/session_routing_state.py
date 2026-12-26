@@ -40,6 +40,10 @@ class RoutingIndexState:
     lock: RoutingLock = field(default_factory=lambda: MemoryLock("session_store", threading.Lock()))
     load_lock: threading.Lock = field(default_factory=threading.Lock)
     save_lock: threading.Lock = field(default_factory=threading.Lock)
+    # Held around each sessions.json index write, inline or by the writer thread, and taken before that thread pops
+    # its queued snapshot: an inline write finds an older one on disk or still queued, never in between.
+    mirror_write_lock: threading.Lock = field(default_factory=threading.Lock)
+    mirror_retirements: set[str] = field(default_factory=set)  # alias keys no landed mirror write dropped yet; same lock
     entry_write_stripes: tuple[threading.Lock, ...] = field(
         default_factory=lambda: tuple(threading.Lock() for _ in range(32)))
     entries: dict[str, SessionEntry] = field(default_factory=dict)
@@ -146,6 +150,7 @@ class SessionStoreHost:
     route_named: Optional[Callable[..., Any]]
     _has_active_processes_fn: Optional[Callable[[str], Any]]
     _write_sessions_json: bool
+    _sessions_json_cv: threading.Condition
     _db_pinned: object
     _db_handle_cache: RecoverableHandleCache
     _profile_home_cache: dict[str, Optional[Path]]
@@ -185,6 +190,9 @@ class SessionStoreHost:
         def _routing_data_locked(self) -> dict[str, Any]: ...
         def _routing_save_locked(self, *replaced: str) -> tuple[dict[str, Any], int]: ...
         def _persist_routing_data(self, data: dict[str, Any], generation: int) -> bool: ...
+        @staticmethod
+        def _loop_is_running() -> bool: ...
+        def _queue_sessions_json_save(self, data: dict[str, Any], generation: int, *, retired_keys: Any = ()) -> None: ...
         def _save_entry(self, session_key: str, *, entry_data: Optional[dict[str, Any]] = None, lock_held: bool = False, revision: Optional[int] = None) -> bool: ...
         def _persist_entry_candidate(self, session_key: str, prepare_locked: Any, publish_locked: Any) -> bool: ...
         def _generate_session_key(self, source: SessionSource, key_source: Optional[SessionSource] = None) -> str: ...
