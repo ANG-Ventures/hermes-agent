@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional
 
 from agent.subagents import results_folder
 from agent.subagents.redaction import mask_numeric_fields, redact_summary
-from utils import atomic_json_write
+from utils import atomic_json_write, atomic_write_text
 
 logger = logging.getLogger(__name__)
 
@@ -328,9 +328,12 @@ def _write_manifest(delegation_id: str, task_list: list[dict[str, Any]],
                 "status": "running"} for i, t in enumerate(task_list)]})
 
 
-def _write_result(directory: Path, entry: dict[str, Any], answer: Optional[str]) -> str:
-    """The finished task's answer in full, readable before its completion message is delivered; returns the path."""
+def _write_result(directory: Path, entry: dict[str, Any], answer: Optional[str], keep: bool) -> str:
+    """The finished task's answer in full, readable before its completion message is delivered; returns the path.
+    ``keep``: a file that is already there stays."""
     path = directory / f"task-{entry['task_index']}.result.md"
+    if keep and path.exists():
+        return str(path)
     head = [f"{key}: {entry[key]}" for key in ("status", "exit_reason", "error") if entry.get(key) is not None]
     if entry.get("schema_valid") is False:  # a pass is not repeated: it was given to the parent's copy, not this one
         head.append("schema_valid: False")
@@ -338,19 +341,21 @@ def _write_result(directory: Path, entry: dict[str, Any], answer: Optional[str])
         answer = redact_summary(entry.get("summary"), "schema_valid" in entry, True)
     # Redacted like the .log files, which share this mounted dir. ``answer`` is redacted already, and a second pass
     # over the whole text can break a structured answer. Masking its numeric credentials cannot.
-    path.write_text("\n".join([_redact("\n".join([*head, *results_folder.lines(entry)])), "",
-                               mask_numeric_fields(str(answer or "(no summary)")), ""]), encoding="utf-8")
+    # Atomic: a file that exists is a whole answer, also when its writer was killed. An existing one keeps its mode,
+    # which the mounted reader needs.
+    atomic_write_text(path, "\n".join([_redact("\n".join([*head, *results_folder.lines(entry)])), "",
+                                       mask_numeric_fields(str(answer or "(no summary)")), ""]), preserve_mode=True)
     return str(path)
 
 
 def update_manifest_statuses(delegation_id: Optional[str],
                              results: list[dict[str, Any]],
                              home: Optional[Path] = None, *, completed: bool = True,
-                             answers: Optional[dict[int, str]] = None) -> None:
+                             answers: Optional[dict[int, str]] = None, keep_results: bool = False) -> None:
     """Best-effort per-task status update once the batch has aggregated (``completed=False``: tasks settled
     before the batch ran, e.g. ones their backend refused, while the rest still run). A task that ended also gets
     its result file, named by the manifest's ``result``. ``answers``: whole answers by task index, for entries whose
-    summary was cut to the parent's budget."""
+    summary was cut to the parent's budget. ``keep_results``: a result file that is already there is not replaced."""
     if not delegation_id:
         return
     with _best_effort("manifest update"), _locked_manifest(delegation_id, home) as mp:
@@ -362,7 +367,7 @@ def update_manifest_statuses(delegation_id: Optional[str],
                 task["status"] = r.get("status", task.get("status"))
                 if task["status"] != "timed_out_running":  # that child still works; its late completion settles it
                     with _best_effort("result write"):  # the status is written with or without it
-                        task["result"] = _write_result(mp.parent, r, (answers or {}).get(task["index"]))
+                        task["result"] = _write_result(mp.parent, r, (answers or {}).get(task["index"]), keep_results)
                 task.pop("error", None)  # a stopped unit that still finished replaces the stop with its own outcome
                 if r.get("error"):
                     task["error"] = _one_line(_redact(str(r["error"])), _KICKOFF_MAX)
@@ -391,7 +396,8 @@ def settle_unfinished(delegation_id: str, status: Any, error: Any, home: Optiona
         entries = [known.get(t["index"]) or {**rest, "task_index": t["index"]}
                    for t in json.loads(mp.read_text(encoding="utf-8-sig"))["tasks"] if t["status"] == "running"]
         if entries:
-            update_manifest_statuses(delegation_id, entries, home=home)
+            # A unit killed after it wrote an answer and before the manifest named it leaves both: the answer stays.
+            update_manifest_statuses(delegation_id, entries, home=home, keep_results=True)
 
 
 def prune_stale_live_dirs(max_age_days: int = LIVE_RETENTION_DAYS, root: Optional[Path] = None) -> int:

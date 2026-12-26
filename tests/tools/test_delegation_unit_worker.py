@@ -244,6 +244,19 @@ def test_a_stop_does_not_replace_the_answer_of_a_unit_that_finishes_meanwhile(un
     assert "the full answer" in Path(task["result"]).read_text(encoding="utf-8")
 
 
+def test_a_unit_killed_between_its_answer_and_its_manifest_keeps_the_answer(unit, home, monkeypatch):
+    """The answer is on disk, the manifest still says ``running``: settling it must not replace the answer."""
+    create_live_transcripts([{"goal": "g"}], delegation_id=unit.did, home=home)
+    with monkeypatch.context() as died:
+        died.setattr(live_log, "atomic_json_write", lambda *a, **k: (_ for _ in ()).throw(OSError("killed here")))
+        update_manifest_statuses(unit.did, [{"task_index": 0, "status": "completed", "summary": "the full answer"}],
+                                 home=home)
+    _killed(unit, home)
+    [task] = json.loads((live_transcript_root(home) / unit.did / "manifest.json").read_text(encoding="utf-8"))["tasks"]
+    assert task["status"] == "failed" and "unit worker ended without a result" in task["error"]
+    assert "the full answer" in Path(task["result"]).read_text(encoding="utf-8")
+
+
 def test_without_a_card_env_the_runner_refuses(monkeypatch):
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     assert duw.run(runner_factory=Model().factory, parent_factory=_parent) == 2
