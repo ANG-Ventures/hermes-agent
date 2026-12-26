@@ -1,5 +1,7 @@
 """Structured delivery failures take precedence over adapter wording."""
+import asyncio
 import sqlite3
+from itertools import product
 from unittest.mock import Mock
 
 import pytest
@@ -105,6 +107,91 @@ def test_boot_adoption_preserves_the_final_attempt_after_cooldown(kind):
     claim, = dl.sweep_failed_for_runtime("telegram", now=due)
     assert claim["attempts"] == dl.MAX_ATTEMPTS and claim["marker"] == dl.FLOOD_MARKER
     assert not dl.sweep_failed_for_runtime("telegram", now=due + 1)
+
+
+def _main_retry_not_before(updated_at, last_error, attempts):
+    """Main d5a5735b, with unchanged helpers qualified and policy constants frozen."""
+    if dl.is_flood_error(last_error):
+        return dl.flood_not_before(updated_at, last_error)
+    text = str(last_error or "").strip().lower()
+    if dl.is_reconnect_only(text):
+        return dl._failed_stamp(updated_at)
+    if dl.classify_dead_error(text):
+        return None
+    spent = int(attempts or 0)
+    if spent >= 3 - 1:
+        return None
+    return dl._failed_stamp(updated_at) + (30.0, 120.0)[spent]
+
+
+def test_retry_grid_against_main(monkeypatch):
+    from gateway.config import Platform
+    from gateway.platforms.base import SEND_ERROR_KINDS
+
+    texts = ("Flood control exceeded. Retry in 185 seconds", "flood_control:95",
+             "send_path_degraded", "Bad Request: chat not found", "opaque")
+    assert dl.classify_dead_error(texts[3]) and dl.is_reconnect_only(texts[2])
+    monkeypatch.setattr(dl, "_deferred_boot_claims", {"boot"})
+    cells = product((p.value for p in Platform), texts, range(dl.MAX_ATTEMPTS + 1),
+                    (None, *sorted(SEND_ERROR_KINDS)), (None, 0, 5, 3600), (False, True))
+    differences = []
+    for count, cell in enumerate(cells, 1):
+        platform, text, attempts, kind, delay, boot = cell
+        main = _main_retry_not_before(100, text, attempts)
+        due = dl.retry_not_before(100, text, attempts, platform=platform, error_kind=kind,
+                                  retry_after=delay, obligation_id="boot" if boot else "runtime")
+        if kind is None and delay is None and not boot:
+            assert due == main, cell
+        if kind == "forbidden" and delay is None and not boot:
+            assert due == main, cell
+        if due is not None:
+            if main is None:
+                # Main sends this reserved attempt immediately at boot, not at runtime.
+                # Only a boot-deferred cooldown can move that send onto the timer.
+                assert boot and attempts == dl.MAX_ATTEMPTS - 1 and text == "opaque", cell
+                assert delay in (5, 3600) or (kind == "rate_limited" and delay is None), cell
+                assert due >= 100 + (delay if delay is not None else 60), cell
+            else:
+                assert due >= main, cell
+        if due != main:
+            differences.append((*cell, main, due))
+    print(f"cells={count} differences={len(differences)}")
+    for difference in differences:
+        print(difference)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [None, "rate_limited"])
+async def test_deferred_timer_sends_once_across_second_restart(monkeypatch, kind):
+    from tests.gateway.test_delivery_ledger import TestGatewayRedeliverySweep, _record
+
+    _record()
+    dl.mark_failed("ob-1", "opaque", error_kind=kind, retry_after=185.5)
+    _execute("UPDATE delivery_obligations SET attempts=?", (dl.MAX_ATTEMPTS - 1,))
+    adapter = TestGatewayRedeliverySweep._adapter()
+
+    def restart():
+        _execute("UPDATE delivery_obligations SET owner_pid=NULL, owner_started_at=NULL")
+        monkeypatch.setattr(dl, "_deferred_boot_claims", set())
+        runner = TestGatewayRedeliverySweep._runner(adapter)
+        runner._running = True
+        return runner
+
+    runner = restart()
+    assert await runner._redeliver_pending_obligations() == 0
+    adapter.send.assert_not_awaited()
+    timer, = runner._flood_redelivery_tasks.values()
+    # Advance the refusal age past the deadline, then wake the actual timer.
+    _execute("UPDATE delivery_obligations SET updated_at=updated_at-186")
+    runner._flood_redelivery_wakes["slack", "default"].set()
+    await asyncio.wait_for(timer, timeout=10)
+    adapter.send.assert_awaited_once()
+    row = read("ob-1")
+    assert row["state"] == "delivered" and row["attempts"] == dl.MAX_ATTEMPTS
+    second = restart()
+    assert await second._redeliver_pending_obligations() == 0
+    assert not getattr(second, "_flood_redelivery_tasks", {})
+    adapter.send.assert_awaited_once()
 
 
 def test_discord_channel_missing_is_terminal():

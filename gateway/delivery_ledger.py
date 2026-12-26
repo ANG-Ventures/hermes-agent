@@ -165,7 +165,8 @@ def retry_not_before(updated_at: Any, last_error: Any, attempts: Any, *, platfor
     reserves the LAST budgeted attempt for boot (including a deferred boot claim). An unclassified outage can outlast any timer, and a row
     the timer abandoned would be lost for good; leaving one attempt keeps it recoverable by the boot
     sweep after a restart, which is a real recovery signal."""
-    if error_kind == "forbidden" or (platform == "discord" and error_kind == "not_found"):
+    # A permission denial can be lifted; keep the legacy dead-chat check and backoff.
+    if platform == "discord" and error_kind == "not_found":
         return None
     # Metadata can extend the old deadline, never bypass a terminal or budget guard.
     text = str(last_error or "").strip().lower()
@@ -180,6 +181,9 @@ def retry_not_before(updated_at: Any, last_error: Any, attempts: Any, *, platfor
         if spent == MAX_ATTEMPTS - 1:
             # This is the delayed boot send, not a new runtime retry.
             if obligation_id not in _deferred_boot_claims:
+                return None
+            # Boot can only have deferred a positive wait (or the typed default).
+            if retry_after == 0 or (error_kind != "rate_limited" and (retry_after or 0) <= 0):
                 return None
             return typed_flood_deadline(updated_at, last_error, error_kind, retry_after)
         due = _failed_stamp(updated_at) + _RETRY_BACKOFF_SECONDS[spent]
