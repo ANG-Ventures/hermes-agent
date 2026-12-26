@@ -83,12 +83,13 @@ def foreign_pr_refs(*texts: Optional[str], metadata: Optional[dict] = None,
 
 
 QUERY_TIMEOUT_SECONDS = 10
-# The one PR-state read of a completion: 0.06-0.7 s measured on the Studio at load 255 (t_ec935137).
-STATE_TIMEOUT_SECONDS = 5
+# A completion's read of a PR that gates it: 0.06-0.7 s measured on the Studio at load 255 (t_ec935137).
+GATING_TIMEOUT_SECONDS = 5
 NOT_FOUND = "NOT_FOUND"
 
 
-def query_pr_state(repo: str, number: int, env: Optional[dict] = None) -> Optional[dict]:
+def query_pr_state(repo: str, number: int, env: Optional[dict] = None,
+                   timeout: float = QUERY_TIMEOUT_SECONDS) -> Optional[dict]:
     """REST PR state: ``{"state": OPEN|CLOSED|MERGED|NOT_FOUND}`` or None.
 
     Unlike :func:`kanban_pr_gate.query_pr` this separates a definite 404
@@ -103,7 +104,7 @@ def query_pr_state(repo: str, number: int, env: Optional[dict] = None) -> Option
             # resolve an unrelated owner/repo/number there and let a MERGED answer close the card (Prism 7cf1422cf1d2)
             ["gh", "api", "--hostname", "github.com", f"repos/{repo}/pulls/{number}"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=STATE_TIMEOUT_SECONDS, check=False, env=env,
+            timeout=timeout, check=False, env=env,
         )
     except (OSError, subprocess.SubprocessError, TimeoutError):
         return None
@@ -128,28 +129,33 @@ def query_pr_state(repo: str, number: int, env: Optional[dict] = None) -> Option
     return out
 
 
-def assignee_first(query: Optional[Callable[..., Optional[dict]]], ident: Callable[[], tuple]) -> Optional[QueryFn]:
+def assignee_first(query: Optional[Callable[..., Optional[dict]]], ident: Callable[[], tuple],
+                   metadata: Optional[dict] = None, survivor_pr=None) -> Optional[QueryFn]:
     """``query`` as the card's profile (``ident() -> (resolved, gh env)``), then as the ambient login when the profile
     did not find the PR or could not read it.
 
     The ambient read decides, so None (rate limit) stays fail-closed and a definite 404 stays NOT_FOUND even when the
     assignee read failed, e.g. a routed profile with no login of its own (Prism 3a5427313c61, also at df6d7581).
-    A read that ran into the time limit is not asked again: the ambient read asks the same slow GitHub (t_ec935137).
-    Only the ``gh`` read takes an identity; any other ``query`` (none, or a test's) is returned as it is."""
+    Unread, a declared PR (any PR when none is declared) sends the card to review, so its read is short, and one that ran
+    into that limit is not repeated (t_ec935137). A prose mention beside a declared PR would be dropped when unread, so it
+    keeps both full reads (Prism 7b0a5caed65d). Only the ``gh`` read takes an identity; any other ``query`` is returned
+    as it is."""
     if query is not query_pr_state:
         return query
+    declared = {(r.repo.lower(), r.number)
+                for r in split_fleet(extract_pr_refs(metadata=metadata, survivor_pr=survivor_pr))[0]}
 
     def _q(repo: str, number: int) -> Optional[dict]:
+        short = {"timeout": GATING_TIMEOUT_SECONDS} if not declared or (repo.lower(), number) in declared else {}
         resolved, env = ident()
-        if not resolved or env is None:
-            return query(repo, number)
-        started = time.monotonic()
-        mine = query(repo, number, env=env)
-        if mine and mine.get("state") != NOT_FOUND:
-            return mine
-        if mine is None and time.monotonic() - started >= STATE_TIMEOUT_SECONDS:
-            return None
-        return query(repo, number)
+        if resolved and env is not None:
+            started = time.monotonic()
+            mine = query(repo, number, env=env, **short)
+            if mine and mine.get("state") != NOT_FOUND:
+                return mine
+            if short and mine is None and time.monotonic() - started >= GATING_TIMEOUT_SECONDS:
+                return None
+        return query(repo, number, **short)
     return _q
 
 

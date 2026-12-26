@@ -12643,7 +12643,7 @@ def complete_task(
             if not _ident:
                 _ident.append(_assignee_gh_env(candidate.assignee or ""))
             return _ident[0]
-        _base_query = _open_pr.assignee_first(_open_pr._default_query(), _card_ident)
+        _base_query = _open_pr.assignee_first(_open_pr._default_query(), _card_ident, metadata, survivor_pr)
         _pr_query = _open_pr.memo_query(_base_query)
         unowned_prs: list = []
         branch_owned_prs: list = []
@@ -12658,8 +12658,8 @@ def complete_task(
             # read decides: it routes (and is OWN) only when still open on a branch naming this card.
             from hermes_cli import kanban_pr_freshness as _fresh_probe
             _gh = _fresh_probe._default_gh()
-            for ref in pending_prs:
-                pr = _gh and _fresh_probe.lookup_as(_card_ident(), _gh, ref)
+            for ref in pending_prs if _gh is not None else ():
+                pr = _fresh_probe._lookup_pr(_gh, ref)
                 if (isinstance(pr, dict) and str(pr.get("state") or "open").lower() == "open"
                         and _open_pr.branch_names_card(str((pr.get("head") or {}).get("ref") or ""), task_id)):
                     still_open.append(ref)
