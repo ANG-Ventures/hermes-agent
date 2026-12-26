@@ -434,9 +434,19 @@ answers one and closes it. The note repeats on each of his messages while an ask
 gateway:
   owner_inbox:
     note: true            # default; false = no note
+    reach: false          # default; true = text and call him about blocking asks
 ```
 
 The lookup may take at most 2 seconds. If it fails or the script is absent, the turn runs without the note.
+
+With `reach: true`, [reaching the owner](#reaching-the-owner-about-a-blocking-question) also covers the open asks that
+were filed as blocking. After 15 silent minutes since the filing, `approve.py text` texts him that ask. 15 minutes after
+a delivered text he gets one call that reads out every open blocking ask (`approve.py blocking-brief`). An ask that he
+has cancelled, or that an earlier call read out, is left out: the call then gives only the id and question of each other
+ask. Asks that do not block never text or call. The same rules apply: any activity from him cancels for good, at most 8 texts a day, the `OFF` file, and
+nothing for an ask that was filed before a gateway on the host last started or reconnected. Only the gateway of the
+default profile does this. It reads the ledger every 15 seconds for at most 2 seconds; while that fails, nothing is sent
+about filed asks. `reach` is read from the root `config.yaml` when the gateway starts, and needs `owner_ids`.
 
 ### Session continuity
 

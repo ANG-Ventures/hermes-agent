@@ -461,7 +461,19 @@ jobs:
           # Rollback: vars.CI_PR_TEST_IMPACT=off.
           CHANGED_FILES: ${{ steps.classify.outputs.changed_files }}
           PR_TEST_IMPACT: ${{ vars.CI_PR_TEST_IMPACT }}
+          # A selection above this percentage of the suite runs the full suite. Unset = 90;
+          # 60 restores the plan before t_3f9dff15.
+          PR_TEST_IMPACT_MAX_PCT: ${{ vars.CI_PR_TEST_IMPACT_MAX_PCT }}
+          # Test seconds to plan per slice on GitHub's machine (pull_request and push).
+          # Unset = the fixed slice_count above. 240 gave about 89 slices for a full run on
+          # 2026-12-26, 49 more hosted jobs than 40: set it once the 120-job limit is raised.
+          CI_SLICE_SECONDS: ${{ vars.CI_SLICE_SECONDS }}
+          CI_PY_TEST_PLAN: ${{ vars.CI_PY_TEST_PLAN }}
         run: |
+          if [ "$EVENT_NAME" != merge_group ] && [ -n "$CI_SLICE_SECONDS" ] && [ "$CI_PY_TEST_PLAN" != old ]; then
+            slice_count=$(python3 scripts/ci/slice_target.py --seconds="$CI_SLICE_SECONDS" --default "$slice_count") \
+              || slice_count=40
+          fi
           SLICES="$slice_count"
           IMPACT_ARGS=()
           if [ "$EVENT_NAME" = pull_request ] && [ "$TEST_SCOPE" = full ] \
@@ -470,6 +482,7 @@ jobs:
               | python3 -c 'import json, sys; print("\n".join(json.load(sys.stdin)))' \
               | python3 scripts/ci/test_impact.py --event "$EVENT_NAME" \
                   --durations test_durations.json --full-slices "$SLICES" \
+                  --max-pct="$PR_TEST_IMPACT_MAX_PCT" \
                   --files-out ci-impact-files.txt) || IMPACT='{"slices": 0}'
             echo "test impact: $IMPACT"
             N=$(printf '%s' "$IMPACT" | python3 -c 'import json, sys; print(int(json.load(sys.stdin)["slices"]))') || N=0
@@ -811,6 +824,9 @@ jobs:
         with:
           ref: ${{ github.event.merge_group.base_ref || github.event.pull_request.base.sha || inputs.commit || github.sha }}
           persist-credentials: false
+          # Only the trusted gate and reporting tools run here.
+          sparse-checkout: scripts/ci/
+          sparse-checkout-cone-mode: false
       - name: Evaluate job results
         id: evaluate
         # Shared with the stable orchestrator (scripts/ci/required_results.py
@@ -867,7 +883,9 @@ jobs:
             "repos/$REPO/contents/scripts/ci/flake_quarantine.json?ref=$HEAD_SHA" > "$RUNNER_TEMP/fq_head.json"
           checker=scripts/ci/flake_quarantine.py
           base_args=()
-          if git fetch --no-tags --depth=1 origin "$BASE_SHA"; then
+          # PRs already checked out this exact commit. Other events can
+          # compare against a different base (e.g. the previous push).
+          if [ "$(git rev-parse HEAD)" = "$BASE_SHA" ] || git fetch --no-tags --depth=1 origin "$BASE_SHA"; then
             if git show "$BASE_SHA:scripts/ci/flake_quarantine.json" > "$RUNNER_TEMP/fq_base.json"; then
               base_args=(--base "$RUNNER_TEMP/fq_base.json")
             fi

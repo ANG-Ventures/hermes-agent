@@ -90,6 +90,15 @@ def refusal(body: Optional[str]) -> Optional[str]:
             f"card): `hermes kanban create ... {OVERRIDE_FLAG} \"<why this card targets the retired repo>\"`.")
 
 
+def refuse_added(old: Optional[str], new: Optional[str], workspace_path: Optional[str]) -> None:
+    """Raise when a create's scratch rewrite ADDED a retired ``Repo:`` line, taken from the checkout's push remote.
+
+    The callers checked the body before that line existed (t_40cfe0c3, Prism aa03bd7bacac)."""
+    had = {slug for slug, _ in hits(old)}
+    if any(slug not in had for slug, _ in hits(new)):
+        raise ValueError(f"kanban create: worktree:{workspace_path} pushes to a retired repo; {refusal(new)}")
+
+
 def override_note(body: Optional[str], reason: str, *, actor: Optional[str] = None) -> Optional[str]:
     """The card comment recording an override, when the body really would have been refused; else None.
 

@@ -319,12 +319,25 @@ def _attempt(api: ApiLike, repo: str, ref: Any) -> dict:
     return data
 
 
+def run_artifacts(api: ApiLike, repo: str, run_id: int) -> list[dict]:
+    """Every artifact of a run. A slice uploads two, so a full run passes one page of 100."""
+    url = f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100"
+    found: list[dict] = []
+    page = 1
+    while True:
+        batch = api.get_json(url if page == 1 else f"{url}&page={page}").get("artifacts") or []
+        found += batch
+        if len(batch) < 100:
+            return found
+        page += 1
+
+
 def _node_outcome(api: ApiLike, repo: str, run_id: int, attempt: int, node: str) -> str | None:
     """'failed' / 'passed' / None (not found) for node in that attempt's junit."""
     rel = node.split("::", 1)[0]
     want = junit_name(rel)
     pat = re.compile(SLICE_ARTIFACT_RE.format(attempt=attempt))
-    arts = api.get_json(f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100").get("artifacts") or []
+    arts = run_artifacts(api, repo, run_id)
     for art in arts:
         if not pat.match(art.get("name") or "") or art.get("expired"):
             continue
