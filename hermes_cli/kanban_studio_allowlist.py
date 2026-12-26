@@ -162,29 +162,15 @@ def _live_overrides(conn, task_id: str, now: Optional[float]):
 
 
 def _spent_on_studio(conn, task_id: str, after_id: int) -> bool:
-    """True when a ``spawned`` event after ``after_id`` started ON the Studio (t_a94fafef): its run has no
-    ``worker_placed`` naming a pool host ("no worker_placed" means ran here). A spawn with no run id counts as a
-    Studio start, the old reading. A run on a pool host leaves a ``--once`` override unspent."""
+    """True when a ``spawned`` event after ``after_id`` started ON the Studio (t_a94fafef), by
+    ``kanban_worker_pool.RUN_HOST_SQL``. A spawn with no run id (or whose run row is gone) counts as a Studio
+    start, the old reading. A run on a pool host leaves a ``--once`` override unspent."""
     from hermes_cli import kanban_host_capabilities as _khc
-    from hermes_cli import kanban_placement_reasons as _pr
+    from hermes_cli.kanban_worker_pool import RUN_HOST_SQL
     studio = {_khc.STUDIO_HOST, "local", "studio"}
-    for (run_id,) in conn.execute(
-            "SELECT run_id FROM task_events WHERE task_id = ? AND kind = 'spawned' AND id > ? ORDER BY id",
-            (task_id, after_id)):
-        if run_id is None:
-            return True
-        hosts = []
-        for (raw,) in conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? "
-                                   f"AND kind IN ({_pr.kind_marks(_pr.WORKER_PLACED_EVENT)})",
-                                   (task_id, run_id, *_pr.kind_names(_pr.WORKER_PLACED_EVENT))):
-            try:
-                h = (json.loads(raw or "{}") or {}).get("host")
-            except (TypeError, ValueError, AttributeError):
-                h = None
-            hosts.append(str(h or "").strip().lower())
-        if not any(h and h not in studio for h in hosts):
-            return True
-    return False
+    return any(run_id is None or (host or "").strip().lower() in studio for run_id, host in conn.execute(
+        f"SELECT r.id, {RUN_HOST_SQL} FROM task_events e LEFT JOIN task_runs r ON r.id = e.run_id "
+        "WHERE e.task_id = ? AND e.kind = 'spawned' AND e.id > ?", (task_id, after_id)))
 
 
 def unspent_override_note(conn, task_id: str, *, now: Optional[float] = None) -> Optional[str]:

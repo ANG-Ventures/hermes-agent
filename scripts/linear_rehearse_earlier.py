@@ -153,7 +153,7 @@ def seed(board: str, fake, home: Path, work: Path, verb, at_home) -> dict:
         cp._store(witness, {**obj, "file": cp._file(kb.kanban_db_path(board))})
     fake.http.clear()   # none of these requests is one of the rehearsed enrolment
     fake.sizes.clear()
-    fake._sent_at.clear()
+    fake.quota = []
     fake.seconds = 0.0
     return {**{f"{kind}s": sum(k == kind for k, _ in now) for kind in ("card", "comment", "link")},
             "made_up_texts": made_up, "unconfirmed": len(ids - there), "not_made": sorted(f"{k} {key}" for k, key in there - now),

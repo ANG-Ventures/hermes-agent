@@ -5,10 +5,10 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import re
 import time
 import uuid
-from collections import deque
 from datetime import datetime, timedelta
 
 TEAM, OTHER_TEAM, ORG, ME, PERSON = "team-kan", "team-elsewhere", "org-synthetic", "user-app", "user-person"
@@ -44,10 +44,11 @@ class Clock:
 
     @classmethod
     def install(cls, monkeypatch) -> "Clock":
-        from hermes_cli import kanban_linear_transport as lt
+        from hermes_cli import kanban_linear_quota as lq, kanban_linear_transport as lt
         clock = cls()
         monkeypatch.setattr(FakeLinear, "clock", clock)
         monkeypatch.setitem(lt.LinearTransport.__init__.__kwdefaults__, "sleep", clock.sleep)
+        monkeypatch.setattr(lq, "now", lambda: 1_800_000_000.0 + clock())
         return clock
 
     def sync(self, cli) -> tuple:
@@ -66,6 +67,9 @@ class FakeLinear:
     many ``Issue`` reads still answer not found. ``stale``: issue id -> how many reads still return the old row."""
 
     clock = staticmethod(time.monotonic)   # of the class: a file-backed fake stores its instance as JSON
+    # The request quota, as Linear documents it: one bucket that refills evenly, its state on every reply, and a refusal
+    # that says how long to wait. ``retry_after``: what the refusal says instead (None: the header is not sent).
+    hourly, refused_status, retry_after = 5000, 429, ""
 
     def __init__(self) -> None:
         self.issues: dict = {}
@@ -83,12 +87,16 @@ class FakeLinear:
         self.org = ORG
         self.comment_page = 100
         self.issue_queries = []
+        self.moves: dict = {}   # issue id -> its state changes as Linear's history rows (t_4ddd96ba), oldest first
+        self.late_moves = 0     # how many StatusMoves reads do not show the newest one yet
         self.issue_comments, self.comment_rate = ISSUE_COMMENTS, COMMENT_RATE   # None: that limit is not modelled
         # What a refusal by one of the two does to its batch. True, as read live: nothing of it lands and only the first
         # refused alias is named. False: an error on that alias alone, the others apply.
         self.limit_fails_batch = True
         self.refused_comments = {"cap": 0, "rate": 0}
         self._comment_budget: dict = {}   # issue id -> [creates left, read at]
+        self.quota: list = []   # [requests left, read at]
+        self.limited = 0   # requests refused for the quota
 
     def _comment_limit(self, iid: str):
         """The refusal of one more comment on ``iid``, None when it may land. The rate is a budget that refills evenly:
@@ -116,10 +124,39 @@ class FakeLinear:
         self._tick += 1
         return f"{datetime(2026, 12, 16, 10) + timedelta(seconds=self._tick):%Y-%m-%dT%H:%M:%S}.000Z"
 
+    def left(self) -> float:
+        """Requests left in the bucket now."""
+        now = self.clock()
+        left, at = self.quota or (self.hourly, now)
+        self.quota = [min(self.hourly, left + max(0.0, now - at) * self.hourly / 3600), now]
+        return self.quota[0]
+
+    def drain(self, left: float) -> None:
+        """Others used the quota up to ``left`` requests."""
+        self.quota = [left, self.clock()]
+
     def post(self, url, body, headers, timeout):
+        taken = self.left() >= 1
+        if taken:
+            self.quota[0] -= 1
+            status, more, raw = self._answer(url, body, headers, timeout)
+        else:
+            self.limited += 1
+            self.http.append(json.loads(body)["operationName"])
+            wait = math.ceil((1 - self.quota[0]) * 3600 / self.hourly) if self.retry_after == "" else self.retry_after
+            status, more = self.refused_status, {} if wait is None else {"retry-after": str(wait)}
+            raw = json.dumps({"errors": [{"message": "Rate limit exceeded",
+                                          "extensions": {"code": "RATELIMITED"}}]}).encode()
+        return status, {"x-ratelimit-requests-limit": str(self.hourly),
+                        "x-ratelimit-requests-remaining": str(int(self.quota[0])),
+                        "x-ratelimit-complexity-remaining": "1999838", **more}, raw
+
+    def _answer(self, url, body, headers, timeout):
         req = json.loads(body)
         op, v = req["operationName"], req["variables"]
         self.http.append(op)
+        if "me" in v:   # honoured only when the query asks for it
+            assert re.search(r"comments\([^)]*filter: { user: { id: { neq: \$me } } }\)", req["query"]), req["query"]
         if op == "WriteBatch":
             return self._write_batch(req["query"], v)
         self.requests.append((op, v))
@@ -193,6 +230,23 @@ class FakeLinear:
     def _undo_comment(self, comment) -> None:
         """A subclass that keeps its own list of comments forgets ``comment`` (None: it never landed)."""
 
+    def _StatusMoves(self, v):
+        nodes = []
+        for iid in v["issues"]:
+            if iid not in self.issues:
+                continue
+            node, rows = self._node(self.issues[iid]), self.moves.get(iid, [])
+            node["state"]["id"] = self.issues[iid]["state"]
+            node["history"] = {"nodes": list(reversed(rows[:-1] if self.late_moves else rows))[:10]}
+            nodes.append(node)
+        self.late_moves = max(0, self.late_moves - 1)
+        return {"issues": {"nodes": nodes[:v["n"]]}}, None
+
+    def _moved(self, iid: str, state: str, actor, bot=None) -> None:
+        rows = self.moves.setdefault(iid, [])
+        rows.append({"id": f"move-{iid}-{len(rows)}", "createdAt": self._now(), "actorId": actor,
+                     "botActor": {"id": bot} if bot else None, "toStateId": state})
+
     def _ReadBatch(self, v):
         """B1: issues and comments by id; an id that does not exist is simply absent."""
         issues = []
@@ -215,8 +269,9 @@ class FakeLinear:
     def _comments_of(self, iid: str):
         return [c for c in self.comments.values() if c["issue"] == iid]
 
-    def _comment_page(self, iid: str, after) -> dict:
-        rows = [{"id": c["id"], "body": c["body"], "user": {"id": c["user"]}} for c in self._comments_of(iid)]
+    def _comment_page(self, iid: str, after, not_by=None) -> dict:
+        rows = [{"id": c["id"], "body": c["body"], "user": {"id": c["user"]}} for c in self._comments_of(iid)
+                if not_by is None or c["user"] != not_by]
         start = int(after or 0)
         return {"nodes": rows[start:start + self.comment_page], "pageInfo": {
             "hasNextPage": start + self.comment_page < len(rows), "endCursor": str(start + self.comment_page)}}
@@ -271,7 +326,7 @@ class FakeLinear:
     def _Comments(self, v):
         i = self.issues[v["id"]]
         return {"issue": {"id": i["id"], "team": {"id": i["team"]},
-                          "comments": self._comment_page(v["id"], v["after"])}}, None
+                          "comments": self._comment_page(v["id"], v["after"], v.get("me"))}}, None
 
     def _Issues(self, v, archived: bool = False):
         """``archived``: the listing asked for archived issues too; Linear leaves them out otherwise."""
@@ -281,7 +336,10 @@ class FakeLinear:
         page = rows[start:start + v["first"]]
         more = start + v["first"] < len(rows)
         team = {"team": self._Team({"id": v["teamId"]})[0]["team"]} if "teamId" in v else {}   # B2: ISSUES_WITH_TEAM
-        return {**team, "issues": {"nodes": [self._node(i) for i in page],
+        nodes = [self._node(i) for i in page]
+        if "me" in v:
+            nodes = [{**node, "comments": self._comment_page(node["id"], None, v["me"])} for node in nodes]
+        return {**team, "issues": {"nodes": nodes,
                                    "pageInfo": {"hasNextPage": more, "endCursor": str(start + len(page))}}}, None
 
     def _touch(self, iid: str, who: str = ME) -> None:
@@ -305,6 +363,8 @@ class FakeLinear:
     def _IssueUpdate(self, v):
         if len(v["input"].get("title", "")) > MAX_TITLE:
             return {"issueUpdate": None}, LONG_TITLE
+        if v["input"].get("stateId", self.issues[v["id"]]["state"]) != self.issues[v["id"]]["state"]:
+            self._moved(v["id"], v["input"]["stateId"], ME)
         self.issues[v["id"]].update({k if k != "stateId" else "state": x for k, x in v["input"].items()})
         self._touch(v["id"])
         return {"issueUpdate": {"success": True, "issue": self._stored(v["id"])}}, None
@@ -351,9 +411,11 @@ class FakeLinear:
         return {"attachmentCreate": {"success": True}}, None
 
     # --- a person in Linear -----------------------------------------------------------------------------------
-    def person_edit(self, iid: str, **fields) -> None:
+    def person_edit(self, iid: str, *, who: str = PERSON, bot=None, **fields) -> None:
+        if fields.get("state", self.issues[iid]["state"]) != self.issues[iid]["state"]:
+            self._moved(iid, fields["state"], who, bot)
         self.issues[iid].update(fields)
-        self._touch(iid, PERSON)
+        self._touch(iid, who)
 
     def person_comment(self, iid: str, cid: str, body: str) -> None:
         self.comments[cid] = {"id": cid, "body": body, "issue": iid, "user": PERSON}
@@ -496,12 +558,11 @@ class RewritingLinear(FakeLinear):
 class MeteredLinear(RecoveryLinear, RewritingLinear):
     """The fake a whole-board rehearsal runs against: Markdown rewriting (:class:`RewritingLinear`) and recovery reads
     (:class:`RecoveryLinear`), plus the limits we know of, enforced on every request. ``request_cap``: the largest
-    request body measured to be accepted on the synthetic KAN team (not a limit Linear names). ``hourly``: the request
-    quota ``kanban_mirror_sender`` paces against; one past it is answered RATELIMITED. A failed alias undoes its whole
+    request body measured to be accepted on the synthetic KAN team (not a limit Linear names). A failed alias undoes its whole
     batch, as measured live. Not modelled: complexity points, reply time, read lag. Request variables are not kept: at
     16,000 comments they are gigabytes."""
 
-    request_cap, hourly = 261_457, 5000
+    request_cap, refused_status = 261_457, 400
     skipped = 0.0   # seconds a rehearsal says went by between its syncs
 
     def clock(self) -> float:
@@ -516,30 +577,24 @@ class MeteredLinear(RecoveryLinear, RewritingLinear):
         self.atomic = True
         self.requests, self.issue_queries = self._NotKept(), self._NotKept()
         self.sizes: list = []       # body bytes of every request, in order (as ``http`` keeps the operation names)
-        self.over_cap = self.limited = 0
+        self.over_cap = 0
         self.seconds = 0.0          # spent in here: a caller's wall time minus this is the client's own
-        self._sent_at: deque = deque()
         self._by_issue: dict = {}   # issue id -> its comments
 
     def post(self, url, body, headers, timeout):
         start = time.perf_counter()
         try:
             self.sizes.append(len(body))
-            while self._sent_at and self._sent_at[0] <= start - 3600:
-                self._sent_at.popleft()
-            if len(self._sent_at) >= self.hourly:
-                self.limited += 1
-                self.http.append(json.loads(body)["operationName"])
-                return 400, {}, json.dumps({"errors": [{"message": "Rate limit exceeded",
-                                                       "extensions": {"code": "RATELIMITED"}}]}).encode()
-            self._sent_at.append(start)
-            if len(body) > self.request_cap:
-                self.over_cap += 1
-                self.http.append(json.loads(body)["operationName"])
-                return 413, {}, b"{}"
             return super().post(url, body, headers, timeout)
         finally:
             self.seconds += time.perf_counter() - start
+
+    def _answer(self, url, body, headers, timeout):
+        if len(body) > self.request_cap:
+            self.over_cap += 1
+            self.http.append(json.loads(body)["operationName"])
+            return 413, {}, b"{}"
+        return super()._answer(url, body, headers, timeout)
 
     def _undo_comment(self, comment) -> None:
         if comment is not None:

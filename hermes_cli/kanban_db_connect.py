@@ -22,13 +22,12 @@ import tempfile
 import threading
 import time
 import socket
-from dataclasses import dataclass
-from dataclasses import field
+from dataclasses import dataclass, field
 from agent.deadline import poll_until
-from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
+from hermes_cli.kanban_slow_write import TxnClock
+from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing, is_busy_error
 from pathlib import Path
-from typing import Any
-from typing import Optional
+from typing import Any, Optional
 
 # ---------------------------------------------------------------------------
 # Connection helpers
@@ -1382,6 +1381,8 @@ def connect(
             return _kb._connect_delegated_child(path)
         return _connect_readonly(path)
     _kb._assert_live_board_write_allowed(path)
+    from hermes_cli.kanban_coordinator import refuse_if_away
+    refuse_if_away(path)  # the board moved to another computer: this file is a stale copy (t_5eb5b001)
     _kb._refuse_noncanonical_board_path(path)  # before the mkdir (t_1462ab0d)
     if kanban_path_is_fenced(path):
         # Reads must not enter schema/backfill write transactions. Never create a
@@ -2169,20 +2170,13 @@ _BUSY_RETRY_MIN_S = 0.020  # 20ms
 _BUSY_RETRY_MAX_S = 0.150  # 150ms
 
 
-def _is_busy_error(exc: BaseException) -> bool:
-    return isinstance(exc, sqlite3.OperationalError) and (
-        "database is locked" in str(exc).lower()
-        or "database is busy" in str(exc).lower()
-    )
-
-
 def _execute_boundary_with_retry(conn: sqlite3.Connection, sql: str) -> None:
     for attempt in range(_BUSY_MAX_RETRIES + 1):
         try:
             conn.execute(sql)
             return
         except sqlite3.OperationalError as exc:
-            if not _is_busy_error(exc) or attempt == _BUSY_MAX_RETRIES:
+            if not is_busy_error(exc) or attempt == _BUSY_MAX_RETRIES:
                 raise
             time.sleep(random.uniform(_BUSY_RETRY_MIN_S, _BUSY_RETRY_MAX_S))
 
@@ -2298,7 +2292,9 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
             conn.execute(f"RELEASE {savepoint}")
         return
 
-    _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
+    clock = TxnClock()
+    with clock:
+        _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
     _post_commit_open(conn)
     try:
         _kb._recheck_pending_operator_gate(conn)
@@ -2311,6 +2307,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
         # don't let this secondary failure shadow the real one.
         with contextlib.suppress(sqlite3.OperationalError):
             conn.execute("ROLLBACK")
+        clock.ended()
         _post_commit_drop(conn)
         name_refusal(conn, exc)
         raise
@@ -2322,8 +2319,10 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
             # connection isn't poisoned for the next BEGIN IMMEDIATE.
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("ROLLBACK")
+            clock.ended()
             _post_commit_drop(conn)
             raise
+        clock.ended()
         _post_commit_run(conn)
         # Post-commit torn-extend check — raise now rather than silently corrupt.
         _check_file_length_invariant(conn)

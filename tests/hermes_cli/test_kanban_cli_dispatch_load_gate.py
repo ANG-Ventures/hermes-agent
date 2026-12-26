@@ -168,11 +168,8 @@ def test_disabled_gate_leaves_cli_ungated(board, monkeypatch, capsys):
 
 
 def test_utilization_cli_leases_only_local_starts(board, monkeypatch):
-    """Prism 9f811a3f59ff: a run started on a pool host (worker_placed event) is not a lease on THIS host."""
-    import time as _t
-
+    """Prism 9f811a3f59ff: a run started on a pool host (task_runs.host) is not a lease on THIS host."""
     from hermes_cli import kanban_ops as kops
-    from hermes_cli import kanban_worker_pool as kwp
 
     _load(monkeypatch, 1.0, cpu_busy=0.1)
     monkeypatch.setattr(klg, "count_running_workers", lambda: 0)
@@ -181,9 +178,7 @@ def test_utilization_cli_leases_only_local_starts(board, monkeypatch):
     with kb.connect_closing() as conn:
         runs = [r[0] for r in conn.execute("SELECT id FROM task_runs ORDER BY id").fetchall()]
         assert len(runs) == 2
-        tid = conn.execute("SELECT task_id FROM task_runs WHERE id=?", (runs[1],)).fetchone()[0]
-        conn.execute("INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?,?,?,?,?)",
-                     (tid, runs[1], kwp.PLACED_EVENT, '{"host": "ace-ai"}', int(_t.time())))
+        conn.execute("UPDATE task_runs SET host='ace-ai' WHERE id=?", (runs[1],))
         conn.commit()
         booked = []
         gate = klg.LoadGate(dict(GATE), 32)
@@ -201,10 +196,7 @@ def test_utilization_cli_counts_and_leases_across_boards(board, monkeypatch):
     running count is 3 (all boards' total 4 minus all boards' remote 1), not 4 - 0 (this board's remote out
     of an all-board total), and ``other``'s local start inside the settle window is booked as a lease too.
     """
-    import time as _t
-
     from hermes_cli import kanban_ops as kops
-    from hermes_cli import kanban_worker_pool as kwp
 
     _load(monkeypatch, 1.0, cpu_busy=0.1)
     monkeypatch.setattr(klg, "sample_user_procs", lambda: (None, None))
@@ -214,10 +206,8 @@ def test_utilization_cli_counts_and_leases_across_boards(board, monkeypatch):
         for i in range(2):
             kb.create_task(oc, title=f"o{i}", assignee="alpha")
         kbd.dispatch_once(oc, max_spawn=2)                # the fixture's stub spawn
-        tid, run_id = oc.execute(
-            "SELECT id, current_run_id FROM tasks WHERE status='running' ORDER BY id LIMIT 1").fetchone()
-        oc.execute("INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?,?,?,?,?)",
-                   (tid, run_id, kwp.PLACED_EVENT, '{"host": "ace-ai"}', int(_t.time())))
+        oc.execute("UPDATE task_runs SET host='ace-ai' WHERE id=("
+                   "SELECT current_run_id FROM tasks WHERE status='running' ORDER BY id LIMIT 1)")
         oc.commit()
     booked, seen = [], {}
     gate = klg.LoadGate(dict(GATE), 32)
