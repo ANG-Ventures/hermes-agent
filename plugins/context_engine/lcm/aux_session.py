@@ -82,6 +82,12 @@ def explicit_subagent_lineage(session_id: str) -> Dict[str, str]:
 
 
 class AuxiliarySessionMixin:
+    _engine_host: Any = None
+
+    def bind_host(self, host: Any) -> None:
+        """Keep the ``EngineHost`` of the agent this engine serves (``central_grep`` asks it)."""
+        self._engine_host = host
+
     def _thread_context_auxiliary_stack(self) -> list[str]:
         stack = getattr(self._thread_context, "auxiliary_session_stack", None)
         if stack is None:

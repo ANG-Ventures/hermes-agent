@@ -148,11 +148,11 @@ export const jaRedesign: RedesignOverlay = {
           'サインインのタブが読み込めないアドレスで止まった場合（このブラウザが接続先のマシン上にない場合）、そのアドレスをここに貼り付けてください。'
       },
       webAccess: {
-        pendingOn: '保存しました。Hermes の再起動後に Web アプリが提供されます。',
-        pendingOff: 'オフにしましたが、Hermes は再起動するまで Web アプリを提供し続けます。',
+        notRunningDetail: '起動すると、別のデバイスから Hermes を開けます。このとき Hermes が再起動します。',
+        pendingOn: '保存しました。Hermes がアイドル状態になって再起動すると、Web アプリが提供されます。',
+        pendingOff: 'オフにしましたが、Hermes はアイドル状態になって再起動するまで Web アプリを提供し続けます。',
         unavailableDetail: reason => `Hermes が Web アプリを提供できませんでした: ${reason}`,
-        restartBusy:
-          '保存しました。チャットが実行中のため、Hermes は再起動しませんでした。終了したら「Hermes を再起動」を選んでください。',
+        restartBusy: '保存しました。チャットが実行中のため、変更は Hermes がアイドル状態になるまで待機します。チャットが終了したら「Hermes を再起動」を選んでください。',
         restartFailed:
           '保存しましたが、Hermes を再起動できませんでした。「Hermes を再起動」を選んで再試行してください。',
         restartFailedBecause: reason => `Hermes を再起動できませんでした: ${reason}`,
@@ -161,6 +161,8 @@ export const jaRedesign: RedesignOverlay = {
         startStages: {
           restarting: 'Web アプリを提供するために Hermes を再起動しています。'
         },
+        start: '開始して Hermes を再起動',
+        stop: '停止して Hermes を再起動',
         restartGateway: 'Hermes を再起動'
       },
       title: 'マシン接続',

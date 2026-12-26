@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import json
 import os
+from types import SimpleNamespace
 
 from gateway import kanban_boomerang_wake as ah
+from utils import jsonl
 
 T = ah.STATE_TERMINAL
 
@@ -202,3 +204,62 @@ def test_failed_hot_write_on_archive_to_hot_move_keeps_the_claim(tmp_path, monke
     monkeypatch.setattr(ah.BoomerangWakeState, "_atomic_write", real)
     fresh = ah.BoomerangWakeState(path)
     assert fresh.has_claim(_key(10)) and fresh.get_claim(_key(10))["state"] == T
+
+
+def test_an_unchanged_archive_is_parsed_once(tmp_path, monkeypatch):
+    """t_281d31ff: a wake tick reads the state a dozen times; the archive changes only when a claim ends."""
+    state = ah.BoomerangWakeState(tmp_path / ah.STATE_FILENAME)
+    for i in range(20):
+        state.claim(_key(i), _full(_key(i), i))
+        state.update_claim(_key(i), state=T, outcome="surfaced")
+    lines = []
+
+    def loads(text, *a, **k):
+        lines.append(text)
+        return json.loads(text, *a, **k)
+
+    monkeypatch.setattr(jsonl, "json", SimpleNamespace(loads=loads))
+    for _ in range(10):
+        state.get_claim(_key(3))["outcome"] = "changed by a caller"
+        assert ah.BoomerangWakeState(state.path).get_claim(_key(3))["outcome"] == "surfaced"
+    assert len(lines) == 20
+    # A line another writer appends is seen by the next read.
+    with open(state.archive_path, "a") as fh:
+        fh.write(json.dumps({"key": _key(3), "task_id": "t_00000003", "state": T, "outcome": "lost"}) + "\n")
+    assert state.get_claim(_key(3))["outcome"] == "lost"
+
+
+def test_the_cached_archive_equals_a_parse_of_the_file(tmp_path):
+    """t_e4afdfa2: whatever the file holds, a cached read gives the records a fresh parse of it gives."""
+    state = ah.BoomerangWakeState(tmp_path / ah.STATE_FILENAME)
+
+    def parsed():
+        out = {}
+        for line in state.archive_path.read_text(encoding="utf-8-sig").splitlines():
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and isinstance(rec.get("key"), str):
+                out[rec["key"]] = rec
+        return out
+
+    assert state._read_archive() == {}  # no file
+    first = json.dumps({"key": "a", "outcome": "one"})
+    for text in (
+        first + "\n",
+        "\ufeff" + first + "\r\n" + json.dumps({"key": "b", "outcome": "\u00e9"}, ensure_ascii=False) + "\n",
+        first + "\n" + json.dumps({"key": "a", "outcome": "later wins"}) + "\n",
+        first + '\n{"key": "torn", "out\n[1]\n{"key": 7}\n\n' + json.dumps({"key": "c"}),
+        "",
+    ):
+        state.archive_path.write_bytes(text.encode("utf-8"))
+        expected = parsed()
+        for _ in range(3):
+            got = state._read_archive()
+            assert got == expected and list(got) == list(expected) and state._archived == expected
+            for record in got.values():
+                record["outcome"] = "changed by a caller"
+            got.clear()
+    state.archive_path.write_bytes(first.encode() + b"\n\xff\xfe\n")  # not UTF-8: read as empty, as before
+    assert state._read_archive() == {}

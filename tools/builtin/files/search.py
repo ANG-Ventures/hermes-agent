@@ -32,7 +32,8 @@ from terminal_backends.local import (
 )
 from tools import context as tool_interrupt
 from tools.builtin.files.held_cwd import unknown_cwd_error
-from tools.builtin.files.models import ExecuteResult, SearchMatch, SearchResult, normalize_search_pagination
+from tools.builtin.files.models import (
+    ExecuteResult, SearchMatch, SearchResult, named_files, normalize_search_pagination)
 from tools.builtin.files.patterns import (
     _is_pcre2_only_syntax_error, _maybe_warn_line_oriented_newline_pattern, _pattern_has_regex_newline,
     _pattern_needs_pcre2)
@@ -616,30 +617,6 @@ def _unreadable_rows_warning(count: int, warning: Optional[str]) -> Optional[str
     return f"{warning} {note}" if warning else note
 
 
-# The names a hint or note lists: at most this many, and at most this many bytes of them.
-_NAMED_FILES = 5
-_NAMED_BYTES = 1000
-
-
-def named_files(paths: list[str], number: bool = True) -> str:
-    """The first of ``paths`` for a note, bounded in count and bytes (a path can be 4 KB), and how
-    many are not shown (``number=False``: only that there are more, for a list that was cut). A first
-    name too long by itself keeps its end, which tells files apart."""
-    shown: list[str] = []
-    room = _NAMED_BYTES
-    for path in paths[:_NAMED_FILES]:
-        raw = path.encode("utf-8", "replace")
-        if len(raw) > room:
-            if not shown:
-                shown.append("..." + raw[-(room - 3):].decode("utf-8", "ignore"))
-            break
-        shown.append(path)
-        room -= len(raw) + 2
-    extra = len(paths) - len(shown)
-    more = f" (+{extra} more)" if number else " (and more)"
-    return ", ".join(shown) + (more if extra > 0 else "")
-
-
 _HIDDEN_MATCH_BOUND = 1000  # files; a list this long proves nothing about the rest
 
 
@@ -671,10 +648,13 @@ class Searcher:
     def search(self, pattern: str, path: str = ".", target: str = "content",
                file_glob: Optional[str] = None, limit: int = 50, offset: int = 0,
                output_mode: str = "content", context: int = 0,
-               order: str = "discovery", call: Optional[SearchCall] = None) -> SearchResult:
+               order: str = "discovery", call: Optional[SearchCall] = None, asked: Optional[str] = None,
+               root_of: Callable[[str], str] = lambda path: path) -> SearchResult:
         """Search for content (regex, ``target="content"``) or files (glob,
-        ``target="files"``). Paths that ``call`` refuses leave no trace in the result."""
-        if "\0" in f"{pattern}{path}{file_glob}":  # no argument can hold one, and bash drops it from its stdin
+        ``target="files"``). Paths that ``call`` refuses leave no trace in the result. ``asked`` is what the model
+        wrote where ``path`` is already resolved: only that is split into several paths, and ``root_of`` judges and
+        resolves each (``PermissionError`` when it is refused)."""
+        if "\0" in f"{pattern}{path}{file_glob}{asked}":  # no argument can hold one, and bash drops it from its stdin
             raise ValueError("embedded null byte")
         call = call or SearchCall()
         offset, limit = normalize_search_pagination(offset, limit)
@@ -682,7 +662,7 @@ class Searcher:
             return SearchResult(
                 error=(f"Invalid file search order {order!r}; expected "
                        "'discovery' or 'modified'."))
-        path = self.shell.expand_path(path)
+        asked, path = path if asked is None else asked, self.shell.expand_path(path)
         probe = self._path_exists_probe(path)
         exists_probe = probe.stdout
         if probe.cwd_error:
@@ -693,7 +673,7 @@ class Searcher:
         if "not_found" in exists_probe:
             # Models often pass several paths in one string: search the parts that exist.
             multi = self._try_multi_path_search(
-                pattern, path, target, file_glob, limit, offset, output_mode, context, order, call)
+                pattern, asked, target, file_glob, limit, offset, output_mode, context, order, call, root_of)
             if multi is not None:
                 return multi
             return self._path_not_found_result(path)
@@ -1047,12 +1027,13 @@ class Searcher:
 
     def _try_multi_path_search(self, pattern: str, path: str, target: str,
                                file_glob: Optional[str], limit: int, offset: int,
-                               output_mode: str, context: int,
-                               order: str, call: SearchCall) -> Optional[SearchResult]:
+                               output_mode: str, context: int, order: str, call: SearchCall,
+                               root_of: Callable[[str], str]) -> Optional[SearchResult]:
         """Recover a not-found ``path`` that is really several paths in one string.
         Commas explicitly delimit paths (internal spaces preserved); without commas
         split on whitespace. Search every existing part, merge, and note skipped
-        parts. None when it doesn't look like a multi-path string."""
+        parts. None when it doesn't look like a multi-path string. ``path`` is as the model wrote it: a blank in
+        the folder or home it resolves to separates nothing."""
         if "," in path:
             parts = [part.strip() for part in path.split(",") if part.strip()]
         else:
@@ -1060,9 +1041,16 @@ class Searcher:
         if len(parts) < 2:
             return None
         placed = [p for p in parts if self.shell.cwd_known or p.startswith("/")]
-        existing, missing, unresolved = [], [], []
+        existing, missing, unresolved, refused = [], [], [], []
         for p in placed:
-            expanded = self.shell.expand_path(p)
+            try:
+                expanded = self.shell.expand_path(root_of(p))
+            except PermissionError:
+                refused.append(p)
+                continue
+            except ValueError:  # a home the backend does not know
+                missing.append(p)
+                continue
             probe = self._path_exists_probe(expanded)
             # With the session directory gone a part that needs it is not "missing": it was never looked up.
             (unresolved if probe.cwd_error else existing if "exists" in probe.stdout else missing).append(expanded)
@@ -1099,6 +1087,8 @@ class Searcher:
         if unresolved:
             note += ("; not looked up, the session's working directory no longer exists: "
                      + ", ".join(unresolved[:3]))
+        if refused:
+            note += "; not searched, the read rules refuse: " + named_files(refused)
         has_results = bool(merged.total_count or merged.matches or merged.files or merged.counts)
         warning_parts = [*_merge_child_warnings(children, has_results), note]
         if not merged.error:

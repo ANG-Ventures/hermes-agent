@@ -1133,6 +1133,7 @@ compression:
 #     count_machine_turns: true  # false = goal/wake/delegation/job turns do not advance the nudge counters
 #     provider: "auto"         # or pin a cheaper model (see memory.md)
 #     model: ""
+#     model_by_main: {}        # per main model, on its own provider, e.g. {fable: opus} (see memory.md)
 
 # =============================================================================
 # Persistent Memory

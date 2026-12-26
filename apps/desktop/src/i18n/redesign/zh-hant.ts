@@ -200,10 +200,11 @@ export const zhHantRedesign: RedesignOverlay = {
         description: '如果登入分頁停在無法開啟的位址（此瀏覽器不在連線的機器上），請將該位址貼到這裡。'
       },
       webAccess: {
-        pendingOn: '已儲存。Hermes 重新啟動後將提供網頁應用程式。',
-        pendingOff: '已關閉，但 Hermes 在重新啟動前仍會繼續提供網頁應用程式。',
+        notRunningDetail: '啟動後即可從其他裝置開啟 Hermes。此操作會重新啟動 Hermes。',
+        pendingOn: '已儲存。Hermes 閒置並重新啟動後將提供網頁應用程式。',
+        pendingOff: '已關閉，但 Hermes 在閒置並重新啟動前仍會繼續提供網頁應用程式。',
         unavailableDetail: reason => `Hermes 無法提供網頁應用程式：${reason}`,
-        restartBusy: '已儲存。有對話正在進行，因此 Hermes 沒有重新啟動。對話結束後請選擇「重新啟動 Hermes」。',
+        restartBusy: '已儲存。有對話正在進行，因此變更會等到 Hermes 閒置。對話結束後請選擇「重新啟動 Hermes」。',
         restartFailed: '已儲存，但 Hermes 無法重新啟動。請選擇「重新啟動 Hermes」重試。',
         restartFailedBecause: reason => `Hermes 無法重新啟動：${reason}`,
         startTimedOut: 'Hermes 未能在 90 秒內提供網頁應用程式。',
@@ -211,6 +212,8 @@ export const zhHantRedesign: RedesignOverlay = {
         startStages: {
           restarting: '正在重新啟動 Hermes 以提供網頁應用程式。'
         },
+        start: '啟動並重新啟動 Hermes',
+        stop: '停止並重新啟動 Hermes',
         restartGateway: '重新啟動 Hermes'
       },
       title: '機器連線',

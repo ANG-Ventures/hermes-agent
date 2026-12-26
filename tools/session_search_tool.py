@@ -16,9 +16,11 @@ import logging
 import re
 import time
 from contextlib import ExitStack
+from dataclasses import asdict, replace
 from itertools import islice, zip_longest
 from pathlib import Path
 from datetime import datetime, timezone, UTC
+from collections.abc import Callable
 from typing import Any, Dict, List, Optional, Union
 
 from agent.message_metadata import DATA_USE
@@ -28,6 +30,7 @@ from persistence import MessageId, RowVisibility
 from persistence.conversation.messages import MessageRecord, MessageStorageState, TranscriptRead, TranscriptRow, TranscriptView
 from persistence.conversation.search import SearchHit, SearchSort, SenderScope
 from persistence.conversation.sessions import BOUNDARY_END_REASONS, PREVIEW_MAX_CHARS, RecentBrowseQuery, SessionRecord
+from tools.central_search import CentralSearch, central_search, data_use, exact_query
 from tools.connectors.data_use import record_data_use
 from gateway.session_context import get_session_env
 from hermes_cli.config import cfg_get
@@ -560,19 +563,16 @@ _SNIPPET_MARK_RE = re.compile(r">>>(.*?)<<<", re.DOTALL)
 _SNIPPET_BEFORE, _SNIPPET_AFTER = 100, 200
 
 
-def _derived_snippet(fts_snippet: Any, anchor: Optional[MessageRecord]) -> str:
-    """Rebuild the hit snippet from the strictly-redacted anchor message.
+def derived_snippet(fts_snippet: Any, content: Any, calls: Any) -> str:
+    """Rebuild the hit snippet from the strictly-redacted *content* and tool *calls* of its message.
 
     FTS ``snippet()`` output can't be redacted after the fact: a highlight marker inside a
     token (``>>>ghp<<<_...``) or the window crop (``...<token body>``) breaks the vendor-prefix
     patterns. So the FTS row only contributes its highlighted terms; the text comes from the
     redacted anchor body (or tool-call arguments), windowed and re-highlighted here (#113165).
     """
-    if not anchor:
-        return ""
     terms = [t for t in dict.fromkeys(_SNIPPET_MARK_RE.findall(str(fts_snippet or ""))) if t.strip()]
-    sources = [_content_text(_redact_derived_value(anchor.content))]
-    calls = anchor.tool_calls
+    sources = [_content_text(_redact_derived_value(content))]
     if calls:
         calls = _redact_tool_calls(calls)
         sources.append(calls if isinstance(calls, str) else json.dumps(calls, ensure_ascii=False))
@@ -594,8 +594,96 @@ def _derived_snippet(fts_snippet: Any, anchor: Optional[MessageRecord]) -> str:
     return ("..." if start else "") + window + ("..." if end < len(text) else "")
 
 
-def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: str) -> Optional[dict[str, Any]]:
+def central_for(config: dict, own_last: Callable[[str], Optional[float]], *, sender_scoped: bool = True) -> Optional[CentralSearch]:
+    """The central copy for this profile, or None (``placement.sessions`` is not ``fabric``). It holds every profile's
+    sessions, so a caller confined to its own profile does not ask it, nor one that cannot pass on the sender scope.
+    *own_last*: when a session was last active in the store the caller searches, None for one it does not have."""
+    central = central_search(config, lambda sid: _quiet(lambda: own_last(sid), None, "last_active failed for %s", sid))
+    if central is not None and _cross_profile_reads_confined():
+        central.close("this profile may search only its own sessions")
+    elif central is not None and not sender_scoped and _sender_recall_enabled(config):
+        central.close("recall is limited to the sender, and this search cannot pass that on")
+    return central
+
+
+def _all_terms_query(persistence, query: str) -> Optional[str]:
+    """*query* without the store's any-term retry; None when it has none, or cannot be asked without it."""
+    any_term = _quiet(lambda: persistence.search.any_term_query(query), None, "any-term rewrite failed")
+    return exact_query(unit for unit in re.findall(r'"[^"]+"|\S+', any_term) if unit != "OR") if any_term else None
+
+
+def _central_legs(central: CentralSearch, own_legs: Callable[[str], list], persistence, query: str,
+                  groups: list[list[str]], **asked) -> list:
+    """The own store's hits per role group (*own_legs* of a query) merged with the central copy's. Either store falls
+    back to any of the words when it has no row with all of them, so both are asked for all of them first: a row with
+    one of the words here must not take the place of one with all of them there."""
+    exact = _all_terms_query(persistence, query)
+    if exact and any(legs := _merged_legs(central, own_legs(exact), exact, groups, **asked) or []):
+        return legs
+    own = own_legs(query)
+    return _merged_legs(central, own, query, groups, **asked) or own
+
+
+def _merged_legs(central: CentralSearch, legs: list, query: str, groups: list[list[str]], *,
+                 sender_scope: Optional[SenderScope] = None, **asked) -> Optional[list]:
+    """*legs* with the central copy's hits, None when it gave no answer. A central hit's row id names no row of the
+    own store, so it carries none."""
+    asked["sender_scope"] = asdict(sender_scope) if sender_scope is not None else None
+    found = central.ask(lambda reads: reads.search_legs(
+        query, [(leg, {"role_filter": group}) for leg, group in zip(legs, groups)], **asked))
+    if found is None:
+        return None
+    own = {id(hit) for leg in legs for hit in leg}
+    return [[hit if id(hit) in own else replace(hit, message_id=None) for hit in one.hits] for one in found]
+
+
+def _central_note(central: Optional[CentralSearch], results: list[dict[str, Any]]) -> dict[str, str]:
+    """What a discovery answer says of the central copy; nothing when it was not asked or there is nothing to say."""
+    lines = [central.line] if central is not None and central.line else []
+    if any(entry["detail"] == "central_copy" for entry in results):
+        lines.append("Results with detail 'central_copy' are of sessions another computer holds: the snippet is all "
+                     "that is shown, and session_id cannot open them here.")
+    return {"central_copy": " ".join(lines)} if lines else {}
+
+
+def _no_evidence(persistence, hit: SearchHit, central: Optional[CentralSearch]) -> bool:
+    """``_is_search_echo`` for a hit of either store; also true for a central hit whose stored row could not be read."""
+    if central is None or hit.message_id is not None:
+        return _is_search_echo(persistence, hit)
+    rows = central.stored_rows(str(hit.session_id), hit.timestamp, hit.snippet)
+    return not rows or (hit.role == "assistant" and all(map(_is_stored_echo, rows)))
+
+
+def _is_stored_echo(row: dict[str, Any]) -> bool:
+    calls = None if _content_text(row.get("content")).strip() else _stored_calls(row)
+    return bool(calls) and isinstance(calls, list) and all(map(_is_recall_only_call, calls))
+
+
+def _stored_calls(row: dict[str, Any]) -> Any:
+    return _quiet(lambda: _json_or_value(row.get("tool_calls")), None, "stored tool calls unreadable")
+
+
+def central_snippet(snippet: Any, row: dict[str, Any]) -> str:
+    """A central hit's snippet, cut from its stored *row* (the first of ``stored_rows``) after that is masked."""
+    return derived_snippet(snippet, row.get("content"), _stored_calls(row))
+
+
+def _central_entry(hit: SearchHit, central: CentralSearch) -> dict[str, Any]:
+    rows = central.stored_rows(str(hit.session_id), hit.timestamp, hit.snippet)     # not empty: ``_no_evidence``
+    entry = _discovery_entry(
+        None, session_id=hit.session_id, when=_format_timestamp(hit.session_started), source=hit.source,
+        model=hit.model or "unknown", title=None, matched_role=hit.role, match_message_id=None,
+        snippet=central_snippet(hit.snippet, rows[0]),
+        bookend_start=[], messages=[], bookend_end=[], messages_before=0, messages_after=0, detail="central_copy")
+    entry[DATA_USE] = sorted(data_use(rows))     # for ``_ok``
+    return entry
+
+
+def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: str,
+                 central: Optional[CentralSearch] = None) -> Optional[dict[str, Any]]:
     """Discovery result from a surviving FTS row; None (dropped) if the view can't load."""
+    if hit.message_id is None and central is not None:
+        return _central_entry(hit, central)
     hit_sid, msg_id = hit.session_id or lineage_root, hit.message_id
     try:
         view = persistence.messages.read_anchored_view(hit_sid, msg_id, window=5, bookend=3)
@@ -614,7 +702,7 @@ def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: 
         model=(session_meta and session_meta.model) or hit.model or "unknown",
         title=redact_derived_text(session_meta.title if session_meta else None) or None,
         matched_role=hit.role, match_message_id=msg_id,
-        snippet=_derived_snippet(hit.snippet, anchor),
+        snippet=derived_snippet(hit.snippet, anchor.content, anchor.tool_calls) if anchor else "",
         bookend_start=_bookend(view.bookend_start) if full else [],
         messages=[_shape_message(m, anchor_id=msg_id, max_content_len=4000, derived=True)
                   for m in view.window if full or m.id == msg_id],
@@ -624,7 +712,8 @@ def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: 
 
 
 def _search_rows(persistence, query: str, role_filter: Optional[list[str]], scan_limit: int, sort: Optional[str],
-                 after_ts: Optional[int], before_ts: Optional[int], **narrow) -> list[SearchHit]:
+                 after_ts: Optional[int], before_ts: Optional[int], central: Optional[CentralSearch] = None,
+                 **narrow) -> list[SearchHit]:
     """The search every query shape runs: ``role_filter`` (default user/assistant), the discovery projection.
 
     A tool role sends a search down the stored-row substring route, which can't read structured content (an image
@@ -633,13 +722,18 @@ def _search_rows(persistence, query: str, role_filter: Optional[list[str]], scan
     roles = role_filter or ["user", "assistant"]
     groups = [g for g in ([r for r in roles if r != "tool"], [r for r in roles if r == "tool"]) if g]
     order = SearchSort(sort) if sort else SearchSort.RELEVANCE
-    legs = [persistence.search.search_messages(
-        query=query, role_filter=group, limit=scan_limit, offset=0, sort=order, fields=_DISCOVER_SEARCH_FIELDS,
-        after_ts=after_ts, before_ts=before_ts, **narrow) for group in groups]
+
+    def own_legs(text: str) -> list:
+        return [persistence.search.search_messages(
+            query=text, role_filter=group, limit=scan_limit, offset=0, sort=order, fields=_DISCOVER_SEARCH_FIELDS,
+            after_ts=after_ts, before_ts=before_ts, **narrow) for group in groups]
+    legs = own_legs(query) if central is None else _central_legs(
+        central, own_legs, persistence, query, groups, limit=scan_limit, sort=order.value, after_ts=after_ts,
+        before_ts=before_ts, **narrow)
     if order is SearchSort.RELEVANCE:
         merged = (hit for pair in zip_longest(*legs) for hit in pair if hit is not None)
     else:
-        merged = heapq.merge(*legs, key=lambda hit: (hit.timestamp or 0.0, hit.message_id),
+        merged = heapq.merge(*legs, key=lambda hit: (hit.timestamp or 0.0, hit.message_id or 0),
                              reverse=order is SearchSort.NEWEST)
     return list(islice(merged, scan_limit))
 
@@ -648,7 +742,7 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
               detail: str, current_session_id: str | None = None, link_profile: str | None = None,
               after_ts: Optional[int] = None, before_ts: Optional[int] = None,
               exclude_session_ids: Optional[list[str]] = None, relaxed_from: Optional[str] = None,
-              scope: Optional[SenderScope] = None) -> str:
+              scope: Optional[SenderScope] = None, central: Optional[CentralSearch] = None) -> str:
     """Discovery shape: FTS5 plus adaptive or full result hydration. ``relaxed_from`` is set on the
     one any-term retry and names the query that matched only rows already in context."""
     current_lineage_root = _resolve_lineage(persistence, current_session_id) if current_session_id else None
@@ -663,7 +757,7 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
         if {title_sid, title_root} & excluded_roots or not _in_time_window(title_started, after_ts, before_ts):
             title_result = None
     raw_results, err = _loud(lambda: _search_rows(
-        persistence, query, role_filter, _DISCOVER_SCAN_LIMIT, sort, after_ts, before_ts,
+        persistence, query, role_filter, _DISCOVER_SCAN_LIMIT, sort, after_ts, before_ts, central=central,
         exclude_sources=list(_HIDDEN_SESSION_SOURCES), sender_scope=scope), "FTS5 search failed: %s", "Search failed")
     if err:
         return err
@@ -677,7 +771,7 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
             "No matching sessions found. FTS5 ANDs all terms by default — "
             "broaden with OR (`alpha OR beta`), exact-match with quoted "
             "phrases, exclude with NOT, or prefix-match with `deploy*`."),
-            **({"relaxed_from": relaxed_from} if relaxed_from is not None else {}))
+            **({"relaxed_from": relaxed_from} if relaxed_from is not None else {}), **_central_note(central, []))
     seen_sessions: dict[str, Optional[SearchHit]] = {}
     results = [title_result] if title_result else []
     if title_result and (title_lineage := title_result.pop("_lineage_root", None)):
@@ -729,7 +823,7 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
             continue
         if current_session_id and raw_sid == current_session_id and not is_compacted_hit:
             continue
-        if resolved_sid not in seen_sessions and _is_search_echo(persistence, r):
+        if resolved_sid not in seen_sessions and _no_evidence(persistence, r, central):
             continue
         seen_sessions.setdefault(resolved_sid, r)
     # The asking session's own rows (its prompt, the query it just wrote) and earlier recall
@@ -741,17 +835,20 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
     if not seen_sessions and not title_result and not hidden_rows and relaxed_from is None and (
             any_term := _quiet(lambda: persistence.search.any_term_query(query), None, "any-term rewrite failed")):
         return _discover(persistence, any_term, role_filter, limit, sort, detail, current_session_id,
-                         link_profile, after_ts, before_ts, exclude_session_ids, relaxed_from=query, scope=scope)
+                         link_profile, after_ts, before_ts, exclude_session_ids, relaxed_from=query, scope=scope,
+                         central=central)
     for lineage_root, hit in seen_sessions.items():
         if hit is None:
             continue
         # Adaptive: only the top-ranked result is fully hydrated.
-        entry = _hydrate_hit(persistence, lineage_root, hit, "full" if detail == "full" or not results else "compact")
+        entry = _hydrate_hit(persistence, lineage_root, hit, "full" if detail == "full" or not results else "compact",
+                             central)
         if entry is not None:
             results.append(entry)
     for entry in results:
-        entry["link"] = _session_link(entry["session_id"], link_profile)
+        entry.update({} if entry["detail"] == "central_copy" else {"link": _session_link(entry["session_id"], link_profile)})
     return _discover_payload(persistence, query, detail, results, sessions_searched=len(seen_sessions),
+        **_central_note(central, results),
         **({"relaxed_from": relaxed_from, "message": (
             "No other session matched every term; showing sessions that match any term.")}
            if relaxed_from is not None else {}),
@@ -1052,7 +1149,7 @@ def _scroll(persistence, session_id: str, around_message_id: int, window: int = 
 
 def _dispatch(query, role_filter, limit, persistence, current_session_id, session_id,
               around_message_id, window, sort, profile, detail,
-              after=None, before=None, exclude_session_ids=None, scope=None) -> str:
+              after=None, before=None, exclude_session_ids=None, scope=None, central=None) -> str:
     """Mode dispatch (see module docstring); scroll wins when an anchor is set, and a
     query with a session_id searches inside that session instead of reading it whole."""
     sid = session_id.strip() if isinstance(session_id, str) else ""
@@ -1079,7 +1176,7 @@ def _dispatch(query, role_filter, limit, persistence, current_session_id, sessio
     return _discover(
         persistence=persistence, query=query.strip(), limit=limit, sort=sort_norm, role_filter=roles, detail=detail,
         current_session_id=current_session_id, link_profile=profile, after_ts=after_ts, before_ts=before_ts,
-        exclude_session_ids=_normalize_exclude_session_ids(exclude_session_ids), scope=scope)
+        exclude_session_ids=_normalize_exclude_session_ids(exclude_session_ids), scope=scope, central=central)
 
 
 def session_search(query: str = "", role_filter: str | None = None, limit: int | None = None, db=None,
@@ -1136,9 +1233,12 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
             persistence = _quiet(_open_own, None, "session store unavailable for session_search")
             if persistence is None:
                 return tool_error(format_session_db_unavailable(), success=False)
+        central = central_for(config, lambda sid: persistence.sessions.last_active(sid))
+        if central is not None and profile_store is not None:
+            central.close("it does not say which profile a session is of, and one profile was asked for")
         return _dispatch(query, role_filter, limit, persistence, current_session_id, session_id,
                          around_message_id, window, sort, profile, detail,
-                         after=after, before=before, exclude_session_ids=exclude_session_ids, scope=scope)
+                         after=after, before=before, exclude_session_ids=exclude_session_ids, scope=scope, central=central)
     finally:
         _quiet(handles.close, None, "Failed to close the session_search store")
 

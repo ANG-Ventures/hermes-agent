@@ -15,7 +15,7 @@ from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
 
 from terminal_backends.local import LocalEnvironment
 from tools.builtin.files import state as file_state, tool as file_tools, tracking as file_tools_read_tracking
-from tools.builtin.files.models import ReadResult
+from tools.builtin.files.models import ExecuteResult, ReadResult
 from tools.builtin.files.operations import ShellFileOperations
 from tools.builtin.files.state import UNKNOWN, FileLedger, Refusal, Version
 from tools.builtin.files.tool import (
@@ -459,6 +459,8 @@ def test_document_read_fingerprints_only_a_host_file(tmp_path, monkeypatch, on_h
 
     class Ops:
         env = SimpleNamespace(uses_host_filesystem=on_host)
+        # Its shell does not say where links lead.
+        shell = SimpleNamespace(expand_path=str, quote=repr, fenced_read=lambda *_, **__: (None, None, ExecuteResult()))
 
         def read_file_bytes(self, path, max_bytes=None):
             return ReadResult(base64_content=base64.b64encode(raw).decode(), file_size=len(raw))

@@ -262,11 +262,14 @@ export const deRedesign: RedesignOverlay = {
           'Wenn der Anmelde-Tab auf einer Adresse endete, die nicht lädt (dieser Browser läuft nicht auf dem Rechner mit Hermes), füge diese Adresse hier ein.'
       },
       webAccess: {
-        pendingOn: 'Gespeichert. Hermes stellt die Web-App nach seinem Neustart bereit.',
-        pendingOff: 'Ausgeschaltet, aber Hermes stellt die Web-App bis zu seinem Neustart weiter bereit.',
+        notRunningDetail:
+          'Starte ihn, um Hermes von einem anderen Gerät aus zu öffnen. Dabei wird Hermes neu gestartet.',
+        pendingOn: 'Gespeichert. Hermes stellt die Web-App bereit, sobald es im Leerlauf ist und neu startet.',
+        pendingOff:
+          'Ausgeschaltet, aber Hermes stellt die Web-App weiter bereit, bis es im Leerlauf ist und neu startet.',
         unavailableDetail: reason => `Hermes konnte die Web-App nicht bereitstellen: ${reason}`,
         restartBusy:
-          'Gespeichert. Ein Chat läuft, deshalb wurde Hermes nicht neu gestartet. Wähle „Hermes neu starten“, sobald er beendet ist.',
+          'Gespeichert. Ein Chat läuft, deshalb wartet die Änderung, bis Hermes im Leerlauf ist. Wähle „Hermes neu starten“, sobald der Chat beendet ist.',
         restartFailed:
           'Gespeichert, aber Hermes konnte nicht neu starten. Wähle „Hermes neu starten“, um es erneut zu versuchen.',
         restartFailedBecause: reason => `Hermes konnte nicht neu starten: ${reason}`,
@@ -275,6 +278,8 @@ export const deRedesign: RedesignOverlay = {
         startStages: {
           restarting: 'Hermes wird neu gestartet, um die Web-App bereitzustellen.'
         },
+        start: 'Starten und Hermes neu starten',
+        stop: 'Stoppen und Hermes neu starten',
         restartGateway: 'Hermes neu starten'
       },
       title: 'Rechnerverbindung',

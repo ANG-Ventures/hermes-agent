@@ -1039,7 +1039,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # reasoning_effort is IGNORED while the review stays on the main model: the fork keeps the parent's
         # reasoning config so its request bytes hit the warm prompt cache (#30532). Route the review to
         # another provider/model for a different effort; a one-time warning says so when the key is set.
-        "background_review": {"enabled": True, "quiet_seconds": 0, "count_machine_turns": True, **_aux(120)},
+        # model_by_main: {part of the main model's name: review model}, on the session's own provider; longest
+        # match wins, over provider/model. {"fable": "opus"} reviews Fable sessions on Opus, others as before.
+        "background_review": {"enabled": True, "quiet_seconds": 0, "count_machine_turns": True,
+                              "model_by_main": {}, **_aux(120)},
         # No reasoning_effort on MoA blocks by design — configured PER SLOT in the preset
         # (moa.presets.<name>.reference_models[].reasoning_effort / aggregator.reasoning_effort).
         "moa_reference": _aux(900, reasoning_effort=False),
@@ -2318,8 +2321,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Auto-claim tasks in the review column and spawn the assigned profile with the bundled
         # sdlc-review skill. Disable where every review is done manually from the dashboard.
         "review_dispatch": True,
-        # Seconds between dispatcher ticks. Lower = snappier pickup; higher = less SQL pressure.
-        "dispatch_interval_seconds": 60,
+        "dispatch_interval_seconds": 60,  # lower = snappier pickup; higher = less SQL pressure
+        "orphan_sweep_shared_scan": True,  # boards share one process-list walk; False: one walk each
         # Auto-block after this many consecutive non-success attempts (spawn_failed, timed_out,
         # crashed) for the same task/profile. Reassignment resets the streak.
         "failure_limit": 2,
