@@ -453,6 +453,38 @@ def test_a_home_with_many_profiles_can_be_searched(tmp_path, monkeypatch, refuse
     assert "casing" in reply["warning"] and not refused_rows
 
 
+@pytest.mark.parametrize("lane", ["native", "shell"], indirect=True)
+def test_many_profiles_can_be_searched_where_case_is_ignored(tmp_path, monkeypatch, ops, refused_rows):
+    """macOS: rg ended with ``error building NFA`` from some 25 profiles on. Each lacks other places here."""
+    monkeypatch.setattr(refused, "_FOLDS_CASE", True)
+    home = tmp_path / "home"
+    _full_home(home, 50)
+    for i in range(50):
+        for name in _FILES[i % 7::7]:
+            (home / "profiles" / f"profile-{i:03}" / name).unlink()
+    for cwd in (tmp_path, home, home / "profiles"):
+        found = _search(home, cwd=cwd, output_mode="files_only", limit=200)
+        assert "error" not in found and found["total_count"] == 51, cwd
+    assert not refused_rows
+
+
+def test_paths_put_together_match_those_paths_and_nothing_else(tmp_path):
+    if not (rg := shutil.which("rg")):
+        pytest.skip("rg not installed")
+    assert sorted(refused._rg_together(["v", "v/a", "v/b"])) == ["v", "v/{a,b}"]
+    pick = random.Random(7)
+    parts = ["a", "b", "B2", "p-1", "x,y", "{c}", "[d]", "e f", "wide\u3000", "\u00e9", "g*", "back\\s", "!h"]
+    for round_ in range(25):
+        base = tmp_path / str(round_)
+        paths = {"/".join(pick.choice(parts) for _ in range(pick.randint(1, 4))) + ".t" for _ in range(60)}
+        for path in paths:
+            _write(base / path)
+        out = set(pick.sample(sorted(paths), 25))
+        globs = [word for glob in refused._rg_together(sorted(out)) for word in ("--iglob", f"!/{glob}")]
+        listed = subprocess.run([rg, "--files", "--hidden", "--no-ignore", *globs], cwd=base, capture_output=True, text=True, check=False)
+        assert listed.returncode in (0, 1) and set(listed.stdout.splitlines()) == paths - out, sorted(out)
+
+
 @pytest.mark.parametrize("root", ["-work", "(", "!", ","])
 def test_a_relative_root_find_could_take_for_an_option_is_searched(tmp_path, monkeypatch, ops, refused_rows, root):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / root / "vh"))
