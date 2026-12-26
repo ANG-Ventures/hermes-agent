@@ -6,6 +6,10 @@ here, in installed code, because loading the sweep script by path ran Python fro
 write (Prism 7f16f503bbc6). The only thing read from the fleet root is data: the class table
 ``<root>/config/secret-classes.json``. A missing, unreadable or malformed table keeps the last good one; with
 none ever loaded no field is a needle. Keep this file and those two in step; nothing here logs a value.
+
+A value that is a JSON object or array counts by its inner values, never by its keys and punctuation (t_4cf76753):
+cut at spaces, ``{"access": "..."}`` made the needle ``{"access":``, which ordinary JSON holds too, and never the
+inner secret alone.
 """
 
 from __future__ import annotations
@@ -31,6 +35,17 @@ NOISE = re.compile("|".join((
     r"\(?\d{3}\)?[-. ]?\d{3}[-.]\d{4}",                     # a US phone number
     r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}",  # a UUID
 )))
+_PUNCT = ".,;:!?()[]{}<>\"'`"
+_ARMOR = re.compile(r"-----(?:BEGIN|END) [A-Z0-9 ]+-----")  # a PEM header or footer, no part of the key
+# The last word of a JSON key that names a secret though the class table has no name for it: ``db_password``, the
+# ``access`` and ``refresh`` of an OAuth file.
+_SECRET_KEY = re.compile(r"(?:.* )?(?:pass(?:word|wd|phrase|code)?|pwd|secret|token|credential|(?:api)?key|access|refresh)s?")
+# ... and one that only says something about it: token_type, access_token_expires_at, token_endpoint_auth_method.
+_ABOUT_KEY = re.compile(r".* (?:type|ur[il]|endpoint|method|name|id|at|in|expiry|expires|version|status|scope)s?")
+# authorized_user, user:inference, default_claude_max_20x
+_WORDS = re.compile(r"[A-Za-z]+(?:[-_.:/][A-Za-z]+)*(?:[-_.:/]\d{1,3}[a-z]?)?")
+# 2026-12-26T12:34:56.789+00:00, and the time alone: "2026-12-26 12:34:56" is cut at its space
+_TIME = re.compile(r"(?:\d{4}-\d{2}-\d{2}T)?\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
 RECORD = re.compile(r"[0-9a-f]{64}\.json")  # op-cached-read's record name (sha256 of the ref)
 MAX_RECORD_BYTES = 1024 * 1024  # secret_served._MAX_RECORD_BYTES: a larger record is skipped and counted
 
@@ -119,14 +134,14 @@ def ref_class(ref: str, cfg: dict) -> str:
 
 
 def _tokens(value: str):
-    for line in value.splitlines():
+    for line in _ARMOR.sub("\n", value).splitlines():
         for tok in line.split():
             if len(tok) >= MIN_LEN:
                 yield tok
 
 
 def _noise(tok: str) -> bool:
-    return bool(NOISE.fullmatch(tok.strip(".,;:!?()[]{}<>\"'`")))
+    return bool(NOISE.fullmatch(tok.strip(_PUNCT)))
 
 
 def _notes_needle(tok: str, note: str) -> bool:
@@ -135,16 +150,78 @@ def _notes_needle(tok: str, note: str) -> bool:
     return len(tok) >= NOTES_MIN and bool(re.search(r"\d", tok)) and bool(re.search(r"[A-Za-z]", tok))
 
 
-def needle_tokens(value: str, cls: str):
-    """The tokens of a value of class ``cls`` that count as the value itself (length, noise and notes rules)."""
-    for tok in _tokens(value):
-        if "\x00" in tok or re.match(r"(?i)https?://", tok):
-            continue
-        if cls in PROSE and _noise(tok):
-            continue
-        if cls == "notes" and not _notes_needle(tok, value):
-            continue
-        yield tok
+def _counts(tok: str, cls: str, value: str) -> bool:
+    """The URL, noise and notes rules for one token of ``value``."""
+    if "\x00" in tok or re.match(r"(?i)https?://", tok) or (cls in PROSE and _noise(tok)):
+        return False
+    return cls != "notes" or _notes_needle(tok, value)
+
+
+class _Number(str):
+    """A JSON number, as written."""
+
+
+def _json(text: str):
+    """A JSON object as a tuple of its (key, value) pairs, a repeated key kept; an array as a list; else None."""
+    if not text.lstrip().startswith(("{", "[")):
+        return None
+    try:
+        return json.loads(text, object_pairs_hook=tuple, parse_int=_Number, parse_float=_Number)
+    except (ValueError, RecursionError, MemoryError):
+        return None
+
+
+def _key_class(key: str, cfg: dict):
+    """The class a JSON key gives its value: its paged class, as a field of that name has; "password" when only its last
+    word names a secret; "" when it names none; None under a printable or ignored name, whose value is no secret."""
+    cls = classify(key, cfg)
+    if cls == PRINTABLE or _key(key) in {_key(x) for x in cfg.get("sweep_ignore_names", ())}:
+        return None
+    words = _words(key)
+    if _ABOUT_KEY.fullmatch(words):
+        return ""
+    return cls if cls in PAGED else "password" if _SECRET_KEY.fullmatch(words) else ""
+
+
+def _json_values(doc, cfg: dict, kind: str):
+    """(value, the class its key gives it) of every string and number in ``doc``, but those under a printable name. An
+    array's items go by the array's key (``kind``: there is none); JSON written inside a string is opened too."""
+    stack = [(doc, kind)]  # no recursion: a deeply nested record must not fail the whole load
+    while stack:
+        node, kind = stack.pop()
+        if isinstance(node, tuple):
+            stack.extend((v, _key_class(k, cfg)) for k, v in node)
+        elif isinstance(node, list):
+            stack.extend((v, kind) for v in node)
+        elif isinstance(node, str):
+            inner = _json(node)
+            if inner is not None:
+                stack.append((inner, kind))
+            elif kind is not None:
+                yield node, kind
+
+
+def _word_like(tok: str) -> bool:
+    """Words, a scope, an email, a host, a date or an id, and not a mix of cases and digits as a generated value is."""
+    t = tok.strip(_PUNCT)
+    if "://" in t or all(re.search(c, t) for c in ("[a-z]", "[A-Z]", r"\d")) or len(re.findall("[a-z][A-Z]", t)) > 2:
+        return False  # a URL here may hold a login; the rest looks generated
+    return bool(_WORDS.fullmatch(t) or _TIME.fullmatch(t)) or _noise(tok)
+
+
+def needle_tokens(value: str, cls: str, cfg: dict = NO_TABLE):
+    """The tokens of a value of class ``cls`` that count as the value itself (length, noise and notes rules). Of a JSON
+    object or array: those of its inner values. Under a key that names a secret (``cfg``: the class table) they count as
+    a field of that class does; under any other key a number or a word-like token never does."""
+    doc = _json(value)
+    if doc is None:
+        yield from (tok for tok in _tokens(value) if _counts(tok, cls, value))
+        return
+    for text, kind in _json_values(doc, cfg, "" if cls in PROSE else cls):
+        for tok in _tokens(text):
+            if _counts(tok, kind, text) if kind else (
+                    _counts(tok, cls, value) and not (isinstance(text, _Number) or _word_like(tok))):
+                yield tok
 
 
 def build_needles(cache_dir: Path, cfg: dict) -> tuple:
@@ -174,7 +251,7 @@ def build_needles(cache_dir: Path, cfg: dict) -> tuple:
         if cls == PRINTABLE or _key(field) in ignore:
             printable.update(_tokens(val))
             continue
-        for tok in needle_tokens(val, cls):
+        for tok in needle_tokens(val, cls, cfg):
             if tok not in secret or (cls in PAGED and secret[tok] not in PAGED):
                 secret[tok] = cls  # a paged class wins over one the mask leaves out (Prism 687883c02f85)
     return {t: c for t, c in secret.items() if t not in printable}, bad

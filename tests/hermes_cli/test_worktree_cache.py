@@ -905,6 +905,36 @@ def test_switch_and_templates_root_come_from_the_host_root_config(tmp_path, monk
     assert wc.settings().enabled is False                               # unreadable host config = OFF
 
 
+def test_a_card_loop_run_home_reads_the_pool_host_switch(tmp_path, monkeypatch):
+    """A card whose loop runs on a pool host has HERMES_HOME=~/.hermes-worker/runs/<run>/profiles/<p>. The run's
+    own root has no config.yaml, so the cache read off there while the host had it on (t_b1f717cf)."""
+    import base64
+    import io
+    import tarfile
+
+    from hermes_cli.kanban_loop_remote import make_home
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "fleet-drive").mkdir()
+    worker = tmp_path / ".hermes-worker"
+    worker.symlink_to(tmp_path / "fleet-drive")                     # ace-ai and ace-media: the root is a link
+    (worker / "config.yaml").write_text("worktree_cache:\n  enabled: true\n  scopes: [kanban_clone]\n")
+    buf = io.BytesIO()
+    tarfile.open(fileobj=buf, mode="w:gz").close()
+    home = make_home({"task": "t_x", "profile": "daedalus", "home": base64.b64encode(buf.getvalue()).decode(),
+                      "slots": [], "registry": ""}, worker / "runs")
+    monkeypatch.delenv(wc.ENV_TEMPLATES, raising=False)
+    monkeypatch.delenv(wc.ENV_SWITCH, raising=False)
+    for hermes_home in (home, worker):                              # the loop's shell, and the mirrors timer
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        assert wc.cache_active("kanban_clone", wc.settings()) is True
+        assert wc.templates_root() == worker / "kanban" / "workspaces" / ".templates"
+    other = tmp_path / "elsewhere" / "runs" / "r1"                  # any other runs/ directory is its own root
+    other.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(other / "profiles" / "p"))
+    assert wc.settings().enabled is False
+
+
 # --------------------------------------------------------------------------- templates root per volume (t_259301d7)
 # nas-fleet: card workspaces on /srv/fleet (ZFS dataset nas-fleet-scratch), the default templates root
 # on the container rootfs (another dataset): every real kanban_clone fell back cross_volume.

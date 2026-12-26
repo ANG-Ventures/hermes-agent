@@ -409,7 +409,8 @@ gateway:
   nothing is sent.
 - To stop it at once, create `state/owner-reach/OFF` under the root home. It is checked before every text and call.
   Every decision is one line in `state/owner-reach/ledger.jsonl`.
-- To test the text and the call for real, run `scripts/owner_reach_drill.py --send-real` from the checkout. It sends one
+- To test the text and the call for real, run
+  `scripts/run-in-hermes-env python scripts/owner_reach_drill.py --send-real` from the checkout. It sends one
   text after 1 minute and one call after 2, both marked DRILL, whatever the owner does meanwhile. Without the flag it
   only prints them.
 - A message he sends that has not reached the gateway when the send starts can cross with the text or call, and so can
