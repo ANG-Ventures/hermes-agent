@@ -13,17 +13,10 @@ from hermes_cli.model_switch import switch_model
 _MOCK_VALIDATION = {"accepted": True, "persist": True, "recognized": True, "message": None}
 
 
-def _switch(raw_input: str, *, current_provider: str = "openrouter", catalog=None, mock_alias=True):
+def _switch(raw_input: str, *, current_provider: str = "openrouter", catalog=None):
     """Run switch_model with network/catalog/metadata calls mocked out."""
     catalog = [] if catalog is None else catalog
-    alias_patch = patch("hermes_cli.model_switch.resolve_alias", return_value=None)
-    if not mock_alias:
-        # Exercise the real alias resolver for tests that pin built-in direct
-        # aliases (e.g. bare gpt-5.5 -> openai-codex).  Keep the rest mocked so
-        # the test remains network-free and focused on switch_model behavior.
-        from contextlib import nullcontext
-        alias_patch = nullcontext()
-    with alias_patch, \
+    with patch("hermes_cli.model_switch.resolve_alias", return_value=None), \
          patch("hermes_cli.model_switch.list_provider_models", return_value=catalog), \
          patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                return_value={"api_key": "test", "base_url": "https://example.invalid/v1", "api_mode": "chat_completions"}), \
@@ -40,13 +33,24 @@ def _switch(raw_input: str, *, current_provider: str = "openrouter", catalog=Non
         )
 
 
-def test_bare_gpt_5_5_prefers_openai_codex_direct_alias():
-    result = _switch("gpt-5.5", current_provider="claude-bridge-f1", mock_alias=False)
+def test_bare_gpt_5_5_fails_like_any_unknown_model_name():
+    """No built-in shortcut to Codex: real alias, detection and listing code, only the network is faked."""
+    def attempt(name):
+        with patch("hermes_cli.runtime_provider.resolve_runtime_provider",
+                   return_value={"api_key": "test", "base_url": "https://example.invalid/v1", "api_mode": "chat_completions"}), \
+             patch("hermes_cli.models.cached_provider_model_ids", return_value=[]), \
+             patch("hermes_cli.models.model_ids", return_value=[]), \
+             patch("hermes_cli.models.fetch_api_models", return_value=["grok-4.7"]), \
+             patch("hermes_cli.model_switch.get_model_info", return_value=None), \
+             patch("hermes_cli.model_switch.get_model_capabilities", return_value=None):
+            return switch_model(raw_input=name, current_provider="xai", current_model="grok-4.7",
+                                current_base_url="https://example.invalid/v1", current_api_key="test")
 
-    assert result.success, result.error_message
-    assert result.provider_changed is True
-    assert result.target_provider == "openai-codex"
-    assert result.new_model == "gpt-5.5"
+    result, unknown = attempt("gpt-5.5"), attempt("no-such-model")
+
+    assert (result.success, result.target_provider) == (False, "xai")
+    assert result.error_message == "Model `gpt-5.5` was not found in this provider's model listing."
+    assert unknown.error_message == result.error_message.replace("gpt-5.5", "no-such-model")
 
 
 def test_colon_provider_model_switches_provider_before_catalog_logic():
