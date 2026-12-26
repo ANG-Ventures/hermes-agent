@@ -171,19 +171,28 @@ def _platform_names(mapping: Any) -> set[str]:
 def live_platform_names(runner: Any) -> set[str]:
     """The platforms *runner* can post to with the primary's adapters, one behind its relay included."""
     from gateway.config import Platform
-    from gateway.relay.obligation_replay import relay_fronted_platforms
+    from gateway.relay.obligation_replay import relay_fronted_platforms, relay_platform_ready
     relay = runner.adapters.get(Platform.RELAY)
-    return _platform_names(runner.adapters) | _platform_names(relay_fronted_platforms(relay))
+    return _platform_names(runner.adapters) | _platform_names(
+        platform for platform in relay_fronted_platforms(relay) if relay_platform_ready(relay, platform))
+
+
+def ready_relay(runner: Any, platform: Any, profile: Optional[str]) -> Any:
+    """The relay that fronts *platform* for *profile*, while its link is up. During an outage there is no adapter, so
+    an event stays unclaimed: a failed send counts towards dropping its subscription."""
+    from gateway.relay.obligation_replay import relay_platform_ready
+    relay = runner._fronting_relay(platform, profile)
+    return relay if relay is not None and relay_platform_ready(relay, platform) else None
 
 
 def _adapter_for_subscription(runner: Any, platform: Any, sub: dict, owner_profile: Optional[str]) -> Any:
     """Resolve a durable route without turning a missing secondary bot into primary authority."""
-    adapter = runner._authorization_adapter(platform, owner_profile) or runner._fronting_relay(platform, owner_profile)
+    adapter = runner._authorization_adapter(platform, owner_profile) or ready_relay(runner, platform, owner_profile)
     config = getattr(runner, "config", None)
     if not getattr(config, "multiplex_profiles", False):
         return adapter
     # The primary's relay is the primary bot too: what it borrows it to passes the route gate below.
-    primary = runner.adapters.get(platform) or runner._fronting_relay(platform, None)
+    primary = runner.adapters.get(platform) or ready_relay(runner, platform, None)
     if adapter is not None and adapter is not primary:
         return adapter
     profile = owner_profile or getattr(runner, "_kanban_notifier_profile", None)

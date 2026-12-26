@@ -152,26 +152,31 @@ platforms:
   discord:
     connection: holder            # local (default) | holder
     holder:
-      url: http://127.0.0.1:18840 # TLS, or a loopback address: the gateway's end of an ssh forward to the holder
+      url: http://127.0.0.1:18840 # the gateway's end of an ssh forward to the same port on the holder's computer
       bot_id: "1234567890"        # the bot's Discord user id
       gateway_id: my-gateway      # any name; both sides must use the same one
 ```
 
 On the holder's computer, make a directory with a `config.yaml` that has the gateway's `discord:` and
 `platforms.discord` settings, and a `.env` with `DISCORD_BOT_TOKEN`, the gateway's other `DISCORD_*` and
-`GATEWAY_ALLOW*` lines (the holder decides who may talk to the bot) and `GATEWAY_RELAY_SECRET`. The secret is any long random string, the same in the gateway's `.env`. Then run, under a
-supervisor that restarts it:
+`GATEWAY_ALLOW*` lines (the holder decides who may talk to the bot) and `GATEWAY_RELAY_SECRET`. The secret is any long random string, the
+same in the gateway's `.env`. `group_sessions_per_user`, `thread_sessions_per_user` and `gateway.multiplex_profiles`
+must be the gateway's too: both sides derive a chat's session key from them. Then run, under a supervisor that
+restarts it:
 
 ```bash
 HERMES_HOME=/path/to/that/directory python -m fabric.connector
 ```
 
-It listens on the port of `url`, on its own loopback only. `curl http://127.0.0.1:18840/fabric/holder` there says
+It listens on the port of `url`, on its own loopback only, and speaks plain HTTP: the ssh forward is what encrypts
+the link. An `https://` address works only with a TLS proxy of yours in front of it. `curl http://127.0.0.1:18840/fabric/holder` there says
 whether Discord and the gateway are connected and how many messages wait.
 
 To switch over, start the holder, wait for `"discord_ready": true`, set `connection` and restart the gateway at once.
-No message is lost; one sent while both are connected is answered twice. To go back, set `local`, restart the
-gateway, then stop the holder and delete its `connector/holder-<bot_id>.db`, which may still hold messages.
+No message is lost; one sent while both are connected is answered twice. To go back, first see
+that `/fabric/holder` says `"held": 0`, then set `local`, restart the gateway and stop the holder. Move its
+`connector/holder-<bot_id>.db` away, or what it holds is answered at the next switch-over. Delete the file only if
+`held` was still 0 just before the stop: otherwise it has messages the gateway never got.
 
 A `connection` that cannot work (a missing value, no secret, a relay URL already in use) is logged as an error and
 the gateway connects to Discord itself. Voice channels, new slash commands and reading a channel's history need

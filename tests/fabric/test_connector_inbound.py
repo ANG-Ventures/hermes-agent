@@ -4,7 +4,10 @@
 gave each. Only ids and kinds were read, and the ids were replaced, so no text or name of a real chat is here.
 """
 
+import asyncio
+import contextlib
 import json
+import socket
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -22,6 +25,7 @@ from tests.gateway.conftest import _ensure_discord_mock
 _ensure_discord_mock()
 
 import plugins.platforms.discord.adapter as discord_platform
+from fabric.connector.buffer import Buffer
 from fabric.connector.core import (
     CONTRACT_VERSION,
     MAX_FRAME_BYTES,
@@ -33,12 +37,16 @@ from fabric.connector.core import (
     verify_token,
 )
 from fabric.connector.discord.inbound import DiscordInbound, discord_descriptor
-from gateway.config import PlatformConfig
+from fabric.connector.holder import DiscordHolder, HolderFailed
+from fabric.connector.ownership import ChatOwnership, chat_of
+from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platform_registry import platform_registry
 from gateway.relay import register_relay_adapter
 from gateway.relay.auth import make_token, make_upgrade_token
 from gateway.relay.descriptor import CONTRACT_VERSION as GATEWAY_CONTRACT_VERSION
+from gateway.relay.holder_switch import Holder as HolderSettings
 from gateway.relay.ws_transport import _event_from_wire
+from gateway.session import SessionStore
 from tests.waiting import async_wait_until
 
 RECORDED = json.loads((Path(__file__).parent / "discord_inbound_events.json").read_text())["events"]
@@ -189,6 +197,56 @@ async def test_key_follows_the_adapters_own_config(adapter, make, extra):
     assert await wrapped._dispatch_incoming_message(make())
     assert [event.session_key for event in taken] == native_keys
     assert len(native_keys) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [{}, {"group_sessions_per_user": False}, {"thread_sessions_per_user": True}])
+@pytest.mark.parametrize("make", [
+    lambda: message(DMChannel(11)),
+    lambda: message(Channel(12, guild=1)),
+    lambda: message(Thread(13, guild=1, parent_id=12)),
+], ids=["dm", "channel", "thread"])
+async def test_the_holder_and_a_placed_session_name_the_same_chat(adapter, make, extra, tmp_path):
+    """A gateway that places a session (``gateway/fabric_turn.py``, hermes-agent#1688) has it hold ``{"scope_id":
+    session key, "chat_id": source.chat_id}``. The holder must keep the chat's messages under that very name."""
+    own = ChatOwnership(ConnectorServer(lambda _: []), {}, AsyncMock(), say=AsyncMock(), coordinator_up=AsyncMock())
+    wrapped, crossed = adapter(**extra), []
+
+    async def sink(event):
+        crossed.append(event.wire)
+        await own.take(event)
+    DiscordInbound(wrapped, str, sink)
+    assert await wrapped._dispatch_incoming_message(make())
+
+    source = _event_from_wire(json.loads(encode_frame(crossed[0]))).source
+    store = SessionStore(tmp_path, GatewayConfig(platforms={Platform.DISCORD: PlatformConfig(extra=extra)}))
+    held = {"scope_id": store._generate_session_key(source), "chat_id": str(source.chat_id)}
+    assert own.buffer.chats() == {chat_of("discord", held)}
+
+
+@pytest.mark.asyncio
+async def test_a_message_to_another_bot_than_the_configured_one_is_not_kept(adapter, tmp_path):
+    buffer = Buffer(path=tmp_path / "holder.db")
+
+    async def run_as(bot_id):
+        wrapped = adapter()                          # bot 999, whatever the holder was told
+        wrapped.disconnect = AsyncMock()
+
+        async def connect_and_dispatch():            # Discord sends messages before ``connect`` has returned
+            with contextlib.suppress(HolderFailed):
+                await wrapped._dispatch_incoming_message(message(DMChannel(11)))
+            return True
+        wrapped.connect = connect_and_dispatch
+        with socket.create_server(("127.0.0.1", 0)) as free:
+            port = free.getsockname()[1]
+        await DiscordHolder(wrapped, HolderSettings(f"http://127.0.0.1:{port}", bot_id, HOST), SECRET, buffer).run()
+    with pytest.raises(HolderFailed, match="the token is bot 999's"):
+        await run_as("111")
+    assert buffer.chats() == set()
+
+    running = asyncio.ensure_future(run_as("999"))
+    await async_wait_until(buffer.chats, what="the message to the configured bot")
+    running.cancel()
 
 
 @pytest.mark.asyncio

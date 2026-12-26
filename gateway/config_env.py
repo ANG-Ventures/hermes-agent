@@ -378,7 +378,7 @@ def _discord_through_holder(config: GatewayConfig) -> bool:
     discord = config.platforms.get(Platform.DISCORD)
     if discord is None or "connection" not in discord.extra:
         return False
-    from gateway.relay.holder_switch import discord_holder
+    from gateway.relay.holder_switch import THROUGH_HOLDER, discord_holder
     holder = discord_holder(log=not _STATUS_READ.get())
     if holder is None:
         return False
@@ -387,7 +387,7 @@ def _discord_through_holder(config: GatewayConfig) -> bool:
     for key in ("group_sessions_per_user", "thread_sessions_per_user"):  # the same chat keeps its session
         if key in discord.extra:
             relay.extra.setdefault(key, discord.extra[key])
-    discord.disabled_by_relay = discord.enabled
+    discord.disabled_by_relay = discord.extra[THROUGH_HOLDER] = discord.enabled
     discord.enabled = False
     return True
 

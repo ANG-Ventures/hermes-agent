@@ -22,11 +22,11 @@ from typing import Any, Collection, Iterable, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
-#: A chat: platform, guild (or ""), channel.
+#: A chat: platform, session key, chat id (``fabric.connector.ownership``).
 Chat = tuple[str, str, str]
 #: Entries kept for chats nobody acknowledges for. Past it the oldest is dropped, and logged.
 MAX_ENTRIES = 10_000
-#: How long the id of a taken message, and the place of its files, are remembered.
+#: How long the id of a taken message, and the place of its files, are remembered. A file longer, while its event waits.
 KEEP_S = 7 * 24 * 3600.0
 
 
@@ -53,8 +53,7 @@ class Buffer:
             self._db.execute("CREATE TABLE IF NOT EXISTS taken (message_id TEXT PRIMARY KEY, at REAL NOT NULL)")
             self._db.execute("CREATE TABLE IF NOT EXISTS file (media_id TEXT PRIMARY KEY, path TEXT NOT NULL, "
                              "at REAL NOT NULL)")
-            for table in ("taken", "file"):
-                self._db.execute(f"DELETE FROM {table} WHERE at < ?", (time.time() - KEEP_S,))
+            self._forget_old()
         for number, chat, event in self._db.execute("SELECT id, chat, event FROM entry ORDER BY id"):
             platform, scope_id, chat_id = json.loads(chat)
             self._entries[str(number)] = Entry(str(number), (platform, scope_id, chat_id), json.loads(event))
@@ -66,6 +65,7 @@ class Buffer:
                                       (json.dumps(chat), json.dumps(event))).lastrowid
             self._db.executemany("INSERT OR REPLACE INTO taken VALUES (?, ?)",
                                  [(message_id, time.time()) for message_id in message_ids])
+            self._forget_old()
         entry = self._entries[str(number)] = Entry(str(number), chat, event)
         if len(self._entries) > self._max:
             dropped = next(iter(self._entries.values()))
@@ -73,6 +73,13 @@ class Buffer:
             logger.error("connector: buffer full (%d); the oldest unacknowledged event, %s, is dropped",
                          self._max, dropped.buffer_id)
         return entry
+
+    def _forget_old(self) -> None:
+        """Drop what is past ``KEEP_S``, but not a file that an unacknowledged event names."""
+        before = (time.time() - KEEP_S,)
+        self._db.execute("DELETE FROM taken WHERE at < ?", before)
+        self._db.execute("DELETE FROM file WHERE at < ? AND NOT EXISTS "
+                         "(SELECT 1 FROM entry WHERE instr(entry.event, file.media_id))", before)
 
     def get(self, buffer_id: str) -> Optional[Entry]:
         return self._entries.get(buffer_id)
@@ -101,5 +108,6 @@ class Buffer:
         with self._db:
             self._db.execute("INSERT OR REPLACE INTO file VALUES (?, ?, ?)", (media_id, path, time.time()))
 
-    def files(self) -> list[tuple[str, str]]:
-        return self._db.execute("SELECT media_id, path FROM file ORDER BY at").fetchall()
+    def file(self, media_id: str) -> Optional[str]:
+        row = self._db.execute("SELECT path FROM file WHERE media_id = ?", (media_id,)).fetchone()
+        return row[0] if row is not None else None

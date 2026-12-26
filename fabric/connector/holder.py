@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,8 +28,9 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from fabric.connector.buffer import Buffer
+from fabric.connector.core.media import MediaShelf
 from fabric.connector.core.server import ConnectorServer
-from fabric.connector.discord.inbound import DiscordInbound, discord_descriptor
+from fabric.connector.discord.inbound import DiscordInbound, InboundEvent, discord_descriptor
 from fabric.connector.discord.outbound import DISCORD_OPS, DiscordOutbound
 from fabric.connector.ownership import ChatOwnership
 from gateway.relay.holder_switch import Holder
@@ -60,6 +62,24 @@ class Taken:
         return True, self._buffer.has_taken(message_id)
 
 
+class KeptShelf(MediaShelf):
+    """The server's shelf on the buffer's file: an id is good as long as an event that names it waits, however long
+    the gateway is away and whether or not the holder restarted meanwhile."""
+
+    def __init__(self, buffer: Buffer) -> None:
+        super().__init__()
+        self._buffer = buffer
+
+    def put(self, path: str | Path) -> str:
+        media_id = secrets.token_hex(16)
+        self._buffer.note_file(media_id, str(path))
+        return media_id
+
+    def get(self, media_id: str) -> Path | None:
+        path = self._buffer.file(media_id)
+        return Path(path) if path is not None and Path(path).is_file() else None
+
+
 def adapter_config(discord: Any, *, first_start: bool) -> Any:
     """*discord*, the profile's ``PlatformConfig``, as the holder runs it."""
     extra = {**discord.extra, "missed_message_backfill": {"enabled": False}}  # it looks for the answers of a session
@@ -76,14 +96,14 @@ class DiscordHolder:
         self._failed: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self.server = ConnectorServer(lambda gateway_id: [secret] if gateway_id == holder.gateway_id else [],
                                       public_url=holder.url)
-        for media_id, path in buffer.files():
-            self.server.media.put_back(media_id, path)
+        self.server.media = KeptShelf(buffer)
         self.server.front(holder.bot_id, discord_descriptor(adapter.MAX_MESSAGE_LENGTH, DISCORD_OPS))
         out = DiscordOutbound(adapter, self.server)
         # No session host shows a grant yet, so no key is known and every chat is the gateway's.
         self.ownership = ChatOwnership(self.server, {}, out.handle, say=self._say, coordinator_up=_always,
                                        home=holder.gateway_id, buffer=buffer)
-        DiscordInbound(adapter, self._share_file, out.answering(self.ownership.take))
+        self._sink = out.answering(self.ownership.take)
+        DiscordInbound(adapter, self.server.share_file, self._take)
         adapter.set_session_store(Taken(buffer))
         adapter.set_fatal_error_handler(self._on_fatal_error)
         self.server.app.router.add_get(STATUS_PATH, self._status)
@@ -95,12 +115,9 @@ class DiscordHolder:
         try:
             if not await self._adapter.connect():
                 raise HolderFailed(self._adapter.fatal_error_message or "no connection to Discord")
-            user_id = str(self._adapter._client.user.id)
-            if user_id != self._holder.bot_id:
-                raise HolderFailed(f"the token is bot {user_id}'s, platforms.discord.holder.bot_id says "
-                                   f"{self._holder.bot_id}")
-            logger.info("holder: bot %s connected, waiting for gateway %s on %s", user_id, self._holder.gateway_id,
-                        self._holder.url)
+            self._check_bot()
+            logger.info("holder: bot %s connected, waiting for gateway %s on %s", self._holder.bot_id,
+                        self._holder.gateway_id, self._holder.url)
             raise HolderFailed(await self._failed)
         finally:
             await self._adapter.disconnect()
@@ -110,10 +127,15 @@ class DiscordHolder:
         if not self._failed.done():
             self._failed.set_result(adapter.fatal_error_message or "the connection to Discord is lost")
 
-    def _share_file(self, path: str) -> str:
-        url = self.server.share_file(path)
-        self._buffer.note_file(url.rpartition("/")[2], path)
-        return url
+    def _check_bot(self) -> None:
+        user_id = str(self._adapter._client.user.id)
+        if user_id != self._holder.bot_id:
+            raise HolderFailed(f"the token is bot {user_id}'s, platforms.discord.holder.bot_id says "
+                               f"{self._holder.bot_id}")
+
+    async def _take(self, inbound: InboundEvent) -> None:
+        self._check_bot()  # Discord sends messages before ``connect`` has returned
+        await self._sink(inbound)
 
     async def _say(self, event: Mapping[str, Any], line: str) -> None:
         source = event["source"]

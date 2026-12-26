@@ -7,7 +7,7 @@
       discord:
         connection: holder
         holder:
-          url: http://127.0.0.1:18840   # where this gateway reaches the holder: TLS, or loopback (an ssh forward)
+          url: http://127.0.0.1:18840   # this gateway's end of an ssh forward to the holder, which speaks no TLS
           bot_id: "1234"                # the bot's Discord user id
           gateway_id: aegis             # this gateway's name at the holder
 
@@ -26,6 +26,9 @@ from typing import Any, Mapping, Optional
 from hermes_cli.urllib_security import require_tls_or_loopback
 
 logger = logging.getLogger("gateway.relay")
+
+#: Set by the loader in Discord's ``extra`` when a holder is in effect.
+THROUGH_HOLDER = "_through_holder"
 
 
 @dataclass(frozen=True)
@@ -107,8 +110,9 @@ def discord_holder(*, log: bool = False) -> Optional[Holder]:
 
 
 def connects_elsewhere(config: Any) -> bool:
-    """Whether *config* (Discord's ``PlatformConfig``) is off only because a holder has the connection."""
-    return getattr(config, "disabled_by_relay", False) and config.extra.get("connection") == "holder"
+    """Whether *config* (Discord's ``PlatformConfig``) is off only because a holder has the connection. The setting
+    alone does not say so: a holder that was refused leaves Discord to the relay in use."""
+    return getattr(config, "disabled_by_relay", False) and config.extra.get(THROUGH_HOLDER) is True
 
 
 def send_only(config: Any) -> Any:

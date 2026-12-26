@@ -12,10 +12,12 @@ from fabric.connector.__main__ import hold
 from gateway import relay
 from gateway.authz_mixin import GatewayAuthorizationMixin
 from gateway.config import Platform, load_gateway_config
+from gateway.kanban_watchers import GatewayKanbanWatchersMixin
 from gateway.kanban_watchers_notifier import _adapter_for_subscription, live_platform_names
 from gateway.outbound import send
 from gateway.outbound.send import _resolve_platform_config
 from gateway.profile_routing import parse_profile_routes
+from gateway.relay.holder_switch import connects_elsewhere, send_only
 
 URL = "http://127.0.0.1:18840"
 HOLDER = {"url": URL, "bot_id": "999", "gateway_id": "aegis"}
@@ -63,8 +65,12 @@ def test_anything_else_leaves_discord_to_this_gateway(load, monkeypatch, discord
 
 def test_a_relay_in_use_stays_the_relay(load, monkeypatch):
     monkeypatch.setenv("GATEWAY_RELAY_URL", "wss://connector.example")
-    load({"connection": "holder", "holder": HOLDER})
+    monkeypatch.setenv("GATEWAY_RELAY_PLATFORMS", "discord")
+    config = load({"connection": "holder", "holder": HOLDER})
     assert relay.relay_url() == "wss://connector.example"
+    # Its connector fronts Discord, not a holder: no send goes round it with the bot's token.
+    discord = config.platforms[Platform.DISCORD]
+    assert (discord.disabled_by_relay, connects_elsewhere(discord), send_only(discord)) == (True, False, None)
 
 
 def test_a_relay_named_in_the_platforms_block_stays_the_relay(load):
@@ -131,3 +137,25 @@ def test_the_kanban_notifier_finds_discord_behind_the_relay(load):
     assert "discord" in live_platform_names(runner)
     assert _adapter_for_subscription(runner, Platform.DISCORD, {"chat_id": "13"}, "aegis") is Runner.through
     assert _adapter_for_subscription(runner, Platform.DISCORD, {"chat_id": "13"}, "another") is None
+
+
+def test_while_the_holder_is_away_the_kanban_notifier_has_no_discord(load):
+    """An event is then left unclaimed. A claimed one fails to send, and enough failures drop its subscription."""
+    up = [False]
+
+    class Runner(GatewayKanbanWatchersMixin, GatewayAuthorizationMixin):
+        config = load({"connection": "holder", "holder": HOLDER})
+        through = SimpleNamespace(fronts_platform=lambda platform: platform is Platform.DISCORD,
+                                  _transport=SimpleNamespace(_identities=[("discord", "999")],
+                                                             is_platform_ready=lambda _platform: up[0]))
+        adapters, _profile_adapters, _primary_profile_name = {Platform.RELAY: through}, {}, "aegis"
+
+    runner = Runner()
+
+    def found():
+        return ("discord" in live_platform_names(runner),
+                _adapter_for_subscription(runner, Platform.DISCORD, {"chat_id": "13"}, "aegis"),
+                runner._kanban_route_adapter("discord", None))
+    assert found() == (False, None, None)
+    up[0] = True
+    assert found() == (True, Runner.through, Runner.through)

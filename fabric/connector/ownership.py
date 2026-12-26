@@ -3,6 +3,10 @@
 A chat belongs to at most one session host, and the proof is the session's signed lease grant. Everything here
 rides the relay contract as it is: a host's calls are ``outbound`` actions, the holder's word is in their result.
 
+A chat is its platform, the session's key and the chat id: ``scope_id`` in a hold is the SESSION KEY, not the guild.
+Each user of a channel can be a session of their own, on a computer of its own. An event's key is the one its adapter
+derived (``InboundEvent.session_key``), which is the gateway's for the same settings.
+
 **Hold** (``{"op": "fabric_hold", "holds": [{"grant", "chat": {"scope_id", "chat_id"} or null}], "release":
 [grant]}``, sent by a host every few seconds for the sessions that may work). Each grant is checked against the
 keyring. The result is ``{"success": true, "word": "nothing" | "coordinator_unreachable", "held": {session_id: ""
@@ -212,8 +216,8 @@ class ChatOwnership:
         return ""
 
     def _is_homes(self, link: Link, platform: str, action: Mapping[str, Any]) -> bool:
-        """A frame of the home gateway's own, into a chat no other computer holds. The frame may leave the guild out,
-        so the chat is looked for by its id."""
+        """A frame of the home gateway's own, into a chat no other computer holds. It does not name
+        its session, so a hold of any session in the chat id refuses it."""
         if link.gateway_id != self._home or "frame_header" in action:
             return False
         ids = {str(action.get("chat_id")), str((action.get("metadata") or {}).get("thread_id"))}
@@ -253,9 +257,11 @@ class ChatOwnership:
 
     # -- inbound: the buffer and its acknowledgements -----------------------------------------------------------------
     async def take(self, inbound: Any) -> None:
-        """The sink of an inbound adapter (``DiscordInbound``): *inbound* has the event's ``wire`` form."""
+        """The sink of an inbound adapter (``DiscordInbound``): *inbound* has the event's ``wire`` form and its
+        ``session_key``."""
         event = inbound.wire
-        chat = chat_of(event["source"]["platform"], event["source"])
+        source = event["source"]
+        chat = chat_of(source["platform"], {"scope_id": inbound.session_key, "chat_id": source["chat_id"]})
         self.buffer.add(chat, event, getattr(inbound, "message_ids", ()))
         host = self.owner(chat)
         if host is not None:

@@ -47,6 +47,7 @@ from gateway.kanban_watchers_notifier import (
     diagnostic_event,
     _adapter_for_subscription,
     live_platform_names,
+    ready_relay,
     _safe_review_reason,
     _refused_subscriber,
     _served_profile_scope,
@@ -3932,7 +3933,7 @@ class GatewayKanbanWatchersMixin:
             return _fs.LifecycleFileSink()
         try:
             plat = Platform(platform)
-            return self._authorization_adapter(plat, profile or None) or self._fronting_relay(plat, profile or None)  # ty: ignore[missing-attribute]
+            return self._authorization_adapter(plat, profile or None) or ready_relay(self, plat, profile or None)
         except ValueError:
             return None
 

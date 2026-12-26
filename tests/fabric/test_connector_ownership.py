@@ -14,10 +14,10 @@ import aiohttp
 import pytest
 import pytest_asyncio
 
-from fabric.connector.buffer import Buffer
+from fabric.connector.buffer import KEEP_S, Buffer
 from fabric.connector.core import MAX_FRAME_BYTES, ConnectorServer
 from fabric.connector.discord.inbound import discord_descriptor
-from fabric.connector.holder import open_buffer
+from fabric.connector.holder import KeptShelf, open_buffer
 from fabric.connector.ownership import (
     COORDINATOR_DOWN_LINE,
     FENCED,
@@ -73,9 +73,9 @@ class Rig:
                                 "expires_at_ms": self.wall_ms + expires_in_ms, "coordinator_epoch": 1,
                                 "held_until_ms": 0, "hold_reason": ""}, KEY_ID, KEY)
 
-    async def message(self, number, chat_id="13"):
+    async def message(self, number, chat_id="13", session_key="1"):
         """One message from the platform, as the inbound adapter hands it over."""
-        await self.own.take(SimpleNamespace(wire={
+        await self.own.take(SimpleNamespace(session_key=session_key, wire={
             "text": f"message {number}", "message_type": "text", "message_id": str(number),
             "source": {"platform": "discord", "chat_id": chat_id, "scope_id": "1"}}))
 
@@ -260,6 +260,19 @@ async def test_a_claimed_chat_goes_only_to_its_host_and_a_second_claim_is_refuse
     assert (a.messages(), b.messages()) == (["1"], ["2", "3"])
 
 
+@pytest.mark.asyncio
+async def test_two_users_sessions_in_one_channel_can_be_on_two_computers(rig, dial):
+    a, b = await dial(A), await dial(B)
+    for host, session_id, user in ((a, "s1", "42"), (b, "s2", "43")):
+        key = f"agent:main:discord:group:13:{user}"
+        assert await host.hold(rig.grant(session_id, host.id, 1), chat={"scope_id": key, "chat_id": "13"}) == {
+            session_id: ""}
+    await rig.message(1, session_key="agent:main:discord:group:13:42")
+    await rig.message(2, session_key="agent:main:discord:group:13:43")
+    await async_wait_until(lambda: a.inbound and b.inbound, what="both deliveries")
+    assert (a.messages(), b.messages()) == (["1"], ["2"])
+
+
 # ---- the buffer and its acknowledgements ----------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -327,7 +340,7 @@ async def test_an_event_too_large_for_one_frame_is_dropped_and_what_follows_it_s
     a = await dial(A)
     await a.hold(rig.grant("s1", A, 1))
     with caplog.at_level(logging.ERROR, logger="fabric.connector.ownership"):
-        await rig.own.take(SimpleNamespace(wire={
+        await rig.own.take(SimpleNamespace(session_key="1", wire={
             "text": "x" * (MAX_FRAME_BYTES + 1), "message_type": "text", "message_id": "1",
             "source": {"platform": "discord", "chat_id": "13", "scope_id": "1"}}))
         await rig.message(2)
@@ -396,9 +409,31 @@ def test_what_nobody_acknowledged_outlives_the_holder(tmp_path):
     after = Buffer(path=path)
     assert [(entry.buffer_id, entry.event) for entry in after.unacked({chat})] == [(owed.buffer_id, {"text": "owed"})]
     assert [after.has_taken(message_id) for message_id in ("1", "2", "3", "4")] == [True, True, True, False]
-    assert after.files() == [("abc", "/cache/notes.txt")]
+    assert (after.file("abc"), after.file("abd")) == ("/cache/notes.txt", None)
     assert after.add(chat, {"text": "new"}).buffer_id != owed.buffer_id
     assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_waiting_event_keeps_its_files_and_the_rest_is_forgotten_while_the_holder_runs(tmp_path, monkeypatch):
+    now = [1_000_000.0]
+    monkeypatch.setattr("fabric.connector.buffer.time", SimpleNamespace(time=lambda: now[0]))
+    note, buffer = tmp_path / "notes.txt", Buffer(path=tmp_path / "holder.db")
+    note.touch()
+    media_id = KeptShelf(buffer).put(note)
+    KeptShelf(buffer).put(note)                      # named by no event
+    chat = ("discord", "key", "13")
+    waiting = buffer.add(chat, {"media_urls": [f"http://127.0.0.1/relay/media/{media_id}"]}, ["1"])
+
+    now[0] += KEEP_S + 1
+    assert KeptShelf(buffer).get(media_id) == note   # the holder stayed up
+    buffer = Buffer(path=tmp_path / "holder.db")     # and after a restart
+    assert KeptShelf(buffer).get(media_id) == note
+    assert buffer._db.execute("SELECT count(*) FROM file").fetchone() == (1,)
+
+    buffer.ack(waiting.buffer_id)
+    buffer.add(chat, {"text": "the next message"}, ["2"])
+    assert KeptShelf(buffer).get(media_id) is None
+    assert (buffer.has_taken("1"), buffer.has_taken("2")) == (False, True)
 
 
 @pytest.mark.platforms("posix")
