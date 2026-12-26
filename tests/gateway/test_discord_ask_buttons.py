@@ -379,6 +379,13 @@ def _live(adapter):
     return edits
 
 
+def _words(*, forward=False, **fields):
+    """A typed or spoken message as intake builds it; a reply and a forward both name the message they are about."""
+    kind = discord_adapter.discord.MessageType
+    raw = SimpleNamespace(type=kind.reply if fields.get("reply_to_message_id") and not forward else kind.default)
+    return MessageEvent(**{"source": _source(), "raw_message": raw, **fields})
+
+
 async def _two_messages(adapter):
     adapter.channel.send.side_effect = [SimpleNamespace(id=9001), SimpleNamespace(id=9002)]
     return await _ask(adapter, _question("Q1?", prefix="1. "), _question("Q2?", prefix="2. "))
@@ -391,7 +398,7 @@ async def test_a_reply_to_the_question_closes_its_buttons_only(words):
     adapter = _adapter()
     buttons = await _two_messages(adapter)
     edits = _live(adapter)
-    await adapter.handle_message(MessageEvent(source=_source(), reply_to_message_id="9001", **words))
+    await adapter.handle_message(_words(reply_to_message_id="9001", **words))
     assert list(edits) == [9001]
     assert edits[9001]["content"] == "❓ 1. Q1?\n☑️ Closed: settled in the chat."
     assert all(b.disabled for b in edits[9001]["view"].children)
@@ -409,6 +416,7 @@ async def test_a_reply_to_the_question_closes_its_buttons_only(words):
     (dict(text="yes", reply_to_message_id="1234"), True),                         # a reply to another message
     (dict(text="yes", reply_to_message_id="9001", source=_source(OTHER)), True),  # somebody else
     (dict(text="/status", reply_to_message_id="9001"), True),
+    (dict(text="look at this", reply_to_message_id="9001", forward=True), True),  # the question, forwarded
     (dict(text="yes", reply_to_message_id="9001"), False),                        # refused, e.g. a full queue
 ])
 async def test_other_messages_leave_the_buttons_live(event, accepted):
@@ -416,8 +424,35 @@ async def test_other_messages_leave_the_buttons_live(event, accepted):
     await _two_messages(adapter)
     edits = _live(adapter)
     adapter._start_session_processing.return_value = accepted
-    await adapter.handle_message(MessageEvent(**{"source": _source(), **event}))
+    await adapter.handle_message(_words(**event))
     assert edits == {} and len(list(adapter._asks_dir.glob("*.json"))) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_reply_the_pause_refuses_leaves_the_buttons_live(monkeypatch):
+    """The adapter accepts it; the runner then answers with the pause notice and runs no turn."""
+    adapter = _adapter()
+    await _two_messages(adapter)
+    edits = _live(adapter)
+    monkeypatch.setattr("agent.estop.paused_reply", lambda: "paused")
+    await adapter.handle_message(_words(text="yes", reply_to_message_id="9001"))
+    assert edits == {} and len(list(adapter._asks_dir.glob("*.json"))) == 2
+
+    monkeypatch.setattr("agent.estop.paused_reply", lambda: None)
+    await adapter.handle_message(_words(text="yes", reply_to_message_id="9001"))
+    assert list(edits) == [9001]
+
+
+@pytest.mark.asyncio
+async def test_a_posted_question_whose_message_id_cannot_be_saved_still_takes_taps(monkeypatch):
+    """The next question is posted too; only closing by a reply is lost."""
+    adapter = _adapter()
+    monkeypatch.setattr(ask_buttons, "_save_message", MagicMock(side_effect=OSError("disk full")))
+    buttons = await _two_messages(adapter)
+    assert len(buttons) == 4
+    adapter.send.assert_not_awaited()  # not asked a second time as text
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    adapter.handle_message.assert_awaited_once()
 
 
 @pytest.mark.asyncio

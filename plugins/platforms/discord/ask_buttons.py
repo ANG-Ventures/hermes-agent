@@ -162,7 +162,14 @@ async def redraw(adapter, records: list[dict]) -> None:
 
 async def settle_reply(adapter, event) -> None:
     """The owner answered a question by replying to its message, typed or by voice: its buttons are done."""
+    from plugins.platforms.discord.adapter import discord
+
     if event.internal or not event.reply_to_message_id or not event._gateway_accepted or event.get_command():
+        return
+    # A forward names its message too, but its type is not ``reply``.
+    if getattr(event.raw_message, "type", None) != discord.MessageType.reply:  # ty: ignore[missing-attribute]  # SDK
+        return
+    if _paused_notice(event.source) is not None:  # accepted here, but the runner refuses the turn
         return
     record = await asyncio.to_thread(
         _close_replied, adapter, str(event.reply_to_message_id), str(event.source.user_id or ""))
@@ -188,7 +195,10 @@ async def send(adapter, chat_id: str, question: dict, *, source, session_key: st
     if not result.success:
         await asyncio.to_thread(path.unlink, missing_ok=True)
         return None
-    await asyncio.to_thread(_save_message, path, str(_prompt_target_id(chat_id, metadata)), str(result.message_id))
+    try:
+        await asyncio.to_thread(_save_message, path, str(_prompt_target_id(chat_id, metadata)), str(result.message_id))
+    except OSError:  # it is posted and takes taps; raising would drop the questions after it
+        logger.exception("[%s] ask %s: message id not saved, so a reply cannot close it", adapter.name, record["id"])
     logger.info("[%s] ask %s posted: message=%s session=%s", adapter.name, record["id"], result.message_id, session_key)
     return result
 
