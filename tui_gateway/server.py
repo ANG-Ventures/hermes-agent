@@ -2681,15 +2681,12 @@ def _reload_session_history_from_db(session: dict) -> list[dict]:
 def _run_undo_core(session: dict, verb: str, n: int) -> dict | None:
     """Run ``hermes_undo.<verb>`` on the store that owns this session's row; None when it is unavailable."""
     import hermes_undo
-    from persistence_assembly import store_location
-    from hermes_state import SessionDB
 
     with _session_db(session) as db, _persistence_for(db) as persistence:
         if persistence is None:
             return None
-        # The undo core speaks the ``SessionDB`` verbs; this is a second handle on the same shared store.
-        with contextlib.closing(SessionDB(store_location(persistence.scope))) as store:
-            return getattr(hermes_undo, verb)(session["session_key"], n, db=store)
+        store = hermes_undo.PersistenceUndoStore(persistence)
+        return getattr(hermes_undo, verb)(session["session_key"], n, db=store)
 
 
 def _undo_hint_after(session: dict, rewound_ids: list[int], params: dict | None) -> dict:

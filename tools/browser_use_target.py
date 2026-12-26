@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import MappingProxyType
 
+from hermes_cli._startup_fast import project_root_str
 from hermes_constants import hermes_home_key
 from tools.browser_harness_dirs import harness_owner
 
@@ -149,14 +150,14 @@ def _daemon_request(route, request):
         raise RuntimeError("Browser Use target unavailable; run browser_exec on a CDP-routed browser first")
     from pm.environments import committed_venv, site_packages
 
-    environment = committed_venv(Path(__file__).resolve().parents[1])
+    environment = committed_venv(Path(project_root_str()))
     if environment is not None:
         # PM store Python keeps sys.prefix unchanged. Trust the install's committed
         # dependency record, never inherited PYTHONPATH or a cwd-discovered package.
         roots = {str(site_packages(environment))}
     else:
         roots = {sysconfig.get_path(key) for key in ("purelib", "platlib")}
-        bundle = Path(__file__).resolve().parents[2] / "venv"
+        bundle = Path(project_root_str()).parent / "venv"
         roots.update(str(p) for p in (bundle / "Lib" / "site-packages",
             bundle / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages") if p.is_dir())
     env = {k: v for k, v in route.env.items() if not k.startswith("PYTHON")}

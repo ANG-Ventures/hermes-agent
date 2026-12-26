@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import sqlite3
 import time
 import uuid
@@ -83,16 +82,16 @@ def _assert_live_store_write_allowed(path: Path) -> None:
 
     if not _in_test_context():
         return
-    import hermes_state as _hs
-    bypass_env = _hs._STATE_DB_GUARD_BYPASS_ENV
+    from persistence_assembly import production_state_roots, state_guard_bypass
+    bypass_env, bypassed = state_guard_bypass()
 
-    if _hs._STATE_DB_GUARD_BYPASS or os.environ.get(bypass_env):
+    if bypassed:
         return
     try:
         resolved = path.expanduser().resolve(strict=False)
     except OSError:  # pragma: no cover - resolution failure is not a leak
         return
-    for root in _hs._production_state_roots():
+    for root in production_state_roots():
         if _is_live_blackbox_db(resolved, root):
             raise LiveBlackboxStoreRefused(
                 f"live-system guard: a TEST context tried to open the LIVE "

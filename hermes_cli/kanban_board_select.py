@@ -33,7 +33,7 @@ BOARD_AGNOSTIC_VERBS = frozenset({
     "dispatch-pause", "dispatch-resume", "session-orchestrator",
 })
 
-_POLICY_CACHE: dict[str, tuple[Optional[tuple[int, int]], str]] = {}
+_POLICY_CACHE: dict[str, tuple[tuple, str]] = {}
 
 
 class BoardRequired(ValueError):
@@ -48,23 +48,21 @@ def bare_verb_policy() -> str:
     """``kanban.bare_verb`` from the ROOT ``config.yaml`` (``kanban_home()``), never a profile's.
 
     ``default`` only when set to exactly that; anything else (absent, unreadable, a typo) is
-    ``refuse``. Cached on the file's (mtime, size).
+    ``refuse``. Cached on the config's version.
     """
     from hermes_cli import kanban_db as kb
+    from hermes_cli.config_backend import config_version, read_config_doc
 
     path = kb.kanban_home() / "config.yaml"
     try:
-        st = path.stat()
-        stamp: Optional[tuple[int, int]] = (st.st_mtime_ns, st.st_size)
+        stamp = config_version(path)
     except OSError:
         return ABSENT_POLICY
     cached = _POLICY_CACHE.get(str(path))
     if cached is not None and cached[0] == stamp:
         return cached[1]
     try:
-        import hermes_yaml as yaml
-
-        cfg = yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
+        cfg = read_config_doc(path) or {}
         kanban = cfg.get("kanban") if isinstance(cfg, dict) else None
         value = str((kanban or {}).get("bare_verb") or "").strip().lower() if isinstance(kanban, dict) else ""
     except Exception:

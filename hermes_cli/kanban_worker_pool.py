@@ -414,7 +414,7 @@ def derived_profiles(profiles_dir: Path, studio_only: Iterable[str]) -> Tuple[st
     deny = {s.strip().lower() for s in studio_only or ()}
     try:
         names = sorted(p.name for p in Path(profiles_dir).iterdir()
-                       if not p.name.startswith(".") and (p / "config.yaml").is_file())
+                       if not p.name.startswith(".") and (p / "config.yaml").is_file())  # config-reader: ok — profile directory discovery marker
     except OSError:
         return ()
     return tuple(n for n in names if n.lower() not in deny)

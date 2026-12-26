@@ -4907,17 +4907,16 @@ class GatewaySlashCommandsMixin(
         """
         try:
             from gateway.run import _gateway_config_home
+            from hermes_cli.config_backend import config_exists, read_config_doc
 
             config_path = _gateway_config_home() / "config.yaml"
-            if not config_path.exists():
+            if not config_exists(config_path):
                 return True
-            import hermes_yaml as yaml
 
-            # One immutable byte snapshot, parsed once. Do not validate one
+            # One read, parsed once. Do not validate one
             # read and obtain policy from a second loader: that creates a
             # rollback-policy TOCTOU when the second read fails or changes.
-            snapshot = config_path.read_text(encoding="utf-8-sig")
-            cfg = yaml.safe_load(snapshot)
+            cfg = read_config_doc(config_path)
             if cfg is None:
                 cfg = {}
         except Exception as exc:

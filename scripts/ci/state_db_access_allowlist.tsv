@@ -3,6 +3,7 @@
 hermes_cli/backup_sqlite.py	integrity check of the emergency snapshot copy; stdlib-only so Desktop runs it without app imports
 # Fork files (parity slice 3, lane 08 FOLLOWUP); moving them to the storage interface is a follow-up (R3-1).
 gateway/dead_home_wake.py	read-only origin lookup on a retired home's state.db, opened by file
+gateway/job_wake_read.py	read-only tail of one session's messages, opened by file with mode=ro before a job wake
 gateway/kanban_wake_defer.py	read-only busy probe of one session row, opened by file from the dispatcher side
 gateway/kanban_watchers_home.py	read-only home-session lookup, opened by file from the notifier thread
 hermes_cli/kanban_cost.py	read-only session rows for the card cost report, opened by file with mode=ro
