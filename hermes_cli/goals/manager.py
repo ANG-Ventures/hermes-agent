@@ -29,8 +29,7 @@ from typing import Any, Callable, Optional
 
 from hermes_cli.goals import rotation
 from hermes_cli.goals.status_due import (GOAL_CHECKIN_PREFIX, GOAL_CHECKIN_PROMPT_TEMPLATE, GOAL_PARK_EXPIRED_LINE,
-    GOAL_REPORT_LINE, GOAL_REPORT_PROMPT_TEMPLATE, GOAL_STUCK_CHECKIN_PROMPT_TEMPLATE, has_goal_status, idle_attempt,
-    park_attempt_seconds)
+    GOAL_REPORT_LINE, GOAL_REPORT_PROMPT_TEMPLATE, GOAL_STUCK_CHECKIN_PROMPT_TEMPLATE, has_goal_status, wait_again, wait_of)
 from hermes_cli.goals.progress import PROGRESS_RULES, _truncate, numbered_report, objective_changed_only, progress_prompt, reconcile, report_excerpt
 from hermes_cli._subprocess_compat import noninteractive_git_env
 from hermes_time import safe_strftime
@@ -575,6 +574,7 @@ class GoalState:
     consecutive_incomplete_turns: int = 0     # agent turns that failed before completion
     incomplete_retry_wait: bool = False       # only the retry loop owns this wait barrier
     idle_wake_attempt: Optional[str] = None   # survives compatible edits, revoked by new waits
+    woken_from: Optional[dict[str, Any]] = None  # the wait that wake took off; a silent turn puts it back
     consecutive_parse_failures: int = 0       # judge-output parse failures in a row
     # Tracked separately from parse failures: a broken API key returns 401 every call and must
     # auto-pause instead of burning the budget on an unreachable judge.
@@ -685,6 +685,7 @@ class GoalState:
             report_quiet=bool(data.get("report_quiet", False)),
             incomplete_retry_wait=bool(data.get("incomplete_retry_wait", False)),
             idle_wake_attempt=data.get("idle_wake_attempt"),
+            woken_from=data.get("woken_from"),
             checkin_minutes=int(data["checkin_minutes"]) if data.get("checkin_minutes") is not None else -1,
             blocker_verify_pending=bool(data.get("blocker_verify_pending")),
             contract=GoalContract.from_dict(data.get("contract")),
@@ -703,7 +704,7 @@ class GoalState:
         return "\n".join(f"- {i}. {text}" for i, text in enumerate(self.display_subgoals(), start=1))
 
     def clear_wait(self) -> None:
-        self.idle_wake_attempt = None
+        self.idle_wake_attempt = self.woken_from = None
         self.incomplete_retry_wait = False
         self.waiting_on_pid = None
         self.waiting_on_session = None
@@ -719,7 +720,7 @@ class GoalState:
 _IDLE_WAKE_FIELDS = (
     "idle_wakes", "last_idle_wake_at", "waiting_on_pid", "waiting_on_session", "waiting_until",
     "waiting_on_delegations", "waiting_reason", "waiting_since", "incomplete_retry_wait", "idle_wake_attempt",
-    "last_report_at",
+    "last_report_at", "woken_from",
 )
 
 
@@ -2620,6 +2621,7 @@ class GoalManager:
         checkin_minutes: float = DEFAULT_CHECKIN_MINUTES, max_checkins: int = DEFAULT_MAX_IDLE_CHECKINS,
         turn_completed: bool = True, max_incomplete_turns: int = DEFAULT_MAX_INCOMPLETE_TURNS,
         human_message: bool = False, goal_self_turn: bool = False, turn_started_at: float = 0.0,
+        reply_delivered: bool = True,
     ) -> dict[str, Any]:
         """Run gates + judge and update state. Return a decision dict (``status``, ``should_continue``,
         ``continuation_prompt``, ``verdict``, ``reason``, ``message``). Both real user prompts and our
@@ -2628,7 +2630,8 @@ class GoalManager:
         ``real_event``: the turn was NOT started by the goal loop (user message, worker/process result);
         it re-arms the idle check-ins, and the reports unless ``quiet_reports()`` ran after the turn's newest
         real event (``turn_started_at``: the turn's start, or a later message that joined it; 0 = unknown, re-arm).
-        ``made_tool_calls``: whether the turn called any tool (None = unknown, not counted); ``no_progress_turns`` judged-continue turns in a row without one pause
+        ``reply_delivered``: the user has this reply, so a goal status in it moves the floor (the gateway records a
+        sent one itself: ``note_status_sent``). ``made_tool_calls``: whether the turn called any tool (None = unknown, not counted); ``no_progress_turns`` judged-continue turns in a row without one pause
         the goal (0 disables).
 
         ``turn_effect`` (``hermes_cli.goal_turn_effects``: write | read | none; None = unknown): a
@@ -2658,7 +2661,7 @@ class GoalManager:
                                       user_message=user_message if user_initiated else "", verify_at=verify_at)
         if state is None or state.status != "active":
             return _decision(state.status if state else None, False, None, "inactive", "no active goal", "")
-        self._note_turn(state, last_response, real_event=real_event, turn_started_at=turn_started_at)
+        self._note_turn(state, last_response if reply_delivered else "", real_event=real_event, turn_started_at=turn_started_at)
         # Failed agent turns are not evidence for gates or the judge. Persist the streak so
         # reloading the manager (or restarting the gateway) cannot restart a rapid retry loop.
         blank_success = turn_completed and not last_response.strip()
@@ -2690,12 +2693,12 @@ class GoalManager:
                 state.clear_wait()
             self._save()
         if not blank_success:
-            state.idle_wake_attempt = None
+            state.idle_wake_attempt = state.woken_from = None
         # A completed/human turn may reset retry state, never a deployment/process barrier.
         if not turn_completed and not state.incomplete_retry_wait and self.is_waiting():
             return self._waiting_decision(state)
         if turn_completed and not last_response.strip():
-            return self._silent_decision(state)
+            return self._silent_decision(state, real_event)
         if not turn_completed:
             # An executed failure spent model budget; unexecuted wakes never reach here (refunded).
             state.consecutive_incomplete_turns += 1
@@ -2874,14 +2877,18 @@ class GoalManager:
         if rearm or status_sent:
             self._save()
 
-    def _silent_decision(self, state: GoalState) -> dict[str, Any]:
-        """A completed turn that said nothing. Its judge has no text to read, so when the turn was an expired park's,
-        the same wait starts again here; ``max_turns`` bounds that cycle, as it bounds the judge's own re-parks."""
-        if seconds := park_attempt_seconds(state.idle_wake_attempt):
-            state.turns_used += 1
-            if state.turns_used >= state.max_turns:
+    def _silent_decision(self, state: GoalState, real_event: bool) -> dict[str, Any]:
+        """A completed turn that said nothing. Its judge has no text to read, so the wait this turn's own wake took off
+        goes back here, unless the turn set or cleared one itself (``clear_wait`` drops ``woken_from``). A real event's
+        turn restores nothing: it is news. ``max_turns`` bounds a timed wait's cycle, the check-in cap a process's."""
+        wait, state.woken_from = state.woken_from, None
+        if wait and not real_event:
+            state.turns_used += bool(wait["waiting_until"])
+            if wait["waiting_until"] and state.turns_used >= state.max_turns:
                 return self._budget_pause(state, "skipped", "still waiting")
-            self._park(state.waiting_reason or "", waiting_until=time.time() + seconds)
+            wait_again(state, wait, time.time())
+        if wait:
+            self._save()
         return _decision("active", False, None, "skipped", "empty completed response", "")
 
     def _idle_checkin_can_follow(self, last_turn_at: float, checkin_minutes: float, max_checkins: int) -> bool:
@@ -2918,7 +2925,7 @@ class GoalManager:
         if (not self._report_due(now) or s.incomplete_retry_wait or not _within_idle_horizon(now, idle_since)
                 or (s.idle_wake_attempt or "").startswith("retry:")):
             return self._checkin_wake_prompt(now, checkin_minutes=checkin_minutes, max_checkins=max_checkins)
-        s.idle_wake_attempt, s.last_report_at = "idle:" + uuid4().hex, now
+        s.idle_wake_attempt, s.woken_from, s.last_report_at = "idle:" + uuid4().hex, None, now  # ty: ignore[invalid-assignment]
         return GOAL_REPORT_PROMPT_TEMPLATE.format(goal=s.goal) if self._claim_wake() else None
 
     def _claim_wake(self) -> bool:
@@ -2965,7 +2972,7 @@ class GoalManager:
         orphan = _orphaned_retry_claim(s.idle_wake_attempt)
         if (checkin_minutes <= 0 or minutes <= 0) and not s.incomplete_retry_wait and not orphan:
             return None
-        retry_wake, parked_s = s.incomplete_retry_wait or orphan, 0
+        wait = None if (retry_wake := s.incomplete_retry_wait or orphan) else wait_of(s)
         if not _within_idle_horizon(now, max(s.last_turn_at, s.last_idle_wake_at, s.waiting_since, s.created_at)):
             return None  # stale/abandoned goal: never wake it out of the blue
         interval = minutes * 60 * min(2 ** s.idle_wakes, _CHECKIN_BACKOFF_CAP)
@@ -2973,11 +2980,8 @@ class GoalManager:
         if s.waiting_until:
             if now < s.waiting_until:
                 return None
-            parked_s = 0 if retry_wake or s.waiting_on_delegations else max(0, int(s.waiting_until - s.waiting_since))
-            waited_for = s.waiting_reason
             s.clear_wait()  # persist timer consumption only with the claim CAS below
-            s.waiting_reason = waited_for if parked_s else None  # for the same wait again, if the turn finds no news
-            prompt = (self.next_continuation_prompt() or "") + (f"\n\n{GOAL_PARK_EXPIRED_LINE}" if parked_s else "")
+            prompt = (self.next_continuation_prompt() or "") + (f"\n\n{GOAL_PARK_EXPIRED_LINE}" if wait else "")
             counted = False
         elif orphan:  # the claimant died before settling: re-offer the same retry
             prompt = self.next_continuation_prompt()
@@ -2994,6 +2998,7 @@ class GoalManager:
             s.clear_wait()
             counted = True
         else:
+            wait = None
             quiet = now - max(s.last_turn_at, s.last_idle_wake_at, s.created_at)
             if capped or quiet < interval:
                 return None
@@ -3007,7 +3012,7 @@ class GoalManager:
             if counted:
                 s.idle_wakes += 1
             s.last_idle_wake_at = now
-            s.idle_wake_attempt = _new_retry_claim() if retry_wake else idle_attempt(uuid4().hex, parked_s)
+            s.idle_wake_attempt, s.woken_from = _new_retry_claim() if retry_wake else "idle:" + uuid4().hex, wait
         if orphan:
             # The dead claimant may have executed before dying. Charge once and
             # back off, never immediately replay a potentially crashing turn.
@@ -3046,7 +3051,7 @@ class GoalManager:
         return self._save()
 
     def note_status_sent(self) -> None:
-        """A goal status went out in a turn ``evaluate_after_turn`` does not read."""
+        """A goal status reached the user: the next one is due an interval from now."""
         with contextlib.suppress(RuntimeError):  # replaced meanwhile: the new goal owes its own
             self._mutate(self._require_active(), lambda s: setattr(s, "last_status_at", time.time()))
 

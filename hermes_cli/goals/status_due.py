@@ -53,12 +53,21 @@ def has_goal_status(reply: Any) -> bool:
     return isinstance(reply, str) and _STATUS_HEADING.search(reply) is not None
 
 
-def idle_attempt(token: str, parked_seconds: int) -> str:
-    """The claim of an idle wake. An expired timed park keeps its length in it, for the same wait again."""
-    return f"park:{parked_seconds}:{token}" if parked_seconds else f"idle:{token}"
+_WAIT_FIELDS = ("waiting_on_pid", "waiting_on_session", "waiting_until", "waiting_on_delegations", "waiting_reason",
+                "waiting_since")
 
 
-def park_attempt_seconds(attempt: Any) -> int:
-    """Length of the timed park whose expiry started this turn, else 0."""
-    kind, _, rest = str(attempt or "").partition(":")
-    return int(rest.partition(":")[0]) if kind == "park" else 0
+def wait_of(state: Any) -> dict[str, Any]:
+    """The wait barrier a wake is about to take off the goal, for ``wait_again``."""
+    return {name: getattr(state, name) for name in _WAIT_FIELDS}
+
+
+def wait_again(state: Any, wait: dict[str, Any], now: float) -> None:
+    """Put the same barrier back, counted from now: the turn just read what it waits on, so a timed wait gets its full
+    length again and a process wait its full time before ``is_waiting`` gives up on it."""
+    state.clear_wait()
+    for name in _WAIT_FIELDS:
+        setattr(state, name, wait[name])
+    state.waiting_since = now
+    if wait["waiting_until"]:
+        state.waiting_until = now + wait["waiting_until"] - wait["waiting_since"]

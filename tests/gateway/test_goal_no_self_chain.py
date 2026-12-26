@@ -730,3 +730,13 @@ async def test_a_status_sent_before_a_drained_turn_moves_the_floor(hermes_home):
     await GatewayTurnMixin()._hmwa_deliver_turn_response(opener, src, None, "k", 1, result, [], "ok", "", False)
     await _turn(runner, adapter, entry, src, _ran(opener))
     assert (await asyncio.to_thread(goals.load_goal, entry.session_id)).last_status_at > time.time() - 60
+
+
+@pytest.mark.parametrize("result, counts", [
+    ({"already_sent": True}, True), ({}, False), ({"already_sent": True, "send_uncertain": True}, False)])
+def test_a_chained_first_reply_counts_as_a_status_only_when_it_was_sent(result, counts):
+    from gateway.goal_chain import mark_goal_chain
+    runner, _adapter, _entry, src = _runner()
+    first = {"final_response": "⊙ goal status\n- done: x", **result}
+    merged = mark_goal_chain(runner, {"final_response": "ok"}, first, _event("next", internal=False, src=src), 1.0)
+    assert bool(merged.get("goal_chain_status_sent")) is counts

@@ -275,6 +275,8 @@ def test_a_status_sent_inside_the_interval_moves_the_floor(mgr, sent):
     if sent == "parked turn":
         mgr.wait_for_seconds(4 * 3600, reason="workers")
     if sent == "report turn":
+        mgr.evaluate_after_turn(STATUS, real_event=True, reply_delivered=False)
+        assert mgr.state.last_status_at == 0.0           # written is not sent
         mgr.note_status_sent()
     else:
         mgr.evaluate_after_turn(STATUS, real_event=True)
@@ -328,6 +330,49 @@ def test_a_silent_expired_park_waits_again_and_spends_a_turn(mgr):
     mgr.clock["t"] += 600
     assert mgr.idle_wake_prompt()
     assert mgr.evaluate_after_turn("", real_event=False)["status"] == "paused"
+
+
+@pytest.mark.parametrize("target", ["waiting_on_session", "waiting_on_pid"])
+def test_a_silent_checkin_on_a_live_process_keeps_the_wait(mgr, monkeypatch, target):
+    """Prism e9b4909c75c0: the check-in's claim takes the barrier off; NO_REPLY must put the same one back."""
+    monkeypatch.setattr(goals, "_session_waiting", lambda _s: True)
+    monkeypatch.setattr(goals, "_pid_alive", lambda _p: True)
+    monkeypatch.setattr(goals, "_require_completion_turn", lambda **_kw: None)
+    mgr.set_report_minutes(0)
+    mgr.wait_on_session("proc_x", reason="the build") if target == "waiting_on_session" else mgr.wait_on(4242, reason="the build")
+    held = getattr(mgr.state, target)
+    for n, minutes in ((1, 30), (2, 60)):                # the check-ins back off
+        mgr.clock["t"] += minutes * 60
+        woken = goals.GoalManager("sess")                # the wake and the turn's end are separate loads
+        assert f"check-in {n}/3: parked" in woken.idle_wake_prompt() and not woken.is_waiting()
+        goals.GoalManager("sess").evaluate_after_turn("", real_event=False)
+        s = goals.GoalManager("sess")
+        assert s.is_waiting() and (getattr(s.state, target), s.state.waiting_reason, s.state.waiting_since) == (held, "the build", mgr.clock["t"])
+        assert s.state.turns_used == 0 and s.state.idle_wakes == n
+
+
+def test_a_silent_checkin_that_dropped_the_wait_itself_stays_unparked(mgr, monkeypatch):
+    monkeypatch.setattr(goals, "_session_waiting", lambda _s: True)
+    monkeypatch.setattr(goals, "_require_completion_turn", lambda **_kw: None)
+    mgr.set_report_minutes(0)
+    mgr.wait_on_session("proc_x")
+    mgr.clock["t"] += 1800
+    assert mgr.idle_wake_prompt()
+    goals.GoalManager("sess").stop_waiting()             # /goal unwait, another process
+    mgr.evaluate_after_turn("", real_event=False)
+    assert not goals.GoalManager("sess").is_waiting()
+
+
+def test_a_silent_real_event_does_not_restart_an_expired_wait(mgr):
+    """Prism a4c2437c686e: quiet worker results pushed the check out and spent the budget."""
+    mgr.set_report_minutes(0)
+    mgr.wait_for_seconds(600, reason="CI of #4")
+    mgr.clock["t"] += 600
+    assert mgr.idle_wake_prompt()
+    for real in (True, False):                           # the claim is used up by the first finished turn
+        mgr.evaluate_after_turn("", real_event=real)
+        s = goals.load_goal("sess")
+        assert (s.waiting_until, s.turns_used) == (0.0, 0)
 
 
 def test_a_park_the_silent_turn_set_itself_is_kept(mgr):

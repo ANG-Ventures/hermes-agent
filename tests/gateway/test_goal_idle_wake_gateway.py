@@ -751,8 +751,65 @@ async def test_a_due_report_wakes_a_parked_goal_and_its_turn_is_not_judged(rig, 
     assert goals.load_goal("goal-sess").last_status_at == 0.0   # no status in that reply
     await runner._post_turn_goal_continuation(
         session_entry=entry, source=None, final_response="⊙ goal status\n- done: x", event=received[0])
+    assert goals.load_goal("goal-sess").last_status_at == 0.0   # written, not known to be sent
+    received[0]._goal_status_sent = True
+    await runner._post_turn_goal_continuation(
+        session_entry=entry, source=None, final_response="⊙ goal status\n- done: x", event=received[0])
     assert judged == [] and goals.load_goal("goal-sess").last_status_at > time.time() - 60
     received[0]._goal_chain_not_self = True                  # a worker result drained into it is judged
     await runner._post_turn_goal_continuation(
         session_entry=entry, source=None, final_response="Needs Ace: pick A or B", event=received[0])
     assert len(judged) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["adapter task", "settled delivery", "busy follow-up"])
+@pytest.mark.parametrize("sent", [True, False])
+async def test_only_a_status_whose_send_succeeded_moves_the_floor(rig, monkeypatch, route, sent):
+    """Prism 670dc7129689: a refused or failed send left the owner without a status for another interval."""
+    from gateway.platforms.base import MessageEvent
+    from gateway.session_ingress import _hand_back_delivery_choice, deliver_response
+    runner, adapter, _received, key = rig
+    await asyncio.to_thread(lambda: goals.GoalManager("goal-sess").set("ship it"))
+    runner.session_store.peek_session_id = lambda _key: "goal-sess"
+    reply = "⊙ goal status\n- done: x"
+    posted = []
+
+    async def send(chat_id, content, reply_to=None, metadata=None):
+        posted.append(content)
+        return SendResult(success=sent, message_id="wire-1" if sent else None, error=None if sent else "forbidden")
+
+    adapter.send = send
+    event = MessageEvent(text="status?", source=runner.session_store.list_sessions()[0].origin, message_id="m1")
+
+    async def handler(ev):
+        runner._note_goal_status_when_sent(key, ev, reply)
+        return reply
+
+    if route == "adapter task":
+        adapter.set_message_handler(handler)
+        await adapter.handle_message(event)
+        await _drain(adapter)
+    else:
+        await handler(event)
+        sender = event
+        if route == "busy follow-up":                        # sent from a copy of the event the turn ran on
+            sender = MessageEvent(text=event.text, source=event.source, message_id="m1")
+            _hand_back_delivery_choice(event, sender)
+        assert await deliver_response(adapter, sender, key, reply) is sent
+    assert posted
+    assert (goals.load_goal("goal-sess").last_status_at > 0) is sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["interrupted", "failed"])
+async def test_an_interrupted_or_failed_turns_status_is_not_counted(rig, flag):
+    from gateway.session_results import execution_result
+    runner, _adapter, _received, key = rig
+    event = SimpleNamespace()
+    token = execution_result.set({"result": {flag: True}})
+    try:
+        runner._note_goal_status_when_sent(key, event, "⊙ goal status")
+    finally:
+        execution_result.reset(token)
+    assert not hasattr(event, "_on_reply_sent")

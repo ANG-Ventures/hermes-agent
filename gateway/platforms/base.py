@@ -5286,9 +5286,9 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             reply_to=_reply_anchor_for_event(event), is_ephemeral_response=is_ephemeral_response)
         record_delivery(result)
         if result.success:
-            # Strong delivery barrier (fork f44089815c): generation-matched so a stale run's ack
-            # cannot fire a fresher run's callback.
+            # Strong delivery barrier (fork f44089815c): generation-matched, so a stale run's ack fires no fresher one's.
             self.acknowledge_response_delivery(session_key, generation=generation)
+            await run_post_delivery_callback(vars(event).pop("_on_reply_sent", None), _POST_DELIVERY_CALLBACK_TIMEOUT_SECONDS)
         if ephemeral_ttl and ephemeral_ttl > 0 and result.success and result.message_id:
             delivery_adapter._schedule_ephemeral_delete(event.source.chat_id, result.message_id, ephemeral_ttl)
 
