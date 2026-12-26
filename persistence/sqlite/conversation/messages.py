@@ -380,8 +380,9 @@ class SQLiteMessageRepository:
                 (row["id"], call_uid, attempt_uid),
             ).rowcount == 1
 
+        # Refused, it ends the turn like any other transcript write: same patience (39 of 56 turns lost on 2026-12-26).
         with _refusals(holder, session_id):
-            return holder._execute_write(_do)
+            return holder._execute_write(_do, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
 
     def tool_attempt_counts(self, session_id: SessionId, message_uid: str) -> dict[str, int]:
         holder = self._store.holder()

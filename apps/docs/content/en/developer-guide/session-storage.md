@@ -457,7 +457,10 @@ and its end is recorded with its duration, in `state.db.lockholders/<pid>.json`
 (latest hold per process, files older than a day are removed). The deadline
 WARNING lists both sources, e.g. `PID 4242 (hermes gateway run) held the write
 lock for 74s (prune_sessions), released 3s ago`. A turn stopped as `locked` names
-the same holder at the end of its stop message.
+the refused write, how long it waited and that holder at the end of its stop
+message. Each such turn also adds one line (surface, session, write, seconds
+waited, holder) to `state/session-db-busy/YYYY-MM-DD.jsonl` in the Hermes home,
+kept 30 days.
 
 Lock contention is recognised by SQLite result code (`SQLITE_BUSY` /
 `SQLITE_LOCKED`, `storage_errors.is_sqlite_lock_error`), not by message

@@ -140,8 +140,8 @@ def run_tool_round(
         # free (2026-08-10).
         with suppress(Exception):
             agent._session_persistence_error = exc
-        from storage_errors import classify_persistence_error
-        agent._last_persistence_error_cause = classify_persistence_error(exc)
+        from agent.storage_busy import note_persistence_error
+        note_persistence_error(agent, exc)
         logger.warning(
             "Incremental tool-call persistence failed before execution "
             "(session=%s): %s",
