@@ -444,18 +444,19 @@ def _worker_ci_wait(command: str) -> bool:
 def _worker_ci_wait_guidance(command: str) -> str | None:
     """Disable immediately with `touch ~/.hermes/worker-ci-wait.off` on the worker host.
 
-    Use the account home: pool workers get a disposable HERMES_HOME per run.
+    Both HERMES_HOME and HOME can point into a disposable worker profile.
     """
     from pathlib import Path
 
     from agent.delegation_context import owns_kanban_worker_authority
+    from hermes_constants import get_real_home
 
     if not owns_kanban_worker_authority() or not _worker_ci_wait(command):
         return None
-    if (Path.home() / ".hermes" / "worker-ci-wait.off").exists():
+    if (Path(get_real_home(os.environ)) / ".hermes" / "worker-ci-wait.off").exists():
         return None
     return ("Refused: Kanban worker waiting on CI; push, post the run id in your handback, "
-            "hand back; the pipeline lands it on green CI")
+            "hand back; the pipeline or the operator lands it")
 
 
 def _gateway_polling_loop_guidance(command: str) -> str | None:

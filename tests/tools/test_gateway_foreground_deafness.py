@@ -123,6 +123,7 @@ _CI_SLEEP = 'sleep 240; gh api "repos/ANG-Ventures/hermes-home/actions/runs/123/
 def worker(monkeypatch, cli_turn, tmp_path):
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_12345678")
     monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)
+    monkeypatch.delenv("HERMES_REAL_HOME", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     (tmp_path / ".hermes").mkdir()
     return tmp_path / ".hermes" / "worker-ci-wait.off"
@@ -141,7 +142,7 @@ def worker(monkeypatch, cli_turn, tmp_path):
 ])
 def test_worker_ci_wait(worker, command):
     result, env = _run_terminal(command=command)
-    assert "push, post the run id in your handback, hand back; the pipeline lands it on green CI" in (result["error"] or "")
+    assert "push, post the run id in your handback, hand back; the pipeline or the operator lands it" in (result["error"] or "")
     env.execute.assert_not_called()
 
 
@@ -160,6 +161,17 @@ def test_worker_other_commands(worker, command):
     env.execute.assert_called_once()
 
 
+def test_worker_ci_wait_uses_real_home(worker, monkeypatch, tmp_path):
+    profile = tmp_path / ".hermes-worker/runs/t_123/profiles/daedalus"
+    (profile / "home").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    monkeypatch.setenv("HOME", str(profile / "home"))
+    monkeypatch.setenv("HERMES_REAL_HOME", str(tmp_path))
+    worker.touch()
+    _, env = _run_terminal(command=_CI_SLEEP)
+    env.execute.assert_called_once()
+
+
 @pytest.mark.parametrize("root", [".hermes", ".hermes-worker/runs/t_123"])
 def test_worker_ci_wait_switch_is_live(worker, monkeypatch, tmp_path, root):
     profile = tmp_path / root / "profiles" / "daedalus"
@@ -170,7 +182,7 @@ def test_worker_ci_wait_switch_is_live(worker, monkeypatch, tmp_path, root):
     env.execute.assert_called_once()
     worker.unlink()
     result, _ = _run_terminal(command=_CI_SLEEP)
-    assert "pipeline lands" in result["error"]
+    assert "pipeline or the operator lands" in result["error"]
     monkeypatch.setenv("HERMES_KANBAN_OWNER_PID", "99999999")
     _, env = _run_terminal(command=_CI_SLEEP)
     env.execute.assert_called_once()
