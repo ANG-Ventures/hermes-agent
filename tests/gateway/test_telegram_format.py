@@ -99,7 +99,7 @@ class TestFormatMessageCodeBlocks:
             for _ in range(4):
                 M._progress_emit(runner, progress)
             if consumer is None:
-                st = SimpleNamespace(progress_lines=[], inflight_line=None)
+                st = SimpleNamespace(progress_lines=[], inflight_line=None, early_line=None)
                 while not ctx.progress_queue.empty():
                     rendered = M._progress_absorb(runner, st, ctx.progress_queue.get())
             else:
