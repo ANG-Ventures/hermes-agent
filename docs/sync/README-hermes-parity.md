@@ -40,6 +40,13 @@ registry or lane manifest, a row without ids, or a lane manifest that is missing
 from the tree or from `docs/sync/fork-canary-manifests.txt`. Every new lane manifest
 needs its own line there, in the same change: the `canary scope` job fails the pull
 request that forgets it.
+An item that failed or errored runs once more, alone with the other red items of its
+process, in a fresh one. Red again = RED. A pass = `canary-lane: FLAKE <id>`, not a
+RED: the job stays green, so the main-red watchers report nothing. The flakes, with
+both outcomes, are in the `flakes` list of the JSON record, which CI prints in the
+run summary of each `fork canaries` job. An id that is a FLAKE in every run is a test
+to fix. Skipped, uncollected and crashed ids are never rerun, and neither is the
+Studio step below.
 Two shapes: `tests/fork_canaries` as one pytest process
 (`--group dir`: a canary that only passes or fails beside its neighbours shows up
 there), every other id one process per file (`--group files`, which CI splits with
