@@ -535,7 +535,7 @@ def test_the_summary_tree_follows_a_compaction_and_only_its_new_rows_go(rig):
     rig.run(1)
     held = lambda: {name: value for name, value in trees[-1].items() if name not in ("v", "session_id")}
     copied = lambda: {name: value for name, value in rig.central.export_session(SID)["lcm"].items()
-                      if name != "whole"}
+                      if name not in ("whole", "session_id")}
     assert copied() == held()
     trees.append(_tree(6, 2, **{"big.json": {"content": "z"}}))
     seed_messages(rig.host.store, SID, said("assistant", "no compaction yet"))
