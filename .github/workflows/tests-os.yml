@@ -20,7 +20,7 @@ name: OS-specific tests
 # lane — the helper narrows WHICH FILES get imported first.)
 #
 # The marked set is small next to the Linux suite, so one runner per OS is enough,
-# except on macOS, where the free 3-core runner takes two slices. Upstream's Windows
+# except on macOS, where the free 3-core runner takes three slices. Upstream's Windows
 # arm64 lane needs a larger runner this org does not have, so it is not here. Each lane
 # FAILS when it selects zero tests (pytest exit code 5) — a
 # renamed marker or bad selector can never report a green job that ran
@@ -94,17 +94,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Two slices on the free standard runner (3 cores, 3 workers): one lane ran
-          # ~7.5 min and became the slowest required job once the Linux suite split.
-          - name: macOS-only tests (1/2)
+          # Three slices on the free standard runner (3 cores, 3 workers). Two slices ran
+          # 18-27 min against the 30-minute limit and slice 1 was cut there (t_be74cc5b).
+          - name: macOS-only tests (1/3)
             runner: macos-latest
             marker: macos
-            slice: 1/2
+            slice: 1/3
             workers: ''
-          - name: macOS-only tests (2/2)
+          - name: macOS-only tests (2/3)
             runner: macos-latest
             marker: macos
-            slice: 2/2
+            slice: 2/3
+            workers: ''
+          - name: macOS-only tests (3/3)
+            runner: macos-latest
+            marker: macos
+            slice: 3/3
             workers: ''
           - name: Windows-only tests
             # fork 2026-08-30: 32-core Windows pool absent in this org (queues forever).
@@ -246,8 +251,8 @@ jobs:
         # The ``os-`` prefix keeps tests.yml's ``test-durations-`` restore-key from
         # matching these entries and this one from matching tests.yml's. PRs read, only
         # main writes; no cache means today's path order.
-        # Fork: not on the two macOS slices. They share one marker, so each would
-        # overwrite the other's half in the cache.
+        # Fork: not on the macOS slices. They share one marker, so each would
+        # overwrite the others' parts in the cache.
         if: ${{ !matrix.slice }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
