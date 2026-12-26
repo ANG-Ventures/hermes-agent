@@ -82,8 +82,8 @@ def test_verdicts_route_through_distinct_terminal_actions(skill_text: str) -> No
     assert "Escalate" in quick_reference and "`kanban_block`" in quick_reference
 
 
-def test_review_runs_all_four_lenses_every_round(skill_text: str) -> None:
-    """Every round grades the whole deliverable: four lenses, one batch, one record."""
+def test_review_runs_every_lens_every_round(skill_text: str) -> None:
+    """Every round grades the whole deliverable: every lens, one batch, one record."""
     lenses = skill_text.split("## Review Lenses", 1)[1].split("## Procedure", 1)[0]
     from hermes_cli.kanban_review_schema import REQUIRED_REVIEW_LENSES
 
