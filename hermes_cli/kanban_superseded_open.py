@@ -313,6 +313,7 @@ def park(conn: sqlite3.Connection, task_id: str, targets: list, *, expected_run_
     event + the route comment."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_open_pr as _open_pr
+    from hermes_cli import kanban_records_prs as _krp
     closed = {t["closed"].lower() for t in targets}
     keep = [p for p in own_prs if str(p).lower() not in closed]
     own = list(dict.fromkeys(keep + [t["successor"] for t in targets]))
@@ -352,6 +353,7 @@ def park(conn: sqlite3.Connection, task_id: str, targets: list, *, expected_run_
             meta["routed_artifacts"] = carried
         run_id = kb._end_or_synthesize_run(conn, task_id, outcome="review_requested", status="review",
                                            summary=text, metadata=meta, synthesize=True, profile=implementer)
+        _krp.record_handback(conn, task_id, meta, run_id=run_id, superseded=closed)
         kb._append_event(conn, task_id, "review_requested",
                          {"summary": note[:400], "implementer": implementer, "reviewer": reviewer}, run_id=run_id)
         kb._append_event(conn, task_id, "routed_pr_superseded", {"targets": targets, "own_prs": own})

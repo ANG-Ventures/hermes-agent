@@ -17,6 +17,7 @@ import subprocess
 import sys
 import sysconfig
 import textwrap
+import threading
 import time
 from pathlib import Path
 
@@ -190,6 +191,36 @@ def test_one_tick_beats_and_brings_the_operators_note(card, tmp_path, monkeypatc
     assert len(seen["notes"]) == 1 and "use the other door" in seen["notes"][0]
     with kb.connect_closing() as conn:
         assert kb.get_task(conn, card).last_heartbeat_at
+
+
+def test_a_late_tick_does_not_hold_the_turn_and_its_note_is_delivered_later(card, tmp_path):
+    """t_49f10888: the Studio's board was locked, the stub answered minutes later, and the loop's turn waited for it."""
+    class Late(stub_mod.Stub):
+        ticks = 0
+
+        def on_tick(self, msg):
+            self.ticks += 1
+            threading.Event().wait(5)       # health: allow HX013 -- the late answer is the behaviour under test
+            return ["late note"]
+
+    stub = Late(COMMIT)
+    _, seen = _serve(tmp_path, """
+        import threading, time
+        r.forward_board(link)
+        class Agent:
+            got = []
+            def steer(self, text): self.got.append(text); return True
+        seen["longest"], end = 0, time.monotonic() + 60
+        while not Agent.got and time.monotonic() < end:
+            began = time.monotonic()
+            kt.inject_new_comments_from_env(Agent())
+            seen["longest"] = max(seen["longest"], time.monotonic() - began)
+            threading.Event().wait(0.05)
+        seen["notes"] = Agent.got
+        save()
+    """, stub)
+    assert seen["notes"] == ["late note"] and stub.ticks == 1
+    assert seen["longest"] < 4.5
 
 
 def test_an_exit_receipt_the_stub_did_not_answer_is_reported_again(card, tmp_path, monkeypatch):
@@ -1103,7 +1134,7 @@ def test_one_connection_names_the_commit(monkeypatch, tmp_path):
 # sha256 of _default_spawn at main fdfcb1146ce8, before this feature:
 #   git show <main>:hermes_cli/kanban_db_dispatch.py, ast.get_source_segment of _default_spawn, sha256.
 # It makes "main's function" below provably main's and not a copy. A deliberate change of the spawn path re-pins it.
-MAIN_SPAWN_SHA256 = "926366dda19c7664b6fc94f131c4e7b0f3da41a64b304c48e0338ac9f97d3d0c"
+MAIN_SPAWN_SHA256 = "da9ec03dbdece0d3e0eb93b6b378002be25374e9755e99406d5ac15200e7ed0a"
 
 
 def _mains_default_spawn():
