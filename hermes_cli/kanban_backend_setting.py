@@ -207,6 +207,13 @@ def checkpoint_as_of(entry: Any) -> bool:
     return _switch(entry, AS_OF_KEY)
 
 
+# t_d904a88a: ``history_links: true`` shows links to finished cards that are not in Linear as attachments,
+# ``history_outcome: true`` adds their result text, ``history_base`` is the dashboard they open. Handed on as written:
+# only linear-sync reads them (kanban_linear_history), and a wrong value there is a printed line, never a refused board.
+HISTORY_LINKS_KEY, HISTORY_OUTCOME_KEY, HISTORY_BASE_KEY = "history_links", "history_outcome", "history_base"
+HISTORY_KEYS = (HISTORY_LINKS_KEY, HISTORY_OUTCOME_KEY, HISTORY_BASE_KEY)
+
+
 def large_enrollment(entry: Any) -> bool:
     """Validate the board owner's explicit opt-in; never fall back to stock on a malformed opt-in."""
     if not isinstance(entry, dict) or ENROLLMENT_PROFILE_KEY not in entry:
@@ -346,6 +353,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({CHECKPOINT_KEY: True} if checkpoint else {})
             | ({WITHHELD_TEXTS_KEY: True} if texts else {})
             | ({AS_OF_KEY: True} if as_of else {})
+            | {k: entry[k] for k in HISTORY_KEYS if k in entry}
             | ({ENROLLMENT_PROFILE_KEY: entry[ENROLLMENT_PROFILE_KEY]} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
             | ({PERSON_MOVES_KEY: movers} if movers is not None else {})

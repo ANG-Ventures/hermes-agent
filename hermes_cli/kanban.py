@@ -5880,7 +5880,8 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
                               - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set())
-                              - {kbs.PERSON_MOVES_KEY, kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY})
+                              - {kbs.PERSON_MOVES_KEY, kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY,
+                                 *kbs.HISTORY_KEYS})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
                     or (intake_on and kbs.intake_creators(enr) is None)
@@ -5978,7 +5979,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     import sqlite3
     from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
-    from hermes_cli import kanban_linear_moves as moves
+    from hermes_cli import kanban_linear_history as history, kanban_linear_moves as moves
     from hermes_cli import kanban_linear_say as say, kanban_mirror_sender as kms, linear_client as lc
 
     def _fail(msg: str, rc: int = 1):
@@ -6090,10 +6091,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
     lines, failed, unsent = say.flush_report(outs, todo)
     held += failed
-    sys.stdout.write(lines + lo.past_cap_text(conn))
-    if tr.secret_texts:   # t_a8b33652: this run's decisions; a refused card counts its first refused text
-        states = list(tr.secret_texts.values())
-        print(f"secret texts: released={states.count('released')} refused={states.count('refused')}")
+    sys.stdout.write(lines + lo.past_cap_text(conn) + say.secret_texts_line(tr.secret_texts))
     # publish refuses for ``refused`` and drops an older clean witness. With withheld_texts on it also decides whether
     # what is unsent is only refused texts, and with checkpoint_as_of on it names whatever is, at the time of the poll:
     # without one it can only end the older witness.
@@ -6105,6 +6103,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                   f"{say.withheld_texts_note(witness.get(checkpoint.TEXTS))}; projected records only")
         except (checkpoint.CheckpointError, OSError) as exc:
             print(f"checkpoint: unavailable: {exc}")
+    # t_d904a88a: last, so that nothing above waits for it or depends on it
+    sys.stdout.write(history.report(conn, tr, enr, capture, dry_run=dry_run))
     return (3 if held else 0), tr
 
 

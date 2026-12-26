@@ -199,6 +199,8 @@ _cls("admin", "hermes_cli.kanban_linear_checkpoint.", "invalidate", "forget", "c
 # linear-secrets / linear-release-secret (t_a8b33652): the texts the secret redactor refuses, listed on a scratch copy,
 # and the operator's release of one of them (its own table, no card record written)
 _cls("admin", "hermes_cli.kanban_linear_secret_release.", "release")
+# linear-sync's last step: attachments for links to finished cards, no kanban record read or written (t_d904a88a)
+_cls("admin", "hermes_cli.kanban_linear_history.", "report")
 
 
 def classify(callee: str) -> str:

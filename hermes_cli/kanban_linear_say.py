@@ -42,6 +42,12 @@ def withheld_texts_note(texts) -> str:
             + ", ".join(f"{code}={n}" for code, n in sorted(texts["codes"].items())) + ")") if texts else ""
 
 
+def secret_texts_line(decided: dict) -> str:
+    """t_a8b33652: this run's decisions; a refused card counts its first refused text."""
+    states = list(decided.values())
+    return f"secret texts: released={states.count('released')} refused={states.count('refused')}\n" if states else ""
+
+
 def not_recovered(as_of, past: dict, texts) -> str:
     """What a rebuild does not hold, by name: ``as_of`` changes, comments ``past`` a card's cap, refused ``texts``."""
     lines = as_of_lines(as_of) if as_of else []
