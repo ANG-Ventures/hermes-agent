@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 #: Room for the receiver and two fallback copies that are all off (3 s each) before the turn goes on without them.
 WAIT_S = 10.0
 _FAILED = (AttributeError, OSError, HTTPException, KeyError, TypeError, ValueError)
-#: A word no message holds.
+#: No word of any language. A row that does hold it (a transcript of this file) is missed by ``exact_query``.
 _NO_WORD = "zq7notaword4xk"
 _MARK = re.compile(r">>>(.*?)<<<", re.DOTALL)
 _CUT_HEAD, _CUT_TAIL = re.compile(r"^[!-~]{8,}"), re.compile(r"[!-~]{8,}$")
