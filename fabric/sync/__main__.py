@@ -7,8 +7,9 @@
                                   copy every session once, then print one JSON line per store with the row counts of
                                   both sides. Stopped at any point, it goes on where it was when it is run again
 
-After an older state.db was put back in DIR: ``prepare --remove`` and ``prepare``, and each of its sessions is copied
-whole again. Without that, versions the receiver has acknowledged may come to name other writes.
+An older state.db put back in DIR is noticed, and what was copied since is copied whole again. Only when the file at
+"state" was lost as well it is not: then ``prepare --remove`` and ``prepare``.
+A home whose .env, or this process, puts LCM's store or its payload files elsewhere is refused: they would not be copied.
 After the central store was put back or replaced: start the loop again, it asks the receiver about every session.
 
 FILE is JSON:
@@ -25,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import signal
 import sys
 import threading
@@ -36,6 +38,7 @@ from typing import Any, Optional
 from persistence import PersistenceError
 from persistence.core.admin import AdminUnsupported, ProfileRepairAdmin
 from persistence_assembly import open_profile_repair, profile_scope
+from hermes_cli.dotenv_parser import load_dotenv_dict
 
 from .loop import TICK_S, Source, SyncLoop, sender, single_writer
 from .state import StateLocked, SyncState
@@ -60,6 +63,10 @@ def _tree(home: Path, session_id: str) -> Optional[dict[str, Any]]:
 
 def _source(home: Path) -> Source:
     home = home.resolve()       # the name the state file knows the store by, however it was typed
+    env = {**os.environ, **load_dotenv_dict(home / ".env", lookup_env=os.environ)}
+    for name, default in (("LCM_DATABASE_PATH", "lcm.db"), ("LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH", "lcm-large-outputs")):
+        if env.get(name) and Path(env[name]).expanduser().resolve() != home / default:
+            raise ValueError(f"{home}: {name} is set, and only {home / default} is read: its summary trees would be missed")
     return Source(str(home), _admin(home, read_only=True), partial(_tree, home))
 
 

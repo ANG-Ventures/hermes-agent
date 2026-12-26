@@ -9,9 +9,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, ContextManager, Iterable, Literal, Mapping, Optional, Protocol, runtime_checkable
 
+from .errors import PersistenceError
+
 __all__ = [
     "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "ProfileRepairAdmin", "RepairGuard",
-    "SessionCopyDelta", "SessionCopyReader", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
+    "SessionCopyDelta", "SessionCopyMarks", "SessionCopyReader", "SessionCopyWentBack", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
     "StoreAdmin",
 ]
 
@@ -73,11 +75,25 @@ class SessionCopyDelta:
     usage: list[dict[str, Any]]
 
 
-class SessionCopyReader(Protocol):
-    """Reads what changed in a store prepared by ``ProfileRepairAdmin.prepare_session_copy``.
-    ``generation`` names that preparation: versions of two generations do not compare."""
+#: What a reader has seen of a store: ``(version, the random mark of that version)``, newest first.
+SessionCopyMarks = tuple[tuple[int, int], ...]
 
-    generation: int
+
+class SessionCopyWentBack(PersistenceError):
+    """The store was put back from an older copy, or prepared again: a version read before may now name another write.
+    ``shared`` are the marks it still holds; up to the newest of them nothing changed."""
+
+    def __init__(self, message: str, shared: SessionCopyMarks) -> None:
+        super().__init__(message)
+        self.shared = shared
+
+
+class SessionCopyReader(Protocol):
+    """Reads what changed in a store prepared by ``ProfileRepairAdmin.prepare_session_copy``. Every read raises
+    ``SessionCopyWentBack`` when the store is not at a later state of the one ``marks`` were read from, and
+    ``StoreReplaced`` when another file is in its place. ``marks`` then names what the read saw."""
+
+    marks: SessionCopyMarks
 
     def session_versions(self, after: Optional[int] = None) -> dict[str, int]:
         """Session id -> the version of its last write: every session, or those written after version ``after``, oldest write first (a session deleted since may be named)."""
@@ -341,8 +357,8 @@ class ProfileRepairAdmin(Protocol):
         """Make the store stamp every message and session write with a version, or with ``remove`` stop it and drop the stamps; whether anything changed. No other verb does this and no open does: an operator asks for it."""
         ...
 
-    def session_copy_reader(self) -> ContextManager[SessionCopyReader]:
-        """A reader of those versions on its own read-only connection; ``PermanentStoreError`` for a store not prepared."""
+    def session_copy_reader(self, marks: SessionCopyMarks = ()) -> ContextManager[SessionCopyReader]:
+        """A reader of those versions on its own read-only connection, going on from ``marks``; ``PermanentStoreError`` for a store not prepared."""
         ...
 
     def import_moved_session(self, payload: Mapping[str, Any], *, profile_name: str) -> Literal["present", "imported"]:

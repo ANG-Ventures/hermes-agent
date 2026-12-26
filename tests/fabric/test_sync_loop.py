@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import urllib.error
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -42,21 +43,24 @@ class Computer:
     def __init__(self, home: Path, prepared=True):
         home.mkdir(parents=True)
         self.home, self.db = home, home / "state.db"
-        scope = ProfileScope(profile_dir=home, name="default")
-        self.backend = SQLiteBackend({scope.hermes_home_key: self.db})
-        self.store = self.backend.open(scope)
-        self.store.ready()
+        self.open()
         if prepared:
             assert SQLiteProfileRepairAdmin(self.db, read_only=False).prepare_session_copy()
 
+    def open(self):
+        scope = ProfileScope(profile_dir=self.home, name="default")
+        self.backend = SQLiteBackend({scope.hermes_home_key: self.db})
+        self.store = self.backend.open(scope)
+        self.store.ready()
+
     def rows(self, session=SID):
-        with sqlite3.connect(f"file:{self.db}?mode=ro", uri=True) as conn:
+        with closing(sqlite3.connect(f"file:{self.db}?mode=ro", uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             return [wire.row_to_wire(dict(row)) for row in conn.execute(
                 "SELECT * FROM messages WHERE session_id = ? ORDER BY id", (session,))]
 
     def sql(self, statement, *args):
-        with sqlite3.connect(self.db, timeout=10) as conn:
+        with closing(sqlite3.connect(self.db, timeout=10)) as conn, conn:
             conn.execute(statement, args)
 
 
@@ -294,14 +298,96 @@ def test_a_live_session_the_receiver_never_answers_does_not_hold_the_backlog(rig
     assert rig.same("quiet") and rig.copy() == []
 
 
-def test_a_store_put_back_from_an_older_copy_is_live_again_after_the_next_sweep(rig):
+@pytest.mark.parametrize("running, lost", ((True, None), (False, None), (True, "answer lost"), (False, "answer lost")))
+def test_a_store_put_back_is_noticed_although_it_wrote_as_many_versions_again(rig, running, lost, caplog):
     _begin(rig)
+    _begin(rig, session="quiet")
     rig.run(2)
-    rig.source.seen += 1000             # what the loop had seen of the newer store
-    rig.run(300)
-    seed_messages(rig.host.store, SID, said("assistant", "written in the older one"))
+    with closing(sqlite3.connect(rig.host.db)) as live, closing(sqlite3.connect(rig.tmp / "backup.db")) as backup:
+        live.backup(backup)
+        rig.host.sql("UPDATE messages SET content = 'lost with the restore' WHERE id = 1")
+        rig.fail = lost
+        rig.run(13)
+        assert rig.same()
+        rig.fail = None
+        if not running:
+            rig.stop()
+        backup.backup(live)
+    rig.host.sql("UPDATE messages SET content = 'written after it' WHERE id = 2")
+    if not running:
+        rig.start()
+    rig.run(20)
+    assert rig.same() and rig.same("quiet") and rig.loop.counts()[0]["behind"] == 0
+    assert "2 session(s) are copied whole again" in caplog.text
+
+
+def test_a_store_put_back_while_only_a_part_is_copied_leaves_no_later_row_in_it(rig):
+    """The part ends at a version from before the backup, but its rows were read after it."""
+    rig.stop()
+    _begin(rig, *(said("user", f"m{i} " + "x" * 700) for i in range(20)))
+    admin = SQLiteProfileRepairAdmin(rig.host.db, read_only=False)      # rows from before it have the lowest versions
+    assert admin.prepare_session_copy(remove=True) and admin.prepare_session_copy()
+    rig.options = {"chunk_bytes": 3000}
+    rig.start()
+    with closing(sqlite3.connect(rig.host.db)) as live, closing(sqlite3.connect(":memory:")) as backup:
+        live.backup(backup)
+        rig.host.sql("UPDATE messages SET content = 'lost with the restore' WHERE id = 1")
+        rig.run(1)
+        assert 0 < len(rig.copy()) < 20
+        backup.backup(live)
+    rig.run(30)
+    assert rig.same() and rig.loop.counts()[0]["behind"] == 0
+
+
+def test_a_receiver_put_back_to_what_the_store_no_longer_is_gets_the_session_whole(rig):
+    _begin(rig)
+    with closing(sqlite3.connect(rig.host.db)) as live, closing(sqlite3.connect(":memory:")) as store, \
+            closing(sqlite3.connect(":memory:")) as central:
+        live.backup(store)
+        rig.host.sql("UPDATE messages SET content = 'lost with the restore' WHERE id = 1")
+        rig.run(2)
+        rig.central._conn.backup(central)
+        store.backup(live)
+        rig.host.sql("UPDATE messages SET content = 'written after it' WHERE id = 2")     # the same version again
+        rig.run(2)
+        assert rig.same()
+        rig.stop()
+        central.backup(rig.central._conn)
+    rig.start()
+    assert rig.loop.drain() and rig.same() and rig.loop.counts()[0]["behind"] == 0
+
+
+def test_after_a_long_stop_only_what_was_copied_last_goes_whole_again(rig):
+    """The mark the loop saw last is gone by then, and it goes on from an older one that is kept for good."""
+    writes = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) " \
+             "INSERT INTO session_model_usage (session_id, model, task) SELECT ?, 'm' || i, ? FROM n"
+    _begin(rig, session="quiet")
+    rig.host.sql(writes, 900, "quiet", "first")
+    _begin(rig)
+    rig.host.sql(writes, 200, SID, "first")
     rig.run(2)
-    assert rig.same()
+    assert rig.same() and rig.same("quiet")
+    rig.stop()
+    rig.host.sql(writes, 5000, SID, "while it was away")
+    before = len(rig.pushes())
+    rig.start()
+    rig.run(3)
+    assert [(batch["session_id"], batch["after_version"]) for batch, _ in rig.pushes()[before:]] == [(SID, 0)]
+    assert rig.same() and rig.central.tails() == [] and rig.loop.counts()[0]["behind"] == 0
+
+
+def test_a_replaced_store_file_is_let_go_at_once(rig):
+    _begin(rig)
+    rig.run(1)
+    first = rig.source.reader
+    (rig.tmp / "copy.db").write_bytes(rig.host.db.read_bytes())
+    os.rename(rig.host.db, rig.tmp / "aside.db")
+    os.rename(rig.tmp / "copy.db", rig.host.db)
+    rig.run(1)
+    assert rig.source._open is None
+    os.rename(rig.tmp / "aside.db", rig.host.db)
+    rig.run(20)
+    assert rig.source.reader is not first and rig.same()
 
 
 def test_a_receiver_that_lost_its_copy_is_filled_again_after_a_restart(rig):
@@ -603,6 +689,22 @@ def test_the_loop_reads_a_store_it_has_no_right_to_write(rig):
 
 
 # ---- the commands
+
+@pytest.mark.parametrize("name, default", (("LCM_DATABASE_PATH", "lcm.db"),
+                                           ("LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH", "lcm-large-outputs")))
+def test_a_home_with_its_summary_store_elsewhere_is_refused(rig, monkeypatch, capsys, name, default):
+    config, env = _config(rig.tmp, "http://127.0.0.1:9", [rig.host.home]), rig.host.home / ".env"
+    env.write_text(f"{name}={rig.host.home / default}\n")
+    assert _source(rig.host.home)                       # the default, spelled out
+    env.write_text(f"A_SECRET=s3cret\nexport {name}='/srv/elsewhere'\n")
+    for verb in ("run", "seed"):
+        assert main([verb, "--config", str(config)]) == 2
+        said_so = capsys.readouterr().err
+        assert f"{name} is set" in said_so and "s3cret" not in said_so
+    env.unlink()
+    monkeypatch.setenv(name, "/srv/elsewhere")
+    assert main(["run", "--config", str(config)]) == 2
+
 
 def _config(tmp_path, url, homes, **changed):
     keys = tmp_path / "keys.json"

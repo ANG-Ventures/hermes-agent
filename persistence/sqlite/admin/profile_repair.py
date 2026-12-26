@@ -23,6 +23,7 @@ from typing import Any, Iterable, Iterator, Literal, Mapping, Optional
 from persistence.sqlite._state.common import _id_chunks, _placeholders as _session_ids_placeholders
 from persistence import SessionId, SessionLedgered
 from persistence.conversation.sessions import MAX_TITLE_LENGTH
+from persistence.core.admin import SessionCopyMarks
 from persistence.core.keys import session_key_profile
 from session_retention import emit_session_deleted
 from session_rules.route_entries import _session_key_namespace
@@ -378,12 +379,12 @@ class SQLiteProfileRepairAdmin(AdminFile):
             return holder._execute_write(_do)
 
     @contextmanager
-    def session_copy_reader(self) -> Iterator[session_copy.SQLiteSessionCopyReader]:
+    def session_copy_reader(self, marks: SessionCopyMarks = ()) -> Iterator[session_copy.SQLiteSessionCopyReader]:
         with translated():
             holder = StoreHolder(self.db_path, read_only=True)
         try:
             with translated():
-                reader = session_copy.SQLiteSessionCopyReader(holder)
+                reader = session_copy.SQLiteSessionCopyReader(holder, marks)
             yield reader
         finally:
             holder.close()

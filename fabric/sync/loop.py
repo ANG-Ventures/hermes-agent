@@ -6,7 +6,8 @@ It reads which sessions were written (``SessionCopyReader``, by a version per ro
 * every ``SWEEP_S`` each session's version is compared with the one the receiver acknowledged, and what is behind is
   offered again, one batch at a time between the live sessions;
 * a push carries the rows written since the last acknowledged version. The whole session goes only when the copy holds
-  none of it, when a row was deleted, when its epoch is new, or when the receiver answers ``resend``;
+  none of it, when a row was deleted, when its epoch is new, when the receiver answers ``resend``, or when the store or
+  the receiver was put back to an earlier state than the last push;
 * the order inside a push: the rows, oldest first, cut into batches of ``CHUNK_BYTES``; with the last of them the
   LCM summary tree when a compaction is among the rows. LCM writes its nodes before the store archives the rows they
   stand for, so a copy that holds a compaction is sent the tree that goes with it in the same transaction. A tree
@@ -24,15 +25,17 @@ import logging
 import time
 import urllib.error
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from typing import Any, Optional
 
 from fabric.contracts import wire
 from fabric.receiver.service import MAX_BODY_BYTES, call
 from persistence import PersistenceError
-from persistence.core.admin import ProfileRepairAdmin, SessionCopyDelta, SessionCopyReader
+from persistence.core.admin import (
+    ProfileRepairAdmin, SessionCopyDelta, SessionCopyMarks, SessionCopyReader, SessionCopyWentBack,
+)
 
 from .state import Sent, SyncState
 from .tree import next_piece
@@ -85,16 +88,27 @@ class Source:
         self.name, self.tree, self._admin = name, tree, admin
         self._open: Optional[tuple[ExitStack, SessionCopyReader]] = None
         self.seen: Optional[int] = None     # the version up to which writes were noticed
+        self._marks: SessionCopyMarks = ()
 
     @property
     def reader(self) -> SessionCopyReader:
         if self._open is None:
             stack = ExitStack()
-            self._open = stack, stack.enter_context(self._admin.session_copy_reader())
+            self._open = stack, stack.enter_context(self._admin.session_copy_reader(self._marks))
         return self._open[1]
+
+    @property
+    def marks(self) -> SessionCopyMarks:
+        """What the last read saw of the store: the next one must find it again."""
+        return self._open[1].marks if self._open else self._marks
+
+    def go_on_from(self, marks: SessionCopyMarks) -> None:
+        self.close()
+        self._marks = marks
 
     def close(self) -> None:
         """Let go of the store; the next read opens it again, so a store file that was replaced is noticed."""
+        self._marks = self.marks
         opened, self._open = self._open, None
         if opened is not None:
             opened[0].close()
@@ -116,6 +130,8 @@ class SyncLoop:
         self._tree: Optional[tuple[str, dict[str, Any]]] = None    # the tree whose pieces are being sent
         self._sweep_at = self._retry_at = clock()
         self._live_first = True
+        for source in self._sources:
+            source.go_on_from(state.marks(source.name))
 
     @property
     def behind(self) -> bool:
@@ -137,10 +153,25 @@ class SyncLoop:
             self._retry_at = now + WITHIN_S
             logger.warning("the receiver did not answer, %d session(s) wait: %s", len(self._waiting) + len(self._behind),
                            error)
+        except SessionCopyWentBack:
+            pass                        # noted, and the next round sweeps
         except PersistenceError as error:
             self._retry_at = now + WITHIN_S
             logger.warning("a store could not be read: %s", error)
             self.close()
+
+    @contextmanager
+    def _reading(self, source: Source) -> Iterator[None]:
+        """Around each use of *source*'s reader. When its store went back, every session copied from what is no more
+        is to be copied whole again: that is noted here, and the caller begins anew with a sweep."""
+        try:
+            yield
+        except SessionCopyWentBack as back:
+            void = self._state.void_after(source.name, back.shared)
+            source.go_on_from(back.shared)
+            source.seen, self._tree, self._sweep_at = None, None, self._clock()
+            logger.warning("%s: %d session(s) are copied whole again", back, void)
+            raise
 
     def _offer_due(self, now: float) -> None:
         """The live sessions, then one batch of the backlog. After a push got no answer its half goes last, so a
@@ -164,20 +195,20 @@ class SyncLoop:
         self._sweep_at = self._clock() + SWEEP_S
         self.close()
         for index, source in enumerate(self._sources):
-            versions, settled = source.reader.session_versions(), self._settled(source)
-            newest = max(versions.values(), default=0)
-            source.seen = newest if source.seen is None else min(source.seen, newest)   # lower: an older store is back
+            with self._reading(source):
+                versions = source.reader.session_versions()
+            settled = self._state.settled(source.name)
+            if source.seen is None:
+                source.seen = max(versions.values(), default=0)
             for session_id, version in versions.items():
                 if settled.get(session_id) != version and (index, session_id) not in self._waiting:
                     self._behind[index, session_id] = None
         old = self._clock() - WITHIN_S
         self._pushed = {key: at for key, at in self._pushed.items() if at > old}
 
-    def _settled(self, source: Source) -> dict[str, int]:
-        return self._state.settled(source.name, source.reader.generation)
-
     def _notice(self, index: int, source: Source, now: float) -> None:
-        written = source.reader.session_versions(source.seen)
+        with self._reading(source):
+            written = source.reader.session_versions(source.seen)
         for session_id in written:
             self._waiting.setdefault((index, session_id), now)
             self._behind.pop((index, session_id), None)
@@ -191,9 +222,10 @@ class SyncLoop:
 
     def _offer(self, key: Key) -> None:
         source, session_id, started = self._sources[key[0]], key[1], self._clock()
-        answer = source.reader.answer_row(session_id)
         try:
-            more = self._push(source, session_id, started - self._waiting.get(key, started))
+            with self._reading(source):
+                answer = source.reader.answer_row(session_id)
+                more = self._push(source, session_id, started - self._waiting.get(key, started))
         except urllib.error.HTTPError as error:
             if error.code not in (400, 413):
                 raise       # not let in: true of every session alike
@@ -234,17 +266,17 @@ class SyncLoop:
             started = self._clock()
             delta = self._read(source, session_id, sent)
             if delta is None:
-                self._state.put(session_id, sent)
+                self._state.put(session_id, sent, source.marks)
                 return False
             batch, after, more = self._batch(source, session_id, lease, sent, delta)
             if after.tree_due and not more and not delta.rows and delta.version == sent.version:
-                self._state.put(session_id, sent)       # only its tree is missing, and that cannot be read now
+                self._state.put(session_id, sent, source.marks)     # only its tree is missing, and that cannot be read now
                 return False
             size = len(json.dumps(batch))
             if size > MAX_BODY_BYTES:
                 raise ValueError(f"a batch of {size} bytes, the receiver takes {MAX_BODY_BYTES}")
-            sent.sure = False
-            self._state.put(session_id, sent)
+            sent.sure, sent.doubt = False, (wire.batch_hash(batch), after.reach)
+            self._state.put(session_id, sent, source.marks)
             answer = self._send("push", batch, size)
             result, position = answer["result"], answer["position"]
             logger.info("push session=%s result=%s rows=%d bytes=%d seconds=%.3f waited=%.1f", session_id, result,
@@ -261,9 +293,9 @@ class SyncLoop:
                 continue
             else:       # a gap, a second history under our name, or a copy of another epoch: ask where it stands
                 logger.warning("push session=%s %s: %s", session_id, result, answer["reason"])
-                sent = self._locate(source, session_id, lease, None)
+                sent = self._locate(source, session_id, lease, sent)
                 continue
-            self._state.put(session_id, after)
+            self._state.put(session_id, after, source.marks)
             return more
         logger.error("push session=%s: given up until the next sweep", session_id)
         return False
@@ -277,7 +309,7 @@ class SyncLoop:
         epoch = lease["epoch"]
         position = self._send("position", {"session_id": session_id}, 0)
         same = sent if sent is not None and sent.epoch == epoch else None
-        fresh = Sent(source.name, epoch, generation=source.reader.generation)
+        fresh = Sent(source.name, epoch)
         if position is None:
             return fresh
         if self._mine(position, lease):
@@ -285,6 +317,9 @@ class SyncLoop:
                 same.sure = True
                 return same
             fresh.head, fresh.version, fresh.rows = position["head"], position["version"], position["row_count"]
+            fresh.reach = same.doubt[1] if same is not None else fresh.version
+            if same is not None:    # neither of the two it can be at: a receiver put back, or a batch that came late
+                fresh.void = same.void or same.doubt[0] != position["head"]
             return fresh
         if position["epoch"] >= epoch:
             found = same or fresh
@@ -301,10 +336,9 @@ class SyncLoop:
         if delta is None:
             sent.tree_due = False
             return None
-        prepared_again, sent.generation = sent.generation != source.reader.generation, source.reader.generation
-        if sent.version and not sent.tail and (
-                prepared_again or delta.version < sent.version or delta.held != sent.rows):
-            sent.start_over(sent.head)      # a row was deleted, or the store's versions began anew or went back
+        if sent.void or sent.version and not sent.tail and (
+                delta.version < sent.version or delta.held != sent.rows):
+            sent.start_over(sent.head)      # what the copy was made from is no more, or a row was deleted
             delta = read(after=0)
         return delta if delta is None or delta.version > sent.version or sent.tree_due else None
 
@@ -338,8 +372,8 @@ class SyncLoop:
                  "after_version": sent.version, "through_version": max(delta.through, sent.version),
                  "row_count": sent.rows + delta.new, "rows": rows, "session_export": export,
                  "manifest": self._manifest(session_id), "grant": dict(lease)}
-        after = Sent(sent.home, sent.epoch, sent.head, batch["through_version"], batch["row_count"], digests, tree,
-                     tree_due, generation=sent.generation, tail=sent.tail)
+        after = Sent(sent.home, sent.epoch, sent.head, batch["through_version"], batch["row_count"],
+                     delta.version if delta.complete else source.marks[0][0], digests, tree, tree_due, tail=sent.tail)
         return batch, after, more
 
     def _tree_piece(self, source: Source, session_id: str,
@@ -368,9 +402,14 @@ class SyncLoop:
         """Sweep once and send everything it finds. False when the receiver or a store stopped answering; what was
         sent stays sent, and the next call goes on from there."""
         try:
-            self.sweep()
-            while self._behind:
-                self._offer(next(iter(self._behind)))
+            while True:
+                try:
+                    self.sweep()
+                    while self._behind:
+                        self._offer(next(iter(self._behind)))
+                    break
+                except SessionCopyWentBack:
+                    continue
         except (OSError, PersistenceError) as error:
             logger.error("stopped, %d session(s) left: %s", len(self._behind), error)
             return False
@@ -383,7 +422,7 @@ class SyncLoop:
         found = []
         for source in self._sources:
             total = {"home": source.name, "sessions": 0, "rows": 0, "copied_sessions": 0, "copied_rows": 0, "behind": 0}
-            settled = self._settled(source)
+            settled = self._state.settled(source.name)
             for session_id in source.reader.session_versions():
                 position = self._send("position", {"session_id": session_id}, 0)
                 version, copied = (position["version"], position["row_count"]) if position else (0, 0)

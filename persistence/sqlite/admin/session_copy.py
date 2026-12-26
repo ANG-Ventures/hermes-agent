@@ -7,28 +7,34 @@ already keeps says which ROWS changed: a compaction changes only ``active`` and 
 session change journal follows the ``sessions`` table only and forgets after 4,096 changes.
 
 One counter (``session_copy_clock.version``) goes up at every write of a message, session or usage row, and the row
-written (for usage: its session) is stamped with it. The counter starts at the time of the preparation in milliseconds, so the versions of a store that
-was prepared again are above every version it gave before. Rows that were there already are not stamped, however many
-there are: until it is written again, such a row's version is ``base + id``. ``created`` is the version a row had when it
-came into its session, so the rows a reader at version V must hold are those with ``created <= V``: when it holds more,
-a row was deleted.
+written (for usage: its session) is stamped with it. The counter starts at the time of the preparation in milliseconds.
+Rows that were there already are not stamped, however many there are: until it is written again, such a row's version is
+``base + id``. ``created`` is the version a row had when it came into its session, so the rows a reader at version V must
+hold are those with ``created <= V``: when it holds more, a row was deleted.
+
+A version alone does not say which write it was: a store put back from a backup counts on from an older version and gives
+the later ones a second time. So each version also gets a random mark (``session_copy_marks``). A reader is told the marks
+it has seen; a store that does not hold them is not the one it read, or an older copy of it. The last ``_RECENT`` marks are
+kept, and every ``_EVERY``-th for good, so that a reader that was away for long still finds one it knows.
 """
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import time
 from contextlib import contextmanager
 from typing import Any, Iterator, Optional
 
-from persistence import PermanentStoreError
-from persistence.core.admin import SessionCopyDelta
+from persistence import PermanentStoreError, StoreReplaced
+from persistence.core.admin import SessionCopyDelta, SessionCopyMarks, SessionCopyWentBack
 
 from .._backend import translated
 from .._holder import StoreHolder
 
 __all__ = ["SQLiteSessionCopyReader", "drop", "prepare", "prepared"]
 
+_RECENT, _EVERY = 4096, 1024
 _TABLES = """
 CREATE TABLE IF NOT EXISTS session_copy_clock (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -46,11 +52,17 @@ CREATE TABLE IF NOT EXISTS session_copy_sessions (
     session_id TEXT PRIMARY KEY,
     version INTEGER NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS session_copy_marks (
+    version INTEGER PRIMARY KEY,
+    mark INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS session_copy_rows_by_version ON session_copy_rows (session_id, version);
 CREATE INDEX IF NOT EXISTS session_copy_sessions_by_version ON session_copy_sessions (version);
 """
 _NOW = "(SELECT version FROM session_copy_clock)"
-_TICK = "UPDATE session_copy_clock SET version = version + 1;"
+_TICK = f"""UPDATE session_copy_clock SET version = version + 1;
+    INSERT INTO session_copy_marks VALUES ({_NOW}, random());
+    DELETE FROM session_copy_marks WHERE version = {_NOW} - {_RECENT} AND version % {_EVERY} <> 0;"""
 # ON CONFLICT DO UPDATE and not OR REPLACE: a trigger's OR clause gives way to the one of the statement that fired it.
 _STAMP_SESSION = (f"INSERT INTO session_copy_sessions VALUES (%s, {_NOW}) "
                   "ON CONFLICT (session_id) DO UPDATE SET version = excluded.version;")
@@ -105,13 +117,13 @@ def drop(conn: sqlite3.Connection) -> None:
     """Take out what ``prepare`` put in."""
     for name in _TRIGGERS:
         conn.execute(f"DROP TRIGGER IF EXISTS {name}")
-    for table in ("session_copy_clock", "session_copy_rows", "session_copy_sessions"):
+    for table in ("session_copy_clock", "session_copy_rows", "session_copy_sessions", "session_copy_marks"):
         conn.execute(f"DROP TABLE IF EXISTS {table}")
 
 
 def prepare(conn: sqlite3.Connection) -> bool:
     """Start stamping, inside the caller's write transaction. False when the store already stamps every write. A store
-    whose triggers are not all there starts over above every version it gave, so each session is copied whole again."""
+    whose triggers are not all there starts over with new marks, so each session is copied whole again."""
     if prepared(conn):
         return False
     had_clock = conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'session_copy_clock'").fetchone()
@@ -122,7 +134,9 @@ def prepare(conn: sqlite3.Connection) -> bool:
             conn.execute(statement)
     base = max(time.time_ns() // 1_000_000, last or 0)
     start = base + 1 + (conn.execute("SELECT MAX(id) FROM messages").fetchone()[0] or 0)
+    start += -start % _EVERY        # the first mark is one of those kept for good
     conn.execute("INSERT INTO session_copy_clock VALUES (1, ?, ?, ?)", (base, start, start))
+    conn.execute("INSERT INTO session_copy_marks VALUES (?, random())", (start,))
     for sql in _TRIGGERS.values():
         conn.execute(sql)
     return True
@@ -135,21 +149,34 @@ def _size(row: dict[str, Any]) -> int:
 class SQLiteSessionCopyReader:
     """``SessionCopyReader`` over one read-only holder."""
 
-    def __init__(self, holder: StoreHolder) -> None:
-        self._holder = holder
+    def __init__(self, holder: StoreHolder, marks: SessionCopyMarks) -> None:
+        self._holder, self.marks = holder, marks
+        self._file = _file(holder)
         if not holder._read_retrying_ioerr(prepared):
             raise PermanentStoreError(f"{holder.db_path} is not prepared for the session copy")
-        with self._snapshot() as conn:
-            self.generation: int = conn.execute("SELECT base FROM session_copy_clock").fetchone()[0]
 
     @contextmanager
     def _snapshot(self) -> Iterator[sqlite3.Connection]:
+        """One read of the store, after a check in the same snapshot that it is the store of the reads before."""
+        if _file(self._holder) != self._file:       # let go of the old one: its gateway does not start while it is held
+            raise StoreReplaced(f"{self._holder.db_path} was replaced")
         with translated(), self._holder._read_ctx() as conn:
             conn.execute("BEGIN")
             try:
+                self._look(conn)
                 yield conn
             finally:
                 conn.rollback()
+
+    def _look(self, conn: sqlite3.Connection) -> None:
+        shared = tuple(seen for seen in self.marks if conn.execute(
+            "SELECT 1 FROM session_copy_marks WHERE version = ? AND mark = ?", seen).fetchone())
+        if self.marks and self.marks[0] not in shared:
+            raise SessionCopyWentBack(f"{self._holder.db_path} is not at a later state of what was read before", shared)
+        now = conn.execute("SELECT version FROM session_copy_clock").fetchone()[0]
+        self.marks = tuple((version, mark) for version, mark in conn.execute(
+            "SELECT version, mark FROM session_copy_marks WHERE version IN (?, ?) ORDER BY version DESC",
+            (now, now - now % _EVERY)))
 
     def session_versions(self, after: Optional[int] = None) -> dict[str, int]:
         with self._snapshot() as conn:
@@ -204,6 +231,14 @@ class SQLiteSessionCopyReader:
                 version=version, through=through, held=held, new=new, rows=rows,
                 complete=complete, session=dict(session), system_prompt=text(session["system_prompt_hash"]),
                 tool_pin=text(session["tool_names"]), usage=usage)
+
+
+def _file(holder: StoreHolder) -> Optional[tuple[int, int]]:
+    try:
+        found = os.stat(holder.db_path)
+    except FileNotFoundError:
+        return None
+    return found.st_dev, found.st_ino
 
 
 def _place(after: int, created: int, version: int) -> int:
