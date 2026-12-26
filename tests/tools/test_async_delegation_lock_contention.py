@@ -20,6 +20,7 @@ import pytest
 
 from agent.subagents import background as ad
 from tools import async_delegation_store as store
+from tools.delegation_store import sidecars
 
 from tests.tools.test_async_delegation_persistence import (  # noqa: F401
     _isolated_registry,
@@ -96,7 +97,7 @@ def test_settled_oversized_record_is_offloaded_to_a_sidecar_with_backup():
     assert list(path.parent.glob(f"{path.name}.pre-compact-*")), "no backup before the migration"
 
     stub = _load()["records"]["big"]
-    full = store.read_offloaded_record(path, stub)
+    full = sidecars.read_offloaded_record(path, stub)
     assert full is not None, "sidecar missing or failed its hash"
     assert full["terminal"]["result"]["summary"] == "x" * (BIG_BYTES // 3)
     assert full["source"]["tasks"][0]["materialized_prefill_messages"]
@@ -119,7 +120,7 @@ def test_offload_is_idempotent_and_skips_pending_records():
         store.persist_dispatch(delegation_id=f"n{i}", durable_spec=_spec(), boot_id="100:1.0",
                                dispatched_at=time.time())
     path = store.registry_path()
-    assert sorted(p.name for p in store.sidecar_dir(path).iterdir()) == ["big.json"]
+    assert sorted(p.name for p in sidecars.sidecar_dir(path).iterdir()) == ["big.json"]
     records = _load()["records"]
     assert "offloaded" not in records["pending"], "a pending delivery must keep its full body"
     marker = records["big"]["offloaded"]
@@ -134,7 +135,7 @@ def test_a_backlog_of_oversized_records_is_offloaded_a_few_per_write():
     counts = []
     for _ in range(3):
         assert store.admission_refusal() is None
-        counts.append(len(list(store.sidecar_dir(path).glob("*.json"))))
+        counts.append(len(list(sidecars.sidecar_dir(path).glob("*.json"))))
     assert counts == [4, 8, 10]
     assert all("offloaded" in record for record in _load()["records"].values())
 
@@ -154,7 +155,7 @@ def test_records_waiting_for_offload_reach_their_sidecar_uncompacted():
     for _ in range(2):
         assert store.admission_refusal() is None
     for delegation_id, stub in _load()["records"].items():
-        full = store.read_offloaded_record(path, stub)
+        full = sidecars.read_offloaded_record(path, stub)
         assert full is not None, delegation_id
         assert full["terminal"]["result"]["results"][0]["tool_trace"] == [{"tool": "terminal"}], delegation_id
         assert full["outbox"][0]["payload"]["summary"] == "short", delegation_id
@@ -165,11 +166,11 @@ def test_pruned_offloaded_record_removes_its_sidecar():
     store.persist_dispatch(delegation_id="n0", durable_spec=_spec(), boot_id="100:1.0",
                            dispatched_at=time.time())
     path = store.registry_path()
-    assert (store.sidecar_dir(path) / "big.json").exists()
+    assert (sidecars.sidecar_dir(path) / "big.json").exists()
     store.persist_dispatch(delegation_id="n1", durable_spec=_spec(), boot_id="100:1.0",
                            dispatched_at=time.time(), max_records=1)
     assert "big" not in _load()["records"]
-    assert not (store.sidecar_dir(path) / "big.json").exists()
+    assert not (sidecars.sidecar_dir(path) / "big.json").exists()
 
 
 def test_failed_registry_write_keeps_the_pruned_records_sidecar(monkeypatch):
@@ -179,7 +180,7 @@ def test_failed_registry_write_keeps_the_pruned_records_sidecar(monkeypatch):
     store.persist_dispatch(delegation_id="n0", durable_spec=_spec(), boot_id="100:1.0",
                            dispatched_at=time.time())
     path = store.registry_path()
-    sidecar = store.sidecar_dir(path) / "big.json"
+    sidecar = sidecars.sidecar_dir(path) / "big.json"
     assert sidecar.exists()
     # Age the stub past retention so the next prune drops it.
     with store.locked_registry() as registry:
@@ -212,7 +213,7 @@ def test_pruned_sidecar_is_removed_once_the_write_commits():
     store.persist_dispatch(delegation_id="n1", durable_spec=_spec(), boot_id="100:1.0",
                            dispatched_at=time.time())
     assert "big" not in _load()["records"]
-    assert not (store.sidecar_dir(path) / "big.json").exists()
+    assert not (sidecars.sidecar_dir(path) / "big.json").exists()
 
 
 def test_same_id_replacement_keeps_its_sidecar_after_the_queued_unlink():
@@ -254,7 +255,7 @@ def test_offloaded_lone_surrogate_result_reads_back_in_full():
     stub = registry["records"]["big"]
     raw = (path.parent / stub["offloaded"]["sidecar"]).read_bytes()
     assert raw.isascii()
-    full = store.read_offloaded_record(path, stub)
+    full = sidecars.read_offloaded_record(path, stub)
     assert full is not None, "sidecar unreadable"
     assert full["terminal"]["result"]["summary"] == text
 
@@ -265,17 +266,17 @@ def test_sidecar_dir_creation_not_durable_offloads_nothing(monkeypatch):
     _seed({"big": _big_done_record("big")})
     path = store.registry_path()
     assert store._backup_before_first_compaction(path)  # the backup is not under test here
-    real = store._fsync_directory
+    real = sidecars.fsync_directory
 
     def parent_fsync_fails_once_sidecars_exist(directory):
-        if Path(directory) == path.parent and store.sidecar_dir(path).exists():
+        if Path(directory) == path.parent and sidecars.sidecar_dir(path).exists():
             return False
         return real(directory)
 
-    monkeypatch.setattr(store, "_fsync_directory", parent_fsync_fails_once_sidecars_exist)
+    monkeypatch.setattr(sidecars, "fsync_directory", parent_fsync_fails_once_sidecars_exist)
     store.persist_dispatch(delegation_id="n0", durable_spec=_spec(), boot_id="100:1.0",
                            dispatched_at=time.time())
-    monkeypatch.setattr(store, "_fsync_directory", real)
+    monkeypatch.setattr(sidecars, "fsync_directory", real)
     stub = _load()["records"]["big"]
     assert "offloaded" not in stub, "record stubbed although the sidecar dir is not durable"
     assert stub["terminal"]["result"]["summary"] == "x" * (BIG_BYTES // 3)
@@ -351,9 +352,11 @@ def test_admission_is_not_refused_while_a_finished_result_is_redacted(monkeypatc
     padding = {}
     for i in range(200):
         settled = _big_done_record(f"done{i}", size=3_000)
-        # Under OFFLOAD_RECORD_BYTES as compact JSON (never offloaded), 45 KB indented on disk.
-        settled["source"].update(shared_context="x" * 20_000, pad=[0] * 2_000)
+        # Never shrunk (below): 9 MB of full records stay in the file the admissions read.
+        settled["source"].update(shared_context="x" * 40_000, pad=[0] * 2_000)
         padding[f"done{i}"] = settled
+    monkeypatch.setattr(store, "SHRINK_REGISTRY_BYTES", 1 << 40)
+    monkeypatch.setattr(store, "OFFLOAD_RECORD_BYTES", 1 << 40)
     _seed(padding)
     assert store.registry_path().stat().st_size > 8_500_000
     record, why = store.persist_dispatch(
