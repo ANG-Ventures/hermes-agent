@@ -517,12 +517,13 @@ def test_pages_of_file_names_hold_every_name_once(tmp_path, monkeypatch, ops, li
     assert sorted(pages) == sorted(names)
 
 
-@pytest.mark.parametrize("lane", ["shell", "grep"], indirect=True)
-def test_a_search_that_has_to_be_killed_ends_within_its_limit(tmp_path, monkeypatch, ops):
-    """The kill comes after the engine's time: one call took 61.3 s of 60."""
+def test_an_engine_run_leaves_the_last_second(tmp_path, monkeypatch, ops):
+    """With 3 s left, a search that needs 58.5 s lost its rows; with none, no row of a cut run could be checked."""
     _write(tmp_path / "work" / "a.txt")
+    for module in (file_search, refused):  # a busy host takes no time off it
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: 0.0))
     given = []
-    real = ops.shell.run
+    real, native = ops.shell.run, ops.searcher._run_rg_native
 
     def run(command, *args, **options):
         if "printf '\\000'" in command or options.get("stdin_data"):
@@ -530,8 +531,37 @@ def test_a_search_that_has_to_be_killed_ends_within_its_limit(tmp_path, monkeypa
         return real(command, *args, **options)
 
     monkeypatch.setattr(ops.shell, "run", run)
+    monkeypatch.setattr(ops.searcher, "_run_rg_native",
+                        lambda words, fetch, timeout, **options: given.append(timeout) or native(words, fetch, timeout, **options))
     _search(tmp_path / "work", pattern="needle")
-    assert 50 <= given[0] <= 60 - 1.2 - 1  # a TERM, a second to end, a KILL; then the rows are checked
+    assert given[0] == 59
+
+
+@pytest.mark.parametrize("lane", ["native"], indirect=True)
+def test_an_rg_that_does_not_end_at_once_leaves_time_for_its_rows(tmp_path, monkeypatch, ops):
+    """The second between TERM and KILL was the whole reserve: no row was checked, and the reply was empty."""
+    path = _write(tmp_path / "work" / "a.txt")
+    shim = _write(tmp_path / "bin" / "rg", f"#!/bin/sh\ntrap '' TERM\nprintf '%s\\0' '{path}'\nsleep 30\nsleep 30\n")
+    shim.chmod(0o755)
+    grace = []
+    real = file_search._kill_process_group_posix
+    monkeypatch.setattr(file_search, "_kill_process_group_posix",
+                        lambda proc, term_grace_s=1.0: grace.append(term_grace_s) or real(proc, term_grace_s))
+    result = ops.searcher._run_rg_native([str(shim)], 50, timeout=1.5, merge_stderr=True, nul=True)
+    assert result.exit_code == 124 and str(path) in result.stdout
+    assert grace[0] <= refused._CHECK_SECONDS / 2
+
+
+@pytest.mark.parametrize("long_command", [30_000, 0])
+def test_a_nul_is_refused_before_any_engine_runs(tmp_path, monkeypatch, ops, long_command):
+    """bash drops a NUL from its stdin: ``nee\\0dle`` was searched as ``needle`` once the command was a long one."""
+    monkeypatch.setattr(refused, "_LONG_COMMAND", long_command)
+    _write(tmp_path / "work" / "a.txt")
+    for options in ({"pattern": "nee\0dle"}, {"file_glob": "*.t\0xt"}, {"pattern": "*.t\0xt", "target": "files"}):
+        assert _search(tmp_path / "work", **options) == {"error": "embedded null byte"}
+    assert "embedded null" in _search(f"{tmp_path}/wo\0rk")["error"]
+    with pytest.raises(ValueError, match="embedded null byte"):
+        ops.search("needle", path=f"{tmp_path}/wo\0rk")
 
 
 # --- the guards nothing else holds ----------------------------------------------------------------
@@ -564,6 +594,45 @@ def test_an_ordinary_file_in_capitals_is_found_beside_the_cut_name(tmp_path, mon
     assert spelling not in refused._cut_spellings(ops.shell, [str(ordinary.parent)])
     ordinary.unlink()
     assert spelling in refused._cut_spellings(ops.shell, [str(ordinary.parent)])
+
+
+@pytest.mark.parametrize("lane", ["native", "shell"], indirect=True)
+@pytest.mark.parametrize("name", [".production", ".PRODUCTION"])
+@pytest.mark.parametrize("unknown", ["a link to itself", "the folder"])
+def test_an_ordinary_file_is_found_when_a_look_beside_it_fails(tmp_path, monkeypatch, ops, name, unknown):
+    """What cannot be told may be there: a link to itself made every name of the folder count as absent."""
+    folder = tmp_path / "work" / ".env"
+    ordinary = _write(folder / name)
+    if unknown == "the folder":
+        def fail(path="."):
+            raise PermissionError(13, "Permission denied", str(path))
+
+        monkeypatch.setattr(refused, "os", SimpleNamespace(**{**vars(os), "scandir": fail, "listdir": fail}))
+    else:
+        (folder / "loop").symlink_to("loop")
+    assert _search(tmp_path / "work", cwd=folder, file_glob="*", output_mode="files_only").get("files") == [str(ordinary)]
+
+
+@pytest.mark.parametrize("lane", ["native", "shell"], indirect=True)
+def test_no_second_walk_starts_in_the_time_kept_for_the_checks(tmp_path, monkeypatch, ops):
+    monkeypatch.setattr(file_search, "_SORTED_HERE", 5)
+    for n in range(8):
+        _write(tmp_path / "work" / f"{n}.txt", "x\n")
+    now, walks = [0.0], []
+    for module in (file_search, refused):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    real = ops.searcher._run_rg_rows
+
+    def run(words, *args, **options):
+        walks.append(words[0])
+        rows = real(words, *args, **options)
+        now[0] = 59.2  # of 60, and the last one is kept
+        return rows
+
+    monkeypatch.setattr(ops.searcher, "_run_rg_rows", run)
+    reply = _search(tmp_path / "work", pattern="*.txt", target="files", limit=2)
+    assert len(walks) == 1 and len(reply["files"]) == 2
+    assert reply["truncated"] and reply["limit_reason"] == "search_timeout"
 
 
 @pytest.mark.parametrize("lane", ["native", "shell"], indirect=True)

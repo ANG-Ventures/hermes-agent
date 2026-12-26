@@ -25,8 +25,7 @@ if TYPE_CHECKING:
     from tools.builtin.files.search import Searcher
 
 _SEARCH_SECONDS = 60
-# What a long engine run leaves: to kill it (a second between TERM and KILL) and to check the rows it had.
-_AFTER_SECONDS = 3
+_CHECK_SECONDS = 1  # what a long engine run leaves, to end it and to check the rows it had
 _LONG_COMMAND = 30_000  # characters; past this a command is sent as stdin
 _FOLDS_CASE = sys.platform in ("darwin", "win32")  # as ``deny_key`` compares
 
@@ -68,7 +67,7 @@ class SearchCall:
 
     def too_late(self) -> bool:
         """Whether an engine started now could not be killed, and its rows checked, in time."""
-        return time.monotonic() + _AFTER_SECONDS >= self.deadline
+        return time.monotonic() + _CHECK_SECONDS >= self.deadline
 
     def seconds(self, limit: float) -> int:
         """How long a command may take that would get ``limit`` on its own."""
@@ -81,15 +80,16 @@ class SearchCall:
         return self._below[root]
 
 
-def engine_seconds(deadline: float, limit: float) -> int:
+def engine_seconds(deadline: float, limit: float) -> float:
     """How long an engine run may take when it and its read checks must end by ``deadline``, ``limit`` in all."""
     left = deadline - time.monotonic()
-    return max(1, math.floor(left - _AFTER_SECONDS) if limit > 10 else math.ceil(left))
+    return max(1, left - _CHECK_SECONDS if limit > 10 else math.ceil(left))
 
 
-def run_command(shell: "Shell", command: str, timeout: int, cwd: Optional[str] = None) -> "ExecuteResult":
+def run_command(shell: "Shell", command: str, timeout: float, cwd: Optional[str] = None) -> "ExecuteResult":
     """``shell.run`` for a command that names refused places, however many: Linux takes 128 KiB in one argument,
-    and the command is one of bash (quoted again, and so longer, over ssh)."""
+    and the command is one of bash (quoted again, and so longer, over ssh). A backend takes whole seconds."""
+    timeout = math.ceil(timeout)
     if len(command) <= _LONG_COMMAND:
         return shell.run(command, cwd=cwd, timeout=timeout)
     return shell.run('eval "$(cat)"', cwd=cwd, timeout=timeout, stdin_data=command)
@@ -121,7 +121,7 @@ def _allowed_before(deadline: float, records: list[tuple[str, str]], call: Searc
     return allowed, True
 
 
-def _read_allowed(run: Callable[[int, int], _Rows], split: Callable[[str], tuple[list[tuple[str, str]], int]],
+def _read_allowed(run: Callable[[int, float], _Rows], split: Callable[[str], tuple[list[tuple[str, str]], int]],
                   limit: int, call: SearchCall) -> tuple[_Rows, list[tuple[str, str]], int]:
     """``(last run, its first ``limit`` records the read rules allow, records left out as unreadable)``.
     ``run(fetch, timeout)`` runs the engine for its first ``fetch`` records. Refused ones (few: the engine
@@ -318,16 +318,16 @@ def _names_in_both(tokens: list[str], spelling: tuple[str, ...]) -> set[tuple[st
 
 
 def _files_in(shell: "Shell", folder: str, spellings: list[tuple[str, ...]]) -> list[bool]:
-    """Whether ``folder`` holds a file each of ``spellings`` matches; True where the backend gives no answer."""
+    """Whether ``folder`` holds a file each of ``spellings`` matches; True where that cannot be told."""
     if not spellings:
         return []
     if shell.host_fs:
         try:
-            names = [entry.name for entry in os.scandir(folder) if not entry.is_dir()]
-        except OSError:  # nor can rg list it
-            names = []
-        return [any(re.fullmatch("".join(f"[{re.escape(chars)}]" for chars in spelling), name) for name in names)
-                for spelling in spellings]
+            names = os.listdir(folder)
+        except OSError:
+            return [True] * len(spellings)
+        return [any(re.fullmatch("".join(f"[{re.escape(chars)}]" for chars in spelling), name)
+                    and not os.path.isdir(os.path.join(folder, name)) for name in names) for spelling in spellings]
     asked = "; ".join(
         f"__k=-; for __f in {_name_glob(spelling)}; do if [ -d \"$__f\" ]; then :; "
         f"elif [ -e \"$__f\" ] || [ -L \"$__f\" ]; then __k=f; fi; done; echo \"place {n} $__k\""

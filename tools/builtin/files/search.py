@@ -205,6 +205,7 @@ _SWAP_NUL_NEWLINE = "LC_ALL=C tr '\\000\\012' '\\012\\000'"
 _RG_ROW_FLAGS = ["--null", "--crlf", "--no-crlf", "--color=never", "--path-separator", "''", "--context-separator=--"]
 _LINE_BYTES = 2000
 _SORTED_HERE = 20_000  # file names
+_TERM_SECONDS = 0.25  # between TERM and KILL for an rg that is out of time: it has nothing to clean up
 # Longest path a file can be opened by. A longer "name" is a row that lost its NUL and ran into the next.
 _PATH_BYTES = 4096
 
@@ -673,6 +674,8 @@ class Searcher:
                order: str = "discovery", call: Optional[SearchCall] = None) -> SearchResult:
         """Search for content (regex, ``target="content"``) or files (glob,
         ``target="files"``). Paths that ``call`` refuses leave no trace in the result."""
+        if "\0" in f"{pattern}{path}{file_glob}":  # no argument can hold one, and bash drops it from its stdin
+            raise ValueError("embedded null byte")
         call = call or SearchCall()
         offset, limit = normalize_search_pagination(offset, limit)
         if target == "files" and order not in {"discovery", "modified"}:
@@ -749,7 +752,7 @@ class Searcher:
         relative = [root for root in roots if not os.path.isabs(root)] if roots else ["."]
         return "/", (_missing_session_cwd_error(cwd, relative[0]) if relative else None)
 
-    def _run_rg_native(self, argv: list[str], fetch_limit: int, timeout: int,
+    def _run_rg_native(self, argv: list[str], fetch_limit: int, timeout: float,
                        merge_stderr: bool = False, nul: bool = False) -> ExecuteResult:
         """Run ``argv`` (shell-quoted rg words) natively and stop reading after
         ``fetch_limit`` result rows (``nul``: NUL-terminated names) — the ``| head -n`` of
@@ -814,8 +817,11 @@ class Searcher:
             if time.monotonic() > deadline:
                 exit_code = 124
                 break
-        if proc.poll() is None:
-            _kill_process_group_posix(proc)  # native lane is POSIX-only (gate above)
+        if proc.poll() is None:  # native lane is POSIX-only (gate above)
+            if exit_code == 124:  # the rest of the last second is for the row checks
+                _kill_process_group_posix(proc, term_grace_s=_TERM_SECONDS)
+            else:
+                _kill_process_group_posix(proc)
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -834,7 +840,7 @@ class Searcher:
                 stdout = stdout[:stdout.rfind("\0") + 1]  # a cut-off last name would join the fence
             stdout = f"\0{stdout}\0\0{err_text}"
         if exit_code == 124:
-            return ExecuteResult(stdout=stdout + f"\n[Command timed out after {timeout}s]", exit_code=124)
+            return ExecuteResult(stdout=stdout + f"\n[Command timed out after {timeout:.0f}s]", exit_code=124)
         if exit_code == 130:
             return ExecuteResult(stdout=stdout + "\n[Command interrupted]", exit_code=130)
         # A killed-at-bound rg reports a signal (negative returncode); head would have
@@ -843,7 +849,7 @@ class Searcher:
             return ExecuteResult(stdout=stdout, exit_code=141)
         return ExecuteResult(stdout=stdout, exit_code=0 if bounded.is_set() else proc.returncode)
 
-    def _run_rg_rows(self, words: list[str], fetch_limit: int, timeout: int, *,
+    def _run_rg_rows(self, words: list[str], fetch_limit: int, timeout: float, *,
                      nul: bool = False, cd: Optional[str] = None) -> _Rows:
         """Run an rg search and keep its first ``fetch_limit`` records with its stderr apart
         (``nul``: the records are NUL-terminated names). ``cd`` runs it in that directory,
@@ -1521,7 +1527,7 @@ class Searcher:
                 f"\\( -type f -o \\( -type d{root_exemptions} \\) \\) "
                 f"! -name '.*' -name {self.shell.quote(search_pattern)}")
 
-        def run(fetch: int, timeout: int) -> _Rows:
+        def run(fetch: int, timeout: float) -> _Rows:
             # Names travel NUL-terminated, swapped to lines for sort and head.
             if order == "modified":
                 cmd = (f"{base} -printf '%T@ %p\\0' | {_SWAP_NUL_NEWLINE} | sort -rn | "
@@ -1610,8 +1616,8 @@ class Searcher:
         # ``--`` terminates options so a dash-prefixed root is never parsed as a flag.
         rg_args = f"{' '.join(_RG_ROW_FLAGS)} -g {self.shell.quote(glob_pattern)}{exclusion_args} -- {root_args}"
 
-        def run(fetch: int, timeout: int) -> _Rows:
-            def rg_files(sort: str, most: int, seconds: int) -> _Rows:
+        def run(fetch: int, timeout: float) -> _Rows:
+            def rg_files(sort: str, most: int, seconds: float) -> _Rows:
                 return self._run_rg_rows([f"{rg} --files --{sort} {rg_args}"], most, seconds, nul=True, cd=scoped_common)
 
             if order == "modified":
@@ -1622,7 +1628,9 @@ class Searcher:
             rows = rg_files("sort=none", most, timeout)
             names = _split_names(rows.text)
             if not rows.limit_reason and (len(names) >= most or rows.exit_code == 141):
-                return rg_files("sort=path", fetch, engine_seconds(call.deadline, _SEARCH_SECONDS))
+                if not call.too_late():
+                    return rg_files("sort=path", fetch, engine_seconds(call.deadline, _SEARCH_SECONDS))
+                rows = rows._replace(exit_code=124, limit_reason="search_timeout")
             return rows._replace(text="".join(f"{name}\0" for name in sorted(names, key=_path_order)[:fetch]))
 
         def split(text: str) -> tuple[list[tuple[str, str]], int]:
@@ -1733,7 +1741,7 @@ class Searcher:
         fetch_limit = limit + offset + 1 + (200 if context > 0 else 0)
         nul = output_mode == "files_only"
 
-        def run(fetch: int, timeout: int) -> _Rows:
+        def run(fetch: int, timeout: float) -> _Rows:
             nonlocal cmd_parts
             if line_cap:  # grep/find pipelines: shell only, with the column cap
                 pipeline = f"{' '.join(cmd_parts)} | {_head_records(fetch, nul or bool(count_cmd))}"

@@ -1684,7 +1684,7 @@ SEARCH_FILES_SCHEMA = {
             "file_glob": {"type": "string", "description": "Content search only: filter files by pattern (e.g. '*.py')."},
             "limit": {"type": "integer", "description": "Maximum number of results.", "default": 50},
             "offset": {"type": "integer", "description": "Skip first N results for pagination.", "default": 0},
-            "order": {"type": "string", "enum": ["discovery", "modified"], "description": "File search only: 'discovery' is fast bounded traversal order; 'modified' is exact global newest-first and may scan the full tree.", "default": "discovery"},
+            "order": {"type": "string", "enum": ["discovery", "modified"], "description": "File search only: 'discovery' is by path, fast and bounded; 'modified' is exact global newest-first and may scan the full tree.", "default": "discovery"},
             "output_mode": {"type": "string", "enum": ["content", "files_only", "count"], "description": "Content search only: 'content' shows matching lines with line numbers, 'files_only' lists file paths, 'count' shows match counts per file.", "default": "content"},
             "context": {"type": "integer", "description": "Content search only: lines of context before and after each match.", "default": 0}
         },
