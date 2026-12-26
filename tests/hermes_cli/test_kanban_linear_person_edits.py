@@ -607,6 +607,19 @@ def test_an_issue_the_person_created_merges_like_any_other(tmp_path, monkeypatch
     assert b.local[0] == b.issue[0] == HUMAN and b.state == lo.CONFIRMED
 
 
+def test_a_refused_status_move_does_not_stop_the_merge(tmp_path, monkeypatch, all_assignees_spawnable):
+    """With ``person_moves`` too: the move of somebody who is not listed is undone, their title still stands."""
+    b = Board(tmp_path, monkeypatch, split=True)
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + "        person_moves: []\n")
+    state = b.fake.issues[b.iid]["state"]
+    b.edit("--body", "alpha step")
+    b.fake.person_edit(b.iid, title=HUMAN, state="state-done")
+    step = b.sync()
+    assert b.held == [] and b.said() == [], step
+    assert b.local[:2] == b.issue[:2] == (HUMAN, "alpha step") and b.fake.issues[b.iid]["state"] == state, step
+
+
 # --- 2. priority ------------------------------------------------------------------------------------------------------
 
 def test_the_persons_priority_wins_and_the_event_has_both(b):

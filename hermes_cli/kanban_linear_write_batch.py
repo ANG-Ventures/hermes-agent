@@ -82,7 +82,8 @@ class WriteBatch:
 
     @staticmethod
     def _not_applied(op: str, data: Any, err: str, paths: Any, alias_of: dict) -> tuple:
-        """A large or ``person_edits`` board's ``(err, paths)``: missing or unsuccessful results cannot be prerequisites for a later chunk."""
+        """A large or ``person_edits`` board's ``(err, paths)``: missing or unsuccessful results cannot be prerequisites
+        for a later chunk, nor a baseline."""
         if err:
             return err, paths if op == "WriteBatch" else set(alias_of)
         unsuccessful = {a for a in alias_of if not isinstance(data.get(a), dict) or data[a].get("success") is not True}

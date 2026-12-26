@@ -182,8 +182,8 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
     sides, for the caller to hold."""
     same = rev, remote, None
     found, mine = lo._guarded(remote), lo._guarded(rev.payload)
-    if rev.kind != "card" or not remote or found is None or mine is None or remote.get("status_request") \
-            or lo._matches(remote, rev.payload):
+    if rev.kind != "card" or not remote or found is None or mine is None or lo._matches(remote, rev.payload) \
+            or remote.get("status_request") not in (None, lo.write_back(conn, rev.key)):   # it is held for its status
         return same
     state = rev.payload["state"]
     live = lo._text_values(found, state["body"], remote=True)
