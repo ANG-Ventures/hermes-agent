@@ -779,6 +779,7 @@ gateway:
     question: "❓ {question}"
     answered: "✅ تمت الإجابة: {response}"
     cancelled: "↩️ أُلغي الاستيضاح — ستُعالج رسالتك كمتابعة."
+    closed: "☑️ أُغلق: حُسم في المحادثة."
     expired: "⏳ انتهت صلاحية هذه المطالبة — يُرجى إرسال طلب جديد."
     native_stream_placeholder: "💬 في انتظار اختيارك..."
     skip_hint: 'رُدّ بـ "skip" لتخطي هذا السؤال.'

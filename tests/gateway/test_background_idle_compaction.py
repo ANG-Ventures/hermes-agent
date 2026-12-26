@@ -139,6 +139,24 @@ async def test_an_evicted_idle_chat_compacts_at_release(make_runner):
 
 
 @pytest.mark.asyncio
+async def test_a_codex_thread_evicted_before_the_scan_saw_it_compacts_at_release(make_runner):
+    """The release age is the policy, so the sweep can reach a due chat first. Codex compacts the live agent's
+    own server-side thread, and that agent has already left the cache."""
+    agent = _idle_agent("s1")
+    agent.api_mode, agent.codex_app_server_auto_compaction = "codex_app_server", "hermes"
+    agent._codex_session, compacted = object(), []
+    agent._compress_context = lambda *_args, trigger, **_kwargs: compacted.append(trigger)
+    runner = make_runner(agent)
+    del runner._run_manual_compression  # the real pipeline
+    runner._resolve_session_agent_runtime = lambda **_kwargs: ("m", {"api_mode": "codex_app_server"})
+    runner._agent_cache.clear()
+
+    await runner._compact_then_release_job(KEY, agent)
+
+    assert compacted == ["idle"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["policy off", "not idle long enough", "below the floor", "input buffered",
                                   "codex compacts its own thread"])
 async def test_the_background_run_leaves_the_chat_alone(make_runner, case):

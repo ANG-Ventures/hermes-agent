@@ -112,6 +112,46 @@ Events may be lost, or one came without saying who sent it. Never raises.
 CardAdapter.note_intake_gap(why: str) -> None
 ```
 
+### CardAdapter.send [#card-adapter-send]
+
+Send text through the transport.
+
+```python
+CardAdapter.send(chat_id: str, content: str, reply_to: str | None = None, metadata: Mapping[str, object] | None = None) -> SendResult
+```
+
+### CardAdapter.send_ask [#card-adapter-send-ask]
+
+Post `questions`: each has `question`, `choices`, `irreversible` and `prefix` (`"2. "` when there are several). The answer is the user's next ordinary message. Default: numbered text, each question's choices under it; adapters with lasting buttons override.
+
+```python
+CardAdapter.send_ask(chat_id: str, questions: list[dict], *, source: SessionSource, session_key: str, metadata: Optional[dict[str, Any]] = None) -> SendResult
+```
+
+### CardAdapter.asks_have_buttons [#card-adapter-asks-have-buttons]
+
+Whether `send_ask` posts buttons that stay live, so a question answered in words must be closed.
+
+```python
+CardAdapter.asks_have_buttons: bool
+```
+
+### CardAdapter.close_replied_ask [#card-adapter-close-replied-ask]
+
+Close the question whose message *event* replies to, if its sender is the one it asks.
+
+```python
+CardAdapter.close_replied_ask(event: MessageEvent) -> None
+```
+
+### CardAdapter.redraw_asks [#card-adapter-redraw-asks]
+
+Show the current state of saved questions whose record names a `message_id`.
+
+```python
+CardAdapter.redraw_asks(records: list[dict]) -> None
+```
+
 ### CardAdapter.connect [#card-adapter-connect]
 
 Connect the transport and mark the platform connected.
@@ -126,14 +166,6 @@ Disconnect the transport and stop accepting its messages.
 
 ```python
 CardAdapter.disconnect() -> None
-```
-
-### CardAdapter.send [#card-adapter-send]
-
-Send text through the transport.
-
-```python
-CardAdapter.send(chat_id: str, content: str, reply_to: str | None = None, metadata: Mapping[str, object] | None = None) -> SendResult
 ```
 
 ### CardAdapter.send_image [#card-adapter-send-image]
@@ -440,6 +472,38 @@ Events may be lost, or one came without saying who sent it. Never raises.
 
 ```python
 PluginAdapter.note_intake_gap(why: str) -> None
+```
+
+### PluginAdapter.send_ask [#plugin-adapter-send-ask]
+
+Post `questions`: each has `question`, `choices`, `irreversible` and `prefix` (`"2. "` when there are several). The answer is the user's next ordinary message. Default: numbered text, each question's choices under it; adapters with lasting buttons override.
+
+```python
+PluginAdapter.send_ask(chat_id: str, questions: list[dict], *, source: SessionSource, session_key: str, metadata: Optional[dict[str, Any]] = None) -> SendResult
+```
+
+### PluginAdapter.asks_have_buttons [#plugin-adapter-asks-have-buttons]
+
+Whether `send_ask` posts buttons that stay live, so a question answered in words must be closed.
+
+```python
+PluginAdapter.asks_have_buttons: bool
+```
+
+### PluginAdapter.close_replied_ask [#plugin-adapter-close-replied-ask]
+
+Close the question whose message *event* replies to, if its sender is the one it asks.
+
+```python
+PluginAdapter.close_replied_ask(event: MessageEvent) -> None
+```
+
+### PluginAdapter.redraw_asks [#plugin-adapter-redraw-asks]
+
+Show the current state of saved questions whose record names a `message_id`.
+
+```python
+PluginAdapter.redraw_asks(records: list[dict]) -> None
 ```
 
 ### PluginAdapter.connect [#plugin-adapter-connect]

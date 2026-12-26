@@ -779,6 +779,7 @@ gateway:
     question: "❓ {question}"
     answered: "✅ beantwortet: {response}"
     cancelled: "↩️ Rückfrage abgebrochen — Ihre Nachricht wird als Folgenachricht behandelt."
+    closed: "☑️ Geschlossen: im Chat geklärt."
     expired: "⏳ Diese Abfrage ist abgelaufen — bitte senden Sie eine neue Anfrage."
     native_stream_placeholder: "💬 Warte auf Ihre Auswahl..."
     skip_hint: 'Antworte mit „skip“, um diese Frage zu überspringen.'

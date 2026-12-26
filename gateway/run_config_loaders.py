@@ -23,6 +23,7 @@ from gateway.restart import (
     launchd_service_label, parse_signal_interrupt_grace_timeout, read_launchd_exit_timeout_s,
     resolve_launchd_capped_drain,
 )
+from gateway.run_watchers_idle import stamp_idle_policy
 from gateway.session import SessionSource
 from gateway.session_state import SERVICE_TIER_UNSET as _SERVICE_TIER_UNSET
 from hermes_cli.config import cfg_get
@@ -228,6 +229,9 @@ class GatewayConfigLoadersMixin:
             return max(0, int(configured or 0))
         except (TypeError, ValueError):
             return 0
+
+    def _stamp_idle_policy(self, agent, source: SessionSource, user_config: dict) -> None:
+        stamp_idle_policy(agent, self._idle_compact_after_for_source(source, user_config))
 
     def _serving_channel_config(self, source: SessionSource, *, unbound_reads_home: bool = False):
         """The config whose ``channel_overrides`` serve *source*.

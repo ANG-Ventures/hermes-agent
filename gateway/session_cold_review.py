@@ -1,6 +1,6 @@
 """``/review`` and messaging ``/refine`` for a session whose cached agent is gone.
 
-The gateway drops a session's cached agent after an idle hour (``agent.agent_cache.idle_ttl_secs``),
+The gateway drops a session's cached agent once its idle compaction is due (an hour without one),
 under LRU or memory pressure, and around ``/moa``. The conversation outlives it in the session's
 stored transcript, but ``/review`` read only the cached agent, so a session left alone for an hour
 answered "Nothing to review yet" until the next message rebuilt one. A cold ``/review`` reviews the

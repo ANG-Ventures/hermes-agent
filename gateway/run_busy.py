@@ -25,6 +25,7 @@ from approval.slash_confirm import approval_input_words  # catalog plugins impor
 from gateway.config import Platform
 from gateway.run_compression_hold import CompressionLockRead, compression_active_for_decision
 from gateway.platforms.base import EphemeralReply
+from gateway.platforms.base_asks import reply_reached_turn
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from gateway.wake_kind import DEADMAN_WAKE_NAME
@@ -2418,6 +2419,7 @@ class GatewayBusySessionMixin:
         if from_person:
             from gateway.run_plugin_injection import person_input_joined_turn
             person_input_joined_turn(self, session_key)
+            reply_reached_turn(self, event)
         turn = self._session_state(session_key).turn
         if turn.agent is not running_agent:
             return None
@@ -2991,12 +2993,10 @@ class GatewayBusySessionMixin:
             media_text_inlined=list(getattr(event, "media_text_inlined", []) or []),
             media_filenames=list(getattr(event, "media_filenames", []) or []),
             reply_to_message_id=event.reply_to_message_id, reply_to_text=event.reply_to_text,
-            reply_to_author_id=event.reply_to_author_id,
-            reply_to_author_name=event.reply_to_author_name,
-            reply_to_is_own_message=event.reply_to_is_own_message, auto_skill=event.auto_skill,
-            channel_prompt=event.channel_prompt, channel_context=event.channel_context,
-            internal=event.internal, timestamp=event.timestamp,
-            edit_revision=event.edit_revision,  # an edited /queue is its own input (admission id)
+            reply_to_author_id=event.reply_to_author_id, reply_to_author_name=event.reply_to_author_name,
+            reply_to_is_own_message=event.reply_to_is_own_message, native_reply=event.native_reply,
+            auto_skill=event.auto_skill, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
+            internal=event.internal, timestamp=event.timestamp, edit_revision=event.edit_revision,  # an edited /queue is its own input (admission id)
             wake_kind=getattr(event, "wake_kind", None),
             inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=event._said,
         )
