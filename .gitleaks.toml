@@ -35,6 +35,7 @@ stopwords = [
 paths = [
   # --- redaction module: gitleaks matches the PRIVATE KEY *detection regex* itself ---
   '''agent/redact\.py''',
+  '''agent/redact_partial_keys\.py''',
   # --- Tests: mocked clients / redaction & auth fixtures ---
   '''tests/agent/test_redact\.py''',
   '''tests/agent/test_copilot_acp_client\.py''',
