@@ -5869,14 +5869,13 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                 return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
             keys = ("namespace", "team_id", "workspace_id")
             real = kbs.real_text_approved(enr)
-            attributed = kbs.comment_attribution_approved(enr)
             send = isinstance(enr, dict) and "send" in enr   # B2: optional, inline (absent) or deferred
             intake_on = isinstance(enr, dict) and kbs.INTAKE_KEY in enr   # t_4cc00b6b: optional
             scope = isinstance(enr, dict) and kbs.INTAKE_SCOPE_KEY in enr
             mi = isinstance(enr, dict) and kbs.MORATORIUM_INTAKE_KEY in enr   # t_b4f6da79: optional, never required
             if (not isinstance(enr, dict)
                     or (set(enr) - ({"real_text"} if real else set()) - ({"send"} if send else set())
-                        - ({kbs.ATTRIBUTION_KEY} if attributed else set())
+                        - kbs.approved_keys(enr)
                         - ({kbs.ENROLLMENT_PROFILE_KEY} if large else set())
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
@@ -5982,7 +5981,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
     from hermes_cli import kanban_backend_setting as kbs, kanban_linear_drift as drift
     from hermes_cli import kanban_linear_history as history, kanban_linear_moves as moves
-    from hermes_cli import kanban_linear_quota as lq, kanban_linear_say as say
+    from hermes_cli import kanban_linear_panel as panel, kanban_linear_quota as lq, kanban_linear_say as say
     from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
     from hermes_cli.kanban_linear_request import QuotaPaced
 
@@ -6111,6 +6110,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         except (checkpoint.CheckpointError, OSError) as exc:
             print(f"checkpoint: unavailable: {exc}")
     sys.stdout.write(history.report(conn, tr, enr, capture, dry_run=dry_run) + quota_lines)   # last: display only
+    panel.sync(conn, tr, enr, capture, rep, dry_run=dry_run)   # t_3fe03113: display only, never the rc
     return (3 if held or found.lines else 0), tr
 
 
