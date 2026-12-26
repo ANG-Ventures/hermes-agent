@@ -806,6 +806,21 @@ def test_a_comment_the_person_restored_meanwhile_is_not_written(b):
     assert b.sent("CommentUpdate") == [] and b.events("linear_comment_put_back") == []
 
 
+def test_a_comment_deleted_before_it_was_put_back_does_not_hold_the_card(b):
+    cid = _our_comment(b)
+    b.fake.person_comment_edit(cid, "their plan")
+    read = b.fake._ReadBatch
+
+    def then_gone(v):
+        b.monkeypatch.setattr(b.fake, "_ReadBatch", read)
+        b.fake.person_comment_delete(cid)
+        return read(v)
+    b.monkeypatch.setattr(b.fake, "_ReadBatch", then_gone)
+    step = b.sync()
+    assert step["exit"] == 0 and b.state == lo.CONFIRMED and cid not in b.fake.comments, step
+    assert b.run("claim", b.card)["exit"] == 0
+
+
 def test_every_text_a_put_back_overwrites_is_kept(b):
     cid = _our_comment(b)
     b.fake.person_comment_edit(cid, "their plan A")
@@ -887,7 +902,7 @@ def test_without_the_key_nothing_changes(tmp_path, monkeypatch, all_assignees_sp
 
     def never(*a, **kw):
         raise AssertionError("person_edits code ran on a board without the key")
-    for name in ("merge", "release", "announce", "note_changes", "put_back", "edited_during_send"):
+    for name in ("merge", "release", "_say_holds", "note_changes", "put_back", "edited_during_send"):
         monkeypatch.setattr(person, name, never)
     monkeypatch.setattr(lt.LinearTransport, "_comment_changes", never)
     assert _story(b) == [0, 0, 3, 3]

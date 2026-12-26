@@ -2335,21 +2335,6 @@ class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived, PersonEd
                               status_request=request, observed_status=(state.get("name") or "unknown") if rid else None,
                               state_type=state.get("type") if isinstance(state.get("type"), str) else None)
 
-    def _all_comments(self, n: dict) -> list:
-        """What others wrote on the issue, paged to the end: an issue counts as read only with all of it read."""
-        conn_ = n.get("comments") or {}
-        nodes = list(conn_.get("nodes") or [])
-        while (conn_.get("pageInfo") or {}).get("hasNextPage"):
-            data, err, _ = self._request("Comments", POLL_COMMENTS, {
-                "id": n["id"], "after": conn_["pageInfo"].get("endCursor"), "me": self.me})
-            if err or not isinstance(data.get("issue"), dict):
-                raise LinearError("Comments: read failed")  # an error is never read as a team move
-            conn_ = self._scoped(data["issue"]).get("comments")  # the issue may have moved team meanwhile
-            if not isinstance(conn_, dict) or not isinstance(conn_.get("nodes"), list):
-                raise LinearError("Comments: read failed")
-            nodes += conn_["nodes"]
-        return nodes
-
 
 class LocalWire(LinearTransport):
     """Only :meth:`_wire`, which reads the board's own tables: no token and no request (``linear-secrets``)."""
