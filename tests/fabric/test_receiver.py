@@ -502,6 +502,24 @@ def test_a_new_epoch_files_a_write_whose_version_was_given_twice(store):
     assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == ["u2", "u2, the second write"]
 
 
+def test_a_new_epoch_files_a_twice_given_version_above_every_version_in_the_tail(store):
+    """The restore files only row 2, at version 2, and gives version 3 to an edit of row 1. The new host pulled at
+    version 4, before the restore, so it never saw that edit: it is filed, though no row in the tail has version 3."""
+    old = _first_push(store, "A", "X", "B")
+    old.change(3, content="B, edited")
+    assert old.send(store)["result"] == "applied"
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    restored = _went_back(old, "A", "Y")
+    restored.change(1, content="A, edited after the restore")
+    restored.write("B", "B, edited")
+    assert restored.send(store, whole=True)["result"] == "applied"
+    [tail] = store.tails()
+    assert [row["message_uid"] for row in store.tail_rows(tail["tail_id"])] == ["X"]
+    assert new.send(store, whole=True)["result"] == "applied" and _held(store) == new.history()
+    assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == ["A, edited after the restore", "X", "Y"]
+
+
 def test_a_tail_holds_every_late_message_that_one_row_id_named(store):
     """A stale host files row 3, goes back in time and files another message as row 3, then writes that one again:
     the tail has all three. A batch delivered a second time, after a newer one, changes nothing."""
@@ -867,14 +885,16 @@ def test_a_restored_old_host_brings_its_newer_manifest(store):
         old.write(uid)
     early = dict(old.batch(manifest=manifest(1)), through_version=3, rows=old.batch()["rows"][:2])
     assert store.push(early)["result"] == "tail"
-    assert old.send(store, manifest=manifest(2))["result"] == "tail"
+    last = old.batch(manifest=manifest(2))
+    assert store.push(last)["result"] == "tail"
 
     restored = _went_back(old, "u1", "late-after-the-restore")
     assert restored.writes < old.writes
     assert restored.send(store, manifest=manifest(3))["result"] == "tail"
     assert store.manifest(SESSION, 7)["manifest"] == manifest(3)
-    assert store.push(early)["result"] == "tail"
-    assert store.manifest(SESSION, 7)["manifest"] == manifest(3)
+    for before_the_restore in (early, last):
+        assert store.push(before_the_restore)["result"] == "tail"
+        assert store.manifest(SESSION, 7)["manifest"] == manifest(3)
 
 
 # ---- the door and the commands
