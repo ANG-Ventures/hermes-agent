@@ -416,8 +416,8 @@ class CentralStore:
 
     def export_session(self, session_id: str) -> Optional[dict[str, Any]]:
         """The conversation in the shape ``import_moved_session`` takes: what the pushes carried of the session's
-        export, and every message row in the order of its source row id; with ``lcm``, its summary tree, when one is
-        held. Each message is as a batch carried it: pass it through ``wire.row_from_wire`` before the import, or a
+        export, and every message row in the order of its source row id; with ``lcm``, its summary tree as
+        ``import_session_tree`` takes it, when one is held. Each message is as a batch carried it: pass it through ``wire.row_from_wire`` before the import, or a
         bytes column arrives there as ``{"bytes_hex": ...}``. ``position`` is the ``copy_position`` these rows were
         read at: a host that continues from them names its epoch and version as ``base_epoch`` and ``base_version``.
         None when nothing is held."""
@@ -428,7 +428,7 @@ class CentralStore:
         messages = [json.loads(message) for (message,) in self._conn.execute(
             "SELECT row FROM copy_rows WHERE session_id = ? AND tail_id = 0 ORDER BY row_id", (session_id,))]
         return dict(json.loads(row[0]), messages=messages, position=self.position(session_id),
-                    **({"lcm": self._tree(session_id)} if row[1] else {}))
+                    **({"lcm": {"session_id": session_id, **self._tree(session_id)}} if row[1] else {}))
 
     def manifest(self, session_id: str, epoch: Optional[int] = None) -> Optional[dict[str, Any]]:
         """The last carry manifest pushed for *session_id* under *epoch* (default: its highest epoch with one)."""

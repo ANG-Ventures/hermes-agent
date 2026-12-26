@@ -838,6 +838,7 @@ from gateway.platforms.helpers import (
     append_text as _append_text, consume_detached_handler_exception as _consume_detached_handler_exception, defer_turn_cleanup,
     fence_state_after, reply_file_off, try_reply_file, typing_metadata_for_turn, sender_may_see_activity, typing_pause_key,
     typing_refresh_wanted, hash_for_log)
+from gateway.platforms.base_asks import AsksMixin
 from gateway.platforms.base_owner_intake import OwnerIntakeMixin
 from gateway.platforms.base_post_delivery import run_post_delivery_callback, turn_run_generation
 from gateway.platforms.base_delivery_ledger import (
@@ -2188,7 +2189,7 @@ async def call_model_selected(callback, chat_id, model_id, provider_slug, render
     return text, bool(rendered)
 
 
-class BasePlatformAdapter(OwnerIntakeMixin, _SessionModelSettingsMixin, ABC):
+class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixin, ABC):
     """Base class for platform adapters: connect/auth, receive, send, handle media."""
 
     # Paths removed after delivery. Deferred transports must retain their own copy.
@@ -3563,19 +3564,6 @@ class BasePlatformAdapter(OwnerIntakeMixin, _SessionModelSettingsMixin, ABC):
         else:
             text = t("gateway.clarify.question", question=question)
         return await self.send(chat_id=chat_id, content=text, metadata=metadata)
-
-    async def send_ask(
-        self, chat_id: str, questions: list[dict], *, source: "SessionSource", session_key: str,
-        metadata: Optional[dict[str, Any]] = None) -> SendResult:
-        """Questions nobody waits for (``clarify(wait=false)``): each has ``question``, ``choices``,
-        ``irreversible`` and ``prefix`` (``"2. "`` when there are several). The answer is the user's
-        next ordinary message. Default: numbered text; adapters with lasting buttons override."""
-        result = await self.send(chat_id=chat_id, content=ask_store.typed_text(questions), metadata=metadata)
-        if result.success:
-            await asyncio.to_thread(
-                ask_store.save_typed, self._asks_dir, questions, session_key=session_key,
-                user_id="" if source.is_bot else source.user_id)  # a bot that started the turn is not who is asked
-        return result
 
     async def send_private_notice(
         self, chat_id: str, user_id: Optional[str], content: str, reply_to: Optional[str] = None,

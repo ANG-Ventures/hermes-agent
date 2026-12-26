@@ -353,7 +353,6 @@ class TestConfiguredBoundsReachTheCache:
 
         runner = self._runner(AgentCacheBounds())
         assert runner._agent_cache_cap() == gw_run._AGENT_CACHE_MAX_SIZE
-        assert runner._agent_cache_idle_ttl() == gw_run._AGENT_CACHE_IDLE_TTL_SECS
 
     def test_configured_cap_bounds_the_real_enforcer(self):
         """A configured cap must actually shrink the cache, not just report."""
@@ -371,23 +370,6 @@ class TestConfiguredBoundsReachTheCache:
 
         assert len(runner._agent_cache) == 2
         assert list(runner._agent_cache) == ["s3", "s4"]
-
-    def test_configured_idle_ttl_drives_the_real_sweep(self):
-        import time as _t
-
-        runner = self._runner(AgentCacheBounds(idle_ttl_secs=0.01))
-        runner._agent_cache = OrderedDict()
-        runner._agent_cache_lock = threading.Lock()
-        runner._running_agents = {}
-        runner._release_evicted_agent_soft = lambda agent: None
-        runner.session_store = None
-
-        stale = MagicMock()
-        stale._last_activity_ts = _t.time() - 5.0
-        runner._agent_cache["s-stale"] = (stale, "sig")
-
-        assert runner._sweep_idle_cached_agents() == 1
-        assert "s-stale" not in runner._agent_cache
 
 def _wait_for(predicate, timeout: float = 3.0) -> None:
     """Wait for a background release thread to finish its work."""

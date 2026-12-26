@@ -7,14 +7,19 @@ pipeline with its lease, fence and claim gate) as :data:`IDLE_ACTION`; :func:`id
 turn-start idle gates on the stored transcript before anything is summarised. So the summary is ready
 when the user comes back instead of running in front of their first message. A chat that comes back without
 one (a restart dropped its agent) is answered as it is and is due here again after its next quiet stretch:
-a gateway turn never starts an idle compaction (``agent.idle_compaction_in_background``). The exception is a
-policy longer than the agent cache's idle TTL: the agent is gone before the chat is due, so turn start runs it.
+a gateway turn never starts an idle compaction (``agent.idle_compaction_in_background``).
+
+The same policy says how long the idle agent stays in memory (:func:`stamp_idle_policy`): it is released when
+its compaction is due. The exception is an explicit ``agent.agent_cache.idle_ttl_secs`` below the policy: the
+agent is gone before the chat is due, so turn start runs the compaction.
 """
 
 from __future__ import annotations
 
 import time
 from typing import Any
+
+from gateway.agent_cache_pressure import explicit_idle_ttl
 
 IDLE_ACTION = "idle"
 
@@ -25,6 +30,25 @@ def idle_policy_seconds(agent: Any) -> int:
     if getattr(agent, "compression_enabled", False) is not True or not isinstance(seconds, int):
         return 0
     return max(0, seconds)
+
+
+def stamp_idle_policy(agent: Any, idle_after: int) -> None:
+    """Stamp the chat's idle policy on its *agent* at a turn, in the profile's scope: when it compacts, how
+    long it stays cached (the profile's explicit ``idle_ttl_secs``, else the policy, else the built-in hour)
+    and whether the background run sees it before it is released. The sweep serves every profile from no
+    scope, so it reads the stamp. The TTL comes from the live config: a local session's snapshot may be old."""
+    from gateway.run import _AGENT_CACHE_IDLE_TTL_SECS, _load_gateway_config
+    agent.compression_idle_compact_after_seconds = idle_after
+    idle_ttl = explicit_idle_ttl(_load_gateway_config()) or idle_policy_seconds(agent) or _AGENT_CACHE_IDLE_TTL_SECS
+    agent.cache_idle_ttl_secs = idle_ttl
+    agent.idle_compaction_in_background = idle_after <= idle_ttl
+
+
+def agent_idle_ttl(agent: Any) -> float:
+    """Seconds *agent* may stay cached while idle, as stamped at its last turn."""
+    from gateway.run import _AGENT_CACHE_IDLE_TTL_SECS
+    seconds = getattr(agent, "cache_idle_ttl_secs", None)
+    return seconds if isinstance(seconds, (int, float)) else _AGENT_CACHE_IDLE_TTL_SECS
 
 
 _BUFFERS = ("_pending_messages", "_active_sessions")

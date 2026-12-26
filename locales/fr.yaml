@@ -885,6 +885,7 @@ gateway:
     question: "❓ {question}"
     answered: "✅ réponse : {response}"
     cancelled: "↩️ Clarification annulée — votre message sera traité comme une suite de la conversation."
+    closed: "☑️ Fermée : réglée dans la conversation."
     expired: "⏳ Cette demande a expiré — veuillez envoyer une nouvelle requête."
     native_stream_placeholder: "💬 En attente de votre choix..."
     skip_hint: 'Répondez « skip » pour passer cette question.'

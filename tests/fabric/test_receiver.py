@@ -24,6 +24,9 @@ from persistence import ProfileScope
 from persistence.conversation.messages import NewMessage
 from persistence.sqlite import SQLiteBackend
 from persistence.sqlite.admin import SQLiteProfileRepairAdmin
+from plugins.context_engine.lcm.config import LCMConfig
+from plugins.context_engine.lcm.engine import LCMEngine
+from plugins.context_engine.lcm.session_move import export_session_tree, import_session_tree
 from tests.fixtures.storage_seed import seed_messages, seed_session
 
 REPO = Path(wire.__file__).resolve().parents[2]
@@ -514,25 +517,47 @@ def _tree(whole, stores=(), nodes=(), lifecycle=None, files=()):
             "files": {name: {"content": name} for name in files}}
 
 
+def _pulled(store):
+    """The tree a pull gives, without the session's name that ``import_session_tree`` reads in it."""
+    tree = store.export_session(SESSION)["lcm"]
+    assert tree.pop("session_id") == SESSION
+    return tree
+
+
+def test_a_pulled_summary_tree_can_be_imported_as_it_is(tmp_path, store):
+    """The rows and the node reach the other computer's lcm.db under new numbers (card t_14ebdae0)."""
+    host = Host("gpu-box", 7)
+    host.write("u1")
+    tree = {"whole": True, "messages": [{"store_id": 5, "session_id": SESSION, "role": "user", "content": "raw", "timestamp": 1.0}],
+            "nodes": [{"node_id": 4, "session_id": SESSION, "depth": 0, "summary": "short", "source_ids": "[5]",
+                       "source_type": "messages", "created_at": 1.0}], "lifecycle": None, "files": {}}
+    assert host.send(store, whole=True, lcm=tree)["result"] == "applied"
+    database = tmp_path / "lcm.db"
+    LCMEngine(config=LCMConfig(database_path=str(database)), hermes_home=str(tmp_path))      # makes the tables
+    assert list(import_session_tree(database, tmp_path / "files", store.export_session(SESSION)["lcm"])) == [4]
+    moved = export_session_tree(database, tmp_path / "files", SESSION)
+    assert [row["content"] for row in moved["messages"]] == ["raw"] and [n["summary"] for n in moved["nodes"]] == ["short"]
+
+
 def test_the_summary_tree_is_kept_with_its_numbers_and_returned_whole_on_a_pull(store):
     host = Host("gpu-box", 7)
     host.write("u1")
     first = _tree(True, stores=(5, 9), nodes=(4,), lifecycle=9, files=("a.json",))
     assert host.send(store, whole=True, lcm=first)["result"] == "applied"
-    assert store.export_session(SESSION)["lcm"] == first
+    assert _pulled(store) == first
 
     host.write("u2")                                                # rows above the last sent are added
     assert host.send(store, lcm=_tree(False, stores=(12,), nodes=(7,), files=("b.json",)))["result"] == "applied"
     host.write("u3")                                                # a batch with no tree leaves it alone
     assert host.send(store)["result"] == "applied"
-    assert store.export_session(SESSION)["lcm"] == _tree(True, stores=(5, 9, 12), nodes=(4, 7), lifecycle=9,
+    assert _pulled(store) == _tree(True, stores=(5, 9, 12), nodes=(4, 7), lifecycle=9,
                                                          files=("a.json", "b.json"))
 
     host.write("u4")                                                # a whole tree replaces all of it
     replacement = _tree(True, stores=(20,), nodes=(8,), files=("c.json",))
     assert host.send(store, lcm=replacement)["result"] == "applied"
     copy = store.export_session(SESSION)
-    assert copy["lcm"] == replacement and copy["messages"] == host.history() and copy["system_prompt"] == "sys"
+    assert _pulled(store) == replacement and copy["messages"] == host.history() and copy["system_prompt"] == "sys"
     assert set(copy) == {"session", "system_prompt", "messages", "position", "lcm"}
 
     host.write("u5")                                                # and a whole one without a row leaves none
@@ -552,7 +577,7 @@ def test_rows_are_added_to_a_tree_of_the_same_epoch_only_and_a_tail_brings_none(
     new = Host("ci-box", 8, first_row_id=100)
     new.adopt(store.export_session(SESSION))
     assert new.send(store, whole=True)["result"] == "applied"      # no tree yet: epoch 7's is still the copy's
-    assert store.export_session(SESSION)["lcm"] == held
+    assert _pulled(store) == held
     before = (store.export_session(SESSION), store.position(SESSION))
 
     new.write("u3")
@@ -566,7 +591,7 @@ def test_rows_are_added_to_a_tree_of_the_same_epoch_only_and_a_tail_brings_none(
     assert new.send(store, whole=True, lcm=moved)["result"] == "applied"
     new.write("u4")
     assert new.send(store, lcm=_tree(False, stores=(3,)))["result"] == "applied"
-    assert store.export_session(SESSION)["lcm"] == _tree(True, stores=(1, 2, 3), nodes=(1,), lifecycle=2)
+    assert _pulled(store) == _tree(True, stores=(1, 2, 3), nodes=(1,), lifecycle=2)
     assert store.export_session(SESSION)["messages"] == new.history()
 
 
@@ -824,7 +849,7 @@ def test_the_door_takes_a_push_and_answers_for_the_store(store, url):
     host.write("u2")
     tree = _tree(True, stores=(5,), nodes=(4,), files=("a.json",))
     assert _ask(url, "push", host.batch(lcm=tree))["result"] == "applied"
-    assert _ask(url, "session", {"session_id": SESSION})["lcm"] == tree
+    assert _ask(url, "session", {"session_id": SESSION})["lcm"] == {"session_id": SESSION, **tree}
     assert _ask(url, "position", {"session_id": "no-such-session"}) is None
     assert _ask(url, "push", {"v": 1})["result"] == "refused"
     for name, args, status in (("position", {}, 400), ("drop-everything", {}, 404),

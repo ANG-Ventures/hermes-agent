@@ -285,6 +285,27 @@ class TestForgedReport:
         assert "git_env_unknown" not in result
 
 
+class TestProcessListing:
+    """t_b19b70b9: the wrapper script is the shell's command line, so a process listing prints it. That text is
+    not a report: the next push was refused and the model was told its directory was gone."""
+
+    @pytest.mark.platforms("posix")
+    @pytest.mark.parametrize("listing", ["ps -ww -o command= -p $$", 'printf "%s\\n" "$BASH_EXECUTION_STRING"'])
+    @pytest.mark.parametrize("bounded", [False, True])
+    def test_listing_the_wrapper_keeps_the_report(self, env, tmp_path, listing, bounded):
+        result = env.execute(f"export GIT_DIR=/x; {listing}", cwd=str(tmp_path),
+                             bounded_capture=bounded, allow_cwd_fallback=True)
+        assert "__hermes_ec=$?" in result["output"], "the listing must show the wrapper script"
+        assert "git_env_unknown" not in result and result["git_env"]["GIT_DIR"] is True, result
+        assert "cwd_fallback" not in result, result
+        assert result["cwd"] == str(tmp_path.resolve()) and result["pipeline_status"] == [0]
+
+    def test_no_marker_is_spelled_out_in_the_script(self, env, tmp_path):
+        script = env._wrap_command("true", str(tmp_path), cwd_fallback=True)
+        for marker in (env._cwd_marker, env._pipe_marker, env._cwd_fallback_marker):
+            assert marker not in script and marker[1:] in script
+
+
 class TestRound4:
     """Prism r4 (Apollo ruling: only these two mechanical fixes; the hook ORs the report with its text taint)."""
 
