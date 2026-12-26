@@ -315,6 +315,18 @@ def _ensure_direct_aliases() -> None:
     _DIRECT_ALIAS_LOADED = dict(fresh)
 
 
+def direct_alias_for(name: str, cfg: Optional[dict] = None) -> Optional[DirectAlias]:
+    """What *name* means to the bound profile: its config row (read from *cfg* when given) or a built-in,
+    else a provider plugin's answer (``providers.register_model_alias_hook``)."""
+    from providers import resolve_model_alias
+    if cfg is None:
+        _ensure_direct_aliases()
+    row = (DIRECT_ALIASES if cfg is None else _load_direct_aliases(cfg)[0]).get(_clean(name).lower())
+    if row is None and (answer := resolve_model_alias(name)):
+        row = DirectAlias(model=answer[1], provider=answer[0], base_url="")
+    return row
+
+
 def direct_alias_api_key(alias: DirectAlias) -> str:
     """Resolve a direct alias's own credential, or "" when it has none.
 
@@ -387,20 +399,12 @@ def resolve_startup_model_route(
     if not raw:
         return None
 
-    if alias_config is None:
-        _ensure_direct_aliases()
-    aliases = DIRECT_ALIASES if alias_config is None else _load_direct_aliases(alias_config)[0]
-    direct = aliases.get(raw.lower())
+    direct = direct_alias_for(raw, alias_config)
     if direct is not None:
         if explicit_provider:
-            # An explicit --provider wins over the alias's own label; the alias contributes
-            # model/base_url only.
+            # An explicit --provider wins over the alias's own label; the alias gives model/base_url only.
             return StartupModelRoute(model=direct.model, provider=explicit_provider, base_url=direct.base_url)
-        # Same owner as the interactive /model and oneshot paths: credential for the alias HOST.
-        # Resolve through the SAME owner the interactive /model and oneshot paths use: a URL-bearing alias
-        # must resolve its credential for the alias HOST, never for its provider label — a label like
-        # ``anthropic`` on a foreign URL would otherwise reach that provider's explicit-runtime branch and
-        # put the live vendor token on the foreign wire (#28660).
+        # Same owner as the interactive /model and oneshot paths: credential for the alias HOST (#28660).
         alias_provider, alias_key = direct_alias_runtime_request(direct)
         return StartupModelRoute(
             model=direct.model, provider=alias_provider, base_url=direct.base_url, api_key=alias_key or "")
@@ -604,7 +608,7 @@ def resolve_startup_model_arg(
     carries no provider information (plain model id, or ``moa:`` which the
     caller handles first). Never raises: any resolution failure returns the
     input unchanged so the existing provider-side validation still runs.
-    Only DIRECT aliases (config-declared exact mappings) are honored here —
+    Only DIRECT aliases (exact mappings: config rows, plugin answers) are honored here —
     the catalog-search alias ladder needs network/credentials and belongs to
     the interactive ``/model`` path.
     """
@@ -633,13 +637,11 @@ def resolve_startup_model_arg(
             if is_known_vendor_namespace(head):
                 return None, raw_model
             # the right-hand side may itself be a direct alias (``xai:grok``)
-            _ensure_direct_aliases()
-            da = DIRECT_ALIASES.get(model.strip().lower())
+            da = direct_alias_for(model)
             if da is not None and da.provider == provider:
                 model = da.model
             return provider, model
-        _ensure_direct_aliases()
-        da = DIRECT_ALIASES.get(raw.lower())
+        da = direct_alias_for(raw)
         if da is not None:
             return (da.provider or None), da.model
     except Exception:  # pragma: no cover - resolution must never block startup
@@ -1071,9 +1073,7 @@ def resolve_alias(raw_input: str, current_provider: str, user_providers: Optiona
     :class:`AmbiguousAliasError` when several catalog models match."""
     key = raw_input.strip().lower()
 
-    _ensure_direct_aliases()
-    direct = DIRECT_ALIASES.get(key)
-    if direct is not None:
+    if (direct := direct_alias_for(key)) is not None:
         return (direct.provider, direct.model, key)
 
     # Reverse lookup so full names ("kimi-k2.5") route through direct aliases instead of

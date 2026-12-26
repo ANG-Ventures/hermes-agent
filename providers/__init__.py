@@ -98,6 +98,13 @@ def discovery_in_progress() -> bool:
 _PluginLists = tuple[frozenset[str], frozenset[str] | None]
 
 
+@dataclass(eq=False)
+class _AliasHook:
+    """One plugin's ``resolve_model_alias`` (:func:`register_model_alias_hook`)."""
+    resolve: Callable[[str], tuple[str, str] | None]
+    faulted: bool = False  # its first bad answer was logged; the rest stay quiet
+
+
 @dataclass
 class _HomeLayer:
     """The ``$HERMES_HOME/plugins`` providers of ONE profile home.
@@ -132,8 +139,13 @@ class _HomeLayer:
     # plugin module base name -> the package directory last loaded under it: a scan that no longer loads it
     # (removed, disabled, recalled, or its parent plugin is off) disposes of it
     packages: dict[str, Path] = field(default_factory=dict)
+    # Model alias hooks one plugin registered: filled on the staging layer its import registers into and read
+    # through ``publications``, so a hook comes, is replaced and goes with its plugin's registrations.
+    alias_hooks: list[_AliasHook] = field(default_factory=list)
 
 
+# Alias hooks of process-wide plugins (bundled, pip); a home plugin's live in its home's layer.
+_ALIAS_HOOKS: list[_AliasHook] = []
 _HOME_LAYERS: dict[str, _HomeLayer] = {}
 _HOME_LAYERS_LOCK = threading.Lock()
 # The layer a ``$HERMES_HOME`` plugin import registers into. A ContextVar, not a module global:
@@ -237,6 +249,46 @@ def register_provider(profile: ProviderProfile) -> None:
         mod = None
     if mod:
         _PROFILES_BY_MODULE.setdefault(mod, []).append(profile)
+
+
+def register_model_alias_hook(resolve_model_alias: Callable[[str], tuple[str, str] | None]) -> None:
+    """Register a plugin's ``resolve_model_alias(name) -> (provider, model) | None``.
+
+    Called with a lowercased short model name that neither the asking profile's config nor a built-in
+    direct alias defines; None means "not mine". Call it while the plugin package is imported, like
+    :func:`register_provider`: a ``$HERMES_HOME`` plugin's hook answers for that home only. A plugin
+    run in the plugin host (``plugins.isolation: host``) registers no hook in this process.
+    """
+    if _COLLECT.get() is not None or (_safe_worker() and not _BUNDLED_IMPORT.get()):
+        return
+    layer = _REGISTRATION_TARGET.get()
+    (_ALIAS_HOOKS if layer is None else layer.alias_hooks).append(_AliasHook(resolve_model_alias))
+
+
+def resolve_model_alias(name: str) -> tuple[str, str] | None:
+    """The first ``(provider, model)`` a plugin of the bound home, then a process-wide one, answers for
+    *name*. A hook that raises or answers anything but two non-empty strings gave no answer."""
+    if not _discovered:
+        _discover_providers()
+    key = name.strip().lower()
+    if not key:
+        return None
+    published = list(_home_layer().publications.values())
+    for hook in [h for plugin in published for h in plugin.alias_hooks] + _ALIAS_HOOKS:
+        try:
+            answer = hook.resolve(key)
+            if answer is None:
+                continue
+            if isinstance(answer, tuple) and len(answer) == 2 and all(isinstance(p, str) and p.strip() for p in answer):
+                return answer[0].strip(), answer[1].strip()
+            fault = f"answered {answer!r}, not (provider, model)"
+        except Exception as exc:  # health: allow BLE001 -- plugin code boundary: a broken hook is no answer
+            fault = f"raised {type(exc).__name__}: {exc}"
+        if not hook.faulted:
+            hook.faulted = True
+            logger.warning("Model alias hook of provider plugin %s ignored for %r: %s (logged once)",
+                           getattr(hook.resolve, "__module__", hook.resolve), key, fault)
+    return None
 
 
 #: module name -> profiles it registered at import (see _exec_plugin_module).
