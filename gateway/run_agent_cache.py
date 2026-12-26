@@ -1725,7 +1725,9 @@ class GatewayAgentCacheMixin:
 
     def _sweep_idle_cached_agents(self) -> int:
         """Evict cached agents idle past their own idle TTL (``stamp_idle_policy``; lock acquired internally;
-        cleanup on daemon threads; mid-turn agents SKIPPED); returns the number evicted."""
+        cleanup on daemon threads); returns the number evicted. SKIPPED, for a later sweep: agents mid-turn, with
+        a compaction queued or running (it needs the live agent), or with rows not yet on disk (the only copy)."""
+        from gateway.agent_cache_pressure import transcript_persistence_caught_up
         _cache = getattr(self, "_agent_cache", None)
         _lock = getattr(self, "_agent_cache_lock", None)
         if _cache is None or _lock is None:
@@ -1733,13 +1735,16 @@ class GatewayAgentCacheMixin:
         now = time.time()
         to_evict: list[tuple] = []
         running_ids = self._running_agent_ids()
+        compacting = self.__dict__.get("_cache_expiry_jobs", {})
         with _lock:
             for key, entry in list(_cache.items()):
                 agent = _tuple_agent(entry)
-                if agent is None or id(agent) in running_ids:
-                    continue  # mid-turn — don't tear it down
+                if agent is None or id(agent) in running_ids or key in compacting:
+                    continue  # in use — don't tear it down
                 last_activity = getattr(agent, "_last_activity_ts", None)
                 if last_activity is None or (now - last_activity) <= agent_idle_ttl(agent):
+                    continue
+                if not transcript_persistence_caught_up(agent):
                     continue
                 to_evict.append((key, agent))
             for key, _ in to_evict:

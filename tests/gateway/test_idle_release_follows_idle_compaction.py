@@ -40,7 +40,8 @@ def gateway(tmp_path):
             ctx = SimpleNamespace(session_key=profile, session_id=profile, source=source, _interrupt_depth=0,
                                   user_config=config, enabled_toolsets=[])
             agent = SimpleNamespace(model=ROUTE["model"], compression_enabled=compression_enabled,
-                                    _last_activity_ts=time.time(), **ROUTE["runtime"])
+                                    _last_activity_ts=time.time(), _session_messages=[], _last_flushed_db_idx=0,
+                                    **ROUTE["runtime"])
             sig = runner._agent_config_signature(ROUTE["model"], ROUTE["runtime"], [], "", user_id="u1",
                                                  cache_keys=runner._extract_cache_busting_config(config))
             runner._agent_cache[profile] = (agent, sig, None, profile)
@@ -97,3 +98,15 @@ def test_each_profile_of_one_gateway_keeps_its_own_release_age(gateway):
     assert not _released_after(runner, "short", 1740)
     assert _released_after(runner, "short", 1801)
     assert not _released_after(runner, "unset", 3540)
+
+
+def test_rows_not_yet_on_disk_keep_the_agent_until_they_are_saved(gateway):
+    """The next turn recovers unsaved rows from the cached agent; releasing it would lose the only copy."""
+    runner, take_turn = gateway
+    agent = take_turn("p", "compression: {idle_compact_after_seconds: 1800}\n")
+    agent._session_messages = [{"role": "user", "content": "saved"}, {"role": "assistant", "content": "not saved"}]
+    agent._last_flushed_db_idx = 1
+
+    assert not _released_after(runner, "p", 1801)
+    agent._last_flushed_db_idx = 2
+    assert _released_after(runner, "p", 1801)

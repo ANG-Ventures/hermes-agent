@@ -67,7 +67,7 @@ def _runner(monkeypatch, *, due):
     runner._gateway_loop = asyncio.get_running_loop()
     events = []
     agent = SimpleNamespace(session_id="s1", _prompt_cache_warmer=_Warmer(events, "compact" if due else None),
-                            _last_activity_ts=0.0)
+                            _last_activity_ts=0.0, _session_messages=[], _last_flushed_db_idx=0)
     runner._agent_cache = {"k1": (agent, "sig")}
     runner._agent_cache_lock = threading.Lock()
     runner._agent_cache_bounds_cache = SimpleNamespace(idle_ttl_secs=60.0, max_size=None)
@@ -98,3 +98,32 @@ async def test_an_eviction_that_is_not_due_releases_without_compacting(monkeypat
 
     await async_wait_until(lambda: ("released", "k1") in events, timeout=5)
     assert events == ["claimed", ("released", "k1")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["idle sweep", "eviction"])
+async def test_an_agent_is_not_released_while_its_compaction_waits_for_a_slot(monkeypatch, path):
+    """The queued job compacts the live agent (a Codex thread is only there), so a release before it ran
+    leaves it nothing. The sweep leaves such a chat to its next pass; any other eviction waits for the job."""
+    runner, agent, events = _runner(monkeypatch, due=True)
+    agent._prompt_cache_warmer.claim_edge = lambda *, releasing=False: "compact"
+    slots = runner._cache_expiry_slots = asyncio.Semaphore(0)  # every slot is busy
+    await runner._compact_idle_sessions_before_cache_expiry()
+    job = runner._cache_expiry_jobs["k1"]
+
+    if path == "idle sweep":
+        assert runner._sweep_idle_cached_agents() == 0
+        assert "k1" in runner._agent_cache
+    else:
+        assert runner._compact_then_release("k1", agent)
+        await asyncio.sleep(0)  # the loop runs the release decision
+        assert "k1" in runner._pending_cache_releases
+
+    slots.release()
+    await job
+    if path == "idle sweep":
+        await asyncio.sleep(0)
+        assert runner._sweep_idle_cached_agents() == 1
+    await async_wait_until(lambda: ("released", "k1") in events, timeout=5)
+    assert events[0] == ("compacted", "s1", "cache_expiry")
+    assert events.count(("released", "k1")) == 1

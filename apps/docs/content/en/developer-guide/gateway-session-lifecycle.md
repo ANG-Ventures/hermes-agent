@@ -588,7 +588,8 @@ preserve prompt caching across turns.
 - **Idle TTL:** the chat's `compression.idle_compact_after_seconds`, so the agent is released when its
   idle compaction is due; an explicit `agent.agent_cache.idle_ttl_secs` in the profile wins, and with
   neither set it is 3600s (1h). Stamped on the agent each turn (`run_watchers_idle.stamp_idle_policy`),
-  enforced by `_session_housekeeping_watcher`.
+  enforced by `_session_housekeeping_watcher`. An agent with a compaction queued or running, or with
+  transcript rows not yet on disk, stays for a later sweep.
 - **Memory budget:** `agent.agent_cache.memory_high_mb` (default `auto`) — see below.
 - **Lock:** `_agent_cache_lock` (threading) for thread safety.
 
