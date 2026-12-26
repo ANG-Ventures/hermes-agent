@@ -1,0 +1,474 @@
+"""t_aa79af1e: ``comment_parts: true``, a card's comments past what one Linear issue takes go to sub-issues. Synthetic,
+offline, the fake provider only, with its limits on. Most tests lower our cap, so a few comments already need a part; the
+slow ones run at the real numbers."""
+from __future__ import annotations
+
+import contextlib
+import json
+import sqlite3
+import sys
+
+import pytest
+
+from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_linear_comment_index as ci
+from hermes_cli import kanban_linear_out as lo, kanban_linear_part_wire as pw, kanban_linear_parts as pt
+from hermes_cli import kanban_linear_transport as lt
+from tests.hermes_cli import linear_fake as lf
+from tests.hermes_cli.test_kanban_linear_comment_attribution import ATTR
+from tests.hermes_cli.test_kanban_linear_comment_index import MIXED, _seed
+from tests.hermes_cli.test_kanban_linear_large_enrollment import DEFERRED, _configured
+from tests.hermes_cli.test_kanban_linear_split_index import CHECKPOINT, HOT, SPLIT, _cold, _expected
+from tests.hermes_cli.test_kanban_linear_transport import NS
+from tests.hermes_cli.test_kanban_linear_w5 import cli
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
+PARTS = "        comment_parts: true\n"
+CAP = 5
+
+
+class Killed(BaseException):
+    """The process dies here."""
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    return lf.Clock.install(monkeypatch)
+
+
+@pytest.fixture
+def small(monkeypatch, clock):
+    monkeypatch.setattr(lo, "SPLIT_MAX_COMMENTS", CAP)
+    return clock
+
+
+def _board(tmp_path, monkeypatch, counts, *, extra=ATTR + CHECKPOINT + PARTS):
+    conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + SPLIT + extra)
+    with contextlib.closing(conn):
+        _seed(conn, counts, authors=tuple(MIXED[:7]), body_first="alpha")
+        with kb.write_txn(conn):   # every text its own, so a comment in the wrong place shows
+            conn.execute("UPDATE task_comments SET body = 'alpha comment ' || (id % 1000000)")
+    return fake
+
+
+def _switch(on):
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text().replace(PARTS, "") + (PARTS if on else ""))
+
+
+def _add(n, card=HOT):
+    with contextlib.closing(kb.connect()) as conn:
+        return [kb.add_comment(conn, card, "lane-a", f"late {i}") for i in range(n)]
+
+
+def _sql(query, *args):
+    with contextlib.closing(kb.connect()) as conn:
+        return [tuple(r) for r in conn.execute(query, args)]
+
+
+def _parts(fake, card=HOT):
+    """``{part: issue}`` as the provider has them, read without the transport. Part 1 is the card's own issue."""
+    root = f"{lt.URL_ROOT}{NS}/{card}"
+    found = {}
+    for issue in fake.issues.values():
+        for url in issue["attachments"]:
+            if url == root:
+                found[1] = issue
+            elif url.startswith(f"{root}/part-"):
+                assert int(url.rpartition("-")[2]) not in found
+                found[int(url.rpartition("-")[2])] = issue
+    return found
+
+
+def _ours(fake, issue):
+    """The kanban comments on an issue: this app's, without the one that links to the next part."""
+    return [c for c in fake._comments_of(issue["id"]) if c["user"] == lf.ME and not c["body"].startswith("The next comments")]
+
+
+def _pointers(fake):
+    return [c for c in fake.comments.values() if c["body"].startswith("The next comments of this card are in part ")]
+
+
+def _complete(fake, sizes, card=HOT):
+    """Every comment of the card is in Linear once, in parts of these sizes, and each record says so."""
+    parts = _parts(fake, card)
+    assert {n: len(_ours(fake, issue)) for n, issue in parts.items()} == sizes
+    want, got = _expected(card), {}
+    for n, issue in parts.items():
+        if n == 1:
+            continue
+        ((url, record),) = issue["attachments"].items()
+        meta = record["metadata"]
+        assert (meta["schema"], meta["task_id"], meta["part"]) == (pw.PART_SCHEMA, card, n)
+        index = ci.decode(meta["comments"], max_labels=ci.MAX_ENTRIES)
+        assert {e["id"] for e in index.values()} == {c["id"] for c in _ours(fake, issue)}
+        got |= index
+        assert issue["parent"] == parts[1]["id"] and issue["state"] == "state-done" and issue["priority"] == 0
+        assert issue["title"] == f"{card} · comments, part {n}" and "alpha" not in issue["title"] + issue["description"]
+    assert {k: want[k] for k in got} == got and len(want) == sum(sizes.values())
+    record = parts[1]["attachments"][f"{lt.URL_ROOT}{NS}/{card}"]["metadata"]
+    assert record.get("parts", {}) == {str(n): i["id"] for n, i in parts.items() if n > 1}
+    local = {str(k): body for k, body in _sql("SELECT id, body FROM task_comments WHERE task_id = ?", card)}
+    assert {k: fake.comments[e["id"]]["body"] for k, e in want.items()} == {k: local[k] for k in want}
+
+
+def _shown(view):
+    return {c["id"]: (c["body"], c["author"], c["created_at"]) for c in view["comments"]}
+
+
+def _local(card=HOT):
+    return {k: (body, author, at) for k, body, author, at in _sql(
+        "SELECT id, body, author, created_at FROM task_comments WHERE task_id = ?", card)}
+
+
+# --- the whole way ------------------------------------------------------------------------------------------------
+def test_comments_past_the_cap_go_to_parts_and_come_back(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    fake = _board(tmp_path, monkeypatch, [12, 2])
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"] and "past the cap" not in step["stdout"], step
+    _complete(fake, {1: 5, 2: 5, 3: 2})
+    assert sorted(c["issue"] for c in _pointers(fake)) == sorted(_parts(fake)[n]["id"] for n in (1, 2))
+    if _sql("SELECT 1 FROM sqlite_master WHERE name = 'kanban_linear_out_issue_ack'"):
+        assert not _sql("SELECT 1 FROM kanban_linear_out_issue_ack")             # no part left a receipt
+    start = len(fake.requests)
+    idle = cli("linear-sync")
+    assert idle["exit"] == 0 and "checkpoint: confirmed" in idle["stdout"], idle
+    assert {op for op, _ in fake.requests[start:]} <= {"Viewer", "Issues", "Comments"}
+    rebuilt, (view,), (text,) = _cold(tmp_path, monkeypatch, HOT)
+    assert "staged=2 comments=14" in rebuilt["stdout"] and "matched-to-checkpoint" in rebuilt["stdout"], rebuilt
+    assert _shown(view) == _local() and "past the per-card cap" not in text
+
+
+def test_a_part_fills_up_before_the_next_one_starts(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    fake = _board(tmp_path, monkeypatch, [4])
+    for total, sizes in ((4, {1: 4}), (5, {1: 5}), (6, {1: 5, 2: 1}), (10, {1: 5, 2: 5}), (11, {1: 5, 2: 5, 3: 1})):
+        _add(total - len(_local()))
+        step = cli("linear-sync")
+        assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
+        _complete(fake, sizes)
+        with contextlib.closing(kb.connect()) as conn:
+            assert lo.card_state(conn, HOT) == lo.CONFIRMED and lo.linear_gate(conn).claim_refusal(conn, HOT) is None
+
+
+@pytest.mark.slow_test(600, reason="2,592 comments on one card, 100 a run through the real CLI, and a rebuild")
+def test_2592_comments_at_the_real_bounds(tmp_path, monkeypatch, all_assignees_spawnable, clock):
+    fake = _board(tmp_path, monkeypatch, [2_592])
+    step, runs = clock.sync(cli)
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"] and "past the cap" not in step["stdout"], step
+    _complete(fake, {1: 1_900, 2: 692})
+    assert runs == 26 and fake.refused_comments == {"cap": 0, "rate": 0} and len(_pointers(fake)) == 1
+    assert max(size for _, size in fake.wire) <= lt.LARGE_REQUEST_BYTES
+    rebuilt, (view,), (text,) = _cold(tmp_path, monkeypatch, HOT)
+    assert "comments=2592" in rebuilt["stdout"] and "matched-to-checkpoint" in rebuilt["stdout"], rebuilt
+    assert _shown(view) == _local() and "past the per-card cap" not in text + rebuilt["stdout"]
+
+
+@pytest.mark.slow_test(600, reason="the default board's 2,592-comment card, enrolled twice through the real CLI")
+def test_a_board_with_more_ids_than_places_is_enrolled_again(tmp_path, monkeypatch, all_assignees_spawnable, clock):
+    """t_4e6d8eba as it was left: 2,050 comments have an id, 1,999 of them are in Linear."""
+    fake = _board(tmp_path, monkeypatch, [2_592], extra=ATTR + CHECKPOINT)
+    with monkeypatch.context() as m:
+        m.setattr(lo, "SPLIT_MAX_COMMENTS", 1_999)
+        m.setattr(lo, "NEW_COMMENTS_PER_RUN", 1_999)
+        m.setattr(fake, "comment_rate", None)
+        assert cli("linear-sync")["exit"] == 0
+        with contextlib.closing(kb.connect()) as conn:
+            enrollment = lo.cap.enrollment(conn).enrollment_id
+            for key in sorted(lo.comments_past_cap(conn)[HOT], key=int)[:51]:
+                lo._remote_id(conn, enrollment, "comment", key, HOT)
+        gone = cli("linear-unenrol", "--name", HOT)
+        assert gone["exit"] == 0, gone
+    first = set(fake.comments)
+    assert len(first) == 1_999 and _sql("SELECT COUNT(*) FROM kanban_linear_out_sent WHERE kind = 'comment'") == [(2_050,)]
+    _switch(True)
+    step, _ = clock.sync(cli)
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"] and "past the cap" not in step["stdout"], step
+    parts = _parts(fake)
+    assert {n: len(_ours(fake, i)) for n, i in parts.items()} == {1: 1_999, 2: 593} and not _pointers(fake)
+    assert first < set(fake.comments) and {c["id"] for c in fake._comments_of(parts[1]["id"])} == first
+    assert sorted(c["body"] for c in fake.comments.values()) == sorted(body for body, _, _ in _local().values())
+    assert fake.refused_comments == {"cap": 0, "rate": 0}
+
+
+# --- a process killed after any step ------------------------------------------------------------------------------
+def _kill_after(monkeypatch, fake, n):
+    """The process dies once the ``n``-th thing of the run is done: a reservation, a write that Linear applied, or an
+    answered request. False when the run had fewer."""
+    left, wrapped = [n], []
+
+    def count(real):
+        def call(*args, **kwargs):
+            got = real(*args, **kwargs)
+            left[0] -= 1
+            if left[0] == 0:
+                raise Killed
+            return got
+        return call
+
+    for op in ("_IssueCreate", "_AttachmentCreate", "_CommentCreate", "post"):
+        wrapped.append((fake, op, count(getattr(fake, op))))
+    wrapped.append((lo, "_remote_id", count(lo._remote_id)))
+    with monkeypatch.context() as m:
+        for owner, name, new in wrapped:
+            m.setattr(owner, name, new)
+        try:
+            step = cli("linear-sync")
+        except Killed:
+            return True
+    assert step["exit"] == 0, step
+    return False
+
+
+def test_a_run_killed_after_any_step_is_finished_by_the_next(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    """From a card with its first part full, to its second part."""
+    fake = _board(tmp_path, monkeypatch, [5])
+    fake.comment_rate = None
+    assert cli("linear-sync")["exit"] == 0
+    db, killed, n = kb.kanban_db_path(), 0, 0
+    before = json.dumps([fake.issues, fake.comments])
+
+    def snapshot(src, dst):
+        with contextlib.closing(sqlite3.connect(src)) as a, contextlib.closing(sqlite3.connect(dst)) as b:
+            a.backup(b)
+
+    witness = cp._path(db)
+    _add(3)
+    keep, held = tmp_path / "keep.db", witness.read_bytes()
+    snapshot(db, keep)
+    while True:
+        n += 1
+        fake.issues, fake.comments = json.loads(before)
+        snapshot(keep, db)
+        witness.write_bytes(held)
+        if not _kill_after(monkeypatch, fake, n):
+            break
+        killed += 1
+        for _ in range(3):
+            step = cli("linear-sync")
+            if step["exit"] == 0:
+                break
+        assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], (n, step)
+        _complete(fake, {1: 5, 2: 3})
+        assert len(fake.issues) == 2 and len(fake.comments) == 9 and len(_pointers(fake)) == 1, n
+    _complete(fake, {1: 5, 2: 3})
+    assert killed >= 12
+
+
+@pytest.mark.parametrize("op", ["IssueCreate", "AttachmentCreate", "CommentCreate"])
+def test_a_lost_reply_makes_nothing_twice(tmp_path, monkeypatch, all_assignees_spawnable, small, op):
+    fake = _board(tmp_path, monkeypatch, [5])
+    assert cli("linear-sync")["exit"] == 0
+    _add(3)
+    fake.lose.add(op)
+    cli("linear-sync")
+    for _ in range(2):
+        step = cli("linear-sync")
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
+    _complete(fake, {1: 5, 2: 3})
+    assert len(fake.issues) == 2 and len(fake.comments) == 9
+
+
+# --- people -------------------------------------------------------------------------------------------------------
+def test_a_persons_comment_on_a_part_is_on_the_card_once(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    fake = _board(tmp_path, monkeypatch, [7])
+    assert cli("linear-sync")["exit"] == 0
+    second = _parts(fake)[2]["id"]
+    fake.person_comment(second, "00000000-0000-4000-8000-000000000001", "from a person")
+    fake.person_edit(second, title="renamed", description="rewritten", priority=1, state="state-todo")
+    for _ in range(2):
+        step = cli("linear-sync")
+        assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
+        assert _sql("SELECT author FROM task_comments WHERE body = 'from a person'") == [(f"linear:{lf.PERSON}",)]
+    assert _sql("SELECT title, status, priority FROM tasks") == [("alpha card", "ready", 0)]
+    assert len(_sql("SELECT 1 FROM tasks")) == 1 and fake.issues[second]["title"] == "renamed"
+    rebuilt, (view,), _ = _cold(tmp_path, monkeypatch, HOT)
+    assert "staged=1 comments=7" in rebuilt["stdout"], rebuilt
+    assert view["recovery"]["unbound_comments"] == 2                          # the person's and the pointer
+
+
+def test_people_filled_the_issue_below_our_cap(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    """Linear says full before our count does: that part is marked, and the refused comments go on in the next."""
+    monkeypatch.setattr(lo, "SPLIT_MAX_COMMENTS", 10)
+    fake = _board(tmp_path, monkeypatch, [4])
+    assert cli("linear-sync")["exit"] == 0
+    first = _parts(fake)[1]["id"]
+    for n in range(3):
+        fake.person_comment(first, f"00000000-0000-4000-8000-{n:012x}", "a person's note")
+    fake.issue_comments = 8
+    _add(4)
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
+    _complete(fake, {1: 5, 2: 3})
+    assert _sql("SELECT part, full FROM kanban_linear_out_parts ORDER BY part") == [(1, 1), (2, 0)] and not _pointers(fake)
+    _add(1)
+    assert cli("linear-sync")["exit"] == 0
+    _complete(fake, {1: 5, 2: 4})
+
+
+# --- when there may be no part ------------------------------------------------------------------------------------
+def test_no_part_while_the_team_closes_parents(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    fake = _board(tmp_path, monkeypatch, [8])
+    fake.auto_close_parents = True
+    for _ in range(2):
+        step = cli("linear-sync")
+        assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
+        assert f"{HOT} has 3 past the cap of 5 per card" in step["stdout"] and "autoCloseParentIssues" in step["stdout"]
+        assert len(fake.issues) == 1 and len(fake.comments) == 5 and fake.issues[_parts(fake)[1]["id"]]["state"] == "state-ready"
+    fake.auto_close_parents = False
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "past the cap" not in step["stdout"], step
+    _complete(fake, {1: 5, 2: 3})
+
+
+def test_a_team_setting_that_cannot_be_read_makes_no_part(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    fake = _board(tmp_path, monkeypatch, [8])
+    with monkeypatch.context() as m:
+        m.setattr(fake, "_TeamSettings", lambda v: ({"team": {"id": lf.TEAM}}, None))
+        step = cli("linear-sync")
+    assert step["exit"] == 0 and "could not be read" in step["stdout"] and len(fake.issues) == 1, step
+    assert cli("linear-sync")["exit"] == 0
+    _complete(fake, {1: 5, 2: 3})
+
+
+def test_switched_off_existing_parts_go_on_and_no_new_one_is_made(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    fake = _board(tmp_path, monkeypatch, [7])
+    assert cli("linear-sync")["exit"] == 0
+    _switch(False)
+    _add(5)
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
+    assert f"{HOT} has 2 past the cap of 5 per card" in step["stdout"] and pt.OFF in step["stdout"]
+    parts = _parts(fake)
+    assert {n: len(_ours(fake, i)) for n, i in parts.items()} == {1: 5, 2: 5}
+    fake.person_comment(parts[2]["id"], "00000000-0000-4000-8000-000000000001", "from a person")
+    assert cli("linear-sync")["exit"] == 0 and _sql("SELECT 1 FROM task_comments WHERE body = 'from a person'")
+    rebuilt, _, _ = _cold(tmp_path, monkeypatch)
+    assert "staged=1 comments=10" in rebuilt["stdout"], rebuilt
+
+
+@pytest.mark.parametrize("profile", ["large", "compact", None])
+def test_the_switch_needs_the_split_index(tmp_path, monkeypatch, all_assignees_spawnable, profile):
+    extra = DEFERRED + (SPLIT.replace("split", profile) if profile else "") + PARTS
+    conn, fake = _configured(tmp_path, monkeypatch, extra=extra)
+    conn.close()
+    step = cli("linear-sync")
+    assert step["exit"] == 2 and "comment_parts requires enrollment_profile: split" in step["stderr"] and not fake.requests
+
+
+def test_a_board_that_needs_no_part_sends_the_same_with_the_switch_on(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    """And has none of the tables. That the switch off is byte for byte the code before this was checked against it."""
+    sent = {}
+    for on in (False, True):
+        (tmp_path / str(on)).mkdir()
+        with monkeypatch.context() as m:
+            fake = _board(tmp_path / str(on), m, [5, 3], extra=ATTR + CHECKPOINT + (PARTS if on else ""))
+            assert cli("linear-sync")["exit"] == 0
+            _add(1, "t_00000001")
+            assert cli("linear-sync")["exit"] == 0
+            sent[on] = fake.http
+            assert not _sql("SELECT 1 FROM sqlite_master WHERE name IN (?, ?, ?)", *pt.TABLES)
+    assert sent[True] == sent[False]
+
+
+def test_a_dry_run_plans_the_part_and_sends_nothing(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    fake = _board(tmp_path, monkeypatch, [8])
+    before = kb.kanban_db_path().read_bytes()
+    dry = cli("linear-sync", "--dry-run")
+    assert dry["exit"] == 0 and "cards=1 comments=8 links=0" in dry["stdout"] and "past the cap" not in dry["stdout"], dry
+    assert not fake.issues and not fake.comments and kb.kanban_db_path().read_bytes() == before
+
+
+# --- a part that is gone ------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("checkpoint", [True, False])
+def test_a_missing_part_refuses_the_rebuild_by_name(tmp_path, monkeypatch, all_assignees_spawnable, small, checkpoint):
+    fake = _board(tmp_path, monkeypatch, [12], extra=ATTR + (CHECKPOINT if checkpoint else "") + PARTS)
+    assert cli("linear-sync")["exit"] == 0
+    _complete(fake, {1: 5, 2: 5, 3: 2})
+    gone = _parts(fake)[2]["id"]
+    del fake.issues[gone]
+    fake.comments = {k: c for k, c in fake.comments.items() if c["issue"] != gone}
+    if not checkpoint:
+        cp._path(kb.kanban_db_path()).write_bytes(b"")
+        monkeypatch.setattr(cp, "read", lambda path: None)
+    rebuilt, _, _ = _cold(tmp_path, monkeypatch)
+    assert rebuilt["exit"] != 0 and f"card {HOT}: part 2 of its comments (issue {gone}) is missing" in (
+        rebuilt["stdout"] + rebuilt["stderr"]), rebuilt
+
+
+def test_a_removed_part_is_never_made_again_empty(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    fake = _board(tmp_path, monkeypatch, [7])
+    assert cli("linear-sync")["exit"] == 0
+    gone = _parts(fake)[2]["id"]
+    del fake.issues[gone]
+    fake.comments = {k: c for k, c in fake.comments.items() if c["issue"] != gone}
+    _add(1)
+    step = cli("linear-sync")
+    assert step["exit"] == 3 and f"comment_part_missing:{HOT}/part-2" in step["stdout"] and len(fake.issues) == 1, step
+
+
+@pytest.mark.parametrize("last_first", [True, False])
+def test_the_rebuild_joins_parts_in_any_order(tmp_path, monkeypatch, all_assignees_spawnable, small, last_first):
+    fake = _board(tmp_path, monkeypatch, [12, 1])
+    assert cli("linear-sync")["exit"] == 0
+    order = sorted(fake.issues.values(), key=lambda i: "parent" in i, reverse=last_first)
+    for issue in order:
+        issue["updatedAt"] = fake._now()
+    rebuilt, (view,), _ = _cold(tmp_path, monkeypatch, HOT)
+    assert "staged=2 comments=13" in rebuilt["stdout"] and _shown(view) == _local(), rebuilt
+
+
+# --- the board's own rows -----------------------------------------------------------------------------------------
+def test_the_parts_outlive_unenrol(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    fake = _board(tmp_path, monkeypatch, [7])
+    assert cli("linear-sync")["exit"] == 0
+    rows = [_sql(f"SELECT * FROM {t}") for t in pt.TABLES[:2]]
+    step = cli("linear-unenrol")
+    assert step["exit"] == 0 and [_sql(f"SELECT * FROM {t}") for t in pt.TABLES[:2]] == rows, step
+    _add(2)
+    start = len(fake.requests)
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
+    _complete(fake, {1: 5, 2: 4})
+    ops = [op for op, _ in fake.requests[start:]]
+    assert ops.count("CommentCreate") == 2 and "IssueCreate" not in ops
+
+
+def test_the_checkpoint_guards_the_part_tables(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    _board(tmp_path, monkeypatch, [7])
+    assert cli("linear-sync")["exit"] == 0
+    path = cp._path(kb.kanban_db_path())
+    for sql in (f"UPDATE {pt.PLACED} SET part = 3", f"DELETE FROM {pt.PARTS}", f"UPDATE {pt.GATE} SET closed = 'x'"):
+        assert cp.read(path)["state"] == "clean"
+        held = path.read_bytes()
+        with contextlib.closing(sqlite3.connect(kb.kanban_db_path())) as raw, pytest.raises(sqlite3.OperationalError):
+            raw.execute(sql)                                                  # a writer that does not know the guard
+        with contextlib.closing(kb.connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(sql)
+            assert cp.read(path)["state"] == "pending"
+            conn.execute("ROLLBACK")
+        path.write_bytes(held)
+    with contextlib.closing(kb.connect()) as conn:
+        conn.execute("DROP TRIGGER kanban_checkpoint_kanban_linear_out_parts_insert")
+        with pytest.raises(cp.CheckpointError, match="triggers missing"):
+            cp._guard_intact(conn)
+
+
+def test_an_attribution_upgrade_reaches_the_parts(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    fake = _board(tmp_path, monkeypatch, [12], extra=CHECKPOINT + PARTS)
+    assert cli("linear-sync")["exit"] == 0
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + ATTR)
+    step = cli("linear-sync", "--attribution-upgrade")
+    assert step["exit"] == 0 and "upgraded=12 already=0 refused=0" in step["stdout"], step
+    _complete(fake, {1: 5, 2: 5, 3: 2})
+    rebuilt, (view,), _ = _cold(tmp_path, monkeypatch, HOT)
+    assert "matched-to-checkpoint" in rebuilt["stdout"] and _shown(view) == _local(), rebuilt
+
+
+def test_a_part_goes_only_under_an_issue_of_ours(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    fake = _board(tmp_path, monkeypatch, [5])
+    assert cli("linear-sync")["exit"] == 0
+    fake.issues[_parts(fake)[1]["id"]]["team"] = lf.OTHER_TEAM
+    _add(2)
+    cli("linear-sync")
+    assert len(fake.issues) == 1 and len(_ours(fake, next(iter(fake.issues.values())))) == 5
