@@ -115,6 +115,34 @@ def test_startup_qualified_alias(home):
     assert ms.resolve_startup_model_route("openai-codex/row").model == "row"  # config rows: as before the hook
 
 
+def test_two_providers_with_one_alias_name(home, runtime):
+    """Behind a qualifier only that provider's plugin answers; a bare name keeps the first plugin's answer."""
+    _install_answers(home, {"seat-b7": ("lane-x", "m-x")}, "a-first")
+    _install_answers(home, {"seat-b7": ("openai-codex", "gpt-6.2-sol")}, "b-second")
+    want = ("openai-codex", "gpt-6.2-sol")
+    for typed in ("openai-codex/seat-b7", "openai-codex:seat-b7"):
+        route = ms.resolve_startup_model_route(typed, current_provider="anthropic")
+        assert (route.provider, route.model) == want
+        assert ms.resolve_startup_model_arg(typed, "anthropic") == want
+        assert ms.resolve_model_pair_for_storage(typed) == want[::-1]
+    switched = _switch("seat-b7", explicit_provider="openai-codex")
+    assert (switched.target_provider, switched.new_model) == want
+    assert ms.resolve_startup_model_route("seat-b7").provider == "lane-x"
+
+
+def test_gateway_launch_qualified_alias_of_a_registered_provider(home):
+    """``xai-oauth`` has no config row. The hook confirms the qualifier; a miss leaves the slash id literal."""
+    from gateway.session_local_route import resolve_launch_route
+    _install_answers(home)
+    config = {"model": {"provider": "anthropic"}}
+    params = resolve_launch_route({"model": "xai-oauth/seat-b7"}, config)
+    assert (params["provider"], params["model"]) == ("xai-oauth", "grok-4.6")
+    explicit = resolve_launch_route({"model": "xai-oauth/seat-b7", "provider": "lane-x"}, config)
+    assert (explicit["provider"], explicit["model"]) == ("lane-x", "grok-4.6")
+    for literal in ("xai-oauth/seat-top", "xai-oauth/no-such", "meta-llama/llama-4:free", "/seat-b7", "xai-oauth/"):
+        assert resolve_launch_route({"model": literal}, config) == {"model": literal}
+
+
 def test_gateway_launch_route(home):
     from gateway.session_local_route import resolve_launch_route
     _install_answers(home)
@@ -192,6 +220,22 @@ def test_flagship_behind_a_qualifier_is_refused(home, worker):
         _config(worker, f"model: {{default: '{pin}', provider: anthropic}}\n")
         assert model_policy.assignee_default_model("worker") == "gpt-6-astra"
         assert _bound(worker, ms.resolve_startup_model_route, pin).model == "gpt-6-astra"
+
+
+def test_flagship_check_reads_one_qualifier_as_startup_does(home, worker):
+    """The gate judges the model startup runs: same split, same provider, whatever other suffix a hook knows."""
+    lane = "custom_providers: [{name: lane, base_url: 'http://127.0.0.1:9/v1'}]\n"
+    _install_answers(worker, {"lane:seat-top": ("custom", "claude-opus-5-5"), "seat-top": ("custom:lane", "gpt-6-astra"),
+                              "seat-x": ("lane-x", "gpt-6-astra")})
+    for pin, runs in {"custom:lane:seat-top": "gpt-6-astra", "openai-codex/seat-x": "openai-codex/seat-x"}.items():
+        _config(worker, f"model: {{default: '{pin}', provider: anthropic}}\n{lane}")
+        route = _bound(worker, lambda: ms.resolve_startup_model_route(pin, custom_providers=[{"name": "lane"}]))
+        assert route.model == runs.rpartition("/")[2]
+        assert model_policy.assignee_default_model("worker") == runs
+        assert model_policy.assignee_pinned_model("worker", pin) == runs
+    _config(worker, "model: {default: claude-opus-5-5, provider: anthropic}\n")  # no lane: ``custom`` + ``lane:seat-top``
+    assert _bound(worker, ms.resolve_startup_model_route, "custom:lane:seat-top").model == "claude-opus-5-5"
+    assert model_policy.assignee_pinned_model("worker", "custom:lane:seat-top") == "claude-opus-5-5"
 
 
 def test_default_that_names_a_provider_and_a_plugin_alias(home, worker):

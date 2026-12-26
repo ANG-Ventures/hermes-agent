@@ -44,7 +44,7 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -279,9 +279,10 @@ def _alias_hooks_of_a_completed_import():
         raise
 
 
-def resolve_model_alias(name: str) -> tuple[str, str] | None:
+def resolve_model_alias(name: str, of: Collection[str] = ()) -> tuple[str, str] | None:
     """The first ``(provider, model)`` a plugin of the bound home, then a process-wide one, answers for
-    *name*. A hook that raises or answers anything but two non-empty strings gave no answer."""
+    *name*. A hook that raises or answers anything but two non-empty strings gave no answer. *of* (lowercase
+    provider names) skips the answers for any other provider, so they cannot hide the one asked for."""
     if not _discovered:
         _discover_providers()
     key = name.strip().lower()
@@ -294,7 +295,10 @@ def resolve_model_alias(name: str) -> tuple[str, str] | None:
             if answer is None:
                 continue
             if isinstance(answer, tuple) and len(answer) == 2 and all(isinstance(p, str) and p.strip() for p in answer):
-                return answer[0].strip(), answer[1].strip()
+                provider, model = answer[0].strip(), answer[1].strip()
+                if of and provider.lower() not in of:
+                    continue
+                return provider, model
             # Type names only: the value may hold a secret.
             fault = f"answered a {type(answer).__name__} that is not (provider, model)"
         except Exception as exc:  # health: allow BLE001 -- plugin code boundary: a broken hook is no answer

@@ -321,21 +321,18 @@ def _names_the_provider(cfg: Mapping[str, Any], model: str, provider: str) -> bo
 
 def _alias_hit(cfg: Mapping[str, Any], model: str, profile_home: str) -> Any:
     """The ``DirectAlias`` that ``model`` names in the profile's
-    ``model_aliases`` / ``model.aliases`` or its provider plugins' alias hooks
-    (``direct_alias_for``, the lookup worker startup resolves ``-m`` through),
-    else ``None``. The callers' scope leaves the CALLER's home bound, so the
+    ``model_aliases`` / ``model.aliases`` or its provider plugins' alias hooks,
+    else ``None``: ``startup_alias_for``, the lookup worker startup resolves
+    ``-m`` through. The callers' scope leaves the CALLER's home bound, so the
     assignee's is bound here: the hooks that count are the ones the worker
-    will load. A plugin alias behind a ``provider/`` or ``provider:`` qualifier
-    counts too, because the worker resolves it."""
+    will load."""
     from agent.runtime_scope import bind_profile_scope
-    from hermes_cli.model_switch import direct_alias_for
+    from hermes_cli.model_switch import startup_alias_for
+    from hermes_cli.providers import custom_provider_ids
 
     with bind_profile_scope(profile_home, hydrate_secrets=False):
-        hit = direct_alias_for(model, dict(cfg))
-        if hit is None:
-            tails = (direct_alias_for(model[sep.end():], dict(cfg)) for sep in re.finditer("[:/]", model))
-            hit = next((tail for tail in tails if tail is not None and tail.from_plugin), None)
-    return hit
+        return startup_alias_for(
+            model, dict(cfg), custom_provider_ids(cfg.get("providers"), cfg.get("custom_providers")))
 
 
 def _alias_model(hit: Any, model: str) -> str:
