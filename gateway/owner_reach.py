@@ -20,6 +20,10 @@ The hooks on the intake and turn paths (``_hook``) never raise into their caller
 
 Questions live in memory only, so a restart forgets them. Off switch: ``<root>/state/owner-reach/OFF``.
 Off as well while ``gateway.owner_reach.owner_ids`` in the root config is empty (read at gateway start).
+
+With ``gateway.owner_inbox.reach`` the default profile's gateway also times the blocking asks filed in the approvals
+ledger (``<root>/scripts/approvals/approve.py``), each from its filing. The ledger is read on every tick and says which
+are open; ``approve.py text`` words and sends the text, and one call reads out every open blocking ask.
 """
 
 from __future__ import annotations
@@ -61,6 +65,8 @@ DOOR_TIMEOUT_S = {"text": 1000, "call": 1200}  # above get_attention.py's own bo
 _QUIET_SOCKETS = frozenset({"/api/ws", "/api/pub", "/api/events", "/api/audio/speak-stream"})
 _REFUSED = frozenset({2, 3})  # get_attention.py exit codes: nothing was sent
 _NOT_NOW = 3  # another session texted him just now, or is texting him
+_APPROVE_REFUSED = frozenset({1, 2, 13})  # approve.py exit codes: nothing was sent
+INBOX_READ_CAP_S = 2.0
 
 
 @dataclass
@@ -75,6 +81,8 @@ class _Question:
     session_key: str = ""
     texted: bool = False
     busy: bool = False
+    ask_id: str = ""  # an ask filed in the approvals ledger, not a ``clarify`` question
+    called: bool = False  # a call that read out the open asks was placed before this one's text
     hold_until: float = field(init=False)
 
     def __post_init__(self) -> None:
@@ -106,7 +114,8 @@ def _rows(path: Path) -> list[dict]:
 
 class OwnerReach:
     def __init__(self, root: Path, home: Path, owner_ids: dict[str, frozenset[str]], *,
-                 clock: Callable[[], float] = time.time, monotonic: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.time, monotonic: Callable[[], float] = time.monotonic,
+                 inbox: bool = False) -> None:
         self.root, self.owner_ids, self.clock, self.monotonic = root, owner_ids, clock, monotonic
         self.profile = "default" if home == root else home.name
         self.dir = root / "state" / "owner-reach"
@@ -124,6 +133,10 @@ class OwnerReach:
         self._beats = self._beat_written = 0  # a count, so a clock set back cannot hold beats up
         self._event_beat = 0.0
         self._tasks: set[asyncio.Task] = set()
+        self.inbox = inbox and self.profile == "default"  # the asks are the host's: one gateway alone reaches him
+        self._inbox_seen: set[str] = set()
+        self._inbox_down = False  # the last read of the asks failed
+        self._inbox_calling = False
 
     # ── what happened ───────────────────────────────────────────────────────────────────────────
 
@@ -213,14 +226,16 @@ class OwnerReach:
         # What was read by now may still wait for its handler, behind this tick. By the next tick it has run.
         self._heard_until, self._read_until = self._read_until, self.clock() - (age or 0.0)
         await self._beat()
+        inbox_read = self.inbox and await self._read_inbox()
         for q in list(self.questions.values()):
-            if q.busy:
+            if q.busy or q.ask_id and (not inbox_read or q.texted and self._inbox_calling):
                 continue
             why, heard_until = await asyncio.to_thread(self._survey, q)
             if why:
                 await self._drop(q, why)
             elif heard_until >= q.due and self._open(q):
                 q.busy = True
+                self._inbox_calling = self._inbox_calling or bool(q.ask_id and q.texted)
                 self._spawn(self._reach(q, "call" if q.texted else "text"))
 
     def _open(self, q: _Question) -> bool:
@@ -304,10 +319,83 @@ class OwnerReach:
         finally:
             os.close(fd)
 
+    # ── asks filed in the approvals ledger ──────────────────────────────────────────────────────
+
+    async def _read_inbox(self) -> bool:
+        """Time each new blocking ask and drop each that is no longer open. False: not known which are open, so
+        nothing is sent about any of them on this tick."""
+        try:
+            async with asyncio.timeout(INBOX_READ_CAP_S):
+                rows = [line.split(maxsplit=2) for line in (await self._approve("list")).splitlines()]
+                open_ids = {row[0] for row in rows if row[1:2] == ["open"]}
+                for ask_id in sorted(open_ids - self._inbox_seen):  # what ``list`` leaves out never changes
+                    ask = json.loads(await self._approve("show", "--id", ask_id))
+                    self._inbox_seen.add(ask_id)
+                    if ask["blocking"]:
+                        await self._time_ask(ask)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):  # TimeoutError is an OSError
+            if not self._inbox_down:
+                logger.warning("owner reach: the filed asks could not be read; none is sent until they can", exc_info=True)
+            self._inbox_down = True
+            return False
+        self._inbox_down = False
+        for q in list(self.questions.values()):
+            if q.ask_id and q.ask_id not in open_ids:
+                await self._drop(q, "the ask is no longer open")
+        return True
+
+    async def _time_ask(self, ask: dict) -> None:
+        since = float(ask["at"])
+        key, link = f"inbox-{ask['id']}", (ask["surfaces"].get("forum") or {}).get("url") or ""
+        q = _Question(key, ask["problem"], "the owner's inbox", link, since, since + TEXT_AFTER_S,
+                      session_key=key, ask_id=ask["id"])  # a key of its own: ``close`` is for a chat's questions
+        self.questions[key] = q
+        await self._log("asked", key, where=q.where, link=link)
+
+    async def _brief(self) -> str:
+        """What a call reads out: every open blocking ask. Empty when none is open or the ledger did not answer."""
+        try:
+            async with asyncio.timeout(INBOX_READ_CAP_S):
+                return (await self._approve("blocking-brief")).strip()
+        except (OSError, RuntimeError):
+            logger.warning("owner reach: the words of the call could not be read", exc_info=True)
+            return ""
+
+    async def _approve(self, *args: str) -> str:
+        from terminal_backends.local import hermes_subprocess_env
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, str(self._approve_script), *args, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=hermes_subprocess_env())
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=INBOX_READ_CAP_S)
+        finally:
+            if proc.returncode is None:
+                proc.kill()  # not awaited: the cap is spent, and the loop reaps it
+        if proc.returncode:
+            raise RuntimeError(f"approve.py {args[0]}: exit {proc.returncode}")
+        return out.decode("utf-8", "replace")
+
+    @property
+    def _approve_script(self) -> Path:
+        return self.root / "scripts" / "approvals" / "approve.py"
+
+    async def _called_about_asks(self) -> None:
+        """One call covers every open ask: those not texted yet still get their text, but no call of their own."""
+        for q in list(self.questions.values()):
+            if q.ask_id and q.texted:
+                await self._drop(q, "covered by the call about another ask")
+            elif q.ask_id:
+                q.called = True
+
     # ── acting ──────────────────────────────────────────────────────────────────────────────────
 
     async def _reach(self, q: _Question, kind: str) -> None:
+        about_asks = bool(q.ask_id) and kind == "call"
         try:
+            if about_asks:
+                q.text = await self._brief()
+                if not q.text:
+                    return  # the next tick reads the ledger again and decides
             send = uuid.uuid4().hex
             why = await asyncio.to_thread(self._reserve, kind, q, _one_line(q.text, MAX_CHARS[kind]), send)
             if why:
@@ -325,23 +413,35 @@ class OwnerReach:
                 await self._log(f"{kind}_refused", q.key, why="a gateway started just before the send")
                 return  # the next tick decides again
             rc, out = await self._door(kind, q, text, send)
-            result = next((line for line in reversed(out.splitlines()) if line.startswith("RESULT:")), "")
+            by_approve = bool(q.ask_id) and kind == "text"
+            result = next((line for line in reversed(out.splitlines())
+                           if line.startswith("approve:" if by_approve else "RESULT:")), "")
+            refused = rc in (_APPROVE_REFUSED if by_approve else _REFUSED)
             await asyncio.to_thread(  # not ``_log``: without this row the question goes no further
-                self._append, f"{kind}_refused" if rc in _REFUSED else f"{kind}ed", q.key, rc=rc, result=result)
+                self._append, f"{kind}_refused" if refused else f"{kind}ed", q.key, rc=rc, result=result)
             if kind == "call":
                 self.questions.pop(q.key, None)
+                if about_asks and not refused:
+                    await self._called_about_asks()
             elif self._open(q):
                 await self._after_text(q, rc, result)
         except Exception:
             logger.exception("owner reach: %s failed", kind)
             await self._drop(q, f"unknown: the {kind} failed")
+            if about_asks:  # his phone may have rung
+                await self._called_about_asks()
         finally:
+            if about_asks:
+                self._inbox_calling = False
             q.busy = False
 
     async def _after_text(self, q: _Question, rc: int, result: str) -> None:
-        if rc == 0 and result.startswith("RESULT: DELIVERED") and "received=true" in result:
+        # approve.py exits 0 only for a delivered text, or when this ask was texted before.
+        if rc == 0 and (q.ask_id or result.startswith("RESULT: DELIVERED") and "received=true" in result):
+            if q.called:
+                await self._drop(q, "covered by the call about another ask")
             q.texted, q.due = True, self.clock() + CALL_AFTER_TEXT_S
-        elif rc == _NOT_NOW and self.clock() + RETRY_S <= q.hold_until:
+        elif rc == _NOT_NOW and not q.ask_id and self.clock() + RETRY_S <= q.hold_until:
             q.due = self.clock() + RETRY_S
         else:
             await self._drop(q, "the text was not proven delivered")
@@ -352,6 +452,8 @@ class OwnerReach:
         argv = [str(script), kind, "--question", text]
         argv += ["--where", q.where, "--link", q.link] if kind == "text" else []
         argv += [] if self.profile == "default" else ["--agent", self.profile.title()]
+        if q.ask_id and kind == "text":
+            argv = [str(self._approve_script), "text", "--id", q.ask_id]
         proc = await asyncio.create_subprocess_exec(
             sys.executable, *argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
@@ -622,6 +724,13 @@ def configured_owner_ids() -> dict[str, frozenset[str]]:
     return {str(p): frozenset(map(str, v if isinstance(v, list) else [v])) for p, v in ids.items() if v}
 
 
+def inbox_reach_enabled() -> bool:
+    """``gateway.owner_inbox.reach`` in the root config."""
+    from hermes_cli.config import read_host_root_config
+    from utils import is_truthy_value
+    return is_truthy_value(((read_host_root_config().get("gateway") or {}).get("owner_inbox") or {}).get("reach"))
+
+
 def _intake(runner: Any, ids: dict[str, frozenset[str]]) -> tuple[str, Optional[float]]:
     """``(why this gateway may be missing something the owner does or "", seconds since all its input was read)``.
     Only platforms with an owner id count; without one the seconds are None."""
@@ -654,7 +763,8 @@ async def watch(runner: Any) -> None:
     ids = await asyncio.to_thread(configured_owner_ids)
     if not ids:
         return
-    reach = _active = OwnerReach(get_default_hermes_root(), get_process_hermes_home(), ids)
+    reach = _active = OwnerReach(get_default_hermes_root(), get_process_hermes_home(), ids,
+                                 inbox=await asyncio.to_thread(inbox_reach_enabled))
     logger.info("owner reach: on (off switch: %s)", reach.dir / "OFF")
     while runner._running:
         await reach.tick(*_intake(runner, ids))

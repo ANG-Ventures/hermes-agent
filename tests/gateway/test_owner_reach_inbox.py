@@ -1,0 +1,252 @@
+"""Owner reach over the asks filed in the approvals ledger (``gateway.owner_inbox.reach``).
+
+``approve.py`` and the door script are stand-ins throughout. Nothing here can reach a phone.
+"""
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from gateway import owner_reach
+from gateway.config import Platform
+from gateway.owner_reach import CALL_AFTER_TEXT_S, TEXT_AFTER_S, TICK_S
+from tests.gateway.test_owner_reach import OWNER, Fleet
+
+NOT_ANSWERED = (6, "RESULT: NOT-ANSWERED")
+
+
+class InboxFleet(Fleet):
+    """``asks`` is the ledger, ``reads`` every ``approve.py`` run that only reads it."""
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.asks, self.reads, self.broken = {}, [], False
+        self.reply = {"text": (0, "approve: text delivered"), "call": NOT_ANSWERED}
+
+    def start(self, name="default", *, inbox=True):
+        reach = super().start(name)
+        reach.inbox = inbox and name == "default"
+
+        async def approve(*args):
+            self.reads.append(args)
+            if self.broken:
+                raise RuntimeError("approve.py list: exit 13")
+            if args == ("list",):
+                return "".join(f"{i:>6}  {a['state']:<11} decision    {a['problem']}\n" for i, a in self.asks.items())
+            if args[0] == "show":
+                return json.dumps(self.asks[args[2]])
+            assert args == ("blocking-brief",)
+            return " ".join(f"{i}: {a['problem']}" for i, a in self.asks.items() if a["blocking"] and a["state"] == "open")
+
+        async def door(kind, q, text, send):
+            self.sent.append((kind, q.ask_id if kind == "text" else text))
+            if kind == "call" and self.reply[kind][0] not in (2, 3):  # approve.py text writes no row of the door
+                self.door_row(kind, text, send_id=send)
+            return self.reply[kind]
+
+        reach._approve, reach._door = approve, door
+        return reach
+
+    def file(self, ask_id, problem="Which disk?", *, blocking=True):
+        self.asks[ask_id] = {"id": ask_id, "state": "open", "problem": problem, "blocking": blocking,
+                             "at": self.clock(), "surfaces": {"forum": {"url": "https://discord.com/channels/9/7"}}}
+
+
+@pytest.fixture
+def fleet(tmp_path, monkeypatch):
+    monkeypatch.setattr("gateway.status.runtime_status_pid_is_live", lambda state: state.get("alive", True))
+    return InboxFleet(tmp_path)
+
+
+async def _listening(fleet, **kw):
+    reach = fleet.start(**kw)
+    await fleet.run(60)
+    return reach
+
+
+@pytest.mark.asyncio
+async def test_a_blocking_ask_gets_one_text_then_one_call_with_the_brief(fleet):
+    await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(TEXT_AFTER_S - TICK_S)
+    assert fleet.sent == []
+    await fleet.run(4 * TICK_S)
+    assert fleet.sent == [("text", "A47")]
+    await fleet.run(CALL_AFTER_TEXT_S - 5 * TICK_S)
+    assert len(fleet.sent) == 1
+    await fleet.run(3600)
+    assert fleet.sent == [("text", "A47"), ("call", "A47: Which disk?")]
+
+
+@pytest.mark.asyncio
+async def test_an_ask_that_does_not_block_gets_neither(fleet):
+    await _listening(fleet)
+    fleet.file("A47", blocking=False)
+    fleet.file("A48")
+    await fleet.run(3 * 3600)
+    assert fleet.sent == [("text", "A48"), ("call", "A48: Which disk?")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after,sent", [(60, []), (TEXT_AFTER_S + 60, [("text", "A47")])])
+@pytest.mark.parametrize("stop", ["his message", "answered", "off file"])
+async def test_what_ends_the_silence_stops_the_text_and_the_call(fleet, after, sent, stop):
+    reach = await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(after)
+    assert reach.questions
+    if stop == "his message":
+        reach.saw("discord", "message")
+    elif stop == "answered":
+        fleet.asks["A47"]["state"] = "answered"
+    else:
+        (reach.dir / "OFF").touch()
+    await fleet.run(2 * 3600)
+    assert fleet.sent == sent
+
+
+@pytest.mark.asyncio
+async def test_switched_off_nothing_is_read(fleet):
+    await _listening(fleet, inbox=False)
+    fleet.file("A47")
+    await fleet.run(3600)
+    assert fleet.reads == [] and fleet.sent == []
+
+
+@pytest.mark.asyncio
+async def test_one_call_covers_every_open_blocking_ask(fleet):
+    """A47 and A48 are due together; A49 is texted while they wait; A50 only after the call."""
+    await _listening(fleet)
+    fleet.file("A47")
+    fleet.file("A48", "Which plan?")
+    await fleet.run(600)
+    fleet.file("A49", "Which day?")
+    await fleet.run(900)
+    fleet.file("A50", "Which room?")
+    await fleet.run(3 * 3600)
+    assert sorted(what for kind, what in fleet.sent if kind == "text") == ["A47", "A48", "A49", "A50"]
+    assert [what for kind, what in fleet.sent if kind == "call"] == [
+        "A47: Which disk? A48: Which plan? A49: Which day? A50: Which room?"]
+
+
+@pytest.mark.asyncio
+async def test_an_ask_filed_after_the_call_gets_its_own(fleet):
+    await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(3600)
+    fleet.asks["A47"]["state"] = "answered"
+    fleet.file("A48")
+    await fleet.run(3600)
+    assert [kind for kind, _ in fleet.sent] == ["text", "call"] * 2
+
+
+@pytest.mark.asyncio
+async def test_a_ledger_that_does_not_answer_means_no_reach_until_it_does(fleet):
+    await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(60)
+    fleet.broken = True
+    await fleet.run(3600)
+    assert fleet.sent == []
+    fleet.broken = False
+    await fleet.run(60)
+    assert fleet.sent == [("text", "A47")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rc,event", [(1, "text_refused"), (2, "text_refused"), (3, "texted"), (13, "text_refused")])
+async def test_a_text_that_was_not_delivered_places_no_call(fleet, rc, event):
+    fleet.reply["text"] = (rc, "")
+    await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(3600)
+    assert fleet.sent == [("text", "A47")]
+    assert event in [r["event"] for r in fleet.ledger()]
+
+
+@pytest.mark.asyncio
+async def test_the_daily_text_cap_holds_for_filed_asks(fleet):
+    fleet.clock.now -= fleet.clock.now % 86400
+    await _listening(fleet)
+    for n in range(owner_reach.TEXTS_A_DAY + 2):
+        fleet.file(f"A{n}")
+    await fleet.run(3600)
+    assert [kind for kind, _ in fleet.sent].count("text") == owner_reach.TEXTS_A_DAY
+
+
+@pytest.mark.asyncio
+async def test_only_the_default_profiles_gateway_reads_the_asks(tmp_path):
+    ids = {"discord": frozenset({OWNER})}
+    assert owner_reach.OwnerReach(tmp_path, tmp_path, ids, inbox=True).inbox
+    assert not owner_reach.OwnerReach(tmp_path, tmp_path / "profiles" / "aegis", ids, inbox=True).inbox
+
+
+@pytest.mark.asyncio
+async def test_a_slow_ledger_is_cut_off(tmp_path, monkeypatch):
+    monkeypatch.setattr(owner_reach, "INBOX_READ_CAP_S", 0.2)
+    script = tmp_path / "scripts/approvals/approve.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("import signal; signal.pause()\n")
+    reach = owner_reach.OwnerReach(tmp_path, tmp_path, {}, inbox=True)
+    async with asyncio.timeout(30):
+        assert await reach._read_inbox() is False
+
+
+APPROVE = """import json, pathlib, sys
+here = pathlib.Path(__file__).parent
+with (here / "calls").open("a") as fh:
+    fh.write(" ".join(sys.argv[1:]) + "\\n")
+ask = here / "ask"
+if ask.exists():
+    print({"list": "   A47  open        decision    Which disk?", "show": ask.read_text(),
+           "text": "approve: A47 text delivered", "blocking-brief": "A47: Which disk? I recommend A."}[sys.argv[1]])
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch", ["", "  owner_inbox: {reach: false}\n", "  owner_inbox: {reach: true}\n"])
+async def test_the_real_watcher_from_config_to_both_commands(tmp_path, monkeypatch, switch):
+    """Root config -> ``watch()`` -> the two commands, run as real child processes."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(f"gateway:\n  owner_reach: {{owner_ids: {{discord: '{OWNER}'}}}}\n{switch}")
+    approve = tmp_path / "scripts/approvals/approve.py"
+    door = tmp_path / "skills-shared/communication/get-ace-attention/scripts/get_attention.py"
+    for script in (approve, door):
+        script.parent.mkdir(parents=True)
+    approve.write_text(APPROVE)
+    door.write_text(f"import sys\nopen({str(tmp_path / 'door')!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                    "print('RESULT: NOT-ANSWERED')\n")
+    for name, value in (("TICK_S", 0.02), ("TEXT_AFTER_S", 0.1), ("CALL_AFTER_TEXT_S", 0.1), ("_active", None),
+                        ("INBOX_READ_CAP_S", 60)):  # a busy test machine may need seconds to start Python
+        monkeypatch.setattr(owner_reach, name, value)
+    runner = SimpleNamespace(
+        _running=True, adapters={Platform.DISCORD: SimpleNamespace(intake_age=0.0)}, _profile_adapters={},
+        _profile_failed_platforms={}, _primary_profile_name="default", _served_profile_homes=None,
+        _primary_platform_states=lambda: {"discord": "connected"})
+    task = asyncio.create_task(owner_reach.watch(runner))
+    on = "true" in switch
+    calls, door_log = approve.parent / "calls", tmp_path / "door"
+    try:
+        async with asyncio.timeout(60):
+            while owner_reach._active is None or not owner_reach._active._read_until:
+                await asyncio.sleep(0)
+            ask = {"id": "A47", "blocking": True, "problem": "Which disk?", "surfaces": {},
+                   "at": owner_reach._active.clock()}
+            pending = approve.parent / "ask.new"
+            pending.write_text(json.dumps(ask))
+            pending.rename(approve.parent / "ask")
+            reach, beats = owner_reach._active, owner_reach._active._beats
+            while not door_log.exists() if on else reach._beats < beats + 20:
+                await asyncio.sleep(0)
+            while reach._tasks:
+                await asyncio.sleep(0)
+    finally:
+        runner._running = False
+        await task
+    if not on:
+        assert not calls.exists() and not door_log.exists()
+        return
+    assert [c for c in calls.read_text().splitlines() if c != "list"] == ["show --id A47", "text --id A47", "blocking-brief"]
+    assert door_log.read_text().splitlines() == ["call --question A47: Which disk? I recommend A."]
