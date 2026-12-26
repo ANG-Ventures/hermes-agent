@@ -102,8 +102,9 @@ def test_the_matching_word_and_the_rest_of_its_line_are_marked(board, text, want
     assert sent == want and km._restored(sent, hidden) == text and redact.egress_rules(sent) == ()
 
 
-def test_no_start_of_a_value_with_spaces_is_left_before_the_mark(board):
-    text = "config:\n  password: \"ab cd efgh ijkl mnop qrst uvwx\""
+@pytest.mark.parametrize("line", ['  password: "{}"', '"api_key": "{}"', "secret: '{}'"])
+def test_no_start_of_a_value_with_spaces_is_left_before_the_mark(board, line):
+    text = "config:\n" + line.format("ab cd efgh ijkl mnop qrst uvwx")
     sent, _ = km.mask(text)
     assert sent.startswith("config:\n") and "ab" not in sent.partition("\n")[2].replace(_mark(), "")
 
@@ -411,6 +412,10 @@ def test_texts_withheld_before_the_switch_go_out_masked_after_it(unswitched):
     _config()                                   # off again: no name in the checkpoint, and what was sent is still ours
     _sync()
     assert set(_witness()) == LEGACY_KEYS and _state(card) == lo.CONFIRMED
+    _config("masked_texts: true")               # on again with nothing to send: the names are back
+    _sync()
+    assert set(_witness()) == LEGACY_KEYS | {"masked_texts"}
+    _config()
     other = _card("late", BODY)
     assert cli("linear-sync")["exit"] == 3 and _state(other) == lo.PENDING
 
