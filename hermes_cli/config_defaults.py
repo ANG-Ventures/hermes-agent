@@ -3378,6 +3378,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
     },
     "secrets": {
+        "inherit_env": [],  # Name patterns a named profile reads from the root .env; its own value wins.
         # Optional ordering of enabled sources (e.g. [onepassword, bitwarden]); default registration
         # order. Mapped sources (explicit VAR→ref) always beat bulk sources (BSM project dumps);
         # first claim on a var wins, later ones warn. "sources": [],
@@ -3387,8 +3388,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             # ~/.hermes/.env (or the shell), never in config.yaml.
             "access_token_env": "BWS_ACCESS_TOKEN",
             "project_id": "",  # UUID of the BSM project to sync from.
-            # Seconds to reuse a fresh disk/memory cache entry before contacting Bitwarden again. 0
-            # disables fresh-cache reuse.
+            # Seconds to reuse a fresh disk/memory cache entry before asking Bitwarden again; 0 disables.
             "cache_ttl_seconds": 300,
             # Last-good fallback for NETWORK/TIMEOUT outages: AES-GCM cache under ~/.hermes/cache/,
             # reused up to max_stale_seconds. Auth failures never fall back.
