@@ -375,6 +375,27 @@ def test_a_form_we_cannot_tell_from_a_persons_edit_is_held_with_both_texts(tmp_p
     assert b.local[1] == "see https://x.test" and b.state == lo.CONFIRMED
 
 
+def test_a_first_send_linear_answered_needs_no_guess(tmp_path, monkeypatch, all_assignees_spawnable):
+    """The issue took the new card and answered with its own form of the body, the record failed: that form is ours."""
+    b = Board(tmp_path, monkeypatch, split=True)
+    _bullets(b)
+    fake, attach = b.fake, b.fake._AttachmentCreate
+    monkeypatch.setattr(fake, "_stored", lambda iid: {k: fake._node(fake.issues[iid])[k] for k in (
+        "id", "title", "description", "priority", "state", "team")})
+    monkeypatch.setattr(fake, "_AttachmentCreate", lambda v: ({"attachmentCreate": None}, "synthetic failure"))
+    b.card = _id(b.run("create", OLD, "--body", "* " + LARGE_SOURCE, "--assignee", "lane-a", "--priority", "75", "--json"))
+    assert b.sync()["exit"] == 3 and b.rows("SELECT COUNT(*) FROM kanban_linear_out_issue_ack") == [(1,)]
+    monkeypatch.setattr(fake, "_AttachmentCreate", attach)
+    with contextlib.closing(kb.connect()) as conn:
+        b.iid = _rid(conn, "card", b.card)
+    assert b.issue[1].startswith("- ")
+    b.edit("--body", "* two")
+    fake.person_edit(b.iid, title=HUMAN)
+    step = b.sync()
+    assert step["exit"] == 0 and b.held == [], step
+    assert b.local[:2] == (HUMAN, "* two") and b.issue[:2] == (HUMAN, "- two") and b.state == lo.CONFIRMED
+
+
 @pytest.mark.parametrize("read_back", [True, False])
 def test_a_write_linear_answers_with_success_false_is_no_baseline(b, read_back):
     """Nothing was written, so what a person writes next to the same field collides with the agent's text."""
