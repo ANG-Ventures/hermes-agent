@@ -69,7 +69,8 @@ def _judged(text: str) -> str:
 def _cut(line: str, judged: str) -> int:
     """Where the matching word of ``line`` starts; 0 (the whole line) when that would leave a backtick open."""
     at = next((i for i, (a, b) in enumerate(zip(line, judged)) if a != b), min(len(line), len(judged)))
-    at = max(0, at - _HEAD) if judged.startswith("...", at) else at
+    if "..." in judged[max(0, at - 2):at + 3]:   # the value's own next characters may be dots too
+        at = max(0, at - _HEAD - 2)
     while at and not line[at - 1].isspace():
         at -= 1
     return 0 if line[:at].count("`") % 2 else at
@@ -255,7 +256,7 @@ def confirmed(conn: sqlite3.Connection) -> list:
 def unmask(conn: sqlite3.Connection, card: str, field: str, text: str) -> None:
     """The operator released ``text``: the masked form in Linear becomes the plain baseline, and the card goes out
     again, now with the full text. The record stays, under the hash of the form, until Linear holds the full text: a
-    person may still edit beside the marks. Inside the releasing transaction."""
+    person may still edit beside the marks, and a checkpoint names them. Inside the releasing transaction."""
     from hermes_cli import kanban_linear_out as lo
     full, form = lo.text_hash(text), sent_form(conn, "card", card, field, text)
     if form == text:
@@ -263,7 +264,7 @@ def unmask(conn: sqlite3.Connection, card: str, field: str, text: str) -> None:
     for column in ("hash", "sent_hash"):
         conn.execute(f"UPDATE kanban_linear_out_text SET {column} = ? WHERE card = ? AND field = ? AND {column} = ?",
                      (lo.text_hash(form), card, field, full))
-    conn.execute(f"UPDATE OR REPLACE {TABLE} SET hash = ?, confirmed = 0 WHERE kind = 'card' AND key = ? AND field = ?"
+    conn.execute(f"UPDATE OR REPLACE {TABLE} SET hash = ? WHERE kind = 'card' AND key = ? AND field = ?"
                  " AND hash = ?", (lo.text_hash(form), card, field, full))
     if cap.enrollment(conn) is not None:
         lo.mark_card(conn, card)

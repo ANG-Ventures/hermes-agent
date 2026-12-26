@@ -98,6 +98,7 @@ def _no_secret(fake):
     (f"at postgresql://app:{VALUE}@db.example/x now", f"at {_mark()}"),
     (f"set DB_PASSWORD={VALUE}, then\ntype {VALUE} there", f"set {_mark(1, 2)}\ntype {_mark(2, 2)}"),   # said again
     (f"{VALUE} is DB_PASSWORD={VALUE}\nok", f"{_mark()}\nok"),
+    (f"Cookie: sid={VALUE}; b=c\nso {VALUE}", f"Cookie: {_mark(1, 2)}\nso {_mark(2, 2)}"),
     (f"PIN is ab1\nDB_PASSWORD=ab1!\ncab12", f"PIN is {_mark(1, 2)}\n{_mark(2, 2)}\ncab12"),
     (f"| db | DB_PASSWORD={VALUE} |\n|---|---|\n| a | b |", f"| db | {_mark()}\n|---|---|\n| a | b |"),
     (f"- DB_PASSWORD={VALUE} is in Ace's file\n- next", f"- {_mark()}\n- next"),
@@ -108,9 +109,10 @@ def test_the_matching_word_and_the_rest_of_its_line_are_marked(board, text, want
     assert sent == want and km._restored(sent, hidden) == text and redact.egress_rules(sent) == ()
 
 
+@pytest.mark.parametrize("value", ["ab cd efgh ijkl mnop qrst uvwx", "ab cde.. ijkl mnop qrst uvwx"])
 @pytest.mark.parametrize("line", ['  password: "{}"', '"api_key": "{}"', "secret: '{}'"])
-def test_no_start_of_a_value_with_spaces_is_left_before_the_mark(board, line):
-    text = "config:\n" + line.format("ab cd efgh ijkl mnop qrst uvwx")
+def test_no_start_of_a_value_with_spaces_is_left_before_the_mark(board, line, value):
+    text = "config:\n" + line.format(value)
     sent, *_ = km.mask(text)
     assert sent.startswith("config:\n") and "ab" not in sent.partition("\n")[2].replace(_mark(), "")
 
@@ -120,7 +122,8 @@ def test_no_start_of_a_value_with_spaces_is_left_before_the_mark(board, line):
                                   f'DB_PASSWORD="{VALUE}\\"x\n{OTHER}"', f"DB_PASSWORD='{VALUE}\\'x\n{OTHER}'",
                                   f'DB_PASSWORD="""{VALUE}\n{OTHER}"""', f"password: |\n  {OTHER}",
                                   f"password: >-  # folded\n\n  {OTHER}", f"password: !!str |\n{OTHER}",
-                                  f"password: {VALUE}\n  {OTHER}", f"DB_PASSWORD=$(cat <<EOF\n{OTHER}\nEOF\n)"])
+                                  f"password: {VALUE}\n  {OTHER}", f"DB_PASSWORD=$(cat <<EOF\n{OTHER}\nEOF\n)",
+                                  "DB_PASSWORD=filter"])
 def test_no_mask_for_any_other_rule_a_text_that_has_a_mark_or_a_value_over_two_lines(board, text):
     assert km.mask(text) is None
 
@@ -560,6 +563,21 @@ def test_an_as_of_checkpoint_names_what_linear_held(fake, tmp_path, monkeypatch)
         assert "completeness=partial-as-of-checkpoint" in cli("linear-sync", "--rebuild")["stdout"]
         assert _show(card)["recovery"]["masked_texts"] == [
             {"field": f, "lines": 1} for f in ("body", f"comment:{note}", f"comment:{late}")]
+
+
+def test_an_as_of_checkpoint_between_a_release_and_its_send_rebuilds_the_marked_text(fake, tmp_path, monkeypatch):
+    _config("checkpoint_as_of: true", drop="checkpoint_as_of")
+    card = _card("job", BODY)
+    _sync()
+    assert _release(card)["exit"] == 0
+    fake.fail_alias.update(IssueUpdate="synthetic failure", AttachmentCreate="synthetic failure")
+    assert cli("linear-sync")["exit"] == 3
+    assert _witness()["state"] == "clean" and _state(card) == lo.PENDING
+    with _cold(tmp_path, monkeypatch):
+        step = cli("linear-sync", "--rebuild")
+        assert "completeness=partial-as-of-checkpoint" in step["stdout"], step
+        view = _show(card)
+        assert _mark() in view["task"]["body"] and view["recovery"]["masked_texts"] == [{"field": "body", "lines": 1}]
 
 
 @pytest.mark.parametrize("case", ["lines", "hash", "dropped"])
