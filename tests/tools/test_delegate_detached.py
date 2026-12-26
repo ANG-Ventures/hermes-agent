@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 
 from agent.subagents import background as ad
+from agent.subagents.live_log import create_live_transcripts, live_transcript_root
 from tools import delegate_detached as dd
 from terminal_backends.process_registry import process_registry
 from tests._delegation_ledger import ledger_transaction
@@ -183,6 +184,47 @@ def test_shutdown_hands_off_a_live_detached_unit_and_the_next_boot_delivers(_iso
     assert evt["summary"] == "survived the restart"
     assert _load(delegation_id)["attempt"]["owner_boot_id"] == "boot-b:1.0"
     assert not _drain(), "exactly one completion: the adopter's"
+
+
+def _manifest_task(home: Path, delegation_id: str) -> dict:
+    path = live_transcript_root(home) / delegation_id / "manifest.json"
+    return json.loads(path.read_text(encoding="utf-8"))["tasks"][0]
+
+
+def test_a_killed_child_leaves_a_settled_manifest(_isolated, tmp_path, monkeypatch):
+    """Nothing in the child can catch SIGKILL: its supervisor records the end, in the manifest too."""
+    def fake_spawn(*, record, attempt_id, profile_home, continuation, live_delegation_id):
+        job_dir = dd.job_dir_for(profile_home, attempt_id)
+        proc = _fake_child(_isolated, job_dir, seconds=60)
+        proc.kill()
+        return dd.DetachedSpawn(job_dir, proc.pid, dd.process_create_time(proc.pid), proc)
+
+    monkeypatch.setattr(dd, "spawn_child", fake_spawn)
+    create_live_transcripts([{"goal": "port the module"}], delegation_id="deleg_shot", home=tmp_path)
+    spec = {k: v for k, v in _record("x", owner="boot-a:1.0").items() if k in {"profile", "source", "execution", "route"}}
+    ad.dispatch_async_delegation_batch(
+        goals=["port the module"], context=None, toolsets=None, role="leaf", model="test-model",
+        session_key="agent:main:telegram:dm:123", parent_session_id="parent-1", delegation_id="deleg_shot",
+        runner=lambda: pytest.fail("a detached unit must not run in-process"),
+        durable_spec=spec, current_boot_id="boot-a:1.0", detached={"live_delegation_id": "deleg_shot"},
+    )
+    _wait_for_event("deleg_shot", timeout=60)
+    task = _manifest_task(tmp_path, "deleg_shot")
+    assert task["status"] == "failed" and "code=-9" in task["error"]
+
+
+def test_a_unit_lost_with_its_gateway_and_out_of_retries_settles_its_manifest(tmp_path):
+    record = _record("deleg_spent", owner=DEAD_BOOT, detached=False)
+    record["attempt"]["redispatch_count"] = ad._store.MAX_REDISPATCH_ATTEMPTS
+    _write(record)
+    create_live_transcripts([{"goal": "port the module"}], delegation_id="deleg_spent", home=tmp_path)
+
+    ad.recover_async_delegations(current_boot_id="new-boot:1.0", runner_factory=_refuse_redispatch,
+                                 profile_home=tmp_path)
+
+    assert _load("deleg_spent")["state"] == "failed"
+    task = _manifest_task(tmp_path, "deleg_spent")
+    assert task["status"] == "failed" and "restart_attempts_exhausted" in task["error"]
 
 
 def test_dead_child_without_result_is_redispatched(_isolated, tmp_path, monkeypatch):

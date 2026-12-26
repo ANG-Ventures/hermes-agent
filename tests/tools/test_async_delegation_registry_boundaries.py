@@ -1405,7 +1405,7 @@ def test_non_dict_route_does_not_abort_recovery_failure(monkeypatch, tmp_path):
         "outbox": [], "created_at": 0.0,
     }
     try:
-        store._fail_recovery_record(record, "stale", 1.0, emit_event=True)
+        store._fail_recovery_record(record, "stale", 1.0, home=tmp_path, emit_event=True)
         assert record["state"] == "failed"
         assert record["terminal"]["status"] == "error"
     finally:

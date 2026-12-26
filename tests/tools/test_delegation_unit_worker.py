@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent.subagents import background as ad
+from agent.subagents.live_log import create_live_transcripts, live_transcript_root, update_manifest_statuses
 from tools import async_delegation_kanban as akb
 from tools import async_delegation_store as store
 from tools import delegation_unit_worker as duw
@@ -186,6 +187,41 @@ def test_parent_build_failure_is_delivered_as_an_error(unit):
 
     assert duw.run(runner_factory=Model().factory, parent_factory=broken) == 0
     assert _record(unit.did)["state"] == "failed"
+
+
+def _killed(unit, home):
+    """The runner is gone without a word: the crash sweep parked its card and the gateway's drain finds it."""
+    from hermes_cli import kanban_db as kb
+
+    with kb.connect_closing(board="delegations") as conn:
+        conn.execute("UPDATE tasks SET status='blocked' WHERE id=?", (unit.task_id,))
+        conn.commit()
+    akb.drain_profile(home, BOOT, scan=lambda _task_id: [])
+
+
+def _broken_parent(record):
+    raise ValueError("no credentials for custom:x")
+
+
+@pytest.mark.parametrize("ending, status, reason", [
+    (lambda unit, home: duw.run(runner_factory=Model(raises=RuntimeError("provider exploded")).factory,
+                                parent_factory=_parent), "failed", "provider exploded"),
+    (lambda unit, home: duw.run(runner_factory=Model().factory, parent_factory=_broken_parent),
+     "failed", "no credentials for custom:x"),
+    (_killed, "failed", "unit worker ended without a result"),
+    (lambda unit, home: store.cancel_matching(parent_session_id="parent-1", reason="/stop"), "cancelled", "/stop"),
+], ids=["crash", "before its children run", "killed", "stopped"])
+def test_a_unit_that_never_finished_settles_its_manifest(unit, home, ending, status, reason):
+    """Only a normal finish writes the manifest from inside the unit. Every other end reaches the registry, which
+    settles the tasks still at ``running``; one that already has its outcome keeps it."""
+    create_live_transcripts([{"goal": "g"}, {"goal": "refused"}], delegation_id=unit.did, home=home)
+    update_manifest_statuses(unit.did, [{"task_index": 1, "status": "rejected"}], home=home, completed=False)
+    ending(unit, home)
+    manifest = json.loads((live_transcript_root(home) / unit.did / "manifest.json").read_text(encoding="utf-8"))
+    task, settled = manifest["tasks"]
+    assert task["status"] == status and reason in task["error"] and manifest["completed"]
+    assert reason in Path(task["result"]).read_text(encoding="utf-8")
+    assert settled["status"] == "rejected" and "error" not in settled
 
 
 def test_without_a_card_env_the_runner_refuses(monkeypatch):
