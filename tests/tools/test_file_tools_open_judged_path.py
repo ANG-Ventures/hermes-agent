@@ -535,6 +535,50 @@ def test_a_link_only_the_container_has_is_judged_where_it_leads(box, tmp_path):
     assert _tree(vault) == {"k.txt": "SECRET\n"} and (box / "work" / "link").is_symlink()
 
 
+@pytest.mark.parametrize("reply", [{"output": "[Command timed out after 60s]", "returncode": 124},
+                                   {"output": "cut off", "returncode": 0}], ids=["timeout", "cut-off"])
+def test_nothing_is_opened_when_the_container_does_not_say_where_a_path_leads(box, monkeypatch, reply):
+    vault = box / ".hermes" / "vault"
+    vault.mkdir(parents=True)
+    (vault / "k.txt").write_text("SECRET\n", encoding="utf-8")
+    (box / "work" / "f.txt").write_text("fine\n", encoding="utf-8")
+    (box / "work" / "link").symlink_to(vault / "k.txt")
+    execute = _Box.execute
+    monkeypatch.setattr(_Box, "execute", lambda self, command, cwd="", **kw: (
+        dict(reply) if 'readlink -f "$p"' in command else execute(self, command, cwd, **kw)))
+    for tool, args in (("read_file", {"path": "link"}), *_link_writes("link", "SECRET")):
+        answer = _call(_MINE, tool, **args)
+        assert "did not say where" in answer.get("error", "") and "SECRET" not in json.dumps(answer), (tool, args, answer)
+    assert _tree(vault) == {"k.txt": "SECRET\n"} and (box / "work" / "link").is_symlink()
+
+
+def test_following_links_leaves_the_shared_shell_where_it_was(dirs):
+    from tools.builtin.files.tool import _get_file_ops
+    env = _get_file_ops(_MINE).env
+    assert env.cwd == str(dirs[1])
+    for tool, args in (("read_file", {"path": str(dirs[0] / "f.txt")}), *_link_writes(str(dirs[0] / "f.txt"), "text mine")[:3]):
+        _call(_MINE, tool, **args)
+        assert env.cwd == str(dirs[1]), tool
+
+
+def test_on_this_host_no_command_asks_where_links_lead(tmp_path, monkeypatch):
+    """Resolving a path here follows its links already."""
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
+    asked = []
+    monkeypatch.setattr("tools.builtin.files.tool.lead_to", lambda _shell, paths: asked.append(paths) or {})
+    (tmp_path / "f.txt").write_text("one\n", encoding="utf-8")
+    (tmp_path / "link").symlink_to(tmp_path / "f.txt")
+    try:
+        assert "one" in _call(_MINE, "read_file", path="link")["content"]
+        for tool, args in _link_writes("link", "one"):
+            _call(_MINE, tool, **args)
+        assert asked == []
+    finally:
+        cleanup_vm(_MINE)
+        clear_session_cwd(_MINE)
+
+
 def test_a_link_in_the_container_that_leads_nowhere_special_still_works(box):
     (box / "work" / "real.txt").write_text("one\n", encoding="utf-8")
     (box / "work" / "link").symlink_to(box / "work" / "real.txt")

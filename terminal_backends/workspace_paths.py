@@ -370,11 +370,13 @@ def _sandbox_start_dir(task_id: str) -> str | None:
         return None
     if (known := getattr(env, "_hermes_start_dir", None)) is None:
         said = _get_file_ops(task_id).shell.run("pwd -P", cwd="~")
-        known = said.stdout.removesuffix("\n")
-        if said.exit_code != 0 or not posixpath.isabs(known) or known.splitlines() != [known]:
+        if said.exit_code != 0:
             return None
+        known = said.stdout.removesuffix("\n")
+        if not posixpath.isabs(known) or known.splitlines() != [known]:
+            known = ""  # it answered, and will not answer better next time
         env._hermes_start_dir = known
-    return known
+    return known or None
 
 
 def _container_workspace_root(root: str | None, task_id: str) -> str | None:

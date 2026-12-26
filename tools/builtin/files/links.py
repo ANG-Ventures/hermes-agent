@@ -17,14 +17,15 @@ _LEADS_TO = (
 
 def lead_to(shell: "Shell", paths: list[str]) -> dict[str, str]:
     """Each of the absolute *paths* that leads elsewhere through a link, and where, in one command. A path the backend
-    gives no answer for is left out: only its own spelling can be judged."""
+    cannot resolve is left out: only its own spelling can be judged. ``ValueError`` when the command itself got no
+    answer (a timeout, a cut-off reply)."""
     opened = [shell.expand_path(path) for path in paths]
-    if not opened:
-        return {}
     # From "/": the shared shell may be in a folder that is gone.
-    segments, _status, _reply = shell.fenced_read(
+    segments, _status, reply = shell.fenced_read(
         *(_LEADS_TO.format(path=shell.quote(path)) for path in opened), cwd="/")
     if segments is None:
-        return {}
+        if reply.exit_code or reply.stdout:
+            raise ValueError(f"The terminal backend did not say where {paths[0]!r} leads, so nothing was done. Try again.")
+        return {}  # it took the command and said nothing: no shell ran it
     found = [_strip_terminal_fence_leaks(segment).removesuffix("\n") for segment in segments]
     return {path: real for path, own, real in zip(paths, opened, found) if real.startswith("/") and real != own}

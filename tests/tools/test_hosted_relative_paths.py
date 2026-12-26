@@ -251,9 +251,10 @@ def test_a_hosted_task_does_not_open_a_relative_path_where_another_task_left_the
                                                                                        answers):
     """One agent's tasks share its sandbox's shell. A task with no recorded directory works where the sandbox starts
     its commands, and nowhere when the sandbox does not say where that is."""
-    execute = c.RecordingSandboxEnvironment.execute
+    execute, ran = c.RecordingSandboxEnvironment.execute, []
 
     def answer(self, command, cwd="", **kw):
+        ran.append((command, cwd))
         reply = execute(self, command, cwd, **kw)
         said = answers and cwd == "~" and command in ("pwd -P", "echo $HOME")
         return {**reply, "output": "/start\n"} if said else reply
@@ -264,10 +265,13 @@ def test_a_hosted_task_does_not_open_a_relative_path_where_another_task_left_the
         c._env_for("other").cwd = "/other"  # where that task's ``cd`` left it
         for name, args, _ in _RELATIVE_CALLS:
             seen = len(provider.calls)
+            ran_before = len(ran)
             result = c.call_tool(name, args, task_id="mine")
             sent = "\n".join(call.command for call in provider.calls[seen:])
             assert "/other" not in sent and "'rel.txt'" not in sent, (name, sent)
             if answers:
                 assert ("'/start/rel.txt'" if name != "search_files" else "'.'") in sent, (name, sent, result)
+                assert name != "search_files" or {cwd for command, cwd in ran[ran_before:] if "'.'" in command} == {"/start"}
             else:
                 assert "bsolute path" in result["error"] or "not known" in result["error"], (name, result)
+    assert [command for command, _ in ran].count("pwd -P") == 1  # also a sandbox that names nothing is asked once
