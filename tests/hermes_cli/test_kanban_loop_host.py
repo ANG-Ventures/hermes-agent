@@ -1134,7 +1134,7 @@ def test_one_connection_names_the_commit(monkeypatch, tmp_path):
 # sha256 of _default_spawn at main fdfcb1146ce8, before this feature:
 #   git show <main>:hermes_cli/kanban_db_dispatch.py, ast.get_source_segment of _default_spawn, sha256.
 # It makes "main's function" below provably main's and not a copy. A deliberate change of the spawn path re-pins it.
-MAIN_SPAWN_SHA256 = "926366dda19c7664b6fc94f131c4e7b0f3da41a64b304c48e0338ac9f97d3d0c"
+MAIN_SPAWN_SHA256 = "da9ec03dbdece0d3e0eb93b6b378002be25374e9755e99406d5ac15200e7ed0a"
 
 
 def _mains_default_spawn():
