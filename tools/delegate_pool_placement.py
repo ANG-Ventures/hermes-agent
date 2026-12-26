@@ -77,9 +77,10 @@ _HAND_BACK_SCRIPT = '''
 import json, os, sys, time
 ws, until = sys.argv[1], float(sys.argv[2])
 keep = ws + "%s"
-with open(keep + ".tmp", "w") as fh:
+tmp = keep + "." + os.urandom(6).hex()
+with open(tmp, "x") as fh:  # exclusive: never writes through a link somebody left there
     json.dump({"delete_after": until}, fh)
-os.replace(keep + ".tmp", keep)
+os.replace(tmp, keep)
 files = size = 0
 whole, end = True, time.monotonic() + 6
 for d, _dirs, names in os.walk(ws):
@@ -803,7 +804,7 @@ def _try_place(child_task_id: str, cancelled: Callable[[], bool], bad: Optional[
             f"what you need there (git, gh). That starting directory is TEMPORARY: it is deleted {retention_days():g} days "
             f"after you finish. Put every file somebody needs later where the task says; if it names no place, push it to "
             # no-tmp: ok — names it as a place that does not last
-            f"a branch or save it under ~/<job name>/ on this host. /tmp, /srv/ci/scratch and any .../workspaces/ folder "
+            f"a branch or save it under ~/<job name>/ on this host. /tmp, /srv/ci/scratch and {os.path.dirname(workspace)}/ "
             f"are swept too. Give the absolute path or the branch in your final answer.")
     return lease, note, Outcome(host.name, True)
 
@@ -858,11 +859,11 @@ def bound(lease: Optional[PoolLease]) -> Iterator[None]:
 
 def _size(n: int) -> str:
     value = float(n)
-    for unit in ("B", "KB", "MB", "GB"):
-        if value < 1000 or unit == "GB":
+    for unit in ("B", "KB", "MB"):
+        if value < 1000:
             return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
         value /= 1000
-    return ""
+    return f"{value:.1f} GB"
 
 
 def hand_back(lease: Optional[PoolLease]) -> Optional[str]:
@@ -872,23 +873,27 @@ def hand_back(lease: Optional[PoolLease]) -> Optional[str]:
         return None
     lease._handed_back = True
     until = time.time() + retention_days() * 86400
-    target = getattr(lease.pool_host, "target", lease.host)
-    port = getattr(lease.pool_host, "ssh_port", 22)
-    via = "" if port == 22 else f"-e 'ssh -p {port}' "
-    copy = f"rsync -a {via}{target}:{shlex.quote(lease.workspace + '/')} DEST/"
+    copy = _copy_command(lease.pool_host, lease.workspace)
     try:
         left = _mark_workspace(lease, until)
     except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, LookupError, TypeError) as exc:
         logger.warning("delegate pool placement: workspace %s on %s not dated or counted: %s",
                        lease.workspace, lease.host, exc)
         return (f"FILES MAY BE LEFT on {lease.host} in {lease.workspace}: the host did not answer when asked "
-                f"({type(exc).__name__}). That folder is temporary; copy out what you need now: {copy}")
+                f"({type(exc).__name__}). That folder is temporary; copy out what you need now, {copy}")
     if left["whole"] and not left["files"]:
         return None
     count = f"{'' if left['whole'] else 'at least '}{left['files']} files, {_size(left['bytes'])}"
     day = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(until))
     return (f"FILES LEFT on {lease.host} in {lease.workspace}: {count}. That folder is temporary and will be deleted after "
-            f"{day}, sooner if the disk fills. Copy out what you need: {copy}")
+            f"{day}, sooner if the disk fills. Copy out what you need, {copy}")
+
+
+def _copy_command(host: Any, workspace: str) -> str:
+    """``on <this machine>: rsync ...`` with the login _mark_workspace uses; the worker key it names is on this machine."""
+    from hermes_cli.kanban_worker_pool import _ssh_argv  # health: allow PLC0415 -- loads only when a child was placed
+    ssh = shlex.join(_ssh_argv(host, "")[:-2])  # the ssh options, without target and command
+    return f"on {socket.gethostname()}: rsync -a -e {shlex.quote(ssh)} {host.target}:{shlex.quote(workspace + '/')} DEST/"
 
 
 def _mark_workspace(lease: PoolLease, until: float) -> dict:

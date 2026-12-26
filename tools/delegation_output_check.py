@@ -23,11 +23,16 @@ _NEGATED = re.compile(r"\b(?:no|not|never|don'?t|without|nothing|cannot|nor|how)
 _PATH = r"(?:~|\$HOME|/)[\w.@+<>{}$-]*/[^\s'\"`),;]+"
 _WRITES = re.compile(rf"\b(?:sav\w+|writ\w+|output\w*|deliver\w*|put|cop\w+|stor\w+|plac\w+|export\w*|render\w*|work|under|into|"
                      rf"inside|in|to|at|as|folder|director(?:y|ies)|build|lives?|goes)\b[^.;\n]{{0,60}}?(?<![\w/.:~])({_PATH})", re.I)
-_TEMP = re.compile(r"^(?:/private)?/(?:tmp|var/tmp|dev/shm|run)(?:/|$)|/workspaces/")
+#: The workspace roots are the pool hosts' and a Hermes home's (``kanban_db.workspaces_root``), not any folder of that name.
+_TEMP = re.compile(r"^(?:/private)?/(?:tmp|var/tmp|dev/shm|run)(?:/|$)|^/Volumes/fleet-scratch/workspaces/|"
+                   r"/\.hermes[\w-]*/(?:profiles/[^/]+/)?kanban/(?:boards/[^/]+/)?workspaces/")
 #: The input the brief reads from is not where output goes.
 _READS = re.compile(r"\b(?:read|see|follow|load|from|brief|source|input|using|open|inspect)\b[^.;\n]{0,60}$", re.I)
-#: The work leaves the host another way (git, an upload, an attachment), or the brief says none of it is kept.
-_LEAVES = re.compile(r"\b(?:push(?:ed)?|open|draft|existing) [^.;\n]{0,40}\b(?:prs?|pull requests?|branch)\b|\bpush\b|\bcommit\b|"
+#: "read X and save Y to PATH": the clause that owns PATH starts here, so a read word before it does not count.
+_SAVES = re.compile(r"(?:,|\b(?:and|then|to))\s+(?:then\s+|also\s+)?(?:save|write|put|copy|export|deliver|store|place|render|"
+                    r"build|output)\b", re.I)
+#: The work leaves the host another way (a push, an upload, an attachment; a commit alone stays in the folder), or the brief says none of it is kept.
+_LEAVES = re.compile(r"\b(?:push(?:ed)?|open|draft|existing) [^.;\n]{0,40}\b(?:prs?|pull requests?|branch)\b|\bpush\b|"
                      r"kanban_attach|\battach (?:it|the|them|every|each)\b|\bupload\b|\bpublish\b|\bdeploy\b|\bscp\b|\brsync\b|"
                      r"\bgoogle (?:docs?|drive|sheets?|slides?)\b|\bnothing to keep\b", re.I)
 #: The location may be in a file or skill this check does not read.
@@ -39,6 +44,11 @@ def _says(pattern: re.Pattern, text: str) -> bool:
     return any(not _NEGATED.search(text[max(0, m.start() - 60):m.start()]) for m in pattern.finditer(text))
 
 
+def _is_input(text: str, m: re.Match) -> bool:
+    before = text[max(0, m.start() - 60):m.start(1)]
+    return bool(_READS.search(_SAVES.split(before)[-1]))
+
+
 def missing_output_location(goal: Optional[str], context: Optional[str] = None) -> Optional[str]:
     """The words of ``goal`` that ask for a file deliverable when neither text says where it is kept, else None."""
     goal = goal if isinstance(goal, str) else ""
@@ -47,6 +57,6 @@ def missing_output_location(goal: Optional[str], context: Optional[str] = None) 
     if ask is None or _says(_LEAVES, text) or _ELSEWHERE.search(text):
         return None
     for m in _WRITES.finditer(text):
-        if not _TEMP.search(m.group(1)) and not _READS.search(text[max(0, m.start() - 60):m.start(1)]):
+        if not _TEMP.search(m.group(1)) and not _is_input(text, m):
             return None
     return " ".join(ask.group().split()).lstrip(".;:!? ")[:120]

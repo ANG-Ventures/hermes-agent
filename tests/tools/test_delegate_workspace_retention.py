@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+import shlex
+import socket
 import subprocess
+import sys
 import time
+import types
 
 import pytest
 
@@ -26,7 +30,8 @@ def host(request, monkeypatch, tmp_path):
     monkeypatch.setattr(dpp, "_mark_workspace", _REAL_MARK)
     monkeypatch.setattr(dpp, "_workspace_for", lambda slug: str(tmp_path / f"delegate-{slug}"))
     monkeypatch.setattr(kwh, "prepare_remote_workspace", lambda _host, ws: subprocess.run(["mkdir", "-p", ws], check=True))
-    monkeypatch.setattr(kwp, "_ssh_argv", lambda _host, cmd: ["sh", "-c", cmd])
+    real = kwp._ssh_argv
+    monkeypatch.setattr(kwp, "_ssh_argv", lambda host, cmd: ["sh", "-c", cmd] if cmd else real(host, cmd))
     return tmp_path
 
 
@@ -57,7 +62,29 @@ def test_files_left_by_a_finished_child_are_kept_dated_and_reported(host):
     line = entry["workspace_left"]
     assert "ace-ai" in line and str(ws) in line and "2 files, 1.2 KB" in line
     assert time.strftime("%Y-%m-%d %H:%M", time.localtime(until)) in line
-    assert f"rsync -a kanbanw@192.0.2.16:{ws}/ DEST/" in line
+    assert f"on {socket.gethostname()}: rsync -a -e " in line and f" kanbanw@192.0.2.16:{ws}/ DEST/" in line
+
+
+def test_the_copy_command_logs_in_as_the_probe_does(tmp_path):
+    from hermes_cli.kanban_worker_pool import _ssh_argv
+    key = tmp_path / "worker key"
+    key.write_text("k")
+    pool_host = types.SimpleNamespace(ssh_port=2222, ssh_identity=str(key), target="w@h")
+    argv = shlex.split(dpp._copy_command(pool_host, "/ws/a b").split(": ", 1)[1])
+    assert argv[:3] == ["rsync", "-a", "-e"] and argv[4:] == ["w@h:/ws/a b/", "DEST/"]
+    assert shlex.split(argv[3]) == _ssh_argv(pool_host, "true")[:-2]
+    assert str(key) in shlex.split(argv[3])
+
+
+def test_the_marker_is_not_written_through_a_link(tmp_path):
+    ws, other = tmp_path / "delegate-x", tmp_path / "other"
+    ws.mkdir()
+    (ws / "f").write_text("x")
+    other.write_text("mine")
+    (tmp_path / "delegate-x.keep.json.tmp").symlink_to(other)
+    subprocess.run([sys.executable, "-c", dpp._HAND_BACK_SCRIPT, str(ws), "9"], check=True, capture_output=True)
+    assert other.read_text() == "mine"
+    assert json.loads((tmp_path / "delegate-x.keep.json").read_text()) == {"delete_after": 9}
 
 
 def test_a_child_that_leaves_nothing_reports_nothing(host):
@@ -128,6 +155,10 @@ _LOST = ("Build a showpiece website: an explorable 3D outdoor world in three.js 
     ("Render a short film of the bay.", "Work in /tmp/film/out and report the path."),
     ("Write the report file.", "Do not push. Read ~/notes/input.md first."),
     ("Make 3 logos", None),
+    ("Build a website. Commit it locally. Do not push.", None),
+    ("Build a website", "Save it to /Volumes/fleet-scratch/workspaces/default/t_1/site."),
+    ("Build a website", "Save it to ~/.hermes/kanban/boards/b/workspaces/t_1/site."),
+    ("Build a website", "Read the notes, the data and the copy in ~/notes/input.md."),
 ])
 def test_a_file_deliverable_without_a_place_is_found(goal, context):
     assert missing_output_location(goal, context)
@@ -138,6 +169,8 @@ def test_a_file_deliverable_without_a_place_is_found(goal, context):
     (_LOST[0], _LOST[1] + " Push it to branch NAME."),
     (_LOST[0], _LOST[1] + " Nothing to keep."),
     ("Build the site under ~/.hermes/var/oneshot/site/.", ""),
+    ("Build a website", "Save the site to ~/workspaces/site."),
+    ("Build a website", "Read the data and save the site to ~/deliverables/site."),
     ("Build a dashboard video.", "The full brief is /Users/a/briefs/7.md: read it first."),
     ("Build a small video game.", "Work under the scratch area named in the skill."),
     ("Review the pull request that builds the site. Read only.", ""),
