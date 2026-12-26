@@ -25,6 +25,7 @@ from mcp.shared.message import SessionMessage
     ({"send_turn_id": True}, True, True, False),
     ({"send_turn_id": True}, False, True, "revoke"),
     ({"send_turn_id": True}, True, True, "reload"),
+    ({"send_turn_id": True}, True, True, "midcall"),
 ])
 def test_turn_metadata_on_wire(monkeypatch, tmp_path, config, progress, supplied, owner):
     from run_agent import AIAgent
@@ -39,6 +40,7 @@ def test_turn_metadata_on_wire(monkeypatch, tmp_path, config, progress, supplied
         config = {**config, "url": "https://example.invalid/mcp"}
         server._config = {**config, "send_turn_id": owner is not False}
         server.session = object()
+        monkeypatch.setattr(handlers, "_select_utility_schemas", lambda *_: [])
         server._resolved_identity = "same"
         key = ("owner", server.name)
         monkeypatch.setattr(handlers._models, "_mcp_registry_scope", lambda: "borrower")
@@ -66,6 +68,12 @@ def test_turn_metadata_on_wire(monkeypatch, tmp_path, config, progress, supplied
             ):
                 request = (await rx.receive()).message
                 requests.append(request)
+                if owner == "midcall" and len(requests) == 1:
+                    from tools.mcp import runtime
+
+                    config.pop("send_turn_id")
+                    monkeypatch.setattr(handlers._transport, "_load_mcp_config", lambda: {server.name: config})
+                    assert runtime.reconcile_mcp_servers_with_config()["added"] == []
                 await tx.send(SessionMessage(mcp.types.JSONRPCResponse(
                     jsonrpc="2.0", id=request.id, result=reply)))
             return await task
@@ -112,7 +120,8 @@ def test_turn_metadata_on_wire(monkeypatch, tmp_path, config, progress, supplied
         expected = {"name": "echo", "arguments": {"text": "hello"}}
         if index:
             expected["requestState"] = "again"
-        meta = {"hermes/turn_id": result["turn"]} if config.get("send_turn_id") is True else {}
+        opted_in = config.get("send_turn_id") is True or (owner == "midcall" and index == 0)
+        meta = {"hermes/turn_id": result["turn"]} if opted_in else {}
         if progress:
             meta["progressToken"] = request.id
         if meta:
@@ -158,6 +167,12 @@ def test_supplied_id_refused_before_loop(source, tmp_path, monkeypatch):
         refusal = ValueError if source == "blank" else DuplicateTurnIdError
         with pytest.raises(refusal, match="turn_id"):
             agent.run_conversation("second", turn_id=turn_id)
+        if source == "leased":
+            import time
+
+            expired = time.time() + 600
+            with patch("time.time", return_value=expired), pytest.raises(DuplicateTurnIdError, match="already used"):
+                agent.run_conversation("after expiry", turn_id=turn_id)
         loop.assert_not_called()
         if source == "completed":
             assert store.get_turn(turn_id)["model"] == "first"

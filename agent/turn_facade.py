@@ -40,14 +40,25 @@ class DuplicateTurnIdError(ValueError):
     """A supplied execution id is already in use or has been consumed."""
 
 
+def _active_turn_holders(agent, home):
+    import time
+    from persistence_assembly import open_persistence_reader, profile_scope, store_location
+
+    if agent.persistence is not None:
+        return agent.persistence.coordination.list_unexpired_turn_lease_holders(now=time.time())
+    path = store_location(profile_scope(home=home))
+    if path is None or not path.exists():
+        return ()
+    with open_persistence_reader(home) as reader:
+        return reader.coordination.list_unexpired_turn_lease_holders(now=time.time())
+
+
 def _claim_turn_id(agent, turn_id: str) -> None:
     """Supplied ids are single-use per profile, even without telemetry or a session lease."""
     import sqlite3
-    import time
     from contextlib import closing
 
     from hermes_constants import get_hermes_home
-    from persistence_assembly import open_persistence_reader
     from agent.fallback_sticky_store import default_db_path
 
     if not isinstance(turn_id, str) or not turn_id.strip():
@@ -60,26 +71,21 @@ def _claim_turn_id(agent, turn_id: str) -> None:
         db.execute("CREATE TABLE IF NOT EXISTS claimed (id TEXT PRIMARY KEY)")
         if not db.execute("INSERT OR IGNORE INTO claimed VALUES (?)", (turn_id,)).rowcount:
             raise DuplicateTurnIdError("turn_id already used")
-        handle = agent.persistence
-        holders = ()
-        if handle is not None:
-            holders = handle.coordination.list_unexpired_turn_lease_holders(now=time.time())
-        elif (home / "state.db").exists():
-            with open_persistence_reader(home) as reader:
-                holders = reader.coordination.list_unexpired_turn_lease_holders(now=time.time())
-        if any(f":turn={turn_id}:platform=" in holder for holder in holders or ()):
-            raise DuplicateTurnIdError("turn_id already leased")
-        # Older turns predate the claim table. The shared fallback ledger
-        # may exist without accounting tables; never initialize it here.
-        ledger = default_db_path()
-        if ledger.exists():
-            with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as reader:
-                tables = {row[0] for row in reader.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                for table in ("turns", "turn_api_calls", "turn_tool_calls"):
-                    if table in tables and reader.execute(
-                        f"SELECT 1 FROM {table} WHERE turn_id = ? LIMIT 1", (turn_id,)
-                    ).fetchone():
-                        raise DuplicateTurnIdError("turn_id already recorded")
+    # Commit first: even a legacy lease or ledger refusal consumes the id.
+    holders = _active_turn_holders(agent, home)
+    if any(f":turn={turn_id}:platform=" in holder for holder in holders or ()):
+        raise DuplicateTurnIdError("turn_id already leased")
+    # Older turns predate the claim table. The shared fallback ledger
+    # may exist without accounting tables; never initialize it here.
+    ledger = default_db_path()
+    if ledger.exists():
+        with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as reader:
+            tables = {row[0] for row in reader.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for table in ("turns", "turn_api_calls", "turn_tool_calls"):
+                if table in tables and reader.execute(
+                    f"SELECT 1 FROM {table} WHERE turn_id = ? LIMIT 1", (turn_id,)
+                ).fetchone():
+                    raise DuplicateTurnIdError("turn_id already recorded")
 
 
 class TurnFacadeMixin:

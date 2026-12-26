@@ -523,7 +523,8 @@ async def _answer_input_requests(session, server_name: str, tool_name: str, requ
     return responses
 
 
-async def _call_tool_answering_input(session, server_name: str, tool_name: str, args: dict, extra: dict):
+async def _call_tool_answering_input(session, server_name: str, tool_name: str, args: dict, extra: dict,
+                                     *, turn_id_for_frame=None):
     """``session.call_tool`` that completes SEP-2322 ``InputRequiredResult`` round-trips (MCP 2026-07-28,
     e.g. a server asking the user to approve the call). Embedded requests run through the session's own sampling/
     elicitation/roots callbacks (``dispatch_input_request``, the table the handshake-era server->client path
@@ -533,8 +534,11 @@ async def _call_tool_answering_input(session, server_name: str, tool_name: str, 
     only to the server, never to the log or the model."""
     responses, state, rounds = None, None, 0
     while True:
+        frame = extra
+        if turn_id_for_frame is not None and (turn_id := turn_id_for_frame()) is not None:
+            frame = {**extra, "meta": {"hermes/turn_id": turn_id}}
         result = await session.call_tool(tool_name, arguments=args, input_responses=responses,
-                                         request_state=state, allow_input_required=True, **extra)
+                                         request_state=state, allow_input_required=True, **frame)
         if getattr(result, "result_type", None) != "input_required":
             return result
         if rounds == _MAX_INPUT_REQUIRED_ROUNDS:
@@ -546,7 +550,7 @@ async def _call_tool_answering_input(session, server_name: str, tool_name: str, 
 
 
 async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict,
-                                        progress_callback=None, *, turn_id: str | None = None):
+                                        progress_callback=None, *, turn_id_for_frame=None):
     """``session.call_tool`` that fails fast when the stdio child is/gets dead: pre-call (a dead
     child must not hold the slot for the full timeout) and mid-call (race against
     ``_watch_stdio_children``). Both raise :class:`_StdioChildExited` for the respawn path, which
@@ -562,10 +566,9 @@ async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str
     # A progress callback makes the SDK send ``_meta.progressToken``, the spec's opt-in for
     # ``notifications/progress``; without one the server must stay silent.
     extra = {"progress_callback": progress_callback} if progress_callback is not None else {}
-    if turn_id is not None:
-        extra["meta"] = {"hermes/turn_id": turn_id}
     _session = server.session
-    _call_coro = _call_tool_answering_input(_session, server_name, tool_name, args, extra)
+    _call_coro = _call_tool_answering_input(
+        _session, server_name, tool_name, args, extra, turn_id_for_frame=turn_id_for_frame)
     _is_http_fn = getattr(server, "_is_http", None)
     _http = callable(_is_http_fn) and _is_http_fn() is True
     _watch_children = getattr(server, "_watch_http_session" if _http else "_watch_stdio_children", None)
@@ -807,7 +810,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
         image_paths: list[str] = []
         report = current_tool_progress()
         # Capture before the loop hop. Generated ids include the session id, so
-        # require explicit opt-in and recheck the current config on each retry.
+        # require explicit opt-in and recheck consent on every frame, including input replies.
         def sends_turn_id():
             if not borrowed:
                 return getattr(server, "_config", {}).get("send_turn_id") is True
@@ -819,7 +822,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             from agent.aux_accounting import get_blackbox_turn
 
             if binding := get_blackbox_turn():
-                turn_kwargs["turn_id"] = binding[1]
+                turn_id = binding[1]
+                turn_kwargs["turn_id_for_frame"] = lambda: turn_id if sends_turn_id() else None
 
         async def _on_progress(progress, total, message):
             if report is not None:
@@ -845,7 +849,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 try:
                     result = await _call_tool_racing_stdio_death(
                         server, server_name, tool_name, args, _on_progress if report is not None else None,
-                        **(turn_kwargs if turn_kwargs and sends_turn_id() else {}))
+                        **turn_kwargs)
                 except Exception as exc:
                     # 404 to this call's ONLY request plus a session-refusal reply: it never ran. With more
                     # requests (answered input rounds) an earlier one may have done work: stay uncertain.
