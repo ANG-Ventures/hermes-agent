@@ -22,14 +22,14 @@ from gateway.session_identity import transport_profile_of
 from sqlite_support import open_db, read_only_db_uri
 from hermes_cli.sqlite_safe_read import connect_tracked
 from hermes_cli.sqlite_util import write_txn
-from hermes_constants import get_default_hermes_root
+from hermes_constants import fleet_home_for, get_process_hermes_home
 
 if TYPE_CHECKING:
     from gateway.session import SessionSource
 
 _BUSY_TIMEOUT_S = 5.0
 
-# Run inside each write transaction, so two first writers cannot race and no reader sees half of it.
+# Run inside each upsert's transaction, so two first writers cannot race and no reader sees half of it.
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS conversations (
   conversation_id TEXT PRIMARY KEY,      -- 'cnv_' + 16 hex, never reused
@@ -41,7 +41,7 @@ _SCHEMA = (
   thread_id TEXT NOT NULL DEFAULT '',
   participant_id TEXT NOT NULL DEFAULT '',
   participant_alt_id TEXT, chat_type TEXT, transport_profile TEXT,
-  current_session_id TEXT NOT NULL,
+  current_session_id TEXT NOT NULL,      -- what this chat runs; after /resume two chats can run one session
   state TEXT NOT NULL CHECK (state IN ('live','dead')),
   merged_into TEXT,                      -- the live survivor, never another merged row
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
@@ -51,7 +51,7 @@ _SCHEMA = (
   (profile, platform, scope_id, chat_id, thread_id, participant_id) WHERE chat_id <> ''""",
     """CREATE TABLE IF NOT EXISTS conversation_sessions (
   profile TEXT NOT NULL, session_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
-  started_at INTEGER NOT NULL, PRIMARY KEY (profile, session_id))""",
+  started_at INTEGER NOT NULL, PRIMARY KEY (session_id, profile))""",
 )
 
 
@@ -91,7 +91,8 @@ _COLUMNS = ", ".join(f"c.{field.name}" for field in fields(Conversation))
 
 
 def conversations_db_path() -> Path:
-    return get_default_hermes_root() / "gateway" / "conversations.db"
+    # Not get_default_hermes_root: it sends a scratch home below ~/.hermes to the live store.
+    return fleet_home_for(get_process_hermes_home()) / "gateway" / "conversations.db"
 
 
 @contextlib.contextmanager
@@ -114,14 +115,18 @@ def _read() -> Iterator[sqlite3.Connection]:
 
 
 @contextlib.contextmanager
-def _write() -> Iterator[sqlite3.Connection]:
+def _write(*, create: bool = False) -> Iterator[sqlite3.Connection]:
+    """One write transaction. Only an upsert may *create*: a rekey or merge of a lost store is an error."""
     path = conversations_db_path()
-    with _available(path), contextlib.closing(
-        open_db(path, db_label="conversations.db", busy_timeout_ms=int(_BUSY_TIMEOUT_S * 1000))
-    ) as conn, write_txn(conn):
-        for statement in _SCHEMA:
-            conn.execute(statement)
-        yield conn
+    with _available(path):
+        if not create and not path.exists():
+            raise FileNotFoundError("no conversation store")
+        with contextlib.closing(
+            open_db(path, db_label="conversations.db", busy_timeout_ms=int(_BUSY_TIMEOUT_S * 1000))
+        ) as conn, write_txn(conn):
+            for statement in _SCHEMA if create else ():
+                conn.execute(statement)
+            yield conn
 
 
 def _live_id(conn: sqlite3.Connection, conversation_id: str) -> Optional[str]:
@@ -155,20 +160,15 @@ def _describe(source: SessionSource, session_key: Optional[str]) -> dict[str, Op
     # The slot build_session_key uses: a channel message is keyed on the thread it will open.
     prospective = None if source.chat_type == "dm" else source.prospective_thread_id
     thread = str(source.thread_id or prospective or "")
+    participant = _key_participant(session_key, chat, thread)
+    if source.platform.value == "discord" and thread:
+        chat, thread = thread, ""  # a thread is a channel, named with or without its parent (routing_owner_identity)
     row.update(scope_id=str(source.scope_id or ""), chat_id=chat, thread_id=thread)
-    if participant := _key_participant(session_key, chat, thread):
+    if participant:
         row["participant_id"] = participant
         ids = (str(i) for i in (source.user_id_alt, source.user_id) if i)
         row["participant_alt_id"] = next((i for i in ids if i != participant), None)
     return row
-
-
-def _list_session(conn: sqlite3.Connection, profile: str, session_id: str, conversation_id: str) -> None:
-    """A session is in one conversation: the last one to name it (``/resume`` in another chat moves it)."""
-    conn.execute(
-        "INSERT INTO conversation_sessions (profile, session_id, conversation_id, started_at) VALUES (?, ?, ?, ?) "
-        "ON CONFLICT (profile, session_id) DO UPDATE SET conversation_id = excluded.conversation_id",
-        (profile, session_id, conversation_id, int(time.time())))
 
 
 def _update(conn: sqlite3.Connection, conversation_id: str, **columns: object) -> None:
@@ -208,7 +208,7 @@ def upsert(source: SessionSource, *, profile: str, session_key: Optional[str], s
     :func:`rekey` or :func:`merge`, not a second row.
     """
     session_key = session_key or None
-    with _write() as conn:
+    with _write(create=True) as conn:
         if session_key is None:
             listed = conn.execute(
                 "SELECT conversation_id FROM conversation_sessions WHERE profile = ? AND session_id = ?",
@@ -232,15 +232,21 @@ def upsert(source: SessionSource, *, profile: str, session_key: Optional[str], s
                     tuple(wanted.values()))
             except sqlite3.IntegrityError as exc:
                 _refuse(conn, wanted, None, exc)
-        _list_session(conn, profile, session_id, conversation_id)
+        # A session leads to one conversation, the last chat to run it. After a /resume elsewhere the first
+        # chat still runs it too (SessionStore.switch_session moves one route), so its row keeps the session.
+        conn.execute(
+            "INSERT INTO conversation_sessions (profile, session_id, conversation_id, started_at) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (session_id, profile) DO UPDATE SET conversation_id = excluded.conversation_id",
+            (profile, session_id, conversation_id, int(time.time())))
         return conversation_id
 
 
 def rekey(conversation_id: str, new_key: str, *, profile: Optional[str] = None) -> bool:
     """Give the conversation a new session key; False when there is no such conversation.
 
-    A profile rename also passes the new *profile*, which moves the row and its sessions. A key that
-    another conversation holds raises :class:`ConversationConflict`; this never merges.
+    A profile rename also passes the new *profile*, which moves the row and its sessions. A key, address or
+    session that another conversation holds there raises :class:`ConversationConflict`; this never merges.
     """
     if not new_key:
         raise ValueError("rekey needs a session key")
@@ -252,6 +258,14 @@ def rekey(conversation_id: str, new_key: str, *, profile: Optional[str] = None) 
             "SELECT profile FROM conversations WHERE conversation_id = ?", (live,)).fetchone()[0]
         _update(conn, live, session_key=new_key, profile=profile or old_profile)
         if profile and profile != old_profile:
+            taken = conn.execute(
+                "SELECT held.session_id, held.conversation_id FROM conversation_sessions held "
+                "JOIN conversation_sessions mine ON mine.session_id = held.session_id "
+                "WHERE mine.conversation_id = ? AND mine.profile = ? AND held.profile = ? "
+                "AND held.conversation_id <> mine.conversation_id", (live, old_profile, profile)).fetchone()
+            if taken:
+                raise ConversationConflict(f"session {taken[0]}", live, taken[1])
+            # REPLACE only meets this conversation's own rows, brought into *profile* by a merge.
             conn.execute(
                 "UPDATE OR REPLACE conversation_sessions SET profile = ? WHERE conversation_id = ? AND profile = ?",
                 (profile, live, old_profile))

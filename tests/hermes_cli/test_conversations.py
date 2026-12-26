@@ -44,6 +44,13 @@ def test_store_is_shared_by_every_profile(tmp_path, monkeypatch):
     assert store.conversations_db_path() == root / "gateway" / "conversations.db"
 
 
+def test_a_scratch_home_below_the_live_one_has_its_own_store(tmp_path, monkeypatch):
+    scratch = tmp_path / ".hermes" / "cache" / "scratch" / "mw-test"
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(scratch))
+    assert store.conversations_db_path() == scratch / "gateway" / "conversations.db"
+
+
 def test_id_survives_new_sessions_and_a_rekey():
     cid = _upsert(session="s1")
     assert _upsert(session="s2") == cid
@@ -60,6 +67,49 @@ def test_profile_rename_keeps_the_id_and_moves_the_sessions():
     assert _upsert(key="agent:new:discord:group:C1", profile="new", session="s2") == cid
     assert store.of_session("s1", profile="new") == cid
     assert store.of_session("s1", profile="old") is None
+
+
+def test_profile_move_never_takes_another_conversations_session():
+    moving = _upsert(key="k-old", profile="old", session="s1")
+    owner = _upsert(_source("C2"), key="k-new", profile="new", session="s1")
+    with pytest.raises(store.ConversationConflict) as refused:
+        store.rekey(moving, "k-moved", profile="new")
+    assert (refused.value.conversation_id, refused.value.holder_id) == (moving, owner)
+    assert store.of_session("s1", profile="new") == owner
+    assert (store.get(moving).profile, store.get(moving).session_key) == ("old", "k-old"), "half a move was kept"
+
+
+def test_profile_move_accepts_a_session_the_conversation_already_has_there():
+    moving = _upsert(key="k-old", profile="old", session="s1")
+    assert store.merge(_upsert(_source("C2"), key="k-new", profile="new", session="s1"), moving)
+    assert store.rekey(moving, "k-new", profile="new")
+    assert store.of_session("s1") == moving
+
+
+def test_after_a_resume_elsewhere_both_chats_run_the_session():
+    first = _upsert(session="s1")
+    second = _upsert(_source("C2"), key="k2", session="s1")
+    assert store.get(first).current_session_id == store.get(second).current_session_id == "s1"
+    assert store.of_session("s1") == second, "a session leads to the last chat that ran it"
+
+
+@pytest.mark.parametrize("per_user", [False, True])
+def test_a_discord_thread_has_one_address_with_or_without_its_parent(per_user):
+    def write(chat_id):
+        source = _source(chat_id, chat_type="thread", thread_id="789", user_id="U1")
+        return _upsert(source, key=build_session_key(source, thread_sessions_per_user=per_user))
+
+    cid = write("123")
+    with pytest.raises(store.ConversationConflict) as refused:
+        write("789")
+    row = store.get(cid)
+    assert refused.value.holder_id == cid
+    assert (row.chat_id, row.thread_id, row.participant_id) == ("789", "", "U1" if per_user else "")
+
+
+def test_a_topic_outside_discord_keeps_its_chat():
+    cid = _upsert(_source("-100", Platform.TELEGRAM, thread_id="7"), key="agent:main:telegram:group:-100:7")
+    assert (store.get(cid).chat_id, store.get(cid).thread_id) == ("-100", "7")
 
 
 def test_rekey_onto_a_held_key_names_both_and_changes_nothing():
@@ -128,7 +178,7 @@ def test_two_threads_about_to_open_in_one_channel_are_two_conversations():
     for thread in ("T1", "T2"):
         source = _source(user_id="U1", prospective_thread_id=thread)
         ids.add(_upsert(source, key=build_session_key(source), session=thread))
-    assert {store.get(cid).thread_id for cid in ids} == {"T1", "T2"}
+    assert {store.get(cid).chat_id for cid in ids} == {"T1", "T2"}
 
 
 def test_merge_leads_the_losing_id_to_the_survivor():
@@ -186,10 +236,11 @@ def test_an_unreadable_file_raises_and_never_answers_none(content):
     path.parent.mkdir(parents=True, exist_ok=True)
     if content is not None:
         path.write_bytes(content)
-    for read in (store.get, store.of_session):
+    calls = (store.get, store.of_session, lambda cid: store.rekey(cid, "k"), lambda cid: store.merge(cid, "y"))
+    for call in calls:
         with pytest.raises(store.ConversationStoreUnavailable):
-            read("x")
-    assert path.exists() is (content is not None), "a read created the store"
+            call("x")
+    assert path.exists() is (content is not None), "something other than an upsert created the store"
 
 
 def test_a_failed_write_raises_unavailable():
