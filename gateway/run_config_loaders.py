@@ -146,6 +146,23 @@ def _effective_allow_silence(platform_config, source: SessionSource) -> Optional
 _DM_CHAT_TYPES = frozenset({"dm", "private", "direct", ""})
 
 
+def ephemeral_prompt_for_turn(runner: Any, source: SessionSource, context_prompt: Optional[str],
+                              channel_prompt: Optional[str]) -> str:
+    """Platform context + the YAML ``channel_prompts`` hint + the channel's system prompt (or the gateway's): what a
+    turn's agent gets, in this process or in a session process on a pool computer."""
+    combined = context_prompt or ""
+    for extra in (
+        (channel_prompt or "").strip(),
+        runner._get_system_prompt_for_channel(
+            source.platform, source.chat_id or "", thread_id=getattr(source, "thread_id", None),
+            parent_id=getattr(source, "parent_chat_id", None), source=source,
+        ),
+    ):
+        if extra:
+            combined = (combined + "\n\n" + extra).strip()
+    return combined
+
+
 class GatewayConfigLoadersMixin:
     """Config/env loaders (busy modes, reasoning, service tier, timeouts, fallback) for GatewayRunner."""
 

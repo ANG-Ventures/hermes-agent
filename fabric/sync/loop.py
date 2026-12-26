@@ -270,7 +270,10 @@ class SyncLoop:
                 answer = source.reader.answer_row(session_id)
                 more = self._push(source, session_id, started - self._waiting.get(key, started))
                 sent = self._state.get(session_id)
-                source.acked(session_id, sent.version if sent and sent.home == source.name and not sent.void else 0)
+                # Not while the summary tree is owed: a pull would put the copy's tree over the one here, and a
+                # session that leaves would be pulled elsewhere without it.
+                whole = sent and sent.home == source.name and not sent.void and not sent.tree_due
+                source.acked(session_id, sent.version if whole else 0)
         except urllib.error.HTTPError as error:
             if error.code not in (400, 413):
                 raise       # not let in: true of every session alike

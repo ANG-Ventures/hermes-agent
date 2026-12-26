@@ -29,6 +29,7 @@ from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.owner_reach import Asked
 from gateway.platforms.base import _AUDIO_EXTS, BasePlatformAdapter
 from gateway.platforms.base_exec_approval import card_reason_with_why, ea_default_reason_text
+from gateway.run_config_loaders import ephemeral_prompt_for_turn
 from gateway.run_resume_evidence import ResumeEvidence, resume_evidence_history
 from gateway.turn_context import TurnAbandoned, TurnContext, turn_abandoned
 from hermes_cli.config import cfg_get
@@ -1646,17 +1647,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         api = api_execution.get()
         if api is not None:
             return api['settings'].get('ephemeral_system_prompt') or ''
-        combined = ctx.context_prompt or ""
-        for extra in (
-            (ctx.channel_prompt or "").strip(),
-            self._runner._get_system_prompt_for_channel(
-                ctx.source.platform, ctx.source.chat_id or "", thread_id=getattr(ctx.source, "thread_id", None),
-                parent_id=getattr(ctx.source, "parent_chat_id", None), source=ctx.source,
-            ),
-        ):
-            if extra:
-                combined = (combined + "\n\n" + extra).strip()
-        return combined
+        return ephemeral_prompt_for_turn(self._runner, ctx.source, ctx.context_prompt, ctx.channel_prompt)
 
     def _append_auto_media_tags(self, final_response: str, result, agent_history, history_media_paths) -> str:
         """Append MEDIA:<path> tags from tool results (e.g. TTS) that the model's final text omits, so

@@ -16,7 +16,8 @@ or why not}}``.
 * A higher epoch takes the session, and its chat, from the computer that had it. A grant that takes or begins a
   session must not have run out; the computer that already holds one may keep showing it (frozen, below).
 * A chat that another computer's session holds is refused to a different session. That computer ``release``s it
-  when the session's loop has ended.
+  when the session's loop has ended; one this holder has not heard for that session for ``STOP_AFTER_S`` (the quiet
+  the coordinator asks before it grants elsewhere) went down without a release, and no longer keeps the chat.
 
 **Frames.** Every other action but a read carries ``frame_header`` (the contract's shape: session, epoch, key). A
 header below the session's epoch, from another computer, or for a session that showed no grant is refused and
@@ -56,6 +57,7 @@ from typing import Any, Awaitable, Callable, Mapping, Optional
 from aiohttp import web
 
 from fabric.contracts import wire
+from fabric.lease.client import STOP_AFTER_S
 from fabric.lease.clock import sleep_counting_clock
 
 from .buffer import Buffer, Chat
@@ -163,9 +165,10 @@ class ChatOwnership:
             return "chat: must be {scope_id, chat_id} or null"
         held_by = self._owners.get(chat) if chat is not None else None
         if held_by not in (None, session_id):
-            if self._sessions[held_by].host != host:
-                return f"the chat is {self._sessions[held_by].host}'s"
-            self._sessions[held_by].chat = None  # this computer's earlier session in the chat
+            other = self._sessions[held_by].host
+            if other != host and self.quiet_s(held_by, other) < STOP_AFTER_S:
+                return f"the chat is {other}'s"
+            self._sessions[held_by].chat = None  # this computer's earlier session in the chat, or a silent computer's
         if known is not None and known.chat not in (None, chat):
             del self._owners[known.chat]
         self._sessions[session_id] = _Held(host, epoch, chat)

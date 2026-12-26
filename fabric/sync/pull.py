@@ -12,9 +12,10 @@ holds it from its check to its note, the loop around each session it reads and p
 host calls when a turn starts: it pulls when the lease's epoch is not the one the session last ran under here.
 
 **A pull replaces only rows the receiver has.** The loop writes, per session and under the lock, the version of the
-store through which the receiver has acknowledged its rows (``acked``). A pull into a home that holds rows past that
-version raises ``UnpushedRows`` and changes nothing: the loop sends them first, under the grant this computer held
-last, and the receiver files them beside the conversation. ``arrive`` waits ``UNPUSHED_WAIT_S`` for that. A store that
+store through which the receiver has acknowledged its rows and their summary tree (``acked``). A pull into a home that
+holds rows past that version raises ``UnpushedRows`` and changes nothing: the loop sends them first, under the grant
+this computer held last, and the receiver files them beside the conversation. ``arrive`` waits ``UNPUSHED_WAIT_S`` for
+that, and reads the copy again when the loop acknowledged anything between its read and the pull's lock. A store that
 stamps no versions is copied by no loop, and is not checked.
 
 **A pull that dies** leaves one of three states. Before its rows are committed: the rows and the tree an earlier stay
@@ -179,10 +180,11 @@ def arrive(home: Path, session_id: str, epoch: int, read_copy: Callable[[str], O
     deadline = time.monotonic() + wait_s
     while True:
         # Read again after each wait: the rows the loop sent meanwhile may have gone into the copy itself.
+        sent = _acked(home, session_id)
         copy = read_copy(session_id)
         try:
             if copy is not None:
-                pull_session(home, copy, profile_name=profile_name, epoch=epoch)
+                pull_session(home, copy, profile_name=profile_name, epoch=epoch, acked_at_read=sent)
             else:
                 _note(home, session_id, epoch, ARRIVED_FILE)
             break
@@ -193,21 +195,24 @@ def arrive(home: Path, session_id: str, epoch: int, read_copy: Callable[[str], O
     return copy is not None
 
 
-def pull_session(home: Path, copy: Mapping[str, Any], *, profile_name: str,
-                 epoch: Optional[int] = None) -> Mapping[str, Any]:
+def pull_session(home: Path, copy: Mapping[str, Any], *, profile_name: str, epoch: Optional[int] = None,
+                 acked_at_read: Optional[int] = None) -> Mapping[str, Any]:
     """Import *copy* (the receiver's answer to ``session``, ``CentralReads.pull``'s value) into *home*; the position
     it was read at. The rows and usage an earlier stay of the session left in *home* are replaced: the copy is the
     conversation. ``UnpushedRows`` when some of them were never sent. The session row itself stays, with what hangs
     on it here (child sessions, bindings). A copy with a summary tree gets *home*'s ``lcm.db`` made when there is
     none. *epoch* (``arrive``'s) is recorded as arrived before the mark that the pull began is cleared: a pull whose
-    epoch could not be recorded is still known as this pull's own, and the next one replaces its rows."""
+    epoch could not be recorded is still known as this pull's own, and the next one replaces its rows.
+    *acked_at_read* (``arrive``'s) is the version acknowledged when *copy* was read: another one now means the loop
+    sent rows since, which *copy* may lack, and is ``UnpushedRows`` too."""
     session_id, position, tree = copy["session"]["id"], copy["position"], copy.get("lcm")
     admin = open_profile_repair(profile_scope(home=home), read_only=False)
     if isinstance(admin, AdminUnsupported):
         raise ValueError(f"{home}: the {admin.backend_kind} store takes no moved session")
     with home_lock(home):
-        if session_id not in _read(home, PULLING_FILE) and _unpushed(home, admin, session_id):
-            raise UnpushedRows(f"{home} holds rows of {session_id} that its sync loop has not sent yet")
+        if session_id not in _read(home, PULLING_FILE) and (
+                _unpushed(home, admin, session_id) or acked_at_read not in (None, _acked(home, session_id))):
+            raise UnpushedRows(f"{home} holds rows of {session_id} that its sync loop had not sent when the copy was read")
         _note(home, session_id, True, PULLING_FILE)
         messages = [wire.row_from_wire(row) for row in copy["messages"]]
         payload = {name: value for name, value in copy.items() if name not in ("position", "lcm")}

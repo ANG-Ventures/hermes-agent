@@ -29,7 +29,7 @@ The lease (``fabric.lease.LeaseClient``, with the loop's ``grants`` file):
   frame of a session the holder has seen no grant of is refused, so a turn the holder does not take is not run;
 * ``may_work`` is asked before each model call (``pre_api_request``) and each tool call (``pre_tool_call``). A model
   call that may not work interrupts the agent, which makes no request; a tool call is blocked. A delegate child
-  spends its parent turn's lease; a call no running turn accounts for needs every lease held here;
+  spends its parent turn's lease; a call no running turn accounts for needs every lease held here, and at least one;
 * the board's tools are refused: the pool host's gate does not judge them (its matcher leaves them to the Studio's
   gate, which a worker loop forwards them to and a session process does not);
 * ``on_stop`` interrupts the agent: the turn ends;
@@ -61,6 +61,7 @@ from fabric.lease import LeaseClient, http_post
 from fabric.receiver.service import call
 from fabric.sync import arrive, home_lock
 from fabric.sync.__main__ import _admin
+from fabric.sync.pull import _acked
 from gateway.relay.holder_link import HolderLink, framed
 from hermes_cli.kanban_loop_remote import Link, LinkClosed, check_ready
 
@@ -107,15 +108,21 @@ class Fence:
         self.agents: dict[str, Any] = {}     # session id -> the agent whose turn runs now
         self.stopped: dict[str, str] = {}    # session id -> why the lease stopped its running turn
 
-    def owners(self, session_id: str) -> list[str]:
-        """The sessions whose lease a call under *session_id* spends: itself; the turn it is a delegate child of;
-        for a call no running turn accounts for (a child that outlived its turn), every session held here."""
+    def _turn_of(self, session_id: str) -> Optional[str]:
+        """The session whose running turn a call under *session_id* is part of: itself, or the turn it is a delegate
+        child of."""
         if session_id in self.agents:
-            return [session_id]
+            return session_id
         for owner, agent in list(self.agents.items()):
             if session_id in _descendants(agent):
-                return [owner]
-        return list(self.lease.sessions())
+                return owner
+        return None
+
+    def owners(self, session_id: str) -> list[str]:
+        """The sessions whose lease a call under *session_id* spends: its turn's; for a call no running turn accounts
+        for (a child that outlived its turn), every session held here."""
+        turn = self._turn_of(session_id)
+        return [turn] if turn is not None else list(self.lease.sessions())
 
     def allows(self, session_id: str) -> bool:
         owners = self.owners(session_id)
@@ -128,6 +135,14 @@ class Fence:
             for owner in self.owners(session_id):
                 if not self.lease.may_work(owner):
                     self.stop(owner, "the lease does not allow a model call")
+            if self._turn_of(session_id) is None:
+                # No running turn's stop reaches this call: a delegate child that outlived its turn stops itself.
+                from agent.subagents.registry import _active_subagents, _active_subagents_lock
+                with _active_subagents_lock:
+                    live = [record.get("agent") for record in _active_subagents.values()]
+                for agent in live:
+                    if agent is not None and agent.session_id == session_id:
+                        agent.interrupt("fabric lease: no lease here covers this call", hard_cancel=True)
 
     def before_tool_call(self, session_id: str = "", tool_name: str = "", **_: Any) -> Optional[dict[str, str]]:
         if tool_name.startswith("kanban_"):
@@ -239,14 +254,22 @@ class SessionHost:
     # ---- a session leaves --------------------------------------------------------------------------------------
 
     def _copied(self, session_id: str) -> bool:
-        """Whether the central copy holds every row this home has of the session. Versions are one store's own: only
-        a copy this computer pushed under the grant it leaves with says anything about the rows here."""
+        """Whether the central copy holds every row this home has of the session, and their summary tree. Versions
+        are one store's own: only a copy this computer pushed under the grant it leaves with says anything about the
+        rows here. The receiver's position counts rows; the loop acknowledges a version here once the tree that goes
+        with it is there too. A session with no copy and no row here (its first turn failed before it wrote) lacks
+        nothing."""
         position, grant = self._central("position", session_id), self.lease.grant(session_id)
-        if position is None or grant is None or (position["host"], position["epoch"]) != (self.name, grant["epoch"]):
+        mine = position is not None and grant is not None and (
+            position["host"], position["epoch"]) == (self.name, grant["epoch"])
+        if grant is None or (position is not None and not mine):
             return False
+        version = position["version"] if position is not None else 0
         with _admin(self.home, read_only=True).session_copy_reader(()) as reader:
-            delta = reader.session_delta(session_id, after=position["version"], max_bytes=1)
-        return delta is None or delta.version <= position["version"]
+            delta = reader.session_delta(session_id, after=version, max_bytes=1)
+        if position is None:
+            return delta is None
+        return (delta is None or delta.version <= version) and _acked(self.home, session_id) >= version
 
     def leave(self, session_id: str, wait_s: float = COPIED_WAIT_S) -> dict:
         """End the session here: its turn stops, its last rows reach the copy, then the lease is given back. Rows
@@ -328,6 +351,18 @@ class SessionHost:
         store = open_persistence(profile_scope(home=self.home))
         return [message.as_openai_message() for message in store.messages.read_conversation(session_id)]
 
+    def _retain_refused(self, session_id: str, boundary_row_id: Optional[int]) -> None:
+        """The provider refused the turn. The agent wrote its user row before that, and the owner of the transcript
+        takes the turn out of what the model is sent (kept for display), as the gateway does for a turn it runs: a
+        filter judges the whole thread, so every later turn here would be refused with it."""
+        from agent.turn_failure_copy import CONTENT_REFUSED_NOTICE
+        from persistence_assembly import open_persistence, profile_scope
+        try:
+            open_persistence(profile_scope(home=self.home)).messages.retain_refused_turn_for_display(
+                session_id, notice=CONTENT_REFUSED_NOTICE, boundary_row_id=boundary_row_id)
+        except Exception:   # health: allow BLE001 -- the refusal's text still goes to the user
+            logger.warning("fabric session %s: the refused turn stays in the transcript", session_id, exc_info=True)
+
     def turn(self, message: dict) -> None:
         session_id, grant, result = message["session_id"], message["grant"], {"failed": True}
         try:
@@ -359,6 +394,8 @@ class SessionHost:
                                                  conversation_history=self._history(session_id))
             finally:
                 self.fence.agents.pop(session_id, None)
+            if ran.get("failure_reason") == "content_policy_blocked":
+                self._retain_refused(session_id, ran.get("refused_turn_boundary_row_id"))
             result = {name: ran.get(name) for name in ("api_calls", "completed", "interrupted", "failed", "error")}
             result.update(pulled=pulled, stopped=self.fence.stopped.pop(session_id, None))
             reply = ran.get("final_response") or ""
