@@ -289,6 +289,99 @@ async def _entered_as(served_profile: str, scope: Any):
         yield served_profile
 
 
+# --- The board on another computer (hermes_cli.kanban_coordinator READERS) ---
+# A gateway whose board is away keeps routing and delivering; what reads or writes the board runs on its home.
+
+SUB_OPS = frozenset({"advance_notify_cursor", "rewind_notify_cursor", "remove_notify_sub", "record_notify_ping"})
+
+
+def _sub_key(sub: dict) -> dict:
+    return {"task_id": sub["task_id"], "platform": sub["platform"], "chat_id": sub["chat_id"],
+            "thread_id": sub.get("thread_id") or ""}
+
+
+def _board_slugs_once(kb: Any):
+    """Each live board's slug, once per database file: several slugs map to one DB when HERMES_KANBAN_DB pins the
+    board path. Call under ``_pin_first()``: on a dispatcher-pinned box each enumerated slug must map to the pinned
+    DB, never to that slug's own (empty) physical file."""
+    seen_db_paths: set[str] = set()
+    for board_meta in _list_boards(kb):
+        slug = board_meta.get("slug") or kb.DEFAULT_BOARD
+        db_path = board_meta.get("db_path")
+        try:
+            resolved_db_path = str(Path(db_path).expanduser().resolve()) if db_path else str(kb.kanban_db_path(slug).resolve())
+        except (OSError, RuntimeError, ValueError):
+            resolved_db_path = f"slug:{slug}"
+        if resolved_db_path in seen_db_paths:
+            logger.debug("kanban notifier: skipping duplicate board slug %s for DB %s", slug, resolved_db_path)
+            continue
+        seen_db_paths.add(resolved_db_path)
+        yield slug
+
+
+def sub_op(board: Optional[str], op: str, sub: dict, **extra: Any) -> None:
+    """``kanban_db_notify.<op>`` for one subscription on its board, on the computer that has the board."""
+    from hermes_cli import kanban_coordinator as kco
+    from hermes_cli.kanban_db_ioerr import note_board_ioerr
+    if op not in SUB_OPS:
+        raise ValueError(f"{op} is not a subscription operation")
+    pointer = kco.away()
+    if pointer is not None:
+        kco.at_home("notify-sub-op", pointer, board=board, op=op, sub=_sub_key(sub), **extra)
+        return
+    # Cursor writes are machine flow: the sub's board slug must resolve through the env pin on a
+    # dispatcher-pinned box (same as the notifier tick), or advance/rewind land on a per-slug DB the
+    # notifier never reads and cursors silently reset.
+    with _pin_first():
+        conn = None
+        try:
+            conn = _kbc().connect(board=board)
+            getattr(_kbn(), op)(conn, **_sub_key(sub), **extra)
+        except Exception as exc:
+            note_board_ioerr(exc, where=f"notifier:{op}", board=board, conn=conn)
+            raise
+        finally:
+            if conn is not None:
+                conn.close()
+
+
+def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> list[dict]:
+    """On the board's home: the subscriptions of ``profiles`` that have unseen events, as ``{board, sub}``. Nothing is
+    claimed: the asking gateway first drops those it has no adapter for. ``gc_days`` runs the stale-sub sweep."""
+    from hermes_cli import kanban_db as kb
+    out: list[dict] = []
+    with _pin_first():
+        for slug in _board_slugs_once(kb):
+            with contextlib.closing(_kbc().connect(board=slug)) as conn:
+                if gc_days:
+                    _kbn().purge_stale_done_notify_subs(conn, max_age_days=gc_days)
+                for sub in _kbn().list_notify_subs(conn, notifier_profiles=set(profiles), include_unowned=include_unowned):
+                    if _kbn().unseen_events_for_sub(conn, **_sub_key(sub), kinds=TERMINAL_KINDS)[1]:
+                        out.append({"board": slug, "sub": sub})
+    return out
+
+
+def home_claim(items: list) -> list[dict]:
+    """On the board's home: claim each ``{board, task_id, platform, chat_id, thread_id}``'s unseen events. One row
+    per item that had any, with ``i`` its place in ``items``."""
+    from dataclasses import asdict
+    from hermes_cli import kanban_db as kb
+    out: list[dict] = []
+    with _pin_first(), contextlib.ExitStack() as stack:
+        conns: dict = {}
+        for i, item in enumerate(items):
+            board = item["board"]
+            if board not in conns:
+                conns[board] = stack.enter_context(contextlib.closing(_kbc().connect(board=board)))
+            key = {k: item[k] for k in ("task_id", "platform", "chat_id", "thread_id")}
+            old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(conns[board], **key, kinds=TERMINAL_KINDS)
+            if events:
+                task = kb.get_task(conns[board], item["task_id"])
+                out.append({"i": i, "old_cursor": old_cursor, "cursor": cursor, "events": [asdict(ev) for ev in events],
+                            "task": asdict(task) if task else None})
+    return out
+
+
 # --- Collection (runs in a worker thread) ---
 
 
@@ -322,25 +415,34 @@ class _Collector:
         if not self.active_platforms:
             logger.debug("kanban notifier: no connected adapters; skipping tick")
             return self.deliveries
-        # Poll each resolved DB path once: several slugs can map to one DB when
-        # HERMES_KANBAN_DB pins the board path. The whole tick resolves pin-first:
-        # on a dispatcher-pinned box each enumerated slug must map to the pinned
-        # DB, never to that slug's own (empty) physical file.
-        kb = self.kb
+        from hermes_cli.kanban_coordinator import away
+        pointer = away()
+        if pointer is not None:
+            return self._collect_at_home(pointer)
         with _pin_first():
-            seen_db_paths: set[str] = set()
-            for board_meta in _list_boards(kb):
-                slug = board_meta.get("slug") or kb.DEFAULT_BOARD
-                db_path = board_meta.get("db_path")
-                try:
-                    resolved_db_path = str(Path(db_path).expanduser().resolve()) if db_path else str(kb.kanban_db_path(slug).resolve())
-                except Exception:
-                    resolved_db_path = f"slug:{slug}"
-                if resolved_db_path in seen_db_paths:
-                    logger.debug("kanban notifier: skipping duplicate board slug %s for DB %s", slug, resolved_db_path)
-                    continue
-                seen_db_paths.add(resolved_db_path)
+            for slug in _board_slugs_once(self.kb):
                 self.collect_board(slug)
+        return self.deliveries
+
+    def _collect_at_home(self, pointer: Any) -> list[dict]:
+        """The board is on another computer: its home lists and claims, this gateway routes and delivers."""
+        from hermes_cli.kanban_coordinator import KanbanBoardAway, at_home
+        try:
+            pending = at_home("notify-pending", pointer, profiles=list(self.notifier_profiles),
+                              include_unowned=self.include_unowned,
+                              gc_days=self.gc_retention_days if self.gc_due else 0)
+            wanted = [item for item in pending if self._routable(item["sub"])]
+            claimed = at_home("notify-claim", pointer, items=[
+                {"board": item["board"], **_sub_key(item["sub"])} for item in wanted]) if wanted else []
+        except KanbanBoardAway as exc:
+            logger.debug("kanban notifier: the board's home did not answer: %s", exc)
+            return self.deliveries
+        for got in claimed:
+            item = wanted[got["i"]]
+            self.deliveries.append({
+                "sub": item["sub"], "old_cursor": got["old_cursor"], "cursor": got["cursor"], "board": item["board"],
+                "events": [self.kb.Event(**ev) for ev in got["events"]],
+                "task": self.kb.Task(**got["task"]) if got["task"] else None})
         return self.deliveries
 
     def _board_has_subs(self, slug: str) -> bool:
@@ -368,17 +470,23 @@ class _Collector:
         except Exception as _gc_exc:
             logger.debug("kanban notifier: stale-sub GC failed for board %s: %s", slug, _gc_exc)
 
-    def _claim_for_sub(self, conn: Any, slug: str, sub: dict) -> Optional[dict]:
-        """Claim one subscription's unseen events; None when skipped or nothing new."""
+    def _routable(self, sub: dict) -> bool:
+        """Whether this gateway has an adapter for the subscription's destination right now."""
         owner_profile = sub.get("notifier_profile") or None
         platform = (sub.get("platform") or "").lower()
         if platform not in self.active_platforms:
             logger.debug("kanban notifier: subscription for %s on %s skipped; adapter not connected",
                          sub.get("task_id"), platform or "<missing>")
-            return None
+            return False
         from gateway.config import Platform
         if _adapter_for_subscription(self.runner, Platform(platform), sub, owner_profile or self.notifier_profile) is None:
             _warn_anchorless_thread_sub_once(sub, platform)
+            return False
+        return True
+
+    def _claim_for_sub(self, conn: Any, slug: str, sub: dict) -> Optional[dict]:
+        """Claim one subscription's unseen events; None when skipped or nothing new."""
+        if not self._routable(sub):
             return None
         old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
             conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],

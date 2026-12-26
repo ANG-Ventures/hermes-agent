@@ -3941,28 +3941,8 @@ class GatewayKanbanWatchersMixin:
 
     def _kanban_sub_op(self, board: Optional[str], op: str, sub: dict, **extra: Any) -> None:
         """Sync helper (runs in to_thread): call ``kanban_db_notify.<op>`` for one subscription on its board."""
-        from hermes_cli import kanban_db as _kb
-        from hermes_cli import kanban_db_connect as _kbc
-        from hermes_cli import kanban_db_notify as _kbn
-        from hermes_cli.kanban_db_ioerr import note_board_ioerr
-        # Cursor writes are machine flow: the sub's board slug must resolve
-        # through the env pin on a dispatcher-pinned box (same as the notifier
-        # tick), or advance/rewind land on a per-slug DB the notifier never
-        # reads and cursors silently reset.
-        with _kb.pin_first_board_resolution():
-            conn = None
-            try:
-                conn = _kbc.connect(board=board)
-                getattr(_kbn, op)(
-                    conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
-                    thread_id=sub.get("thread_id") or "", **extra,
-                )
-            except Exception as exc:
-                note_board_ioerr(exc, where=f"notifier:{op}", board=board, conn=conn)
-                raise
-            finally:
-                if conn is not None:
-                    conn.close()
+        from gateway.kanban_watchers_notifier import sub_op
+        sub_op(board, op, sub, **extra)
 
     def _kanban_advance(self, sub: dict, cursor: int, board: Optional[str] = None) -> None:
         self._kanban_sub_op(board, "advance_notify_cursor", sub, new_cursor=cursor)
