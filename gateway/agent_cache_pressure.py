@@ -118,12 +118,20 @@ def resolve_memory_high_mb(setting: Any) -> Optional[int]:
     return budget if budget >= _AUTO_BUDGET_FLOOR_MB else None
 
 
+def _agent_cache_section(config: Any) -> dict:
+    section = (config.get("agent") or {}).get("agent_cache") if isinstance(config, dict) else None
+    return section if isinstance(section, dict) else {}
+
+
+def explicit_idle_ttl(config: Any) -> Optional[float]:
+    """``agent.agent_cache.idle_ttl_secs`` as set in the *raw* config, else None."""
+    return _positive(_agent_cache_section(config).get("idle_ttl_secs"), float)
+
+
 def resolve_agent_cache_bounds(config: Any) -> AgentCacheBounds:
     """Read ``agent.agent_cache`` from the *raw* config: the gateway loader does not
     deep-merge ``DEFAULT_CONFIG``, so callers can tell "operator chose 128" from "unset"."""
-    section = (config.get("agent") or {}).get("agent_cache") if isinstance(config, dict) else None
-    if not isinstance(section, dict):
-        section = {}
+    section = _agent_cache_section(config)
     protect_recent = section.get("protect_recent")
     protect_parsed = _positive(protect_recent)
     # 0 means "shed anything" — distinct from unset.  The bool guard keeps `protect_recent: false`
@@ -132,7 +140,7 @@ def resolve_agent_cache_bounds(config: Any) -> AgentCacheBounds:
         protect_parsed = 0
     return AgentCacheBounds(
         max_size=_positive(section.get("max_size")),
-        idle_ttl_secs=_positive(section.get("idle_ttl_secs"), float),
+        idle_ttl_secs=explicit_idle_ttl(config),
         memory_high_mb=resolve_memory_high_mb(section.get("memory_high_mb", "auto")),
         max_evictions_per_pass=_positive(section.get("max_evictions_per_pass")) or _DEFAULT_MAX_EVICTIONS_PER_PASS,
         protect_recent=_DEFAULT_PROTECT_RECENT if protect_parsed is None else protect_parsed,
