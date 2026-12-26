@@ -3,6 +3,10 @@
 A chat belongs to at most one session host, and the proof is the session's signed lease grant. Everything here
 rides the relay contract as it is: a host's calls are ``outbound`` actions, the holder's word is in their result.
 
+A chat is its platform, the session's key and the chat id: ``scope_id`` in a hold is the SESSION KEY, not the guild.
+Each user of a channel can be a session of their own, on a computer of its own. An event's key is the one its adapter
+derived (``InboundEvent.session_key``), which is the gateway's for the same settings.
+
 **Hold** (``{"op": "fabric_hold", "holds": [{"grant", "chat": {"scope_id", "chat_id"} or null}], "release":
 [grant]}``, sent by a host every few seconds for the sessions that may work). Each grant is checked against the
 keyring. The result is ``{"success": true, "word": "nothing" | "coordinator_unreachable", "held": {session_id: ""
@@ -31,7 +35,12 @@ heard that computer for that session, in a hold or a frame. A computer it never 
 start. The coordinator grants a chat to another computer only with 45 s of it (``holder_quiet_s``), so a computer
 that keeps answering through its holder keeps its chat. The clock counts the time the holder's computer sleeps.
 
-In memory. A holder that restarts hears each host's next hold; its own lease and its move are FAB-H4.
+**Home.** With *home*, the computer of that name gets every chat no session holds, and may speak without a frame header
+in every chat another computer does not hold: a gateway that runs the bot's sessions itself, with no lease. Without
+it, a chat no session holds waits for a hold. ``DiscordHolder`` gives a home and no keys, so there no other computer
+can hold a chat. Before one process gets both, a restart must keep the home out of the chats that were held.
+
+Who holds what is in memory. A holder that restarts hears each host's next hold; its own lease and its move are FAB-H4.
 """
 
 from __future__ import annotations
@@ -62,6 +71,8 @@ WORD_NOTHING, WORD_UNREACHABLE = "nothing", "coordinator_unreachable"
 #: A refused frame's ``code``. Not the egress decline: the chat is fine, this session may not speak.
 FENCED = "fenced"
 COORDINATOR_DOWN_LINE = "The coordinator is down. Conversations already running continue; this one waits."
+TOO_LARGE_LINE = "That message is too large to hand on (over 1 MiB with its context), so it was not read. " \
+                 "Please send it in parts, or as a file."
 #: Actions that change nothing on the platform and so need no frame header.
 READ_ONLY_OPS = frozenset({"get_chat_info"})
 #: Actions that post a new message: a repeat of one is dropped by its key.
@@ -87,12 +98,12 @@ class ChatOwnership:
 
     def __init__(self, server: ConnectorServer, keys: Mapping[str, bytes], send: OutboundHandler, *,
                  say: Callable[[Mapping[str, Any], str], Awaitable[None]],
-                 coordinator_up: Callable[[], Awaitable[bool]],
+                 coordinator_up: Callable[[], Awaitable[bool]], home: str = "", buffer: Optional[Buffer] = None,
                  clock: Optional[Callable[[], float]] = None,
                  wall_ms: Callable[[], int] = lambda: int(time.time() * 1000)) -> None:
         self._server, self._keys, self._send, self._say = server, keys, send, say
         self._coordinator_up, self._clock, self._wall_ms = coordinator_up, clock or sleep_counting_clock(), wall_ms
-        self.buffer = Buffer()
+        self.buffer, self._home = buffer or Buffer(), home
         self.coordinator_reachable = True
         self._started = self._clock()
         self._sessions: dict[str, _Held] = {}
@@ -121,9 +132,9 @@ class ChatOwnership:
 
     # -- who holds what -----------------------------------------------------------------------------------------------
     def owner(self, chat: Chat) -> Optional[str]:
-        """The computer whose session holds *chat*."""
+        """The computer whose session holds *chat*, else the home."""
         session_id = self._owners.get(chat)
-        return self._sessions[session_id].host if session_id is not None else None
+        return self._sessions[session_id].host if session_id is not None else self._home or None
 
     def quiet_s(self, session_id: str, host: str) -> float:
         return self._clock() - self._heard.get((session_id, host), self._started)
@@ -132,7 +143,9 @@ class ChatOwnership:
         """Take one hold of *host*. "" when it holds the session (and the chat), else why not."""
         hold = hold if isinstance(hold, dict) else {}
         grant: Any = hold.get("grant")
-        where: Any = hold.get("chat")
+        if "chat" not in hold:  # taken as "no chat", it would leave the chat's messages here with nobody told
+            return "chat: name the session's chat, or null for a session in none"
+        where: Any = hold["chat"]
         errors = wire.verify_grant(grant, self._keys)
         if errors:
             return "grant refused: " + "; ".join(errors[:3])
@@ -179,7 +192,8 @@ class ChatOwnership:
             grant = hold.get("grant") if isinstance(hold, dict) else None
             session_id = grant.get("session_id") if isinstance(grant, dict) else None
             if refusal:
-                logger.warning("connector: hold of %s by %s refused: %s", session_id, link.gateway_id, refusal)
+                logger.warning("connector: hold of %s for chat %s by %s refused: %s", session_id,
+                               hold.get("chat") if isinstance(hold, dict) else None, link.gateway_id, refusal)
             if isinstance(session_id, str):
                 held[session_id] = refusal
         await self._drain(link.gateway_id)
@@ -201,15 +215,25 @@ class ChatOwnership:
         self._heard[(header["session_id"], host)] = self._clock()
         return ""
 
+    def _is_homes(self, link: Link, platform: str, action: Mapping[str, Any]) -> bool:
+        """A frame of the home gateway's own, into a chat no other computer holds. It does not name
+        its session, so a hold of any session in the chat id refuses it."""
+        if link.gateway_id != self._home or "frame_header" in action:
+            return False
+        ids = {str(action.get("chat_id")), str((action.get("metadata") or {}).get("thread_id"))}
+        return not any(chat[0] == platform and chat[2] in ids and self.owner(chat) != self._home
+                       for chat in self._owners)
+
     async def _outbound(self, link: Link, frame: Frame) -> dict[str, Any]:
         action = frame.get("action")
         if not isinstance(action, dict):
             action = {}
         op: Any = action.get("op")
         header: Any = action.get("frame_header")
+        platform = str(frame.get("platform") or next(iter(link.fronts), ""))
         if op == HOLD_OP:
-            return await self._hold(link, action, str(frame.get("platform") or next(iter(link.fronts), "")))
-        if op in READ_ONLY_OPS:
+            return await self._hold(link, action, platform)
+        if op in READ_ONLY_OPS or self._is_homes(link, platform, action):
             return await self._send(link, frame)
         refusal = self._fence(link.gateway_id, header)
         if refusal:
@@ -233,12 +257,17 @@ class ChatOwnership:
 
     # -- inbound: the buffer and its acknowledgements -----------------------------------------------------------------
     async def take(self, inbound: Any) -> None:
-        """The sink of an inbound adapter (``DiscordInbound``): *inbound* has the event's ``wire`` form."""
+        """The sink of an inbound adapter (``DiscordInbound``): *inbound* has the event's ``wire`` form and its
+        ``session_key``."""
         event = inbound.wire
-        chat = chat_of(event["source"]["platform"], event["source"])
-        self.buffer.add(chat, event)
+        source = event["source"]
+        chat = chat_of(source["platform"], {"scope_id": inbound.session_key, "chat_id": source["chat_id"]})
+        self.buffer.add(chat, event, getattr(inbound, "message_ids", ()))
         host = self.owner(chat)
         if host is not None:
+            if self._server.link_for(host) is None:
+                logger.warning("connector: a message in chat %s is held: %s is not connected (%d held)", chat, host,
+                               len(self.buffer.unacked({chat})))
             await self._drain(host)
         elif not self.coordinator_reachable and chat not in self._told:
             await self._say(event, COORDINATOR_DOWN_LINE)
@@ -250,15 +279,18 @@ class ChatOwnership:
             link = self._server.link_for(host)
             if link is None or host in self._idle:
                 return
-            chats = {chat for chat, session_id in self._owners.items() if self._sessions[session_id].host == host}
+            chats = {chat for chat in self.buffer.chats() if self.owner(chat) == host}
             for entry in self.buffer.unacked(chats):
                 if entry.sent_on is link or self.buffer.get(entry.buffer_id) is not entry:
+                    continue
+                if self.owner(entry.chat) != host:  # the chat went to another computer during a write
                     continue
                 try:
                     written = await self._server.deliver(host, entry.event, entry.buffer_id)
                 except FrameTooLarge as too_large:  # no link can ever carry it, and it would hold back the rest
                     logger.error("connector: event %s of %s is dropped: %s", entry.buffer_id, entry.chat, too_large)
                     self.buffer.ack(entry.buffer_id)
+                    await self._say(entry.event, TOO_LARGE_LINE)
                     continue
                 if not written or self._server.link_for(host) is not link:
                     return  # the link went; the next one drains
