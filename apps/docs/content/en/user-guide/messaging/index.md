@@ -711,7 +711,13 @@ display:
   #   separate             — send one message per tool (pre-v0.9 style; noisier)
   # Only applies where tool_progress is already enabled.
   tool_progress_grouping: accumulate   # accumulate | separate
+  # Post a call's line as soon as the model starts it; the arguments are filled in by edit.
+  tool_progress_early: false
 ```
+
+`tool_progress_early` works only when the model is reached through a claude-pool relay that has
+`tool_start_notice` on, and on platforms where the bot can edit and delete its messages. If the reply is
+retried and the call does not come, the line is removed again.
 
 An unrecognised `tool_progress` value — a typo, or a mode copied from another tool — is not read as a
 request for more output: the gateway logs it once and keeps the platform's own default, so a Telegram
