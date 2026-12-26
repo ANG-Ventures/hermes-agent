@@ -1017,11 +1017,11 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
 @router.delete("/tasks/{task_id}")
 def delete_task(task_id: str, board: Optional[str] = Query(None), force: bool = Query(False)):
     with _board_conn(board) as (board, conn):
-        # A live worker owns this row: deleting it amputates that worker mid-run (row, run
-        # history and event log all vanish). 409 so the UI can offer archive / force instead of
-        # a phantom success or a misleading 404.
-        with _map_errors(409, kanban_db.TaskRunningError):
+        from hermes_cli.kanban_linear_out import LinearOutRefused
+        try:   # 409: a live worker owns this row, or the board is enrolled in Linear (``code``: the UI offers archive)
             ok = kanban_db.delete_task(conn, task_id, force=force)
+        except (kanban_db.TaskRunningError, LinearOutRefused) as e:
+            return JSONResponse({"detail": str(e), **({"code": e.code} if hasattr(e, "code") else {})}, 409)
         if not ok:
             raise HTTPException(status_code=404, detail=f"task {task_id} not found")
         return {"deleted": True, "task_id": task_id}

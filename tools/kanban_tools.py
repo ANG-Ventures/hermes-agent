@@ -26,6 +26,7 @@ from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_create_warnings import brief_warnings
 from hermes_cli.kanban_db_project_link import same_dir_workspace
+from hermes_cli.kanban_lazy import Module
 from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA,
     KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENT_READ_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
@@ -34,6 +35,7 @@ from tools.kanban_tools_schemas import (
     KANBAN_REQUEST_REVIEW_SCHEMA, KANBAN_SCHEDULE_SCHEMA, KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
 
 logger = logging.getLogger(__name__)
+klh = Module("hermes_cli.kanban_linear_holds")
 
 
 def _current_session_id() -> Optional[str]:
@@ -1029,7 +1031,8 @@ def _handle_show(args: dict, **kw) -> str:
         out: dict[str, Any] = {
             "latest_review": _latest_review(kb, conn, tid, runs),
             "task": {**_fields(task, _TASK_FIELDS),
-                     "artifact_pointer": _read_pointer(getattr(task, "artifact_pointer", None))},
+                     "artifact_pointer": _read_pointer(getattr(task, "artifact_pointer", None)),
+                     **klh.field(klh.holds(conn, [task]).get(tid))},
             "parents": store.parent_ids(tid),
             # Non-terminal parents; on a running card this means the dependency
             # gate is not holding it and kanban_complete will refuse.
@@ -1115,8 +1118,7 @@ def _handle_list(args: dict, **kw) -> str:
     _check(limit >= 1, "limit must be >= 1")
     _check(limit <= KANBAN_LIST_MAX_LIMIT, f"limit must be <= {KANBAN_LIST_MAX_LIMIT}")
     with _board(args.get("board"), verb="list", card_ids=()) as (kb, conn):
-        # Match CLI list: dependencies cleared since the last dispatcher tick
-        # should be visible to orchestrators immediately.
+        # Match CLI list: show dependencies cleared since the last dispatcher tick.
         store = kb.SqliteRecordStore(conn)
         promoted = store.recompute_ready()
         # One extra row lets the output report truncation without dumping the board.
@@ -1125,12 +1127,12 @@ def _handle_list(args: dict, **kw) -> str:
             tenant=args.get("tenant"), include_archived=include_archived, limit=limit + 1)
         truncated = len(rows) > limit
         tasks = rows[:limit]
+        held = klh.holds(conn, tasks)
         # Session-first view (same rule as ``hermes kanban list``): when the
         # caller has a session, only THIS session's cards come back in full;
         # every other session's card collapses to id/status/title.
         # ``all=true`` restores the flat view.
-        grouped: dict[str, Any] = {}
-        home = frozenset()
+        grouped, home, mine = {}, frozenset(), tasks
         if not flat:
             from agent.subagents.background import _current_origin_session_id
 
@@ -1139,20 +1141,18 @@ def _handle_list(args: dict, **kw) -> str:
         if home:
             mine = [t for t in tasks if t.session_id and t.session_id in home]
             others = [t for t in tasks if not (t.session_id and t.session_id in home)]
-            summaries = [_task_summary_dict(kb, conn, t) for t in mine]
             grouped = {
                 "grouped": True,
                 "this_session_count": len(mine),
                 "other_sessions": [
                     {"id": t.id, "status": t.status, "title": t.title,
-                     **({"unhomed": True} if getattr(t, "unhomed", False) else {})}
+                     **({"unhomed": True} if getattr(t, "unhomed", False) else {}), **klh.field(held.get(t.id))}
                     for t in others],
                 "other_sessions_note": (
                     "not yours: comment, don't act (foreign_ok/--takeover "
                     "REASON to act; all=true for the flat view)"),
             }
-        else:
-            summaries = [_task_summary_dict(kb, conn, t) for t in tasks]
+        summaries = [{**_task_summary_dict(kb, conn, t), **klh.field(held.get(t.id))} for t in mine]
         return json.dumps({
             "tasks": summaries,
             **grouped,

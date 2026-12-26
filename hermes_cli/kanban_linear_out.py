@@ -2,7 +2,7 @@
 
 Design v0.4 (t_dfee554a), owner ruling Q3 = option B, operator cuts S1/S3 of 2026-12-16. Nothing in the runtime
 constructs a :class:`Gate` or calls :func:`enroll`, and no config key does: a board is "enrolled" for this slice only
-when a caller passes a :class:`Gate` to a kanban verb (``claim_task``, ``delete_task``, ``delete_archived_task``).
+when a caller passes a :class:`Gate` to a kanban verb (``claim_task``).
 With no gate those verbs run exactly as before. No network, no credentials: the transports are injected.
 
 * **Pending is derived (P1).** The capture triggers (:mod:`hermes_cli.kanban_db_capture`) stamp every changed
@@ -46,7 +46,8 @@ With no gate those verbs run exactly as before. No network, no credentials: the 
   direction: a local text part led by ``origin:`` (a second ``origin:`` line under the header) is refused before any
   request, :data:`ORIGIN_LINE_EGRESS`, pending until the agent changes that line. Named limits: an agent's own body whose first line begins ``origin:`` is
   read as the header and that line is not sent; a person cannot start a Linear description with ``origin:``.
-* **No hard delete (S1).** On an enrolled board ``delete_task`` and ``delete_archived_task`` are refused; archive is
+* **No hard delete (S1).** On an enrolled board ``delete_task`` and ``delete_archived_task`` are refused
+  (:mod:`hermes_cli.kanban_linear_holds`, which also says why a card is held); archive is
   a status the flush sends like any other.
 """
 from __future__ import annotations
@@ -1576,11 +1577,6 @@ class Gate:
         """The ``claim_rejected`` payload for ``refusal``: the fixed reason, plus the exception behind it if any."""
         detail = self.claim_denied_detail if refusal == self.claim_denied else ""
         return {"reason": refusal, **({"detail": detail} if detail else {})}
-
-    def refuse_hard_delete(self, task_id: str) -> None:
-        """S1: cards on an enrolled board are never hard-deleted; archive is the only removal."""
-        raise LinearOutRefused(REFUSE_HARD_DELETE, f"refused: {task_id} is on a board enrolled in Linear, where cards "
-                               "are never hard-deleted; archive it instead")
 
 
 FLUSH_BUDGET_SECONDS = 15.0  # the total a verb or a claim waits for its flush; the local change stands either way
