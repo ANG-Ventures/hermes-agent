@@ -198,20 +198,87 @@ def test_a_write_that_landed_unread_is_not_taken_for_the_persons(b):
     assert b.local[:2] == b.issue[:2] == (HUMAN, "alpha step two") and b.state == lo.CONFIRMED
 
 
-def test_a_write_that_did_not_land_is_no_base_for_the_other_field(b):
+@pytest.mark.parametrize("read_back", [True, False])
+def test_a_write_that_did_not_land_is_no_base_for_the_other_field(b, read_back):
     """The agent's title and body never reached Linear, then a person wrote that same title and another body: the equal
     title is no proof that the send landed, so the body is a collision."""
+    write, read = b.fake._write_batch, b.fake._ReadBatch
+
+    def lost(v):
+        raise OSError("synthetic outage")
+
+    def down(query, v):
+        if not read_back:
+            b.monkeypatch.setattr(b.fake, "_ReadBatch", lost)
+        raise OSError("synthetic outage")
+    b.monkeypatch.setattr(b.fake, "_write_batch", down)
+    b.edit("--title", HUMAN, "--body", "alpha step")
+    assert b.sync()["exit"] == 3 and b.issue[:2] == (OLD, "alpha note")
+    b.monkeypatch.setattr(b.fake, "_write_batch", write)
+    b.monkeypatch.setattr(b.fake, "_ReadBatch", read)
+    b.fake.person_edit(b.iid, title=HUMAN, description="bravo step")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit body"] and len(b.said()) == 1
+    assert (b.local[1], b.issue[1]) == ("alpha step", "bravo step")
+
+
+def test_a_person_who_writes_half_of_what_the_agent_could_not_send_collides_with_nothing(b):
     write = b.fake._write_batch
 
     def down(query, v):
         raise OSError("synthetic outage")
     b.monkeypatch.setattr(b.fake, "_write_batch", down)
     b.edit("--title", HUMAN, "--body", "alpha step")
-    assert b.sync()["exit"] == 3 and b.issue[:2] == (OLD, "alpha note")
+    assert b.sync()["exit"] == 3
     b.monkeypatch.setattr(b.fake, "_write_batch", write)
-    b.fake.person_edit(b.iid, title=HUMAN, description="bravo step")
-    assert b.sync()["exit"] == 3 and b.held == ["person_edit body"] and len(b.said()) == 1
-    assert (b.local[1], b.issue[1]) == ("alpha step", "bravo step")
+    b.fake.person_edit(b.iid, title=HUMAN)
+    assert b.sync()["exit"] == 0 and b.held == [] and b.said() == []
+    assert b.local[:2] == b.issue[:2] == (HUMAN, "alpha step") and b.state == lo.CONFIRMED
+
+
+def test_a_write_whose_reply_was_lost_is_still_our_own_text(b):
+    """Reply and read-back are lost, the text landed. What Linear holds of it is the agent's, not a person's."""
+    read = b.fake._ReadBatch
+
+    def lost(v):
+        raise OSError("synthetic outage")
+    write = b.fake._write_batch
+
+    def then_down(query, v):
+        write(query, v)
+        b.monkeypatch.setattr(b.fake, "_ReadBatch", lost)
+        raise TimeoutError("synthetic lost reply")
+    b.monkeypatch.setattr(b.fake, "_write_batch", then_down)
+    b.edit("--body", "alpha step")
+    assert b.sync()["exit"] == 3 and b.issue[1] == "alpha step"
+    b.monkeypatch.setattr(b.fake, "_write_batch", write)
+    b.monkeypatch.setattr(b.fake, "_ReadBatch", read)
+    b.edit("--body", "alpha step two")
+    b.fake.person_edit(b.iid, title=HUMAN)
+    assert b.sync()["exit"] == 0 and b.held == []
+    assert b.local[:2] == b.issue[:2] == (HUMAN, "alpha step two") and b.state == lo.CONFIRMED
+
+
+def test_an_inline_send_that_was_not_read_back_is_a_baseline_too(tmp_path, monkeypatch, all_assignees_spawnable):
+    b = Board(tmp_path, monkeypatch, send="inline")
+    update, read = b.fake._IssueUpdate, b.fake._Issue
+
+    def lost(v):
+        raise OSError("synthetic outage")
+
+    def then_down(v):
+        reply = update(v)
+        monkeypatch.setattr(b.fake, "_Issue", lost)
+        monkeypatch.setattr(b.fake, "_ReadBatch", lost)
+        return reply
+    batch = b.fake._ReadBatch
+    monkeypatch.setattr(b.fake, "_IssueUpdate", then_down)
+    b.run("edit", b.card, "--title", AGENT, "--priority", "40")
+    assert b.issue[0] == AGENT and b.state == lo.PENDING
+    for name, real in (("_IssueUpdate", update), ("_Issue", read), ("_ReadBatch", batch)):
+        monkeypatch.setattr(b.fake, name, real)
+    b.fake.person_edit(b.iid, title=OLD, priority=2)
+    assert b.sync()["exit"] == 0 and b.held == []
+    assert b.local == (OLD, "alpha note", 70) and b.issue == (OLD, "alpha note", 2)
 
 
 @pytest.mark.parametrize("read_back", [True, False])
@@ -237,6 +304,23 @@ def test_a_person_who_restores_the_old_values_after_our_write_is_followed(b, rea
     b.monkeypatch.setattr(b.fake, "_ReadBatch", read)
     assert b.sync()["exit"] == 0 and b.held == []
     assert b.local == (OLD, "alpha step", 70) and b.issue == (OLD, "alpha step", 2) and b.state == lo.CONFIRMED
+
+
+def test_a_priority_the_person_restores_over_a_split_receipt_is_followed(tmp_path, monkeypatch, all_assignees_spawnable):
+    """The issue took the agent's body and priority and the record failed: Linear's own answer to that write is what the
+    person's old priority is measured against."""
+    b = Board(tmp_path, monkeypatch, split=True)
+    fake, attach = b.fake, b.fake._AttachmentCreate
+    monkeypatch.setattr(fake, "_stored", lambda iid: {k: fake._node(fake.issues[iid])[k] for k in (
+        "id", "title", "description", "priority", "state", "team")})
+    monkeypatch.setattr(fake, "_AttachmentCreate", lambda v: ({"attachmentCreate": None}, "synthetic failure"))
+    b.edit("--body", LARGE_SOURCE, "--priority", "40")
+    assert b.sync()["exit"] == 3 and b.issue[2] == 3 and b.held == []
+    monkeypatch.setattr(fake, "_AttachmentCreate", attach)
+    fake.person_edit(b.iid, priority=2)
+    step = b.sync()
+    assert step["exit"] == 0 and b.held == [], step
+    assert b.local == (OLD, LARGE_SOURCE, 70) and b.issue == (OLD, LARGE_SOURCE, 2) and b.state == lo.CONFIRMED
 
 
 def test_a_stale_read_back_is_not_taken_for_a_person_who_undid_our_write(b):
@@ -382,6 +466,14 @@ def test_a_priority_only_the_person_changed_is_taken_in_the_same_step(b, verb):
     assert step["exit"] == 0 and b.held == [], step
     assert b.local == (AGENT, "alpha note", 90) and b.issue == (AGENT, "alpha note", 1)
     assert b.events("linear_priority_kept") == []                  # the agent had not touched it
+
+
+def test_a_claim_takes_the_persons_priority_when_the_texts_already_agree(b):
+    b.edit("--title", HUMAN)
+    b.fake.person_edit(b.iid, title=HUMAN, priority=1)
+    step = b.run("claim", b.card)
+    assert step["exit"] == 0 and b.held == [], step
+    assert b.local == (HUMAN, "alpha note", 90) and b.issue == (HUMAN, "alpha note", 1)
 
 
 # --- 3. a hold is said in Linear --------------------------------------------------------------------------------------
