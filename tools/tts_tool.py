@@ -597,7 +597,7 @@ def _xai_requirements() -> bool:
         # Same ordering as _generate_xai_tts / XAIStreamer: an explicit key wins over the
         # subscription OAuth bearer (which 403s on metered /v1/tts) — never touch the OAuth
         # pool for an availability probe when a key is configured. See #87045, #113727.
-        return bool(resolve_xai_http_credentials(prefer_api_key=True).get("api_key"))
+        return bool(resolve_xai_http_credentials(prefer_api_key=True, probe=True).get("api_key"))
     except Exception:
         return False
 

@@ -844,6 +844,7 @@ def _child_main(job_dir: Path, *, code_moved: Optional[str] = None) -> int:
         GatewayStartupMixin._register_config_hooks(
             "shell-hook/webhook registration failed in detached delegation child", level=logging.WARNING)
         heartbeat.set_phase("agent")
+        from agent.subagents.auth_lock_retry import with_auth_lock_retry  # health: allow PLC0415 -- third-party deps boot first
         from hermes_cli.config import load_config
         from gateway.run import _resolve_runtime_agent_kwargs, _resolve_runtime_agent_kwargs_for_provider
 
@@ -851,8 +852,9 @@ def _child_main(job_dir: Path, *, code_moved: Optional[str] = None) -> int:
         continuation = spec.get("continuation")
         runner, _interrupt, parent = build_parent_and_runner(
             record, continuation, (load_config() or {}).get("delegation") or {},
-            resolve_default=_resolve_runtime_agent_kwargs,
-            resolve_for_provider=_resolve_runtime_agent_kwargs_for_provider,
+            resolve_default=lambda: with_auth_lock_retry(_resolve_runtime_agent_kwargs),
+            resolve_for_provider=lambda provider, **kw: with_auth_lock_retry(
+                lambda: _resolve_runtime_agent_kwargs_for_provider(provider, **kw)),
             source="gateway_recovery" if continuation else "gateway_detached",
         )
         parent_box["parent"] = parent

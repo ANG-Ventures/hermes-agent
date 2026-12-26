@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 # ``agent.subagents.config``. Mutable flag globals live only in their owning module.
 from agent.subagents import child_run as _child_run  # a run's knobs are read, and patched, there
 from agent.subagents import config as delegate_tool_config
-from agent.subagents import results_folder
+from agent.subagents import auth_lock_retry, results_folder
 from agent.subagents import live_log  # called through its owner so a rebinding of live_log.create_live_transcripts applies
 from agent.subagents.auto_resume import refuse_waiting_duplicates
 from agent.subagents.dispatch_receipts import admit
@@ -4704,8 +4704,7 @@ def _delegate_task_impl(
     # ({provider, model, base_url, api_key, api_mode}); the /review engine
     # uses it to route its reviewer subagent onto ``auxiliary.review``
     # without touching the global delegation pin.
-    # Keep the route and its fallback policy together through child construction
-    # (upstream c47bf78d68): ``routing_cfg`` rides into _build_child_agent.
+    # ``routing_cfg`` rides into _build_child_agent, keeping route and fallback policy together (upstream c47bf78d68).
     routing_cfg = credentials_cfg if credentials_cfg is not None else cfg
     try:
         from tools.delegate_tool_fork import normalize_inherit_mode, resolve_inherit_mode
@@ -4721,7 +4720,8 @@ def _delegate_task_impl(
         # own route) resolves once, here. Every other call asks the active delegation provider per task, below.
         _own_route = None
         if _only_parent_routes or model or provider or credentials_cfg is not None or _recovery_spec:
-            _own_route = _resolve_delegation_credentials({} if _only_parent_routes else routing_cfg, parent_agent)
+            _own_route = auth_lock_retry.call_route(
+                _resolve_delegation_credentials, {} if _only_parent_routes else routing_cfg, parent_agent, _recovery_spec)
     except ValueError as exc:
         return tool_error(str(exc))
     if _recovery_spec and not model and _inherited_route and _model_pinned:
