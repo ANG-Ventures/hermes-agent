@@ -68,6 +68,7 @@ from hermes_cli import kanban_mirror_egress as eg
 from hermes_cli import linear_client as lc
 from hermes_cli.kanban_linear_request import LinearError, Requests
 from hermes_cli.kanban_linear_split_wire import SplitWire
+from hermes_cli.kanban_linear_unarchive import ISSUE_ARCHIVED, ISSUE_ID_OPS, RestoreArchived
 from hermes_cli.kanban_linear_write_batch import WriteBatch
 from hermes_cli.kanban_linear_token import TOKEN_EARLY, CachedToken  # noqa: F401  (TOKEN_EARLY: read by its callers here)
 
@@ -89,7 +90,8 @@ _ISSUE = ("id title description priority updatedAt team { id } creator { id } st
 # t_b4f6da79: Linear User.app / User.active are non-null Booleans (operator provider read 2026-12-21); selected only on a
 # moratorium_intake board, so no other board's request changes.
 _ISSUE_CREATOR, _ISSUE_CREATOR_VERIFIED = "creator { id } state {", "creator { id app active } state {"
-_ISSUE_WITH_LINK_SOURCE = _ISSUE.replace("id url metadata", "id url metadata creator { id }")
+# t_f80c0382: a read by id also finds an archived issue (in the trash or not); the poll's listing leaves them out
+_ISSUE_WITH_LINK_SOURCE = _ISSUE.replace("id url metadata", "id url metadata creator { id }") + " archivedAt trashed"
 _COMMENTS = "nodes { id body user { id } } pageInfo { hasNextPage endCursor }"
 _NOT_MINE = "filter: { user: { id: { neq: $me } } }"   # the inbound poll alone: this app's own comments are not news
 _ATTACHMENTS = "nodes { id url metadata creator { id } } pageInfo { hasNextPage endCursor }"
@@ -130,6 +132,7 @@ DOCS = {
     "CommentCreate": "mutation CommentCreate($input: CommentCreateInput!) { commentCreate(input: $input) { success } }",
     "AttachmentCreate": ("mutation AttachmentCreate($input: AttachmentCreateInput!) { attachmentCreate(input: $input)"
                          " { success } }"),
+    "IssueUnarchive": "mutation IssueUnarchive($id: String!) { issueUnarchive(id: $id) { success } }",
 }
 POLL_COMMENTS = DOCS["Comments"].replace("$after: String)", "$after: String, $me: ID!)").replace(
     "after: $after)", f"after: $after, {_NOT_MINE})")
@@ -499,7 +502,7 @@ class _CheckpointReadback(dict):
         self.checkpoint_record, self.checkpoint_state = record, state
 
 
-class LinearTransport(Requests, SplitWire, WriteBatch):
+class LinearTransport(Requests, SplitWire, WriteBatch, RestoreArchived):
     def __init__(self, conn: Optional[sqlite3.Connection], team_id: str, namespace: str, token_source: Callable[[], str],
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
                  real_text: bool = False, intake: bool = False, large: bool = False,
@@ -554,7 +557,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch):
         doc = self._mutation_doc(op)
         if is_mutation(doc):
             lc.check_team_pin(op, self._wire_variables(variables, sizing=True) if self.split_index else variables,
-                              self.team_id, self.owned, ("IssueUpdate",))   # it walks every value: not a whole index
+                              self.team_id, self.owned, ISSUE_ID_OPS)   # it walks every value: not a whole index
             if self.large:
                 self._check_request_size(op, doc, variables)
             if self._collect is not None:   # a batch is being put together: simulate, queue, never send here
@@ -2057,10 +2060,6 @@ class LinearTransport(Requests, SplitWire, WriteBatch):
         out; only ``blocks`` is reported, and it stays a block."""
         return self._observe(issue_id, workflow_only=False)
 
-    def workflow_state(self, issue_id: str) -> Optional[str]:
-        """For hold reconciliation only. This is not a claim observation."""
-        return self._observe(issue_id, workflow_only=True).state_name
-
     def _observe(self, issue_id: str, *, workflow_only: bool) -> NativeObservation:
         try:
             valid = isinstance(issue_id, str) and str(uuid.UUID(issue_id)) == issue_id.lower()
@@ -2087,7 +2086,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch):
         if "archivedAt" not in node:
             return incomplete("archive_unknown")
         if node["archivedAt"] is not None:
-            return incomplete("issue_archived")
+            return incomplete(ISSUE_ARCHIVED)
         state = node.get("state")
         if not (isinstance(state, dict) and isinstance(state.get("id"), str) and state["id"]
                 and isinstance(state.get("name"), str) and state["name"]):
@@ -2323,7 +2322,7 @@ class DryRunTransport(LinearTransport):
         self.counts["link"] += 1
 
     def _call(self, op: str, variables: dict) -> tuple[dict, str]:
-        if not self.large and is_mutation(DOCS[op]):
+        if is_mutation(DOCS[op]) and (not self.large or op == "IssueUnarchive"):   # a large board's batches: send_batch
             self.recorded.append(op)
         return super()._call(op, variables)
 

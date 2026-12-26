@@ -153,6 +153,23 @@ def test_a_new_card_that_could_not_be_sent_refuses_its_claim_with_the_time(linea
     assert step["exit"] == 1 and step["ops"] == [] and "linear_quota_paced until 2027-" in step["stderr"], step
 
 
+def test_a_claim_paced_while_it_restores_an_archived_issue_names_the_quota(linear, clock):
+    card, real = linear.cards[0], linear.fake.post
+    with contextlib.closing(kb.connect()) as conn:
+        rid = conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?", (card,)).fetchone()
+    linear.fake._IssueArchive({"id": lt.linear_id(rid[0])})
+
+    def post(url, body, headers, timeout):
+        if json.loads(body)["operationName"] == "IssueUnarchive" and linear.fake.left() > 0:
+            linear.fake.drain(0)
+            linear.fake.hourly, linear.fake.retry_after = 60, "120"
+        return real(url, body, headers, timeout)
+    linear.fake.post = post
+    step = linear.run("claim", card)
+    assert step["ops"][-1] == "IssueUnarchive" and clock.slept == [], step
+    assert step["exit"] == 1 and "linear_quota_paced until 2027-" in step["stderr"], step
+
+
 @pytest.mark.parametrize("named_by", ["header", "path"])
 def test_the_limit_of_one_operation_pauses_nothing_else(linear, clock, named_by):
     """``X-RateLimit-Endpoint-Name``, or an error on one field: today's handling, the same request again after its Retry-After. A claim does not wait."""
