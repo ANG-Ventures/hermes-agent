@@ -273,6 +273,22 @@ async def test_two_users_sessions_in_one_channel_can_be_on_two_computers(rig, di
     assert (a.messages(), b.messages()) == (["1"], ["2"])
 
 
+@pytest.mark.asyncio
+async def test_a_computer_the_holder_has_not_heard_for_45_s_no_longer_keeps_its_chat_from_another(rig, dial):
+    """5212bda54c18 (card t_e9af36c8): a computer that went down never releases, and after /new the chat's next
+    session, on another computer, was refused for good."""
+    a, b = await dial(A), await dial(B)
+    assert await a.hold(rig.grant("s1", A, 1)) == {"s1": ""}
+    rig.clock += 44
+    assert await b.hold(rig.grant("s2", B, 1)) == {"s2": f"the chat is {A}'s"}
+    rig.clock += 1                          # a session whose holder is silent for 30 s has stopped itself by now
+    assert await b.hold(rig.grant("s2", B, 1)) == {"s2": ""}
+    assert await a.hold(rig.grant("s1", A, 1)) == {"s1": f"the chat is {B}'s"}     # back, and the chat has gone
+    await rig.message(1)
+    await async_wait_until(lambda: b.inbound, what="the chat's message at its new computer")
+    assert a.inbound == []
+
+
 # ---- the buffer and its acknowledgements ----------------------------------------------------------------------------
 
 @pytest.mark.asyncio

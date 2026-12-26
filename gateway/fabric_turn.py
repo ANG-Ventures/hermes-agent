@@ -42,32 +42,44 @@ def _has_model_choice(runner: Any, session_key: str, source: Any) -> bool:
 
 
 def _refusal(config: Any) -> str:
-    """Why no chat of this profile can run on a pool computer, or ""."""
+    """Why no chat of this profile can run on a pool computer, or "". The session process runs the profile's shell
+    as the pool login on the local terminal, behind the pool host's gate and no other hook
+    (``kanban_loop_stub.derive_config``): a profile that sandboxes its terminal or gates it with hooks of its own
+    would run without either."""
     if not is_truthy_value((config.get("compression") or {}).get("in_place"), default=True):
         return ("This profile has `compression.in_place: false`: a compaction would give the chat a new session id, "
                 "which the lease on the pool computer does not cover. Nothing ran. `/host clear` runs the chat here.")
+    backend = str((config.get("terminal") or {}).get("backend") or "local").strip().lower()
+    if backend != "local":
+        return (f"This profile has `terminal.backend: {backend}`, and a chat on a pool computer runs its commands "
+                "there as the pool's login, outside that sandbox. Nothing ran. `/host clear` runs the chat here.")
+    if config.get("hooks"):
+        return ("This profile has `hooks` of its own, and a chat on a pool computer runs behind the pool computer's "
+                "gate only. Nothing ran. `/host clear` runs the chat here.")
     return ""
 
 
-async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, source: Any, session_id: str,
-                          session_key: Optional[str], run_generation: Optional[int],
+async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, channel_prompt: Optional[str], source: Any,
+                          session_id: str, session_key: Optional[str], run_generation: Optional[int],
                           has_history: bool) -> Optional[dict[str, Any]]:
     from gateway.run import _load_gateway_config
-    config = _load_gateway_config()
+    from hermes_constants import get_hermes_home, profile_name_for_home
+    config, home = _load_gateway_config(), get_hermes_home()
     store = getattr(runner, "session_store", None)
-    if host_pin.sessions_mode(config) != host_pin.FABRIC or not session_key or store is None:
+    on = host_pin.sessions_mode(config) == host_pin.FABRIC
+    # Off, a profile that placed a chat once still tells ``run`` of the turn: it runs here, in no copy.
+    if not session_key or store is None or not (on or (home / host_pin.PLACED_FILE).is_file()):
         return None
     from agent.secret_scope import get_secret_str
     from fabric.session.stub import HostUnavailable
     from gateway.config import platform_value
-    from hermes_constants import get_hermes_home, profile_name_for_home
-    home = get_hermes_home()
+    from gateway.run_config_loaders import ephemeral_prompt_for_turn
     # The holder gives a chat to one session. A forum topic and each user of a group are sessions of their own in
     # one chat id, so the session key is the chat's scope here.
     chat = {"scope_id": session_key, "chat_id": str(source.chat_id)} if source.chat_id else None
     still_current = runner._run_still_current_fn(session_key, run_generation)
     try:
-        pinned = await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host)
+        pinned = on and await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host)
         if pinned and _refusal(config):
             return runner._proxy_error_result(_refusal(config))
         if pinned and _has_model_choice(runner, session_key, source):
@@ -76,7 +88,8 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, sou
                 "computer runs the profile's model. Nothing ran. Clear the model choice, or `/host clear` to run here.")
         result = await session_hosts(runner).run(
             config, store, session_key, home=home, profile=profile_name_for_home(home) or "default",
-            session_id=session_id, message=message, context_prompt=context_prompt,
+            session_id=session_id, message=message,
+            context_prompt=ephemeral_prompt_for_turn(runner, source, context_prompt, channel_prompt) if pinned else "",
             platform=platform_value(getattr(source.platform, "value", source.platform)), chat=chat,
             token=get_secret_str(TOKEN_NAME), cancelled=lambda: not still_current(), has_history=has_history)
     except (host_pin.PinnedHostUnavailable, HostUnavailable) as unavailable:
@@ -115,10 +128,10 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, sou
 
 
 async def run_off_host(runner: Any, *, history: list, event_message_id: Optional[str], scheduled_heartbeat: bool,
-                       **turn: Any) -> Optional[dict[str, Any]]:
+                       channel_prompt: Optional[str] = None, **turn: Any) -> Optional[dict[str, Any]]:
     """The turn's result when it ran on the pinned pool host or through the proxy; None when it runs here."""
     spoken = any(row.get("role") in ("user", "assistant") for row in history or ())
-    placed = await _on_pinned_host(runner, has_history=spoken, **turn)
+    placed = await _on_pinned_host(runner, has_history=spoken, channel_prompt=channel_prompt, **turn)
     if placed is not None or not runner._get_proxy_url():
         return placed
     return await runner._run_agent_via_proxy(history=history, event_message_id=event_message_id,
