@@ -480,11 +480,12 @@ def test_the_wait_event_carries_each_hosts_own_reason(request, allocd, monkeypat
 
 def test_host_reasons_are_bounded_to_whole_hosts():
     text = _pr.allocd_refusal("all_closed", {"hosts": {f"host-{i:02d}": {"reason": "x; y" * 100} for i in range(40)}})
-    assert len(text) <= _pr.HOST_REASONS_MAX + len("allocd: all_closed; ")
+    assert len(text) <= _pr.HOST_REASONS_MAX
     *rows, more = text.split("; ")[1:]
     assert more == f"+{40 - len(rows)} more"
     assert {len(r) for r in rows} == {len("host-00: ") + _pr.HOST_REASON_MAX}
     assert _pr.allocd_refusal("allocd_slow", None) == "allocd: allocd_slow"
+    assert len(_pr.allocd_refusal("x" * 5000, {"hosts": {"a": {"reason": "y" * 5000}}})) <= _pr.HOST_REASONS_MAX
 
 
 def test_a_host_dropped_before_the_ask_is_logged_once_per_tick(request, allocd, monkeypatch, caplog):

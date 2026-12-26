@@ -414,8 +414,8 @@ class DispatchResult:
     lock_waited_s: float = 0.0
     """Seconds this tick waited for the board's dispatch lock (t_3e5a3881)."""
     skipped_locked: bool = False
-    """True when this tick was skipped because another process still held the
-    board's dispatch lock when its wait ended (#35240). A losing dispatcher does no
+    """True when this tick was skipped because another process still held the board's dispatch lock
+    when its wait ended (#35240), or a pause came during it (``spawn_paused``). A losing dispatcher does no
     DB writes this tick — the lock holder is making progress on the same
     board. This is the steady-state signal that a single-writer guard is
     actively preventing two dispatchers from racing on ``kanban.db``."""
@@ -4193,6 +4193,7 @@ def _dispatch_once_steps(
     defer_pool_clone: bool = False,
     defer_maintenance: bool = False,
     lock_wait_s: float = 0.0,
+    may_dispatch: Optional[Callable[[], bool]] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock (#35240).
 
@@ -4202,6 +4203,7 @@ def _dispatch_once_steps(
     pass ``kanban_dispatch_turn.TICK_LOCK_WAIT_S``) returns an empty
     ``DispatchResult`` with ``skipped_locked=True`` and does no DB writes.
     The lock is per board DB path: unrelated boards never wait for each other.
+    ``may_dispatch``: the caller's pause gate (``kanban_dispatch_turn.tick_lock``).
     """
     from hermes_cli import kanban_tick_steps as _kts
     _prefetch_t0 = time.monotonic()
@@ -4256,12 +4258,10 @@ def _dispatch_once_steps(
         )
         _kb._fire_dispatch_tick_hook(result, board=board, dry_run=dry_run)
         return result
-    with tick_lock(db_path, lock_wait_s) as lock:
+    with tick_lock(db_path, lock_wait_s, may_dispatch) as lock:
         _kts.add("lock", (time.monotonic() - _lock_t0) * 1000.0)
         if not lock.held:
-            result = DispatchResult(skipped_locked=True, lock_holder=lock.holder)
-            _kb._log.warning("%s; this tick waited %.1fs (board=%s)",
-                             _kb.format_dispatch_lock_skip(lock.holder), lock.waited_s, db_path)
+            result = skipped_tick(lock, db_path)
         else:
             window = _kbc.TickLockWindow(db_path, enabled=narrow_lock_enabled())
             window.phases["pr_gate_prefetch.unlocked"] = _prefetch_s   # before the lock was taken
@@ -6796,7 +6796,8 @@ def admit_once(
         # A waiting tick has the next gap (t_3e5a3881); the turn is bounded, so this never starves admit.
         with (contextlib.nullcontext(False) if tick_is_waiting(db_path)
               else _kbc._dispatch_tick_lock(db_path, who=f"admit {task_id}")) as held:
-            if held:
+            # Asked again under the lock: a tick may have taken its turn since the first look.
+            if held and not tick_is_waiting(db_path):
                 window = _kbc.TickLockWindow(db_path, enabled=narrow_lock_enabled())
                 result = _dispatch_once_locked(
                     conn, spawn_fn=spawn_fn, board=board, max_spawn=max_spawn,
@@ -10726,7 +10727,7 @@ from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_default_assignee as _kbda
 from hermes_cli import kanban_db_workspace as _kbw
 from hermes_cli import kanban_delegations_board as _kdb
-from hermes_cli.kanban_dispatch_turn import TICK_LOCK_WAIT_S, tick_is_waiting, tick_lock
+from hermes_cli.kanban_dispatch_turn import TICK_LOCK_WAIT_S, skipped_tick, tick_is_waiting, tick_lock
 # Sibling import is last too: ``kanban_db_respawn_guard`` defers its own
 # ``_kb`` import, so this binds even while ``kanban_db`` is mid-import, and it
 # keeps ``kanban_db_dispatch.check_respawn_guard`` patchable for tests. The window

@@ -16,7 +16,7 @@ from __future__ import annotations
 import contextlib
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Optional
@@ -32,9 +32,11 @@ _POLL_S = 0.05
 
 @dataclass
 class TickLock:
-    """``held``: this tick has the board. ``waited_s`` and ``holder`` (the last one seen) explain a skip."""
+    """``held``: this tick has the board. ``paused``, ``waited_s`` and ``holder`` (the last one seen) explain
+    a skip."""
 
     held: bool = False
+    paused: bool = False
     waited_s: float = 0.0
     holder: dict = field(default_factory=dict)
 
@@ -52,7 +54,7 @@ def _try_exclusive(handle: BinaryIO) -> bool:
 
 
 class _Turn:
-    """This tick's claim on the next gap; a board whose turn file cannot be opened has no turns."""
+    """This tick's claim on the next gap; a board whose turn file cannot be opened or stamped has no turns."""
 
     def __init__(self, db_path: Path, wait_s: float):
         self._spacing_s = TURN_SPACING * wait_s
@@ -60,19 +62,23 @@ class _Turn:
         self._handle: Optional[BinaryIO] = None
         if wait_s > 0:
             with contextlib.suppress(OSError):
-                self._handle = _turn_path(db_path).open("a+b")
+                # Unbuffered: a stamp that failed must not be tried again, and raise, when the file closes.
+                self._handle = _turn_path(db_path).open("a+b", buffering=0)
 
     def claim(self) -> None:
         if self._handle is None or self._claimed or not _try_exclusive(self._handle):
             return
         now = time.time()
-        # A stamp from the future (the clock was set back) does not block a turn.
-        if 0 <= now - self._last_claim() < self._spacing_s:
-            _kbc._unlock(self._handle)
+        try:
+            # A stamp from the future (the clock was set back) does not block a turn.
+            if 0 <= now - self._last_claim() < self._spacing_s:
+                _kbc._unlock(self._handle)
+                return
+            self._handle.truncate(0)
+            self._handle.write(repr(now).encode("ascii"))
+        except OSError:  # without its stamp a turn has no spacing: this tick only polls the board lock
+            self.close()
             return
-        self._handle.truncate(0)
-        self._handle.write(repr(now).encode("ascii"))
-        self._handle.flush()
         self._claimed = True
 
     def _last_claim(self) -> float:
@@ -93,9 +99,12 @@ class _Turn:
 
 
 @contextlib.contextmanager
-def tick_lock(db_path: Path, wait_s: float) -> Iterator[TickLock]:
+def tick_lock(db_path: Path, wait_s: float,
+              may_dispatch: Optional[Callable[[], bool]] = None) -> Iterator[TickLock]:
     """The board's dispatch lock for one tick, waiting at most ``wait_s`` (0 = one try) with the turn held.
-    Blocks the calling thread, so the gateway runs its tick off the event loop."""
+    Blocks the calling thread, so the gateway runs its tick off the event loop. ``may_dispatch`` is the pause
+    gate the caller read before the tick; it is read again here, because a pause may have been set while this
+    board, or one before it in the same pass, waited."""
     start = time.monotonic()
     got = TickLock()
     with contextlib.closing(_Turn(db_path, wait_s)) as turn:
@@ -104,7 +113,8 @@ def tick_lock(db_path: Path, wait_s: float) -> Iterator[TickLock]:
                 got.waited_s = time.monotonic() - start
                 if held:
                     turn.close()  # the turn is for waiting: admits queue on the board lock again
-                    got.held = True
+                    got.held = may_dispatch is None or may_dispatch()
+                    got.paused = not got.held
                     yield got
                     return
             got.holder = _kb._read_dispatch_lock_holder(db_path) or got.holder
@@ -113,6 +123,17 @@ def tick_lock(db_path: Path, wait_s: float) -> Iterator[TickLock]:
             turn.claim()
             time.sleep(min(_POLL_S, wait_s - got.waited_s))
     yield got
+
+
+def skipped_tick(lock: TickLock, db_path: Path) -> _kb.DispatchResult:
+    """The logged result of a tick that changed nothing: the board lock stayed taken, or a pause came first."""
+    if lock.paused:
+        _kb._log.info("skipped: dispatch was paused while this tick waited %.1fs for the board lock (board=%s)",
+                      lock.waited_s, db_path)
+        return _kb.DispatchResult(skipped_locked=True, spawn_paused="dispatch paused during the lock wait")
+    _kb._log.warning("%s; this tick waited %.1fs (board=%s)",
+                     _kb.format_dispatch_lock_skip(lock.holder), lock.waited_s, db_path)
+    return _kb.DispatchResult(skipped_locked=True, lock_holder=lock.holder)
 
 
 def tick_is_waiting(db_path: Path) -> bool:

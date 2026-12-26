@@ -162,3 +162,58 @@ def test_a_dispatcher_that_died_waiting_leaves_no_turn(db_path):
 def test_a_one_try_tick_takes_no_turn(conn, db_path, holder):
     assert kbd.dispatch_once(conn).skipped_locked
     assert not turn._turn_path(db_path).exists()
+
+
+@pytest.mark.parametrize("op", ["truncate", "write"])
+def test_a_stamp_that_cannot_be_written_means_no_turn_and_the_tick_still_runs(
+        conn, db_path, holder, monkeypatch, op):
+    """A full disk under the turn file: the tick keeps polling the board lock and admits are not held off."""
+    real_open = Path.open
+
+    class FullDisk:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def __getattr__(self, name):
+            return self._refuse if name == op else getattr(self._handle, name)
+
+        def _refuse(self, *_a):
+            raise OSError(28, "No space left on device")
+
+    def opened(path, mode="r", *a, **kw):
+        handle = real_open(path, mode, *a, **kw)
+        return FullDisk(handle) if path == turn._turn_path(db_path) and mode == "a+b" else handle
+
+    monkeypatch.setattr(Path, "open", opened)
+    monkeypatch.setattr(kbd, "_dispatch_once_locked", lambda c, **kw: kb.DispatchResult())
+    waiting = []
+
+    def look(now):
+        waiting.append(turn.tick_is_waiting(db_path))
+        if now >= 5:
+            holder.close()
+
+    Clock(look).install(monkeypatch)
+    res = kbd.dispatch_once(conn, lock_wait_s=turn.TICK_LOCK_WAIT_S)
+    assert not res.skipped_locked and res.lock_waited_s == pytest.approx(5.0, abs=0.1)
+    assert waiting and not any(waiting)
+
+
+def test_an_admit_yields_when_a_tick_takes_its_turn_after_the_first_look(conn, db_path, monkeypatch):
+    """The tick claims its turn between the admit's look and the admit's lock: the admit hands the lock back."""
+    ran = []
+    monkeypatch.setattr(kbd, "_dispatch_once_locked", lambda c, **kw: ran.append(kw["entry"]) or kb.DispatchResult())
+    real_lock = kbc._dispatch_tick_lock
+    waiting_tick = turn._Turn(db_path, turn.TICK_LOCK_WAIT_S)
+
+    def lock_after_the_claim(path, who=""):
+        waiting_tick.claim()
+        return real_lock(path, who)
+
+    monkeypatch.setattr(kbc, "_dispatch_tick_lock", lock_after_the_claim)
+    assert kbd.admit_once(conn, "t_queued", "studio", lock_wait_s=0).skipped_locked and not ran
+    with real_lock(db_path) as free:
+        assert free
+    waiting_tick.close()
+    monkeypatch.setattr(kbc, "_dispatch_tick_lock", real_lock)
+    assert not kbd.admit_once(conn, "t_queued", "studio", lock_wait_s=0).skipped_locked and ran == ["admit"]

@@ -284,7 +284,7 @@ HOST_REASON_MAX = 120
 HOST_REASONS_MAX = 900
 
 
-def host_reasons(reasons: Mapping[str, Any], limit: int = HOST_REASONS_MAX) -> str:
+def host_reasons(reasons: Mapping[str, Any], limit: int) -> str:
     """``<host>: <why>; <host>: <why>`` in at most ``limit`` characters, whole
     hosts only (``+N more`` for the rest). ``"; "`` separates hosts for the
     readers of a wait's detail (fleet-why, allocate.ace), so a reason that
@@ -303,14 +303,15 @@ def host_reasons(reasons: Mapping[str, Any], limit: int = HOST_REASONS_MAX) -> s
 
 def allocd_refusal(reason: Any, detail: Any) -> str:
     """``allocd: <word>`` plus each host's own reason from allocd's 409 body
-    (``hosts``), in the allocator's words (t_3e5a3881). ``all_closed`` alone
-    never says that a host is queued behind CI rather than full."""
-    word = f"{ALLOCD_DETAIL}{reason or 'refused'}"
+    (``hosts``), in the allocator's words (t_3e5a3881), in at most
+    ``HOST_REASONS_MAX`` characters. ``all_closed`` alone never says that a
+    host is queued behind CI rather than full."""
+    word = f"{ALLOCD_DETAIL}{str(reason or 'refused')[:HOST_REASON_MAX]}"
     hosts = detail.get("hosts") if isinstance(detail, Mapping) else None
     if not isinstance(hosts, Mapping):
         return word
     why = {h: r["reason"] for h, r in hosts.items() if isinstance(r, Mapping) and r.get("reason")}
-    return f"{word}; {host_reasons(why)}" if why else word
+    return f"{word}; {host_reasons(why, HOST_REASONS_MAX - len(word) - 2)}" if why else word
 
 
 def route_first(kanban_cfg: Any) -> bool:
