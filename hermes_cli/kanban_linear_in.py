@@ -147,6 +147,18 @@ class PollReport:
     comments: list = field(default_factory=list)         # (task_id, comment_id, local comment id)
 
 
+def text_moved(issue: dict, record: dict, native: bool, ours: bool) -> bool:
+    """Title or description of ``issue`` is off our ``record`` of the card, whoever edited the issue last. ``ours``: the
+    description is the form Linear stored of the record's. On an issue this app created (asked only on a board with live
+    panels, t_3fe03113: a panel written after a person's edit hides who edited, never the edit) a difference that
+    ``normalize`` folds is no edit."""
+    from hermes_cli.kanban_linear_out import normalize
+    if native:
+        return issue.get("title") != record.get("title") or not ours
+    return bool(record) and (normalize(issue.get("title")) != normalize(record.get("title"))
+                             or not (ours or normalize(issue.get("description")) == normalize(record.get("body"))))
+
+
 def board_path(conn) -> str:
     for row in conn.execute("PRAGMA database_list"):
         if row[1] == "main" and row[2]:

@@ -182,13 +182,13 @@ def linear_panel_cards(conn: sqlite3.Connection) -> list[sqlite3.Row]:
 
 
 def linear_panel_run(conn: sqlite3.Connection, card: str, open_run: Optional[int],
-                     nobody: tuple[str, str]) -> Optional[sqlite3.Row]:
+                     nobody: tuple[str, str, str]) -> Optional[sqlite3.Row]:
     """Who holds ``card`` (its ``open_run``), else who had it last: profile, host, and when that run started or ended.
     ``nobody``: the ``no_worker_class`` values of a run that never had a worker."""
     if open_run is not None:
         return conn.execute("SELECT profile, host, started_at AS at FROM task_runs WHERE id = ?", (open_run,)).fetchone()
     return conn.execute("SELECT profile, host, ended_at AS at FROM task_runs WHERE task_id = ? AND ended_at IS NOT NULL"
-                        " AND COALESCE(no_worker_class, '') NOT IN (?, ?) ORDER BY id DESC LIMIT 1",
+                        " AND COALESCE(no_worker_class, '') NOT IN (?, ?, ?) ORDER BY id DESC LIMIT 1",
                         (card, *nobody)).fetchone()
 
 

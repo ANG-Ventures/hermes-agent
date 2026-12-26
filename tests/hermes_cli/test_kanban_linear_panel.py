@@ -10,7 +10,7 @@ import pytest
 from hermes_cli import kanban_backend_setting as kbs, kanban_continuation as placement, kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd, kanban_linear_checkpoint as cp, kanban_linear_out as lo, kanban_linear_panel as lp
 from hermes_cli import kanban_linear_transport as lt
-from tests.hermes_cli.linear_fake import NS, OTHER_TEAM, PERSON, TEAM, RecoveryLinear
+from tests.hermes_cli.linear_fake import NS, OTHER_TEAM, PERSON, TEAM, RecoveryLinear, RewritingLinear, linear_markdown
 from tests.hermes_cli.test_kanban_linear_checkpoint import cold, matched
 from tests.hermes_cli.test_kanban_linear_secret_release import OPAQUE, _vault
 from tests.hermes_cli.test_kanban_linear_transport import _cli_board
@@ -32,8 +32,8 @@ def _config(old: str, new: str = "") -> None:
     cfg.write_text(text.replace(old, new) if old else text + new, encoding="utf-8")
 
 
-def _board(tmp_path, monkeypatch, *, cards=1, panel=PANEL, deferred=True):
-    fake = RecoveryLinear()
+def _board(tmp_path, monkeypatch, *, cards=1, panel=PANEL, deferred=True, fake=None):
+    fake = fake or RecoveryLinear()
     _inject(monkeypatch, fake)
     with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as conn:
         _config("", REAL + "        recovery_checkpoint: true\n" + ("        send: deferred\n" if deferred else "") + panel)
@@ -151,6 +151,8 @@ def test_every_handoff_changes_the_panel_on_the_next_sync(tmp_path, monkeypatch)
     assert cli("complete", card, "--summary", "synthetic summary")["exit"] == 0
     _sync()
     assert _panel(fake, card)["title"] == "Done"
+    attributes, _ = _said(_panel(fake, card))   # the person who approved it did not work on it
+    assert (attributes["Worker"], attributes["Host"]) == (WORKER, "synthetic-host-two")
     n = len(_writes(fake))
     assert n == 6 and cli("archive", card)["exit"] == 0   # the last panel of a closed card is its last
     _sync()
@@ -201,16 +203,33 @@ def test_a_secret_is_withheld_and_the_rest_is_sent(tmp_path, monkeypatch):
     assert SECRET[:12] not in fake.sent_text()
 
 
-def test_a_withheld_secret_stays_withheld_after_it_left_the_store(tmp_path, monkeypatch):
-    fake, (card,) = _board(tmp_path, monkeypatch)
-    _sync()
+def _known_secret(monkeypatch):
+    """:data:`OPAQUE` is in the vault; its record, to unlink."""
     store = kb.kanban_home() / "secrets" / "op-cache"
     store.mkdir(parents=True)
     (kb.kanban_home() / "config").mkdir(exist_ok=True)
     (kb.kanban_home() / "config" / "secret-classes.json").write_text(
         json.dumps({"never_print_names": {"password": "password"}}), encoding="utf-8")
     monkeypatch.setattr("agent.secret_served._STORES_FILES_S", 0.0)
-    record = store / _vault(OPAQUE)
+    return store / _vault(OPAQUE)
+
+
+def test_a_reason_refused_as_a_comment_stays_withheld(tmp_path, monkeypatch):
+    fake, (card,) = _board(tmp_path, monkeypatch, panel="")
+    _sync()
+    record = _known_secret(monkeypatch)
+    assert cli("block", card, f"the box answers to {OPAQUE}", "--kind", "capability")["exit"] == 0
+    _sync(code=3)   # the comment `block` wrote is refused; no panel has judged the bare reason yet
+    record.unlink()
+    _config("", PANEL)
+    _sync(code=3)
+    assert _said(_panel(fake, card))[1] == {"Why it is blocked": "reason withheld"} and OPAQUE not in fake.sent_text()
+
+
+def test_a_withheld_secret_stays_withheld_after_it_left_the_store(tmp_path, monkeypatch):
+    fake, (card,) = _board(tmp_path, monkeypatch)
+    _sync()
+    record = _known_secret(monkeypatch)
     _claim(card, host=OPAQUE)
     _sync()
     assert _panel(fake, card)["title"] == f"{WORKER} on withheld"
@@ -360,28 +379,42 @@ def test_an_issue_that_left_the_team_is_never_written(tmp_path, monkeypatch):
     assert "PanelIssues" not in fake.http[http:]   # not asked again on every run
 
 
-def test_a_persons_edit_after_the_poll_is_not_hidden_by_a_panel(tmp_path, monkeypatch):
+def _at_the_first_panel_write(monkeypatch, fake, act, *, limited=False):
+    """``act()`` once the panel's team read is answered and before its write lands. ``limited``: Linear answers that
+    write 429 first, so ``act`` falls into the time a resend would wait."""
+    write = fake._write_batch
+
+    def between(query, v):
+        if not any(isinstance(x, dict) and x.get("url", "").startswith(lp.URL_ROOT) for x in v.values()):
+            return write(query, v)
+        monkeypatch.setattr(fake, "_write_batch", write)
+        act()
+        return (429, {"retry-after": "0"}, b"{}") if limited else write(query, v)
+
+    monkeypatch.setattr(fake, "_write_batch", between)
+
+
+@pytest.mark.parametrize("limited", [False, True])
+@pytest.mark.parametrize("field, text", [("title", "card renamed in Linear"), ("description", "rewritten by a person")])
+def test_a_persons_edit_just_before_a_panel_write_is_imported(tmp_path, monkeypatch, limited, field, text):
     fake, (card,) = _board(tmp_path, monkeypatch)
     _sync()
     _claim(card)
-    read = lp._read
-
-    def edited_meanwhile(tr, ids):
-        monkeypatch.setattr(lp, "_read", read)
-        fake.person_edit(_issue(fake, card)["id"], title="card renamed in Linear")
-        return read(tr, ids)
-
-    monkeypatch.setattr(lp, "_read", edited_meanwhile)
-    start = len(fake.requests)
-    _sync()
-    assert not _writes(fake, start) and _issue(fake, card)["history"][-1][1] == PERSON
+    iid = _issue(fake, card)["id"]
+    _at_the_first_panel_write(monkeypatch, fake, lambda: fake.person_edit(iid, **{field: text}), limited=limited)
+    out = _sync()
+    assert ("rate limited" in out and fake.issues[iid]["history"][-1][1] == PERSON) if limited else (
+        "panels: sent=1" in out and fake.issues[iid]["history"][-1][1] != PERSON)   # hidden: we are the last editor
     _sync()
     with contextlib.closing(kb.connect()) as conn:
-        assert kb.get_task(conn, card).title == "card renamed in Linear"
+        task = kb.get_task(conn, card)
+        assert (task.title if field == "title" else task.body).endswith(text)
+        assert conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'edited' AND actor_profile = ?",
+                            (card, f"linear:{PERSON}")).fetchone()
     assert _panel(fake, card)["title"] == f"{WORKER} on {HOST}"
 
 
-def test_an_edit_made_between_two_pages_of_the_poll_is_not_hidden(tmp_path, monkeypatch):
+def test_an_edit_made_between_two_pages_of_the_poll_is_imported(tmp_path, monkeypatch):
     fake, cards = _board(tmp_path, monkeypatch, cards=2, panel="")
     _sync()
     _config("", PANEL)
@@ -399,8 +432,35 @@ def test_an_edit_made_between_two_pages_of_the_poll_is_not_hidden(tmp_path, monk
 
     monkeypatch.setattr(fake, "_Issues", paged)
     _sync()
-    (behind,) = pages
-    assert not _panel(fake, behind) and all(_panel(fake, c) for c in cards if c != behind)
+    _sync()
+    with contextlib.closing(kb.connect()) as conn:
+        assert {c: kb.get_task(conn, c).title for c in cards} == {
+            c: "edited behind the poll" if c == pages[0] else "edited ahead of it" for c in cards}
+
+
+def test_a_panel_does_not_import_linears_own_rewriting(tmp_path, monkeypatch):
+    _board(tmp_path, monkeypatch, cards=0, fake=RewritingLinear())
+    body = "# heading\nsee https://example.com/a_b\n* one\n    more"
+    assert linear_markdown(body) != body
+    with contextlib.closing(kb.connect()) as conn:
+        card = kb.create_task(conn, title="card", body=body, assignee=WORKER)
+        stored = kb.get_task(conn, card).body
+    _sync()
+    _claim(card)
+    _sync()
+    assert "applied=0" in _sync()
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.get_task(conn, card).body == stored
+
+
+def test_a_rate_limited_panel_is_not_sent_into_another_team(tmp_path, monkeypatch):
+    fake, (card,) = _board(tmp_path, monkeypatch, panel="")
+    _sync()
+    _config("", PANEL)
+    issue = _issue(fake, card)
+    _at_the_first_panel_write(monkeypatch, fake, lambda: issue.update(team=OTHER_TEAM), limited=True)
+    assert "rate limited" in _sync() and not _panel(fake, card)
+    assert "no issue in the team" in _sync() and not _panel(fake, card)
 
 
 def test_a_failed_poll_sends_no_panel(tmp_path, monkeypatch):

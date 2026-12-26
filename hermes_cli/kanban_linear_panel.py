@@ -9,9 +9,10 @@ next run.
 * **When.** A card's panel is written when its facts (:func:`_facts`) differ from the ones last sent, whose hash is kept
   in :data:`TABLE`. A heartbeat is no fact: Linear itself counts up the time since a run started. The first run writes
   the open cards only; a card that closes after it had a panel gets one last one.
-* **Never over a person's edit.** Linear records us as the issue's last editor when we write an attachment, and the poll
-  imports a changed title or description only from an issue somebody else edited last. So each batch reads its issues
-  first, and an issue a person edited since this run's poll waits for the next run.
+* **A person's edit is never lost to one.** Linear records us as the issue's last editor when we write an attachment, so
+  on a board with panels the poll goes by the text, not by the last editor (``kanban_linear_in.text_moved``).
+* **One team.** Each batch first asks which of its issues are in the approved team. Linear has no conditional write, so
+  a write is sent once, at once: a rate-limited one is not waited for, the next run asks again.
 * **Every text** passes the send path's secret check, whole, before it is cut; a refused one is shown as withheld.
 """
 from __future__ import annotations
@@ -43,18 +44,17 @@ _STATES = {"triage": "In triage", "todo": "Waiting for other cards", "scheduled"
            "ready": "Waiting for a worker", "running": "Running", "blocked": "Blocked", "review": "In review",
            "done": "Done", "archived": "Archived"}
 _ISSUES = ("query PanelIssues($ids: [ID!], $team: ID!, $first: Int!) { issues(first: $first, filter: { id: { in: $ids },"
-           " team: { id: { eq: $team } } }) { nodes { id updatedAt team { id }"
-           " history(first: 20) { nodes { createdAt actor { id } } } } } }")
+           " team: { id: { eq: $team } } }) { nodes { id team { id } } } }")
 
 
 def sync(conn: sqlite3.Connection, tr: lt.LinearTransport, settings: dict, enrolled: Optional[cap.Enrollment],
          poll: li.PollReport, *, dry_run: bool) -> None:
     """Write the panels that changed, on a board that has them on. ``poll``: this run's, empty when it failed; then
-    nobody knows what a person edited, and nothing is written."""
+    nothing is written."""
     if not settings.get(LIVE_PANEL_KEY) or enrolled is None or not poll.pages:
         return
-    unread = {*poll.skipped_pending, *(r[0] for r in poll.rejected)}   # cards and issues it did not take in
-    sent, failed = 0, []
+    sent, failed, wait = 0, [], tr.sleep
+    tr.sleep = _no_wait
     try:
         todo = _changed(conn, tr.namespace)
         if dry_run:
@@ -64,15 +64,22 @@ def sync(conn: sqlite3.Connection, tr: lt.LinearTransport, settings: dict, enrol
             print(f"dry run: would send panels={len(todo)}")
             return
         for at in range(0, len(todo), BATCH):
-            for landed in _send(conn, tr, enrolled.enrollment_id, todo[at:at + BATCH], unread, failed):
+            for landed in _send(conn, tr, enrolled.enrollment_id, todo[at:at + BATCH], failed):
                 _keep(conn, landed)
                 sent += len(landed)
     except Exception as exc:  # health: allow BLE001 -- display only: no failure here may change the sync's result
         failed.append(f"{type(exc).__name__}: {exc}")
+    finally:
+        tr.sleep = wait
     if failed:
         print(f"panels: failed, the next run tries again: {'; '.join(failed)}")
     if sent:
         print(f"panels: sent={sent}")
+
+
+def _no_wait(_seconds: float) -> None:
+    """In place of the wait before the transport sends a rate-limited request again: by then the issue may have moved."""
+    raise lt.LinearError("rate limited")
 
 
 def _changed(conn: sqlite3.Connection, namespace: str) -> list[dict]:
@@ -97,7 +104,7 @@ def _facts(conn: sqlite3.Connection, task: sqlite3.Row) -> dict:
     """What the panel of ``task`` says, as stored: a change of exactly these writes it again."""
     card, status = task["id"], task["status"]
     run = cap.linear_panel_run(conn, card, task["current_run_id"] if status == "running" else None,
-                               (kb.NO_WORKER_SYNTHETIC, kb.NO_WORKER_REFUSED))
+                               (kb.NO_WORKER_SYNTHETIC, kb.NO_WORKER_REFUSED, kb.NO_WORKER_OPERATOR))
     refs = extract_pr_refs(*kb._card_recorded_pr_refs(conn, card))
     return {"status": status, "assignee": task["assignee"], "worker": run and run["profile"], "host": run and run["host"],
             "at": run and run["at"], "reason": _reason(conn, card, status),
@@ -118,8 +125,9 @@ def _reason(conn: sqlite3.Connection, card: str, status: str) -> str:
 
 def _passed(conn: sqlite3.Connection, field: str, text: str) -> Optional[str]:
     """``text`` when it may leave, else None. One refused for a known secret stays refused after that secret left the
-    store, as on the send path. Unreadable secret stores refuse every text: then no panel goes at all."""
-    if sr.known(conn, lo.text_hash(text)):
+    store, as on the send path, which judges a block reason as the comment the ``block`` verb makes of it. Unreadable
+    secret stores refuse every text: then no panel goes at all."""
+    if any(sr.known(conn, lo.text_hash(form)) for form in (text, f"BLOCKED: {text}")):
         return None
     try:
         lt._no_secret(field, text, None)
@@ -168,7 +176,7 @@ def _iso(at: int) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(at))
 
 
-def _send(conn: sqlite3.Connection, tr: lt.LinearTransport, enrollment_id: str, batch: list, unread: set,
+def _send(conn: sqlite3.Connection, tr: lt.LinearTransport, enrollment_id: str, batch: list,
           failed: list) -> Iterator[list]:
     """The panels of ``batch`` that are settled, request by request, all under one hold of the board sync lock."""
     with lo.board_sync_lock(conn), sr.one_store_reading():
@@ -180,8 +188,7 @@ def _send(conn: sqlite3.Connection, tr: lt.LinearTransport, enrollment_id: str, 
         if gone:   # nothing to show it on; asked again when the card changes, not on every run
             print(f"panels: no issue in the team for {', '.join(one['card'] for one in gone)}")
             _keep(conn, gone)
-        ready = [one for one in batch if one["issue"] in issues
-                 and not _edited(tr, issues[one["issue"]], bool({one["card"], one["issue"]} & unread))]
+        ready = [one for one in batch if one["issue"] in issues]
         queued = [("AttachmentCreate", {"input": {"issueId": one["issue"], "url": one["url"], **_render(conn, one["facts"])}})
                   for one in ready]
         for _, variables in queued:
@@ -197,13 +204,6 @@ def _read(tr: lt.LinearTransport, ids: list) -> dict:
     if err or not isinstance(nodes, list):
         raise lt.LinearError("PanelIssues: read failed")
     return {node["id"]: node for node in nodes if (node.get("team") or {}).get("id") == tr.team_id}
-
-
-def _edited(tr: lt.LinearTransport, issue: dict, unread: bool) -> bool:
-    """Somebody else edited ``issue`` last, and this run's poll has not taken that in."""
-    last = max((issue.get("history") or {}).get("nodes") or [], key=lambda h: h.get("createdAt") or "", default={})
-    return ((last.get("actor") or {}).get("id") not in (None, tr.me)
-            and (unread or (issue.get("updatedAt") or "") > tr.read_at.get(issue["id"], tr.read_at[""])))
 
 
 def _write(tr: lt.LinearTransport, queued: list, order: list, *, retry: bool = True) -> Iterator[tuple[list, list, str]]:

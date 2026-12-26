@@ -207,8 +207,8 @@ class FakeLinear:
 
     def _PanelIssues(self, v):
         """t_3fe03113: the live panel's read. An issue that is gone or in another team is absent, not an error."""
-        found = [self._node(self.issues[i]) for i in v["ids"] if i in self.issues and self.issues[i]["team"] == v["team"]]
-        return {"issues": {"nodes": [{k: n[k] for k in ("id", "updatedAt", "team", "history")} for n in found]}}, None
+        return {"issues": {"nodes": [{"id": i, "team": {"id": v["team"]}} for i in v["ids"]
+                                     if i in self.issues and self.issues[i]["team"] == v["team"]]}}, None
 
     def sent_text(self) -> str:
         return json.dumps(self.requests)
