@@ -7,7 +7,10 @@ and is refused with one line naming the replacement (t_cbd87e59).
 """
 from __future__ import annotations
 
-from typing import Tuple
+import logging
+from typing import Any, Optional, Tuple
+
+logger = logging.getLogger("gateway.run")
 
 USAGE = (
     "Usage: /boomerang [--fork|--branch] <task>\n"
@@ -23,7 +26,7 @@ _REMOVED_FLAGS = {"--summary": ("/boomerang: --summary was removed (the history 
                                 "inherit_context or inherit_mode and write the whole brief in the task.")}
 
 
-def parse_boomerang_args(raw: str) -> Tuple[str, str]:
+def parse_boomerang_args(raw: str) -> tuple[str, str]:
     """Return ``("fork", task)``. Leading mode flags are consumed; ``task`` may be empty.
 
     Raises ``ValueError`` (one line naming the replacement) on a removed flag.
@@ -59,3 +62,19 @@ def build_boomerang_seed(mode: str, task: str) -> str:
         "If delegate_task returns a 'fork refused:' line, report that line and do not dispatch "
         "this task again without inherit_context; still do anything else this turn asks."
     )
+
+
+def boomerang_seed(event: Any) -> tuple[Optional[str], Optional[str]]:
+    """``(reply, None)`` for usage, a removed flag or a prepare failure; else ``(None, seed text)``.
+    Shared by the gateway's idle /boomerang and the mid-turn one (which queues the text); never mutates ``event``."""
+    try:
+        mode, task = parse_boomerang_args(event.get_command_args())
+    except ValueError as exc:
+        return str(exc), None
+    if not task:
+        return USAGE, None
+    try:
+        return None, build_boomerang_seed(mode, task)
+    except Exception as exc:
+        logger.warning("boomerang command rewrite failed: %s", exc, exc_info=True)
+        return "Failed to prepare the boomerang turn.", None

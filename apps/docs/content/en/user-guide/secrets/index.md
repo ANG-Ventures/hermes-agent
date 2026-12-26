@@ -43,6 +43,24 @@ Two orchestrator-level knobs make one shared vault safe across [agents](../profi
 
 Both apply to every source — bundled and plugin — because they live in the orchestrator, not the backends.
 
+## Reading keys from the root agent's `.env` [#inherit-env]
+
+An agent reads only its own `.env`. To share provider keys without copying them into every agent, list their names in the agent's own `config.yaml`:
+
+```yaml
+secrets:
+  inherit_env: [OPENROUTER_API_KEY, "CLAUDE_POOL_*"]
+```
+
+Each listed name that the agent does not set itself is read from the root agent's `.env` (`~/.hermes/.env`), so changing a key there reaches every agent that lists it. Nothing is written to the agent's files.
+
+- The default is an empty list: nothing is inherited. The root agent ignores the setting.
+- The patterns are case-sensitive; `*`, `?` and `[...]` are wildcards. A pattern that is only wildcards, such as `*`, is refused.
+- The agent's own `.env` always wins, and an empty line there (`OPENROUTER_API_KEY=`) opts the agent out of that key. A secret source and the administrator-managed `.env` also beat an inherited value. A source cannot use one as its own bootstrap token.
+- An inherited key replaces a value of the same name from the shell, as the agent's own `.env` does. The shell value comes back when the key is no longer inherited, unless it equals the root agent's.
+- Messaging-platform settings (bot tokens, allowlists), process-wide settings such as `PATH` or `TERMINAL_*`, and launch-only names are never inherited, even when a pattern matches.
+- If the root `.env` cannot be read, nothing is inherited and the log says so once.
+
 One more shared-vault caveat: when several agents share a single Bitwarden **machine account**, their gateways can start together and Bitwarden rate-limits the burst with `429 Too Many Requests`. Hermes treats that as transient: it retries after the delay the server suggests (up to two retries) and, if they are exhausted, falls back to the last successful fetch when one is cached — the plaintext disk cache by default (when `cache_ttl_seconds` is above 0), or, with `encrypted_cache.enabled: true`, the encrypted cache when it is younger than a positive `encrypted_cache.max_stale_seconds` (see the [Bitwarden page](bitwarden.md)). With no usable cached copy the fetch still fails and the agent starts without those secrets. If bursts are frequent, stagger the gateway restarts (`hermes -p <profile> gateway restart`) or give each agent its own machine account.
 
 ## Secrets in child processes
