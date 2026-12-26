@@ -18,10 +18,12 @@ OBLIGATION_MAX_UNDELIVERED_ROWS = 100
 _DISCORD_DEAD_CACHE_RE = re.compile(r"Unknown Channel \d+ \(deleted; cached 404 10003\)")
 
 
-def is_unresendable(platform: Any, last_error: Any, attempts: Any, *, max_attempts: int) -> bool:
+def is_unresendable(platform: Any, last_error: Any, attempts: Any, *, max_attempts: int,
+                    error_kind: Optional[str] = None) -> bool:
     """A ``failed`` row no resend will deliver: its attempts are spent, or its Discord channel is deleted (the adapter's dead-channel cache refuses every resend). A reversible denial (bot blocked, missing permission) is still owed: the boot sweep resends it once access is restored."""
     return int(attempts or 0) >= max_attempts or (
-        str(platform or "").lower() == "discord" and bool(_DISCORD_DEAD_CACHE_RE.fullmatch(str(last_error or ""))))
+        str(platform or "").lower() == "discord" and (
+            error_kind == "not_found" if error_kind else bool(_DISCORD_DEAD_CACHE_RE.fullmatch(str(last_error or "")))))
 
 
 @dataclass(frozen=True, slots=True)
