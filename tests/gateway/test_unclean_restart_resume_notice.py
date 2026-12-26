@@ -49,7 +49,6 @@ from gateway.fork_ext.unclean_restart_notice import (
     read_planned_restart_for_sentinel,
     prior_life_reference_at,
     planned_restart_detail,
-    PLANNED_RESTART_WINDOW_S,
 )
 from gateway.run import GatewayRunner
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
@@ -165,7 +164,7 @@ def test_restart_interrupted_is_the_gated_resume_reason():
     assert "restart_consumed" not in UNCLEAN_NOTICE_RESUME_REASONS
 
 
-def test_event_loop_blocked_site_is_read_from_the_log_tail(tmp_path):
+def test_event_loop_blocked_site_ignores_unbound_log_text(tmp_path):
     logs = tmp_path / "logs"
     logs.mkdir(parents=True)
     (logs / "gateway.log").write_text(
@@ -175,7 +174,7 @@ def test_event_loop_blocked_site_is_read_from_the_log_tail(tmp_path):
         "more noise\n",
         encoding="utf-8",
     )
-    assert read_last_event_loop_blocked_site(tmp_path) == "utils.py:230 atomic_replace"
+    assert read_last_event_loop_blocked_site(tmp_path) is None
 
 
 def test_event_loop_blocked_site_absent_is_none(tmp_path):
@@ -454,15 +453,15 @@ _WATCHDOG_ENDED = "2026-09-22T03:47:22+00:00"  # prior_exited_at
 _WATCHDOG_EPOCH = datetime.fromisoformat(_WATCHDOG_ENDED).timestamp()
 
 
-def test_kickstart_row_within_window_marks_the_restart_planned(tmp_path, monkeypatch):
+def test_targeted_kickstart_marks_the_restart_planned(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_PROFILE", "default")
     _ledger(tmp_path, [
         {"event": "intent", "target_profile": "default", "epoch": _WATCHDOG_EPOCH - 100,
-         "initiator_profile": "aegis", "token": "abc"},
+         "initiator_profile": "aegis", "token": "abc", "pid_before": 123},
         {"event": "kickstart", "target_profile": "default", "epoch": _WATCHDOG_EPOCH - 40,
-         "initiator_profile": "aegis", "token": "abc"},
+         "initiator_profile": "aegis", "token": "abc", "pid_before": 123},
     ])
-    row = read_planned_restart(_WATCHDOG_ENDED, tmp_path)
+    row = read_planned_restart(_WATCHDOG_ENDED, tmp_path, prior_pid=123)
     assert row and row["event"] == "kickstart" and row["initiator_profile"] == "aegis"
 
 
@@ -474,11 +473,11 @@ def test_kickstart_row_for_another_profile_does_not_count(tmp_path, monkeypatch)
     assert read_planned_restart(_WATCHDOG_ENDED, tmp_path) is None
 
 
-def test_kickstart_row_outside_window_does_not_count(tmp_path, monkeypatch):
+def test_untargeted_kickstart_does_not_count(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_PROFILE", "default")
     _ledger(tmp_path, [
         {"event": "kickstart", "target_profile": "default",
-         "epoch": _WATCHDOG_EPOCH - PLANNED_RESTART_WINDOW_S - 60},
+         "epoch": _WATCHDOG_EPOCH - 240},
     ])
     assert read_planned_restart(_WATCHDOG_ENDED, tmp_path) is None
 
@@ -551,6 +550,7 @@ _THIS_BOOT = "2026-09-24T19:12:27+00:00"      # new life began (12:12 PDT)
 _SIGKILLED_AT_EXIT_TIMEOUT = {
     "phase": "running",
     "pid": 45339,
+    "prior_pid": 99678,
     "started_at": _THIS_BOOT,
     "prior_unclean_exit": True,
     "prior_killer": "unattributed",

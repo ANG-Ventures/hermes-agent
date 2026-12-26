@@ -98,3 +98,22 @@ def test_watchdog_site_survives_without_log(home, monkeypatch):
                                      probe_interval=1, probe_timeout=1)
     life.record_startup(home)
     assert notice.read_last_event_loop_blocked_site(home) == "example.py:12 wait"
+
+
+@pytest.mark.parametrize("age,expected", [(1, True), (-1, False)])
+def test_old_exit_uses_numeric_start_time(home, age, expected):
+    life._write_sentinel(dict(phase="exited", pid=321, start_time=1000,
+                              exited_at="1970-01-01T00:30:00+00:00"), home)
+    append(home, dict(event="intent", pid_before=321, epoch=1000 + age, token="legacy"))
+    life.record_startup(home)
+    assert bool(notice.read_planned_restart_for_sentinel(sentinel(home), home)) is expected
+
+
+def test_external_signal_does_not_create_a_second_identity(home):
+    append(home, dict(event="intent", pid_before=os.getpid(), token="signal", reason="deploy",
+                      epoch=datetime.now(timezone.utc).timestamp()))
+    assert notice.record_in_band_restart("signal", home=home)
+    life.mark_exited(1, home=home)
+    assert sentinel(home)["restart_id"] == "signal"
+    life.record_startup(home)
+    assert notice.read_planned_restart_for_sentinel(sentinel(home), home)["reason"] == "deploy"

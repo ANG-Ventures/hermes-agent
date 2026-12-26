@@ -38,8 +38,8 @@ import json
 import logging
 import math
 import os
-import uuid
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -539,7 +539,7 @@ def _iso_epoch(value: Optional[str]) -> Optional[float]:
 
 
 def _as_pid(value: Any) -> Optional[int]:
-    if value is None or isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
         return None
     try:
         pid = int(value)
@@ -603,5 +603,9 @@ def read_last_event_loop_blocked_site(home: Optional[Path] = None) -> Optional[s
     """Only use the previous life’s watchdog stamp, never unrelated log text."""
     from gateway.lifecycle_ledger import get_lifecycle_sentinel_path, _read_json
 
-    claim = _read_json(get_lifecycle_sentinel_path(home)) or {}
-    return _as_str(claim.get("prior_blocked_site"))
+    try:
+        claim = _read_json(get_lifecycle_sentinel_path(home)) or {}
+        return _as_str(claim.get("prior_blocked_site"))
+    except Exception:
+        logger.debug("Watchdog site lookup failed", exc_info=True)
+        return None

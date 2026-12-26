@@ -801,6 +801,9 @@ def _carry_prior_exit_forward(claim: dict[str, Any], home: Optional[Path]) -> No
         for key in ("started_at", "restart_id", "blocked_site"):
             if key in previous:
                 claim["prior_" + key] = previous[key]
+        # Pre-ID mark_exited preserved only the numeric claim time.
+        if "started_at" not in previous and previous.get("start_time") is not None:
+            claim["prior_started_at"] = datetime.fromtimestamp(previous["start_time"], UTC).isoformat()
         if previous.get("pid") is not None:
             claim["prior_pid"] = previous.get("pid")
         if previous.get("exit_code") is not None:
@@ -1122,8 +1125,6 @@ def mark_exited(exit_code: Optional[int] = None, reason: str = "graceful_shutdow
                                   "exited_at": _now_iso()}
         if host_memory_pressure:
             exited["host_memory_pressure"] = host_memory_pressure
-        # Carry the incarnation identity: the Windows start attestation matches a clean exit by
-        # PID *and* start time so a reused PID's exit cannot vouch for a different life (#110020).
         if blocked_site and blocked_site != "unknown":
             exited["blocked_site"] = blocked_site
         if sentinel and sentinel.get("phase") == "running":
@@ -1135,6 +1136,8 @@ def mark_exited(exit_code: Optional[int] = None, reason: str = "graceful_shutdow
                     exited["restart_id"] = restart_id
             except Exception:
                 logger.debug("Restart identity lookup failed", exc_info=True)
+        # Carry the incarnation identity: the Windows start attestation matches a clean exit by
+        # PID *and* start time so a reused PID's exit cannot vouch for a different life (#110020).
         for key in ("start_time", "create_time", "started_at", "restart_id", "blocked_site"):
             if sentinel is not None and sentinel.get(key) is not None:
                 exited[key] = sentinel[key]
