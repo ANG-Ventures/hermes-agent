@@ -167,6 +167,42 @@ def test_removing_the_relation_of_a_link_made_on_the_board_leaves_the_link(board
     assert len(board.said(0)) == 1
 
 
+@pytest.mark.parametrize("edits, kind", [
+    ([("link", "--kind", "after-merge")], "after-merge"), ([("unlink",), ("link",)], "blocks")], ids=["kind", "again"])
+def test_a_link_written_on_the_board_since_the_import_stays(board, monkeypatch, edits, kind):
+    (a, b), (ia, ib) = board.cards, board.issues
+    board.fake.person_blocks(ia, ib)
+    _sync()
+    for verb, *more in edits:
+        assert (step := cli(verb, b, a, *more))["exit"] == 0, step
+    board.fake.person_unblocks(ia, ib)
+    monkeypatch.setattr(rel, "RECHECK", 0)
+    _sync()
+    assert board.links() == {a: {b: kind}} and rel.BOARD_LINK in board.said(0)[0]
+
+
+def test_another_relation_in_the_place_of_an_answered_one_is_a_new_one(board):
+    fake, (a, b), (ia, ib) = board.fake, board.cards, board.issues
+    fake.person_blocks(ia, ib, who=OTHER)
+    fake.lose = {"IssueRelationDelete"}   # it lands, its reply does not: the row stays
+    _sync(3)
+    fake.person_blocks(ia, ib)
+    assert f"relation: {a} blocked by {b}: applied as linear:{PERSON}" in _sync()
+    assert board.links() == {a: {b: "blocks"}} and len(fake.relations) == 1 and len(board.said(0)) == 1
+
+
+def test_another_relation_in_the_place_of_a_taken_over_one_is_a_removal_and_a_new_one(board):
+    fake, (a, b), (ia, ib) = board.fake, board.cards, board.issues
+    fake.person_blocks(ia, ib)
+    _sync()
+    fake.person_unblocks(ia, ib)
+    fake.person_blocks(ia, ib, who=OTHER)
+    out = _sync()
+    assert f"relation: {a} no longer blocked by {b}: applied as linear:{PERSON}" in out
+    assert f"relation: {a} blocked by {b}: removed in Linear: {rel.NOT_LISTED}" in out
+    assert board.links() == {} and fake.relations == {} and len(board.said(0)) == 1
+
+
 def test_a_removal_by_somebody_else_leaves_the_link(board, monkeypatch):
     (a, b), (ia, ib) = board.cards, board.issues
     board.fake.person_blocks(ia, ib)
@@ -197,6 +233,35 @@ def test_a_relation_turned_round_turns_the_link_round(board):
     fake.person_blocks(ib, ia)
     _sync()
     assert board.links() == {b: {a: "blocks"}} and len(fake.relations) == 1 and board.said(0) == board.said(1) == []
+
+
+def test_a_relation_turned_round_waits_for_the_removals_history_entry(board):
+    fake, (a, b), (ia, ib) = board.fake, board.cards, board.issues
+    fake.person_blocks(ia, ib)
+    _sync()
+    fake.person_blocks(ib, ia)
+    fake.person_unblocks(ia, ib)
+    fake.late_relations = 1
+    assert f"relation: {b} blocked by {a}: waits until it is known who removed the other relation" in _sync()
+    assert board.links() == {a: {b: "blocks"}} and len(fake.relations) == 1
+    _sync()
+    assert board.links() == {b: {a: "blocks"}} and len(fake.relations) == 1 and board.said(0) == board.said(1) == []
+
+
+def test_the_first_card_of_a_chain_can_be_made_the_last(board):
+    fake, (a, b), (ia, ib) = board.fake, board.cards, board.issues
+    board.cards.append(c := _id(cli("create", "synthetic card c", "--assignee", "lane-a", "--json")))
+    _sync()
+    with contextlib.closing(kb.connect()) as conn:
+        ic = lt.linear_id(_rid(conn, "card", c))
+    fake.person_blocks(ib, ia)
+    fake.person_blocks(ic, ib)
+    _sync()
+    assert board.links() == {b: {a: "blocks"}, c: {b: "blocks"}}
+    fake.person_unblocks(ib, ia)
+    fake.person_blocks(ia, ic)
+    _sync()
+    assert board.links() == {c: {b: "blocks"}, a: {c: "blocks"}} and len(fake.relations) == 2
 
 
 def test_a_history_entry_that_comes_late_is_waited_for(board):
@@ -266,6 +331,12 @@ def test_a_blocker_archived_with_its_children_let_go_does_not_stop_the_claim(boa
     assert (step := cli("archive", b, "--release-children"))["exit"] == 0, step
     _sync()
     assert board.links() == {a: {b: "blocks"}} and len(board.fake.relations) == 1   # both sides keep it
+    cfg = kb.kanban_home() / "config.yaml"
+    with_key = cfg.read_text(encoding="utf-8")
+    cfg.write_text(with_key.replace(f"person_relations: [{PERSON}]", ""), encoding="utf-8")
+    step = cli("claim", a)      # without the key a claim is judged as on a board that never had it
+    assert step["exit"] == 1 and "linear_native_blocked" in step["stderr"], step
+    cfg.write_text(with_key, encoding="utf-8")
     assert (step := cli("claim", a))["exit"] == 0, step
 
 

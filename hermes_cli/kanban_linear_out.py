@@ -1537,6 +1537,7 @@ class Gate:
     transport: Transport
     enrollment_id: Optional[str] = None   # set by linear_gate: a flush for this gate checks it under the sync lock
     deferred: bool = False   # B2, the board's ``send: deferred``: a verb sends nothing; linear-sync and the claim do
+    person_relations: bool = False   # t_51c4e13b, the board's key is set: a relation taken over follows the board's link
 
     claim_snapshot: Optional[tuple] = None
     completed_blockers: tuple = ()
@@ -1690,7 +1691,7 @@ def linear_gate(conn: sqlite3.Connection, *, build: Any = None) -> Optional[Gate
         transport = build(settings)
     except Exception as exc:
         transport = _Unavailable(f"transport_unavailable: {type(exc).__name__}")
-    return Gate(transport, enr.enrollment_id, settings.get("send") == "deferred")
+    return Gate(transport, enr.enrollment_id, settings.get("send") == "deferred", "person_relations" in settings)
 
 
 def _flush_bounded(path: str, gate: Gate, cards: Any, limit: Optional[int] = None) -> list[tuple[str, str]]:
@@ -1791,7 +1792,7 @@ def _observe_claim(conn, task_id, gate):
     from hermes_cli import kanban_linear_relations as relations
     waiting = [b.blocker_id for b in obs.blocked_by if not b.completed]
     if waiting:   # t_51c4e13b: the refusal names them, for ``show``
-        waiting = sorted(set(waiting) - relations.released(conn, task_id))
+        waiting = sorted(set(waiting) - (relations.released(conn, task_id) if gate.person_relations else set()))
         if waiting:
             raise LinearOutRefused("linear_native_blocked", "linear_native_blocked",
                                    relations.blocked(conn, linear_id(snapshot[2]), waiting))

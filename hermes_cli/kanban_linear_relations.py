@@ -5,12 +5,16 @@ Only on a board whose owner lists people in ``kanban.linear.boards.<slug>.person
 
 * **Taken over**: a listed person set it and both issues are cards of this board. ``kanban_db.link_tasks`` runs as
   ``linear:<user id>``, the call the dashboard makes, so the dashboard's rules decide. When a listed person removes such
-  a relation the card gets back the link it had before: none, or the ``derived-from`` one the relation replaced.
+  a relation the card gets back the link it had before: none, or the ``derived-from`` one the relation replaced. A link
+  written on the board since then is the board's own and stays.
 * **Answered**: anything else. One transaction adds one comment (fixed sentences, issue keys and card ids: nothing a
   person or an exception wrote) and records that the relation has to go; then it is removed in Linear. A run killed in
   between only removes it. A removal that does not count leaves the link and says so. A link an agent removes on the
   board takes its relation along, or it would go on stopping claims there.
-* **Not seen yet**: Linear may show the history entry late. After :data:`LOOKS` runs the change is answered.
+* **Not seen yet**: Linear may show the history entry late. After :data:`LOOKS` runs the change is answered. A circle
+  is not answered while such a removal is open: it may be the link that closes it.
+
+A relation is known by its id in Linear. Another id for the same two issues is a removal and then a new relation.
 
 The board's link is the record: it is sent in the child's metadata as every link is, and no relation is ever created.
 
@@ -36,8 +40,9 @@ FIELD = "relations"   # of linear_in_watermarks: the revision of an issue whose 
 _KEY = re.compile(r"[A-Z][A-Z0-9_]{0,15}-[0-9]{1,9}")
 # Kept across unenrol like the other linear_in_ tables. ``was``: the kind of the link the pair had before ('' = none).
 _DDL = ("CREATE TABLE IF NOT EXISTS linear_in_relations (child TEXT NOT NULL, blocker TEXT NOT NULL, name TEXT NOT NULL,"
-        " parent TEXT NOT NULL DEFAULT '', was TEXT NOT NULL DEFAULT '', linked INTEGER NOT NULL DEFAULT 0,"
-        " refused INTEGER NOT NULL DEFAULT 0, looks INTEGER NOT NULL DEFAULT 0, checked INTEGER NOT NULL DEFAULT 0,"
+        " relation TEXT NOT NULL, parent TEXT NOT NULL DEFAULT '', was TEXT NOT NULL DEFAULT '',"
+        " linked INTEGER NOT NULL DEFAULT 0, refused INTEGER NOT NULL DEFAULT 0, looks INTEGER NOT NULL DEFAULT 0,"
+        " checked INTEGER NOT NULL DEFAULT 0,"
         " PRIMARY KEY (child, blocker))")
 
 UNSEEN = "Kanban could not see who did it."
@@ -53,6 +58,7 @@ class _Row(NamedTuple):
     child: str
     blocker: str          # the blocking issue's id
     name: str             # its key in Linear
+    relation: str         # the relation's id
     parent: str = ""      # its card
     was: str = ""
     linked: int = 0       # the board has the link
@@ -87,6 +93,13 @@ def _status(conn: sqlite3.Connection, card: str) -> str:
 
 def _gating(conn: sqlite3.Connection, child: str, parent: str) -> bool:
     return dict(kb.parent_links(conn, child)).get(parent) in kb.GATING_LINK_KINDS
+
+
+def _boards_own(conn: sqlite3.Connection, row: _Row) -> bool:
+    """The link was written on the board after it was taken over: again, or as another kind."""
+    last = conn.execute("SELECT actor_profile FROM task_events WHERE task_id = ? AND kind = 'linked' AND json_extract("
+                        "payload, '$.parent') = ? ORDER BY id DESC LIMIT 1", (row.child, row.parent)).fetchone()
+    return last is not None and not (last[0] or "").startswith("linear:")
 
 
 # --- what Linear holds -----------------------------------------------------------------------------------------------
@@ -134,7 +147,7 @@ class CardRelations:
     updated_at: str
     blocks: dict   # the blocking issue's id -> (relation id, that issue's key)
     whole: bool    # every relation is in ``blocks``: only then is a missing one gone
-    last: dict     # an issue's key -> (``ab`` | ``rb``, the Linear user id; '' for an integration or nobody)
+    changes: dict  # an issue's key -> [(``ab`` | ``rb``, the Linear user id, '' for no person)], the newest first
 
 
 def card_relations(tr: Any, issues: list) -> dict:
@@ -151,17 +164,17 @@ def card_relations(tr: Any, issues: list) -> dict:
             for node in data["issues"]["nodes"]:
                 if node["id"] not in part or (node.get("team") or {}).get("id") != tr.team_id:
                     continue
-                relations, last = node["inverseRelations"], {}
-                # newest first, as Linear lists them, which decides between equal times: the first one seen stands
+                relations, changes = node["inverseRelations"], {}
+                # newest first, as Linear lists them, which decides between equal times
                 for entry in sorted(node["history"]["nodes"], key=lambda h: h["createdAt"], reverse=True):
                     who = "" if entry["botActor"] else entry["actorId"] or ""
                     for change in entry["relationChanges"] or []:
                         if change["type"] in ("ab", "rb"):
-                            last.setdefault(change["identifier"], (change["type"], who))
+                            changes.setdefault(change["identifier"], []).append((change["type"], who))
                 found[node["id"]] = CardRelations(
                     node["updatedAt"], {r["issue"]["id"]: (r["id"], r["issue"]["identifier"])
                                         for r in relations["nodes"] if r["type"] == "blocks"},
-                    relations["pageInfo"]["hasNextPage"] is False, last)
+                    relations["pageInfo"]["hasNextPage"] is False, changes)
                 tr.owned.add(node["id"])
         except (KeyError, TypeError, ValueError):
             raise LinearError("CardRelations: read failed") from None
@@ -223,6 +236,7 @@ class _Run:
         self.conn, self.tr, self.people, self.dry_run = conn, tr, people, dry_run
         self.lines: list = []
         self.failed, self.now = 0, int(time.time())
+        self.waiting = False   # a removal whose history entry is not visible yet: its link is still on the board
 
     def go(self) -> None:
         conn = self.conn
@@ -235,17 +249,25 @@ class _Run:
             conn.executemany("DELETE FROM linear_in_watermarks WHERE issue_id = ? AND field = ?",
                              [(self.issues[card], FIELD) for card in sorted(due)])
         self._read(due, found)
-        # A relation turned round: the poll delivers the issue that is blocked now, but its old link goes first.
-        turned = {self.cards[b] for card, got in found.items() for b in got.blocks
-                  if b in self.cards and (card, b) not in self.rows}
-        self._read({r.child for r in self.rows.values() if r.child in turned} - set(found), found)
+        # A relation turned round, or a chain reordered: the poll delivers the issue that is blocked now, but the old link
+        # goes first. It is on one of the cards the new blocker itself waits on, or on the blocker.
+        above = {self.cards[b] for card, got in found.items() for b in got.blocks
+                 if b in self.cards and (card, b) not in self.rows}
+        walk = list(above)
+        while walk:
+            new = set(kb.parent_ids(conn, walk.pop())) - above
+            above |= new
+            walk += new
+        self._read({r.child for r in self.rows.values() if r.child in above} - set(found), found)
         for card, got in sorted(found.items()):
             for row in [r for r in self.rows.values() if r.child == card]:
-                if got.whole and row.blocker not in got.blocks:
+                if got.blocks.get(row.blocker, ("",))[0] != row.relation and (got.whole or row.blocker in got.blocks):
                     self._gone(row, got)
         for card, got in sorted(found.items()):
             for blocker, (relation, name) in sorted(got.blocks.items()):
-                self._there(self.rows.get((card, blocker)) or _Row(card, blocker, name), relation, got)
+                row = self.rows.get((card, blocker)) or _Row(card, blocker, name, relation)
+                if row.relation == relation:   # else the one before it is not settled yet
+                    self._there(row, got)
             self._mark(card, got.updated_at)
 
     def _due(self) -> set:
@@ -282,18 +304,22 @@ class _Run:
 
     # --- one relation ---------------------------------------------------------------------------------------------------
     def _gone(self, row: _Row, got: Any) -> None:
-        """Linear no longer has it."""
+        """Linear no longer has it, or has another one in its place."""
         conn = self.conn
         if not row.linked or not _gating(conn, row.child, row.parent):   # answered and removed, or both sides agree
             with kb.write_txn(conn):
                 _drop(conn, row)
+            del self.rows[row.child, row.blocker]
             return
         what = f"relation: {row.child} no longer blocked by {row.parent}"
-        why = self._who(row, got, "rb", what)
+        changes = got.changes.get(row.name, [])
+        if row.blocker in got.blocks and changes[:1] and changes[0][0] == "ab":   # that one is the new relation's
+            changes = changes[1:]
+        why, who = self._who(row, changes, "rb", what)
         if why is None:
+            self.waiting = True
             return
-        why = why or (BOARD_LINK if row.was in kb.GATING_LINK_KINDS else "")
-        who = got.last.get(row.name, ("", ""))[1]
+        why = why or (BOARD_LINK if row.was in kb.GATING_LINK_KINDS or _boards_own(conn, row) else "")
         if self._only_say(what, why, who):
             return
         if not why:
@@ -305,6 +331,7 @@ class _Run:
                         kb.unlink_tasks(conn, row.parent, row.child)
                 except ValueError:
                     why = RUNNING if _status(conn, row.child) == "running" else RULES
+        del self.rows[row.child, row.blocker]
         with kb.write_txn(conn):
             _drop(conn, row)
             if why:
@@ -312,7 +339,7 @@ class _Run:
                                                         f"still waits on it. {why}")
         self.lines.append(f"{what}: {f'not taken over: {why}' if why else f'applied as linear:{who}'}")
 
-    def _there(self, row: _Row, relation: str, got: Any) -> None:
+    def _there(self, row: _Row, got: Any) -> None:
         """Linear has it."""
         conn = self.conn
         parent = row.parent or self.cards.get(row.blocker, "")
@@ -327,13 +354,13 @@ class _Run:
             text = f"The card no longer waits on {_shown(row)} on the board, so 'blocked by' is removed in Linear too."
         elif not row.refused:
             row = row._replace(parent=parent, checked=self.now)
-            why = self._who(row, got, "ab", what) if parent else NOT_HERE
-            if why is None:
-                return
-            who = got.last.get(row.name, ("", ""))[1]
-            if self._only_say(what, why, who):
+            why, who = self._who(row, got.changes.get(row.name, []), "ab", what) if parent else (NOT_HERE, "")
+            if why is None or self._only_say(what, why, who):
                 return
             why = why or self._link(row, who)
+            if why == CIRCLE and self.waiting:   # ``_link`` saved the row: the next run reads it again
+                self.lines.append(f"{what}: waits until it is known who removed the other relation")
+                return
             if not why:
                 self.lines.append(f"{what}: applied as linear:{who}")
                 return
@@ -346,7 +373,7 @@ class _Run:
                 kb.add_comment(conn, row.child, AUTHOR, text)
                 _save(conn, row._replace(linked=0, refused=1, looks=0))
             self.lines.append(f"{what}: removed in Linear: {why}")
-        if delete_relation(self.tr, self.issues[row.child], relation):
+        if delete_relation(self.tr, self.issues[row.child], row.relation):
             with kb.write_txn(conn):
                 _drop(conn, row)
         else:
@@ -376,17 +403,18 @@ class _Run:
             _save(conn, row._replace(linked=1))
         return ""
 
-    def _who(self, row: _Row, got: Any, code: str, what: str) -> Optional[str]:
-        """'' when a listed person made the change, the reason when it does not count, None to look again next run."""
-        seen, who = got.last.get(row.name, ("", ""))
+    def _who(self, row: _Row, changes: list, code: str, what: str) -> tuple:
+        """``(reason, Linear user id)``: '' when a listed person made the change, the reason when it does not count,
+        None to look again next run."""
+        seen, who = changes[0] if changes else ("", "")
         if seen == code:
-            return "" if who in self.people else NOT_LISTED
+            return ("" if who in self.people else NOT_LISTED), who
         if row.looks + 1 >= LOOKS:
-            return UNSEEN
+            return UNSEEN, ""
         with kb.write_txn(self.conn):
             _save(self.conn, row._replace(looks=row.looks + 1))
         self.lines.append(f"{what}: who did it is not visible yet (run {row.looks + 1} of {LOOKS})")
-        return None
+        return None, ""
 
     def _only_say(self, what: str, why: str, who: str) -> bool:
         if self.dry_run:
