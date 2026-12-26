@@ -417,6 +417,21 @@ gateway:
 
 `owner_ids` is read from the root `config.yaml` when each gateway starts.
 
+### Open asks in the owner's inbox
+
+Agents can file decisions for the owner in the approvals ledger of the host (`scripts/approvals/approve.py` under the
+root home). When a message from an id in `gateway.owner_reach.owner_ids` arrives in a chat that has open asks, or in an
+ask's own forum post, the agent's turn also gets a short note that names them. The agent decides whether the message
+answers one and closes it. The note repeats on each of his messages while an ask is open.
+
+```yaml
+gateway:
+  owner_inbox:
+    note: true            # default; false = no note
+```
+
+The lookup may take at most 2 seconds. If it fails or the script is absent, the turn runs without the note.
+
 ### Session continuity
 
 Gateway conversations do not reset after inactivity or at a daily boundary. Use `/new`
