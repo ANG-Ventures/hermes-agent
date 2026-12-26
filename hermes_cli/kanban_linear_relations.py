@@ -21,6 +21,9 @@ A relation is known by its id in Linear. Another id for the same two issues is a
 
 The board's link is the record: it is sent in the child's metadata as every link is, and no relation is ever created.
 
+Requests stop at the caller's quota reserve, and the board's sync lock is held for one batch of reads or one removal at a
+time, as in the flush. An issue Linear's answer does not read for is skipped and named; it holds no other card.
+
 An issue's relations are read while ``linear_in_watermarks`` has no revision for them: the poll drops it with the cursor
 step that delivers a newer one, a claim that such a relation refused drops it too, and a new key finds none. While a link
 taken over still holds its card, or a relation waits in Linear, they are read again every :data:`RECHECK` seconds: it is
@@ -32,7 +35,7 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass
-from typing import Any, Iterable, NamedTuple, Optional
+from typing import Any, Iterable, Iterator, NamedTuple, Optional
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_out as lo
 from hermes_cli.kanban_backend_setting import PERSON_RELATIONS_KEY
@@ -155,13 +158,21 @@ class CardRelations:
     changes: dict  # an issue's key -> [(``ab`` | ``rb``, the Linear user id, '' for no person, when)], the newest first
 
 
+def _leave_reserve(tr: Any) -> None:
+    """Before each request, as before each batch of the flush: nothing is sent while only the reserve is left."""
+    if tr.quota_hold():
+        raise tr.quota_paced
+
+
 def card_relations(tr: Any, issues: list) -> dict:
     """``{issue id: CardRelations}``, one request per :data:`RELATIONS_BATCH` issues. An issue that is gone or outside
-    the team is left out. An answer that does not read raises: it is never "no relations"."""
+    the team is left out. None for an issue whose part does not read (a blocker this app may not see is a null in it);
+    an answer that does not read at all raises. Neither is ever "no relations"."""
     from hermes_cli.kanban_linear_transport import LinearError
     found: dict = {}
     for at in range(0, len(issues), RELATIONS_BATCH):
         part = issues[at:at + RELATIONS_BATCH]
+        _leave_reserve(tr)
         data, err, _ = tr._request("CardRelations", _CARD_RELATIONS, {"issues": part, "n": len(part)})
         try:
             if err:
@@ -169,28 +180,35 @@ def card_relations(tr: Any, issues: list) -> dict:
             for node in data["issues"]["nodes"]:
                 if node["id"] not in part or (node.get("team") or {}).get("id") != tr.team_id:
                     continue
-                relations, changes = node["inverseRelations"], {}
-                # newest first, as Linear lists them, which decides between equal times
-                for entry in sorted(node["history"]["nodes"], key=lambda h: h["createdAt"], reverse=True):
-                    who = "" if entry["botActor"] else entry["actorId"] or ""
-                    for change in entry["relationChanges"] or []:
-                        if change["type"] in ("ab", "rb"):
-                            changes.setdefault(change["identifier"], []).append(
-                                (change["type"], who, entry["createdAt"]))
-                found[node["id"]] = CardRelations(
-                    node["updatedAt"], {r["issue"]["id"]: (r["id"], r["issue"]["identifier"], r["createdAt"])
-                                        for r in relations["nodes"] if r["type"] == "blocks"},
-                    relations["pageInfo"]["hasNextPage"] is False, changes)
                 tr.owned.add(node["id"])
+                try:
+                    found[node["id"]] = _card_relations(node)
+                except (KeyError, TypeError):
+                    found[node["id"]] = None
         except (KeyError, TypeError, ValueError):
             raise LinearError("CardRelations: read failed") from None
     return found
+
+
+def _card_relations(node: dict) -> CardRelations:
+    relations, changes = node["inverseRelations"], {}
+    # newest first, as Linear lists them, which decides between equal times
+    for entry in sorted(node["history"]["nodes"], key=lambda h: h["createdAt"], reverse=True):
+        who = "" if entry["botActor"] else entry["actorId"] or ""
+        for change in entry["relationChanges"] or []:
+            if change["type"] in ("ab", "rb"):
+                changes.setdefault(change["identifier"], []).append((change["type"], who, entry["createdAt"]))
+    return CardRelations(
+        node["updatedAt"], {r["issue"]["id"]: (r["id"], r["issue"]["identifier"], r["createdAt"])
+                            for r in relations["nodes"] if r["type"] == "blocks"},
+        relations["pageInfo"]["hasNextPage"] is False, changes)
 
 
 def delete_relation(tr: Any, issue_id: str, relation_id: str) -> bool:
     """Remove a relation :func:`card_relations` read on ``issue_id``. True: it is gone."""
     from hermes_cli import linear_client as lc
     lc.check_team_pin("IssueRelationDelete", {"issueId": issue_id}, tr.team_id, tr.owned, ())
+    _leave_reserve(tr)
     data, err, _ = tr._request("IssueRelationDelete", _RELATION_DELETE, {"id": relation_id})
     return "not found" in err or (not err and (data.get("issueRelationDelete") or {}).get("success") is True)
 
@@ -238,15 +256,17 @@ def _run(conn: sqlite3.Connection, tr: Any, board: dict, polled: Optional[int], 
     if PERSON_RELATIONS_KEY not in board or polled is None:
         return "", 0
     run = _Run(conn, tr, frozenset(board[PERSON_RELATIONS_KEY]), dry_run)
+    paced, work, more = tr.quota_paced, step(run), True
     try:
-        with lo.board_sync_lock(conn):
-            run.load()
-            step(run)
+        while more:   # the lock is held per batch, as in the flush: a claim's own flush gets in between
+            with lo.board_sync_lock(conn):
+                more = run.load() and next(work, False)
     except QuotaPaced:
         pass   # linear-sync says so and until when; what was not read or removed is still due
     except (LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
         run.failed += 1
         run.lines.append(f"relations: failed: {type(exc).__name__}: {exc}")
+    tr.quota_paced = tr.quota_paced or paced   # why the flush stopped: a request of ours that may go clears it
     return "".join(f"{line}\n" for line in run.lines), run.failed
 
 
@@ -255,19 +275,32 @@ class _Run:
         self.conn, self.tr, self.people, self.dry_run = conn, tr, people, dry_run
         self.lines: list = []
         self.failed, self.now = 0, int(time.time())
-        self.waiting = False   # a removal whose history entry is not visible yet: its link is still on the board
+        self.waiting = False   # a removal that cannot be seen or judged yet: its link is still on the board
+        self.enrollment = cap.enrollment(conn)
 
-    def load(self) -> None:
+    def load(self) -> bool:
+        """At the start of each lock hold. False: the board was unenrolled or enrolled again since the one before."""
+        now = cap.enrollment(self.conn)
+        if now is None or self.enrollment is None or now.enrollment_id != self.enrollment.enrollment_id:
+            return False
         with kb.write_txn(self.conn):
             self.conn.execute(_DDL)
         self.cards = _cards(self.conn)
         self.issues = {card: iid for iid, card in self.cards.items()}
         self.rows = {(r.child, r.blocker): r for r in _rows(self.conn)}
+        return True
 
-    def go(self) -> None:
+    def go(self) -> Iterator[bool]:
+        due = sorted(self._due())
+        for at in range(0, len(due), RELATIONS_BATCH):
+            if at:
+                yield True
+            self._settle({card for card in due[at:at + RELATIONS_BATCH] if card in self.issues})
+
+    def _settle(self, cards: set) -> None:
         conn = self.conn
         found: dict = {}
-        self._read(self._due(), found)
+        self._read(cards, found)
         # A relation turned round, or a chain reordered: the poll delivers the issue that is blocked now, but the old link
         # goes first. It is on one of the cards the new blocker itself waits on, or on the blocker.
         above = {self.cards[b] for card, got in found.items() for b in got.blocks
@@ -289,7 +322,7 @@ class _Run:
                     self._there(row, got)
             self._mark(card, got.updated_at)
 
-    def remove(self) -> None:
+    def remove(self) -> Iterator[bool]:
         conn, due = self.conn, []
         for row in [r for r in self.rows.values() if r.said]:
             if conn.execute("SELECT 1 FROM kanban_linear_out_confirmed WHERE kind = 'comment' AND key = ?",
@@ -297,22 +330,26 @@ class _Run:
                 due.append(row)
             else:
                 self.lines.append(f"{_what(row)}: stays in Linear, and stops claims, until Linear holds the comment on it")
-        found: dict = {}
-        self._read({r.child for r in due if r.child in self.issues}, found)   # removed or replaced since it was judged?
-        for row in due:
-            got = found.get(row.child)
-            if got is not None and self.dry_run:
-                self.lines.append(f"{_what(row)}: would be removed in Linear; not done")
-                continue
-            if got is not None and (row.blocker in got.blocks or not got.whole):
-                if got.blocks.get(row.blocker, (row.relation,))[0] == row.relation:
-                    if not delete_relation(self.tr, self.issues[row.child], row.relation):
-                        self.failed += 1
-                        self.lines.append(f"{_what(row)}: Linear did not remove it; the next run tries again")
-                        continue
-                    self.lines.append(f"{_what(row)}: removed in Linear")
-            with kb.write_txn(conn):
-                _drop(conn, row)
+        for at in range(0, len(due), RELATIONS_BATCH):
+            part, found = due[at:at + RELATIONS_BATCH], {}
+            self._read({r.child for r in part if r.child in self.issues}, found)   # removed or replaced since it was judged?
+            for row in part:
+                got = found.get(row.child)
+                if self.rows.get((row.child, row.blocker)) != row or got is None and row.child in self.issues:
+                    continue   # another run had it since; or its issue is gone, and the row with it, or does not read
+                if got is not None and self.dry_run:
+                    self.lines.append(f"{_what(row)}: would be removed in Linear; not done")
+                    continue
+                if got is not None and (row.blocker in got.blocks or not got.whole):
+                    if got.blocks.get(row.blocker, (row.relation,))[0] == row.relation:
+                        if not delete_relation(self.tr, self.issues[row.child], row.relation):
+                            self.failed += 1
+                            self.lines.append(f"{_what(row)}: Linear did not remove it; the next run tries again")
+                            continue
+                        self.lines.append(f"{_what(row)}: removed in Linear")
+                with kb.write_txn(conn):
+                    _drop(conn, row)
+                yield True   # one removal per lock hold
 
     def _due(self) -> set:
         conn = self.conn
@@ -337,7 +374,11 @@ class _Run:
         got = card_relations(self.tr, [self.issues[card] for card in sorted(cards)]) if cards else {}
         for card in cards:
             if self.issues[card] in got:
-                found[card] = got[self.issues[card]]
+                if got[self.issues[card]] is not None:
+                    found[card] = got[self.issues[card]]
+                    continue
+                self.lines.append(f"relation: {card}: skipped: a relation of its issue does not read; the next run asks again")
+                self.waiting = self.waiting or any(r.linked for r in self.rows.values() if r.child == card)
                 continue
             self._mark(card, "")   # no such issue in this team any more: the board's links stay
             with kb.write_txn(self.conn):

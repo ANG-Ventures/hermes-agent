@@ -372,6 +372,13 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
     if action == "locate":
         return _dispatch_verb(action, args)
 
+    # A records verb with nothing to write (its switch is off, or the branch names no card) needs no board.
+    if action == "records":
+        from hermes_cli.kanban_records import nothing_to_do
+
+        if nothing_to_do(args) is not None:
+            return _dispatch_verb(action, args)
+
     # Marker file only: a containment pause/resume must work while the board DB is broken.
     if action in ("dispatch-pause", "dispatch-resume"):
         return _dispatch_verb(action, args)
@@ -446,11 +453,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 
             board = resolved or kb.get_current_board()
             try:
-                section = kbs._board_owner_kanban_section()
-                kbs.large_enrollment(kbs.linear_board_entry(section, board))
-                kbs.recovery_checkpoint(kbs.linear_board_entry(section, board))
-                kbs.withheld_texts(kbs.linear_board_entry(section, board))
-                kbs.checkpoint_as_of(kbs.linear_board_entry(section, board))
+                kbs.check_switches(kbs.linear_board_entry(kbs._board_owner_kanban_section(), board))
             except ValueError as exc:
                 return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
             # Recovery owns only a sidecar; do not initialize the execution DB or flush pending writes.
@@ -709,7 +712,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "archive", "dispatch", "admit", "studio-override", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review", "sendback",
-    "gc", "reclaim-workspaces", "dispatch-pause", "dispatch-resume", "linear-release-secret",
+    "gc", "reclaim-workspaces", "dispatch-pause", "dispatch-resume", "linear-release-secret", "records",
 })
 
 _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
@@ -1682,6 +1685,13 @@ def _show_recovered(args: argparse.Namespace, board: Optional[str]) -> Optional[
     # The caller already resolved the board. The stage reader must still refuse run-state flags.
     staged = argparse.Namespace(**{**vars(args), "board": None, "verb_board": None})
     return kls.cli_show(staged, reader)
+
+
+def _cmd_records(args: argparse.Namespace) -> int:
+    from hermes_cli.kanban_records import cmd_records
+
+    refusal = _web_chat_child_refusal("records")   # a browser cli.exec child, as dispatch-pause
+    return _err(refusal) if refusal else cmd_records(args)
 
 
 def _cmd_cost(args: argparse.Namespace) -> int:
@@ -5880,7 +5890,7 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
                               - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set())
-                              - {kbs.PERSON_MOVES_KEY, kbs.PERSON_RELATIONS_KEY}
+                              - {kbs.PERSON_MOVES_KEY, kbs.PERSON_RELATIONS_KEY, kbs.REENROL_KEY}
                               - {kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
@@ -5979,8 +5989,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     import sqlite3
     from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
-    from hermes_cli import kanban_linear_moves as moves, kanban_linear_quota as lq, kanban_linear_say as say
-    from hermes_cli import kanban_linear_relations as relations
+    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_moves as moves
+    from hermes_cli import kanban_linear_quota as lq, kanban_linear_relations as relations, kanban_linear_say as say
     from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
     from hermes_cli.kanban_linear_request import QuotaPaced
 
@@ -6003,14 +6013,14 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     try:
         lo.enroll(conn, enr["namespace"], board=board, large=tr.large,   # idempotent for the same namespace and board
                   compact=tr.compact_index, attribution=tr.attribution,   # t_eb9d3edf: format + label preflight
-                  split=tr.split_index)
+                  split=tr.split_index, continues=bool(enr.get(kbs.REENROL_KEY)))
         if dry_run:   # the scratch copy is by design not the board's own file: its enrollment, as enrolled
             capture = cap.enrollment(conn)
         else:
             _board, _settings, capture = lo.linear_settings(conn)   # the same check, now on the enrolled file
     except lo.LinearOutRefused as exc:
         return _fail(f"kanban: {exc}", 2)
-    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_checkpoint as checkpoint
+    from hermes_cli import kanban_linear_checkpoint as checkpoint
     checkpoint_on = False
     if not dry_run:
         try:
@@ -6065,7 +6075,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     sys.stdout.write(lines)
     with kb.write_txn(conn):   # P2: reopened or newly linked cards are in before the cards to send are listed
         lo.refresh_excluded(conn)
-    print(lo.disposition_text(conn))
+    print(lo.disposition_text(conn) + lo.left_behind_text(conn))
     cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
     cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
     todo = []
@@ -6227,12 +6237,12 @@ def _cmd_linear_secrets(args: argparse.Namespace) -> int:
     refusal = _web_chat_child_refusal("linear-secrets")
     if refusal:
         return _err(refusal)
-    from hermes_cli import kanban_linear_out as lo, kanban_linear_secret_release as sr
+    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_out as lo, kanban_linear_secret_release as sr
     if not kb.kanban_db_path().exists():
         return _err("kanban: linear-secrets: no board database to read", 2)
     try:
         with kbc.connect_closing(readonly=True) as conn, kbc.linear_dry_run_copy(conn) as copy:
-            texts = sr.triage(copy)
+            texts = sr.triage(copy, keep_sent=bool((kbs.linear_enrollment(kb.get_current_board()) or {}).get(kbs.REENROL_KEY)))
     except lo.LinearOutRefused as exc:
         return _err(f"kanban: linear-secrets: {exc.code}: {exc}", 2)
     counts = {s: sum(t["state"] == s for t in texts) for s in (sr.RELEASED, sr.REFUSED)}
@@ -6296,6 +6306,7 @@ _HANDLERS = {
     "reclaim-workspaces": _cmd_reclaim_workspaces, "linear-sync": _cmd_linear_sync,
     "linear-unenrol": _cmd_linear_unenrol, "linear-release": _cmd_linear_release,
     "linear-secrets": _cmd_linear_secrets, "linear-release-secret": _cmd_linear_release_secret,
+    "records": _cmd_records,
 }
 
 
@@ -6330,7 +6341,7 @@ Read-only commands are safe while an agent is running.\
 # Linear operator verbs (t_87c7b92b) run from a shell, or from chat only by a sender on the gateway's admin list.
 _CHAT_ADMIN_ONLY_ACTIONS = frozenset({"dispatch-pause", "dispatch-resume",
                                       "linear-sync", "linear-unenrol", "linear-release",
-                                      "linear-secrets", "linear-release-secret"})
+                                      "linear-secrets", "linear-release-secret", "records"})
 
 
 def chat_admin_refusal(action: str, admin_key: Optional[str] = "allow_admin_from") -> str:

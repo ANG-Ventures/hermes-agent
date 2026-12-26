@@ -233,10 +233,12 @@ needs the intended account and, for a non-default unit, the same service home.
 
 ### Stack dump on demand (`SIGUSR2`)
 
-On Linux and macOS, `kill -USR2 <gateway pid>` appends a dump of every thread's
-stack to `~/.hermes/logs/gateway_faulthandler.log` and the gateway keeps
-running — use it to see what a stalled or misbehaving gateway is doing without
-restarting it.
+On Linux and macOS, `kill -USR2 <gateway pid>` appends the stack of the thread
+that receives the signal, normally the main thread with the event loop, to
+`~/.hermes/logs/gateway_faulthandler.log` and the gateway keeps running — use it
+to see what a stalled or misbehaving gateway is doing without restarting it.
+Other threads are left out, because reading their stacks while they run can
+crash the interpreter. Use `py-spy dump --nonblocking --pid <gateway pid>` for them.
 
 ### Built-in event-loop liveness watchdog
 

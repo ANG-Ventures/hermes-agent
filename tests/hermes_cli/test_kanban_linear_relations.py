@@ -2,18 +2,19 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import sys
 
 import pytest
 
-from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_quota as lq
 from hermes_cli import kanban_linear_in as li
 from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_linear_relations as rel
 from hermes_cli import kanban_linear_transport as lt
 from hermes_cli.kanban_linear_request import QuotaPaced
-from tests.hermes_cli.linear_fake import RecoveryLinear
+from tests.hermes_cli.linear_fake import Clock, RecoveryLinear
 from tests.hermes_cli.test_kanban_linear_b2 import _id, _linear_home
 from tests.hermes_cli.test_kanban_linear_transport import PERSON, FakeLinear, _rid
 from tests.hermes_cli.test_kanban_linear_w5 import cli
@@ -522,6 +523,187 @@ def test_a_comment_linear_refuses_keeps_the_relation(board):
     assert fake.relations == {} and len(board.said(0)) == 1
 
 
+def _before(monkeypatch, step: str, do) -> None:
+    """``do`` runs once, right before linear-sync's next ``settle`` or ``remove``."""
+    real, todo = getattr(rel, step), [do]
+
+    def wrapped(*args, **kw):
+        if todo:
+            todo.pop()()
+        return real(*args, **kw)
+    monkeypatch.setattr(rel, step, wrapped)
+
+
+def _strangers(board, count: int) -> None:
+    """Card 0 is blocked by ``count`` issues that are no cards: each is answered and removed."""
+    fake, ia = board.fake, board.issues[0]
+    for n in range(count):
+        iid = f"11111111-1111-4111-8111-{n:012d}"
+        fake.issues[iid] = {**fake.issues[ia], "id": iid, "attachments": {}, "history": [], "creator": PERSON}
+        fake.person_blocks(ia, iid)
+
+
+def _third_card(board) -> tuple:
+    board.cards.append(card := _id(cli("create", "synthetic card c", "--assignee", "lane-a", "--json")))
+    _sync()
+    with contextlib.closing(kb.connect()) as conn:
+        return card, lt.linear_id(_rid(conn, "card", card))
+
+
+def test_removals_leave_the_quota_reserve(board, monkeypatch):
+    clock, fake = Clock.install(monkeypatch), board.fake
+    fake.quota = []
+    _strangers(board, 12)
+    _before(monkeypatch, "remove", lambda: fake.drain(512))   # the reserve is 500 of 5000, and 10 for the batch
+    out = _sync()
+    assert "quota paused until " in out and fake.left() >= 500
+    assert 0 < fake.ops().count("IssueRelationDelete") < 12 and len(board.said(0)) == 12
+    clock.sleep(600)
+    assert "quota paused until " not in _sync()
+    assert fake.relations == {} and len(board.said(0)) == 12
+
+
+def test_reads_leave_the_quota_reserve_and_what_was_read_is_done(board, monkeypatch):
+    clock, fake, (a, b), (ia, ib) = Clock.install(monkeypatch), board.fake, board.cards, board.issues
+    fake.quota = []
+    c, ic = _third_card(board)
+    _sync()
+    monkeypatch.setattr(rel, "RELATIONS_BATCH", 1)
+    fake.person_blocks(ia, ic)
+    fake.person_blocks(ib, ic)
+    _before(monkeypatch, "settle", lambda: fake.drain(510))
+    since = len(fake.requests)
+    assert "quota paused until " in _sync()
+    assert [op for op, _ in fake.requests[since:]].count("CardRelations") == 1 and len(board.links()) == 1
+    clock.sleep(600)
+    _sync()
+    assert board.links() == {a: {c: "blocks"}, b: {c: "blocks"}}
+
+
+def test_why_the_flush_stopped_is_still_said_after_a_removal(board, monkeypatch):
+    clock, fake, (ia, ib) = Clock.install(monkeypatch), board.fake, board.issues
+    fake.quota = []
+    fake.person_blocks(ia, ib, who=OTHER)
+    fake.lose = {"IssueRelationDelete"}
+    _sync(3)                    # answered, and its removal is due again
+    with contextlib.closing(kb.connect()) as conn:   # not through the verb, which would send it
+        kb.add_comment(conn, board.cards[1], "lane-a", "synthetic")
+    real = lo.flush_cards
+
+    def paused(conn, cards, tr, **kw):
+        tr.quota.file.change(remaining=400, read_at=lq.now())
+        out = real(conn, cards, tr, **kw)
+        clock.sleep(600)        # enough is left again when the removal asks
+        return out
+    monkeypatch.setattr(lo, "flush_cards", paused)
+    assert "quota paused until " in _sync() and board.sql("SELECT * FROM linear_in_relations") == []
+
+
+def _unreadable(monkeypatch, fake, iid: str) -> None:
+    """As Linear answers for a blocker the app may not see: the relation is there, its issue is null."""
+    real = fake._CardRelations
+
+    def answer(v):
+        data, err = real(v)
+        for node in data["issues"]["nodes"]:
+            if node["id"] == iid:
+                node["inverseRelations"]["nodes"].append(
+                    {"id": "relation-x", "type": "blocks", "createdAt": fake._now(), "issue": None})
+        return data, err
+    monkeypatch.setattr(fake, "_CardRelations", answer)
+
+
+def test_an_issue_that_does_not_read_holds_no_other_card(board, monkeypatch):
+    fake, (a, b), (ia, ib) = board.fake, board.cards, board.issues
+    c, ic = _third_card(board)
+    fake.person_blocks(ia, ic)
+    fake.person_blocks(ib, ic)
+    with monkeypatch.context() as m:
+        _unreadable(m, fake, ia)
+        for _ in range(2):
+            out = _sync()       # a failed run would hold the checkpoint of the whole board
+            assert out.count("does not read") == 1 and f"relation: {a}: skipped" in out
+            assert board.links() == {b: {c: "blocks"}} and len(fake.relations) == 2
+    _sync()
+    assert board.links() == {a: {c: "blocks"}, b: {c: "blocks"}}
+
+
+def test_an_answered_relation_whose_issue_does_not_read_is_not_answered_again(board, monkeypatch):
+    fake, (ia, ib) = board.fake, board.issues
+    fake.person_blocks(ia, ib, who=OTHER)
+    with monkeypatch.context() as m:
+        _before(m, "remove", lambda: _unreadable(m, fake, ia))
+        assert "does not read" in _sync() and len(fake.relations) == 1
+    _sync()
+    assert fake.relations == {} and len(board.said(0)) == 1
+
+
+def test_a_relation_turned_round_waits_while_the_old_one_does_not_read(board, monkeypatch):
+    fake, (a, b), (ia, ib) = board.fake, board.cards, board.issues
+    fake.person_blocks(ia, ib)
+    _sync()
+    fake.person_unblocks(ia, ib)
+    fake.person_blocks(ib, ia)
+    with monkeypatch.context() as m:
+        _unreadable(m, fake, ia)
+        _sync()
+    assert board.links() == {a: {b: "blocks"}} and len(fake.relations) == 1 and board.said(1) == []
+    _sync()
+    assert board.links() == {b: {a: "blocks"}} and len(fake.relations) == 1 and board.said(1) == []
+
+
+def _holds(monkeypatch, fake, entered=lambda n: None) -> list:
+    """The relation requests of each hold of the board sync lock, in order."""
+    real, holds = lo.board_sync_lock, []
+
+    @contextlib.contextmanager
+    def lock(conn):
+        entered(len(holds))
+        with real(conn):
+            since = len(fake.http)
+            try:
+                yield
+            finally:
+                holds.append([op for op in fake.http[since:] if op in ("CardRelations", "IssueRelationDelete")])
+    monkeypatch.setattr(lo, "board_sync_lock", lock)
+    return holds
+
+
+def test_the_sync_lock_is_released_between_batches_and_removals(board, monkeypatch):
+    fake, (ia, ib) = board.fake, board.issues
+    monkeypatch.setattr(rel, "RELATIONS_BATCH", 1)
+    fake.person_blocks(ib, ia, who=OTHER)
+    _strangers(board, 2)
+    holds = _holds(monkeypatch, fake)
+    _sync()
+    assert fake.relations == {}
+    assert sum(h.count("IssueRelationDelete") for h in holds) == 3
+    # a second read: the cards the new blocker itself waits on, whose old link goes first
+    assert all(h.count("CardRelations") <= 2 and h.count("IssueRelationDelete") <= 1 for h in holds)
+    assert sum(bool(h) for h in holds) >= 5   # two batches read, three removals
+
+
+def test_a_board_unenrolled_between_two_batches_ends_the_run(board, monkeypatch):
+    fake, (ia, ib) = board.fake, board.issues
+    c, ic = _third_card(board)
+    _sync()
+    monkeypatch.setattr(rel, "RELATIONS_BATCH", 1)
+    fake.person_blocks(ia, ic)
+    fake.person_blocks(ib, ic)
+    real = cap.enrollment
+    holds = _holds(monkeypatch, fake, lambda n: holds and holds[-1] and monkeypatch.setattr(
+        cap, "enrollment", lambda conn: dataclasses.replace(real(conn), enrollment_id="0" * 32)))
+    settle = rel.settle
+
+    def only_settle(*args, **kw):
+        got = settle(*args, **kw)
+        monkeypatch.setattr(cap, "enrollment", real)
+        return got
+    monkeypatch.setattr(rel, "settle", only_settle)
+    _sync()
+    assert sum(map(len, holds)) == 1 and len(board.links()) == 1
+
+
 def test_a_dry_run_says_it_and_does_nothing(board):
     fake, (a, b), (ia, ib) = board.fake, board.cards, board.issues
     fake.person_blocks(ia, ib)
@@ -559,10 +741,10 @@ def test_a_board_without_real_text_cannot_have_the_key(board):
     assert len(board.fake.relations) == 1
 
 
-def test_without_the_key_nothing_is_read_and_a_refused_claim_names_the_blocker(
+def test_without_the_key_nothing_is_read_and_a_refused_claim_says_what_it_said_before(
         tmp_path, monkeypatch, all_assignees_spawnable):
     board = _board(tmp_path, monkeypatch)
-    fake, (a, b), (ia, ib) = board.fake, board.cards, board.issues
+    fake, a, (ia, ib) = board.fake, board.cards[0], board.issues
     fake.person_blocks(ia, ib)
     _sync()
     assert board.links() == {} and len(fake.relations) == 1 and board.status(0) == "ready"
@@ -570,7 +752,9 @@ def test_without_the_key_nothing_is_read_and_a_refused_claim_names_the_blocker(
     assert board.sql("SELECT 1 FROM sqlite_master WHERE name = 'linear_in_relations'") == []
     step = cli("claim", a)
     assert step["exit"] == 1 and "linear_native_blocked" in step["stderr"], step
-    assert f"in Linear it is blocked by {b}" in cli("show", a)["stdout"]
+    assert board.sql("SELECT payload FROM task_events WHERE task_id = ? AND kind = 'claim_rejected'", a) == [
+        ('{"reason": "linear_native_blocked", "status_after": "ready"}',)]
+    assert "in Linear it is blocked by" not in cli("show", a)["stdout"]
 
 
 def test_a_claim_refused_by_a_new_relation_has_it_read_by_the_next_sync(board):

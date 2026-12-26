@@ -19,8 +19,8 @@ import pytest
 
 import gateway.run as run_mod
 import gateway.shutdown_forensics as forensics
-import gateway.status as status
 import hermes_constants
+from gateway import status
 from gateway.config import HomeChannel, Platform
 from tests.gateway.restart_test_helpers import make_restart_runner
 
@@ -53,7 +53,6 @@ def fleet_root(tmp_path, monkeypatch):
     monkeypatch.setattr(run_mod, "_hermes_home", home)
     monkeypatch.setattr(status, "consume_takeover_marker_for_self", lambda: False)
     monkeypatch.setattr(status, "consume_planned_stop_marker_for_self", lambda: False)
-    monkeypatch.setattr(run_mod.asyncio, "create_task", lambda coro: coro.close())
     return root, home
 
 
@@ -73,7 +72,9 @@ def _sigterm(monkeypatch, runner, *, console_at_start: int, console_now: int) ->
     monkeypatch.setattr(forensics, "console_owner_uid", lambda: owner[0])
     handler = run_mod._start_gateway_make_shutdown_signal_handler(runner, [False])
     owner[0] = console_now  # the session dies between gateway start and the SIGTERM
-    handler(signal.SIGTERM)
+    with monkeypatch.context() as patch:  # the handler's stop() only: the notices run on tasks of their own
+        patch.setattr(run_mod.asyncio, "create_task", lambda coro: coro.close())
+        handler(signal.SIGTERM)
 
 
 def _home_channel(runner) -> None:
@@ -112,7 +113,7 @@ async def test_planned_restart_keeps_todays_notice_and_does_not_page(monkeypatch
 
     _sigterm(monkeypatch, runner, console_at_start=OWN_UID, console_now=ROOT_UID)
 
-    time.sleep(0.5)
+    await asyncio.sleep(0.5)  # health: allow HX013 -- a page that must not come: the pager child gets time to write
     assert _ledger_rows(root) == []
     await runner._notify_active_sessions_of_shutdown()
     assert len(adapter.sent_calls) == 1
@@ -129,7 +130,7 @@ async def test_console_never_this_user_is_a_plain_shutdown(monkeypatch, fleet_ro
 
     _sigterm(monkeypatch, runner, console_at_start=ROOT_UID, console_now=ROOT_UID)
 
-    time.sleep(0.5)
+    await asyncio.sleep(0.5)  # health: allow HX013 -- a page that must not come: the pager child gets time to write
     assert _ledger_rows(root) == []
     await runner._notify_active_sessions_of_shutdown()
     _chat, message, _meta = adapter.sent_calls[0]
@@ -151,7 +152,7 @@ def test_diag_block_lists_processes_with_ps_unavailable(monkeypatch, fleet_root,
 
     text = (home / "logs" / "gateway-shutdown-diag.log").read_text()
     block = text[text.index("=== shutdown diagnostic (in-process) @ SIGTERM ==="):]
-    assert f"(uid {ROOT_UID})" in block and f"console_user_at_start=" in block
+    assert f"(uid {ROOT_UID})" in block and "console_user_at_start=" in block
     assert "restart_requested=in-band restart (requester=restart tool)" in block
     listing = block[block.index("--- processes (in-process, no ps;"):].splitlines()
     assert listing[1] == "PID PPID USER STAT COMM"
