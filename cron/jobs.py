@@ -6376,7 +6376,8 @@ def _sweep_completed_oneshots(
 # --- Due scan ---
 
 def get_due_jobs(lane: str = "all", *, hold_recurring_agents: bool = False,
-                 hold_exempt: Collection[str] = (), named_rows_only: bool = False) -> list[dict[str, Any]]:
+                 hold_exempt: Collection[str] = (), named_rows_only: bool = False,
+                 skip_slots: Collection[str] = ()) -> list[dict[str, Any]]:
     """Return all jobs due now. A recurring job more than one period stale (gateway down, or a run
     overran the interval) has its backlog collapsed — next_run_at fast-forwards so nothing
     burst-fires — but still fires ONCE now (via mark_job_run, consuming one ``repeat.times`` run),
@@ -6394,11 +6395,14 @@ def get_due_jobs(lane: str = "all", *, hold_recurring_agents: bool = False,
 
     A row whose ``runs_on`` names another computer is left untouched the same way, and with ``named_rows_only`` so is
     every row without one (cron/runs_on.py).
+
+    ``skip_slots`` (recording mode, t_f906ef9e): a recurring job with one of these ids moves to its next slot without
+    running, so the slots it misses are never caught up.
     """
     if lane not in ("all", "agent", "script"):
         raise ValueError(f"unknown cron lane {lane!r}")
     with _jobs_lock():
-        return _get_due_jobs_locked(lane, hold_recurring_agents, hold_exempt, named_rows_only)
+        return _get_due_jobs_locked(lane, hold_recurring_agents, hold_exempt, named_rows_only, skip_slots)
 
 
 @dataclass
@@ -6407,6 +6411,7 @@ class _DueScan:
 
     raw_jobs: list[dict[str, Any]]
     now: datetime
+    skip_slots: Collection[str] = ()  # recurring jobs that pass this slot by (get_due_jobs)
     needs_save: bool = False
     removed: set[str] = field(default_factory=set)
     rewound: list[str] = field(default_factory=list)  # ids behind a completed occurrence this tick
@@ -6922,6 +6927,11 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
         d.next_run_dt = _rearm_stale_error_recurring(d)
     if _instant_after(d.next_run_dt, now) or spread_holds(job, d.next_run_dt, now):
         return False
+    if recurring and not manual_run and job["id"] in scan.skip_slots:
+        # Before the pending-slot stamp below: a stamped slot that nobody claims is restored and run late.
+        if new_next := d.recompute_next():
+            scan.persist(job["id"], next_run_at=new_next)
+        return False
 
     # Only the dispatch snapshot carries this field; never infer it from a later stamp.
     job["_scheduled_instant"] = None if manual_run else scheduled_instant(job.get("next_run_at"))
@@ -6996,13 +7006,14 @@ def _outage_oneshot_waits_in_other_lane(raw_jobs: list[dict[str, Any]], lane: st
 
 
 def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: bool = False,
-                         hold_exempt: Collection[str] = (), named_rows_only: bool = False) -> list[dict[str, Any]]:
+                         hold_exempt: Collection[str] = (), named_rows_only: bool = False,
+                         skip_slots: Collection[str] = ()) -> list[dict[str, Any]]:
     """Inner implementation of get_due_jobs(); must be called with _jobs_lock held."""
     from cron.lanes import job_lane
     from cron.runs_on import rows_for_this_host
 
     raw_jobs = load_jobs()
-    scan = _DueScan(raw_jobs, _hermes_now())
+    scan = _DueScan(raw_jobs, _hermes_now(), skip_slots=skip_slots)
     scan.needs_save = _normalize_due_scan_records(raw_jobs)
     jobs = [_apply_skill_fields(j) for j in copy.deepcopy(raw_jobs)]
     # One-shot run-claim TTL, resolved once per scan (see _oneshot_run_claim_ttl_seconds).

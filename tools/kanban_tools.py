@@ -22,14 +22,15 @@ from agent.delegation_context import owned_kanban_task
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
 from hermes_cli.kanban_identity import safe_comment_provenance
+from tools.kanban_attach_source import Unreadable, read_attach_path
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_create_warnings import brief_warnings
 from hermes_cli.kanban_db_project_link import same_dir_workspace
+from hermes_cli import kanban_coordinator
 from hermes_cli.kanban_lazy import Module
 from tools.kanban_tools_schemas import (
-    KANBAN_ATTACH_SCHEMA,
-    KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENT_READ_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
+    KANBAN_ATTACH_SCHEMA, KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENT_READ_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
     KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA, KANBAN_LINK_SCHEMA,
     KANBAN_LIST_DEFAULT_LIMIT, KANBAN_LIST_MAX_LIMIT, KANBAN_LIST_SCHEMA, KANBAN_REQUEST_CHANGES_SCHEMA,
     KANBAN_REQUEST_REVIEW_SCHEMA, KANBAN_SCHEDULE_SCHEMA, KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
@@ -1561,40 +1562,6 @@ def _store_attachment(board, tid, filename, data, content_type, **extra: Any) ->
         return _ok(task_id=tid, attachment_id=att_id, size=len(data), **extra)
 
 
-def _read_attach_source_path(raw: str, max_bytes: int) -> bytes:
-    """Read a ``kanban_attach`` source file from the host filesystem: absolute path
-    (after ``~`` expansion) to a regular file, so the result never depends on the
-    process cwd. Reads at most ``max_bytes + 1`` bytes: an oversize file is then
-    rejected by ``store_attachment_bytes``'s own cap without being buffered whole."""
-    # Never strip: ``/tmp/report `` and ``/tmp/report`` are different files,
-    # and stripping would attach the second while reporting success (C6).
-    expanded = os.path.expanduser(raw)
-    if not os.path.isabs(expanded):
-        raise ValueError(f"path must be absolute: {raw!r}")
-    if not os.path.isfile(expanded):
-        raise ValueError(f"not a regular file: {expanded}")
-    with open(expanded, "rb") as fh:
-        return fh.read(max_bytes + 1)
-
-
-def _read_attach_backend_path(raw: str, max_bytes: int, task_id: str) -> bytes:
-    """Read a ``kanban_attach`` source file where the agent's terminal runs (ssh pool host,
-    container), through the environment ``read_file`` uses. The agent host is never read: the
-    same path there may be a different file."""
-    import tempfile
-    from pathlib import Path
-    from tools.builtin.files.tool import _get_file_ops
-
-    ops = _get_file_ops(task_id)
-    expanded = ops._expand_path(raw)
-    if not expanded.startswith("/"):
-        raise ValueError(f"path must be absolute: {raw!r}")
-    with tempfile.TemporaryDirectory(prefix="hermes-attach-") as tmp:
-        dest = Path(tmp) / "file"
-        ops.env.fetch_file(expanded, dest, max_bytes=max_bytes)
-        return dest.read_bytes()
-
-
 @_kanban_handler("kanban_attach")
 def _handle_attach(args: dict, **kw) -> str:
     """Attach a file to a task, read byte-exact from ``path`` or decoded from base64."""
@@ -1618,20 +1585,10 @@ def _handle_attach(args: dict, **kw) -> str:
         # The bytes never pass through the model: a model re-emitting a file as
         # base64 transcribes it token by token and drops or invents characters on
         # larger payloads (t_31148bf8).
-        backend = "local"
         try:
-            # The terminal's own resolver: per-turn profile scope, config.yaml bridge, kanban
-            # placement. It raises when the profile's policy refuses a terminal.
-            from tools.terminal_tool import _get_env_config
-            backend = _get_env_config()["env_type"]
-            if backend == "local":
-                data = _read_attach_source_path(source_path, kb.KANBAN_ATTACHMENT_MAX_BYTES)
-            else:
-                data = _read_attach_backend_path(
-                    source_path, kb.KANBAN_ATTACHMENT_MAX_BYTES, kw.get("task_id") or "default")
-        except Exception as e:  # a backend that cannot start raises its own types
-            where = "" if backend == "local" else f" on the {backend!r} terminal backend"
-            raise _Reject(f"kanban_attach: cannot read path{where}: {e}; nothing stored")
+            data = read_attach_path(source_path, kw.get("task_id"))
+        except Unreadable as e:
+            raise _Reject(f"kanban_attach: {e}")
         filename = args.get("filename") or os.path.basename(os.path.expanduser(source_path))
     else:
         filename = args.get("filename")
@@ -1830,8 +1787,8 @@ def _handle_attachment_read(args: dict, **kw) -> str:
 
 def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:
     """Return a session id only when it is present in this profile's state.db."""
-    if not session_id:
-        return None
+    if not session_id or session_id in kanban_coordinator.vouched_sessions:
+        return session_id or None
     with ExitStack() as handles:
         try:
             from hermes_constants import get_hermes_home
@@ -1843,6 +1800,17 @@ def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:
             logger.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
             return None
         return session_id if state.sessions.get(session_id) else None
+
+
+def caller_sessions(args: dict) -> tuple[str, list[str]]:
+    """For a board on another computer: the calling session as ``_handle_create`` resolves it, and the sessions named by
+    the call that this computer's state.db has. The board's home cannot look them up."""
+    from agent.subagents.background import _current_origin_session_id  # health: allow PLC0415 -- it imports this module's callers
+    from gateway.session_context import get_session_env  # health: allow PLC0415 -- the gateway package, not loaded by every tool user
+    current = next(filter(None, map(_persisted_session_id, (
+        _current_origin_session_id(), _current_session_id(), get_session_env("HERMES_SESSION_ID", "")))), "")
+    named = _persisted_session_id(args.get("session_id"))
+    return current or _current_session_id() or "", [s for s in (current, named) if s]
 
 
 def _slot_note(requested, stored) -> Optional[str]:
@@ -2518,7 +2486,7 @@ _TOOLS = (
 
 for _name, _sch, _handler, _emoji in _TOOLS:
     _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _check_kanban_mode
-    _handler = _with_linear(_handler)
+    _handler = kanban_coordinator.tool_door(_name, _with_linear(_handler))
     registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,
                       check_fn=_gate, compat_args=_UNDECLARED_ARGS.get(_name, ()),
                       # _kanban_handler rejects unknown keys before anything else and each handler
