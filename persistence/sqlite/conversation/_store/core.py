@@ -192,8 +192,16 @@ _CONVERSATION_ROW_COLUMNS = (
     "finish_reason, reasoning, reasoning_content, reasoning_details, "
     "codex_reasoning_items, codex_message_items, platform_message_id, observed, "
     "_compressed_summary, timestamp, token_count, active, api_content, display_kind, display_metadata, message_uid, "
-    "absorbed_message_uids, tool_call_uids, tool_call_uid"
+    "absorbed_message_uids, tool_call_uids, tool_call_uid, origin"
 )
+
+
+def _readable_columns(holder: StoreHolder, columns: str) -> str:
+    """*columns* of ``messages`` with a NULL ``origin`` on a store the previous release left: a read-only open adds no
+    column, and a new reader may run before the store's owner has restarted onto this release."""
+    if holder.read_only and not holder._read_all("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'origin'", ()):
+        return columns.replace(", origin", ", NULL AS origin")
+    return columns
 
 
 def retag_kanban_worker_sessions(holder: StoreHolder, workspaces_root: str) -> int:

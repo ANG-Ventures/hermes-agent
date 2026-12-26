@@ -203,6 +203,8 @@ class NewMessage:
 
     ``restored_from_store`` marks a row the writer saw durable in this session or a retry of a row whose uid it reserved in this session for a tool batch or an input-only write. ``append_batch`` does not insert such a row when it has no ``repair_target`` and no ``db_row_snapshot``, its uid names an active row of the session, and it replays exactly like that row: the same owned payload, ``api_content`` and ``codex_reasoning_items``, the stored content compared as a load returns it, and the stored token count, summary flag and uid maps standing in where the row lacks them. Its outcome is then ``REPAIRED`` with the stamp of the newest active row of its role carrying that uid. An edited copy, one with a new replay sidecar, or one whose uid names no active row is inserted as usual; nothing stores the mark. ``tool_write_retry`` marks a ``restored_from_store`` row that retries the writer's own tool-batch write still awaiting acknowledgement: that write may have committed and lost the row's compaction checkpoint to a newer one, so such a row also replays like its stored row without its checkpoint items, but only when a later ``tool_write_retry`` row of the batch still carries the checkpoint its own stored row holds. An exact replay is always tried first; nothing stores this mark either.
 
+    ``origin`` is who wrote the row, one of ``session_rules.origin.ORIGINS`` (the write refuses any other value with ``ValueError``); ``None`` is unknown. No ownership version, replay compare or display identity reads it. An in-place rewrite keeps the stored one, except when it records newly absorbed messages: then the row takes this one.
+
     ``merged_durable_rows``, ``unnamed_durable_rows`` and ``absorbed_row_ids`` are the alternation repair's markers, named as on ``HeldMessage``; they name no column and no read returns them: the user rows merged into the message (two or more; 0 for none), the further durable rows it stands for on a reload without row ids (rows the repair dropped behind it or folded into it), and the row ids merged into it. A ``compact`` without a holding coverage proof widens the carried tail's rewind by them for each carried row without a ``repair_target``.
     """
 
@@ -238,6 +240,7 @@ class NewMessage:
     absorbed_row_ids: tuple[MessageId, ...] = ()
     restored_from_store: bool = False
     tool_write_retry: bool = False
+    origin: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not self.role:
@@ -275,7 +278,8 @@ class NewMessage:
             token_count=get("token_count"), data_use=tuple(get("data_use") or ()),
             merged_durable_rows=_count(get("_merged_durable_rows")), unnamed_durable_rows=_count(get("_unnamed_durable_rows")),
             absorbed_row_ids=tuple(MessageId(i) for i in absorbed_ids if _count(i)) if isinstance(absorbed_ids, (list, tuple)) else (),
-            restored_from_store=get("_restored_from_store") is True, tool_write_retry=get("_tool_write_retry") is True)
+            restored_from_store=get("_restored_from_store") is True, tool_write_retry=get("_tool_write_retry") is True,
+            origin=get("origin"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -538,6 +542,7 @@ class MessageRecord:
     codex_reasoning_items: Optional[JsonValue] = None
     codex_message_items: Optional[JsonValue] = None
     message_uid: Optional[str] = None
+    origin: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -609,6 +614,7 @@ _CONVERSATION_KEYS: tuple[tuple[str, str], ...] = (
     ("_db_row_snapshot", "db_row_snapshot"),
     ("_row_id", "row_id"),
     ("message_uid", "message_uid"),
+    ("origin", "origin"),
     ("_tool_call_uids", "tool_call_uids"),
     ("_absorbed_message_uids", "absorbed_message_uids"),
     ("api_content", "api_content"),
@@ -708,6 +714,7 @@ class ConversationMessage:
     retired_durable_rows: Optional[JsonValue] = None
     db_persisted: bool = True
     projected_orphan: bool = False
+    origin: Optional[str] = None
     _tool_call_uid_stored: bool = field(default=False, repr=False, compare=False)
 
     def as_openai_message(self) -> dict[str, JsonValue]:
@@ -1032,7 +1039,7 @@ class TranscriptRead:
             raise ValueError("tool_preview_chars must be a positive int or None")
 
 
-# The stored row dict's key order (the ``messages`` columns minus the two display-index columns); ``_compressed_summary`` follows last and only when true.
+# The stored row dict's key order (the ``messages`` columns minus the two display-index columns); ``_compressed_summary`` and ``origin`` follow last and only when set.
 _WIRE_ROW_KEYS = (
     "id", "session_id", "role", "content", "tool_call_id", "tool_calls", "tool_name", "effect_disposition",
     "timestamp", "token_count", "finish_reason", "reasoning", "reasoning_content", "reasoning_details",
@@ -1046,7 +1053,7 @@ _WIRE_ROW_KEYS = (
 class TranscriptRow:
     """One stored row as the store serves it: ``content``, ``tool_calls`` and ``display_metadata`` decoded (reactions included), the JSON sidecars and identity columns as their stored text.
 
-    ``as_wire_row()`` emits the stored row dict: every column in table order, the ``(active, compacted)`` pair derived from ``visibility``, and ``_compressed_summary: True`` last on a summary row.
+    ``as_wire_row()`` emits the stored row dict: every column in table order, the ``(active, compacted)`` pair derived from ``visibility``, then ``_compressed_summary: True`` on a summary row and ``origin`` on a row that has one.
     """
 
     id: MessageId
@@ -1079,6 +1086,7 @@ class TranscriptRow:
     content_truncated: bool = False
     content_bytes: Optional[int] = None
     content_chars: Optional[int] = None
+    origin: Optional[str] = None
 
     def as_wire_row(self) -> dict[str, JsonValue]:
         active, compacted = {
@@ -1096,6 +1104,8 @@ class TranscriptRow:
         out: dict[str, JsonValue] = {key: derived[key] if key in derived else getattr(self, key) for key in _WIRE_ROW_KEYS}
         if self.compressed_summary:
             out["_compressed_summary"] = True
+        if self.origin:
+            out["origin"] = self.origin
         if self.content_truncated:
             out["content_truncated"] = True
             if self.content_bytes is not None:

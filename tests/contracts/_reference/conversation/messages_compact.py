@@ -340,7 +340,7 @@ def _superseded(active: Sequence[_StoredRow], replacement: Sequence[NewMessage],
 
 
 # Fields a prune never rewrites: the row keeps its role, tool call id and stored time, and the repair's markers name no column.
-_PRUNE_FIXED = frozenset({"role", "tool_call_id", "timestamp", "merged_durable_rows", "unnamed_durable_rows", "absorbed_row_ids"})
+_PRUNE_FIXED = frozenset({"role", "tool_call_id", "timestamp", "origin", "merged_durable_rows", "unnamed_durable_rows", "absorbed_row_ids"})
 
 
 def _pruned_target(transcript: _Transcript, original: HeldMessage, session_id: SessionId) -> _StoredRow:

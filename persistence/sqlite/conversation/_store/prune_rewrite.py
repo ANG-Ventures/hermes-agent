@@ -17,7 +17,7 @@ _MESSAGE_ROW_COLUMNS = tuple(
     column.strip() for column in _INSERT_MESSAGE_SQL.split("(", 1)[1].split(")", 1)[0].split(","))
 
 
-_PRUNE_FIXED_COLUMNS = frozenset({"session_id", "role", "tool_call_id", "timestamp", "active", "display_identity"})
+_PRUNE_FIXED_COLUMNS = frozenset({"session_id", "role", "tool_call_id", "timestamp", "active", "display_identity", "origin"})
 
 
 def rewritten_held_row_ids(holder: StoreHolder, session_id: str, held: list[dict[str, Any]]) -> list[int]:

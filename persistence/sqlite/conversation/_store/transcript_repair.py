@@ -6,7 +6,7 @@ import hashlib
 import sqlite3
 from typing import Any, Callable, Mapping
 from session_rules.turns import (
-    ABSORBED_MESSAGE_UIDS, MESSAGE_UID, TOOL_CALL_UIDS, TYPED_ASK, _DB_PERSISTED_MARKER, message_uid_or_none, is_content_blank,
+    ABSORBED_MESSAGE_UIDS, MESSAGE_UID, ORIGIN, TOOL_CALL_UIDS, TYPED_ASK, _DB_PERSISTED_MARKER, message_uid_or_none, is_content_blank,
 )
 from persistence.sqlite.conversation._store.sql_common import _id_chunks, _placeholders
 from persistence.sqlite.conversation._store.identity import _fill_missing_tool_call_uids, _restore_row_identity
@@ -19,7 +19,7 @@ from session_rules.checkpoints import has_compaction_checkpoint, without_checkpo
 
 
 _NON_PAYLOAD_COLUMNS = frozenset(
-    {"session_id", "role", "timestamp", "active", "display_identity", MESSAGE_UID, "tool_call_uid"})
+    {"session_id", "role", "timestamp", "active", "display_identity", MESSAGE_UID, "tool_call_uid", ORIGIN})
 
 
 _REPAIR_COLUMNS = tuple(c for c in _MESSAGE_WRITE_COLUMNS if c not in _NON_PAYLOAD_COLUMNS)
@@ -338,15 +338,20 @@ def _rewrite_row(
     # the typed-ask stamp names the content it was taken from, so new content whose live dict no longer carries it
     # (a fold dropped it) removes it, or a reload would read the old ask for the merged row.
     assignments = ", ".join(f"{column} = ?" for column in _OWNED_COLUMNS)
+    values = [serialized[column] for column in _OWNED_COLUMNS]
     if target_row["role"] == "tool" and target_row["content"] != serialized["content"]:
         assignments += ", api_content = NULL"  # replay would send the old bytes instead of the rewrite
+    if serialized["absorbed_message_uids"] and serialized["absorbed_message_uids"] != target_row["absorbed_message_uids"]:
+        # The rewrite folded another message in, so the live dict's origin (none, when the two differ) is the true one.
+        assignments += ", origin = ?"
+        values.append(serialized[ORIGIN])
     ask = f"'$.{TYPED_ASK}'"
     stamp_outlived_content = (f"json_valid(display_metadata) AND json_extract(display_metadata, {ask}) IS NOT NULL "
                               f"AND content IS NOT ? AND json_extract(COALESCE(?, '{{}}'), {ask}) IS NULL")
     conn.execute(
         f"UPDATE messages SET {assignments}, display_metadata = CASE WHEN {stamp_outlived_content} "
         f"THEN json_remove(display_metadata, {ask}) ELSE display_metadata END WHERE id = ? AND session_id = ?",
-        [*(serialized[column] for column in _OWNED_COLUMNS), serialized["content"], serialized["display_metadata"],
+        [*values, serialized["content"], serialized["display_metadata"],
          int(target_row["id"]), session_id],
     )
     from .reply_delivery import repair_reply_hold

@@ -74,7 +74,7 @@ _REWIND_REFUSALS: dict[
 _MESSAGE_OPTIONALS = (
     "tool_name", "tool_call_id", "display_kind", "api_content", "platform_message_id", "effect_disposition",
     "finish_reason", "reasoning", "reasoning_content", "reasoning_details", "codex_reasoning_items",
-    "codex_message_items",    "token_count", "message_uid",
+    "codex_message_items",    "token_count", "message_uid", "origin",
 )
 _SIDECARS = ("reasoning_details", "codex_reasoning_items", "codex_message_items")
 
@@ -214,6 +214,7 @@ def _transcript_row(row: Mapping[str, Any]) -> TranscriptRow:
         absorbed_message_uids=row.get("absorbed_message_uids"),
         tool_call_uids=row.get("tool_call_uids"),
         tool_call_uid=row.get("tool_call_uid"),
+        origin=row.get("origin"),
         content_truncated=bool(row.get("content_truncated")),
         content_bytes=row.get("content_bytes"),
         content_chars=row.get("content_chars"),
@@ -244,7 +245,8 @@ def _message_record(row: Mapping[str, Any]) -> MessageRecord:
         observed=bool(row.get("observed")), effect_disposition=row.get("effect_disposition"),
         finish_reason=row.get("finish_reason"), reasoning=row.get("reasoning"),
         reasoning_content=row.get("reasoning_content"),
-        **{name: _sidecar(row.get(name)) for name in _SIDECARS}, message_uid=row.get("message_uid"))
+        **{name: _sidecar(row.get(name)) for name in _SIDECARS}, message_uid=row.get("message_uid"),
+        origin=row.get("origin"))
 
 
 def _conversation(messages: Sequence[Mapping[str, Any]]) -> tuple[ConversationMessage, ...]:
@@ -327,7 +329,7 @@ class SQLiteMessageRepository:
                 timestamp=message.timestamp, api_content=message.api_content, display_kind=message.display_kind,
                 display_metadata=msg.get("display_metadata"),
                 turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds,
-                message_uid=message.message_uid))
+                message_uid=message.message_uid, origin=message.origin))
 
     def append_batch(self, session_id: SessionId, messages: Sequence[NewMessage], *,
                      turn_lease_holder: Optional[str] = None,

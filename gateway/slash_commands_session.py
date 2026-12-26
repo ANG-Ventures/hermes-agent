@@ -46,7 +46,7 @@ _DM_CHAT_TYPES = {"dm", "direct", "private"}
 # that lost its kind would be re-merged by the child's alternation repair as a plain user turn.
 _BRANCH_COPIED_FIELDS = ("content", "tool_calls", "tool_call_id", "finish_reason", "reasoning",
                          "reasoning_content", "reasoning_details", "codex_reasoning_items",
-                         "codex_message_items", "timestamp", "display_kind", "data_use")
+                         "codex_message_items", "timestamp", "display_kind", "data_use", "origin")
 
 
 def _sattr(obj, name: str) -> str:
