@@ -8,6 +8,7 @@ import contextlib
 import importlib.util
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db as kb, kanban_linear_transport as lt
 from tests.hermes_cli.linear_fake import MeteredLinear
 
 pytestmark = pytest.mark.platforms("posix")   # the board sync lock is fcntl
@@ -265,11 +266,60 @@ def test_writers_on_a_board_without_checkpoint_as_of_are_a_failure(home):
     assert writers["confirmed_syncs"] == 0 and writers["writes"] == writers["before_checkpoint"] == len(board["syncs"]), done.stdout
 
 
+@pytest.mark.slow_test(240, reason="a whole rehearsal of 130 cards in a subprocess, twice enrolled: past 60 s on a loaded CI host")
+def test_a_board_enrolled_before_and_rolled_back(tmp_path):
+    """t_3d8f660f: the fake has only what the copy says of the earlier enrolment, and the eight checks hold."""
+    home = tmp_path / "made"
+    done, report = _rehearse(home, "--synthetic", "130", "--enrolled-before", "--write-every", "0.1")
+    assert done.returncode == 0, done.stdout + done.stderr
+    (board,) = report["boards"]
+    assert len(board["checks"]) == 8 and all(board["checks"].values()) and board["left_behind"] == [], done.stdout
+    earlier = board["earlier"]
+    # without the card whose title is refused and its link; that card, that link and the refused comment have an id each
+    assert (earlier["cards"], earlier["links"], earlier["unconfirmed"], earlier["made_up_texts"]) == (119, 23, 43, 10)
+    assert earlier["not_made"] == [] and earlier["comments"] < board["sent"]["comment"], done.stdout
+    assert board["requests"]["total"] < 300, done.stdout                     # 120 issues are read, not made again
+
+
+def test_a_rolled_back_copy_whose_closed_card_is_out_of_scope_fails_and_is_named(home, monkeypatch):
+    parent, child = _clean_board("side-board", comments=3)
+    assert _rehearse(home, "--board", "side-board")[0].returncode == 0
+    fake, build = MeteredLinear(), lt.build
+    fake.org = "space-one"
+    monkeypatch.setattr(lt, "build", lambda e, **_kw: build(e, post=fake.post, token_source=lambda: "synthetic"))
+    with contextlib.closing(kb.connect(board="side-board")) as conn, kb.write_txn(conn):
+        conn.execute("DELETE FROM task_comments WHERE id = (SELECT MAX(id) FROM task_comments)")   # retained: Linear keeps it
+    assert _script().verb("--board", "side-board", "linear-unenrol")[0] == 0
+    with contextlib.closing(kb.connect(board="side-board")) as conn:
+        kb.edit_task(conn, parent, body=f"{MARK} another text")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (child,))
+    copy = home.parent / "again"
+    shutil.copytree(home, copy)
+    (home.parent / "report.json").unlink()
+    done, report = _rehearse(home, "--board", "side-board")
+    (board,) = report["boards"]
+    assert done.returncode == 1 and board["checkpoint"] == "pending" and board["left_behind"] == [child], done.stdout
+    assert f"issues that no longer follow their card: 1: {child}" in done.stdout and MARK not in done.stdout + done.stderr
+    assert not board["checks"]["readback exact"]
+
+    config = (copy / "config.yaml").read_text(encoding="utf-8")
+    (copy / "config.yaml").write_text(config.replace("namespace: rehearsal-side\n", "namespace: rehearsal-side\n"
+                                                     "        reenrol_continues: true\n"), encoding="utf-8")
+    (home.parent / "report.json").unlink()
+    done, report = _rehearse(copy, "--board", "side-board")
+    (board,) = report["boards"]
+    assert done.returncode == 0 and all(board["checks"].values()) and board["left_behind"] == [], done.stdout + done.stderr
+    assert board["earlier"] == {"cards": 2, "comments": 3, "links": 1, "made_up_texts": 1, "unconfirmed": 0, "not_made": [],
+                                "most_comments": 3}
+    assert board["sent"] == {"card": 2, "comment": 3, "link": 1}
+
+
 def test_refuses_an_enrolled_copy_and_a_linked_file(home):
     _clean_board("side-board", comments=1)
     assert _rehearse(home, "--board", "side-board")[0].returncode == 0
     again, _ = _rehearse(home, "--board", "side-board")
-    assert again.returncode == 2 and "was enrolled before" in again.stderr
+    assert again.returncode == 2 and "this copy is enrolled" in again.stderr
     os.link(home / "kanban.db", home.parent / "live.db")
     linked, _ = _rehearse(home, "--board", "default")
     assert linked.returncode == 2 and "rehearse on a copy" in linked.stderr
