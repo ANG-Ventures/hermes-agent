@@ -57,12 +57,21 @@ def call(name, args):
 """
 
 
+def _profile(home, name="alpha", config=None, env="RIG_KEY=sk-rig-0123456789abcdef\n"):
+    """A worker profile whose provider logs in with a variable of its ``.env``, unless ``config`` says otherwise."""
+    root = home / "profiles" / name
+    root.mkdir(parents=True, exist_ok=True)
+    root.joinpath(".env").write_text(env, encoding="utf-8")
+    root.joinpath("config.yaml").write_text(json.dumps(config or {
+        "model": {"default": "y", "provider": "rig"},
+        "providers": {"rig": {"base_url": "http://rig.test/v1", "key_env": "RIG_KEY"}}}), encoding="utf-8")
+
+
 @pytest.fixture
 def card(home, monkeypatch, tmp_path):
     """A claimed card, with this process as its worker: what the dispatcher hands the stub."""
     monkeypatch.setattr(stub_mod, "runtime_commit", lambda: COMMIT)
-    (home / "profiles" / "alpha").mkdir(parents=True, exist_ok=True)
-    (home / "profiles" / "alpha" / "config.yaml").write_text("model:\n  default: x/y\n", encoding="utf-8")
+    _profile(home)
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="c", assignee="alpha", body="do it\nloop: host\n")
         task = kb.claim_task(conn, tid)
@@ -215,15 +224,20 @@ def test_end_of_file_is_an_infrastructure_exit_until_the_fourth_loss(card, tmp_p
     assert len(_events(card, stub_mod.LOST)) == 4
 
 
-def test_a_refused_start_requeues_and_the_next_run_is_a_studio_loop(card, tmp_path, monkeypatch):
+def test_a_refused_start_requeues_and_the_host_is_asked_again_later(card, tmp_path, monkeypatch):
     with kb.connect_closing() as conn:
-        assert stub_mod.opted_in(conn, card)
+        task = kb.get_task(conn, card)
+        assert stub_mod.opted_in(conn, task, "pool-1")
     assert _serve(tmp_path, "sys.exit(96)")[0] == stub_mod.INFRA_EXIT
     assert _events(card, stub_mod.LOST) == []
     with kb.connect_closing() as conn:
-        assert not stub_mod.opted_in(conn, card)
-        monkeypatch.setattr(stub_mod, "runtime_commit", lambda: "b" * 40)       # a deploy asks the host again
-        assert stub_mod.opted_in(conn, card)
+        assert not stub_mod.opted_in(conn, task, "pool-1")
+        assert stub_mod.opted_in(conn, task, "pool-2") and stub_mod.opted_in(conn, task, "portable")
+        with monkeypatch.context() as m:
+            m.setattr(stub_mod, "runtime_commit", lambda: "b" * 40)             # a deploy asks the host again
+            assert stub_mod.opted_in(conn, task, "pool-1")
+        conn.execute("UPDATE task_events SET created_at = created_at - 301 WHERE kind = ?", (stub_mod.REFUSED,))
+        assert stub_mod.opted_in(conn, task, "pool-1")                          # and so does time
 
 
 def test_the_host_refuses_another_commit():
@@ -1023,7 +1037,7 @@ MAIN_SPAWN_SHA256 = "926366dda19c7664b6fc94f131c4e7b0f3da41a64b304c48e0338ac9f97
 def _mains_default_spawn():
     """Main's ``_default_spawn``: the live source without the one ``loop: host`` branch, checked against main's hash."""
     source = inspect.getsource(_REAL_SPAWN)
-    found = [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.If) and "book_stub" in ast.unparse(n.test)]
+    found = [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.If) and "_book_host_loop" in ast.unparse(n.test)]
     assert len(found) == 1, "one call site decides stub or loop"
     lines = source.splitlines(keepends=True)
     del lines[found[0].lineno - 1:found[0].end_lineno]
@@ -1079,8 +1093,7 @@ def test_switch_on_starts_the_stub_with_the_same_loop_arguments(card, monkeypatc
 
 def test_the_start_line_holds_every_card_but_a_host_loop(home, load, monkeypatch):  # noqa: F811
     monkeypatch.setattr(stub_mod, "runtime_commit", lambda: COMMIT)
-    with contextlib.suppress(FileExistsError):
-        (home / "profiles" / "alpha").mkdir(parents=True)
+    _profile(home)
     load[0] = 90.0
     spawned = []
 
@@ -1101,24 +1114,15 @@ def test_the_start_line_holds_every_card_but_a_host_loop(home, load, monkeypatch
 
 # -- group 4: the default for every card (kanban.worker_loop_default) -------------------------------------------------
 
-@pytest.fixture
-def root(request):
-    return request.getfixturevalue("home")
-
-
-@pytest.fixture
-def load1(request):
-    return request.getfixturevalue("load")
-
-
-def _switch(root, monkeypatch, *green, default="host", cap=None):
+def _switch(home, monkeypatch, *green, default="host", cap=None):
     """Set the switch, and save a readiness table that names ``green``."""
     monkeypatch.setattr(stub_mod, "runtime_commit", lambda: COMMIT)
-    (root / "profiles" / "alpha").mkdir(parents=True, exist_ok=True)
+    _profile(home)
     lines = [f"  worker_loop_default: {default}"] + ([] if cap is None else [f"  worker_loop_max_stubs: {cap}"])
-    (root / "config.yaml").write_text("\n".join(["kanban:", *lines, ""]), encoding="utf-8")
-    (root / "state").mkdir(exist_ok=True)
-    (root / "state" / loop_host.READINESS_FILE).write_text(
+    (home / "config.yaml").write_text("\n".join(["kanban:", *lines, ""]), encoding="utf-8")
+    (home / "state").mkdir(exist_ok=True)
+    (home / "state" / loop_host.READINESS_FILE).write_text(
+        f"Generation looked for: gen-{COMMIT[:12]}\nRelay door asked: 7001 (daedalus)\n\n"
         "| host | generation |\n|---|---|\n| red-1 | missing |\n\n"
         f"Green in every column: {', '.join(green) or 'none'} ({len(green)} of 3)\n", encoding="utf-8")
 
@@ -1138,81 +1142,82 @@ def _is_stub(got):
     ("studio", ["pool-1"], "do it\nloop: host\n", True),
     ("Pool", ["pool-1"], "do it", False),                        # an unknown value is the default
 ])
-def test_the_switch_the_table_and_the_cards_line_decide(card, root, monkeypatch, tmp_path, default, green, body, stub):
-    _switch(root, monkeypatch, *green, default=default)
+def test_the_switch_the_table_and_the_cards_line_decide(card, home, monkeypatch, tmp_path, default, green, body, stub):
+    _switch(home, monkeypatch, *green, default=default)
     assert _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, body)) is stub
     assert _events(card, loop_host.BOOKED) == ([{"host": "pool-1"}] if stub else [])
     assert not _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, body, placed=False))
 
 
-def test_no_readiness_table_is_a_loop_on_this_host(card, root, monkeypatch, tmp_path):
-    _switch(root, monkeypatch, "pool-1")
-    (root / "state" / loop_host.READINESS_FILE).unlink()
+def test_no_readiness_table_is_a_loop_on_this_host(card, home, monkeypatch, tmp_path):
+    _switch(home, monkeypatch, "pool-1")
+    (home / "state" / loop_host.READINESS_FILE).unlink()
     assert not _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, "do it"))
 
 
-def test_a_delegation_unit_is_never_a_host_loop(root, monkeypatch):
+def test_a_delegation_unit_is_never_a_host_loop(home, monkeypatch):
     from hermes_cli import kanban_delegations_board as kdb
-    _switch(root, monkeypatch, "ace-ai")
+    _switch(home, monkeypatch, "ace-ai")
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
-        assert loop_host.loops_on_host(conn, tid, "do it", "portable")
+        task = kb.get_task(conn, tid)
+        assert loop_host.loops_on_host(conn, task, "portable")
         monkeypatch.setattr(kdb, "conn_is_delegations", lambda conn: True)
-        assert not loop_host.loops_on_host(conn, tid, "do it", "portable")
+        assert not loop_host.loops_on_host(conn, task, "portable")
 
 
-def _held_dispatch(conn):
+def _held_dispatch(conn, **kw):
     """One tick; each start is booked the way ``_default_spawn`` books it."""
     spawned = []
 
     def spawn(task, workspace, *, board=None, placement=None):
-        stub = placement is not None and loop_host.book_stub(task, board, placement)
+        stub = placement is not None and kbd._book_host_loop(task, board, placement)
         spawned.append((task.id, stub))
         return 4242
 
     plan = _plan()
     plan.default_remote = True
-    res = kbd.dispatch_once(conn, spawn_fn=spawn, max_spawn=64, spillover=plan, reconcile_orphans=False)
+    res = kbd.dispatch_once(conn, spawn_fn=spawn, max_spawn=64, spillover=plan, reconcile_orphans=False, **kw)
     return res, spawned
 
 
-def test_the_start_line_lets_default_host_loops_through_up_to_the_cap(root, load1, monkeypatch):
-    _switch(root, monkeypatch, "ci-box", "ace-ai", cap=2)
-    load1[0] = 90.0
+def test_the_start_line_lets_default_host_loops_through_up_to_the_cap(home, load, monkeypatch):
+    _switch(home, monkeypatch, "ci-box", "ace-ai", cap=2)
+    load[0] = 90.0
     with kb.connect_closing() as conn:
         out = kb.create_task(conn, title="o", assignee="alpha", body="do it\nloop: studio")
         cards = [kb.create_task(conn, title=f"c{i}", assignee="alpha", body=f"do {i}") for i in range(3)]
         res, spawned = _held_dispatch(conn)
-        assert spawned == [(cards[0], True), (cards[1], True)] and _starts(root) == 0
-        assert loop_host.running_stubs(conn) == 2
+        assert spawned == [(cards[0], True), (cards[1], True)] and _starts(home) == 0
+        assert kbd.running_host_loops(conn) == 2
         assert all(res.placement_waits[t].startswith("studio_load ") for t in (out, cards[2]))
         assert _held_dispatch(conn)[1] == []                    # counted from the board, not from the tick
         kb.complete_task(conn, cards[0], summary="done")
         assert _held_dispatch(conn)[1] == [(cards[2], True)]    # an ended run gives its place back
-        load1[0] = 10.0
+        load[0] = 10.0
         assert _held_dispatch(conn)[1] == [(out, False)]
 
 
-def test_past_the_cap_a_quiet_host_still_starts_stubs(root, load1, monkeypatch):
-    _switch(root, monkeypatch, "ci-box", "ace-ai", cap=0)
+def test_past_the_cap_a_quiet_host_still_starts_stubs(home, load, monkeypatch):
+    _switch(home, monkeypatch, "ci-box", "ace-ai", cap=0)
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
-        assert _held_dispatch(conn)[1] == [(tid, True)] and _starts(root) == 1
+        assert _held_dispatch(conn)[1] == [(tid, True)] and _starts(home) == 1
 
 
 @pytest.mark.parametrize("default, green", [("studio", ["ci-box", "ace-ai"]), ("host", [])])
-def test_the_start_line_holds_a_card_that_would_loop_here(root, load1, monkeypatch, default, green):
-    _switch(root, monkeypatch, *green, default=default)
-    load1[0] = 90.0
+def test_the_start_line_holds_a_card_that_would_loop_here(home, load, monkeypatch, default, green):
+    _switch(home, monkeypatch, *green, default=default)
+    load[0] = 90.0
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
         res, spawned = _held_dispatch(conn)
     assert spawned == [] and res.placement_waits[tid].startswith("studio_load ")
 
 
-def test_a_card_placed_on_a_host_that_is_not_green_is_held_at_the_claim(root, load1, monkeypatch):
-    _switch(root, monkeypatch, "some-other-host")
-    load1[0] = 90.0
+def test_a_card_placed_on_a_host_that_is_not_green_is_held_at_the_claim(home, load, monkeypatch):
+    _switch(home, monkeypatch, "some-other-host")
+    load[0] = 90.0
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
         res, spawned = _held_dispatch(conn)
@@ -1221,8 +1226,8 @@ def test_a_card_placed_on_a_host_that_is_not_green_is_held_at_the_claim(root, lo
 
 
 @pytest.mark.parametrize("raw, cap", [("7", 7), ("0", 0), ("-1", 40), ("true", 40), ("lots", 40)])
-def test_a_cap_that_is_no_count_is_the_default(root, monkeypatch, raw, cap):
-    _switch(root, monkeypatch, cap=raw)
+def test_a_cap_that_is_no_count_is_the_default(home, monkeypatch, raw, cap):
+    _switch(home, monkeypatch, cap=raw)
     assert loop_host._max_stubs() == cap
 
 
@@ -1230,3 +1235,124 @@ def test_the_switch_ships_off():
     from hermes_cli.config_defaults import DEFAULT_CONFIG
     assert DEFAULT_CONFIG["kanban"]["worker_loop_default"] == "studio"
     assert DEFAULT_CONFIG["kanban"]["worker_loop_max_stubs"] == loop_host.MAX_STUBS_DEFAULT == 40
+
+
+# -- group 5: only a loop that can log in there goes there ------------------------------------------------------------
+
+def _provider(**entry):
+    return {"model": {"default": "y", "provider": "rig"}, "providers": {"rig": {"base_url": "http://rig.test/v1", **entry}}}
+
+
+@pytest.mark.parametrize("body", ["do it", "do it\nloop: host\n"])
+@pytest.mark.parametrize("config, stub", [
+    (_provider(key_env="RIG_KEY"), True),
+    (_provider(key_env="RIG_KEY", base_url="http://127.0.0.1:7001/v1"), True),      # the door the table asked for
+    (_provider(key_env="RIG_KEY", base_url="http://127.0.0.1:7002/v1"), False),     # a door no host is known to have
+    (_provider(key_env="OTHER_KEY"), False),                                        # only in the dispatcher's own env
+    (_provider(key_cmd="touch @RAN@; echo sk-rig-0123456789abcdef"), False),
+    (_provider(), False),
+    ({"model": {"default": "gpt", "provider": "openai-codex"}}, False),             # OAuth, in auth.json
+    ({"model": {"default": "y"}}, False),
+])
+def test_a_loop_whose_login_stays_here_stays_here(card, home, monkeypatch, tmp_path, config, stub, body):
+    ran = tmp_path / "ran"
+    _switch(home, monkeypatch, "pool-1")
+    _profile(home, config=json.loads(json.dumps(config).replace("@RAN@", str(ran))))
+    monkeypatch.setenv("OTHER_KEY", "sk-other-0123456789abcdef")
+    assert _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, body)) is stub
+    assert not ran.exists()
+
+
+def test_the_route_the_card_will_run_on_decides(home, load, monkeypatch):  # noqa: F811
+    """A pin, and a lane's override, to a provider that logs in here only: held as the full loop it would be."""
+    _switch(home, monkeypatch, "ci-box", "ace-ai")
+    _profile(home, "beta")
+    load[0] = 90.0
+    with kb.connect_closing() as conn:
+        pinned = kb.create_task(conn, title="p", assignee="alpha", body="do it")
+        conn.execute("UPDATE tasks SET model_override = 'gpt', provider_override = 'openai-codex' WHERE id = ?", (pinned,))
+        lane = kb.create_task(conn, title="l", assignee="beta", body="do it")
+        kb.set_lane_model_override(conn, "beta", "gpt", provider="openai-codex", ttl_seconds=3600)
+        plain = kb.create_task(conn, title="a", assignee="alpha", body="do it")
+        res, spawned = _held_dispatch(conn)
+    assert spawned == [(plain, True)]
+    assert all(res.placement_waits[t].startswith("studio_load ") for t in (pinned, lane))
+
+
+def test_an_unassigned_card_is_judged_as_the_default_assignee(home, load, monkeypatch):  # noqa: F811
+    _switch(home, monkeypatch, "ci-box", "ace-ai")
+    load[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee=None, body="do it")
+        assert _held_dispatch(conn, default_assignee="alpha")[1] == [(tid, True)]
+
+
+def test_a_card_its_host_refused_gets_a_host_loop_on_a_later_tick(home, load, monkeypatch):  # noqa: F811
+    """Right after a deploy no host has the commit yet, and the start line holds: the card must not stay a Studio loop."""
+    _switch(home, monkeypatch, "ci-box", "ace-ai")
+    load[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        with kb.write_txn(conn):
+            for host in ("ci-box", "ace-ai"):
+                kb._append_event(conn, tid, stub_mod.REFUSED, {"host": host, "commit": COMMIT, "rc": 96})
+        res, spawned = _held_dispatch(conn)
+        assert spawned == [] and res.placement_waits[tid].startswith("studio_load ")
+        conn.execute("UPDATE task_events SET created_at = created_at - 301 WHERE kind = ?", (stub_mod.REFUSED,))
+        assert _held_dispatch(conn)[1] == [(tid, True)]
+
+
+# -- group 6: the dispatcher keeps the readiness table itself ---------------------------------------------------------
+
+_READINESS_SCRIPT = """
+import sys
+print("Generation looked for:", sys.argv[sys.argv.index("--generation") + 1])
+print("Relay door asked: 7001 (daedalus)")
+print("Green in every column: @HOST@ (1 of 1)")
+sys.exit(@RC@)
+"""
+
+
+def _refreshed(home, monkeypatch, rc=0):
+    """The hosts the table names after one more tick, once a refresh it may have started has ended."""
+    script = home / "scripts" / "loop-host-readiness.py"
+    script.parent.mkdir(exist_ok=True)
+    script.write_text(_READINESS_SCRIPT.replace("@HOST@", "new-host").replace("@RC@", str(rc)), encoding="utf-8")
+    monkeypatch.setattr(loop_host, "_asked_at", float("-inf"))
+    loop_host.refresh_readiness()
+    wait_until(lambda: not loop_host._asking.locked())
+    return loop_host.green_hosts()
+
+
+def test_the_table_is_refreshed_when_it_is_old_absent_or_no_use(home, monkeypatch):
+    path = home / "state" / loop_host.READINESS_FILE
+    _switch(home, monkeypatch, "old-host")
+    assert _refreshed(home, monkeypatch) == {"old-host"}                # fresh
+    os.utime(path, (time.time() - 601,) * 2)
+    assert _refreshed(home, monkeypatch, rc=1) == {"old-host"}          # a failed ask leaves the old one in use
+    assert _refreshed(home, monkeypatch) == {"new-host"}
+    path.unlink()
+    assert _refreshed(home, monkeypatch) == {"new-host"}
+    _switch(home, monkeypatch)                                          # no green host
+    assert _refreshed(home, monkeypatch) == {"new-host"}
+    _switch(home, monkeypatch, "old-host")
+    monkeypatch.setattr(stub_mod, "runtime_commit", lambda: "b" * 40)   # a deploy
+    assert _refreshed(home, monkeypatch) == {"new-host"}
+    path.unlink()
+    loop_host.refresh_readiness()                                       # asked a moment ago
+    assert not loop_host._asking.locked() and not path.exists()
+
+
+def test_a_tick_asks_for_the_table_and_only_with_the_switch_on(home, monkeypatch):
+    asked = []
+    monkeypatch.setattr(loop_host, "_ask_readiness", lambda *a: (asked.append(a), loop_host._asking.release()))
+    for default in ("studio", "host"):
+        _switch(home, monkeypatch, "old-host", default=default)
+        (home / "state" / loop_host.READINESS_FILE).unlink()
+        monkeypatch.setattr(loop_host, "_asked_at", float("-inf"))
+        (home / "scripts").mkdir(exist_ok=True)
+        (home / "scripts" / "loop-host-readiness.py").write_text("", encoding="utf-8")
+        with kb.connect_closing() as conn:
+            _held_dispatch(conn)
+        wait_until(lambda: not loop_host._asking.locked())
+        assert len(asked) == (default == "host")
