@@ -787,8 +787,9 @@ def _effective_local_run_env(env: Any, *, background: bool = False) -> dict:
     timeout) launches a fresh login shell from ``_sanitize_subprocess_env(os.environ, env.env)``
     and NEVER sources the snapshot: an ``export D=/tmp/x`` from an earlier foreground call is
     not visible there, so the guard must not overlay it (Prism 3f7b14131e14). Falls back to
-    process env + overlay on error.
+    process env + overlay on error, with the served profile's home: when that lookup fails, it raises.
     """
+    from terminal_backends.local import _apply_profile_home  # health: allow PLC0415 -- lazy, as the env builders below
     overlay = getattr(env, "env", None)
     overlay = {k: v for k, v in overlay.items() if isinstance(v, str)} if isinstance(overlay, dict) else {}
     if background:
@@ -801,6 +802,7 @@ def _effective_local_run_env(env: Any, *, background: bool = False) -> dict:
             logger.debug("home deletion guard: background env build failed; using process env", exc_info=True)
             run_env = dict(os.environ)
             run_env.update(overlay)
+            _apply_profile_home(run_env)
             return run_env
     try:
         from terminal_backends.local import _make_run_env
@@ -811,6 +813,7 @@ def _effective_local_run_env(env: Any, *, background: bool = False) -> dict:
         logger.debug("home deletion guard: run env build failed; using process env", exc_info=True)
         run_env = dict(os.environ)
         run_env.update(overlay)
+        _apply_profile_home(run_env)
     # The snapshot THIS command sources: a delegated child's own, or before its first command the one the
     # wrapper seeds it from (t_09df9eb7).
     active = getattr(env, "_active_snapshot_path", None)

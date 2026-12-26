@@ -677,7 +677,7 @@ def query_gateway_control_checked(
                 Path(home), request, timeout, require_absent_pipe=require_absent_pipe, server_matches=server_matches)
         else:
             raw, reached = _query_unix_socket_with_status(Path(home), request, timeout)
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError, MemoryError):  # MemoryError: no worker thread for the pipe
         return None, True
     if not raw:
         return None, reached

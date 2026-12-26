@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import faulthandler
 import logging
 import os
@@ -36,6 +36,7 @@ __all__ = [
     "MAX_SAFE_TIMEOUT_S",
     "BoundedResult",
     "DeadlineExpired",
+    "WorkerNotStarted",
     "clamp_timeout",
     "kill_process_tree",
     "poll_until",
@@ -81,6 +82,11 @@ class DeadlineExpired(TimeoutError):
         super().__init__(f"deadline expired after {timeout_s:.1f}s: {label}")
         self.label = label
         self.timeout_s = timeout_s
+
+
+class WorkerNotStarted(MemoryError):
+    """The OS had no thread to give, so the operation did not run. Any other ``MemoryError`` from
+    :func:`run_bounded_sync` leaves that open."""
 
 
 class SuspectableBackend(Protocol):
@@ -375,11 +381,66 @@ class _BoundedWorker(threading.Thread):
             self.unlist()
 
     def unlist(self) -> None:
-        """Drop what a thread that died in its start leaves in ``threading``; a normal end leaves nothing."""
-        with threading._active_limbo_lock:  # ty: ignore[missing-attribute]
+        """Drop what a thread that died in its start leaves in ``threading``; a normal end leaves nothing.
+        Never raises: a stale entry is better than a lost outcome."""
+        with suppress(Exception), threading._active_limbo_lock:  # ty: ignore[missing-attribute]
             threading._limbo.pop(self, None)  # ty: ignore[missing-attribute]
             if threading._active.get(self.ident) is self:  # ty: ignore[missing-attribute]
                 del threading._active[self.ident]  # ty: ignore[missing-attribute]
+
+
+class _PlainWorker(threading.Thread):
+    """The worker on a Python whose ``threading`` does not fit :class:`_BoundedWorker`: public names only,
+    so its ``start()`` can hang when out of memory, and nothing else differs."""
+
+    def __init__(self, target: Callable[[], None], name: str, deadline: float):
+        super().__init__(target=target, name=name, daemon=True)
+
+    def ended(self) -> bool:
+        return not self.is_alive()
+
+    def unlist(self) -> None:
+        pass
+
+
+_WORKER_CHECK_S = 5.0
+
+
+def _bounded_worker_fault() -> Optional[str]:
+    """Why :class:`_BoundedWorker` does not fit this Python's ``threading``, or None when it does."""
+    plain = threading.Thread(name="deadline-check")
+    usable = {
+        "_bootstrap": callable(getattr(plain, "_bootstrap", None)),
+        "_started": isinstance(getattr(plain, "_started", None), threading.Event),
+        "_limbo": isinstance(getattr(threading, "_limbo", None), dict),
+        "_active": isinstance(getattr(threading, "_active", None), dict),
+        "_active_limbo_lock": hasattr(getattr(threading, "_active_limbo_lock", None), "__enter__"),
+    }
+    if missing := [name for name, ok in usable.items() if not ok]:
+        return "no usable " + ", ".join(missing)
+    listed: list[Any] = []
+    try:
+        worker = _BoundedWorker(lambda: listed.append(threading._active.get(threading.get_ident())),  # ty: ignore[missing-attribute]
+                                "deadline-check", time.monotonic() + _WORKER_CHECK_S)
+        worker.start()
+        worker.join(_WORKER_CHECK_S)
+        clean = (listed == [worker] and worker._started.is_set() and worker._started.boot is not None
+                 and poll_until(worker.ended, _WORKER_CHECK_S, 0.001) and worker not in threading.enumerate())
+    except Exception as exc:  # health: allow BLE001 -- whatever fails here, the plain thread is the answer; the caller logs it
+        return f"a test worker failed: {type(exc).__name__}: {exc}"
+    return None if clean else "a test worker did not start and end cleanly"
+
+
+def _worker_class() -> type[_BoundedWorker | _PlainWorker]:
+    fault = _bounded_worker_fault()
+    if fault is None:
+        return _BoundedWorker
+    logger.warning("[deadline] threading of Python %s: %s; bounded calls use a plain thread, whose start can "
+                   "hang when out of memory", sys.version.split()[0], fault)
+    return _PlainWorker
+
+
+_Worker = _worker_class()
 
 
 def run_bounded_sync(
@@ -393,7 +454,8 @@ def run_bounded_sync(
     """Run ``fn`` in a daemon worker thread under a wall-clock deadline; exceptions re-raise in
     the caller. On expiry the worker is **abandoned** (every timeout leaks one daemon thread, so
     do NOT use per-item in hot loops) and ``on_timeout`` runs best-effort in the caller's thread.
-    A worker that cannot start, or ends without a result, had no memory left: ``MemoryError``.
+    A worker that ended is judged by what it stored, even if it could not say it was done. One that
+    cannot start (``WorkerNotStarted``), or stored nothing, had no memory left: ``MemoryError``.
     The worker runs under ``contextvars.copy_context()`` so secret scope / session id survive.
 
     See #94285.
@@ -416,21 +478,18 @@ def run_bounded_sync(
             done.set()
 
     deadline = start + timeout_s
-    worker = _BoundedWorker(_worker, f"deadline-{label}", deadline)
+    worker = _Worker(_worker, f"deadline-{label}", deadline)
     try:
         worker.start()
     except RuntimeError as exc:  # the OS has no room for one more thread
-        raise MemoryError(f"{label}: {exc}") from None
-    while not done.is_set():
+        raise WorkerNotStarted(f"{label}: {exc}") from None
+    while not done.is_set() and not worker.ended():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        if worker.ended() and not done.is_set():
-            worker.unlist()
-            raise MemoryError(f"{label}: the worker thread ended without a result")
         done.wait(min(_BOUNDED_SYNC_WAIT_SLICE_S, remaining))
 
-    if not done.is_set():
+    if not done.is_set() and not worker.ended():
         logger.warning("[deadline] %r timed out after %.1fs; worker abandoned", label, timeout_s)
         # Mark suspect BEFORE owner cleanup so a recycle in on_timeout never
         # inherits a stale flag on the healed replacement.
@@ -442,10 +501,12 @@ def run_bounded_sync(
                 logger.debug("deadline on_timeout callback failed", exc_info=True)
         return _result(start, timeout_s, label, timed_out=True)
 
+    if not done.is_set():
+        worker.unlist()
     if "exc" in box:
         raise box["exc"]
     if "value" not in box:  # not None: the pre-exec guards read that as "nothing against it"
-        raise MemoryError(f"{label}: no memory to keep the result")
+        raise MemoryError(f"{label}: the worker thread ended without a result")
     return _result(start, timeout_s, label, value=box["value"])
 
 

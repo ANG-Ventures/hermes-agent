@@ -14,15 +14,18 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 
+import hermes_constants
 from agent import deadline, home_deletion_guard, runtime_self_protection
 from approval import context as approval_context
 from approval import gate
 from approval.detection import home_fold, parser_budget, patterns, scan_limits, shell_heredoc, sudo_stdin
 from cron import lifecycle_guard
+from gateway import control_socket
 from gateway import hosted_room_execution_policy as room_policy
 from terminal_backends import local as local_backend
 from tools import code_execution_lifecycle, terminal_tool, terminal_tool_guards
@@ -215,6 +218,35 @@ def test_a_delete_of_the_root_folder_is_refused_when_out_of_room(error, module, 
     assert _pre_exec(command, str(tmp_path), background)
 
 
+@pytest.mark.parametrize("error", [MemoryError, RecursionError, ValueError])
+@pytest.mark.parametrize("background", [False, True])
+def test_the_home_guard_never_reads_another_profile(error, background, monkeypatch, tmp_path):
+    """A failed lookup of the served profile left the launch profile's home in the env the guard reads."""
+    launch, served = tmp_path / "launch", tmp_path / "served"
+    for home in (launch, served):
+        (home / "runtime").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    command, lookup = 'rm -rf "$HERMES_HOME" ' + str(served), hermes_constants.get_hermes_home_override
+
+    def fails_in_the_child_env():
+        if sys._getframe(1).f_code.co_name == "_apply_profile_home":
+            raise error
+        return lookup()
+
+    token = hermes_constants.set_hermes_home_override(str(served))
+    try:
+        assert _pre_exec(command, str(tmp_path), background)
+        with monkeypatch.context() as patched:  # the env build fails, the lookup does not
+            patched.setattr(local_backend, "_scrubbed_env", _raiser(ValueError))
+            env = terminal_tool_guards._effective_local_run_env(SimpleNamespace(env={}), background=background)
+            assert env["HERMES_HOME"] == str(served)
+        monkeypatch.setattr(hermes_constants, "get_hermes_home_override", fails_in_the_child_env)
+        with pytest.raises(error):
+            terminal_tool_guards._effective_local_run_env(SimpleNamespace(env={}), background=background)
+    finally:
+        hermes_constants.reset_hermes_home_override(token)
+
+
 @errors
 def test_the_home_guard_does_not_guess_when_out_of_room(error, monkeypatch, tmp_path):
     snapshot = tmp_path / "snapshot"
@@ -298,7 +330,7 @@ def test_a_verdict_lost_for_want_of_memory_is_not_a_pass():
         sys.settrace(lambda *event: None)
         raise MemoryError
 
-    with pytest.raises(MemoryError, match="no memory to keep the result"):
+    with pytest.raises(MemoryError, match="ended without a result"):
         deadline.run_bounded_sync(no_room_for_the_error, 30, label="t")
 
 
@@ -459,3 +491,66 @@ def test_a_guards_module_from_before_an_update_finds_scan_clock():
     from cron.lifecycle_guard import scan_clock
     with scan_clock():
         pass
+
+
+# --- the command itself -----------------------------------------------------------------------------------
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+@pytest.mark.parametrize("lost", ["the signal", "the outcome"])
+def test_a_command_that_ran_is_not_run_again(lost, monkeypatch, tmp_path):
+    """The retry after an error ran it a second time."""
+    receipt, hits = tmp_path / "receipt", []
+    if lost == "the signal":
+        whole = threading.Event.set
+
+        def set_(self):
+            if not hits and receipt.exists() and sys._getframe(1).f_code.co_name == "_worker":
+                hits.append(1)
+                raise MemoryError
+            whole(self)
+
+        monkeypatch.setattr(threading.Event, "set", set_)
+    else:
+        def run(context, fn):
+            value = context.run(fn)
+            if not hits and receipt.exists():
+                hits.append(1)
+                raise MemoryError
+            return value
+
+        monkeypatch.setattr(deadline, "contextvars", SimpleNamespace(
+            copy_context=lambda: SimpleNamespace(run=partial(run, contextvars.copy_context()))))
+    result = json.loads(terminal_tool.terminal_tool(command=f"echo line >> {receipt}; echo ran", force=True))
+    assert hits
+    assert receipt.read_text() == "line\n"
+    if lost == "the signal":
+        assert (result["output"].strip(), result["exit_code"]) == ("ran", 0)
+    else:
+        assert result["exit_code"] == -1 and "may have run" in result["error"]
+
+
+def test_a_command_whose_thread_was_refused_is_tried_again(monkeypatch, tmp_path):
+    """It did not run, so the retry for a passing shortage stays."""
+    receipt, refused = tmp_path / "receipt", []
+    whole = deadline.run_bounded_sync
+
+    def refuse_once(fn, timeout, *, label, **kwargs):
+        if label.startswith("terminal.wait") and not refused:
+            refused.append(1)
+            raise deadline.WorkerNotStarted(label)
+        return whole(fn, timeout, label=label, **kwargs)
+
+    env = terminal_tool.terminal_tool(command="true", force=True)  # the shell exists before the refusal
+    assert json.loads(env)["exit_code"] == 0
+    monkeypatch.setattr(deadline, "run_bounded_sync", refuse_once)
+    monkeypatch.setattr(terminal_tool.time, "sleep", lambda s: None)
+    result = json.loads(terminal_tool.terminal_tool(command=f"echo line >> {receipt}", force=True))
+    assert refused and result["exit_code"] == 0
+    assert receipt.read_text() == "line\n"
+
+
+def test_a_control_query_without_memory_is_no_answer(monkeypatch, tmp_path):
+    """"Never raises": a refused worker thread was a caught ``RuntimeError``, and is now a ``MemoryError``."""
+    monkeypatch.setattr(control_socket, "_IS_WINDOWS", True)
+    monkeypatch.setattr(control_socket, "_query_windows_pipe_with_status", _raiser(MemoryError))
+    assert control_socket.query_gateway_control_checked(tmp_path, "identify") == (None, True)
