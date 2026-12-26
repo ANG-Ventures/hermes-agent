@@ -436,8 +436,8 @@ auxiliary:
       fable-t: opus-t    # the longest matching key wins
 ```
 
-The review runs on the session's own provider, so the model name must be one that provider accepts. A matching
-entry wins over `provider`/`model`; a session that matches no key is reviewed as before. As with any
+The review keeps the session's own provider, endpoint and credentials, so the model name must be one that provider
+accepts. A matching entry wins over `provider`/`model`; a session that matches no key is reviewed as before. As with any
 different-model review, the fork replays the digest described above, not the full transcript.
 
 ### Same-model review reasoning
