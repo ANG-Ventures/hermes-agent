@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from hermes_cli.kanban_linear_checkpoint import AS_OF as AS_OF_KEY, KEY as CHECKPOINT_KEY, TEXTS as WITHHELD_TEXTS_KEY
+from hermes_cli.kanban_linear_checkpoint import MASKED as MASKED_TEXTS_KEY
 
 DEFAULT_BACKEND = "hermes"
 LINEAR = "linear"
@@ -220,6 +221,23 @@ def reenrol_continues(entry: Any) -> bool:
     return _switch(entry, REENROL_KEY)
 
 
+DRIFT_CHECK_KEY = "drift_check"
+
+
+def drift_check(entry: Any) -> bool:
+    """t_45676716: ``linear-sync`` looks for issues and comments of ours that somebody deleted, trashed, archived or moved
+    in Linear, and repairs or holds them (:mod:`hermes_cli.kanban_linear_drift`). Off: nothing is asked or written for
+    it; a card held while it was on stays held until it is on again."""
+    return _switch(entry, DRIFT_CHECK_KEY)
+
+
+def masked_texts(entry: Any) -> bool:
+    """t_1e895c38: a text only a secret pattern refuses is sent with the rest of the matching line replaced by a mark
+    (:mod:`hermes_cli.kanban_linear_mask`). Turn it on as :func:`withheld_texts`: older code refuses every write to the
+    board, and takes a masked text in Linear for a person's edit."""
+    return _switch(entry, MASKED_TEXTS_KEY)
+
+
 def large_enrollment(entry: Any) -> bool:
     """Validate the board owner's explicit opt-in; never fall back to stock on a malformed opt-in."""
     if not isinstance(entry, dict) or ENROLLMENT_PROFILE_KEY not in entry:
@@ -240,7 +258,8 @@ def compact_enrollment(entry: Any) -> bool:
 
 def check_switches(entry: Any) -> None:
     """ValueError for a malformed switch of a board's entry, before ``linear-sync`` opens the board."""
-    for check in (large_enrollment, recovery_checkpoint, withheld_texts, checkpoint_as_of, reenrol_continues):
+    for check in (large_enrollment, recovery_checkpoint, withheld_texts, checkpoint_as_of, reenrol_continues,
+                  drift_check, masked_texts):
         check(entry)
 
 
@@ -356,6 +375,8 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
         texts = withheld_texts(entry)
         as_of = checkpoint_as_of(entry)
         continues = reenrol_continues(entry)
+        drift = drift_check(entry)
+        masked = masked_texts(entry)
     except ValueError:
         if strict:
             raise
@@ -380,6 +401,8 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({WITHHELD_TEXTS_KEY: True} if texts else {})
             | ({AS_OF_KEY: True} if as_of else {})
             | ({REENROL_KEY: True} if continues else {})
+            | ({DRIFT_CHECK_KEY: True} if drift else {})
+            | ({MASKED_TEXTS_KEY: True} if masked else {})
             | ({ENROLLMENT_PROFILE_KEY: entry[ENROLLMENT_PROFILE_KEY]} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
             | ({PERSON_MOVES_KEY: movers} if movers is not None else {})

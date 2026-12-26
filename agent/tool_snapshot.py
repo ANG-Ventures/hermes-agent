@@ -4,6 +4,7 @@ and re-injecting post-build tools."""
 
 import logging
 import json
+import sys
 import threading
 from collections import OrderedDict
 from typing import Optional
@@ -142,7 +143,8 @@ def refresh_agent_mcp_tools(
     request prefix and any moved byte re-prefills the whole history — existing tools keep their
     slot and the schema bytes already sent (a refreshed description is rendered ahead of the
     conversation), a still-registered tool whose ``check_fn`` merely flapped is carried forward
-    (``check_fn`` gates exposure, never invocation), a deregistered tool is dropped, new tools
+    (``check_fn`` gates exposure, never invocation), so is a parked MCP server's tool, any other
+    deregistered tool is dropped, new tools
     append at the tail, unless neither the registry generation nor the toolset selection moved since
     the last snapshot: then only a ``check_fn`` flip can bring a name in, and tools[] stays frozen for
     it (bridge tools included). The caller owns the prompt-cache contract.
@@ -171,6 +173,10 @@ def refresh_agent_mcp_tools(
     if preserve_prefix:
         try:
             prefix_registered = {entry.name for entry in registry.get_all_entries()}
+            # A parked server's tools are unregistered only until it is back, and a call revives it.
+            if "tools.mcp.manager" in sys.modules:
+                from tools.mcp.manager import parked_mcp_tool_names  # health: allow PLC0415 -- loads the MCP client
+                prefix_registered |= parked_mcp_tool_names()
         except Exception:
             pass  # fail open to the plain rebuild
     else:
