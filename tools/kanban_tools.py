@@ -24,7 +24,7 @@ from hermes_cli.goals import judge_goal
 from hermes_cli.kanban_identity import safe_comment_provenance
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
-from hermes_cli.kanban_create_warnings import missing_skill_note
+from hermes_cli.kanban_create_warnings import brief_warnings
 from hermes_cli.kanban_db_project_link import same_dir_workspace
 from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA,
@@ -2047,8 +2047,8 @@ def _handle_create(args: dict, **kw) -> str:
                    **({"model_canonicalised": _canon} if (_canon := _slot_note(
                        model_override, store.get_task(new_tid).model_override)) else {}),
                    **({"near_duplicates": dup_warning.get("duplicates", [])} if dup_warning else {}),
-                   **({"skill_warning": skill_note} if (skill_note := missing_skill_note(
-                       (assignee_remap or {}).get("to", assignee), args.get("body"), skills)) else {}),
+                   **brief_warnings(landed["workspace_kind"], title, args.get("body"),
+                                    (assignee_remap or {}).get("to", assignee), skills),
                    **({"scope_warning": scope_warning} if scope_warning else {}))
 
 
