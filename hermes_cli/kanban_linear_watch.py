@@ -40,6 +40,8 @@ from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_linear_rebuild as klr
 from hermes_cli import kanban_linear_transport as lt
 from hermes_cli import linear_client as lc
+from hermes_cli import process_identity as pi
+from hermes_cli.config_backend import config_cache_version_or_none
 
 NAME = "kanban-linear-watch"
 TICK_S = 0.5
@@ -77,7 +79,7 @@ class Board:
     handled: Optional[int] = None          # the revision taken before the last sync, or before nothing was to send
     moved_at: Optional[float] = None       # when ``revision`` was first seen past ``handled``
     rung: bool = False                     # Linear changed, or an outage ended: start without a local change
-    process: Any = None
+    sync: Any = None                       # the :class:`Sync` under way
     started: float = 0.0
     killed: bool = False
     not_before: float = float("-inf")
@@ -95,19 +97,27 @@ def state_path(suffix: str) -> Path:
     return kb.kanban_home() / "state" / f"{NAME}.{suffix}"
 
 
-def spawn_sync(slug: str) -> subprocess.Popen:
-    argv, env = kbd._module_hermes_argv(), dict(os.environ)
-    kbd._propagate_module_import_root(argv, env)
-    # Its output is not kept: a failed board is synced again by the tick, which reports it.
-    return subprocess.Popen([*argv, "kanban", "linear-sync", "--board", slug], env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+class Sync:
+    """One board's ``linear-sync`` in a process group of its own, which dies with this process however that ends."""
 
+    def __init__(self, slug: str) -> None:
+        argv, env = kbd._module_hermes_argv(), dict(os.environ)
+        kbd._propagate_module_import_root(argv, env)
+        # Its output is not kept: a failed board is synced again by the tick, which reports it.
+        self.proc = pi.spawn_owned([*argv, "kanban", "linear-sync", "--board", slug], purpose="linear-sync", env=env,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-def kill_group(process: Any) -> None:
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass   # it ended by itself (macOS answers EPERM for a group of zombies)
+    def poll(self) -> Optional[int]:
+        code = self.proc.poll()
+        if code is not None:
+            pi.release_process_group_once_empty(self.proc.pid, proc=self.proc, timeout=0)
+        return code
+
+    def kill(self) -> None:
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)  # windows-footgun: ok -- POSIX only: main() needs fcntl
+        except (ProcessLookupError, PermissionError):
+            pass   # it ended by itself (macOS answers EPERM for a group of zombies)
 
 
 def linear_boards() -> dict[str, dict]:
@@ -127,13 +137,14 @@ def something_to_send(conn: sqlite3.Connection) -> bool:
 
 
 class Watch:
-    def __init__(self, *, spawn: Callable = spawn_sync, kill: Callable = kill_group,
-                 clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time) -> None:
-        self.spawn, self.kill, self.clock, self.wall = spawn, kill, clock, wall
+    def __init__(self, *, spawn: Callable = Sync, clock: Callable[[], float] = time.monotonic,
+                 wall: Callable[[], float] = time.time) -> None:
+        self.spawn, self.clock, self.wall = spawn, clock, wall
         self.home, self.state = kb.kanban_home(), state_path("json")
         self.boards: dict[str, Board] = {}
-        self.config: Optional[tuple] = None   # the config file's stamp at the last read
-        self.post = self.token_source = None
+        self.config: Any = ""                 # the config file's version at the last read; None: no such file
+        self.post: Callable = lc.http_post
+        self.token_source: Any = None
         self.ask_at = float("-inf")
         self.failures = 0                     # questions in a row without an answer; > 0: no sync is started
         self.error = ""
@@ -143,14 +154,10 @@ class Watch:
     # --- config -----------------------------------------------------------------------------------------------
     def load(self) -> None:
         """The boards of the config file, read again when the file changed. Raises when it cannot be read."""
-        try:
-            st = (self.home / "config.yaml").stat()
-            stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
-        except FileNotFoundError:
-            stamp = ()
-        if stamp == self.config:
+        version = config_cache_version_or_none(self.home / "config.yaml")
+        if version == self.config:
             return
-        self.config = stamp
+        self.config = version
         found = linear_boards()
         for slug, entry in found.items():
             self.boards.setdefault(slug, Board(slug, None)).team = entry["team_id"]
@@ -168,12 +175,12 @@ class Watch:
             self.load()
         except lt.TransportRefused:
             raise
-        except Exception as exc:   # a half-written file: the boards stay as they were until it changes again
+        except Exception as exc:   # health: allow BLE001 -- a half-written file; the boards stay until it changes again
             print(f"{NAME}: config not read, boards unchanged: {type(exc).__name__}", file=sys.stderr, flush=True)
         now = self.clock()
         for board in list(self.boards.values()):
             self.reap(board, now)
-            if board.team is None and board.process is None:
+            if board.team is None and board.sync is None:
                 board.close()
                 del self.boards[board.slug]
                 continue
@@ -188,18 +195,18 @@ class Watch:
         return True
 
     def reap(self, board: Board, now: float) -> None:
-        if board.process is None:
+        if board.sync is None:
             return
-        rc = board.process.poll()
+        rc = board.sync.poll()
         if rc is None:
             if not board.killed and now - board.started >= SYNC_TIMEOUT_S:
                 board.killed = True
-                self.kill(board.process)
+                board.sync.kill()
             return
         self.ended(board, TIMED_OUT if board.killed else rc, now - board.started)
 
     def ended(self, board: Board, code: Any, length: float) -> None:
-        board.process = None
+        board.sync = None
         board.not_before = board.started + max(SPACING_S, SPACING_RUNS * length)
         board.report.update(last_start_at=board.started_at, last_length_s=round(length, 1), last_exit=code)
         if code == 0:
@@ -214,7 +221,7 @@ class Watch:
                 board.path, board.conn = path, kbc.connect(path, readonly=True)
                 board.conn.execute("PRAGMA busy_timeout=200")   # one busy board must not hold up the others
                 board.file = (st.st_dev, st.st_ino)
-            enrolled = cap.enrollment(board.conn)
+            enrolled = cap.enrollment(board.conn) if board.conn else None
             board.revision = enrolled.revision if enrolled else None
         except (OSError, sqlite3.Error, ValueError, RuntimeError):
             board.close()   # no board file, or not readable now: tried again next round
@@ -261,7 +268,7 @@ class Watch:
                                {"teams": teams, "since": self.since or FIRST_LOOK, "first": FIRST}, ASK_TIMEOUT_S)
         except lc.TokenPaced as exc:
             raise NotAnswered("token paced", exc.wait) from None
-        except Exception as exc:   # as LinearTransport._request: whatever the network raised, there is no reply
+        except Exception as exc:   # health: allow BLE001 -- whatever the network raised, there is no reply
             raise NotAnswered(f"no reply ({type(exc).__name__})") from None
         if reply.auth_failed:
             drop = getattr(self.token_source, "invalidate", None)
@@ -282,7 +289,8 @@ class Watch:
         when Linear refused it; 0 when that file is missing, unreadable or names none."""
         key = getattr(self.token_source, "key", "")
         try:
-            quota = json.loads((self.home / "cache" / "linear-quota" / f"{key[:32]}.json").read_text("utf-8"))
+            quota = json.loads((self.home / "cache" / "linear-quota" / f"{key[:32]}.json")
+                               .read_text(encoding="utf-8-sig"))
             return max(0.0, float(quota["wait_until"]) - self.wall())
         except (OSError, ValueError, KeyError, TypeError):
             return 0.0
@@ -312,9 +320,9 @@ class Watch:
 
     def start_due(self) -> None:
         now = self.clock()
-        due = [b for b in self.boards.values() if b.process is None and b.team and b.revision is not None
+        due = [b for b in self.boards.values() if b.sync is None and b.team and b.revision is not None
                and now >= b.not_before and (b.rung or (b.moved_at is not None and now - b.moved_at >= SETTLE_S))]
-        free = MAX_RUNS - sum(b.process is not None for b in self.boards.values())
+        free = MAX_RUNS - sum(b.sync is not None for b in self.boards.values())
         for board in sorted(due, key=lambda b: b.not_before):   # the one that waited longest since its last run
             if free <= 0:
                 return
@@ -325,7 +333,7 @@ class Watch:
             board.rung = False
             board.started, board.started_at, board.killed = now, self.wall(), False
             try:
-                board.process = self.spawn(board.slug)
+                board.sync = self.spawn(board.slug)
             except OSError:
                 self.ended(board, 127, 0.0)
                 continue
@@ -335,21 +343,28 @@ class Watch:
         tmp = self.state.with_name(f".{self.state.name}.tmp")   # one writer: the instance lock is held
         tmp.write_text(json.dumps({
             "heartbeat_at": self.wall(), "pid": os.getpid(), "paused": bool(self.failures), "error": self.error,
-            "boards": {b.slug: {**b.report, "running": b.process is not None} for b in self.boards.values()},
+            "boards": {b.slug: {**b.report, "running": b.sync is not None} for b in self.boards.values()},
         }, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(tmp, self.state)
 
     def close(self) -> None:
         """A sync cut off here is like any other killed one: what it did not confirm stays pending."""
         for board in self.boards.values():
-            if board.process is not None:
-                self.kill(board.process)
-                board.process.wait()
+            if board.sync is not None:
+                board.sync.kill()
             board.close()
 
 
 def _stop(_signum, _frame) -> None:
     raise SystemExit(0)
+
+
+def verb(_args: Any) -> int:
+    from hermes_cli import kanban as kc
+
+    refusal = ("kanban: linear-watch never ends; it runs from a shell or a service, not from chat" if kc._IN_SLASH.get()
+               else kc._web_chat_child_refusal("linear-watch"))
+    return kc._err(refusal, 2) if refusal else main()
 
 
 def main() -> int:
@@ -364,11 +379,11 @@ def main() -> int:
         if not linear_boards():
             print(f"{NAME}: no Linear board is configured; nothing to watch")
             return 0
-    except Exception as exc:
+    except Exception as exc:   # health: allow BLE001 -- whatever the parser raised; its text may quote the file
         print(f"kanban: {NAME}: config not readable: {type(exc).__name__}", file=sys.stderr)
         return 2
     state_path("lock").parent.mkdir(parents=True, exist_ok=True)
-    with open(state_path("lock"), "a", encoding="utf-8") as lock:
+    with open(state_path("lock"), "wb") as lock:   # windows-footgun: ok -- never read or written
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

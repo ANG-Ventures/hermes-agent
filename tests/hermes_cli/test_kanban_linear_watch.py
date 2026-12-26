@@ -11,9 +11,7 @@ import contextlib
 import io
 import json
 import os
-import subprocess
 import sys
-import time
 
 import pytest
 
@@ -26,6 +24,7 @@ from hermes_cli import kanban_mirror_egress as eg
 from tests.hermes_cli.linear_fake import ORG, OTHER_TEAM, TEAM, FakeLinear
 from tests.hermes_cli.test_kanban_linear_transport import _rid
 from tests.hermes_cli.test_kanban_linear_w5 import _inject
+from tests.waiting import wait_until
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
 REPLY_S, PROCESS_START_S = 0.25, 1.0
@@ -55,8 +54,8 @@ class Sync:
     def poll(self):
         return self.rc if self.end is not None and self.rig.now >= self.end else None
 
-    def wait(self):
-        return self.rc
+    def kill(self):
+        self.end = self.rig.now
 
 
 class Rig:
@@ -82,7 +81,7 @@ class Rig:
             assert _cli("--board", board, "linear-sync") == 0   # enrols
         self.syncing, self.sync_requests = False, 0
         (home / "state").mkdir(exist_ok=True)
-        self.watch = watch.Watch(spawn=self.spawn, kill=self.kill, clock=lambda: self.now,
+        self.watch = watch.Watch(spawn=self.spawn, clock=lambda: self.now,
                                  wall=lambda: 1_800_000_000 + self.now)
 
     def post(self, url, body, headers, timeout):
@@ -108,15 +107,12 @@ class Rig:
             self.syncing = False
         return Sync(self, self.now + PROCESS_START_S + REPLY_S * (self.sync_requests - before), rc)
 
-    def kill(self, process):
-        process.end = self.now
-
     def run(self, seconds: float, until=None) -> float:
         """Rounds for ``seconds`` or until ``until()`` holds with no sync under way; how long it took."""
         begin = self.now
         while self.now - begin < seconds:
             assert self.watch.step()
-            if until is not None and until() and not any(b.process for b in self.watch.boards.values()):
+            if until is not None and until() and not any(b.sync for b in self.watch.boards.values()):
                 break
             self.now += watch.TICK_S
         return self.now - begin
@@ -377,31 +373,29 @@ def test_the_verb_is_refused_in_chat_even_to_an_admin(rig):
     assert "refused" in kc.run_slash("linear-watch", chat_admin=False)
 
 
-def test_a_sync_is_a_child_in_its_own_group_and_the_kill_takes_the_group(monkeypatch, tmp_path):
+def test_a_sync_is_an_owned_child_and_the_kill_takes_its_whole_group(monkeypatch, tmp_path):
     started = []
-    real = subprocess.Popen
+    real = watch.pi.spawn_owned
     child = [sys.executable, "-c", "import subprocess, sys; p = subprocess.Popen(['sleep', '60']); "
              f"open({str(tmp_path / 'pid')!r}, 'w').write(str(p.pid)); p.wait()"]
 
-    def popen(argv, **kw):
+
+    def spawn_owned(argv, **kw):
         started.append(argv)
         return real(child, **kw)
-    monkeypatch.setattr(watch.subprocess, "Popen", popen)
-    process = watch.spawn_sync("bravo")
+    monkeypatch.setattr(watch.pi, "spawn_owned", spawn_owned)
+    sync = watch.Sync("bravo")
+    pgid = sync.proc.pid
     assert started == [[sys.executable, "-P", "-m", "hermes_cli.main", "kanban", "linear-sync", "--board", "bravo"]]
-    deadline = time.monotonic() + 30
-    while not (tmp_path / "pid").exists() or not (tmp_path / "pid").read_text():
-        assert time.monotonic() < deadline
-        time.sleep(0.05)
-    assert os.getpgid(process.pid) == process.pid != os.getpgid(0)
-    watch.kill_group(process)
-    assert process.wait(30) == -9
-    grandchild = int((tmp_path / "pid").read_text())
-    while time.monotonic() < deadline:   # gone, or a zombie waiting for init
+    wait_until(lambda: (tmp_path / "pid").exists() and (tmp_path / "pid").read_text(encoding="utf-8"), timeout=30,
+               what="the child started its own child")
+    assert os.getpgid(pgid) == pgid != os.getpgid(0) and sync.poll() is None
+    sync.kill()
+
+    def group_gone():
         try:
-            os.killpg(process.pid, 0)
+            os.killpg(pgid, 0)
         except (ProcessLookupError, PermissionError):
-            break
-        time.sleep(0.05)
-    else:
-        raise AssertionError(f"{grandchild} outlived the kill")
+            return True
+        return False
+    assert wait_until(lambda: sync.poll() == -9 and group_gone(), timeout=30, what="the whole group ended")

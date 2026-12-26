@@ -37,7 +37,7 @@ class Clock:
         self.now += seconds
 
     @classmethod
-    def install(cls, monkeypatch) -> "Clock":
+    def install(cls, monkeypatch) -> Clock:
         from hermes_cli import kanban_linear_transport as lt
         clock = cls()
         monkeypatch.setattr(FakeLinear, "clock", clock)
