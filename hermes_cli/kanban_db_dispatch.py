@@ -2613,6 +2613,7 @@ def detect_crashed_workers(
     # Worker-exit observer payloads (RFC #58548), collected inside the main
     # txn and fired only after every reclaim/accounting txn has committed.
     exited_hook_payloads: list[dict] = []
+    _klh.requeue_refused(conn)
     with _kbc.write_txn(conn):
         rows = conn.execute(
             "SELECT id, worker_pid, claim_lock, started_at, assignee, current_run_id, "
@@ -2902,8 +2903,7 @@ def detect_crashed_workers(
                 )
                 event_kind = "infra_unavailable"
                 event_payload = {
-                    "pid": pid,
-                    "claimer": row["claim_lock"],
+                    "pid": pid, "claimer": row["claim_lock"],
                     "exit_code": code,
                     "exit_class": "infra_unavailable",
                     "next_eligible_at": int(time.time()) + _kb._resolve_rate_limit_cooldown_seconds(),
