@@ -85,7 +85,8 @@ def test_other_content_policy_blocks_keep_their_fallback():
 
 def test_recovery_hint_offers_rephrase_or_deliberate_switch():
     from agent import conversation_loop as cl
-    assert "nothing was sent to another model" in cl._SAFEGUARD_REFUSAL_RECOVERY_HINT
+    # An earlier model may already have seen the turn, so the copy only speaks for what follows the refusal.
+    assert "no other model was tried after this refusal" in cl._SAFEGUARD_REFUSAL_RECOVERY_HINT
     assert "Rephrase it, or switch model on purpose" in cl._SAFEGUARD_REFUSAL_RECOVERY_HINT
     assert "fallback" not in cl._SAFEGUARD_REFUSAL_RECOVERY_HINT.lower()
     assert "safeguard_refusal" in cl._SAFEGUARD_REFUSAL_RECOVERY_HINT

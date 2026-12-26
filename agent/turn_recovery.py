@@ -58,7 +58,7 @@ logger = logging.getLogger("agent.conversation_loop")
 # A Claude bridge/relay ``safeguard_refusal`` (t_997efe88) never falls back to another model on
 # its own (Ace, Discord 1555798701384007701). The user may switch on purpose (1586282405030002771).
 _SAFEGUARD_REFUSAL_RECOVERY_HINT = (
-    "safeguard_refusal: the request was flagged; nothing was sent to another model. "
+    "safeguard_refusal: the request was flagged; no other model was tried after this refusal. "
     "Rephrase it, or switch model on purpose."
 )
 
