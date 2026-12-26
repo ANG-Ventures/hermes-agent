@@ -64,6 +64,7 @@ from hermes_cli import kanban_linear_split_index as si
 from hermes_cli import kanban_mirror_egress as eg
 from hermes_cli import linear_client as lc
 from hermes_cli.kanban_linear_split_wire import SplitWire
+from hermes_cli.kanban_linear_write_batch import WriteBatch
 from hermes_cli.kanban_linear_token import TOKEN_EARLY, CachedToken  # noqa: F401  (TOKEN_EARLY: read by its callers here)
 
 LINEAR_API_URL = "https://api.linear.app/graphql"
@@ -318,7 +319,8 @@ class Unbound:
             conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
             real_text=bool(e.get("real_text")), intake="intake_creators" in e,
             large=large, attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
-            verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact, split_index=split)
+            verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact, split_index=split,
+            as_of=bool(e.get(settings.AS_OF_KEY)))
 
     def _large(self) -> bool:
         e = self.enrollment
@@ -487,17 +489,17 @@ class NativeObservation:
 class _CheckpointReadback(dict):
     """Local-only proof alongside normal matching fields, not part of the wire payload."""
 
-    def __init__(self, payload, record):
+    def __init__(self, payload, record, state=None):
         super().__init__(payload)
-        self.checkpoint_record = record
+        self.checkpoint_record, self.checkpoint_state = record, state
 
 
-class LinearTransport(SplitWire):
+class LinearTransport(SplitWire, WriteBatch):
     def __init__(self, conn: Optional[sqlite3.Connection], team_id: str, namespace: str, token_source: Callable[[], str],
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
                  real_text: bool = False, intake: bool = False, large: bool = False,
                  attribution: bool = False, verify_creator: bool = False, compact_index: bool = False,
-                 split_index: bool = False) -> None:
+                 split_index: bool = False, as_of: bool = False) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
@@ -512,6 +514,7 @@ class LinearTransport(SplitWire):
         self.compact_index = compact_index
         self._init_split(split_index)
         self.real_text = real_text   # the board's real_text approval: egress judges text by caps + secret patterns
+        self.as_of = as_of   # t_721ce4c3: checkpoint_as_of approved: a card's receipt covers its status and priority too
         self.attribution = attribution   # t_d94d416c: comment_attribution approval (index entries carry a/t)
         self.intake = intake   # t_4cc00b6b: the board owner set intake_creators: a person's issue is handed to inbound
         self.verify_creator = verify_creator   # t_b4f6da79: moratorium_intake approved: read the creator's app/active
@@ -665,7 +668,8 @@ class LinearTransport(SplitWire):
                     drop(self.token)   # a cached token Linear refused is never used again
                 self.token = None
                 raise LinearError(f"{op}: auth failed")
-            if r.limited:
+            # A limit that names an alias is on that write alone (t_721ce4c3): the same batch again only spends more of it.
+            if r.limited and not (r.data is not None and r.paths and is_mutation(doc)):
                 self.sleep(lc.retry_after(r.headers, 5.0))
                 continue
             if r.data is None:
@@ -819,34 +823,6 @@ class LinearTransport(SplitWire):
         if uncertain is not None:
             raise uncertain  # final readback can still confirm every visible success
         return failed, alias_error
-
-    def _write_batch(self, revs: list, failed: dict, owners: list, queued: list) -> bool:
-        if not queued:
-            return False
-        queued, owners, order = self._split_records(queued, owners, _mutation_order(queued, large=self.large))
-        for op, doc, variables, alias_of in self._write_requests(queued, order):
-            data, err, paths = self._request(op, doc, variables)
-            if self.large:
-                if not err:
-                    # Missing/unsuccessful results cannot be prerequisites for a later chunk.
-                    unsuccessful = {a for a in alias_of
-                                    if not isinstance(data.get(a), dict) or data[a].get("success") is not True}
-                    if unsuccessful:
-                        err, paths = "mutation not applied", unsuccessful
-                elif op != "WriteBatch":
-                    paths = set(alias_of)
-            for alias, n in alias_of.items():
-                if not err:   # W7: any error may have rolled back this request
-                    self._keep_stored(*queued[n], (data or {}).get(alias))
-                if alias in paths:
-                    for i in ({owners[n]} if queued[n][0] != "AttachmentCreate" else
-                              {owners[m] for m, (op, v) in enumerate(queued) if op == "AttachmentCreate"
-                               and v["input"]["issueId"] == queued[n][1]["input"]["issueId"]}):
-                        failed.setdefault(i, f"{revs[i].kind} {revs[i].key}: {queued[n][0]} not applied")
-            if err:
-                # Don't send later chunks built on this one's possibly unapplied writes. Read back what landed.
-                return True
-        return False
 
     def _collect_revisions(self, revs: list) -> tuple[dict, list]:
         failed, owners = {}, []
@@ -1211,10 +1187,6 @@ class LinearTransport(SplitWire):
         if self.split_index:
             meta = {**meta, "comments": si.Index(meta.get("comments", {}))}
         if self.large:
-            count_cap = (lo.SPLIT_MAX_COMMENTS if self.split_index else
-                         lo.COMPACT_MAX_COMMENTS if self.compact_index else lo.LARGE_MAX_COMMENTS)
-            if len(meta.get("comments", {})) > count_cap:
-                raise TransportRefused(f"{COMMENT_INDEX_TOO_LARGE} (cap {count_cap})")
             if len(json.dumps(self._wire_meta(meta, sizing=True)).encode()) > LARGE_METADATA_BYTES:
                 raise TransportRefused(f"{METADATA_TOO_LARGE} (cap {LARGE_METADATA_BYTES})")
         variables = {"input": {"issueId": issue_id, "url": self._url(card),
@@ -1835,7 +1807,8 @@ class LinearTransport(SplitWire):
             "title": self._unwire(key, local, "title", live_title),
             "body": self._unwire(key, local, "body", body)}}
         proof = self._checkpoint_card(issue, key)
-        return _CheckpointReadback(payload, proof) if proof else payload
+        state = ["record", key, card.get("status"), card.get("priority")] if self.as_of else None
+        return _CheckpointReadback(payload, proof, state) if proof else payload
 
     def _checkpoint_card(self, issue, key):
         # A normal confirmation can compare only live text. For a checkpoint
@@ -2363,6 +2336,8 @@ class DryRunTransport(LinearTransport):
     real send, and every decision (egress refusals, the implicit issue of a comment or link, conflicts, holds) is the
     real run's by construction. ``recorded``: the mutations a real run would make, in order; ``counts``: cards,
     comments and links it would deliver."""
+
+    paced = False   # it counts what all the runs together would send
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self.recorded: list = []

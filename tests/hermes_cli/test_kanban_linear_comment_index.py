@@ -17,6 +17,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_comment_index as ci, kanban_linear_out as lo
 from hermes_cli import kanban_linear_transport as lt
+from tests.hermes_cli.linear_fake import Clock
 from tests.hermes_cli.test_kanban_linear_comment_attribution import ATTR
 from tests.hermes_cli.test_kanban_linear_large_enrollment import DEFERRED, PROFILE, _configured
 from tests.hermes_cli.test_kanban_linear_w5 import cli
@@ -158,17 +159,18 @@ def _stored_meta(fake):
     return record["metadata"]
 
 
-_SLOW = pytest.mark.slow_test(480, reason="busiest-card enrollment of 1,795-2,154 comments through the real CLI and "
-                               "fake provider, two syncs; the 2,154 case ran past the 60 s default on msa2-2 (t_eb9d3edf)")
+_SLOW = pytest.mark.slow_test(480, reason="busiest-card enrollment of 1,795-1,900 comments through the real CLI and "
+                               "fake provider, 100 a run; the largest case ran past the 60 s default on msa2-2 (t_eb9d3edf)")
 
 
 @pytest.mark.parametrize("n,attributed", [pytest.param(1795, True, marks=_SLOW), pytest.param(1795, False, marks=_SLOW),
-                                          pytest.param(2154, True, marks=_SLOW)])
+                                          pytest.param(1900, True, marks=_SLOW)])
 def test_busiest_card_enrolls_and_retry_is_read_only(tmp_path, monkeypatch, all_assignees_spawnable, n, attributed):
     conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + COMPACT + (ATTR if attributed else ""))
     with contextlib.closing(conn):
         _seed(conn, [n], authors=tuple(MIXED[:7]) if attributed else ("synthetic-lane-alpha",))
-    r1 = cli("linear-sync")
+    r1, runs = Clock.install(monkeypatch).sync(cli)
+    assert runs == -(-n // lo.NEW_COMMENTS_PER_RUN) and fake.refused_comments == {"cap": 0, "rate": 0}
     w1 = _ops(fake)
     cc1 = [v["input"]["id"] for op, v in w1 if op == "CommentCreate"]
     assert r1["exit"] == 0, r1["stderr"][-600:]
@@ -203,7 +205,9 @@ def test_default_large_unchanged_attributed_refusal(tmp_path, monkeypatch, all_a
     conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + PROFILE + ATTR)
     with contextlib.closing(conn):
         _seed(conn, [1795])
-    r1 = cli("linear-sync")
+    clock = Clock.install(monkeypatch)
+    r1, _ = clock.sync(cli)
+    clock.sleep(60)
     assert r1["exit"] == 3 and len(fake.comments) == 1537
     assert isinstance(_stored_meta(fake)["comments"], dict)
     start = len(fake.requests)

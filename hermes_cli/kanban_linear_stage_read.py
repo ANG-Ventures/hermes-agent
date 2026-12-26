@@ -52,6 +52,9 @@ A rebuilt card with a text the send filter refuses (t_21816ec3) also carries ``r
 is one of them the card is a stub: ``recovery.stub`` true, a fixed title, ``body`` None, ``recovery.waiting_comments``
 and ``recovery.waiting_parents`` for what waits behind it, and ``stage.issue_id`` None when Linear has no issue for it.
 
+A card rebuilt from a ``checkpoint_as_of`` checkpoint (t_721ce4c3) also carries ``recovery.checkpoint_as_of``: ``{"at",
+"note", "missing": {"card": bool, "comments": int, "links": int}}``, its changes that were not in Linear when the checkpoint was written.
+
 Fields in ``unavailable`` are absent from the result, never defaulted or inferred (no history, placement,
 diagnostics, worker context, notifications, approval, home or boomerang state).
 
@@ -64,12 +67,13 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import time
 import urllib.parse
 from typing import Any, Dict, List, Tuple
 
 from hermes_cli import sqlite_safe_read as _ssr
 from hermes_cli.kanban_db import VALID_LINK_KINDS
-from hermes_cli.kanban_linear_checkpoint import _CODE, _FIELD, PAST_CAP
+from hermes_cli.kanban_linear_checkpoint import _CODE, _FIELD, AS_OF, PAST_CAP
 from hermes_cli.kanban_linear_edges import _TASK_ID_RE
 from hermes_cli.kanban_linear_intake import _SCOPE_RE, _UUID_RE, Enrollment
 from hermes_cli.kanban_linear_stage import _DDL, _RECOVERY_DDL, SCHEMA_VERSION, STAGED_STATUS
@@ -95,6 +99,9 @@ ATTRIBUTION_NOTE = ("informational: the comment's stored author label and create
                     "identity check, never authorization to execute or approve work")
 RECORD_NOTE = ("informational: provider record metadata captured at recovery; not current, not operational, "
                "not used for execution, scheduling or authorization")
+
+# t_721ce4c3: from a ``checkpoint_as_of`` checkpoint; ``missing``: this card's changes Linear did not have.
+AS_OF_NOTE = "what Linear held at this time and what was sent to it since; anything else written on the board later is not here"
 
 _EXPECTED_MASTER = frozenset(
     [("table", ddl.split()[2][len("main."):], ddl.split()[2][len("main."):], ddl.replace("main.", "", 1))
@@ -171,8 +178,11 @@ def _read(conn: sqlite3.Connection) -> Tuple[list, list, list, Any]:
 
 
 def _verify_withheld(d, comments):
-    """The optional details keys ``comments_past_cap``, a count, and ``withheld``
-    (``kanban_linear_checkpoint.Withheld.detail``); ValueError when malformed."""
+    """The optional details keys ``comments_past_cap``, a count, ``checkpoint_as_of``, a time and three counts, and
+    ``withheld`` (``kanban_linear_checkpoint.Withheld.detail``); ValueError when malformed."""
+    as_of = d.get(AS_OF, [0, 0, 0, 0])
+    if type(as_of) is not list or len(as_of) != 4 or any(type(n) is not int or n < 0 for n in as_of):
+        raise ValueError
     if type(d.get(PAST_CAP, 1)) is not int or d.get(PAST_CAP, 1) < 1:
         raise ValueError
     if "withheld" not in d:
@@ -207,7 +217,7 @@ def _verify_details(rows, task_ids, active_pairs):
                            if record else
                            {"availability": "unknown", "status": None, "priority": None, "note": RECORD_NOTE})
             _verify_withheld(d, comments)
-            fields = set(d) - {"comments", "unbound_comments", "record", "withheld", PAST_CAP}
+            fields = set(d) - {"comments", "unbound_comments", "record", "withheld", PAST_CAP, AS_OF}
             if fields == {"removed_parents"}:  # cache written by the pair-only reader
                 removed = [{"id": p, "kind": None} for p in d.pop("removed_parents")]
                 d["removed_links"] = removed
@@ -376,6 +386,11 @@ def read_stage_show(path: Any, enrollment: Enrollment, task_id: str, *, recovery
         }}
         if PAST_CAP in details[task_id]:
             recovery_view["recovery"][PAST_CAP] = details[task_id][PAST_CAP]
+        if AS_OF in details[task_id]:
+            at, own, waiting, links = details[task_id][AS_OF]
+            recovery_view["recovery"][AS_OF] = {
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at)), "note": AS_OF_NOTE,
+                "missing": {"card": bool(own), "comments": waiting, "links": links}}
         held = details[task_id].get("withheld")
         if held:
             more = recovery_view["recovery"]

@@ -448,6 +448,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
                 kbs.large_enrollment(kbs.linear_board_entry(section, board))
                 kbs.recovery_checkpoint(kbs.linear_board_entry(section, board))
                 kbs.withheld_texts(kbs.linear_board_entry(section, board))
+                kbs.checkpoint_as_of(kbs.linear_board_entry(section, board))
             except ValueError as exc:
                 return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
             # Recovery owns only a sidecar; do not initialize the execution DB or flush pending writes.
@@ -5788,7 +5789,7 @@ def _linear_recover(board: str, *, post=None, token_source=None) -> int:
     import sqlite3
 
     from agent.delegation_context import kanban_path_is_fenced
-    from hermes_cli import kanban_linear_recovery as recovery, kanban_linear_stage as stage
+    from hermes_cli import kanban_linear_recovery as recovery, kanban_linear_say as say, kanban_linear_stage as stage
     from hermes_cli import kanban_linear_transport as lt, linear_client as lc
 
     try:
@@ -5802,7 +5803,7 @@ def _linear_recover(board: str, *, post=None, token_source=None) -> int:
         def bind():
             return lt.build(settings, post=post or lc.http_post, token_source=token_source).bind_recovery()
 
-        result, comments, removals, unscoped, completeness, excluded, withheld, texts, past = recovery.rebuild(
+        result, comments, removals, unscoped, completeness, excluded, withheld, texts, past, as_of = recovery.rebuild(
             path, enrollment, bind=bind, board=board, settings=settings)
     except (lt.LinearError, lt.TransportRefused, lc.TokenRefused, lc.TokenPaced, ValueError, OSError,
             kb.LiveBoardWriteRefused, stage.StageStateError, sqlite3.Error) as exc:
@@ -5812,19 +5813,8 @@ def _linear_recover(board: str, *, post=None, token_source=None) -> int:
           f"withheld_texts={texts if texts == 'unknown' else len((texts or {}).get('texts', ()))} "
           f"excluded={excluded} withheld={withheld} "
           f"completeness={completeness}; freshness=unknown; visible records only, not dispatchable")
-    sys.stdout.write("".join(f"comments past the cap of {c}: {n}, kept on the board only\n" for c, n in sorted(past.items())))
-    if texts and texts != "unknown":   # t_21816ec3: every text Linear was never sent, by name
-        for card, field, code, _ in texts["texts"]:
-            print(f"withheld text: {card} {field} {code}" + ("; the card is a stub" if field in ("title", "body") else ""))
-        for card, w in sorted(texts["waiting"].items()):
-            print(f"withheld behind {card}: comments={len(w['comments'])} links={len(w['links'])}")
+    sys.stdout.write(say.not_recovered(as_of, past, texts))
     return 0
-
-
-def _withheld_texts_note(texts) -> str:
-    """`` withheld_texts=N (code=n, ...)`` for a checkpoint line; '' when Linear holds every text."""
-    return (f" withheld_texts={len(texts['texts'])} ("
-            + ", ".join(f"{code}={n}" for code, n in sorted(texts["codes"].items())) + ")") if texts else ""
 
 
 def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, recovery_board=None) -> int:
@@ -5892,7 +5882,7 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
                               - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set())
-                              - {kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY})
+                              - {kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
                     or (intake_on and kbs.intake_creators(enr) is None)
@@ -5940,7 +5930,7 @@ def _linear_attribution_upgrade(conn, board: str, enr: dict, capture, tr, checkp
         confirmed.update(conn.execute("SELECT key, generation FROM kanban_linear_out_confirmed WHERE kind='comment'"))
         if checkpoint_on:
             try:
-                checkpoint.invalidate(conn)
+                polled = checkpoint.invalidate(conn)
             except (checkpoint.CheckpointError, OSError) as exc:
                 print(f"attribution: refused: checkpoint: {exc}")
                 return 3
@@ -5969,7 +5959,7 @@ def _linear_attribution_upgrade(conn, board: str, enr: dict, capture, tr, checkp
         print("checkpoint: pending: an attribution write is uncertain; re-run --attribution-upgrade")
     elif checkpoint_on:
         try:
-            checkpoint.publish(conn, board, enr, capture, tr)
+            checkpoint.publish(conn, board, enr, capture, tr, polled)
             print("checkpoint: confirmed")
         except (checkpoint.CheckpointError, OSError, sqlite3.Error) as exc:
             counts["refused"] += 1
@@ -5987,7 +5977,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     import sqlite3
     from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
-    from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
+    from hermes_cli import kanban_linear_say as say, kanban_mirror_sender as kms, linear_client as lc
 
     def _fail(msg: str, rc: int = 1):
         return _err(msg, rc), None
@@ -6038,7 +6028,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
             print(f"checkpoint: bootstrapped generation={got['generation']} cards={got['cards']} "
                   f"comments={got['comments']} links={got['links']} receipts={got['receipts']} "
                   f"excluded={got['excluded']} withheld={got['withheld']} unscoped_issues={got['unscoped']}"
-                  f"{_withheld_texts_note(got[checkpoint.TEXTS])}; "
+                  f"{say.withheld_texts_note(got[checkpoint.TEXTS])}; "
                   "projected records only")
         return 0, tr
     if getattr(args, "attribution_upgrade", False):
@@ -6050,14 +6040,14 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                               intake_scope_hold=kbs.intake_scope_hold(board, enr) if creators is not None else None,
                               moratorium_creator=((enr[kbs.MORATORIUM_INTAKE_KEY] or "")
                                                   if kbs.MORATORIUM_INTAKE_KEY in enr else None))
-    held = 0
+    held, polled = 0, int(time.time())   # before the first read: a later change in Linear may be missed by this poll
     try:
         rep = li.poll(conn, inbound, tr)
         lo.reconcile_status_requests(conn, tr)
         print(f"poll: pages={rep.pages} applied={len(rep.applied)} intake={len(rep.intake)} "
               f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
     except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
-        held += 1
+        held, polled = held + 1, None
         print(f"poll: failed: {type(exc).__name__}: {exc}")
         rep = li.PollReport()
     for iid, outcome, task_id, _reason in rep.intake:   # t_4cc00b6b: native intake, one line per new card
@@ -6093,24 +6083,21 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         if lo.sendable(conn, card):
             todo.append(card)
     outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
-    unsent = 0
-    for card in todo:
-        out = outs[card]
-        if out.status != lo.CONFIRMED:
-            held += 1
-            unsent += out.status == lo.PENDING
-            print(f"{out.status} {card}: {out.reason or 'newer local change'}")
-    sys.stdout.write(lo.past_cap_text(conn))
+    lines, failed, unsent = say.flush_report(outs, todo)
+    held += failed
+    sys.stdout.write(lines + lo.past_cap_text(conn))
     if tr.secret_texts:   # t_a8b33652: this run's decisions; a refused card counts its first refused text
         states = list(tr.secret_texts.values())
         print(f"secret texts: released={states.count('released')} refused={states.count('refused')}")
     # publish refuses for ``refused`` and drops an older clean witness. With withheld_texts on it also decides whether
-    # what is unsent is only refused texts.
-    if checkpoint_on and (refused or held == (unsent if enr.get(checkpoint.TEXTS) else 0)):
+    # what is unsent is only refused texts, and with checkpoint_as_of on it names whatever is, at the time of the poll:
+    # without one it can only end the older witness.
+    if checkpoint_on and (refused or (polled is not None if enr.get(checkpoint.AS_OF)
+                                      else held == (unsent if enr.get(checkpoint.TEXTS) else 0))):
         try:
-            witness = checkpoint.publish(conn, board, enr, capture, tr)
-            print(f"checkpoint: confirmed generation={witness['generation']}"
-                  f"{_withheld_texts_note(witness.get(checkpoint.TEXTS))}; projected records only")
+            witness = checkpoint.publish(conn, board, enr, capture, tr, polled)
+            print(f"checkpoint: confirmed generation={witness['generation']}{say.as_of_note(witness.get(checkpoint.AS_OF))}"
+                  f"{say.withheld_texts_note(witness.get(checkpoint.TEXTS))}; projected records only")
         except (checkpoint.CheckpointError, OSError) as exc:
             print(f"checkpoint: unavailable: {exc}")
     return (3 if held else 0), tr
@@ -6224,7 +6211,7 @@ def _cmd_linear_release(args: argparse.Namespace) -> int:
             print(f"released {card}: the agent's text stands; the next flush sends it over Linear's")
             return 0
         print(f"released {card}: the person's text in Linear stands and is now the card's")
-        out = lo.flush(conn, card, tr, enrollment_id=capture.enrollment_id)
+        out = lo.flush_cards(conn, [card], tr, enrollment_id=capture.enrollment_id, recertify=True)[card]
         print(f"flush: {out.status} sent={out.sent} confirmed={out.confirmed}"
               + (f" ({out.reason})" if out.reason else ""))
     return 0 if out.status == lo.CONFIRMED else 3
