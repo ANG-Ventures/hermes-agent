@@ -345,8 +345,9 @@ def test_a_linear_backed_board_gets_the_same_rows_and_a_rebuilt_one_reads_none(h
     fake.person_edit(wire._rid(a, "card", tid))
     b, transport, enr = board("b.db")
     lin.rebuild(b, enr, transport)
-    assert [t.id for t in kb.list_tasks(b, include_archived=True)] == [tid]
-    assert krw.for_run(b, run_id) == [] and krw.spawn_group(b, tid, run_id, proc.pid) is None
+    (card,) = kb.list_tasks(b, include_archived=True)
+    assert "alpha card" in card.title and b.execute("SELECT COUNT(*) FROM run_workers").fetchone()[0] == 0
+    assert krw.for_run(b, run_id) == [] and krw.spawn_group(b, card.id, run_id, proc.pid) is None
     a.close()
     b.close()
 
