@@ -882,7 +882,6 @@ def read_records(conn: sqlite3.Connection, *, isolate=False) -> Records:
             _report_bad_record("job_override", jid, value)
             out.retired.add(jid)  # quarantine for this read only, never run through a bad pause
             continue
-
         out.overrides.setdefault(jid, {})[group] = {
             "value": parsed,
             "reason": reason, "at": at, "base_digest": digest}
@@ -967,7 +966,7 @@ class RecordPlan:
         self.overrides: Dict[tuple, Dict[str, Any]] = {}  # (job_id, group) -> row
         self.local: Dict[str, Dict[str, Any]] = {}
         self.retire: Dict[str, Optional[str]] = {}  # job_id -> name
-        self.forget: set = set()  # ids a wholesale replace dropped
+        self.forget: set = set()  # finished ids: no definition is kept
         self.file_defs: List[Any] = []
         self.file_changed = False
 
@@ -1004,24 +1003,22 @@ def _changed_groups(base: Dict[str, Any], new: Dict[str, Any]) -> tuple:
 
 def plan_records(file_jobs: List[Any], records: Records, defs: List[Any],
                  base: Optional[Dict[str, Dict[str, Any]]], *, removed: Collection[str] = (),
-                 replace: bool = False, finished: bool = False) -> RecordPlan:
+                 finished: bool = False) -> RecordPlan:
     """What saving *defs* (effective definitions) changes, measured from *base* (the effective
     definitions the caller loaded; ``None`` = the store as it is now)."""
     plan = RecordPlan()
     file_by_id = {str(j["id"]): j for j in file_jobs if isinstance(j, dict) and j.get("id")}
     current = {str(j["id"]): j for j in effective_jobs(file_jobs, records)[0]
                if isinstance(j, dict) and j.get("id")}
-    base = current if base is None or replace else base
+    base = current if base is None else base
     now = utc_now()
     edited_file: Dict[str, Dict[str, Any]] = {}
     added: List[Any] = []  # not a job with an id: nothing can hold it but the file
-    payload_ids = set()
     for new in defs:
         if not isinstance(new, dict) or not new.get("id"):
             added.append(new)
             continue
         jid = str(new["id"])
-        payload_ids.add(jid)
         if jid in records.retired:
             continue
         old = base.get(jid)
@@ -1048,9 +1045,9 @@ def plan_records(file_jobs: List[Any], records: Records, defs: List[Any],
         for source, target in ((file_by_id, edited_file), (records.local, plan.local)):
             if jid in source:
                 edit = _edited(source[jid], old, new)
-                # A new occurrence must clear the terminal fence in the definition itself.
-                if (source[jid].get("state") == "completed" and new.get("enabled") is True
-                        and new.get("state") == "scheduled" and new.get("schedule") != old.get("schedule")):
+                # Only a re-arm turns a completed job on: lift the terminal fence in the definition too.
+                if (source[jid].get("state") == "completed" and old.get("enabled") is False
+                        and new.get("enabled") is True):
                     edit.update(group_value(new, "pause"))
                 if edit != source[jid]:
                     target[jid] = edit
@@ -1065,11 +1062,7 @@ def plan_records(file_jobs: List[Any], records: Records, defs: List[Any],
                 del plan.retire[jid]
         else:
             plan.local[jid] = last
-    if replace:
-        plan.forget = set(current) - payload_ids - set(plan.retire)
-    plan.file_defs = [edited_file.get(str(j.get("id") or ""), j) if isinstance(j, dict) else j
-                      for j in file_jobs
-                      if not (replace and isinstance(j, dict) and str(j.get("id") or "") in plan.forget)]
+    plan.file_defs = [edited_file.get(str(j.get("id") or ""), j) if isinstance(j, dict) else j for j in file_jobs]
     plan.file_defs += [j for j in added if j not in plan.file_defs]
     plan.file_changed = plan.file_defs != file_jobs
     return plan
@@ -1100,34 +1093,22 @@ def mark_records_changed(conn: sqlite3.Connection) -> None:
     mark_due(conn)
 
 
-def keep_definitions(conn: sqlite3.Connection, definitions: Dict[str, Dict[str, Any]], actor: str) -> None:
-    """Store *definitions*. What a standing retirement already keeps is never overwritten: a definition of
-    that job can only come from an older file."""
-    for jid, definition in definitions.items():
-        conn.execute("INSERT INTO job_local(job_id, definition_json, actor, at) VALUES (?,?,?,?)"
-                     " ON CONFLICT(job_id) DO UPDATE SET definition_json=excluded.definition_json"
-                     f" WHERE job_id NOT IN {STANDING}",
-                     (jid, json.dumps(definition, ensure_ascii=False), actor, utc_now()))
-
-
-def forget_overrides(conn, ids):
-    conn.executemany("DELETE FROM job_override WHERE job_id=?", ((jid,) for jid in ids))
-    mark_records_changed(conn)
-
-
-def write_records(conn: sqlite3.Connection, plan: RecordPlan, actor: str, *, replacing=False) -> None:
+def write_records(conn: sqlite3.Connection, plan: RecordPlan, actor: str) -> None:
     """Write *plan* (caller owns the transaction and holds the jobs lock)."""
     now = utc_now()
     for jid in plan.forget:
-        if not replacing:
-            conn.execute("DELETE FROM job_override WHERE job_id=?", (jid,))
+        conn.execute("DELETE FROM job_override WHERE job_id=?", (jid,))
         conn.execute("DELETE FROM job_local WHERE job_id=?", (jid,))
     for (jid, group), rec in plan.overrides.items():
         conn.execute('INSERT OR REPLACE INTO job_override(job_id, "group", value_json, actor, reason, at,'
                      " base_digest) VALUES (?,?,?,?,?,?,?)",
                      (jid, group, _canonical(rec["value"]), actor, rec["reason"], rec["at"],
                       rec["base_digest"]))
-    keep_definitions(conn, plan.local, actor)
+    for jid, definition in plan.local.items():  # what a standing retirement keeps is never overwritten
+        conn.execute("INSERT INTO job_local(job_id, definition_json, actor, at) VALUES (?,?,?,?)"
+                     " ON CONFLICT(job_id) DO UPDATE SET definition_json=excluded.definition_json"
+                     f" WHERE job_id NOT IN {STANDING}",
+                     (jid, json.dumps(definition, ensure_ascii=False), actor, now))
     for jid, name in plan.retire.items():
         conn.execute("INSERT INTO job_retired(job_id, name, actor, at, reason) VALUES (?,?,?,?,?)",
                      (jid, name, actor, now, "finished" if jid in plan.forget else None))

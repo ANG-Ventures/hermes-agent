@@ -1835,7 +1835,7 @@ def load_jobs() -> list[dict[str, Any]]:
                 rep["completed"] = 0
             repair = repair or "invalid repeat.completed normalized"
     locked = bool(getattr(_jobs_lock_state, "depth", 0))
-    split = _rs.enabled()
+    split, hidden = _rs.enabled(), False
     if not split and _runtime_db_path().exists() and not _kill_switch_orphans_only():
         # Kill switch: fold the rows back BEFORE any repair save, and from the RAW file: the
         # export validates the payload itself and refuses (raises) on a missing or jobless store,
@@ -1865,8 +1865,9 @@ def load_jobs() -> list[dict[str, Any]]:
         if (repair or _runtime_pending()) and not locked:
             with _jobs_lock():
                 return load_jobs()
-        file_jobs = jobs
-        jobs = _effective_disk_jobs(jobs)
+        shown = _effective_disk_jobs(jobs)
+        hidden = shown is not jobs and not {str(j.get("id")) for j in jobs} <= {str(j.get("id")) for j in shown}
+        jobs = shown
         rows = _read_runtime_rows(file_gen)
         adopt = [j for j in jobs if str(j.get("id") or "") and str(j.get("id")) not in rows
                  and _rs.has_runtime(j)]
@@ -1900,6 +1901,10 @@ def load_jobs() -> list[dict[str, Any]]:
             # dropped the database between our two reads): retry consistently under the lock.
             with _jobs_lock():
                 return load_jobs()
+    if repair and _record_mode() != "0":
+        # t_89c7c0b8: the repair below would write the records' view into jobs.json.
+        logger.warning("jobs.json %s; repaired in memory only while cron records are on", repair)
+        repair = None
     # Persist even an empty result, or an all-junk store repeats the repair on every tick.
     if repair:
         if not locked:
@@ -1912,16 +1917,14 @@ def load_jobs() -> list[dict[str, Any]]:
         # Keep the shrink-merge (a degraded-lock sibling's create may have landed since the read)
         # unless disk is STILL a shape the merge would refuse: a sibling may have rewritten it.
         try:
-            replace = unmergeable and _peek_jobs_unlocked() is None
-            if _record_mode() != "0":
-                _save_split_unlocked(file_jobs, replace=replace, write_rows=False)
-            else:
-                save_jobs(jobs, replace=replace, prune_runtime=False)
+            save_jobs(jobs, replace=unmergeable and _peek_jobs_unlocked() is None,
+                      prune_runtime=False)  # a repair never deletes rows (see save_jobs)
             logger.warning("Auto-repaired jobs.json (%s)", repair)
             pre_read_stamp = None
         except OSError as exc:  # repaired in memory; the next load retries the persist
             store_health.note_unwritable(exc, f"jobs.json repair ({repair}) not persisted", "load")
-    _record_load_stamp(pre_read_stamp)
+    # A job a record hides is not in *jobs*: no stamp, so a save merges its definition back from disk.
+    _record_load_stamp(None if hidden else pre_read_stamp)
     _record_load_baseline(jobs)
     return jobs
 
@@ -2053,27 +2056,26 @@ def _effective_disk_jobs(disk):
 
 
 def _save_with_records(jobs: list[dict[str, Any]], mode: str, *, removed_ids: Optional[Collection[str]],
-                       replace: bool, prune_runtime: bool, finished: bool) -> None:
+                       finished: bool) -> None:
     """``both``/``only`` save (caller holds ``_jobs_lock``): what changed since the load goes to the
-    records; jobs.json follows in ``both``, and in ``only`` just for a definition field that has no record
-    (a prompt, a schedule). Records commit first: a crash before the rename leaves the next load to show
-    them; a save that fails puts them back."""
+    records; jobs.json follows in ``both``, in ``only`` just for a definition field that has no record (a prompt).
+    Records commit first: a crash before the rename keeps the change, a save that fails puts them back."""
     _refuse_write_if_degraded(_rs.DB_NAME)
     _recover_pending_now()
     jobs = [{k: v for k, v in j.items() if k != _rs.STALE_KEY}
             if isinstance(j, dict) else j for j in jobs]
     disk = _peek_jobs_unlocked()
-    if disk is None and not replace:
+    if disk is None:
         raise RuntimeError(f"Cron database corrupted; refusing to overwrite {_current_cron_store().jobs_file}")
     with _rs.connect(_current_cron_store().cron_dir) as conn:
         records = _rs.read_records(conn, isolate=True)
     baseline = getattr(_jobs_lock_state, "load_baseline", None)
     plan = _rs.plan_records(
-        [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in (disk or [])], records,
+        [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in disk], records,
         [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in jobs],
         None if baseline is None else {jid: _rs.strip_runtime(j) for jid, j in baseline.items()},
-        removed=removed_ids or (), replace=replace, finished=finished)
-    if disk is None or (plan.local and not _current_cron_store().jobs_file.exists()):
+        removed=removed_ids or (), finished=finished)
+    if plan.local and not _current_cron_store().jobs_file.exists():
         plan.file_changed = True  # no jobs.json reads as "no store": a local job needs one, if empty
     before = None
     if plan.ids():
@@ -2082,21 +2084,16 @@ def _save_with_records(jobs: list[dict[str, Any]], mode: str, *, removed_ids: Op
         if _destructive_ok():
             with _runtime_txn(lands=False) as conn:
                 before = _rs.snapshot_records(conn, plan.ids())
-                _rs.write_records(conn, plan, _default_actor(), replacing=replace)
+                _rs.write_records(conn, plan, _default_actor())
         else:
             raise RuntimeError("cron records require the jobs lock")
     try:
-        _save_split_unlocked(jobs, removed_ids=removed_ids, replace=replace, prune_runtime=prune_runtime,
-                             file_plan=plan if mode == "only" else None)
+        _save_split_unlocked(jobs, removed_ids=removed_ids, file_plan=plan if mode == "only" else None)
     except BaseException:
         if before is not None and _destructive_ok():
             with _runtime_txn(lands=False) as conn:
                 _rs.restore_records(conn, before)
         raise
-    # An omitted file job still needs its pause until the replacement has landed.
-    if replace and plan.forget and _destructive_ok():
-        with _runtime_txn() as conn:
-            _rs.forget_overrides(conn, plan.forget)
 
 
 def _split_store() -> bool:
@@ -2549,7 +2546,7 @@ def _flush_runtime_mirror_locked(store) -> bool:
                 if _record_mode() == "only":
                     raw = _peek_jobs_unlocked()
                     if raw is None:
-                        raise RuntimeError("cannot strip unreadable jobs.json")
+                        return wrote  # never rewritten here; the mirror stays due
                     jobs = raw  # let the overlay adopt quarantined rows before stripping
                 _save_jobs_unlocked(jobs, overlay=_strip_runtime_list, definitions_only=True)
             else:
@@ -3552,7 +3549,7 @@ def _save_jobs_unlocked(
 def _save_split_unlocked(
     jobs: list[dict[str, Any]], *, removed_ids: Optional[Collection[str]] = None,
     replace: bool = False, prune_runtime: bool = False,
-    file_plan=None, write_rows=True,
+    file_plan=None,
 ) -> None:
     """sqlite-mode save (caller holds ``_jobs_lock``): runtime fields -> one row per CHANGED job;
     jobs.json -> rewritten only when a definition changed (or ids were added/removed/reordered),
@@ -3595,9 +3592,7 @@ def _save_split_unlocked(
     if file_plan is not None:
         defs, defs_unchanged = file_plan.file_defs, not file_plan.file_changed
         base_defs = None
-    if not write_rows:
-        changed = {}
-    elif replace:
+    if replace:
         changed = dict(runtime_rows)  # wholesale: the supplied runtime is authoritative
     else:
         changed = {jid: row for jid, row in runtime_rows.items()
@@ -3643,7 +3638,7 @@ def _save_split_unlocked(
     # saves an unchanged list for exactly that), so an empty save is not a no-op then.
     if defs_unchanged and (
             changed or store_health.degraded_record(_current_cron_store().cron_dir) is None):
-        if changed or removed_ids or (replace and prune_runtime):
+        if changed or (file_plan is not None and removed_ids):
             with _runtime_txn() as conn:
                 rows, deletes, disk_rows = merged_changes(conn)
                 _rs.upsert_rows(conn, rows, delete_ids=deletes, current=disk_rows)
@@ -3982,13 +3977,14 @@ def save_jobs(
             scope.removed = set(scope.removed or ()) | {str(i) for i in removed_ids}
         return
     with _jobs_lock():
+        mode = _record_mode()
+        if replace and mode != "0":
+            raise RuntimeError("cannot replace the cron store while cron records are on (t_89c7c0b8)")
         if removed_ids:
             from cron.job_definition import retire_paused_drafts
             retire_paused_drafts(_effective_disk_jobs(_peek_jobs_unlocked()), removed_ids)
-        mode = _record_mode()
         if mode != "0":
-            _save_with_records(jobs, mode, removed_ids=removed_ids, replace=replace,
-                               prune_runtime=prune_runtime, finished=finished)
+            _save_with_records(jobs, mode, removed_ids=removed_ids, finished=finished)
         elif _split_store():  # R3: json mode with the db present saves as sqlite mode
             _save_split_unlocked(jobs, removed_ids=removed_ids, replace=replace,
                                  prune_runtime=prune_runtime)

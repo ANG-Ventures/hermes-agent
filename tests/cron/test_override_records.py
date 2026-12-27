@@ -169,10 +169,7 @@ def test_failed_save_undo(live, monkeypatch):
     assert cj.get_job(J)["enabled"]
 
 
-@pytest.mark.parametrize("replace", [False, True])
-def test_kill_after_commit(live, replace):
-    if replace:
-        cj.pause_job(J)
+def test_kill_after_commit(live):
     import subprocess
     import sys
     child = """
@@ -181,24 +178,46 @@ os.environ['HERMES_HOME'] = sys.argv[1]
 from cron import jobs as cj
 cj._rs.overrides_mode = lambda: 'only'
 cj._save_split_unlocked = lambda *a, **kw: os._exit(31)
-cj.save_jobs([], replace=True) if sys.argv[3] == "True" else cj.pause_job(sys.argv[2])
+cj.pause_job(sys.argv[2])
 """
-    proc = subprocess.run([sys.executable, "-c", child, str(live.parent.parent), J, str(replace)],
+    proc = subprocess.run([sys.executable, "-c", child, str(live.parent.parent), J],
                           stdin=subprocess.DEVNULL, timeout=30)
     assert proc.returncode == 31
     assert not cj.load_jobs()[0]["enabled"]
-    if replace:
-        cj.save_jobs([], replace=True)
-        assert not cj.load_jobs()
-        with rs.connect(live.parent) as conn:
-            assert not rs.read_records(conn).overrides
 
 
-def test_replace_corrupt_file(live):
+@pytest.mark.parametrize("raw", [[_definition(J)], {"jobs": {J: _definition(J)}}, {"jobs": "bad"},
+                                 {"jobs": [_definition(J), "junk"]}])
+def test_repair_and_replace_leave_file_and_records_alone(live, raw):
     cj.save_jobs([_definition(J), _definition(K)])
-    live.write_text("{")
-    cj.save_jobs([], replace=True)
-    assert cj.load_jobs() == []
+    cj.pause_job(J)
+    live.write_text(json.dumps(raw))
+    def stored():
+        with rs.connect(live.parent) as conn:
+            return live.read_bytes(), [conn.execute(f"SELECT * FROM {t}").fetchall() for t in rs._RECORD_TABLES]
+    before = stored()
+    with cj._jobs_lock():
+        shown = {j["id"]: j["enabled"] for j in cj.load_jobs()}
+    assert shown == ({K: True} if raw == {"jobs": "bad"} else {J: False, K: True})
+    with pytest.raises(RuntimeError, match="replace"):
+        cj.save_jobs([], replace=True)
+    cj.maybe_flush_runtime_mirror(force=True)
+    assert stored() == before
+
+
+@pytest.mark.parametrize("definitions_only", ["0", "1"])
+def test_both_keeps_the_file_definition_of_a_quarantined_job(live, monkeypatch, definitions_only):
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    monkeypatch.setattr(rs, "overrides_mode", lambda: "both")
+    cj.save_jobs([_definition(J), _definition(K)])
+    with rs.transaction(live.parent) as conn:
+        conn.execute('INSERT INTO job_override(job_id, "group", value_json, at, base_digest) '
+                     "VALUES (?, 'pause', 'torn', '1', 'old')", (J,))
+    cj.update_job(K, {"prompt": "changed"})
+    cj.maybe_flush_runtime_mirror(force=True)
+    with rs.transaction(live.parent) as conn:
+        conn.execute("DELETE FROM job_override")
+    assert {j["id"]: j["prompt"] for j in cj.load_jobs()} == {J: "do it", K: "changed"}
 
 
 def test_default_layout(live, monkeypatch):
@@ -208,12 +227,18 @@ def test_default_layout(live, monkeypatch):
     assert json.loads(live.read_text())["jobs"][0]["enabled"]
 
 
-def test_rearm_completed(live):
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("same_time", [False, True])
+def test_rearm_completed(live, same_time, local):
     from datetime import timedelta
-    job = _definition(J, enabled=False, state="completed", schedule={"kind": "once"}, repeat={"times": 1, "completed": 1})
-    live.write_text(json.dumps({"jobs": [job]}))
-    assert cj.rearm_oneshot(J, cj._hermes_now() + timedelta(minutes=5))["enabled"]
-    assert cj.get_job(J)["enabled"]
+    at = (cj._hermes_now() + timedelta(minutes=5)).isoformat()
+    schedule = cj.parse_schedule(at) if same_time else {"kind": "once"}
+    job = _definition(J, enabled=False, state="completed", schedule=schedule, repeat={"times": 1, "completed": 1})
+    live.write_text(json.dumps({"jobs": [] if local else [job]}))
+    if local:
+        cj.save_jobs([job])
+    assert cj.rearm_oneshot(J, at)["enabled"]
+    assert cj.get_job(J)["enabled"] and cj.get_job(J)["state"] == "scheduled"
 
 
 def test_record_roundtrip(live):
