@@ -6,6 +6,7 @@ import functools
 import os
 import shutil
 
+from browser import named
 from hermes_constants import _is_executable_file, _version_probe_ok, is_termux as _is_termux_environment
 from tools.browser_tool_origin import origin_module as _origin
 from tools import browser_tool_cdp as _cdp
@@ -179,7 +180,8 @@ def check_browser_requirements() -> bool:
     if _bt._is_camofox_mode():
         return True
     # CDP override needs no local binary. Raw (no-I/O) check: this runs during schema build, where a stale endpoint must not cost a blocking probe.
-    if _cdp._get_cdp_override_raw():
+    # Named browsers count whatever this chat chose: the verdict is cached for the whole profile.
+    if named.named_browsers() or _cdp._get_cdp_override_raw():
         return True
     # Do not exec ``agent-browser --version`` here: Windows .cmd shims flash a console during Desktop startup. Execution paths still validate.
     try:
