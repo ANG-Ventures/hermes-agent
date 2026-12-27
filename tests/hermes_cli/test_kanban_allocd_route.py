@@ -592,7 +592,7 @@ def test_on_retry_of_a_card_never_reuses_the_previous_runs_live_row(home, allocd
     assert [r["id"] for r in live if r["until"] > time.time()] == [second]
 
 
-def test_unreachable_allocd_starts_nothing_and_books_nothing(home, monkeypatch):
+def test_unreachable_allocd_starts_nothing_and_books_nothing(home, monkeypatch):  # health: allow F811 -- pytest fixture
     """allocd is the only writer of its ledger: with no answer from it the take is refused with the reason, on
     allocd's own host too, and no row is written that a later booking could double."""
     monkeypatch.setenv("ALLOCD_URL", "http://127.0.0.1:9")          # refused: a liveness fault
@@ -613,6 +613,33 @@ def test_unreachable_allocd_starts_nothing_and_books_nothing(home, monkeypatch):
     assert "allocd_unreachable_remote" in plan.refusal
     assert len(calls) == 1 and calls[0].startswith("t_fb#")
     assert not placement.live_reservations(home / placement.RESERVATIONS_REL)
+
+
+def test_a_lost_admit_reply_does_not_book_a_second_row(home, allocd, monkeypatch):  # health: allow F811 -- pytest fixture
+    """allocd books the start but its reply is lost: the card's next take gets that row back, not a second one that
+    would hold room on a host until its TTL (Prism 987baa50e8d8)."""
+    monkeypatch.setattr(alloc_client, "ledger_is_local", lambda table=None, root=None: True)
+    monkeypatch.setattr(kh, "_DEFERRED", {})
+    booked = []
+    real_route = allocd.route
+
+    def route(path, req):
+        code, body = real_route(path, req)
+        if path == "/admit" and not booked:
+            booked.append(body["reservation_id"])
+            return 500, {"error": "reply lost"}
+        return code, body
+
+    monkeypatch.setattr(allocd, "route", route)
+    f = Fleet()
+    _pressure_from_fleet(home, f)
+    plan = _plan(home, f, now=time.time())
+    plan.signal.allocd = kh.ALLOCD_ON
+    assert plan.take("alpha", job_id="t_lost") is None
+    assert "allocd_unreachable_remote" in plan.refusal
+    assert plan.take("alpha", job_id="t_lost") is not None
+    rows = placement._read_ledger(home / placement.RESERVATIONS_REL)["rows"]
+    assert [r["id"] for r in rows] == booked
 
 
 def test_replacement_reservation_survives_a_restart(home, allocd, monkeypatch):

@@ -682,7 +682,8 @@ def allocd_admit(plan, names, job: Optional[placement.Job], job_id: Optional[str
     r = alloc_client.admit(CONSUMER, job_id=key, ttl_s=RESERVE_TTL_S,
                            unified=unified, stale_after_s=float(plan.signal.policy.stale_after_s) if unified else None,
                            **allocd_request(plan, names, job))
-    if job_id is not None and getattr(r, "source", None) == "deferred" and getattr(r, "job_id", None):
+    unanswered = getattr(r, "source", None) == "deferred" or getattr(r, "reason", None) == "allocd_unreachable_remote"
+    if job_id is not None and unanswered and getattr(r, "job_id", None):
         _DEFERRED[job_id] = (r.job_id, time.time())
     elif job_id is not None and getattr(r, "reservation_id", None):
         _DEFERRED.pop(job_id, None)            # granted under the key: the only terminal end of a deferral
@@ -694,6 +695,8 @@ def allocd_admit(plan, names, job: Optional[placement.Job], job_id: Optional[str
 # (admission key, when deferred)}; an entry older than the reservation TTL is dropped (its row has expired).
 # The key is kept across non-grant answers (409, fallback refusal, allocd_wedged_lock, a raise): none proves allocd
 # did not commit the deferred request late, so only a grant under the key clears it (Prism pr325-direct P2).
+# An ask with no answer (allocd_unreachable_remote) keeps its key too: allocd may have booked it before the reply
+# was lost (Prism 987baa50e8d8).
 _DEFERRED: Dict[str, Tuple[str, float]] = {}
 
 
