@@ -1,0 +1,137 @@
+"""A pool host that is one runtime deploy behind still runs worker loops, at the commit it has (t_17bbd9ce)."""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import textwrap
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_loop_host as loop_host
+from hermes_cli import kanban_loop_stub as stub_mod
+
+from tests.hermes_cli import test_kanban_loop_host as rig
+from tests.hermes_cli.test_kanban_loop_host import (
+    _REAL_SPAWN, COMMIT, REPO, _capture, _git, _is_stub, _switch, _table)
+from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, home  # noqa: F401  (fixtures)
+
+card, root = rig.card, rig.root         # fixtures
+pytestmark = pytest.mark.platforms("linux", "macos")
+
+BEFORE, NOW = COMMIT, "b" * 40
+
+
+def _deployed(monkeypatch, now=NOW, before=BEFORE):
+    monkeypatch.setattr(stub_mod, "runtime_commit", lambda: now)
+    monkeypatch.setattr(stub_mod, "previous_commit", lambda: before, raising=False)     # so the base fails on behaviour
+
+
+def _behind(root, *behind, green=(), at=BEFORE):
+    """The table saved after the deploy of NOW: ``behind`` hosts still have only ``at``, the one deployed before it."""
+    _table(root, *green, commit=NOW)
+    path = root / "state" / loop_host.READINESS_FILE
+    path.write_text(path.read_text(encoding="utf-8").replace(
+        "\nGreen in every", f"\nGreen one deploy behind, at {at}: {', '.join(behind)}\n\nGreen in every"), encoding="utf-8")
+
+
+@pytest.mark.parametrize("body", ["do it", "do it\nloop: host\n"])
+def test_a_host_one_deploy_behind_runs_the_loop_at_the_commit_it_has(card, root, monkeypatch, tmp_path, body):
+    """2026-12-26 23:56 (t_17bbd9ce): no host had the new generation for 21 minutes, and no worker started anywhere."""
+    _switch(root, monkeypatch, "pool-1")
+    _deployed(monkeypatch)
+    assert loop_host.fit_hosts(body) == {"pool-1"}
+    _deployed(monkeypatch, now=BEFORE, before=None)
+
+    def commit():
+        got = _capture(_REAL_SPAWN, monkeypatch, tmp_path, body)
+        return got["kw"]["env"].get(stub_mod.COMMIT_ENV) if _is_stub(got) else None
+
+    assert commit() == BEFORE
+    _deployed(monkeypatch)
+    assert commit() == BEFORE               # no table for the new commit yet
+    _behind(root, "ace-ai", "pool-1")
+    assert commit() == BEFORE               # the new table: the host still has only the one before
+    _table(root, "pool-1", commit=NOW)
+    assert commit() == NOW
+
+
+@pytest.mark.parametrize("body", ["do it", "do it\nloop: host\n"])
+def test_a_host_two_deploys_behind_runs_no_loop(card, root, monkeypatch, tmp_path, body):
+    _switch(root, monkeypatch, "pool-1")
+    _behind(root, "pool-1", green=["ace-ai"])
+    _deployed(monkeypatch, now="c" * 40, before=NOW)        # the next deploy, before its table: pool-1 is two behind
+    assert loop_host.fit_hosts(body) == {"ace-ai"} and loop_host.commit_on("ace-ai") == NOW
+    assert not _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, body))
+    _deployed(monkeypatch, now="d" * 40, before="c" * 40)
+    assert loop_host.fit_hosts(body) == frozenset()
+
+
+def test_a_refusal_counts_for_the_commit_that_host_would_run(card, root, monkeypatch):
+    _switch(root, monkeypatch)
+    _deployed(monkeypatch)
+    _behind(root, "pool-1", green=["ace-ai"])
+    with kb.connect_closing() as conn:
+        for host in ("pool-1", "ace-ai"):
+            kb._append_event(conn, card, stub_mod.REFUSED, {"host": host, "commit": BEFORE, "rc": 96})
+        assert loop_host.refused_by(conn, card) == {"pool-1"}
+        _table(root, "ace-ai", "pool-1", commit=NOW)        # its next sync brought the new one: asked again
+        assert loop_host.refused_by(conn, card) == frozenset()
+
+
+def test_the_previous_commit_is_the_one_deployed_before_and_never_one_that_was_rolled_back(tmp_path, monkeypatch):
+    def deploy(name):
+        _git(tmp_path, "commit", "-q", "--allow-empty", "-m", name)
+        return subprocess.run(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], check=True, capture_output=True,
+                              text=True, timeout=60).stdout.strip()
+
+    def now():
+        return stub_mod.runtime_commit(), stub_mod.previous_commit()
+
+    monkeypatch.setattr(stub_mod, "ROOT", tmp_path)
+    assert stub_mod.previous_commit() is None
+    _git(tmp_path, "init", "-q")
+    first = deploy("W")
+    assert now() == (first, None)
+    good, bad = deploy("X"), deploy("Y")
+    _git(tmp_path, "checkout", "-q", "--detach")            # a line in the log, not a move
+    assert now() == (bad, good)
+    _git(tmp_path, "reset", "-q", "--hard", good)           # the rollback: a host with only ``bad`` runs no loop
+    assert now() == (good, first)
+    fixed = deploy("Z")
+    assert now() == (fixed, good)
+    log = tmp_path / ".git" / "logs" / "HEAD"
+    log.write_text(log.read_text(encoding="utf-8").splitlines(keepends=True)[0], encoding="utf-8")
+    assert now() == (fixed, None)                           # the log does not name HEAD: nothing to go by
+    log.unlink()
+    assert now() == (fixed, None)
+
+
+def test_the_stub_for_a_host_one_behind_is_that_commits_own(tmp_path):
+    """Both ends of the protocol are one commit: the older commit's stub, its lazy imports and its answer to which."""
+    package = tmp_path / "hermes_cli"
+    package.mkdir()
+    for name in ("__init__", "_startup_fast", "checkout_bytecode", "pinned_imports"):
+        shutil.copy(REPO / "hermes_cli" / f"{name}.py", package)
+    (package / "kanban_loop_stub.py").write_text(textwrap.dedent("""
+        import os, sys
+        def runtime_commit():
+            return "the tree's"
+        def main():
+            from hermes_cli.wire import SAYS
+            print(SAYS, runtime_commit(), sys.argv[1:], os.environ.get("HERMES_KANBAN_LOOP_COMMIT"))
+            return 7
+    """), encoding="utf-8")
+    (package / "wire.py").write_text("SAYS = 'old'\n", encoding="utf-8")
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-qm", "X")
+    old = subprocess.run(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
+                         timeout=60).stdout.strip()
+    shutil.copy(REPO / "hermes_cli" / "kanban_loop_stub.py", package)
+    (package / "wire.py").write_text("SAYS = 'new'\n", encoding="utf-8")
+    _git(tmp_path, "commit", "-qam", "Y")
+    got = subprocess.run([*stub_mod.stub_argv(["-p", "alpha"])], capture_output=True, text=True, timeout=120,
+                         env={**os.environ, "PYTHONPATH": str(tmp_path), stub_mod.COMMIT_ENV: old})
+    assert (got.returncode, got.stdout) == (7, f"old {old} ['-p', 'alpha'] None\n"), got.stderr

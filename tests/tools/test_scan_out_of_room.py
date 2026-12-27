@@ -496,7 +496,7 @@ def test_a_guards_module_from_before_an_update_finds_scan_clock():
 # --- the command itself -----------------------------------------------------------------------------------
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
-@pytest.mark.parametrize("lost", ["the signal", "the outcome"])
+@pytest.mark.parametrize("lost", ["the signal", "the outcome", "the start"])
 def test_a_command_that_ran_is_not_run_again(lost, monkeypatch, tmp_path):
     """The retry after an error ran it a second time."""
     receipt, hits = tmp_path / "receipt", []
@@ -510,6 +510,19 @@ def test_a_command_that_ran_is_not_run_again(lost, monkeypatch, tmp_path):
             whole(self)
 
         monkeypatch.setattr(threading.Event, "set", set_)
+    elif lost == "the start":
+        started = deadline._StartSignal.wait
+
+        def wait(self, timeout=None):
+            out = started(self, timeout)
+            if not hits and sys._getframe(2).f_locals["self"].name.startswith("deadline-terminal.wait"):
+                assert deadline.poll_until(lambda: receipt.exists() and receipt.read_text() == "line\n", 30, 0.01)
+                hits.append(1)
+                raise RecursionError("maximum recursion depth exceeded")
+            return out
+
+        monkeypatch.setattr(deadline._StartSignal, "wait", wait)
+        monkeypatch.setattr(terminal_tool.time, "sleep", lambda s: None)
     else:
         def run(context, fn):
             value = context.run(fn)
