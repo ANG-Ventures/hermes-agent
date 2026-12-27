@@ -66,6 +66,7 @@ DOOR_TIMEOUT_S = {"text": 1000, "call": 1200}  # above get_attention.py's own bo
 # /api/ws reports per request, in tui_gateway/ws.py. The other three carry no key he pressed.
 _QUIET_SOCKETS = frozenset({"/api/ws", "/api/pub", "/api/events", "/api/audio/speak-stream"})
 _REFUSED = frozenset({2, 3})  # get_attention.py exit codes: nothing was sent
+_BAD_INPUT = 2
 _NOT_NOW = 3  # another session texted him just now, or is texting him
 _APPROVE_REFUSED = frozenset({1, 2, 13})  # approve.py exit codes: nothing was sent
 INBOX_READ_CAP_S = 2.0
@@ -89,6 +90,7 @@ class _Question:
     ask_id: str = ""  # an ask filed in the approvals ledger, not a ``clarify`` question
     chat: str = ""  # ``platform:chat_id`` when his answer can come by text
     code: str = ""  # the id he starts that text with
+    choices: list[str] = field(default_factory=list)  # as they were when the code was given: ``close`` empties ``asks``
     called: bool = False  # a call that read out the open asks was placed before this one's text
     hold_until: float = field(init=False)
 
@@ -407,11 +409,12 @@ class OwnerReach:
         answer there."""
         if not q.chat or len(q.asks) != 1 or not q.asks[0].get("ref") or q.asks[0].get("irreversible"):
             return ""
+        q.choices = [str(choice) for choice in q.asks[0]["choices"]]
         try:
             out = await self._approve(
                 "question", "--key", q.key, "--question", _one_line(q.text, 300), "--origin", q.chat, "--session-key",
                 q.session_key, "--profile", self.profile, "--asked-at", str(q.since), "--link", q.link,
-                "--ref", str(q.asks[0]["ref"]), cap=CODE_CAP_S)
+                "--ref", str(q.asks[0]["ref"]), *(f"--choice={choice}" for choice in q.choices), cap=CODE_CAP_S)
         except (OSError, RuntimeError):
             logger.warning("owner reach: no id to answer question %s by text", q.key, exc_info=True)
             return ""
@@ -475,6 +478,10 @@ class OwnerReach:
                 return  # the next tick decides again
             dialled = True
             rc, out = await self._door(kind, q, text, send)
+            if rc == _BAD_INPUT and q.code:  # a get_attention.py from before ``--code``: nothing was sent
+                logger.warning("owner reach: the text of question %s goes out without its code", q.key)
+                q.code = ""
+                rc, out = await self._door(kind, q, text, send)
             by_approve = bool(q.ask_id) and kind == "text"
             result = next((line for line in reversed(out.splitlines())
                            if line.startswith("approve:" if by_approve else "RESULT:")), "")
@@ -514,7 +521,7 @@ class OwnerReach:
         argv = [str(script), kind, "--question", text]
         argv += ["--where", q.where, "--link", q.link] if kind == "text" else []
         if kind == "text" and q.code:
-            argv += ["--code", q.code, *(f"--choice={choice}" for choice in q.asks[0]["choices"])]
+            argv += ["--code", q.code, *(f"--choice={choice}" for choice in q.choices)]
         argv += [] if self.profile == "default" else ["--agent", self.profile.title()]
         if q.ask_id and kind == "text":
             argv = [str(self._approve_script), "text", "--id", q.ask_id]

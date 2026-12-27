@@ -740,10 +740,10 @@ async def test_only_a_message_with_every_blocking_question_is_exact(monkeypatch,
 REPLACEABLE = {"question": "Restart now?", "choices": ["Yes", "-- Wait"], "blocking": True, "irreversible": False, "ref": "r1"}
 
 
-async def _texted(fleet, monkeypatch, asks, source=SOURCE, approve="print('A47')"):
+async def _texted(fleet, monkeypatch, asks, source=SOURCE, approve="print('A47')", door=""):
     """What the door was run with for a question he did not see. ``approve`` stands in for approve.py."""
     for path, body in (("scripts/approvals/approve.py", approve),
-                       ("skills-shared/communication/get-ace-attention/scripts/get_attention.py", "")):
+                       ("skills-shared/communication/get-ace-attention/scripts/get_attention.py", door)):
         script = fleet.root / path
         script.parent.mkdir(parents=True)
         script.write_text("import json, sys, pathlib\n"
@@ -766,10 +766,31 @@ async def _texted(fleet, monkeypatch, asks, source=SOURCE, approve="print('A47')
 async def test_the_text_carries_the_code_and_the_choices_to_answer_by_text(fleet, monkeypatch):
     (registered,), (text,) = await _texted(fleet, monkeypatch, [REPLACEABLE])
     assert registered[0] == "question" and text[0] == "text"
+    assert registered[-2:] == ["--choice=Yes", "--choice=-- Wait"]
     given = dict(zip(registered[1::2], registered[2::2]))
     assert (given["--origin"], given["--session-key"], given["--profile"], given["--ref"], given["--link"]) == (
         "discord:7", "key-1", "default", "r1", "https://discord.com/channels/9/7/55")
     assert text[-4:] == ["--code", "A47", "--choice=Yes", "--choice=-- Wait"]
+
+
+@pytest.mark.asyncio
+async def test_a_door_that_does_not_know_the_code_sends_the_text_without_it(fleet, monkeypatch):
+    door = "if '--code' in sys.argv: sys.exit(2)\nprint('RESULT: DELIVERED received=true')"
+    _, (refused, sent) = await _texted(fleet, monkeypatch, [REPLACEABLE], door=door)
+    assert "--code" in refused and "--code" not in sent and "--choice=Yes" not in sent
+    (q,) = owner_reach._active.questions.values()
+    assert q.texted
+
+
+@pytest.mark.asyncio
+async def test_a_question_closed_just_before_its_text_is_run_is_no_error(fleet, monkeypatch):
+    reach = fleet.start()
+    del reach._door
+    q = owner_reach._Question("k", "Q?", "Discord, G", "l", 0.0, 0.0, [], code="A47", choices=["Yes"])  # ``close`` ran
+    script = fleet.root / "skills-shared/communication/get-ace-attention/scripts/get_attention.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("import sys; print(sys.argv[-1])")
+    assert await reach._door("text", q, "Q?", "s1") == (0, "--choice=Yes\n")
 
 
 @pytest.mark.asyncio
