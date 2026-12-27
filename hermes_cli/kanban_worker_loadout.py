@@ -36,7 +36,7 @@ def closed_asked(body: Optional[str], kanban_cfg: Mapping[str, Any]) -> bool:
 
 
 def _closed_skill_loads(home: str, on_host: bool) -> bool:
-    """Whether the worker's own ``--skills`` loader would take :data:`CLOSED_SKILL`: a preload it refuses ends the run."""
+    """Whether the worker's own ``--skills`` loader would take :data:`CLOSED_SKILL`: without its preload the run ends."""
     from agent.skill_utils import get_disabled_skill_names
     from hermes_cli.kanban_db_dispatch import _worker_profile_scope
     if not skill_resolves(CLOSED_SKILL, (host_loop_skill_dirs if on_host else profile_skill_dirs)(Path(home))):
