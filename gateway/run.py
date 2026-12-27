@@ -5679,6 +5679,11 @@ class GatewayRunner(
         loop is running, the arm is therefore driven on a worker thread and the
         post-arm scheduling is resumed back on the loop.
         """
+        # A turn's slot is released twice. The first release owns the barrier until the restart: a second
+        # arm would find no request left and cancel that barrier, losing the delivery ack.
+        arm, arms = (session_key, generation), self.__dict__.setdefault("_deferred_restart_arms", set())
+        if arm in arms:
+            return
         coordinator = self._get_deferred_restart_coordinator()
         entry = self.session_store._entries.get(session_key)
         source = getattr(entry, "origin", None)
@@ -5720,13 +5725,9 @@ class GatewayRunner(
             _after_arm(_arm(), register_barrier=True)
             return
 
-        # The delivery barrier must be registered BEFORE this method returns.
-        # The caller's final send can be acknowledged immediately afterwards,
-        # and ``acknowledge_response_delivery`` is a one-shot lookup: if the
-        # callback is not in place by then the ack is lost and the armed task
-        # sits on its 30s barrier for a delivery that already happened.
-        # Registering here keeps that ordering identical to the inline path
-        # while only the durable arm moves to the worker thread.
+        # The delivery barrier must be registered BEFORE this method returns: the caller's final send can
+        # be acknowledged right after, and ``acknowledge_response_delivery`` is a one-shot lookup. Without
+        # the callback the ack is lost and the armed task sits out its 30s cap for a delivered reply.
         registered = self._register_deferred_restart_delivery_barrier(
             session_key,
             delivered=delivered,
@@ -5774,10 +5775,9 @@ class GatewayRunner(
             await asyncio.shield(armed_task)
 
         task = loop.create_task(_arm_off_loop())
-        background = getattr(self, "_background_tasks", None)
-        if background is None:
-            background = set()
-            self._background_tasks = background
+        arms.add(arm)
+        task.add_done_callback(lambda _task: arms.discard(arm))
+        background = self.__dict__.setdefault("_background_tasks", set())
         background.add(task)
         task.add_done_callback(background.discard)
 

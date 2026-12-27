@@ -8,8 +8,15 @@ import time
 
 from gateway.session_prompt_hooks import PromptTable
 from persistence.core.errors import AuthorityRefusal
-from approval.gate import list_gateway_approvals, resolve_gateway_approval
+from approval.gate import has_pending_request, list_gateway_approvals, resolve_gateway_approval
 from tools.connectors.effects import redact_effect
+
+
+# A yes from an attached client to an ``identified_only`` prompt (``gateway_restart``): it names no chat account.
+CHAT_ACCOUNT_REQUIRED = {
+    'field': 'approver',
+    'detail': "Only the owner or a listed admin can approve this, from their own chat account: answer in the chat "
+              "that asked, or ask again in the owner's direct chat."}
 
 
 def _stamps(created_at, deadline_at):
@@ -152,5 +159,7 @@ class PendingControls:
             # The tools lock arbitrates native taps versus attached responders;
             # an exact request ID can never consume the next FIFO approval.
             resolved = resolve_gateway_approval(route, response['choice'], request_id=prompt_id)
+            if not resolved and has_pending_request(route, prompt_id):
+                raise AuthorityRefusal('permission_denied', **CHAT_ACCOUNT_REQUIRED)
             self.snapshot(session_id, generation)
             return {'status': 'resolved' if resolved else 'already_resolved', 'prompt_id': prompt_id}

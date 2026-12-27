@@ -81,6 +81,8 @@ class DeferredRestartRequest:
     intent_ts: float
     state: str
     path: Path
+    requester: str = ""  # who asked; empty in a request an older runtime wrote
+    reason: str = ""
 
     @classmethod
     def load(cls, path: Path) -> "DeferredRestartRequest":
@@ -96,6 +98,8 @@ class DeferredRestartRequest:
             intent_ts=float(payload["intent_ts"]),
             state=state,
             path=Path(path),
+            requester=str(payload.get("requester") or ""),
+            reason=str(payload.get("reason") or ""),
         )
 
     def payload(self, *, state: str | None = None) -> dict[str, Any]:
@@ -107,6 +111,8 @@ class DeferredRestartRequest:
             "boot_id": self.boot_id,
             "intent_ts": self.intent_ts,
             "state": state or self.state,
+            "requester": self.requester,
+            "reason": self.reason,
         }
 
 
@@ -118,6 +124,8 @@ def submit_deferred_restart(
     boot_id: str,
     intent_ts: float | None = None,
     request_id: str | None = None,
+    requester: str = "",
+    reason: str = "",
 ) -> DeferredRestartRequest:
     """Atomically publish a typed deferred SELF restart request."""
     if not session_key:
@@ -139,6 +147,8 @@ def submit_deferred_restart(
         intent_ts=float(time.time() if intent_ts is None else intent_ts),
         state="submitted",
         path=path,
+        requester=str(requester or ""),
+        reason=str(reason or ""),
     )
     _atomic_write_json(path, request.payload())
     return request
@@ -159,6 +169,7 @@ class DeferredRestartCoordinator:
         self._scheduled: dict[str, asyncio.Task] = {}
         self._owned_requests: dict[str, DeferredRestartRequest] = {}
         self._delivery_ready: set[str] = set()
+        self._approved_ids: set[str] = set()
         # Leader-latch I/O is serialized so a durable write running on a worker
         # thread cannot interleave with the compensating cleanup that runs when
         # the awaiting coroutine is cancelled mid-write. Without this, the
@@ -222,6 +233,24 @@ class DeferredRestartCoordinator:
         )
         return rejected
 
+    def pending_for_session(self, session_key: str) -> DeferredRestartRequest | None:
+        """This boot's request for *session_key* that has not finished, if there is one."""
+        return next((request for request in self.scan()
+                     if request.session_key == session_key and request.boot_id == self.boot_id
+                     and request.state not in {"consumed", "rejected"}), None)
+
+    def submit_approved(self, *, session_key: str, reason: str, requester: str) -> DeferredRestartRequest:
+        """File a request a person approved in this process.
+
+        It arms without a breadcrumb: that file is how an outside script proves which session asked, and it
+        expires after ten minutes, which a long turn outlives. This proof is held in memory instead."""
+        request = submit_deferred_restart(
+            self.hermes_home, session_key=session_key, boot_id=self.boot_id,
+            handoff=f"The gateway restart you requested is done. Why you asked for it: {reason}",
+            requester=requester, reason=reason)
+        self._approved_ids.add(request.request_id)
+        return request
+
     def arm_for_session(
         self,
         session_key: str,
@@ -241,7 +270,7 @@ class DeferredRestartCoordinator:
             self.reject(request, "stale boot_id")
             return "rejected"
         try:
-            breadcrumb_ok = bool(consume_breadcrumb(session_key))
+            breadcrumb_ok = request.request_id in self._approved_ids or bool(consume_breadcrumb(session_key))
         except Exception:
             breadcrumb_ok = False
         if not breadcrumb_ok:
