@@ -1341,12 +1341,13 @@ def load1(request):
     return request.getfixturevalue("load")
 
 
-def _table(root, *green, holding=(), commit=COMMIT):
-    """Save a readiness table for ``commit``: ``green`` hosts, and ``holding`` ones that have only the generation."""
+def _table(root, *green, holding=(), commit=COMMIT, also=""):
+    """Save a readiness table for ``commit``: ``green`` hosts, and ``holding`` ones that have only the generation.
+    ``also``: the lines of further relay doors."""
     (root / "state").mkdir(exist_ok=True)
     rows = "".join(f"| {h} | ok | ok |\n" for h in (*green, *holding))
     (root / "state" / loop_host.READINESS_FILE).write_text(
-        f"Dispatcher commit: {commit}\nRelay door asked: 7001 (daedalus)\n\n"
+        f"Dispatcher commit: {commit}\nRelay door asked: 7001 (daedalus)\n{also}\n"
         f"| host | generation | gate |\n|---|---|---|\n{rows}| red-1 | missing | ok |\n\n"
         f"Green in every column: {', '.join(green) or 'none'} ({len(green)} of 3)\n", encoding="utf-8")
 
@@ -1844,6 +1845,31 @@ def test_a_loop_whose_login_stays_here_stays_here(card, root, monkeypatch, tmp_p
     monkeypatch.setenv("OTHER_KEY", "sk-other-0123456789abcdef")
     assert _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, body)) is stub
     assert not ran.exists()
+
+
+@pytest.mark.parametrize("has_it", ["ace-ai", "ci-box"])
+def test_a_card_for_a_door_some_hosts_have_goes_to_one_of_those(root, load1, monkeypatch, has_it):
+    """t_82e60f3c: every green host answered on the Claude door, three on the Astra one too; its cards went nowhere."""
+    lacks, = {"ace-ai", "ci-box"} - {has_it}
+    _switch(root, monkeypatch, "ci-box", "ace-ai", also=f"Also answers: 7002 (cpa) on {has_it}\nAlso answers: 7003 (x) on none\n")
+    _profile(root, config=_provider(key_env="RIG_KEY", base_url="http://127.0.0.1:7002/v1"))
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        def tick(tid):
+            return _held_dispatch(conn)[0].placement_waits.get(tid)
+
+        for n in range(2):
+            tid = kb.create_task(conn, title=f"c{n}", assignee="alpha", body=f"do {n}")
+            assert tick(tid) is None and _hosts(tid) == [has_it]
+        other = kb.create_task(conn, title="o", assignee="alpha", body="do it")
+        wait, spawned = _held_admit(conn, other, lacks)
+        assert spawned == [] and "`--host any` looks for" in wait
+        assert _held_admit(conn, other, "any") == (None, [(other, True)]) and _hosts(other) == [has_it]
+        _table(root, "ci-box", "ace-ai", also="Also answers: 7002 (cpa) on none\n")
+        last = kb.create_task(conn, title="l", assignee="alpha", body="do that")
+        assert tick(last).startswith("studio_load ") and _hosts(last) == []
+        _profile(root, config=_provider(key_env="RIG_KEY", base_url="http://127.0.0.1:7001/v1"))
+        assert tick(last) is None and len(_hosts(last)) == 1            # the other door's cards lose no host
 
 
 def test_the_route_the_card_will_run_on_decides(root, load1, monkeypatch):
