@@ -1949,12 +1949,7 @@ def create_quick_snapshot(
     """Create one atomic quick snapshot while holding the shared backup slot."""
     home = hermes_home or get_hermes_home()
     with _backup_operation_lock(home):
-        return _create_quick_snapshot_locked(
-            label=label,
-            hermes_home=home,
-            keep=keep,
-            max_file_size=max_file_size,
-        )
+        return _create_quick_snapshot_locked(label=label, hermes_home=home, keep=keep, max_file_size=max_file_size)
 
 
 def _create_quick_snapshot_locked(
@@ -1965,8 +1960,8 @@ def _create_quick_snapshot_locked(
 ) -> Optional[str]:
     """Create a quick state snapshot of critical files.
 
-    Copies STATE_FILES to a timestamped directory under state-snapshots/.
-    Auto-prunes old snapshots beyond the keep limit.
+    Copies STATE_FILES to a timestamped directory under state-snapshots/, then
+    prunes (:func:`_rotate_quick_snapshots`).
 
     Args:
         max_file_size: When set, individual files larger than this many bytes
@@ -2162,6 +2157,7 @@ def _create_quick_snapshot_locked(
         "id": snap_id,
         "timestamp": ts,
         "label": label,
+        "rotated": keep is not None,  # taken by an automatic rotation, not by a person
         "file_count": len(manifest),
         "total_size": sum(manifest.values()),
         "files": manifest,
@@ -2175,15 +2171,12 @@ def _create_quick_snapshot_locked(
     # a published snapshot, so its files must not read back as zeros after a crash).
     publish_private_tree(staging_dir, snap_dir)
 
-    # Auto-prune. Defaults preserve historical manual /snapshot behavior; callers
-    # with known high-churn safety snapshots (for example pre-update) can pass a
-    # smaller keep value so large state.db copies do not accumulate indefinitely.
     # #68805 review: skip pruning when a present DB failed to capture OR was
     # skipped for size — either way the snapshot is incomplete and the older
     # snapshot may contain the only recoverable database.
     incomplete = failed_dbs or oversized_skipped
     if not incomplete:
-        _prune_quick_snapshots(root, keep=_QUICK_DEFAULT_KEEP if keep is None else keep)
+        _rotate_quick_snapshots(root, label, keep)
     else:
         if oversized_skipped:
             print(
@@ -2801,40 +2794,45 @@ def _sweep_stale_partials(root: Path, max_age_s: float = _QUICK_PARTIAL_MAX_AGE_
     return deleted
 
 
-def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP) -> int:
-    """Remove oldest quick snapshots beyond the keep limit. Returns count deleted.
-    Stale ``.partial`` staging dirs from killed runs are swept first (not counted)."""
-    if not root.exists():
-        return 0
+def _in_rotation(snap_dir: Path, label: str) -> bool:
+    """Whether an automatic rotation took ``snap_dir`` under ``label``. Manifests from before ``rotated``
+    existed are judged by label alone; an unreadable one is not ours to delete."""
+    try:
+        meta = json.loads((snap_dir / "manifest.json").read_text(encoding="utf-8-sig"))
+        return meta.get("label") == label and meta.get("rotated", True)
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP, own_label: Optional[str] = None) -> list[str]:
+    """Remove the oldest quick snapshots beyond ``keep``, counting only ``own_label``'s rotation when given.
+    Returns the ids deleted. Stale ``.partial`` staging dirs from killed runs are swept first (not listed)."""
     _sweep_stale_partials(root)
-
-    dirs = sorted(
-        (
-            d
-            for d in root.iterdir()
-            if d.is_dir() and not d.name.startswith(".") and not d.name.endswith(".partial")
-        ),
-        key=lambda d: d.name,
-        reverse=True,
-    )
-
-    deleted = 0
+    dirs = _newest_first(root, lambda d: d.is_dir() and not d.name.startswith(".") and not d.name.endswith(".partial")
+                         and (own_label is None or _in_rotation(d, own_label)))
+    deleted = []
     for d in dirs[keep:]:
         try:
             shutil.rmtree(d)
-            deleted += 1
+            deleted.append(d.name)
         except OSError as exc:
             logger.warning("Failed to prune snapshot %s: %s", d.name, exc)
 
     return deleted
 
 
-def prune_quick_snapshots(
-    keep: int = _QUICK_DEFAULT_KEEP,
-    hermes_home: Optional[Path] = None,
-) -> int:
+def _rotate_quick_snapshots(root: Path, label: Optional[str], keep: Optional[int]) -> None:
+    """Prune after a snapshot. An explicit ``keep`` counts and deletes only the caller's own snapshots, and
+    says which (``hermes update`` must never delete one a person took); the default covers the directory."""
+    if keep is None:
+        _prune_quick_snapshots(root)
+    elif pruned := _prune_quick_snapshots(root, keep=keep, own_label=label):
+        print(f"  Pruned older {label} snapshot(s): {', '.join(pruned)} in {root}")
+
+
+def prune_quick_snapshots(keep: int = _QUICK_DEFAULT_KEEP, hermes_home: Optional[Path] = None) -> int:
     """Manually prune quick snapshots. Returns count deleted."""
-    return _prune_quick_snapshots(_quick_snapshot_root(hermes_home), keep=keep)
+    return len(_prune_quick_snapshots(_quick_snapshot_root(hermes_home), keep=keep))
 
 
 def cmd_backup(args) -> None:
