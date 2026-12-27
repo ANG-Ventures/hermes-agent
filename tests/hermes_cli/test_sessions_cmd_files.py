@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sqlite3
 from contextlib import closing
 
@@ -28,7 +29,7 @@ def home(monkeypatch):
 
 
 def _run(capsys, action, **kwargs) -> tuple[int, list[str]]:
-    defaults = {"session_id": None, "all": False, "offline": False, "accept_loss": False}
+    defaults = {"session_id": None, "all": False, "offline": False, "accept_loss": False, "discard_file": False}
     code = cmd_sessions(argparse.Namespace(sessions_action=action, **{**defaults, **kwargs}))
     persistence_assembly.close_all_stores()
     return code, capsys.readouterr().out.strip().splitlines()
@@ -138,3 +139,40 @@ def test_an_empty_file_is_given_up_only_by_release_with_the_flag(home, capsys):
     trashed = [entry for entry in (home / "sessions" / ".trash").iterdir() if not entry.name.endswith(("-wal", "-shm"))]
     assert _states(home)["a"] is None and _files(home) == [] and len(trashed) == 1 and trashed[0].stat().st_size == 0
     assert _run(capsys, "heat", session_id="a")[0] == 0
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes a read-only file")
+def test_fold_all_goes_on_past_a_session_whose_file_fails_with_a_raw_sqlite_error(home, capsys):
+    """Reader's report on #1860: with one read-only file ``fold --all`` printed a traceback and the sessions after it
+    were not folded."""
+    _run(capsys, "prepare")
+    for session_id in ("a", "b", "c"):
+        _run(capsys, "heat", session_id=session_id)
+    path = next((home / "sessions").glob("??/b.db"))
+    os.chmod(path, 0o400)
+    try:
+        code, out = _run(capsys, "fold", all=True)
+    finally:
+        for side in path.parent.glob("b.db*"):  # SQLite gave the sidecars it made the file's mode
+            os.chmod(side, 0o600)
+    assert code == 1 and [line.split("\t")[0] for line in out] == ["a", "b", "c"] and "refused" in out[1]
+    assert _states(home) == {"a": None, "b": "file", "c": None}
+    assert _run(capsys, "fold", all=True)[0] == 0 and _states(home)["b"] is None
+
+
+def test_release_with_discard_file_says_what_each_side_holds_and_keeps_the_file(home, capsys):
+    """The one way out of a fold that refuses (card t_b3219f37, fault D)."""
+    _run(capsys, "prepare")
+    _run(capsys, "heat", session_id="a")
+    with closing(sqlite3.connect(next((home / "sessions").glob("??/a.db")))) as conn:
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp, message_uid) "
+                     "VALUES ('a', 'user', 'only in the file', 9.0, 'u1')")
+        conn.commit()
+    code, out = _run(capsys, "release", session_id="a", discard_file=True)
+    assert code == 1 and "its file holds 3 message rows: 1 only the file has" in out[0] and "0 only state.db has" in out[0]
+    assert _states(home)["a"] == "file" and _files(home) == ["a.db"]
+    code, out = _run(capsys, "release", session_id="a", discard_file=True, accept_loss=True)
+    assert code == 0 and out[1].split("\t")[::3] == ["a", "released"] and _states(home)["a"] is None and _files(home) == []
+    assert [entry.name.split(".")[0] for entry in (home / "sessions" / ".trash").iterdir()
+            if entry.name.endswith(".released")] == ["a"]
