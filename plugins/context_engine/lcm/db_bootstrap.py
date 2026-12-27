@@ -2845,7 +2845,7 @@ def _run_background_integrity_scan(
                 # run the O(rows) COUNTs (``<0`` = never on startup, #45).
                 result = {"status": "fail", "detail": _SCAN_DETAIL_PARITY}
             elif deep:
-                result = check_external_content_fts_integrity(scan_conn, spec)
+                result = check_external_content_fts_integrity(scan_conn, spec, private_conn=True)
             else:
                 result = {"status": "parity_pass", "detail": ""}
         finally:
@@ -3069,8 +3069,7 @@ def _is_fts_corruption_error(detail: str) -> bool:
 
 
 def check_external_content_fts_integrity(
-    conn: sqlite3.Connection,
-    spec: ExternalContentFtsSpec,
+    conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, private_conn: bool = False
 ) -> dict[str, str]:
     """Run SQLite's FTS5 integrity-check for an external-content table.
 
@@ -3081,9 +3080,10 @@ def check_external_content_fts_integrity(
     if _fts_needs_rebuild_structural(conn, spec) or _fts_count_parity_mismatch(conn, spec):
         return {"status": "fail", "detail": "structural repair needed"}
 
-    # The INSERT holds the write lock throughout. BEGIN IMMEDIATE lets the hold ledger tell the wait from the hold.
+    # The INSERT holds the write lock throughout. BEGIN IMMEDIATE lets the hold ledger tell the wait from the hold; on a
+    # connection other threads write through, its ROLLBACK could discard their rows, so only the scan's own gets it.
     begin, undo = "SAVEPOINT lcm_fts_integrity", ("ROLLBACK TO lcm_fts_integrity", "RELEASE lcm_fts_integrity")
-    if not conn.in_transaction:
+    if private_conn:
         begin, undo = "BEGIN IMMEDIATE", ("ROLLBACK",)
     try:
         conn.execute(begin)

@@ -66,7 +66,8 @@ def test_the_integrity_check_is_recorded_and_leaves_no_transaction_open(tmp_path
     store = MessageStore(tmp_path / "lcm.db")
     store.append("s", {"role": "user", "content": "hello"})
     monkeypatch.setattr(lockowners, "_HOLD_RECORD_MIN_S", 0.0)
-    assert check_external_content_fts_integrity(store._conn, build_message_fts_spec())["status"] == "pass"
+    assert check_external_content_fts_integrity(
+        store._conn, build_message_fts_spec(), private_conn=True)["status"] == "pass"
     assert not store._conn.in_transaction
     assert "db_bootstrap.check_external_content_fts_integrity" in {r["op"] for r in _records(tmp_path / "lcm.db")}
 
@@ -76,7 +77,8 @@ def test_a_busy_integrity_check_is_unchecked_not_corrupt(tmp_path):
     other = _plain(tmp_path / "lcm.db")
     store._conn.execute("PRAGMA busy_timeout=50")
     other.execute("BEGIN IMMEDIATE")
-    assert check_external_content_fts_integrity(store._conn, build_message_fts_spec())["status"] == "unchecked"
+    assert check_external_content_fts_integrity(
+        store._conn, build_message_fts_spec(), private_conn=True)["status"] == "unchecked"
     other.rollback()
 
 
@@ -89,6 +91,27 @@ def test_a_temp_table_write_neither_takes_the_lock_nor_is_recorded(tmp_path):
     other.commit()
     conn.commit()
     assert _records(tmp_path / "lcm.db") == []
+
+
+def test_a_check_on_a_shared_connection_keeps_another_writers_open_rows(tmp_path):
+    store = MessageStore(tmp_path / "lcm.db")
+    store.append("s", {"role": "user", "content": "one"})
+    store._conn.execute("INSERT INTO metadata VALUES ('another thread', '1')")
+    assert check_external_content_fts_integrity(store._conn, build_message_fts_spec())["status"] == "pass"
+    store._conn.commit()
+    assert store._conn.execute("SELECT 1 FROM metadata WHERE key = 'another thread'").fetchone()
+
+
+def test_a_failed_write_does_not_keep_the_lock(tmp_path):
+    store = MessageStore(tmp_path / "lcm.db")
+    store._conn.execute("DROP TABLE messages_fts")  # its triggers on messages stay, so the INSERT cannot be prepared
+    store._conn.commit()
+    with pytest.raises(sqlite3.OperationalError):
+        store.append("s", {"role": "user", "content": "hello"})
+    assert not store._conn.in_transaction
+    other = sqlite3.connect(tmp_path / "lcm.db", timeout=0.1)
+    other.execute("BEGIN IMMEDIATE")  # would raise "database is locked"
+    other.close()
 
 
 def test_schema_statements_on_a_hot_table_do_not_wait_for_the_lock(tmp_path):

@@ -144,17 +144,20 @@ class _HoldLedger:
             return getattr(raw, name)(*args, **kwargs)
         self._api.ensure_watchdog()
         started = time.monotonic()
-        exact = write["begin"] is not None
+        exact, opened_here = write["begin"] is not None, False
         if (write["dml"] and write["table"] in _HOT_TABLES
                 and raw.isolation_level is not None and not raw.in_transaction):
             # Python would run a plain BEGIN here and the statement itself would then wait for the lock. IMMEDIATE
             # takes the same lock with the same busy timeout, and tells the wait from the hold. Never for DDL: the
             # CREATE ... IF NOT EXISTS of every engine load must not queue for the lock.
             raw.execute("BEGIN IMMEDIATE")
+            opened_here = True
             self._start(started)
         try:
             result = getattr(raw, name)(*args, **kwargs)
         except BaseException:
+            if opened_here and raw.in_transaction:
+                raw.rollback()  # nothing but the failed statement is in it, and the caller may never end it
             self.settle(raw)
             raise
         if exact:
