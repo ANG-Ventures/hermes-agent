@@ -46,13 +46,14 @@ never guess past an epoch they cannot prove.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import sqlite3
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 from hermes_cli import kanban_db as kb
 
@@ -362,36 +363,48 @@ def linear_enrollment_size(conn: sqlite3.Connection) -> tuple[int, int]:
     return cards, most
 
 
-def linear_mapped_comments(conn: sqlite3.Connection, card: str) -> int:
-    """How many comments of ``card`` have a Linear id, in Linear already or not."""
+def linear_mapped_comments(conn: sqlite3.Connection, card: str, only: str = "") -> int:
+    """How many comments of ``card`` have a Linear id, in Linear already or not. ``only``: one more SQL condition."""
     return conn.execute(
         "SELECT COUNT(*) FROM kanban_linear_out_sent WHERE kind = 'comment' AND key IN ("
         "SELECT CAST(id AS TEXT) FROM task_comments WHERE task_id = ? UNION "
-        "SELECT CAST(comment_id AS TEXT) FROM kanban_capture_retained WHERE task_id = ?)", (card, card)).fetchone()[0]
+        f"SELECT CAST(comment_id AS TEXT) FROM kanban_capture_retained WHERE task_id = ?){only}", (card, card)).fetchone()[0]
 
 
-def linear_comments_past_cap(conn: sqlite3.Connection, most: int, card: Optional[str] = None) -> dict[str, set[str]]:
+def linear_cards_over(conn: sqlite3.Connection, most: int, card: Optional[str] = None) -> set[str]:
+    """The cards (or whether ``card`` is one) with more than ``most`` comments, pruned ones too."""
+    where, args = ("", ()) if card is None else (" WHERE task_id = ?", (card,))
+    return {r[0] for r in conn.execute(
+        f"SELECT task_id FROM (SELECT task_id FROM task_comments{where} UNION ALL SELECT task_id "
+        f"FROM kanban_capture_retained{where}) GROUP BY task_id HAVING COUNT(*) > ?", (*args, *args, most))}
+
+
+def linear_unmapped_comments(conn: sqlite3.Connection, card: str) -> tuple[int, set[str]]:
+    """``(how many comments of card have a Linear id, the ids of the others)``. A person's comment imported from Linear
+    is in neither."""
+    ids = dict(conn.execute(
+        "SELECT CAST(c.id AS TEXT), s.key IS NOT NULL FROM (SELECT id FROM task_comments WHERE task_id = ? UNION "
+        "SELECT comment_id FROM kanban_capture_retained WHERE task_id = ?) c LEFT JOIN kanban_linear_out_sent s "
+        "ON s.kind = 'comment' AND s.key = CAST(c.id AS TEXT)", (card, card)).fetchall())
+    imported = {str(r[0]) for r in conn.execute("SELECT local_id FROM linear_in_comments WHERE external = 1")} \
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'linear_in_comments'").fetchone() \
+        else set()
+    return sum(ids.values()), {key for key, mapped in ids.items() if not mapped} - imported
+
+
+def linear_comments_past_cap(conn: sqlite3.Connection, most: int, card: Optional[str] = None,
+                             ended: Iterable[str] = ()) -> dict[str, set[str]]:
     """t_e4777f23: ``{card: comment ids}`` a board keeps local (one ``card``, or every card): on a card with ``most`` comments
     that have a Linear id, every other one. Once there they stay: an id is only taken back from a comment that is not in
     Linear (refused for good, or one more than ``most``), which then is one of them. A person's comment imported from
-    Linear is none of them."""
+    Linear is none of them. ``ended``: cards that take no more whatever their count."""
     names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if not {"kanban_linear_out_sent", "kanban_capture_retained"} <= names:
         return {}
-    where, args = ("", ()) if card is None else (" WHERE task_id = ?", (card,))
     out: dict[str, set[str]] = {}
-    for tid, in conn.execute(f"SELECT task_id FROM (SELECT task_id FROM task_comments{where} UNION ALL SELECT task_id "
-                             f"FROM kanban_capture_retained{where}) GROUP BY task_id HAVING COUNT(*) > ?",
-                             (*args, *args, most)).fetchall():
-        ids = dict(conn.execute(
-            "SELECT CAST(c.id AS TEXT), s.key IS NOT NULL FROM (SELECT id FROM task_comments WHERE task_id = ? UNION "
-            "SELECT comment_id FROM kanban_capture_retained WHERE task_id = ?) c LEFT JOIN kanban_linear_out_sent s "
-            "ON s.kind = 'comment' AND s.key = CAST(c.id AS TEXT)", (tid, tid)).fetchall())
-        if sum(ids.values()) < most:
-            continue
-        imported = {str(r[0]) for r in conn.execute("SELECT local_id FROM linear_in_comments WHERE external = 1")} \
-            if "linear_in_comments" in names else set()
-        if past := {key for key, mapped in ids.items() if not mapped} - imported:
+    for tid in sorted(linear_cards_over(conn, most, card).union(ended)):
+        mapped, past = linear_unmapped_comments(conn, tid)
+        if past and (mapped >= most or tid in ended):
             out[tid] = past
     return out
 
@@ -480,6 +493,39 @@ _LEGACY_TRIGGERS: dict[str, str] = {
         + _mark("link", _LINK_KEY_OLD) + "END"
     ),
 }
+
+
+class LinkEdited(Exception):
+    """The link was written since :func:`link_at`; nothing was changed."""
+
+
+_LINK_AT = ("coalesce((SELECT generation FROM kanban_capture_dirty WHERE kind = 'link' AND key = {0}parent_id || '>' ||"
+            " {0}child_id), 0) || ' ' || coalesce((SELECT max(id) FROM task_events WHERE task_id = {0}child_id"
+            " AND kind IN ('linked', 'unlinked')), 0)")
+
+
+def link_at(conn: sqlite3.Connection, parent: str, child: str) -> str:
+    """Differs after any write of the link: capture has each change of it, the events a second link of the same kind."""
+    return conn.execute(f"SELECT {_LINK_AT.format('p.')} FROM (SELECT ? AS parent_id, ? AS child_id) p",
+                        (parent, child)).fetchone()[0]
+
+
+@contextlib.contextmanager
+def link_unedited(conn: sqlite3.Connection, at: str) -> Iterator[None]:
+    """t_51c4e13b: the link verb inside checks in its own transaction that :func:`link_at` is still ``at``, else
+    :class:`LinkEdited`. (A verb opens its transaction itself and takes no condition.)"""
+    for name, on, row in (("insert", "INSERT", "NEW."), ("delete", "DELETE", "OLD.")):
+        conn.execute(f"CREATE TEMP TRIGGER linear_link_{name} BEFORE {on} ON main.task_links WHEN "
+                     f"{_LINK_AT.format(row)} <> '{at}' BEGIN SELECT RAISE(ABORT, 'linear_link_edited'); END")
+    try:
+        yield
+    except sqlite3.IntegrityError as exc:
+        if "linear_link_edited" in str(exc):
+            raise LinkEdited from None
+        raise
+    finally:
+        for name in ("insert", "delete"):
+            conn.execute(f"DROP TRIGGER IF EXISTS temp.linear_link_{name}")
 
 
 def _mark_link(key_sql: str, removed_kind: str = "NULL", *, when: str = "1") -> str:

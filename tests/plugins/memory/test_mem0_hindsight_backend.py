@@ -8,6 +8,8 @@ import http.server
 import json
 import logging
 import re
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -50,7 +52,11 @@ class _Fake:
                 fake.calls.append((self.command, path, body, params, dict(self.headers)))
                 code, out = ((fake.fail_status, {}) if fake.fail_status
                              else fake.handle(self.command, path, body, params))
-                raw = json.dumps(out).encode()
+                if code is None:   # handled, and the connection is reset instead of an answer
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    self.connection.close()
+                    return
+                raw = out if isinstance(out, bytes) else json.dumps(out).encode()
                 self.send_response(code)
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
@@ -621,6 +627,111 @@ def test_a_forget_hides_one_fact_and_a_restore_brings_back_that_one(stores, turn
     assert hs.live("turn") == ["the NAS is at .10"]
     assert {(r["id"], r["document_id"]) for r in _ledger(stores[2]) if r["outcome"] == "pending"} == {
         (nas, "turn"), (ups, "turn")}
+
+
+@pytest.mark.parametrize("whole", [True, False])
+def test_the_restore_of_a_turn_names_every_fact_it_brings_back(stores, turn, whole):
+    """Also the one that was forgotten on its own before, whether or not the rest of the turn was forgotten too."""
+    p, hs, ids = turn
+    nas, ups = ids["the NAS is at .10"], ids["the UPS is a PR3000"]
+    _call(p, "mem0_forget", memory_id=nas)
+    if whole:
+        assert _call(p, "mem0_forget", memory_id="turn")["results"][0]["facts"] == 1
+    out = _call(p, "mem0_forget", memory_id="turn", restore=True)
+    assert out["result"] == "restored" and len(hs.live("turn")) == 2
+    assert set(out["facts_restored"]) == ({nas, ups} if whole else {nas})
+    assert _ledger(stores[2])[-1]["facts_restored"] == out["facts_restored"]
+    assert _call(p, "mem0_forget", memory_id=nas)["forgotten"] == 1 and hs.live("turn") == ["the UPS is a PR3000"]
+
+
+@pytest.mark.parametrize("curate", [True, False])
+@pytest.mark.parametrize("whole", [True, False])
+@pytest.mark.parametrize("fails_at", [1, 2])
+def test_a_restore_that_stops_halfway_names_the_facts_that_are_back(stores, make, monkeypatch, curate, whole, fails_at):
+    """The same call again names only the rest, so the first reply must name what it did."""
+    _, hs, home = stores
+    hs.retain({"document_id": "turn", "content": "one\ntwo\nthree\nfour"})
+    p, real, asked = make("hindsight", hindsight_curate=curate), hs.handle, []
+    ids = [f"fact:{k}" for k in hs.facts]
+    _call(p, "mem0_forget", memory_id="turn")
+    if not whole:   # one fact is live: the other way through the restore
+        next(iter(hs.facts.values()))["state"] = "valid"
+        ids = ids[1:]
+    before = len(_ledger(home))
+
+    def one_fails(method, path, *a):
+        if method == "PATCH":
+            asked.append(path)
+            if len(asked) == fails_at:
+                return 500, {"detail": "boom"}
+        return real(method, path, *a)
+    monkeypatch.setattr(hs, "handle", one_fails)
+    out, rows = _call(p, "mem0_forget", memory_id="turn", restore=True), _ledger(home)[before:]
+    assert "error" in out
+    if not curate:
+        assert set(out) == {"error"} and rows == []
+        return
+    back, unknown, rest = ids[:fails_at - 1], ids[fails_at - 1:fails_at], ids[fails_at:]
+    assert (out.get("facts_restored", []), out["facts_unknown"], out["facts_not_restored"]) == (back, unknown, rest)
+    assert (rows[-1]["op"], rows[-1]["outcome"], rows[-1].get("facts_restored", [])) == ("restore", "partial" if back else "fail", back)
+    again = _call(p, "mem0_forget", memory_id="turn", restore=True)
+    assert again["facts_restored"] == unknown + rest and len(hs.live("turn")) == 4
+
+
+@pytest.mark.parametrize("fails_at", [1, 2])
+@pytest.mark.parametrize("answer, known", [("reset", False), ("http422", False), ((503, {}), False), ((422, {}), True), ("refused", True)])
+def test_a_restore_calls_a_fact_not_restored_only_with_proof(stores, make, monkeypatch, answer, known, fails_at):
+    """A reset or a 503 may follow the commit: the fact is live then, and "not restored" would hide that from the agent."""
+    _, hs, home = stores
+    hs.retain({"document_id": "turn", "content": "one\ntwo\nthree"})
+    p, real, asked = make("hindsight", hindsight_curate=True), hs.handle, []
+    ids = [f"fact:{k}" for k in hs.facts]
+    _call(p, "mem0_forget", memory_id="turn")
+    client = p._get_client()
+    if answer == "http422":   # done, but the answer is cut off, and the error text only looks like a refusal
+        client._LABEL, answer = "http422", (200, b"{")
+    send = client._set_state
+
+    def store_down(fact, change):
+        if len(asked) == fails_at - 1:
+            hs.stop()
+        return send(fact, change)
+
+    def one_fails(method, path, *a):
+        if method == "PATCH":
+            asked.append(path)
+            if len(asked) == fails_at and answer != "refused":
+                if not known:
+                    real(method, path, *a)
+                return (None, None) if answer == "reset" else answer
+        return real(method, path, *a)
+    monkeypatch.setattr(hs, "handle", one_fails)
+    if answer == "refused":
+        monkeypatch.setattr(client, "_set_state", store_down)
+    out, row = _call(p, "mem0_forget", memory_id="turn", restore=True), _ledger(home)[-1]
+    back, failed, rest = ids[:fails_at - 1], ids[fails_at - 1:fails_at], ids[fails_at:]
+    if known and not back:   # nothing changed for certain: a plain failure
+        assert set(out) == {"error"} and "NOT applied" in out["error"] and hs.live("turn") == []
+        return
+    want = {"facts_restored": back, "facts_unknown": [] if known else failed, "facts_not_restored": failed + rest if known else rest}
+    for said in (out, row):
+        assert {k: said.get(k, []) for k in want} == want
+    assert "was NOT applied" not in out["error"] and len(hs.live("turn")) == len(back) + (not known)
+    monkeypatch.setattr(hs, "handle", real)   # not undo(): the fixture's own home stays
+    monkeypatch.setattr(client, "_set_state", send)
+    if answer == "refused":
+        hs.start()
+    again = _call(p, "mem0_forget", memory_id="turn", restore=True)
+    assert again["facts_restored"] == want["facts_not_restored"] and len(hs.live("turn")) == 3
+
+
+def test_a_restore_without_the_switch_answers_as_before(stores, make):
+    _, hs, _ = stores
+    hs.retain({"document_id": "turn", "content": "the NAS is at .10\nthe UPS is a PR3000"})
+    p = make("hindsight")
+    _call(p, "mem0_forget", memory_id="turn")
+    assert "facts_restored" not in _call(p, "mem0_forget", memory_id="turn", restore=True) and len(hs.live("turn")) == 2
+    assert "facts_restored" not in _ledger(stores[2])[-1]
 
 
 def test_a_delete_takes_one_fact_live_or_forgotten_and_a_document_id_what_is_left(turn):

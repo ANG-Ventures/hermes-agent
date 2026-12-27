@@ -56,7 +56,7 @@ def _load_admitted(homes: Iterable[Path]) -> List[Tuple[Path, dict]]:
 def _in_transcript(home: Path, event: dict) -> bool:
     """True when a user row since admission carries this wake; raises when it cannot be read."""
     from agent.subagents.background import admission_receipt_needle
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence_reader
     payload = event.get("payload") or {}
     needle = admission_receipt_needle(payload)
     db_path = home / "state.db"
@@ -65,15 +65,12 @@ def _in_transcript(home: Path, event: dict) -> bool:
     if not db_path.exists():
         # Unverifiable is not "lost": the caller skips this candidate (Prism a54f28d4d21a).
         raise FileNotFoundError(f"transcript store missing: {db_path}")
-    db = SessionDB(db_path, read_only=True)
-    try:
+    with open_persistence_reader(db_path) as store:
         session_id = str(event.get("admitted_session_id") or payload.get("parent_session_id") or "")
-        chain = db.get_compression_chain(session_id) if session_id else []
-        return db.user_message_contains(
+        chain = store.fork.get_compression_chain(session_id) if session_id else []
+        return store.fork.user_message_contains(
             chain, needle, since=float(event.get("admitted_at") or 0.0) - 5.0,
             session_key=str(event.get("admitted_session_key") or payload.get("session_key") or ""))
-    finally:
-        db.close()
 
 
 def _parked_in_memory(runner: Any, session_key: str, needle: str) -> bool:

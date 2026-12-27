@@ -32,8 +32,9 @@ A copy that was enrolled before and rolled back is enrolled again: the fake firs
 Linear, made from the copy's id map (``linear_rehearse_earlier.py`` says what is made up). With ``reenrol_continues: true``
 every one of those issues has to follow its card; without it a card closed since fails the rehearsal, and is named.
 ``--synthetic N`` needs no copy: it makes HOME, with 120 made-up active cards, N comments on the first, a refused title
-on the second, a refused comment on the fourth, and 2,000 closed cards. ``--enrolled-before`` gives that board an earlier
-enrolment, rolled back, and changes it since.
+on the second, a refused comment on the fourth, and 2,000 closed cards. Its board has ``comment_parts: true``, so the
+comments past the cap of an issue must be in Linear too, in further parts. ``--enrolled-before`` gives that board an
+earlier enrolment, rolled back, and changes it since.
 
     <venv>/bin/python scripts/linear_rehearse.py HOME [--board SLUG ...] [--json REPORT.json]
     <venv>/bin/python scripts/linear_rehearse.py HOME --synthetic 2500 [--enrolled-before] --write-every 0.2
@@ -55,6 +56,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -78,6 +80,7 @@ SYNTHETIC = """kanban:
         recovery_checkpoint: true
         checkpoint_as_of: true
         withheld_texts: true
+        comment_parts: true
         reenrol_continues: true
         real_text: {approved_ref: "12345678901234567"}
         comment_attribution: {approved_ref: "12345678901234567", team_id: team-synthetic, namespace: rehearsal-synthetic}
@@ -379,15 +382,28 @@ def provider_records(fake, settings: dict) -> dict:
     records are those of its team and namespace. A stored text that is not what Linear makes of the source text is no
     match, and neither is a card with two issues or a comment that no index names."""
     from hermes_cli import kanban_linear_comment_index as ci, kanban_linear_out as lo, kanban_linear_transport as lt
-    from hermes_cli import kanban_linear_split_index as si
+    from hermes_cli import kanban_linear_part_wire as pw, kanban_linear_split_index as si
     from tests.hermes_cli.linear_fake import linear_markdown
     records, named = {}, set()
+    pointers = {lt.linear_id(str(uuid.uuid5(lo._ID_NS, f"{iid}:pointer"))) for iid in fake.issues}   # no kanban comments
+
+    def add_comments(issue, tid, index):
+        for key, entry in (ci.decode(index, max_labels=ci.MAX_ENTRIES) if ci.is_encoded(index) else index).items():
+            named.add(entry["id"])
+            comment = fake.comments.get(entry["id"])
+            records[("comment", key)] = (tid, comment["body"]) if comment and comment["issue"] == issue["id"] else None
+        if any(c["id"] not in named and c["id"] not in pointers for c in fake._comments_of(issue["id"])):
+            records[("unnamed comment on", tid)] = ""
+
     for issue in fake.issues.values():
         if issue["team"] != settings["team_id"]:
             continue
         for url, attachment in issue["attachments"].items():
             meta = attachment["metadata"]
             if not url.startswith(f"{lt.URL_ROOT}{settings['namespace']}/") or meta["schema"] == si.PART_SCHEMA:
+                continue
+            if pw.is_record(meta):   # a further part of a card's comments: no card, no links
+                add_comments(issue, meta["task_id"], meta["comments"])
                 continue
             card, tid, index = meta.get("card") or {}, meta["task_id"], meta["comments"]
             if si.is_split(index):
@@ -399,15 +415,10 @@ def provider_records(fake, settings: dict) -> dict:
                       lo.priority_bucket(card.get("priority")))
             records[("card", tid)] = ((card.get("title"), card.get("src"), card.get("status"), card.get("priority"))
                                       if shown == stored and ("card", tid) not in records else "issue and record differ")
-            for key, entry in (ci.decode(index) if ci.is_encoded(index) else index).items():
-                named.add(entry["id"])
-                comment = fake.comments.get(entry["id"])
-                records[("comment", key)] = (tid, comment["body"]) if comment and comment["issue"] == issue["id"] else None
+            add_comments(issue, tid, index)
             for key, link in meta["links"].items():
                 if not link.get("deleted"):
                     records[("link", key)] = (link.get("state") or {}).get("kind")
-            if any(c["id"] not in named for c in fake._comments_of(issue["id"])):
-                records[("unnamed comment on", tid)] = ""
     return records
 
 
@@ -657,6 +668,7 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
         waiting=dict(Counter(kind for (kind, _), (card, found) in pending.items() if not found and card in stubs)),
         readback_differ=differ, checkpoint=witness["state"] if witness else "missing",
         most_comments=max((len(fake._comments_of(iid)) for iid in fake.issues), default=0),
+        parts=sum("parent" in issue for issue in fake.issues.values()),
         enrol_seconds=probe.seconds["enrol"][0], publish_seconds=sum(probe.seconds["publish"]))
     blank = work / f"cold-{board}"
     report["cold"] = cold_rebuild(board, home, blank, fake, checkpoint=True)
@@ -728,7 +740,7 @@ def lines_of(r: dict) -> list:
         f"({r['requests']['largest_op']})",
         f"refused: {count(r['refusal_codes'])}"]
     lines += [f"  {card} {field}: {code}" for card, field, code in r["refused"]]
-    lines.append(f"most comments on one issue: {r['most_comments']}")
+    lines.append(f"most comments on one issue: {r['most_comments']}; further parts for comments: {r['parts']}")
     lines += [f"  {tid}: {n} more comment(s) past the cap, kept on the board only" for tid, n in r["past_cap"].items()]
     if "writers" in r:
         w = r["writers"]

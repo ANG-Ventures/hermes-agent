@@ -411,9 +411,11 @@ class DispatchResult:
     lock_holder: dict = field(default_factory=dict)
     """Best-effort pid, age_seconds and acquire_site snapshot on a skipped tick.
     Empty for legacy holders or racing/failed stamp reads; not a liveness probe."""
+    lock_waited_s: float = 0.0
+    """Seconds this tick waited for the board's dispatch lock (t_3e5a3881)."""
     skipped_locked: bool = False
-    """True when this tick was skipped because another process already held
-    the board's dispatch lock (issue #35240). A losing dispatcher does no
+    """True when this tick was skipped because another process still held the board's dispatch lock
+    when its wait ended (#35240), or a pause came during it (``spawn_paused``). A losing dispatcher does no
     DB writes this tick — the lock holder is making progress on the same
     board. This is the steady-state signal that a single-writer guard is
     actively preventing two dispatchers from racing on ``kanban.db``."""
@@ -1466,8 +1468,9 @@ def heartbeat_worker(
     Returns True on success, False if the task is not in a state that
     should be heartbeating (not running, or claim expired).
     """
+    from hermes_cli.kanban_lock_time import heartbeat_txn
     now = int(time.time())
-    with _kb.write_txn(conn):
+    with (_kb.write_txn if note else heartbeat_txn)(conn):      # a note is content: durable like any card write
         sql = "UPDATE tasks SET last_heartbeat_at = ? WHERE id = ? AND status = 'running'"
         params: tuple = (now, task_id)
         if expected_run_id is not None:
@@ -1482,10 +1485,7 @@ def heartbeat_worker(
             else _kb._current_run_id(conn, task_id)
         )
         if run_id is not None:
-            conn.execute(
-                "UPDATE task_runs SET last_heartbeat_at = ? WHERE id = ?",
-                (now, run_id),
-            )
+            conn.execute("UPDATE task_runs SET last_heartbeat_at = ? WHERE id = ?", (now, run_id))
         payload: dict[str, Any] = {}
         if note:
             payload["note"] = note
@@ -4190,21 +4190,18 @@ def _dispatch_once_steps(
     entry: str = "gateway",
     defer_pool_clone: bool = False,
     defer_maintenance: bool = False,
+    lock_wait_s: float = 0.0,
+    may_dispatch: Optional[Callable[[], bool]] = None,
 ) -> DispatchResult:
-    """Run one dispatcher tick under the board's single-writer lock.
+    """Run one dispatcher tick under the board's single-writer lock (#35240).
 
-    Thin wrapper around :func:`_dispatch_once_locked`. It acquires a
-    non-blocking, board-scoped dispatch lock (issue #35240) so that two
-    dispatchers pointed at the same ``kanban.db`` — e.g. the service-
-    managed gateway and a shell-spawned orphan that escaped the service
-    cgroup — can never run a reclaim/spawn/write tick concurrently and
-    race on WAL frames. The losing dispatcher returns an empty
-    ``DispatchResult`` with ``skipped_locked=True`` and does no DB writes;
-    the holder is already making progress on the same board.
-
-    The lock is keyed off the board's resolved DB path, so unrelated
-    boards tick in parallel. See :func:`_dispatch_tick_lock` for the
-    cross-process / cross-platform mechanics.
+    Two dispatchers on one ``kanban.db`` (the managed gateway and an orphan
+    that escaped its cgroup) must never race on WAL frames. A tick that has
+    not got the lock after ``lock_wait_s`` (0 = one try; the dispatcher loops
+    pass ``kanban_dispatch_turn.TICK_LOCK_WAIT_S``) returns an empty
+    ``DispatchResult`` with ``skipped_locked=True`` and does no DB writes.
+    The lock is per board DB path: unrelated boards never wait for each other.
+    ``may_dispatch``: the caller's pause gate (``kanban_dispatch_turn.tick_lock``).
     """
     from hermes_cli import kanban_tick_steps as _kts
     _prefetch_t0 = time.monotonic()
@@ -4259,13 +4256,10 @@ def _dispatch_once_steps(
         )
         _kb._fire_dispatch_tick_hook(result, board=board, dry_run=dry_run)
         return result
-    with _kbc._dispatch_tick_lock(db_path) as held:
+    with tick_lock(db_path, lock_wait_s, may_dispatch) as lock:
         _kts.add("lock", (time.monotonic() - _lock_t0) * 1000.0)
-        if not held:
-            result = DispatchResult(
-                skipped_locked=True, lock_holder=_kb._read_dispatch_lock_holder(db_path),
-            )
-            _kb._log.warning("%s (board=%s)", _kb.format_dispatch_lock_skip(result.lock_holder), db_path)
+        if not lock.held:
+            result = skipped_tick(lock, db_path)
         else:
             window = _kbc.TickLockWindow(db_path, enabled=narrow_lock_enabled())
             window.phases["pr_gate_prefetch.unlocked"] = _prefetch_s   # before the lock was taken
@@ -4304,10 +4298,11 @@ def _dispatch_once_steps(
             for _phase, _s in window.phases.items():
                 if _phase != "pr_gate_prefetch.unlocked":   # booked above as pr_gate_prefetch + after_merge_release
                     _kts.add(_phase, _s * 1000.0)
+    result.lock_waited_s = round(lock.waited_s, 3)
     # Outside the dispatch lock: stop resources (VM/container/unit) whose card finished
     # (t_2df204e5). Only the tick that held the lock sweeps; release_finished claims each resource in a
     # write txn before stopping it, so an overlapping sweep never stops the same one twice.
-    if held and not dry_run:
+    if lock.held and not dry_run:
         with _kts.step("release_resources"):
             _release_finished_resources(conn, board)
         # t_3c3b1975: close the held:<card> page of every hold that has ended. Here, not at the tick's tail, so a
@@ -4758,6 +4753,8 @@ def _spawn_now_locked(conn: sqlite3.Connection, task_id: str, *, board: str, spa
         host_fault = _host_fault(exc)
         _record_task_failure(
             conn, claimed.id, str(exc), outcome="spawn_failed", release_claim=True, end_run=True,
+            force_trip=isinstance(exc, _AliasPinRefused),
+            block_kind="needs_input" if isinstance(exc, _AliasPinRefused) else None,
             infrastructure=host_fault is not None, run_metadata_extra=host_fault or None,
             restore_origin=_origin_restore(host_fault, claimed),
             expected_run_id=claimed.current_run_id,
@@ -6784,6 +6781,7 @@ def admit_once(
     max_in_progress_per_profile: int | Mapping[str, Any] | None = None,
     failure_limit: int = DEFAULT_FAILURE_LIMIT,
     lock_wait_s: float = 30.0,
+    studio_loop: bool = False,
 ) -> DispatchResult:
     """``kanban admit`` (t_32e8796a): ONE ready card onto ``host`` through the
     tick's own ready lane, with host admission the only gate off. Waits up to
@@ -6792,12 +6790,18 @@ def admit_once(
     ``spillover`` is the plan the dispatcher's own builder made (None = no plan,
     exactly as a tick with none). ``admit_floor(host, plan)`` -> ``(refusal,
     payload, boards)`` runs INSIDE the lock, after every per-card gate and before
-    take/claim, so the measurement it judges is the one the launch uses."""
+    take/claim, so the measurement it judges is the one the launch uses.
+
+    While the agent start line holds, a card whose loop would run on this host is
+    refused (t_80e24f69); ``studio_loop`` is the operator's named override of that load hold only."""
     db_path = _kb.kanban_db_path(board=board)
     deadline = time.monotonic() + lock_wait_s
     while True:
-        with _kbc._dispatch_tick_lock(db_path) as held:
-            if held:
+        # A waiting tick has the next gap (t_3e5a3881); the turn is bounded, so this never starves admit.
+        with (contextlib.nullcontext(False) if tick_is_waiting(db_path)
+              else _kbc._dispatch_tick_lock(db_path, who=f"admit {task_id}")) as held:
+            # Asked again under the lock: a tick may have taken its turn since the first look.
+            if held and not tick_is_waiting(db_path):
                 window = _kbc.TickLockWindow(db_path, enabled=narrow_lock_enabled())
                 result = _dispatch_once_locked(
                     conn, spawn_fn=spawn_fn, board=board, max_spawn=max_spawn,
@@ -6805,7 +6809,7 @@ def admit_once(
                     max_in_progress_per_profile=max_in_progress_per_profile,
                     spillover=spillover, entry="admit", only_task=task_id,
                     force_host=host, skip_host_admission=True, admission_event=admission_event,
-                    admit_floor=admit_floor, lock_window=window,
+                    admit_floor=admit_floor, lock_window=window, studio_loop=studio_loop,
                 )
                 _note_tick_lock(result, window, board=board, entry="admit")
                 return result
@@ -6843,7 +6847,7 @@ def _dispatch_once_locked(
     force_host: Optional[str] = None,
     skip_host_admission: bool = False,
     admission_event: Optional[dict] = None,
-    admit_floor=None,
+    admit_floor=None, studio_loop: bool = False,
     lock_window=None,
     defer_pool_clone: bool = False,
     defer_maintenance: bool = False,
@@ -6884,14 +6888,11 @@ def _dispatch_once_locked(
     ``board`` pins workspace/log/db resolution for this tick to a specific
     board. When omitted, the current-board resolution chain is used.
 
-    ``only_task`` / ``force_host`` / ``skip_host_admission`` /
-    ``admission_event`` are ``kanban admit``'s (t_32e8796a, via
-    :func:`admit_once`): the ready lane runs on that one card only, places it on
-    ``force_host`` or nowhere, and skips exactly one gate, HOST ADMISSION (the
-    LoadGate allowance/pause, the host-wide max_in_progress, the memory-pressure
-    brake, the pool host's band/slots). Every other gate below runs unchanged,
-    so a gate added to this loop later binds admit too. The review lane and the
-    post-loop wait bookkeeping are skipped.
+    ``only_task`` / ``force_host`` / ``skip_host_admission`` / ``admission_event`` / ``studio_loop`` are ``kanban
+    admit``'s (t_32e8796a, via :func:`admit_once`): the ready lane runs on that one card only, places it on ``force_host``
+    or nowhere, and skips exactly one gate, HOST ADMISSION (the LoadGate allowance/pause, the host-wide max_in_progress,
+    the memory-pressure brake, the pool host's band/slots). Every other gate below runs unchanged, so a gate added to
+    this loop later binds admit too. The review lane and the post-loop wait bookkeeping are skipped.
 
     ``defer_maintenance`` (the long-lived gateway tick, t_97a78e19): the terminal-workspace orphan sweep runs on
     a background thread at its cadence instead of inline; the tick books what the last finished sweep reaped.
@@ -8259,7 +8260,8 @@ def _dispatch_once_locked(
     _portable_room: set = set()
     from hermes_cli import studio_agent_pause as _sap
     _start_held: Optional[str] = None       # the start line's reason, once it held a row of this tick
-    _host_loop = functools.partial(_klh.passes_start_line, conn, lane_of=_lane_override_for, now=_tick_now)
+    _host_loop = functools.partial(_klh.passes_start_line, conn, lane_of=_lane_override_for, now=_tick_now,
+                                   capped=not _admit)
     _lw.mark("route")
     _cap_excl_on = _kce.enabled(_root_kanban_cfg())  # kanban.placement.capability_block_excludes_host (t_ab345afe)
     for row_index, row in enumerate(ready_rows):
@@ -8320,7 +8322,7 @@ def _dispatch_once_locked(
                 continue
         wait = _route_wait(route, route_arg, local_free, spillover)
         # The agent start line (t_5cacdb6f) holds a loop that runs on this host, whatever host the card is placed on: not
-        # one on its pool host (kanban_loop_host; the claim asks again for the host it got), nor an operator's `kanban admit`.
+        # one on its pool host (kanban_loop_host). The claim asks again for the host it got; `kanban admit` asks there only.
         if wait is None and force_host is None:
             _start_held = _start_held or _sap.load_hold()
             wait = None if _start_held and _host_loop(
@@ -8497,12 +8499,13 @@ def _dispatch_once_locked(
                     # by policy or by continuity; a refused take then waits named, never back to that host.
                     # `kanban admit --host` is the operator's choice, like a pin, and is not narrowed.
                     _only, _job, _excluded = _kce.exclude(conn, row, _only, _job, list(spillover.hosts))
-            # A prose preference is soft (Prism 77c519869eff): ``_prefer`` is tried first, ``_only`` is the hard set
-            # (admit's any-host asks the allocator ONCE, over the hard set).
+            # A prose preference is soft (Prism 77c519869eff): ``_prefer`` first, ``_only`` the hard set (all admit any asks).
             _prefer = None
             if isinstance(_only, _ProsePreferred):
                 _only, _prefer = _only.fallback, tuple(_only)
             _pref_kw = {"prefer": _prefer} if _prefer and not _any_host else {}
+            _only = _klh.admit_hosts(_only, spillover, _host_loop, row, row_assignee, fallback_selection,
+                                     route=route, force_host=force_host, studio_loop=studio_loop, cache=_pause_cache)
             # FWA destination fence (Prism 71b4b90b5c73): a live fwa hold on lane kanban closes a host to NEW work
             # whatever the card's origin. A pin to it waits; a portable pick skips it.
             _held_dest = _kph.held_destinations(list(spillover.hosts), _pause_cache)
@@ -8632,12 +8635,13 @@ def _dispatch_once_locked(
                     _per_profile_running.get(row_assignee, 0) + 1
                 )
             continue
-        # Booking counts this start: a burst stops inside one tick. A host loop is not a start here.
-        _start_held = None if _host_loop(row, placed_host, row_assignee, fallback_selection) else _sap.load_hold(book=True)
-        if _start_held is not None and force_host is None:
+        _start_held = (None if _host_loop(row, placed_host, row_assignee, fallback_selection)  # no start here
+                       else _klh.start_hold(force_host is not None, studio_loop, _pause_cache, book=True))
+        if _start_held is not None:
             if placed_host is not None:
                 spillover.release(placed_host, _rid)
-            result.placement_waits[row["id"]] = _start_held
+            result.placement_waits[row["id"]] = _klh.held_reason(
+                _start_held, _host_loop, spillover, row, row_assignee, fallback_selection, force_host=force_host, cache=_pause_cache)
             continue
         try:
             # reassigned since the gates: the claim's CAS loses (#147534)
@@ -9043,6 +9047,8 @@ def _dispatch_once_locked(
             auto = _record_task_failure(
                 conn, claimed.id, str(exc),
                 outcome="spawn_failed", release_claim=True, end_run=True,
+                force_trip=isinstance(exc, _AliasPinRefused),
+                block_kind="needs_input" if isinstance(exc, _AliasPinRefused) else None,
                 failure_limit=failure_limit, infrastructure=infrastructure,
                 run_metadata_extra=host_fault or None,
                 restore_origin=_origin_restore(host_fault, claimed),
@@ -9459,6 +9465,8 @@ def _dispatch_once_locked(
             auto = _record_task_failure(
                 conn, claimed.id, str(exc),
                 outcome="spawn_failed", release_claim=True, end_run=True,
+                force_trip=isinstance(exc, _AliasPinRefused),
+                block_kind="needs_input" if isinstance(exc, _AliasPinRefused) else None,
                 failure_limit=failure_limit, infrastructure=infrastructure,
                 run_metadata_extra=host_fault or None,
                 restore_origin=_origin_restore(host_fault, claimed),
@@ -10059,15 +10067,8 @@ def _defer_on_capacity(conn, result, task_id: str, payload: dict, book: bool, dr
     return True, None
 
 
-def running_host_loops(conn) -> int:
-    """Runs of this board whose loop is on a pool host now. ``loop_host_started`` counts a stub from before BOOKED."""
-    return conn.execute(
-        "SELECT COUNT(DISTINCT t.id) FROM tasks t JOIN task_events e ON e.run_id = t.current_run_id WHERE t.status = "
-        "'running' AND e.task_id = t.id AND e.kind IN (?, 'loop_host_started')", (_klh.BOOKED,)).fetchone()[0]
-
-
 def _book_host_loop(task, board: Optional[str], host) -> bool:
-    """Whether this claimed card starts as a stub (kanban_loop_host). If so its run says so, for the count above."""
+    """Whether this claimed card starts as a stub (kanban_loop_host). If so its run says so, for ``running_host_loops``."""
     if not _klh.wanted(task.body, host):
         return False
     with _kb.connect_closing(board=board) as conn:
@@ -10082,6 +10083,10 @@ def task_and_events(task_id: str) -> tuple:
     """``(task, events)`` of one card on the ambient board, for the host-loop stub."""
     with _kb.connect_closing() as conn:
         return _kb.get_task(conn, task_id), _kb.list_events(conn, task_id)
+
+
+class _AliasPinRefused(ValueError):
+    """The worker route needs operator authorization, not another spawn attempt."""
 
 
 def _default_spawn(
@@ -10528,11 +10533,11 @@ def _default_spawn(
     # its first run still needs a boundary) and BEFORE Popen, so everything
     # the child writes lands after it (both descriptors are O_APPEND).
     _kb._stamp_worker_log_run_boundary(log_path)
-    # Worker CPU priority (kanban.worker_cpu_priority; default "normal" = no
-    # nice, no QoS clamp since 2026-10-19). When an operator opts a host into
-    # "background"/"idle", niceness is inherited across fork/exec, so it covers
-    # every process the worker later spawns (terminal-tool children included).
-    cpu_priority_mode, cpu_nice = _kb.worker_cpu_priority_config()
+    # Worker CPU priority (kanban.worker_cpu_priority; default "normal" = no nice, no QoS clamp since 2026-10-19).
+    # "background"/"idle" is inherited by every process the worker later spawns. Never a host loop's stub: it runs none of
+    # the agent's commands, only gate and board calls, and lowered it could not hand work back on a busy host (t_ec935137).
+    host_stub = "hermes_cli.kanban_loop_stub" in cmd
+    cpu_priority_mode, cpu_nice = ("normal", 0) if host_stub else _kb.worker_cpu_priority_config()
     # Process-table ceiling for the whole worker tree (t_368e9873): a
     # self-respawning scratch script held 9,6xx of the uid's 10,666 slots on
     # 2026-10-01 and every fork on the host failed. RLIMIT_NPROC counts the
@@ -10643,8 +10648,6 @@ def run_daemon(
     dispatcher uses; ``hermes kanban daemon`` builds it from
     ``kanban.dispatch_load_gate``. ``None`` = ungated (test hook default).
     """
-    import threading
-
     if stop_event is None:
         stop_event = threading.Event()
 
@@ -10702,7 +10705,8 @@ def run_daemon(
                             _rconn, note=f"kanban daemon load gate {load_gate.state}",
                         )
             with contextlib.closing(_kbc.connect()) as conn:
-                res = dispatch_once(conn, failure_limit=failure_limit, **caps, **gate_kwargs)
+                res = dispatch_once(conn, lock_wait_s=TICK_LOCK_WAIT_S,
+                                    failure_limit=failure_limit, **caps, **gate_kwargs)
             if gate_ticks is not None:
                 # Placement 1b: publish kanban's reservations (no-op when
                 # kanban.placement.read_signal is false).
@@ -10728,6 +10732,7 @@ from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_default_assignee as _kbda
 from hermes_cli import kanban_db_workspace as _kbw
 from hermes_cli import kanban_delegations_board as _kdb
+from hermes_cli.kanban_dispatch_turn import TICK_LOCK_WAIT_S, skipped_tick, tick_is_waiting, tick_lock
 # Sibling import is last too: ``kanban_db_respawn_guard`` defers its own
 # ``_kb`` import, so this binds even while ``kanban_db`` is mid-import, and it
 # keeps ``kanban_db_dispatch.check_respawn_guard`` patchable for tests. The window

@@ -71,9 +71,10 @@ def _last_wake(events) -> int:
 def wake_text(task_id: str, reason: str, minutes: int, host: Optional[str], board: Optional[str]) -> str:
     from hermes_cli import kanban_db as _kb
     admit = _kb.render_operator_command(board or _kb.get_current_board(), "admit", task_id,
-                                        "--host", host or "<host>", "--reason", "<why>")
+                                        "--host", host or "any", "--reason", "<why>")
     return (f"{task_id} is ready and the Studio start line has refused it for {minutes} min: {reason}. "
-            f"If it cannot wait, start it now: `{admit}`.")
+            f"If it cannot wait: `{admit}`. During the hold that starts a card whose agent loop runs on a pool host and "
+            "refuses one whose loop would run on the Studio, because one more there makes the load worse.")
 
 
 def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, board: Optional[str] = None,

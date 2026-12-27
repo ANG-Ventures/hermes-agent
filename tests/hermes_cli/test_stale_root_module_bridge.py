@@ -10,6 +10,7 @@ drops the incomplete root cache first (``hermes_cli.stale_modules``).
 from __future__ import annotations
 
 import importlib
+import subprocess
 import sys
 
 import pytest
@@ -64,3 +65,11 @@ def test_drop_stale_root_modules_leaves_complete_utils_alone():
     before = sys.modules["utils"]
     assert drop_stale_root_modules() == []
     assert sys.modules["utils"] is before
+
+
+def test_browser_session_import_heals_a_utils_that_is_one_file():
+    """tools.browser_tool imports browser.named, and through it this module, before hermes_cli.config heals ``utils``."""
+    code = ("import sys, types; old = sys.modules['utils'] = types.ModuleType('utils'); old.is_truthy_value = bool; "
+            "import browser.session_cloud; assert hasattr(sys.modules['utils'], '__path__')")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr[-2000:]

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import sqlite3
 import time
 import uuid
@@ -84,16 +83,16 @@ def _assert_live_store_write_allowed(path: Path) -> None:
 
     if not _in_test_context():
         return
-    import hermes_state as _hs
-    bypass_env = _hs._STATE_DB_GUARD_BYPASS_ENV
+    from persistence_assembly import production_state_roots, state_guard_bypass
+    bypass_env, bypassed = state_guard_bypass()
 
-    if _hs._STATE_DB_GUARD_BYPASS or os.environ.get(bypass_env):
+    if bypassed:
         return
     try:
         resolved = path.expanduser().resolve(strict=False)
     except OSError:  # pragma: no cover - resolution failure is not a leak
         return
-    for root in _hs._production_state_roots():
+    for root in production_state_roots():
         if _is_live_blackbox_db(resolved, root):
             raise LiveBlackboxStoreRefused(
                 f"live-system guard: a TEST context tried to open the LIVE "
@@ -1347,6 +1346,7 @@ def insert_api_call(
     corrected_prompt_tokens: int | None = None,
     upstream_requests: int | None = None,
     usage_deferred: bool = False,
+    session_id: str | None = None,
 ) -> None:
     """Append one call, including zero-usage failures, without changing turn totals.
 
@@ -1401,7 +1401,10 @@ def insert_api_call(
             _refresh_turn_route(conn, turn_id)
             _refresh_context_invariant(conn, turn_id)
         if http_status in (None, 200):
-            _backfill_fallback_next_call(conn, turn_id, ts, usage)
+            # Legacy direct writers pass only a generated id.
+            if session_id is None:
+                session_id = str(turn_id).split(":", 1)[0]
+            _backfill_fallback_next_call(conn, session_id, ts, usage)
 
 
 _USAGE_SUM_COLUMNS = ("input_tokens", "output_tokens", "cache_read",
@@ -1568,13 +1571,12 @@ def insert_fallback_event(row: dict[str, Any]) -> None:
         )
 
 
-def _backfill_fallback_next_call(conn: sqlite3.Connection, turn_id: str,
+def _backfill_fallback_next_call(conn: sqlite3.Connection, session_id: str,
                                  ts: float, usage: CanonicalUsage) -> None:
     """Stamp the cache outcome of the session's first 200 call after each
     failover/recovery row (the cost of the route change). Cold = cache_read
     under half the prompt (the evidence scripts' convention)."""
     try:
-        session_id = str(turn_id).split(":", 1)[0]
         cr = int(usage.cache_read_tokens or 0)
         cw = int(usage.cache_write_tokens or 0)
         prompt = int(usage.input_tokens or 0) + cr + cw

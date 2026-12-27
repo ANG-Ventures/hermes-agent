@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from hermes_cli._startup_fast import project_root_str
 from tools import macos_spawn
 
 logger = logging.getLogger(__name__)
@@ -36,7 +37,7 @@ SCHEMA_VERSION = 1  # spec.json / heartbeat.json / result.json protocol between 
 HEARTBEAT_SECONDS = 10.0
 SIGKILL_GRACE_SECONDS = 30.0
 POLL_SECONDS = 1.0
-_RUNTIME_ROOT = Path(__file__).resolve().parent.parent
+_RUNTIME_ROOT = Path(project_root_str())
 WORKER_BOOT_MARKER = "_HERMES_DETACHED_WORKER_BOOT"  # set by spawn_child, consumed by _boot_dependencies
 
 

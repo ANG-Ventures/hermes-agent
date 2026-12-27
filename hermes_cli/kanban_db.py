@@ -1277,8 +1277,8 @@ def _live_kanban_root() -> Optional[Path]:
     global _LIVE_KANBAN_ROOT_MEMO
     if _LIVE_KANBAN_ROOT_MEMO is None:
         # The shared deny-list names the account's native root first; the storage backend is not imported here.
-        from hermes_state import _production_state_roots
-        _LIVE_KANBAN_ROOT_MEMO = (next(iter(_production_state_roots()), None),)
+        from persistence_assembly import production_state_roots
+        _LIVE_KANBAN_ROOT_MEMO = (next(iter(production_state_roots()), None),)
     return _LIVE_KANBAN_ROOT_MEMO[0]
 
 
@@ -3054,7 +3054,7 @@ class LiveBoardWriteRefused(RuntimeError):
 def _production_kanban_roots() -> list[Path]:
     """The Hermes roots whose ``kanban.db`` is the LIVE board.
 
-    Delegates to :func:`hermes_state._production_state_roots` rather than
+    Delegates to :func:`persistence_assembly.production_state_roots` rather than
     computing its own answer. That list is the fleet's single definition of
     "this is production": the platform-default root resolved WITHOUT
     ``Path.home()`` / ``hermes_constants`` (both of which tests monkeypatch),
@@ -3069,8 +3069,8 @@ def _production_kanban_roots() -> list[Path]:
     guard class uses, which is how the first member got fixed while this one
     kept leaking.
     """
-    from hermes_state import _production_state_roots
-    roots = list(_production_state_roots())
+    from persistence_assembly import production_state_roots
+    roots = production_state_roots()
     # A container drill that redirected HERMES_HOME still must see /opt/data
     # as live (Prism round 2, #1873); identity comes from the board on disk.
     account_board = _account_home_board_root()
@@ -6566,17 +6566,16 @@ def create_task(
         raise ValueError("provider_override requires a model_override")
     from hermes_cli.model_policy import pin_sub_arg_error, validate_route_provider
 
+    resolved = _resolve_stored_model_pair(model_override, provider_override)
     pin_sub_error = pin_sub_arg_error(
-        model_override, provider_override, pin_sub_reason,
+        *resolved, pin_sub_reason,
         pin_sub_fallback=bool(pin_sub_fallback),
     )
     if pin_sub_error:
         raise ValueError(pin_sub_error)
     pin_sub_reason = (pin_sub_reason or "").strip() or None
     validate_route_provider(model_override, provider_override, pin_sub_reason=pin_sub_reason)
-    model_override, provider_override = _resolve_stored_model_pair(
-        model_override, provider_override
-    )
+    model_override, provider_override = resolved
     validate_route_provider(model_override, provider_override, pin_sub_reason=pin_sub_reason)
     from hermes_cli.model_policy import personal_seat_pin_reason_error
 
@@ -6988,6 +6987,9 @@ def create_task(
                 # (post-remap) assignee and the final body (Prism a7ab844551c2).
                 from hermes_cli.kanban_publish_line import add_no_publish_line
                 body = add_no_publish_line(body, assignee)
+                if not no_worker:
+                    from hermes_cli.model_policy import validate_worker_alias_pin
+                    validate_worker_alias_pin(assignee, model_override, provider_override)
                 if not flagship_override_reason and not no_worker:
                     # The assignee is a route choice too (t_9e7ba884): an
                     # unpinned card on a flagship-default profile needs the same
@@ -7747,7 +7749,7 @@ def _assignee_flagship_reason(
     is judged whoever the stored assignee is (Prism 8b7984d6e364, f550c8b6cc77).
     assign_task judges it again in the send-back's own txn (95da6539e615)."""
     row = conn.execute(
-        "SELECT assignee, model_override FROM tasks WHERE id = ?", (task_id,)
+        "SELECT assignee, model_override, provider_override FROM tasks WHERE id = ?", (task_id,)
     ).fetchone()
     if row is None:
         return None
@@ -7756,6 +7758,8 @@ def _assignee_flagship_reason(
         and not (reason or "").strip()
     ):
         return None
+    from hermes_cli.model_policy import validate_worker_alias_pin
+    validate_worker_alias_pin(profile, row["model_override"], row["provider_override"])
     return _route_flagship_reason(
         conn, task_id, profile, reason, actor,
         model_override=row["model_override"], verb="reassign",
@@ -8090,6 +8094,7 @@ def set_model_override(
             return False
         if status == "archived":
             raise RuntimeError(f"cannot set model override on archived task {task_id}")
+        _check_card_alias_pin(conn, task_id, model, provider)
         if not validated_override:
             # A clear lands on the profile route; a pin runs through the
             # assignee's aliases (Prism a1f3096286e2): gate both in this txn.
@@ -8135,6 +8140,13 @@ def _set_task_override(
     return True
 
 
+def _check_card_alias_pin(conn, task_id, model, provider):
+    from hermes_cli.model_policy import validate_worker_alias_pin
+    row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row:
+        validate_worker_alias_pin(row["assignee"], model, provider)
+
+
 def _validate_model_override_args(
     model: Optional[str],
     provider: Optional[str],
@@ -8164,14 +8176,15 @@ def _validate_model_override_args(
         provider = None
     from hermes_cli.model_policy import pin_sub_arg_error, validate_route_provider
 
+    resolved = _resolve_stored_model_pair(model, provider)
     pin_sub_error = pin_sub_arg_error(
-        model, provider, pin_sub_reason, pin_sub_fallback=bool(pin_sub_fallback),
+        *resolved, pin_sub_reason, pin_sub_fallback=bool(pin_sub_fallback),
     )
     if pin_sub_error:
         raise ValueError(pin_sub_error)
     pin_sub_reason = (pin_sub_reason or "").strip() or None
     validate_route_provider(model, provider, pin_sub_reason=pin_sub_reason)
-    model, provider = _resolve_stored_model_pair(model, provider)
+    model, provider = resolved
     validate_route_provider(model, provider, pin_sub_reason=pin_sub_reason)
     from hermes_cli.model_policy import personal_seat_pin_reason_error
 
@@ -8599,6 +8612,7 @@ def apply_batch_route_writes(
             ).fetchone()["status"] == "archived":
                 raise RuntimeError(f"cannot set route on archived task {write.task_id}")
             if write.touch_model:
+                _check_card_alias_pin(conn, write.task_id, model, provider)
                 # add_comment's refusals for every comment the write pass will
                 # insert, judged before the first write (Prism d0b2bf482d38).
                 for author, body in _model_override_comments(
@@ -9557,9 +9571,9 @@ def _journal_append(conn: sqlite3.Connection, task_id, kind, payload, **kw) -> N
         board = _journal_board_slug(conn)
         if board is _NO_JOURNAL_BOARD:
             return
-        from hermes_cli import kanban_journal
+        from hermes_cli import kanban_lock_time as klt
 
-        _krec.journal(conn, lambda: kanban_journal.append(board, task_id, kind, payload, **kw))
+        _krec.journal(conn, lambda: klt.append_journal_line(conn, board, task_id, kind, payload, **kw))
     except Exception:  # pragma: no cover - the journal is a net, never a gate
         pass
 
@@ -11193,11 +11207,10 @@ def heartbeat_claim(
     """Extend a running claim; True if we still own it."""
     expires = int(time.time()) + _resolve_claim_ttl_seconds(ttl_seconds)
     lock = claimer or _claimer_id()
-    with write_txn(conn):
-        cur = conn.execute(
-            "UPDATE tasks SET claim_expires = ? "
-            "WHERE id = ? AND status = 'running' AND claim_lock = ?", (expires, task_id, lock),
-        )
+    from hermes_cli.kanban_lock_time import heartbeat_txn
+    with heartbeat_txn(conn):
+        cur = conn.execute("UPDATE tasks SET claim_expires = ? WHERE id = ? AND status = 'running' AND claim_lock = ?",
+                           (expires, task_id, lock))
         if cur.rowcount != 1:
             return False
         _extend_run_claim(conn, task_id, expires)
@@ -12643,20 +12656,7 @@ def complete_task(
             if not _ident:
                 _ident.append(_assignee_gh_env(candidate.assignee or ""))
             return _ident[0]
-        _base_query = _open_pr._default_query()
-        if _base_query is _open_pr.query_pr_state:
-            def _base_query(repo, number):
-                resolved, env = _card_ident()
-                if not resolved or env is None:
-                    return _open_pr.query_pr_state(repo, number)
-                mine = _open_pr.query_pr_state(repo, number, env=env)
-                if mine and mine.get("state") != _open_pr.NOT_FOUND:
-                    return mine
-                # The assignee did not find it: the ambient read decides, exactly as before this change. None
-                # (timeout, rate limit) stays fail-closed (Prism 3a5427313c61); a definite 404 stays NOT_FOUND even
-                # when the assignee read failed, e.g. a routed profile with no login of its own (Prism 3a5427313c61
-                # at df6d7581).
-                return _open_pr.query_pr_state(repo, number)
+        _base_query = _open_pr.assignee_first(_open_pr._default_query(), _card_ident, metadata, survivor_pr)
         _pr_query = _open_pr.memo_query(_base_query)
         unowned_prs: list = []
         branch_owned_prs: list = []
@@ -23931,10 +23931,10 @@ def _read_shim_model_cap(hermes_home: Optional[str]) -> Optional[str]:
         # Presence-sensitive read of ANOTHER profile's file (unset = no cap),
         # so the raw owner primitive + env expansion, not load_config() (which
         # reads this process's home and merges defaults).
-        from hermes_cli.config import _expand_env_vars, read_user_config_raw
+        from hermes_cli.config import _expand_env_vars, config_exists, read_user_config_raw
 
         path = Path(hermes_home) / "config.yaml"
-        if not path.is_file():
+        if not config_exists(path):
             return None
         cfg = _expand_env_vars(read_user_config_raw(path))
         # Not a kanban.* key: a profile's foreign_lane section. The local name

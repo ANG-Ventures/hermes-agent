@@ -890,15 +890,12 @@ def _end_orphaned_cron_sessions(windows: list[tuple]) -> int:
         return 0
     ended = 0
     try:
-        from hermes_state_registry import acquire, release_or_close
+        from persistence_assembly import open_persistence, profile_scope
 
-        db = acquire()
-        try:
+        with open_persistence(profile_scope()) as store:
             for job_id, start, end in windows:
-                ended += len(db.end_orphaned_cron_sessions(
+                ended += len(store.maintenance.end_orphaned_cron_sessions(
                     job_id, started_since=start, started_before=end))
-        finally:
-            release_or_close(db)
     except Exception as exc:
         import logging
         logging.getLogger(__name__).debug("Ending orphaned cron sessions failed: %s", exc)

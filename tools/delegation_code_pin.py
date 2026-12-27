@@ -21,9 +21,11 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from hermes_cli._startup_fast import project_root_str
+
 logger = logging.getLogger(__name__)
 
-_ROOT = Path(__file__).resolve().parent.parent
+_ROOT = Path(project_root_str())
 HEAD_WAIT_SECONDS = 5.0  # how long a refusal waits for git to move HEAD after the files
 _MOVE_SLACK_SECONDS = 60  # git may date the reflog entry when it started, before this process did
 

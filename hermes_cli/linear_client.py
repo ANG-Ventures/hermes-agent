@@ -7,6 +7,7 @@ reply (rate limit, auth failure, redirect) and the hourly quota pacing.
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -128,6 +129,21 @@ class Reply:
     limited: bool  # 429 or RATELIMITED: pacing, send the same request again
     auth_failed: bool
     paths: frozenset = frozenset()  # the first path element (the alias) of every error that names one
+    refused: frozenset = frozenset()  # those of ``paths`` whose error is about the input, a permission or a full issue
+
+
+_REFUSED = {"FORBIDDEN", "INPUT_ERROR", "INVALID_INPUT"}
+_FULL = re.compile(r"maximum of \d+ comments", re.IGNORECASE)
+
+
+def _named(errors: list) -> frozenset:
+    """The first path element (the alias) of every error that names one."""
+    return frozenset(str(p[0]) for p in ((e or {}).get("path") for e in errors) if isinstance(p, list) and p)
+
+
+def _refuses(e: Any) -> bool:
+    return bool(e) and (str((e.get("extensions") or {}).get("code")) in _REFUSED
+                        or bool(_FULL.search(str(e.get("message")))))
 
 
 def graphql(post: Callable, url: str, token: str, op: str, query: str, variables: dict,
@@ -150,7 +166,7 @@ def graphql(post: Callable, url: str, token: str, op: str, query: str, variables
                  " ".join(str((e or {}).get("message")) for e in errors).lower(),
                  status == 429 or "RATELIMITED" in codes,
                  status in (401, 403) or bool(codes & {"AUTHENTICATION_ERROR", "FORBIDDEN", "UNAUTHENTICATED"}),
-                 frozenset(str(p[0]) for p in ((e or {}).get("path") for e in errors) if isinstance(p, list) and p))
+                 _named(errors), _named([e for e in errors if _refuses(e)]))
 
 
 class Pacer:

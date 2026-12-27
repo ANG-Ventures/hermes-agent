@@ -1158,8 +1158,13 @@ _SPECS = [
                   "allocator picks among the card's eligible pool hosts in one ask, every admission gate kept"),
         _arg("--reason", required=True,
              help="Why (required; quote the ruling). Recorded on the admission_override event"),
+        _arg("--studio-loop", dest="studio_loop", action="store_true",
+             help="Only for a card that needs the Studio: start it although its agent loop runs there and the "
+                  "agent start line (studio_load) holds. No other hold is overridden (a recording, a pause). "
+                  "Recorded on the event"),
     ], help="Operator-only: spawn ONE ready card on ONE host now, skipping the load gate "
-            "and the host admission band (never the measured-danger floor or eligibility). "
+            "and the host admission band (never the measured-danger floor or eligibility). While the agent start "
+            "line holds, only a card whose agent loop runs on a pool host starts. "
             "Needs KANBAN_OPERATOR_TOKEN; kill switch kanban.admin_admit.enabled"),
     _cmd("studio-override", [
         _TASK_ID,
@@ -1214,6 +1219,8 @@ _SPECS = [
                                    "Explicit and idempotent: no comment is created, no issue text is written, no "
                                    "entry is overwritten; each write is confirmed by a scoped read-back")],
          help="Linear backend: one inbound poll, then flush every card with unconfirmed revisions (exit 3: pending)"),
+    _cmd("linear-watch", [], help="Linear backend: long-running owner-side doorbell; starts a board's linear-sync "
+         "seconds after a local write or a change in Linear (one instance; exit 0: no Linear board; exit 2: no login)"),
     _cmd("linear-unenrol", [
         _arg("--name", action="append", default=[], metavar="KIND:KEY|CARD",
              help="Let this unconfirmed revision or conflict go (a card id, or a raw <kind>:<key>); repeatable"),

@@ -106,7 +106,7 @@ class _Beat(threading.Thread):
                     with _kb().connect_closing(board=_board()) as conn:
                         _kb().heartbeat_claim(conn, self.task_id,
                                               claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"))
-                        kbd.heartbeat_worker(conn, self.task_id, note="delegation unit running",
+                        kbd.heartbeat_worker(conn, self.task_id,
                                              expected_run_id=_run_id())
                 except Exception as exc:
                     _log(f"heartbeat failed: {exc}")

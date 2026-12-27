@@ -2,6 +2,7 @@
 
 import json
 import re
+from argparse import Namespace
 from pathlib import Path
 
 import pytest
@@ -97,6 +98,38 @@ class TestAllProfileSnapshots:
             invoking_home=profiles["default"]
         )
         assert "sparks" in result and "work" not in result
+
+
+def test_update_prunes_only_its_own_snapshots(profiles, monkeypatch, capsys):
+    """An update once deleted three snapshots a person had named (t_2096f58d)."""
+    from hermes_cli.update_cmd import _run_pre_update_backup
+
+    monkeypatch.setenv("HERMES_HOME", str(profiles["default"]))
+    kept, pruned = {}, {}
+    for home in profiles.values():
+        # "pre-update" here is the update's own label typed by a person; None is an unnamed manual snapshot.
+        kept[home] = {backup.create_quick_snapshot(label=label, hermes_home=home)
+                      for label in ("before-port", "before-port-b", "before-update", "pre-update", None)}
+        # Taken by an update from before manifests recorded ``rotated``.
+        old = backup.create_quick_snapshot(label="pre-update", hermes_home=home, keep=9)
+        manifest = home / "state-snapshots" / old / "manifest.json"
+        meta = json.loads(manifest.read_text(encoding="utf-8"))
+        meta.pop("rotated", None)
+        manifest.write_text(json.dumps(meta), encoding="utf-8")
+        pruned[home] = {old, backup.create_quick_snapshot(label="pre-update", hermes_home=home, keep=9)}
+    capsys.readouterr()
+
+    new = _run_pre_update_backup(Namespace(no_backup=False, backup=False))
+
+    out = capsys.readouterr().out
+    for home in profiles.values():
+        root = home / "state-snapshots"
+        left = {p.name for p in root.iterdir()}
+        assert kept[home] < left and len(left - kept[home]) == 1
+        assert not left & pruned[home]
+        line = next(ln for ln in out.splitlines() if ln.endswith(f" in {root}"))
+        assert all(snap_id in line for snap_id in pruned[home])
+    assert (profiles["default"] / "state-snapshots" / new).is_dir()
 
 
 class TestPerProfileCronRestore:

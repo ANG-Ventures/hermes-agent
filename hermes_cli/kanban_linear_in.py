@@ -39,7 +39,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from dataclasses import dataclass, field
-from typing import Optional, Protocol
+from typing import Any, Optional, Protocol
 
 from hermes_cli.kanban_linear_rebuild import board_sync_lock   # the one per-board sync lock (S3)
 from hermes_cli import kanban_db as kb
@@ -60,6 +60,7 @@ _DDL = (
     "CREATE TRIGGER IF NOT EXISTS linear_in_comments_gc AFTER DELETE ON tasks BEGIN"
     " DELETE FROM linear_in_comments WHERE task_id = OLD.id; END",
 )
+RELATIONS = "relations"   # a field of linear_in_watermarks: the revision kanban_linear_relations read an issue's relations at
 _ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 
@@ -121,6 +122,9 @@ class RemoteIssue:
     native_record: bool = False     # already bound by an OUT record: never fall back to generic intake
     status_request: Optional[str] = None
     observed_status: Optional[str] = None
+    # t_5ec46d74, only on a ``person_edits`` board (None: any other): kanban_linear_person.CommentChanges of this read.
+    comment_changes: Any = None
+    comments_only: bool = False     # a further part of the card's comments (t_aa79af1e): it has no field of the card
 
 
 @dataclass(frozen=True)
@@ -128,6 +132,7 @@ class Page:
     issues: tuple
     next_cursor: Optional[str]
     has_more: bool = False
+    seen: tuple = ()   # (issue id, updatedAt) of every issue on the page, one not in ``issues`` included
 
 
 class Transport(Protocol):
@@ -344,6 +349,9 @@ def _apply_comments(conn, enr: InEnrollment, it: RemoteIssue, tid: str, report: 
             report.comments.append((tid, c.comment_id, _add_comment(conn, enr, tid, c)))
         except ValueError as exc:
             report.rejected.append((tid, f"comment_refused:{type(exc).__name__}"))
+    if it.comment_changes is not None:
+        from hermes_cli import kanban_linear_person as person
+        person.note_changes(conn, enr, it, tid, report)
 
 
 def _intake(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: PollReport) -> None:
@@ -466,6 +474,33 @@ def _verified_human(enr: InEnrollment, it: RemoteIssue, iid: str) -> Optional[st
     return None
 
 
+def _apply_seen(conn, it: RemoteIssue, task) -> None:
+    """What a read of the issue says besides its fields, also of a pending or held card."""
+    from hermes_cli import kanban_linear_out as lo
+    if it.observed_status and lo.included(conn, task.id):
+        if it.status_request:
+            lo.status_request(conn, task.id, task.status, it.status_request)
+        elif it.native_record and lo.status_hold(conn, task.id):
+            # back on the state the card was taken in with, which is not the local one: reconcile cannot see that
+            with kb.write_txn(conn):
+                lo.drop_status_hold(conn, task.id)
+    if it.comment_changes is not None:
+        from hermes_cli import kanban_linear_person as person
+        person.put_back(conn, task.id, it.comment_changes.ours)
+
+
+def _apply_card(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report: PollReport) -> None:
+    """The delivered fields and comments of a bound card. :class:`_Pending` when a local edit is still on its way out;
+    an issue that only carries comments has nothing that edit could lose."""
+    if not it.comments_only:
+        if _pending(conn, task.id):
+            raise _Pending()
+        from hermes_cli.kanban_linear_out import included
+        if included(conn, task.id):   # P2: an excluded card's fields are the local ones (its edits never go out)
+            _apply_text(conn, enr, it, iid, task, report)
+    _apply_comments(conn, enr, it, task.id, report)   # a person's comment is imported on any card
+
+
 def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -> bool:
     """Handle one delivered issue. True = skipped because its card is pending (retry on a later poll)."""
     if it.workspace_id != enr.intake.workspace_id or it.team_id != enr.intake.team_id:
@@ -517,23 +552,9 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
             return False
         _intake(conn, enr, it, iid, report)
         return False
-    if it.observed_status:
-        from hermes_cli import kanban_linear_out as lo
-        if lo.included(conn, task.id):
-            if it.status_request:
-                lo.status_request(conn, task.id, task.status, it.status_request)
-            elif it.native_record and lo.status_hold(conn, task.id):
-                # back on the state the card was taken in with, which is not the local one: reconcile cannot see that
-                with kb.write_txn(conn):
-                    lo.drop_status_hold(conn, task.id)
-
+    _apply_seen(conn, it, task)
     try:
-        if _pending(conn, task.id):
-            raise _Pending()
-        from hermes_cli.kanban_linear_out import included
-        if included(conn, task.id):   # P2: an excluded card's fields are the local ones (its edits never go out)
-            _apply_text(conn, enr, it, iid, task, report)
-        _apply_comments(conn, enr, it, task.id, report)   # a person's comment is imported on any card
+        _apply_card(conn, enr, it, iid, task, report)
     except _Pending:
         if task.id not in report.skipped_pending:
             report.skipped_pending.append(task.id)
@@ -563,11 +584,14 @@ def _run(conn, enrollment: InEnrollment, transport: Transport, rebuild: bool) ->
                 held = True
         report.pages += 1
         cursor = page.next_cursor
-        if not held:
-            with kb.write_txn(conn):
+        with kb.write_txn(conn):
+            # t_51c4e13b: with the cursor step, or a later page that fails would lose that relations are to be read
+            conn.executemany("DELETE FROM linear_in_watermarks WHERE issue_id = ? AND updated_at < ? AND field = ?",
+                             [(iid, at, RELATIONS) for iid, at in page.seen])
+            if not held:
                 conn.execute("UPDATE linear_in_state SET cursor = ? WHERE singleton = 1 AND cursor IS NOT ?",
                              (cursor, cursor))
-            report.cursor = cursor
+                report.cursor = cursor
         if not page.has_more:
             break
     return report

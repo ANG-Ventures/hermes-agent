@@ -10,8 +10,9 @@ This process lives as long as the run, so a deploy can replace the tree under it
 it started from (``hermes_cli.pinned_imports``), which is also the commit the loop runs. Third-party imports stay in the
 venv it started in (:func:`stub_argv`).
 
-Every import beyond the standard library is inside a function: the dispatcher imports this module only for an opted-in
-card, and then only for :func:`opted_in`, :func:`login_url` and :func:`stub_argv`.
+Every import beyond the standard library and the stdlib-only ``_startup_fast`` is inside a function: the dispatcher
+imports this module only for an opted-in card, and then only for :func:`opted_in`, :func:`login_url` and
+:func:`stub_argv`.
 """
 from __future__ import annotations
 
@@ -32,8 +33,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
 
+from hermes_cli._startup_fast import project_root_str
+
 logger = logging.getLogger(__name__)
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(project_root_str())
 HOST_GATE = "/opt/hermes-gate/hooks/gate_portable.py"
 INFRA_EXIT = 126           # in kanban_db.KANBAN_INFRA_EXIT_CODES: requeue, no failure counted
 FREE_LOSSES = 3            # connection losses per card before a loss exits 1 and the normal counter applies
@@ -51,9 +54,15 @@ _SPAWN_NAMES = (
     "BROWSER_LEASE_EXPIRES_AT", "BROWSER_RUN_TOKEN")
 # Never taken from the profile's .env, like every HERMES_KANBAN_* name: board authority, and what is the host's own.
 _NEVER_SENT = frozenset({
-    "KANBAN_OPERATOR_TOKEN", "KANBAN_WORKER_PLACEMENT", "HERMES_HOME", "HOME", "PATH", "PYTHONPATH", "TMPDIR"})
+    "KANBAN_OPERATOR_TOKEN", "KANBAN_WORKER_PLACEMENT", "HERMES_HOME", "HOME", "PATH", "PYTHONPATH", "TMPDIR",
+    "MEM0_CA_BUNDLE"})      # a file of the Studio's
 _SKILLS = re.compile(r"^(?:~|\$HOME|\$\{HOME\}|/Users/[^/]+)/\.hermes/skills-shared(?=/|$)")
 _HOST_SKILLS = "${HOME}/.hermes-worker/skills-shared"     # the hosts' existing one-way mirror
+MEMORY = "mem0.json"
+# A key in that file -> the variable the provider also reads it from.
+_MEMORY_KEYS = {"hindsight_api_key": "MEM0_HINDSIGHT_API_KEY", "admin_api_key": "MEM0_ADMIN_API_KEY",
+                "api_key": "MEM0_API_KEY"}
+_SECRET_ENDS = ("key", "token", "secret", "password")      # no setting that ends so is written on the host
 
 
 def runtime_commit() -> Optional[str]:
@@ -168,11 +177,42 @@ def profile_env(home: Path) -> dict[str, str]:
             if k not in _NEVER_SENT and not k.startswith("HERMES_KANBAN_")}
 
 
+def _memory_settings(home: Path) -> Optional[dict]:
+    """The profile's memory settings; None when it has none, none that can be read, or a link to a login file."""
+    try:
+        path = (home / MEMORY).resolve()
+        cfg = json.loads(path.read_text(encoding="utf-8-sig")) if path.name != "auth.json" else None
+        return cfg if isinstance(cfg, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def memory_env(home: Path) -> dict[str, str]:
+    """The key of the store that answers recall, as a variable: no key is written on the host."""
+    cfg = _memory_settings(home) or {}
+    hindsight = str(cfg.get("recall_backend") or cfg.get("backend")).strip().lower() == "hindsight"
+    return {name: str(cfg[key]) for key, name in _MEMORY_KEYS.items()
+            if cfg.get(key) and hindsight == (key == "hindsight_api_key")}
+
+
+def _add_memory(tar: tarfile.TarFile, home: Path) -> None:
+    """Add the memory settings without their keys and read-only, whatever the profile says. Nor is the CA file they name
+    sent: a pool host trusts the fleet's CA itself, and a path that is not there fails every search."""
+    if not (home / MEMORY).exists():
+        return
+    cfg = _memory_settings(home)
+    if cfg is None:
+        _log(f"not sent: {MEMORY} (not a JSON object, or a link to a login file)")
+        return
+    cfg = {k: v for k, v in _portable(cfg).items() if k != "ca_bundle" and not k.lower().endswith(_SECRET_ENDS)}
+    _add_bytes(tar, MEMORY, json.dumps({**cfg, "read_only": True}).encode())
+
+
 def loop_env(home: Path) -> tuple[dict[str, str], list[str]]:
     """The loop's environment, and which of its names are sent as secrets: the profile's whole ``.env`` (owner ruling
-    2026-12-24), under the card's own spawn values. The loop reads the secrets; its terminal keeps them from its
-    commands (``terminal_backends.local_env_policy.loop_secret_env``)."""
-    env = profile_env(home)
+    2026-12-24) and its memory store's key, under the card's own spawn values. The loop reads the secrets; its terminal
+    keeps them from its commands (``terminal_backends.local_env_policy.loop_secret_env``)."""
+    env = profile_env(home) | memory_env(home)
     own = {k: os.environ[k] for k in _SPAWN_NAMES if k in os.environ}
     own.update(TERMINAL_ENV="local", TERMINAL_CWD=os.environ["HERMES_KANBAN_WORKSPACE"])
     return env | own, sorted(env.keys() - own.keys())
@@ -220,17 +260,23 @@ def _add_own_files(tar: tarfile.TarFile, home: Path, rel: str) -> None:
         tar.add(root, arcname=rel, filter=own)
 
 
+def _add_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
+    info = tarfile.TarInfo(name)
+    info.size, info.mode = len(data), 0o600
+    tar.addfile(info, io.BytesIO(data))
+
+
 def home_tar(home: Path) -> bytes:
-    """The per-run home: derived config, soul, and the provider and enabled plugins (the model lane is one of them)."""
+    """The per-run home: derived config, soul, memory settings, and the provider and enabled plugins (the model lane is
+    one of them)."""
     import hermes_yaml as yaml
     from hermes_cli.config import read_user_config_raw
     cfg = read_user_config_raw(home / "config.yaml")
     text = yaml.safe_dump(derive_config(cfg), sort_keys=False).encode()
     out = io.BytesIO()
     with _HomeTar.open(fileobj=out, mode="w:gz", dereference=True) as tar:
-        info = tarfile.TarInfo("config.yaml")
-        info.size, info.mode = len(text), 0o600
-        tar.addfile(info, io.BytesIO(text))
+        _add_bytes(tar, "config.yaml", text)
+        _add_memory(tar, home)
         plugins = (cfg.get("plugins") or {}).get("enabled") or []
         for rel in ("SOUL.md", ".no-bundled-skills", "plugins/model-providers", *(f"plugins/{p}" for p in plugins)):
             if ".." not in rel:

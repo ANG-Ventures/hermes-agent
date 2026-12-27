@@ -64,9 +64,14 @@ COMPAT_ONLY: dict[str, str] = {
     "hermes_state_registry": "persistence_assembly",
     "model_tools": "tools.schemas / tools.calls",
 }
-# External-plugin adapter bridges that legitimately hand a compat object to outside plugins.
+# (file, compat module) pairs that need the compat object itself. Each entry says why.
 COMPAT_ONLY_ALLOWED_SITES: frozenset[tuple[str, str]] = frozenset({
-    ("agent/conversation_compression.py", "hermes_state"),
+    ("agent/conversation_compression.py", "hermes_state"),  # hands it to outside plugins
+    # Fork. The notifier shares one handle across threads: SessionDB defers a close until an in-flight read returns.
+    ("gateway/kanban_watchers.py", "hermes_state_registry"),
+    ("hermes_cli/worker_session_store.py", "hermes_state"),  # subclasses SessionDB
+    ("hermes_state_common.py", "hermes_state"),  # itself a compat module: forwards one name to the fleet's scripts
+    ("scripts/route_notes_e2e_probe.py", "hermes_state"),  # operator probe: gives AIAgent the SessionDB it reads back
 })
 CALLERS_EXEMPT = (
     "tests/",
