@@ -75,6 +75,25 @@ def _book_missed(
         logger.warning("Job '%s': could not book its missed occurrences", job.get("id"), exc_info=True)
 
 
+def late_window_seconds(job: dict[str, Any]) -> int:
+    """How late a due recurring job still simply runs; past it the slot is a miss. A spread job counts from its offset."""
+    from cron.jobs import _compute_grace_seconds
+
+    grace = _compute_grace_seconds(job.get("schedule", {}), job.get("grace_minutes"))
+    spread_s = int(job.get("_spread_seconds") or 0)
+    return max(grace, spread_s + 60) if spread_s else grace
+
+
+def skipped_on_to(job: dict[str, Any], due_at: datetime, now: datetime, grace: int) -> Optional[str]:
+    """The next slot when a scan at *now* skips the recurring slot *due_at* instead of running it; None when it runs."""
+    from cron.jobs import _elapsed_seconds, _ensure_aware, _instant_after, compute_next_run
+
+    if _elapsed_seconds(now, due_at) <= grace or job_catches_up(job):
+        return None
+    new_next = compute_next_run(job.get("schedule", {}), now.isoformat(), timezone=job.get("timezone"))
+    return new_next if new_next and _instant_after(_ensure_aware(datetime.fromisoformat(new_next)), now) else None
+
+
 def fast_forward_missed_recurring(d: Any, grace: int) -> bool:
     """Re-anchor accumulated misses; return whether catch-up is off for this job (skip the fire).
 
@@ -83,7 +102,7 @@ def fast_forward_missed_recurring(d: Any, grace: int) -> bool:
     never calls advance_next_run. mark_job_run re-anchors on completion, so the value is
     provisional.
     """
-    from cron.jobs import _elapsed_seconds, _ensure_aware, _instant_after, record_cron_missed
+    from cron.jobs import _elapsed_seconds, record_cron_missed
 
     if _elapsed_seconds(d.scan.now, d.next_run_dt) <= grace:
         return False
@@ -93,8 +112,7 @@ def fast_forward_missed_recurring(d: Any, grace: int) -> bool:
     d.scan.persist(d.job["id"], next_run_at=new_next)
     missed = count_missed_slots(d.schedule, d.next_run, d.scan.now, timezone=d.job)
     capped = missed >= _MAX_COUNTED_SLOTS
-    if (_instant_after(_ensure_aware(datetime.fromisoformat(new_next)), d.scan.now)
-            and not job_catches_up(d.job)):
+    if skipped_on_to(d.job, d.next_run_dt, d.scan.now, grace):
         logger.info(
             "Job '%s' missed its scheduled time (%s, grace=%ds). "
             "Skipping %d missed occurrence(s) because catch-up is off for this job; next run: %s",

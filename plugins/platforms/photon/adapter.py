@@ -1715,7 +1715,8 @@ class PhotonAdapter(BasePlatformAdapter):
         note (downgrades to a plain audio attachment where unsupported)."""
         # The gateway already validated the source of this delivery's private copy.
         path = str(path)
-        safe_path = path if path in self.staged_media_paths.get() else self.validate_media_delivery_path(path)
+        safe_path = (path if path in self.staged_media_paths.get()
+                     else await asyncio.to_thread(self.validate_media_delivery_path, path))
         if not safe_path:
             return SendResult(success=False, error=f"unsafe or missing attachment path: {path}")
         body = _attachment_body(
@@ -1874,7 +1875,7 @@ async def _standalone_send(
             for media_path, is_voice in media_files or []:
                 # As in _sidecar_send_attachment: the sender already validated this delivery's private copy.
                 safe_path = (str(media_path) if str(media_path) in BasePlatformAdapter.staged_media_paths.get()
-                             else BasePlatformAdapter.validate_media_delivery_path(str(media_path)))
+                             else await asyncio.to_thread(BasePlatformAdapter.validate_media_delivery_path, str(media_path)))
                 if not safe_path:
                     logger.warning("[photon] standalone send skipping unsafe path")
                     continue

@@ -302,7 +302,8 @@ def _remembered_consent(session_key: str, choice, remember_key: str | None, unre
 def request_elicitation_consent(message: str, description: str, *,
                                 timeout_seconds: int | None = None,
                                 surface: str = "mcp-elicitation", title: str = "Confirm this action?",
-                                remember_key: str | None = None, always_ask: bool = False) -> str:
+                                remember_key: str | None = None, always_ask: bool = False,
+                                only_approvers: list[str] | None = None) -> str:
     """Route an MCP elicitation request to the surface owning the active session:
     gateway sessions through ``_await_gateway_decision``, CLI/TUI through
     ``prompt_dangerous_approval``. Always fails closed: a missing notify_cb in a
@@ -315,7 +316,10 @@ def request_elicitation_consent(message: str, description: str, *,
     that approval key; the caller checks ``approval.gate.is_approved`` before asking.
 
     ``approvals.mode: off`` asks nobody (``approval.gate.unasked_answer``). *always_ask* is for a caller whose
-    question that mode does not answer: a form's own question, ``vault.payment_fill_confirm``, a connection change."""
+    question that mode does not answer: a form's own question, ``vault.payment_fill_confirm``, a connection change.
+
+    *only_approvers*: only these ids and the chat's listed admins may accept, whatever ``approvals.approvers`` says, and
+    only from their chat account: an attached app or API client, which answers as the host, may only deny."""
     from approval import gate as _a
     try:
         session_key = _ctx.get_current_session_key()
@@ -354,7 +358,10 @@ def request_elicitation_consent(message: str, description: str, *,
                 session_key, notify_cb, {"command": message, "description": description,
                                          "pattern_key": "mcp_elicitation",
                                          "pattern_keys": ["mcp_elicitation"],
-                                         "allow_session": scoped, "allow_permanent": scoped}, surface=surface)
+                                         "allow_session": scoped, "allow_permanent": scoped}, surface=surface,
+                authority=None if only_approvers is None else {
+                    **_ctx.prompt_authority(), "approvers": only_approvers, "approvers_only": True,
+                    "identified_only": True})
         except Exception as exc:
             logger.error("Elicitation gateway dispatch failed: %s", exc, exc_info=True)
             return "decline"

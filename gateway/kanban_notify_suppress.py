@@ -507,14 +507,31 @@ def is_redundant(event: Any, card: Optional[dict], subscription: Optional[dict],
 # --- the receipt ---------------------------------------------------------------
 
 
+# What a receipt reads off the event it is about.
+_RECEIPT_EVENT_FIELDS = ("id", "kind", "actor_profile", "actor_session_id", "payload")
+
+
+def home_record_suppressed(board: Optional[str], task_id: str, event: dict, reason: str, path: str) -> bool:
+    """On the board's home (``hermes_cli.kanban_coordinator.READERS``): :func:`record_suppressed` for a gateway
+    whose board is here."""
+    from types import SimpleNamespace
+    return record_suppressed(board, task_id, SimpleNamespace(**{key: event.get(key) for key in _RECEIPT_EVENT_FIELDS}),
+                             reason, path)
+
+
 def record_suppressed(board: Optional[str], task_id: str, event: Any, reason: str,
                       path: str) -> bool:
     """Append one ``notify_suppressed`` task event for ``event`` (idempotent per
     event id + path). Blocking; worker thread only. Never raises."""
     try:
+        from hermes_cli import kanban_coordinator as kco
         from hermes_cli import kanban_db as kb
         from hermes_cli import kanban_db_connect as kbc
 
+        pointer = kco.away()
+        if pointer is not None:     # the board is on another computer: the receipt is written on its home
+            return bool(kco.at_home("notify-receipt", pointer, board=board, task_id=task_id, reason=reason, path=path,
+                                    event={key: getattr(event, key, None) for key in _RECEIPT_EVENT_FIELDS}))
         event_id = int(getattr(event, "id", 0) or 0)
         payload = {
             "event_id": event_id, "kind": _s(getattr(event, "kind", "")), "reason": reason, "path": path,

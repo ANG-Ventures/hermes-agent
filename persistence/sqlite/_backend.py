@@ -355,6 +355,8 @@ class SQLiteStore:
         """The open holder for this profile's store, acquired on first touch. ``reacquire=False`` keeps the holder a
         registry sweep closed, so a read through it with ``reopen=False`` refuses instead of opening the store again."""
         self._held = self._backend._holder(self.scope.hermes_home_key, reacquire=reacquire, held=self._held)
+        if self.scope.store_dir is not None:
+            self._held.moved_when_imported = True
         return self._held
 
     def ready(self) -> None:

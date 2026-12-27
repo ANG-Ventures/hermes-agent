@@ -30,7 +30,7 @@ from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pi
 from gateway.session_recovery import SessionRecoveryMixin
 from gateway.session_room_shape import SessionRoomShapeMixin, _matrix_ids
 from gateway.session_routing_state import RoutingIndexState
-from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _new_session_id, _now, _parse_iso
+from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _new_session_id, _now, _parse_iso, _reset_resume, stamp_cut_turn
 from gateway.session_transcript import SessionTranscriptMixin
 # Inverse of _session_key_namespace, defined in the neutral session_keys module (storage must not import gateway).
 from persistence.core.errors import RewindWouldOrphanError, TransientStoreError
@@ -620,6 +620,8 @@ class SessionEntry:
     resume_pending: bool = False
     resume_reason: Optional[str] = None  # e.g. "restart_timeout"
     last_resume_marked_at: Optional[datetime] = None
+    # Start of the turn the mark stands for (``reply_answers_cut_turn``).
+    resume_turn_started_at: Optional[datetime] = None
     # Durable marker of the executing turn; CAS-cleared on normal unwind, left behind by
     # SIGKILL/OOM so unclean startup recovers the exact session instead of guessing.
     active_turn_token: Optional[str] = None
@@ -737,6 +739,7 @@ class SessionEntry:
         # ``yolo`` keeps the pre-tri-state meaning (ON only) for older readers; ``yolo_toggle`` is authoritative.
         result["yolo"], result["yolo_toggle"] = self.yolo is True, self.yolo
         result["last_resume_marked_at"] = _iso(self.last_resume_marked_at)
+        result["resume_turn_started_at"] = _iso(self.resume_turn_started_at)
         result["active_turn_token"] = self.active_turn_token
         result["active_turn_started_at"] = _iso(self.active_turn_started_at)
         result.update((name, getattr(self, name)) for name in self._RESET_FIELDS)
@@ -827,6 +830,7 @@ class SessionEntry:
             display_name=data.get("display_name"), platform=platform,
             chat_type=data.get("chat_type", "dm"), metadata=dict(data.get("metadata") or {}),
             last_resume_marked_at=_parse_iso(data.get("last_resume_marked_at")),
+            resume_turn_started_at=_parse_iso(data.get("resume_turn_started_at")),
             active_turn_token=token, active_turn_started_at=started_at,
             had_any_turn=data.get("had_any_turn", False),
             resume_kind=data.get("resume_kind"),
@@ -2412,6 +2416,7 @@ class SessionStore(
         resume_kind: Optional[str] = None,
         resume_handoff: Optional[str] = None,
         resume_request_id: Optional[str] = None,
+        turn_started_at: Optional[datetime] = None,
     ) -> bool:
         """Apply a resume mark without persistence while ``_lock`` is held."""
         entry = self._entries.get(session_key)
@@ -2451,6 +2456,7 @@ class SessionStore(
         entry.resume_handoff = resume_handoff
         entry.resume_request_id = resume_request_id
         entry.last_resume_marked_at = _now()
+        stamp_cut_turn(entry, turn_started_at)
         return True
 
     def _sessions_json_writer_loop(self) -> None:
@@ -2647,7 +2653,7 @@ class SessionStore(
             and last_message_id >= 0
             else None
         )
-        self._clear_resume_pending_entry(entry)
+        _reset_resume(entry)
         return True
 
     def clear_stale_resume_pending(self, max_age_seconds: float) -> int:
@@ -2675,7 +2681,7 @@ class SessionStore(
                 newest_activity = entry.last_resume_marked_at
             if newest_activity >= cutoff:
                 return False
-            self._clear_resume_pending_entry(entry)
+            _reset_resume(entry)
             cleared.append((entry.session_key, max(0.0, (now - newest_activity).total_seconds())))
             return True
 
@@ -2943,6 +2949,7 @@ class SessionStore(
             entry.resume_pending = True
             entry.resume_reason = "restart_interrupted"
             entry.last_resume_marked_at = _now()
+            stamp_cut_turn(entry)
             return True
 
         return self._update_all_entries_locked(_mark_if_recent)
@@ -3107,16 +3114,6 @@ class SessionStore(
         # does whenever the caller is on an event loop).  ``flush`` promises a
         # durable write, so wait for the queue to drain before returning.
         self.drain_sessions_json_writes()
-
-    @staticmethod
-    def _clear_resume_pending_entry(entry: SessionEntry) -> None:
-        """Clear all durable recovery-marker fields on one entry."""
-        entry.resume_pending = False
-        entry.resume_reason = None
-        entry.resume_kind = None
-        entry.resume_handoff = None
-        entry.resume_request_id = None
-        entry.last_resume_marked_at = None
 
     def get_chat_model_pin(self, session_key: str):
         """Return (present, identity); a present NULL explicitly clears a pin."""

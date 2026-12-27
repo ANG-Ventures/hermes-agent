@@ -388,6 +388,24 @@ def _set_run_status(self, run_id: str, status: str, **fields: Any) -> dict[str, 
     return current
 
 
+async def settle_run(self, run_id: str, status: str, reply: str, convert, **fields: Any) -> str:
+    """Record a finished run with ``convert(reply)`` (run on a worker thread) as its output, and
+    return that output. Cancelling the caller does not stop the recording: the reply text is what a
+    caller whose stream died reads from GET /v1/runs/{run_id}."""
+    async def _record() -> str:
+        try:
+            output = await asyncio.to_thread(convert, reply)
+        except Exception:  # as the converter's own fallback: the run did finish, with this text
+            logger.exception("[api_server] converting the reply of run %s failed", run_id)
+            output = reply
+        self._set_run_status(run_id, status, output=output, last_event=f"run.{status}", **fields)
+        return output
+
+    recording = asyncio.create_task(_record())
+    self._track_background_task(recording)
+    return await asyncio.shield(recording)
+
+
 def _mark_shutdown_interrupted_runs(self, run_ids) -> None:
     """Publish the shutdown outcome before cooperative interruption can race teardown."""
     for run_id in run_ids:
