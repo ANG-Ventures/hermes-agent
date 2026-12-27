@@ -57,6 +57,43 @@ def test_tagged_or_vendor_row_key_is_found_behind_a_route_prefix(home, key, mode
         assert mp.flagship_model_match(NEW, {}) is None
 
 
+@pytest.mark.parametrize("key, model, provider", [
+    ("z-ai/glm-5.3", "glm-5.3", "nvidia"),  # agent_init restores the vendor from the static catalog
+    ("nvidia/nemotron-3-ultra-550b-a55b", "nemotron-3-ultra-550b-a55b", "nvidia"),
+    (f"openai/{NEW}", "nova", "openrouter"),  # a slot's id gets the vendor prefix
+])
+def test_the_id_a_provider_turns_the_name_into_is_checked(home, key, model, provider):
+    _rows(home, {key: {"tier": "flagship"}})
+    with pytest.raises(CronFlagshipRefused):
+        admit("j", model, None)  # no provider in hand: any provider's spelling counts
+    with pytest.raises(ValueError, match="orchestrator-only"):
+        mp.validate_worker_model(f"{provider}/{model}", config={})
+    assert mp.flagship_model_match(model, {}, provider) == "tier: flagship"
+    assert mp.flagship_model_match(model, {}, "custom") is None  # custom sends the name as given
+
+
+@pytest.mark.parametrize("key", [
+    "anthropic/claude-nova-9-1:free", "anthropic/claude-nova-9-1", "anthropic/claude-nova-9.1:free"])
+@pytest.mark.parametrize("model", [
+    "anthropic/claude-nova-9-1:free", "anthropic/claude-nova-9.1:free", "anthropic/claude-nova-9-1-20270101:free",
+    "custom:anthropic/claude-nova-9-1-20270101:free", "openrouter/anthropic/claude-nova-9.1-20270101:free",
+])
+def test_vendor_and_tag_row_covers_dotted_and_dated_spellings(home, key, model):
+    _rows(home, {key: {"tier": "flagship"}})
+    with pytest.raises(CronFlagshipRefused):
+        admit("j", model, None)
+
+
+@pytest.mark.parametrize("key, model", [
+    ("free", f"{NEW}:free"), ("free", f"custom:{NEW}:free"), ("free", f"openrouter/openai/{NEW}:free"),
+    (NEW, f"custom:qwen3:{NEW}"), (NEW, f"other:{NEW}"),
+])
+def test_a_tag_is_never_read_as_a_model_id(home, key, model):
+    _rows(home, {key: {"tier": "flagship"}})
+    assert mp.flagship_model_match(model, {}) is None
+    assert mp.flagship_model_match(key, {}) == "tier: flagship"
+
+
 def test_worker_dispatch_refuses_a_tier_flagship_until_overridden(home, all_assignees_spawnable):
     kb.init_db()
     spawned = []

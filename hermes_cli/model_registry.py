@@ -643,28 +643,55 @@ def registry_family(model: Optional[str]) -> Optional[str]:
     return family.strip().lower() if isinstance(family, str) and family.strip() else None
 
 
-def registry_tier(model: Optional[str]) -> Optional[str]:
+def _provider_spellings(model: str, provider: Optional[str]) -> list[str]:
+    """``model`` as ``provider`` sends it; without a provider, as each known provider would. ``glm-5.3`` is
+    ``z-ai/glm-5.3`` on nvidia: the agent rewrites the id after the ban was checked."""
+    from hermes_cli import models
+    from hermes_cli.model_normalize import normalize_model_for_provider
+
+    named = (provider or "").strip().lower()
+    routes = {named} if named and named != "auto" else {models.normalize_provider(p) for p in models._KNOWN_PROVIDER_NAMES}
+    return sorted({normalize_model_for_provider(model, route).lower() for route in routes})
+
+
+def _tier_names(model: str, provider: Optional[str]) -> list[str]:
+    """Every row key ``model`` may be listed under, the most specific first. A ``:`` splits off a provider only
+    where ``/model`` does, else it starts the id's tag; a tag is never an id of its own."""
+    from agent.model_identity import _spellings
+    from agent.model_metadata import strip_codex_context_variant_suffix
+    from hermes_cli.models import parse_model_input
+
+    ids: list[str] = []
+    for given in dict.fromkeys((model, parse_model_input(model, "")[1].lower())):
+        ids += [given] + [given[i + 1:] for i, char in enumerate(given) if char == "/"]
+        ids += _provider_spellings(ids[-1], provider)
+    names: list[str] = []
+    for name in dict.fromkeys(ids):
+        vendor, slash, last = name.rpartition("/")
+        base, colon, tag = last.partition(":")
+        bases = [*_spellings(base), strip_codex_context_variant_suffix(base)]
+        names += [f"{vendor}{slash}{b}{end}" for end in (colon + tag, "") for b in bases]
+    return names
+
+
+def registry_tier(model: Optional[str], provider: Optional[str] = None) -> Optional[str]:
     """The row's ``tier`` (lower-cased; ``flagship`` is the only one rendered), else None.
 
     Unlike the facts above, a BUILT-IN id's row counts: no built-in table holds a tier, so skipping the
-    row would lift the ban on the day the id gets a built-in price. A slot resolves first, a ``lane/``
-    or ``provider:`` prefix and a ``:tag`` may be there or not, and the declared spellings of an id (dotted, dated,
-    ``-900k``) read its row."""
-    view = model_meta_view()
-    if not view or not isinstance(model, str) or not model.strip():
-        return None
-    from agent.model_identity import _spellings
-    from agent.model_metadata import strip_codex_context_variant_suffix
+    row would lift the ban on the day the id gets a built-in price. A slot resolves first; a ``lane/`` or
+    ``provider:`` prefix and a ``:tag`` may be there or not; the declared spellings of an id (dotted, dated,
+    ``-900k``) and the id ``provider`` turns it into (any provider when None) read its row."""
+    from agent.model_identity import _CLAUDE_DOTTED_RE
 
-    resolved = str(slot_resolve(model)[0]).strip().lower()
-    # Callers check before the provider is known, so every tail after a ``/`` or ``:`` may be the id, with its tag or not.
-    tails = [resolved] + [resolved[i + 1:] for i, char in enumerate(resolved) if char in "/:"]
-    names: list[str] = []
-    for tail in tails:
-        for name in (tail, tail.partition(":")[0]):
-            names += [*_spellings(name), strip_codex_context_variant_suffix(name)]
-    tiers = (view.get(name, {}).get("tier") for name in names)
-    return next((t.strip().lower() for t in tiers if isinstance(t, str) and t.strip()), None)
+    def undotted(name: str) -> str:  # a row key may be the dotted spelling too
+        return _CLAUDE_DOTTED_RE.sub(r"\1-\2", name) if "claude-" in name else name
+
+    tiers = {undotted(key): row["tier"].strip().lower() for key, row in model_meta_view().items()
+             if isinstance(row.get("tier"), str) and row["tier"].strip()}
+    if not tiers or not isinstance(model, str) or not model.strip():
+        return None
+    names = _tier_names(str(slot_resolve(model)[0]).strip().lower(), provider)
+    return next((tiers[name] for name in map(undotted, names) if name in tiers), None)
 
 
 __all__ = [
