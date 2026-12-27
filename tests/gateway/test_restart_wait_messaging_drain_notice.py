@@ -16,6 +16,7 @@ from tests.gateway.test_wake_during_restart_drain_authority import admissions, a
 @pytest.mark.asyncio
 async def test_message_during_restart_wait_gets_the_drain_notice_not_a_turn_error(monkeypatch):
     from agent.i18n import t
+    from gateway.platforms.base import EphemeralReply
     from gateway.platforms.event import MessageEvent
 
     executed = []
@@ -26,4 +27,5 @@ async def test_message_during_restart_wait_gets_the_drain_notice_not_a_turn_erro
     reply = await runner._handle_message(MessageEvent(text="are you there?", source=source, message_id="B"))
 
     assert reply == t("gateway.busy.drain_rejected_new_work", action=runner._status_action_gerund())
+    assert isinstance(reply, EphemeralReply)  # a system notice: never ledgered as the cut turn's answer
     assert executed == [] and admissions(runner, authority, source) == []  # nothing half-admitted

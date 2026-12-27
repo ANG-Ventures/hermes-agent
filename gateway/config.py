@@ -509,6 +509,10 @@ class ChannelOverride:
     allow_silence: Optional[bool] = None
     # This channel's ``compression.idle_compact_after_seconds`` (0 turns it off here); None = the global value.
     idle_compact_after_seconds: Optional[int] = None
+    # This channel's whole fallback chain (root ``fallback_providers`` shape); None = the root chain.
+    fallback_providers: Optional[list] = None
+    # True: the channel's route is fixed, so ``/model`` is refused and a chat pin is ignored.
+    pin: Optional[bool] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {k: v for k, v in asdict(self).items() if v is not None}
@@ -522,6 +526,10 @@ class ChannelOverride:
         # A malformed value is ignored (the global one applies); a negative one is 0 (off), as globally.
         idle = None if isinstance(idle, bool) else _coerce_num(int, idle, None)
         values["idle_compact_after_seconds"] = None if idle is None else max(0, idle)
+        # A malformed chain stays declared: it loses its bad rungs, it never becomes the root chain.
+        chain = values["fallback_providers"]
+        values["fallback_providers"] = chain if chain is None or isinstance(chain, list) else [chain]
+        values["pin"] = _gateway_bool(values["pin"], False) or None
         return cls(**values)
 
 
