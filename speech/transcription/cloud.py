@@ -39,7 +39,7 @@ _ASR_TEXT_RE = re.compile(
 
 def _has_xai_stt_credentials() -> bool:
     from hermes_cli.auth_xai import resolve_xai_http_credentials  # health: allow PLC0415 -- call-time import keeps the auth stack off this module's import path
-    return bool(resolve_xai_http_credentials().get("api_key"))
+    return bool(resolve_xai_http_credentials(probe=True).get("api_key"))
 
 
 def _with_openai_client(api_key: str, base_url: Optional[str], file_path: str, log_label: str, body):

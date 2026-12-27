@@ -5,14 +5,15 @@ The assembly opens a handle with ``open_store_admin(target, *, read_only=True)``
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import hashlib
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, ContextManager, Iterable, Literal, Mapping, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, Collection, ContextManager, Iterable, Literal, Mapping, Optional, Protocol, runtime_checkable
 
-from .errors import PersistenceError
+from .errors import PermanentStoreError, PersistenceError
 
 __all__ = [
-    "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "ProfileRepairAdmin", "RepairGuard", "SESSION_ID_BLOCK",
+    "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "MoveProgress", "MoveSourceUnreadable", "ProfileRepairAdmin", "RepairGuard", "SESSION_ID_BLOCK",
     "SessionFileMove", "SessionCopyDelta", "SessionCopyMarks", "SessionCopyReader", "SessionCopyWentBack", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
     "StoreAdmin",
 ]
@@ -31,6 +32,29 @@ BROWSE_RECONCILE_PURPOSE = "browse_schema_reconcile"
 
 # How many message ids one block of ``ProfileRepairAdmin.take_session_id_block`` holds.
 SESSION_ID_BLOCK = 16_777_216
+
+
+class MoveSourceUnreadable(PermanentStoreError):
+    """The store a session is moved out of cannot be read; the one it goes to is not at fault."""
+
+
+@dataclass(slots=True)
+class MoveProgress:
+    """How far one session's ``land_moved_session`` has come, kept by the caller between calls so that the next one reads nothing again. A new one is always right."""
+
+    landed: int = 0  # so many messages of the source are here, as the session's first
+    after_id: int = 0  # the source's number of the last of them
+    digest: Any = field(default_factory=hashlib.blake2b)  # of those messages, in order
+    seen: tuple | None = None  # what the session here looked like right after; None: look again
+    row_in: bool = False
+    why: str = ""
+
+    def restart(self) -> None:
+        self.landed, self.after_id, self.digest, self.row_in = 0, 0, hashlib.blake2b(), False
+
+    def advance(self, source_id: int, add: Callable[[Any], None]) -> None:
+        self.landed, self.after_id = self.landed + 1, source_id
+        add(self.digest)
 
 
 @dataclass(frozen=True, slots=True)
@@ -415,6 +439,19 @@ class ProfileRepairAdmin(Protocol):
     def import_moved_session(self, payload: Mapping[str, Any], *, profile_name: str,
                              replace: bool = False) -> Literal["present", "imported", "replaced"]:
         """Import a moved session; ``present`` when it is already here, or with ``replace`` its row, messages and usage become the payload's (``replaced``); ``ValueError`` for ``replace`` with a payload that carries no ``messages``."""
+        ...
+
+    def wait_for_writers(self, patience_s: float) -> None:
+        """Return once every write that had begun on this store is committed or gone; ``StoreContention`` when one lasts longer than ``patience_s``, ``CorruptStoreError`` for an empty or foreign file. With the store's directory renamed first, a handle opened before commits nothing after this."""
+        ...
+
+    def land_moved_session(self, source: "ProfileRepairAdmin", session_id: str, progress: "MoveProgress", *, profile_name: str,
+                           hold_s: float, deadline: float | None = None) -> Literal["present", "imported", "partial", "differs"]:
+        """Bring a session of ``source``, which nobody writes any more, here in several writes that each insert for about ``hold_s`` seconds, one message at least, so other writers get in between. ``present`` when all of it was here, ``imported`` when all is now, ``partial`` when ``deadline`` (``time.monotonic``) passed first (call again with the same ``progress``, or a new one after a restart), ``differs`` when the session here is another than the source's or its beginning: ``progress.why`` says where, and nothing here is lowered or replaced. :class:`MoveSourceUnreadable` when the source cannot be read."""
+        ...
+
+    def moved_sessions_missing(self, source: "ProfileRepairAdmin", *, copies: Collection[str] = (), only: Collection[str] | None = None) -> dict[str, str]:
+        """Each session of ``source`` (of ``only`` when given) that is not wholly here, with the first thing that is missing or different: its messages in order with every field, its usage, its row. Read in one snapshot of each store. A session in ``copies`` was given to the source and must have no messages and no usage there. Not compared: what each store numbers or derives itself, and what is set on a session in the store that lists it (title, pin, archive, read mark, project). Empty: the source can go."""
         ...
 
     def delete_moved_session(self, session_id: str) -> bool:

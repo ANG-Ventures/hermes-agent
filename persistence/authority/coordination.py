@@ -469,6 +469,7 @@ class ClaimedObligation:
     adopted: bool = False
     not_before: Optional[float] = None
     routing_metadata: Optional[str] = None
+    created_at: float = field(default=0.0, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -761,6 +762,6 @@ class CoordinationRepository(SubagentLedger, UndeliveredChatReads, Protocol):
         """One read: the ``failed`` rows on ``platform`` stamped exactly to ``owner`` with the expected profile (``'default'`` for None); ``owner.started_at`` None returns () without a read."""
         ...
 
-    def list_pending_obligation_sessions(self) -> frozenset[str]:
-        """One non-creating read: distinct ``session_key`` values with obligations in ``pending``, ``attempting`` or ``failed``, or an empty set when the obligations table does not exist yet."""
+    def list_pending_obligation_sessions(self) -> dict[str, float]:
+        """One non-creating read: each ``session_key`` with obligations in ``pending``, ``attempting`` or ``failed``, mapped to the newest one's ``created_at``, or an empty dict when the obligations table does not exist yet."""
         ...

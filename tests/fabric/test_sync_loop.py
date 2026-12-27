@@ -883,6 +883,43 @@ def test_a_tree_that_could_not_be_read_or_sent_is_owed_until_it_is_there(rig, ca
     assert pull_module._acked(rig.host.home, SID) == rig.central.position(SID)["version"]
 
 
+def test_a_tail_is_not_acknowledged_while_this_store_has_a_tree_the_copy_never_got(rig):
+    """42ee0e54a41f; model `tail-acked-without-tree` (card t_f608c341): a tail carries rows only, and filing one
+    dropped the owed tree, so the version was acknowledged and a pull here could replace the only copy of it."""
+    trees = [None]
+    rig.source.tree = lambda _sid: trees[-1]
+    _begin(rig)
+    rig.run(1)
+    acknowledged = pull_module._acked(rig.host.home, SID)
+    assert acknowledged == rig.central.position(SID)["version"]
+    taken = dict(rig.pushes()[0][0], host="gpu-box", epoch=2, base_epoch=1, prev_hash="",
+                 base_version=rig.central.position(SID)["version"], grant=dict(_granted("gpu-box", 2)(SID)))
+    assert rig.central.push(taken)["result"] == "applied"           # the session moved; this computer was silent
+
+    trees.append(_tree(3, 1))                                       # what it compacted before it noticed
+    _compact(rig)
+    rig.run(20)
+    assert rig.central.tails()                                      # the rows are filed; the tree is in no copy
+    assert pull_module._acked(rig.host.home, SID) in (0, acknowledged)
+    with pytest.raises(UnpushedRows):
+        arrive(rig.host.home, SID, 3, lambda _sid: _pulled_copy(rig), profile_name="default", wait_s=0.0)
+    assert rig.host.rows()[-1]["content"] == "summary"              # nothing here was replaced
+
+
+def test_a_tail_of_a_store_with_no_tree_is_acknowledged(rig):
+    """The other side of 42ee0e54a41f: with no tree to lose, the tail is all there is and a return is not held."""
+    _begin(rig)
+    rig.run(1)
+    acknowledged = pull_module._acked(rig.host.home, SID)
+    taken = dict(rig.pushes()[0][0], host="gpu-box", epoch=2, base_epoch=1, prev_hash="",
+                 base_version=rig.central.position(SID)["version"], grant=dict(_granted("gpu-box", 2)(SID)))
+    assert rig.central.push(taken)["result"] == "applied"
+    _compact(rig)                                                   # a compaction, in a home with no summary tree
+    rig.run(20)
+    assert rig.central.tails() and pull_module._acked(rig.host.home, SID) > acknowledged
+    assert arrive(rig.host.home, SID, 3, lambda _sid: _pulled_copy(rig), profile_name="default", wait_s=0.0) is True
+
+
 def test_an_lcm_store_made_while_the_loop_runs_is_read(rig):
     (rig.tmp / "alias").symlink_to(rig.host.home)
     source = _source(rig.tmp / "alias")

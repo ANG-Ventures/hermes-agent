@@ -217,7 +217,7 @@ class XAIImageGenProvider(StaticImageGenProvider):
     label = "xAI (Grok)"
 
     def is_available(self) -> bool:
-        return bool(resolve_xai_http_credentials().get("api_key"))
+        return bool(resolve_xai_http_credentials(probe=True).get("api_key"))
 
     def list_models(self) -> list[dict[str, Any]]:
         return catalog_rows(_catalog(), ("display", "speed", "strengths"))

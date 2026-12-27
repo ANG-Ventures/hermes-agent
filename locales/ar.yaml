@@ -1375,6 +1375,7 @@ platform:
         arg_name: "المهارة المراد تشغيلها"
         arg_args: "وسائط اختيارية للمهارة"
         unknown: "مهارة غير معروفة: `{name}`. ابدأ الكتابة للحصول على اقتراحات الإكمال التلقائي."
+        loading: "لا تزال قائمة المهارات قيد التحميل. حاول استخدام `{name}` مرة أخرى بعد قليل."
       auto_args_description: "الوسائط: {args_hint}"
       auto_description_fallback: "تشغيل /{name}"
     forum:
