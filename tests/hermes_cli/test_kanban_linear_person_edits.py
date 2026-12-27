@@ -649,11 +649,15 @@ def test_a_persons_edits_are_seen_behind_a_live_panel_of_ours(tmp_path, monkeypa
     assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] and len(b.said()) == 1
 
 
+def _masks(b):
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + "        withheld_texts: true\n        masked_texts: true\n")
+
+
 def _masked(tmp_path, monkeypatch):
     """A split board with ``masked_texts``: Linear holds the card's first line and the mark, the board all of it."""
     b = Board(tmp_path, monkeypatch, split=True)
-    cfg = kb.kanban_home() / "config.yaml"
-    cfg.write_text(cfg.read_text() + "        withheld_texts: true\n        masked_texts: true\n")
+    _masks(b)
     b.edit("--body", SECRET_BODY)
     assert b.sync()["exit"] == 0 and b.state == lo.CONFIRMED and km.MARK in b.issue[1]
     return b
@@ -765,6 +769,45 @@ def test_a_person_release_masks_what_the_agent_wrote_while_held(tmp_path, monkey
     assert step["exit"] == 0 and b.held == [], step
     assert b.local[:2] == (HUMAN, mine) and b.issue[0] == HUMAN and b.state == lo.CONFIRMED
     assert b.issue[1] == f"{mine.partition(chr(10))[0]}\n\n{km.MARK}" and VALUE not in b.fake.sent_text()
+
+
+def test_a_person_release_masks_no_description_linear_has_in_full(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Both sides wrote the same one while the title was held. A mask of it would make Linear's look like an edit."""
+    b = Board(tmp_path, monkeypatch, split=True)
+    _masks(b)
+    b.edit("--title", AGENT)
+    b.fake.person_edit(b.iid, title=HUMAN)
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
+    b.edit("--body", SECRET_BODY)
+    b.fake.person_edit(b.iid, description=SECRET_BODY)
+    b.run("linear-release", b.card, "--stands", "person")
+    for _ in range(2):                                             # only our record on the issue waits for the filter
+        assert b.held == [] and b.state == lo.PENDING and len(b.said()) == 1
+        assert b.local[:2] == b.issue[:2] == (HUMAN, SECRET_BODY)
+        step = b.sync()
+        assert step["exit"] == 3 and "secret_pattern:body" in step["stdout"], step
+    b.edit("--body", ABOVE)                                        # a new text of the agent's gets its mask
+    step = b.sync()
+    assert step["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED, step
+    assert b.issue[1] == f"Check the login job.\n\n{km.MARK}" and VALUE not in b.fake.sent_text()
+
+
+def test_a_person_release_beside_an_unsent_title_leaves_a_hold_the_person_can_end(tmp_path, monkeypatch,
+                                                                                  all_assignees_spawnable):
+    """The same description on both sides, but the agent's title cannot leave beside it: that is still a hold."""
+    b = Board(tmp_path, monkeypatch, split=True)
+    _masks(b)
+    b.edit("--title", AGENT, "--body", "alpha step")
+    b.fake.person_edit(b.iid, description="bravo step")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit body"]
+    b.edit("--body", SECRET_BODY)
+    b.fake.person_edit(b.iid, description=SECRET_BODY)
+    b.run("linear-release", b.card, "--stands", "person")
+    assert b.held == ["person_edit body untaken"] and b.local[:2] == (AGENT, SECRET_BODY)
+    b.fake.person_edit(b.iid, description="bravo step")
+    step = b.sync()
+    assert step["exit"] == 0 and b.held == [] and VALUE not in b.fake.sent_text(), step
+    assert b.local[:2] == b.issue[:2] == (AGENT, "bravo step") and b.state == lo.CONFIRMED
 
 
 def test_an_agent_release_names_only_the_title_beside_a_text_a_send_would_mask(tmp_path, monkeypatch, all_assignees_spawnable):
@@ -1043,6 +1086,19 @@ def test_a_release_cannot_settle_a_title_both_sides_have(b):
     assert step["exit"] == 0 and b.held == [] and b.local[:2] == b.issue[:2] == (AGENT, "alpha step"), step
 
 
+def test_a_collision_both_sides_settled_on_a_title_the_board_may_not_send_can_be_released(b):
+    """Nothing is left to choose there, so the release ends it; what then holds the card ends with a correction."""
+    b.edit("--title", AGENT, "--body", "alpha step")
+    b.fake.person_edit(b.iid, title=LONG)
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
+    b.edit("--title", LONG)
+    b.run("linear-release", b.card, "--stands", "person")
+    assert b.held == ["person_edit title untaken"] and (b.local[:2], b.issue[:2]) == ((LONG, "alpha step"), (LONG, "alpha note"))
+    b.fake.person_edit(b.iid, title=HUMAN)
+    step = b.sync()
+    assert step["exit"] == 0 and b.held == [] and b.local[:2] == b.issue[:2] == (HUMAN, "alpha step"), step
+
+
 def test_an_agent_release_stays_open_beside_a_text_of_the_boards_own(b):
     """The person's title is not on the card, so there is one to release; the description is changed on the board."""
     b.edit("--body", "alpha step")
@@ -1140,6 +1196,57 @@ def test_an_untaken_hold_ends_when_the_person_writes_what_the_board_has(b):
     step = b.sync()
     assert step["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED, step
     assert b.local[:2] == b.issue[:2] == (OLD, "alpha step")
+
+
+def test_an_untaken_hold_ends_when_the_texts_agree_though_the_record_may_not_be_written(tmp_path, monkeypatch,
+                                                                                         all_assignees_spawnable):
+    """A split board has a record of its own on the issue, with both texts in it. The title keeps that from being written,
+    but no text is left for the person to settle: the card is pending, as without the key."""
+    b = Board(tmp_path, monkeypatch, split=True)
+    _took(b, LINE, "import")
+    b.edit("--body", "alpha step")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"] and len(b.said()) == 1
+    b.fake.person_edit(b.iid, description="alpha step")
+    for _ in range(2):
+        step = b.sync()
+        assert step["exit"] == 3 and b.held == [] and b.state == lo.PENDING and "secret_pattern:title" in step["stdout"], step
+    assert b.local[:2] == b.issue[:2] == (LINE, "alpha step") and len(b.said()) == 1 and b.sent("IssueUpdate") == []
+    b.edit("--body", "alpha third")                                # a text to send again: held again
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"] and b.issue[1] == "alpha step"
+    b.fake.person_edit(b.iid, description="alpha third")
+    assert b.sync()["exit"] == 3 and b.held == []
+    b.fake.person_edit(b.iid, title=HUMAN)                         # and the correction is still read
+    step = b.sync()
+    assert step["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED, step
+    assert b.local[:2] == b.issue[:2] == (HUMAN, "alpha third")
+
+
+def test_a_text_taken_back_beside_a_title_a_new_rule_refuses_is_confirmed(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Linear has all of the card then, our record too: nothing is left to send, whatever the filter says of the title."""
+    b = Board(tmp_path, monkeypatch, split=True)
+    b.edit("--title", "hot card")
+    assert b.sync()["exit"] == 0 and b.state == lo.CONFIRMED
+    monkeypatch.setattr("agent.redact.egress_rules", lambda text: ("assignment",) if "hot" in text else ())
+    b.edit("--body", "alpha step")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"]
+    b.edit("--body", "alpha note")
+    step = b.sync()
+    assert b.held == [] and b.state == lo.CONFIRMED, step
+
+
+def test_texts_that_agree_beside_a_moved_issue_are_held_for_the_move(tmp_path, monkeypatch, all_assignees_spawnable):
+    """The hold on the title ends, the one for the status the person set does not go unsaid."""
+    b = Board(tmp_path, monkeypatch, split=True)
+    _took(b, LINE, "import")
+    b.edit("--body", "alpha step")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"]
+    before = b.fake.issues[b.iid]["state"]
+    b.fake.person_edit(b.iid, description="alpha step", state="state-done")
+    for _ in range(2):
+        assert b.sync()["exit"] == 3 and b.held == ["status_request local=ready linear=Done"]
+    b.fake.person_edit(b.iid, title=HUMAN, state=before)
+    step = b.sync()
+    assert step["exit"] == 0 and b.held == [] and b.local[:2] == b.issue[:2] == (HUMAN, "alpha step"), step
 
 
 def test_an_untaken_hold_stays_while_the_secret_stores_cannot_be_read(tmp_path, monkeypatch, all_assignees_spawnable):

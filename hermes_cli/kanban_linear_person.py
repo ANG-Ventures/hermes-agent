@@ -199,7 +199,7 @@ def decide(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: O
             lo._hold(conn, rev, remote, f"{lo._hold_reason(rev, remote, edits(conn, rev, remote))} {UNTAKEN}", comments)
             stop = lo.CONFLICT, "person_edit"
         why, stuck = _stuck(conn, transport, rev) if stop is None and rev.kind == "card" else ("", [])
-        if why and (remote is None or not stuck):
+        if why and (remote is None or not stuck or _only_record_differs(conn, rev, remote)):
             stop = lo.PENDING, why
         if stop is not None:
             return rev, remote, stop
@@ -316,6 +316,23 @@ def edited_during_send(conn: sqlite3.Connection, rev: lo.Revision, remote: Optio
     return edited
 
 
+def _same_texts(conn: sqlite3.Connection, rev: lo.Revision, remote: dict) -> bool:
+    """The issue has the title and description of the card ``rev``, whatever our record on the issue says."""
+    found, mine = lo._guarded(remote), lo._guarded(rev.payload)
+    if found is None or mine is None:
+        return False
+    theirs = _guards(conn, rev.key, lo._text_values(found, rev.payload["state"]["body"], remote=True))
+    ours = _guards(conn, rev.key, lo._text_values(mine))
+    return all(theirs[f] == ours[f] for f in lo.TEXT_FIELDS)
+
+
+def _only_record_differs(conn: sqlite3.Connection, rev: lo.Revision, remote: dict) -> bool:
+    """Linear does not confirm the card ``rev``, but no text is left to settle with a person, nor anything else they
+    changed: a hold would ask them for nothing. What is unsent waits for the send filter."""
+    return not (remote.get("status_request") or lo._matches(remote, rev.payload, lo._loose(conn, rev))
+                or edits(conn, rev, remote)) and _same_texts(conn, rev, remote)
+
+
 def _both_changed(conn: sqlite3.Connection, rev: lo.Revision, remote: dict) -> bool:
     """A text of the card ``rev`` was changed on both sides, to different text."""
     found, mine = lo._guarded(remote), lo._guarded(rev.payload)
@@ -351,7 +368,7 @@ def take_corrected(conn: sqlite3.Connection, transport: Any) -> None:
             for rev in revs[at:at + size]:
                 rev, remote, stop = merge(conn, transport, rev, transport.read("card", rev.remote_id))
                 if stop is None and remote and (
-                        lo._matches(remote, rev.payload) or _both_changed(conn, rev, remote)
+                        _same_texts(conn, rev, remote) or _both_changed(conn, rev, remote)
                         or not (edits(conn, rev, remote) or _stuck(conn, transport, rev)[1])):
                     _refused(conn, transport, rev.key, rev.payload["state"])   # raises while the secret stores cannot be read
                     with kb.write_txn(conn):
@@ -362,23 +379,35 @@ def take_corrected(conn: sqlite3.Connection, transport: Any) -> None:
         transport.end_batch()
 
 
-def before_release(conn: sqlite3.Connection, transport: Any, card: str) -> dict:
+def before_release(conn: sqlite3.Connection, transport: Any, card: str, stays: Optional[dict]) -> dict:
     """The card before the transaction of a release, with the masks a send of it would make by now:
     :func:`_refuse_to_strand` judges the agent's text in the form it leaves in. Only the card's own texts get one: Linear
-    holds the person's in full."""
+    holds the person's in full. None is made of a description that ``stays``, the texts of the issue where the release lets
+    them stand, has in full too: with a mask of it here, Linear's would read as a person's edit."""
     state = cap._state(conn, "card", card)
-    if state is not None and getattr(transport, "person_edits", False):
+    if state is not None and getattr(transport, "person_edits", False) and not _in_full(conn, card, state, stays):
         transport.refusal(lo.Revision("card", card, 0, "", lo._payload("card", card, state)))
     return state or {}
 
 
-def _refuse_to_strand(conn: sqlite3.Connection, transport: Any, card: str, local: dict, texts: dict) -> None:
+def _in_full(conn: sqlite3.Connection, card: str, state: dict, found: Optional[dict]) -> bool:
+    """``found``, read from Linear, has exactly the description of the card's ``state``, and no masked form of it is known."""
+    if found is None:
+        return False
+    body = lo._text_values(state)["body"]
+    return lo._text_values(found, state["body"], remote=True)["body"] == body == km.sent_form(conn, "card", card, "body", body)
+
+
+def _refuse_to_strand(conn: sqlite3.Connection, transport: Any, card: str, local: dict, texts: dict,
+                      agreed: Any = ()) -> None:
     """``linear-release`` would leave ``texts`` on the card, one of them unsent. Beside a text the send filter refuses that
     one can never leave, and without a hold no later edit in Linear is read: refused, still held. ``texts`` is ``local``
-    itself for ``--stands agent``: refused only for a text that Linear has too."""
+    itself for ``--stands agent``: refused only for a text that Linear has too. Not refused for the fields ``agreed``, that
+    were held as a collision and are the same on both sides by now: the next flush holds the card for one that may not be
+    sent as :data:`UNTAKEN`, which a correction in Linear ends."""
     from hermes_cli.kanban_linear_transport import TransportRefused
     try:
-        refused = _refused(conn, transport, card, {**local, **texts})
+        refused = {f: v for f, v in _refused(conn, transport, card, {**local, **texts}).items() if f not in agreed}
     except TransportRefused as exc:
         raise lo.LinearOutRefused(RELEASE_REFUSED, f"refused: {card}'s texts cannot be judged ({exc.code}); nothing "
                                   "changed") from None
@@ -419,7 +448,9 @@ def release(conn: sqlite3.Connection, transport: Any, card: str, reason: str, fo
     texts = {f: found[f] if f in held or lo._guard(f, baseline[f]) not in rows.get(f, ()) else local[f]
              for f in lo.TEXT_FIELDS}
     if any(lo._guard(f, text) != lo._guard(f, baseline[f]) for f, text in lo._text_values(texts).items()):
-        _refuse_to_strand(conn, transport, card, local, texts)
+        own = lo._text_values({f: local[f] for f in lo.TEXT_FIELDS})
+        _refuse_to_strand(conn, transport, card, local, texts, () if reason.endswith(f" {UNTAKEN}") else
+                          [f for f, text in own.items() if lo._guard(f, text) == lo._guard(f, baseline[f])])
     return texts, baseline
 
 

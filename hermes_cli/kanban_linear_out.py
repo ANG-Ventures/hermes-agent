@@ -1571,7 +1571,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
         # H1: the read put the card's current local header on Linear's text; only that comes off for the baseline,
         # and ``person`` keeps it on the local body. A Linear text led by ``origin:`` is never applied.
         from hermes_cli import kanban_linear_person as person
-        before = person.before_release(conn, transport, card).get("body")
+        before = person.before_release(conn, transport, card, found if stands == "person" else None).get("body")
         if stands == "person":   # t_1e895c38: what the mark of a masked text hides is back
             restored = found if origin_in_linear(found["body"], before) else km.imported(conn, card, found, before)
             if restored is None:
