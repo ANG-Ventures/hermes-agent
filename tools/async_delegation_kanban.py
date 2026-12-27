@@ -32,6 +32,10 @@ logger = logging.getLogger("agent.subagents.background")
 #: Card event that marks a unit's record drained (delivered, settled); the card status alone is not
 #: the marker, so a ``/stop`` that archives a card whose runner already wrote ``done`` still drains.
 DRAINED_EVENT = "delegation_drained"
+#: ``tasks`` rows without that marker (one ``?``: DRAINED_EVENT). The drained ids are read ONCE per
+#: query: as a correlated NOT EXISTS, SQLite walks every drained event for every ended card, on
+#: every 5 s tick of every gateway (t_3d90ff2c).
+_NOT_DRAINED = "tasks.id NOT IN (SELECT e.task_id FROM task_events e WHERE e.kind = ?)"
 #: Card statuses that end a unit: the runner completed it, K2 parked it, or a cancel archived it.
 ENDED_STATUSES = ("done", "blocked", "archived")
 #: The ``delegations`` card of a unit whose record is terminal or missing is archived after this.
@@ -622,7 +626,7 @@ def _ended_cards(conn) -> List[Any]:
         f"SELECT id, status, body, created_at, "
         "(SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id = tasks.id) AS ended_at "
         f"FROM tasks WHERE status IN ({marks}) "
-        "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = tasks.id AND e.kind = ?)",
+        f"AND {_NOT_DRAINED}",
         (*ENDED_STATUSES, DRAINED_EVENT),
     ).fetchall()
 
@@ -1097,7 +1101,7 @@ def _archive_stale_cards(records: Dict[str, Dict[str, Any]], profile_home: Path)
         with kb.connect_closing(board=_board()) as conn:
             rows = conn.execute(
                 "SELECT id, status, body FROM tasks WHERE status != 'archived' AND created_at < ? "
-                "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = tasks.id AND e.kind = ?)",
+                f"AND {_NOT_DRAINED}",
                 (int(cutoff), DRAINED_EVENT)).fetchall()
             for row in rows:
                 body = parse_card_body(row["body"])

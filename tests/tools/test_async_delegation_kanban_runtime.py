@@ -567,6 +567,42 @@ def test_settle_moves_the_live_record_out_of_active(monkeypatch, tmp_path, spawn
     assert "running" not in ad._ACTIVE_STATES or ad._records[did]["status"] not in ad._ACTIVE_STATES
 
 
+def test_card_end_read_stays_linear_in_drained_cards():
+    """Four times the drained history costs about four times the read, never sixteen; an ended card
+    without the marker is still the one row returned."""
+    from hermes_cli import kanban_db as kb
+
+    def _steps(conn):
+        steps = []
+        conn.set_progress_handler(lambda: steps.append(1), 100)
+        try:
+            rows = akb._ended_cards(conn)
+        finally:
+            conn.set_progress_handler(None, 0)
+        return len(steps), [r["id"] for r in rows]
+
+    def _drained(conn, start, stop):
+        with kb.write_txn(conn):
+            ids = [f"t_{i:08x}" for i in range(start, stop)]
+            conn.executemany("INSERT INTO tasks (id, title, body, status, created_at) VALUES (?, 'u', '{}', "
+                             "'archived', 1)", [(i,) for i in ids])
+            conn.executemany("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, ?, '{}', 1)",
+                             [(i, akb.DRAINED_EVENT) for i in ids])
+
+    kb.create_board(akb._board())
+    with kb.connect_closing(board=akb._board()) as conn:
+        with kb.write_txn(conn):
+            conn.execute("INSERT INTO tasks (id, title, body, status, created_at) VALUES ('t_undrained', 'u', '{}', "
+                         "'done', 1)")
+        _drained(conn, 0, 200)
+        small, ids = _steps(conn)
+        assert ids == ["t_undrained"]
+        _drained(conn, 200, 800)
+        large, ids = _steps(conn)
+    assert ids == ["t_undrained"]
+    assert large < small * 8, (small, large)
+
+
 def test_settle_refuses_non_terminal_state(monkeypatch, tmp_path, spawner):
     handle, _ = _dispatch(monkeypatch, tmp_path, spawn_fn=spawner)
     did = handle["delegation_id"]
