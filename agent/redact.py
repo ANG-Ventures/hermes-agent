@@ -27,7 +27,7 @@ from agent.redact_connstr import _CONNSTR_GATE, _CONNSTR_SECRET_KEY_RE, _KV_CONN
 from agent.redact_control_split import mask_control_split_tokens, mask_prefix_matches
 from agent.redact_db_url import _DSN_PW_PLACEHOLDER_RE, _is_userinfo_placeholder, redact_db_url_query_passwords
 from agent.redact_discord import _redact_discord_tokens
-from agent.redaction.field_dumps import _YAML_CFG_NAMES, redact_labelled_fields
+from agent.redaction.field_dumps import _YAML_ASSIGN_RE, _YAML_CFG_NAMES, _YAML_FILE_ASSIGN_RE, redact_labelled_fields
 from agent.redact_credential_stores import (
     _LINE_NUMBER_GUTTER, _SECRET_CFG_NAMES, aws_credential_process_keys, outside_spans,
     outside_url_lines, may_have_assignment_key, redact_credential_store_lines,
@@ -396,17 +396,6 @@ _CFG_DOTTED_RE = re.compile(
 # matched, so the rendered read of a secret-bearing file leaked what the raw text masked.
 _CFG_ANCHORED_RE = re.compile(
     rf"(^[ \t]*{_LINE_NUMBER_GUTTER}(?:export[ \t]+)?[A-Za-z0-9_\-]*{_SECRET_CFG_NAMES}[A-Za-z0-9_\-]*)={_CFG_VALUE}",
-    re.IGNORECASE | re.MULTILINE,
-)
-
-# YAML / colon config: bare-key quoted scalars cannot match _JSON_FIELD_RE.
-# Match escaped double quotes, doubled single quotes, or an unquoted token.
-# An unterminated quote masks to end-of-line; no branch crosses LF or CRLF.
-# NOTE(perf): possessive where the successor is disjoint; the leading class
-# stays backtrackable (see _CFG_DOTTED_RE).
-_YAML_ASSIGN_RE = re.compile(
-    rf"(^[ \t]*+{_LINE_NUMBER_GUTTER}[A-Za-z0-9_.\-]*{_YAML_CFG_NAMES}[A-Za-z0-9_.\-]*+)(:[ \t]*+)"
-    r"(\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'(?:''|[^'\r\n])*'|['\"][^\r\n]*|[^\s&]++)",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -1845,10 +1834,11 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False, secret_fil
             if (quote and not inner) or named and (_DSN_PW_PLACEHOLDER_RE.fullmatch(rest)
                                                    or rest[:2] == "{{" and rest[-2:] == "}}"):  # Helm/Jinja
                 return m.group(0)
-            if not _should_redact_assignment(key, inner, check_keyword=True):
+            first, *more = (inner.split(None, 1) if secret_file else ()) or (inner,)
+            if not any(_should_redact_assignment(key, v, check_keyword=True) for v in (inner, first)):
                 return m.group(0)
-            return f"{key}{sep}{quote}{mask(inner)}{quote}"
-        text = _YAML_ASSIGN_RE.sub(_redact_yaml, text)
+            return f"{key}{sep}{quote}{mask('' if more else inner)}{quote}"  # no head/tail of a passphrase
+        text = (_YAML_FILE_ASSIGN_RE if secret_file else _YAML_ASSIGN_RE).sub(_redact_yaml, text)
     return text
 
 

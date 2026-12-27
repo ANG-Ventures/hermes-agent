@@ -2,6 +2,7 @@
 filter that matched nothing. Every value is made up."""
 
 import json
+import time
 
 import pytest
 
@@ -103,6 +104,28 @@ def test_a_web_address_in_a_secret_file_does_not_unmask_its_other_lines(wrap, co
     _assert_masked(wrap.format(command), text)
     out = redact_terminal_output(text, wrap.format(command), force=True)
     assert [line for line in out.splitlines() if "url" in line] == [line for line in text.splitlines() if "url" in line]
+
+
+@pytest.mark.parametrize("command", ["cat ~/.hermes/config.yaml", "ssh studio 'cat ~/.hermes/config.yaml'"])
+@pytest.mark.parametrize("url", ["", "base_url: https://api.example.com/v1\n"])
+@pytest.mark.parametrize(("value", "shown"), [
+    ("first second third", "***"),
+    ("first second third  # keep this note", "***  # keep this note"),
+    ("one#two three&four", "***"),
+    ("one two\tthree  \r", "***  \r"),
+    ("'one two three four five'  # note", "'***'  # note"),
+    ("null  # not set", "null  # not set"),
+])
+def test_a_passphrase_with_spaces_is_masked_to_its_end(command, url, value, shown):
+    text = f"{url}db_password: {{}}\nmax_tokens: 100 # cap\nnext: plain words stay\n"
+    assert redact_terminal_output(text.format(value), command, force=True) == text.format(shown)
+
+
+def test_a_long_run_of_spaces_in_a_secret_file_is_read_in_linear_time():
+    text = "db_password: a" + " " * 200_000 + "b\n" + "db_password: a" + " " * 200_000 + "#\n"
+    start = time.perf_counter()
+    redact_terminal_output(text, "cat ~/.hermes/config.yaml", force=True)
+    assert time.perf_counter() - start < 5.0
 
 
 def test_an_address_keeps_its_query_and_an_address_under_a_secret_name_stays():
