@@ -61,12 +61,13 @@ def _answers() -> list:
 
 
 _REPORT = """
-import json, logging, os, subprocess, sys
+import json, os, subprocess, sys
 def report(*_a, **_k):
     from agent.execution import current
     now = current()
     print("REPORT", json.dumps([now.kind, now.owns_card, now.task_id]), flush=True)
-    logging.shutdown()
+    import hermes_logging
+    hermes_logging.flush_log_queue()  # os._exit does not
     if len(sys.argv) < 2 or sys.argv[1] != "nested":
         subprocess.run([sys.executable, "-c", "import sys; sys.argv = ['hermes', 'nested']\\n" + NESTED], check=True)
     os._exit(0)

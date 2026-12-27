@@ -16,7 +16,7 @@ from contextvars import ContextVar, Token
 from typing import Callable, Iterator, Mapping, MutableMapping, TypeVar, overload
 
 from agent import execution
-from hermes_scope import current_state
+from hermes_scope import _STATE as _SCOPE_STATE, current_state
 
 _log = logging.getLogger(__name__)
 _T = TypeVar("_T", bool, str)
@@ -66,6 +66,7 @@ _LOGGED_MISMATCHES: set[tuple[str, str, str]] = set()
 # and kept: these predicates run on every tool call. _OFF_HOMES repeats the homes that read off, for the hot path.
 _MODES: dict[str | None, str] = {}
 _OFF_HOMES: set[str | None] = set()
+_child_flag, _scope_node = _DELEGATED_CHILD_CONTEXT.get, _SCOPE_STATE.get
 
 
 def _executions_mode() -> str:
@@ -78,7 +79,7 @@ def _executions_mode() -> str:
             from hermes_cli.record_switch import active_mode
 
             mode = active_mode("executions")
-        except Exception as exc:  # a trimmed install, a corrupt frozen config
+        except Exception as exc:  # health: allow BLE001 -- trimmed install, corrupt config: a question must be answered
             mode = "off"
             _log.warning("records.executions could not be read, off for this process: %r", exc)
         _MODES[home] = mode
@@ -105,7 +106,7 @@ def _log_difference(was: bool | str, new: Callable[[], bool | str]) -> None:
         if now == was:
             return
         kind = execution.current().kind
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- shadow: the fault is the difference logged below
         now, kind = exc, "error"
     predicate = caller = sys._getframe(2)
     while caller.f_code.co_filename == __file__ and caller.f_back:
@@ -255,9 +256,10 @@ def delegation_root_session_id() -> str:
 
 def is_delegated_child_context() -> bool:
     """Return True while code is running for a delegate_task child."""
-    if current_state().home in _OFF_HOMES:  # the hot path: within twice the cost of the bare flag
-        return _DELEGATED_CHILD_CONTEXT.get()
-    return _answer(_DELEGATED_CHILD_CONTEXT.get,
+    node = _scope_node()  # current_state() spelled out: with the switch off this costs under twice the bare flag
+    if (None if node is None else node.state.home) in _OFF_HOMES:
+        return _child_flag()
+    return _answer(_child_flag,
                    lambda: any(e.kind == "delegate_child" for e in execution.lineage()))
 
 

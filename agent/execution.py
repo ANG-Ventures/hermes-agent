@@ -73,7 +73,7 @@ def enter_process_from_env(kind: str = "") -> None:
     try:
         execution = from_process_env()
         enter_process(replace(execution, kind=kind) if kind else execution)
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- must never stop a start; one line, not a traceback at each boot
         enter_process(_UNKNOWN)
         _log.warning("execution unknown: this process could not be described from its environment: %r", exc)
 
@@ -101,7 +101,7 @@ def _starter() -> Execution:
     """:func:`current`, or ``unknown`` if it fails: a child, a cron job and a turn start whatever this module does."""
     try:
         return current() or _UNKNOWN
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- must never stop a turn, a cron job or a child
         _log.warning("execution unknown: what starts here has no known parent: %r", exc)
         return _UNKNOWN
 
