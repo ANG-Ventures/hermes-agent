@@ -513,3 +513,44 @@ def test_write_failure_with_no_row_stays_failed(board, monkeypatch):
     monkeypatch.setattr(mh, "_load_pr_hold", lambda root: Mod)
     out = mh.apply(["o/r#5"], why="w", by="b", hold=mh.pr_hold_set, ready=lambda *a: 0)
     assert out["o/r#5"]["ok"] is False and out["o/r#5"]["hold"] == "failed: ledger append failed"
+
+
+_REFUSAL = """
+def refusal(repo, pr):
+    return @REFUSAL@
+"""
+
+
+def test_a_hold_nobody_owes_a_read_is_refused_until_the_reason_names_its_end(real_writer, monkeypatch):
+    """t_c5548498: 46 worker holds in a day kept PRs outside the kept classes waiting for an operator."""
+    root, install, flips = real_writer
+    monkeypatch.setattr(mh, "_default_refusal", lambda: mh.pr_hold_refusal)
+
+    def says(text):
+        install(root, root)
+        with open(root / "scripts" / "lib" / "pr_hold.py", "a", encoding="utf-8") as f:
+            f.write(_REFUSAL.replace("@REFUSAL@", text))
+    says("'%s#%d is not a kept class: it lands itself' % (repo, pr)")
+    with kb.connect() as conn:
+        tid, run = _claimed(conn)
+        with pytest.raises(fr.DraftPrError, match="o/r#5 is not a kept class: it lands itself.*until: <condition>"):
+            _complete(conn, tid, run)
+        assert _row(conn, tid)["status"] == "running" and _ledger(root) == [] and flips == []
+        kb.complete_task(conn, tid, summary=f"done {PR_URL}", metadata={"pr_url": PR_URL}, expected_run_id=run,
+                         draft_ok="lab job running; until: the lab is idle")
+        assert _row(conn, tid)["status"] == "review"
+    assert [r["why"] for r in _ledger(root)] == ["lab job running; until: the lab is idle"] and flips == [("o/r", 5)]
+
+
+@pytest.mark.parametrize("text", ["None", "1 / 0", None])
+def test_an_owed_or_unread_pr_or_an_old_pr_hold_is_held_as_before(real_writer, monkeypatch, text):
+    root, install, flips = real_writer
+    monkeypatch.setattr(mh, "_default_refusal", lambda: mh.pr_hold_refusal)
+    install(root, root)
+    if text:
+        with open(root / "scripts" / "lib" / "pr_hold.py", "a", encoding="utf-8") as f:
+            f.write(_REFUSAL.replace("@REFUSAL@", text))
+    with kb.connect() as conn:
+        tid, run = _claimed(conn)
+        assert _complete(conn, tid, run) is True
+    assert [r["why"] for r in _ledger(root)] == [REASON] and flips == [("o/r", 5)]

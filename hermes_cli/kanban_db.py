@@ -12793,7 +12793,7 @@ def complete_task(
                 hold_keys = _mh.plan(
                     overridden, kind=_mh.normalize_kind(draft_kind),
                     own_keys=armable | {f"{r.repo}#{r.number}" for r in branch_owned_prs},
-                    held=(freshness.get("draft_held") or {}).keys())
+                    held=(freshness.get("draft_held") or {}).keys(), why=draft_ok, task_id=task_id)
                 if draft_kind is not None or hold_keys:
                     override["kind"] = _mh.normalize_kind(draft_kind)
                 if hold_keys:
