@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import hermes_yaml as yaml
 
+from agent.secret_scope import reset_secret_scope, set_secret_scope
 from cron.scheduler_delivery import _resolve_target_transport
 from fabric.connector.__main__ import hold
 from gateway import config_loader, relay
@@ -104,6 +105,12 @@ def test_the_holder_is_read_once_and_again_when_what_it_was_read_from_changes(lo
     assert asked() == (Holder(URL, "999", "apollo"), True)
     monkeypatch.setenv("HOLDER_TEST_NAME", "hermes")            # the file is as it was
     assert asked() == (Holder(URL, "999", "hermes"), True)
+    scoped = set_secret_scope({"HOLDER_TEST_NAME": "aegis"}, profile_home=str(tmp_path))  # Prism 43eb8ad70b0b
+    try:
+        assert asked() == (Holder(URL, "999", "aegis"), True)
+    finally:
+        reset_secret_scope(scoped)
+    assert asked()[0] == Holder(URL, "999", "hermes")
     monkeypatch.setenv("GATEWAY_RELAY_URL", "wss://connector.example")
     assert asked() == (None, True)
     other = tmp_path / "other"

@@ -81,12 +81,15 @@ def discord_holder(*, log: bool = False) -> Optional[Holder]:
     that is on has no effect, once for each state of the settings.
 
     The answer is read again when what it is read from changes: the home, its config.yaml or the managed one, the
-    process environment (the relay variables, and any ``${VAR}`` the YAML names), or whether a routed profile asks."""
-    from agent.secret_scope import override_names_routed_home
+    process environment (the relay variables, and any ``${VAR}`` the YAML names), the secret scope in force (inside
+    one a ``${VAR}`` takes the scope's value), or whether a routed profile asks."""
+    from agent.secret_scope import current_secret_scope, override_names_routed_home
     from hermes_constants import get_hermes_home
 
     home = get_hermes_home()
-    read_from = (_yaml_version(home), frozenset(os.environ.items()), override_names_routed_home())
+    scope = current_secret_scope()
+    read_from = (_yaml_version(home), frozenset(os.environ.items()),
+                 frozenset(scope.items()) if scope is not None else None, override_names_routed_home())
     known = _answers.get(str(home))
     if known is None or known[0] != read_from:
         known = _answers[str(home)] = (read_from, *_read_holder(home))

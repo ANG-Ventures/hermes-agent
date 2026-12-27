@@ -6,11 +6,12 @@ from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger("gateway.relay.adapter")
 _REGISTERED_POLL_S = 0.05
-#: How long a delivery waits for its adapter to be registered. Boot registers the adapters once every platform has
-#: connected, each within its connect timeout (30 s, Telegram's first 180 s at most), so a boot that still makes
-#: progress is far inside it. Past it the delivery fails: its frame stays unacknowledged, and the connector gives it
-#: again on the next link.
-REGISTERED_WAIT_S = 600.0
+#: How many of the gateway's connect timeouts a delivery waits for its adapter to be registered: 600 s as shipped.
+#: Boot registers the adapters once every platform has connected, each within one connect timeout, so a boot that
+#: still makes progress is far inside it, whatever ``gateway.platform_connect_timeout`` says; with 0 there (no
+#: limit on a connect) there is none here either. Past it the delivery fails: its frame stays unacknowledged, and
+#: the connector gives a buffered one again on the next link.
+REGISTERED_WAIT_CONNECTS = 20
 
 
 async def admit_relay_delivery(adapter, runner, event):
@@ -26,7 +27,8 @@ async def admit_relay_delivery(adapter, runner, event):
         event._relay_arrival = next(route_order)
     lanes = adapter._admission_lanes
     lane = (event.source.platform.value, event.source.chat_id)
-    registered_by = asyncio.get_running_loop().time() + REGISTERED_WAIT_S  # from arrival, not from its turn in the lane
+    wait_s = REGISTERED_WAIT_CONNECTS * runner._platform_connect_timeout_secs() or float('inf')
+    registered_by = asyncio.get_running_loop().time() + wait_s  # from arrival, not from its turn in the lane
     task = asyncio.create_task(_admit_after(lanes.get(lane), adapter, runner, event, registered_by))
     lanes[lane] = task
     task.add_done_callback(lambda done: lanes.pop(lane) if lanes.get(lane) is done else None)
@@ -44,8 +46,8 @@ async def _admit_after(previous, adapter, runner, event, registered_by):
     # One that stays connected and unregistered (a boot that hangs) must not leave a polling task per message.
     while not runner._owning_profile(adapter, adapter.platform)[0]:
         if asyncio.get_running_loop().time() >= registered_by:
-            raise TimeoutError(f"the {adapter.platform.value} adapter was not registered {REGISTERED_WAIT_S:g} s "
-                               "after this delivery came")
+            raise TimeoutError(f"the {adapter.platform.value} adapter was not registered "
+                               f"{REGISTERED_WAIT_CONNECTS} connect timeouts after this delivery came")
         await asyncio.sleep(_REGISTERED_POLL_S)
     await _admit(adapter, runner, event)
 
