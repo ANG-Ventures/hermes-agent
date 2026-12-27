@@ -31,8 +31,8 @@ board, unswitched = release_tests.board, withheld_tests.unswitched   # fixtures
 
 VALUE, OTHER = "Zq8vTn3kLw5xRb7p", "Hm4cYs9dGf2jWa6e"
 LINE = f"DB_PASSWORD={VALUE} is in the old file"
-BODY = f"Fix the login job.\n{LINE}\nThen restart it."
-NOTE = f"measured twice\nthe header was Authorization: Basic {OTHER}\nboth passed"
+BODY = f"Fix the login job.\n{LINE}\n\nThen restart it."
+NOTE = f"measured twice\nthe header was Authorization: Basic {OTHER}\n\nboth passed"
 PEM = "-----" "BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASCAUAwggE8\n-----END PRIVATE KEY-----"
 
 
@@ -90,16 +90,16 @@ def _no_secret(fake):
 # --- the mask itself ----------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("text,want", [
-    (BODY, f"Fix the login job.\n{_mark()}\nThen restart it."),
+    (BODY, f"Fix the login job.\n{_mark()}\n\nThen restart it."),
     (f"see DB_PASSWORD={VALUE} there", f"see {_mark()}"),
-    (f"a\nx DB_PASSWORD={VALUE}\nb\ny API_TOKEN={OTHER} z\nc", f"a\nx {_mark(1, 2)}\nb\ny {_mark(2, 2)}\nc"),
+    (f"a\nx DB_PASSWORD={VALUE}\n\nb\ny API_TOKEN={OTHER} z\n\nc", f"a\nx {_mark(1, 2)}\n\nb\ny {_mark(2, 2)}\n\nc"),
     (f"run `job DB_PASSWORD={VALUE}` now", _mark()),                              # an open backtick takes the line
     (f"`job` DB_PASSWORD={VALUE}", f"`job` {_mark()}"),
     (f"at postgresql://app:{VALUE}@db.example/x now", f"at {_mark()}"),
-    (f"set DB_PASSWORD={VALUE}, then\ntype {VALUE} there", f"set {_mark(1, 2)}\ntype {_mark(2, 2)}"),   # said again
-    (f"{VALUE} is DB_PASSWORD={VALUE}\nok", f"{_mark()}\nok"),
-    (f"Cookie: sid={VALUE}; b=c\nso {VALUE}", f"Cookie: {_mark(1, 2)}\nso {_mark(2, 2)}"),
-    ("PIN is ab1\nDB_PASSWORD=ab1!\ncab12", f"PIN is {_mark(1, 2)}\n{_mark(2, 2)}\ncab12"),
+    (f"set DB_PASSWORD={VALUE}, then\n\ntype {VALUE} there", f"set {_mark(1, 2)}\n\ntype {_mark(2, 2)}"),   # said again
+    (f"{VALUE} is DB_PASSWORD={VALUE}\n\nok", f"{_mark()}\n\nok"),
+    (f"Cookie: sid={VALUE}; b=c\n\nso {VALUE}", f"Cookie: {_mark(1, 2)}\n\nso {_mark(2, 2)}"),
+    ("PIN is ab1\n\nDB_PASSWORD=ab1!\n\nthe cab12", f"PIN is {_mark(1, 2)}\n\n{_mark(2, 2)}\n\nthe cab12"),
     (f"| db | DB_PASSWORD={VALUE} |\n|---|---|\n| a | b |", f"| db | {_mark()}\n|---|---|\n| a | b |"),
     (f"- DB_PASSWORD={VALUE} is in Ace's file\n- next", f"- {_mark()}\n- next"),
     (f"```\nDB_PASSWORD={VALUE}\n```\nok", f"```\n{_mark()}\n```\nok"),
@@ -154,8 +154,8 @@ def test_masked_texts_are_confirmed_claimable_and_rebuilt_line_by_line(request, 
     assert "secret texts: released=0 refused=0 masked=3" in step["stdout"]
     _no_secret(fake)
     assert _meta(fake, card)["card"]["title"] == f"Rotate {_mark()}"
-    assert _meta(fake, card)["card"]["src"] == f"Fix the login job.\n{_mark()}\nThen restart it."
-    assert [c["body"] for c in fake.comments.values()] == [f"measured twice\n{_mark()}\nboth passed"]
+    assert _meta(fake, card)["card"]["src"] == f"Fix the login job.\n{_mark()}\n\nThen restart it."
+    assert [c["body"] for c in fake.comments.values()] == [f"measured twice\n{_mark()}\n\nboth passed"]
     assert (_gate(card), _state(card), _body(card)) == (None, lo.CONFIRMED, BODY)
     names = [[card, "body", lo.text_hash(BODY), 1], [card, f"comment:{note}", lo.text_hash(NOTE), 1],
              [card, "title", lo.text_hash(title), 1]]
@@ -169,8 +169,8 @@ def test_masked_texts_are_confirmed_claimable_and_rebuilt_line_by_line(request, 
         matched()
         view = _show(card)
         assert view["task"]["title"] == f"Rotate {_mark()}"
-        assert view["task"]["body"] == f"Fix the login job.\n{_mark()}\nThen restart it."
-        assert [c["body"] for c in view["comments"]] == [f"measured twice\n{_mark()}\nboth passed"]
+        assert view["task"]["body"] == f"Fix the login job.\n{_mark()}\n\nThen restart it."
+        assert [c["body"] for c in view["comments"]] == [f"measured twice\n{_mark()}\n\nboth passed"]
         assert view["recovery"]["masked_texts"] == [{"field": f, "lines": 1} for f in ("body", f"comment:{note}", "title")]
         assert "masked_texts" not in _show(child)["recovery"]
         assert f"Marked lines (their end was withheld by the send filter, not recovered): body (1), comment:{note} (1)" \
@@ -321,13 +321,13 @@ def test_a_value_hidden_in_one_text_of_a_card_is_hidden_in_the_others(fake):
     _comment(card, f"I tried {VALUE} twice")
     _comment(card, f"now API_TOKEN={OTHER}")
     _comment(card, f"and {OTHER} works")
-    _comment(card, f"first {VALUE}\nthen {OTHER}")                      # hidden in two different texts
+    _comment(card, f"first {VALUE}\n\nthen {OTHER}")                      # hidden in two different texts
     _comment(card, "ab1 is short")
     _sync()
     issue = fake.issues[_iid(fake, card)]
     assert issue["title"] == f"rotate {_mark()}" and _state(card) == lo.CONFIRMED and _gate(card) is None
     assert sorted(c["body"] for c in fake.comments.values()) == [
-        f"I tried {_mark()}", "ab1 is short", f"and {_mark()}", f"first {_mark(1, 2)}\nthen {_mark(2, 2)}",
+        f"I tried {_mark()}", "ab1 is short", f"and {_mark()}", f"first {_mark(1, 2)}\n\nthen {_mark(2, 2)}",
         f"now {_mark()}"]
     assert VALUE in fake.issues[_iid(fake, full)]["description"]
 
@@ -338,12 +338,12 @@ def test_a_mask_made_first_is_made_again_when_it_shows_a_value_hidden_after_it(f
     _no_secret(fake)
     assert fake.issues[_iid(fake, card)]["title"] == _mark() and _state(card) == lo.CONFIRMED
     third = "Bw6nXe4tKq9sUv2z"
-    _comment(card, f"{third} rotate\nfirst {VALUE}\nthen API_TOKEN={OTHER}")   # hidden there: the title's and the body's
+    _comment(card, f"{third} rotate\n\nfirst {VALUE}\n\nthen API_TOKEN={OTHER}")   # hidden: the title's, the body's
     _comment(card, f"DB_PASSWORD={third}")
     _sync()
     _no_secret(fake)
     assert third not in fake.sent_text() and sorted(c["body"] for c in fake.comments.values()) == [
-        _mark(), f"{_mark(1, 3)}\nfirst {_mark(2, 3)}\nthen {_mark(3, 3)}"]
+        _mark(), f"{_mark(1, 3)}\n\nfirst {_mark(2, 3)}\n\nthen {_mark(3, 3)}"]
 
 
 def test_a_value_hidden_in_a_later_comment_leaves_in_no_text_before_it(fake):
@@ -396,12 +396,12 @@ def prefixed(fake):
 
 
 def test_a_value_once_hidden_stays_hidden_in_a_later_local_text(fake, prefixed):
-    for more in ("\nDone.", f"\nDone.\nand {VALUE} again."):   # each from the record of the one before
+    for more in ("\n\nDone.", f"\n\nDone.\nand {VALUE} again."):   # each from the record of the one before
         _edit(prefixed, body=f"Use password={VALUE}{more}")
         _sync()
         assert _state(prefixed) == lo.CONFIRMED and "Done." in fake.issues[_iid(fake, prefixed)]["description"]
     _no_secret(fake)
-    assert fake.issues[_iid(fake, prefixed)]["description"] == f"Use {_mark(1, 2)}\nDone.\nand {_mark(2, 2)}"
+    assert fake.issues[_iid(fake, prefixed)]["description"] == f"Use {_mark(1, 2)}\n\nDone.\nand {_mark(2, 2)}"
 
 
 def test_a_short_hidden_value_stays_hidden_in_its_own_field(fake):
@@ -409,9 +409,9 @@ def test_a_short_hidden_value_stays_hidden_in_its_own_field(fake):
     _sync()
     fake.person_edit(_iid(fake, card), description=f"Use {_mark()}")
     _sync()
-    _edit(card, body=_body(card) + "\nDone.")
+    _edit(card, body=_body(card) + "\n\nDone.")
     _sync()
-    assert fake.issues[_iid(fake, card)]["description"] == f"Use {_mark()}\nDone." and "ab1" not in fake.sent_text()
+    assert fake.issues[_iid(fake, card)]["description"] == f"Use {_mark()}\n\nDone." and "ab1" not in fake.sent_text()
 
 
 @pytest.mark.parametrize("way", ["switch off", "no mask possible"])

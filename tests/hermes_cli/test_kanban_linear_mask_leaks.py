@@ -62,7 +62,8 @@ def test_a_text_whose_value_may_go_on_or_cannot_be_told_is_withheld_whole(fake, 
 
 @pytest.mark.parametrize("text,want", [
     (f"wait ... for it\npassword={VALUE}\n\nnext ***", f"wait ... for it\n{_mark()}\n\nnext ***"),
-    (f"DB_PASSWORD={VALUE} API_TOKEN={OTHER}\n{VALUE}\n{OTHER}", "\n".join(_mark(n, 3) for n in (1, 2, 3))),
+    (f"DB_PASSWORD={VALUE} API_TOKEN={OTHER}\n\nold {VALUE}\n\nnew {OTHER}",
+     f"{_mark(1, 3)}\n\nold {_mark(2, 3)}\n\nnew {_mark(3, 3)}"),
     (f"- DB_PASSWORD={VALUE}\n\n- next", f"- {_mark()}\n\n- next"),
     (f"password: {VALUE}\n\n", f"{_mark()}\n\n"),
 ])
@@ -178,7 +179,7 @@ def test_75442e493dc8_e435f1f27401_the_original_text_for_a_mark_is_a_persons_edi
         _config(f"enrollment_profile: {profile}", drop="enrollment_profile")
     card = _card("job", BODY)
     _sync()
-    iid, masked = _iid(fake, card), f"Fix the login job.\n{_mark()}\nThen restart it."
+    iid, masked = _iid(fake, card), f"Fix the login job.\n{_mark()}\n\nThen restart it."
     fake.person_edit(iid, description=BODY, title="a person's title")
     if local == "priority":
         _priority(card, 90)

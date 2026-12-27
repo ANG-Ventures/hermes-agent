@@ -19,10 +19,12 @@ numbered :data:`MARK`; the local text never changes. A text that holds a known s
   form may change.
 
 Named limits. Withheld whole, as before: a text that already contains something that reads as a mark, one whose matching
-value goes on in the next line or may (:func:`_goes_on`) or cannot be told for certain (:func:`_values`), and one of a
-card taken in from a person's Linear issue, its comments included. A masked comment stays masked: comments in Linear are
-append-only. With the switch off again no new mask is made; the recorded ones stay in use. A value is followed on its own
-card only, a short one (:data:`_SHORT`) in its own field only. A text that is in Linear already stays as it is.
+value is not proven to end on its line (:func:`kanban_linear_mask_ends.closed`) or cannot be told for certain
+(:func:`_values`), one where another line may hold a value no rule sees
+(:func:`kanban_linear_mask_ends.key_without_value`, :func:`~kanban_linear_mask_ends.value_left`), and one of a card taken in from a person's Linear issue, its
+comments included. A masked comment stays masked: comments in Linear are append-only. With the switch off again no new
+mask is made; the recorded ones stay in use. A value is followed on its own card only, a short one
+(:data:`kanban_linear_mask_ends.SHORT`) in its own field only. A text that is in Linear already stays as it is.
 """
 from __future__ import annotations
 
@@ -31,7 +33,8 @@ import re
 import sqlite3
 from typing import Any, Iterable, Optional
 
-from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_secret_release as sr
+from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_mask_ends as ends
+from hermes_cli import kanban_linear_secret_release as sr
 
 TABLE = "kanban_linear_out_masked"
 # hidden: a JSON list, of a card's text the replaced line ends in mark order. confirmed: read back from Linear. A row whose
@@ -52,18 +55,11 @@ MASKED = "masked"   # beside kanban_linear_secret_release.RELEASED and REFUSED
 MARK = "(rest of line withheld {} of {} by the send filter)"
 _MARK = re.compile(r"\(rest of line withheld ([0-9]+) of ([0-9]+) by the send filter\)")
 WRITTEN_OUT = "(this line is written out in Linear)"   # what a read shows for a mark a person replaced by its full text
-# A line whose value goes on in the next one, which the line rules do not judge with it: a YAML block, an opening bracket,
-# a here-document, a trailing ``+`` or backslash, a triple quote.
-_OPEN = re.compile(r"""[:=]\s*(?:[!&]\S*\s+)*(?:[|>][-+0-9]*(?:\s+\#.*)?|[(\[{])\s*$|<<|\s\+\s*$|\\\s*$|\"{3}|'{3}""")
-_APOSTROPHE = re.compile(r"(?<=\w)'(?=(?:s|t|re|ve|ll|d|m)\b)")
-_LEAD = re.compile(r"^[\s>|]*")                                     # indentation, block quote, table edge
-_KEY_LEAD = re.compile(r"^[\s>|]*(?:(?:[-*+]|[0-9]+[.)])\s+)*")      # and the list signs before a key
 # What the redactor puts for a value: these, or the value's first ``_HEAD`` and last ``_TAIL`` characters around ``...``.
 _SHOWN = re.compile(r"\*{3}|\.{3}|\[redacted\]")
 _RUN = re.compile(r"\*{4}|\.{4}")   # one of these beside a character of the text like its own: where it starts is not clear
 _HEAD, _TAIL = 6, 4   # agent.redact._mask_token
 _AROUND = "`'\"()[]{}<>,;.:!?\\ \t\r"
-_SHORT = 8            # a value shorter than this is found again only as a word of its own
 CHANGED = "mask_mark_changed_in_linear"   # the hold reason of a person's edit that changed or removed a mark
 
 
@@ -90,19 +86,6 @@ def _cut(line: str, judged: str) -> int:
 def _marked(lines: list, cuts: dict) -> list:
     number = {n: i for i, n in enumerate(sorted(cuts), 1)}
     return [line[:cuts[n]] + MARK.format(number[n], len(cuts)) if n in cuts else line for n, line in enumerate(lines)]
-
-
-def _goes_on(line: str, rest: list) -> bool:
-    """The value on ``line`` may go on in ``rest``, the lines after it: :data:`_OPEN`, a quote that is open when a
-    backslash before a quote is read either way, or a next line, blank ones skipped, indented deeper than the key."""
-    def lead(rx: re.Pattern, text: str) -> int:
-        return len(text) - len(rx.sub("", text, count=1))
-
-    after = next((text for text in rest if _LEAD.sub("", text)), "")
-    plain = _APOSTROPHE.sub("", line)
-    unescaped = re.sub(r"\\.", "", plain)
-    return (_OPEN.search(line) is not None or any(t.count(q) % 2 for t in (plain, unescaped) for q in "\"'")
-            or lead(_LEAD, after) > lead(_KEY_LEAD, line))
 
 
 def _values(line: str, judged: str) -> Optional[set]:
@@ -138,25 +121,30 @@ def _values(line: str, judged: str) -> Optional[set]:
         out.add(value.strip(_AROUND) or value)   # and the long parts of a cookie, a pair or a phrase
         parts = [re.split(r"[=:]", pair, maxsplit=1)[-1].strip(_AROUND) for pair in value.split(";")]
         parts += re.split(r"[\s=;:&,]+", value.strip(_AROUND))
-        out.update(part for part in parts if len(part) >= _SHORT)
+        out.update(part for part in parts if len(part) >= ends.SHORT)
     return out - {""}
 
 
 def _without(text: str, values: Iterable[str]) -> str:
-    """``text`` with every one of ``values`` in it replaced; ``text`` itself when it holds none."""
+    """``text`` with every one of ``values`` in it replaced, '' when it holds one in another form only
+    (:func:`kanban_linear_mask_ends.shown`); ``text`` itself when it holds none."""
+    out = text
     for value in sorted(values, key=len, reverse=True):
-        edges = ("", "") if len(value) >= _SHORT else (r"(?<!\w)", r"(?!\w)")
-        text = re.sub(edges[0] + re.escape(value) + edges[1], "***", text)
-    return text
+        out = ends.bounded(value).sub("***", out)
+    return out if out != text or not _shown(text, values) else ""
+
+
+def _shown(text: str, values: Iterable[str]) -> set:
+    return ends.shown(text, values, _MARK)
 
 
 def mask(text: str, before: Iterable[str] = ()) -> Optional[tuple]:
     """``(masked form, hidden line ends, values found)``, or None: nothing matches, it may not be masked, or masking is
     not enough. ``before``: values hidden before, in this field or on its card, which match like a rule."""
     from agent.redact import egress_rules, known_secret_classes
-    rules, found = egress_rules(text), {v for v in before if _without(text, (v,)) != text}
+    rules, found = egress_rules(text), _shown(text, before)
     if (not (rules or found) or not RULES.issuperset(rules) or known_secret_classes(text) != ()
-            or _MARK.search(text)):
+            or _MARK.search(text) or ends.key_without_value(text)):
         return None
     lines, cuts = text.split("\n"), {}
     for whole in (False, True):   # from the matching word on; then, where a line still matches, all of it
@@ -172,9 +160,9 @@ def mask(text: str, before: Iterable[str] = ()) -> Optional[tuple]:
         shown = [b if a != b else _without(a, found) for a, b in zip(now, judged)]
         cuts.update({n: 0 if whole else _cut(a, b) for n, (a, b) in enumerate(zip(now, shown)) if a != b})
     sent = "\n".join(_marked(lines, cuts))
-    if any(n + 1 < len(lines) and _goes_on(lines[n].rstrip("\r"), lines[n + 1:]) for n in cuts):
+    if not all(ends.closed(lines, n) for n in cuts):
         return None
-    if egress_rules(sent) or known_secret_classes(sent) != () or _without(sent, found) != sent:
+    if egress_rules(sent) or known_secret_classes(sent) != () or _shown(sent, found) or ends.value_left(sent):
         return None
     return sent, [lines[n][cuts[n]:] for n in sorted(cuts)], sorted(found)
 
@@ -206,7 +194,7 @@ def _values_hidden(conn: sqlite3.Connection, kind: str, key: str, field: str) ->
         return set()
     return {value for *where, value in conn.execute(
         f"SELECT kind, key, field, value FROM {HIDDEN} WHERE card = ?", (_card_of(conn, kind, key),))
-        if where == [kind, key, field] or len(value) >= _SHORT}
+        if where == [kind, key, field] or len(value) >= ends.SHORT}
 
 
 def _record(conn: sqlite3.Connection, kind: str, key: str, field: str, text: str, sent: str, hidden: list,
@@ -250,7 +238,7 @@ def carried(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str,
     if conn is None or not isinstance(text, str) or not text:
         return []
     form = sent_form(conn, kind, key, field, text)
-    held = {v for v in _values_hidden(conn, kind, key, field) if _without(form, (v,)) != form}
+    held = _shown(form, _values_hidden(conn, kind, key, field))
     return [] if held and (_in_linear(conn, kind, key, field, text_hash(text))
                            or sr.released(conn, kind, key, field, text)) else sorted(held)
 
