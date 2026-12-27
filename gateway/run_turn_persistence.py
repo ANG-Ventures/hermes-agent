@@ -975,6 +975,7 @@ class GatewayTurnPersistenceMixin:
         event._goal_turn_completed = (
             agent_result.get("completed") is not False or is_max_iteration_handoff(agent_result)
         )
+        event._goal_turn_interrupted = bool(agent_result.get("interrupted"))
         # The /goal no-progress stop reads this (streamed turns return None, so not from the result).
         with suppress(Exception):
             event._goal_turn_api_calls = int(agent_result.get("api_calls", 0) or 0)

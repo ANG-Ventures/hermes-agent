@@ -3,8 +3,9 @@
 The dispatcher starts this module where it starts ``hermes chat`` today, so its pid is the worker pid: claim, liveness,
 timeout and exit receipt are unchanged. It claims the owner grant, sends the loop a per-run home and environment over
 ONE ssh connection, then blocks on that pipe and answers the loop's requests (one JSON line each,
-``hermes_cli.kanban_loop_remote``) with the existing kanban handlers. The grant, the run id and ``auth.json`` never leave
-this host, and the board is opened only here. No timer thread: the loop's ``tick`` carries the heartbeat.
+``hermes_cli.kanban_loop_remote``) with the existing kanban handlers. The grant and ``auth.json`` never leave this
+host, the loop is not told its run id, and the board is opened only here. No timer thread: the loop's ``tick`` carries
+the heartbeat.
 
 This process lives as long as the run, so a deploy can replace the tree under it. Its imports are pinned to the commit
 it started from (``hermes_cli.pinned_imports``), which is also the commit the loop runs. Third-party imports stay in the
@@ -262,11 +263,15 @@ def _add_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
 
 def home_tar(home: Path) -> bytes:
     """The per-run home: derived config, soul, memory settings, and the provider and enabled plugins (the model lane is
-    one of them)."""
+    one of them). The profile's ``prompt-trim.off`` is not sent: the config that is sent says off instead."""
     import hermes_yaml as yaml
+    from agent.prompt_trim import OFF_FILE
     from hermes_cli.config import read_user_config_raw
     cfg = read_user_config_raw(home / "config.yaml")
-    text = yaml.safe_dump(derive_config(cfg), sort_keys=False).encode()
+    sent = derive_config(cfg)
+    if (home / OFF_FILE).exists():
+        sent["agent"] = {**(sent.get("agent") or {}), "prompt_trim": {"enabled": False}}
+    text = yaml.safe_dump(sent, sort_keys=False).encode()
     out = io.BytesIO()
     with _HomeTar.open(fileobj=out, mode="w:gz", dereference=True) as tar:
         _add_bytes(tar, "config.yaml", text)
@@ -287,14 +292,19 @@ def host_ssh_argv(host: Any, remote: str) -> list[str]:
 
 
 def placed_ssh_argv(remote: str) -> list[str]:
-    """argv of one connection to this run's placed host that runs ``remote`` there."""
+    """argv of one connection to this run's placed host that runs ``remote`` there. The connection's systemd scope holds
+    the whole worker, so it is registered for the run first: the release records the run's memory from the registered
+    scopes (``kanban_headroom.measure_run_footprint``), and without this one it read only those of this side's own
+    file reads (an attach), about 0.01 GB (t_338ca78b). In bash by name: the host's login shell can be another."""
     from hermes_cli.kanban_worker_pool import PoolHost
+    from terminal_backends.ssh import _register_scope
     placed = json.loads(os.environ["KANBAN_WORKER_PLACEMENT"])
     env = placed["env"]
     host = PoolHost(name=placed["host"], ssh_host=env["TERMINAL_SSH_HOST"], ssh_user=env["TERMINAL_SSH_USER"],
                     ssh_port=int(env.get("TERMINAL_SSH_PORT") or 22), ssh_identity=env.get("TERMINAL_SSH_KEY"),
                     slots=None, capacity_pct=100.0, absence="", profiles=(), state="up", enabled=True, priority=0)
-    return host_ssh_argv(host, remote)
+    register = _register_scope(env.get("TERMINAL_SSH_CONTROL_SCOPE") or "")
+    return host_ssh_argv(host, (f"bash -c {shlex.quote(register)}; " if register else "") + remote)
 
 
 def boot_remote(commit: str, entry: str = "hermes_cli.kanban_loop_remote", before: str = "") -> str:
@@ -494,11 +504,13 @@ def main() -> int:
     from agent.delegation_context import claim_kanban_worker_authority
     claim_kanban_worker_authority()
     home = Path(os.environ["HERMES_HOME"])
+    from agent.redact_home_files import masks_for_loop
     from hermes_cli.config import load_config_readonly
     from hermes_cli.env_loader import load_hermes_dotenv
     from hermes_cli.kanban_provider_health import _usage_registry_path
     from hermes_cli.model_registry import slot_view
     from hermes_cli.process_env_files import apply_process_env_files
+    from hermes_constants import hermes_home_key
     env, secret_names = loop_env(home)  # before this process loads the profile's .env for its own handlers
     load_hermes_dotenv(hermes_home=home)
     apply_process_env_files(load_config_readonly())
@@ -507,9 +519,11 @@ def main() -> int:
         return 0                        # the run was already reclaimed
     stub.on_tick({})                    # seeds the comment watermark: what is on the card now is in kanban_show
     _log(f"loop on {stub.host} at {commit[:12]}; environment names sent: {' '.join(sorted(env))}")
+    masks = masks_for_loop(hermes_home_key(home))  # digests only: this adds no value to what is sent
+    _log("credential digests sent: " + (str(sum(map(len, masks["sizes"].values()))) if masks else "none, masking is off"))
     registry = _usage_registry_path()   # the lane plugins mint ``claude-alr`` only where they can read it
     start = {"commit": commit, "task": stub.task, "argv": sys.argv[1:], "env": env, "secret_names": secret_names,
-             "profile": os.environ["HERMES_PROFILE"], "home": base64.b64encode(home_tar(home)).decode(),
+             "masks": masks, "profile": os.environ["HERMES_PROFILE"], "home": base64.b64encode(home_tar(home)).decode(),
              "slots": slot_view(),      # a file of the root, not the profile; a bare ``opus`` gets no cache markers
              "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else ""}
     proc = subprocess.Popen(ssh_argv(commit, stub.task), stdin=subprocess.PIPE, stdout=subprocess.PIPE)

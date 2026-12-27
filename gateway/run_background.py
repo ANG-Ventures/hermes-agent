@@ -8,6 +8,7 @@ from typing import Optional
 from agent.i18n import t
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
+from gateway.channel_pin import fallback_chain_for_source
 from gateway.run_config_loaders import provider_routing_agent_kwargs
 from gateway.session import SessionSource
 
@@ -109,7 +110,7 @@ class GatewayBackgroundMixin:
                     persistence=getattr(self, "persistence", None),
                     # Reload from disk — do not reuse the startup snapshot.
                     # See #60955.
-                    fallback_model=self._refresh_fallback_model(),
+                    fallback_model=fallback_chain_for_source(self, source),
                 )
                 # One turn, replied to as its own message: a defaulted delegate_task keeps its result in this reply
                 # instead of a later main-chat turn (delegation, _parent_receives_later_result, t_cf8d3646).

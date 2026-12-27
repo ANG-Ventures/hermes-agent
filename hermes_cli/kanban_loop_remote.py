@@ -235,7 +235,7 @@ def send_transcript_home(link: Link, home: Path) -> None:
 
 def make_home(start: dict, runs: Path) -> Path:
     """The per-run home, mode 700, as ``<run dir>/profiles/<profile>`` so the profile keeps its name. The directory is
-    named for the card plus a random tail, not for the run id, which never leaves the Studio."""
+    named for the card plus a random tail, not for the run id, which the loop is not told."""
     runs.mkdir(parents=True, exist_ok=True)
     home = Path(tempfile.mkdtemp(prefix=f"{start['task']}-", dir=runs)) / "profiles" / start["profile"]
     home.mkdir(parents=True, mode=0o700)
@@ -273,6 +273,9 @@ def main() -> None:
     os.environ.update(HERMES_HOME=str(home), HERMES_KANBAN_OWNER_PID=str(os.getpid()), HERMES_KANBAN_DB=NO_BOARD,
                       HERMES_KANBAN_EXIT_FILE="forwarded-to-the-stub",
                       HERMES_USAGE_REGISTRY=str(home.parents[1] / "config" / REGISTRY))
+    from agent.redact_home_files import take_masks
+    from hermes_constants import hermes_home_key
+    take_masks(hermes_home_key(home), start.get("masks"), {name: start["env"][name] for name in start["secret_names"]})
     os.chdir(os.environ["HERMES_KANBAN_WORKSPACE"])
     link.watch()
     link.request("hello", home=str(home), transcript=str(home / "state.db"))

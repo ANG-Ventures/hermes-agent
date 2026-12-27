@@ -16,7 +16,8 @@ from collections.abc import Mapping
 from typing import Any, Literal
 
 from persistence.authority.vocabulary import (
-    ADMISSION_QUEUE_MAX, ADMISSION_WAKE_MAX, ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint, retry_input)
+    ADMISSION_QUEUE_MAX, ADMISSION_WAKE_MAX, ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint, retry_input,
+    unnamed_input)
 from persistence.authority.admissions import (
     SteerEvidence, SteerTransfers, budget_depth, check_batch, check_return_batch, merged_wait, raise_gate, stopped_result,
     wait_values, wait_view)
@@ -143,10 +144,14 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
         replaced, rank = _coalesce(conn, session_id, facts, request_id)
         kept = resumes_hold and resume_hold(conn, session_id)
         admission_id = uuid.uuid4().hex
+        # Decided here, not by the caller: another producer can queue its input until this write holds the store.
+        behind = conn.execute("SELECT 1 FROM session_admissions WHERE target_session_id=? "
+                              "AND status IN ('queued','started','unknown') LIMIT 1", (session_id,)).fetchone()
+        kept_payload = stored_payload if behind is None else _sqlite_payload_json(unnamed_input(payload))
         conn.execute('''INSERT INTO session_admissions(admission_id,request_id,principal_id,
             target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
             VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
-            (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), stored_payload, digest, intent, epoch))
+            (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), kept_payload, digest, intent, epoch))
         if facts is not None:
             note_admission(conn, admission_id=admission_id, author_kind=facts.author_kind, wake_kind=facts.wake_kind,
                            coalesce_key=facts.coalesce_key, rank=rank)

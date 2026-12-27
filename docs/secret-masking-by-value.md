@@ -1,7 +1,8 @@
 # Design note: mask home-tree secrets by value (t_0058e65e)
 
-Status: approved 2026-12-26 with option A (digests). Steps 1 and 2 of the build plan are built
-(`agent/redact_home_files.py`); steps 3 and 4 are not. Read at `7ce1a1c594a`.
+Status: approved 2026-12-26 with option A (digests). Built: steps 1 and 2 of the build plan
+(`agent/redact_home_files.py`), steps 3 and 4 (`agent/redact_digests.py`, both halves of the kanban loop).
+Read at `7ce1a1c594a`.
 
 On 12-26 a pool-host worker read the Studio's `mem0.json` over ssh and two keys were printed into its transcript
 (t_8e0008fd). Recognising such reads from the shell command (PR 1747) broke in every review round.
@@ -10,7 +11,7 @@ On 12-26 a pool-host worker read the Studio's `mem0.json` over ssh and two keys 
 
 1. Every Hermes process learns the values in the credential files of its own home and its fleet root, on the first
    masking call, by reading them locally.
-2. A pool-host worker also receives salted digests of the values it does not hold. The Studio computes them and sends
+2. A pool-host worker also receives salted digests of the profile's and the root's values. The Studio computes them and sends
    them over the ssh connection that already starts the run. The values never leave the Studio.
 
 ## What exists today
