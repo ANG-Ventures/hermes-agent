@@ -142,11 +142,13 @@ def _keyless_id(conn: sqlite3.Connection, profile: str, platform: Optional[str],
     """The conversation of the CLI or TUI chat that runs *session_id*, or the survivor it was merged into.
 
     Its own row says so. The session index cannot: it follows a /resume of the session into another chat.
+    A survivor in another profile is not an answer: that profile's copy of the session is another chat.
     """
     row = conn.execute(
-        "SELECT COALESCE(merged_into, conversation_id) FROM conversations WHERE profile = ? "
-        "AND session_key IS NULL AND platform = ? AND current_session_id = ? ORDER BY state = 'live' DESC",
-        (profile, platform, session_id)).fetchone()
+        "SELECT c.conversation_id FROM conversations own JOIN conversations c "
+        "ON c.conversation_id = COALESCE(own.merged_into, own.conversation_id) AND c.profile = own.profile "
+        "WHERE own.profile = ? AND own.session_key IS NULL AND own.platform = ? AND own.current_session_id = ? "
+        "ORDER BY own.state = 'live' DESC", (profile, platform, session_id)).fetchone()
     return row[0] if row else None
 
 
@@ -214,8 +216,21 @@ def _refuse(conn: sqlite3.Connection, wanted: dict, conversation_id: Optional[st
                                holder["conversation_id"]) from exc
 
 
-def upsert(source: SessionSource, *, profile: str, session_key: Optional[str], session_id: str) -> str:
+def _list_session(conn: sqlite3.Connection, profile: str, session_id: str, conversation_id: str) -> None:
+    """A session leads to one conversation, the last chat to run it. After a /resume elsewhere the first
+    chat still runs it too (SessionStore.switch_session moves one route), so its row keeps the session."""
+    conn.execute(
+        "INSERT INTO conversation_sessions (profile, session_id, conversation_id, started_at) "
+        "VALUES (?, ?, ?, ?) "
+        "ON CONFLICT (session_id, profile) DO UPDATE SET conversation_id = excluded.conversation_id",
+        (profile, session_id, conversation_id, int(time.time())))
+
+
+def upsert(source: SessionSource, *, profile: str, session_key: Optional[str], session_id: str,
+           transport_profile: Optional[str] = None) -> str:
     """Record that *session_key*'s conversation now runs *session_id*; returns the conversation's id.
+
+    *transport_profile* is the receiving bot a saved route names: its restored *source* no longer does.
 
     Without a key (CLI, TUI) the session itself finds the row, so repeating the call gives one id, also after
     another chat resumed the session. A session that only a keyed chat has run leads to that chat.
@@ -225,6 +240,7 @@ def upsert(source: SessionSource, *, profile: str, session_key: Optional[str], s
     session_key = session_key or None
     with _write(create=True) as conn:
         row = _describe(source, session_key)
+        row["transport_profile"] = transport_profile or row["transport_profile"]
         if session_key is None:
             conversation_id = _keyless_id(conn, profile, row["platform"], session_id)
             known = (conversation_id,) if conversation_id else conn.execute(
@@ -248,14 +264,20 @@ def upsert(source: SessionSource, *, profile: str, session_key: Optional[str], s
                     tuple(wanted.values()))
             except sqlite3.IntegrityError as exc:
                 _refuse(conn, wanted, None, exc)
-        # A session leads to one conversation, the last chat to run it. After a /resume elsewhere the first
-        # chat still runs it too (SessionStore.switch_session moves one route), so its row keeps the session.
-        conn.execute(
-            "INSERT INTO conversation_sessions (profile, session_id, conversation_id, started_at) "
-            "VALUES (?, ?, ?, ?) "
-            "ON CONFLICT (session_id, profile) DO UPDATE SET conversation_id = excluded.conversation_id",
-            (profile, session_id, conversation_id, int(time.time())))
+        _list_session(conn, profile, session_id, conversation_id)
         return conversation_id
+
+
+def list_session(conversation_id: str, session_id: str, *, profile: str, current: bool = False) -> bool:
+    """Lead *session_id* to a conversation whose address another route wants; False when there is no such
+    conversation. *current*: it also runs that session now. Its key and address stay as they are."""
+    with _write() as conn:
+        live = _live_id(conn, conversation_id)
+        if live is not None:
+            _list_session(conn, profile, session_id, live)
+            if current:
+                _update(conn, live, current_session_id=session_id)
+        return live is not None
 
 
 def rekey(conversation_id: str, new_key: Optional[str], *, profile: Optional[str] = None) -> bool:
@@ -280,6 +302,11 @@ def rekey(conversation_id: str, new_key: Optional[str], *, profile: Optional[str
                 raise ValueError(f"{live} has a session key: its move needs the new one")
             # No index guards a row without a key, and the session index may name another chat.
             holder = _keyless_id(conn, profile or old_profile, platform, session_id)
+            if holder in (None, live) and profile not in (None, old_profile):
+                # A chat with a key may hold the session there: the next lookup there would lead to it.
+                held = conn.execute("SELECT conversation_id FROM conversation_sessions WHERE profile = ? "
+                                    "AND session_id = ?", (profile, session_id)).fetchone()
+                holder = held[0] if held else None
             if holder not in (None, live):
                 raise ConversationConflict(f"session {session_id}", live, holder)
         _update(conn, live, session_key=new_key, profile=profile or old_profile)
@@ -295,6 +322,9 @@ def rekey(conversation_id: str, new_key: Optional[str], *, profile: Optional[str
             conn.execute(
                 "UPDATE OR REPLACE conversation_sessions SET profile = ? WHERE conversation_id = ? AND profile = ?",
                 (profile, live, old_profile))
+            # The rows merged into it still answer for their sessions (_keyless_id), so they move too.
+            conn.execute("UPDATE conversations SET profile = ? WHERE merged_into = ? AND profile = ?",
+                         (profile, live, old_profile))
         return True
 
 
@@ -329,6 +359,22 @@ def get(conversation_id: str) -> Optional[Conversation]:
             "ON c.conversation_id = COALESCE(asked.merged_into, asked.conversation_id) "
             "WHERE asked.conversation_id = ?", (conversation_id,)).fetchone()
     return Conversation(**dict(row)) if row else None
+
+
+def of_key(session_key: str, *, profile: str) -> Optional[str]:
+    """The id of the conversation that holds *session_key* in *profile*, or None."""
+    with _read() as conn:
+        row = conn.execute("SELECT conversation_id FROM conversations WHERE profile = ? AND session_key = ?",
+                           (profile, session_key)).fetchone()
+    return row[0] if row else None
+
+
+def of_profile(profile: str) -> list[tuple[str, Optional[str]]]:
+    """``(id, session key)`` of every live conversation in *profile*, those without a key first."""
+    with _read() as conn:
+        return [tuple(row) for row in conn.execute(
+            "SELECT conversation_id, session_key FROM conversations WHERE profile = ? AND state = 'live' "
+            "ORDER BY session_key IS NOT NULL, conversation_id", (profile,))]
 
 
 def of_session(session_id: str, *, profile: Optional[str] = None) -> Optional[str]:

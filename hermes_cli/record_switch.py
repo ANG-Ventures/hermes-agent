@@ -1,4 +1,5 @@
 """``records.<name>``: the one switch family of the typed card records (ontology D1, D2, D3).
+For ``conversations`` the writer is the gateway and *shadow* and *on* are the same to it.
 
 ======== ==================== =============================================
 value    kernel writes rows   readers use
@@ -24,10 +25,11 @@ from typing import Any, Literal, Mapping
 Mode = Literal["off", "shadow", "on"]
 MODES: tuple[Mode, ...] = ("off", "shadow", "on")
 
-# The D1 and D2 records. Only ``prs`` has a writer yet: the slice that writes a record reads its switch at the write,
+# Only ``prs`` and ``conversations`` have a writer yet: the slice that writes a record reads its switch at the write,
 # and adds the default row in config_defaults.py. A slice with a new record adds its name here.
 NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   # D1
-         "waits", "attrs", "actors", "landing")                                 # D2
+         "waits", "attrs", "actors", "landing",                                 # D2
+         "conversations")                                                       # D3
 
 _log = logging.getLogger(__name__)
 _OFF: Mapping[str, Mode] = {name: "off" for name in NAMES}

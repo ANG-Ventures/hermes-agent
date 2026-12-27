@@ -25,7 +25,7 @@ from utils import atomic_replace
 from agent.persistent_reasoning import is_persistent_config
 from gateway.session_detached import detached_route_of
 from gateway.session_identity import BROADCAST_DM_PLATFORMS, receiving_bridge_home, transport_profile_of
-from gateway.session_persistence import SessionPersistenceMixin, _DB_UNPINNED, _SESSIONS_JSON_README
+from gateway.session_persistence import ConversationWriter, SessionPersistenceMixin, _DB_UNPINNED, _SESSIONS_JSON_README
 from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pin
 from gateway.session_recovery import SessionRecoveryMixin
 from gateway.session_room_shape import SessionRoomShapeMixin, _matrix_ids
@@ -1238,6 +1238,7 @@ class SessionStore(
         self.sessions_dir = sessions_dir
         self.config = config
         self._routing_state = RoutingIndexState()  # every routing-index field; see gateway/session_routing_state.py
+        self._conversations = ConversationWriter(self)
         self._valid_routing_keys: set[str] = set()
         self._reported_session_key_conflicts: set[tuple[str, str]] = set()
         self.on_session_key_conflict: Optional[Callable[[Any], None]] = None
@@ -1905,8 +1906,11 @@ class SessionStore(
                                  "origin": {**origin, "profile": new} if origin.get("profile") == old else origin}
             self._state.drop_routes_locked([*moving, *moving_held])
             save = self._routing_save_locked(*(new_ns + key[len(old_ns):] for key in moving)) if moving or moving_held else None
+            self._conversations_renamed(old, new, old_ns, new_ns)
         if save is not None:
             self._persist_routing_data(*save)
+        else:
+            self._routes_saved()  # the profile's conversations without a route move too
         return len(moving) + len(moving_held)
 
     def purge_profile_routing(self, profile: str) -> int:
@@ -2187,16 +2191,10 @@ class SessionStore(
             for key in trial_retired:
                 entries.pop(key, None)
             entries[canonical] = trial[canonical]
+            self._conversation_moved(canonical, aliases)
             retired_keys |= trial_retired
             merged += trial_merged
         return merged, retired_keys
-
-    def _retired_routes_save_locked(self, retired_keys: set) -> tuple[dict[str, Any], int]:
-        """The save of a fold just applied to the live index: drops what is still kept under the retired
-        keys (a held row, the fence of an earlier write), so no later write brings an alias back. Lock
-        held; persist it, with ``retired_keys``, after releasing the lock."""
-        self._state.drop_routes_locked([key for key in retired_keys if key not in self._entries])
-        return self._routing_save_locked(*(key for key in retired_keys if key in self._entries))
 
     def _rewind_via_undo_core(
         self, session_id: str, n: int
@@ -2349,6 +2347,8 @@ class SessionStore(
                 )
                 groups.setdefault(canonical, []).append((key, entry))
             merged, retired_keys = self._merge_alias_groups(groups, self._entries)
+            for canonical, aliases in groups.items():
+                self._conversation_moved(canonical, aliases)
             save = self._retired_routes_save_locked(retired_keys) if merged else None
         if save is not None:
             self._persist_routing_data(*save, retired_keys=retired_keys)
