@@ -104,7 +104,7 @@ def _no_secret(fake):
     (f'one\n"password": "{VALUE}\n{OTHER}"\nend', "one"),                                 # a value over two lines
     (f"one\npassword: >-\n  {OTHER}", "one"),
     # what stands before the match may hold its key, or its opening quote, bracket or code block
-    (f"one\npassword:\nDB_PASSWORD={VALUE}", "one"), (f"one\n```sh\nls\nDB_PASSWORD={VALUE}\n```\nok", "one"),
+    (f"one\ntwo\nthree\npassword:\nDB_PASSWORD={VALUE}", "one"), (f"one\n```sh\nls\nDB_PASSWORD={VALUE}\n```\nok", "one"),
     (f"one\n```\nls\n```\ntwo\nDB_PASSWORD={VALUE}", "one\n```\nls\n```\ntwo"),
     (f"one\nx = (\nDB_PASSWORD={VALUE}\n)", "one"),
 ])
@@ -310,8 +310,9 @@ def test_a_persons_edit_above_and_below_the_mark_keeps_the_hidden_rest_behind_it
 
 
 @pytest.mark.parametrize("sent,want", [
-    (km.MARK, "b\nc"), (f"new\n\n{km.MARK}\n", "new\n\nb\nc\n"), (f"new {km.MARK} more", "new \n\n more\n\nb\nc"),
+    (km.MARK, "b\nc"), (f"new\n\n{km.MARK}\n", "new\n\nb\nc\n"), (f"new\n{km.MARK}\nmore", "new\n\nmore\n\nb\nc"),
     (f"{km.MARK}\n\nmore", "more\n\nb\nc"), ("new", None), (km.MARK * 2, None), (km.MARK[:-1], None),
+    (f"see {km.MARK}", None), (f"new\n\n{km.MARK} more", None), (f"> {km.MARK}", None),   # typed on its line
 ])
 def test_where_the_hidden_rest_goes(sent, want):
     assert km._restored(sent, "\n\nb\nc") == want and km._restored(sent, None) is None
@@ -453,7 +454,7 @@ def test_a_short_hidden_value_stays_hidden_in_its_own_field(fake):
     _sync()
     _edit(card, body="one\ntwo\nUse AB1! now")
     _sync()
-    assert fake.issues[_iid(fake, card)]["description"] == _cut("one\ntwo") and "ab1" not in fake.sent_text().lower()
+    assert fake.issues[_iid(fake, card)]["description"] == _cut("one\ntwo") and "ab1!" not in fake.sent_text().lower()
 
 
 @pytest.mark.parametrize("way", ["switch off", "no mask possible"])

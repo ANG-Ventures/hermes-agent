@@ -74,7 +74,8 @@ def test_nothing_of_a_value_that_goes_on_or_cannot_be_told_leaves(fake, text):
     ("a=XY", "a=***", {"XY"}), ("a=XY", "b=***", None), ("a=XY", "a=", None),
 ])
 def test_a_value_is_named_only_when_what_was_kept_fits_the_line_one_way(line, judged, want):
-    assert km._values(line, judged) == want
+    told = km._values(line, judged)
+    assert (told and told[0]) == want
 
 
 # --- aa930a8b7049: the value before a rotation --------------------------------------------------------------------
@@ -246,6 +247,78 @@ def test_c4ee68aa469b_marks_that_may_stand_for_two_texts_are_refused_by_name(fak
     step = cli("linear-release", card, "--stands", "person")
     assert step["exit"] == 2 and lo.REFUSE_MARK in step["stderr"], step
     assert _body(card) == "More.\n" + BODY.replace(VALUE, OTHER)
+
+
+# --- text on the mark's own line, and the first Prism round of hermes-agent#1753 -----------------------------------
+
+@pytest.mark.parametrize("typed", [f"see {km.MARK}", f"{km.MARK} and more", f"- {km.MARK}"])
+def test_text_typed_on_the_line_of_the_mark_holds_the_card(fake, typed):
+    card = _card("job", BODY)
+    _sync()
+    iid = _iid(fake, card)
+    fake.person_edit(iid, description=SENT.replace(km.MARK, typed))
+    _sync(code=3, clean=False)
+    assert _reason(card) == km.CHANGED and _gate(card) == lo.REFUSE_CONFLICT and _body(card) == BODY
+    step = cli("linear-release", card, "--stands", "person")
+    assert step["exit"] == 2 and lo.REFUSE_MARK in step["stderr"] and _body(card) == BODY, step
+    fake.person_edit(iid, description=SENT)                                # put back, and it goes on
+    assert cli("linear-release", card, "--stands", "agent")["exit"] == 0
+    _sync()
+    assert _state(card) == lo.CONFIRMED and _body(card) == BODY
+    _no_secret(fake)
+
+
+def test_1b70c2eb0f57_a_value_is_taken_as_it_stands_in_the_text(fake):
+    assert "ab:__c" in km._matches('"password": "ab:__c"')[1]
+    assert "https://ab" in km._matches('"password": "https://ab"')[1]
+
+
+def _imported(card, body):
+    """What the card would get for ``body`` in Linear, read as the transport reads it."""
+    with contextlib.closing(kb.connect()) as conn:
+        read = km.local_form(conn, card, "body", body, _body(card))
+        return km.imported(conn, card, {"body": body if read is None else read}, kb.get_task(conn, card).body)["body"]
+
+
+def test_3fa8209d30d7_a_value_found_while_an_edit_is_taken_in_stays_hidden(fake):
+    card = _card("job", BODY)
+    _sync()
+    _edit(card, body=BODY.replace(VALUE, OTHER))
+    assert _imported(card, SENT.replace("Fix", "Check")) == BODY.replace(VALUE, OTHER).replace("Fix", "Check")
+    with contextlib.closing(kb.connect()) as conn:
+        assert OTHER in km._values_hidden(conn, "card", card, "body")
+
+
+def test_dc7601df44d3_an_edit_that_was_not_taken_in_leaves_nothing_that_undoes_a_later_one(fake):
+    card, theirs = _card("job", BODY), SENT.replace("Fix", "Check")
+    _sync()
+    _imported(card, theirs)                                                # and the caller gave it up
+    _edit(card, body=BODY + "\nBehind it.")
+    assert _imported(card, theirs) == (BODY + "\nBehind it.").replace("Fix", "Check")
+
+
+def test_e3d1add01d2b_a_mark_that_may_stand_for_two_texts_is_refused_though_one_is_the_cards_own(fake):
+    card = _card("job", BODY)
+    _sync()
+    later = "More.\n" + BODY.replace(VALUE, OTHER) + "\nLast."
+    _edit(card, body=later)
+    fake.fail_alias["IssueUpdate"] = "synthetic failure"
+    assert cli("linear-sync")["exit"] == 3
+    fake.person_edit(_iid(fake, card), description=f"{SENT}\nOne.")
+    _sync(code=3, clean=False)
+    step = cli("linear-release", card, "--stands", "person")
+    assert step["exit"] == 2 and lo.REFUSE_MARK in step["stderr"] and _body(card) == later, step
+
+
+def test_ba22c755b71e_a_text_without_a_mark_that_was_let_stand_is_no_masked_one_later(fake):
+    card = _card("job", BODY)
+    _sync()
+    fake.person_edit(_iid(fake, card), description="Plain body.")
+    _sync(code=3, clean=False)
+    assert cli("linear-release", card, "--stands", "agent")["exit"] == 0
+    _edit(card, body="Plain body.")
+    _sync()
+    assert _state(card) == lo.CONFIRMED and "masked_texts" not in _witness()
 
 
 # --- the switch ---------------------------------------------------------------------------------------------------

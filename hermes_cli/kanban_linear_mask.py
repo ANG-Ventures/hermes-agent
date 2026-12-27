@@ -5,9 +5,11 @@ for all the rest. Nothing after the first match is ever sent, so nothing has to 
 local text never changes. A text that holds a known secret value, or that any rule outside :data:`RULES` refuses, is
 never masked and stays withheld whole. So does a title.
 
-* **What stands before the mark** (:func:`mask`) passes the filter on its own, holds no copy of a value found anywhere in
-  the text (:func:`_shown`) nor an odd word that stands behind the mark too (:func:`_odd_words`), names no secret with something after it that may be its value (:func:`_names`), and does not
-  end inside a quote, a bracket or a code block. What does not is cut off too; a copy withholds the text whole.
+* **What stands before the mark** (:func:`mask`) passes the filter on its own and holds no copy of a value found anywhere in
+  the text, or of a part of one (:func:`_part_shown`), nor an odd word that stands behind the mark too (:func:`_odd_words`):
+  a copy withholds the text whole. A line that names a secret is cut off too, with something after it that may be its value
+  (:func:`_names`) or, when it is only a label, with what stands above it (:func:`_above`), and so is the end of what is
+  left when it is inside a quote, a bracket or a code block.
 * **One record per text.** :data:`TABLE` keeps, per (kind, key, field, sha256 of the full text), the exact form that is
   sent. Every send, read, comparison and checkpoint row takes the form from there (:func:`sent_form`,
   :func:`local_form`), so a changed rule cannot make our own text look like a person's edit.
@@ -18,7 +20,7 @@ never masked and stays withheld whole. So does a title.
   later text of the field or in another text of the card, counts as a match, though no rule matches it there
   (:func:`carried`). Where no mask can be made, that text is refused.
 * **A person's edit** of a masked body gets the hidden rest back behind it (:func:`imported`), also behind what they wrote
-  below the mark; a mark that is changed, missing, there twice or replaced by the text it stands for holds the card.
+  below the mark; a mark that is changed, missing, there twice, not alone on its line or replaced by the text it stands for holds the card.
 * **A comment that may be in Linear keeps its form** (:data:`CREATING`): one whose create began is read there before its
   form may change.
 
@@ -26,18 +28,20 @@ Named limits. Withheld whole, as before: a text whose first line matches, one th
 matching value that cannot be told for certain (:func:`_values`), and one of a card taken in from a person's Linear issue,
 its comments included. A masked comment stays masked: comments in Linear are append-only. With the switch off again no new
 mask is made; the recorded ones stay in use. A value is followed on its own card only, a short one (:data:`SHORT`) in its
-own field only, and not when it is reversed, in another script, octal, quoted-printable or only a part of it. A text that
-is in Linear already stays as it is.
+own field only, with what is glued to it. A text that is in Linear already stays as it is. Before the mark, a copy is not
+found when it is reversed, fullwidth, octal, in decimal codes, quoted-printable, in base64 twice, percent-encoded more than
+four times or shorter than :data:`_PART` characters, and a second secret there that no rule matches is not seen.
 """
 from __future__ import annotations
 
 import base64
 import html
 import json
+import math
 import os.path
 import re
 import sqlite3
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 from urllib.parse import unquote
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_secret_release as sr
@@ -71,18 +75,25 @@ _HEAD, _TAIL = 6, 4   # agent.redact._mask_token
 _AROUND = "`'\"()[]{}<>,;.:!?\\ \t\r\n"
 
 # --- a copy of one ---
+_PART = 4            # a part of a value this long is looked for in the lines before the match
 _FLAT = 6            # fewer letters and digits than this say nothing about a longer value
 _CODED = 4           # nor do fewer characters of its base64 or hex form
 _ESCAPE = re.compile(r"\\(?:u\{([0-9a-fA-F]{1,5})\}|u([0-9a-fA-F]{4})|U000([0-9a-fA-F]{5})|x([0-9a-fA-F]{2})|([!-/:-@\[-`{-~]))")
-_UNSEEN = re.compile("[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164"
-                     "\ufe00-\ufe0f\ufeff\uffa0]|</?[A-Za-z][^<>]*>|<!--[^>]{0,200}-->")   # and inline tags
+_SOFT = ("[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164"
+         "\ufe00-\ufe0f\ufeff\uffa0\U000e0000-\U000e0fff]|<!--(?s:.{0,2000}?)-->|")
+_UNSEEN = (re.compile(_SOFT + r"</?[A-Za-z][^<>]*>"),                       # and comments and inline tags; also a tag with
+           re.compile(_SOFT + r"""</?[A-Za-z](?:[^<>"']|"[^"]{0,300}"|'[^']{0,300}'){0,300}>"""))   # a quoted ``>``
+_LINK = re.compile(r"""\[([^\[\]]{0,1000})\](?:\((?:[^()"]|"[^"]{0,300}"|\([^()]{0,300}\)){0,1000}\)|\[[^\[\]]{0,300}\])""")
+_SIGN = re.compile(r"[\W_]+")
+_RUNS = re.compile(rf"[^\W_]{{{_PART},}}")
 _BETWEEN = re.compile(r"[\s\"'`=:,;|<>()\[\]{}]+")
 _USUAL = re.compile(r"[A-Z]+|[A-Z]?[a-z]+|[A-Z]?[a-z]{2,}(?:[A-Z][a-z]{2,})+")   # a word, a name of code
 _CARD_ID = re.compile(r"t_[0-9a-f]{8}[.!?]?")
 
 # --- the lines before the first match ---
 _NO_URL = ":__"      # for ``://``, which turns rules off for the whole text
-_NAMED = re.compile(r"(?i:pass(?:word|wd|phrase|code)|pwd|token|secret|credential|bearer|(?:api|private|access)[ _.-]?key)"
+_NAMED = re.compile(r"(?i:pass(?:word|wd|phrase|code|wort)|kennwort|contrase[nñ]a|pwd|token|secret|credential|creds(?![a-z])|bearer"
+                    r"|(?:api|private|access)[ _.-]?key)"
                     r"|(?:(?<![A-Za-z])(?i:key|pass|pw|auth|authorization|basic|digest|cookie|jwt|signature|pin|dsn|webhook"
                     r"|session|clearance|mam_id|login)|(?<=[a-z])(?:Key|Pass|Auth))")
 _NAME = re.compile(_NAMED.pattern +   # one of the second kind counts by itself only before a sign or at the end of the line
@@ -90,6 +101,11 @@ _NAME = re.compile(_NAMED.pattern +   # one of the second kind counts by itself 
 # After the name: a few plain words and the end of the line or sentence, or a count of tokens. Anything else may be the value.
 _WORDS = re.compile(r"[A-Za-z_-]*(?! (?:is|was) )(?: [a-z']{1,12},?){1,30}(?:[.;!?)](?: |$)|$)")
 _COUNT = re.compile(r"[A-Za-z_-]*[\"'`*]*[ ]?[:=][ ]?[0-9]{1,9}(?![^ ,;)])")
+# The name ends the line: what it names may stand above it.
+_LABEL = re.compile(rf"(?:{_NAMED.pattern})" r"(?:s|[0-9]{1,9}|[_-]\w{1,40})?[\W_]{0,40}(?i:above[\W_]{0,40})?$")
+# ``curl -u user:password``, ``mysql -ppassword``
+_FLAG = re.compile(r"(?<!\S)(?:-u|--(?:proxy-)?user)[ =]?(?!\d+:\d+(?!\S))[^\s:]{1,200}:\S"
+                   r"|\b(?i:mysql|mariadb)[\w-]{0,40}\s(?:.{0,300}?\s)?-p\S|\bsshpass\s+-p\s?\S")
 _URL_OPEN = re.compile(r"://(?:[^\s/?#@]{0,300}|[^\s/?#@]{0,300}:(?![0-9]+/)[^\s@]{0,300})$")   # ``user:password@`` may go on
 _FENCE = re.compile(r"[\s>]*(?:(?:[-*+]|[0-9]{1,9}[.)])\s+)*(`{3,}|~{3,})(.*)$")
 _NO_QUOTE = re.compile(r"\\.|(?<=\w)'(?=\w)")            # an escaped one, an apostrophe
@@ -105,13 +121,14 @@ def _judged(text: str) -> str:
         redact._JUDGING.reset(judging)
 
 
-def _values(text: str, judged: str) -> Optional[set]:
-    """The values the rules replaced in ``text``, a line or more, without the punctuation around them; None: it cannot be
-    told for certain. The text itself holds what reads as a replacement, what was kept fits it in more than one way, a
+def _values(text: str, judged: str) -> Optional[tuple]:
+    """``(values, text after the key)``: what the rules replaced in ``text``, a line or more, with and without the
+    punctuation around it, and all from the first value to the end of the last one's line. None: it cannot be told for
+    certain. The text itself holds what reads as a replacement, what was kept fits it in more than one way, a
     value has a backslash (its own, or an escape a copy of it elsewhere is without) or a quote that opens and does not
     close (a rule stopped inside it)."""
     if text == judged:
-        return set()
+        return set(), ""
     kept, shown = _REPLACED.split(judged), _REPLACED.findall(judged)
     start, stop = len(kept[0]), len(text) - len(kept[-1])
     if (not shown or _REPLACED.search(text) or _RUN.search(judged) or start > stop
@@ -139,15 +156,18 @@ def _values(text: str, judged: str) -> Optional[set]:
         parts = [re.split(r"[=:]", pair, maxsplit=1)[-1].strip(_AROUND) for pair in value.split(";")]
         parts += re.split(r"[\s=;:&,]+", value.strip(_AROUND))
         out.update(part for part in parts if len(part) >= SHORT)
-    return out - {""}
+    rest = text[max(0, start - _HEAD) if shown[0] == "..." else start:stop] + kept[-1].partition("\n")[0]
+    return out - {""}, rest
 
 
 def _matches(text: str) -> Optional[tuple]:
-    """``(line the first match starts on, values)``, the line None when no rule matches; None: a value cannot be told. Also
-    asked with no ``://`` in the text: a URL anywhere in it turns off rules that match the same line without one."""
+    """``(line the first match starts on, values, texts after the keys)``, the line None when no rule matches; None: a
+    value cannot be told. Also asked with no ``://`` in the text: a URL anywhere in it turns off rules that match the same
+    line without one."""
     at: Optional[int] = None
     found: set = set()
-    for view in dict.fromkeys((text, text.replace("://", _NO_URL))):
+    rests: set = set()
+    for view, no_url in {text.replace("://", _NO_URL): _NO_URL, text: "://"}.items():
         judged = _judged(view)
         if judged == view:
             continue
@@ -155,11 +175,12 @@ def _matches(text: str) -> Optional[tuple]:
         at = n if at is None else min(at, n)
         a, b = view.split("\n"), judged.split("\n")
         pairs = zip(a, b) if len(a) == len(b) else [("\n".join(a[n:]), "\n".join(b[n:]))]   # one over several lines
-        for values in (_values(*pair) for pair in pairs):
-            if values is None:
+        for told in (_values(*pair) for pair in pairs):
+            if told is None:
                 return None
-            found |= {value.replace(_NO_URL, "://") for value in values}
-    return at, found
+            found |= {value.replace(no_url, "://") for value in told[0]}
+            rests.add(told[1].replace(no_url, "://"))
+    return at, found, rests
 
 
 def _plain(text: str) -> str:
@@ -172,6 +193,11 @@ def _plain(text: str) -> str:
     return text
 
 
+def _bare(plain: str) -> list:
+    """``plain`` without unseen characters, comments and tags, with links as they are and as their text alone."""
+    return list(dict.fromkeys(unseen.sub("", text) for text in (plain, _LINK.sub(r"\1", plain)) for unseen in _UNSEEN))
+
+
 def _flat(text: str) -> str:
     return re.sub(r"[^\w\0]|_", "", text).casefold()
 
@@ -180,55 +206,103 @@ def _odd_words(text: str) -> set:
     """The words of ``text``, and their parts between signs, that could be a value: eight or more letters and digits, both
     of them or in no usual case. No card id."""
     plain = _plain(text)
-    words = [word for word in _BETWEEN.split(f"{plain}\n{_UNSEEN.sub('', plain)}") if not _CARD_ID.fullmatch(word)]
-    words += [part for word in words for part in re.split(r"[\W_]+", word)]
-    return {flat for word in words if len(flat := _flat(word)) >= SHORT and not flat.isdigit()
-            and not (flat.isalpha() and all(_USUAL.fullmatch(part) for part in re.split(r"[\W_]+", word) if part))}
+    words = [word for word in _BETWEEN.split("\n".join([plain, *_bare(plain)])) if not _CARD_ID.fullmatch(word)]
+    words += [part for word in words for part in _SIGN.split(word)]
+    return {word for word in words if len(flat := _flat(word)) >= SHORT and not flat.isdigit()
+            and not (flat.isalpha() and all(_USUAL.fullmatch(part) for part in _SIGN.split(word) if part))}
 
 
-def _coded(value: str) -> set:
-    """What every base64 text shows of ``value``, wherever in the encoded bytes it stands (``user:value``), and its hex."""
-    raw, out = value.encode("utf-8", "surrogatepass"), set()
-    for before in range(3):
-        whole = base64.b64encode(b"\0" * before + raw).decode()
-        out.add(whole[-(-before * 8 // 6):(before + len(raw)) * 8 // 6])   # without the characters its neighbours change
+def _coded(raw: bytes, encode: Callable[[bytes], bytes], bits: int) -> set:
+    """What every text in base64 (6 ``bits`` a character) or base32 (5) shows of ``raw``, wherever in the encoded bytes it
+    stands (``user:value``)."""
+    out = set()
+    for before in range(math.lcm(8, bits) // 8):
+        whole = encode(b"\0" * before + raw).decode()
+        out.add(whole[-(-before * 8 // bits):(before + len(raw)) * 8 // bits])   # without what its neighbours change
     return {part for part in out if len(part) >= _CODED}
 
 
-def _shown(text: str, values: Iterable[str]) -> set:
-    """Those of ``values`` that ``text`` holds, in any case: as they are, escaped or encoded (:func:`_plain`), with unseen
-    characters or tags inside, in base64 or hex, or, a long one, by its letters and digits alone, whatever stands between
-    them. Our own mark joins nothing."""
-    values = set(values)
-    if not values:
-        return values
-    text = text.replace(MARK, "\0")
-    plain = _plain(text)
-    bare = _UNSEEN.sub("", plain)
-    forms = [form.casefold() for form in dict.fromkeys((text, plain, bare))]
-    flats = {_flat(plain), _flat(bare)}
-    joined = {re.sub(r"\s+", "", form).replace("-", "+").replace("_", "/") for form in (text, bare)}
-    hexed = {re.sub(r"0x|[\s:,_-]+", "", form.casefold()) for form in (text, bare)}
+class _Views:
+    """The forms of a text in which a copy of a value is looked for: as it is, escaped or encoded (:func:`_plain`), without
+    unseen characters, tags and links (:func:`_bare`), by its letters and digits alone, and as base64, base32 or hex with
+    nothing between the characters. Our own mark joins nothing."""
 
-    def held(value: str) -> bool:
+    def __init__(self, text: str) -> None:
+        text = text.replace(MARK, "\0")
+        plain = _plain(text)
+        bare = _bare(plain)
+        self.forms = [form.casefold() for form in dict.fromkeys((text, plain, *bare))]
+        self.flats = {_flat(form) for form in (plain, *bare)}
+        tight = {re.sub(r"\s+", "", form) for form in (text, *bare)}
+        self.base64 = {form.replace("-", "+").replace("_", "/") for form in tight}
+        self.base32 = {form.replace("-", "").casefold() for form in tight}
+        self.hex = {re.sub(r"0x|[\s:,._-]+", "", form.casefold()) for form in (text, *bare)}
+
+    def coded(self, value: str) -> bool:
+        """``value`` in base64, also of its UTF-16, in base32 or in hex."""
+        raw = value.encode("utf-8", "surrogatepass")
+        wide = [value.encode(name, "surrogatepass") for name in ("utf-16-le", "utf-16-be")]
+        return (any(part in form for data in (raw, *wide) for part in _coded(data, base64.b64encode, 6) for form in self.base64)
+                or any(part.lower() in form for part in _coded(raw, base64.b32encode, 5) for form in self.base32)
+                or len(raw) * 2 > _CODED and any(raw.hex() in form for form in self.hex))
+
+    def hold(self, value: str) -> bool:
+        """``value`` in any case and form: a short one as a word of its own, a long one also by its letters and digits,
+        whatever stands between them."""
         for look in {value, _plain(value)} - {""}:
-            word = re.escape(look.casefold())
-            word = word if len(value) >= SHORT else rf"(?<!\w){word}(?!\w)"
-            code = look.encode("utf-8", "surrogatepass").hex()
-            if (any(re.search(word, form) for form in forms)
-                    or any(part in form for part in _coded(look) for form in joined)
-                    or len(code) > _CODED and any(code in form for form in hexed)
-                    or len(value) >= SHORT and len(_flat(look)) >= _FLAT and any(_flat(look) in flat for flat in flats)):
+            word, flat = look.casefold(), _flat(look)
+            if any(word in form and (len(value) >= SHORT or re.search(rf"(?<![^\W_]){re.escape(word)}(?![^\W_])", form))
+                   for form in self.forms):
+                return True
+            if self.coded(look) or len(value) >= SHORT and len(flat) >= _FLAT and any(flat in form for form in self.flats):
                 return True
         return False
-    return {value for value in values if held(value)}
+
+
+def _shown(text: str, values: Iterable[str]) -> set:
+    """Those of ``values`` that ``text`` holds in some form."""
+    if not (values := set(values)):
+        return values
+    views = _Views(text)
+    return {value for value in values if views.hold(value)}
+
+
+def _starts(value: str) -> list:
+    """The shortest start of ``value`` that ends before a sign and is long enough to be looked for, and the shortest that
+    is by its letters and digits alone. One of them stands in every longer such start."""
+    out, letters = [], 0
+    for n, sign in enumerate(value):
+        letters += sign.isalnum()
+        if sign.isalnum() or n < _PART:
+            continue
+        out = out or [value[:n]]
+        if n >= SHORT and letters >= _FLAT:
+            return [*out, value[:n]]
+    return out
+
+
+def _part_shown(text: str, values: Iterable[str], rests: Iterable[str]) -> bool:
+    """``text`` holds one of ``values`` or a part of one. What is glued to a value on its line reads as a part of it, so its
+    pieces are looked for: what stands between signs in ``rests``, the lines from the first value on; it without signs
+    around it; its starts and ends beside a sign. And, wherever it is cut, a word of ``text`` that stands in it, and any
+    :data:`_PART` characters of it in base64, base32 or hex."""
+    views, values = _Views(text), {form for value in values for form in (value, _plain(value))}
+    pieces = {piece for rest in rests for piece in _RUNS.findall(rest)}
+    values |= {piece for piece in pieces if _odd_words(piece)}   # a rule may have stopped inside the value
+    for value in values:
+        core = re.sub(r"^[\W_]+|[\W_]+$", "", value)
+        pieces |= {value, core, *_starts(core), *(start[::-1] for start in _starts(core[::-1]))}
+    words = {word for form in views.forms for word in _RUNS.findall(form)}
+    return (any(word in value for value in map(str.casefold, values) for word in words)
+            or any(views.hold(piece) for piece in pieces - {""})
+            or any(views.coded(part) for part in {value[n:n + _PART] for value in values for n in range(len(value) - _PART + 1)}))
 
 
 def _names(line: str, after: str) -> bool:
     """``line`` names a secret and ends there, or goes on with what may be its value, which no rule sees; or an odd word
     stands on it or on ``after``, the next line with text."""
     line = line.rstrip()
-    if _NAMED.search(line) and _odd_words(f"{line}\n{after}"):
+    if _FLAG.search(line) or _LABEL.search(line) or _NAMED.search(line) and _odd_words(f"{line}\n{after}"):
         return True
     return any(not (_WORDS.match(line, m.end()) or m[0].lower() == "token" and _COUNT.match(line, m.end()))
                for m in _NAME.finditer(line))
@@ -253,13 +327,25 @@ def _code_block(lines: list) -> Optional[int]:
     return at
 
 
+def _above(lines: list, n: int) -> int:
+    """The first line that may hold the value of the label on line ``n``, which has none: two lines of text above it, or
+    where the ``{`` or ``[`` it stands in opens."""
+    texts = [i for i in range(n) if any(map(str.isalnum, lines[i]))]
+    at, depth = texts[-2:][0] if texts else n, 0
+    for i in reversed(range(n)):
+        depth += sum(map(lines[i].count, "}]")) - sum(map(lines[i].count, "{["))
+        if depth < 0:
+            return min(at, i)
+    return at
+
+
 def _before(lines: list, n: int) -> int:
     """How many of the ``n`` lines before the first match may be sent."""
     after, at_sign = "", any("@" in line for line in lines[n:])
     for i in reversed(range(n)):   # the first such line counts
         line = lines[i]
         if _names(line, after) or at_sign and _URL_OPEN.search(line.rstrip()):
-            n = i
+            n = min(n, _above(lines, i) if _LABEL.search(line.rstrip()) else i)
         after, at_sign = line if line.strip(" \t\r>") else after, at_sign or "@" in line
     while n:
         if not lines[n - 1].strip(" \t\r>") or _is_open(lines[n - 1]):
@@ -280,24 +366,26 @@ def mask(text: str, before: Iterable[str] = ()) -> Optional[tuple]:
         return None
     if (match := _matches(text)) is None:
         return None
-    lines, (at, values) = text.split("\n"), match
+    lines, (at, values, rests) = text.split("\n"), match
     first = [n for n in (at, next((n for n, line in enumerate(lines) if _shown(line, found)), None)) if n is not None]
     sent = "\n".join(lines[:_before(lines, min(first))]).rstrip("\n") if first else ""
     found |= values
     masked = f"{sent}\n\n{MARK}"
-    if not sent.strip() or egress_rules(masked) or known_secret_classes(masked) != () or _shown(sent, found):
+    if not sent.strip() or egress_rules(masked) or known_secret_classes(masked) != () or _part_shown(sent, found, rests):
         return None
-    if _odd_words(sent) & _odd_words(text[len(sent):]):   # the part of a value that no rule sees, on the line after it
+    if _shown(sent, _odd_words(text[len(sent):])):   # the part of a value that no rule sees, on the line after it
         return None
     return masked, text[len(sent):], sorted(found)
 
 
 def _restored(text: str, hidden: Optional[str]) -> Optional[str]:
     """``text`` with ``hidden`` back for its mark, behind what a person wrote below it; None unless the mark is there
-    exactly once, and when it is not known what it stands for (``hidden`` None)."""
+    exactly once, on a line of its own, and when it is not known what it stands for (``hidden`` None)."""
     if hidden is None or text.count(MARK) != 1:
         return None
     above, below = text.split(MARK)
+    if (above.rpartition("\n")[2] + below.partition("\n")[0]).strip():
+        return None
     above = above.rstrip("\n")
     if not below.strip():
         return (above + hidden if above else hidden.lstrip("\n")) + below
@@ -456,6 +544,8 @@ def confirm(conn: sqlite3.Connection, kind: str, key: str, texts: dict) -> None:
     for field, text in texts.items():
         conn.execute(f"DELETE FROM {TABLE} WHERE kind = ? AND key = ? AND field = ? AND hash != ?",
                      (kind, key, field, text_hash(text)))
+    # a text without a mark that :func:`keep` recorded hides nothing once it is the confirmed one
+    conn.execute(f"DELETE FROM {TABLE} WHERE kind = ? AND key = ? AND instr(sent, ?) = 0", (kind, key, MARK))
     conn.execute(f"UPDATE {TABLE} SET confirmed = 1 WHERE kind = ? AND key = ?", (kind, key))
 
 
@@ -514,18 +604,19 @@ def imported(conn: sqlite3.Connection, card: str, values: dict, local_body: Opti
     text, held = lo._linear_text(value, local_body), _stands_for(conn, card, records)
     if not held:
         return None if MARK in text or WRITTEN_OUT in text else dict(values)
-    now = records.get(lo.text_hash(local)) or (mask(local, _values_hidden(conn, "card", card, "body")) or (local, None))[:2]
+    head, sents = value[:len(value) - len(text)], {sent for sent, _ in held}
+    now = records.get(lo.text_hash(local)) or mask(local, _values_hidden(conn, "card", card, "body")) or (local, None)
     form = records.get(lo.text_hash(text), (text,))[0]
-    if form != text:   # unchanged: :func:`local_form` has mapped it
+    if form != text and form in {now[0], *sents}:   # unchanged: :func:`local_form` has mapped it
         full = local if now[0] == form else text
         if now[1] is not None and lo.text_hash(full) not in records:
-            _record(conn, "card", card, "body", full, now[0], now[1])
-    else:
-        rest = {hidden for _, hidden in held} if now[0] not in [sent for sent, _ in held] else {now[1]}
+            _record(conn, "card", card, "body", full, *now)
+    else:   # ``form`` is Linear's text, also where an import that was given up left a record of it
+        rest = {hidden for _, hidden in held} if now[0] not in sents or len(sents) > 1 else {now[1]}
         hidden = rest.pop() if len(rest) == 1 else None
-        full = _restored(text, hidden)
+        full = _restored(form, hidden)
         if full is None or hidden is None:
             return None
         if lo.text_hash(full) not in records:
-            _record(conn, "card", card, "body", full, text, hidden)
-    return {**values, "body": value[:len(value) - len(text)] + full}
+            _record(conn, "card", card, "body", full, form, hidden, *now[2:])
+    return {**values, "body": head + full}

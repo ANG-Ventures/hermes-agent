@@ -743,10 +743,10 @@ def test_a_mark_the_person_puts_back_ends_the_hold(tmp_path, monkeypatch, all_as
     marked = b.issue[1]
     b.fake.person_edit(b.iid, description="bravo step")
     assert b.sync()["exit"] == 3 and b.held == ["person_edit body untaken"]
-    b.fake.person_edit(b.iid, description=marked.replace("Then restart it.", "Then call Dana."))
+    b.fake.person_edit(b.iid, description=marked.replace("Fix the", "Check the"))
     step = b.sync()
     assert step["exit"] == 0 and b.held == [] and VALUE not in b.fake.sent_text(), step
-    assert b.local[:2] == (AGENT, SECRET_BODY.replace("Then restart it.", "Then call Dana.")) and b.issue[0] == AGENT
+    assert b.local[:2] == (AGENT, SECRET_BODY.replace("Fix the", "Check the")) and b.issue[0] == AGENT
 
 
 def test_our_masked_comment_is_put_back_masked(tmp_path, monkeypatch, all_assignees_spawnable):
