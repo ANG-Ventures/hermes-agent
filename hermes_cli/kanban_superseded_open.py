@@ -90,6 +90,20 @@ def _names_card(thread: dict, task_id: str) -> bool:
                if isinstance(c, dict) and trusted(c.get("login"), c.get("assoc")))
 
 
+def named_successor(closed_ref, thread) -> Optional[tuple]:
+    """``(repo, n, token line)`` of the PR ``closed_ref``'s trusted close token names (whatever that PR's state);
+    None for no token, another token, a sha target or the PR itself."""
+    tok, rest = close_token(thread.get("comments"))
+    m = _REF.match(rest.lstrip(": ")) if tok in FOLLOW else None
+    if not m:
+        return None
+    repo = m.group(1) or m.group(3) or closed_ref.repo
+    number = int(m.group(2) or m.group(4) or m.group(5))
+    if _pr_key(repo, number) == _pr_key(closed_ref.repo, closed_ref.number):
+        return None
+    return repo, number, f"CLOSED: {tok} {rest}"[:200]
+
+
 def successor(closed_ref, task_id: str, *, thread_fn: ThreadFn, query_fn) -> Optional[tuple]:
     """``(repo, n, token line)`` of the OPEN fleet PR ``closed_ref``'s trusted close token names, when that PR names
     ``task_id``; None otherwise (no token, a sha target, not open, unreadable, or it does not name the card)."""
@@ -97,16 +111,10 @@ def successor(closed_ref, task_id: str, *, thread_fn: ThreadFn, query_fn) -> Opt
     thread = thread_fn(closed_ref.repo, closed_ref.number)
     if not isinstance(thread, dict):
         return None
-    tok, rest = close_token(thread.get("comments"))
-    if tok not in FOLLOW:
+    named = named_successor(closed_ref, thread)
+    if named is None:
         return None
-    m = _REF.match(rest.lstrip(": "))
-    if not m:
-        return None
-    repo = m.group(1) or m.group(3) or closed_ref.repo
-    number = int(m.group(2) or m.group(4) or m.group(5))
-    if _pr_key(repo, number) == _pr_key(closed_ref.repo, closed_ref.number):
-        return None
+    repo, number, line = named
     if repo.split("/", 1)[0].lower() not in _open_pr.FLEET_OWNERS:
         return None
     try:
@@ -118,7 +126,7 @@ def successor(closed_ref, task_id: str, *, thread_fn: ThreadFn, query_fn) -> Opt
     succ = thread_fn(repo, number)
     if not isinstance(succ, dict) or not _names_card(succ, task_id):
         return None
-    return repo, number, f"CLOSED: {tok} {rest}"[:200]
+    return repo, number, line
 
 
 def park_targets(task_id: str, closed, *, superseded_by: Optional[str], query_fn,

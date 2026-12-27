@@ -53,8 +53,10 @@ _TEST_CMD_RE = re.compile(r"^[ \t>*-]*Test command:\s*`([^`]+)`", re.I | re.M)
 def _profile_config(profile_home: Optional[str]) -> dict:
     if not profile_home:
         return {}
+    from hermes_cli.config_backend import config_exists
+
     path = Path(profile_home) / "config.yaml"
-    if not path.is_file():
+    if not config_exists(path):
         return {}
     try:
         from hermes_cli.config import read_user_config_raw

@@ -27,6 +27,7 @@ from typing import Any, Callable, Dict, Iterator, Optional
 from gateway.lifecycle_ledger import sample_memory, sample_oom_kills, sample_pressure_stall
 from gateway.memory_status import PRESSURE_CRITICAL, _mb, classify_pressure
 from gateway.restart import GATEWAY_SERVICE_RESTART_EXIT_CODE
+from hermes_cli._startup_fast import project_root_str
 from hermes_constants import get_hermes_home, get_process_hermes_home
 from utils import atomic_json_write
 
@@ -109,7 +110,7 @@ class _LoopFloorTimerHandle:
             self._timer.cancel()
 
 
-_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+_REPO_ROOT = project_root_str()
 
 
 def describe_blocked_loop_thread(thread_ident: Optional[int]) -> tuple[str, str]:

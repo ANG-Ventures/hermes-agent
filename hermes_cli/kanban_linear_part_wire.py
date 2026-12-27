@@ -131,6 +131,10 @@ class PartWire:
             raise TransportRefused("comment_attachment_unproven")
         return meta
 
+    def _home_index(self: Any, issue: dict, home: str) -> Any:
+        """The index of the comments of ``home`` as its issue has it, {} when that has none yet."""
+        return (self._comment_binding(issue, home) if "/" not in home else self._part_record(issue, home) or {}).get("comments", {})
+
     def _home_proven(self: Any, issue: dict, home: str) -> bool:
         return self._comment_attachment(issue, home) if "/" not in home else self._part_record(issue, home) is not None
 
@@ -206,13 +210,18 @@ class PartWire:
         return found[0] if found else None
 
     def _remote_part(self: Any, n: dict, card: str) -> Any:
-        """A changed issue that is a part of ``card``: the comments people wrote there, and nothing else of it."""
+        """A changed issue that is a part of ``card``: the comments people wrote there and, on a ``person_edits`` board, what
+        they did to known ones. Nothing else of it."""
         from hermes_cli import kanban_linear_in as li, kanban_linear_transport as lt
-        comments = tuple(li.RemoteComment(c["id"], str(user), c.get("body") or "") for c in self._all_comments(n)
+        listed, changes = self._all_comments(n), None
+        if self.person_edits and (at := pt.card_of_issue(self.conn, n["id"])):
+            changes = self._comment_changes(n, card, "", self._comment_record_metadata(n, pt.home(*at)) or {}, listed)
+        comments = tuple(li.RemoteComment(c["id"], str(user), c.get("body") or "") for c in listed
                          if (user := (c.get("user") or {}).get("id")) not in (None, self.me))
         return li.RemoteIssue(issue_id=n["id"], workspace_id=self.workspace or "", team_id=self.team_id,
                               updated_at=n.get("updatedAt") or lt.EPOCH, actor="unknown", task_id=card,
-                              comments=comments, comments_only=True) if comments and cap._state(self.conn, "card", card) else None
+                              comments=comments, comments_only=True, comment_changes=changes) \
+            if (comments or changes) and cap._state(self.conn, "card", card) else None
 
     def send_pointers(self: Any) -> None:
         """One comment in each part that has a next one, linking to it. It is no kanban comment: no index names it, and

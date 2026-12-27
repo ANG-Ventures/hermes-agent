@@ -63,6 +63,75 @@ def test_room_target_resolves_and_posts_job_output(room_store, monkeypatch):
     assert posts[0]["actor"] == {"kind": "user", "id": "cron:j1", "display_name": "Digest"}
 
 
+def _member_prompt(db, *, reply: str | None = None) -> str:
+    """The prompt of the turn the room's planner starts next; with *reply*, that turn is then settled with it."""
+    from gateway import hosted_room_discussion as discussion
+    profiles = ("alpha", "beta")
+    with _handle(db) as store:
+        room = dict(hosted_rooms.room_state(store, placement=_placement(db), room_id=ROOM_ID), members=MEMBERS)
+        events = hosted_rooms.read_events(store, placement=_placement(db), room_id=ROOM_ID)["events"]
+        task = discussion.plan_next_task(room, events, local_profiles=profiles).task
+        if reply is not None:
+            for event in discussion.plan_publication(room, events, task, status="settled", execution_generation=1,
+                                                     result={"text": reply}, local_profiles=profiles).events:
+                hosted_rooms.append_event(store, placement=_placement(db), **event.append_kwargs(ROOM_ID))
+    return task.payload["prompt"]
+
+
+def test_a_mentioned_members_turn_carries_the_jobs_own_limits(room_store):
+    """An @mention starts a turn that acts on the output, so that member needs the limits the job ran under;
+    the message people read in the room stays the output alone (t_a9a93455)."""
+    job = _job(prompt="Draft replies to new mail. Never send an email. Key: ghp_" + "a" * 36
+                      + " Fetch https://example.test/inbox?token=opaque-demo-credential")
+
+    assert delivery._deliver_result(job, "@alpha 3 drafts ready") is None
+
+    [post] = _posts(room_store)
+    assert post["payload"]["text"] == "@alpha 3 drafts ready"
+    assert "a" * 36 not in str(post) and "opaque-demo-credential" not in str(post)
+    prompt = _member_prompt(room_store)
+    assert prompt.index("Never send an email.") < prompt.index("3 drafts ready")
+
+
+def test_a_long_reply_never_pushes_the_job_out_of_the_next_members_turn(room_store):
+    """Each member the job addressed acts on its output, so the output and its limits outlast a peer's long
+    reply in the prompt budget; the reply is what gets cut (t_a9a93455)."""
+    job = _job(prompt="Never send an email. " + "i" * 30_000)
+    assert delivery._deliver_result(job, "@all 3 drafts ready " + "o" * 50_000 + " END-OF-OUTPUT") is None
+
+    _member_prompt(room_store, reply="First take. " + "r" * 55_000)
+    prompt = _member_prompt(room_store)
+
+    assert prompt.index("Never send an email.") < prompt.index("END-OF-OUTPUT") < prompt.index("First take.")
+
+
+def test_an_older_job_post_never_cuts_the_users_own_reply(room_store):
+    """Once the user answers in the thread, their message is what the member acts on: it arrives whole, and the
+    job's post gets the room that is left, its limits first (t_a9a93455)."""
+    job = _job(prompt="Never send an email. " + "i" * 30_000)
+    assert delivery._deliver_result(job, "@alpha 3 drafts ready " + "o" * 50_000 + " END-OF-OUTPUT") is None
+    [post] = _posts(room_store)
+    with _handle(room_store) as store:
+        hosted_rooms.append_event(
+            store, placement=_placement(room_store), room_id=ROOM_ID, event_id="user-reply", kind="message.user",
+            authority_gateway_id=hosted_rooms.local_authority_gateway_id(), authority_epoch=1,
+            actor={"kind": "user", "id": "owner"},
+            payload={"text": "@beta " + "u" * 55_000 + " Do not send the drafts.",
+                     "thread_id": post["payload"]["thread_id"]})
+
+    prompt = _member_prompt(room_store)
+
+    assert prompt.startswith('[Discussion: ') and "You are @beta" in prompt
+    assert prompt.index("Never send an email.") < prompt.index("Do not send the drafts.")
+    assert "END-OF-OUTPUT" not in prompt
+
+
+def test_a_post_that_mentions_nobody_records_no_instructions(room_store):
+    """It starts no turn, and every post counts against the gateway's room log budget."""
+    assert delivery._deliver_result(_job(prompt="Never send an email."), "3 drafts ready") is None
+    assert "Never send an email." not in str(_posts(room_store))
+
+
 def test_unknown_room_reports_a_delivery_error(room_store):
     error = delivery._deliver_result(_job(deliver="room:nope"), "x")
 

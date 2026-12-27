@@ -88,7 +88,7 @@ def test_checkout_contract_owns_child_dependency_roots(tmp_path, monkeypatch, co
         env = pin_hermes_tree_on_pythonpath({}, root)
         assert env["PYTHONPATH"].split(os.pathsep) == [str(root), str(site)]
     else:
-        monkeypatch.setattr(browser_use_target, "__file__", str(root / "tools/browser_use_target.py"))
+        monkeypatch.setattr(browser_use_target, "project_root_str", lambda: str(root))
         calls = []
         def run(argv, **kwargs):
             calls.append(argv)

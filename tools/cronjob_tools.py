@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from concurrent.futures import Future
+from itertools import pairwise
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 
@@ -608,19 +609,14 @@ def execute_job_for_event(
 ) -> dict[str, Any]:
     """Fire an existing cron job in response to an external event.
 
-    Public entry point for event-driven triggers (the webhook adapter's
-    ``cron_job`` routes). Resolves ``job_ref`` (ID or name) and
-    fires it through the exact same claimed-run body a manual
-    ``cronjob(action='run')`` uses, so at-most-once claiming, in-flight
-    dedupe, delivery, and ``[SILENT]`` handling stay identical across the
-    scheduler / manual / event paths.
+    Public entry point for the webhook adapter's ``cron_job`` routes. Resolves ``job_ref`` (ID or name) and
+    fires it through the same claimed-run body as a manual ``cronjob(action='run')``, so at-most-once
+    claiming, in-flight dedupe, delivery and ``[SILENT]`` handling stay identical.
 
-    ``extra_prompt`` is injected as transient per-run context (the job's
-    stored prompt is never mutated), exactly like ``action='run'`` with a
-    ``prompt`` argument.
+    ``extra_prompt`` is transient per-run context, like ``action='run'`` with a ``prompt``, but it is the
+    event's data: delivery never passes it on as instructions (cron/bot_chat_legacy.py).
 
-    Returns the ``_execute_job_now`` result shape:
-    ``{"claimed": bool, "success": bool, "error": str|None}``.
+    Returns ``{"claimed": bool, "success": bool, "error": str|None}``.
     """
     try:
         job = resolve_job_ref(job_ref)
@@ -632,7 +628,10 @@ def execute_job_for_event(
             "success": False,
             "error": f"Cron job '{job_ref}' not found.",
         }
-    return _execute_job_now(job, extra_prompt=extra_prompt)
+    claimed_job, err = _claim_for_manual_run(job["id"], "immediate run")
+    if err is not None:
+        return err
+    return _run_claimed_job(dict(claimed_job, _run_prompt_from_event=bool(extra_prompt)), extra_prompt=extra_prompt)
 
 
 def _latest_job_output_excerpt(job_id: str, max_chars: int = 2000, *, execution_id=None) -> Optional[str]:
@@ -970,7 +969,7 @@ def _cron_minute_field_min_gap_seconds(minute: str) -> Optional[int]:
     mins = sorted(fires)
     if len(mins) == 1:
         return 3600  # fires once per hour
-    gaps = [(b - a) for a, b in zip(mins, mins[1:])]
+    gaps = [(b - a) for a, b in pairwise(mins)]
     gaps.append((mins[0] + 60) - mins[-1])  # wrap across the hour boundary
     return min(gaps) * 60
 

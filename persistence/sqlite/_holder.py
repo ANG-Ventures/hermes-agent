@@ -141,7 +141,7 @@ def _production_state_roots() -> list[Path]:
     """Every root whose state DB a test-context process must never open (fork).
 
     Shared by :func:`_ensure_test_isolation`, ``hermes_cli.kanban_db._production_kanban_roots``
-    and ``plugins/blackbox/store.py`` (both through ``hermes_state``) so the three guards agree on one deny-list.
+    and ``plugins/blackbox/store.py`` (both through ``persistence_assembly``) so the three guards agree on one deny-list.
     """
     roots: list[Path] = []
     real_root = _real_platform_state_root()

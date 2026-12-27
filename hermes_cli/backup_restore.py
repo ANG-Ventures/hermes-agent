@@ -443,16 +443,17 @@ def left_out_record(hermes_root: Path) -> bytes:
     return "\n".join((_LEFT_OUT_HEADER, *lines)).encode() if stores else b""
 
 
-def print_left_out(record: bytes) -> None:
-    """Tell the user what :func:`left_out_record` recorded; silent for any other zip comment."""
+def print_left_out(record: bytes, limit: int | None = 10) -> None:
+    """Tell the user what :func:`left_out_record` recorded; silent for any other zip comment. ``limit``: files
+    named before the list points at the archive; None names them all, for an archive the user will not have."""
     header, *stores = record.decode("utf-8", "replace").split("\n")
     if header != _LEFT_OUT_HEADER:
         return
     print(f"\n  {header} ({len(stores)} file(s)):")
-    for store in stores[:10]:
+    for store in stores[:limit]:
         print(f"    {sanitize_command_for_display(store)}")
-    if len(stores) > 10:
-        print(f"    ... and {len(stores) - 10} more (full list: unzip -z <archive>)")
+    if limit is not None and len(stores) > limit:
+        print(f"    ... and {len(stores) - limit} more (full list: unzip -z <archive>)")
     print("  Copy a profile's chats on the source machine with: hermes -p <name> backup --quick")
 
 

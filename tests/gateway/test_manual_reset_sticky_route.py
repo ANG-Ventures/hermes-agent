@@ -538,21 +538,23 @@ def test_malformed_yaml_defaults_false_and_logs_warning(tmp_path, monkeypatch, c
 
 
 def test_reset_policy_reads_and_parses_one_snapshot(tmp_path, monkeypatch):
+    from hermes_cli import config_backend
+
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         "session_reset:\n  preserve_route_preferences_on_manual_reset: false\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(gateway_run, "_gateway_config_home", lambda: tmp_path)
-    original = type(config_path).read_text
+    original = config_backend.read_config_doc
     reads = 0
 
-    def counted_read(path, *args, **kwargs):
+    def counted_read(path):
         nonlocal reads
         reads += 1
-        return original(path, *args, **kwargs)
+        return original(path)
 
-    monkeypatch.setattr(type(config_path), "read_text", counted_read)
+    monkeypatch.setattr(config_backend, "read_config_doc", counted_read)
 
     assert not gateway_run.GatewayRunner._preserve_route_preferences_on_manual_reset()
     assert reads == 1
