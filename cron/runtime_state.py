@@ -821,6 +821,7 @@ class Records:
         self.local: Dict[str, Dict[str, Any]] = {}  # without the retired ones
         self.retired: set = set()  # ids with a retirement that is not cleared
         self.unreadable: set = set()  # not retired, but a record of theirs cannot be read
+        self.torn: set = set()  # every (job_id, group) whose override cannot be read, retired or not
         self.retirements: set = set()  # every (job_id, at), cleared or not
         self.live = False
 
@@ -889,6 +890,7 @@ def read_records(conn: sqlite3.Connection, *, isolate=False) -> Records:
             if not isolate:
                 raise
             _report_bad_record("job_override", jid, value)
+            out.torn.add((jid, group))
             if jid not in out.retired:
                 out.unreadable.add(jid)
             out.retired.add(jid)  # quarantine for this read only, never run through a bad pause
@@ -1082,8 +1084,8 @@ def plan_replacement(conn: sqlite3.Connection, records: Records, defs: Dict[str,
     """What a wholesale replace of jobs.json by *defs* (definitions by id) does to the records, or None:
     afterwards every job of *defs* shows as supplied, and no other job does. *hidden*: ids with an
     unreadable record that *defs* lacks; everything stored for them stays."""
-    def differs(jid: str) -> bool:
-        shown = _apply_overrides(defs[jid], records.overrides.get(jid, {}))[0]
+    def differs(jid: str, group: str, rec: Dict[str, Any]) -> bool:
+        shown = _apply_overrides(defs[jid], {group: rec})[0]
         shown.pop(STALE_KEY, None)
         return shown != defs[jid]
 
@@ -1093,7 +1095,9 @@ def plan_replacement(conn: sqlite3.Connection, records: Records, defs: Dict[str,
         # A removed job keeps its records: its retirement must outlive a file that brings it back.
         "drop": sorted((records.unreadable | set(records.local) | set(records.overrides))
                        - set(defs) - set(hidden) - standing),
-        "supersede": sorted(jid for jid in defs if jid in records.unreadable or differs(jid)),
+        # Per group: an override the supplied definition agrees with is a standing choice and stays.
+        "supersede": sorted({(jid, g) for jid, g in records.torn if jid in defs} | {
+            (jid, g) for jid in defs for g, rec in records.overrides.get(jid, {}).items() if differs(jid, g, rec)}),
         "local": {jid: defs[jid] for jid in defs if jid in stored},
         "clear": sorted(standing & set(defs)),
     }
@@ -1105,8 +1109,8 @@ def _apply_replacement(conn: sqlite3.Connection, plan: Dict[str, Any]) -> None:
     for jid in plan["drop"]:
         conn.execute("DELETE FROM job_override WHERE job_id=?", (jid,))
         conn.execute("DELETE FROM job_local WHERE job_id=?", (jid,))
-    for jid in plan["supersede"]:
-        conn.execute("DELETE FROM job_override WHERE job_id=?", (jid,))
+    for jid, group in plan["supersede"]:
+        conn.execute('DELETE FROM job_override WHERE job_id=? AND "group"=?', (jid, group))
     for jid, definition in plan["local"].items():
         conn.execute("UPDATE job_local SET definition_json=? WHERE job_id=?",
                      (json.dumps(definition, ensure_ascii=False), jid))

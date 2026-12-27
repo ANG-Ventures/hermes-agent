@@ -285,6 +285,57 @@ def test_replace_never_drops_a_hidden_job_unnamed(live):
     assert [j["id"] for j in cj.load_jobs()] == [K] and not _records(live)[0]
 
 
+def test_replace_brings_back_a_removed_job_whose_override_is_unreadable(live, caplog):
+    cj.pause_job(J)
+    cj.remove_job(J)
+    _tear_pause(live)
+    live.write_text("{")
+    cj.save_jobs([_definition(J)], replace=True)
+    assert cj.load_jobs() == [_definition(J)]
+    assert any("ignored" in r.message and J in r.getMessage() for r in caplog.records)
+
+
+def test_replace_drops_only_the_override_that_conflicts(live):
+    cj.save_jobs([_definition(J, model="model-b")])
+    cj.pause_job(J)
+    live.write_text("{")
+    supplied = [_definition(J, model="model-b")]
+    cj.save_jobs(supplied, replace=True)
+    assert cj.load_jobs() == supplied
+    with rs.connect(live.parent) as conn:
+        assert list(rs.read_records(conn).overrides[J]) == ["route"]
+
+
+@pytest.mark.parametrize("raw", ["{", '{"jobs": []}'])
+def test_replace_refuses_when_a_local_definition_is_unreadable(live, raw):
+    with rs.transaction(live.parent) as conn:
+        conn.execute("INSERT INTO job_local(job_id, definition_json, at) VALUES (?, 'torn', '1')", (K,))
+    live.write_text(raw)
+    before = _records(live)
+    with pytest.raises(RuntimeError, match=K):
+        cj.save_jobs([_definition(J)], replace=True)
+    assert (live.read_text(), _records(live)) == (raw, before)
+    cj.save_jobs([_definition(J), _definition(K)], replace=True)
+    assert cj.load_jobs() == [_definition(J), _definition(K)]
+
+
+def test_stray_unreadable_override_does_not_block_a_replace(live):
+    _tear_pause(live, "stray")
+    cj.save_jobs([_definition(K)], replace=True)
+    assert cj.load_jobs() == [_definition(K)]
+
+
+@pytest.mark.parametrize("mode", ["only", "both"])
+def test_repair_adopts_the_runtime_of_a_hidden_job(live, monkeypatch, mode):
+    monkeypatch.setattr(rs, "overrides_mode", lambda: mode)
+    _tear_pause(live)
+    ran = {"last_run_at": "2026-01-01T00:00:00Z"}
+    live.write_text(json.dumps({"jobs": {J: _definition(J, **ran)}}))
+    assert cj.load_jobs() == []
+    with rs.connect(live.parent) as conn:
+        assert rs.read_row(conn, J) == ran
+
+
 _KILL_CHILD = """
 import os, sys
 os.environ['HERMES_HOME'], mode, at = sys.argv[1], sys.argv[2], int(sys.argv[3])

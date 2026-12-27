@@ -2131,13 +2131,16 @@ def _replace_with_records(jobs: list[dict[str, Any]], *, removed_ids: Optional[C
         hidden = records.unreadable - set(defs) - {str(i) for i in removed_ids or ()}
         plan = _rs.plan_replacement(conn, records, defs, hidden, _default_actor())  # ty: ignore[invalid-argument-type]
     known = {**records.local, **{str(j.get("id")): j for j in _readable_file_jobs()}}
-    lost = hidden - set(known) - stored  # a job_local row stays, readable or not
-    if lost and _peek_jobs_unlocked() is None:
+    lost = hidden - set(known)
+    if _peek_jobs_unlocked() is not None:
+        lost &= stored  # a readable file without the job: a stray override alone names no job
+    if lost:
         raise RuntimeError(f"cannot replace the cron store: job(s) {', '.join(sorted(lost))} have an unreadable "
                            "record and no readable definition; supply their definitions")
-    if hidden or records.unreadable & set(defs):
+    ignored = (records.unreadable | {jid for jid, _ in records.torn}) & set(defs)
+    if hidden or ignored:
         logger.warning("cron store replaced: unreadable records ignored for supplied job(s) %s; hidden job(s) %s kept",
-                       sorted(records.unreadable & set(defs)), sorted(hidden))
+                       sorted(ignored), sorted(hidden))
     kept = [_rs.overlay_row(known[jid], rows[jid]) if jid in rows else known[jid]
             for jid in sorted(hidden & set(known))]
     _save_split_unlocked(jobs + kept, removed_ids=removed_ids, replace=True, prune_runtime=prune_runtime,
