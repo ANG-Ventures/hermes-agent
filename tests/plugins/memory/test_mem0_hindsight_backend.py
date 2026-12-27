@@ -535,6 +535,38 @@ def test_delete_takes_the_archived_facts_too(stores, make):
     assert hs.docs == {} and hs.facts == {}
 
 
+@pytest.mark.parametrize("curate", [False, True])
+@pytest.mark.parametrize("scrub", [False, True])
+def test_atomic_document_delete_never_restores(stores, make, curate, scrub):
+    _, hs, _ = stores
+    hs.retain({"document_id": "d", "content": "one\ntwo"})
+    next(iter(hs.facts.values())).update(state="invalidated", invalidation_reason="superseded_by:x")
+    p = make("hindsight", hindsight_atomic_delete=True, hindsight_curate=curate)
+    if scrub:
+        p._get_client().update("d", metadata={"capture_scrubbed": True})
+    else:
+        assert _call(p, "mem0_delete", memory_id="d")["deleted"] == 1
+    assert not hs.docs and not hs.facts
+    assert [(method, path) for method, path, *_ in hs.calls if method != "GET"] == [("POST", "/ext/fleet/memory-delete")]
+
+
+def test_atomic_document_delete_refuses_without_route_or_with_reserved_id(stores, make, monkeypatch):
+    _, hs, _ = stores
+    hs.retain({"document_id": "d", "content": "one"})
+    next(iter(hs.facts.values())).update(state="invalidated")
+    p = make("hindsight", hindsight_atomic_delete=True)
+    real = hs.handle
+    monkeypatch.setattr(hs, "handle", lambda method, path, *a: (404, {"detail": "Not Found"})
+                        if path == "/ext/fleet/memory-delete" else real(method, path, *a))
+    assert "route problem" in str(_call(p, "mem0_delete", memory_id="d"))
+    assert not hs.live("d") and len(hs.facts) == 1 and not any(c[0] in ("PATCH", "DELETE") for c in hs.calls)
+    # The document-only client must not let the server interpret a document id as someone else's fact.
+    hs.calls.clear()
+    with pytest.raises(hindsight_backend.NotApplied):
+        p._get_client().delete("fact:" + next(iter(hs.facts)))
+    assert not hs.calls
+
+
 def test_raw_turn_text_never_reaches_the_tool_result_or_the_ledger(stores, make):
     _, hs, home = stores
     hs.retain({"document_id": "d", "content": f"the token is {SECRET}"})
@@ -1539,20 +1571,24 @@ def test_a_delete_waits_for_the_turn_this_machine_is_sending(stores, make, quick
     done.join()
 
 
-def test_a_delete_without_an_answer_does_not_leave_a_write_that_revives_it(stores, make, monkeypatch):
+@pytest.mark.parametrize("curate,answer", [(True, 502), (True, None), (False, None), (False, 503)])
+def test_a_delete_without_an_answer_does_not_leave_a_write_that_revives_it(stores, make, monkeypatch, curate, answer):
     _, hs, _ = stores
-    p = make("hindsight", hindsight_curate=True)
+    p = make("hindsight", hindsight_curate=curate, hindsight_atomic_delete=True)
     hs.stop()
     _call(p, "mem0_conclude", conclusion="the NAS is at .10")
     hs.start()
     _call(p, "mem0_conclude", conclusion="the NAS is at .10")
     (doc,), real = hs.docs, hs.handle
 
-    def applied_then_502(method, path, *a):
-        answer = real(method, path, *a)
-        return (502, {}) if path == "/ext/fleet/memory-delete" else answer
-    monkeypatch.setattr(hs, "handle", applied_then_502)
-    assert "may NOT have been applied" in _call(p, "mem0_delete", memory_id=doc)["error"]
+    def lost_reply(method, path, *a):
+        result = real(method, path, *a)
+        return (answer, {}) if path == "/ext/fleet/memory-delete" else result
+    monkeypatch.setattr(hs, "handle", lost_reply)
+    out = _call(p, "mem0_delete", memory_id=doc)
+    assert "may NOT have been applied" in out["error"]
+    assert out["results"][0]["queued_save_dropped"] and not hs.docs
+    assert "unknown" in _ledger(stores[2])[-1]["error"]
     monkeypatch.setattr(hs, "handle", real)
     _drain(p._get_capture_pipeline())
     assert hs.docs == {}

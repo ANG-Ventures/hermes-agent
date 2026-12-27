@@ -187,6 +187,7 @@ class HindsightClient(_DirectRestMem0Client):
         self._target = target(config, user_id)
         self._bank_path = f"/v1/default/banks/{urllib.parse.quote(self.bank, safe='')}"
         self._curate = curates(config)
+        self._atomic_delete = Mem0MemoryProvider._truthy(config.get("hindsight_atomic_delete", False))
 
     # ---- transport ---------------------------------------------------------
     def _request(self, method, path, *, body=None, params=None, headers=None, missing_ok=False, busy_ok=False,
@@ -522,7 +523,9 @@ class HindsightClient(_DirectRestMem0Client):
                version: str = "", linked: bool = False):
         """``version``: the one that was confirmed; the store refuses another (Changed). ``linked``: nobody named this memory, it
         was found as a replaced one; the store refuses it when it is live (KeptLive)."""
-        if self._curate:
+        if self._atomic_delete and not self._curate and str(memory_id).startswith(_FACT):
+            raise NotApplied("not applied: a fact id requires hindsight_curate")
+        if self._curate or self._atomic_delete:
             fact = self._fact(memory_id) if self._is_fact(memory_id) else None
             if self._is_fact(memory_id) and not fact:
                 raise FactGone
@@ -576,8 +579,7 @@ class HindsightClient(_DirectRestMem0Client):
         if held is None:
             return False
         try:
-            done = self._request("POST", "/ext/fleet/memory-delete", body={"bank_id": self.bank, "id": memory_id, **terms},
-                                 missing_ok=True, busy_ok=True, doc=doc)
+            done = self._store_delete(memory_id, doc, terms)
         except Exception as e:
             self._end_hold_after(e, doc, held)
             raise
@@ -587,6 +589,17 @@ class HindsightClient(_DirectRestMem0Client):
             raise FactGone
         self._end_hold(doc, held, keep=done is False)
         return done if done is False else {**(done or {}), **({"queued_save_dropped": True} if held else {})}
+
+    def _store_delete(self, memory_id: str, doc: str, terms: dict) -> Any:
+        """A reset or a proxy 503 can follow commit. Never let the add classifier turn either into a safe replay."""
+        try:
+            return self._request("POST", "/ext/fleet/memory-delete", body={"bank_id": self.bank, "id": memory_id, **terms},
+                                 missing_ok=True, busy_ok=True, doc=doc)
+        except Exception as e:
+            if (not self._atomic_delete or getattr(e, "not_applied", False) or getattr(e, "rejected", False)
+                    or isinstance(getattr(e.__cause__, "reason", None), (ConnectionRefusedError, socket.gaierror))):
+                raise
+            raise RuntimeError("delete outcome unknown: no definitive answer from Hindsight") from e
 
     def _hold_queued(self, doc: str, *, erase: bool) -> Optional[float]:
         """Keep the queued write of ``doc`` (any with ``erase``, else a deliberate one) from the workers while the store is asked:
@@ -746,8 +759,14 @@ class HindsightClient(_DirectRestMem0Client):
             raise RuntimeError("Hindsight kept archived facts of a deleted document")
 
     def _delete_document(self, doc: str) -> None:
-        # Hindsight's document delete leaves forgotten and superseded facts in its archive table, and
-        # no route deletes them there: move them back first, so they go with the document.
+        if self._atomic_delete:
+            # The scrub worker owns the in-flight queue row: taking a delete lease would wait on itself.
+            if str(doc).startswith(_FACT):
+                raise NotApplied("not applied: a document id cannot use the fact prefix")
+            if self._store_delete(doc, doc, {}) is False:
+                raise NotApplied("not applied, retry: this memory is still being written")
+            return
+        # Legacy compatibility with stores that leave invalidated facts behind. Not crash-safe.
         hidden, asked = [], False
         try:
             hidden = self._facts(document_id=doc, state="invalidated")[0]

@@ -233,8 +233,12 @@ On `backend: hindsight` (`hindsight_backend.py`):
   `hindsight_curate` also from the store's own (`queued_dropped`), where a save waits some seconds after it is acknowledged. In
   an outage it drops a waiting save as a forget does, says that a stored copy was not deleted, and counts it; not for a
   memory that `delete_linked` added or that was confirmed in one version. "not_found" means that it is in none of these places.
-  A delete also takes the document's forgotten and superseded facts, which Hindsight's own document delete leaves
-  in its archive.
+  **`hindsight_atomic_delete: true`** (default off) sends document deletes and capture scrubs to the existing
+  `/ext/fleet/memory-delete` transaction. Enable the server's `HINDSIGHT_API_FLEET_CURATE` first. This works without
+  `hindsight_curate`: IDs still denote documents, not facts, and the `fact:` prefix is refused. The server deletes live
+  and archived facts together. A missing route fails closed. A lost reply is unknown: check before retrying, since a
+  new save can reuse a deleted document's ID. With the setting off, document-only deletes and document scrubs use
+  the legacy restore-before-delete sequence; interruption can leave forgotten facts live.
 - **Credentials.** A turn whose extracted facts carry a secret has its document deleted. Hindsight also keeps the turn's
   text, which this plugin does not scan: the store's own credential scan (mem0-selfhost-deploy) must cover it first.
 - **An outage**: automatic recall injects nothing and logs one line, `mem0_search` answers "store is DOWN", saves and
