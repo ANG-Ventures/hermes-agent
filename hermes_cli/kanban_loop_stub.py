@@ -91,12 +91,14 @@ def previous_commit() -> Optional[str]:
 def _deployed_before(moves: str, head: Optional[str]) -> Optional[str]:
     """The commit before ``head`` in a log of HEAD. A move back to an earlier commit takes back what came after it: the one
     a rollback left is not the one before (t_17bbd9ce)."""
-    line: list[str] = []
+    before: dict[Optional[str], Optional[str]] = {}      # each commit not taken back -> the one before it
+    last: Optional[str] = None
     for sha in (sha for move in moves.splitlines() for sha in move.split(" ", 2)[:2] if sha.strip("0")):
-        line = line[:line.index(sha)] if sha in line else line
-        line.append(sha)
-    at = line.index(head) if head in line else 0
-    return line[at - 1] if at else None
+        while sha in before and last != sha:
+            last = before.pop(last)
+        before.setdefault(sha, last)
+        last = sha
+    return before.get(head)
 
 
 def opted_in(task: Any) -> bool:
