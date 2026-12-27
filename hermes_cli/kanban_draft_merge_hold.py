@@ -205,7 +205,7 @@ def _default_hold() -> Optional[HoldFn]:
 
 
 def _default_refusal() -> Optional[Callable[[str, int], Optional[str]]]:
-    return None if os.environ.get("PYTEST_CURRENT_TEST") else pr_hold_refusal
+    return pr_hold_refusal if _default_hold() else None   # one seam: no writer (pytest), nothing to ask
 
 
 def apply(keys: Iterable[str], *, why: str, by: str, hold: Optional[HoldFn] = None,

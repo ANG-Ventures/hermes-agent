@@ -12724,7 +12724,7 @@ def complete_task(
             # Handoff freshness gate (t_14b81673): refuse a DRAFT (raises
             # DraftPrError, nothing mutated), update a stale head, arm a green
             # non-milestone PR (the fleet-merge.sh arm went with the lander).
-            from hermes_cli import kanban_pr_freshness as _fresh
+            from hermes_cli import kanban_draft_merge_hold as _mh, kanban_pr_freshness as _fresh
             # Arm only the card's OWN handoff PR(s), never a PR the prose
             # merely mentions (FleetReview #1234 finding).
             armable = {
@@ -12766,6 +12766,9 @@ def complete_task(
                         refs, task_id=task_id, allow_arm=allow_arm, armable=armable,
                         draft_ok=draft_ok is not None, flipped=dict(flip_records),
                         intent=intent_fn, proof=proof_fn,
+                        hold_plan=lambda drafts, held: _mh.plan(
+                            drafts, kind=_mh.normalize_kind(draft_kind), held=held, why=draft_ok, task_id=task_id,
+                            own_keys=armable | {f"{r.repo}#{r.number}" for r in branch_owned_prs}),
                     )
                 except _fresh.DraftPrError as draft_err:
                     _record_flips(draft_err.flipped)
@@ -12789,11 +12792,7 @@ def complete_task(
                     override["held"] = freshness["draft_held"]  # t_62389c4f: the hold stays visible
                 # t_12401145: a merge-hold override on the card's OWN draft becomes a ledger hold + ready
                 # PR that stays on the open-PR route (review, not done); keep_draft is the override above.
-                from hermes_cli import kanban_draft_merge_hold as _mh
-                hold_keys = _mh.plan(
-                    overridden, kind=_mh.normalize_kind(draft_kind),
-                    own_keys=armable | {f"{r.repo}#{r.number}" for r in branch_owned_prs},
-                    held=(freshness.get("draft_held") or {}).keys(), why=draft_ok, task_id=task_id)
+                hold_keys = freshness.get("hold_keys") or []
                 if draft_kind is not None or hold_keys:
                     override["kind"] = _mh.normalize_kind(draft_kind)
                 if hold_keys:

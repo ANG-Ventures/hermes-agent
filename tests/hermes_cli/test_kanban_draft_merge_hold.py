@@ -11,6 +11,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_draft_merge_hold as mh
 from hermes_cli import kanban_open_pr as op
 from hermes_cli import kanban_pr_freshness as fr
+from hermes_cli import kanban_pr_intent
 
 PR_URL = "https://github.com/o/r/pull/5"
 HEAD = "a" * 40
@@ -524,7 +525,7 @@ def refusal(repo, pr):
 def test_a_hold_nobody_owes_a_read_is_refused_until_the_reason_names_its_end(real_writer, monkeypatch):
     """t_c5548498: 46 worker holds in a day kept PRs outside the kept classes waiting for an operator."""
     root, install, flips = real_writer
-    monkeypatch.setattr(mh, "_default_refusal", lambda: mh.pr_hold_refusal)
+    writes: list = []
 
     def says(text):
         install(root, root)
@@ -533,9 +534,12 @@ def test_a_hold_nobody_owes_a_read_is_refused_until_the_reason_names_its_end(rea
     says("'%s#%d is not a kept class: it lands itself' % (repo, pr)")
     with kb.connect() as conn:
         tid, run = _claimed(conn)
-        with pytest.raises(fr.DraftPrError, match="o/r#5 is not a kept class: it lands itself.*until: <condition>"):
+        with monkeypatch.context() as m, pytest.raises(fr.DraftPrError, match="o/r#5 is not a kept class: it lands itself.*until: <condition>"):
+            # Prism 364cf841a102: refused before the gate writes the PR's Intent block
+            m.setattr(fr, "_owns_draft", lambda *a: True)
+            m.setattr(kanban_pr_intent, "applier_for_task", lambda *a: lambda repo, n: writes.append((repo, n)))
             _complete(conn, tid, run)
-        assert _row(conn, tid)["status"] == "running" and _ledger(root) == [] and flips == []
+        assert _row(conn, tid)["status"] == "running" and _ledger(root) == [] and flips == [] and writes == []
         kb.complete_task(conn, tid, summary=f"done {PR_URL}", metadata={"pr_url": PR_URL}, expected_run_id=run,
                          draft_ok="lab job running; until: the lab is idle")
         assert _row(conn, tid)["status"] == "review"
@@ -545,7 +549,6 @@ def test_a_hold_nobody_owes_a_read_is_refused_until_the_reason_names_its_end(rea
 @pytest.mark.parametrize("text", ["None", "1 / 0", None])
 def test_an_owed_or_unread_pr_or_an_old_pr_hold_is_held_as_before(real_writer, monkeypatch, text):
     root, install, flips = real_writer
-    monkeypatch.setattr(mh, "_default_refusal", lambda: mh.pr_hold_refusal)
     install(root, root)
     if text:
         with open(root / "scripts" / "lib" / "pr_hold.py", "a", encoding="utf-8") as f:
