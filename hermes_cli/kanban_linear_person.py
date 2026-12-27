@@ -353,6 +353,7 @@ def take_corrected(conn: sqlite3.Connection, transport: Any) -> None:
                 if stop is None and remote and (
                         lo._matches(remote, rev.payload) or _both_changed(conn, rev, remote)
                         or not (edits(conn, rev, remote) or _stuck(conn, transport, rev)[1])):
+                    _refused(conn, transport, rev.key, rev.payload["state"])   # raises while the secret stores cannot be read
                     with kb.write_txn(conn):
                         conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (rev.key,))
     except (LinearError, TransportRefused, OSError):

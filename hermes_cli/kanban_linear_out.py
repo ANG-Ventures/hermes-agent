@@ -1159,11 +1159,10 @@ def _next(conn: sqlite3.Connection, enr: cap.Enrollment, transport: Transport, c
                 return "skip", f"link {key}: {CARD_ID}:{end}"
     rev = Revision(kind, key, snap[0], _remote_id(conn, enr.enrollment_id, kind, key, card), snap[1])
     refused = _refusal(conn, transport, rev)
-    if refused:   # W6 F1: egress decides before any request; a refusal reads and sends nothing
+    if refused:   # W6 F1: egress decides before any request; a refused card stops the card, a comment or link only itself
         if SECRET_PATTERN_EGRESS in refused:
             getattr(transport, "secret_texts", {})[(kind, key, refused.rpartition(":")[2])] = sr.REFUSED
         from hermes_cli import kanban_linear_person as person
-        # a refused card revision stops the card; a comment or link is independent of the card's own fields
         return person.refused_card(conn, transport, rev, refused) if kind == "card" else ("skip", refused)
     if kind == "link" and (refused := _unsent_refusal(conn, transport, dest)):
         return "skip", f"link {key}: {refused}"   # it waits behind that card

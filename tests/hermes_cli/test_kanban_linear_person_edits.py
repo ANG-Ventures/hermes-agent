@@ -749,18 +749,22 @@ def test_a_mark_the_person_puts_back_ends_the_hold(tmp_path, monkeypatch, all_as
     assert b.local[:2] == (AGENT, SECRET_BODY.replace("Fix the", "Check the")) and b.issue[0] == AGENT
 
 
-def test_a_person_release_masks_what_the_agent_wrote_while_held(tmp_path, monkeypatch, all_assignees_spawnable):
+ABOVE = SECRET_BODY.replace("Fix the", "Check the")               # an agent's edit that Linear shows: above the mark
+BEHIND = SECRET_BODY.replace("Then restart it.", "Then call Dana.")   # and one that it does not: behind the mark
+
+
+@pytest.mark.parametrize("mine", [ABOVE, BEHIND], ids=["above", "behind"])
+def test_a_person_release_masks_what_the_agent_wrote_while_held(tmp_path, monkeypatch, all_assignees_spawnable, mine):
     """The normal send masks that description, so it is no text that could strand."""
     b = _masked(tmp_path, monkeypatch)
     b.edit("--title", AGENT)
     b.fake.person_edit(b.iid, title=HUMAN)
     assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
-    mine = SECRET_BODY.replace("Then restart it.", "Then call Dana.")
     b.edit("--body", mine)
     step = b.run("linear-release", b.card, "--stands", "person")
     assert step["exit"] == 0 and b.held == [], step
     assert b.local[:2] == (HUMAN, mine) and b.issue[0] == HUMAN and b.state == lo.CONFIRMED
-    assert "withheld 1 of 1" in b.issue[1] and "Then call Dana." in b.issue[1] and VALUE not in b.fake.sent_text()
+    assert b.issue[1] == f"{mine.partition(chr(10))[0]}\n\n{km.MARK}" and VALUE not in b.fake.sent_text()
 
 
 def test_an_agent_release_names_only_the_title_beside_a_text_a_send_would_mask(tmp_path, monkeypatch, all_assignees_spawnable):
@@ -768,7 +772,7 @@ def test_an_agent_release_names_only_the_title_beside_a_text_a_send_would_mask(t
     _took(b, LONG, "import")
     b.edit("--body", "alpha step")
     assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"]
-    b.edit("--body", SECRET_BODY.replace("Then restart it.", "Then call Dana."))   # no mask is recorded for this one
+    b.edit("--body", BEHIND)                                       # no mask is recorded for this one
     step = b.run("linear-release", b.card, "--stands", "agent")
     assert step["exit"] == 2 and "may not send the title" in step["stderr"] and "own" not in step["stderr"], step
 
@@ -776,10 +780,10 @@ def test_an_agent_release_names_only_the_title_beside_a_text_a_send_would_mask(t
 def test_a_person_release_masks_no_text_of_the_persons(tmp_path, monkeypatch, all_assignees_spawnable):
     """Linear holds a title of theirs in full, and the send filter refuses it as it does without a mask."""
     b = _masked(tmp_path, monkeypatch)
-    b.edit("--title", AGENT, "--body", SECRET_BODY + "\nalpha step")
+    b.edit("--title", AGENT)
     b.fake.person_edit(b.iid, title=LINE)
     assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
-    b.edit("--body", SECRET_BODY + "\nalpha step two")
+    b.edit("--body", ABOVE)
     step = b.run("linear-release", b.card, "--stands", "person")
     assert step["exit"] == 2 and "Correct the title in Linear" in step["stderr"] and len(b.held) == 1, step
     assert b.local[0] == AGENT and b.issue[0] == LINE
@@ -787,14 +791,29 @@ def test_a_person_release_masks_no_text_of_the_persons(tmp_path, monkeypatch, al
 
 def test_a_corrected_title_is_taken_beside_a_text_that_needs_a_mask_by_now(tmp_path, monkeypatch, all_assignees_spawnable):
     b = _masked(tmp_path, monkeypatch)
-    b.edit("--body", SECRET_BODY + "\nalpha step")
+    b.edit("--body", SECRET_BODY.replace("Fix the", "Read the"))
     b.fake.person_edit(b.iid, title=LONG)
     assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"]
-    b.edit("--body", SECRET_BODY + "\nalpha step two")
+    b.edit("--body", ABOVE)
     b.fake.person_edit(b.iid, title=HUMAN)
     step = b.sync()
     assert step["exit"] == 0 and b.held == [] and VALUE not in b.fake.sent_text(), step
-    assert b.local[:2] == (HUMAN, SECRET_BODY + "\nalpha step two") and b.issue[1].endswith("alpha step two")
+    assert b.local[:2] == (HUMAN, ABOVE) and b.issue[:2] == (HUMAN, f"Check the login job.\n\n{km.MARK}")
+
+
+def test_an_agents_edit_behind_the_mark_is_nothing_a_refused_title_could_strand(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Linear holds the same description before and after it, so the release goes through and a correction is still read."""
+    b = _masked(tmp_path, monkeypatch)
+    b.edit("--title", AGENT)
+    b.fake.person_edit(b.iid, title=LINE)
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
+    b.edit("--body", BEHIND)
+    b.run("linear-release", b.card, "--stands", "person")
+    assert b.held == [] and b.local[:2] == (LINE, BEHIND) and b.issue[0] == LINE
+    b.fake.person_edit(b.iid, title=HUMAN)
+    step = b.sync()
+    assert step["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED and VALUE not in b.fake.sent_text(), step
+    assert b.local[:2] == (HUMAN, BEHIND) and b.issue[:2] == (HUMAN, f"Fix the login job.\n\n{km.MARK}")
 
 
 def test_our_masked_comment_is_put_back_masked(tmp_path, monkeypatch, all_assignees_spawnable):
@@ -1121,6 +1140,22 @@ def test_an_untaken_hold_ends_when_the_person_writes_what_the_board_has(b):
     step = b.sync()
     assert step["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED, step
     assert b.local[:2] == b.issue[:2] == (OLD, "alpha step")
+
+
+def test_an_untaken_hold_stays_while_the_secret_stores_cannot_be_read(tmp_path, monkeypatch, all_assignees_spawnable):
+    """That says nothing of the title. Ended then, the card would be held anew, with one more comment, each time."""
+    b = Board(tmp_path, monkeypatch, split=True)                   # a plain board sends no text these are asked about
+    _took(b, LONG, "import")
+    b.edit("--body", "alpha step")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"]
+    for title in (LONG, LONG, HUMAN):
+        b.fake.person_edit(b.iid, title=title)
+        with monkeypatch.context() as m:
+            m.setattr("agent.redact.known_secret_classes", lambda text: None)
+            assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"]
+        step = b.sync()
+        assert len(b.said()) == 1 and step["exit"] == (0 if title == HUMAN else 3), step
+    assert b.held == [] and b.local[:2] == b.issue[:2] == (HUMAN, "alpha step")
 
 
 def test_a_true_collision_does_not_end_by_itself(b):
