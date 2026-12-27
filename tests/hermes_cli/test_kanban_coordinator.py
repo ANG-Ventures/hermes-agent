@@ -1080,6 +1080,17 @@ def test_a_home_that_died_between_its_receipt_and_its_pointer_still_answers_take
     assert kco.settle(b, "one")["taken"] is True                # also after the board moved on
 
 
+def test_a_home_the_earlier_unpack_took_without_a_receipt_still_answers_taken(hosts):
+    # Before the receipt file, unpack wrote the HERE pointer of its move first. A home left in that state is
+    # writable; a "not taken" would put the board back on the old home as well (Prism 00ab714125ea).
+    b = hosts("b")
+    kco.write_pointer(b, kco.Pointer(kco.HERE, "b-host", "", "", 3, 1, "one"))
+    assert not kco._accepted(b).exists()
+    assert kco.settle(b, "one") == {"taken": True, "epoch": 3, "dbs": {}}
+    assert kco.settle(b, "another") == {"taken": False} and kco.settle(b, "") == {"taken": False}
+    assert kco.read_pointer(b).state == kco.HERE
+
+
 @needs_rsync
 def test_history_without_a_board_is_not_written_over_and_a_stopped_dispatcher_is_named(hosts, tmp_path):
     b = hosts("b")
