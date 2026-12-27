@@ -452,7 +452,11 @@ class ProfileRepairAdmin(Protocol):
         ...
 
     def sweep_session_files(self, *, now: Optional[float] = None) -> dict[str, int]:
-        """Rename into the trash each session file no registry row names (ten minutes after a fold, 24 hours otherwise) and delete what has been in the trash for 24 hours (a damaged or released file is kept): ``trashed`` and ``deleted``."""
+        """Rename into the trash each session file no registry row names (ten minutes after a fold, 24 hours otherwise) and delete what has been in the trash for 24 hours (a damaged or released file is kept): ``trashed`` and ``deleted``. ``session_retention.run_auto_prune_and_vacuum`` is its one caller."""
+        ...
+
+    def remove_session_files(self, session_ids: Iterable[str]) -> int:
+        """Move into the trash the file of each of these sessions, which were deleted: the file a fold left behind and the file a deleted session was in both hold its transcript. Only a file no registry row names; how many were moved. The sweep deletes them 24 hours later. ``session_retention.after_sessions_removed`` calls it after every delete and prune."""
         ...
 
     def import_moved_session(self, payload: Mapping[str, Any], *, profile_name: str,

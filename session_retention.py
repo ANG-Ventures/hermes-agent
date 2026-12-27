@@ -64,6 +64,31 @@ def remove_session_files(sessions_dir: Optional[Path], session_ids: Sequence[str
         SessionArtifacts(Path(sessions_dir)).remove_for(SessionId(sid) for sid in session_ids)
 
 
+def _session_file_door(store):
+    """The door to *store*'s session files (``sqlite-sessions``), or None on a backend that has none."""
+    from persistence_assembly import open_profile_repair
+    door = open_profile_repair(store.scope, read_only=False)
+    return None if isinstance(door, AdminUnsupported) else door
+
+
+def remove_session_stores(store, session_ids: Sequence[str]) -> None:
+    """Move the SQLite file of each deleted session (``sessions/<2 hex>/<id>.db``, the session's whole transcript) to ``sessions/.trash``; the sweep deletes it a day later. A failure is logged and never blocks a store operation: the sweep comes back to the file."""
+    try:
+        if (door := _session_file_door(store)) is not None:
+            door.remove_session_files(session_ids)
+    except Exception as exc:  # health: allow BLE001 -- cleanup after a committed delete never fails it
+        logger.warning("the session files of %d deleted session(s) were not moved to the trash: %s", len(session_ids), exc)
+
+
+def sweep_session_stores(store) -> None:
+    """The one caller of the session-file sweep: each automatic maintenance pass trashes the files no session names and deletes what has been in the trash for a day."""
+    try:
+        if (door := _session_file_door(store)) is not None and any((done := door.sweep_session_files()).values()):
+            logger.info("state.db auto-maintenance: session files: %d moved to the trash, %d deleted", done["trashed"], done["deleted"])
+    except Exception as exc:  # health: allow BLE001 -- a failing sweep never blocks the pass
+        logger.warning("the session-file sweep failed: %s", exc)
+
+
 def collect_retired_spillover(store, store_home) -> None:
     """Unlink retired archives (spillover, and the proactive prune's originals) no surviving message references (a branch or compression sibling sharing the pointer keeps it until it dies too), then drop the collected candidates. A candidate is a spillover basename or a ``cache/pruned/<name>`` reference. Unknown reference set for a directory: keep its files and candidates."""
     from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR
@@ -102,13 +127,14 @@ def collect_retired_media(store, store_home) -> None:
 
 def after_sessions_removed(store, store_home, removed_ids: Sequence[str], *, reason: str, primary: Optional[str] = None,
                            sessions_dir: Optional[Path] = None) -> None:
-    """The work a delete or prune runs after its write commits, in order: the plugin hook over *removed_ids*, retired-media collection (also when nothing was removed), then the transcript files of every removed id under *sessions_dir*."""
+    """The work a delete or prune runs after its write commits, in order: the plugin hook over *removed_ids*, retired-media collection (also when nothing was removed), then the transcript files of every removed id under *sessions_dir* and its SQLite file of its own, if it has one."""
     try:
         emit_session_deleted(store_home, removed_ids, reason=reason, primary=primary, sessions_dir=sessions_dir)
         collect_retired_media(store, store_home)
     finally:
         if removed_ids:
             remove_session_files(sessions_dir, removed_ids)
+            remove_session_stores(store, removed_ids)
 
 
 def _finish_prune(store, store_home, sessions_dir, ids):
@@ -257,6 +283,7 @@ def run_auto_prune_and_vacuum(
             respect_gateway_heartbeats=False,  # state-owned lifecycles, not gateway heartbeats
         )
         result["closed"] = len(closed)
+        sweep_session_stores(store)
         # VACUUM only if rows were freed, the time throttle passed AND the
         # freelist ratio passed: it holds an exclusive lock for a full rewrite.
         since_vacuum = _seconds_since(now, store.state_meta.get("last_vacuum"))

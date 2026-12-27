@@ -327,7 +327,7 @@ class SQLiteProfileRepairAdmin(AdminFile):
             return None
 
         def _read(conn):
-            row = _session_row_payload(conn, session_id)
+            row = _session_row_payload(conn, session_id, with_rows=True)
             if row is None:
                 return None
             messages = [dict(r) for r in conn.execute(
@@ -416,6 +416,9 @@ class SQLiteProfileRepairAdmin(AdminFile):
     def sweep_session_files(self, *, now: Optional[float] = None) -> dict[str, int]:
         return session_move.sweep(self, now=now)
 
+    def remove_session_files(self, session_ids: Iterable[str]) -> int:
+        return 0 if self._absent() else session_move.trash_removed(self, session_ids)
+
     def import_moved_session(
         self, payload: Mapping[str, Any], *, profile_name: str, replace: bool = False,
     ) -> Literal["present", "imported", "replaced"]:
@@ -473,7 +476,8 @@ class SQLiteProfileRepairAdmin(AdminFile):
         behind are detached (the same FK rule as a session delete); topic bindings on the row
         cascade with it. Fires ``on_session_delete`` (``reason="profile_repair"``) after the commit."""
         def _do(conn) -> bool:
-            if conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is None:
+            # Read again here: the session may have gone to a file of its own since it was exported.
+            if _session_row_payload(conn, session_id, with_rows=True) is None:
                 return False
             orphaned_child_ids, affected_root_ids = _collect_orphan_effective_last_active_targets(
                 conn, [session_id])

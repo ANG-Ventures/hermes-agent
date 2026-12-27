@@ -1,0 +1,134 @@
+"""Step 2c of session files (card t_b3219f37): what a delete, a sweep and a cross-profile move do with a session that
+has, or had, a file of its own."""
+
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+import time
+from contextlib import closing
+
+import pytest
+
+import persistence_assembly
+from persistence.core.errors import SessionFileRefused
+from persistence.sqlite.admin import session_file
+from session_retention import after_sessions_removed, prune_with_cleanup, run_auto_prune_and_vacuum
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.persistence_sqlite.admin.test_session_files import _files, _registry, _seeded
+from tests.persistence_sqlite.conftest import profile_home
+
+INSERT = "INSERT INTO messages (session_id, role, content, timestamp, message_uid) VALUES ('one', 'user', ?, 9.0, ?)"
+
+
+@pytest.fixture
+def real():
+    """``(home, store, session-file door)`` of a profile opened as the application opens it, holding the ended
+    sessions ``one``, ``two`` and ``three`` of one old message each: the work after a delete finds the door itself."""
+    home = profile_home("removal")
+    scope = persistence_assembly.profile_scope(home=home)
+    store = persistence_assembly.open_persistence(scope)
+    for session_id in ("one", "two", "three"):
+        seed_session(store, session_id, "telegram", end_reason="done")
+        seed_messages(store, session_id, {"role": "user", "content": "hello"})
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        conn.execute("UPDATE messages SET timestamp = 1.0")
+        conn.execute("UPDATE sessions SET started_at = 1.0, ended_at = 2.0, effective_last_active = 2.0, last_activity_at = 2.0")
+        conn.commit()
+    door = persistence_assembly.open_profile_repair(scope, read_only=False)
+    door.prepare_session_files()
+    yield home, store, door
+    persistence_assembly.close_all_stores()
+
+
+def _shards(home) -> list[str]:
+    return sorted(path.name for path in (home / "sessions").glob("??/*.db"))
+
+
+def _trash(home) -> list[str]:
+    return sorted(entry.name.split(".")[0] for entry in (home / "sessions" / ".trash").iterdir()
+                  if not entry.name.endswith(("-wal", "-shm")))
+
+
+def _delete(home, store, session_id, tmp_path) -> None:
+    removed = store.sessions.delete(session_id, media_root=str(tmp_path))
+    after_sessions_removed(store, home, removed, reason="delete", primary=session_id, sessions_dir=home / "sessions")
+
+
+# ── F: a deleted session leaves no transcript in a session file ──
+
+
+def test_a_session_deleted_after_its_fold_leaves_no_transcript_in_its_shard(real, tmp_path):
+    """Prism bd1f7ff8ce7e: heat, fold, delete reported the session deleted and left ``sessions/<shard>/<id>.db``
+    readable for good: nothing called the sweep. The delete moves the file to the trash, and the automatic
+    maintenance pass, the sweep's one caller, deletes it a day later."""
+    home, store, door = real
+    door.heat_session("one")
+    door.fold_session("one")
+    assert _shards(home) == ["one.db"]  # the file the fold left
+    _delete(home, store, "one", tmp_path)
+    assert _shards(home) == [] and _trash(home) == ["one"]
+    for entry in (home / "sessions" / ".trash").iterdir():
+        os.utime(entry, (time.time() - 2 * session_file.TRASH_KEEP_S,) * 2)
+    run_auto_prune_and_vacuum(store, None, store_home=home, media_root=str(tmp_path), retention_days=10 ** 6)
+    assert _trash(home) == []
+
+
+def test_a_session_deleted_while_it_is_in_its_file_gives_the_file_up_first(real, tmp_path):
+    """The delete is the owner's: it is not refused by the guards. The registry row goes in the deleting
+    transaction, then the file, which held rows the store never had, goes to the trash."""
+    home, store, door = real
+    door.heat_session("one")
+    with closing(sqlite3.connect(session_file.path_for(home, "one"))) as conn:
+        conn.execute(INSERT, ("only in the file", "u1"))
+        conn.commit()
+    _delete(home, store, "one", tmp_path)
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        assert conn.execute("SELECT id FROM sessions ORDER BY id").fetchall() == [("three",), ("two",)]
+        assert conn.execute("SELECT COUNT(*) FROM messages WHERE session_id = 'one'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM session_file_positions").fetchone()[0] == 0
+    assert _shards(home) == [] and _trash(home) == ["one"]
+
+
+def test_the_file_of_an_id_that_was_made_again_and_heated_is_not_trashed(backend, scope_a):
+    """The cleanup after a delete runs after the commit: by then the id may name a new session in a new file."""
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    assert admin.remove_session_files(["one", "nobody", "../escape"]) == 0
+    assert _files(scope_a) == ["one.db"] and _registry(scope_a, "one")[0] == "file"
+
+
+def test_a_sweep_leaves_a_session_in_a_file_out_and_says_how_many(real, tmp_path, caplog):
+    """Operator ruling of 12-27, point (c): a retention delete does not abort whole on a heated session and does not
+    delete it either; it reports the count."""
+    home, store, door = real
+    door.heat_session("one")
+    with caplog.at_level(logging.WARNING, logger="hermes_state"):
+        outcome = prune_with_cleanup(store, home, home / "sessions", older_than_days=1, media_root=str(tmp_path))
+    assert sorted(outcome.deleted_ids) == ["three", "two"]
+    assert [record.getMessage()[:40] for record in caplog.records if "left out of this sweep" in record.getMessage()] == [
+        "1 session(s) were left out of this sweep"]
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        assert conn.execute("SELECT id, file_state FROM sessions").fetchall() == [("one", "file")]
+    assert _shards(home) == ["one.db"] and door.fold_session("one").status == "folded"
+
+
+# ── G: a cross-profile move does not take the stale rows of a session in a file ──
+
+
+def test_a_move_refuses_a_session_in_a_file_and_never_carries_the_registry_column(backend, scope_a):
+    """Prism 2fdf9d476f6d: ``repair-profiles`` exported the rows ``state.db`` held, which are stale while the session
+    is in its file, checked the destination against that count, and deleted the source row."""
+    admin = _seeded(backend, scope_a, "one")
+    assert "file_state" not in admin.export_session_for_move("one")["session"]
+    admin.heat_session("one")
+    with pytest.raises(SessionFileRefused, match="hermes sessions fold one") as refused:
+        admin.export_session_for_move("one")
+    assert refused.value.reason == "state"
+    with pytest.raises(SessionFileRefused, match="hermes sessions fold one"):
+        admin.delete_moved_session("one")  # read again before the source row goes
+    assert "file_state" not in admin.export_session_row("one")["session"]  # a row alone, for a parent link, is served
+    assert _registry(scope_a, "one")[0] == "file" and _files(scope_a) == ["one.db"]
+    admin.fold_session("one")
+    assert len(admin.export_session_for_move("one")["messages"]) == 3

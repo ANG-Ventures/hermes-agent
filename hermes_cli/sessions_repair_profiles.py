@@ -464,12 +464,13 @@ class _MoveBatch:
         if self._result is not None:
             return self._result
         src_db, dst_db = session.db(self.src), session.db(self.dst)
-        from persistence import SessionLedgered
+        from persistence import SessionFileRefused, SessionLedgered
         payloads: dict[str, Optional[dict[str, Any]]] = {}
         for sid in self.ids:
             try:
                 payloads[sid] = src_db.export_session_for_move(sid)
-            except SessionLedgered as exc:  # gained ledger rows since the scan: never copied
+            # Gained ledger rows since the scan, or its rows are in a file of its own (fold it first): never copied.
+            except (SessionLedgered, SessionFileRefused) as exc:
                 self._errors[sid] = exc
         ordered = _parents_first([p for p in payloads.values() if p is not None])
         result: dict[str, dict[str, int]] = {sid: {"missing": 1} for sid, p in payloads.items()

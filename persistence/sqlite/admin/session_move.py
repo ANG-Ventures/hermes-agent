@@ -577,6 +577,41 @@ def release(admin: AdminFile, session_id: str, *, dry_run: bool = False,
     return released
 
 
+def trash_removed(admin: AdminFile, session_ids: Iterable[str]) -> int:
+    """Move the file of each session that was deleted into ``.trash/``, where the sweep deletes it ``TRASH_KEEP_S``
+    later; how many. The file a fold left in its shard and the file a deleted session was in when it was deleted
+    both hold the whole transcript. Only a file no registry row names, read under the home file's write lock: an id
+    that was made again and heated keeps its file. A home that was never prepared has none and is not opened."""
+    home = admin.db_path.parent
+    if not session_file.made(home / "sessions" / ".trash"):
+        return 0
+    found = []
+    for session_id in session_ids:
+        try:
+            if session_file.look(path := session_file.path_for(home, session_id)) is not None:
+                found.append((session_id, path))
+        except SessionFileRefused:
+            continue  # no file name, or a file that cannot be looked at now: the sweep comes back to it
+    if not found:
+        return 0
+
+    def unnamed(conn: sqlite3.Connection, session_id: str, path: Path) -> int:
+        row = conn.execute("SELECT file_state FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if (row is not None and row[0] is not None) or session_file.look(path) is None:
+            return 0
+        session_file.to_trash(path)
+        return 1
+
+    moved = 0
+    with admin._writer("remove_session_files") as holder:
+        for session_id, path in found:
+            try:
+                moved += holder._execute_write(lambda conn, session_id=session_id, path=path: unnamed(conn, session_id, path))
+            except SessionFileRefused as exc:  # open in this process: the sweep takes it once it is closed
+                logger.warning("the file of deleted session %s stays in its shard for the sweep: %s", session_id, exc)
+    return moved
+
+
 def sweep(admin: AdminFile, *, now: Optional[float] = None) -> dict[str, int]:
     """Move into ``.trash/`` each file no registry row names: one a fold marked after ``TRASH_GRACE_S``, any other
     after ``TRASH_KEEP_S``; and delete what has been in ``.trash/`` for ``TRASH_KEEP_S`` (a damaged file and one a
