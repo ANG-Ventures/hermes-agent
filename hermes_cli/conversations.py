@@ -23,7 +23,8 @@ import sqlite3
 import time
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Collection, Iterator, Literal, Optional
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Iterator, Literal, Mapping, Optional
 
 from gateway.session_identity import transport_profile_of
 from sqlite_support import open_db, read_only_db_uri, secure_db_files
@@ -365,23 +366,21 @@ def rekey(conversation_id: str, new_key: Optional[str], *, profile: Optional[str
 
 @dataclass(frozen=True)
 class Rename:
-    """One rename of a profile, as the code that made it recorded it."""
+    """One rename of a profile, as the code that made it recorded it. *moved*: the profile's routes have the new name."""
     rename_id: str
     old: str
     new: str
+    moved: bool = False
 
 
-def rename_of(old: str, new: str, *, retry: bool) -> Rename:
-    """The rename *old* -> *new* that is being made now, or on a *retry* the one that was recorded when it was made.
-
-    A new record for a retry would move the rows of a later profile called *old* as well. *new* has its name from
-    the last rename that names it. When that is another one, or none, the first attempt recorded nothing.
-    Raises ``OSError`` when the records cannot be read.
-    """
-    last = next((r for r in reversed(recorded_renames()) if new in (r.old, r.new)), None) if retry else None
-    if last is not None and (last.old, last.new) == (old, new):
-        return last
+def new_rename(old: str, new: str) -> Rename:
     return Rename(f"rnm_{secrets.token_hex(8)}", old, new)
+
+
+def last_rename(old: str, new: str) -> Optional[Rename]:
+    """The latest record of *old* -> *new*. It is made before anything moves, so a repeated migration finds the rename
+    that it repeats, whatever the two names were used for since. Raises ``OSError`` when the records cannot be read."""
+    return next((r for r in reversed(_renames()) if (r.old, r.new) == (old, new)), None)
 
 
 def renames_path() -> Path:
@@ -390,12 +389,13 @@ def renames_path() -> Path:
 
 
 def record_rename(rename: Rename) -> None:
-    """Record that *rename* was made; the gateway's next pass moves the rows (:func:`rename_profile`).
+    """Record *rename*, first when it is made and again once it has *moved*: then the gateways move the rows
+    (:func:`rename_profile`). Before that a gateway would give the routes under the old name a second id.
 
-    Called where the rename is made, and nowhere else. Without a store there is no row to move, and nothing
-    is written; nor for one that is recorded already. Raises ``OSError`` when the record cannot be written.
+    Called where the rename is made, and nowhere else. Where there never was a store there is no row to move, and
+    nothing is written. Raises ``OSError`` when the record cannot be written.
     """
-    if not conversations_db_path().exists() or rename in recorded_renames():
+    if not (conversations_db_path().exists() or renames_path().exists()):
         return
     fd = os.open(renames_path(), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     with open(fd, "a", encoding="utf-8") as file:
@@ -405,28 +405,36 @@ def record_rename(rename: Rename) -> None:
 
 
 def recorded_renames() -> list[Rename]:
-    """Every recorded rename, the oldest first. A line that cannot be read is logged and left out."""
-    found = []
+    """Every rename whose routes have moved, the oldest first."""
+    return [rename for rename in _renames() if rename.moved]
+
+
+def _renames() -> list[Rename]:
+    """One per rename, in the order they were made. A line that cannot be read is logged and left out."""
+    found: dict[str, Rename] = {}
     try:
-        lines = renames_path().read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        lines = renames_path().read_bytes().splitlines()
     except FileNotFoundError:
-        return found
+        return []
     for line in lines:
         try:
-            row = json.loads(line)
-            found.append(Rename(*(str(row[field.name]) for field in fields(Rename))))
+            row = json.loads(line.decode("utf-8"))  # strict: a replaced byte in an id would make it another rename
+            rename = Rename(str(row["rename_id"]), str(row["old"]), str(row["new"]), row["moved"] is True)
         except (ValueError, KeyError, TypeError):
             _log.warning("%s: not a rename: %r", renames_path(), line)
-    return found
+        else:
+            found[rename.rename_id] = rename
+    return list(found.values())
 
 
 def rename_profile(rename: Rename, old_prefix: str, new_prefix: str,
-                   routes: Collection[str] = ()) -> list[tuple[str, str]]:
+                   late: Mapping[str, str] = MappingProxyType({})) -> list[tuple[str, str]]:
     """Move every conversation of the old name to the new one, all or none; returns ``(loser, survivor)`` of each merge.
 
-    Once per *rename*: a profile that takes the old name later has rows of its own there. Only *routes*, the old
-    keys of the routes the caller itself moved with this rename, are followed also after another process was
-    first: a row that is under one of them again was written late, and is the conversation that moved.
+    Once per *rename*: a profile that takes the old name later has rows of its own there. *late* names the rows that
+    the caller itself wrote under the old name, by key with the session it wrote: when another process followed the
+    rename before that write, such a row is the conversation that moved. The key alone does not say so, since a new
+    profile can have it by now.
 
     No live profile had the new name, so a conversation that has the key or the address of a moving one there is
     from a deleted profile that did: it is merged into the one that moves. A session in common merges nothing.
@@ -435,12 +443,12 @@ def rename_profile(rename: Rename, old_prefix: str, new_prefix: str,
         first = conn.execute("INSERT OR IGNORE INTO followed_renames VALUES (?, ?)",
                              (rename.rename_id, int(time.time()))).rowcount
         moving = conn.execute(
-            "SELECT conversation_id, session_key FROM conversations WHERE profile = ? AND state = 'live' "
-            "ORDER BY session_key IS NOT NULL, conversation_id", (rename.old,)).fetchall()
+            "SELECT conversation_id, session_key, current_session_id FROM conversations "
+            "WHERE profile = ? AND state = 'live' ORDER BY session_key IS NOT NULL, conversation_id", (rename.old,)).fetchall()
         if not first:
-            moving = [row for row in moving if row[1] in routes]
+            moving = [row for row in moving if row[1] in late and late[row[1]] == row[2]]
         together, merged = frozenset(row[0] for row in moving), []
-        for conversation_id, key in moving:
+        for conversation_id, key, _ in moving:
             if key and key.startswith(old_prefix):
                 key = new_prefix + key[len(old_prefix):]
             while True:
@@ -503,6 +511,13 @@ def release(session_key: str, *, profile: str, session_id: str) -> None:
         conn.execute("UPDATE conversations SET current_session_id = '', updated_at = ? "
                      "WHERE profile = ? AND session_key = ? AND current_session_id = ?",
                      (int(time.time()), profile, session_key, session_id))
+
+
+def give_up_address(conversation_id: str) -> None:
+    """Its route is gone, and another conversation's route has the address now. It keeps its id, key and history."""
+    with _write() as conn:
+        _update(conn, conversation_id, scope_id="", chat_id="", thread_id="", participant_id="",
+                participant_alt_id=None)
 
 
 def merge(loser_id: str, survivor_id: str) -> bool:

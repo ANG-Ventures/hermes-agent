@@ -13,7 +13,7 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Collection, Dict, Iterable, NamedTuple, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, NamedTuple, Optional, Union
 from utils import atomic_json_write, file_signature
 
 from gateway.session_routing_state import SessionStoreHost
@@ -180,9 +180,7 @@ class _Moved:
 
 @dataclass(frozen=True, eq=False)
 class _Renamed:
-    """*routes*: the old keys of the routes that this store moved with it."""
     rename: conversations.Rename
-    routes: frozenset[str]
 
 
 _Transition = Union[_Installed, _Moved, _Renamed]
@@ -271,6 +269,10 @@ class ConversationWriter:
             self._due = True
             self._cv.notify_all()
 
+    def went(self) -> None:
+        """Routes went without a save: the compare finds them. ``_lock`` held."""
+        self._tell(self.kick)
+
     def drain(self, timeout: float = 10.0) -> bool:
         """Wait until everything kicked so far was attempted; False on timeout."""
         with self._cv:
@@ -304,17 +306,18 @@ class ConversationWriter:
         if [key for key, _ in newest_first] != [new_key]:
             self._add(_Moved(new_key, [(key, _Route.of(entry)) for key, entry in newest_first]))
 
-    def rename_of(self, old: str, new: str, *, retry: bool) -> Optional[conversations.Rename]:
-        """None when the records cannot be read: then nothing says which rename a retry is for, and no row moves."""
+    def rename_of(self, old: str, new: str) -> conversations.Rename:
+        """The rename that the CLI recorded before it asked for this one; one of its own when it recorded none."""
         try:
-            return conversations.rename_of(old, new, retry=retry)
+            last = conversations.last_rename(old, new)
         except OSError as exc:
             self._failed(exc)
-            return None
+            last = None
+        return last if last is not None and not last.moved else conversations.new_rename(old, new)
 
-    def renamed(self, rename: conversations.Rename, routes: Iterable[str]) -> None:
-        """This store moves *routes* (their old keys) with *rename*. ``_lock`` held."""
-        item = _Renamed(rename, frozenset(routes))
+    def renamed(self, rename: conversations.Rename) -> None:
+        """This store moves the profile's routes with *rename*. ``_lock`` held."""
+        item = _Renamed(rename)
         self._tell(self._list_rename, item)
         if not self._on and self._waiting:  # what waits still has the old name
             self._list_rename(item)
@@ -331,9 +334,9 @@ class ConversationWriter:
             self._waiting = [*earlier, item, *(other for other in waiting if not isinstance(other, _Renamed))]
 
     def record(self, rename: conversations.Rename) -> None:
-        """Put *rename* on disk: it is followed even if this process ends before its rows are moved."""
+        """The routes have moved: put that on disk, so that the rows follow even if this process ends before."""
         try:
-            conversations.record_rename(rename)
+            conversations.record_rename(replace(rename, moved=True))
         except Exception as exc:  # health: allow BLE001 -- the routes have moved: the rename goes on
             self._failed(exc)
         self.saved()
@@ -409,7 +412,7 @@ class ConversationWriter:
             if isinstance(item, _Moved):
                 self._attempt(self._fold, item, routes)
             elif isinstance(item, _Renamed):
-                self._attempt(self._rename, item.rename, item.routes)
+                self._attempt(self._rename, item.rename, True)
             elif self._written.get(item.key) != item.route.row():
                 self._attempt(self._record, item.key, item.route, routes)
             with self._cv, contextlib.suppress(ValueError):  # gone meanwhile, as above
@@ -455,24 +458,26 @@ class ConversationWriter:
             if route is not None:
                 self._record(new_key, route, routes)
 
-    def _rename(self, rename: conversations.Rename, routes: Collection[str] = ()) -> None:
+    def _rename(self, rename: conversations.Rename, own: bool = False) -> None:
+        """*own*: this store moved the routes, so a row that it wrote under the old name meanwhile moves too."""
         from gateway.session import named_profile_key_prefix
-        for loser, survivor in conversations.rename_profile(
-                rename, named_profile_key_prefix(rename.old), named_profile_key_prefix(rename.new), routes):
+        old, new = named_profile_key_prefix(rename.old), named_profile_key_prefix(rename.new)
+        late = {key: row[0] for key, row in self._written.items() if own and key.startswith(old)}
+        for loser, survivor in conversations.rename_profile(rename, old, new, late):
             logger.info("gateway.session: conversation %s merged into %s (profile %s is now %s)",
                         loser, survivor, rename.old, rename.new)
 
     def _follow_recorded_renames(self) -> None:
         """The renames made by another process, by one that ended before it wrote them, or with the switch off.
-        One that is on the list has its turn there: this store knows the routes that moved with it."""
+        One that is on the list has its turn there: this store knows what it wrote under the old name."""
         read = _signature(conversations.renames_path())
         if read is None or read == self._renames_read:
             return
         recorded = conversations.recorded_renames()
         with self._cv:  # after the read: this process lists a rename before it records it
-            listed = {item.rename for item in self._waiting if isinstance(item, _Renamed)}
+            listed = {item.rename.rename_id for item in self._waiting if isinstance(item, _Renamed)}
         for rename in recorded:
-            if rename not in listed:
+            if rename.rename_id not in listed:
                 self._attempt(self._rename, rename)
         self._renames_read = read
 
@@ -497,9 +502,10 @@ class ConversationWriter:
             logger.warning("gateway.session: routes %s and %s name one chat: conversation %s has its address, %s "
                            "has none until the routes are folded", row.session_key, key, holder, second)
             return
-        # The holder's key left the index unseen (a crash before its move was written): the same chat.
+        # No route has the holder's key. A key without a row is the same chat under a new key (the gateway ended before
+        # it wrote the move). One with a row is another conversation: only a fold makes the two one.
         if own:
-            conversations.merge(holder, own)
+            conversations.give_up_address(holder)
         else:
             conversations.rekey(holder, key)
         upsert()
@@ -530,12 +536,12 @@ class SessionPersistenceMixin(SessionStoreHost):
         if self._conversations is not None:
             self._conversations.moved(new_key, routes)
 
-    def _profile_rename(self, old: str, new: str, *, retry: bool) -> Optional[conversations.Rename]:
-        return self._conversations.rename_of(old, new, retry=retry) if self._conversations is not None else None
+    def _profile_rename(self, old: str, new: str) -> Optional[conversations.Rename]:
+        return self._conversations.rename_of(old, new) if self._conversations is not None else None
 
-    def _profile_renamed_locked(self, rename: Optional[conversations.Rename], routes: Iterable[str]) -> None:
+    def _profile_renamed_locked(self, rename: Optional[conversations.Rename]) -> None:
         if self._conversations is not None and rename is not None:
-            self._conversations.renamed(rename, routes)
+            self._conversations.renamed(rename)
 
     def _record_profile_rename(self, rename: Optional[conversations.Rename]) -> None:
         if self._conversations is not None and rename is not None:
@@ -553,6 +559,8 @@ class SessionPersistenceMixin(SessionStoreHost):
             state.drop_routes_locked(state.route_keys_for_sessions_locked(targets))
             for sid in targets:
                 state.session_owner_hints.pop(sid, None)
+            if self._conversations is not None:
+                self._conversations.went()
 
     def fence_retired_routes(self, session_ids, *, namespace, expiring=()) -> None:
         """Durably retire *session_ids* in the routing index's own database (fences + route

@@ -760,6 +760,10 @@ def test_a_rename_writes_no_record_while_there_is_no_store(home):
     assert not list(home.glob("gateway/conversations*"))
 
 
+def _renamed(old, new):
+    return conversations.Rename(conversations.new_rename(old, new).rename_id, old, new, moved=True)
+
+
 def _follow(rename):
     """What the writer of another gateway does with a rename it finds recorded."""
     return conversations.rename_profile(rename, f"agent:{rename.old}:", f"agent:{rename.new}:")
@@ -812,9 +816,11 @@ def test_a_session_that_is_being_written_while_its_profile_is_renamed_joins_the_
     assert conversations.live("old") == []
 
 
+@pytest.mark.parametrize("purged", [True, False], ids=["its routes are gone", "its routes are live"])
 @pytest.mark.parametrize("live", [False, True], ids=["no gateway", "live gateway"])
-def test_a_repeated_identity_migration_moves_nothing_of_a_later_profile(home, monkeypatch, live):
-    """46bdb83154b0: ``migrate-identity red blue`` once more, after a second red had chats of its own."""
+def test_a_repeated_identity_migration_moves_nothing_of_a_later_profile(home, monkeypatch, live, purged):
+    """46bdb83154b0, 9430cc96a2bc, 048ad2eb03a5: ``migrate-identity red blue`` once more, after a second red had chats
+    of its own. Neither their rows, nor a session that still waits for the writer, nor their routes move."""
     from types import SimpleNamespace
 
     from gateway.run_profile_reconcile import migrate_profile_identity_verb
@@ -827,7 +833,7 @@ def test_a_repeated_identity_migration_moves_nothing_of_a_later_profile(home, mo
     monkeypatch.setattr("gateway.control_socket.query_gateway_control", lambda _home, _verb, *, params, timeout:
                         migrate_profile_identity_verb(SimpleNamespace(session_store=store))(params))
 
-    def migrate(again):
+    def migrate(again, release=None):
         nonlocal store
         if not live:
             store.close_all_db_handles()
@@ -837,6 +843,8 @@ def test_a_repeated_identity_migration_moves_nothing_of_a_later_profile(home, mo
             assert profile_identity._migrate_profile_identity("red", "blue", live)
         if not live:
             store = _loaded(_open(home, config))
+        if release:
+            release.set()
         _settled(store)
 
     first = store.get_or_create_session(_discord("C1", profile="red"))
@@ -845,26 +853,83 @@ def test_a_repeated_identity_migration_moves_nothing_of_a_later_profile(home, mo
     assert conversations.get(cid).profile == "blue"
     second = store.get_or_create_session(_discord("C2", profile="red"))
     theirs = _id(store, second.session_key, "red")
-    store.purge_profile_routing("red")
+    release = _paused(store) if live else None
+    late = store.reset_session(second.session_key).session_id  # still waits when the repeat comes
+    if purged:
+        store.purge_profile_routing("red")
 
-    migrate(again=True)
+    migrate(again=True, release=release)
 
     assert (conversations.get(cid).profile, conversations.get(theirs).profile) == ("blue", "red")
+    assert store.peek_session_id(second.session_key) == (None if purged else late)
+    assert _id(store, second.session_key, "red") == conversations.of_session(late, profile="red") == theirs
+    assert conversations.of_session(late, profile="blue") is None
     assert len(conversations.recorded_renames()) == 1
 
 
-def test_the_name_of_a_deleted_profile_can_be_taken_by_a_second_rename(home):
-    """red became blue, blue was deleted, and a new red becomes blue: that is a rename of its own, also when its
-    first attempt recorded nothing and only the retry does."""
-    cid = _keyed("C1", "s1", "red")
-    first = _renamed("red", "blue")
-    conversations.record_rename(first)
-    assert conversations.rename_of("red", "blue", retry=True) == first != _renamed("red", "blue")
-    conversations.record_rename(first)
-    assert conversations.recorded_renames() == [first]
-    conversations.record_rename(_renamed("blue", "grey"))
-    assert conversations.rename_of("red", "blue", retry=True) != first
-    assert conversations.get(cid).profile == "red", "a record moves nothing by itself"
+def test_a_repeat_finds_the_rename_that_it_repeats(home):
+    """0b29161a4e05: blue has its name from another rename by now, and red is another profile. Only a rename whose
+    own migration failed is still to be done."""
+    from hermes_cli.profile_identity import _migrate_profile_identity
+
+    first = _keyed("C1", "s1", "red")
+    for old, new in (("red", "blue"), ("blue", "green"), ("green", "blue")):
+        assert _migrate_profile_identity(old, new, live_mux=False)
+    _settled(_loaded(_open(home))).close_all_db_handles()
+    later = _keyed("C2", "s2", "red")
+    assert _migrate_profile_identity("red", "blue", live_mux=False, retry=True)
+    store = _open(home)
+    store.get_or_create_session(_discord("C9"))
+    _settled(store)
+    assert [conversations.get(cid).profile for cid in (first, later)] == ["blue", "red"]
+    assert len(conversations.recorded_renames()) == 3
+
+    # blue is deleted, and the later red takes the name. That fails half-way, and the repeat finishes it.
+    made = conversations.new_rename("red", "blue")
+    conversations.record_rename(made)
+    store.reset_session("agent:main:discord:group:C9:U1")
+    _settled(store)
+    assert conversations.get(later).profile == "red", "its routes have not moved yet"
+    store.close_all_db_handles()
+    assert _migrate_profile_identity("red", "blue", live_mux=False, retry=True)
+    assert conversations.last_rename("red", "blue") == conversations.recorded_renames()[-1]
+    assert conversations.last_rename("red", "blue").rename_id == made.rename_id
+    _settled(_loaded(_open(home)))
+    assert conversations.get(later).profile == "blue"
+
+
+def test_a_late_write_is_told_from_a_new_profile_with_the_same_chat(home):
+    """14b36dc809c9: both rows have the old key. The session says whose it is."""
+    rename = _renamed("red", "blue")
+    cid = conversations.upsert(_discord(), profile="red", session_key="agent:red:C1", session_id="s1")
+    _follow(rename)
+    theirs = conversations.upsert(_discord(), profile="red", session_key="agent:red:C1", session_id="s9")
+    assert conversations.rename_profile(rename, "agent:red:", "agent:blue:", {"agent:red:C1": "s1"}) == []
+    assert (conversations.get(theirs).profile, conversations.get(theirs).conversation_id) == ("red", theirs)
+    assert conversations.rename_profile(rename, "agent:red:", "agent:blue:", {"agent:red:C1": "s9"}) == [(theirs, cid)]
+
+
+def test_a_damaged_record_is_left_out_and_never_read_as_another_rename(home):
+    """d99aeac9b27b: with the bad byte replaced, the id would be a new one and the rename would be followed again."""
+    cid = conversations.upsert(_discord(), profile="red", session_key="agent:red:discord:group:C1:U1", session_id="s1")
+    rename = _renamed("red", "blue")
+    conversations.record_rename(rename)
+    _settled(_loaded(_open(home, GatewayConfig(multiplex_profiles=True)))).close_all_db_handles()
+    store = _open(home)
+    store.get_or_create_session(_discord("C9"))
+    _settled(store).close_all_db_handles()
+    assert conversations.get(cid).profile == "blue"
+    theirs = _keyed("C2", "s2", "red")
+    data = conversations.renames_path().read_bytes()
+    at = data.index(rename.rename_id.encode()) + 6
+    other = _renamed("grey", "white")
+    conversations.renames_path().write_bytes(data[:at] + b"\xff" + data[at + 1:])
+    conversations.record_rename(other)
+    store = _open(home)
+    store.reset_session(store.get_or_create_session(_discord("C9")).session_key)
+    _settled(store)
+    assert conversations.recorded_renames() == [other]
+    assert conversations.get(theirs).profile == "red"
 
 
 # --- a route that goes, and routes that change before the first save ---------------------------------
@@ -891,6 +956,33 @@ def test_a_topic_whose_session_was_handed_on_no_longer_runs_it(home, tmp_path):
     assert conversations.get(left).current_session_id == ""
     fresh = store.get_or_create_session(_make_source(thread_id="701"))
     assert _id(store, keys[0]) == left == conversations.of_session(fresh.session_id)
+
+
+def test_a_chat_whose_session_was_deleted_no_longer_runs_it(home):
+    """1b05c0d3cb3d: the delete drops the route from the index without a save, and nothing else happens here."""
+    store = _open(home)
+    route = store.get_or_create_session(_discord())
+    cid = _id(store, route.session_key)
+    store.retire_runtime_sessions([route.session_id])
+    assert _id(store, route.session_key) == cid
+    assert conversations.get(cid).current_session_id == ""
+
+
+def test_a_route_that_takes_the_address_of_one_that_is_gone_stays_a_chat_of_its_own(home):
+    """65aa7d5f3716: that the holder's route is gone does not say that the two were folded."""
+    dm = _entry("agent:main:discord:dm:C1", "s-dm", _discord(chat_type="dm", user="U2"), age_h=5)
+    thread = _entry("agent:main:discord:thread:C1:C1", "s-thread", _discord(chat_type="thread", thread_id="C1"))
+    _seed_routes(home, dm, thread)
+    store = _loaded(_open(home))
+    ids = [_id(store, entry.session_key) for entry in (dm, thread)]
+    assert [conversations.get(cid).chat_id for cid in ids] == ["", "C1"]
+    assert store.release_route(thread.session_key, "s-thread")
+    _settled(store)
+    fresh = store.reset_session(dm.session_key)
+    _settled(store)
+    assert [conversations.get(cid).conversation_id for cid in ids] == ids
+    assert [conversations.get(cid).chat_id for cid in ids] == ["C1", ""]
+    assert [conversations.of_session(session) for session in (fresh.session_id, "s-thread")] == ids
 
 
 def test_routes_that_fold_before_the_first_backfill_keep_their_sessions(home):
@@ -1000,10 +1092,6 @@ def test_a_session_without_a_key_that_gains_a_route_is_one_conversation(home):
     terminal = _cli("tty", "default")
     assert _keyed("X", "tty") == first
     assert conversations.get(terminal).conversation_id == terminal
-
-
-def _renamed(old, new):
-    return conversations.rename_of(old, new, retry=False)
 
 
 def test_a_rename_merges_only_a_chat_with_the_same_key_or_address(home):

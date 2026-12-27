@@ -356,7 +356,7 @@ class TestRekeyProfileState:
             adapter = SimpleNamespace(policies={"local-a": stale})
             runner = SimpleNamespace(
                 session_store=SimpleNamespace(_routing_persistence=None, _routing_home=root, _ensure_loaded=lambda: None,
-                                              rekey_profile_routing=lambda o, n, **_: 0),
+                                              rekey_profile_routing=lambda o, n: 0),
                 _profile_adapters={new_name: {Platform.LOCAL: adapter}},
                 adapters={},
             )

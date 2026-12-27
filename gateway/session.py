@@ -1872,15 +1872,15 @@ class SessionStore(
         self._rows_pending.add(session_id)
         return new_entry, save
 
-    def rekey_profile_routing(self, old_name: str, new_name: str, *, retry: bool = False) -> int:
-        """Rekey the live routing index, target collisions rejected first; *retry* repeats the migration of an earlier rename."""
+    def rekey_profile_routing(self, old_name: str, new_name: str) -> int:
+        """Rekey the live routing index and reject target collisions before mutation."""
         from dataclasses import replace as _dc_replace
         old, new = (old_name or "").strip(), (new_name or "").strip()
         if not old or not new or old == new:
             return 0
         old_ns, new_ns = named_profile_key_prefix(old), named_profile_key_prefix(new)
         self._ensure_loaded()
-        rename = self._profile_rename(old, new, retry=retry)
+        rename = self._profile_rename(old, new)
         with self._lock:
             held = self._state.unparsed_routes
             moving = [key for key in self._entries if key.startswith(old_ns)]
@@ -1906,7 +1906,7 @@ class SessionStore(
                 held[new_key] = {**data, "session_key": new_key,
                                  "origin": {**origin, "profile": new} if origin.get("profile") == old else origin}
             self._state.drop_routes_locked([*moving, *moving_held])
-            self._profile_renamed_locked(rename, moving)  # before the save lists the new keys
+            self._profile_renamed_locked(rename)  # before the save lists the new keys
             save = self._routing_save_locked(*(new_ns + key[len(old_ns):] for key in moving)) if moving or moving_held else None
         self._record_profile_rename(rename)  # the profile's conversations without a route move too
         if save is not None:
