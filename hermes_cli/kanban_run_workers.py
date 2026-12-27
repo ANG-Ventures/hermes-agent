@@ -9,8 +9,8 @@ that transaction has committed (:func:`_write`), so no fault of it can cost the 
 * ``process_host`` is the machine the process runs on: ``studio`` (the dispatcher's own host, whatever its hostname)
   unless a worker registers itself from another machine. ``exec_host`` is ``task_runs.host``, where its tools run.
 * ``exit_code`` is written only on evidence that names the process: the status its own ``Popen`` returned (the object,
-  never its pid: a pid is reused), or an exit receipt it signed (:func:`receipt_identity`). A code the run left without an owner (an unsigned receipt, the log
-  trailer) stays on the run's events; the row is then ``lost`` with no code.
+  never its pid: a pid is reused), or an exit receipt it signed (:func:`receipt_identity`). A code the run left
+  without an owner (an unsigned receipt, the log trailer) stays on the run's events; the row is then ``lost`` with no code.
 * It is the exit status, or the signal number when ``exit_reason`` is ``signalled``, as in today's events. On a
   ``reaped`` row, which says who ended the process and not how, a signal is negative (``-15``).
 * ``ended_at`` is when the dispatcher saw the process gone. A process can die without writing anything, so a ``live``
