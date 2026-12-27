@@ -15,6 +15,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -859,14 +860,17 @@ def _review_handoff_on_b(hosts, title: str = "made on b") -> str:
     return task
 
 
-def _home_goes_quiet(monkeypatch, quiet) -> None:
+def _home_goes_quiet(monkeypatch, quiet, *, hangs: bool = False) -> None:
     """The line to the board's home drops the answer of every forwarded call ``quiet(reader)`` is true for. The
-    home still gets the call and runs it: what a broken connection after the request looks like from here."""
+    home still gets the call and runs it: what a broken connection after the request looks like from here.
+    ``hangs``: the line stays open instead and the call runs into its time limit."""
     send = kco._send
 
     def lossy(pointer, serve, payload, **kw):
         done = send(pointer, serve, payload, **kw)
         if serve == "serve-reader" and quiet(payload["reader"]):
+            if hangs:
+                raise subprocess.TimeoutExpired(done.args, kw.get("timeout", kco.CALL_S))
             return subprocess.CompletedProcess(done.args, 255, "", "connection closed")
         return done
     monkeypatch.setattr(kco, "_send", lossy)
@@ -914,7 +918,7 @@ def test_one_board_that_will_not_open_does_not_cost_the_other_claims_their_answe
 @pytest.mark.slow_test(180, reason="several ticks of the gateway loop, each a few calls answered by the other home in "
                                    "a child process; 42 s measured on a pool host at load 240")
 def test_a_home_that_stops_answering_is_reported_once_and_once_when_it_is_back(hosts, monkeypatch, caplog):
-    from gateway import kanban_watchers_notifier as kwn
+    from gateway import kanban_home_link as khl
     _board_on_b_stale_copy_on_a(hosts)
     _review_handoff_on_b(hosts)
     hosts("a")
@@ -926,15 +930,156 @@ def test_a_home_that_stops_answering_is_reported_once_and_once_when_it_is_back(h
                 if "the board's home" in r.getMessage() and r.levelno >= logging.WARNING]
     with monkeypatch.context() as line, caplog.at_level(logging.DEBUG, logger="gateway.run"):
         _home_goes_quiet(line, lambda reader: True)
-        for _ in range(kwn.HOME_MISSES_FAULT - 1):
+        for _ in range(khl.MISSES_FAULT - 1):
             _one_gateway_tick(line, chat.runner)
         assert said() == []                                             # a blip is not a fault
         _one_gateway_tick(line, chat.runner)
         _one_gateway_tick(line, chat.runner)
-        assert len(said()) == 1 and f"has not answered {kwn.HOME_MISSES_FAULT} ticks in a row" in said()[0]
+        assert len(said()) == 1 and f"has not answered {khl.MISSES_FAULT} ticks in a row" in said()[0]
     with caplog.at_level(logging.DEBUG, logger="gateway.run"):
         _one_gateway_tick(monkeypatch, chat.runner)
     assert len(said()) == 2 and "answers again after 4 missed ticks" in said()[1], said()
+
+
+_TICKS = pytest.mark.slow_test(240, reason="several ticks of the gateway loop, each a few calls answered by the "
+                                           "other home in a child process")
+
+
+def _sent_to(chat: _Chat) -> list:
+    return [to for to, _text in chat.sent]
+
+
+@_TICKS
+@pytest.mark.parametrize("lost", ["notify-claim", "notify-facts"])
+def test_a_call_that_runs_into_its_time_limit_loses_no_claimed_event(hosts, monkeypatch, lost):
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    hosts("a")
+    with monkeypatch.context() as line:
+        _home_goes_quiet(line, lambda reader: reader == lost, hangs=True)
+        hung = _one_gateway_tick(line)
+    after = _one_gateway_tick(monkeypatch, hung.runner)
+    again = _one_gateway_tick(monkeypatch, hung.runner)
+    assert _sent_to(hung) + _sent_to(after) == ["c1"] and task in (hung.sent + after.sent)[0][1]
+    assert len(hung.woken + after.woken) == 1 and (again.sent, again.woken) == ([], [])
+
+
+@_TICKS
+@pytest.mark.parametrize("hangs", [False, True])
+def test_one_unanswered_cursor_write_costs_the_tick_no_other_delivery(hosts, monkeypatch, hangs):
+    from hermes_cli import kanban_db_notify as kbn
+    _board_on_b_stale_copy_on_a(hosts)
+    tasks = [_review_handoff_on_b(hosts, f"card {n}") for n in range(3)]
+    hosts("a")
+    with monkeypatch.context() as line:
+        _home_goes_quiet(line, lambda reader: reader == "notify-sub-op", hangs=hangs)
+        chat = _one_gateway_tick(line)
+    assert _sent_to(chat) == ["c1"] * 3 and all(any(task in text for _to, text in chat.sent) for task in tasks)
+    from gateway import kanban_home_link as khl
+    assert khl.home_link(chat.runner).owed                              # kept for the next tick, and on disk
+    again = _one_gateway_tick(monkeypatch)                              # a new gateway process reads them there
+    assert (again.sent, again.woken) == ([], []) and khl.home_link(again.runner).owed == []
+    hosts("b")
+    with kbc.connect_closing() as conn:
+        for task in tasks:
+            assert kbn.unseen_events_for_sub(conn, task_id=task, platform="discord", chat_id="c1")[1] == []
+
+
+def test_one_board_that_will_not_open_does_not_stop_the_list_of_the_other_boards(hosts, monkeypatch):
+    from gateway import kanban_watchers_notifier as kwn
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    connect = kbc.connect
+
+    def broken_board(*args, board=None, **kw):
+        if board == "broken":
+            raise sqlite3.OperationalError("unable to open database file")
+        return connect(*args, board=board, **kw)
+    monkeypatch.setattr(kbc, "connect", broken_board)
+    monkeypatch.setattr(kwn, "_board_slugs_once", lambda _kb: iter(["broken", "default"]))
+    assert [(item["board"], item["sub"]["task_id"]) for item in kwn.home_pending(["default"], True)] == [("default", task)]
+
+
+def test_a_cursor_write_its_board_refuses_is_named_to_the_asker(hosts, monkeypatch):
+    from gateway import kanban_watchers_notifier as kwn
+    from hermes_cli import kanban_db_notify as kbn
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    sub = {"task_id": task, "platform": "discord", "chat_id": "c1", "thread_id": ""}
+    with kbc.connect_closing() as conn:
+        tail = kbn.claim_unseen_events_for_sub(conn, **sub)[1]
+    connect = kbc.connect
+
+    def locked_board(*args, board=None, **kw):
+        if board == "locked":
+            raise sqlite3.OperationalError("database is locked")
+        return connect(*args, board=board, **kw)
+    monkeypatch.setattr(kbc, "connect", locked_board)
+    put_back = {"op": "unclaim_notify_cursor", "sub": sub, "extra": {"old_cursor": 0}}
+    assert kwn.home_sub_ops([{"board": "locked", **put_back}, {"board": "default", **put_back},
+                             {"board": "default", "op": "drop_table", "sub": sub, "extra": {}}]) == [0, 2]
+    with kbc.connect_closing() as conn:
+        assert tail and kbn.list_notify_subs(conn, task)[0]["last_event_id"] == 0
+
+
+@_TICKS
+def test_a_put_back_the_home_refuses_is_kept_and_its_card_is_told_when_it_goes_through(hosts, monkeypatch):
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    hosts("a")
+    with monkeypatch.context() as line:
+        _home_goes_quiet(line, lambda reader: reader == "notify-claim")
+        lost = _one_gateway_tick(line)
+    send = kco._send
+
+    def refuses(pointer, serve, payload, **kw):         # the home answers; its board was locked for this one write
+        if serve == "serve-reader" and payload["reader"] == "notify-sub-ops":
+            return subprocess.CompletedProcess([], 0, "[0]\n", "")
+        return send(pointer, serve, payload, **kw)
+    with monkeypatch.context() as line:
+        line.setattr(kco, "_send", refuses)
+        held = _one_gateway_tick(line, lost.runner)
+    chat = _one_gateway_tick(monkeypatch, lost.runner)
+    assert (lost.sent, held.sent) == ([], []) and _sent_to(chat) == ["c1"] and task in chat.sent[0][1]
+    from gateway import kanban_home_link as khl
+    assert khl.home_link(lost.runner).owed == []
+
+
+@_TICKS
+def test_a_claim_whose_answer_is_lost_is_delivered_by_the_gateway_started_after_it(hosts, monkeypatch):
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    hosts("a")
+    with monkeypatch.context() as line:
+        _home_goes_quiet(line, lambda reader: reader == "notify-claim")
+        lost = _one_gateway_tick(line)
+    restarted = _one_gateway_tick(monkeypatch)
+    assert lost.sent == [] and _sent_to(restarted) == ["c1"] and task in restarted.sent[0][1]
+    assert len(restarted.woken) == 1
+
+
+@_TICKS
+def test_a_home_that_hangs_is_reported_silent_and_paged_once(hosts, monkeypatch, caplog):
+    from gateway import kanban_home_link as khl
+    _board_on_b_stale_copy_on_a(hosts)
+    _review_handoff_on_b(hosts)
+    hosts("a")
+    pages: list = []
+    monkeypatch.setattr(khl, "_page", lambda *page: pages.append(page))
+    monkeypatch.setattr(khl, "SILENT_PAGE_S", 0.0)
+    runner = None
+    with monkeypatch.context() as line, caplog.at_level(logging.DEBUG, logger="gateway.run"):
+        _home_goes_quiet(line, lambda reader: True, hangs=True)
+        for _ in range(khl.MISSES_FAULT + 1):
+            runner = _one_gateway_tick(line, runner).runner
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1 and f"has not answered {khl.MISSES_FAULT} ticks in a row" in errors[0], errors
+    deadline = time.monotonic() + 10
+    while not pages and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert [page[0] for page in pages] == ["b-host"]
+    chat = _one_gateway_tick(monkeypatch, runner)
+    assert _sent_to(chat) == ["c1"]
 
 
 def _dashboard(plugin_file: Path) -> tuple:

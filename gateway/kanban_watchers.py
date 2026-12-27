@@ -3500,8 +3500,8 @@ class GatewayKanbanWatchersMixin:
 
     def _kanban_sub_op(self, board: Optional[str], op: str, sub: dict, **extra: Any) -> None:
         """Sync helper (runs in to_thread): call ``kanban_db_notify.<op>`` for one subscription on its board."""
-        from gateway.kanban_watchers_notifier import sub_op
-        sub_op(board, op, sub, **extra)
+        from gateway.kanban_watchers_notifier import runner_sub_op
+        runner_sub_op(self, board, op, sub, **extra)
 
     def _kanban_advance(self, sub: dict, cursor: int, board: Optional[str] = None) -> None:
         self._kanban_sub_op(board, "advance_notify_cursor", sub, new_cursor=cursor)

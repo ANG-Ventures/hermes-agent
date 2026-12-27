@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 import re
 import sqlite3
 from functools import partial
@@ -313,7 +312,8 @@ async def _entered_as(served_profile: str, scope: Any):
 # --- The board on another computer (hermes_cli.kanban_coordinator READERS) ---
 # A gateway whose board is away keeps routing and delivering; what reads or writes the board runs on its home.
 
-SUB_OPS = frozenset({"advance_notify_cursor", "rewind_notify_cursor", "remove_notify_sub", "record_notify_ping"})
+SUB_OPS = frozenset({"advance_notify_cursor", "rewind_notify_cursor", "remove_notify_sub", "record_notify_ping",
+                     "unclaim_notify_cursor"})
 
 
 def _sub_key(sub: dict) -> dict:
@@ -366,6 +366,26 @@ def sub_op(board: Optional[str], op: str, sub: dict, **extra: Any) -> None:
                 conn.close()
 
 
+def runner_sub_op(runner: Any, board: Optional[str], op: str, sub: dict, **extra: Any) -> None:
+    """:func:`sub_op` for the gateway's delivery loop. With the board away, a write its home does not confirm is
+    owed (``kanban_home_link``) and sent again before the next claim, so the tick goes on to its other
+    deliveries. Behind a write already owed, the next ones wait their turn without a call."""
+    from gateway.kanban_home_link import home_link
+    from hermes_cli import kanban_coordinator as kco
+    if kco.away() is None:
+        sub_op(board, op, sub, **extra)
+        return
+    link = home_link(runner)
+    if not link.owed:
+        try:
+            sub_op(board, op, sub, **extra)
+            return
+        except kco.KanbanBoardAway as exc:
+            logger.warning("kanban notifier: %s for %s not confirmed by the board's home; it is sent again "
+                           "before the next claim: %s", op, sub.get("task_id"), exc)
+    link.owe([{"board": board, "op": op, "sub": _sub_key(sub), "extra": extra}])
+
+
 def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> list[dict]:
     """On the board's home: the subscriptions of ``profiles`` that have unseen events, as ``{board, sub}``. Nothing is
     claimed: the asking gateway first drops those it has no adapter for. ``gc_days`` runs the stale-sub sweep."""
@@ -373,12 +393,15 @@ def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> lis
     out: list[dict] = []
     with _pin_first():
         for slug in _board_slugs_once(kb):
-            with contextlib.closing(_kbc().connect(board=slug)) as conn:
-                if gc_days:
-                    _kbn().purge_stale_done_notify_subs(conn, max_age_days=gc_days)
-                for sub in _kbn().list_notify_subs(conn, notifier_profiles=set(profiles), include_unowned=include_unowned):
-                    if _kbn().unseen_events_for_sub(conn, **_sub_key(sub), kinds=TERMINAL_KINDS)[1]:
-                        out.append({"board": slug, "sub": sub})
+            try:
+                with contextlib.closing(_kbc().connect(board=slug)) as conn:
+                    if gc_days:
+                        _kbn().purge_stale_done_notify_subs(conn, max_age_days=gc_days)
+                    for sub in _kbn().list_notify_subs(conn, notifier_profiles=set(profiles), include_unowned=include_unowned):
+                        if _kbn().unseen_events_for_sub(conn, **_sub_key(sub), kinds=TERMINAL_KINDS)[1]:
+                            out.append({"board": slug, "sub": sub})
+            except _ITEM_FAULTS as exc:     # one board that will not open or read: the other boards still answer
+                logger.warning("kanban notifier: board %s skipped, its subscriptions are not listed: %s", slug, exc)
     return out
 
 
@@ -398,7 +421,8 @@ def _each_on_its_board(items: list, what: str):
                 if board not in conns:
                     conns[board] = stack.enter_context(contextlib.closing(_kbc().connect(board=board)))
             except _ITEM_FAULTS as exc:
-                logger.warning("kanban notifier: %s skipped for %s on board %s: %s", what, item.get("task_id"), board, exc)
+                logger.warning("kanban notifier: %s skipped for %s on board %s: %s", what,
+                               (item.get("sub") or item).get("task_id"), board, exc)
                 continue
             yield i, item, conns[board]
 
@@ -429,37 +453,20 @@ def home_claim(items: list) -> list[dict]:
     return out
 
 
-def home_unclaim(items: list) -> int:
-    """On the board's home: put back the cursor of each ``{board, task_id, platform, chat_id, thread_id,
-    old_cursor}`` a claim may have moved without its answer reaching the asker. How many moved back."""
-    moved = 0
-    for _i, item, conn in _each_on_its_board(items, "unclaim"):
+def home_sub_ops(items: list) -> list[int]:
+    """On the board's home: each ``{board, op, sub, extra}`` a gateway owes, in order (``kanban_db_notify.<op>``
+    for that subscription). The places in ``items`` of those that could not be done; the asker keeps them."""
+    done: set[int] = set()
+    for i, item, conn in _each_on_its_board(items, "cursor write"):
         try:
-            moved += bool(_kbn().unclaim_notify_cursor(conn, **{k: item[k] for k in _SUB_KEYS},
-                                                       old_cursor=int(item["old_cursor"])))
+            if item["op"] not in SUB_OPS:
+                raise ValueError(f"{item['op']} is not a subscription operation")
+            getattr(_kbn(), item["op"])(conn, **item["sub"], **item["extra"])
+            done.add(i)
         except _ITEM_FAULTS as exc:
-            logger.warning("kanban notifier: unclaim skipped for %s on board %s: %s", item.get("task_id"), item["board"], exc)
-    return moved
-
-
-# After this many ticks in a row without an answer from the board's home, the gap is logged as an error once
-# (and once more when the home answers again). One miss is a blip and stays at debug.
-HOME_MISSES_FAULT = 3
-
-
-@dataclasses.dataclass
-class _HomeLink:
-    """What a gateway remembers between ticks about a board on another computer."""
-    misses: int = 0
-    # Claims sent whose answer never arrived: the home may have moved these cursors. Put back before the next claim.
-    unsettled: list = dataclasses.field(default_factory=list)
-
-
-def _home_link(runner: Any) -> _HomeLink:
-    link = getattr(runner, "_kanban_home_link", None)
-    if link is None:
-        link = runner._kanban_home_link = _HomeLink()
-    return link
+            logger.warning("kanban notifier: %s skipped for %s on board %s: %s", item["op"],
+                           item["sub"].get("task_id"), item["board"], exc)
+    return [i for i in range(len(items)) if i not in done]
 
 
 # --- Collection (runs in a worker thread) ---
@@ -795,37 +802,34 @@ class _Collector:
 
     def _collect_at_home(self, pointer: Any) -> list[dict]:
         """The board is on another computer: its home lists and claims, this gateway routes and delivers."""
+        from gateway.kanban_home_link import home_link
         from hermes_cli.kanban_coordinator import KanbanBoardAway, at_home
-        link = _home_link(self.runner)
+        link = home_link(self.runner)
         asked: list[dict] = []
         try:
-            if link.unsettled:
-                put_back = at_home("notify-unclaim", pointer, items=link.unsettled)
-                logger.warning("kanban notifier: %d claim(s) went unanswered by the board's home; %d cursor(s) put "
-                               "back, their events are collected again", len(link.unsettled), put_back)
-                link.unsettled = []
+            owed = list(link.owed)
+            if owed:    # before any claim: a put-back or a rewind still owed decides what there is to claim
+                refused = at_home("notify-sub-ops", pointer,
+                                  items=[{key: item[key] for key in ("board", "op", "sub", "extra")} for item in owed])
+                link.settled(owed, refused)
+                logger.warning("kanban notifier: %d cursor write(s) the board's home had not confirmed were sent "
+                               "again; it refused %d, which stay owed", len(owed), len(refused))
             pending = at_home("notify-pending", pointer, profiles=list(self.notifier_profiles),
                               include_unowned=self.include_unowned,
                               gc_days=self.gc_retention_days if self.gc_due else 0)
-            wanted = [item for item in pending if self._routable(item["sub"])]
+            wanted = [item for item in pending
+                      if self._routable(item["sub"]) and not link.owes(item["board"], _sub_key(item["sub"]))]
             # From here an unanswered call may have moved these cursors on the home.
             asked = [{"board": item["board"], **_sub_key(item["sub"]),
                       "old_cursor": int(item["sub"].get("last_event_id") or 0)} for item in wanted]
             claimed = at_home("notify-claim", pointer, items=asked) if asked else []
         except KanbanBoardAway as exc:
-            link.unsettled = link.unsettled or asked
-            link.misses += 1
-            if link.misses == HOME_MISSES_FAULT:
-                logger.error("kanban notifier: the board's home %s has not answered %d ticks in a row; notifications "
-                             "and wakes for cards on it are not delivered until it does: %s",
-                             pointer.home or "(unnamed)", link.misses, exc)
-            else:
-                logger.debug("kanban notifier: the board's home did not answer: %s", exc)
+            link.owe([{"board": item["board"], "op": "unclaim_notify_cursor",
+                       "sub": {key: item[key] for key in _SUB_KEYS}, "extra": {"old_cursor": item["old_cursor"]}}
+                      for item in asked])
+            link.missed(pointer, exc)
             return self.deliveries
-        if link.misses >= HOME_MISSES_FAULT:
-            logger.warning("kanban notifier: the board's home %s answers again after %d missed ticks",
-                         pointer.home or "(unnamed)", link.misses)
-        link.misses = 0
+        link.answered(pointer)
         if not claimed:
             return self.deliveries
         rows: list[dict[str, Any]] = [
