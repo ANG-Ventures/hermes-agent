@@ -7,7 +7,8 @@ open until it is answered or closed; the file goes with its last open question.
 
 ``dashboard.kanban.needs_you`` in the root config is the one switch for the list and for what feeds it:
 empty (default) = off; the owner's card lane (``human:<name>``) = on. Off, only the buttons' own record is
-written, and only a question with buttons carries a ``ref`` (the id its agent closes it by).
+written, and only a question with buttons carries a ``ref`` (the id its agent closes it by). A question the owner
+is texted about gets a ref and a record of its own (``save_texted``), so that his texted answer can be checked.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from hermes_constants import get_hermes_home
 
 logger = logging.getLogger(__name__)
 
+TEXTED_S = 25 * 3600  # an answer by text counts for 24 hours after the text
 LOCK = threading.Lock()  # read-modify-write of a record; taps and closes can race
 
 
@@ -96,6 +98,26 @@ def save_typed(directory: Path, questions: list[dict], *, user_id: Any, session_
             write(directory / f"{record['id']}.json", record)
         except OSError:
             logger.exception("posted question could not be saved, so it is not listed: session=%s", session_key)
+
+
+def save_texted(directory: Path, question: dict, *, session_key: str) -> Path:
+    """Keep a question that had no record, from the text about it on. Where nothing closes a question by itself his
+    texted answer ends it: the approvals reader stops at his first message in the chat, or after ``TEXTED_S``. So such
+    records older than that are removed here."""
+    with LOCK:
+        for path, old in records(directory):
+            if old and old.get("texted") and time.time() - old["asked_at"] > TEXTED_S:
+                path.unlink(missing_ok=True)
+    record = {**new_record([question], user_id="", session_key=session_key), "texted": True}
+    path = directory / f"{record['id']}.json"
+    write(path, record)
+    return path
+
+
+def any_texted(directory: Path, refs: list[str]) -> bool:
+    """Whether ``save_texted`` keeps one of these."""
+    return bool(refs) and any(record and record.get("texted") and any(q.get("ref") in refs for q in record["questions"])
+                              for _, record in records(directory))
 
 
 def _well_formed(record: Any) -> bool:

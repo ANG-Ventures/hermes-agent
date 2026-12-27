@@ -773,6 +773,51 @@ async def test_the_text_carries_the_code_and_the_choices_to_answer_by_text(fleet
     assert text[-4:] == ["--code", "A47", "--choice=Yes", "--choice=-- Wait"]
 
 
+TELEGRAM_DM = SessionSource(platform=Platform.TELEGRAM, chat_id="7", user_id=OWNER)
+PLAIN = {k: v for k, v in REPLACEABLE.items() if k != "ref"} | {"prefix": ""}  # as clarify makes it without buttons or list
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approve", ["print('A47')", "sys.exit(2)"])
+async def test_a_telegram_dm_gets_a_code_with_the_needs_you_list_off(fleet, monkeypatch, approve):
+    """Through the real poster: the tool gave no ref, so owner reach makes one and saves the question for approve.py."""
+    from gateway import run_turn_runner_clarify_delivery as delivery
+    monkeypatch.setattr("gateway.ask_store.owner_lane", lambda: "")
+    asks, asks_dir = [dict(PLAIN)], fleet.root / "gateway" / "asks"
+    real = owner_reach.Asked
+
+    async def send_ask(*a, **kw):
+        return SendResult(success=True, message_id="55")
+
+    class Poster:
+        """Stands where ``_texted`` posts the question."""
+        def __init__(self, questions, session_key):
+            ctx = SimpleNamespace(_status_chat_id="7", source=TELEGRAM_DM, session_key=session_key, _status_thread_metadata=None)
+            runner = SimpleNamespace(_ctx=ctx, _status_adapter_now=lambda: SimpleNamespace(send_ask=send_ask))
+            self.post = delivery.ask_poster(runner, None, questions)
+            assert "ref" not in questions[0]  # the agent's result is made from these
+
+        async def posted(self, *_):
+            await self.post()
+
+    monkeypatch.setattr(delivery, "Asked", real)
+    monkeypatch.setattr(owner_reach, "Asked", Poster)
+    (registered,), (text,) = await _texted(fleet, monkeypatch, asks, approve=approve)
+    given = dict(zip(registered[1::2], registered[2::2]))
+    saved = [json.loads(path.read_text()) for path in asks_dir.glob("*.json")]
+    assert given["--origin"] == "telegram:7" and given["--ref"]
+    if "exit" in approve:
+        assert "--code" not in text and saved == []
+        return
+    assert text[text.index("--code") + 1] == "A47"
+    (record,) = saved
+    assert [(q["ref"], q["answer"]) for q in record["questions"]] == [(given["--ref"], None)] and record["session_key"] == "key-1"
+    adapter = SimpleNamespace(asks_have_buttons=False, _asks_dir=asks_dir)
+    runner = SimpleNamespace(_ctx=SimpleNamespace(session_key="key-1", source=TELEGRAM_DM), _status_adapter_now=lambda: adapter)
+    assert delivery.close_asks(runner, []) is None and delivery.close_asks(runner, ["other"]) is None
+    assert delivery.close_asks(runner, [given["--ref"]])["closed"] == [given["--ref"]] and not list(asks_dir.glob("*.json"))
+
+
 @pytest.mark.asyncio
 async def test_a_door_that_does_not_know_the_code_sends_the_text_without_it(fleet, monkeypatch):
     door = "if '--code' in sys.argv: sys.exit(2)\nprint('RESULT: DELIVERED received=true')"

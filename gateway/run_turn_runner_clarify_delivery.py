@@ -260,6 +260,7 @@ def ask_poster(runner, adapter, questions) -> Callable[[], Any]:
             metadata=ctx._status_thread_metadata)
         if not result.success:
             logger.warning("Question could not be posted (session=%s): %s", ctx.session_key, result.error)
+        owner_reach.give_refs(questions)  # only now: the tool's result to the agent names the refs it knew
         # An adapter that posts several messages names one of them, and the questions that one holds.
         held = result.raw_response.get("questions", questions) if isinstance(result.raw_response, dict) else questions
         await asked.posted(ctx.source, result, adapter=poster,
@@ -393,9 +394,10 @@ def post_ask(runner, questions: list[dict]) -> bool:
 
 def close_asks(runner, refs: list[str]) -> Optional[dict]:
     """``clarify(close=[...])``: the asking agent settled or dropped these. None when this turn has no chat, or
-    one with nothing to close: no buttons that last and no "Needs you" list."""
+    one with nothing to close: no buttons that last, no "Needs you" list and no question the owner was texted about."""
     adapter = _ask_adapter(runner)
-    if not adapter or not (adapter.asks_have_buttons or ask_store.owner_lane()):
+    if not adapter or not (adapter.asks_have_buttons or ask_store.owner_lane()
+                           or ask_store.any_texted(adapter._asks_dir, refs)):
         return None
     owner_reach.close(runner._ctx.session_key, refs)  # first: also for a question whose save failed
     result, changed = ask_store.close(adapter._asks_dir, refs, session_key=runner._ctx.session_key)

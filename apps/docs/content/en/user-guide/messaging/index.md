@@ -411,6 +411,7 @@ gateway:
   nothing is sent.
 - When the approvals script of the host (`scripts/approvals/approve.py question`) gives the question an id, the text
   shows the choices and says that he can answer by text, starting with that id. His words then reach the chat that asked.
+  This works in any chat with him, with or without buttons, also with `dashboard.kanban.needs_you` off.
   Several questions in one text, questions marked irreversible, those that the script refuses an id (restarts, spending,
   sends, access, deletions) and those whose agent is still waiting in its turn are answered in the chat only.
 - To stop it at once, create `state/owner-reach/OFF` under the root home. It is checked before every text and call.

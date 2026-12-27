@@ -48,7 +48,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from gateway import owner_reach_texts
+from gateway import ask_store, owner_reach_texts
 from gateway.owner_reach_requests import direct_path, is_automatic, is_automatic_message, is_automatic_path
 from utils import atomic_json_write
 
@@ -128,6 +128,7 @@ class OwnerReach:
         self.root, self.owner_ids, self.clock, self.monotonic = root, owner_ids, clock, monotonic
         self.profile = "default" if home == root else home.name
         self.dir = root / "state" / "owner-reach"
+        self.asks_dir = ask_store.asks_dir(home)
         self.ledger = self.dir / "ledger.jsonl"
         self.questions: dict[str, _Question] = {}
         self.listening_since: Optional[float] = None
@@ -409,15 +410,22 @@ class OwnerReach:
         answer there."""
         if not q.chat or len(q.asks) != 1 or not q.asks[0].get("ref") or q.asks[0].get("irreversible"):
             return ""
-        q.choices = [str(choice) for choice in q.asks[0]["choices"]]
+        ask, saved = q.asks[0], None
+        q.choices = [str(choice) for choice in ask["choices"]]
         try:
+            if ask.get("unsaved"):  # approve.py gives an id only to a question it can look up
+                kept = {k: v for k, v in ask.items() if k != "unsaved"}
+                saved = await asyncio.to_thread(ask_store.save_texted, self.asks_dir, kept, session_key=q.session_key)
             out = await self._approve(
                 "question", "--key", q.key, "--question", _one_line(q.text, 300), "--origin", q.chat, "--session-key",
                 q.session_key, "--profile", self.profile, "--asked-at", str(q.since), "--link", q.link,
-                "--ref", str(q.asks[0]["ref"]), *(f"--choice={choice}" for choice in q.choices), cap=CODE_CAP_S)
+                "--ref", str(ask["ref"]), *(f"--choice={choice}" for choice in q.choices), cap=CODE_CAP_S)
         except (OSError, RuntimeError):
             logger.warning("owner reach: no id to answer question %s by text", q.key, exc_info=True)
+            if saved:
+                saved.unlink(missing_ok=True)
             return ""
+        ask.pop("unsaved", None)
         return out.strip()
 
     async def _approve(self, *args: str, cap: float = INBOX_READ_CAP_S) -> str:
@@ -748,6 +756,14 @@ def close(session_key: str, refs: list[str]) -> None:
     if _active is not None:
         _closed.update((session_key, ref) for ref in refs)
         _active.close(session_key)
+
+
+def give_refs(questions: list[dict]) -> None:
+    """A posted question the clarify tool gave no ``ref`` (a chat without lasting buttons, the "Needs you" list off)
+    gets one here, so the text about it can carry a code. One that still blocks its turn never comes here."""
+    for q in questions:
+        if q.get("blocking") and not q.get("irreversible") and not q.get("ref"):
+            q.update(ref=uuid.uuid4().hex[:8], unsaved=True)
 
 
 def _summary(questions: list[dict]) -> str:
