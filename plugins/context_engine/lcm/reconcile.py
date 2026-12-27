@@ -1121,13 +1121,14 @@ class ReconcileMixin:
                            self._session_id, type(exc).__name__, exc)
             return None
 
-    def _is_left_out_of_the_store(self: LCMEngine, msg: Dict[str, Any]) -> bool:
+    def _is_left_out_of_the_store(self: LCMEngine, msg: Dict[str, Any], known: dict[str, host_uid.Known]) -> bool:
         """A row the engine wrote into the live context itself, or one the ignore patterns drop. The host gives it an
-        id like any other, and the store never gets that id."""
+        id like any other, and the store never gets that id. An engine row the host merged a new message into is not
+        left out: it holds that person's words."""
         text = text_content_for_pattern_matching(msg.get("content")) or ""
+        engine_row = self._is_replayed_context_scaffold_message(msg) or self._is_preserved_todo_context_message(msg)
         return (
-            self._is_replayed_context_scaffold_message(msg)
-            or self._is_preserved_todo_context_message(msg)
+            (engine_row and known.keys() >= set(host_uid.uids_of(msg)[1:]))
             or self._matches_ignore_message_patterns(msg)
             or self._is_ignored_active_replay_placeholder(msg, text)
             or self._is_volatile_ignored_quarantine_placeholder(msg, text)
@@ -1140,7 +1141,7 @@ class ReconcileMixin:
         has no id: the unknown id may be that row's (stored before the ids, or before the host gave it one)."""
         rows = [
             idx for idx, msg in enumerate(messages[:start])
-            if not known.keys() >= set(host_uid.uids_of(msg)) and not self._is_left_out_of_the_store(msg)
+            if not known.keys() >= set(host_uid.uids_of(msg)) and not self._is_left_out_of_the_store(msg, known)
         ]
         if not rows:
             return []

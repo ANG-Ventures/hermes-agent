@@ -295,6 +295,25 @@ def test_rows_the_engine_leaves_out_stay_out(rig):
     assert r.engine._ignored_message_count == 1
 
 
+def test_a_new_message_merged_into_a_summary_is_stored_once(rig):
+    """The host joins neighbouring user rows, so a person's new words can arrive inside the engine's own summary row."""
+    stored = turns(4)
+    r = rig().start().send(stored)
+    r.engine._ingest_cursor = 2  # what compress() leaves: the summary and one kept row
+    r.engine.on_session_start("child", boundary_reason="compression", old_session_id=SID, platform="cli")
+    live = [merged(row("sum", SUMMARY), row("new", "please keep this")), stored[-1]]
+    for _ in range(2):
+        r.send(live)
+        assert [(u, "please keep this" in c) for u, c in r.rows("child")] == [("sum", True)]
+        r.start("child")
+    r.send(live)
+    # Only a stored row merged in: its words are safe, so the summary is not stored for them.
+    r.engine._ingest_cursor = 2
+    r.engine.on_session_start("grandchild", boundary_reason="compression", old_session_id="child", platform="cli")
+    r.send([merged(row("sum2", SUMMARY), stored[2]), stored[-1]])
+    assert r.rows("grandchild") == []
+
+
 def test_masking_and_moved_payloads_still_happen_first(rig):
     secret = "sk-proj-" + "a1B2" * 12
     big = "long output " * 4000
