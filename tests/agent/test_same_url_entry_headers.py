@@ -27,9 +27,13 @@ def lanes(tmp_path, monkeypatch, first):
     for var in ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "OPENAI_BASE_URL", "CUSTOM_BASE_URL", "OPENROUTER_BASE_URL"):
         monkeypatch.delenv(var, raising=False)
     from agent import auxiliary_client as aux, model_metadata_auth
+    from tools import registry
     aux.clear_runtime_main()
     monkeypatch.setattr(aux, "_client_cache", {})
     monkeypatch.setattr(model_metadata_auth, "_resolved", {})
+    # An agent built here caches tool-availability verdicts, and a daemon thread asks them again 30 s later, in the
+    # middle of another test: the vision check then probes this test's endpoint on the configured main's lane.
+    monkeypatch.setattr(registry, "_ensure_check_fn_refresher", lambda: True)
 
     def write(main="tui-lane", mode="chat_completions", **extra):
         order = (first, *(lane for lane in LANES if lane != first))
