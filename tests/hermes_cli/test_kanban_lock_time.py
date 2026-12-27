@@ -1,6 +1,10 @@
 """The board's one write lock is not held while the disk is slow (t_5f2a0f7b)."""
+import json
 import os
+import signal
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 
@@ -40,6 +44,10 @@ def slow_disk(board, monkeypatch):
 
     monkeypatch.setattr(os, "fsync", fsync)
     return seen
+
+
+def _entries(conn):
+    return list(kanban_journal.read_entries(kb._journal_board_slug(conn)))
 
 
 def _settings(conn):
@@ -245,21 +253,24 @@ def journal_fds(board, monkeypatch):
 def test_the_fsync_reaches_the_file_that_got_the_lines_after_a_rename(board, journal_fds):
     conn, tid = board
     path = kanban_journal.journal_path(kb._journal_board_slug(conn))
-    with kb.write_txn(conn):
-        kb._journal_append(conn, tid, "one", {})
-        written = path.stat().st_ino
+    written = path.stat().st_ino
+
+    def moved():
         path.rename(path.with_suffix(".old"))
         path.write_text("")
+
+    with kb.write_txn(conn):
+        kbc.on_commit(conn, moved)      # runs between the write and the fsync of the lines
+        kb._journal_append(conn, tid, "one", {})
         kb._journal_append(conn, tid, "two", {})
-        assert journal_fds == [("open", written)]
+        assert journal_fds == []
     assert journal_fds == [("open", written), ("fsync", written), ("close", written)]
-    assert [line.split('"kind": "')[1][:3] for line in path.with_suffix(".old").read_text().splitlines()[-2:]] == [
-        "one", "two"]
+    assert [json.loads(line)["kind"] for line in path.with_suffix(".old").read_text().splitlines()[-2:]] == ["one", "two"]
 
 
 @pytest.mark.requires_wal
 @pytest.mark.parametrize("nested", [False, True])
-def test_a_rollback_closes_the_journal_without_an_fsync(board, journal_fds, nested):
+def test_a_rollback_leaves_no_line(board, journal_fds, nested):
     conn, tid = board
 
     def refused():
@@ -267,7 +278,7 @@ def test_a_rollback_closes_the_journal_without_an_fsync(board, journal_fds, nest
             with kb.write_txn(conn, allow_nested=nested):
                 kb._journal_append(conn, tid, "undone", {})
                 raise KeyError(tid)
-        assert [name for name, _ in journal_fds] == ["open", "close"]
+        assert journal_fds == []
 
     if not nested:
         refused()
@@ -275,7 +286,71 @@ def test_a_rollback_closes_the_journal_without_an_fsync(board, journal_fds, nest
     with kb.write_txn(conn):
         refused()
         kb._journal_append(conn, tid, "kept", {})
-    assert [name for name, _ in journal_fds] == ["open", "close", "open", "fsync", "close"]
+    assert [name for name, _ in journal_fds] == ["open", "fsync", "close"]
+    assert [e["kind"] for e in _entries(conn)][-1:] == ["kept"] and "undone" not in [e["kind"] for e in _entries(conn)]
+
+
+@pytest.mark.requires_wal
+def test_another_writer_gets_the_lock_while_the_journal_write_is_stuck(board, monkeypatch):
+    """macOS stops a write that makes a file longer for up to a second (t_da0ad835): nobody else may wait for it."""
+    conn, tid = board
+    stuck, go_on, real = threading.Event(), threading.Event(), os.write
+
+    def write(fd, data):
+        if b'"first"' in data:
+            stuck.set()
+            assert go_on.wait(60)
+        return real(fd, data)
+
+    monkeypatch.setattr(os, "write", write)
+
+    def first():
+        with kbc.connect_closing() as own, kb.write_txn(own):
+            kb._journal_append(own, tid, "first", {})
+
+    thread = threading.Thread(target=first)
+    thread.start()
+    try:
+        assert stuck.wait(60)
+        conn.execute("PRAGMA busy_timeout=0")
+        with kb.write_txn(conn):
+            kb._journal_append(conn, tid, "second", {})
+    finally:
+        go_on.set()
+        thread.join(60)
+    in_file = kanban_journal.journal_path(kb._journal_board_slug(conn)).read_text().splitlines()[-2:]
+    assert [json.loads(line)["kind"] for line in in_file] == ["second", "first"]
+    assert [e["kind"] for e in _entries(conn)][-2:] == ["first", "second"]      # replay reads the commit order
+
+
+@pytest.mark.requires_wal
+@pytest.mark.platforms("posix")
+def test_a_process_killed_after_the_board_call_returned_or_in_its_checkpoint_loses_no_line(board):
+    """The journal's promise: a line is there for every write whose call returned. Also for one that was committed and
+    then killed in the checkpoint, which can take seconds."""
+    conn, tid = board
+    child = """
+import os, signal, sys
+from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
+def die(sql=""):
+    if sql.startswith(sys.argv[2]):
+        os.kill(os.getpid(), signal.SIGKILL)
+with kbc.connect_closing() as conn:
+    if sys.argv[2]:
+        conn.execute("PRAGMA wal_autocheckpoint=1")
+        conn.set_trace_callback(die)
+    kb.add_comment(conn, sys.argv[1], "ace", "said" + sys.argv[2])
+    die()
+"""
+    wanted = ["said"]
+    if sqlite3.sqlite_version_info >= (3, 51, 0):
+        wanted.append("saidPRAGMA wal_checkpoint(PASSIVE)")
+    for body in wanted:
+        run = subprocess.run([sys.executable, "-c", child, tid, body[4:]], capture_output=True, text=True, timeout=120)
+        assert run.returncode == -signal.SIGKILL, run.stderr
+    in_db = [r[0] for r in conn.execute("SELECT body FROM task_comments WHERE task_id = ? ORDER BY id", (tid,))]
+    assert in_db == wanted
+    assert [e["payload"]["body"] for e in _entries(conn) if e["kind"] == "comment_body"] == wanted
 
 
 def test_a_line_outside_write_txn_is_synced_at_once(board, slow_disk):

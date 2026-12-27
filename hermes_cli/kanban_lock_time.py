@@ -14,7 +14,7 @@ from hermes_cli.kanban_slow_write import TimedConnection, TxnClock, journal_step
 
 
 def _open_journal(conn: sqlite3.Connection, board: Optional[str]) -> Optional[kanban_journal.OpenJournal]:
-    """The one journal file of the open ``write_txn``, queued for its fsync after COMMIT; a rollback drops it. None
+    """The journal lines of the open ``write_txn``, queued for after COMMIT; a rollback drops them. None
     when ``write_txn`` has none open on ``conn``: the caller syncs its line itself."""
     entry = kbc._POST_COMMIT.get(id(conn))
     if entry is None or entry[0] is not conn:
@@ -31,16 +31,30 @@ def _is_wal(conn: sqlite3.Connection) -> bool:
 
 
 def append_journal_line(conn: sqlite3.Connection, board: Optional[str], task_id, kind: str, payload, **kw) -> None:
-    """Append under the lock, so the journal's order is the commit order. On a WAL board its fsync, one per
-    transaction, runs once the lock is free and before the board call returns. A rollback-journal board syncs the line
-    before COMMIT: there a power loss just after COMMIT can still undo the commit, and the line is what is left."""
+    """Take the line under the lock, so its ``seq`` is the commit order. On a WAL board the lines go to the file once
+    the lock is free (:func:`commit`), and their fsync, one per transaction, runs before the board call returns. A
+    rollback-journal board writes and syncs the line before COMMIT: there a power loss just after COMMIT can still
+    undo the commit, and the line is what is left."""
     into = _open_journal(conn, board) if _is_wal(conn) else None
     with journal_step(conn):
         kanban_journal.append(board, task_id, kind, payload, into=into, **kw)
 
 
+def _write_journal(conn: sqlite3.Connection, clock: TxnClock) -> None:
+    """The lines of the write that was just committed, before anything else that can take long: a process killed
+    between COMMIT and here leaves a committed write without its lines."""
+    entry = kbc._POST_COMMIT.get(id(conn))
+    if entry is None or entry[0] is not conn:
+        return
+    with clock.journal_after_lock():
+        for fn in entry[1]:
+            if isinstance(fn, kanban_journal.OpenJournal):
+                fn.write_out()
+
+
 def commit(conn: sqlite3.Connection, clock: TxnClock) -> None:
-    """COMMIT, tell ``clock`` that the lock is free, then the checkpoint that SQLite would have run inside COMMIT.
+    """COMMIT, tell ``clock`` that the lock is free, write the journal lines, then the checkpoint that SQLite would
+    have run inside COMMIT.
 
     SQLite runs its automatic checkpoint after it has released the write lock but before COMMIT returns, so a slow one
     was counted as a hold (t_0413fb9d). This is the same checkpoint, at the same number of WAL frames and with the same
@@ -51,6 +65,7 @@ def commit(conn: sqlite3.Connection, clock: TxnClock) -> None:
     if own <= 0:
         kbc._execute_boundary_with_retry(conn, "COMMIT")
         clock.released()
+        _write_journal(conn, clock)
         return
     conn.execute("PRAGMA wal_autocheckpoint=0")
     try:
@@ -58,6 +73,7 @@ def commit(conn: sqlite3.Connection, clock: TxnClock) -> None:
         clock.released()
     finally:
         conn.execute(f"PRAGMA wal_autocheckpoint={own}")
+    _write_journal(conn, clock)
     with contextlib.suppress(sqlite3.Error):        # as SQLite does: the commit stands, the next writer checkpoints
         if conn.execute("PRAGMA wal_checkpoint(NOOP)").fetchone()[1] >= own:
             conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()

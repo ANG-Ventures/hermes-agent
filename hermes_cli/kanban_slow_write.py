@@ -5,8 +5,9 @@ idea in ``persistence/sqlite/_state/lockowners.py``. A hold is a WARNING; a wait
 most writes wait, and errors.log keeps only a few hours.
 
 The line also says which board, and where a hold went (t_0413fb9d): ``statements`` (inside ``execute``), ``journal``
-(the append to the board's journal file), ``commit``, and ``code``, everything else that ran between them, fetching rows
-included. ``checkpoint_s`` is the WAL checkpoint after the lock was released: this caller waits for it, no other writer.
+(the append to the board's journal; on a WAL board that touches no file), ``commit``, and ``code``, everything else that
+ran between them, fetching rows included. After the lock was released, when only this caller waits: ``journal_after_s``,
+the write to the journal file, and ``checkpoint_s``, the WAL checkpoint.
 """
 from __future__ import annotations
 
@@ -36,6 +37,7 @@ class TxnClock:
         self._begun: Optional[float] = None
         self._released: Optional[float] = None
         self._spent = {"statements": 0.0, "journal": 0.0, "commit": 0.0}
+        self._journal_after = 0.0
         self._gap, self._gap_after, self._last_sql = 0.0, "", "BEGIN"
         self._asked = time.monotonic()
 
@@ -65,6 +67,14 @@ class TxnClock:
         self._released = time.monotonic()
         self._detach()
 
+    @contextlib.contextmanager
+    def journal_after_lock(self) -> Iterator[None]:
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            self._journal_after += time.monotonic() - start
+
     def _detach(self) -> None:
         if self._conn is not None:
             self._conn.txn_clock = None
@@ -86,13 +96,14 @@ class TxnClock:
                    Path(frame.f_code.co_filename).stem, frame.f_code.co_name, os.getpid(),
                    self._detail(hold_s, now - free) if self._begun else " (gave up waiting)")
 
-    def _detail(self, hold_s: float, checkpoint_s: float) -> str:
+    def _detail(self, hold_s: float, after_s: float) -> str:
         if self._conn is None:
             return ""
         code_s = max(0.0, hold_s - sum(self._spent.values()))
         return (f" board={_board_name(self._conn)} "
                 + " ".join(f"{name}_s={spent:.1f}" for name, spent in self._spent.items())
-                + f" code_s={code_s:.1f} checkpoint_s={checkpoint_s:.1f}"
+                + f" code_s={code_s:.1f} journal_after_s={self._journal_after:.1f}"
+                + f" checkpoint_s={max(0.0, after_s - self._journal_after):.1f}"
                 + f" longest_pause_s={self._gap:.1f} after={self._gap_after!r}")
 
 

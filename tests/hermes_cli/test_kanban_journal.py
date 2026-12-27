@@ -88,6 +88,18 @@ def test_reader_skips_a_torn_trailing_line(journal_env):
     assert entries[0]["payload"] == {"n": 1}
 
 
+def test_reader_gives_the_commit_order_and_leaves_older_lines_in_place(journal_env):
+    kanban_journal, jdir = journal_env
+    s = 10**9
+    rows = [(None, "old1"), (None, "old2"), (102 * s, "c"), (101 * s, "b"), (None, "old3"), (103 * s, "d"),
+            (103 * s, "e"), (500 * s, "f"), (104 * s, "too late to sort")]
+    jdir.mkdir()
+    (jdir / "b1.jsonl").write_text("".join(
+        json.dumps({"ts": 1.0, "kind": kind, **({"seq": seq} if seq else {})}) + "\n" for seq, kind in rows))
+    assert [e["kind"] for e in kanban_journal.read_entries("b1")] == [
+        "old1", "old2", "b", "c", "old3", "d", "e", "too late to sort", "f"]
+
+
 def test_append_is_concurrency_safe(journal_env):
     """O_APPEND: separate writers interleave whole lines, never shred each other."""
     import threading
