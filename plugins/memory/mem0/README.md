@@ -209,18 +209,21 @@ On `backend: hindsight` (`hindsight_backend.py`):
   all, for all its ids, starts no delete after 300 s, and stops when the turn is interrupted. If the write takes longer the
   reply is "not applied, retry", and nothing was changed: a queued write that the delete had taken out is back in the queue, as
   after every answer that refuses the delete. Only when it is not known whether the store applied it does the write stay out,
-  and the reply and the ledger say so (`queued_save_dropped`). With or without the switch,
-  only the delete itself puts the write back, on an answer that nothing was deleted. When the process dies before the answer,
-  the queue drops the write after 5 minutes, because the store may have deleted the memory, and the ledger gets a row with
-  `queued_save_dropped` and outcome `unknown`. The unfinished secret scrub of a turn is never dropped: a scrub-only row goes
-  back to the queue, and with `hindsight_atomic_delete` so does the row of any captured turn, as scrub-only. **Limit:** the same text saved again to the queue in those 5 minutes is that
+  and `queued_save_dropped` means the queue actually removed a write. An expired delete hold (5 minutes) never
+  releases a write blindly. A captured turn with `hindsight_atomic_delete` goes back as scrub-only, as does an
+  existing scrub with either setting. A deliberate save without a recorded answer is dropped on the legacy path;
+  the atomic path keeps its payload in `dead` with `delete outcome unknown: reconcile before requeue`.
+  Check the ledger and store for later writes before reissuing that save. If SQLite could not release a refused
+  delete, the reaper uses the lease-specific `delete-refused-*` marker beside the queue to restore the original row.
+  A crash before that marker or failure of both writes requires manual reconciliation, never an automatic retain.
+  **Limit:** the same text saved again to the queue in those 5 minutes is that
   same row, and goes with it. Without the switch it fails at once, and the store's own refusal is an HTTP
   500. **Limit:** a turn that another machine is sending is not seen; when one fact of it was deleted, the store refuses what
   that machine sends.
 - **Forget and delete** drop a write of that memory, for this bank on this host, that is still queued, so it cannot come
   back, and answer "still being written" while one is being sent. A forget says so (`queued_save_dropped`, with `facts`,
   the count of live facts it hid), also when nothing was live or stored yet; `nothing_changed` means no live fact and no
-  waiting save. By document id it drops the save before it asks the store: in an outage the reply is a failure that says the
+  waiting save. On the legacy path by document id it drops the save before it asks the store: in an outage the reply is a failure that says the
   save is dropped and the stored copy is not forgotten, and it counts against the hourly cap. When only some facts of a
   document could be hidden, the outcome is `partial`, and `facts_hidden`, `facts_not_hidden` and `facts_unknown` name them;
   the same call again finishes it, `restore: true` undoes it, and it counts once. With `hindsight_curate` the restore of a
@@ -232,16 +235,23 @@ On `backend: hindsight` (`hindsight_backend.py`):
   stored text (the by-filter preview too).
   A delete by document id also takes a save that is not stored yet: from this machine's queue (`queued_save_dropped`), with
   `hindsight_curate` also from the store's own (`queued_dropped`), where a save waits some seconds after it is acknowledged. In
-  an outage it drops a waiting save as a forget does, says that a stored copy was not deleted, and counts it; not for a
+  an outage the legacy path drops a waiting save as a forget does, says that a stored copy was not deleted, and counts it; not for a
   memory that `delete_linked` added or that was confirmed in one version. "not_found" means that it is in none of these places.
   **`hindsight_atomic_delete: true`** (default off) sends document deletes and capture scrubs to the existing
   `/ext/fleet/memory-delete` transaction. Enable the server's `HINDSIGHT_API_FLEET_CURATE` first. This works without
   `hindsight_curate`: IDs still denote documents, not facts, and the `fact:` prefix is refused. The server deletes live
-  and archived facts together. A missing route fails closed. A lost reply is unknown: check before retrying, since a
+  and archived facts together. A forget that finds `capture_scrubbed` takes the same delete hold. A failed
+  pre-read leaves a waiting save untouched. Only the drainer already owns its turn and needs no second hold.
+  A missing route fails closed. A lost reply is unknown: check before retrying, since a
   new save can reuse a deleted document's ID. So is a delete that was acknowledged when the look at its archive fails. The
   reply, the result of that ID and the ledger line then carry `delete_unknown`, whatever the other IDs did. Before a capture scrub deletes a turn, it marks the queued turn
   scrub-only. A retry checks the store instead of adding or routing the turn again. Enable this on all workers
   sharing the queue target: a worker with the setting off leaves an unfinished atomic scrub pending.
+  A scrub reconciles the document's live facts, archive and original before another delete. The live page cap
+  still fails closed; the other reads are not part of that page. Progress requires complete reads, a working
+  queue and eventual successful transport. This protects a queued write on this host, not a fresh command,
+  another host, a concurrent replacement during the scan, or a writer running beyond its own expired lease.
+  A failed terminal ledger append can leave only the pre-send `pending` record; check the store before retrying.
   With the setting off, document-only deletes and document scrubs use
   the legacy restore-before-delete sequence; interruption can leave forgotten facts live.
 - **Credentials.** A turn whose extracted facts carry a secret has its document deleted. Hindsight also keeps the turn's
@@ -615,8 +625,9 @@ Hourly caps, bulk caps and the secret check apply when a call is held, with the 
 `close` replays in the order the calls were made, each under the profile that made it, and keeps holding new writes until
 nothing is left, so none overtakes a held one. It stops at the first row the store does not take (exit 1, window still
 open, nothing passes that row). For an outage before sending, fix the store and retry. For **delete outcome unknown**,
-`replay` and `close` stop even after restart. With `hindsight_atomic_delete` a held delete is marked so on disk before it is
-sent, so a replay that dies during it stops there too, and one that is refused halfway keeps only the IDs that are left.
+`replay` and `close` stop even after restart. With `hindsight_atomic_delete`, both a delete and a forget
+(except restore) get this mark on disk before dispatch: a forget can become a hard delete. A crash even before
+send may therefore require a check. After a definite refusal only unfinished IDs survive in retry or rejection.
 Reconcile the first row of `hindsight-window-journal.jsonl.replaying`
 against the profile's destructive ledger and the store, including later saves and skipped IDs. With replay stopped,
 retain a private backup and remove only that row once every ID is resolved. Clear only its `delete_unknown` field

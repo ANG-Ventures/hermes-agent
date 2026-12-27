@@ -2718,14 +2718,14 @@ class Mem0MemoryProvider(MemoryProvider):
                     "", {"capture_idem": key}, top_k=_CAPTURE_SCRUB_MAX_ROWS)
                 rows = self._unwrap_results(resp)
                 erase_turn = self._deletes_atomically()
-                if scrub_only:
-                    if not erase_turn:
-                        raise RuntimeError("unfinished atomic scrub: enable hindsight_atomic_delete on this worker")
-                    rows.extend(self._get_client().scrub_remainder(key))
                 if len(rows) >= _CAPTURE_SCRUB_MAX_ROWS:
                     raise RuntimeError(
                         f"capture scrub read hit the {_CAPTURE_SCRUB_MAX_ROWS}-row cap for "
                         f"capture_idem={key!r}; cannot prove the page is complete — failing closed")
+                if scrub_only:
+                    if not erase_turn:
+                        raise RuntimeError("unfinished atomic scrub: enable hindsight_atomic_delete on this worker")
+                    rows.extend(self._get_client().scrub_remainder(key))  # paged independently of the live search
                 return [{"id": r.get("id", ""), "memory": r.get("memory", ""), "erase_turn": erase_turn}
                         for r in rows]
 
@@ -2733,6 +2733,8 @@ class Mem0MemoryProvider(MemoryProvider):
                 # Must RAISE on failure (Greptile P1): the drain worker's scrub fails CLOSED and
                 # requeues if a forget of a secret-bearing memory doesn't land. Swallowing here would
                 # let the row be marked done with the secret still recallable.
+                if self._deletes_atomically():
+                    return self._get_client().scrub_turn(mid)  # the worker owns the lease already
                 self._get_client().update(mid, text=f"{_FORGOTTEN_PREFIX} [secret-scrubbed]",
                                           metadata={"forgotten": True, "capture_scrubbed": True})
 
@@ -3176,7 +3178,8 @@ class Mem0MemoryProvider(MemoryProvider):
                         rec = json.loads(line)
                     except ValueError:
                         continue
-                    if (rec.get("op") == op and rec.get("outcome") in ("ok", "partial")
+                    if (rec.get("op") == op and (rec.get("outcome") in ("ok", "partial") or
+                                                 (rec.get("delete_unknown") and rec.get("queued_save_dropped")))
                             and rec.get("agent_id") == self._agent_id
                             and float(rec.get("ts", 0)) >= cutoff):
                         n += int(rec.get("rows", 1))
@@ -3430,9 +3433,8 @@ class Mem0MemoryProvider(MemoryProvider):
         for mid in ids:
             waited, m = {}, None
             try:
-                # Hindsight: a save of it that still waits would bring it to life later. Dropped before the store is asked: in
-                # an outage the change below fails, and the save would land first when the store is back.
-                if self._backend == "hindsight" and client.save_waits(mid):
+                # Only legacy forget drops a save before the read. Atomic forget may need a delete hold instead.
+                if self._backend == "hindsight" and not self._deletes_atomically() and client.save_waits(mid):
                     self._ledger_append({"op": "forget", "mode": "id", "id": mid, "queued_save": True, "outcome": "pending"})
                     waited = {"queued_save_dropped": True} if client.drop_waiting_save(mid) else {}
                 m = self._read_before(client, mid)
@@ -3478,7 +3480,10 @@ class Mem0MemoryProvider(MemoryProvider):
                                          "outcome": "partial", "error": why})
                     results.append({"id": mid, "outcome": "partial", "error": why, **waited, **which})
                     continue
-                if waited:
+                if waited and self._unknown(e):
+                    why = lost + _DELETE_UNKNOWN_TEXT
+                    which.update(waited)
+                elif waited:
                     self._ledger_append({"op": "forget", "mode": "id", "id": mid, "rows": 1, **waited, "outcome": "ok"})
                     why = (f"{lost}whether the stored copy was forgotten is NOT KNOWN, re-issue: {why}" if facts.get("unknown")
                            else f"{lost}the stored copy was NOT forgotten, re-issue: {why}")
@@ -3673,10 +3678,11 @@ class Mem0MemoryProvider(MemoryProvider):
                 failure = e
                 # abort-on-first-error for irreversible delete (ladder the rest)
                 lost, why = {"queued_save_dropped": True} if getattr(e, "queued_save_dropped", False) else {}, str(e)[:getattr(e, "shown", 120)]
-                if lost:   # a change, so it counts against the hourly cap
+                if lost and not self._unknown(e):   # an unknown counts on the failure line itself
                     self._ledger_append({"op": "delete", "mode": "id", "id": mid, **lost, "rows": 1, "outcome": "ok"})
                 # not for a linked or a confirmed one: the save that waits may not be what was shown
-                if stored is None and mid not in linked_to and not confirmed.get(mid) and self._drop_unread(client, mid):
+                if (stored is None and mid not in linked_to and not confirmed.get(mid)
+                        and not self._deletes_atomically() and self._drop_unread(client, mid)):
                     lost = {"queued_save_dropped": True}
                     why = f"queued save dropped; a stored copy, if there is one, was NOT deleted, re-issue: {why}"
                 lost = {**lost, **self._unknown(e)}

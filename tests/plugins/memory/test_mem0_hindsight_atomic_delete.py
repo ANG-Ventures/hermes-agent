@@ -89,11 +89,12 @@ def test_no_failure_after_a_delete_was_sent_advises_a_retry_or_drops_the_scrub(s
 
 
 @pytest.mark.parametrize("answer", [(409, {"detail": "busy"}), (503, {"detail": "not applied: DeadlockDetectedError"}), (404, {}), "down"])
-def test_a_delete_that_was_refused_gives_the_scrub_back_and_may_be_sent_again(stores, make, monkeypatch, quick, answer):
+@pytest.mark.parametrize("payload", [{}, {"scrub_only": 1}])
+def test_a_delete_that_was_refused_gives_the_scrub_back_and_may_be_sent_again(stores, make, monkeypatch, quick, answer, payload):
     _, hs, _ = stores
     p = make("hindsight", hindsight_atomic_delete=True)
     hs.retain({"document_id": "d", "content": "one"})
-    queue, real, request = _queued_turn(p), hs.handle, hindsight_backend.HindsightClient._request
+    queue, real, request = _queued_turn(p, **payload), hs.handle, hindsight_backend.HindsightClient._request
 
     def down(self, method, path, **kw):
         if path == _DELETE_ROUTE and answer == "down":
@@ -105,7 +106,7 @@ def test_a_delete_that_was_refused_gives_the_scrub_back_and_may_be_sent_again(st
         out = _call(p, "mem0_delete", memory_id="d")
     assert out["deleted"] == 0 and "delete_unknown" not in out and hs.live("d") == ["one"]
     row = queue._connect().execute("SELECT status, payload FROM capture_queue WHERE idem_key='d'").fetchone()
-    assert row["status"] == "pending" and "scrub_only" not in json.loads(row["payload"])
+    assert row["status"] == "pending" and json.loads(row["payload"]).get("scrub_only") == payload.get("scrub_only")
 
 
 @pytest.mark.parametrize("payload, atomic", [({"scrub_only": 1}, True), ({"scrub_only": 1}, False), ({}, True)])
@@ -172,7 +173,11 @@ def test_a_held_delete_is_sent_once_whatever_fails_after_it(stores, make, monkey
             with pytest.raises(SystemExit):
                 _close()
         else:
-            _close()
+            rc = _close()
+            if step == "lost before commit":
+                assert rc == 1 and json.loads(hindsight_hold.held()[0])["delete_unknown"]
+                before = list(hs.calls)
+                assert _close() == 1 and hs.calls == before and len(hindsight_hold.held()) == 1
     assert _deletes(hs) == ["d"]
     hs.retain({"document_id": "d", "content": NEW})   # a later save under the same id
     _close()
@@ -218,3 +223,160 @@ def test_a_held_forget_with_an_unknown_delete_among_others_waits_for_reconciliat
     hs.calls.clear()
     assert _close() == 1 and not hs.calls and len(hindsight_hold.held()) == 1
     assert capsys.readouterr().out.count(hindsight_hold.DELETE_UNKNOWN) == 2
+
+
+@pytest.mark.parametrize("shape", ["no owner", "live no owner", "combined cap", "wrong owner", "live cap"])
+def test_scrub_reconciles_the_document_scoped_pages(stores, make, monkeypatch, shape):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_atomic_delete=True)
+    queue = _queued_turn(p, scrub_only=1)
+    hs.retain({"document_id": "d", "content": OLD + "\n" + SECRET})
+    hs.docs["d"]["content"] = OLD
+    fact = list(hs.facts.values())[-1]
+    if shape != "live no owner":
+        fact.update(state="invalidated")
+    if shape == "combined cap":
+        monkeypatch.setattr("plugins.memory.mem0._CAPTURE_SCRUB_MAX_ROWS", 3)
+    if shape == "live cap":
+        monkeypatch.setattr("plugins.memory.mem0._CAPTURE_SCRUB_MAX_ROWS", 1)
+    real = hs.handle
+
+    def project(method, path, body, params):
+        code, result = real(method, path, body, params)
+        if shape == "live no owner" and path.endswith("/list") and not params.get("state"):
+            result["items"] = [{**f, "document_id": None} for f in result["items"]]
+        if path.endswith("/list") and params.get("state") == "invalidated" and result["items"]:
+            assert params["document_id"] == "d"
+            if shape in ("no owner", "wrong owner"):
+                result["items"] = [{**fact, "document_id": None if shape == "no owner" else "other"}]
+        return code, result
+
+    monkeypatch.setattr(hs, "handle", project)
+    p._get_capture_pipeline()._worker.drain_once()
+    if shape in ("wrong owner", "live cap"):
+        assert queue.counts()["pending"] == 1 and not _deletes(hs)
+    else:
+        assert queue.counts()["done"] == 1 and _deletes(hs) == ["d"] and not hs.facts
+
+
+@pytest.mark.parametrize("tool", ["mem0_forget", "mem0_delete"])
+def test_failed_release_after_refusal_returns_only_copy_on_reap(stores, make, monkeypatch, tool):
+    _, hs, home = stores
+    p = make("hindsight", hindsight_atomic_delete=True)
+    pipe = p._get_capture_pipeline()
+    assert pipe.enqueue_conclude("d", {"text": OLD})
+    if tool == "mem0_forget":
+        hs.retain({"document_id": "d", "content": NEW, "metadata": {"capture_scrubbed": "true"}})
+    real, connect = hs.handle, sqlite3.connect
+
+    def locked(*a, **kw):
+        if _deletes(hs):
+            raise sqlite3.OperationalError("locked")
+        return connect(*a, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(sqlite3, "connect", locked)
+        m.setattr(hs, "handle", lambda method, path, *a: (422, {}) if path == _DELETE_ROUTE else real(method, path, *a))
+        out = _call(p, tool, memory_id="d")
+    assert _deletes(hs) == ["d"] and "422" in out["error"]
+    assert not out["results"][0].get("queued_save_dropped")
+    queue = capture_queue.CaptureQueue(pipe._queue.db_path)
+    queue.reap(now=time.time() + 600)
+    assert queue.counts()["pending"] == 1 and queue.lease_one()["payload"]["text"] == OLD
+    assert not any(r.get("queued_save_dropped") for r in _ledger(home))
+
+
+def test_expiry_without_a_receipt_preserves_but_never_resends_a_save(stores, make):
+    p = make("hindsight", hindsight_atomic_delete=True)
+    pipe = p._get_capture_pipeline()
+    assert pipe.enqueue_conclude("d", {"text": OLD})
+    assert p._get_client()._hold_queued("d", erase=True)
+    pipe._queue.reap(now=time.time() + 600)
+    assert pipe._queue.lease_one() is None
+    row = pipe._queue._connect().execute("SELECT payload FROM capture_queue").fetchone()
+    assert row and json.loads(row[0])["text"] == OLD
+
+
+def test_expired_scrub_hold_does_not_claim_a_drop(stores, make, monkeypatch):
+    _, hs, home = stores
+    p = make("hindsight", hindsight_atomic_delete=True)
+    queue = _queued_turn(p, scrub_only=1)
+    hs.retain({"document_id": "d", "content": OLD})
+    real = hs.handle
+
+    def expire(method, path, *a):
+        if path == _DELETE_ROUTE:
+            queue.reap(now=time.time() + 600)
+        return real(method, path, *a)
+
+    monkeypatch.setattr(hs, "handle", expire)
+    out = _call(p, "mem0_delete", memory_id="d")
+    assert out["deleted"] == 1 and queue.counts()["pending"] == 1
+    assert not any(r.get("queued_save_dropped") for r in [*out["results"], *_ledger(home)])
+
+
+@pytest.mark.parametrize("curate", [False, True])
+def test_hard_forget_fences_a_queued_turn(stores, make, curate):
+    _, hs, home = stores
+    p = make("hindsight", hindsight_atomic_delete=True, hindsight_curate=curate)
+    hs.retain({"document_id": "d", "content": OLD, "metadata": {"capture_scrubbed": "true"}})
+    queue = _queued_turn(p, user=OLD)
+    out = _call(p, "mem0_forget", memory_id="d")
+    _drain(p._get_capture_pipeline())
+    assert queue.counts()["done"] == 1 and not hs.docs and _deletes(hs) == ["d"]
+    assert out["results"][0]["queued_save_dropped"] and _ledger(home)[-1]["queued_save_dropped"]
+
+
+@pytest.mark.parametrize("tool", ["mem0_forget", "mem0_delete"])
+def test_unknown_hard_forget_never_advises_retry_per_id(stores, make, monkeypatch, tool):
+    _, hs, home = stores
+    p = make("hindsight", hindsight_atomic_delete=True)
+    assert p._get_capture_pipeline().enqueue_conclude("d", {"text": OLD})
+    hs.retain({"document_id": "d", "content": OLD, "metadata": {"capture_scrubbed": "true"}})
+    _fail_at(monkeypatch, hs, "reset")
+    out = _call(p, tool, memory_id="d")
+    assert [r["outcome"] for r in _ledger(home)] == ["pending", "fail"]
+    assert p._velocity_count(tool.removeprefix("mem0_")) == 1
+    for row in (out["results"][0], _ledger(home)[-1]):
+        assert row["delete_unknown"] and "re-issue" not in row["error"].lower()
+        assert row["queued_save_dropped"] and "NOT forgotten" not in row["error"]
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_held_hard_forget_crash_blocks_another_close(stores, make, monkeypatch, when):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_atomic_delete=True)
+    hs.retain({"document_id": "d", "content": OLD, "metadata": {"capture_scrubbed": "true"}})
+    assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
+    assert _call(p, "mem0_forget", memory_id="d")["held"]
+    real = hindsight_backend.HindsightClient._store_delete
+
+    def die(self, *args):
+        if when == "after":
+            real(self, *args)
+        raise SystemExit
+
+    with monkeypatch.context() as m:
+        m.setattr(hindsight_backend.HindsightClient, "_store_delete", die)
+        with pytest.raises(SystemExit):
+            _close()
+    hs.retain({"document_id": "d", "content": NEW, "metadata": {"capture_scrubbed": "true"}})
+    hs.calls.clear()
+    assert _close() == 1 and not hs.calls and hs.live("d") == [NEW]
+    assert json.loads(hindsight_hold.held()[0])["delete_unknown"]
+
+
+@pytest.mark.parametrize("tool", ["mem0_delete", "mem0_forget"])
+def test_rejected_batch_keeps_only_refused_ids(stores, make, monkeypatch, tool):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_atomic_delete=True)
+    for doc in ("a", "b"):
+        hs.retain({"document_id": doc, "content": OLD, "metadata": {"capture_scrubbed": "true"}})
+    assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
+    assert _call(p, tool, memory_ids=["a", "b"])["held"]
+    real = hs.handle
+    monkeypatch.setattr(hs, "handle", lambda method, path, body, params: (422, {})
+                        if path == _DELETE_ROUTE and body["id"] == "b" else real(method, path, body, params))
+    assert _close() == 1 and _deletes(hs) == ["a", "b"]
+    rejected, = hindsight_hold._lines(hindsight_hold._rejected())
+    assert json.loads(rejected)["args"]["memory_ids"] == ["b"]

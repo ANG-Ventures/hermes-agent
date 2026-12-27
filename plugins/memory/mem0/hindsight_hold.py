@@ -213,15 +213,21 @@ def _apply(entry: Dict[str, Any], save: Callable[[Dict[str, Any]], None]) -> str
                 if not p._queued_conclude_landed(args):
                     p._land_queued_conclude(args)
                 return ""
-            if once := tool == "mem0_delete" and p._deletes_atomically():
+            # A forget can discover capture_scrubbed on any ID and become a hard delete.
+            if once := tool in ("mem0_delete", "mem0_forget") and not args.get("restore") and p._deletes_atomically():
                 save({**entry, "delete_unknown": True})
             out = p.remember(**args) if tool == "mem0_remember" else json.loads(p.handle_tool_call(tool, args))
         if out.get("delete_unknown"):
             raise DeleteUnknown
         if once and out.get("error"):   # the next run sends what is left only: a later save may have the id of one that is gone
-            left = [r["id"] for r in out["results"] if r["outcome"] in ("fail", "skipped")] if "results" in out else args["memory_ids"]
-            save({**entry, "args": {**args, "memory_ids": left, **(
-                {"versions": {k: v for k, v in args["versions"].items() if k in left}} if args.get("versions") else {})}})
+            left = [r["id"] for r in out["results"] if r["outcome"] in (
+                "fail", "skipped", "partial")] if "results" in out else args["memory_ids"]
+            retry = {**args, "memory_ids": left}
+            for field in ("versions", "linked_to"):
+                if field in args:
+                    retry[field] = {k: v for k, v in args[field].items() if k in left}
+            entry["args"] = retry
+            save(entry)
         if (why := str(out.get("not_retired") or "")).startswith("hiding it failed"):
             raise StoreError(why)  # the correction is stored, the old fact still live: the next run hides it
         if out.get("error"):  # one per id when there are ids: a row is rejected only if every failed id was
@@ -272,6 +278,7 @@ def replay() -> Tuple[int, int, int, str, Counter]:
                 _replaying().unlink(missing_ok=True)
                 return applied, rejected, 0, "", kept
             for i, line in enumerate(rows):
+                entry = None
                 try:
                     entry = _parse(line)
                     if entry.get("delete_unknown"):
@@ -285,7 +292,7 @@ def replay() -> Tuple[int, int, int, str, Counter]:
                     return applied, rejected, len(held()), DELETE_UNKNOWN, kept
                 except Rejected as e:
                     logger.error("hindsight window replay: a row was set aside in %s: %s", REJECTED_NAME, e)
-                    _append(_rejected(), line)
+                    _append(_rejected(), line if entry is None else json.dumps(entry, ensure_ascii=False))
                     rejected += 1
                 except Exception as e:
                     return applied, rejected, len(held()), _why(e), kept

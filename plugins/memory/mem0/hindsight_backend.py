@@ -54,7 +54,7 @@ _DELETE_WAIT_S = 30.0   # one tool call waits this long for writes of the memori
 _DELETE_POLL_S = 0.5
 _DELETE_CALL_S = 300.0  # one tool call starts no delete after this; the tools are given 420 s
 _QUEUED_HERE = "queued on this machine"   # the state of a save that no worker has sent to the store yet
-_HOLD_S = 300.0         # the queue drops the write that a delete held when no answer came in this time; longer than any one request to the store
+_HOLD_S = 300.0         # longer than any one request; see CaptureQueue._reap_delete
 _FACT = "fact:"         # what the id of one fact starts with (hindsight/ext/fleet_curate.py's own form)
 
 
@@ -326,7 +326,10 @@ class HindsightClient(_DirectRestMem0Client):
         """The two metadata lookups the plugin makes: one row per live fact, id = document id."""
         filters = dict(meta_filters or {})
         if set(filters) == {"capture_idem"}:
-            facts, _ = self._facts(document_id=filters["capture_idem"])
+            doc = filters["capture_idem"]
+            facts, _ = self._facts(document_id=doc)
+            if self._atomic_delete:
+                return {"results": self._scrub_rows(doc, facts[:top_k])}
         elif set(filters) == {"dedup_hash"}:
             facts, _ = self._facts(tags=f"dedup_hash:{filters['dedup_hash']}", tags_match="any_strict")
         else:
@@ -421,10 +424,17 @@ class HindsightClient(_DirectRestMem0Client):
     def _saved_text(self, doc: str) -> str:
         return str((self._request("GET", self._doc_path(doc), missing_ok=True) or {}).get("original_text") or "")
 
+    @staticmethod
+    def _scrub_rows(doc: str, facts: List[dict]) -> List[dict]:
+        """The list is scoped by document_id. Missing projection means that owner, never the unit UUID."""
+        if any(f.get("document_id") not in (None, doc) for f in facts):
+            raise RuntimeError("capture scrub returned another document")
+        return [{"id": doc, "memory": f["text"]} for f in facts]
+
     def scrub_remainder(self, doc: str) -> List[dict]:
         """After a lost delete reply, a clean live fact says nothing about the rest of the turn."""
         archived, _ = self._facts(document_id=doc, state="invalidated")
-        rows = [_fact_rows([f])[0] for f in archived]
+        rows = self._scrub_rows(doc, archived)
         original = self._request("GET", self._doc_path(doc), missing_ok=True)
         if original is not None:
             if not isinstance(original.get("original_text"), str):
@@ -475,15 +485,21 @@ class HindsightClient(_DirectRestMem0Client):
         facts, _ = self._facts(document_id=doc)
         return {"results": [{"id": doc, "event": "ADD"} for _ in facts]}
 
+    def scrub_turn(self, doc: str) -> None:
+        """Only the capture worker: mark_scrub_only already fenced this document under its lease."""
+        self._delete_document(doc)
+        self._none_kept(doc)
+
     def update(self, memory_id, text=None, metadata=None, timestamp=None, **kwargs):
         """Forget, restore, or erase a scrubbed secret: the only updates the plugin makes."""
         meta = metadata or {}
         if meta.get("capture_scrubbed"):
-            # Invalidating would keep the secret in the archive and in the document's own text.
-            if self._is_fact(memory_id):
+            if self._atomic_delete and meta.get("forgotten") is False:
+                raise NotApplied("not applied: cannot restore a scrubbed secret")
+            # Stored metadata is not proof that this caller owns a lease. A tool must take its own hold.
+            if self._atomic_delete or self._is_fact(memory_id):
                 return self.delete(memory_id)
-            self._delete_document(memory_id)
-            return self._none_kept(memory_id)
+            return self.scrub_turn(memory_id)
         # A fact id: that fact alone, and only from the state a document's facts are read in below.
         one = self._fact(memory_id) if self._is_fact(memory_id) else None
         if one is None and self._is_fact(memory_id):
@@ -645,7 +661,7 @@ class HindsightClient(_DirectRestMem0Client):
     def _hold_queued(self, doc: str, *, erase: bool) -> Optional[float]:
         """Keep the queued write of ``doc`` (any with ``erase``, else a deliberate one) from the workers while the store is asked:
         leased, until the time returned. Only this delete gives it back (``_end_hold``), when nothing was deleted. If the process
-        dies first, the queue's reaper drops it when the lease ends and says so in this profile's ledger. 0: none is queued. None,
+        dies first, the reaper fences it when the lease ends and reports it in this profile's ledger. 0: none is queued. None,
         and nothing held, when it is being sent, or is a turn that may not be dropped."""
         self._require_writable()  # the queue holds other profiles' saves too
         if not os.path.exists(path := default_queue_path()):
@@ -679,9 +695,12 @@ class HindsightClient(_DirectRestMem0Client):
         except sqlite3.Error as e:
             if not self._atomic_delete:
                 raise
-            # The queue must not hide what the store answered. The reaper ends this hold.
+            # SQLite may still be locked. Record a refusal independently so the reaper can release this exact lease.
             logger.error("hindsight: the queued write that a delete held stays held until its lease ends: %s", e)
-        return not keep
+            if keep:
+                from .capture_queue import record_refusal
+                record_refusal(default_queue_path(), doc, until)
+        return False
 
     def _end_hold_after(self, e: Exception, doc: str, until: float) -> None:
         """The delete failed: the write goes back when nothing was deleted, and stays out when that is not known."""

@@ -1593,10 +1593,11 @@ def test_a_delete_waits_for_the_turn_this_machine_is_sending(stores, make, quick
     done.join()
 
 
-@pytest.mark.parametrize("curate,answer", [(True, 502), (True, None), (False, None), (False, 503), (False, 200)])
-def test_a_delete_without_an_answer_does_not_leave_a_write_that_revives_it(stores, make, monkeypatch, curate, answer):
+@pytest.mark.parametrize("curate,answer,atomic", [(True, 502, False), (True, 502, True), (True, None, True),
+                                                  (False, None, True), (False, 503, True), (False, 200, True)])
+def test_a_delete_without_an_answer_does_not_leave_a_write_that_revives_it(stores, make, monkeypatch, curate, answer, atomic):
     _, hs, _ = stores
-    p = make("hindsight", hindsight_curate=curate, hindsight_atomic_delete=True)
+    p = make("hindsight", hindsight_curate=curate, hindsight_atomic_delete=atomic)
     hs.stop()
     _call(p, "mem0_conclude", conclusion="the NAS is at .10")
     hs.start()
@@ -1609,9 +1610,10 @@ def test_a_delete_without_an_answer_does_not_leave_a_write_that_revives_it(store
     monkeypatch.setattr(hs, "handle", lost_reply)
     out = _call(p, "mem0_delete", memory_id=doc)
     assert "may NOT have been applied" in out["error"]
-    assert "check" in out["error"].lower() and "Re-issue" not in out["error"]
     assert out["results"][0]["queued_save_dropped"] and not hs.docs
-    assert "unknown" in _ledger(stores[2])[-1]["error"]
+    if atomic:
+        assert "check" in out["error"].lower() and "Re-issue" not in out["error"]
+        assert "unknown" in _ledger(stores[2])[-1]["error"]
     monkeypatch.setattr(hs, "handle", real)
     _drain(p._get_capture_pipeline())
     assert hs.docs == {}
