@@ -268,7 +268,7 @@ def drift_check(entry: Any) -> bool:
 
 
 def masked_texts(entry: Any) -> bool:
-    """t_1e895c38: a text only a secret pattern refuses is sent with the rest of the matching line replaced by a mark
+    """t_1e895c38: a text only a secret pattern refuses is sent up to the first matching line, with a mark for the rest
     (:mod:`hermes_cli.kanban_linear_mask`). Turn it on as :func:`withheld_texts`: older code refuses every write to the
     board, and takes a masked text in Linear for a person's edit."""
     return _switch(entry, MASKED_TEXTS_KEY)

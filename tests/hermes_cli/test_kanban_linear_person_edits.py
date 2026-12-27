@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_linear_out as lo
-from hermes_cli import kanban_linear_person as person, kanban_linear_transport as lt
+from hermes_cli import kanban_linear_mask as km, kanban_linear_person as person, kanban_linear_transport as lt
 from tests.hermes_cli.linear_fake import ME, OTHER_TEAM, PERSON, TOO_MANY, Clock
 from tests.hermes_cli.test_kanban_linear_b2 import _id, _linear_home
 from tests.hermes_cli.test_kanban_linear_comment_attribution import ATTR
@@ -650,24 +650,43 @@ def test_a_persons_edits_are_seen_behind_a_live_panel_of_ours(tmp_path, monkeypa
 
 
 def _masked(tmp_path, monkeypatch):
-    """A split board with ``masked_texts``: the card's second line is a mark in Linear, and in full on the board."""
+    """A split board with ``masked_texts``: Linear holds the card's first line and the mark, the board all of it."""
     b = Board(tmp_path, monkeypatch, split=True)
     cfg = kb.kanban_home() / "config.yaml"
     cfg.write_text(cfg.read_text() + "        withheld_texts: true\n        masked_texts: true\n")
     b.edit("--body", SECRET_BODY)
-    assert b.sync()["exit"] == 0 and b.state == lo.CONFIRMED and "withheld 1 of 1" in b.issue[1]
+    assert b.sync()["exit"] == 0 and b.state == lo.CONFIRMED and km.MARK in b.issue[1]
     return b
 
 
 def test_a_persons_edit_beside_a_mask_merges_and_the_hidden_line_stays(tmp_path, monkeypatch, all_assignees_spawnable):
     b = _masked(tmp_path, monkeypatch)
     b.edit("--title", AGENT)
-    b.fake.person_edit(b.iid, description=b.issue[1].replace("Then restart it.", "Then call Dana."))
+    b.fake.person_edit(b.iid, description=b.issue[1].replace("Fix the login job.", "Call Dana."))
     step = b.sync()
     assert step["exit"] == 0 and b.held == [], step
-    assert b.local[:2] == (AGENT, SECRET_BODY.replace("Then restart it.", "Then call Dana.")) and b.issue[0] == AGENT
-    assert "Then call Dana." in b.issue[1] and b.state == lo.CONFIRMED and VALUE not in b.fake.sent_text()
+    assert b.local[:2] == (AGENT, SECRET_BODY.replace("Fix the login job.", "Call Dana.")) and b.issue[0] == AGENT
+    assert "Call Dana." in b.issue[1] and b.state == lo.CONFIRMED and VALUE not in b.fake.sent_text()
     assert b.sync()["exit"] == 0 and b.held == []
+
+
+def test_a_persons_title_beside_a_masked_body_is_the_only_edit(tmp_path, monkeypatch, all_assignees_spawnable):
+    b = _masked(tmp_path, monkeypatch)
+    sent = b.issue[1]
+    b.fake.person_edit(b.iid, title=HUMAN)
+    step = b.sync()
+    assert step["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED, step
+    assert b.local[:2] == (HUMAN, SECRET_BODY) and b.issue[:2] == (HUMAN, sent) and VALUE not in b.fake.sent_text()
+
+
+def test_a_persons_edit_above_the_mark_merges_with_an_agents_behind_it(tmp_path, monkeypatch, all_assignees_spawnable):
+    b = _masked(tmp_path, monkeypatch)
+    b.edit("--body", SECRET_BODY + "\nalpha step")
+    b.fake.person_edit(b.iid, description=b.issue[1].replace("Fix the login job.", "Call Dana."))
+    step = b.sync()
+    assert step["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED, step
+    assert b.local[1] == SECRET_BODY.replace("Fix the login job.", "Call Dana.") + "\nalpha step"
+    assert b.issue[1].startswith("Call Dana.") and km.MARK in b.issue[1] and VALUE not in b.fake.sent_text()
 
 
 @pytest.mark.parametrize("mine", [("--title", AGENT), ("--body", SECRET_BODY + "\nalpha step")], ids=["merge", "collide"])
@@ -685,11 +704,11 @@ def test_a_second_edit_beside_a_mask_while_the_title_is_held_keeps_the_hidden_li
                                                                                   all_assignees_spawnable):
     b = _masked(tmp_path, monkeypatch)
     b.edit("--title", AGENT)
-    for old, new in (("Then restart it.", "Then call Dana."), ("Then call Dana.", "Then call Eve.")):
+    for old, new in (("Fix the login job.", "Call Dana."), ("Call Dana.", "Call Eve.")):
         b.fake.person_edit(b.iid, title=HUMAN, description=b.issue[1].replace(old, new))
         assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
     assert b.run("linear-release", b.card, "--stands", "person")["exit"] == 0 and b.sync()["exit"] == 0
-    assert b.local[:2] == (HUMAN, SECRET_BODY.replace("Then restart it.", "Then call Eve."))
+    assert b.local[:2] == (HUMAN, SECRET_BODY.replace("Fix the login job.", "Call Eve."))
     assert VALUE not in b.fake.sent_text() and b.state == lo.CONFIRMED
 
 
@@ -700,17 +719,17 @@ def test_a_changed_mask_is_held_and_a_masked_body_both_changed_is_said_masked(tm
     assert b.sync()["exit"] == 3 and b.held == ["person_edit body"]
     assert b.local[:2] == (AGENT, SECRET_BODY) and b.issue[1] == "bravo step"
     (said,) = b.said()
-    assert "withheld 1 of 1" in said and VALUE not in b.fake.sent_text()
+    assert km.MARK in said and VALUE not in b.fake.sent_text()
     step = b.run("linear-release", b.card, "--stands", "person")
     assert step["exit"] != 0 and "mark" in step["stderr"] and b.local[1] == SECRET_BODY, step
     assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0 and b.sync()["exit"] == 0
-    assert b.local[:2] == (AGENT, SECRET_BODY) and "withheld 1 of 1" in b.issue[1] and b.state == lo.CONFIRMED
+    assert b.local[:2] == (AGENT, SECRET_BODY) and km.MARK in b.issue[1] and b.state == lo.CONFIRMED
 
 
 def test_our_masked_comment_is_put_back_masked(tmp_path, monkeypatch, all_assignees_spawnable):
     b = _masked(tmp_path, monkeypatch)
     assert b.run("comment", b.card, SECRET_BODY)["exit"] == 0 and b.sync()["exit"] == 0
-    cid, sent = next((c["id"], c["body"]) for c in b.fake.comments.values() if "withheld 1 of 1" in c["body"])
+    cid, sent = next((c["id"], c["body"]) for c in b.fake.comments.values() if km.MARK in c["body"])
     b.fake.person_comment_edit(cid, "their plan")
     assert b.sync()["exit"] == 0 and b.fake.comments[cid]["body"] == sent and VALUE not in b.fake.sent_text()
     b.fake.person_comment_edit(cid, "their plan B")

@@ -1570,11 +1570,11 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             prior is not None and prior != _guard("priority", live["priority"]))
         # H1: the read put the card's current local header on Linear's text; only that comes off for the baseline,
         # and ``person`` keeps it on the local body. A Linear text led by ``origin:`` is never applied.
-        if stands == "person":   # t_1e895c38: the local line ends back at the marks of a masked text
+        if stands == "person":   # t_1e895c38: what the mark of a masked text hides is back
             before = (cap._state(conn, "card", card) or {}).get("body")
             restored = found if origin_in_linear(found["body"], before) else km.imported(conn, card, found, before)
             if restored is None:
-                raise LinearOutRefused(REFUSE_MARK, f"refused: a '{km.MARK.format('N', 'M')}' mark in {card}'s Linear "
+                raise LinearOutRefused(REFUSE_MARK, f"refused: the mark '{km.MARK}' in {card}'s Linear "
                                        "text was changed or removed; put it back in Linear, then release again, "
                                        "or let the agent's text stand")
             found, live = restored, {**(live or {}), **restored}

@@ -213,7 +213,7 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
     if take:
         take = km.imported(conn, rev.key, take, state["body"])
         if take is None:
-            return same   # a mark was changed: which hidden line ends the person's text keeps is not known, so it is held
+            return same   # a mark was changed: what it hid cannot be put back, so it is held
         live = {**live, **lo._text_values({f: take.get(f, found[f]) for f in lo.GUARDED}, state["body"], remote=True)}
         try:
             if any(theirs[f] != ours[f] for f in lo.TEXT_FIELDS if f not in take) \

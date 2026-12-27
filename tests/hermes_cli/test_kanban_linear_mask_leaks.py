@@ -16,7 +16,7 @@ from tests.hermes_cli import test_kanban_linear_masked_texts as masked_tests
 from tests.hermes_cli.test_kanban_linear_checkpoint_bootstrap import _iid
 from tests.hermes_cli.test_kanban_linear_checkpoint_withheld_texts import SECRET, _witness
 from tests.hermes_cli.test_kanban_linear_masked_texts import (
-    BODY, LINE, OTHER, VALUE, _body, _config, _gate, _mark, _no_secret, _priority, _sync, _texts)
+    BODY, LINE, OTHER, SENT, VALUE, _body, _config, _cut, _gate, _no_secret, _priority, _sync, _texts)
 from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE
 from tests.hermes_cli.test_kanban_linear_secret_release import MUTATING, _card, _comment, _edit, _state, _taken_in
 from tests.hermes_cli.test_kanban_linear_w5 import cli
@@ -38,7 +38,7 @@ def _bodies(fake):
     return sorted(c["body"] for c in fake.comments.values())
 
 
-# --- a value that goes on, or cannot be told: withheld whole ------------------------------------------------------
+# --- a value that goes on, or cannot be told ----------------------------------------------------------------------
 
 @pytest.mark.parametrize("text", [
     pytest.param(f"password={VALUE} \\\n{OTHER}", id="2d24fdc64b6c-space-before-backslash"),
@@ -51,25 +51,17 @@ def _bodies(fake):
     pytest.param(f'{{"password": "abcd..{VALUE}"}}\ncopy abcd..{VALUE}', id="385f887f0ef6-dots-beside-the-cut"),
     pytest.param(f'{{"password": "ab\\"cd{VALUE}"}}\ncopy ab"cd{VALUE}', id="385f887f0ef6-an-escape-in-the-value"),
 ])
-def test_a_text_whose_value_may_go_on_or_cannot_be_told_is_withheld_whole(fake, text):
+def test_nothing_of_a_value_that_goes_on_or_cannot_be_told_leaves(fake, text):
     assert km.mask(text) is None
+    made = km.mask(f"one\n{text}")   # None where a copy before it could not be found
+    assert made is None or made[0] == _cut("one")
+    _comment(_card("talk", "plain"), f"one\n{text}")
     card = _card("job", text)
     _sync(code=3)
     _no_secret(fake)
-    assert [t[:3] for t in _witness()["withheld_texts"]["texts"]] == [[card, "body", SECRET]]
+    assert [card, "body", SECRET] in [t[:3] for t in _witness()["withheld_texts"]["texts"]]
+    assert [c["body"] for c in fake.comments.values()] == ([made[0]] if made else [])
     assert _gate(card) == lo.REFUSE_PENDING
-
-
-@pytest.mark.parametrize("text,want", [
-    (f"wait ... for it\npassword={VALUE}\n\nnext ***", f"wait ... for it\n{_mark()}\n\nnext ***"),
-    (f"DB_PASSWORD={VALUE} API_TOKEN={OTHER}\n\nold {VALUE}\n\nnew {OTHER}",
-     f"{_mark(1, 3)}\n\nold {_mark(2, 3)}\n\nnew {_mark(3, 3)}"),
-    (f"- DB_PASSWORD={VALUE}\n\n- next", f"- {_mark()}\n\n- next"),
-    (f"password: {VALUE}\n\n", f"{_mark()}\n\n"),
-])
-def test_dots_blank_lines_and_two_values_that_leave_no_doubt_are_still_masked(board, text, want):
-    sent, hidden, _ = km.mask(text)
-    assert sent == want and km._restored(sent, hidden) == text
 
 
 @pytest.mark.parametrize("line,judged,want", [
@@ -93,17 +85,17 @@ def test_aa930a8b7049_a_replaced_password_stays_hidden_on_its_card(fake, now):
     _sync()
     _edit(card, body=now)
     _sync()
-    _comment(card, f"Previous value was {VALUE}")
+    _comment(card, f"Before\n{VALUE}")
     _sync()
     _no_secret(fake)
-    assert _bodies(fake) == [f"Previous value was {_mark()}"] and _state(card) == lo.CONFIRMED
+    assert _bodies(fake) == [_cut("Before")] and _state(card) == lo.CONFIRMED
     step = cli("linear-unenrol")
     assert step["exit"] == 0, step
     _sync()
-    _comment(card, f"I said {VALUE}")   # and after a re-enrolment of the board
+    _comment(card, f"I said\n{VALUE}")   # and after a re-enrolment of the board
     _sync()
     _no_secret(fake)
-    assert _bodies(fake) == [f"I said {_mark()}", f"Previous value was {_mark()}"]
+    assert _bodies(fake) == [_cut("Before"), _cut("I said")]
 
 
 # --- f287b6075708: a comment on a card taken in from a person's issue ----------------------------------------------
@@ -121,7 +113,7 @@ def test_f287b6075708_a_comment_on_a_card_taken_in_from_linear_is_withheld_whole
 # --- 448966e7bbd7: a comment that is in Linear without its index entry ---------------------------------------------
 
 @pytest.mark.parametrize("profile", [None, "large", "split"])
-@pytest.mark.parametrize("text", [f"Mention {OTHER}\n{LINE}", f"Mention {OTHER}"], ids=["masked", "in-full"])
+@pytest.mark.parametrize("text", [f"one\nMention {OTHER}\n{LINE}", f"one\nMention {OTHER}"], ids=["masked", "in-full"])
 def test_448966e7bbd7_a_comment_created_without_its_index_entry_keeps_its_form(fake, profile, text):
     if profile:
         _config(f"enrollment_profile: {profile}", drop="enrollment_profile")
@@ -132,24 +124,24 @@ def test_448966e7bbd7_a_comment_created_without_its_index_entry_keeps_its_form(f
     assert cli("linear-sync")["exit"] == 3
     (sent,) = _bodies(fake)
     assert OTHER in sent and _state(card) == lo.PENDING
-    _comment(card, f"DB_PASSWORD={OTHER}")
+    _comment(card, f"now\nDB_PASSWORD={OTHER}")
     _sync()
-    assert _bodies(fake) == sorted([sent, _mark()])
+    assert _bodies(fake) == sorted([sent, _cut("now")])
     assert (_state(card), _gate(card)) == (lo.CONFIRMED, None)
 
 
 def test_448966e7bbd7_a_comment_without_its_index_entry_keeps_its_form_over_a_reenrolment(fake):
     card = _card("job", "plain")
     _sync()
-    note = _comment(card, f"Mention {OTHER}\n{LINE}")
+    note = _comment(card, f"one\nMention {OTHER}\n{LINE}")
     fake.fail_alias["AttachmentCreate"] = "synthetic failure"
     assert cli("linear-sync")["exit"] == 3
     (sent,) = _bodies(fake)
     step = cli("linear-unenrol", "--name", f"comment:{note}")
     assert step["exit"] == 0, step
-    _comment(card, f"DB_PASSWORD={OTHER}")
+    _comment(card, f"now\nDB_PASSWORD={OTHER}")
     _sync()
-    assert _bodies(fake) == sorted([sent, _mark()]) and _state(card) == lo.CONFIRMED
+    assert _bodies(fake) == sorted([sent, _cut("now")]) and _state(card) == lo.CONFIRMED
 
 
 @pytest.mark.parametrize("profile", [None, "large", "split"])
@@ -158,13 +150,13 @@ def test_448966e7bbd7_a_comment_that_did_not_land_gets_its_new_form(fake, profil
         _config(f"enrollment_profile: {profile}", drop="enrollment_profile")
     card = _card("job", "plain")
     _sync()
-    _comment(card, f"Mention {OTHER}\n{LINE}")
+    _comment(card, f"one\nMention {OTHER}\n{LINE}")
     fake.fail_alias["CommentCreate"] = "synthetic failure"
     assert cli("linear-sync")["exit"] == 3 and fake.comments == {}
     seen = len(fake.requests)
-    _comment(card, f"DB_PASSWORD={OTHER}")
+    _comment(card, f"now\nDB_PASSWORD={OTHER}")
     _sync()
-    assert _bodies(fake) == sorted([f"Mention {_mark(1, 2)}\n{_mark(2, 2)}", _mark()])
+    assert _bodies(fake) == sorted([_cut("one"), _cut("now")])
     assert OTHER not in json.dumps(fake.requests[seen:]) and _state(card) == lo.CONFIRMED
     with contextlib.closing(kb.connect()) as conn:
         assert not conn.execute(f"SELECT 1 FROM {km.CREATING}").fetchone()
@@ -179,7 +171,7 @@ def test_75442e493dc8_e435f1f27401_the_original_text_for_a_mark_is_a_persons_edi
         _config(f"enrollment_profile: {profile}", drop="enrollment_profile")
     card = _card("job", BODY)
     _sync()
-    iid, masked = _iid(fake, card), f"Fix the login job.\n{_mark()}\n\nThen restart it."
+    iid, masked = _iid(fake, card), SENT
     fake.person_edit(iid, description=BODY, title="a person's title")
     if local == "priority":
         _priority(card, 90)
@@ -197,15 +189,6 @@ def test_75442e493dc8_e435f1f27401_the_original_text_for_a_mark_is_a_persons_edi
     assert _state(card) == lo.CONFIRMED and _body(card) == BODY
 
 
-def test_75442e493dc8_the_original_title_for_a_mark_is_a_persons_edit_too(fake):
-    title = f"Rotate API_TOKEN={OTHER}"
-    card = _card(title, "plain")
-    _sync()
-    fake.person_edit(_iid(fake, card), title=title)
-    _sync(code=3, clean=False)
-    assert _reason(card) == km.CHANGED and _texts(card) == (title, "plain")
-
-
 def test_the_text_a_person_wrote_out_before_its_masked_form_was_sent_is_not_imported_with_our_note(fake):
     card = _card("job", "plain")
     _sync()
@@ -220,7 +203,7 @@ def test_the_text_a_person_wrote_out_before_its_masked_form_was_sent_is_not_impo
 
 @pytest.mark.parametrize("first", ["beside the mark", "without the mark", "written out"])
 @pytest.mark.parametrize("second", ["with the mark", "without the mark"])
-def test_c4ee68aa469b_a_release_for_the_person_after_one_for_the_agent_keeps_the_line_ends(fake, first, second):
+def test_c4ee68aa469b_a_release_for_the_person_after_one_for_the_agent_keeps_the_hidden_rest(fake, first, second):
     card = _card("job", BODY)
     _sync()
     iid = _iid(fake, card)
@@ -235,7 +218,7 @@ def test_c4ee68aa469b_a_release_for_the_person_after_one_for_the_agent_keeps_the
     assert _reason(card) == "person_edit body"
     step = cli("linear-release", card, "--stands", "person")
     if second == "with the mark":
-        assert step["exit"] == 0 and _body(card) == f"{BODY}\nTwo.", step
+        assert step["exit"] == 0 and _body(card) == BODY.replace("job.\n", "job.\n\nTwo.\n\n"), step
         _sync()
         assert fake.issues[iid]["description"] == f"{sent}\nTwo."
     else:
@@ -252,7 +235,7 @@ def test_c4ee68aa469b_marks_that_may_stand_for_two_texts_are_refused_by_name(fak
     _sync()
     iid = _iid(fake, card)
     sent = fake.issues[iid]["description"]
-    _edit(card, body=BODY.replace(VALUE, OTHER) + "\nMore.")
+    _edit(card, body="More.\n" + BODY.replace(VALUE, OTHER))
     fake.fail_alias["IssueUpdate"] = "synthetic failure"                 # the new text was about to go out
     assert cli("linear-sync")["exit"] == 3
     fake.person_edit(iid, description=f"{sent}\nOne.")
@@ -262,7 +245,7 @@ def test_c4ee68aa469b_marks_that_may_stand_for_two_texts_are_refused_by_name(fak
     _sync(code=3, clean=False)
     step = cli("linear-release", card, "--stands", "person")
     assert step["exit"] == 2 and lo.REFUSE_MARK in step["stderr"], step
-    assert _body(card) == BODY.replace(VALUE, OTHER) + "\nMore."
+    assert _body(card) == "More.\n" + BODY.replace(VALUE, OTHER)
 
 
 # --- the switch ---------------------------------------------------------------------------------------------------
