@@ -656,16 +656,16 @@ class CoordinationRepository(SubagentLedger, UndeliveredChatReads, Protocol):
         ...
 
     def mark_obligation_attempting(self, *, obligation_id: str) -> None:
-        """State ``attempting``, ``updated_at`` now, error cleared."""
+        """State ``attempting``, ``updated_at`` now, error cleared. An ``abandoned`` row is left alone."""
         ...
 
     def mark_obligation_delivered(self, *, obligation_id: str) -> None:
-        """State ``delivered``, ``updated_at`` now, error cleared."""
+        """State ``delivered``, ``updated_at`` now, error cleared. An ``abandoned`` row is left alone."""
         ...
 
     def mark_obligation_failed(self, *, obligation_id: str, error: str = "",
                                error_kind: Optional[str] = None, retry_after: Optional[float] = None) -> None:
-        """State ``failed``, ``updated_at`` now, ``last_error`` ``error[:500]`` or NULL."""
+        """State ``failed``, ``updated_at`` now, ``last_error`` ``error[:500]`` or NULL. An ``abandoned`` row is left alone."""
         ...
 
     def release_runtime_obligation_claim(self, *, obligation_id: str, error: str = '', owner: OwnerStamp) -> bool:

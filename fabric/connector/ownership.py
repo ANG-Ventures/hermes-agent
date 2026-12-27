@@ -48,9 +48,11 @@ can hold a chat.
 Who holds what is kept in the buffer's file, so a holder that restarts still knows it: a chat that was held is not the
 home's, nor another computer's, while its own computer has yet to dial again. That computer counts as quiet from the
 holder's start. Kept with it, in the same write: which sessions had a chat and have it no more, and the epoch each
-released session let go at, so the next holder still refuses that session's frame and a grant below that epoch. With
-a buffer in memory a restart forgets, and the holder hears each host's next hold. The holder's own lease and its move
-are FAB-H4.
+released session let go at, so the next holder still refuses that session's frame and a grant below that epoch. The
+grant a session showed is kept with it too: one the keyring no longer accepts after the restart (its key taken out or
+replaced) keeps the chat from everyone else, and its computer gets no message and sends no frame until it shows a
+grant that verifies. With a buffer in memory a restart forgets, and the holder hears each host's next hold. The
+holder's own lease and its move are FAB-H4.
 """
 
 from __future__ import annotations
@@ -61,7 +63,7 @@ import logging
 import sqlite3
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
 from aiohttp import web
@@ -102,6 +104,12 @@ class _Held:
     host: str
     epoch: int
     chat: Optional[Chat]
+    key_id: str = ""  # of the grant kept with the row; a grant under another key is written again
+    # Restored from the file, and the grant kept with it does not verify under the keyring now (its key was taken
+    # out or replaced): the chat stays this session's, so nobody else gets it, but its computer gets no message
+    # and sends no frame until it shows a grant that does verify.
+    unproven: bool = False
+    grant: Any = field(default=None, compare=False)
 
 
 class ChatOwnership:
@@ -127,13 +135,19 @@ class ChatOwnership:
         self._idle: set[str] = set()
         self._draining: dict[str, asyncio.Lock] = {}
         self._sent: OrderedDict[str, asyncio.Future[dict[str, Any]]] = OrderedDict()
-        for session_id, held_host, epoch, chat, lost_chat in self.buffer.held():  # what the holder before knew
+        for session_id, held_host, epoch, chat, lost_chat, grant in self.buffer.held():  # what the holder before knew
             if lost_chat:
                 self._lost.add(session_id)
             if held_host is None:
                 self._floor[session_id] = epoch
                 continue
-            self._sessions[session_id] = _Held(held_host, epoch, chat)
+            unproven = bool(wire.verify_grant(grant, keys))
+            if unproven:
+                logger.warning("connector: session %s of %s was held under a grant the keyring no longer accepts: "
+                               "its chat is kept for it, and it gets and sends nothing until it shows a grant "
+                               "that verifies", session_id, held_host)
+            key_id = grant.get("key_id", "") if isinstance(grant, dict) else ""
+            self._sessions[session_id] = _Held(held_host, epoch, chat, str(key_id), unproven, grant)
             if chat is not None:
                 self._owners[chat] = session_id
         server.outbound = self._outbound
@@ -158,6 +172,10 @@ class ChatOwnership:
         """The computer whose session holds *chat*, else the home."""
         session_id = self._owners.get(chat)
         return self._sessions[session_id].host if session_id is not None else self._home or None
+
+    def _unproven(self, chat: Chat) -> bool:
+        session_id = self._owners.get(chat)
+        return session_id is not None and self._sessions[session_id].unproven
 
     def quiet_s(self, session_id: str, host: str) -> float:
         return self._clock() - self._heard.get((session_id, host), self._started)
@@ -186,18 +204,19 @@ class ChatOwnership:
         except (AttributeError, KeyError):
             return "chat: must be {scope_id, chat_id} or null"
         held_by = self._owners.get(chat) if chat is not None else None
-        rows: list[tuple[str, Optional[str], int, Optional[Chat], bool]] = []
+        rows: list[tuple[str, Optional[str], int, Optional[Chat], bool, Any]] = []
         if held_by not in (None, session_id):
             taken = self._sessions[held_by]
             if taken.host != host and self.quiet_s(held_by, taken.host) < STOP_AFTER_S:
                 return f"the chat is {taken.host}'s"
             # This computer's earlier session in the chat, or a silent computer's. A frame it sent before it
             # stopped can still arrive, under the grant it showed: it does not go out into this chat.
-            rows.append((held_by, taken.host, taken.epoch, None, True))
+            rows.append((held_by, taken.host, taken.epoch, None, True, taken.grant))
         # The mark outlives a newer grant, a move and a release: only a chat of its own lifts it.
         lost = chat is None and session_id in self._lost
-        if known != _Held(host, epoch, chat) or lost != (session_id in self._lost):  # mostly a hold says what is known
-            rows.append((session_id, host, epoch, chat, lost))
+        now = _Held(host, epoch, chat, grant["key_id"], grant=grant)
+        if known != now or lost != (session_id in self._lost):  # mostly a hold says what is known
+            rows.append((session_id, host, epoch, chat, lost, grant))
         # The file first, and a takeover's two rows together: a holder that stops here, or a write that fails,
         # leaves the chat with the session that had it, in the file and in memory alike.
         if rows:
@@ -207,7 +226,7 @@ class ChatOwnership:
             self._lost.add(held_by)
         if known is not None and known.chat not in (None, chat):
             del self._owners[known.chat]
-        self._sessions[session_id] = _Held(host, epoch, chat)
+        self._sessions[session_id] = now
         if chat is not None:
             self._owners[chat] = session_id
             self._lost.discard(session_id)
@@ -221,7 +240,7 @@ class ChatOwnership:
         # The file first: a write that fails leaves the session held. The epoch it lets go at and its mark are
         # in the one row that takes the place of the hold.
         self.buffer.note_held((grant["session_id"], None, held.epoch, None,
-                               held.chat is not None or grant["session_id"] in self._lost))
+                               held.chat is not None or grant["session_id"] in self._lost, None))
         del self._sessions[grant["session_id"]]
         self._floor[grant["session_id"]] = held.epoch
         self._heard.pop((grant["session_id"], host), None)
@@ -269,6 +288,8 @@ class ChatOwnership:
             return f"stale epoch {header['epoch']}: the session is held at epoch {held.epoch}"
         if header["epoch"] > held.epoch or held.host != host:
             return "not the grant this session showed"
+        if held.unproven:
+            return "the keyring here no longer accepts the grant this session showed: hold it again first"
         if header["session_id"] in self._lost:
             return "the session had a chat and has it no more: hold it again first"
         self._heard[(header["session_id"], host)] = self._clock()
@@ -338,7 +359,7 @@ class ChatOwnership:
             link = self._server.link_for(host)
             if link is None or host in self._idle:
                 return
-            chats = {chat for chat in self.buffer.chats() if self.owner(chat) == host}
+            chats = {chat for chat in self.buffer.chats() if self.owner(chat) == host and not self._unproven(chat)}
             for entry in self.buffer.unacked(chats):
                 if entry.sent_on is link or self.buffer.get(entry.buffer_id) is not entry:
                     continue
@@ -359,7 +380,7 @@ class ChatOwnership:
         entry = self.buffer.get(str(frame.get("bufferId")))
         if entry is None:
             return
-        if self.owner(entry.chat) != link.gateway_id:
+        if self.owner(entry.chat) != link.gateway_id or self._unproven(entry.chat):  # as _drain: it was given none
             logger.warning("connector: %s acknowledged %s, which is not its chat's", link.gateway_id, entry.buffer_id)
             return
         self.buffer.ack(entry.buffer_id)

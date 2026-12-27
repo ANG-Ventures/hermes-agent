@@ -518,6 +518,9 @@ def main() -> None:
         tar.extractall(home, filter="data")
     os.environ.update(start["env"])
     os.environ.update(HERMES_HOME=str(home), TERMINAL_ENV="local", TERMINAL_CWD=str(home))
+    from agent.redact_home_files import take_masks
+    from hermes_constants import hermes_home_key
+    take_masks(hermes_home_key(home), start.get("masks"), {name: start["env"][name] for name in start["secret_names"]})
     os.chdir(home)
     install_views(start)
     from terminal_backends.local_env_policy import LOOP_SECRET_NAMES_ENV

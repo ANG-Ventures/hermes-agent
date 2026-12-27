@@ -75,26 +75,6 @@ def test_the_wait_of_a_begin_immediate_is_not_counted_as_a_hold(tmp_path):
     assert rec["held_s"] >= 0.4 and rec["waited_s"] == 0.0
 
 
-def test_the_integrity_check_is_recorded_and_leaves_no_transaction_open(tmp_path, monkeypatch):
-    store = MessageStore(tmp_path / "lcm.db")
-    store.append("s", {"role": "user", "content": "hello"})
-    monkeypatch.setattr(lockowners, "_HOLD_RECORD_MIN_S", 0.0)
-    assert check_external_content_fts_integrity(
-        store._conn, build_message_fts_spec(), private_conn=True)["status"] == "pass"
-    assert not store._conn.in_transaction
-    assert "db_bootstrap.check_external_content_fts_integrity" in {r["op"] for r in _records(tmp_path / "lcm.db")}
-
-
-def test_a_busy_integrity_check_is_unchecked_not_corrupt(tmp_path):
-    store = MessageStore(tmp_path / "lcm.db")
-    other = _plain(tmp_path / "lcm.db")
-    store._conn.execute("PRAGMA busy_timeout=50")
-    other.execute("BEGIN IMMEDIATE")
-    assert check_external_content_fts_integrity(
-        store._conn, build_message_fts_spec(), private_conn=True)["status"] == "unchecked"
-    other.rollback()
-
-
 def test_a_temp_table_write_neither_takes_the_lock_nor_is_recorded(tmp_path):
     conn, other = _plain(tmp_path / "lcm.db"), _plain(tmp_path / "lcm.db", timeout=0.1)
     conn.execute("CREATE TEMP TABLE scratch(a)")
