@@ -1191,6 +1191,7 @@ from plugins.platforms.discord.standalone_rest import (
 from plugins.platforms.discord.adapter_opus import load_opus_codec
 from plugins.platforms.discord.adapter_authorization import DiscordAuthorizationMixin, is_automated_message
 from plugins.platforms.discord.adapter_slash_auth import DiscordSlashAuthMixin
+from plugins.platforms.discord.adapter_skill_catalog import DiscordSkillCatalogMixin
 from plugins.platforms.discord.adapter_live_gates import DiscordLiveGatesMixin
 from plugins.platforms.discord.adapter_command_sync import DiscordCommandSyncMixin, app_command_scopes
 from plugins.platforms.discord.adapter_thread_titles import DiscordThreadTitlesMixin, SemanticThreadRenames
@@ -1260,7 +1261,7 @@ def _unwrap_backticked_urls(content: str) -> str:
 
 
 class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThreadTitlesMixin, DiscordVoiceInfoMixin,
-                     DiscordSlashAuthMixin, DiscordReactionsMixin, DiscordVaultCodeMixin, DiscordOwnerIntakeMixin, DiscordOutageMixin,
+                     DiscordSlashAuthMixin, DiscordSkillCatalogMixin, DiscordReactionsMixin, DiscordVaultCodeMixin, DiscordOwnerIntakeMixin, DiscordOutageMixin,
                      BasePlatformAdapter):
     """Discord bot adapter: guild/DM messages, threads, slash commands, button approvals, reactions."""
 
@@ -1592,6 +1593,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 logger.info("[%s] Connected as %s", adapter_self.name, adapter_self._client.user)
                 await adapter_self._resolve_allowed_usernames()
                 adapter_self._ready_event.set()
+                adapter_self._start_skill_catalog_scan()
                 if adapter_self._post_connect_task and not adapter_self._post_connect_task.done():
                     adapter_self._post_connect_task.cancel()
                 adapter_self._post_connect_task = asyncio.create_task(
@@ -1696,11 +1698,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                         ):
                             receiver.refresh_credentials("membership change")
 
-            # Register slash commands. Off the event loop: it builds the
-            # /skill catalog (~1000 skill paths of filesystem work), and on
-            # the loop thread that convoys with any GIL-busy thread into a
-            # loop wedge the liveness watchdog kills (t_620ba53d). Safe in a
-            # worker thread: the client is not started yet, so nothing else
+            # Register slash commands, off the event loop (t_620ba53d). The /skill catalog scan is
+            # not part of it: under load that takes minutes, connect() has 30 s (t_f3f0981e).
+            # Safe in a worker thread: the client is not started yet, so nothing else
             # touches the command tree until this returns.
             if self._slash_commands:
                 await asyncio.to_thread(self._register_slash_commands)
@@ -2372,7 +2372,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 await self._client.close()
             except Exception as e:  # pragma: no cover - defensive logging
                 logger.warning("[%s] Error during disconnect: %s", self.name, e, exc_info=True)
-        for task in (self._post_connect_task, self._missed_message_backfill_task):
+        for task in (self._post_connect_task, self._missed_message_backfill_task, self._skill_catalog_task):
             if task and not task.done():
                 task.cancel()
                 try:
@@ -5426,9 +5426,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             self._skill_entries: list[tuple[str, str, str]] = []
             self._skill_lookup: dict[str, tuple[str, str]] = {}
             self._skill_group_reserved_names: set[str] = set(existing_names)
-            self._refresh_skill_catalog_state()
-            if not self._skill_entries:
-                return
+            # No scan here: connect() waits for this. on_ready starts it (_start_skill_catalog_scan).
+            self._skill_catalog_loading = True
 
             async def _autocomplete_name(interaction: discord.Interaction, current: str) -> list:
                 """Filter skills by typed prefix against name and description (Discord caps at 25).
@@ -5464,8 +5463,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     return
                 entry = self._skill_lookup.get(name)
                 if not entry:
-                    await interaction.response.send_message(
-                        t("platform.discord.command.skill.unknown", name=name), ephemeral=True)
+                    text = (t("platform.discord.command.skill.loading", name=name) if self._skill_catalog_loading
+                            else t("platform.discord.command.skill.unknown", name=name))
+                    await interaction.response.send_message(text, ephemeral=True)
                     return
                 _desc, cmd_key = entry
                 await self._run_simple_slash(interaction, f"{cmd_key} {args}".strip())
@@ -5474,50 +5474,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 callback=_skill_handler,
             )
             tree.add_command(cmd)
-            logger.info(
-                "[%s] Registered /skill command with %d skill(s) via autocomplete",
-                self.name, len(self._skill_entries),
-            )
-            if self._skill_group_hidden_count:
-                logger.info(
-                    "[%s] %d skill(s) filtered out of /skill (name clamp / reserved)",
-                    self.name, self._skill_group_hidden_count,
-                )
+            logger.info("[%s] Registered /skill command; its catalog loads once Discord is ready", self.name)
         except Exception as exc:
             logger.warning("[%s] Failed to register /skill command: %s", self.name, exc)
-
-    def _refresh_skill_catalog_state(self) -> None:
-        """Re-scan disk and repopulate ``self._skill_entries``/``_skill_lookup`` in place.
-        No Discord API calls: autocomplete and handler read these attributes directly."""
-        from hermes_cli.commands_platforms import discord_skill_commands_by_category
-        reserved = getattr(self, "_skill_group_reserved_names", set())
-        categories, uncategorized, hidden = discord_skill_commands_by_category(
-            reserved_names=set(reserved),
-        )
-        entries: list[tuple[str, str, str]] = list(uncategorized)
-        for cat_skills in categories.values():
-            entries.extend(cat_skills)
-        # Stable alphabetical order so autocomplete is predictable across restarts.
-        entries.sort(key=lambda t: t[0])
-        self._skill_entries = entries
-        self._skill_lookup = {n: (d, k) for n, d, k in entries}
-        self._skill_group_hidden_count = hidden
-
-    async def refresh_skill_group(self) -> tuple[int, int]:
-        """Rescan skills and refresh live ``/skill`` autocomplete; returns ``(new_count, hidden_count)``.
-        Called after ``reload_skills``; no ``tree.sync()`` since autocomplete options are dynamic."""
-        try:
-            await asyncio.to_thread(self._refresh_skill_catalog_state)
-        except Exception as exc:
-            logger.warning(
-                "[%s] Failed to refresh /skill autocomplete after reload: %s", self.name, exc,
-            )
-            return (len(getattr(self, "_skill_entries", [])), 0)
-        logger.info(
-            "[%s] Refreshed /skill autocomplete: %d skill(s) available (%d filtered)", self.name,
-            len(self._skill_entries), self._skill_group_hidden_count,
-        )
-        return (len(self._skill_entries), self._skill_group_hidden_count)
 
     def _interaction_guild_id(self, interaction: discord.Interaction) -> Optional[str]:
         """Resolve the guild id of a slash interaction (mirrors the message path)."""
