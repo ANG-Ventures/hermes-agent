@@ -509,7 +509,6 @@ os.environ.pop("HERMES_GH_LANE", None)
 # can spawn children of its own, so that only the dispatcher's actual worker
 # is ever authorized. Ordinary nested `hermes` processes started later from
 # that worker inherit a pid that is not theirs and are refused.
-#
 # Best-effort: a trimmed install without the agent package must still start a CLI.
 # ---------------------------------------------------------------------------
 try:

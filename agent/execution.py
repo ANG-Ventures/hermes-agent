@@ -40,8 +40,8 @@ _ENTERED: ContextVar[tuple[Execution, ...]] = ContextVar("hermes_execution", def
 
 
 def _in_this_process(execution: Execution) -> Execution:
-    """*execution*, or what it is in a process forked from the one that made it: nested, owning nothing. Checked at each read,
-    not in an at-fork hook, so that a context copied before the fork cannot bring the ownership back."""
+    """*execution*, or what it is in a process forked from the one that made it: nested, owning nothing. Checked at each
+    read, not in an at-fork hook, so that a context copied before the fork cannot bring the ownership back."""
     if not execution.owns_card or execution.pid == os.getpid():
         return execution
     return replace(execution, execution_id=f"{execution.execution_id}.{os.getpid()}", kind="nested",
