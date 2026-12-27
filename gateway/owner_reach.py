@@ -734,13 +734,19 @@ class Asked:
     def _read(self, questions: list[dict]) -> None:
         self.questions = [q for q in questions if q.get("blocking")]
 
+    @staticmethod
+    def _split(result: Any) -> bool:
+        """The text went out as several messages, so no single one is known to hold every question."""
+        raw = result.raw_response if isinstance(result.raw_response, dict) else {}
+        return bool(result.continuation_message_ids) or len(raw.get("message_ids") or ()) > 1
+
     @_hook
     async def posted(self, source: Any, result: Any, *, exact: bool = True, adapter: Any = None) -> None:
         """The message is in the chat: start the timer. ``exact``: ``result`` names the message with the question."""
         if _active is None or not self.questions or not result.success:
             return
         await _active.arm(self.key, _summary(self.questions), source, since=self.since,
-                          message_id=result.message_id if exact and not result.continuation_message_ids else None,
+                          message_id=result.message_id if exact and not self._split(result) else None,
                           asks=self.questions, session_key=self.session_key, adapter=adapter)
         _active.close(self.session_key)  # what the agent closed while the message was being sent
         if not self.questions:  # closed meanwhile, on the agent thread

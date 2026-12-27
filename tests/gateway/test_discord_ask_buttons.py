@@ -725,6 +725,22 @@ async def test_closing_the_first_card_does_not_leave_the_text_linked_to_it(reach
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("length,messages,link", [
+    (20, 1, "https://discord.com/channels/9/555/9001"), (900, 3, "https://discord.com/channels/9/555")])
+async def test_typed_questions_link_their_message_only_when_it_holds_them_all(reach, length, messages, link):
+    """Five irreversible questions share one text, which the adapter's own ``send`` splits when it is long."""
+    adapter = _adapter()
+    del adapter.send
+    ids = iter(range(9001, 9100))
+    adapter.channel = SimpleNamespace(id=THREAD, guild=SimpleNamespace(id=9),
+                                      send=AsyncMock(side_effect=lambda **kw: SimpleNamespace(id=next(ids))))
+    adapter._resolve_channel.return_value = adapter.channel
+    await _posted(adapter, *(_question(f"{n} " + "x" * length, irreversible=True) for n in range(5)))
+    assert adapter.channel.send.await_count == messages
+    assert [q.link for q in reach.questions.values()] == [link]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_link_lookup_keeps_the_question_and_he_can_still_cancel_it(reach):
     adapter = _adapter()
 
