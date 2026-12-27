@@ -71,21 +71,24 @@ def test_one_seat_has_no_switch(home):
         for seq in (1, 2):
             _call(f"s1:t{turn}", seq, turn * 10 + seq, sub_key="sub-vps-3", read=5000)
     text = commands.handle_cost("seats")
-    assert "4 calls in 2 turns (0 child), 0 switch(es)" in text
+    assert "4 calls in 2 turns (0 child), 0 seat switch(es)" in text
     assert "Seat known: 4 of 4 (receipt 4)" in text and "Blank" not in text
     assert "⇄" not in text
     assert [c.final for c in _history().calls] == [False, True, False, True]
 
 
-def test_mixed_seats_mark_each_switch_with_the_cache_on_both_sides(home):
+def test_mixed_seats_mark_each_switch_and_show_no_cache_figure(home):
     _turn("s1:t1")
     _call("s1:t1", 1, 1, sub_key="sub-vps-3", read=90_000)
     _call("s1:t1", 2, 2, sub_key="sub-vps-7", write=91_000)
-    _call("s1:t1", 3, 3, sub_key="sub-vps-3", read=90_000)
+    _call("s1:t1", 3, 3, sub_key="sub-vps-7", out=0, usage_deferred=True)
+    _call("s1:t1", 4, 4, sub_key="sub-vps-3", read=92_000)
     text = commands.handle_cost("seats")
-    assert "2 switch(es)" in text
-    assert "⇄ seat switch: sub-vps-3 → sub-vps-7 · cache read 90k → 0" in text
-    assert "⇄ seat switch: sub-vps-7 → sub-vps-3 · cache read 0 → 90k" in text
+    assert "2 seat switch(es)" in text
+    assert [line.strip() for line in text.splitlines() if "⇄" in line] == [
+        "⇄ seat switch at call 2: sub-vps-3 → sub-vps-7", "⇄ seat switch at call 4: sub-vps-7 → sub-vps-3"]
+    assert "cache" not in text.lower()
+    assert not any(figure in text for figure in ("90k", "91k", "92k", "90000", "91000", "92000", "90,000", "91,000", "92,000"))
 
 
 def test_a_gap_stays_blank_and_is_named_in_the_switch_after_it(home):
@@ -97,7 +100,7 @@ def test_a_gap_stays_blank_and_is_named_in_the_switch_after_it(home):
     history = _history()
     assert _seen(history)[1:3] == [("s1:t1", 2, None, "no receipt"), ("s1:t1", 3, None, "no receipt")]
     (note,) = seats.switches(history.calls).values()
-    assert note.endswith("2 call(s) with unknown seat between")
+    assert note == "⇄ seat switch at call 4: sub-vps-3 → sub-vps-7 · seat unknown for 2 calls between"
 
 
 def test_a_failed_attempt_is_not_the_serving_seat_and_the_fallback_is_a_switch(home):
@@ -111,19 +114,17 @@ def test_a_failed_attempt_is_not_the_serving_seat_and_the_fallback_is_a_switch(h
         ("sub-vps-3", "receipt", True, False), ("sub-vps-9", "receipt", False, False),
         (None, "failed", False, False), ("codex:0123abcd", "receipt", True, True)]
     (note,) = seats.switches(history.calls).values()
-    assert note.startswith("⇄ provider switch: claude-apr/sub-vps-3 → openai-codex/codex:0123abcd")
+    assert note == "⇄ seat switch at call 4: sub-vps-3 → codex:0123abcd"
     text = seats.render(history)
     assert "attempt failed (429)" in text and "attempt failed (no status)" in text
 
 
-def test_provider_change_with_an_unknown_seat_names_no_seat(home):
+def test_a_provider_change_is_a_switch_only_between_two_different_proven_seats(home):
     _turn("s1:t1")
     _call("s1:t1", 1, 1, sub_key="sub-vps-3")
-    _call("s1:t1", 2, 2)
-    _call("s1:t1", 3, 3, provider="claude-bpr")
-    _call("s1:t1", 4, 4, provider="claude-bpr", sub_key="sub-vps-3")
-    (note,) = seats.switches(_history().calls).values()
-    assert note.startswith("⇄ provider switch: claude-apr/seat unknown → claude-bpr/seat unknown")
+    _call("s1:t1", 2, 2, provider="claude-bpr")
+    _call("s1:t1", 3, 3, provider="claude-bpr", sub_key="sub-vps-3")
+    assert seats.switches(_history().calls) == {}
 
 
 def test_an_interrupted_turn_has_no_final_response(home):
@@ -211,47 +212,39 @@ def test_overlapping_turns_switch_in_time_order(home):
     assert list(seats.switches(_history().calls)) == [("s1:t2", 1), ("s1:t1", 2)]
 
 
-def test_aux_calls_and_moa_advisors_are_listed_but_never_switch(home):
+def test_aux_calls_are_listed_but_never_switch(home):
     _turn("s1:t1")
     _call("s1:t1", 1, 1, sub_key="sub-vps-1")
     _call("s1:t1", 2, 2, sub_key="sub-vps-2", attribution="aux:compression")
-    _moa("s1:t1", 3, 3, ("claude-bpr", "sub-vps-4", 200), ("claude-apr", "sub-vps-1", 200))
-    _call("s1:t1", 6, 6, sub_key="sub-vps-1")
+    _call("s1:t1", 3, 3, sub_key="sub-vps-1")
     history = _history()
-    assert [c.seq for c in history.calls] == [1, 2, 4, 5, 6]
+    assert [c.seq for c in history.calls] == [1, 2, 3]
     assert seats.switches(history.calls) == {}
-    text = seats.render(history)
-    assert "aux compression" in text and "MoA advisor" in text and "MoA aggregator" in text
+    assert "aux compression" in seats.render(history)
 
 
-def test_a_provider_change_to_and_from_a_moa_aggregator_is_a_switch(home):
+def test_multi_model_turns_are_counted_and_not_shown(home):
     _turn("s1:t1", ts=1)
     _call("s1:t1", 1, 1, sub_key="sub-vps-1")
     _turn("s1:t2", ts=2)
     _moa("s1:t2", 1, 2, ("openai-codex", "codex:1", 200), ("claude-bpr", "sub-vps-2", 200))
+    _call("s1:t2", 4, 2, sub_key="sub-vps-5")  # an ordinary call of the same turn goes with it
     _turn("s1:t3", ts=3)
-    _call("s1:t3", 1, 3, sub_key="sub-vps-1")
-    notes = seats.switches(_history().calls)
-    assert list(notes) == [("s1:t2", 3), ("s1:t3", 1)]
-    assert "claude-apr/sub-vps-1 → claude-bpr/sub-vps-2" in notes[("s1:t2", 3)]
-
-
-@pytest.mark.parametrize("status, final", [(200, [False, True]), (500, [False, False])])
-def test_only_the_moa_aggregator_can_be_the_final_response(home, status, final):
-    _turn("s1:t1")
-    _moa("s1:t1", 1, 1, ("claude-apr", "sub-vps-1", 200), ("claude-apr", "sub-vps-1", status))
-    assert [c.final for c in _history().calls] == final
-
-
-def test_deferred_usage_is_never_shown_as_a_measured_zero(home):
-    _turn("s1:t1")
-    _call("s1:t1", 1, 1, sub_key="sub-vps-1", read=90_000)
-    _call("s1:t1", 2, 2, sub_key="sub-vps-2", out=0, usage_deferred=True)
-    _call("s1:t1", 3, 3, sub_key="sub-vps-1", read=91_000)
+    _call("s1:t3", 1, 3, provider="moa", http_status=500, out=0)  # failed before it had members
+    _turn("s1:t4", ts=4)
+    _call("s1:t4", 1, 4, sub_key="sub-vps-1")
+    history = _history()
+    assert [c.turn_id for c in history.calls] == ["s1:t1", "s1:t4"] and history.unrecorded_turns == 0
     text = commands.handle_cost("seats")
-    assert "sub-vps-1 → sub-vps-2 · cache read 90k → deferred" in text
-    assert "sub-vps-2 → sub-vps-1 · cache read deferred → 91k" in text
-    assert "cache deferred to a later call" in text and "cache read 0" not in text
+    assert "2 multi-model turns not shown" in text.splitlines()
+    assert "Seat known: 2 of 2" in text and "⇄" not in text
+    assert not any(name in text for name in ("moa", "s1:t2", "s1:t3", "codex:1", "sub-vps-2", "sub-vps-5"))
+
+
+def test_a_conversation_of_only_multi_model_turns_says_so(home):
+    _turn("s1:t1")
+    _moa("s1:t1", 1, 1, ("claude-apr", "sub-vps-1", 200))
+    assert commands.handle_cost("seats") == "No calls to show.\n1 multi-model turns not shown"
 
 
 def test_the_newest_calls_are_chosen_by_call_time_not_by_turn_end(home):

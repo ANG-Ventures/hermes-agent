@@ -253,7 +253,7 @@ def _handle_session() -> str:
 
 
 def _handle_seats(parts: list[str]) -> str:
-    """Seat, attempt and cache figures of each recent call in this channel, switches marked."""
+    """Seat and outcome of each recent call in this channel, seat switches marked."""
     platform, chat_id = _current_channel()
     if not platform or not chat_id:
         return _NO_TURNS
