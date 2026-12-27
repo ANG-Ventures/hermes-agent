@@ -11,7 +11,7 @@ they add up to each other. Do not add a second aggregation beside it.
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Any, Callable, Hashable, Iterable, Iterator, Mapping, Optional
 
@@ -120,6 +120,8 @@ def _task_row(task: str, cells: list[_Cell]) -> dict[str, Any]:
 
 
 def _route_row(model: str, provider: str, cells: list[_Cell]) -> dict[str, Any]:
+    """One card of the Models page. A session that used the model through two providers is on two cards, so
+    :func:`roll_up` adds ``model_sessions``: the distinct sessions of the model when its cards count one twice, else None."""
     figures, sessions = _sums(cells), _sessions(cells)
     return {"model": model, "billing_provider": provider, **figures, "sessions": sessions, "tool_calls": 0,
             "last_used_at": max((cell.last_used_at for cell in cells if cell.last_used_at is not None), default=None),
@@ -128,7 +130,8 @@ def _route_row(model: str, provider: str, cells: list[_Cell]) -> dict[str, Any]:
 
 def _attribute_tool_calls(routes: list[dict[str, Any]], sessions: list[dict[str, Any]]) -> None:
     """Add each session's tool calls to a route row, in place. They are session-level, not per call (#71778), so they go
-    to the route the session row records, else to the largest row of that model."""
+    to the route the session row records, else to the largest row of that model, else to the one route that served the
+    session: a voice turn runs on its own model and leaves the session under its main one, which then has no row."""
     by_route = {(row["model"], row["billing_provider"]): row for row in routes}
     by_model: dict[str, dict[str, Any]] = {}
     for row in routes:
@@ -136,6 +139,8 @@ def _attribute_tool_calls(routes: list[dict[str, Any]], sessions: list[dict[str,
     for session in sessions:
         model = session["model"] or ""
         row = by_route.get((model, session["billing_provider"] or "")) or by_model.get(model)
+        if row is None and len(served := {(cell.model, cell.provider) for cell in _cells(session)}) == 1:
+            row = by_route[served.pop()]
         if row is not None:
             row["tool_calls"] += session["tool_call_count"] or 0
 
@@ -147,13 +152,21 @@ def roll_up(sessions: list[dict[str, Any]]) -> UsageRollup:
     routes = _by_volume([_route_row(model, provider, of_route)
                          for (model, provider), of_route in _grouped(cells, lambda cell: (cell.model, cell.provider)).items()])
     _attribute_tool_calls(routes, sessions)
+    by_model = _by_volume([_model_row(model, of_model) for model, of_model in _grouped(cells, lambda cell: cell.model).items()])
+    model_sessions = {row["model"]: row["sessions"] for row in by_model}
+    on_cards = Counter()
+    for route in routes:
+        on_cards[route["model"]] += route["sessions"]
+    for route in routes:
+        distinct = model_sessions[route["model"]]
+        route["model_sessions"] = distinct if on_cards[route["model"]] > distinct else None
     return UsageRollup(
         totals={"total_input": total["input_tokens"], "total_output": total["output_tokens"],
                 "total_cache_read": total["cache_read_tokens"], "total_reasoning": total["reasoning_tokens"],
                 "total_estimated_cost": total["estimated_cost"], "total_actual_cost": total["actual_cost"],
                 "total_sessions": len(sessions), "total_api_calls": total["api_calls"]},
         daily=_daily(sessions, cells),
-        by_model=_by_volume([_model_row(model, of_model) for model, of_model in _grouped(cells, lambda cell: cell.model).items()]),
+        by_model=by_model,
         by_route=routes,
         by_task=_by_volume([_task_row(task, of_task)
                             for task, of_task in _grouped((cell for cell in cells if cell.task), lambda cell: cell.task).items()]),

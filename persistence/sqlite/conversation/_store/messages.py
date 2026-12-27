@@ -1166,19 +1166,6 @@ def set_user_message_content(holder: StoreHolder, session_id: str, row_id: int, 
         row_id, display_metadata_patch)
 
 
-def deactivate_message(holder: StoreHolder, session_id: str, row_id: int) -> int:
-    """Deactivate ONE known row (id-addressed, idempotent; returns the affected row count). Used by
-    the queued-prompt drain: the row written at accept time sits ahead of the in-flight turn's
-    assistant reply, and the drain re-appends an identical row at the transcript end — leaving the
-    early row active would put two user rows before that reply and the alternation repair would
-    glue the two turns into one. The durable row is preserved (inactive), never deleted."""
-    if not session_id or isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0:
-        return 0
-    return holder._write_rowcount(
-        "UPDATE messages SET active = 0 WHERE id = ? AND session_id = ?",
-        (row_id, session_id))
-
-
 def resolve_active_row_id(holder: StoreHolder, session_id: str, row_id: int) -> Optional[int]:
     """The active row that still carries *row_id*'s message: *row_id* itself while active, else the one
     row an in-place compaction re-sequenced it into (``_clone_message_rows`` copies role, content and
@@ -1201,7 +1188,7 @@ def deactivate_messages_by_display_kind(holder: StoreHolder, session_id: str, di
     The durable counterpart to the in-memory strip a self-replacing pivot performs: the in-memory path
     drops the prior entry so N pivots leave one, but a durable append has no such step, so every switch
     left another active row and all of them replayed on resume. Rows are preserved (inactive), never
-    deleted — the same contract as :meth:`deactivate_message`, keyed by class instead of by id.
+    deleted. Unlike ``deactivate_message`` this leaves the session's counters as they are.
     """
     if not session_id or not display_kind:
         return 0

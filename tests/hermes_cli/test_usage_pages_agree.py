@@ -18,10 +18,10 @@ from hermes_cli.web_routers import analytics
 DAY = 86400
 
 
-def _call(store, session_id, model, tokens, *, task=""):
+def _call(store, session_id, model, tokens, *, task="", provider="p"):
     store.usage.queue_usage(session_id, UsageDelta(
         tokens=TokenCounts(input_tokens=tokens, output_tokens=tokens // 10), api_call_count=1,
-        route=BillingRoute(model=model, billing_provider="p"), task=task))
+        route=BillingRoute(model=model, billing_provider=provider), task=task))
     assert store.usage.flush_usage()
 
 
@@ -123,3 +123,25 @@ def test_a_session_without_per_call_rows_counts_once_from_its_counters(pages, st
     usage, models = pages()
     assert _inputs(usage["by_model"]) == {"big": 1000 + 5000 + 470, "small": 500}
     _assert_one_answer(store, usage, models)
+
+
+def test_tool_calls_of_a_voice_only_session_go_to_the_route_that_served_it(pages, store):
+    """A voice turn leaves ``sessions.model`` on the main model, which then has no card."""
+    seed_session(store, "voice", "cli", model="main-model")
+    _call(store, "voice", "voice-model", 10, task="voice_chat", provider="voicep")
+    _sql(store, "UPDATE sessions SET tool_call_count = 1 WHERE id = 'voice'")
+    _, models = pages()
+    cards = {(row["model"], row["provider"]): row["tool_calls"] for row in models["models"]}
+    assert cards[("voice-model", "voicep")] == 1
+    assert "main-model" not in {model for model, _ in cards}
+
+
+def test_a_session_on_two_providers_of_a_model_is_one_session_of_the_model(pages, store):
+    _call(store, "warm", "big", 50, provider="q")
+    for provider in ("p", "q"):
+        _call(store, "warm", "lone", 5, provider=provider)
+    _, models = pages()
+    cards = {(row["model"], row["provider"]): (row["sessions"], row["model_sessions"]) for row in models["models"]}
+    assert (cards["big", "p"], cards["big", "q"]) == ((3, 3), (1, 3))
+    assert (cards["lone", "p"], cards["lone", "q"]) == ((1, 1), (1, 1))
+    assert cards["small", "p"][1] is None          # its cards count nobody twice

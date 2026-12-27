@@ -134,7 +134,7 @@ def _model_capabilities(provider: str, model_name: str) -> dict:
 
 _MODEL_CARD_KEYS = (
     "input_tokens", "output_tokens", "cache_read_tokens", "reasoning_tokens",
-    "estimated_cost", "actual_cost", "sessions", "api_calls", "tool_calls",
+    "estimated_cost", "actual_cost", "sessions", "model_sessions", "api_calls", "tool_calls",
     "last_used_at", "avg_tokens_per_session",
 )
 

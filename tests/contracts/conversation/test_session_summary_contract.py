@@ -94,8 +94,8 @@ def test_summary_counts_follow_the_counters_through_a_deactivation(backend, scop
     assert store_a.messages.deactivate_message(sid, transcript[1].id)
     got = store_a.sessions.summary(sid)
     assert got is not None
-    # CONTRACT: the row carries the transcript counters, which a deactivation leaves where the inserts put them.
-    assert (got.session.message_count, got.session.tool_call_count) == (3, 2)
+    # CONTRACT: the row carries the transcript counters, and a deactivated row and its calls are off them.
+    assert (got.session.message_count, got.session.tool_call_count) == (2, 0)
 
 
 def test_never_recorded_facets_read_as_zero_none_and_started_at(backend, scope_a):

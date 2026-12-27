@@ -115,7 +115,7 @@ class _StoredRow:
 class _Transcript:
     rows: list[_StoredRow] = field(default_factory=list)
     rewind_count: int = 0
-    # The store keeps message/tool-call counters that inserts bump and recounting writes (replace, rewind, compaction) set to the active rows; deactivation and an owned rewrite leave them alone. The skew is what those non-counting writes moved since the last recount.
+    # The store keeps message/tool-call counters that inserts bump and recounting writes (replace, rewind, compaction) set to the active rows, and ``deactivate_message`` takes its row off; a deactivation by kind or of queue rows and an owned rewrite leave them alone. The skew is what those non-counting writes moved since the last recount.
     counter_skew_messages: int = 0
     counter_skew_tool_calls: int = 0
 
