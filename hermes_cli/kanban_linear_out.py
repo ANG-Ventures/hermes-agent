@@ -948,10 +948,10 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
 
 
 def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict],
-                 comments: Any) -> Optional[tuple[str, str]]:
+                 comments: Any, stuck: Any = ()) -> Optional[tuple[str, str]]:
     """The decision on the pre-read ``remote``, before any send: ``(CONFIRMED, "")`` when Linear holds it already,
     ``CONFLICT`` when a person changed the card's text or a confirmed comment has diverged, None = send it (card
-    text about to be sent is stored first). :func:`_deliver` and every batch of :func:`flush_cards` decide here."""
+    text about to be sent is stored first). ``stuck``: what a card that may not be sent is held for if nothing else is."""
     if rev.kind == "card" and remote and remote.get("status_request"):
         reason = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
         if reason:
@@ -974,7 +974,7 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
         _hold(conn, rev, remote, ORIGIN_LINE, comments)   # H1: an unsupported record; nothing is sent over it
         return CONFLICT, ORIGIN_LINE
     from hermes_cli import kanban_linear_person as person
-    held = person.edits(conn, rev, remote)
+    held = person.edits(conn, rev, remote) or stuck
     if held:   # B3: one hold for every field a person changed, both values of priority in the record, nothing sent
         _hold(conn, rev, remote, _hold_reason(rev, remote, held), comments)
         return CONFLICT, "person_edit"
@@ -1159,11 +1159,11 @@ def _next(conn: sqlite3.Connection, enr: cap.Enrollment, transport: Transport, c
                 return "skip", f"link {key}: {CARD_ID}:{end}"
     rev = Revision(kind, key, snap[0], _remote_id(conn, enr.enrollment_id, kind, key, card), snap[1])
     refused = _refusal(conn, transport, rev)
-    if refused:   # W6 F1: egress decides before any request; a refusal reads and sends nothing
+    if refused:   # W6 F1: egress decides before any request; a refused card stops the card, a comment or link only itself
         if SECRET_PATTERN_EGRESS in refused:
             getattr(transport, "secret_texts", {})[(kind, key, refused.rpartition(":")[2])] = sr.REFUSED
-        # a refused card revision stops the card; a comment or link is independent of the card's own fields
-        return ("stop", (PENDING, refused)) if kind == "card" else ("skip", refused)
+        from hermes_cli import kanban_linear_person as person
+        return person.refused_card(conn, transport, rev, refused) if kind == "card" else ("skip", refused)
     if kind == "link" and (refused := _unsent_refusal(conn, transport, dest)):
         return "skip", f"link {key}: {refused}"   # it waits behind that card
     return "send", rev
@@ -1570,8 +1570,9 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             prior is not None and prior != _guard("priority", live["priority"]))
         # H1: the read put the card's current local header on Linear's text; only that comes off for the baseline,
         # and ``person`` keeps it on the local body. A Linear text led by ``origin:`` is never applied.
+        from hermes_cli import kanban_linear_person as person
+        before = person.before_release(conn, transport, card).get("body")
         if stands == "person":   # t_1e895c38: what the mark of a masked text hides is back
-            before = (cap._state(conn, "card", card) or {}).get("body")
             restored = found if origin_in_linear(found["body"], before) else km.imported(conn, card, found, before)
             if restored is None:
                 raise LinearOutRefused(REFUSE_MARK, f"refused: the mark '{km.MARK}' in {card}'s Linear "
@@ -1591,7 +1592,6 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             if not held_priority and "initial_priority" in first:
                 baseline.pop("priority", None)
             if getattr(transport, "person_edits", False):
-                from hermes_cli import kanban_linear_person as person
                 found, baseline = person.release(conn, transport, card, reason, found, state, baseline, stands)
                 if first.get("ack_issue"):
                     person.settle_ack(conn, first, {"status", *baseline})

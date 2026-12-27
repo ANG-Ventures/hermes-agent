@@ -675,7 +675,10 @@ _FORK_PROPERTIES: dict[str, dict[str, Any]] = {'KANBAN_LIST_SCHEMA': {'all': {'t
                                                         'Recorded as an audited '
                                                         'completion_draft_override event. See '
                                                         'draft_kind for what happens to the PR. '
-                                                        'Empty is refused.'},
+                                                        'Empty is refused. A merge_hold on a PR '
+                                                        'that owes no operator read is refused '
+                                                        'unless the reason ends with '
+                                                        '`until: <what ends the hold>`.'},
                             'draft_kind': {'type': 'string', 'enum': ['merge_hold', 'keep_draft'],
                                            'description': 'With draft_ok: which override. '
                                                           'merge_hold (default): you want a merge '
