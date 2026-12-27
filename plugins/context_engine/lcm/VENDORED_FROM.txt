@@ -65,7 +65,8 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
   - FTS rebuild beside the live index (t_01b29a43, 2026-12-27): fts_rebuild.py (fork-only). Upstream rebuilds in one
     statement under the write lock. db_bootstrap.py uses it for more than INLINE_STRUCTURAL_REBUILD_MAX_ROWS rows
     (`_rebuild_beside`) and finishes an interrupted one at engine start; its drop helpers moved to fts_index.py, whose
-    `_drop_fts_table` also copes with a missing `_data` table. command.py repairs on a connection of its own.
+    `_drop_fts_table` also copes with a missing `_data` table. command.py repairs, and maintenance.py backs up,
+    on a connection of its own.
     Canary: tests/context_engine/test_lcm_fts_rebuild_beside.py.
   - A lock, an interrupt or a full disk is no sign of index damage (t_01b29a43): sqlite_util.py
     `says_nothing_about_the_data`, used by fts_index.py, fts_integrity.py and command.py. Same canary.

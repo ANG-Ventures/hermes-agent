@@ -9,10 +9,13 @@ formatting, and the store/dag/lifecycle connection handling lives in one place.
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 import sqlite3
 from typing import Any
+
+from .sqlite_util import connect_read
 
 
 def flush_engine_connections(engine) -> None:
@@ -38,6 +41,13 @@ def flush_engine_connections(engine) -> None:
         query_views.commit()
 
 
+def _copy_committed(db_path: Path, dest: sqlite3.Connection) -> None:
+    """On a connection of its own: ``MessageStore.backup`` keeps the store's lock, so every save of this process waited
+    for the whole copy (38 s for 9 GB)."""
+    with closing(connect_read(str(db_path))) as source:
+        source.backup(dest)
+
+
 def backup_database(engine) -> dict[str, Any]:
     db_path = Path(engine._store.db_path)
     if not db_path.exists():
@@ -57,7 +67,7 @@ def backup_database(engine) -> dict[str, Any]:
 
         dest = sqlite3.connect(str(backup_path))
         try:
-            engine._store.backup(dest)
+            _copy_committed(db_path, dest)
         finally:
             dest.close()
     except (OSError, sqlite3.Error) as exc:
@@ -103,7 +113,7 @@ def rotate_backup_database(engine) -> dict[str, Any]:
             tmp_path.unlink()
         dest = sqlite3.connect(str(tmp_path))
         try:
-            engine._store.backup(dest)
+            _copy_committed(db_path, dest)
         finally:
             dest.close()
         # Atomic replace so the rolling slot is never half-written.

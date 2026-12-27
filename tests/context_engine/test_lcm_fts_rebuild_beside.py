@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from plugins.context_engine.lcm import command, fts_integrity, fts_rebuild
+from plugins.context_engine.lcm import command, fts_integrity, fts_rebuild, maintenance
 from plugins.context_engine.lcm import db_bootstrap as B
 from plugins.context_engine.lcm.command import handle_lcm_command
 from plugins.context_engine.lcm.config import LCMConfig
@@ -174,6 +174,20 @@ def test_an_engine_start_finishes_the_rebuild_of_a_dead_process(db, monkeypatch,
     _assert_sound(db)
 
 
+def test_an_engine_start_discards_a_new_index_that_cannot_be_filled_further(db, monkeypatch):
+    store = _store(db)
+    conn = B._open_background_connection(str(db))
+    fts_rebuild._start(conn, SPEC)
+    conn.execute("DROP TRIGGER messages_fts_rebuild_insert")  # so it may have missed rows
+    conn.commit()
+    conn.close()
+    store.close()
+    monkeypatch.setattr(fts_rebuild, "STALE_S", 0.0)
+    MessageStore(db).close()
+    B.join_background_integrity_scans(30)
+    _assert_sound(db)
+
+
 def test_two_rebuilds_of_one_index_share_the_work(db, monkeypatch):
     store = _store(db)
     _lose_a_row(store._conn)
@@ -224,6 +238,44 @@ def test_repair_apply_is_not_part_of_another_threads_open_ingest(db, monkeypatch
     assert "status: ok" in text and "messages_fts_rebuilt: yes" in text
     engine.shutdown()
     _assert_sound(db)
+
+
+class _Now:
+    @staticmethod
+    def now():
+        return _Now
+
+    @staticmethod
+    def strftime(_format):
+        return "now"
+
+
+def test_a_save_does_not_wait_for_the_backup_that_repair_apply_makes(db, tmp_path, monkeypatch):
+    engine = LCMEngine(config=LCMConfig(database_path=str(db)), hermes_home=str(db.parent))
+    store = engine._store
+    store.append("s", {"role": "user", "content": "before the backup"})
+    holder = sqlite3.connect(tmp_path / "lcm-now.sqlite3", check_same_thread=False)
+    holder.execute("CREATE TABLE t(x)")
+    holder.execute("BEGIN EXCLUSIVE")  # the backup cannot end before this does
+
+    monkeypatch.setattr(maintenance, "datetime", _Now)
+    monkeypatch.setattr(engine, "backup_dir", lambda: tmp_path)
+    backup, save = threading.Thread(target=maintenance.backup_database, args=(engine,)), threading.Thread(
+        target=lambda: store.append("s", {"role": "user", "content": "during the backup"}))
+    backup.start()
+    backup.join(0.5)
+    save.start()
+    save.join(5)
+    saved_meanwhile = not save.is_alive() and backup.is_alive()
+    holder.rollback()
+    holder.close()
+    backup.join(10)
+    save.join(10)
+    assert saved_meanwhile
+    engine.shutdown()
+    copy = sqlite3.connect(tmp_path / "lcm-now.sqlite3")
+    assert copy.execute("SELECT count(*) FROM messages").fetchone()[0] >= 1
+    copy.close()
 
 
 @pytest.mark.parametrize("message", ["database is locked", "database table is locked"])
