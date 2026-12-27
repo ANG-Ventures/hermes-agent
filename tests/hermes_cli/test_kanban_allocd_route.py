@@ -592,18 +592,11 @@ def test_on_retry_of_a_card_never_reuses_the_previous_runs_live_row(home, allocd
     assert [r["id"] for r in live if r["until"] > time.time()] == [second]
 
 
-def test_admission_key_is_stable_inside_one_admit_across_the_fallback(home, monkeypatch):
-    """The one key alloc_client.admit gets is the one its fallback reuses: allocd
-    unreachable -> the fallback books under that same key (one row, no double admit)."""
-    seen = []
-    real = alloc_client._fallback_admit
-
-    def spy(consumer, **kw):
-        seen.append(kw["job_id"])
-        return real(consumer, **kw)
-
+def test_unreachable_allocd_starts_nothing_and_books_nothing(home, monkeypatch):
+    """allocd is the only writer of its ledger: with no answer from it the take is refused with the reason, on
+    allocd's own host too, and no row is written that a later booking could double."""
     monkeypatch.setenv("ALLOCD_URL", "http://127.0.0.1:9")          # refused: a liveness fault
-    monkeypatch.setattr(alloc_client, "_fallback_admit", spy)
+    monkeypatch.setattr(alloc_client, "ledger_is_local", lambda table=None, root=None: True)
     calls = []
     real_admit = alloc_client.admit
 
@@ -616,9 +609,10 @@ def test_admission_key_is_stable_inside_one_admit_across_the_fallback(home, monk
     _pressure_from_fleet(home, f)
     plan = _plan(home, f, now=time.time())
     plan.signal.allocd = kh.ALLOCD_ON
-    plan.take("alpha", job_id="t_fb")
+    assert plan.take("alpha", job_id="t_fb") is None
+    assert "allocd_unreachable_remote" in plan.refusal
     assert len(calls) == 1 and calls[0].startswith("t_fb#")
-    assert seen == calls                                  # the fallback replays the SAME key
+    assert not placement.live_reservations(home / placement.RESERVATIONS_REL)
 
 
 def test_replacement_reservation_survives_a_restart(home, allocd, monkeypatch):
