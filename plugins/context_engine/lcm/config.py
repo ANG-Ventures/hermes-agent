@@ -264,7 +264,7 @@ def _load_hermes_config_yaml(text: str | None = None) -> dict[str, Any]:
     return root
 
 
-_SUPPORTED_LCM_CONFIG_YAML_KEYS = {"context_threshold", "fresh_tail_shrink_over_threshold", "replay_identity"}
+_SUPPORTED_LCM_CONFIG_YAML_KEYS = {"context_threshold", "fresh_tail_shrink_over_threshold", "lock_hold_ledger", "replay_identity"}
 
 
 def _ignored_lcm_config_yaml_keys(cfg: dict[str, Any] | None = None) -> list[str]:
@@ -385,6 +385,11 @@ def _hermes_lcm_value(key: str):
         return (cfg.get("lcm") or {}).get(key)
     except Exception:
         return None
+
+
+def lock_hold_ledger_enabled() -> bool:
+    """``lcm.lock_hold_ledger`` (default on): record holds of the lcm.db write lock of 2 s or more."""
+    return not _config_bool_disabled(_hermes_lcm_value("lock_hold_ledger"))
 
 
 def _hermes_lcm_int(key: str, default: int) -> int:

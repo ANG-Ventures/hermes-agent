@@ -11,6 +11,7 @@ from persistence.conversation.messages import (
     BatchAppendProgress, NewMessage, RowDisposition, RowUids, TranscriptRead, TranscriptView, batch_progress, stamp_live,
 )
 from persistence.conversation.sessions import NewSession
+from tests.contracts._sqlite_backend import SQLITE_BACKENDS
 
 
 class _Injected(RuntimeError):
@@ -19,7 +20,7 @@ class _Injected(RuntimeError):
 
 def _fail_chunk(backend_name: str, monkeypatch, chunk: int) -> None:
     """Make the row insert of the ``chunk``-th write (1-based) raise ``_Injected`` after its rows went in, inside that write, so the backend must undo the chunk."""
-    if backend_name == "sqlite":
+    if backend_name in SQLITE_BACKENDS:
         from persistence.sqlite.conversation._store import messages as module
 
         name = "_insert_message_rows"

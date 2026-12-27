@@ -37,7 +37,7 @@ from tools.mcp.schema import (
     _render_mcp_dropped_block_notice, _render_mcp_resource_block, _strip_reserved_meta_keys,
     _truncate_mcp_text_result)
 from tools.mcp.errors import (
-    _TOOL_CALL_REJECTIONS, _TOOL_CALL_STATUSES, _SessionRejectedBeforeDispatch, _auth_error_detail,
+    CLIENT_TURN_ID_META_KEY, TURN_ID_META_KEY, _TOOL_CALL_REJECTIONS, _TOOL_CALL_STATUSES, _SessionRejectedBeforeDispatch, _auth_error_detail,
     _http_rejection_detail, _is_auth_error, _is_jsonrpc_session_refusal, _is_session_expired_error,
     _is_ts_session_gate_error, _mcp_call_failed_message)
 from tools.mcp.errors import liveness_for
@@ -524,7 +524,7 @@ async def _answer_input_requests(session, server_name: str, tool_name: str, requ
 
 
 async def _call_tool_answering_input(session, server_name: str, tool_name: str, args: dict, extra: dict,
-                                     *, turn_id_for_frame=None):
+                                     *, turn_meta_for_frame=None):
     """``session.call_tool`` that completes SEP-2322 ``InputRequiredResult`` round-trips (MCP 2026-07-28,
     e.g. a server asking the user to approve the call). Embedded requests run through the session's own sampling/
     elicitation/roots callbacks (``dispatch_input_request``, the table the handshake-era server->client path
@@ -535,8 +535,8 @@ async def _call_tool_answering_input(session, server_name: str, tool_name: str, 
     responses, state, rounds = None, None, 0
     while True:
         frame = extra
-        if turn_id_for_frame is not None and (turn_id := turn_id_for_frame()) is not None:
-            frame = {**extra, "meta": {"hermes/turn_id": turn_id}}
+        if turn_meta_for_frame is not None and (meta := turn_meta_for_frame()):
+            frame = {**extra, "meta": meta}
         result = await session.call_tool(tool_name, arguments=args, input_responses=responses,
                                          request_state=state, allow_input_required=True, **frame)
         if getattr(result, "result_type", None) != "input_required":
@@ -550,7 +550,7 @@ async def _call_tool_answering_input(session, server_name: str, tool_name: str, 
 
 
 async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict,
-                                        progress_callback=None, *, turn_id_for_frame=None):
+                                        progress_callback=None, *, turn_meta_for_frame=None):
     """``session.call_tool`` that fails fast when the stdio child is/gets dead: pre-call (a dead
     child must not hold the slot for the full timeout) and mid-call (race against
     ``_watch_stdio_children``). Both raise :class:`_StdioChildExited` for the respawn path, which
@@ -568,7 +568,7 @@ async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str
     extra = {"progress_callback": progress_callback} if progress_callback is not None else {}
     _session = server.session
     _call_coro = _call_tool_answering_input(
-        _session, server_name, tool_name, args, extra, turn_id_for_frame=turn_id_for_frame)
+        _session, server_name, tool_name, args, extra, turn_meta_for_frame=turn_meta_for_frame)
     _is_http_fn = getattr(server, "_is_http", None)
     _http = callable(_is_http_fn) and _is_http_fn() is True
     _watch_children = getattr(server, "_watch_http_session" if _http else "_watch_stdio_children", None)
@@ -820,10 +820,15 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
         turn_kwargs = {}
         if sends_turn_id():
             from agent.aux_accounting import get_blackbox_turn
+            from gateway.session_surface import surface_client_turn_id  # health: allow PLC0415 -- opted-in servers only
 
+            turn_meta = {}
             if binding := get_blackbox_turn():
-                turn_id = binding[1]
-                turn_kwargs["turn_id_for_frame"] = lambda: turn_id if sends_turn_id() else None
+                turn_meta[TURN_ID_META_KEY] = binding[1]
+            if client_turn_id := surface_client_turn_id():
+                turn_meta[CLIENT_TURN_ID_META_KEY] = client_turn_id
+            if turn_meta:
+                turn_kwargs["turn_meta_for_frame"] = lambda: dict(turn_meta) if sends_turn_id() else None
 
         async def _on_progress(progress, total, message):
             if report is not None:

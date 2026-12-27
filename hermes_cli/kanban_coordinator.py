@@ -54,7 +54,7 @@ import time
 import uuid
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
@@ -99,6 +99,7 @@ READ_TOOLS = frozenset({"kanban_show", "kanban_list", "kanban_attachments", "kan
 # The function runs on the home with the caller's keyword arguments and returns something JSON can carry.
 READERS = {
     "slash": "hermes_cli.kanban:run_slash",
+    "slash-created": "hermes_cli.kanban_coordinator:slash_created_here",
     "subscribe": "hermes_cli.kanban_db_notify:subscribe_chat",
     "notify-pending": "gateway.kanban_watchers_notifier:home_pending",
     "notify-claim": "gateway.kanban_watchers_notifier:home_claim",
@@ -997,26 +998,41 @@ def at_home(reader: str, pointer: Optional[Pointer] = None, /, **kwargs: Any) ->
     return json.loads(done.stdout.strip().splitlines()[-1])
 
 
-def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Optional[bool] = None,
-              chat_admin_key: Optional[str] = "allow_admin_from") -> str:
-    """``/kanban <rest>`` typed in a chat or the CLI: ``hermes_cli.kanban.run_slash`` here, or on the board's home
-    when the board is away. The verbs sent are those of :data:`FORWARDED_VERBS`, as for ``hermes kanban``."""
+def slash_created_here(rest: str, **kw: Any) -> list:
+    """``hermes_cli.kanban.run_slash`` on this computer, as ``[text, id of the card a create made or None]``."""
+    from hermes_cli import kanban
+    from hermes_cli.kanban_output import with_created
+    return with_created(partial(kanban.run_slash, rest, **kw))
+
+
+def run_slash(rest: str, **kw: Any) -> str:
+    """``/kanban <rest>`` typed in a chat or the CLI: the text of :func:`run_slash_created`."""
+    return run_slash_created(rest, **kw)[0]
+
+
+def run_slash_created(rest: str, *, session_id: Optional[str] = None, chat_admin: Optional[bool] = None,
+                      chat_admin_key: Optional[str] = "allow_admin_from") -> tuple[str, Optional[str]]:
+    """``/kanban <rest>``: :func:`slash_created_here`, or the same on the board's home when the board is away. The verbs sent are those of :data:`FORWARDED_VERBS`, as for ``hermes kanban``. ``(text, card id)``: the id
+    of the card a ``create`` made, None for anything else, a refusal included whatever its text repeats."""
     from hermes_cli import kanban
     pointer = away()
     action = kanban.slash_action(rest) if pointer is not None else None
     if pointer is None or action is None or action == "coordinator" or action in LOCAL_VERBS:    # None: help, usage error
-        return kanban.run_slash(rest, session_id=session_id, chat_admin=chat_admin, chat_admin_key=chat_admin_key)
+        text, made = slash_created_here(rest, session_id=session_id, chat_admin=chat_admin,
+                                        chat_admin_key=chat_admin_key)
+        return text, made
     from hermes_cli.kanban_read import READ_ACTIONS
     refusal = _not_forwarded(pointer, action, reads=action in READ_ACTIONS and action != "placement-holds")
     if refusal:
-        return f"kanban: {refusal}"
+        return f"kanban: {refusal}", None
     if chat_admin is None and kanban.WEB_CHAT_SURFACE.get():        # read where the chat is: the home has no surface
         chat_admin, chat_admin_key = False, None
     try:
-        return at_home("slash", pointer, rest=rest, session_id=session_id or kanban._caller_session_id(),
-                       chat_admin=chat_admin, chat_admin_key=chat_admin_key)
+        text, made = at_home("slash-created", pointer, rest=rest, session_id=session_id or kanban._caller_session_id(),
+                             chat_admin=chat_admin, chat_admin_key=chat_admin_key)
+        return text, made
     except KanbanBoardAway as exc:
-        return f"kanban: {exc}"
+        return f"kanban: {exc}", None
 
 
 def _plugins_dir() -> Path:

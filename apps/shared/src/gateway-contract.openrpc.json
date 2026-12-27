@@ -13120,6 +13120,18 @@
             "default": null,
             "title": "Turn System Context"
           },
+          "client_turn_id": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Client Turn Id"
+          },
           "declared_cache_scope": {
             "anyOf": [
               {
@@ -13414,6 +13426,19 @@
             ],
             "default": null,
             "title": "System Context"
+          },
+          "client_turn_id": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Client Turn Id"
           },
           "room": {
             "anyOf": [
@@ -52757,6 +52782,18 @@
             ],
             "default": null,
             "title": "Labels"
+          },
+          "client_turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Client Turn Id"
           }
         },
         "required": [
