@@ -42,10 +42,10 @@ from agent.subagents.child_run import (
     _Heartbeat, _validate_child_output_schema,
 )
 from agent.subagents.config import (
-    DEFAULT_MAX_ITERATIONS, _DEFAULT_MAX_CONCURRENT_CHILDREN, _get_max_async_children, _get_max_concurrent_children,
+    _RUNTIME_PROVIDER_CUSTOM, DEFAULT_MAX_ITERATIONS, _DEFAULT_MAX_CONCURRENT_CHILDREN, _get_max_async_children, _get_max_concurrent_children,
     _get_detached_background, _get_max_spawn_depth, _get_oneshot_max_children, _get_orchestrator_enabled,
     _get_max_iterations, _inherit_parent_capabilities, _merge_request_overrides, _resolve_child_credential_pool,
-    _resolve_child_runtime, _resolve_delegation_credentials,
+    _get_unit_store, _resolve_child_runtime, _resolve_delegation_credentials,
     _subagent_auto_approve, _subagent_auto_deny,
 )
 from agent.subagents import batch as _batch_mod
@@ -100,7 +100,6 @@ from typing import Callable, Tuple
 from agent.interrupt_compat import request_hard_interrupt
 from agent.session_activity import format_iteration_progress
 from tools.builtin.files import state as file_state
-from agent.subagents.config import _RUNTIME_PROVIDER_CUSTOM
 # Sibling-owned helpers the fork's inline _run_single_child / delegate_task still call directly.
 from agent.subagents.registry import _close_subagent_steering
 from agent.subagents.results import (
@@ -108,6 +107,7 @@ from agent.subagents.results import (
 )
 from tools.delegate_tool_tasks import _recover_tasks_from_json_string, _validate_batch_tasks
 from tools.registry import tool_error
+from tools.unit_recall import reading_own_lineage
 
 
 _ROLES = frozenset({"leaf", "orchestrator"})
@@ -4275,7 +4275,7 @@ def build_recovered_delegation_runner(
             raise ValueError("recovered delegate_task returned a non-object payload")
         return parsed
 
-    return _runner
+    return reading_own_lineage(_runner) if _get_unit_store() == "own" else _runner
 
 
 def _credential_overrides(creds: dict[str, Any], routing_cfg: dict[str, Any]) -> dict[str, Any]:

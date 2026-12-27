@@ -94,7 +94,7 @@ def _db_path_for(parent_agent: Any = None) -> Any:
     from persistence_assembly import Persistence, profile_scope
     db = getattr(parent_agent, "_session_db", None)
     if isinstance(db, Persistence):
-        return db.scope
+        return db.scope.home_scope  # boot recovery and the parent look there, not in a unit's own store
     path = getattr(db, "db_path", None)
     if isinstance(path, (str, Path)):
         return Path(path)
