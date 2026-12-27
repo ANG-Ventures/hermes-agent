@@ -143,6 +143,11 @@ def _get_background_runtime() -> str:
     value = str(_load_config().get("background_runtime") or "in_process").strip().lower()
     return "kanban" if value == "kanban" else "in_process"
 
+def _get_unit_store() -> str:
+    """delegation.unit_store: ``"own"`` gives a kanban unit its own session store
+    (``tools/delegation_unit_store.py``); anything else (default ``"home"``) keeps the profile's shared one."""
+    return "own" if str(_load_config().get("unit_store") or "").strip().lower() == "own" else "home"
+
 def _get_kanban_launch_fallback() -> str:
     """delegation.background_kanban_fallback: where a kanban-eligible background unit runs when its card
     cannot be spawned (t_49e02567). ``"detached"`` (default) runs it as a detached child process that

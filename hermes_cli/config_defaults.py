@@ -1644,6 +1644,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # A kanban-eligible unit whose card cannot spawn: "detached" runs it as a detached child process
         # (survives a restart; never a gateway thread). "in_process" is the kill switch (t_49e02567).
         "background_kanban_fallback": "detached",
+        "unit_store": "home",  # a kanban unit's session store; "own" = a file per unit, which nothing imports back yet
         # Where a delegate_task child's terminal/file/execute_code commands run (tools/delegate_pool_placement.py):
         #   "off"     - on this host; a task's placement="pool" is not honoured (kill switch).
         #   "opt_in"  - on this host, unless the task says placement="pool": a fleet pool host leased from the
@@ -1652,8 +1653,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         #               the call is refused without the reason (t_4b6e6c7a).
         # No host can be leased: "opt_in" runs the child here and the reply's first line says so; "default" never
         # does, waits pool_wait_seconds, then fails. A finished child's workspace stays on its host workspace_retention_days (>= 1).
-        "pool_placement": "off",
-        "pool_wait_seconds": 600, "workspace_retention_days": 3,
+        "pool_placement": "off", "pool_wait_seconds": 600, "workspace_retention_days": 3,
         "surface_child_process_notifications": False, "storage_retry": False,
         "resumable_ttl_hours": 48, "max_resumable": 32, "auto_resume": False, "auto_resume_deadline_minutes": 360,
     },
