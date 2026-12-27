@@ -31,7 +31,10 @@ def plan(kwp):
              for i, n in enumerate(("ci-box", "ace-ai", "ace-media"))]
     cfg = kwp.PoolConfig(hosts=("ci-box", "ace-ai", "ace-media"), profiles=("alpha",),
                          studio_bound_skills=("hermes-config-editing", "safe-gateway-restart"),
-                         pool_hosts=tuple(hosts))
+                         pool_hosts=tuple(hosts),
+                         # What the live skill index marks fleet-ssh (t_7648ee45); the list the code held before.
+                         ssh_skills=frozenset({"fleet-host-diagnosis", "ssh-machines", "unifi", "local-dns",
+                                               "media-homelab-servarr"}))
     p = kwp.plan(hosts, {}, probe=lambda h: (1.0, 16), config=cfg)
     p.band, p.spill_reason = "spilling", "load"
     return p
