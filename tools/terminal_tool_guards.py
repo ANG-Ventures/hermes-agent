@@ -740,8 +740,9 @@ def gateway_lifecycle_block(
             "Blocked: command or referenced script cannot restart, stop, or "
             "uninstall the gateway from inside the gateway process. The gateway would "
             "kill this command before it could complete (SIGTERM propagates "
-            "to child processes). Run `hermes gateway restart` from a "
-            f"separate shell outside the running gateway.{where}",
+            "to child processes). To restart it, call gateway_restart(reason=...): it asks the "
+            "user, and the restart runs after this turn ends. No call stops or uninstalls it: "
+            f"ask the user.{where}",
             "error", blocked_by=_GATEWAY_LIFECYCLE_BLOCK_MARKER,
         )
     return None

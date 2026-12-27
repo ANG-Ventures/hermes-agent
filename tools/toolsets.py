@@ -33,6 +33,8 @@ logger = logging.getLogger(__name__)
 _HERMES_CORE_TOOLS = [
     "web_search", "web_extract",
     "terminal", "process_manage",
+    # Supervised gateway only (its check_fn). In the `terminal` toolset: the terminal's restart refusal names it.
+    "gateway_restart",
     "read_file", "write_file", "patch", "search_files",
     "vision_analyze", "image_generate",
     "skills_list", "skill_view", "skill_manage",
@@ -131,7 +133,8 @@ TOOLSETS = {
         "or keyboard focus. Works with any tool-capable model.",
         ["computer_use"],
     ),
-    "terminal": _ts("Terminal/command execution and process management tools", ["terminal", "process_manage"]),
+    "terminal": _ts("Terminal/command execution and process management tools",
+                    ["terminal", "process_manage", "gateway_restart"]),
     "skills": _ts(
         "Access, create, edit, and manage skill documents with specialized "
         "instructions and knowledge",
