@@ -431,7 +431,8 @@ def _damage(home):
     (home / "state" / "delegation_units.db").write_bytes(b"this is not a database" * 400)
 
 
-def test_an_unreadable_database_is_a_registry_error_and_drops_no_result(home, completions, monkeypatch):
+@pytest.mark.parametrize("repair", ["switch off", "remove the database"])
+def test_an_unreadable_database_is_a_registry_error_and_drops_no_result(home, completions, monkeypatch, repair):
     monkeypatch.setattr(spill, "TERMINAL_BUDGET_SECONDS", 0.3)
     _switch(home, "on")
     attempt = _dispatch(home, "a")
@@ -440,11 +441,17 @@ def test_an_unreadable_database_is_a_registry_error_and_drops_no_result(home, co
                  lambda: store.locked_registry(write=False, snapshot=True).__enter__()):
         with pytest.raises(store.RegistryError):
             read()
+    assert store.admission_refusal() == "registry_error"
+    assert store.persist_dispatch(delegation_id="b", durable_spec=_spec(home), boot_id="100:1.0",
+                                  dispatched_at=time.time()) == (None, "registry_error")
     with pytest.raises(spill.ResultSpilled):
         store.append_terminal("a", attempt, {"status": "completed", "summary": "finished"}, "completed")
     akb._deliver_spilled(home, "200:2.0", {"queued": 0})
     assert len(never_lost._undelivered()) == 1 and never_lost._unclaimed() == [], "kept for the next tick"
-    _switch(home, "off")
+    if repair == "switch off":
+        _switch(home, "off")
+    else:
+        (home / "state" / "delegation_units.db").unlink()
     akb._deliver_spilled(home, "200:2.0", {"queued": 0})
     assert completions.get_nowait()["summary"] == "finished" and never_lost._undelivered() == []
 
