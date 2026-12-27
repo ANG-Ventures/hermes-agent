@@ -105,6 +105,27 @@ def test_a_long_reply_never_pushes_the_job_out_of_the_next_members_turn(room_sto
     assert prompt.index("Never send an email.") < prompt.index("END-OF-OUTPUT") < prompt.index("First take.")
 
 
+def test_an_older_job_post_never_cuts_the_users_own_reply(room_store):
+    """Once the user answers in the thread, their message is what the member acts on: it arrives whole, and the
+    job's post gets the room that is left, its limits first (t_a9a93455)."""
+    job = _job(prompt="Never send an email. " + "i" * 30_000)
+    assert delivery._deliver_result(job, "@alpha 3 drafts ready " + "o" * 50_000 + " END-OF-OUTPUT") is None
+    [post] = _posts(room_store)
+    with _handle(room_store) as store:
+        hosted_rooms.append_event(
+            store, placement=_placement(room_store), room_id=ROOM_ID, event_id="user-reply", kind="message.user",
+            authority_gateway_id=hosted_rooms.local_authority_gateway_id(), authority_epoch=1,
+            actor={"kind": "user", "id": "owner"},
+            payload={"text": "@beta " + "u" * 55_000 + " Do not send the drafts.",
+                     "thread_id": post["payload"]["thread_id"]})
+
+    prompt = _member_prompt(room_store)
+
+    assert prompt.startswith('[Discussion: ') and "You are @beta" in prompt
+    assert prompt.index("Never send an email.") < prompt.index("Do not send the drafts.")
+    assert "END-OF-OUTPUT" not in prompt
+
+
 def test_a_post_that_mentions_nobody_records_no_instructions(room_store):
     """It starts no turn, and every post counts against the gateway's room log budget."""
     assert delivery._deliver_result(_job(prompt="Never send an email."), "3 drafts ready") is None

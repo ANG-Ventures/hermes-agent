@@ -680,8 +680,10 @@ def _build_prompt(
     omitted = "  [Earlier content omitted to fit this turn.]"
     available = max(0, driver.MAX_PROMPT_BYTES - fixed_bytes - len(omitted) - 2)
     selected: list[str] = []
-    # The post this member acts on, with its job's limits, is reserved first: a peer's long reply is cut, never it.
-    job_post = next((event for event in delta if event.payload.get("job_instructions")), None)
+    # A job post that opened this discussion is reserved first, limits included: a peer's long reply is cut, never
+    # it. Once the user has written after it, the user's message is the one to act on and nothing outranks it.
+    opener = next((event for event in reversed(delta) if event.kind == "message.user"), None)
+    job_post = opener if opener is not None and opener.payload.get("job_instructions") else None
     job_line = _truncate_utf8_text(
         f"  {_format_message(job_post)}", max_bytes=max(0, available - 1)) if job_post is not None else ""
     available -= len(job_line.encode("utf-8")) + 1 if job_line else 0
@@ -692,7 +694,7 @@ def _build_prompt(
             continue
         line = f"  {_format_message(event)}"
         if (line_bytes := len(line.encode("utf-8")) + 1) > available:
-            if not selected and available > 32:
+            if (not selected or event.payload.get("job_instructions")) and available > 32:
                 selected.append(_truncate_utf8_text(line, max_bytes=available - 1))
             selected.append(omitted)
             break
