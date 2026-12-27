@@ -108,12 +108,13 @@ def _build_server(board_harness: Optional[str] = None) -> Any:
 
     exposed, instructions = EXPOSED_TOOLS, _CODEX_INSTRUCTIONS
     if board_harness:
-        worker = external.in_worker_session()
-        exposed, instructions = external.WORKER_TOOLS if worker else external.BOARD_TOOLS, external.INSTRUCTIONS
+        if external.in_worker_session():  # it keeps the identity its dispatcher gave it
+            exposed, instructions = external.WORKER_TOOLS, external.WORKER_INSTRUCTIONS
+        else:
+            exposed, instructions = external.BOARD_TOOLS, external.INSTRUCTIONS
+            external.start(board_harness)
         if not external.enabled():
             exposed, instructions = (), external.OFF_MESSAGE
-        if not worker:  # a worker keeps the identity its dispatcher gave it
-            external.start(board_harness)
 
     mcp = MCPServer(
         HERMES_TOOLS_MCP_SERVER_NAME,

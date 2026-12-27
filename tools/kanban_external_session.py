@@ -32,6 +32,8 @@ INSTRUCTIONS = (
     "its assignee, a Hermes profile, unless you pass initial_status=\"blocked\" or triage=true."
 )
 
+WORKER_INSTRUCTIONS = "The Hermes kanban board, to read only: this session is working a card."
+
 # Set on a dispatched worker, on the harness a worker lane starts, and on every shell of a pool-host worker.
 _WORKER_MARKERS = ("HERMES_KANBAN_TASK", "KANBAN_LANE_RUN_UUID", "FLEET_WORKER_SESSION")
 _SESSION_ID = re.compile(rf"mcp-({'|'.join(HARNESSES)})-[0-9a-f]{{12}}")
