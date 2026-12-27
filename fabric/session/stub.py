@@ -2,7 +2,7 @@
 
 For a profile whose ``placement.sessions`` reads ``fabric`` and a conversation with a host pin, ``SessionHosts.run``
 is the turn: it asks the coordinator for the session's lease on the pinned computer (``/session/grant``, through
-``gateway.host_pin.place``), starts or reuses the session process there (``fabric.session.host``, over the worker-loop
+``gateway.host_pin.admit``, for the pin the hand-over was decided for), starts or reuses the session process there (``fabric.session.host``, over the worker-loop
 transport: one ssh connection, ``hermes_cli.kanban_loop_stub``'s home, environment and remote command), sends it the
 turn and waits for its end.
 
@@ -23,14 +23,23 @@ computer, which ``quiet_s`` gives), and the reply says that the last messages ma
 **A pin that is cleared, or the switch set back to ``local``,** ends the session on the computer it ran on before the
 turn runs here. A computer that does not say it left (silent, or its rows not copied yet) keeps the chat: the turn is
 refused and the next message asks again. ``/host clear --force`` runs it here once that computer was quiet for 45 s.
+
+**Who may say that the session left** (the checked model: skill ``verify-session-placement``). Only the session
+process whose hold for the session this holder last accepted: no other process ran a turn of it. A process started
+since (another chat's, or after a dropped connection) is not asked, and the computer counts as silent. A gateway
+that restarted remembers no process, and reads where the session ran from ``PLACED_FILE``: that computer is silent
+too, so a turn runs here only by force, 45 s after the restart at the earliest. A force names the computer it was
+given for, and any ``/host`` command or placed turn after it ends it. The line "its last messages may be missing"
+is owed from a silent leave until a reply carried it (``SILENT_FILE``), also when the first turn on the new computer
+never started.
 ``PLACED_FILE`` in the profile home keeps, for every session that was placed, whether a turn of it ran in the gateway
 since: those messages are in no copy, so such a session is not placed again. Neither is a chat that has messages and
 was never placed: nothing copies a gateway-run chat yet.
 
 **A turn the user stops** (the wait is cancelled, or the run is no longer current) sends ``stop`` to the computer.
 
-Off: ``gateway.host_pin.place`` returns None unless ``placement.sessions`` reads ``fabric`` and a pin is in force,
-and then nothing here runs but the note above, for a profile that placed a chat before.
+Off: ``run`` returns None unless ``placement.sessions`` reads ``fabric`` and a pin is in force, and then nothing
+here runs but the leave above, for a profile that placed a chat before.
 """
 from __future__ import annotations
 
@@ -45,7 +54,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Optional
 
-from fabric.connector.ownership import FENCED, ChatOwnership
+from fabric.connector.ownership import FENCED, KEYED_OPS, ChatOwnership
 from fabric.lease import STOP_AFTER_S, http_post, sleep_counting_clock
 from gateway import host_pin
 
@@ -56,6 +65,8 @@ HELLO_WAIT_S = 90.0
 LEAVE_WAIT_S = 90.0     # the far side waits 60 s for its rows to be copied before it gives the lease back
 ENTRY = "fabric.session.host"
 PLACED_FILE = host_pin.PLACED_FILE
+#: In the profile home: session id -> the computer it left without that computer's word, until a reply said so.
+SILENT_FILE = "fabric-left-silent.json"
 RAN_HERE = ""
 _noting = threading.Lock()      # two chats placed in one instant: each note reads the other's
 
@@ -67,20 +78,23 @@ class HostUnavailable(RuntimeError):
     """The session process on the pinned computer did not start, or its connection ended. ``str()`` is the line."""
 
 
-def was_placed(home: Path) -> dict[str, str]:
+def was_placed(home: Path, name: str = PLACED_FILE) -> dict[str, str]:
     try:
-        return json.loads((home / PLACED_FILE).read_text(encoding="utf-8"))
+        return json.loads((home / name).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
 
 
-def note_placed(home: Path, session_id: str, host: str) -> None:
+def note_placed(home: Path, session_id: str, host: Optional[str], name: str = PLACED_FILE) -> None:
+    """Note *host* for the session in the file *name*; None takes the session out of it."""
     with _noting:
-        held = was_placed(home)
+        held = was_placed(home, name)
         if held.get(session_id) != host:
-            fresh = home / (PLACED_FILE + ".new")
-            fresh.write_text(json.dumps({**held, session_id: host}), encoding="utf-8")
-            fresh.replace(home / PLACED_FILE)
+            held = {**held, session_id: host} if host is not None else {
+                noted: value for noted, value in held.items() if noted != session_id}
+            fresh = home / (name + ".new")
+            fresh.write_text(json.dumps(held), encoding="utf-8")
+            fresh.replace(home / name)
 
 
 class _NoConnector:
@@ -131,6 +145,7 @@ class _Process:
                  on_end: Callable[[_Process], None]) -> None:
         self.host, self.proc, self._answer, self._on_end = host, proc, answer, on_end
         self.ready, self._write, self.refusal = threading.Event(), threading.Lock(), ""
+        self.boot = ""      # the far process's own name, from its hello: a process started later has another
         # health: allow HX012 -- the reader answers on the gateway's loop, which binds the profile
         threading.Thread(target=self._read, name=f"fabric-session-{host}", daemon=True).start()
 
@@ -168,13 +183,15 @@ class SessionHosts:
                  spawn: Callable[..., subprocess.Popen] = subprocess.Popen) -> None:
         self._loop, self._ssh_argv, self._spawn = loop, ssh_argv, spawn
         self._clock = sleep_counting_clock()
+        self._started = self._clock()
         self._processes: dict[tuple[str, str], _Process] = {}       # (profile home, host) -> its connection
         self._where: dict[str, tuple[str, str]] = {}                # session id -> (profile home, host) it last ran on
         self._in_chat: dict[str, str] = {}                          # session key -> the session id it last ran
         self._starting = asyncio.Lock()                             # one start of a session process at a time
         self._turns: dict[str, dict[str, Any]] = {}                 # turn id -> {"done": future, "reply": text}
         self._leaving: dict[tuple[str, str], asyncio.Future] = {}   # (host, session id) -> its "released"
-        self._forced: set[str] = set()                              # session ids an operator forced to run here
+        self._forced: dict[str, str] = {}                           # session id -> the computer it is forced away from
+        self._ran: dict[str, tuple[str, str]] = {}                  # session id -> (host, boot) whose hold was accepted
         self._ownership: Optional[ChatOwnership] = None
 
     # ---- the holder ----------------------------------------------------------------------------------------------
@@ -198,6 +215,8 @@ class SessionHosts:
         """The holder let the frame through: its text is the turn's reply, which the gateway's own path delivers. A
         turn takes the frame of its own session from the computer it was sent to, whatever turn id the frame names."""
         action = frame["action"]
+        if action.get("op") not in KEYED_OPS:   # a read, which carries no frame header and passed no fence
+            return {"success": False, "error": "only a sent message is a turn's reply"}
         turn = self._turns.get(action.get("message_uid") or "")
         if turn is None or (turn["host"], turn["session_id"]) != (link.gateway_id, action.get("session_id")):
             return {"success": False, "error": "no turn of this gateway waits for the frame"}
@@ -222,15 +241,34 @@ class SessionHosts:
         return found[1] if found else None
 
     def quiet_s(self, session_id: str, host: str) -> float:
-        return self._ownership.quiet_s(session_id, host) if self._ownership is not None else 0.0
+        """How long this holder has not heard *host* for the session; one it never heard counts from its start."""
+        if self._ownership is None:
+            return self._clock() - self._started
+        return self._ownership.quiet_s(session_id, host)
 
-    def force_local(self, session_id: str) -> Optional[str]:
+    def _place(self, home: Path, session_id: str) -> Optional[tuple[str, str]]:
+        """(profile home, computer) the session is on: what this gateway remembers, else what the placed file says
+        (a gateway that restarted)."""
+        known = self._where.get(session_id)
+        if known is None:
+            noted = was_placed(home).get(session_id)
+            known = (str(home), noted) if noted else None
+        return known
+
+    def force_local(self, session_id: str, home: Path) -> Optional[str]:
         """``/host clear --force``: the session may run here without its pool computer's word that it left, once
-        that computer has been quiet for the lease's time. The computer's name, or None for a session on none."""
-        if session_id not in self._where:
+        that computer has been quiet for the lease's time. The computer's name, or None for a session on none. The
+        force is for that computer and this handoff: ``unforce`` and a placed turn end it."""
+        place = self._place(home, session_id)
+        if place is None:
+            self._forced.pop(session_id, None)
             return None
-        self._forced.add(session_id)
-        return self._where[session_id][1]
+        self._forced[session_id] = place[1]
+        return place[1]
+
+    def unforce(self, session_id: str) -> None:
+        """Any other ``/host`` command: a force given before it is for a handoff that is no longer asked for."""
+        self._forced.pop(session_id, None)
 
     # ---- the connection's asks -----------------------------------------------------------------------------------
 
@@ -244,16 +282,27 @@ class SessionHosts:
         """On the connection's reader thread: one ask of the session process, answered."""
         op = message.get("op")
         if op == "hello":
-            process.refusal = str(message.get("error") or "")
+            process.refusal, process.boot = str(message.get("error") or ""), str(message.get("boot") or "")
             process.ready.set()
             return None
-        if op in ("hold", "frame"):
+        if op == "hold":
+            return self._on_loop(lambda: asyncio.ensure_future(self._held(process, message)))
+        if op == "frame":
             return self._on_loop(lambda: self.offer(process.host, str(message.get("platform") or ""), message["action"]))
         if op == "done":
             return self._on_loop(lambda: self._done(message))
         if op == "released":
             return self._on_loop(lambda: self._released(process.host, message))
         return None
+
+    async def _held(self, process: _Process, message: dict) -> dict[str, Any]:
+        """A hold of *process*, answered. A session whose hold the holder accepted is this process's: it runs a turn
+        only after that, so no other process can say that the session left."""
+        answer = await self.offer(process.host, str(message.get("platform") or ""), message["action"])
+        for session_id, refusal in (answer.get("held") or {}).items():
+            if not refusal:
+                self._ran[session_id] = (process.host, process.boot)
+        return answer
 
     def _done(self, message: dict) -> None:
         turn = self._turns.get(message.get("turn") or "")
@@ -321,17 +370,18 @@ class SessionHosts:
 
     # ---- a move ----------------------------------------------------------------------------------------------------
 
-    async def _leave(self, session_id: str) -> str:
-        """Tell the computer the session last ran on that it leaves, and wait for its lease to come back. Where it
-        ran is kept until a turn of it runs elsewhere: a grant the coordinator refuses now is asked again with how
-        long that computer has been quiet. The answer: ``"left"`` (its rows are in the central copy, or this gateway
-        ran it nowhere), ``"behind"`` (it stopped and keeps the lease: rows of it are not in the copy yet) or
-        ``"silent"`` (it did not answer, or its connection is gone)."""
-        key = self._where.get(session_id)
+    async def _leave(self, session_id: str, key: Optional[tuple[str, str]] = None) -> str:
+        """Tell the computer the session last ran on (*key*, else where this gateway remembers it) that it leaves,
+        and wait for its lease to come back. Where it ran is kept until a turn of it runs elsewhere: a grant the
+        coordinator refuses now is asked again with how long that computer has been quiet. The answer: ``"left"``
+        (its rows are in the central copy, or this gateway ran it nowhere), ``"behind"`` (it stopped and keeps the
+        lease: rows of it are not in the copy yet) or ``"silent"`` (it did not answer, its connection is gone, or
+        the process there is not the one that ran the session: only that one is asked)."""
+        key = key or self._where.get(session_id)
         if key is None:
             return "left"
         process = self._processes.get(key)
-        if process is None or not process.alive:
+        if process is None or not process.alive or self._ran.get(session_id) != (process.host, process.boot):
             return "silent"
         waiting = self._leaving[process.host, session_id] = self._loop.create_future()
         try:
@@ -339,8 +389,8 @@ class SessionHosts:
             answer = await asyncio.wait_for(waiting, LEAVE_WAIT_S)
             logger.info("fabric session %s left %s: released=%s copied=%s", session_id, process.host,
                         answer.get("released"), answer.get("copied"))
-            if "copied" not in answer:      # the connection ended while it was leaving
-                return "silent"
+            if "copied" not in answer or answer.get("boot", process.boot) != process.boot:
+                return "silent"             # the connection ended while it was leaving, or another process answered
             return "left" if answer["copied"] else "behind"
         except (OSError, TimeoutError):
             logger.warning("fabric session %s: %s did not give it back; the coordinator's wait applies", session_id,
@@ -370,23 +420,28 @@ class SessionHosts:
             # asks again. Forced (`/host clear --force`), it runs here once this holder has not heard that computer
             # for the session for ``STOP_AFTER_S``: a session process stops itself 30 s after its holder's last
             # answer (``HOLDER_LOST_S``).
-            if session_id in self._where:
-                far = self._where[session_id][1]
-                left = await self._leave(session_id)
+            place = await asyncio.to_thread(self._place, home, session_id)
+            if place is not None:
+                far = place[1]
+                left = await self._leave(session_id, place)
                 quiet = self.quiet_s(session_id, far)       # read after the ask: a hold it sent meanwhile counts
-                if left != "left" and not (session_id in self._forced and quiet >= STOP_AFTER_S):
+                is_forced = self._forced.get(session_id) == far
+                if left != "left" and not (is_forced and quiet >= STOP_AFTER_S):
                     forced = (f" It is forced: {far} was last heard {quiet:.0f} s ago; send the message again in "
-                              f"{STOP_AFTER_S - quiet:.0f} s." if session_id in self._forced else "")
+                              f"{STOP_AFTER_S - quiet:.0f} s." if is_forced else "")
                     raise HostUnavailable(
                         f"{far} has not confirmed that it stopped this chat, and one conversation never runs on two "
                         f"computers. Nothing ran. The next message asks {far} again. An operator can force it with "
                         f"`/host clear --force`: the chat then runs here once {far} has been quiet for "
                         f"{STOP_AFTER_S:.0f} s, without the last messages it wrote there.{forced}")
-                self._forced.discard(session_id)
-                del self._where[session_id]
+                self._forced.pop(session_id, None)
+                self._where.pop(session_id, None)
+                self._ran.pop(session_id, None)
+                await asyncio.to_thread(note_placed, home, session_id, None, SILENT_FILE)
             if session_id in was_placed(home):
                 note_placed(home, session_id, RAN_HERE)
             return None
+        self._forced.pop(session_id, None)      # a force is for the handoff it was given for: a placed turn ends it
         before = was_placed(home).get(session_id)
         if before == RAN_HERE or (before is None and has_history):
             since = "since it last ran on a pool computer" if before == RAN_HERE else "before it was pinned"
@@ -401,15 +456,18 @@ class SessionHosts:
             # chat to one session: that one leaves first.
             await self._leave(earlier)
             del self._where[earlier]
+            self._ran.pop(earlier, None)
         self._in_chat[session_key] = session_id
-        was, left = self._where.get(session_id), "left"
+        was = await asyncio.to_thread(self._place, home, session_id)
         if was is not None and was[1].lower() != pin.lower():
-            left = await self._leave(session_id)
+            left = await self._leave(session_id, was)
             if left == "behind":
                 raise HostUnavailable(
                     f"The last messages of this chat on {was[1]} have not reached the central copy, so {pin} would "
                     f"answer without them. Nothing ran. Send the message again in a minute; if this repeats, the "
                     f"sync loop on {was[1]} is not running. `/host {was[1]}` keeps the chat there.")
+            if left == "silent":    # owed until a reply said it: the first turn on the new computer may never start
+                await asyncio.to_thread(note_placed, home, session_id, was[1], SILENT_FILE)
         post = http_post(config["fabric"]["coordinator"]["url"], token)
         asked_at = [self._clock()]
 
@@ -426,10 +484,9 @@ class SessionHosts:
                 raise
             return {"host": grant["host"], "grant": grant}
 
-        placed = await asyncio.to_thread(lambda: host_pin.place(
-            config, store, session_key, {"session_id": session_id}, ask, wait_s=wait_s, cancelled=cancelled))
-        if placed is None:
-            return None
+        # By the pin the handoff above was decided for: one read again here could name another computer, or none.
+        placed = await asyncio.to_thread(lambda: host_pin.admit(
+            {"session_id": session_id}, pin, ask, wait_s=wait_s, cancelled=cancelled))
         host, grant = placed["host"], placed["grant"]
         process = await self._process(home, profile, host, config, token)
         turn_id = uuid.uuid4().hex
@@ -462,8 +519,10 @@ class SessionHosts:
         frame = result.get("frame") or {}
         if frame and not frame.get("success"):
             logger.warning("fabric session %s: the reply from %s was refused: %s", session_id, host, frame.get("error"))
-        return {**result, "host": host, "epoch": grant["epoch"], "final_response": turn["reply"],
-                "left_silent": was[1] if was is not None and left == "silent" else ""}
+        owed = (await asyncio.to_thread(was_placed, home, SILENT_FILE)).get(session_id, "")
+        if owed and turn["reply"]:      # this reply carries the line
+            await asyncio.to_thread(note_placed, home, session_id, None, SILENT_FILE)
+        return {**result, "host": host, "epoch": grant["epoch"], "final_response": turn["reply"], "left_silent": owed}
 
     def close(self) -> None:
         for process in list(self._processes.values()):

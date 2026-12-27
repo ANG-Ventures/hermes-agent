@@ -80,6 +80,13 @@ def _refusal(config: Any) -> str:
     return ""
 
 
+def _refused(runner: Any, line: str) -> dict[str, Any]:
+    """A turn refused before anything ran: the chat gets *line*, and the admission is recorded as failed, not as a
+    completed turn whose output is the refusal."""
+    from gateway.session_results import record_unexecuted_failure
+    return runner._proxy_error_result(record_unexecuted_failure(line))
+
+
 async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, channel_prompt: Optional[str], source: Any,
                           session_id: str, session_key: Optional[str], run_generation: Optional[int],
                           has_history: bool) -> Optional[dict[str, Any]]:
@@ -102,10 +109,10 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
     try:
         pinned = on and await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host)
         if pinned and _refusal(config):
-            return runner._proxy_error_result(_refusal(config))
+            return _refused(runner, _refusal(config))
         if pinned and _has_model_choice(runner, session_key, source):
-            return runner._proxy_error_result(
-                "This chat has a model of its own (a `/model` choice or its channel's override), and a chat on a pool "
+            return _refused(
+                runner, "This chat has a model of its own (a `/model` choice or its channel's override), and a chat on a pool "
                 "computer runs the profile's model. Nothing ran. Clear the model choice, or `/host clear` to run here.")
         result = await session_hosts(runner).run(
             config, store, session_key, home=home, profile=profile_name_for_home(home) or "default",
@@ -115,7 +122,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             token=get_secret_str(TOKEN_NAME), cancelled=lambda: not still_current(), has_history=has_history,
             pin=pinned or "")     # the pin the checks above saw: one set since then waits for the next turn
     except (host_pin.PinnedHostUnavailable, HostUnavailable) as unavailable:
-        return runner._proxy_error_result(str(unavailable))
+        return _refused(runner, str(unavailable))
     except host_pin.PinWaitCancelled:
         return {"final_response": "", "messages": [], "api_calls": 0, "tools": [], "interrupted": True}
     if result is None:
