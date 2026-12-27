@@ -295,8 +295,9 @@ def _hold_text(conn: sqlite3.Connection, transport: Any, card: str, rid: str, re
 
 
 def announce(conn: sqlite3.Connection, transport: Any) -> None:
-    """At the end of a flush, on a ``person_edits`` board."""
-    if getattr(transport, "person_edits", False):
+    """At the end of a flush, on a ``person_edits`` board. Not by a caller without a share to leave (a claim's reserve
+    is 0): its requests are the quota kept for claims, and the hold comments wait for linear-sync."""
+    if getattr(transport, "person_edits", False) and transport.reserve:
         with lo.board_sync_lock(conn):
             _say_holds(conn, transport)
 

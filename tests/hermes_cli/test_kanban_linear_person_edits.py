@@ -970,6 +970,20 @@ def test_hold_comments_leave_the_reserve_of_the_quota(tmp_path, monkeypatch, all
     assert b.sync()["exit"] == 3 and len(b.said()) == 5
 
 
+def test_a_claim_sends_no_hold_comment(b, monkeypatch):
+    """A claim's flush has no share of the quota to leave (reserve 0): the hold comments wait for linear-sync."""
+    import types
+
+    from hermes_cli import kanban_linear_person as person_mod
+    said = []
+    monkeypatch.setattr(person_mod, "_say_holds", lambda conn, transport: said.append(transport.reserve))
+    with contextlib.closing(kb.connect()) as conn:
+        person_mod.announce(conn, types.SimpleNamespace(person_edits=True, reserve=0.0))
+        assert said == []
+        person_mod.announce(conn, types.SimpleNamespace(person_edits=True, reserve=0.1))
+    assert said == [0.1]
+
+
 # --- 4. comments ------------------------------------------------------------------------------------------------------
 
 CID = "0a0a0a0a-1111-4222-8333-444444444444"
