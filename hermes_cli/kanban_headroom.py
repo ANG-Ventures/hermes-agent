@@ -954,22 +954,20 @@ def retry_owed_releases(conn, *, now: Optional[float] = None) -> int:
     """Run again, each dispatcher tick, the run-end releases allocd did not run (Prism 12b1f9851818), until allocd
     ends the row or says it is gone. Older ones are dropped: the row has lapsed by then. Returns how many ended."""
     from hermes_cli.fleet_placement import alloc_client
+    from hermes_cli.kanban_db_graph import unsettled_run_events
     since = (time.time() if now is None else now) - RESERVE_TTL_S - RENEW_EVERY_S
     ended = 0
-    for task_id, run_id, payload in conn.execute(
-            "SELECT e.task_id, e.run_id, e.payload FROM task_events e WHERE e.kind = ? AND e.created_at > ? "
-            "AND NOT EXISTS (SELECT 1 FROM task_events r WHERE r.run_id = e.run_id AND r.kind = ?) ORDER BY e.id",
-            (RELEASE_OWED_EVENT, since, RELEASE_SETTLED_EVENT)).fetchall():
-        doc = json.loads(payload)
-        rid = doc[RESERVATION_KEY]
+    for owed in unsettled_run_events(conn, RELEASE_OWED_EVENT, RELEASE_SETTLED_EVENT, since):
+        rid = owed.payload[RESERVATION_KEY]
         try:
-            released = release_alloc(rid, actual=doc.get("actual"), strict=True)
+            released = release_alloc(rid, actual=owed.payload.get("actual"), strict=True)
         except alloc_client.Unreachable:
             break                          # allocd is still down: one bounded try per tick, not one per row
         except (alloc_client.Refused, placement.PlacementError) as exc:    # this row's fault, the next one may still go
             _log.debug("kanban pool: owed release of %s refused, retried next tick: %s", rid, exc)
             continue
-        _record_release(conn, task_id, run_id, RELEASE_SETTLED_EVENT, {RESERVATION_KEY: rid, "released": released})
+        _record_release(conn, owed.task_id, owed.run_id, RELEASE_SETTLED_EVENT,
+                        {RESERVATION_KEY: rid, "released": released})
         ended += 1
     return ended
 
