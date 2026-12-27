@@ -284,7 +284,7 @@ def record_comment(conn: sqlite3.Connection, task_id: str, author: str, body: st
             return
         proof = rec.comment_proof(author_, run_id=run_id, grant_id=grant_id)
         cycle = _open_row(conn, task_id)
-        common = {"by": author_, "proof": proof, "cycle_id": cycle[0] if cycle else None, "comment_id": comment_id,
+        common: dict[str, Any] = {"by": author_, "proof": proof, "cycle_id": cycle[0] if cycle else None, "comment_id": comment_id,
                   "grant_id": grant_id, "run_id": run_id}
         said = [_VERDICTS.get(_text(record.get("verdict")), "no_verdict") for _posted, record in lines]
         if prose and proof in _OPERATOR_PROOFS:
