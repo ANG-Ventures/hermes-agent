@@ -13,6 +13,7 @@ resumption is ``auto_resume`` (gated on ``delegation.auto_resume``), which reads
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import logging
@@ -151,11 +152,11 @@ def _subagent_write(record: dict[str, Any], *, state: str, pinned: bool, expires
 
 
 def _upsert(ledger, sid: str, record: dict[str, Any], *, state: str, pinned: bool, expires_at: Optional[float],
-            stop_cause: Optional[str] = None, expected: Any, limits: Any = None) -> bool:
+            stop_cause: Optional[str] = None, expected: Any, limits: Any = None, patient: bool = False) -> bool:
     """Write the whole row while the stored one is still *expected* (None: no row yet); False when it moved."""
     return ledger.put_subagent(subagent_id=sid, write=_subagent_write(
         record, state=state, pinned=pinned, expires_at=expires_at, stop_cause=stop_cause), expected=expected,
-        limits=limits)
+        limits=limits, patient=patient)
 
 
 def _apply_limits(ledger) -> None:
@@ -464,7 +465,11 @@ def stamp_entry(run: Any, entry: dict[str, Any]) -> None:
 
 
 def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
-    """The child's run ended and its resources are closed: its outcome, resume mode, last cwd and pins."""
+    """The child's run ended and its resources are closed: its outcome, resume mode, last cwd and pins.
+
+    The store may still be the busy one that ended the turn, so the write waits as long as a transcript write. One
+    refused even then is queued in this process (``retry_hand_backs``): until it lands the row says ``running`` under
+    a live owner, which refuses every continue and hides the child from the scheduler."""
     durable = getattr(run.child, "_delegate_durable", None)
     sid = run.subagent_id
     if not isinstance(durable, dict) or not sid:
@@ -475,32 +480,42 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
     # The segment it stopped in: with ``compression.in_place: false`` each rotation moved it to a new session.
     session_id = getattr(run.child, "session_id", None)
 
-    def _do(ledger):
+    def _do(ledger, patient, queued):
         for _ in range(_CAS_TRIES):
             stored = ledger.get_subagent(subagent_id=sid)
+            if queued and (stored is None or (stored.state.value, stored.owner_pid) != ("running", os.getpid())):
+                return None  # the row moved on while this waited
             record = _as_record(stored) or {}
             if isinstance(session_id, str) and session_id:
                 record["session_id"] = session_id
             record["auto_promised"] = bool(durable.get("promised"))
             if durable.get("gave_up"):
                 record["auto_gave_up"] = record["auto_note"] = durable["gave_up"]
-            if _finish(ledger, sid, record, entry, live_cause or record.get("stop_cause"), cwd=cwd, expected=stored):
+            if _finish(ledger, sid, record, entry, live_cause or record.get("stop_cause"), cwd=cwd, expected=stored,
+                       patient=patient):
                 return True
         return None
+
+    def _land(*, patient=False, queued=True) -> bool:
+        return _write(durable.get("db"), lambda ledger: _do(ledger, patient, queued), on_error=False) is not False
 
     with durable["lock"]:
         flushed = _flush(durable)
         durable["stopped"] = True  # no start retry may run after the stop, landed or not
         if flushed:  # never a partial row (no goal, route or owners) the parent cannot claim
-            _write(durable.get("db"), _do)
+            # A shutdown does not wait: boot recovery finishes the row of a process that is gone.
+            if not _land(patient=live_cause != GATEWAY_SHUTDOWN, queued=False):
+                scope = contextvars.copy_context()  # the retry runs in whichever profile's tick comes first
+                with _PENDING_HAND_BACKS_LOCK:
+                    _PENDING_HAND_BACKS.append(lambda: scope.run(_land))
 
 
 def _finish(ledger, sid: str, record: dict[str, Any], entry: dict[str, Any], cause: Optional[str], *,
-            cwd: Optional[str], expected: Any, pins: Optional[list[str]] = None) -> bool:
+            cwd: Optional[str], expected: Any, pins: Optional[list[str]] = None, patient: bool = False) -> bool:
     """Write the stopped record while the row is still *expected*, with the limits in the same write; False when it
     moved. *pins*: its pin paths computed before the write (git probes take seconds; no write may wait on them)."""
     document, columns = _stopped(record, entry, cause, cwd=cwd, pins=pins)
-    return _upsert(ledger, sid, document, **columns, expected=expected, limits=_limits())
+    return _upsert(ledger, sid, document, **columns, expected=expected, limits=_limits(), patient=patient)
 
 
 def _stopped(record: dict[str, Any], entry: dict[str, Any], cause: Optional[str], *, cwd: Optional[str],
@@ -648,6 +663,9 @@ def claim(parent_agent: Any, sid: str) -> tuple[Optional[dict[str, Any]], Option
     if not _owns_subagent_record(owned, parent_agent):
         return None, None
     if record.get("state") in ("running", "claimed"):
+        if record.get("owner_pid") == os.getpid():  # its stop record may still be queued here
+            retry_hand_backs()
+            record = _write(path, lambda ledger: _row(ledger, sid)) or record
         record = _reclaim_dead_owner(path, sid, record) or record
     if record.get("state") not in _FINISHED:
         return None, (f"Subagent '{sid}' is still running or being continued. Try again shortly; if this persists, "
@@ -701,8 +719,9 @@ def release_unstarted(child: Any, *, admission_failed: bool = False) -> bool:
     return committed
 
 
-# Hand-backs whose write failed (``release_unstarted``): a row left ``claimed`` by this live process is invisible to
-# the scheduler and to boot recovery, so a promised child would never report while the process lives.
+# Hand-backs (``release_unstarted``) and stop records (``record_stop``) whose write failed: a row left ``claimed`` or
+# ``running`` by this live process is invisible to the scheduler and to boot recovery, so a promised child would never
+# report while the process lives.
 _PENDING_HAND_BACKS: list[Callable[[], bool]] = []
 _PENDING_HAND_BACKS_LOCK = threading.Lock()
 
