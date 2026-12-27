@@ -49,7 +49,7 @@ def migrate_profile_identity(old_name: str, new_name: str) -> bool:
         raise ValueError("Identity migration applies to named profiles only.")
     if not get_profile_dir(new_canon).is_dir():
         raise _unknown_profile_error(new_canon)
-    return _migrate_profile_identity(old_canon, new_canon, _live_default_multiplexer())
+    return _migrate_profile_identity(old_canon, new_canon, _live_default_multiplexer(), retry=True)
 
 
 def purge_profile_identity(profile: str) -> bool:
@@ -208,11 +208,12 @@ def _migrate_kanban_board_owners(old_canon: str, new_canon: str) -> bool:
     return True
 
 
-def _record_conversation_rename(old_canon: str, new_canon: str) -> bool:
-    """Record the rename for ``gateway/conversations.db``, whose rows the next gateway moves on that record only."""
+def _record_conversation_rename(old_canon: str, new_canon: str, *, retry: bool) -> bool:
+    """Record the rename for ``gateway/conversations.db``, whose rows the next gateway moves on that record only.
+    A retry keeps the record of the rename it repeats."""
     from hermes_cli import conversations
     try:
-        conversations.record_rename(conversations.new_rename(old_canon, new_canon))
+        conversations.record_rename(conversations.rename_of(old_canon, new_canon, retry=retry))
     except OSError as exc:
         print(
             f"⚠ Profile was renamed, but its conversation ids were not carried over ({exc}). Retry with:\n"
@@ -222,7 +223,7 @@ def _record_conversation_rename(old_canon: str, new_canon: str) -> bool:
     return True
 
 
-def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool) -> bool:
+def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool, *, retry: bool = False) -> bool:
     """Rekey renamed-profile identity without racing a live gateway's in-memory routing index.
 
     Returns True when every applicable identity was migrated. Session/routing identity is handled
@@ -238,7 +239,7 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool) ->
         root = get_default_hermes_root()
         try:
             from gateway.control_socket import migrate_gateway_profile_identity
-            answer = migrate_gateway_profile_identity(root, old_canon, new_canon)
+            answer = migrate_gateway_profile_identity(root, old_canon, new_canon, retry=retry)
         except Exception as exc:
             reason = f"{type(exc).__name__}: {exc}"
         else:
@@ -259,7 +260,7 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool) ->
     from hermes_constants import get_default_hermes_root
     from persistence_assembly import open_persistence, profile_scope, store_exists, store_location
     root = get_default_hermes_root()
-    migrated = _record_conversation_rename(old_canon, new_canon) and checkpoint_migrated  # a live gateway records it itself
+    migrated = True
     for scope in (profile_scope(home=root), profile_scope(home=get_profile_dir(new_canon))):
         if not store_exists(scope):
             continue
@@ -277,7 +278,11 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool) ->
             if store is not None:
                 with contextlib.suppress(Exception):
                     store.close()
-    return migrated
+    # After the routes moved: a gateway that follows the record while they have the old name would give them a second
+    # id. A live gateway records the rename itself.
+    if migrated:
+        migrated = _record_conversation_rename(old_canon, new_canon, retry=retry)
+    return migrated and checkpoint_migrated
 
 
 def _record_profile_rename(new_dir: Path, old_canon: str) -> None:

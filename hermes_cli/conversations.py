@@ -23,7 +23,7 @@ import sqlite3
 import time
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterator, Literal, Optional
+from typing import TYPE_CHECKING, Collection, Iterator, Literal, Optional
 
 from gateway.session_identity import transport_profile_of
 from sqlite_support import open_db, read_only_db_uri, secure_db_files
@@ -50,7 +50,7 @@ _SCHEMA = (
   thread_id TEXT NOT NULL DEFAULT '',
   participant_id TEXT NOT NULL DEFAULT '',
   participant_alt_id TEXT, chat_type TEXT, transport_profile TEXT,
-  current_session_id TEXT NOT NULL,      -- what this chat runs; after /resume two chats can run one session
+  current_session_id TEXT NOT NULL,      -- what this chat runs, '' without a route; after /resume two can run one
   state TEXT NOT NULL CHECK (state IN ('live','dead')),
   merged_into TEXT,                      -- the live survivor, never another merged row
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
@@ -359,7 +359,7 @@ def rekey(conversation_id: str, new_key: Optional[str], *, profile: Optional[str
         live = _live_id(conn, conversation_id)
         if live is None:
             return False
-        _rekey(conn, live, new_key, profile, frozenset())
+        _rekey(conn, live, new_key, profile)
         return True
 
 
@@ -371,7 +371,16 @@ class Rename:
     new: str
 
 
-def new_rename(old: str, new: str) -> Rename:
+def rename_of(old: str, new: str, *, retry: bool) -> Rename:
+    """The rename *old* -> *new* that is being made now, or on a *retry* the one that was recorded when it was made.
+
+    A new record for a retry would move the rows of a later profile called *old* as well. *new* has its name from
+    the last rename that names it. When that is another one, or none, the first attempt recorded nothing.
+    Raises ``OSError`` when the records cannot be read.
+    """
+    last = next((r for r in reversed(recorded_renames()) if new in (r.old, r.new)), None) if retry else None
+    if last is not None and (last.old, last.new) == (old, new):
+        return last
     return Rename(f"rnm_{secrets.token_hex(8)}", old, new)
 
 
@@ -384,9 +393,9 @@ def record_rename(rename: Rename) -> None:
     """Record that *rename* was made; the gateway's next pass moves the rows (:func:`rename_profile`).
 
     Called where the rename is made, and nowhere else. Without a store there is no row to move, and nothing
-    is written. Raises ``OSError`` when the record cannot be written.
+    is written; nor for one that is recorded already. Raises ``OSError`` when the record cannot be written.
     """
-    if not conversations_db_path().exists():
+    if not conversations_db_path().exists() or rename in recorded_renames():
         return
     fd = os.open(renames_path(), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     with open(fd, "a", encoding="utf-8") as file:
@@ -399,7 +408,7 @@ def recorded_renames() -> list[Rename]:
     """Every recorded rename, the oldest first. A line that cannot be read is logged and left out."""
     found = []
     try:
-        lines = renames_path().read_text(encoding="utf-8-sig").splitlines()
+        lines = renames_path().read_text(encoding="utf-8-sig", errors="replace").splitlines()
     except FileNotFoundError:
         return found
     for line in lines:
@@ -411,21 +420,25 @@ def recorded_renames() -> list[Rename]:
     return found
 
 
-def rename_profile(rename: Rename, old_prefix: str, new_prefix: str) -> list[tuple[str, str]]:
+def rename_profile(rename: Rename, old_prefix: str, new_prefix: str,
+                   routes: Collection[str] = ()) -> list[tuple[str, str]]:
     """Move every conversation of the old name to the new one, all or none; returns ``(loser, survivor)`` of each merge.
 
-    Once per *rename*: a profile that takes the old name later has rows of its own there.
+    Once per *rename*: a profile that takes the old name later has rows of its own there. Only *routes*, the old
+    keys of the routes the caller itself moved with this rename, are followed also after another process was
+    first: a row that is under one of them again was written late, and is the conversation that moved.
 
-    No live profile had the new name, so a conversation that is in the way there is from a deleted one that
-    did: it is merged into the one that moves. Two that move together may share a session and stay two.
+    No live profile had the new name, so a conversation that has the key or the address of a moving one there is
+    from a deleted profile that did: it is merged into the one that moves. A session in common merges nothing.
     """
     with _write() as conn:
-        if not conn.execute("INSERT OR IGNORE INTO followed_renames VALUES (?, ?)",
-                            (rename.rename_id, int(time.time()))).rowcount:
-            return []
+        first = conn.execute("INSERT OR IGNORE INTO followed_renames VALUES (?, ?)",
+                             (rename.rename_id, int(time.time()))).rowcount
         moving = conn.execute(
             "SELECT conversation_id, session_key FROM conversations WHERE profile = ? AND state = 'live' "
             "ORDER BY session_key IS NOT NULL, conversation_id", (rename.old,)).fetchall()
+        if not first:
+            moving = [row for row in moving if row[1] in routes]
         together, merged = frozenset(row[0] for row in moving), []
         for conversation_id, key in moving:
             if key and key.startswith(old_prefix):
@@ -435,23 +448,29 @@ def rename_profile(rename: Rename, old_prefix: str, new_prefix: str) -> list[tup
                     _rekey(conn, conversation_id, key, rename.new, together)
                     break
                 except ConversationConflict as exc:
+                    if not first:
+                        _merge(conn, conversation_id, exc.holder_id)
+                        _move_sessions(conn, exc.holder_id, rename.old, rename.new)
+                        merged.append((conversation_id, exc.holder_id))
+                        break
                     _merge(conn, exc.holder_id, conversation_id)
                     merged.append((exc.holder_id, conversation_id))
         return merged
 
 
 def _rekey(conn: sqlite3.Connection, live: str, new_key: Optional[str], profile: Optional[str],
-           together: frozenset[str]) -> None:
-    """:func:`rekey` of the live row *live*. Conversations in *together* move too and may share its sessions.
-    Every refusal comes before the first write."""
+           together: Optional[frozenset[str]] = None) -> None:
+    """:func:`rekey` of the live row *live*, or its part of a rename that moves all of *together*: two chats may have
+    run one session, so there only a key, an address or another chat without a key and with this session is in the
+    way. Every refusal comes before the first write."""
     old_profile, old_key, platform, session_id = conn.execute(
         "SELECT profile, session_key, platform, current_session_id FROM conversations "
         "WHERE conversation_id = ?", (live,)).fetchone()
     profile = profile or old_profile
-    allowed = together | {live}
+    allowed = (together or frozenset()) | {live}
     sessions = [row[0] for row in conn.execute(
         "SELECT session_id FROM conversation_sessions WHERE conversation_id = ? AND profile = ?",
-        (live, old_profile))] if profile != old_profile else []
+        (live, old_profile))] if profile != old_profile and together is None else []
     if new_key is None:
         if old_key is not None:
             raise ValueError(f"{live} has a session key: its move needs the new one")
@@ -459,7 +478,7 @@ def _rekey(conn: sqlite3.Connection, live: str, new_key: Optional[str], profile:
         holder = _keyless_id(conn, profile, platform, session_id)
         if holder is not None and holder not in allowed:
             raise ConversationConflict(f"session {session_id}", live, holder)
-        if profile != old_profile:
+        if profile != old_profile and together is None:
             sessions.append(session_id)  # a chat with a key may hold it there: the next lookup would lead to that
     for session in sessions:
         for holder in _holders(conn, profile, session):
@@ -467,13 +486,23 @@ def _rekey(conn: sqlite3.Connection, live: str, new_key: Optional[str], profile:
                 raise ConversationConflict(f"session {session}", live, holder)
     _update(conn, live, session_key=new_key, profile=profile)
     if profile != old_profile:
-        # REPLACE only meets this conversation's own rows, brought into *profile* by a merge.
-        conn.execute(
-            "UPDATE OR REPLACE conversation_sessions SET profile = ? WHERE conversation_id = ? AND profile = ?",
-            (profile, live, old_profile))
-        # The rows merged into it still answer for their sessions (_keyless_id), so they move too.
-        conn.execute("UPDATE conversations SET profile = ? WHERE merged_into = ? AND profile = ?",
-                     (profile, live, old_profile))
+        _move_sessions(conn, live, old_profile, profile)
+
+
+def _move_sessions(conn: sqlite3.Connection, live: str, old: str, new: str) -> None:
+    # REPLACE only meets this conversation's own rows, brought into *new* by a merge.
+    conn.execute("UPDATE OR REPLACE conversation_sessions SET profile = ? WHERE conversation_id = ? AND profile = ?",
+                 (new, live, old))
+    # The rows merged into it still answer for their sessions (_keyless_id), so they move too.
+    conn.execute("UPDATE conversations SET profile = ? WHERE merged_into = ? AND profile = ?", (new, live, old))
+
+
+def release(session_key: str, *, profile: str, session_id: str) -> None:
+    """The route *session_key* is gone: its conversation no longer runs *session_id*. It keeps its id, key and history."""
+    with _write() as conn:
+        conn.execute("UPDATE conversations SET current_session_id = '', updated_at = ? "
+                     "WHERE profile = ? AND session_key = ? AND current_session_id = ?",
+                     (int(time.time()), profile, session_key, session_id))
 
 
 def merge(loser_id: str, survivor_id: str) -> bool:
@@ -543,7 +572,7 @@ def of_session(session_id: str, *, profile: Optional[str] = None) -> Optional[st
             "FROM conversation_sessions s JOIN conversations c USING (conversation_id) "
             "WHERE s.session_id = ? AND (? IS NULL OR s.profile = ?) ORDER BY c.conversation_id",
             (session_id, profile, profile)).fetchall()
-    found = [row["conversation_id"] for row in rows]
+    found = list(dict.fromkeys(row["conversation_id"] for row in rows))  # after a merge one can be listed twice
     if len({row["profile"] for row in rows}) == 1:
         found = [row["conversation_id"] for row in rows if row["runs"]] or found
     if len(found) > 1:

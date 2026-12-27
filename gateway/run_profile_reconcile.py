@@ -870,7 +870,7 @@ def migrate_profile_identity_verb(runner):
                 acquired.append(profile_store)
                 db_counts["profile"] = profile_store.profile_identity.rekey_profile(old, new).as_dict()
                 _refresh_live_local_policies(runner, scope.profile_dir, profile_store)
-            rekeyed = store.rekey_profile_routing(old, new)
+            rekeyed = store.rekey_profile_routing(old, new, retry=params.get("retry") is True)
             return {"ok": True, "rekeyed": rekeyed, "db": db_counts}
         except Exception as exc:
             logger.warning("Profile identity migration failed for %r->%r: %s", old, new, exc)

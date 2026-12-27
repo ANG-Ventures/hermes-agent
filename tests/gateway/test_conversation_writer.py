@@ -760,6 +760,171 @@ def test_a_rename_writes_no_record_while_there_is_no_store(home):
     assert not list(home.glob("gateway/conversations*"))
 
 
+def _follow(rename):
+    """What the writer of another gateway does with a rename it finds recorded."""
+    return conversations.rename_profile(rename, f"agent:{rename.old}:", f"agent:{rename.new}:")
+
+
+@pytest.mark.parametrize("shape_changes", [False, True])
+def test_a_rename_that_another_gateway_follows_first_founds_no_second_chat(home, shape_changes):
+    """4022f99f0212: the sessions that still wait here were written under the old name after the rows had left it."""
+    config = _matrix_config(False)
+    config.multiplex_profiles = True
+
+    def source(kind):
+        return SessionSource(platform=Platform.MATRIX, chat_id=ROOM, chat_type=kind, user_id=ALICE, profile="old")
+    store = _open(home, config)
+    route = store.get_or_create_session(source("dm"))
+    cid = _id(store, route.session_key, "old")
+    release = _paused(store)
+    ran = [route.session_id, store.reset_session(route.session_key).session_id]
+    if shape_changes:
+        route = store.get_or_create_session(source("group"))
+    ran.append(store.reset_session(route.session_key).session_id)
+    store.rekey_profile_routing("old", "new")
+    (recorded,) = conversations.recorded_renames()
+    _follow(recorded)
+    release.set()
+    assert _id(store, route.session_key.replace(":old:", ":new:"), "new") == cid
+    assert len(set(ran)) == 3 and [conversations.of_session(session) for session in ran] == [cid] * 3
+    assert conversations.get(cid).current_session_id == ran[-1]
+    assert _rows("SELECT count(*) FROM conversations") == [(1,)]
+
+
+def test_a_session_that_is_being_written_while_its_profile_is_renamed_joins_the_chat(home, monkeypatch):
+    """The same, with the write already on its way: the rename overtakes it between the list and the store."""
+    store = _open(home, GatewayConfig(multiplex_profiles=True))
+    route = store.get_or_create_session(_discord(profile="old"))
+    cid = _id(store, route.session_key, "old")
+    real, overtaken = conversations.upsert, []
+
+    def upsert(*args, **kwargs):
+        if not overtaken:
+            overtaken.append(kwargs["session_id"])
+            store.rekey_profile_routing("old", "new")
+            _follow(conversations.recorded_renames()[0])
+        return real(*args, **kwargs)
+    monkeypatch.setattr(conversations, "upsert", upsert)
+    late = store.reset_session(route.session_key)
+    assert _id(store, route.session_key.replace(":old:", ":new:"), "new") == cid
+    assert overtaken == [late.session_id]
+    assert conversations.of_session(late.session_id) == conversations.of_session(late.session_id, profile="new") == cid
+    assert conversations.live("old") == []
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["no gateway", "live gateway"])
+def test_a_repeated_identity_migration_moves_nothing_of_a_later_profile(home, monkeypatch, live):
+    """46bdb83154b0: ``migrate-identity red blue`` once more, after a second red had chats of its own."""
+    from types import SimpleNamespace
+
+    from gateway.run_profile_reconcile import migrate_profile_identity_verb
+    from hermes_cli import profile_identity, profiles
+
+    config = GatewayConfig(multiplex_profiles=True, write_sessions_json=False)
+    _profile(home, "red").rename(home / "profiles" / "blue")
+    store = _open(home, config)
+    monkeypatch.setattr(profiles, "_live_default_multiplexer", lambda: live)
+    monkeypatch.setattr("gateway.control_socket.query_gateway_control", lambda _home, _verb, *, params, timeout:
+                        migrate_profile_identity_verb(SimpleNamespace(session_store=store))(params))
+
+    def migrate(again):
+        nonlocal store
+        if not live:
+            store.close_all_db_handles()
+        if again:
+            assert profile_identity.migrate_profile_identity("red", "blue")
+        else:
+            assert profile_identity._migrate_profile_identity("red", "blue", live)
+        if not live:
+            store = _loaded(_open(home, config))
+        _settled(store)
+
+    first = store.get_or_create_session(_discord("C1", profile="red"))
+    cid = _id(store, first.session_key, "red")
+    migrate(again=False)
+    assert conversations.get(cid).profile == "blue"
+    second = store.get_or_create_session(_discord("C2", profile="red"))
+    theirs = _id(store, second.session_key, "red")
+    store.purge_profile_routing("red")
+
+    migrate(again=True)
+
+    assert (conversations.get(cid).profile, conversations.get(theirs).profile) == ("blue", "red")
+    assert len(conversations.recorded_renames()) == 1
+
+
+def test_the_name_of_a_deleted_profile_can_be_taken_by_a_second_rename(home):
+    """red became blue, blue was deleted, and a new red becomes blue: that is a rename of its own, also when its
+    first attempt recorded nothing and only the retry does."""
+    cid = _keyed("C1", "s1", "red")
+    first = _renamed("red", "blue")
+    conversations.record_rename(first)
+    assert conversations.rename_of("red", "blue", retry=True) == first != _renamed("red", "blue")
+    conversations.record_rename(first)
+    assert conversations.recorded_renames() == [first]
+    conversations.record_rename(_renamed("blue", "grey"))
+    assert conversations.rename_of("red", "blue", retry=True) != first
+    assert conversations.get(cid).profile == "red", "a record moves nothing by itself"
+
+
+# --- a route that goes, and routes that change before the first save ---------------------------------
+
+def test_a_topic_whose_session_was_handed_on_no_longer_runs_it(home, tmp_path):
+    """ac716e8006c5: only topic 702 routes to the session, so it leads there. 701 keeps its own conversation."""
+    from unittest.mock import AsyncMock
+
+    from gateway.session import build_session_key
+    from tests.gateway.test_telegram_topic_handoff_move import _handoff, _make_source, _real_runner
+
+    runner, store, _db = _real_runner(tmp_path)
+    runner.adapters[Platform.TELEGRAM].create_handoff_thread = AsyncMock(side_effect=["701", "702"])
+    keys = [build_session_key(_make_source(thread_id=topic)) for topic in ("701", "702")]
+    assert asyncio.run(_handoff(runner)) is None
+    left = _id(store, keys[0])
+    assert conversations.of_session("cli-a") == left
+
+    assert asyncio.run(_handoff(runner)) is None
+
+    assert [store.peek_session_id(key) for key in keys] == [None, "cli-a"]
+    now = _id(store, keys[1])
+    assert conversations.of_session("cli-a") == now != left
+    assert conversations.get(left).current_session_id == ""
+    fresh = store.get_or_create_session(_make_source(thread_id="701"))
+    assert _id(store, keys[0]) == left == conversations.of_session(fresh.session_id)
+
+
+def test_routes_that_fold_before_the_first_backfill_keep_their_sessions(home):
+    """2e590b4b0056: there is no row yet when they fold, and the fold is all that still names the older session."""
+    rec.switch(home, conversations="off")
+    store = _open(home, _matrix_config(True))
+    old, new = (store.get_or_create_session(_matrix("group", user)) for user in (ALICE, BOB))
+    store.close_all_db_handles()
+    rec.switch(home, conversations="shadow")
+
+    folded = _loaded(_open(home, _matrix_config(False)))
+
+    (route,) = folded.snapshot_entries()
+    cid = _id(folded, route.session_key)
+    assert conversations.of_session(old.session_id) == conversations.of_session(new.session_id) == cid is not None
+    assert conversations.get(cid).current_session_id == new.session_id
+    assert _rows("SELECT count(*) FROM conversations") == [(1,)]
+
+
+def test_a_route_repointed_before_the_first_backfill_keeps_its_session(home):
+    rec.switch(home, conversations="off")
+    store = _open(home)
+    first = store.get_or_create_session(_discord())
+    store.persistence.sessions.end(first.session_id, "compression")
+    seed_session(store.persistence, "tip", "discord", parent_session_id=first.session_id)
+    store._record_gateway_session_peer("tip", first.session_key, _discord())
+    store.close_all_db_handles()
+    rec.switch(home, conversations="shadow")
+    again = _loaded(_open(home))
+    cid = _id(again, first.session_key)
+    assert conversations.of_session(first.session_id) == conversations.of_session("tip") == cid is not None
+    assert conversations.get(cid).current_session_id == "tip"
+
+
 # --- the store: review findings on D3-01 (hermes-agent PR 1626) -------------------------------------
 
 def test_a_merged_row_never_hands_out_a_survivor_of_another_profile(home):
@@ -815,7 +980,7 @@ def test_a_session_that_several_chats_ran_is_never_guessed(home):
 
 def test_a_rename_keeps_two_chats_that_share_a_session_apart(home):
     ids = [_keyed("C1", "s1", "old"), _keyed("C2", "s1", "old"), _cli("s1", "old")]
-    assert conversations.rename_profile(conversations.new_rename("old", "new"), "agent:old:", "agent:new:") == []
+    assert conversations.rename_profile(_renamed("old", "new"), "agent:old:", "agent:new:") == []
     assert [conversations.get(cid).conversation_id for cid in ids] == ids
     assert {conversations.get(cid).profile for cid in ids} == {"new"}
 
@@ -835,6 +1000,30 @@ def test_a_session_without_a_key_that_gains_a_route_is_one_conversation(home):
     terminal = _cli("tty", "default")
     assert _keyed("X", "tty") == first
     assert conversations.get(terminal).conversation_id == terminal
+
+
+def _renamed(old, new):
+    return conversations.rename_of(old, new, retry=False)
+
+
+def test_a_rename_merges_only_a_chat_with_the_same_key_or_address(home):
+    """0bf93c9e7174: a deleted profile's chat C2 once ran s1 too. That does not make it the renamed profile's C1."""
+    moving, other = _keyed("C1", "s1", "old"), _keyed("C2", "s1", "new")
+    assert conversations.rename_profile(_renamed("old", "new"), "agent:old:", "agent:new:") == []
+    assert [conversations.get(cid).conversation_id for cid in (moving, other)] == [moving, other]
+    assert [conversations.get(cid).chat_id for cid in (moving, other)] == ["C1", "C2"]
+    # A terminal chat has no key: its session is what it is known by, so there the same session is the same chat.
+    first, second = _cli("tty", "newer"), _cli("tty", "new")
+    assert conversations.rename_profile(_renamed("new", "newer"), "agent:new:", "agent:newer:") == [(first, second)]
+
+
+def test_a_session_of_two_profiles_whose_chats_were_merged_leads_to_the_survivor(home):
+    """208f05358f7b: it is listed once per profile, and both lines name one conversation."""
+    first, second = _keyed("C1", "s1", "a"), _keyed("C1", "s1", "b")
+    conversations.merge(first, second)
+    assert conversations.of_session("s1") == second
+    assert conversations.of_session("s1", profile="a") == conversations.of_session("s1", profile="b") == second
+
 
 # The two tables of the release before this one (hermes-agent PR 1626), whose session belongs to one chat.
 _VERSION_0 = """
