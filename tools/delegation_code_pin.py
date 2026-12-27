@@ -44,7 +44,6 @@ class _Start:
     """One start of the unit. An exec keeps the pid and the OS start time, so a restarted unit is told its own."""
     pid: int
     since: float  # this start: a file written later is a move
-    first: float  # the unit's first start
     number: int = 1
     head: str = ""  # the commit the last move ended on
     move: str = ""  # that move, ``from <commit> to <commit>``
@@ -61,8 +60,7 @@ def _this_start() -> _Start:
         else:
             if start.pid == os.getpid():
                 return start
-    since = psutil.Process().create_time()
-    return _Start(pid=os.getpid(), since=since, first=since)
+    return _Start(pid=os.getpid(), since=psutil.Process().create_time())
 
 
 def _written_since(since: float) -> Optional[str]:
@@ -126,16 +124,6 @@ def _load_all() -> dict[str, str]:
     return errors
 
 
-def _broken_by_move(errors: Mapping[str, str], first: float) -> Optional[str]:
-    """The module that a move since ``first`` rewrote and that does not import, if any: the new commit is broken."""
-    for name, error in errors.items():
-        base = _ROOT.joinpath(*name.split("."))
-        for path in (base.with_suffix(".py"), base / "__init__.py"):
-            if path.is_file() and path.stat().st_mtime > first:
-                return f"{name}: {error}"
-    return None
-
-
 def _restart(start: _Start, env: dict[str, str]) -> None:
     """Become this unit's next start: same pid, same argv, ``env``. Returns only by raising."""
     from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath  # health: allow PLC0415 -- may fail on a half-moved tree: the caller reports the move
@@ -188,7 +176,7 @@ def pin_code(*, restart_env: Optional[Mapping[str, str]] = None,
             try:
                 if on_restart is not None:
                     on_restart(start.number + 1)
-                _restart(_Start(pid=os.getpid(), since=time.time(), first=start.first, number=start.number + 1,
+                _restart(_Start(pid=os.getpid(), since=time.time(), number=start.number + 1,
                                 head=head, move=move), env)
             except Exception:  # noqa: BLE001 -- a unit that cannot start again reports the move
                 logger.exception("PHASE=delegation_code_pin try=%d/%d could not start again", start.number, allowed)
@@ -196,8 +184,10 @@ def pin_code(*, restart_env: Optional[Mapping[str, str]] = None,
         line = f"Delegation unit stopped before any subagent started: {what}{tries}. Nothing ran; dispatch it again."
     else:
         error = (" ".join(f"{type(died[0]).__name__}: {died[0]}".split()) if died
-                 else _broken_by_move(errors, start.first) if start.number > 1 else None)
-        if error is None:
+                 else next((f"{name}: {kind}" for name, kind in errors.items()), None))
+        # A module broken with no move stops only what needs it. After a move any one stops the unit: the module that
+        # fails is often not the one the move rewrote, and the first start's errors may already be the move's.
+        if error is None or (start.number == 1 and not died):
             return None
         after = f" on try {start.number}, after the Hermes checkout moved {start.move}" if start.number > 1 else ""
         line = (f"Delegation unit stopped before any subagent started: its code did not load{after} ({error}). "

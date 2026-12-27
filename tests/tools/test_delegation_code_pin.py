@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -34,7 +35,9 @@ def _git(tree: Path, *args: str) -> str:
 @pytest.fixture(scope="module")
 def commits(tmp_path_factory):
     """A scratch checkout on commit A. Branch ``after`` is B, which adds a symbol and a lazy import of it. Branches
-    ``loop`` and ``gateway`` rewrite one module each, which then fails to import: no rewritten module is loaded."""
+    ``loop`` and ``gateway`` rewrite one module each, which then fails to import: no rewritten module is loaded.
+    Branch ``symbol`` takes a function out of a module that still imports; the one that needs it, ``agent.tool_executor``, is untouched
+    and only the preload imports it."""
     tree = tmp_path_factory.mktemp("checkout") / "tree"
     tree.mkdir()
     skip = shutil.ignore_patterns("__pycache__", "node_modules")
@@ -58,6 +61,11 @@ def commits(tmp_path_factory):
         with (tree / name).open("a") as module:
             module.write("\nfrom agent.interrupt_control import not_there\n")
         _git(tree, "commit", "-qam", branch)
+    _git(tree, "checkout", "-qb", "symbol", "main")
+    text, site = control.read_text(), "def cancellation_metadata("
+    assert site in text
+    control.write_text(text.replace(site, "def renamed_in_symbol("))
+    _git(tree, "commit", "-qam", "symbol")
     return tree, _git(tree, "rev-parse", "main")
 
 
@@ -116,7 +124,7 @@ def test_a_checkout_that_moves_on_every_try_stops_the_unit_once(commits, tmp_pat
 
 @RESTARTS
 @pytest.mark.platforms("posix")
-@pytest.mark.parametrize("target", ["loop", "gateway"])
+@pytest.mark.parametrize("target", ["loop", "gateway", "symbol"])
 def test_a_move_to_a_commit_that_does_not_import_stops_the_unit_with_one_line(commits, tmp_path, target):
     out, model_calls = _run_unit(commits, tmp_path, "before", target)
     assert out["results"] == [] and model_calls == 0 and out["starts"] == 2, out
@@ -135,30 +143,41 @@ def test_a_loader_that_dies_without_a_move_stops_the_unit_with_its_error(monkeyp
     assert "ImportError: no such symbol" in line and "moved" not in line
 
 
+@pytest.mark.parametrize("number", [1, 2])
+def test_a_module_that_does_not_import_stops_only_a_unit_that_started_again(monkeypatch, number):
+    """Without a move the unit runs and only what needs that module fails, as before. After a move the first start's
+    errors cannot tell which of these are old: the move may have caused them already there."""
+    start = delegation_code_pin._Start(pid=os.getpid(), since=0.0, number=number, move="from A to B")
+    monkeypatch.setenv(delegation_code_pin._RESTART_ENV, json.dumps(asdict(start)))
+    monkeypatch.setattr(delegation_code_pin, "_load_all", lambda: {"agent.x": "ImportError"})
+    monkeypatch.setattr(delegation_code_pin, "_written_since", lambda since: None)
+    line = delegation_code_pin.pin_code()
+    if number == 1:
+        assert line is None
+    else:
+        assert "on try 2, after the Hermes checkout moved from A to B (agent.x: ImportError)" in line
+
+
 STARTS_AGAIN = """
 import os, sys, time
 sys.path.insert(0, sys.argv[1])
 from tools import delegation_code_pin as pin
 print(pin.__file__, flush=True)
-if not os.environ.get(pin._RESTART_ENV):
-    from pm.environments import activate_dependencies
-    activate_dependencies(pin._ROOT)
-    sys.orig_argv[1:] = ["-P", "-c", "import tools.delegation_code_pin as pin; print(pin.__file__)"]
-    pin._restart(pin._Start(pid=os.getpid(), since=time.time(), first=0.0, number=2), dict(os.environ))
+sys.orig_argv[1:] = ["-P", "-c", "import tools.delegation_code_pin as pin; print(pin.__file__)"]
+pin._restart(pin._Start(pid=os.getpid(), since=time.time(), number=2), dict(os.environ))
 """
 
 
 @pytest.mark.platforms("posix")
 def test_a_unit_starts_again_on_its_own_checkout(tmp_path):
-    """The dependency boot can take the checkout off PYTHONPATH: here the supervisor named a venv that this
-    interpreter is not in. The next start then found the interpreter's own install, another checkout."""
+    """The dependency boot can take the checkout off PYTHONPATH (``activate_dependencies``, when the supervisor named
+    a venv this interpreter is not in). The next start then found another checkout, here the one left on the path."""
     other = tmp_path / "other"
     for package in ("tools", "agent"):
         (other / package).mkdir(parents=True)
         (other / package / "__init__.py").write_text("")
     (other / "tools" / "delegation_code_pin.py").write_text("")
-    env = {**os.environ, "HERMES_CHECKOUT_VENV": str(REPO_ROOT / "venv"), "HERMES_HOME": str(tmp_path / "home"),
-           "PYTHONPATH": os.pathsep.join([str(REPO_ROOT), str(other)])}
+    env = {**os.environ, "HERMES_HOME": str(tmp_path / "home"), "PYTHONPATH": str(other)}
     out = subprocess.run([sys.executable, "-P", "-c", STARTS_AGAIN, str(REPO_ROOT)], env=env, cwd=tmp_path,
                          check=True, capture_output=True, text=True, timeout=50).stdout.splitlines()
     assert out == [str(REPO_ROOT / "tools" / "delegation_code_pin.py")] * 2
