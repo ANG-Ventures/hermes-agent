@@ -617,12 +617,13 @@ def _records_of(profile_home: Path) -> Dict[str, Dict[str, Any]]:
 def _ended_cards(conn) -> List[Any]:
     # Filtered by the body's ``profile_home`` by the caller: the home, not a profile NAME (which
     # differs between launch spellings), is what the registry is keyed on.
+    # ``+e.kind`` keeps the probe on the per-card index: by kind, each card walks every drained event.
     marks = ",".join("?" for _ in ENDED_STATUSES)
     return conn.execute(
         f"SELECT id, status, body, created_at, "
         "(SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id = tasks.id) AS ended_at "
         f"FROM tasks WHERE status IN ({marks}) "
-        "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = tasks.id AND e.kind = ?)",
+        "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = tasks.id AND +e.kind = ?)",
         (*ENDED_STATUSES, DRAINED_EVENT),
     ).fetchall()
 
