@@ -1,5 +1,6 @@
 """``platforms.discord.connection: holder``: which connection the loader leaves on, and who still finds Discord."""
 import asyncio
+import errno
 import json
 import os
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from gateway.outbound import send
 from gateway.outbound.send import _resolve_platform_config
 from gateway.profile_routing import parse_profile_routes
 from gateway.relay.holder_switch import Holder, connects_elsewhere, discord_holder, send_only
+from hermes_cli import config_backend
 
 URL = "http://127.0.0.1:18840"
 HOLDER = {"url": URL, "bot_id": "999", "gateway_id": "aegis"}
@@ -128,6 +130,67 @@ def test_the_holder_is_read_once_and_again_when_what_it_was_read_from_changes(lo
     assert [record.getMessage() for record in caplog.records if "has no effect" in record.getMessage()] == [
         "platforms.discord.connection has no effect, this gateway connects to Discord itself: "
         "GATEWAY_RELAY_SECRET is not set"]
+
+
+def test_a_config_that_cannot_be_read_just_now_keeps_the_last_answer(load, monkeypatch, tmp_path):
+    """One failed read of config.yaml must not make a gateway behind a holder connect to Discord itself: the bot
+    would be online twice. Its answer is not kept either, so the next ask reads again."""
+    def too_many_open_files(*_args, **_kwargs):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    load({"connection": "holder", "holder": HOLDER})
+    assert discord_holder() == Holder(URL, "999", "aegis")
+    with monkeypatch.context() as failing:
+        failing.setattr(config_loader, "read_yaml_layers", too_many_open_files)
+        failing.setenv("HOLDER_TEST_OTHER", "1")                 # the answer is read again, and cannot be
+        assert discord_holder() == Holder(URL, "999", "aegis")
+    monkeypatch.setenv("HOLDER_TEST_OTHER", "1")                 # as it was when the read failed
+    discord = load_gateway_config().platforms[Platform.DISCORD]
+    assert (discord.enabled, connects_elsewhere(discord), relay.relay_url()) == (False, True, URL)
+    load({"connection": "local", "holder": HOLDER})
+    assert discord_holder() is None                              # what the settings say still wins
+
+    # A process's first read: no answer of the settings to keep. As for a config.yaml the loader drops, which
+    # enables no relay either: this gateway connects itself, and asks again next time.
+    first = tmp_path / "first"
+    first.mkdir()
+    (first / "config.yaml").write_text(yaml.safe_dump({"platforms": {"discord": {
+        "connection": "holder", "holder": HOLDER}}}))
+    monkeypatch.setenv("HERMES_HOME", str(first))
+    with monkeypatch.context() as failing:
+        failing.setattr(config_loader, "read_yaml_layers", too_many_open_files)
+        assert discord_holder() is None
+    assert discord_holder() == Holder(URL, "999", "aegis")
+
+
+def test_a_variable_that_goes_while_the_environment_is_copied_does_not_fail_the_ask(load, monkeypatch):
+    """Another thread's ``del os.environ[name]`` (a .env reload) during the copy raises KeyError out of
+    ``os.environ.items()``. The ask is then answered from the settings, without the kept answer."""
+    class Environment(dict):
+        gone = 0
+
+        def items(self):
+            if self.gone:
+                self.gone -= 1
+                raise KeyError("HOLDER_TEST_GONE")
+            return super().items()
+
+    load({"connection": "holder", "holder": HOLDER})
+    environment = Environment(os.environ)
+    monkeypatch.setattr(os, "environ", environment)
+    environment.gone = 1
+    assert discord_holder() == Holder(URL, "999", "aegis")
+    assert (environment.gone, discord_holder()) == (0, Holder(URL, "999", "aegis"))
+
+    # The config backend copies the environment at its first use in a process, which can be this ask.
+    first_use = [KeyError("HOLDER_TEST_GONE")]
+
+    def backend(real=config_backend.get_config_backend):
+        if first_use:
+            raise first_use.pop()
+        return real()
+    monkeypatch.setattr(config_backend, "get_config_backend", backend)
+    assert (discord_holder(), first_use, discord_holder()) == (Holder(URL, "999", "aegis"), [], Holder(URL, "999", "aegis"))
 
 
 def test_a_switched_off_discord_stays_off(load):

@@ -33,6 +33,16 @@ class RelayCredentialsMissing(ConnectionError):
     can change the connector's answer, and the gateway re-provisions on its own."""
 
 
+class RedeliveryNeeded(TimeoutError):
+    """An inbound frame's admission gave up on *link*, the transport's own handle of the connection the frame came
+    on. The frame stays unacknowledged, and a connector gives such a frame again only on a new connection, so the
+    transport drops *link* when it is still the one in use."""
+
+    def __init__(self, message: str, link: Any = None) -> None:
+        super().__init__(message)
+        self.link = link
+
+
 @runtime_checkable
 class RelayTransport(Protocol):
     """Full gateway<->connector transport contract."""
