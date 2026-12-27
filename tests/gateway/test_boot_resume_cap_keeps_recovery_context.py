@@ -2,7 +2,7 @@
 
 Round-3 review finding on PR #761. The cap's skip branch used to call
 ``clear_resume_pending`` on every *accountable* cap hit, and
-``SessionStore._clear_resume_pending_entry`` does not clear one flag — it wipes
+``session_lifecycle._reset_resume`` does not clear one flag — it wipes
 the whole recovery record (``resume_reason``, ``resume_kind``,
 ``resume_handoff``, ``resume_request_id``, ``last_resume_marked_at``).
 

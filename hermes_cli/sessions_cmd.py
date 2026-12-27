@@ -1453,6 +1453,11 @@ def _cmd_set_journal_mode(args):
     return cmd_set_journal_mode(args)
 
 
+def _cmd_session_files(args):
+    from hermes_cli.sessions_cmd_files import cmd_session_files
+    return cmd_session_files(args)
+
+
 def _cmd_discard(args):
     from hermes_cli.sessions_discard import cmd_discard
     return cmd_discard(args)
@@ -1463,12 +1468,20 @@ def _cmd_adopt(args):
     return cmd_adopt(args)
 
 
+def _cmd_import_unit(args):
+    from hermes_cli.sessions_cmd_import_unit import cmd_import_unit
+    return cmd_import_unit(args)
+
+
 _PRE_DB_HANDLERS = {
     "repair": _cmd_repair, "recover": _cmd_recover, "import": _cmd_import,
     "repair-profiles": _cmd_repair_profiles,  # opens every profile's store itself
     "set-journal-mode": _cmd_set_journal_mode,  # offline: must not open the store it converts
     "discard": _cmd_discard,  # a gateway control (prompt.resolve_unknown), never a direct store write
+    "import-unit": _cmd_import_unit,  # opens the unit's store and the profile's itself
     "adopt": _cmd_adopt,  # native resumes on the owner; reads its own store read-only
+    # a session's own file: each opens the profile-repair door itself
+    "prepare": _cmd_session_files, "heat": _cmd_session_files, "fold": _cmd_session_files, "release": _cmd_session_files,
 }
 _OBSERVATIONAL_DB_ACTIONS = frozenset({"list", "stats", "pinned"})
 _DB_HANDLERS = {

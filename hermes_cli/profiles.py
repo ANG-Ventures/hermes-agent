@@ -96,7 +96,7 @@ _CLONE_ALL_DEFAULT_EXCLUDE_ROOT: frozenset[str] =  frozenset({
 # duplicate deliveries) the moment its gateway starts. The empty dir is recreated below.
 _CLONE_ALL_HISTORY_EXCLUDE_ROOT: frozenset[str] = frozenset({
     "projects.db", "projects.db-wal", "projects.db-shm", "projects.db-journal",
-    "state.db", "state.db-wal", "state.db-shm", "delegation-units", "sessions", "backups", "state-snapshots", "checkpoints", ".transferred-by",
+    "state.db", "state.db-wal", "state.db-shm", "delegation-units", "sessions", "backups", "state-snapshots", "checkpoints", ".transferred-by", "fabric-placed.json", "fabric-placed.json.damaged", "fabric-left-silent.json",
     "cron", "webapp", "backend_migration", "backend_migration.json", "proxy_token",  # webapp/: its sign-in; backend_migration*: its migration; proxy_token: source proxy caller token
 })
 

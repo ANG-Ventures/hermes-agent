@@ -383,7 +383,8 @@ def _claimed_dict(row: ClaimedObligation) -> dict[str, Any]:
     carried so a runtime claim that is released unsent goes back to ``failed`` with the same error and
     keeps its retry eligibility. An adopted flood row carries ``adopted`` and its ``not_before``."""
     head = {"obligation_id": row.obligation_id, "session_key": row.session_key, "platform": row.platform,
-            "chat_id": row.chat_id, "thread_id": row.thread_id, "content": row.content}
+            "chat_id": row.chat_id, "thread_id": row.thread_id, "content": row.content,
+            "created_at": row.created_at}
     if row.adopted:
         return {**head, "profile": row.profile, "attempts": row.attempts, "adopted": True,
                 "not_before": row.not_before}
@@ -408,8 +409,8 @@ def sweep_recoverable(now: Optional[float] = None, *, deliverable_platforms: Opt
     so one connected bot cannot spend another disconnected bot's retry budget.
 
     A flood-refused row still inside its wait is adopted (owner re-stamped, no attempt spent) and
-    returned flagged ``adopted`` with its ``not_before``: the caller clears its session's resume flag
-    like any other claimed row, since the answer is in the ledger, but must not send it; the flood
+    returned flagged ``adopted`` with its ``not_before``: the caller settles its session's resume flag
+    like any other claimed row, but must not send it; the flood
     timer does once the wait has passed. A legacy row without ``adapter_profile`` is normalised to
     ``'default'`` on claim or adoption (the caller only accepts such rows when it is not multiplexed),
     because the runtime sweep matches profiles exactly and could otherwise never claim it."""
@@ -467,11 +468,12 @@ def sweep_failed_for_runtime(platform: str, now: Optional[float] = None, *,
     return [_claimed_dict(row) for row in claimed]
 
 
-def pending_resume_sessions() -> set[str]:
-    """Sessions whose turn already has a saved reply that is not delivered yet.
+def pending_resume_sessions() -> dict[str, float]:
+    """Sessions with a saved reply that is not delivered yet, and when the newest was saved.
 
-    Auto-resume must leave these alone: resuming would generate a second answer while recovery
-    still owes the first. Covers in-flight claims and flood waits as well as failed rows.
+    Auto-resume must leave a session alone when that reply answers the interrupted turn
+    (``reply_answers_cut_turn``): resuming would generate a second answer while recovery still
+    owes the first. Covers in-flight claims and flood waits as well as failed rows.
     Read-only and non-blocking, for the synchronous resume pass: it never creates the database
     and never waits on a writer. A failure is uncertainty, so callers defer the resume.
     It reads on its own connection and does not take ``_DB_LOCK``: that lock only serializes this
@@ -482,9 +484,9 @@ def pending_resume_sessions() -> set[str]:
 
     scope = _scope()
     if not store_exists(scope):
-        return set()
+        return {}
     with open_persistence_reader(scope.profile_dir, patience_s=0.0) as reader:
-        return set(reader.coordination.list_pending_obligation_sessions())
+        return reader.coordination.list_pending_obligation_sessions()
 
 
 def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:

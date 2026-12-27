@@ -412,6 +412,9 @@ def _set_origin(conn: sqlite3.Connection, task_id: str, name: str, value: str, *
                  "VALUES (?, ?, ?, 'soft', ?, ?, ?, ?)", (task_id, name, value, source, message, by, now))
 
 
+_ORIGIN_KEYS = (origin.STARTED_BY, "message_id", "started_by_source", origin.OWNER_NOTICES)
+
+
 def record_card_origin(conn: sqlite3.Connection, card: Mapping[str, Any], facts: origin.Facts) -> None:
     """Store :func:`kanban_started_by.facts` of a new card (t_959718ee; caller's transaction)."""
     (known, line), by = facts, card.get("created_by")
@@ -430,16 +433,25 @@ def inherit_card_origin(conn: sqlite3.Connection, root_id: str, child_id: str) -
         _set_origin(conn, child_id, origin.STARTED_BY, started, source="inherited", message=root["message_id"])
 
 
-def card_origin(conn: sqlite3.Connection, task_id: str) -> dict[str, Optional[str]]:
-    """``{started_by, message_id, started_by_source, owner_notices}``, None for what is not recorded."""
+def card_origins(conn: sqlite3.Connection, task_id: Optional[str] = None) -> dict[str, dict[str, Optional[str]]]:
+    """``{card: {started_by, message_id, started_by_source, owner_notices}}`` of every card (or of ``task_id``) with
+    either fact recorded; None for the fact that is not."""
     if not _columns(conn, "task_attrs"):  # an older board file
-        return dict.fromkeys((origin.STARTED_BY, "message_id", "started_by_source", origin.OWNER_NOTICES))
-    rows = {name: (value, source, reason) for name, value, source, reason in conn.execute(
-        "SELECT name, value, source, reason FROM task_attrs WHERE task_id = ? AND name IN (?, ?) "
-        "AND removed_at IS NULL ORDER BY id", (task_id, origin.STARTED_BY, origin.OWNER_NOTICES))}
-    value, source, message = rows.get(origin.STARTED_BY, (None, None, None))
-    return {origin.STARTED_BY: value, "message_id": message, "started_by_source": source,
-            origin.OWNER_NOTICES: rows.get(origin.OWNER_NOTICES, (None,))[0]}
+        return {}
+    one, args = (" AND task_id = ?", (task_id,)) if task_id else ("", ())
+    cards: dict[str, dict[str, Optional[str]]] = {}
+    for card, name, value, source, message in conn.execute(
+            "SELECT task_id, name, value, source, reason FROM task_attrs WHERE name IN (?, ?) "
+            f"AND removed_at IS NULL{one} ORDER BY id", (origin.STARTED_BY, origin.OWNER_NOTICES, *args)):
+        facts = cards.setdefault(card, dict.fromkeys(_ORIGIN_KEYS))
+        facts.update({name: value, "message_id": message, "started_by_source": source}
+                     if name == origin.STARTED_BY else {name: value})
+    return cards
+
+
+def card_origin(conn: sqlite3.Connection, task_id: str) -> dict[str, Optional[str]]:
+    """:func:`card_origins` of one card, every value None when nothing is recorded."""
+    return card_origins(conn, task_id).get(task_id) or dict.fromkeys(_ORIGIN_KEYS)
 
 
 def edit_card_origin(conn: sqlite3.Connection, task_id: str, started_by: Optional[str], owner_notices: Optional[str],

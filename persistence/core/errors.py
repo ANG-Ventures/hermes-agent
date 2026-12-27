@@ -48,6 +48,9 @@ __all__ = [
     "RewindRefused",
     "RewindWouldOrphanError",
     "SearchIndexCorrupt",
+    "SessionFileDamaged",
+    "SessionFileMissing",
+    "SessionFileRefused",
     "SessionLedgered",
     "SessionRowMissing",
     "SessionWriteGuarded",
@@ -287,6 +290,31 @@ class DeclarativeDrift(PermanentStoreError, RuntimeError):
     def __init__(self, detail: str, *, owned: bool = False) -> None:
         super().__init__(detail)
         self.owned = owned
+
+
+class SessionFileMissing(PermanentStoreError):
+    """The registry says a session's turn data is in its own file and that file is not there. It is never made again: only ``heat`` makes one."""
+
+    def __init__(self, session_id: str, path: object) -> None:
+        self.session_id, self.path = session_id, str(path)
+        super().__init__(f"session {session_id!r} has no file at {path}; `hermes sessions release {session_id} "
+                         "--accept-loss` gives it back to state.db with what state.db holds")
+
+
+class SessionFileDamaged(CorruptStoreError):
+    """A session's own file cannot be read as one; the session keeps what the home file holds."""
+
+    def __init__(self, session_id: str, path: object, detail: str) -> None:
+        self.session_id, self.path = session_id, str(path)
+        super().__init__(f"the file of session {session_id!r} at {path} is damaged: {detail}")
+
+
+class SessionFileRefused(PermanentStoreError):
+    """A session-file verb was refused before it changed anything; ``reason`` is one word for the caller to branch on (``state``: the registry row is not in the state the verb needs; ``unprepared``; ``host``; ``in_use``; ``changed``; ``differs``; ``home_written``; ``unknown``: whether the file is there could not be told; ``empty``: the file is there and holds nothing)."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        self.reason = reason
+        super().__init__(message)
 
 
 class StoreUnavailable(PersistenceError):

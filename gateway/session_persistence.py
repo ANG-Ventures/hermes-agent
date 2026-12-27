@@ -33,7 +33,7 @@ _DB_UNPINNED = object()
 # Turn state a delegate route drops when it is handed back to its chat session (``_owner_route_entry``),
 # and every field that hand-back rewrites.
 RESUME_RESET: dict[str, Any] = dict(
-    resume_pending=False, resume_reason=None, last_resume_marked_at=None,
+    resume_pending=False, resume_reason=None, last_resume_marked_at=None, resume_turn_started_at=None,
     resume_kind=None, resume_handoff=None, resume_request_id=None)
 OWNER_HAND_BACK_RESET: dict[str, Any] = dict(
     active_turn_token=None, active_turn_started_at=None, **RESUME_RESET, suspended=False)

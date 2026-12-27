@@ -171,12 +171,11 @@ def resolve_gateway_approval(session_key: str, choice: str,
                              resolve_all: bool = False,
                              reason: Optional[str] = None,
                              request_id: Optional[str] = None) -> int:
-    """Unblock waiting agent thread(s) from the gateway's /approve or /deny handler.
+    """Unblock waiting agent thread(s) from the gateway's /approve or /deny handler; returns the number resolved.
 
-    *resolve_all* resolves every pending approval (``/approve all``); otherwise the oldest
-    (FIFO) or the one matching *request_id*. *reason* is the ``/deny <reason>`` free text,
-    relayed to the agent in the BLOCKED message. Returns the number resolved.
-    """
+    *resolve_all* resolves every pending approval (``/approve all``); otherwise the oldest (FIFO) or the one
+    matching *request_id*. *reason* is the ``/deny <reason>`` text, relayed to the agent. An ``identified_only``
+    request whose answering chat account was not checked (``answerer_checked``) can only be denied: it stays pending."""
     # Canonicalize where the answer is stored, not only in ``grant``: coalesced followers
     # (``choice == "once"`` covers only the leader) and the protected-write and elicitation
     # gates read ``entry.result`` directly, so an alias of "once" must already be "once" here.
@@ -186,16 +185,13 @@ def resolve_gateway_approval(session_key: str, choice: str,
         if not queue:
             return 0
         if request_id:
-            entry = _entry_for_request(session_key, request_id)
-            if entry is None:
-                return 0
-            queue.remove(entry)
-            targets = [entry]
-        elif resolve_all:
-            targets = list(queue)
-            queue.clear()
+            targets = [e for e in queue if e.data.get("request_id") == request_id]
         else:
-            targets = [queue.pop(0)]
+            targets = list(queue) if resolve_all else queue[:1]
+        if choice != "deny":
+            targets = [e for e in targets if e.answerer_checked or not e.authority.get("identified_only")]
+        for entry in targets:
+            queue.remove(entry)
         if not queue:
             _gateway_queues.pop(session_key, None)
         # Popping the entry and committing its outcome are ONE critical section: the waiter's
@@ -259,6 +255,8 @@ def approve_gateway_text_requests(session_key: str, choice: str, request_ids: li
         entries = [_entry_for_request(session_key, rid) for rid in request_ids]
         if any(entry is not None and entry.text_deny_only for entry in entries):
             return None
+        for entry in filter(None, entries):
+            entry.answerer_checked = True  # by ``answerable_request_ids``, which chose *request_ids*
         return [entry.result for entry in entries if entry is not None
                 and resolve_gateway_approval(session_key, choice, request_id=entry.data.get("request_id"))]
 
@@ -291,6 +289,7 @@ def resolve_gateway_approval_card(session_key: str, choice: str, request_id: Opt
             if not may_answer(target.authority, actor_id, admin_ids, extra, approval_commands(choice),
                               admitted=admitted):
                 return 0
+            target.answerer_checked = True
         return resolve_gateway_approval(session_key, choice, request_id=request_id)
 
 

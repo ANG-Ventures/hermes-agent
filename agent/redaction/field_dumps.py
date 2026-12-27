@@ -18,6 +18,21 @@ _YAML_CFG_NAMES = (
     r"|client[ _.\-]?key[ _.\-]?data|(?:private|signing|encryption|master|hmac)[ _.\-]?key)"
 )
 
+# YAML / colon config: bare-key quoted scalars cannot match agent.redact's _JSON_FIELD_RE.
+# Match escaped double quotes, doubled single quotes, or an unquoted token.
+# An unterminated quote masks to end-of-line; no branch crosses LF or CRLF.
+# NOTE(perf): possessive where the successor is disjoint; the leading class
+# stays backtrackable (see _CFG_DOTTED_RE).
+_YAML_ASSIGN = (
+    rf"(^[ \t]*+{_LINE_NUMBER_GUTTER}[A-Za-z0-9_.\-]*{_YAML_CFG_NAMES}[A-Za-z0-9_.\-]*+)(:[ \t]*+)"
+    r"(\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'(?:''|[^'\r\n])*'|['\"][^\r\n]*|"
+)
+_YAML_ASSIGN_RE = re.compile(_YAML_ASSIGN + r"[^\s&]++)", re.IGNORECASE | re.MULTILINE)
+# In a secret file an unquoted value is the whole plain scalar: every space (a nonbreaking one too)
+# belongs to it, up to `` #`` or the line end.
+_YAML_FILE_ASSIGN_RE = re.compile(
+    _YAML_ASSIGN + r"[^ \t\r\n](?:[^ \t\r\n]|[ \t]++(?![#\r\n]|\Z))*+)", re.IGNORECASE | re.MULTILINE)
+
 _LABELLED_FIELD_RE = re.compile(
     rf"(^[ \t]{{0,64}}{_LINE_NUMBER_GUTTER}(?:db[ \t]{{1,8}})?field[ \t]{{1,8}}"
     rf"[A-Za-z0-9_.\-]{{0,64}}{_YAML_CFG_NAMES}[A-Za-z0-9_.\-]{{0,64}})"

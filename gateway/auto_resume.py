@@ -91,11 +91,12 @@ def turn_resume_limit(requested_mode: str) -> int:
 
 
 def fallback_has_standing_work(disposition: dict[str, Any], session_id: str | None) -> bool:
-    """True when an unattended resume fell back to prompt (it has a reason; configured prompt mode has
-    none) in a session with an active /goal or /loop: asking there would leave that work idle."""
+    """True when an ``always`` resume fell back to prompt only because its per-turn credit is spent, in
+    a session with an active /goal or /loop: asking there would leave that work idle. Every other
+    fallback, and ``auto`` mode, still asks."""
     from hermes_cli.loops import has_active_goal_or_loop
 
-    return bool(disposition.get("reason")) and has_active_goal_or_loop(session_id)
+    return bool(disposition.get("always_credit_spent")) and has_active_goal_or_loop(session_id)
 
 
 def turn_credit_spent_reason(limit: int) -> str:
@@ -950,6 +951,15 @@ class AutoResumeAttemptStore:
         attempts = self._load()
         if attempts is None or self._credits_lost:
             return True
+        return self._spent(attempts, session_key, assistant_rowid) >= limit
+
+    @_serialized_store_call
+    def credit_spent(self, session_key: str, assistant_rowid: int, limit: int = 1) -> bool:
+        """True only when the ledger shows ``limit`` credits spent: :meth:`has_attempt` without its
+        fail-closed answer for a ledger that cannot be trusted."""
+        attempts = self._load()
+        if attempts is None or self._credits_lost:
+            return False
         return self._spent(attempts, session_key, assistant_rowid) >= limit
 
     @staticmethod

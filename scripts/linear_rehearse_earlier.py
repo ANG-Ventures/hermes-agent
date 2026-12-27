@@ -182,7 +182,7 @@ def enrol_and_roll_back(board: str, fake, verb) -> None:
     if rc:
         raise NotRepeated("the made-up board could not be rolled back")
     status(cards[70:71], "ready")
-    status(cards[80:], "done")
+    status(cards[80:120], "done")
     with kbc.connect_closing(board=board) as conn:
         late = [str(kb.add_comment(conn, cards[0], "lane-b", f"not sent, number {n}")) for n in range(40)]
         with kb.write_txn(conn):

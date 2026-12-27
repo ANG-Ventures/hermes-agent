@@ -25,11 +25,11 @@ from typing import Any, Literal, Mapping
 Mode = Literal["off", "shadow", "on"]
 MODES: tuple[Mode, ...] = ("off", "shadow", "on")
 
-# Only ``prs`` and ``conversations`` have a writer yet: the slice that writes a record reads its switch at the write,
-# and adds the default row in config_defaults.py. A slice with a new record adds its name here.
+# Only ``prs``, ``run_workers`` and ``conversations`` have a writer yet: the slice that writes a record reads its switch
+# at the write, and adds the default row in config_defaults.py. A slice with a new record adds its name here.
 NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   # D1
          "waits", "attrs", "actors", "landing",                                 # D2
-         "conversations")                                                       # D3
+         "run_workers", "conversations")                                        # D3
 
 _log = logging.getLogger(__name__)
 _OFF: Mapping[str, Mode] = {name: "off" for name in NAMES}

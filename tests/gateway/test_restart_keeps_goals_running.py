@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from gateway import delivery_ledger
+from gateway.auto_resume import InterruptedTurnAssessment
 from gateway.fork_ext import restart_followups
 from gateway.run import GatewayRunner
 from gateway.run_turn_runner import TurnRunner
@@ -171,7 +172,8 @@ def test_prompt_fallback_asks_only_without_a_goal_or_loop(home, monkeypatch, sta
     assert isinstance(runner, GatewayRunner)
     entry = _entry(runner)
     _mark_pending(runner, entry, "shutdown_timeout")
-    runner._startup_resume_modes = {entry.session_key: {"mode": "prompt", "reason": "credit spent"}}
+    runner._startup_resume_modes = {entry.session_key: {
+        "mode": "prompt", "reason": "credit spent", "always_credit_spent": True}}
     if standing == "loop":
         LoopManager(entry.session_id).set("check the deploy", interval_seconds=300)
     elif standing:
@@ -198,4 +200,57 @@ def test_configured_prompt_mode_still_asks_with_a_goal(home, monkeypatch):
     GoalManager(entry.session_id).set("land the queue")
     note, tools_blocked = _resume_note(runner, entry)
     assert "wait for the user" in note and tools_blocked
+    db.close()
+
+
+_UNFINISHED_WRITE = [
+    {"role": "user", "content": "run the migration"},
+    {"role": "assistant", "content": "", "tool_calls": [_tool_call("write_file")]},
+    {"role": "assistant", "content": "Operation interrupted.", "finish_reason": "interrupt_close"},
+]
+_SAFE_TAIL = [_CUT_TAIL[0], _CUT_TAIL[2]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,standing,case,reason,continues", [
+    ("always", "goal", "spent", "already auto-continued", True),
+    ("auto", "goal", "spent", "already auto-continued", False),
+    ("auto", "loop", "unfinished write", "incomplete mutating tool call: write_file", False),
+    ("always", "goal", "unclassified", "not classified at schedule time", False),
+    ("always", "goal", "no rowid", "no stable assistant rowid", False),
+    ("always", "goal", "unrecorded", "could not be recorded", False),
+    ("always", "goal", "ledger lost", "already auto-continued", False),  # has_attempt fails closed
+])
+async def test_only_always_with_spent_credit_skips_the_ask(tmp_path, monkeypatch, mode, standing, case, reason, continues):
+    """Prism P1 on #1815: standing work answers a spent ``always`` credit, never a safety refusal."""
+    monkeypatch.setenv("HERMES_RESUME_INTERRUPTED_TURNS", mode)
+    runner, _adapter, db = _runner(tmp_path, monkeypatch)
+    entry = _entry(runner)
+    _seed_session(db, entry, _UNFINISHED_WRITE if case == "unfinished write" else _SAFE_TAIL)
+    _mark_pending(runner, entry, "shutdown_timeout")
+    assert await runner._prepare_auto_resume_decisions() == 1
+    decisions, store = runner._auto_resume_decisions, runner._get_auto_resume_attempt_store()
+    rowid = decisions[entry.session_key].turn_rowid
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    arrange = {
+        "spent": lambda: [store.consume(entry.session_key, rowid, 3) for _ in range(3)],
+        "unclassified": decisions.clear,
+        "no rowid": lambda: decisions.update(
+            {entry.session_key: InterruptedTurnAssessment(turn_rowid=None, auto_eligible=True)}),
+        "unrecorded": lambda: monkeypatch.setattr(store, "consume", lambda *_a: False),
+        "ledger lost": lambda: store.path.write_text("{torn", encoding="utf-8"),
+    }
+    arrange.get(case, lambda: None)()
+    if standing == "loop":
+        await asyncio.to_thread(LoopManager(entry.session_id).set, "check the deploy", interval_seconds=300)
+    else:
+        await asyncio.to_thread(GoalManager(entry.session_id).set, "land the queue")
+    assert runner._schedule_resume_pending_sessions() == 1
+    await asyncio.gather(*runner._background_tasks)
+    disposition = runner._startup_resume_modes[entry.session_key]
+    assert disposition["mode"] == "prompt" and reason in disposition["reason"]
+    note, summary_only = await asyncio.to_thread(_resume_note, runner, entry)
+    assert ("wait for the user" in note) is not continues
+    assert ("do NOT stop to ask" in note) is continues
+    assert summary_only is not continues
     db.close()

@@ -8,8 +8,9 @@ Turning the setting off stops the updates and leaves what is shown.
 * **Display only.** It reads and writes no kanban record. A failure is one ``history:`` line: no card becomes pending,
   and neither the exit code nor the checkpoint knows of it.
 * **Egress.** A title or result passes the transport's own projection whole, before anything is cut. A refused title
-  reads ``finished card <id>``; a refused result (sent only with ``history_outcome: true``) is left out. An operator's
-  release of a text is not honoured here.
+  reads ``finished card <id>``; a refused result (sent only with ``history_outcome: true``) is left out. So is one that
+  repeats a value hidden in a text of either card (``kanban_linear_mask.repeats``). An operator's release of a text is
+  not honoured here.
 * **A person's edit comes first.** Linear records us as an issue's newest editor when we write an attachment, and the
   next poll then passes over a person's title or text. So a chunk of cards is read right before its writes, and an
   issue that is not as our record on it says (:func:`_untouched`) is left to a later run, which has polled the edit.
@@ -33,7 +34,7 @@ from urllib.parse import quote
 
 from hermes_cli import kanban_backend_setting as kbs, kanban_db_capture as cap, kanban_linear_out as lo
 from hermes_cli import kanban_linear_secret_release as sr, kanban_linear_transport as lt, linear_client as lc
-from hermes_cli import kanban_mirror_egress as eg
+from hermes_cli import kanban_linear_mask as km, kanban_mirror_egress as eg
 from hermes_cli.kanban_linear_identity import recoverable_task_id
 from hermes_cli.kanban_linear_write_batch import _RATE_ERROR
 
@@ -119,30 +120,32 @@ def _url(base: str, card: str) -> str:
     return f"{base}/t/{card}" if short else f"{base}/kanban?task={quote(card, safe='')}"
 
 
-def _passed(conn: sqlite3.Connection, tr: Any, field: str, text: Optional[str]) -> Optional[str]:
+def _passed(conn: sqlite3.Connection, tr: Any, cards: tuple, field: str, text: Optional[str]) -> Optional[str]:
     """``text`` when all of it may leave, else None. Secret stores that cannot be read end the run: that says nothing
     about a text, and must not rewrite every title."""
     if not text or sr.known(conn, lo.text_hash(text)):
         return None
     try:
-        return lt._project(field, text, tr.real_text)
+        shown = lt._project(field, text, tr.real_text)
     except lt.TransportRefused as exc:
         if f":{sr.UNREADABLE}:" in exc.code:
             raise
         sr.note_refused(conn, text)   # a known secret value in it bars the text for good, as in a card's own send
         return None
+    return None if km.repeats(conn, cards, text) else shown
 
 
-def _shown(conn: sqlite3.Connection, tr: Any, base: str, outcome: bool, relation: str, card: str, row: tuple) -> Shown:
+def _shown(conn: sqlite3.Connection, tr: Any, base: str, outcome: bool, relation: str, live: str, card: str,
+           row: tuple) -> Shown:
     title, status, closed, _created, result = row
-    title = f"{relation}: {_passed(conn, tr, 'title', title) or f'finished card {card}'}"
+    title = f"{relation}: {_passed(conn, tr, (live, card), 'title', title) or f'finished card {card}'}"
     status = "finished" if eg.status_refusal(status) else status   # one that a card may not leave with, as in its record
     day = time.strftime("%Y-%m-%d", time.localtime(closed)) if closed else ""
     meta: dict = {"kanban_history": 1}
     if outcome:
         facts = (("Card", card), ("Status", status), ("Closed", day))
         meta.update(title=title, attributes=[{"name": name, "value": value} for name, value in facts if value])
-        text = _passed(conn, tr, "comment", result)
+        text = _passed(conn, tr, (live, card), "comment", result)
         if text:
             meta["messages"] = [{"body": text[:OUTCOME_CHARS]}]
     return Shown(_url(base, card), title, f"{status} {day}".strip(), meta)
@@ -170,7 +173,7 @@ def _wanted(conn: sqlite3.Connection, tr: Any, settings: dict, only: Optional[It
         names = [o for o in ends if o in rows and (recoverable_task_id(o) or not sr.verdict(o))]
         names.sort(key=lambda o: (not ends[o][1], -(rows[o][2] or rows[o][3] or 0), o))
         shown = names if len(names) <= MAX_LINKS else names[:MAX_LINKS - 1]
-        out[card] = {o: _shown(conn, tr, base, outcome, ends[o][0], o, rows[o]) for o in shown}
+        out[card] = {o: _shown(conn, tr, base, outcome, ends[o][0], card, o, rows[o]) for o in shown}
         if len(names) > MAX_LINKS:
             out[card][card] = Shown(_url(base, card), "All links of this card", f"{len(names)} finished cards",
                                     {"kanban_history": 1})

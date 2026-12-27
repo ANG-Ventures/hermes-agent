@@ -8,7 +8,9 @@ host, the loop is not told its run id, and the board is opened only here. No tim
 the heartbeat.
 
 This process lives as long as the run, so a deploy can replace the tree under it. Its imports are pinned to the commit
-it started from (``hermes_cli.pinned_imports``), which is also the commit the loop runs. Third-party imports stay in the
+it started from (``hermes_cli.pinned_imports``), which is also the commit the loop runs. For a host that does not have
+the last deploy yet the dispatcher names the commit before it (:data:`COMMIT_ENV`), and this process then runs that
+commit's stub (:func:`_main_at`), so the two ends of the protocol are always one commit. Third-party imports stay in the
 venv it started in (:func:`stub_argv`).
 
 Every import beyond the standard library and the stdlib-only ``_startup_fast`` is inside a function: the dispatcher
@@ -18,6 +20,7 @@ imports this module only for an opted-in card, and then only for :func:`opted_in
 from __future__ import annotations
 
 import base64
+import functools
 import gzip
 import io
 import json
@@ -42,6 +45,7 @@ HOST_GATE = "/opt/hermes-gate/hooks/gate_portable.py"
 INFRA_EXIT = 126           # in kanban_db.KANBAN_INFRA_EXIT_CODES: requeue, no failure counted
 FREE_LOSSES = 3            # connection losses per card before a loss exits 1 and the normal counter applies
 EXIT_WAIT_SECONDS = 60     # the loop's own teardown after its receipt, then ssh is ended
+COMMIT_ENV = "HERMES_KANBAN_LOOP_COMMIT"     # dispatcher to stub: the commit both ends run; internal, not a setting
 STARTED, REFUSED, LOST = "loop_host_started", "loop_host_refused", "loop_host_lost"
 
 # What the dispatcher stamped on this process that the loop needs too. The grant, run id, claim lock, board path and
@@ -73,16 +77,42 @@ def runtime_commit() -> Optional[str]:
     return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
 
 
+def previous_commit() -> Optional[str]:
+    """Full sha deployed here before this process's tree's own, from the checkout's log of HEAD; None when that cannot be
+    read or does not name HEAD. What a pool host may still have right after a deploy."""
+    try:
+        moves = (ROOT / ".git" / "logs" / "HEAD").read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return None
+    return _deployed_before(moves, runtime_commit())
+
+
+@functools.lru_cache(maxsize=1)      # a dispatcher tick asks for every card, about the same log
+def _deployed_before(moves: str, head: Optional[str]) -> Optional[str]:
+    """The commit before ``head`` in a log of HEAD. A move back to an earlier commit takes back what came after it: the one
+    a rollback left is not the one before (t_17bbd9ce)."""
+    before: dict[Optional[str], Optional[str]] = {}      # each commit not taken back -> the one before it
+    last: Optional[str] = None
+    for sha in (sha for move in moves.splitlines() for sha in move.split(" ", 2)[:2] if sha.strip("0")):
+        while sha in before and last != sha:
+            last = before.pop(last)
+        before.setdefault(sha, last)
+        last = sha
+    return before.get(head)
+
+
 def opted_in(task: Any) -> bool:
     """Whether a card that is to loop on a host can. No for a goal-loop card (its judge loop reads the board in
-    process) and for a native-lane profile (it runs no agent loop): each runs the old way."""
+    process) and for a native-lane profile (it runs no agent loop): each runs the old way. No as well for an assignee
+    that is no profile at all (``human:<name>``, the review-hold lane): its name is refused with ValueError, and a
+    dispatch tick that asks about such a card must get an answer, not the exception."""
     from hermes_cli.kanban_native_worker import worker_command
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
     if not (task.assignee and runtime_commit()) or task.goal_mode:
         return False
     try:
         return worker_command(resolve_profile_env(normalize_profile_name(task.assignee))) is None
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         return False
 
 
@@ -494,7 +524,21 @@ def serve(proc: subprocess.Popen, start: dict, stub: Stub) -> int:
     return stub.ended(rc) if stub.code is None else stub.code
 
 
+def _main_at(commit: str) -> int:
+    """:func:`main` of ``commit``'s own copy of this module, every import after it from ``commit`` too. A commit that is
+    not in this checkout raises: no other one may run in its place."""
+    import importlib
+    from hermes_cli.pinned_imports import pin_imports
+    pin_imports(ROOT, commit)
+    then = importlib.import_module("hermes_cli.kanban_loop_stub")     # this one is ``__main__``
+    vars(then)["runtime_commit"] = lambda: commit                     # its own answer is the tree's HEAD
+    return then.main()
+
+
 def main() -> int:
+    asked = os.environ.pop(COMMIT_ENV, None)
+    if asked and asked != runtime_commit():
+        return _main_at(asked)
     from hermes_cli.pinned_imports import pin_imports
     commit = runtime_commit() or ""
     try:

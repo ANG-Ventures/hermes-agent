@@ -302,17 +302,32 @@ def _read_receipt(path: Path) -> dict:
         return {}
 
 
-def read_exit_status(path: Path) -> int | None:
-    code = _read_receipt(path).get("exit_code")
+def _exit_status(receipt: dict) -> int | None:
+    code = receipt.get("exit_code")
     if type(code) is int and 0 <= code <= 255:
         return code
     return None
+
+
+def read_exit_status(path: Path) -> int | None:
+    return _exit_status(_read_receipt(path))
 
 
 def read_exit_class(path: Path) -> str | None:
     """The receipt's exit class, or None for a legacy/absent/unclassed receipt."""
     value = _read_receipt(path).get("exit_class")
     return value if isinstance(value, str) and value else None
+
+
+def read_signed_exit(path: Path) -> tuple[int, str, int, bool] | None:
+    """``(pid, start fingerprint, exit code, ended by a signal)`` of the process that signed the receipt; None for an
+    unsigned one. One read: another worker of the run may replace the file at any time."""
+    receipt = _read_receipt(path)
+    signed, code = receipt.get("process"), _exit_status(receipt)
+    if (code is not None and isinstance(signed, dict) and type(signed.get("pid")) is int
+            and isinstance(signed.get("started_at"), str)):
+        return signed["pid"], signed["started_at"], code, code > 128 and receipt.get("exit_class") == "signaled"
+    return None
 
 
 def read_model_turn_completed(path: Path) -> bool:
@@ -336,6 +351,9 @@ def write_exit_status(
     target = os.environ.get("HERMES_KANBAN_EXIT_FILE")
     if not target or not owns_kanban_worker_authority():
         return
+    from hermes_cli.kanban_run_workers import receipt_identity
+
+    signed = receipt_identity()
     temp = None
     try:
         path = Path(target)
@@ -348,6 +366,7 @@ def write_exit_status(
                 "exit_class": exit_class,
                 "model_turn_completed": model_turn_completed is True,
                 "ts": time.time(),
+                **signed,
             }, stream)
             stream.flush()
             os.fsync(stream.fileno())

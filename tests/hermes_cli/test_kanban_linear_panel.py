@@ -19,6 +19,7 @@ from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
 REF = "12345678901234567"
 REAL = f'        real_text: {{approved_ref: "{REF}"}}\n'
 PANEL = f'        live_panel: {{approved_ref: "{REF}", team_id: {TEAM}, namespace: {NS}}}\n'
+MASKED = "        withheld_texts: true\n        masked_texts: true\n"
 WORKER, HOST = "synthetic-worker", "synthetic-host"
 SECRET = "ghp_" + "a1B2" * 9
 PR = "https://github.com/example-owner/example-repo/pull/7"
@@ -237,6 +238,28 @@ def test_a_withheld_secret_stays_withheld_after_it_left_the_store(tmp_path, monk
     assert cli("block", card, "synthetic wall", "--kind", "capability")["exit"] == 0
     _sync()
     assert _said(_panel(fake, card))[0]["Host"] == "withheld" and OPAQUE not in fake.sent_text()
+
+
+@pytest.mark.parametrize("value", ["Zq8vTn3kLw5xRb7p", "ab1!"], ids=["long", "short"])
+def test_a_value_masked_on_its_card_is_in_no_text_of_its_panel(tmp_path, monkeypatch, value):
+    fake, (card, other) = _board(tmp_path, monkeypatch, cards=2, body=f"Fix the login job.\nDB_PASSWORD={value}")
+    _config("", MASKED)
+    with contextlib.closing(kb.connect()) as conn:
+        kb.edit_task(conn, other, body="plain")
+    assert "masked=1" in _sync()
+    for one in (card, other):
+        _claim(one, host=f"box {value}")
+        pr = PR if value.endswith("!") else f"https://github.com/example-owner/{value}/pull/7"
+        with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+            kb._append_event(conn, one, "completion_blocked_open_pr", {"pr_url": pr})
+        assert cli("block", one, f"it answers to {value}\nunblock_when: ruling:{value}", "--kind", "capability")["exit"] == 0
+    cli("linear-sync")
+    attributes, messages = _said(_panel(fake, card))
+    assert messages["Why it is blocked"] == "reason withheld" and "Unblocks when" not in attributes
+    assert attributes["Host"] == "withheld" and attributes["Worker"] == WORKER
+    assert value not in json.dumps(_panel(fake, card))
+    attributes, messages = _said(_panel(fake, other))   # another card: as before
+    assert attributes["Host"] == f"box {value}" and value in messages["Why it is blocked"]
 
 
 def test_a_long_reason_is_cut(tmp_path, monkeypatch):

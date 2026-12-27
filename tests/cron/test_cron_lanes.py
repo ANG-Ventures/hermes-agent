@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import io
 import json
 import os
 import random
@@ -39,6 +40,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import types
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -350,6 +352,165 @@ def test_studio_agent_pause_leaves_recurring_agent_jobs_due(home, vclock):
     sap.marker_path().unlink()
     tick(verbose=False, sync=True)
     assert started() == ["a", "a-once", "s"]
+
+
+def test_a_held_job_that_is_due_says_so_in_the_log_and_in_cron_list(home, vclock, monkeypatch, caplog):
+    """t_12c62771: the Studio's start line was set to hold for good (this row). Due agent jobs waited for hours with no
+    log line, and the CLI blamed the scheduler."""
+    from cron.jobs import get_job
+    from cron.scheduler import tick
+    from hermes_cli.cron import _next_run_overdue_issue, _next_run_row
+    from hermes_cli.fleet_placement import admission
+
+    line = {"hold": 1, "release": 0.5, "start_cost": 3, "ramp_s": 180}
+    monkeypatch.setattr(admission, "_start_line", lambda root, hostname: line)
+    monkeypatch.setattr(admission.os, "getloadavg", lambda: (43.0, 0.0, 0.0))
+    clock, control = vclock
+    _script_job("s")
+    held = _agent_job("a")
+    _agent_job("later", schedule="every 5h")
+
+    def lines():
+        return [r.getMessage() for r in caplog.records if "not fired" in r.getMessage()]
+
+    tick(verbose=False, sync=True)
+    assert lines() == []  # held, and not due yet
+    clock.advance(1201)
+    tick(verbose=False, sync=True)
+    tick(verbose=False, sync=True)
+    logged, = lines()  # one line for the slot, not one per tick, and only for the job that is due
+    assert held["id"] in logged and held["next_run_at"] in logged and "studio_load (held since" in logged
+    job = get_job(held["id"])
+    row = {"job_id": held["id"], "schedule": "every 5m", "next_run_at": job["next_run_at"]}  # what /cron list renders
+    _heartbeat(home)
+    for text in (_next_run_row(job)[1], _next_run_row(row)[1], _next_run_overdue_issue(job["next_run_at"], job=job)):
+        assert "studio_load (held since" in text and "scheduler running" not in text
+    line.update(hold=200, release=125)
+    assert "is the scheduler running?" in _next_run_row(job)[1]  # no hold: the question stands
+    tick(verbose=False, sync=True)
+    assert "a" in [r["name"] for r in map(json.loads, control.runs.read_text(encoding="utf-8").splitlines())]
+
+
+def _pause_agents():
+    from hermes_cli import studio_agent_pause as sap
+
+    sap.marker_path().parent.mkdir(parents=True, exist_ok=True)
+    sap.marker_path().write_text(json.dumps({"reason": "hot", "by": "ace", "until": None}), encoding="utf-8")
+
+
+def _heartbeat(home, pid=None):
+    """The ticker's stamp for *home* at the virtual time (the ``vclock`` fixture stubs the real writer)."""
+    from cron import jobs
+
+    (home / "cron" / "ticker_heartbeat").write_text(f"{jobs.time.time()} {pid or os.getpid()}", encoding="utf-8")
+
+
+def test_a_hold_does_not_hide_a_dead_scheduler(home, vclock):
+    """t_5a06b66c: the hold alone is the cause only while a ticker is known to run; otherwise the text says both."""
+    from cron.jobs import get_job
+    from hermes_cli.cron import _next_run_overdue_issue, _next_run_row, _print_active_jobs_summary
+
+    clock, _control = vclock
+    job_id = _agent_job("a")["id"]
+    _pause_agents()
+
+    def texts():
+        job, out = get_job(job_id), io.StringIO()
+        with contextlib.redirect_stdout(out):
+            _print_active_jobs_summary([job])
+        return _next_run_row(job)[1], _next_run_overdue_issue(job["next_run_at"], job=job), out.getvalue()
+
+    gone = subprocess.Popen([sys.executable, "-c", ""])
+    gone.wait()
+    clock.advance(1201)
+    dead = [texts()]  # no heartbeat at all
+    _heartbeat(home, pid=gone.pid)
+    dead.append(texts())  # a fresh stamp whose writer is gone
+    _heartbeat(home)
+    alive = texts()
+    clock.advance(3600)
+    dead.append(texts())  # a live process whose ticker stopped stamping
+    for text in (t for case in dead for t in case):
+        assert "studio_agent_pause (by ace: hot)" in text and "is the scheduler running?" in text
+    for text in alive:
+        assert "studio_agent_pause (by ace: hot)" in text and "scheduler running" not in text
+
+
+def test_a_job_of_another_computer_is_not_reported_as_held_here(home, vclock):
+    """t_5a06b66c: the due scan drops a row that ``runs_on`` gives to another computer, so this host does not hold it."""
+    from cron.agent_hold import hold_reason
+    from cron.jobs import load_jobs, save_jobs
+
+    names = {_agent_job(name)["id"]: name for name in ("here", "elsewhere")}
+    rows = load_jobs()
+    _by_name(rows)["elsewhere"]["runs_on"] = "another-computer"
+    save_jobs(rows)
+    _pause_agents()
+    assert {name for job_id, name in names.items() if hold_reason(job_id)} == {"here"}
+
+
+def test_a_malformed_held_record_is_logged_once_an_hour(home, vclock, monkeypatch, caplog):
+    """t_5a06b66c: each malformed held record logged a traceback on every scan."""
+    from cron import agent_hold
+    from cron.jobs import load_jobs, save_jobs
+    from cron.scheduler import tick
+
+    clock, _control = vclock
+    mono = [1000.0]
+    monkeypatch.setattr(agent_hold, "time", types.SimpleNamespace(monotonic=lambda: mono[0]))
+    for name in ("bad-1", "bad-2"):
+        _agent_job(name, schedule="*/5 * * * *")
+    rows = load_jobs()
+    for row in rows:
+        row["jitter_seconds"] = "ten"
+    save_jobs(rows)
+    _pause_agents()
+    clock.advance(301)
+
+    def errors():
+        return sorted(r.getMessage().split("'")[1] for r in caplog.records if "could not say" in r.getMessage())
+
+    for _ in range(3):
+        tick(verbose=False, sync=True)
+    assert errors() == ["bad-1", "bad-2"]
+    mono[0] += 3601
+    tick(verbose=False, sync=True)
+    assert errors() == ["bad-1", "bad-1", "bad-2", "bad-2"]
+
+
+def test_the_held_line_promises_only_the_run_that_the_release_scan_gives(home, vclock, monkeypatch, caplog):
+    """t_12c62771: with catch-up off a slot held past its window is skipped, so the line must not promise a run."""
+    from cron import agent_hold
+    from cron.jobs import get_job, update_job
+    from cron.scheduler import tick
+    from hermes_cli import studio_agent_pause as sap
+
+    monkeypatch.setattr(agent_hold, "_RELOG_S", 0.0)
+    clock, control = vclock
+    until, skipped = "It fires once if the hold ends by ", "This slot is skipped when the hold ends; the next run is "
+    cases = {  # name: (fields, the line while the slot is just late, the line 25 min late, runs on release)
+        "catches-up": ({}, "It fires once when the hold ends;", "It fires once when the hold ends;", True),
+        "catch-up-off": ({"catch_up": False}, until, skipped, False),
+        "grace-60m": ({"schedule": "*/5 * * * *", "grace_minutes": 60}, until, until, True),
+    }
+    ids = {name: _agent_job(name)["id"] for name in cases}
+    for name, (fields, *_) in cases.items():
+        update_job(ids[name], fields)
+    sap.marker_path().parent.mkdir(parents=True, exist_ok=True)
+    sap.marker_path().write_text(json.dumps({"reason": "hot", "by": "ace", "until": None}), encoding="utf-8")
+    clock.advance(301)
+    tick(verbose=False, sync=True)
+    clock.advance(1200)
+    tick(verbose=False, sync=True)
+    lines = {name: [r.getMessage() for r in caplog.records if ids[name] in r.getMessage() and "not fired" in r.getMessage()]
+             for name in cases}
+    for name, (_, first, last, _runs) in cases.items():
+        assert first in lines[name][0] and last in lines[name][1], lines[name]
+    sap.marker_path().unlink()
+    tick(verbose=False, sync=True)
+    started = {r["name"] for r in map(json.loads, control.runs.read_text(encoding="utf-8").splitlines())}
+    assert started == {name for name, case in cases.items() if case[3]}
+    assert f"the next run is {get_job(ids['catch-up-off'])['next_run_at']} at the earliest" in lines["catch-up-off"][1]
 
 
 def test_studio_agent_pause_exempt_cron_jobs_run(home, vclock):

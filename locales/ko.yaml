@@ -1375,6 +1375,7 @@ platform:
         arg_name: "실행할 스킬"
         arg_args: "스킬에 전달할 선택적 인수"
         unknown: "알 수 없는 스킬: `{name}`. 입력을 시작하면 자동 완성 제안이 표시돼요."
+        loading: "스킬 목록을 아직 불러오는 중이에요. 잠시 후 `{name}`을(를) 다시 시도해 주세요."
       auto_args_description: "인수: {args_hint}"
       auto_description_fallback: "/{name} 실행"
     forum:

@@ -2,19 +2,68 @@
 
 The unit's children write ``<home>/delegation-units/<attempt>/state.db`` instead of the profile's shared store, so a
 unit starved of CPU holds only its own file's write lock. The file is opened by the code that opens any store: a write
-is acknowledged after its commit. Nothing here deletes or imports it. Resume records and the delegation ledger stay in
-the home store.
+is acknowledged after its commit. Resume records and the delegation ledger stay in the home store.
+
+When the unit has ended the gateway's card-end pass imports the file into the home store and deletes the directory
+(``import_unit_store``). Until then ``import_pending`` holds the unit's result back at every place that queues one.
+The directory is first renamed (``<attempt>.closing``) and the file's write lock taken once. A process that still runs
+checks at each commit, under that lock, that its file is where it opened it: a write from before the rename is in the
+file that is read, a later one is refused. So the source stands still, and what an import has checked and landed is
+remembered between passes (``_importing``); after a restart it is found again by content. The directory goes only after
+``moved_sessions_missing`` finds nothing: an ordered comparison of every field of everything the unit's store holds with
+the home store, after the last write, in one read snapshot of each. It is then renamed once more
+(``<attempt>.<n>.done``); that name means "delete, unread".
+
+All of this only while the profile says ``own``. With ``home`` the gateway neither imports, marks nor pages a store that
+is still there, and holds no result back; it says once per start how many there are, and an operator imports them.
+
+A file that cannot be imported stays, with a note beside it (``<attempt>.left``); ``hermes sessions import-unit``
+imports it once the cause is gone, or sets it aside for good (``<attempt>.<n>.set-aside``, which nothing reads).
+
+Not moved: ``tool_attempts``, the marks that a tool call had started, and the sessions' rows in ``state_meta``. The first
+name message rows by number, and the import numbers the rows anew: in the home store such a call reads as one without a
+mark, like any call from before the marks.
 """
 from __future__ import annotations
 
+import json
+import logging
+import os
 import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from hermes_constants import mkdir_under_hermes_home
+from hermes_constants import get_default_hermes_root, mkdir_under_hermes_home
 from persistence import ProfileScope
-from persistence.core.admin import AdminUnsupported
-from persistence_assembly import Persistence, open_persistence, open_profile_repair, profile_scope
+from persistence.core.admin import AdminUnsupported, MoveProgress, MoveSourceUnreadable
+from persistence.core.errors import CorruptStoreError, StoreContention, StoreReplaced, StoreUnavailable, TransientStoreError
+from persistence_assembly import (
+    Persistence, open_persistence, open_persistence_reader, open_profile_repair, open_store_admin, profile_scope)
+from utils import atomic_json_write
+
+logger = logging.getLogger(__name__)
+
+#: The home store itself is busy or unusable: the unit's file is fine, and a later pass imports it.
+HOME_STORE_FAILURES = (TransientStoreError, StoreUnavailable, StoreReplaced, CorruptStoreError)
+
+#: Beside ``state.db``: the parent's session id, by which the import skips the parent's and its ancestors' rows; the
+#: unit's card, by which its process is found; and, once an import may have written any of them, the sessions' ids.
+_UNIT = "unit.json"
+#: How long one write to the home store inserts before it commits and lets the other writers in.
+WRITE_HOLD_SECONDS = 0.1
+#: How long an import waits for a write to the unit's store that had begun when its directory was renamed.
+LAST_WRITE_SECONDS = 5.0
+#: How long a process that is not the unit's may hold the write lock of the unit's file before the store is left.
+LOCKED_STORE_SECONDS = 600.0
+_locked_since: dict[str, float] = {}
+SET_ASIDE = ".set-aside"
+#: In every refusal to continue a child whose transcript is not wholly in the home store (``transcript_hold``).
+STILL_MOVING = "still being moved into the session store"
 
 
 def unit_store_dir(home: Path, attempt_id: str) -> Path:
@@ -29,6 +78,8 @@ def open_unit_store(attempt_id: str, parent_session_id: Optional[str]) -> Persis
     home = profile_scope()
     directory = unit_store_dir(home.profile_dir, attempt_id)
     mkdir_under_hermes_home(directory)
+    (directory / _UNIT).write_text(json.dumps(
+        {"parent_session_id": parent_session_id, "task_id": os.environ.get("HERMES_KANBAN_TASK")}), encoding="utf-8")
     store = open_persistence(ProfileScope(profile_dir=home.profile_dir, name=home.name, store_dir=directory), eager=True)
     try:
         source, target = open_profile_repair(home, read_only=True), open_profile_repair(store.scope, read_only=False)
@@ -44,3 +95,444 @@ def open_unit_store(attempt_id: str, parent_session_id: Optional[str]) -> Persis
         store.close()
         raise
     return store
+
+
+def attempt_of(carrier: Any) -> str:
+    """The attempt a registry record, a card body, a spilled result or a completion event names; "" when none."""
+    attempt = carrier.get("attempt", carrier) if isinstance(carrier, dict) else None
+    return str(attempt.get("attempt_id") or "") if isinstance(attempt, dict) else ""
+
+
+def _present(directory: Path) -> Optional[Path]:
+    """Where the attempt's store is: moved aside by an import that did not finish, or in *directory*, or gone."""
+    return next((path for path in (Path(f"{directory}.closing"), directory) if path.is_dir()), None)
+
+
+def imports_on() -> bool:
+    """The current profile says ``delegation.unit_store: own``."""
+    from agent.subagents.config import _get_unit_store  # health: allow PLC0415 -- agent.subagents imports this module
+
+    return _get_unit_store() == "own"
+
+
+def waits_for_import(directory: Path) -> bool:
+    return _present(directory) is not None and not left_note(directory).exists()
+
+
+def import_pending(home: str | Path, carrier: Any) -> bool:
+    """The gateway will import the attempt's store: until then its result must not be queued. *home* is the current
+    profile's."""
+    attempt_id = attempt_of(carrier)
+    return bool(attempt_id) and waits_for_import(unit_store_dir(Path(home), attempt_id)) and imports_on()
+
+
+def store_size(home: Path, carrier: Any) -> int:
+    """By which imports are ordered: the bytes of the attempt's store that is still to be imported, 0 for none."""
+    if not import_pending(home, carrier):
+        return 0
+    path = _present(unit_store_dir(Path(home), attempt_of(carrier)))
+    try:
+        return 1 + sum(file.stat().st_size for file in path.glob("state.db*")) if path is not None else 0
+    except OSError:
+        return 1  # another importer just moved it
+
+
+def proves_owner(directory: Path) -> bool:
+    """The unit ran as this process's user, who can tell its processes: it made the directory."""
+    path = _present(directory)
+    try:
+        return path is None or not hasattr(os, "geteuid") or path.stat().st_uid == os.geteuid()
+    except OSError:
+        return False  # moved just now by another importer: ask again
+
+
+def transcript_hold(home: Path, subagent_id: str, session_id: str) -> str:
+    """Why the home store may hold only the first part of a child's conversation, or none of it, and what ends that;
+    "" when it has all that any unit's store holds of it. *session_id*: the first segment that is asked for."""
+    root = Path(home) / "delegation-units"
+    names = {path.name.partition(".")[0] for path in root.iterdir() if path.suffix != SET_ASIDE} if root.is_dir() else ()
+    for name in sorted(names):
+        path = _present(root / name)
+        if path is None or not _holds_part(home, path, subagent_id, session_id):
+            continue
+        if not left_note(root / name).exists():
+            return (f"its transcript is {STILL_MOVING} (background unit {name}). Retry in a minute." if imports_on() else
+                    f"its transcript is {STILL_MOVING}: with delegation.unit_store: home the gateway does not import the "
+                    f"store of background unit {name}. `hermes sessions import-unit {name}` does.")
+        return (f"its transcript is {STILL_MOVING}: the store of background unit {name} could not be imported "
+                f"({why_left(root / name)}). When the cause is gone, `hermes sessions import-unit {name}` finishes the "
+                f"move; with --set-aside it gives up on it, and the child continues from what the session store has.")
+    return ""
+
+
+def _holds_part(home: Path, path: Path, subagent_id: str, session_id: str) -> bool:
+    from agent.subagents.sessions import stored_child_session  # health: allow PLC0415 -- agent.subagents imports this module
+
+    file, manifest = path / "state.db", _manifest(path)
+    try:
+        source = open_profile_repair(profile_scope(home=path), read_only=True)
+        if isinstance(source, AdminUnsupported) or not file.is_file():
+            raise MoveSourceUnreadable(f"no store at {file}")
+        with open_persistence_reader(file, record_init_error=False) as store:
+            segments = {session_id, stored_child_session(store, subagent_id, [session_id]) or session_id}
+        segments = {sid for sid in segments if source.count_messages_all(sid)}
+        if not segments:
+            return False
+        try:
+            target = open_profile_repair(profile_scope(home=home), read_only=True)
+            return isinstance(target, AdminUnsupported) or bool(target.moved_sessions_missing(source, only=segments))
+        except HOME_STORE_FAILURES:
+            return True  # unknown is not landed
+    except Exception as exc:  # health: allow BLE001 -- a damaged store of some other unit must not stop a continue
+        logger.warning("delegation unit store %s cannot be read: %s", path, exc)
+    # An import names the sessions before it writes the first: with no names here the home store has none of them. With
+    # neither file readable nothing says whose store it is, and it holds every child back until it is set aside.
+    return manifest is None or session_id in manifest.get("sessions", ())
+
+
+def _manifest(path: Path) -> Optional[dict[str, Any]]:
+    try:
+        manifest = json.loads((path / _UNIT).read_text(encoding="utf-8-sig"))
+        return manifest if isinstance(manifest, dict) else {}
+    except (OSError, ValueError) as exc:
+        logger.warning("delegation unit %s: its %s cannot be read: %s", path, _UNIT, exc)
+        return None
+
+
+def left_note(directory: Path) -> Path:
+    """Beside the directory, which may itself be unreadable."""
+    return Path(f"{directory}.left")
+
+
+def card_of_store(directory: Path) -> str:
+    """The card the unit wrote beside its store; "" when it cannot be read."""
+    try:
+        return str(json.loads(((_present(directory) or directory) / _UNIT).read_text(encoding="utf-8-sig"))["task_id"] or "")
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+
+
+def left_for_process(directory: Path) -> str:
+    """The card whose process kept this left store from being imported; "" when it was left for another reason."""
+    try:
+        note = json.loads(left_note(directory).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return ""  # an operator's own empty note, for one
+    return str(note.get("task_id") or "") if isinstance(note, dict) else ""
+
+
+def why_left(directory: Path) -> str:
+    try:
+        return str(json.loads(left_note(directory).read_text(encoding="utf-8-sig"))["why"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return "an operator's note"
+
+
+def leave_unit_store(directory: Path, why: str, task_id: str = "") -> None:
+    """Give up on importing: the store stays and no longer holds the unit's result back. The note is on disk so
+    that a restart neither retries nor pages again. *task_id*: the card whose process may still write the file; the
+    import is tried again when that process is gone. Nothing to leave when another importer has finished it."""
+    if (path := _present(directory)) is None:
+        return
+    logger.error("delegation unit transcripts not imported, left in %s: %s", path, why)
+    first = not left_note(directory).exists()
+    left_note(directory).write_text(json.dumps({"why": why, "task_id": task_id}) + "\n", encoding="utf-8")
+    if first:
+        _pager("page", directory, "--text", f"A finished background unit's transcripts are not in the session store: "
+               f"{why}. They are kept in {path}. Its result was delivered. When the cause is gone: "
+               f"hermes sessions import-unit {directory.name}")
+
+
+def _pager(verb: str, directory: Path, *args: str, producer: str = "delegation-unit-left") -> None:
+    """The fleet's episode pager, one episode per directory; a no-op on an install without it."""
+    script = get_default_hermes_root() / "scripts" / "lib" / "episode_pager.py"
+    if not script.is_file():
+        return
+    try:
+        subprocess.run([sys.executable, str(script), verb, "--producer", producer, "--key", directory.name,
+                        *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("delegation unit pager %s for %s failed: %s", verb, directory.name, exc)
+
+
+def page_dropped_result(directory: Path, delegation_id: str) -> None:
+    """The unit's result waited for its import past the age limit for completions, and nobody will be told in chat."""
+    _pager("page", directory, "--text", f"The result of background unit {delegation_id} was dropped: its transcripts "
+           "could not be moved into the session store for more than 48 hours. They are there now. "
+           "hermes sessions import-unit --list names it.", producer="delegation-unit-dropped")
+
+
+def unit_stores(home: Path) -> dict[str, str]:
+    """Every attempt whose store is still under ``delegation-units/`` and where it stands."""
+    root, out = Path(home) / "delegation-units", {}
+    for path in sorted(root.iterdir()) if root.is_dir() else ():
+        name = path.name.partition(".")[0]
+        if path.suffix == SET_ASIDE:
+            out[path.name] = "set aside"
+        elif left_note(root / name).exists():
+            out[name] = f"left: {why_left(root / name)}"
+        elif path.suffix != ".done":
+            out[name] = "being imported" if path.suffix == ".closing" else "its unit runs, or its import has not begun"
+    return out
+
+
+def set_aside(directory: Path) -> Path:
+    """Give up on a store: its files are kept under a name that nothing reads. ``FileNotFoundError``: it is gone."""
+    kept = (_present(directory) or directory).rename(f"{directory}.{time.time_ns()}{SET_ASIDE}")
+    _resolve_left(directory, f"The transcripts of background unit {directory.name} were set aside in {kept}.")
+    return kept
+
+
+def _resolve_left(directory: Path, text: str) -> None:
+    if left_note(directory).exists():
+        left_note(directory).unlink(missing_ok=True)
+        _pager("clear", directory, "--resolve-text", text)
+
+
+def stays_out(home: Path, directory: Path) -> list[str]:
+    """What the home store lacks of the unit's: a line for each session with the rows both have. Raises one of
+    ``HOME_STORE_FAILURES`` when the home store cannot be read."""
+    path = _present(directory) or directory
+    target = open_profile_repair(profile_scope(home=home), read_only=True)
+    if isinstance(target, AdminUnsupported):
+        raise StoreUnavailable("the configured storage backend compares no sessions")
+    try:
+        rows, copies, gaps = _against_home(target, path)
+    except HOME_STORE_FAILURES:
+        raise
+    except Exception as exc:  # health: allow BLE001 -- a damaged store is what an operator gives up on
+        named = (_manifest(path) or {}).get("sessions", ())
+        return [f"The unit's store cannot be read ({type(exc).__name__}: {exc}): how much it holds is unknown.",
+                *(f"{sid}: {target.count_messages_all(sid)} rows in the session store, unknown in the unit's" for sid in named)]
+    return [f"{sid}: {target.count_messages_all(sid)} rows in the session store, {count} in the unit's. "
+            + (f"Stays out: {gaps[sid]}" if sid in gaps else "Nothing stays out")
+            for sid, count in rows.items() if sid in gaps or sid not in copies]
+
+
+def _against_home(target: Any, path: Path) -> tuple[dict[str, int], set[str], dict[str, str]]:
+    """The unit's sessions with their row counts, which of them are copies it was given, and what is missing at home."""
+    source, file = open_profile_repair(profile_scope(home=path), read_only=True), path / "state.db"
+    if isinstance(source, AdminUnsupported) or not file.is_file():
+        raise MoveSourceUnreadable(f"no store at {file}")
+    try:
+        with open_persistence_reader(file, record_init_error=False) as store:
+            ids = _session_ids(store)
+        rows, copies = {sid: source.count_messages_all(sid) for sid in ids}, set()
+        copy = (_manifest(path) or {}).get("parent_session_id")
+        while copy in rows and copy not in copies:
+            copies.add(copy)
+            copy = (source.export_session_row(copy) or {"session": {}})["session"].get("parent_session_id")
+    except HOME_STORE_FAILURES as exc:  # this is the unit's file, not the home store
+        raise MoveSourceUnreadable(f"{type(exc).__name__}: {exc}") from exc
+    return rows, copies, target.moved_sessions_missing(source, copies=copies)
+
+
+def _session_ids(store: Persistence) -> list[str]:
+    from persistence.conversation.sessions import SessionWindow  # health: allow PLC0415 -- the registry imports this module
+
+    return [e.session.session_id for e in store.sessions.search_sessions(window=SessionWindow(limit=None))]
+
+
+@dataclass
+class _UnitImport:
+    """One unit's store while it is imported: what was read and proven once, and how far each session has come."""
+
+    identity: Any  # of the file the rest was read from
+    unread: str  # what else the directory holds that an import does not read
+    source: Any = None  # None: the unit never had a store
+    sessions: list[dict[str, Any]] = field(default_factory=list)  # rows, parents first, without the copies
+    copies: set[str] = field(default_factory=set)  # the rows the unit was given
+    moves: dict[str, MoveProgress] = field(default_factory=dict)
+    landed: set[str] = field(default_factory=set)
+    again: bool = False
+
+
+#: The imports this process has begun, by directory.
+_importing: dict[str, _UnitImport] = {}
+
+
+def import_begun(directory: Path) -> bool:
+    """This process imported a part of the attempt's store and can go on at once."""
+    return f"{directory}.closing" in _importing
+
+
+def _identity(file: Path) -> list[Any]:
+    found = [os.stat(path) if os.path.exists(path) else None for path in (file, f"{file}-wal")]
+    return [(st.st_ino, st.st_size, st.st_mtime_ns) if st and st.st_size else None for st in found]
+
+
+def _read_unit(path: Path) -> _UnitImport:
+    """Check the file, which nobody writes any more, and list its sessions."""
+    from hermes_cli.sessions_repair_profiles import _parents_first  # health: allow PLC0415 -- the registry imports this module; only an import needs the repair code
+
+    if _manifest(path) is not None:  # whole, so what a kill left of rewriting it (``_name_sessions``) is of no use
+        for cut_short in path.glob(".unit_*.tmp"):
+            cut_short.unlink(missing_ok=True)
+    names, file = set(os.listdir(path)), path / "state.db"
+    if file.name not in names:  # killed before it had a store, or, when anything else is here, the store is lost
+        return _UnitImport(_identity(file), ", ".join(sorted(names - {_UNIT})))
+    # What the storage layer set aside when it found the file damaged may be the only copy of some rows.
+    # ``.lockholders``: who held the write lock for long, for a reader of the logs.
+    known = {"cache", _UNIT, *(file.name + suffix for suffix in ("", "-wal", "-shm", "-journal", ".lockholders"))}
+    unread = ", ".join(sorted(n for n in names - known if not n.endswith(".lock")))
+    scope, admin = profile_scope(home=path), open_store_admin(file)
+    source, writer = open_profile_repair(scope, read_only=True), open_profile_repair(scope, read_only=False)
+    if isinstance(admin, AdminUnsupported) or isinstance(source, AdminUnsupported) or isinstance(writer, AdminUnsupported):
+        raise ValueError("this storage backend moves no session")
+    writer.wait_for_writers(LAST_WRITE_SECONDS)
+    if (check := admin.verify_file(file))["valid"] is not True:
+        raise ValueError(check["message"])
+    with open_persistence_reader(file, record_init_error=False) as store:
+        ids = _session_ids(store)
+    rows = {sid: row for sid in ids if (row := source.export_session_row(sid)) is not None}
+    if len(rows) != len(ids):
+        raise ValueError(f"{len(ids) - len(rows)} of {len(ids)} sessions could not be read")
+    copies: set[str] = set()
+    copy = json.loads((path / _UNIT).read_text(encoding="utf-8-sig"))["parent_session_id"]
+    while copy in rows:  # importing a copy could bring back a parent deleted meanwhile
+        payload = source.export_session_for_move(copy)
+        if payload is None or payload["messages"] or payload["usage"]:
+            raise ValueError(f"{_UNIT} makes {copy} a copy of a session in the home store, but the unit wrote to it")
+        copies.add(copy)
+        copy = rows.pop(copy)["session"]["parent_session_id"]
+    return _UnitImport(_identity(file), unread, source, _parents_first(list(rows.values())), copies)
+
+
+def import_unit_store(home: Path, directory: Path, *, deadline: Optional[float] = None) -> bool:
+    """Move an ended unit's sessions into *home*'s store, parents first, then delete its directory; when one cannot
+    land, the directory is left. False: *deadline* (monotonic) passed first, or a process still writes the unit's file;
+    the next call goes on, and each gets something done. Raises one of ``HOME_STORE_FAILURES`` when the home store
+    cannot take them now."""
+    scope = profile_scope(home=home)
+    while (path := _present(directory)) is not None:
+        landed = path != directory
+        try:
+            if landed and not _land(scope, path, deadline):
+                return False
+            why = ""
+        except _CannotLand as exc:
+            why = str(exc)
+        try:
+            if not why:
+                path.rename(f"{directory}.{time.time_ns()}.done" if landed else f"{directory}.closing")
+        except FileNotFoundError:
+            continue  # another importer (the gateway, the operator's verb) took it from here
+        except OSError as exc:
+            why = f"it could not be moved aside: {exc}"
+        if landed or why:
+            _importing.pop(str(path), None)
+        if why and path.is_dir():
+            leave_unit_store(directory, why)
+            return True
+    _importing.pop(f"{directory}.closing", None)
+    delete_imported(directory)
+    _resolve_left(directory, f"The transcripts of background unit {directory.name} are imported.")
+    return True
+
+
+def delete_imported(directory: Path) -> bool:
+    """Delete what an import of the attempt has finished with, also when an earlier delete was cut short."""
+    for done in directory.parent.glob(f"{directory.name}.*.done"):
+        shutil.rmtree(done, ignore_errors=True)  # another importer may be deleting it too
+        if done.exists():
+            logger.warning("delegation unit %s is imported, but %s could not be deleted", directory.name, done)
+            return False
+    return True
+
+
+class _CannotLand(Exception):
+    """Why a unit's store cannot be imported, whatever the state of the home store."""
+
+
+def _land(scope: ProfileScope, path: Path, deadline: Optional[float]) -> bool:
+    """Every session of the unit's store at *path* is in *scope*'s store, and the last look at both says so. False: the
+    next call goes on."""
+    started, unit = time.monotonic(), _importing.get(str(path))
+    known = unit is not None and unit.identity == _identity(path / "state.db")
+    try:
+        unit = unit if known else _read_unit(path)
+    except StoreContention as exc:  # a process that is not gone after all is writing it, or another one holds its lock
+        waited = time.monotonic() - _locked_since.setdefault(str(path), time.monotonic())
+        if waited < LOCKED_STORE_SECONDS:
+            logger.warning("delegation unit store %s is still being written: %s", path, exc)
+            return False
+        del _locked_since[str(path)]
+        raise _CannotLand(f"a process that is not the unit's has held the write lock of its file for {waited / 60:.0f} "
+                          "minutes") from exc
+    except Exception as exc:  # health: allow BLE001 -- whatever this file does, it must not stop another unit's result
+        raise _CannotLand(f"{type(exc).__name__}: {exc}") from exc
+    _locked_since.pop(str(path), None)
+    if not known and unit.sessions:
+        _name_sessions(path, [row["session"]["id"] for row in unit.sessions])
+    _importing[str(path)] = unit
+    before = sum(move.landed for move in unit.moves.values())
+    target = open_profile_repair(scope, read_only=False)
+    if isinstance(target, AdminUnsupported):
+        raise _CannotLand("the configured storage backend takes no moved session")
+    try:
+        while True:
+            if not _land_sessions(target, unit, scope.name, deadline):
+                return False
+            gaps = target.moved_sessions_missing(unit.source, copies=unit.copies) if unit.source is not None else {}
+            if not gaps:
+                return True
+            if unit.again:
+                raise _CannotLand(_reasons(gaps))
+            unit.again = True  # something went from the home store since it landed: import it once more
+            unit.moves.clear()
+            unit.landed.clear()
+    except (_CannotLand, *HOME_STORE_FAILURES):
+        raise
+    except Exception as exc:  # health: allow BLE001 -- the unit's file: no use waiting
+        raise _CannotLand(f"{type(exc).__name__}: {exc}") from exc
+    finally:
+        logger.info("async_delegation_unit_import unit=%s sessions=%d rows=%d seconds=%.2f", path.name, len(unit.sessions),
+                    max(sum(move.landed for move in unit.moves.values()) - before, 0), time.monotonic() - started)
+
+
+def _land_sessions(target: Any, unit: _UnitImport, profile_name: str, deadline: Optional[float]) -> bool:
+    missed, wrote = {"the directory": f"it holds {unit.unread}, which was not read"} if unit.unread else {}, False
+    for row in unit.sessions:
+        sid = row["session"]["id"]
+        if row["session"]["parent_session_id"] in missed:
+            missed[sid] = "its parent did not land"  # imported now it would lose the link for good
+            continue
+        if sid in unit.landed:
+            continue
+        if wrote and _passed(deadline):
+            return False
+        move = unit.moves.setdefault(sid, MoveProgress())
+        try:
+            outcome = target.land_moved_session(
+                unit.source, sid, move, profile_name=row["session"]["profile_name"] or profile_name,
+                hold_s=WRITE_HOLD_SECONDS, deadline=deadline)
+        except HOME_STORE_FAILURES:
+            raise
+        except Exception as exc:  # health: allow BLE001 -- the unit's file or its rows: no use waiting
+            missed[sid] = f"{type(exc).__name__}: {exc}"
+            continue
+        if outcome == "partial":
+            return False
+        if outcome == "differs":
+            missed[sid] = f"the home store has another session of this id: {move.why}"
+        else:
+            unit.landed.add(sid)
+        wrote = wrote or outcome == "imported"
+    if missed:
+        raise _CannotLand(_reasons(missed))
+    return not (wrote and _passed(deadline))  # the last look, which takes its time, is then the next pass's
+
+
+def _reasons(sessions: dict[str, str]) -> str:
+    return "; ".join(f"{sid}: {why}" for sid, why in sessions.items())
+
+
+def _passed(deadline: Optional[float]) -> bool:
+    return deadline is not None and time.monotonic() >= deadline
+
+
+def _name_sessions(path: Path, ids: list[str]) -> None:
+    """Before the first of them is written at home: ``transcript_hold`` asks when the store cannot be read any more."""
+    unit = json.loads((path / _UNIT).read_text(encoding="utf-8-sig"))
+    if unit.get("sessions") != ids:
+        atomic_json_write(path / _UNIT, {**unit, "sessions": ids})

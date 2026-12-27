@@ -38,7 +38,7 @@ from ._last_active import (
     _backfill_effective_last_active, _needs_effective_last_active_backfill, _record_effective_last_active_backfill,
 )
 from ._schema_ddl import (
-    DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY,
+    DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY, PLATFORM_MSG_ID_INDEX_SQL,
     FTS_SQL, FTS_STALE_KEY, FTS_STORAGE_VERSION, FTS_TRIGRAM_SQL, LEGACY_FTS_SQL, LEGACY_FTS_TRIGRAM_SQL,
     SCHEMA_SQL, SCHEMA_VERSION, _FTS5_SHADOW_SUFFIXES, _non_continuation_child_sql, _FTS_TRIGGERS, _drop_orphan_fts_shadow_tables,
     SESSIONS_LIST_REVISION_SQL, create_state_meta_value_indexes,
@@ -1140,10 +1140,7 @@ def _init_schema(holder: StoreHolder, *, for_fts_repair: bool = False):
     # written before the fix. It was previously gated at ``current_version < 12`` which never re-ran for
     # already-v12+ databases.
     try:
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_messages_platform_msg_id "
-            "ON messages(session_id, platform_message_id) WHERE platform_message_id IS NOT NULL"
-        )
+        cursor.execute(PLATFORM_MSG_ID_INDEX_SQL)
     except sqlite3.OperationalError as exc:
         logger.debug("idx_messages_platform_msg_id create skipped: %s", exc)
     _execute_ddl_skipping_settled_triggers(cursor, DEFERRED_INDEX_SQL)  # same ordering constraint (``active``)

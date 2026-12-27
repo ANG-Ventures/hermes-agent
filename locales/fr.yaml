@@ -1570,6 +1570,7 @@ platform:
         arg_name: "Quelle skill exécuter"
         arg_args: "Arguments facultatifs pour la skill"
         unknown: "Skill inconnue : `{name}`. Commencez à taper pour obtenir des suggestions."
+        loading: "La liste des skills est encore en cours de chargement. Réessayez `{name}` dans un instant."
       auto_args_description: "Arguments : {args_hint}"
       auto_description_fallback: "Exécuter /{name}"
     forum:

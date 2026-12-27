@@ -454,16 +454,68 @@ def connect(cron_dir: Path, *, create: bool = True) -> Iterator[Optional[sqlite3
     _ensure_anchor(path)
     try:
         conn.isolation_level = None  # explicit BEGIN/COMMIT only (see ``transaction``)
-        conn.executescript(_SCHEMA)
-        # A database created before pending_runtime.staged_at/base/published_at existed.
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_runtime)")}
-        for col, decl in (("staged_at", "REAL"), ("base", "TEXT"), ("published_at", "REAL")):
-            if col not in cols:
-                with contextlib.suppress(sqlite3.OperationalError):  # a sibling added it first
-                    conn.execute(f"ALTER TABLE pending_runtime ADD COLUMN {col} {decl}")
+        _bring_up_schema(conn)
         yield conn
     finally:
         conn.close()
+
+
+# A database created before these existed lacks them.
+_LATER_PENDING_COLUMNS = (("staged_at", "REAL"), ("base", "TEXT"), ("published_at", "REAL"))
+
+
+def _bring_up_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(_SCHEMA)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_runtime)")}
+    for col, decl in _LATER_PENDING_COLUMNS:
+        if col not in cols:
+            with contextlib.suppress(sqlite3.OperationalError):  # a sibling added it first
+                conn.execute(f"ALTER TABLE pending_runtime ADD COLUMN {col} {decl}")
+
+
+def _schema_is_current(conn: sqlite3.Connection) -> bool:
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    wanted = {line.split()[5] for line in _SCHEMA.splitlines() if line.startswith("CREATE TABLE")}
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_runtime)")}
+    return wanted <= tables and {col for col, _ in _LATER_PENDING_COLUMNS} <= cols
+
+
+def _open_unchanged(path: Path) -> sqlite3.Connection:
+    """Read-only; ``rw`` only when SQLite must first recover the file (a hot journal), which ``ro`` cannot."""
+    for mode in ("ro", "rw"):
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True, timeout=30.0, isolation_level=None)
+        try:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+            return conn
+        except sqlite3.Error as exc:
+            conn.close()
+            if mode == "rw" or not isinstance(exc, sqlite3.OperationalError):
+                raise
+    raise AssertionError("unreachable")
+
+
+@contextlib.contextmanager
+def reading(cron_dir: Path, *, settle: bool = False,
+            file_gen: Optional[str] = None) -> Iterator[Optional[sqlite3.Connection]]:
+    """``connect`` for a decision that may be a refusal: the database is not created, migrated or recovered.
+    ``None`` when there is none. An older schema is brought up in an in-memory copy, and so, with *settle*, is
+    every committed generation (published, or *file_gen*, the one jobs.json names) applied."""
+    path = db_path(cron_dir)
+    if not path.exists():
+        yield None
+        return
+    with contextlib.closing(_open_unchanged(path)) as conn:
+        current = _schema_is_current(conn)
+        if current and not (settle and pending_gens(conn)):
+            yield conn
+            return
+        with contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as copied:
+            conn.backup(copied)
+            _bring_up_schema(copied)
+            if settle:
+                for gen in dict.fromkeys([*published_gens(copied), *([file_gen] if file_gen else [])]):
+                    apply_pending(copied, gen)
+            yield copied
 
 
 @contextlib.contextmanager
@@ -674,6 +726,7 @@ def merge3(ours: Dict[str, Any], current: Dict[str, Any],
 
 
 _NO_ROW = "null"  # pending_runtime.base for a job that had no row at stage time
+_RECORDS_ENTRY = ""  # pending_runtime.job_id of a generation's record changes (no job has this id)
 
 
 def _resolve_pending(staged: Dict[str, Any], base_text: Optional[str],
@@ -691,9 +744,11 @@ def _resolve_pending(staged: Dict[str, Any], base_text: Optional[str],
 
 def stage_pending(conn: sqlite3.Connection, gen: str, rows: Dict[str, Dict[str, Any]],
                   delete_ids: Iterable[str] = (),
-                  bases: Optional[Dict[str, Optional[Dict[str, Any]]]] = None) -> None:
+                  bases: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
+                  records: Optional[Dict[str, Any]] = None) -> None:
     """Stage generation *gen*. ``bases[job_id]`` is the row each staged row was computed from
-    (``None`` = the job had no row); read in this same transaction by the caller."""
+    (``None`` = the job had no row); read in this same transaction by the caller. ``records``: the
+    ``plan_replacement`` that commits with the rename of jobs.json, and only with it."""
     # Only THIS generation: under a degraded jobs lock a sibling save may have its own staged.
     conn.execute("DELETE FROM pending_runtime WHERE gen=?", (gen,))
     at = _now()
@@ -709,6 +764,9 @@ def stage_pending(conn: sqlite3.Connection, gen: str, rows: Dict[str, Dict[str, 
         if job_id:
             conn.execute("INSERT OR REPLACE INTO pending_runtime(gen, job_id, fields, staged_at)"
                          " VALUES (?,?,NULL,?)", (gen, str(job_id), at))
+    if records:
+        conn.execute("INSERT INTO pending_runtime(gen, job_id, fields, staged_at) VALUES (?,?,?,?)",
+                     (gen, _RECORDS_ENTRY, _canonical(records), at))
 
 
 def pending_gens(conn: sqlite3.Connection) -> List[str]:
@@ -736,13 +794,17 @@ def mark_published(conn: sqlite3.Connection, gen: str) -> None:
 
 def published_gens(conn: sqlite3.Connection) -> List[str]:
     """Pending generations whose commit marker is set, oldest publication first. Tolerates a
-    database from an earlier PR head without the column (read-only callers cannot add it)."""
+    database from an earlier PR head without the column (read-only callers cannot add it).
+    Not one that carries record changes: only the file naming it commits that (the marker precedes the
+    rename, and its records must never meet the old jobs.json). It is saved under the cross-process
+    lock only, so no sibling's rename can have erased its name."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_runtime)")}
     if "published_at" not in cols:
         return []
     return [r[0] for r in conn.execute(
         "SELECT gen, max(published_at) AS p FROM pending_runtime WHERE published_at IS NOT NULL"
-        " GROUP BY gen ORDER BY p, gen").fetchall()]
+        " AND gen NOT IN (SELECT gen FROM pending_runtime WHERE job_id=?)"
+        " GROUP BY gen ORDER BY p, gen", (_RECORDS_ENTRY,)).fetchall()]
 
 
 def _pending_entries(conn: sqlite3.Connection, gen: str) -> List[tuple]:
@@ -750,8 +812,8 @@ def _pending_entries(conn: sqlite3.Connection, gen: str) -> List[tuple]:
     from an earlier PR head may lack the ``base`` column; read-only callers cannot add it)."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_runtime)")}
     base_col = "base" if "base" in cols else "NULL"
-    return conn.execute(f"SELECT job_id, fields, {base_col} FROM pending_runtime WHERE gen=?",
-                        (gen,)).fetchall()
+    return conn.execute(f"SELECT job_id, fields, {base_col} FROM pending_runtime WHERE gen=?"
+                        " AND job_id<>?", (gen, _RECORDS_ENTRY)).fetchall()
 
 
 def _apply_entries(rows: Dict[str, Dict[str, Any]], entries: List[tuple]) -> Dict[str, Any]:
@@ -784,6 +846,9 @@ def apply_pending(conn: sqlite3.Connection, gen: str) -> int:
                if row is not None}
     plan = _apply_entries(current, entries)
     written = upsert_rows(conn, plan["upsert"], delete_ids=plan["delete"])  # dirty=True
+    for text, in conn.execute("SELECT fields FROM pending_runtime WHERE gen=? AND job_id=?",
+                              (gen, _RECORDS_ENTRY)).fetchall():
+        _apply_replacement(conn, json.loads(text))
     conn.execute("DELETE FROM pending_runtime WHERE gen=?", (gen,))
     return written
 
@@ -809,6 +874,8 @@ class Records:
         self.local: Dict[str, Dict[str, Any]] = {}  # without the retired ones
         self.standing: set = set()  # ids with a retirement that is not cleared
         self.retired: set = set()  # those, and the ids a read hides because their override is unreadable
+        self.unreadable: set = set()  # not retired, but a record of theirs cannot be read
+        self.torn: set = set()  # every (job_id, group) whose override cannot be read, retired or not
         self.retirements: set = set()  # every (job_id, at), cleared or not
         self.live = False
 
@@ -878,6 +945,9 @@ def read_records(conn: sqlite3.Connection, *, isolate=False) -> Records:
             if not isolate:
                 raise
             _report_bad_record("job_override", jid, value)
+            out.torn.add((jid, group))
+            if jid not in out.standing:
+                out.unreadable.add(jid)
             out.retired.add(jid)  # quarantine for this read only, never run through a bad pause
             continue
         out.overrides.setdefault(jid, {})[group] = {
@@ -894,6 +964,7 @@ def read_records(conn: sqlite3.Connection, *, isolate=False) -> Records:
             if not isolate:
                 raise
             _report_bad_record("job_local", jid, text)
+            out.unreadable.add(jid)
             continue
         out.local[jid] = definition
     return out
@@ -1053,14 +1124,59 @@ def plan_records(file_jobs: List[Any], records: Records, defs: List[Any],
         plan.retire[jid] = last.get("name")
         if finished:
             plan.forget.add(jid)
-            if jid not in file_by_id:
-                del plan.retire[jid]
         else:
             plan.local[jid] = last
     plan.file_defs = [edited_file.get(str(j.get("id") or ""), j) if isinstance(j, dict) else j for j in file_jobs]
     plan.file_defs += [j for j in added if j not in plan.file_defs]
     plan.file_changed = plan.file_defs != file_jobs
     return plan
+
+
+def plan_replacement(conn: sqlite3.Connection, records: Records, defs: Dict[str, Dict[str, Any]],
+                     gone: Dict[str, Optional[Dict[str, Any]]], actor: str) -> Dict[str, Any]:
+    """What a wholesale replace of jobs.json by *defs* (definitions by id) does to the records. Never
+    None, even with nothing to do: it is also what makes the rename the generation's only commit;
+    afterwards every job of *defs* shows as supplied. *gone*: the jobs it removes, each with its last
+    definition (None: unreadable everywhere). They are retired as ``write_records`` does; no record is deleted."""
+    def differs(jid: str, group: str, rec: Dict[str, Any]) -> bool:
+        shown = _apply_overrides(defs[jid], {group: rec})[0]
+        shown.pop(STALE_KEY, None)
+        return shown != defs[jid]
+
+    stored = {r[0] for r in conn.execute("SELECT job_id FROM job_local")}
+    return {
+        "actor": actor,
+        "retire": gone,
+        # Per group: an override the supplied definition agrees with is a standing choice and stays.
+        "supersede": sorted({(jid, g) for jid, g in records.torn if jid in defs} | {
+            (jid, g) for jid in defs for g, rec in records.overrides.get(jid, {}).items() if differs(jid, g, rec)}),
+        "local": {jid: defs[jid] for jid in defs if jid in stored},
+        "clear": sorted(records.standing & set(defs)),
+    }
+
+
+def _apply_replacement(conn: sqlite3.Connection, plan: Dict[str, Any]) -> None:
+    """Write ``plan_replacement`` (caller owns the transaction; the new jobs.json is in place)."""
+    now = datetime.now(timezone.utc).isoformat()
+    keep_definitions(conn, {jid: d for jid, d in plan["retire"].items() if d}, plan["actor"])
+    for jid, definition in plan["retire"].items():
+        conn.execute("INSERT INTO job_retired(job_id, name, actor, at, reason) VALUES (?,?,?,?,'cron store replaced')",
+                     (jid, _name_text((definition or {}).get("name")), plan["actor"], now))
+    for jid, group in plan["supersede"]:
+        conn.execute('DELETE FROM job_override WHERE job_id=? AND "group"=?', (jid, group))
+    for jid, definition in plan["local"].items():
+        conn.execute("UPDATE job_local SET definition_json=? WHERE job_id=?",
+                     (json.dumps(definition, ensure_ascii=False), jid))
+    for jid in plan["clear"]:
+        conn.execute("UPDATE job_retired SET cleared_at=?, cleared_by=?, cleared_why='cron store replaced'"
+                     " WHERE job_id=? AND cleared_at IS NULL",
+                     (now, plan["actor"], jid))
+    mark_due(conn)
+
+
+def _name_text(name: Any) -> Optional[str]:
+    """A job's ``name`` for job_retired. It can be any JSON, and SQLite cannot bind a list or an object."""
+    return name if isinstance(name, str) else None
 
 
 _RECORD_TABLES = ("job_override", "job_local", "job_retired")
@@ -1106,9 +1222,16 @@ def write_records(conn: sqlite3.Connection, plan: RecordPlan, actor: str) -> Non
     keep_definitions(conn, plan.local, actor)
     for jid, name in plan.retire.items():
         conn.execute("INSERT INTO job_retired(job_id, name, actor, at, reason) VALUES (?,?,?,?,?)",
-                     (jid, name, actor, now, "finished" if jid in plan.forget else None))
+                     (jid, _name_text(name), actor, now, "finished" if jid in plan.forget else None))
     conn.execute("INSERT OR REPLACE INTO mirror_state(k, v) VALUES ('overrides_live', 1)")
     mark_due(conn)
+
+
+def known_job_ids(conn: sqlite3.Connection) -> tuple:
+    """``(ids, records)``: the jobs that have a runtime row or a readable record and are not removed."""
+    records = read_records(conn, isolate=True)
+    rows = {r[0] for r in conn.execute("SELECT job_id FROM job_runtime")}
+    return (rows | set(records.overrides) | set(records.local)) - records.standing, records
 
 
 def retired_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
@@ -1214,6 +1337,9 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
             # named by the file, it is committed. Resolve it the way load_jobs' recovery
             # (apply_pending, same order) will, without writing.
             resolve_committed_in_memory(conn, rows, file_gen)
+            if complete and isinstance(file_gen, str) and file_gen and conn.execute(
+                    "SELECT 1 FROM pending_runtime WHERE gen=? AND job_id=?", (file_gen, _RECORDS_ENTRY)).fetchone():
+                raise ValueError("cannot retire cron definition records not applied yet")
             conn.execute("COMMIT")
         finally:
             conn.close()

@@ -167,6 +167,24 @@ class TestProducerHook:
 
 
     @pytest.mark.asyncio
+    async def test_a_rejection_after_the_profile_was_deleted_leaves_the_reply_abandoned(self):
+        """The purge gives up the reply while its send is in flight; the late refusal must not revive it."""
+        adapter = _Adapter()
+        adapter._owner_profile = "reviewer"
+
+        async def _refused_after_purge(chat_id, content, reply_to=None, metadata=None):
+            with dl._store() as store:
+                assert store.profile_identity.purge_profile("reviewer").as_dict()["delivery_obligations"] == 1
+            return SendResult(success=False, error="chat_not_found")
+
+        adapter.send = AsyncMock(side_effect=_refused_after_purge)
+        with patch.object(adapter, "_send_plain_fallback", AsyncMock(
+                return_value=SendResult(success=False, error="chat_not_found"))):
+            await _run(adapter, _event())
+
+        assert [row[1] for row in _rows()] == ["abandoned"]
+
+    @pytest.mark.asyncio
     async def test_slow_ledger_record_does_not_block_event_loop(self):
         adapter = _Adapter()
         slow_record, event_loop_witness, blocked_event_loop = _blocking_probe()
