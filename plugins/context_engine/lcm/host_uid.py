@@ -106,13 +106,13 @@ def new_rows(messages: Sequence[Mapping[str, Any]], known: Mapping[str, Known]) 
 
 def has_unbound_rows(store: MessageStore, session_id: str) -> bool:
     """Whether a visible row of the session or its ancestors has no host id, so an unknown id may still be stored.
-    Two counts, each answered from an index alone."""
+    Counts, each answered from an index alone. The bound rows are counted first: a row another process stores between
+    the two reads can then only make this true, which is today's answer."""
     sessions = _chain(store, session_id)
-    where = f"FROM messages WHERE session_id IN ({_marks(sessions)}) AND"
-    visible, bound = _connection(store).execute(
-        f"SELECT (SELECT COUNT(*) {where} superseded_by IS NULL), (SELECT COUNT(*) {where} host_uid IS NOT NULL)",
-        (*sessions, *sessions)).fetchone()
-    return visible > bound
+    bound, = _connection(store).execute(
+        f"SELECT COUNT(*) FROM messages WHERE session_id IN ({_marks(sessions)}) AND host_uid IS NOT NULL",
+        sessions).fetchone()
+    return sum(store.get_session_count(sid) for sid in sessions) > bound
 
 
 def _chain_key(session_id: str) -> str:

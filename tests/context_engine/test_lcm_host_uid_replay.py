@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from persistence_assembly import open_persistence, profile_scope
 from plugins.context_engine.lcm import reconcile
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.engine import LCMEngine
@@ -309,6 +310,40 @@ def test_masking_and_moved_payloads_still_happen_first(rig):
         content[mode] = [c for _, c in r.rows()]
         assert secret not in json.dumps(content[mode]) and big not in content[mode]
     assert len(content["uid"]) == 3 and content["uid"][0] == content["content"][0]
+
+
+def test_the_lookup_only_ever_reads_lcm_db(rig, monkeypatch):
+    """``state.db`` has a ``messages`` table too. Every connection the module uses, on every path that reaches it, is
+    the one MessageStore opened on lcm.db, and the module's own SQL cannot write to it."""
+    host_uid, files, statements = reconcile.host_uid, set(), []
+    real = host_uid._connection
+
+    def watched(store):
+        conn = real(store)
+        files.update(Path(name).name for _, _, name in conn.execute("PRAGMA database_list").fetchall())
+        return SimpleNamespace(execute=lambda sql, args: statements.append(sql) or conn.execute(sql, args))
+
+    monkeypatch.setattr(host_uid, "_connection", watched)
+    r = rig()
+    child = rotated(r, turns(12))
+    r.start("child").send([*without(child, 2), row("c2", "after a restart")])
+    r.start("child").send([row("c3", "asked in the child"), row("c4", "after a restart")])
+    assert files == {"lcm.db"}
+    assert {"MIN(store_id)" in s or "host_absorbed_uids" in s or "COUNT(*)" in s for s in statements} == {True}
+    assert any("COUNT(*)" in s for s in statements) and all(s.startswith("SELECT ") for s in statements)
+
+
+def test_a_state_db_is_refused(tmp_path):
+    """Handed the session store's file, every query fails instead of answering from the wrong ``messages`` table."""
+    open_persistence(profile_scope(home=tmp_path), eager=True).close()
+    with sqlite3.connect(tmp_path / "state.db") as conn:
+        store = SimpleNamespace(connection=conn, db_path=tmp_path / "state.db", read_metadata_json=lambda key: None,
+                                get_session_count=lambda sid: 0)
+        assert conn.execute("SELECT COUNT(*) FROM messages").fetchone() == (0,)
+        for query in (lambda: reconcile.host_uid.known(store, SID, ["u1"]),
+                      lambda: reconcile.host_uid.has_unbound_rows(store, SID)):
+            with pytest.raises(sqlite3.OperationalError, match="host_uid"):
+                query()
 
 
 def test_the_default_is_shadow():
