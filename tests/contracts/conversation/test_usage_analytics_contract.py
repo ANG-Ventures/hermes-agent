@@ -110,156 +110,77 @@ def _seed_messages(backend: Any, scope: Any, store: Any) -> None:
     append("m-tg", "tool", "x", C + 12, tool_name="terminal", tool_call_id="t1")
 
 
-# ── dashboard reads over session rows ─────────────────────────────────────────
+# ── dashboard read ───────────────────────────────────────────────────────────
 
 
-def test_daily_usage_groups_window_sessions_by_local_day(backend, scope_a):
+def _by_id(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    assert len({row["session_id"] for row in rows}) == len(rows)
+    return {row["session_id"]: row for row in rows}
+
+
+def test_usage_ledger_reads_every_window_session_with_its_counters(backend, scope_a):
     store = backend.open(scope_a)
-    (daily_usage,) = _reads(store, "daily_usage")
+    (ledger,) = _reads(store, "usage_ledger")
     _seed_sessions(backend, scope_a, store)
-    first, second = (time.strftime("%Y-%m-%d", time.localtime(C + offset)) for offset in (100, 86400))
-    # CONTRACT: sessions started strictly after the bound, one row per local calendar day of started_at, ordered by day; a
-    # day whose sessions carry no actual cost reads actual_cost 0, unset models and NULL tool-call cells still count.
-    assert daily_usage(started_after=C) == [
-        {"day": first, "input_tokens": 30, "output_tokens": 15, "cache_read_tokens": 2, "reasoning_tokens": 3,
-         "estimated_cost": 0.75, "actual_cost": 0, "sessions": 4, "api_calls": 2},
-        {"day": second, "input_tokens": 7, "output_tokens": 3, "cache_read_tokens": 0, "reasoning_tokens": 0,
-         "estimated_cost": 0.0, "actual_cost": 0.4, "sessions": 1, "api_calls": 1},
-    ]
+    rows = _by_id(ledger(started_after=C))
+    # CONTRACT: sessions started strictly after the bound, one row each, sessions without usage or model included.
+    assert set(rows) == {"s-a1", "s-a2", "s-b", "s-none", "s-empty"}
+    a1 = rows["s-a1"]
+    usage = a1.pop("usage")
+    # CONTRACT: the stored counters and the local calendar day of started_at.
+    assert a1 == {
+        "session_id": "s-a1", "day": time.strftime("%Y-%m-%d", time.localtime(C + 100)), "started_at": C + 100, "model": "m-a",
+        "billing_provider": "p-1", "tool_call_count": 2, "api_call_count": 1, "input_tokens": 10, "output_tokens": 5,
+        "cache_read_tokens": 2, "reasoning_tokens": 3, "estimated_cost_usd": 0.5, "actual_cost_usd": None}
+    assert [(row["model"], row["task"], row["input_tokens"]) for row in usage] == [("m-a", "", 10)]
+    # CONTRACT: cells read as stored (a NULL tool-call count, an unset or empty model); a session without calls has no usage rows.
+    assert (rows["s-a2"]["tool_call_count"], rows["s-none"]["model"], rows["s-empty"]["model"]) == (None, None, "")
+    assert rows["s-none"]["usage"] == rows["s-empty"]["usage"] == []
     # CONTRACT: an empty window reads no rows.
-    assert daily_usage(started_after=FAR) == []
+    assert ledger(started_after=FAR) == []
 
 
-def test_session_usage_by_model_keeps_empty_model_drops_unset(backend, scope_a):
+def test_usage_ledger_lists_main_loop_and_task_rows(backend, scope_a):
     store = backend.open(scope_a)
-    (by_model,) = _reads(store, "session_usage_by_model")
-    _seed_sessions(backend, scope_a, store)
-    # CONTRACT: one row per stored model, '' included and unset excluded, providers merged, ordered by input plus output
-    # tokens descending (the volumes here are distinct, so the order is total); an all-unset cost reads 0.
-    assert by_model(started_after=C) == [
-        {"model": "m-a", "input_tokens": 30, "output_tokens": 15, "estimated_cost": 0.75, "sessions": 2, "api_calls": 2},
-        {"model": "m-b", "input_tokens": 7, "output_tokens": 3, "estimated_cost": 0.0, "sessions": 1, "api_calls": 1},
-        {"model": "", "input_tokens": 0, "output_tokens": 0, "estimated_cost": 0, "sessions": 1, "api_calls": 0},
-    ]
-    # CONTRACT: an empty window reads no rows.
-    assert by_model(started_after=FAR) == []
-
-
-def test_session_usage_totals_and_the_model_rows_filter(backend, scope_a):
-    store = backend.open(scope_a)
-    (totals,) = _reads(store, "session_usage_totals")
-    _seed_sessions(backend, scope_a, store)
-    expected = {"total_input": 37, "total_output": 18, "total_cache_read": 2, "total_reasoning": 3, "total_estimated_cost": 0.75,
-                "total_actual_cost": 0.4, "total_sessions": 5, "total_api_calls": 3}
-    # CONTRACT: one row over every window session.
-    assert totals(started_after=C) == expected
-    # CONTRACT: model_rows_only drops sessions whose model is unset or ''.
-    assert totals(started_after=C, model_rows_only=True) == {**expected, "total_sessions": 3}
-    empty = {"total_input": None, "total_output": None, "total_cache_read": None, "total_reasoning": None,
-             "total_estimated_cost": 0, "total_actual_cost": 0, "total_sessions": 0, "total_api_calls": None}
-    # CONTRACT: over an empty window the sums are None, the cost sums 0 and the count 0.
-    assert totals(started_after=FAR) == empty
-    assert totals(started_after=FAR, model_rows_only=True) == empty
-
-
-def test_session_usage_by_route_splits_providers(backend, scope_a):
-    store = backend.open(scope_a)
-    (by_route,) = _reads(store, "session_usage_by_route")
-    _seed_sessions(backend, scope_a, store)
-    # CONTRACT: one row per (model, billing_provider) of window sessions with a non-empty model, ordered by input plus output
-    # tokens descending (distinct volumes here); tool_calls sums the stored cells and reads None where every cell is NULL.
-    assert by_route(started_after=C) == [
-        {"model": "m-a", "billing_provider": "p-2", "input_tokens": 20, "output_tokens": 10, "cache_read_tokens": 0, "reasoning_tokens": 0,
-         "estimated_cost": 0.25, "actual_cost": 0, "sessions": 1, "api_calls": 1, "tool_calls": None, "last_used_at": C + 200,
-         "avg_tokens_per_session": 30.0},
-        {"model": "m-a", "billing_provider": "p-1", "input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 2, "reasoning_tokens": 3,
-         "estimated_cost": 0.5, "actual_cost": 0, "sessions": 1, "api_calls": 1, "tool_calls": 2, "last_used_at": C + 100,
-         "avg_tokens_per_session": 15.0},
-        {"model": "m-b", "billing_provider": "p-1", "input_tokens": 7, "output_tokens": 3, "cache_read_tokens": 0, "reasoning_tokens": 0,
-         "estimated_cost": 0.0, "actual_cost": 0.4, "sessions": 1, "api_calls": 1, "tool_calls": 0, "last_used_at": C + 86400,
-         "avg_tokens_per_session": 10.0},
-    ]
-    # CONTRACT: an empty window reads no rows.
-    assert by_route(started_after=FAR) == []
-
-
-def test_session_tool_calls_by_route_counts_null_cells_as_zero(backend, scope_a):
-    store = backend.open(scope_a)
-    (tool_calls,) = _reads(store, "session_tool_calls_by_route")
-    _seed_sessions(backend, scope_a, store)
-    # CONTRACT: the same groups as session_usage_by_route, unordered, with a NULL tool-call cell summed as 0.
-    assert _bag(tool_calls(started_after=C)) == _bag([
-        {"model": "m-a", "billing_provider": "p-1", "tool_calls": 2},
-        {"model": "m-a", "billing_provider": "p-2", "tool_calls": 0},
-        {"model": "m-b", "billing_provider": "p-1", "tool_calls": 0},
-    ])
-    # CONTRACT: an empty window reads no rows.
-    assert tool_calls(started_after=FAR) == []
-
-
-# ── dashboard reads over per-call usage rows ──────────────────────────────────
-
-
-def _pop_last_used(rows: list[dict[str, Any]], before: float, after: float) -> list[dict[str, Any]]:
-    for row in rows:
-        # CONTRACT: last_used_at is the latest write of the group's rows.
-        assert before <= row.pop("last_used_at") <= after
-    return rows
-
-
-def test_call_usage_by_route_reads_main_loop_rows_only(backend, scope_a):
-    store = backend.open(scope_a)
-    (call_usage,) = _reads(store, "call_usage_by_route")
+    (ledger,) = _reads(store, "usage_ledger")
     before = time.time()
     _seed_calls(backend, scope_a, store)
     after = time.time()
-    rows = _pop_last_used(call_usage(started_after=C), before, after)
-    # CONTRACT: main-loop rows (no task) of sessions started after the bound, grouped by (model, billing_provider) across base
-    # URLs, ordered by input plus output tokens descending (distinct volumes here); sessions counts distinct sessions and
-    # avg_tokens_per_session averages per usage row; auxiliary rows and the session started at the bound are excluded.
-    assert rows == [
-        {"model": "m-a", "billing_provider": "p-1", "input_tokens": 44, "output_tokens": 17, "cache_read_tokens": 1, "reasoning_tokens": 2,
-         "estimated_cost": 0.75, "actual_cost": 0.0, "sessions": 2, "api_calls": 3, "avg_tokens_per_session": pytest.approx(61 / 3)},
-        {"model": "m-a", "billing_provider": "p-2", "input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0, "reasoning_tokens": 0,
-         "estimated_cost": 0.0, "actual_cost": 0.0, "sessions": 1, "api_calls": 1, "avg_tokens_per_session": 2.0},
-    ]
-    # CONTRACT: an empty window reads no rows.
-    assert call_usage(started_after=FAR) == []
+    rows = _by_id(ledger(started_after=C))
+    assert set(rows) == {"u-1", "u-2", "u-3"}
+    for row in rows.values():
+        # CONTRACT: last_seen is the latest write of the usage row.
+        assert all(before <= usage.pop("last_seen") <= after for usage in row["usage"])
+
+    def usage(model, provider, task, input_tokens, output_tokens, cache_read=0, reasoning=0, estimated=0.0):
+        return {"model": model, "billing_provider": provider, "task": task, "api_call_count": 1, "input_tokens": input_tokens,
+                "output_tokens": output_tokens, "cache_read_tokens": cache_read, "reasoning_tokens": reasoning,
+                "estimated_cost_usd": estimated, "actual_cost_usd": 0.0}
+
+    # CONTRACT: every per-call row of the session, main loop ('') and tasks alike, one per stored route.
+    assert _bag(rows["u-1"]["usage"]) == _bag([
+        usage("m-a", "p-1", "", 10, 5, 1, 2, 0.5), usage("m-a", "p-1", "", 4, 2, estimated=0.25),
+        usage("m-v", "p-v", "vision", 50, 5, estimated=0.1), usage("m-a", "p-1", "compression", 3, 1)])
+    # CONTRACT: an auxiliary call without a route reads model 'unknown' and provider ''.
+    assert _bag(rows["u-3"]["usage"]) == _bag([usage("m-a", "p-2", "", 1, 1), usage("unknown", "", "title_generation", 0, 0)])
+    # CONTRACT: auxiliary rows are not in the session counters.
+    assert rows["u-1"]["input_tokens"] == 14
+
+
+# ── insights reads over per-call usage rows ───────────────────────────────────
 
 
 def test_per_call_rows_carry_actual_cost_and_cost_labels(backend, scope_a):
     store = backend.open(scope_a)
-    call_usage, model_usage = _reads(store, "call_usage_by_route", "insight_model_usage")
+    ledger, model_usage = _reads(store, "usage_ledger", "insight_model_usage")
     _session(backend, scope_a, store, "c-1", C + 5)
     _delta(store, "c-1", "m-a", "p-1", actual=0.4, cost_status="final", cost_source="api", input_tokens=1, output_tokens=1)
     _delta(store, "c-1", "m-a", "p-1", actual=0.1, input_tokens=1, output_tokens=1)
     # CONTRACT: a usage row sums its actual cost; an unlabelled call keeps the stored cost status and source.
-    (row,) = call_usage(started_after=C)
-    assert row["actual_cost"] == pytest.approx(0.5)
+    (session,) = ledger(started_after=C)
+    assert [row["actual_cost_usd"] for row in session["usage"]] == [pytest.approx(0.5)]
     (usage,) = model_usage(started_since=C)
     assert (usage["actual_cost_usd"], usage["cost_status"], usage["cost_source"]) == (pytest.approx(0.5), "final", "api")
-
-
-def test_auxiliary_usage_by_model_task_reads_task_rows_only(backend, scope_a):
-    store = backend.open(scope_a)
-    (auxiliary,) = _reads(store, "auxiliary_usage_by_model_task")
-    before = time.time()
-    _seed_calls(backend, scope_a, store)
-    after = time.time()
-    rows = _pop_last_used(auxiliary(started_after=C), before, after)
-    # CONTRACT: rows with a task grouped by (model, task, billing_provider), ordered by input plus output tokens descending
-    # (distinct volumes here); sessions counts distinct sessions; an auxiliary call without a route reads model 'unknown'
-    # and provider ''; main-loop rows and the session started at the bound are excluded.
-    assert rows == [
-        {"model": "m-v", "task": "vision", "billing_provider": "p-v", "input_tokens": 70, "output_tokens": 7, "cache_read_tokens": 4,
-         "reasoning_tokens": 1, "estimated_cost": 0.1, "sessions": 2, "api_calls": 2},
-        {"model": "m-a", "task": "compression", "billing_provider": "p-1", "input_tokens": 3, "output_tokens": 1, "cache_read_tokens": 0,
-         "reasoning_tokens": 0, "estimated_cost": 0.0, "sessions": 1, "api_calls": 1},
-        {"model": "unknown", "task": "title_generation", "billing_provider": "", "input_tokens": 0, "output_tokens": 0,
-         "cache_read_tokens": 0, "reasoning_tokens": 0, "estimated_cost": 0.0, "sessions": 1, "api_calls": 1},
-    ]
-    # CONTRACT: an empty window reads no rows.
-    assert auxiliary(started_after=FAR) == []
 
 
 def _usage_row(session_id: str, model: str, provider: str, input_tokens: int, output_tokens: int, *, base_url: str = "",

@@ -15,6 +15,7 @@ from persistence import RewindRefused
 from persistence.conversation.messages import ConversationRequest, NewMessage
 from persistence.conversation.sessions import NewSession
 from persistence.core.identity import SessionId
+from tests.contracts._sqlite_backend import SQLITE_BACKENDS
 
 S = SessionId("rewind-text-s1")
 HISTORY_CHANGED = "session history changed before the rewind could be persisted"
@@ -36,7 +37,7 @@ def _seed(backend, scope, first_ask: Any = "u1"):
 
 def _interpose_plan_reads(backend_name: str, repo, monkeypatch, edit: Callable[[list, bool], list]) -> None:
     """Route the rewind plan's two durable reads through ``edit(rows, repaired)``."""
-    if backend_name == "sqlite":
+    if backend_name in SQLITE_BACKENDS:
         from persistence.sqlite.conversation._store import rewind as module
 
         real = module.get_messages_as_conversation
@@ -128,7 +129,7 @@ def test_a_carrier_rewind_without_its_handoff_carries_the_handoff_text(backend_n
     repo.append(S, NewMessage(role="assistant", content="older reply", timestamp=ts(1)))
     repo.append(S, NewMessage(role="user", content=composite_carrier("old task", "REAL ASK"), timestamp=ts(2)))
     repo.append(S, NewMessage(role="assistant", content="failed", timestamp=ts(3)))
-    if backend_name == "sqlite":
+    if backend_name in SQLITE_BACKENDS:
         from persistence.sqlite.conversation._store import rewind as module
 
         real = module.rewind_to_message

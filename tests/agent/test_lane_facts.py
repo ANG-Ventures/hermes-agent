@@ -131,6 +131,9 @@ def test_published_facts_win_and_the_same_name_replaces(lf):
     "{", "[]", '{"prefix": "claude-"}', None,
     pytest.param(json.dumps({**_TABLE, "alias_templates": [
         {"old": "claude-bridge-f{n}", "new": "claude-bpx-{n}", "min_n": "x"}]}), id="min_n is no number"),
+    pytest.param(json.dumps({**_TABLE, "alias_templates": [
+        {"old": "claude-bridge-f{n}", "new": "claude-bpx-{n}", "min_n": 0}]}).replace('"min_n": 0', '"min_n": 1e309'),
+                 id="min_n is infinite"),
 ])
 def test_unreadable_table_keeps_the_last_good_facts(lf, home, caplog, broken):
     good, generation = lf.lane_of("claude-elr"), lf.generation()
@@ -189,6 +192,18 @@ def test_a_home_never_answers_with_another_homes_facts(lf, tmp_path, caplog):
         assert lf.lane_of("claude-old") is published
         assert lf.generation() == generation_a
     assert len(caplog.records) == 2                          # b's outage did not use up a's warning
+
+
+def test_two_homes_out_at_once_each_get_their_warning(lf, tmp_path, caplog):
+    """Neither outage ends before the other starts, so no recovery can clear the way for the second line."""
+    for name in ("a", "b"):
+        _Home(tmp_path / name)                               # no table in either
+    with caplog.at_level(logging.WARNING, logger=lf.__name__):
+        for name in ("a", "b", "a", "b"):
+            with _bound(tmp_path / name):
+                assert lf.lane_of("claude-alr") is None
+    assert len(caplog.records) == 2
+    assert [str(tmp_path / n) in r.getMessage() for n, r in zip("ab", caplog.records)] == [True, True]
 
 
 def test_the_table_reader_keeps_one_table_per_home(tmp_path):

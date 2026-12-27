@@ -5881,6 +5881,7 @@ export interface CanonicalSnapshotInfo {
   credential_hint?: string | null
   config_warning?: string | null
   turn_system_context?: boolean | null
+  client_turn_id?: boolean | null
   declared_cache_scope?: boolean | null
 }
 export interface CanonicalResumeParams {
@@ -6029,6 +6030,7 @@ export interface CanonicalSubmitParams {
   clarify_batch?: boolean
   observe_computer?: boolean
   system_context?: string | null
+  client_turn_id?: string | null
   room?: string | null
 }
 export interface CanonicalTurnAuthor {
@@ -6854,6 +6856,7 @@ export interface ToolStartPayload {
   args_text?: string | null
   preview?: string | null
   labels?: ToolLabel[] | null
+  client_turn_id?: string | null
 }
 /** ``tool_progress._on_tool_complete``; ``todos``/``revision`` merged in for the todo tools. */
 export interface ToolCompletePayload {
