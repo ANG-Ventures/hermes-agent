@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import weakref
+from typing import Optional
 
 
 def has_event_gate(body: str | None) -> bool:
@@ -41,7 +42,13 @@ def install_session(conn: sqlite3.Connection) -> None:
     from hermes_cli.kanban_records_reviews import record_entry
 
     own = weakref.ref(conn)   # the connection owns the function: no cycle that keeps it open
-    conn.create_function("kanban_review_entry", 4, lambda *entry: record_entry(own(), *entry))
+
+    def entered(task_id: str, event_id: int, reviewer: Optional[str], at: int) -> None:
+        caller = own()
+        if caller is not None:
+            record_entry(caller, task_id, event_id, reviewer, at)
+
+    conn.create_function("kanban_review_entry", 4, entered)
     conn.execute("""
         CREATE TEMP TRIGGER IF NOT EXISTS kanban_review_cycle_entry
         AFTER INSERT ON main.task_events
