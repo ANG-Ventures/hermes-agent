@@ -263,6 +263,15 @@ def local_wait(cache: dict) -> Optional[str]:
     return guest_wait("a review run starts on the board's home") or other_hold(cache)
 
 
+def origin_review_wait(closed: Optional[str], row: Any, cache: dict) -> Optional[str]:
+    """Why a review bound to its origin host holds no budget this tick, or None. ``closed`` (its origin takes no new
+    work) counts only when it could not start here either. On a home the board moved to, one whose loop would run
+    here (``loop: studio``, or no line and the switch off) starts nowhere: it waits like a review without an origin."""
+    if closed is not None and local_wait(cache) is not None:
+        return closed
+    return None if wanted(row["body"], row["origin_host"]) else guest_wait("its agent loop would run here")
+
+
 def local_full(budget: Optional[int], spawned: int) -> bool:
     """Whether the review loop ends at a row that would start here: this host's allowance for the tick is used. Not
     on a home the board moved to, where the allowance is always 0: there each such row waits with :func:`local_wait`
@@ -294,7 +303,9 @@ def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: A
         return only
     if fit_hosts(row["body"]) and refused_by(conn, row["id"]) and overdue(conn, row["id"]) is None:
         only = loop_hosts(conn, row, only, plan, how[0], board, cache) or only
-    if force_host is None or start_hold(True, studio_loop, cache) is None:
+    # Also every tick on a home the board moved to: a pick that cannot run the loop starts nothing there, so the
+    # allocator is asked only for hosts that can (it would pick the same unready host again each tick).
+    if (guest_wait("") if force_host is None else start_hold(True, studio_loop, cache)) is None:
         return only
     names = {str(h).lower() for h in (plan.hosts if only is None else only)}
     return [n for n, host in plan.hosts.items()

@@ -7511,7 +7511,7 @@ def _dispatch_once_locked(
                 _rwhy = _kph.destination_wait(_review_pause_pins[_rrow["id"]], _pause_cache)
             elif _rrow["origin_host"] and _kcont_lost.mode(_root_kanban_cfg()) == "enforce":
                 _rwhy = _kph.destination_wait(_rrow["origin_host"], _pause_cache)
-                _rwhy = _rwhy if _rwhy is not None and _klh.local_wait(_pause_cache) is not None else None
+                _rwhy = _klh.origin_review_wait(_rwhy, _rrow, _pause_cache)
             else:
                 _rwhy = _klh.local_wait(_pause_cache)
                 if _rwhy is None:
@@ -8254,7 +8254,7 @@ def _dispatch_once_locked(
     from hermes_cli import studio_agent_pause as _sap
     _start_held: Optional[str] = None       # the start line's reason, once it held a row of this tick
     _host_loop = functools.partial(_klh.passes_start_line, conn, lane_of=_lane_override_for, now=_tick_now,
-                                   capped=not _admit)
+                                   capped=not _admit and _klh.guest_wait("") is None)
     _lw.mark("route")
     _cap_excl_on = _kce.enabled(_root_kanban_cfg())  # kanban.placement.capability_block_excludes_host (t_ab345afe)
     for row_index, row in enumerate(ready_rows):

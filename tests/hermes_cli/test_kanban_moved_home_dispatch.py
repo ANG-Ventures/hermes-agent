@@ -106,6 +106,37 @@ def test_a_local_review_does_not_end_the_review_loop_for_one_bound_to_a_pool_hos
             assert res.placement_waits[ids[name]].startswith("board_home_not_studio (a review run"), name
 
 
+def test_a_card_is_placed_on_a_pool_host_that_can_run_its_loop_not_on_the_allocators_first(moved, monkeypatch):
+    _switch(moved, monkeypatch, "ace-ai", default="studio")      # of the two pool hosts only ace-ai can run a loop
+    with kb.connect_closing() as conn:
+        hosted = kb.create_task(conn, title="h", assignee="alpha", body=HOSTED)
+        for _ in range(2):                                      # the same pick every tick would be the same wait
+            res, spawned = _tick(conn)
+            if spawned:
+                break
+        assert spawned == [(hosted, "ace-ai", True)], res.placement_waits
+
+
+def test_a_review_whose_loop_would_run_on_the_moved_home_holds_no_budget_for_its_open_origin(moved, monkeypatch):
+    monkeypatch.setattr(kbd, "_root_kanban_cfg", lambda: {"placement": {"continuation": "enforce"}})
+    with kb.connect_closing() as conn:
+        review = kb.create_task(conn, title="r", assignee="alpha", body="review it\nloop: studio\n", priority=9)
+        _set(conn, review, status="review", origin_host="ci-box")
+        monkeypatch.setattr(kcont, "origin_route", lambda conn, row, pool, **kw: ("origin", "ci-box"))
+        hosted = kb.create_task(conn, title="h", assignee="alpha", body=HOSTED)
+        res, spawned = _tick(conn, max_spawn=1)
+        assert [t for t, _host, _stub in spawned] == [hosted]
+        assert res.placement_waits[review].startswith("board_home_not_studio (its agent loop would run here; ")
+
+
+def test_at_the_stub_cap_a_moved_home_still_starts_a_loop_that_runs_on_its_pool_host(moved, monkeypatch):
+    _switch(moved, monkeypatch, "ci-box", "ace-ai", default="host", cap=0)
+    with kb.connect_closing() as conn:
+        card = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        res, spawned = _tick(conn)
+        assert [(t, stub) for t, _host, stub in spawned] == [(card, True)], res.placement_waits
+
+
 def test_on_the_boards_first_home_a_used_allowance_still_ends_the_review_loop(first_home):
     assert loop_host.local_full(1, 1) and not loop_host.local_full(1, 0) and not loop_host.local_full(None, 5)
     assert loop_host.local_wait({}) is None and loop_host.start_hold(False, False, {}) is None
