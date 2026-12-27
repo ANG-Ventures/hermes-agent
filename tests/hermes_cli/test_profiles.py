@@ -378,8 +378,11 @@ class TestCreateProfile:
         (default_home / "backend_migration.json").write_text(json.dumps({"state": "done"}), encoding="utf-8")
         (default_home / "backend_migration").mkdir()
         (default_home / "backend_migration" / "env.bak").write_text("KEY=value\n", encoding="utf-8")
+        (default_home / "delegation-units" / "u1").mkdir(parents=True)
 
         profile_dir = create_profile("coder", clone_all=True, no_alias=True)
+
+        assert not (profile_dir / "delegation-units").exists(), "the source's unit transcripts"
 
         assert not (profile_dir / "backend_migration.json").exists()
         assert not (profile_dir / "backend_migration").exists()

@@ -10,7 +10,7 @@ Environment knobs (all optional):
 * ``MCPE2E_LOG`` — JSONL path for inbound messages (stdio: teed from fd 0; HTTP: ASGI body).
 * ``MCPE2E_NAME`` — server name advertised in ``initialize`` (default ``e2e``).
 * ``MCPE2E_CANARY`` — returned by every tool so a test can prove a REAL round trip.
-* ``MCPE2E_ECHO_ENV`` — name of an env var whose value ``env_echo`` returns (``${VAR}`` checks).
+* ``MCPE2E_ECHO_ENV`` — name of an env var whose value ``env_echo`` returns, with its digest (``${VAR}`` checks).
 * ``MCPE2E_RESOURCE_ONLY=1`` — advertise one resource and NO tools.
 * ``MCPE2E_TRANSPORT=http`` + ``MCPE2E_PORT_FILE`` — serve streamable HTTP on
   ``MCPE2E_PORT`` (0 = ephemeral) and write the bound port to the file.
@@ -22,6 +22,7 @@ Environment knobs (all optional):
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import sys
@@ -131,9 +132,9 @@ def build_server():
 
     @server.tool()
     def env_echo() -> str:
-        """Return the value of the env var named by MCPE2E_ECHO_ENV."""
-        name = os.environ.get("MCPE2E_ECHO_ENV", "")
-        return f"ENV:{canary}:{os.environ.get(name, '<unset>')}"
+        """Return the value of the env var named by MCPE2E_ECHO_ENV and its sha256 (Hermes masks a ``.env`` value in tool output)."""
+        value = os.environ.get(os.environ.get("MCPE2E_ECHO_ENV", ""), "<unset>")
+        return f"ENV:{canary}:{value}:{hashlib.sha256(value.encode()).hexdigest()}"
 
     @server.tool()
     def crash_probe() -> str:

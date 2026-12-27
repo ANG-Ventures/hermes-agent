@@ -97,7 +97,8 @@ def test_card_is_not_started_on_a_host_that_lacks_its_skills_capability(home, mo
     monkeypatch.setattr(kbd, "_system_memory_sample", lambda: {}, raising=False)
     monkeypatch.setattr(kbd, "_orphan_sweep_due", lambda board: False)  # would scan this host's processes
     plan = kwp.plan([HOST], {}, probe=lambda h: (1.0, 16),
-                    config=kwp.PoolConfig(hosts=("ace-media",), profiles=("alpha",), pool_hosts=(HOST,)))
+                    config=kwp.PoolConfig(hosts=("ace-media",), profiles=("alpha",), pool_hosts=(HOST,),
+                                          ssh_skills=khc.read_ssh_skills(home / "fleet")))
     plan.band, plan.spill_reason = "paused", "load"
     started = []
 

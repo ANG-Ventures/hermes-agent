@@ -23,6 +23,7 @@ the entry's pattern counts as the bug, so a boot failure, a precondition, a time
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -259,15 +260,20 @@ def env_echo_results(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]
 
 
 def _env_line(result: str) -> str:
-    """The server's ``ENV:<canary>:<value>`` echo inside the tool result (what the server saw)."""
+    """The server's ``ENV:<canary>:<value>:<sha256>`` echo inside the tool result. The value may be masked there; the
+    digest is of what the server saw."""
     match = ENV_RE.search(result)
     assert match, f"no ENV: echo in the tool result: {result[-300:]}"
     return match.group(0)
 
 
+def _saw(echoed: str, value: str) -> bool:
+    return echoed.endswith(":" + hashlib.sha256(value.encode()).hexdigest())
+
+
 def test_native_mcp_env_placeholder_is_interpolated(env_echo_results: dict[str, str]) -> None:
     echoed = _env_line(env_echo_results["nat"])
-    assert echoed == "ENV:NO-CANARY:native-dotenv-value", (
+    assert _saw(echoed, "native-dotenv-value"), (
         f"native mcp_servers env ${{VAR}} did not reach the server with the .env value: {echoed}")
 
 
@@ -277,7 +283,7 @@ def test_portable_mcp_env_placeholder_is_interpolated(env_echo_results: dict[str
     with known_gate(KNOWN, request.node.name, raises=KnownSymptom):
         symptom("${E2E_PORTABLE_KEY}" not in echoed,
                 f"the portable plugin's server received the literal placeholder: {echoed}")
-    assert echoed == "ENV:NO-CANARY:portable-dotenv-value", echoed
+    assert _saw(echoed, "portable-dotenv-value"), echoed
 
 
 def test_enabled_portable_plugin_server_is_not_reported_as_an_unknown_toolset(env_echo_results: dict[str, str],

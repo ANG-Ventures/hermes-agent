@@ -595,10 +595,21 @@ def bind_parent_store(parent: Any, store: Any) -> None:
     setattr(parent, "persistence", store)
 
 
-def _acquire_session_db():
+def _acquire_session_db(attempt_id: Optional[str] = None, route: Optional[dict[str, Any]] = None):
+    """The store a unit's children write: the profile's, or the attempt's own under ``delegation.unit_store: own``.
+    Only the kanban runner names its attempt: a detached or recovered unit has no card whose end imports the file."""
+    from agent.subagents.config import _get_unit_store  # health: allow PLC0415 -- a detached child imports this module before its dependencies are activated
+
     try:
         from persistence_assembly import open_persistence, profile_scope
 
+        if attempt_id and _get_unit_store() == "own":
+            from tools.delegation_unit_store import open_unit_store  # health: allow PLC0415 -- as above
+
+            try:
+                return open_unit_store(attempt_id, (route or {}).get("parent_session_id"))
+            except Exception:
+                logger.warning("delegation unit %s: own store unavailable; using the profile's", attempt_id, exc_info=True)
         return open_persistence(profile_scope(), eager=True)
     except Exception:
         logger.warning("detached delegation: session store unavailable; child transcripts will not persist",

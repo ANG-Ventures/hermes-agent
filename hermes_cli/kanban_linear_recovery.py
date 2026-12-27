@@ -422,7 +422,7 @@ def rebuild(path, enrollment, transport=None, *, bind=None, board=None, settings
                 for detail in details.values():
                     detail.pop("checkpoint_stored_description", None)   # a stub has none
                 past = witness.get(cp.PAST_CAP, {}).get("cards", {})   # t_e4777f23: the rebuilt card says so itself
-                masked = {}   # t_1e895c38: and which of its texts have marked lines
+                masked = {}   # t_1e895c38: and which of its texts end at a mark
                 for card, field, _, lines in witness.get(cp.MASKED, ()):
                     masked.setdefault(card, []).append([field, lines])
                 for binding in bindings:

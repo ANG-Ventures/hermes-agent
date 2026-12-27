@@ -146,7 +146,7 @@ OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_l
               "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind", "kanban_linear_out_format",
               "kanban_linear_out_move", "kanban_linear_out_history", cap.LINEAR_PANEL_TABLE, "kanban_linear_out_put_back",
               "kanban_linear_out_drift", "kanban_linear_out_drift_at",   # by the first finding (kanban_linear_drift)
-              sr.TABLE, sr.KNOWN_TABLE, km.TABLE)   # created by the first release / known value / masked text
+              sr.TABLE, sr.KNOWN_TABLE, *km.TABLES)   # created by the first release / known value / masked text
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 REFUSE_FORMAT = "comment_index_format_mismatch"   # t_eb9d3edf
 # The inbound temporary trigger embeds the same fixed selector inside the verb transaction.
@@ -1573,10 +1573,10 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
         # and ``person`` keeps it on the local body. A Linear text led by ``origin:`` is never applied.
         from hermes_cli import kanban_linear_person as person
         before = person.before_release(conn, transport, card).get("body")
-        if stands == "person":   # t_1e895c38: the local line ends back at the marks of a masked text
+        if stands == "person":   # t_1e895c38: what the mark of a masked text hides is back
             restored = found if origin_in_linear(found["body"], before) else km.imported(conn, card, found, before)
             if restored is None:
-                raise LinearOutRefused(REFUSE_MARK, f"refused: a '{km.MARK.format('N', 'M')}' mark in {card}'s Linear "
+                raise LinearOutRefused(REFUSE_MARK, f"refused: the mark '{km.MARK}' in {card}'s Linear "
                                        "text was changed or removed; put it back in Linear, then release again, "
                                        "or let the agent's text stand")
             found, live = restored, {**(live or {}), **restored}
@@ -1599,6 +1599,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             elif first.get("ack_issue"):
                 conn.execute("UPDATE kanban_linear_out_issue_ack SET title_hash=?, body_hash=?, status=?, priority=? "
                              "WHERE linear_id=?", (*first["ack_observed"], first["ack_issue"]))
+            km.keep(conn, card, baseline)
             _set_texts(conn, card, baseline, "hash")
             if stands == "agent" and origin:   # H1: this release, and only it, lets the agent's text over the line
                 conn.execute("INSERT OR IGNORE INTO kanban_linear_out_agent_release (card) VALUES (?)", (card,))

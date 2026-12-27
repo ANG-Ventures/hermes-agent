@@ -1204,7 +1204,7 @@ def restore_primary_runtime(agent, *, _policy_decision=None, _failed_class=None)
             from agent.auxiliary_client import set_runtime_main
             _pri_aux_key = agent.api_key if isinstance(getattr(agent, "api_key", ""), str) else ""
             set_runtime_main(
-                agent.provider, agent.model,
+                agent.provider, agent.model, requested_provider=agent.requested_provider,
                 base_url=agent.base_url, api_key=_pri_aux_key, api_mode=agent.api_mode,
             )
         except Exception:

@@ -1474,7 +1474,7 @@ class GatewaySlashCommandsMixin(
             return t("gateway.btw.no_provider")
         main_runtime = {
             "model": model,
-            **{k: rt.get(k) for k in ("provider", "base_url", "api_key", "api_mode")},
+            **{k: rt.get(k) for k in ("provider", "requested_provider", "base_url", "api_key", "api_mode")},
             "session_id": session_entry.session_id,
         }
         history_snapshot = list(history)
@@ -2441,12 +2441,11 @@ class GatewaySlashCommandsMixin(
                     # provider-catalog routes; the live provider id re-resolves
                     # those defaults. Never retain either value from the stale
                     # configured route just to make this snapshot look complete.
-                    # Rebuild rather than merge: requested_provider, ACP command
-                    # args, and credential pools may also belong to that stale
-                    # route. The temporary agent derives omitted defaults from
-                    # the live provider/model instead.
+                    # Rebuild rather than merge: ACP command args and credential
+                    # pools may also belong to that stale route. The live entry name
+                    # comes along: a named entry runs as bare ``custom``.
                     runtime_kwargs = {"provider": live_provider, "api_key": live_api_key}
-                    for field in ("base_url", "api_mode"):
+                    for field in ("requested_provider", "base_url", "api_mode"):
                         value = live_runtime.get(field)
                         if isinstance(value, str):
                             value = value.strip()
@@ -2654,6 +2653,7 @@ class GatewaySlashCommandsMixin(
                         )
                         compressor.model = _live_model
                         compressor.provider = _live_provider
+                        compressor.requested_provider = str(_live_route.get("requested_provider") or "")
                         compressor.base_url = str(_live_route.get("base_url") or "")
                         compressor.api_key = _live_route.get("api_key") or ""
                         compressor.api_mode = str(_live_route.get("api_mode") or "")
@@ -4279,7 +4279,7 @@ class GatewaySlashCommandsMixin(
                 quiet_mode=True,
                 base_url=runtime.get("base_url", "") or "",
                 api_key=runtime.get("api_key", "") or "",
-                provider=runtime.get("provider", "") or "",
+                provider=runtime.get("provider", "") or "", requested_provider=runtime.get("requested_provider") or "",
                 api_mode=runtime.get("api_mode", "") or "",
             )
         except Exception as exc:

@@ -1391,7 +1391,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                 self.last_refusal = failed.get(0, "mutation not applied")
                 raise LinearError(self.last_refusal)
             return
-        if self.refusal(rev):
+        if self._refused_now(rev):
             raise TransportRefused(self.last_refusal.partition(": ")[2])   # nothing sent, no read-back expected
         self._expect[(rev.kind, rev.remote_id)] = (rev.payload, lo._loose(self.conn, rev))
         try:
@@ -1593,7 +1593,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             self._put_home(iid, home, {**meta, "comments": {**index, **planned}}, check_only=True)
         elif rev.key not in index:
             self._put_home(iid, home, {**meta, "comments": {**index, rev.key: expected}}, check_only=True)
-        if node is None and not self._mutate("CommentCreate", {"input": {"id": cid, "issueId": iid, "body": body}}):
+        if node is None and not self._create_comment(rev.key, {"input": {"id": cid, "issueId": iid, "body": body}}):
             raise LinearError("CommentCreate: id appeared after read; retry with a fresh read")
         if self._planned_comments is not None:
             self._planned_comments[iid] = (baseline, planned)

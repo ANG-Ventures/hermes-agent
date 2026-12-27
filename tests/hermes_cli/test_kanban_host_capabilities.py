@@ -78,7 +78,8 @@ def _host(name, prio):
 
 def _plan(free=2):
     hosts = [_host("ace-ai", 0), _host("ace-media", 1)]
-    cfg = kwp.PoolConfig(hosts=("ace-ai", "ace-media"), profiles=("alpha",), pool_hosts=tuple(hosts))
+    cfg = kwp.PoolConfig(hosts=("ace-ai", "ace-media"), profiles=("alpha",), pool_hosts=tuple(hosts),
+                         ssh_skills=frozenset())   # a verified index with no fleet-ssh skill
     p = kwp.plan(hosts, {}, probe=lambda h: (1.0, 16), config=cfg)
     p.band, p.spill_reason = "spilling", "load"
     return p

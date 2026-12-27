@@ -195,7 +195,7 @@ When `fallback_chain` is absent, `auto` uses the top-level `fallback_providers` 
 
 Provider entries (`providers.<name>` in the `providers:` dict, or items in the legacy `custom_providers` list) accept knobs that shape how Hermes talks to the endpoint:
 
-**`extra_headers`** — a mapping of extra HTTP headers attached to every LLM request routed to that provider's base URL. They are applied last, after URL/profile defaults and user header overrides, so they survive credential swaps and client rebuilds. Useful for Cloudflare Access service tokens, proxy auth, or custom bearer schemes:
+**`extra_headers`** — a mapping of extra HTTP headers attached to every LLM request of that provider. Two entries may share one `base_url` and differ only here (two lanes of one relay): each sends its own headers, never the other's. A custom endpoint used without a provider name still matches an entry by `base_url`. They are applied last, after URL/profile defaults and user header overrides, so they survive credential swaps and client rebuilds. Useful for Cloudflare Access service tokens, proxy auth, or custom bearer schemes:
 
 ```yaml
 providers:

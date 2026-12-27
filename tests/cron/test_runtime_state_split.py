@@ -1966,7 +1966,7 @@ def _destructive_call_sites():
 
     import cron
 
-    destructive = {"drop_database", "_discard_pending", "_retire_runtime_rows"}
+    destructive = {"drop_database", "_discard_pending", "_retire_runtime_rows", "write_records", "restore_records"}
     out = []
     for path in sorted(pathlib.Path(cron.__file__).parent.glob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -2009,7 +2009,7 @@ def test_every_destructive_runtime_call_sits_under_destructive_ok():
     store."""
     sites = _destructive_call_sites()
     names = {name for _, _, name, _ in sites}
-    assert names == {"drop_database", "_discard_pending", "_retire_runtime_rows"}, sites
+    assert names == {"drop_database", "_discard_pending", "_retire_runtime_rows", "write_records", "restore_records"}, sites
     unguarded = [s for s in sites if not s[3]
                  and (s[0], s[1]) != ("runtime_state.py", "fold_staged_copy")]
     assert unguarded == [], unguarded

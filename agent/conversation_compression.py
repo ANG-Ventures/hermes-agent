@@ -1616,7 +1616,7 @@ def context_engine_session_db(agent, session_db):
         import hermes_state
 
         plugin_db = agent._context_engine_session_db = hermes_state._engine_session_db(
-            agent.context_compressor, session_db.scope.profile_dir / "state.db", read_only=session_db.read_only)
+            agent.context_compressor, (session_db.scope.store_dir or session_db.scope.profile_dir) / "state.db", read_only=session_db.read_only)
     return plugin_db
 
 

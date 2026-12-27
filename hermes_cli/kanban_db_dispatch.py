@@ -4418,17 +4418,14 @@ def _note_tick_lock(result: DispatchResult, window, *, board: Optional[str], ent
 
 def _release_finished_resources(conn: sqlite3.Connection, board: Optional[str]) -> None:
     """Best-effort: a failing sweep is logged and retried next tick, never breaks dispatch."""
-    try:
-        from hermes_cli.kanban_priority_door import maintain
-        maintain(conn)
-    except Exception as exc:
-        _kb._log.warning("kanban door lifecycle sweep failed: %s", exc)
-    try:
-        from hermes_cli import kanban_resources
-
-        kanban_resources.release_finished(conn, board=board)
-    except Exception as exc:
-        _kb._log.warning("kanban resource release failed (%s: %s)", type(exc).__name__, exc)
+    from hermes_cli import kanban_headroom, kanban_priority_door, kanban_resources
+    for what, sweep in (("door lifecycle", lambda: kanban_priority_door.maintain(conn)),
+                        ("owed release", lambda: kanban_headroom.retry_owed_releases(conn)),
+                        ("resource release", lambda: kanban_resources.release_finished(conn, board=board))):
+        try:
+            sweep()
+        except Exception as exc:
+            _kb._log.warning("kanban %s sweep failed (%s: %s)", what, type(exc).__name__, exc)
 
 
 _LAUNCH_OK = "launched"
