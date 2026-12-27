@@ -27,6 +27,7 @@
    "s": {"value": "slim"}
   },
   "default_harness": "s",
+  "url_fields": {"a.p": "route_base_url", "a.l": "studio_apx_url", "a.l.f": "studio_alxf_url", "b.p": "bridge_route_base_url", "b.l": "studio_bridge_url", "d.l": "studio_bridge_url", "d.t.l.f": "dtlxf_bridge_url", "b.t.p.f": "btpxf_bridge_url", "e.l": "elx_route_base_url", "e.p": "epx_route_base_url"},
   "aliases": [
    {"old": "claude-api-proxy", "new": "claude-apx-0"},
    {"old": "claude-proxy", "new": "claude-apx-0"},

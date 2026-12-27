@@ -38,7 +38,7 @@ from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Seq
 
 from agent import fallback_sticky_store as _store_mod
 from agent.fallback_sticky_store import StickyKey, StickyState, StickyStore, StoreUnreadable
-from agent.lane_facts import lane_of
+from agent.lane_facts import lane_of, pool_capabilities, table_is_trusted
 from agent.relay_lanes import box_pin, is_relay_pinned
 
 logger = logging.getLogger(__name__)
@@ -153,10 +153,8 @@ def pool_can(provider: Optional[str], capability: str) -> bool:
 
     A seat pin is always False. Its record repeats its pool's list, but a pin dials one seat, so the
     pool's answers do not apply to it; a pin the record knows too little about (``claude-dslx-N`` when
-    its publish failed) is therefore never read as lacking something. A capability edited in the table
-    reaches a lane that is already minted at the next gateway restart."""
-    facts = lane_of(provider)
-    return facts is not None and facts.face == "pool" and capability in facts.capabilities
+    its publish failed) is therefore never read as lacking something."""
+    return capability in pool_capabilities(provider)
 
 
 def has_seat_signal(provider: Optional[str]) -> bool:
@@ -185,9 +183,15 @@ _PIN_ROLE = {"a": "proxy", "b": "bridge", "c": "cli"}
 
 
 def pin_seat(provider: Optional[str]) -> Optional[str]:
-    """Seat (usage-registry key) a pin serves from; None for a pool or a name that is no lane."""
-    facts = lane_of(provider)
-    return facts.seat if facts else None
+    """Seat (usage-registry key) a pin serves from; None for a pool or a name that is no lane.
+    A direct pin the record does not know (no table to trust, ``claude-apx-07``) serves box N's seat."""
+    facts = lane_of(provider) if table_is_trusted() else None
+    if facts:
+        return facts.seat
+    pin = direct_pin(provider)
+    if pin is None:
+        return None
+    return f"sub-vps-{pin[1]}" if pin[1] else "local"
 
 
 _CONN_EXC = frozenset((

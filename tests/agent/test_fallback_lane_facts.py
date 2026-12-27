@@ -107,3 +107,93 @@ def test_names_outside_the_table(registry, monkeypatch):
     for name in ("claude-dalrs", "claude-dalrf"):
         monkeypatch.setitem(_DIALS, name, _DIALS["claude-alr"])
         assert _answers(name) == _NOT_A_RELAY_POOL
+
+
+# ── a record that cannot be trusted never grants ──────────────────────────
+
+_EVERYTHING = ["eligibility", "session_affinity", "seat_attribution"]
+_RELAY_POOL = {"seat_signal": True, "eligibility_asked_by": "session", "seat_quota_is_the_relays": True,
+               "refusal_hop": "hop=relay-200"}
+# What fallback answered from its own lists, before it read any table.
+_BEFORE_THE_TABLE = {**dict.fromkeys(_POOLS, _NOT_A_RELAY_POOL),
+                     **dict.fromkeys(("claude-apr", "claude-alr", "claude-alrs", "claude-alrf", "claude-dalrs",
+                                      "claude-dalrf"), _RELAY_POOL),
+                     "claude-bpr": {**_RELAY_POOL, "eligibility_asked_by": "user"},
+                     "claude-cpr": _NOT_A_RELAY_POOL, "claude-bpp": _NOT_A_RELAY_POOL}
+
+
+def _with_dtlr(**changes):
+    """The table with every grant on claude-dtlr's row, which has none of them, plus ``changes``."""
+    return [{**row, "capabilities": _EVERYTHING, **changes} if row["name"] == "claude-dtlr" else row
+            for row in _TABLE["pools"]]
+
+
+_DTLR = next(row for row in _TABLE["pools"] if row["name"] == "claude-dtlr")
+_BAD_POOLS = {
+    "one lane twice": [*_TABLE["pools"], {**_DTLR, "capabilities": _EVERYTHING}],
+    "one lane in two spellings": [*_with_dtlr(), {**_DTLR, "name": "claude-dtlrs"}],
+    "a capability is a number": _with_dtlr(capabilities=[*_EVERYTHING, 7]),
+    "capabilities is text": _with_dtlr(capabilities="eligibility"),
+    "no capabilities (an older table)": [{k: v for k, v in row.items() if k != "capabilities"}
+                                         for row in _with_dtlr()],
+    "relay is a number": _with_dtlr(relay=18816),
+    "relay is no url": _with_dtlr(relay="127.0.0.1:18816"),
+    "relay has a bad port": _with_dtlr(relay="http://127.0.0.1:x"),
+    "path is missing": _with_dtlr(path=None),
+    "mode is a list": _with_dtlr(mode=["tui"]),
+    "a lane the usage registry has no field for": [*_with_dtlr(), {**_DTLR, "name": "claude-cpr", "capabilities": _EVERYTHING}],
+}
+
+
+@pytest.fixture
+def dials(monkeypatch):
+    for name in _BEFORE_THE_TABLE:
+        monkeypatch.setitem(_DIALS, name, _DIALS.get(name, _DIALS["claude-alr"]))
+
+
+def _assert_answers_as_before_the_table():
+    assert {name: _answers(name) for name in _BEFORE_THE_TABLE} == _BEFORE_THE_TABLE
+    seats = {n: fp.pin_seat(n) for n in ("claude-apx-7", "claude-bpx-0", "claude-cpx-26", "claude-alx-7")}
+    assert seats == {"claude-apx-7": "sub-vps-7", "claude-bpx-0": "local", "claude-cpx-26": "sub-vps-26",
+                     "claude-alx-7": None}
+
+
+@pytest.mark.parametrize("published", [False, True])
+@pytest.mark.parametrize("running", [False, True], ids=["fresh process", "after a good table"])
+@pytest.mark.parametrize("pools", _BAD_POOLS.values(), ids=_BAD_POOLS)
+def test_a_table_with_one_bad_row_is_refused_whole(registry, lf, home, dials, pools, running, published):
+    """Published or parsed, in a process that read a good table before or not: no row of it grants."""
+    dtlr = lf.lane_of("claude-dtlr")
+    if not running:
+        lf._homes.clear()
+    home.write_table(pools=pools)
+    if published:                                            # the factory reads the same bad table
+        lf.register(lf.LaneFacts(**{**vars(dtlr), "capabilities": frozenset(_EVERYTHING)}))
+    _assert_answers_as_before_the_table()
+    home.write_table()                                       # repaired: the table answers again
+    assert _answers("claude-dtlr") == _NOT_A_RELAY_POOL
+    assert _answers("claude-bpp") == _BEFORE_THE_TABLE["claude-bpr"]
+
+
+def test_a_deleted_table_ends_its_grants_at_the_next_question(registry, home, dials):
+    home.write_table(pools=_with_dtlr())
+    assert _answers("claude-dtlr") == _RELAY_POOL
+    home.table.unlink()
+    _assert_answers_as_before_the_table()
+
+
+def test_an_unknown_capability_word_is_never_true(registry, lf, home):
+    home.write_table(pools=_with_dtlr(capabilities=["eligibility", "made_up"]))
+    lf.register(lf.LaneFacts(**{**vars(lf.lane_of("claude-dtlr")), "capabilities": frozenset({"made_up"})}))
+    assert "made_up" not in lf.lane_of("claude-dtlr").capabilities
+    assert not fp.pool_can("claude-dtlr", "made_up")
+    assert fp.pool_can("claude-dtlr", "eligibility")         # the known word beside it still counts
+
+
+@pytest.mark.parametrize("name,seat", [
+    ("claude-apx-00", "local"), ("claude-apx-016", "sub-vps-16"), ("claude-apx-07", "sub-vps-7"),
+    ("claude-bpx-01", "sub-vps-1"), ("claude-cpx-07", "sub-vps-7"),
+])
+def test_a_zero_padded_pin_keeps_its_seat(registry, name, seat):
+    assert fp.pin_seat(name) == seat
+    assert fp.fill_pin_evidence({"from_provider": name, "http_status": 429})["seat"] == seat
