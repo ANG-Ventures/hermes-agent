@@ -111,7 +111,7 @@ class ObligationLedger:
     def _update_state(self, obligation_id: str, state: str, error: str = "",
                       error_kind: Optional[str] = None, retry_after: Optional[float] = None) -> None:
         row = self._obligations().get(obligation_id)
-        if row is not None:
+        if row is not None and row["state"] != "abandoned":
             row.update(state=state, updated_at=time.time(), last_error=error[:500] if error else None,
                        error_kind=error_kind, retry_after=retry_after)
 
