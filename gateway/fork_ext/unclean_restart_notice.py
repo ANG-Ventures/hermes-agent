@@ -485,6 +485,25 @@ def _legacy_stop(row: dict) -> bool:
         "kickstart -k", "full-reload", "fleet-gateway-restart idle direct kickstart")
 
 
+_ATTRIBUTION_FIELDS = ("initiator_profile", "origin_mode", "detail", "full_reload", "reason")
+
+
+def _credit_requester(best: Optional[dict], candidates: list) -> Optional[dict]:
+    """A SIGUSR1 commit reuses the outside request's token: the commit proves the
+    restart, the outside rows say who asked and how. Later rows win per field; a
+    field none of them recorded stays absent, never the signal handler's own."""
+    token = _as_str((best or {}).get("token"))
+    if not best or not token or best["event"] != "in_band":
+        return best
+    outside = [row for _, other, row in candidates if other == token and row["event"] != "in_band"]
+    if not outside:
+        return best
+    credited = {key: value for key, value in best.items() if key not in _ATTRIBUTION_FIELDS}
+    for row in outside:
+        credited.update({key: row[key] for key in _ATTRIBUTION_FIELDS if row.get(key)})
+    return credited
+
+
 def read_planned_restart(
     ended_at: Optional[str],
     home: Optional[Path] = None,
@@ -592,7 +611,7 @@ def read_planned_restart(
         reason = reasons.get(_as_str(best.get("token")))
         if reason:
             best["reason"] = reason
-    return best
+    return _credit_requester(best, candidates)
 
 
 def _iso_epoch(value: Optional[str]) -> Optional[float]:
