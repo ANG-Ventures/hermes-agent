@@ -107,6 +107,73 @@ def test_a_cron_report_cut_after_its_first_part_ends_as_three_messages():
     assert result.success and channel.parts() == ["part-1", "part-2", "part-3"]
 
 
+@pytest.mark.parametrize("failed_post", [1, 2])
+def test_a_connection_that_timed_out_before_the_post_left_is_tried_again(send, failed_post):
+    from aiohttp import ConnectionTimeoutError
+
+    channel = Channel({failed_post: ConnectionTimeoutError("Connection timeout to host")})
+    assert send(channel).success and channel.parts() == ["part-1", "part-2", "part-3"]
+
+
+@pytest.fixture
+def cron(tmp_path, monkeypatch):
+    """Deliver the report as cron does, over a real ledger: the lines the run reports, the standalone sends, and
+    the rows a reconnect would send."""
+    import threading
+
+    import cron.scheduler_delivery as sd
+    from gateway import delivery_ledger as dl
+    from persistence_assembly import profile_scope
+
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))
+    monkeypatch.setattr(dl, "ledger_enabled", lambda config=None: True)
+    monkeypatch.setattr(sd, "_maybe_mirror_cron_delivery", lambda *a, **k: None)
+    monkeypatch.setattr("hermes_cli.profiles.get_active_profile_name", lambda: "default")
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+
+    def run(channel):
+        adapter, standalone, errors, unverified = _adapter(channel), [], [], []
+        monkeypatch.setattr(sd, "_standalone_send", lambda t, content, media: standalone.append(content) or ({}, None))
+
+        class Transport:
+            is_relay = False
+
+            async def send(self, platform, chat_id, content, metadata=None):
+                return await adapter.send(chat_id, content, metadata=metadata)
+
+        transport = Transport()
+        transport.adapter = adapter
+        fields = {name: None for name in sd._TargetDelivery.__dataclass_fields__}
+        fields.update(job={"id": "report"}, platform=Platform.DISCORD, platform_name="discord", chat_id="555",
+                      transport=transport, config=GatewayConfig(), loop=loop, target_adapters={}, mirror_text="", origin={})
+        t, soft = sd._TargetDelivery(**fields), []
+        if not sd._deliver_via_live_adapter(
+                t, REPLY, [], target_errors=soft, delivery_errors=errors, unverified_targets=unverified):
+            sd._deliver_standalone(t, REPLY, [], soft, errors)
+        return SimpleNamespace(standalone=standalone, errors=errors, unverified=unverified,
+                               owed=[row["content"] for row in dl.sweep_failed_for_runtime("discord")])
+
+    yield run
+    loop.call_soon_threadsafe(loop.stop)
+
+
+def test_the_rest_of_a_cron_report_waits_for_the_reconnect(cron):
+    channel = Channel({n: ConnectionResetError("connection reset") for n in (2, 3, 4)})
+    run = cron(channel)
+    assert channel.parts() == ["part-1"] and run.standalone == []
+    assert len(run.owed) == 1 and "part-1" not in run.owed[0] and "part-2" in run.owed[0] and "part-3" in run.owed[0]
+
+
+@pytest.mark.parametrize("lost_post", [1, 2])
+def test_a_cron_report_with_no_answer_is_not_sent_again_and_is_reported(cron, lost_post):
+    channel = Channel({lost_post: asyncio.TimeoutError()}, lands=(lost_post,))
+    run = cron(channel)
+    assert channel.parts() == ["part-1", "part-2"][:lost_post]
+    assert run.standalone == [] and run.owed == [] and len(run.errors) == 1
+    assert run.unverified == (["discord:555"] if lost_post == 1 else [])
+
+
 def test_a_channel_lookup_that_times_out_does_not_end_the_retries():
     channel, lookups = Channel({2: ConnectionResetError("connection reset")}), []
 

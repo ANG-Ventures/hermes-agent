@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
+from gateway.platforms._shared import request_never_left
 from gateway.platforms.base import SendResult
 
 logger = logging.getLogger(__name__)
@@ -49,7 +50,7 @@ class DiscordSplitSendMixin:
             except Exception as e:  # health: allow BLE001 -- every send failure becomes a typed result
                 failure = await self._failed_send(e, target)
                 self._name_owed_chunks(failure, chunks[len(delivered) - prior:], delivered,
-                                       unknown=isinstance(e, TimeoutError))
+                                       unknown=isinstance(e, TimeoutError) and not request_never_left(e))
                 break
             delivered.append(str(msg.id))
         self._note_sent(target, delivered, prior, content, metadata)
@@ -63,7 +64,7 @@ class DiscordSplitSendMixin:
             await self._mark_channel_dead(target, exc)
             return SendResult(success=False, error=str(exc), error_kind="not_found")
         logger.error("[%s] Failed to send Discord message: %s", self.name, exc or type(exc).__name__, exc_info=exc)
-        if _is_discord_transport_error(exc):
+        if request_never_left(exc) or _is_discord_transport_error(exc):
             # Connection-shaped failure: runtime-retryable marker so the reconnect sweep can replay it.
             return SendResult(success=False, error="send_path_degraded", retryable=True)
         return SendResult(success=False, error=str(exc))
@@ -75,6 +76,7 @@ class DiscordSplitSendMixin:
         raw: dict[str, Any] = {}
         if unknown:
             result.error = _TIMED_OUT
+            raw["delivery_uncertain"] = True
         if delivered:
             raw.update(partial_overflow=True, delivered_chunks=len(delivered), total_chunks=len(delivered) + len(owed),
                        last_message_id=delivered[-1], delivered_message_ids=tuple(delivered))

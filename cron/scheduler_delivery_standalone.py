@@ -169,6 +169,30 @@ def _queue_for_live_reconnect(t: _TargetDelivery, content: str, media_files: lis
     return True
 
 
+def _live_send_may_show(t: _TargetDelivery, ex: Exception, delivery_errors: list, unverified_targets: list) -> bool:
+    """True when the failed live send ``ex`` left text on screen, or may have: a resend of the whole would duplicate it.
+
+    The chunks a split send certainly did not deliver wait for the reconnect sweep. After a lost answer nothing is
+    sent again, and the run reports the target as unverified."""
+    from gateway.delivery import PartialDeliveryError
+    if isinstance(ex, PartialDeliveryError):
+        raw = getattr(ex.result, "raw_response", None) or {}
+        _delivery._note_target_error(
+            t.job, f"live adapter send to {t.where} delivered {raw.get('delivered_chunks', '?')} of "
+            f"{raw.get('total_chunks', '?')} chunks, then failed: {ex}", delivery_errors)
+        if raw.get("undelivered_chunks"):
+            t.live_error, t.live_retryable = str(ex), getattr(ex.result, "retryable", None)
+            _queue_for_live_reconnect(t, "\n".join(raw["undelivered_chunks"]), [], delivery_errors)
+        return True
+    if getattr(ex, "send_uncertain", False):
+        _delivery._note_target_error(
+            t.job, f"live adapter send to {t.where} got no answer; it may have arrived and is not sent again: {ex}",
+            delivery_errors)
+        unverified_targets.append(t.where)
+        return True
+    return False
+
+
 # Late-bound (see module docstring): the facade imports this module, so these load after it.
 from cron import scheduler as _sched
 from cron import scheduler_delivery as _delivery

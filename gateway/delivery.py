@@ -143,12 +143,14 @@ class DeliverySendError(RuntimeError):
     Raising a bare RuntimeError with only the error string loses the retryable bit: two rejections
     with the SAME wording can differ (Telegram's "Not connected" is retryable while the bot client
     rebuilds, permanent when the fatal is not). Downstream redelivery gates (cron's ledger queue)
-    must not re-derive that verdict from the string, so it rides the exception.
+    must not re-derive that verdict from the string, so it rides the exception. So does ``uncertain``
+    (``raw_response["delivery_uncertain"]``): no answer came, the message may be in the chat.
     """
 
-    def __init__(self, message: str, *, retryable: bool = False):
+    def __init__(self, message: str, *, retryable: bool = False, uncertain: bool = False):
         super().__init__(message)
         self.send_retryable = retryable
+        self.send_uncertain = uncertain
 
 
 @dataclass
@@ -389,7 +391,9 @@ class DeliveryRouter:
             from gateway.platforms.base import BasePlatformAdapter
             if BasePlatformAdapter._is_partial_delivery(result):
                 raise PartialDeliveryError(error, result)
+            raw = _result_field(result, "raw_response")
             raise DeliverySendError(
                 error or f"{target.platform.value} delivery failed",
-                retryable=_result_field(result, "retryable") is True)
+                retryable=_result_field(result, "retryable") is True,
+                uncertain=isinstance(raw, dict) and bool(raw.get("delivery_uncertain")))
         return result
