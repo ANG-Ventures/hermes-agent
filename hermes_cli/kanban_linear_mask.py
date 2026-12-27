@@ -573,7 +573,10 @@ def make(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str, te
         _record(conn, kind, key, field, text, *made)
         return True
     _, values, rests = _matches(text) or (None, set(), ())
-    if (_too_long(rests) or _too_long(_shown(text, before))) and not values <= before:   # withheld for a length alone: its values stay hidden
+    from agent.redact import egress_rules
+    # withheld for a length alone: its values stay hidden. Only of a text that is refused as it stands: a match in the
+    # view with addresses rewritten is none of it.
+    if (egress_rules(text) or shown) and (_too_long(rests) or _too_long(_shown(text, before))) and not values <= before:
         with kb.write_txn(conn):
             _hide(conn, kind, key, field, values)
     if own:
@@ -653,8 +656,12 @@ def imported(conn: sqlite3.Connection, card: str, values: dict, local_body: Opti
     if not held:
         return None if MARK in text or WRITTEN_OUT in text else dict(values)
     head, sents = value[:len(value) - len(text)], {sent for sent, _ in held}
-    now = (records.get(lo.text_hash(local)) or mask(local, _values_hidden(conn, "card", card, "body"), math.inf)
-           or (local, None))   # however long: else what an agent added behind the mark would be lost
+    now = records.get(lo.text_hash(local)) or mask(local, _values_hidden(conn, "card", card, "body"), math.inf)
+    if now is None:   # however long: else what an agent added behind the mark would be lost
+        from agent.redact import egress_rules
+        if egress_rules(local):   # a text that needs a mask and may have none: what is behind its mark is not known
+            return None
+        now = (local, None)
     form = records.get(lo.text_hash(text), (text,))[0]
     if form != text and form in {now[0], *sents}:   # unchanged: :func:`local_form` has mapped it
         full = local if now[0] == form else text

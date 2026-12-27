@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import sys
 
 import pytest
@@ -343,6 +344,24 @@ def test_an_edit_behind_the_mark_too_long_to_be_masked_is_not_lost_when_the_pers
     assert "abababab" not in fake.sent_text()
 
 
+def test_ccd21d5f6272_an_edit_behind_the_mark_that_may_have_no_mask_is_not_lost_when_the_persons_text_stands(fake):
+    """The local text needs a mask and can have none (a copy of what it adds stands above): the conflict stays."""
+    added = "WeS#kRD6V!" "JnLD2d"
+    first = f"Fix the login job.\nit was {added.encode().hex()} before\n{LINE}"
+    card = _card("job", first)
+    _sync()
+    iid = _iid(fake, card)
+    fake.person_edit(iid, description=fake.issues[iid]["description"].replace("Fix", "Check"))
+    _priority(card, 90)
+    later = f"{first}\nand **{added}** too"
+    _edit(card, body=later)
+    _sync(code=3, clean=False)
+    assert km.mask(later, (), math.inf) is None
+    step = cli("linear-release", card, "--stands", "person")
+    assert step["exit"] == 2 and _body(card) == later, step
+    assert cli("linear-release", card, "--stands", "agent")["exit"] == 0 and _body(card) == later
+
+
 def test_fcf8ecd4cacb_a_value_too_long_to_be_masked_stays_hidden_in_a_later_text(fake):
     value = "ab" * (km.LONG // 2 + 10)
     card = _card("job", f"Look here.\nDB_PASSWORD={value}")
@@ -366,6 +385,14 @@ def test_ec0b16b27b97_a_new_value_beside_a_hidden_one_too_long_to_be_masked_stay
     _edit(card, body=f"Look here.\nIt used {new}")
     cli("linear-sync")
     assert new not in fake.sent_text() and value[:40] not in fake.sent_text()
+
+
+def test_ec0b16b27b97_a_text_that_passes_as_it_stands_gets_no_value_hidden_for_its_length(fake):
+    """The match is in the view with addresses rewritten only: the body is sent, as without the key."""
+    body = "Read https://example.org/docs\npass" "word: ab:__c" + " note" * 801
+    card = _card("job", body)
+    _sync()
+    assert fake.issues[_iid(fake, card)]["description"] == body
 
 
 def test_ba22c755b71e_a_text_without_a_mark_that_was_let_stand_is_no_masked_one_later(fake):
