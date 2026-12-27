@@ -27,7 +27,7 @@ _EXTERNAL_SESSION_ID = re.compile(rf"mcp-({'|'.join(HARNESSES)})-[0-9a-f]{{12}}"
 
 # This process is a ``--kanban-only`` server, or answers a call one forwarded. An id alone proves nothing: a client of
 # the API server chooses its own session id.
-external_server = False
+external_server: bool = False
 
 
 def harness_of(session_id: Optional[str]) -> Optional[str]:
