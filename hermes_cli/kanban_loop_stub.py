@@ -498,11 +498,13 @@ def main() -> int:
     from agent.delegation_context import claim_kanban_worker_authority
     claim_kanban_worker_authority()
     home = Path(os.environ["HERMES_HOME"])
+    from agent.redact_home_files import masks_for_loop
     from hermes_cli.config import load_config_readonly
     from hermes_cli.env_loader import load_hermes_dotenv
     from hermes_cli.kanban_provider_health import _usage_registry_path
     from hermes_cli.model_registry import slot_view
     from hermes_cli.process_env_files import apply_process_env_files
+    from hermes_constants import hermes_home_key
     env, secret_names = loop_env(home)  # before this process loads the profile's .env for its own handlers
     load_hermes_dotenv(hermes_home=home)
     apply_process_env_files(load_config_readonly())
@@ -511,9 +513,11 @@ def main() -> int:
         return 0                        # the run was already reclaimed
     stub.on_tick({})                    # seeds the comment watermark: what is on the card now is in kanban_show
     _log(f"loop on {stub.host} at {commit[:12]}; environment names sent: {' '.join(sorted(env))}")
+    masks = masks_for_loop(hermes_home_key(home))  # digests only: this adds no value to what is sent
+    _log("credential digests sent: " + (str(sum(map(len, masks["sizes"].values()))) if masks else "none, masking is off"))
     registry = _usage_registry_path()   # the lane plugins mint ``claude-alr`` only where they can read it
     start = {"commit": commit, "task": stub.task, "argv": sys.argv[1:], "env": env, "secret_names": secret_names,
-             "profile": os.environ["HERMES_PROFILE"], "home": base64.b64encode(home_tar(home)).decode(),
+             "masks": masks, "profile": os.environ["HERMES_PROFILE"], "home": base64.b64encode(home_tar(home)).decode(),
              "slots": slot_view(),      # a file of the root, not the profile; a bare ``opus`` gets no cache markers
              "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else ""}
     proc = subprocess.Popen(ssh_argv(commit, stub.task), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
