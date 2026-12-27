@@ -34,9 +34,12 @@ logger = logging.getLogger("hermes_state")
 
 T = TypeVar("T")
 Step = Callable[[str], None]
-#: The message rows one home write transaction of a fold takes: what bounds how long a fold holds the home file's
-#: write lock at a time (a 50,000-row session with every row changed: 0.25 s a hold before this, 8.5 s in one).
-FOLD_BATCH_ROWS = 500
+#: The most message rows one home write transaction of a fold takes, and how long a fold aims to hold the home
+#: file's write lock at a time: a transaction that took longer halves the next one's rows, down to
+#: ``_FOLD_FEWEST_ROWS``. After each the fold stays off the lock for as long as it held it, so a writer that waited
+#: gets in. Before this a 50,000-row session with every row changed was one transaction that held the lock for 8.5 s.
+FOLD_BATCH_ROWS, FOLD_HOLD_S = 500, 0.1
+_FOLD_FEWEST_ROWS = 25
 _ATTEMPTS = "SELECT t.* FROM tool_attempts t JOIN messages m ON m.id = t.request_row WHERE m.session_id = ?"
 _USAGE = "SELECT * FROM session_model_usage WHERE session_id = ?"
 _PUT_POSITION = ("INSERT OR REPLACE INTO session_file_positions (session_id, device, inode, version, mark, generation) "
@@ -158,10 +161,6 @@ def _sync_small(home: sqlite3.Connection, file: sqlite3.Connection, table: str, 
         home.execute(f"INSERT OR REPLACE INTO {table} ({', '.join(names)}) VALUES ({', '.join('?' * len(names))})", row)
 
 
-def _chunks(rows: list) -> Iterable[list]:
-    return (rows[start:start + FOLD_BATCH_ROWS] for start in range(0, len(rows), FOLD_BATCH_ROWS))
-
-
 class _Fold:
     """One fold's writes to the home file. Each is ONE bounded write transaction that first reads the registry again
     (another fold, a release or another heat may have settled since) and holds the session's pass for its length, so
@@ -170,7 +169,7 @@ class _Fold:
     def __init__(self, holder, file: sqlite3.Connection, session_id: str, path: Path) -> None:
         self.holder, self.file, self.session_id, self.path = holder, file, session_id, path
         self.generation = session_file.block_of(file)
-        self.longest_hold_s = 0.0
+        self.longest_hold_s, self.rows = 0.0, min(100, FOLD_BATCH_ROWS)
 
     def named(self, conn: sqlite3.Connection) -> None:
         if _registered(conn, self.session_id) != self.generation:
@@ -190,7 +189,13 @@ class _Fold:
         try:
             return self.holder._execute_write(run, timings=timings)
         finally:
-            self.longest_hold_s = max(self.longest_hold_s, timings.get("exec_s", 0.0) + timings.get("commit_s", 0.0))
+            held = timings.get("exec_s", 0.0) + timings.get("commit_s", 0.0)
+            self.longest_hold_s = max(self.longest_hold_s, held)
+            if held > FOLD_HOLD_S:
+                self.rows = max(_FOLD_FEWEST_ROWS, self.rows // 2)
+            elif held < FOLD_HOLD_S / 2:
+                self.rows = min(FOLD_BATCH_ROWS, self.rows * 2)
+            time.sleep(held)
 
     def read(self, sql: str) -> list:
         return self.holder._read_retrying_ioerr(lambda conn: conn.execute(sql, (self.session_id,)).fetchall())
@@ -233,11 +238,12 @@ class _Fold:
 
         shown, changed = {}, 0
         cursor = file.execute(f"SELECT {', '.join(names)} FROM messages WHERE session_id = ? ORDER BY id", (session_id,))
-        while rows := cursor.fetchmany(FOLD_BATCH_ROWS):
+        while rows := cursor.fetchmany(self.rows):
             shown.update((row["id"], (row["display_identity"], row["display_order"])) for row in rows)
             changed += self.write(lambda conn, rows=rows: put(conn, rows))
         gone = [row[0] for row in self.read("SELECT id FROM messages WHERE session_id = ?") if row[0] not in shown]
-        for ids in _chunks(gone):
+        while ids := gone[:self.rows]:
+            del gone[:self.rows]
             changed += self.write(lambda conn, ids=ids: sum(
                 conn.execute("DELETE FROM messages WHERE id = ? AND session_id = ?", (row_id, session_id)).rowcount
                 for row_id in ids))
@@ -246,7 +252,8 @@ class _Fold:
         # settle on.
         slots = [(*shown[row_id], row_id) for row_id, *slot in self.read(
             "SELECT id, display_identity, display_order FROM messages WHERE session_id = ?") if tuple(slot) != shown[row_id]]
-        for some in _chunks(slots):
+        while some := slots[:self.rows]:
+            del slots[:self.rows]
             self.write(lambda conn, some=some: conn.executemany(
                 "UPDATE messages SET display_identity = ?, display_order = ? WHERE id = ?", some))
         self.write(self._rest)
