@@ -231,6 +231,15 @@ def test_a_copy_of_a_value_with_something_glued_to_it_withholds_the_text(board, 
     assert sum(made is not None for made in fine) >= len(_GLUED) - 5   # a value the rules do not show whole
 
 
+@pytest.mark.parametrize("line", ["DB_PASSWORD=<code>{}</code>", "DB_PASSWORD=a{}b", "password: Hm4cYs9dGf2j -> {}"],
+                         ids=["in a tag", "letters glued on", "second on the line"])
+def test_a_copy_of_a_value_without_four_letters_in_a_row_withholds_the_text(board, line):
+    """A value such as x9!Kq#2vR has no piece of four letters or digits: six characters of it with a sign are looked for."""
+    value = "x9!Kq#2vR"
+    assert km.mask(f"Look here.\nit was {value} before\n{line.format(value)}") is None
+    assert km.mask(f"Look here.\nit was that before\n{line.format(value)}") is not None
+
+
 def test_a_part_of_a_value_before_the_match_withholds_the_text(board):
     """Also cut where no sign stands, and the words on the matching line after its first value."""
     for value, part in ((A + B, A), (A + B, B), (A + B, A[:4]), ("ab-c1.d2/e3-f4", "ab-c1"), ("ab-c1.d2/e3-f4", "e3-f4")):

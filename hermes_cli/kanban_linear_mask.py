@@ -293,9 +293,17 @@ def _part_shown(text: str, values: Iterable[str], rests: Iterable[str]) -> bool:
         core = re.sub(r"^[\W_]+|[\W_]+$", "", value)
         pieces |= {value, core, *_starts(core), *(start[::-1] for start in _starts(core[::-1]))}
     words = {word for form in views.forms for word in _RUNS.findall(form)}
+    grams = {gram for rest in rests for gram in _grams(rest)}
     return (any(word in value for value in map(str.casefold, values) for word in words)
             or any(views.hold(piece) for piece in pieces - {""})
+            or any(gram.casefold() in form for gram in grams for form in views.forms) or any(map(views.coded, grams))
             or any(views.coded(part) for part in {value[n:n + _PART] for value in values for n in range(len(value) - _PART + 1)}))
+
+
+def _grams(rest: str) -> set:
+    """Any six characters of ``rest`` with a sign between letters or digits: a value may have no piece of ``_PART``."""
+    text = re.sub(r"https?://", " ", _plain(rest))
+    return {gram for n in range(len(text) - 5) if re.fullmatch(r"\S{6}", gram := text[n:n + 6]) and re.search(r"[^\W_].*[\W_]|[\W_].*[^\W_]", gram)}
 
 
 def _names(line: str, after: str) -> bool:
