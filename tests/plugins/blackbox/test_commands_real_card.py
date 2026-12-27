@@ -15,9 +15,9 @@ def real_env(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     import hermes_constants
     importlib.reload(hermes_constants)
-    import plugins.blackbox.store as store
+    from plugins.blackbox import store
     importlib.reload(store)
-    import plugins.blackbox.commands as commands
+    from plugins.blackbox import commands
     importlib.reload(commands)
     # point the command module's store reference at the reloaded one
     monkeypatch.setattr(commands, "store", store, raising=False)
@@ -88,3 +88,42 @@ def test_cost_top_real(real_env, monkeypatch):
     out = commands.handle_cost("top 2")
     assert "/cost error" not in out
     assert "turn_b" in out  # priciest listed
+
+
+@pytest.mark.parametrize("surface", ["cli", "tui", "desktop"])
+def test_cost_finds_a_local_chats_turns_recorded_under_its_surface(real_env, surface):
+    """The gateway binds platform "local" for every CLI/TUI/desktop chat; the turn row
+    carries the surface. Real session binding, no channel mock (t_cde7ad8a)."""
+    from gateway.session_context import restore_session_vars, set_session_vars
+
+    store, commands = real_env
+    _seed(store, turn_id="mine", platform=surface, chat_id="local-a")
+
+    def cost(args, chat_id):
+        tokens = set_session_vars(platform="local", chat_id=chat_id)
+        try:
+            return commands.handle_cost(args)
+        finally:
+            restore_session_vars(tokens)
+
+    assert "Turn Cost: $1.26" in cost("", "local-a")
+    assert "Turn Cost: $1.26" in cost("mine", "local-a")
+    assert "$1.26 over 1 turns" in cost("session", "local-a")
+    assert f"platform={surface} chat_id=local-a" in cost("debug", "local-a")
+    # Another local chat still sees nothing of it.
+    assert cost("", "local-b") == commands._NO_TURNS
+    assert cost("mine", "local-b") == commands._NOT_FOUND
+
+
+def test_cost_messaging_route_is_matched_exactly(real_env):
+    """Only the "local" route is translated: a shared chat id on another platform stays hidden."""
+    from gateway.session_context import restore_session_vars, set_session_vars
+
+    store, commands = real_env
+    _seed(store, turn_id="tg", platform="telegram", chat_id="42")
+    tokens = set_session_vars(platform="discord", chat_id="42")
+    try:
+        assert commands.handle_cost("") == commands._NO_TURNS
+        assert commands.handle_cost("tg") == commands._NOT_FOUND
+    finally:
+        restore_session_vars(tokens)

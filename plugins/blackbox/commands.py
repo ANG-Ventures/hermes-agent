@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional, Tuple
+from typing import Any, Optional
 
 from agent.duet_receipt import has_derived
 
@@ -32,11 +32,32 @@ def _session_value(name: str) -> str:
         return ""
 
 
-def _current_channel() -> Tuple[str, str]:
-    return (
-        _session_value("HERMES_SESSION_PLATFORM"),
-        _session_value("HERMES_SESSION_CHAT_ID"),
-    )
+def _recorded_platform(chat_id: str) -> str:
+    """Platform on *chat_id*'s newest main turn, ``""`` when it has none."""
+    if store is None:
+        return ""
+    with store._connect() as conn:
+        row = conn.execute(
+            "SELECT platform FROM turns WHERE chat_id = ? AND COALESCE(is_subagent, 0) = 0 "
+            "ORDER BY ts_start DESC LIMIT 1",
+            (chat_id,),
+        ).fetchone()
+    return str(row["platform"] or "") if row else ""
+
+
+def _current_channel() -> tuple[str, str]:
+    """The invoking chat as its turns are recorded.
+
+    A CLI, TUI or desktop chat runs on the gateway's ``local`` route, but its
+    turns carry the agent's own surface (``cli``, ``tui``, ``desktop``), so the
+    route platform matches no row (t_cde7ad8a). Its chat id is the bound
+    session's own, so the recorded platform is read back by that id.
+    """
+    platform = _session_value("HERMES_SESSION_PLATFORM")
+    chat_id = _session_value("HERMES_SESSION_CHAT_ID")
+    if platform == "local" and chat_id:
+        platform = _recorded_platform(chat_id) or platform
+    return platform, chat_id
 
 
 def _fmt_usd(value: Any) -> str:
@@ -211,12 +232,10 @@ def _handle_debug() -> str:
     except Exception as exc:
         lines.append(f"• Config: <error reading: {exc}>")
 
-    # Resolved channel for no-arg /cost.
-    platform, chat_id = _current_channel()
-    lines.append(f"• Channel: platform={platform or '(none)'} chat_id={chat_id or '(none)'}")
-
-    # Store health.
+    # Resolved channel for no-arg /cost (reads the store), then store health.
     try:
+        platform, chat_id = _current_channel()
+        lines.append(f"• Channel: platform={platform or '(none)'} chat_id={chat_id or '(none)'}")
         stats = store.debug_stats()
     except Exception as exc:
         return "\n".join(lines + [f"• Store: <error: {exc}>"])
