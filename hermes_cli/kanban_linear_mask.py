@@ -218,8 +218,12 @@ def _odd_words(text: str, whole: bool = False) -> set:
     eight or more letters and digits, both of them or in no usual case. No card id. ``whole``: also all that stands between
     two spaces, a value may hold a ``:`` or a ``=``."""
     plain = _plain(text)
-    forms = "\n".join([plain, *_bare(plain)])
-    words = {*_BETWEEN.split(forms), *(forms.split() if whole else ())}
+    forms = "\n".join([text, plain, *_bare(plain)])
+    words = set(_BETWEEN.split(forms))
+    if whole:   # not one made of ordinary parts only: ``(t_1234abcd)``, ``mask.py:12``, ``tries=2``
+        words |= {word for word in forms.split() if not all(
+            not part or part.isdigit() or _CARD_ID.fullmatch(part) or all(_USUAL.fullmatch(p) or p.isdigit() for p in re.split(r"[._/-]+", part) if p)
+            for part in _BETWEEN.split(word))}
     words = {word for word in words | set(map(_core, words)) if not _CARD_ID.fullmatch(word)}
     words |= {part for word in words for part in _SIGN.split(word)}
     return {word for word in words if len(flat := _flat(word)) >= SHORT and not flat.isdigit()

@@ -261,6 +261,13 @@ def test_a_copy_of_a_value_without_four_letters_in_a_row_withholds_the_text(boar
     assert km.mask(f"Look here.\nit was that before\n{line.format(value)}") is not None
 
 
+@pytest.mark.parametrize("word", ["(t_32ffa793),", "max_tokens=4096", "mask.py:1234", "localhost:8080"])
+def test_an_ordinary_word_behind_the_mark_that_stands_above_it_too_withholds_nothing(board, word):
+    """A card id in brackets, a setting, a file and line: made of ordinary parts only, so no value to look for above."""
+    text = f"Follows {word} on the board.\nDB_PASSWORD={A}\nSee also {word} then restart."
+    assert km.mask(text)[0] == _cut(f"Follows {word} on the board.")
+
+
 def test_a_part_of_a_value_before_the_match_withholds_the_text(board):
     """Also cut where no sign stands, and the words on the matching line after its first value."""
     for value, part in ((A + B, A), (A + B, B), (A + B, A[:4]), ("ab-c1.d2/e3-f4", "ab-c1"), ("ab-c1.d2/e3-f4", "e3-f4")):
