@@ -51,6 +51,18 @@ def test_a_refused_save_is_neither_held_nor_queued(stores, make, monkeypatch):
     assert doc["content"] == CITED and doc["metadata"][owner_rule.SOURCE_KEY] == MSG
 
 
+def test_a_standing_policy_needs_its_message(stores, make):
+    _, hs, _ = stores
+    p = make("hindsight")
+    bare = "Ace's standing worker-lane policy is ALR by default for new cards"
+    assert "Nothing was stored" in _call(p, "mem0_conclude", conclusion=f"{bare}.")["error"]
+    assert hs.docs == {}
+    cited = f"{bare} (Discord msg {MSG})."
+    assert _call(p, "mem0_conclude", conclusion=cited)["result"] == "Fact stored."
+    (doc,) = hs.docs.values()
+    assert doc["content"] == cited and doc["metadata"][owner_rule.SOURCE_KEY] == MSG
+
+
 def test_a_replayed_fact_is_stored(stores, make):
     """It was accepted before the check, and nobody is left to add an id."""
     p = make("hindsight")
@@ -159,7 +171,7 @@ def test_a_correction_may_copy_the_labelled_line(stores, make, label, learned):
     assert out["retired"] == {"id": "old", "facts": 1}
 
 
-# hermes-home's self-test cases at 3cebcde4eccf, less the mem0 id one: a card and a memory judge a sentence alike.
+# hermes-home's self-test cases at 02ce4f8d320e, less the mem0 id one: a card and a memory judge a sentence alike.
 @pytest.mark.parametrize("text, uncited", [
     ("Ace said ship it", 1),
     ("Ace said ship it (Discord msg 1568681380928295105)", 0),
@@ -171,6 +183,13 @@ def test_a_correction_may_copy_the_labelled_line(stores, make, label, learned):
     ('phrases such as "Ace said", "Ace\'s call"', 0),
     ("(Ace 2026-11-07 09:40) ship it", 1),
     ("ACE's call", 1),
+    ("Ace's standing worker-lane policy is ALR by default for new cards", 1),
+    ("Ace's standing ruling preserves unrestricted access", 1),
+    ("Ace's standing ruling is that the voice system has priority", 1),
+    ("Ace's standing ruling is that the voice system has priority (Discord msg 1568681380928295105)", 0),
+    ("my standing policy is ALR by default; Apollo's standing policy; the standing policy", 0),
+    ("see \"Ace's standing-policy.md\" and `Ace's standing policy.md`", 0),
+    ("Ace's standing desk has a new motor; that is Ace's to rule", 0),
     ("Ace approved option B (Telegram msg 3944)", 0),
     ("Ace ruling, Telegram DM message #4184: build the fallback", 0),
     ("Ace approved option B, msg 3944", 1),

@@ -128,6 +128,16 @@ def test_operator_worker_create_without_exactly_one_line_is_refused(operator, bo
     assert _ids() == []
 
 
+def test_refusal_offers_the_three_forms_and_says_what_each_holds(operator, capsys):
+    """t_88b0440b: the refusal offered only the bare line, which leaves a PR outside the kept paths unread."""
+    assert _create(NEITHER, "daedalus") == 2
+    err = capsys.readouterr().err
+    offered = ["'operator-read: required -- <why>' (holds any PR of the card)",
+               "'operator-read: required' (holds only a PR that changes a kept path, every PR while auto-approve is paused)",
+               "'operator-read: not-needed -- <reason>' (adds no hold;"]
+    assert [form for form in offered if form not in err] == []
+
+
 def test_create_preflight_reports_the_operator_read_refusal(operator, capsys):
     """--why predicts the same refusal the real create gives (Prism b748f13994b2)."""
     assert _create(NEITHER, "daedalus", "--why") == 0
