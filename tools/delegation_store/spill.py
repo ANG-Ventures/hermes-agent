@@ -129,7 +129,7 @@ def prune_unclaimed(registry: Path) -> None:
                     kept.unlink()
 
 
-def _keep(spill: Path, content: dict[str, Any]) -> bool:
+def keep(spill: Path, content: dict[str, Any]) -> bool:
     try:
         spill.parent.mkdir(mode=0o700, exist_ok=True)
         atomic_json_write(spill, content, mode=0o600, fsync_dir=True)
@@ -170,7 +170,7 @@ def write_or_spill(write: Callable[[float], T], spill: Path, content: dict[str, 
     try:
         if budget > 0:
             _writers.add(attempt_id)
-            kept = _keep(spill, content)
+            kept = keep(spill, content)
             if kept and hand_to_drain_of is not None and _taken_by_drain(spill, hand_to_drain_of):
                 return None
             prepare()

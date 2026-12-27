@@ -278,7 +278,7 @@ ontology D3, slices D3-19 to D3-21):
 
 | Value | Rows | Readers use |
 |---|---|---|
-| `off` (shipped) | the database is not opened | the file |
+| `off` (shipped) | not written; the database is opened only for a waiting result whose unit the file lacks | the file |
 | `shadow` | written | the file; a locked read compares the two and logs `record_mismatch name=delegation_units key=<id>` |
 | `on` | written | the rows |
 
@@ -297,9 +297,10 @@ ontology D3, slices D3-19 to D3-21):
     `delegation_unit_kept`) until a process with `on` takes them back.
   - No value in the file, and the rows hold something it lacks: code from before the rows started the file anew, or the
     file is a copy from before them. Nothing says what it dropped, so nothing is restored: `on` refuses with
-    `RegistryError`, `shadow` leaves both stores as they are and warns once. Set the switch to `off` to go on with the
-    file, or choose one store for good: move the JSON file away (the rows answer) or the database (the file answers).
+    `RegistryError`, `shadow` leaves both stores as they are and warns once. "Ways out of a refusal" below.
     Current code marks every file it starts beside a database, also with the switch `off`.
+  - `off` does not raise the value: it writes no rows, and a higher number would claim rows the file has never seen. An
+    older copy that `off` processes write on from would overtake the rows, and `on` would then delete their results.
 
   The next locked load brings the two together under a new revision (`delegation_units_repaired`, the first time
   `delegation_units_imported`); a snapshot read only shows the result.
@@ -310,7 +311,11 @@ ontology D3, slices D3-19 to D3-21):
 - **`shadow` never slows or fails an operation.** It waits 50 ms for a locked database, at most four times per state
   change; without the lock the rows are skipped with one `delegation_units_skipped` line and the next write repairs them.
   A wrong row is reported once per unit and process. A damaged database is renamed to `delegation_units.db.unreadable`
-  and imported again.
+  and imported again, unless it can be seen to have writes the JSON file lacks: then it is left alone, with one
+  `delegation_units_shadow_failed` line, and `shadow` goes on with the file.
+- A unit the registry drops (7 days after a settled end, or the cap) leaves its row in `delegation_units_pruned` until 30
+  days after its last change. Nothing reads that table back, so the unit is neither run nor delivered again.
+  `delegation_units` equals the file's records.
 - With `on`, a damaged row (not the body that was written, missing) makes the database unreadable. No row that fails the
   record checks is written to the file.
 - A database with a higher schema version than the code knows is left alone: `on` refuses it, `shadow` warns once.
@@ -318,7 +323,28 @@ ontology D3, slices D3-19 to D3-21):
   `delivery_state` and `updated_at` are generated from it and cannot disagree with it. The full body of an offloaded
   record is also in `delegation_unit_bodies`, which answers when the side file is gone.
 - With `on`, a database that cannot be read raises `RegistryError`. A finished result then waits in
-  `async-delegations.json.undelivered/` (step 8 above) until the database is readable or the switch is `off`.
+  `async-delegations.json.undelivered/` (step 8 above). The gateway tries again every 5 s and logs
+  `async_delegation_results_held count=N` as an ERROR, repeated every 10 minutes; a `delegate_task` call that is refused
+  with `registry_error` gets the reason and the count in its result.
+- With any switch, a waiting result whose unit the file lacks takes its record from the rows. If the unit's row is damaged,
+  the result waits for the repair and is not set aside.
+
+**Ways out of a refusal.** Each delivers the results that wait. They differ in which units go on:
+
+- Unstamped file beside rows. Set the switch to `off`: the file's units go on. Or move the JSON file away: the rows' units
+  go on, and those only the file had are lost. Moving the database away works like `off`, but only for results that
+  the ERROR line has counted: by then their records are in the waiting files.
+- Damaged database. Set the switch to `off`, repair the row, or move the database away (the file is imported again).
+- With `off`, a result that was already in the rows but not yet delivered stays there. Keep the database until it has been
+  `on` again.
+
+**Restoring the JSON file from a backup** is an operator's act. Otherwise results may be offered twice: the gateway's
+receipts refuse the second copy, but only the newest 50 receipts are kept.
+
+1. Set the switch to `off` in that profile.
+2. Put the backup in place.
+3. Move `state/delegation_units.db` (with `-wal` and `-shm`, if there) away before switching on again. The next locked load
+   imports the restored file.
 
 ### 5.4 Delivery (gateway)
 

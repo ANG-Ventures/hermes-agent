@@ -237,8 +237,8 @@ records:
 | Value | Effect |
 |---|---|
 | `"off"` | Only the JSON file is used (default) |
-| `"shadow"` | Rows are written too. Hermes still reads the file, and logs `record_mismatch` once for each unit whose row differs. A damaged database is renamed and rebuilt |
-| `"on"` | Rows are written and read. An unreadable database stops new background tasks. Finished results are kept until it is readable again |
+| `"shadow"` | Rows are written too. Hermes still reads the file, and logs `record_mismatch` once for each unit whose row differs. A damaged database is renamed and rebuilt, unless it has units the file lost |
+| `"on"` | Rows are written and read. An unreadable database stops new background tasks. Finished results are kept until it is readable again, and the refused `delegate_task` call says how many |
 
 The JSON file is written in every mode, so you can switch back to `"off"` at any time.
 

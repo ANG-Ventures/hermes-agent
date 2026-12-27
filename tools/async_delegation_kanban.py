@@ -25,7 +25,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from tools import async_delegation_store as _store
+from tools.delegation_store import held
 from tools.delegation_store.spill import prune_unclaimed, refusal, set_aside, spilled_results
+from tools.delegation_store.units import UnitsUnavailable
 
 logger = logging.getLogger("agent.subagents.background")
 
@@ -746,30 +748,45 @@ def _deliver_spilled(profile_home: Path, boot_id: str, out: dict[str, int]) -> N
     waiting = spilled_results(path)
     if waiting:
         _store.shrink_registry(path)  # less to rewrite under the lock; the units that left these did not
+    kept = []
     for spill, spilled in waiting:
-        delegation_id = spilled["delegation_id"]
         try:
-            payload = _store.append_terminal(
-                delegation_id, spilled["attempt_id"], spilled["result"], spilled["status"],
-                profile_home=profile_home, queued_boot_id=boot_id, budget_seconds=0, from_spill=True)
-            if payload is None:
-                # Locked: what it reads (a sidecar, too) decides whether the only other copy is deleted.
-                with _store.locked_registry(profile_home, write=False) as registry:
-                    why = refusal(registry, path, spilled)
-                if why is None:
-                    spill.unlink(missing_ok=True)
-                else:
-                    set_aside(spill, why)
+            payload = _write_spilled(path, spill, spilled, boot_id)
+        except UnitsUnavailable as exc:  # the file stays until the database is repaired; the next one may not need it
+            kept.append((spill, spilled, exc))
+            continue
         except OSError as exc:  # a lock timeout, a full disk: the file stays for the next tick
-            logger.warning("async_delegation_spill_pending delegation_id=%s: %s", delegation_id, exc)
-            return
+            logger.warning("async_delegation_spill_pending delegation_id=%s: %s", spilled["delegation_id"], exc)
+            break
         except Exception as exc:
-            logger.warning("async_delegation_spill_refused delegation_id=%s", delegation_id, exc_info=True)
+            logger.warning("async_delegation_spill_refused delegation_id=%s", spilled["delegation_id"], exc_info=True)
             set_aside(spill, type(exc).__name__)
             continue
         if payload is not None:
             _put([payload], profile_home)
             out["queued"] += 1
+    if kept:
+        held.report(path, kept)
+
+
+def _write_spilled(path: Path, spill: Path, spilled: dict[str, Any], boot_id: str) -> dict[str, Any] | None:
+    """The payload to queue; None when the registry holds the result already, or refused it for good (set aside)."""
+    home = path.parent.parent
+    payload = _store.append_terminal(
+        spilled["delegation_id"], spilled["attempt_id"], spilled["result"], spilled["status"], profile_home=home,
+        queued_boot_id=boot_id, budget_seconds=0, from_spill=True, record=spilled.get("record"))
+    if payload is not None:
+        return payload
+    # Locked: what it reads (a sidecar, too) decides whether the only other copy is deleted.
+    with _store.locked_registry(home, write=False) as registry:
+        why = refusal(registry, path, spilled)
+    if why == "unknown_record" and held.remember_record(path, spill, spilled):
+        return _write_spilled(path, spill, spilled, boot_id)  # the JSON file lost the unit, the rows have it
+    if why is None:
+        spill.unlink(missing_ok=True)
+    else:
+        set_aside(spill, why)
+    return None
 
 
 #: An ended card whose runner died is finalized after this long of inconclusive lineage scans: the card

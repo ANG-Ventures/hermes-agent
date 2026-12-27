@@ -958,7 +958,8 @@ def _choose(row: dict[str, Any], in_file: Any) -> dict[str, Any] | None:
     one unchanged for the retention time may have finished since, and comes back as ``SET_ASIDE``."""
     state, pending = row.get("state"), _terminal_pending(row)
     if isinstance(in_file, dict):
-        return in_file if state not in _TERMINAL_STATES and in_file.get("state") in _TERMINAL_STATES else row
+        ended = state not in _TERMINAL_STATES and in_file.get("state") in _TERMINAL_STATES
+        return in_file if ended and _generation(in_file) >= _generation(row) else row
     if state in _TERMINAL_STATES:
         return row if pending else None
     unchanged = time.time() - float(row.get("updated_at") or row.get("created_at") or 0.0)
@@ -969,7 +970,11 @@ def _choose(row: dict[str, Any], in_file: Any) -> dict[str, Any] | None:
     return row
 
 
-_ROW_RULES = units.Rules(_validate, _choose)
+def _generation(record: dict[str, Any]) -> float:
+    return (record.get("attempt") or {}).get("generation") or 0
+
+
+_ROW_RULES = units.Rules(_validate, _choose, ABSOLUTE_RETENTION_SECONDS)
 
 
 def _attempt_id(delegation_id: str, generation: int) -> str:
@@ -1436,6 +1441,7 @@ def append_terminal(
     budget_seconds: float | None = None,
     from_spill: bool = False,
     hand_to_drain: bool = False,
+    record: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Write the attempt's terminal result + outbox event; None when the attempt is not current.
 
@@ -1449,7 +1455,8 @@ def append_terminal(
     drain delivers. ``budget_seconds=0``: one attempt and no spill, for a caller that comes back.
     ``from_spill``: the unit finished before the shutdown that marked it ``recoverable``, so that state takes it.
     ``hand_to_drain`` (a unit runner, often deprioritised): a live gateway writes the result from the file; None
-    then. This process writes only if none takes it, or if the result has no archive (its file lacks accounting)."""
+    then. This process writes only if none takes it, or if the result has no archive (its file lacks accounting).
+    ``record``: the unit's record from the rows, for a registry that has lost the unit."""
     result = unwrap_parent_copies(result)
     # Everything that depends only on the result happens before the lock (see _redacted_output).
     output = _redacted_output(result)
@@ -1464,7 +1471,7 @@ def append_terminal(
         return _append_terminal_once(
             delegation_id, attempt_id, result, status, output, archived_result, redacted_archive,
             path=path, queued_boot_id=queued_boot_id, timeout=timeout,
-            open_states=("running", SET_ASIDE, "recoverable") if from_spill else ("running", SET_ASIDE))
+            open_states=("running", SET_ASIDE, "recoverable") if from_spill else ("running", SET_ASIDE), known=record)
 
     kept = {"delegation_id": delegation_id, "attempt_id": attempt_id, "status": _envelope_safe(status),
             "result": redacted_archive if redacted_archive is not None else output}
@@ -1481,12 +1488,12 @@ def append_terminal(
 def _append_terminal_once(
     delegation_id: str, attempt_id: str, result: Any, status: Any, output: dict[str, Any], archived_result: Any,
     redacted_archive: dict[str, Any] | None, *, path: Path, queued_boot_id: Any, timeout: float,
-    open_states: tuple[str, ...],
+    open_states: tuple[str, ...], known: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     with locked_registry(path=path, timeout=timeout) as registry:
         if delegation_id in set(registry.get("_invalid_record_ids", [])):
             return None
-        record = registry["records"].get(delegation_id)
+        record = registry["records"].get(delegation_id, copy.deepcopy(known))
         if not isinstance(record, dict):
             return None
         if record.get("state") not in open_states or record.get("attempt", {}).get("attempt_id") != attempt_id:
@@ -1509,6 +1516,7 @@ def _append_terminal_once(
             else "failed"
         )
         payload = _terminal_payload(record, result, status, output)
+        registry["records"][delegation_id] = record
         event_id = f"{delegation_id}:terminal:g{record['attempt']['generation']}"
         payload["event_id"] = event_id
         if archived_result is None and result is not None:
