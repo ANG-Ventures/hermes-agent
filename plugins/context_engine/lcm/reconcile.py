@@ -43,7 +43,7 @@ from .ingest_protection import (
     recover_hermes_persisted_output_with_file_stat,
     redact_sensitive_value,
 )
-from .message_content import normalize_content_value, text_content_for_pattern_matching
+from .message_content import normalize_content_value, scrub_surrogates, text_content_for_pattern_matching
 from .sanitize import _clean_active_assistant_message
 
 import logging
@@ -269,7 +269,7 @@ class ReconcileMixin:
                     )
                 elif recovered_identity_content is not None:
                     content = recovered_identity_content
-        tool_calls = msg.get("tool_calls")
+        tool_calls = scrub_surrogates(msg.get("tool_calls"))
         if stored_row:
             session_id = str(msg.get("session_id") or self._session_id or "")
             content = self._restore_ingest_payload_placeholders_in_content_identity(
@@ -290,7 +290,7 @@ class ReconcileMixin:
         return (
             role,
             content,
-            str(msg.get("tool_call_id") or ""),
+            scrub_surrogates(str(msg.get("tool_call_id") or "")),
             tool_calls_identity,
         )
 

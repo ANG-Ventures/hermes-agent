@@ -19,7 +19,8 @@ admin list (``allow_admin_from``) only someone allowed to run that command there
 ``user_allowed_commands``) answers, whichever way they answer. A narrowed ``approvers`` is the
 explicit approval setting and takes precedence. Clarify answers run no command. Host surfaces (CLI,
 TUI, Desktop, the API server and the session authority's ``session:approve`` principals) answer as
-the host and never come through here.
+the host and never come through here. An ``identified_only`` prompt (``gateway_restart``) takes no yes from
+them: ``approval.gate.resolve_gateway_approval`` leaves it pending for a chat account checked here.
 
 The other prompts a chat member can answer for someone else follow the same rule through the same
 :func:`may_answer`: a slash-command confirmation (:func:`slash_confirm_refusal`) and the agent's

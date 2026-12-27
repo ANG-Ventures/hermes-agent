@@ -144,8 +144,8 @@ def _get_background_runtime() -> str:
     return "kanban" if value == "kanban" else "in_process"
 
 def _get_unit_store() -> str:
-    """delegation.unit_store: ``"own"`` gives a kanban unit its own session store
-    (``tools/delegation_unit_store.py``); anything else (default ``"home"``) keeps the profile's shared one."""
+    """delegation.unit_store: ``"own"`` gives a kanban unit its own session store, which the gateway
+    imports when the unit has ended (``tools/delegation_unit_store.py``); anything else (default ``"home"``) keeps the profile's shared one."""
     return "own" if str(_load_config().get("unit_store") or "").strip().lower() == "own" else "home"
 
 def _get_kanban_launch_fallback() -> str:
