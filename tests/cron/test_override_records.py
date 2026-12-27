@@ -283,6 +283,8 @@ def test_finished_oneshot_keeps_no_definition(live, monkeypatch, local, wedged):
         assert conn.execute("SELECT reason FROM job_retired").fetchall() == ([] if local else [("finished",)])
         assert not rs.read_row(conn, J)
     assert bool(json.loads(live.read_text())["jobs"]) != local
+    monkeypatch.setattr(rs, "overrides_mode", lambda: "both")
+    assert not cj.load_jobs() and not _file(live) and not _table(live, "job_local")
 
 
 @pytest.mark.parametrize("staged", [True, False])
@@ -350,16 +352,58 @@ def _due(path):
     return {j["id"] for j in cj.get_due_jobs()}
 
 
+@pytest.mark.parametrize("definitions_only", ["0", "1"])
+def test_both_back_to_0_leaves_every_change_in_jobs_json(live, monkeypatch, definitions_only):
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    _mode(monkeypatch, "both")
+    _write(live, _definition(J), _definition(K))
+    cj.mark_job_run(J, True)
+    ran = cj.get_job(J)["last_run_at"]
+    cj.pause_job(J, reason="r")
+    cj.save_jobs([dict(j, model="b") if j["id"] == K else j for j in cj.load_jobs()])
+    _write(live, _definition(J), _definition(K))  # an old file lands on top (a git level)
+    _mode(monkeypatch, "0")
+    assert not cj.get_job(J)["enabled"] and cj.get_job(J)["last_run_at"] == ran
+    assert _file(live)[J]["paused_reason"] == "r" and _file(live)[K]["model"] == "b"
+    assert not _table(live, "job_override")
+    cj.resume_job(J)  # the plain store again
+    assert _file(live)[J]["enabled"] and cj.get_job(J)["enabled"]
+
+
+@pytest.mark.parametrize("then", ["both", "0"])
+@pytest.mark.parametrize("missing", [False, True])
+def test_leaving_only_writes_the_records_into_the_file(live, monkeypatch, then, missing):
+    """Missing file: 054addd497d7, 4916e64de0c9."""
+    cj.pause_job(J, reason="r")
+    cj.save_jobs([*cj.load_jobs(), _definition(K)])
+    assert _file(live) == {J: _definition(J)}
+    if missing:
+        live.unlink()
+    _mode(monkeypatch, then)
+    assert _due(live) == {K}
+    assert _file(live).keys() == ({K} if missing else {J, K})
+    assert missing or _file(live)[J]["paused_reason"] == "r"
+    assert len(_table(live, "job_local")) == (then == "both")
+    assert len(_table(live, "job_override")) == (then == "both" or missing)
+    before = live.read_bytes()
+    cj.load_jobs()
+    assert live.read_bytes() == before
+    if missing:  # the override waited for its definition
+        _write(live, _definition(J), _definition(K))
+        assert not cj.get_job(J)["enabled"] and not _file(live)[J]["enabled"]
+
+
 def test_retired_job_stays_out_when_older_files_come_back(live, monkeypatch):
     old = json.dumps({"jobs": [_definition(J), _definition(K)]})
     _write(live, _definition(K))
     _retire(live, (J, "2026-12-25T10:00:00Z"))
     assert _due(live) == {K}
     _retire(live)
-    for value in ("only", "both"):
+    for value in ("only", "both", "0"):
         _mode(monkeypatch, value)
         live.write_text(old)
         assert _due(live) == {K} and cj.get_job(J) is None and not cj.claim_job_for_fire(J)
+        assert (J in _file(live)) == (value == "only")
     assert len(_table(live, "job_retired")) == 1
 
 
@@ -388,7 +432,7 @@ def test_cleared_retirement_survives_a_rollback_and_a_later_one_counts(live, mon
     assert _due(live) == {K} and len(_table(live, "job_retired")) == 2
 
 
-@pytest.mark.parametrize("value", ["both", "only"])
+@pytest.mark.parametrize("value", ["both", "only", "0"])
 @pytest.mark.parametrize("again", [False, True])
 @pytest.mark.parametrize("loaded", [False, True])
 def test_clear_with_an_older_file_brings_the_last_definition_back(live, monkeypatch, value, again, loaded):
@@ -402,7 +446,7 @@ def test_clear_with_an_older_file_brings_the_last_definition_back(live, monkeypa
     if again:
         _retire(live, (J, "2036-12-25T10:00:00Z"))
     assert not loaded or cj.load_jobs() == []
-    assert len(cj.clear_retired_job(J, by="ace", why="w")) == 1 + again
+    assert len(cj.clear_retired_job(J, by="ace", why="w")) == 1 + (again and value != "0")
     assert (cj.get_job(J)["prompt"], cj.get_job(J)["enabled"]) == ("v2", False)
     assert _file(live)[J]["prompt"] == "v2"
 
@@ -425,8 +469,6 @@ def test_mode_0_takes_no_new_retirement(live, monkeypatch):
     _retire(live, (J, "2026-12-25T10:00:00Z"))
     assert cj.load_jobs() and cj.get_job(J) and live.read_bytes() == before
     assert not _table(live, "job_retired")
-    with pytest.raises(RuntimeError, match="records on"):
-        cj.clear_retired_job(J, by="ace", why="w")
 
 
 def test_degraded_lock_hides_the_job_and_writes_nothing(live, monkeypatch):
@@ -441,6 +483,38 @@ def test_degraded_lock_hides_the_job_and_writes_nothing(live, monkeypatch):
     assert cj.load_jobs() == [] and _table(live, "job_retired")
 
 
+@pytest.mark.parametrize("step", ["_write_shown_file", "fold"])
+def test_interrupted_fold_loses_nothing(live, monkeypatch, step):
+    cj.pause_job(J, reason="r")
+    cj.save_jobs([*cj.load_jobs(), _definition(K), _definition("gone")])
+    cj.remove_job("gone")
+    _mode(monkeypatch, "0")
+    with monkeypatch.context() as m:
+        def full(*a, **k):
+            raise OSError(28, "No space left on device")
+        m.setattr(*((cj, step) if step != "fold" else (rs, "fold_records")), full)
+        assert {j["id"]: j["enabled"] for j in cj.load_jobs()} == {J: False, K: True}
+        with pytest.raises(RuntimeError, match="not folded"):
+            cj.resume_job(J)
+    assert cj.resume_job(J) and _due(live) == {J, K}
+    assert not _table(live, "job_override") and [r[0] for r in _table(live, "job_local")] == ["gone"]
+    assert cj.clear_retired_job("gone", by="ace", why="w") and _due(live) == {J, K, "gone"}
+
+
+def test_fold_spares_an_unreadable_record(live, monkeypatch):
+    _write(live, _definition(J), _definition(K))
+    cj.pause_job(K, reason="r")
+    with rs.transaction(live.parent) as conn:
+        conn.execute('INSERT INTO job_override(job_id, "group", value_json, at, base_digest) '
+                     "VALUES (?, 'pause', 'torn', '1', 'old')", (J,))
+    _mode(monkeypatch, "0")
+    assert _due(live) == set() and _file(live)[J] == _definition(J) and not _file(live)[K]["enabled"]
+    assert [r[0] for r in _table(live, "job_override")] == [J]
+    before = live.stat()
+    cj.load_jobs()
+    assert live.stat() == before, "nothing left to fold: no rewrite"
+
+
 @pytest.mark.parametrize("inline", [False, True])
 def test_clear_restores_no_old_runtime(live, inline):
     """b65226c52022: neither from jobs.json nor from the mirror."""
@@ -451,6 +525,36 @@ def test_clear_restores_no_old_runtime(live, inline):
     _retire(live, (J, "2026-12-25T10:00:00Z"))
     assert cj.clear_retired_job(J, by="ace", why="w")
     assert cj.get_job(J)["prompt"] == "do it" and not cj.get_job(J).get("last_run_at")
+
+
+def test_mode_0_refuses_a_save_its_records_would_undo(live, monkeypatch):
+    """4daa8607a572, and the same for a retired job."""
+    cj.save_jobs([*cj.load_jobs(), _definition(K)])
+    cj.pause_job(J)
+    cj.remove_job(K)
+    _write(live)
+    _mode(monkeypatch, "0")
+    for jid in (J, K):
+        with pytest.raises(RuntimeError, match="refusing to save"):
+            cj.save_jobs([_definition(jid)])
+    assert not _file(live)
+
+
+def test_fold_journals_a_local_definition_the_file_overrides(live, monkeypatch):
+    """d90e08f8763a: the file wins, as it did in `both`; the losing text stays in edits.jsonl."""
+    cj.save_jobs([*cj.load_jobs(), _definition(K)])
+    _mode(monkeypatch, "both")
+    cj.load_jobs()
+    old = live.read_bytes()
+    cj.update_job(K, {"prompt": "v2"})
+    live.write_bytes(old)
+    edits = live.with_name("edits.jsonl")
+    edits.unlink()
+    assert cj.get_job(K)["prompt"] == "do it"
+    _mode(monkeypatch, "0")
+    assert cj.get_job(K)["prompt"] == "do it" and not _table(live, "job_local")
+    fields = [json.loads(line)["fields"] for line in edits.read_text().splitlines()]
+    assert fields == [{"prompt": {"from": "v2", "to": "do it"}}]
 
 
 def test_retirement_is_recorded_while_jobs_json_is_missing(live):

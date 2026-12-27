@@ -929,7 +929,8 @@ def _apply_overrides(job: Dict[str, Any], groups: Dict[str, Dict[str, Any]]) -> 
 
 def effective_jobs(file_jobs: Optional[List[Any]], records: Records) -> tuple:
     """``(jobs, unshown)``: the definitions of *file_jobs* with the records applied (retired jobs out,
-    overrides on, local jobs the file lacks at the end). ``unshown``: the file differs from that."""
+    overrides on, local jobs the file lacks at the end). ``unshown``: the file differs from that (a job
+    hidden by an unreadable override does not count: nothing may be written for it)."""
     # None means missing, not a valid empty file. Only local definitions can stand alone.
     if file_jobs is None:
         if not records.local:
@@ -941,7 +942,7 @@ def effective_jobs(file_jobs: Optional[List[Any]], records: Records) -> tuple:
     for job in file_jobs:
         jid = str(job.get("id") or "") if isinstance(job, dict) else ""
         if jid in records.retired:
-            unshown = True
+            unshown = unshown or jid in records.standing
             continue
         seen.add(jid)
         if jid in records.overrides:
@@ -1156,6 +1157,28 @@ def clear_retirements(conn: sqlite3.Connection, job_id: str, by: str, why: str) 
                  (datetime.now(timezone.utc).isoformat(), by, why, job_id))
     mark_due(conn)
     return ats
+
+
+def unsettled(conn: sqlite3.Connection) -> bool:
+    """Whether mode ``0`` has records to apply: a standing retirement, or an override or local job that is
+    not folded back yet."""
+    return any(conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in (
+        "job_retired WHERE cleared_at IS NULL", "job_override", "job_local"))
+
+
+def foldable(records: Records, jobs: Iterable[Any]) -> set:
+    """The ids of *jobs* with an override or a local definition. An override whose job has no definition
+    is in no such list: it waits."""
+    return {str(j["id"]) for j in jobs if isinstance(j, dict) and j.get("id")} & (
+        records.overrides.keys() | records.local.keys())
+
+
+def fold_records(conn: sqlite3.Connection, ids: Iterable[str]) -> None:
+    """jobs.json now shows *ids* (``foldable``, read under the same jobs lock): drop their overrides and local
+    definitions. Retirements stay, with what a clear needs to bring the job back."""
+    for jid in ids:
+        conn.execute("DELETE FROM job_override WHERE job_id=?", (jid,))
+        conn.execute("DELETE FROM job_local WHERE job_id=?", (jid,))
 
 
 def has_records(conn):
