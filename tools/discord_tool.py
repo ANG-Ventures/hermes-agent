@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from agent.secret_scope import get_secret
+from gateway import thread_archive
 from tools.registry import registry, tool_error
 
 logger = logging.getLogger(__name__)
@@ -402,7 +403,6 @@ def _create_thread(
 
 def _archive_thread(token: str, channel_id: str, delay_s: Any = DEFAULT_ARCHIVE_DELAY_S, **_kwargs: Any) -> str:
     """Hand the archive to the gateway: a reply posted after it would reopen the thread."""
-    from gateway import thread_archive
     _validate_snowflake(channel_id, "channel_id")
     if isinstance(delay_s, bool) or not isinstance(delay_s, int) or not 0 <= delay_s <= MAX_ARCHIVE_DELAY_S:
         raise ValueError(f"delay_s must be a whole number of seconds from 0 to {MAX_ARCHIVE_DELAY_S}, got {delay_s!r}")

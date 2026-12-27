@@ -9407,5 +9407,25 @@
       "gateway"
     ],
     "proposed_canary": "tests/fork_canaries/test_fork_canary_owner_inbox_note.py (RED-proven t_ba3a77a3: each of the 8 calls removed alone fails at least one case)"
+  },
+  {
+    "feature": "discord_admin archive_thread(channel_id, delay_s): the gateway archives a thread once no turn runs in it, reads it back, and pages #alerts on failure",
+    "tests": [
+      "tests/gateway/test_thread_archive.py"
+    ],
+    "paths": [
+      "gateway/thread_archive.py",
+      "gateway/run_startup.py",
+      "gateway/run_watchers.py",
+      "tools/discord_tool.py"
+    ],
+    "why": "Ace 2026-12-27 (Discord 1586777015628079146): a chat must be able to close its own thread. A message reopens an archived thread, so the turn itself cannot do it, and agent sessions may not read the bot token. On a parity merge keep the action row in discord_tool and _thread_archive_watcher in _POST_RECONNECT_WATCHERS. Card t_ca7c591a.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ],
+    "proposed_canary": "tests/gateway/test_thread_archive.py"
   }
 ]

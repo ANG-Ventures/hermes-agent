@@ -57,7 +57,7 @@ def _pending(home: Path) -> list[tuple[Path, dict[str, Any]]]:
     found = []
     for path in sorted(_requests_dir(home).glob("[0-9]*.json")):
         try:
-            entry = json.loads(path.read_text(encoding="utf-8"))
+            entry = json.loads(path.read_text(encoding="utf-8-sig"))
             found.append((path, {**entry, "due_at": float(entry["due_at"]), "thread_id": str(entry["thread_id"])}))
         except FileNotFoundError:
             continue
@@ -128,7 +128,7 @@ async def _carry_out(path: Path, entry: dict[str, Any]) -> None:
             logger.error("thread archive: the #alerts line for %s was not posted", thread_id)
     else:
         logger.info("thread archive: %s archived, read back as archived", thread_id)
-    path.unlink(missing_ok=True)
+    await asyncio.to_thread(path.unlink, missing_ok=True)
 
 
 def _profile_scope(profile_home: Optional[Path]) -> Any:

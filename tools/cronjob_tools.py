@@ -226,8 +226,8 @@ from cron.job_args import (
     _validate_context_from_refs,
     _validate_cron_base_url,
     _validate_cron_script_path)
-from cron.inbox import default_deliver as _inbox_default_deliver
-from cron.inbox import script_job_error as _inbox_script_job_error
+from cron.fork_ext.fable_refusal import admission_error as flagship_admission_error
+from cron.inbox import default_deliver as _inbox_default_deliver, script_job_error as _inbox_script_job_error
 from cron import scheduler_preflight, scheduler_provider
 from agent.subagents.config import _get_max_async_children
 from tools.registry import registry, tool_error
@@ -1089,7 +1089,7 @@ def _creation_admission_error(job: dict[str, Any]) -> Optional[str]:
     """Return a hard-block error string for a cron shape that must be refused at
     create/update time, or None if the job is admissible.
 
-    Three rules. One is about the job never being able to run at all:
+    Four rules. Two are about the job never being able to run at all (the other: a flagship-only route):
 
     * a provably cross-vendor (model, provider) pair (Rule #20b) -- every fire
       returns HTTP 400, so the job is dead on arrival. Checked before the
@@ -1110,9 +1110,9 @@ def _creation_admission_error(job: dict[str, Any]) -> Optional[str]:
     # Rule #20b runs first and unconditionally: a cross-vendor pair is broken
     # for every cadence (including 'once') and stays broken while disabled, so
     # it is refused regardless of schedule shape or enabled state.
-    vendor_error = _model_provider_vendor_error(job.get("model"), job.get("provider"))
-    if vendor_error:
-        return vendor_error
+    route_error = _model_provider_vendor_error(job.get("model"), job.get("provider")) or flagship_admission_error(job)
+    if route_error:
+        return route_error
     if not job.get("enabled", True):
         return None
     schedule = job.get("schedule") or {}
@@ -1246,7 +1246,7 @@ def _action_create(a: dict[str, Any]) -> str:
         "deliver": deliver, "enabled": True, "schedule": parse_schedule(a["schedule"]),
         "origin": _origin_from_env(a["schedule"]),
         "model": _normalize_optional_job_value(a["model"]),
-        "provider": _normalize_optional_job_value(a["provider"]),
+        "provider": _normalize_optional_job_value(a["provider"]), "no_agent": _no_agent,
     })
     if _admission_error:
         return tool_error(_admission_error, success=False)
@@ -1800,7 +1800,7 @@ Jobs run in a fresh session with no current-chat context, so prompts must be sel
             },
             "model": {
                 "type": "object",
-                "description": "Optional per-job model override, as an object {\"model\": \"<name>\", \"provider\": \"<provider>\"}. A flat model-name STRING (e.g. model=\"<name>\" with a sibling provider=\"<provider>\") is also accepted and coerced to this object. Use model='auto' to pin the job to the CREATING agent's own model (recommended for LLM crons — otherwise an unpinned job inherits the runtime primary, often Opus, at fire time). If provider is omitted (and model is not 'auto'), the current main provider is pinned at creation time so the job stays stable. Explicit flagship models require allow_flagship_reason.",
+                "description": "Optional per-job model override, as an object {\"model\": \"<name>\", \"provider\": \"<provider>\"}. A flat model-name STRING (e.g. model=\"<name>\" with a sibling provider=\"<provider>\") is also accepted and coerced to this object. Use model='auto' to pin the job to the CREATING agent's own model (recommended for LLM crons — otherwise an unpinned job inherits the runtime primary, often Opus, at fire time). If provider is omitted (and model is not 'auto'), the current main provider is pinned at creation time so the job stays stable. A cron never runs on a flagship model: from a session on one, name another model instead of 'auto'.",
                 "properties": {
                     "provider": {
                         "type": "string",

@@ -181,6 +181,14 @@ class TestPoolForSingleSub:
         assert ct._pool_for_single_sub("claude-apx-2", model) is None
 
 
+def _write_opus_fallback():
+    """A flagship pin is stored only when the job has another model to run on (admission_error)."""
+    from hermes_constants import get_hermes_home
+    get_hermes_home().joinpath("config.yaml").write_text(
+        "fallback_providers:\n" + "".join(
+            f"  - {{provider: {pool}, model: claude-opus-5-5}}\n" for pool in ("claude-apr", "claude-bpr", "claude-alr")))
+
+
 class TestCreateAutoModelE2E:
     """Drive the real cronjob(action="create") path and assert the PERSISTED job
     carries the resolved model — the actual behavior, not just the helper."""
@@ -506,7 +514,7 @@ class TestCreateAutoModelE2E:
     @pytest.mark.parametrize("entrypoint", ["direct", "registry"])
     @pytest.mark.parametrize("transition", ["llm", "script_to_llm"])
     @pytest.mark.parametrize("seat, pool, session_model", [
-        ("claude-apx-3", "claude-apr", "claude-fable-5-1"),   # flagship
+        # claude-apr with a flagship is refused at create: test_flagship_with_no_other_model_...
         ("claude-bpx-7", "claude-bpr", "claude-fable-5-1"),   # flagship
         ("claude-bpx-7", "claude-bpr", "claude-opus-5-5"),    # non-flagship control
     ])
@@ -515,6 +523,7 @@ class TestCreateAutoModelE2E:
     ):
         from cron.jobs import JOBS_FILE
         from tools.registry import registry
+        _write_opus_fallback()
 
         def call(**kwargs):
             if entrypoint == "registry":
@@ -549,8 +558,32 @@ class TestCreateAutoModelE2E:
         assert updated["success"] is True, updated  # never refused as a flagship
         assert row(subject["job_id"]) == expected
 
+    @pytest.mark.parametrize("seat, global_chain", [
+        ("claude-apx-3", False),
+        # The incident's route: create_job gives an A-lane job its own chain, which holds the same flagship only.
+        ("claude-alr", True),
+    ])
+    def test_flagship_with_no_other_model_is_refused_before_it_is_stored(self, seat, global_chain):
+        # t_ca7c591a: the job was stored, a time was promised, and the run was refused at that time.
+        from cron.jobs import JOBS_FILE
+
+        if global_chain:
+            _write_opus_fallback()
+        ct.set_current_agent_model(seat, "claude-fable-5-1")
+        refused = json.loads(ct.cronjob(action="create", prompt="Archive the thread", schedule="10m", model="auto"))
+        assert refused["success"] is False and "crons never run on a flagship model" in refused["error"]
+        assert not JOBS_FILE.exists() or json.loads(JOBS_FILE.read_text())["jobs"] == []
+
+    def test_update_to_a_flagship_with_no_other_model_is_refused(self):
+        created = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m"))
+        assert created["success"] is True, created
+        ct.set_current_agent_model("claude-apx-3", "claude-fable-5-1")
+        updated = json.loads(ct.cronjob(action="update", job_id=created["job_id"], model="auto"))
+        assert updated["success"] is False and "crons never run on a flagship model" in updated["error"]
+
     def test_update_auto_explicit_flagship_reason_wins(self):
         from cron.jobs import JOBS_FILE
+        _write_opus_fallback()
 
         created = json.loads(ct.cronjob(action="create", prompt="Check", schedule="every 1h"))
         assert created["success"] is True, created

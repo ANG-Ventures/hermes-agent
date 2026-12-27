@@ -62,3 +62,22 @@ def admit(job_id: str, model: str, chain: Optional[list]) -> CronRoute:
     if refused:
         logger.warning("Job '%s': refused %s: %s", job_id, ", ".join(refused), REASON)
     return route
+
+
+def admission_error(job: dict) -> Optional[str]:
+    """Why a job about to be stored would be refused at its first run, or None. Told at create and update time, so
+    the caller learns it in the same turn (t_ca7c591a: a chat promised a time, and the run was refused at that time)."""
+    model = str(job.get("model") or "")
+    if job.get("no_agent") or not job.get("enabled", True) or not is_flagship(model):
+        return None
+    from cron.jobs import _apply_a_lane_default_fallback
+    from cron.scheduler import _job_fallback_chain, load_config  # the scheduler imports this module
+    if not job.get("id"):  # create_job gives a new A-lane job this chain, in place of the global one
+        job = dict(job)
+        _apply_a_lane_default_fallback(job)
+    try:
+        admit(str(job.get("id") or "new"), model, _job_fallback_chain(job, load_config() or {}))
+    except CronFlagshipRefused:
+        return (f"Model '{model}' cannot run this job: {REASON}, and the job has no other model to fall back to. "
+                "Nothing was saved. Pass a model that is not a flagship; 'auto' means this session's own model.")
+    return None
