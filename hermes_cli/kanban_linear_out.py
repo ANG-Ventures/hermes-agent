@@ -1571,9 +1571,9 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
         # H1: the read put the card's current local header on Linear's text; only that comes off for the baseline,
         # and ``person`` keeps it on the local body. A Linear text led by ``origin:`` is never applied.
         from hermes_cli import kanban_linear_person as person
-        before = person.before_release(conn, transport, card, found if stands == "person" else None).get("body")
+        before, whole = person.before_release(conn, transport, card, found if stands == "person" else None)
         if stands == "person":   # t_1e895c38: what the mark of a masked text hides is back
-            restored = found if origin_in_linear(found["body"], before) else km.imported(conn, card, found, before)
+            restored = found if whole or origin_in_linear(found["body"], before) else km.imported(conn, card, found, before)
             if restored is None:
                 raise LinearOutRefused(REFUSE_MARK, f"refused: the mark '{km.MARK}' in {card}'s Linear "
                                        "text was changed or removed; put it back in Linear, then release again, "
@@ -1598,7 +1598,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             elif first.get("ack_issue"):
                 conn.execute("UPDATE kanban_linear_out_issue_ack SET title_hash=?, body_hash=?, status=?, priority=? "
                              "WHERE linear_id=?", (*first["ack_observed"], first["ack_issue"]))
-            km.keep(conn, card, baseline)
+            km.keep(conn, card, {} if whole else baseline)
             _set_texts(conn, card, baseline, "hash")
             if stands == "agent" and origin:   # H1: this release, and only it, lets the agent's text over the line
                 conn.execute("INSERT OR IGNORE INTO kanban_linear_out_agent_release (card) VALUES (?)", (card,))

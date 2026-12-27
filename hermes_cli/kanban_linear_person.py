@@ -380,15 +380,19 @@ def take_corrected(conn: sqlite3.Connection, transport: Any) -> None:
         transport.end_batch()
 
 
-def before_release(conn: sqlite3.Connection, transport: Any, card: str, stays: Optional[dict]) -> dict:
-    """The card before the transaction of a release, with the masks a send of it would make by now:
+def before_release(conn: sqlite3.Connection, transport: Any, card: str, stays: Optional[dict]) -> tuple[Optional[str], bool]:
+    """``(the card's body, whole)`` before the transaction of a release, with the masks a send of it would make by now:
     :func:`_refuse_to_strand` judges the agent's text in the form it leaves in. Only the card's own texts get one: Linear
-    holds the person's in full. None is made of a description that ``stays``, the texts of the issue where the release lets
-    them stand, has in full too: with a mask of it here, Linear's would read as a person's edit."""
+    holds the person's in full. ``whole``: ``stays``, the texts of the issue where the release lets them stand, has the
+    card's description in full too. None is made of that one: with a mask of it here, Linear's would read as a person's
+    edit. Nor does the mark of an older one stand for anything in it."""
     state = cap._state(conn, "card", card)
-    if state is not None and getattr(transport, "person_edits", False) and not _in_full(conn, card, state, stays):
+    if state is None or not getattr(transport, "person_edits", False):
+        return (state or {}).get("body"), False
+    whole = _in_full(conn, card, state, stays)
+    if not whole:
         transport.refusal(lo.Revision("card", card, 0, "", lo._payload("card", card, state)))
-    return state or {}
+    return state.get("body"), whole
 
 
 def _in_full(conn: sqlite3.Connection, card: str, state: dict, found: Optional[dict]) -> bool:

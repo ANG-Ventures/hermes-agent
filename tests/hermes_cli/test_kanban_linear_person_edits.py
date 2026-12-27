@@ -771,25 +771,33 @@ def test_a_person_release_masks_what_the_agent_wrote_while_held(tmp_path, monkey
     assert b.issue[1] == f"{mine.partition(chr(10))[0]}\n\n{km.MARK}" and VALUE not in b.fake.sent_text()
 
 
-def test_a_person_release_masks_no_description_linear_has_in_full(tmp_path, monkeypatch, all_assignees_spawnable):
-    """Both sides wrote the same one while the title was held. A mask of it would make Linear's look like an edit."""
-    b = Board(tmp_path, monkeypatch, split=True)
-    _masks(b)
+@pytest.mark.parametrize("who", ["agent", "person"])
+@pytest.mark.parametrize("marked", [False, True], ids=["never_masked", "masked_before"])
+def test_a_person_release_masks_no_description_linear_has_in_full(tmp_path, monkeypatch, all_assignees_spawnable, marked, who):
+    """Both sides wrote the same one while the title was held. A mask of it would make Linear's look like an edit, and the
+    mark of an older one is not missing from it: neither the release nor a later edit is refused for that."""
+    b = _masked(tmp_path, monkeypatch) if marked else Board(tmp_path, monkeypatch, split=True)
+    if not marked:
+        _masks(b)
     b.edit("--title", AGENT)
     b.fake.person_edit(b.iid, title=HUMAN)
     assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
-    b.edit("--body", SECRET_BODY)
-    b.fake.person_edit(b.iid, description=SECRET_BODY)
-    b.run("linear-release", b.card, "--stands", "person")
+    b.edit("--body", ABOVE)
+    b.fake.person_edit(b.iid, description=ABOVE)
+    step = b.run("linear-release", b.card, "--stands", "person")
     for _ in range(2):                                             # only our record on the issue waits for the filter
-        assert b.held == [] and b.state == lo.PENDING and len(b.said()) == 1
-        assert b.local[:2] == b.issue[:2] == (HUMAN, SECRET_BODY)
+        assert b.held == [] and b.state == lo.PENDING and len(b.said()) == 1, step
+        assert b.local[:2] == b.issue[:2] == (HUMAN, ABOVE)
         step = b.sync()
         assert step["exit"] == 3 and "secret_pattern:body" in step["stdout"], step
-    b.edit("--body", ABOVE)                                        # a new text of the agent's gets its mask
+    if who == "agent":
+        b.edit("--body", BEHIND)                                   # a new text of the agent's gets its mask
+    else:
+        b.fake.person_edit(b.iid, description="bravo step")
     step = b.sync()
-    assert step["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED, step
-    assert b.issue[1] == f"Check the login job.\n\n{km.MARK}" and VALUE not in b.fake.sent_text()
+    assert step["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED and len(b.said()) == 1, step
+    assert (b.local[1], b.issue[1]) == ((BEHIND, f"Fix the login job.\n\n{km.MARK}") if who == "agent" else ("bravo step",) * 2)
+    assert VALUE not in b.fake.sent_text()
 
 
 def test_a_person_release_beside_an_unsent_title_leaves_a_hold_the_person_can_end(tmp_path, monkeypatch,
