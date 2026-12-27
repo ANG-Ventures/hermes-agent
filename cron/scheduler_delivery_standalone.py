@@ -180,9 +180,9 @@ def _live_send_may_show(t: _TargetDelivery, ex: Exception, delivery_errors: list
         _delivery._note_target_error(
             t.job, f"live adapter send to {t.where} delivered {raw.get('delivered_chunks', '?')} of "
             f"{raw.get('total_chunks', '?')} chunks, then failed: {ex}", delivery_errors)
-        if raw.get("undelivered_chunks"):
+        if raw.get("undelivered_text"):  # only an adapter whose chunks can be formatted again names it
             t.live_error, t.live_retryable = str(ex), getattr(ex.result, "retryable", None)
-            _queue_for_live_reconnect(t, "\n".join(raw["undelivered_chunks"]), [], delivery_errors)
+            _queue_for_live_reconnect(t, raw["undelivered_text"], [], delivery_errors)
         return True
     if getattr(ex, "send_uncertain", False):
         _delivery._note_target_error(

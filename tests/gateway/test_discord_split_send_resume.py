@@ -165,6 +165,29 @@ def test_the_rest_of_a_cron_report_waits_for_the_reconnect(cron):
     assert len(run.owed) == 1 and "part-1" not in run.owed[0] and "part-2" in run.owed[0] and "part-3" in run.owed[0]
 
 
+def test_the_parts_a_reconnect_sends_survive_a_second_formatting():
+    """The queued rest goes through ``send()`` again, which formats it again."""
+    adapter = _adapter(Channel({}))
+    text = "**bold** `code` <https://x.y/a_b>\n| a | b |\n|---|---|\n| 1_2 | *3* |\n```py\nx = '|'\n```\n`https://x.y/z`"
+    once = adapter.format_message(text)
+    assert adapter.format_message(once) == once
+
+
+def test_a_tail_in_a_platforms_own_markup_is_not_queued(monkeypatch):
+    """Telegram names its owed chunks already escaped; escaping them again would show the backslashes."""
+    import cron.scheduler_delivery_standalone as standalone
+    from gateway.delivery import PartialDeliveryError
+    from gateway.platforms.base import SendResult
+
+    queued, errors = [], []
+    monkeypatch.setattr(standalone, "_queue_for_live_reconnect", lambda *args: queued.append(args))
+    result = SendResult(success=False, error="send_path_degraded", retryable=True, raw_response={
+        "partial_overflow": True, "undelivered_chunks": ("a\\.b",)})
+    target = SimpleNamespace(job={"id": "report"}, where="telegram:1")
+    assert standalone._live_send_may_show(target, PartialDeliveryError("send_path_degraded", result), errors, [])
+    assert queued == [] and len(errors) == 1
+
+
 @pytest.mark.parametrize("lost_post", [1, 2])
 def test_a_cron_report_with_no_answer_is_not_sent_again_and_is_reported(cron, lost_post):
     channel = Channel({lost_post: asyncio.TimeoutError()}, lands=(lost_post,))

@@ -82,6 +82,7 @@ class DiscordSplitSendMixin:
                        last_message_id=delivered[-1], delivered_message_ids=tuple(delivered))
             if not unknown:
                 raw["undelivered_chunks"] = tuple(owed)
+                raw["undelivered_text"] = "\n".join(owed)  # for a redelivery by way of ``send()``
         result.raw_response = raw or None
 
     def _note_sent(self, target: str, delivered: list[str], prior: int, content: str,
