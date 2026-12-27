@@ -56,12 +56,13 @@ def _edit_carries_whole(adapter: Any, chat_id: str, content: str) -> bool:
 
 
 async def settle_final_media(consumer: Any, text: str) -> None:
-    """Look at the files *text* names in ``MEDIA:`` tags, off the event loop, before the consumer
-    compares it with what it displayed. A failed look leaves those tags reading as visible text."""
+    """Look again at the files *text* names in ``MEDIA:`` tags, off the event loop, before the consumer
+    compares it with what it displayed: one may have been written, or removed, since. A failed look
+    keeps the earlier answers."""
     paths = getattr(consumer, "_media_paths", None)
     if isinstance(paths, SettledMediaPaths):
         with contextlib.suppress(Exception):
-            await paths.settle(text)
+            await paths.settle(text, refresh=True)
 
 
 def owns_reconcilable_preview(consumer: Any, chat_id: str = "", content: Optional[str] = None) -> bool:

@@ -1539,13 +1539,20 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
     async def _next_tick(self) -> Optional[_Tick]:
         """Drain one tick and settle the MEDIA paths it can show. None when settling awaited and the
         run loop must look at the turn and the adapter again first."""
-        if await self._media_paths.settle(self._queued_final_text):
+        if await self._settle_queued_final() and (self._turn_reset() or self.adapter is None):
             return None  # nothing drained yet
         tick = self._drain_queue()
         if await self._settle_media(tick) and self._turn_reset():
             self._signal_flush(tick.flush_event)  # /stop or /new landed meanwhile: the loop abandons the stream
             return None
         return tick
+
+    async def _settle_queued_final(self) -> bool:
+        """Before the drain compares a queued final with the buffer: ask again about both."""
+        if self._queued_final_text is None:
+            return False
+        return await self._media_paths.settle(
+            self._queued_final_text, self._accumulated, self._stream_ledger, refresh=True)
 
     async def _settle_media(self, tick: _Tick) -> bool:
         """Settle the MEDIA paths of all this tick can show, asking again when it ends the text."""

@@ -40,7 +40,8 @@ class SettledMediaPaths:
     The display hides a tag only when its file will be delivered (hiding any other would drop reply
     text), and asking that can hold a thread for seconds. The run loop awaits :meth:`settle` on
     everything a tick can show; the display helpers then only look answers up. A path nobody asked
-    about reads as undeliverable, so its tag stays visible.
+    about reads as undeliverable, so its tag stays visible. Only a "yes" is kept between looks, so a
+    streaming tag stays hidden; a "no" is asked again, because the file may since have been written.
     """
 
     def __init__(self) -> None:
@@ -51,12 +52,12 @@ class SettledMediaPaths:
         return self._answers.get((question, path))
 
     async def settle(self, *texts: Optional[str], refresh: bool = False) -> bool:
-        """Ask, on a worker thread, all that displaying ``texts`` needs. ``refresh`` asks again: a
-        file may have been written since. True when it awaited, so the caller re-checks its turn."""
+        """Ask, on a worker thread, all that displaying ``texts`` needs. ``refresh`` asks again
+        about a "yes" too: the file may be gone. True when it awaited, so the caller re-checks its turn."""
         wanted = frozenset(t for t in texts if t and _has_media_directives(t))
         if not wanted or (wanted <= self._settled and not refresh):
             return False
-        answers = {} if refresh else dict(self._answers)
+        answers = {} if refresh else {asked: yes for asked, yes in self._answers.items() if yes}
 
         def look() -> None:
             def ask(question: str, path: str) -> Any:
@@ -68,7 +69,7 @@ class SettledMediaPaths:
 
         await asyncio.to_thread(look)
         self._answers = {**self._answers, **answers}
-        self._settled = wanted
+        self._settled = wanted if all(answers.values()) else frozenset()
         return True
 
 

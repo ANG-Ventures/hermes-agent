@@ -183,3 +183,93 @@ def test_a_tag_only_the_gateways_final_holds_is_looked_at_off_the_loop(tmp_path,
     asyncio.run(run())
     assert response.get("already_sent") is True
     assert validator_threads and threading.main_thread() not in validator_threads
+
+
+def _run_with_change(adapter, before, change, after, final, *, seen):
+    """Stream ``before``, wait for ``seen()``, ``change()`` the disk, then stream ``after`` and finish."""
+    async def run():
+        consumer = GatewayStreamConsumer(adapter, "c1", StreamConsumerConfig(
+            edit_interval=0.0, buffer_threshold=1, transport="draft" if adapter.drafts else "edit"))
+        task = asyncio.create_task(consumer.run())
+        consumer.on_delta(before)
+        await async_wait_until(seen)
+        change()
+        if after:
+            frames = len(adapter.frames)
+            consumer.on_delta(after)
+            await async_wait_until(lambda: len(adapter.frames) > frames)
+        consumer.finish(final)
+        await asyncio.wait_for(task, timeout=10)
+    asyncio.run(run())
+
+
+def test_a_draft_never_shows_a_tag_whose_file_came_before_its_first_frame(tmp_path, validator_threads):
+    """The tag is looked at while it is still held back; a kept "no" would publish it, and the final
+    would then take back text an append-only draft already shows (Prism 93b4a42570bd)."""
+    late = tmp_path / "late.weird"
+    adapter = _Chat(drafts=True)
+    before, after = f"Writing it.\nMEDIA:{late}", "\nAll done now."
+    _run_with_change(adapter, before, lambda: late.write_text("x"), after, before + after,
+                     seen=lambda: validator_threads)
+    assert adapter.frames and not any(str(late) in frame for frame in adapter.frames), adapter.frames
+    assert str(late) not in adapter.shown[-1] and adapter.shown[-1].endswith("All done now.")
+
+
+def test_a_file_gone_after_the_final_edit_is_not_confirmed_as_delivered(tmp_path):
+    """Its tag was hidden and its file can no longer be sent: confirming the reply would drop both
+    (Prism c8058a31338b)."""
+    real = tmp_path / "gone.weird"
+    real.write_text("x")
+    adapter = _Chat()
+    final = f"Here is the file.\nMEDIA:{real}"
+    response = {"final_response": final}
+
+    async def run():
+        consumer = await _stream(adapter, [final], final)
+        assert str(real) not in adapter.shown[-1]
+        real.unlink()
+        await GatewayTurnMixin()._run_agent_mark_streamed_delivery(response, SimpleNamespace(
+            stream_consumer_holder=[consumer], source=SimpleNamespace(platform="telegram", chat_id="c1"),
+            session_key="s1"))
+    asyncio.run(run())
+    assert str(real) in adapter.shown[-1] or not response.get("already_sent")
+
+
+def test_a_queued_final_is_compared_with_the_buffer_as_the_disk_is_now(tmp_path):
+    """The final dropped the tag. While the file existed both read the same; once it is gone they
+    differ, and the final must win (Prism 8cf7e79bfd56)."""
+    real = tmp_path / "gone.weird"
+    real.write_text("x")
+    adapter = _Chat()
+    _run_with_change(adapter, f"Here you go.\nMEDIA:{real}\n", real.unlink, None, "Here you go.",
+                     seen=lambda: any("Here you go." in text for text in adapter.shown))
+    assert adapter.shown[-1] == "Here you go."
+
+
+def test_stop_during_the_cancel_hand_offs_look_uploads_nothing(tmp_path, monkeypatch):
+    """The cancel path of a reply too long for messages awaits a look too (Prism 82d468006470)."""
+    current = [True]
+
+    def stopped_meanwhile(path, *_a, **_kw):
+        current[0] = False
+    monkeypatch.setattr(base, "validate_media_delivery_path", stopped_meanwhile)
+    uploads = []
+
+    class _Capped(_Chat):
+        MAX_SPLIT_MESSAGES, MAX_MESSAGE_LENGTH = 2, 4096
+
+        async def send_document(self, *_a, **_kw):
+            uploads.append(1)
+            return SendResult(success=True, message_id="f1")
+    adapter = _Capped()
+    text = "long line\n" * 5000 + f"MEDIA:{tmp_path / 'a.weird'}\nend"
+
+    async def run():
+        consumer = GatewayStreamConsumer(adapter, "c1", StreamConsumerConfig(), run_still_current=lambda: current[0])
+        consumer._len_fn, consumer._safe_limit = consumer._resolve_length_budget()
+        consumer._message_id, consumer._accumulated, consumer._stream_ledger = "m1", text, text
+        consumer.finish(text)
+        await consumer._on_cancelled()
+    asyncio.run(run())
+    assert current == [False]
+    assert uploads == [] and adapter.shown == []

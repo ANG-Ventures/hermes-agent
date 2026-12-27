@@ -35,6 +35,8 @@ class StreamCeilingMixin:
     # Supplied by GatewayStreamConsumer.
     _settled_clean: Any
     _settle_media: Any
+    _settle_queued_final: Any
+    _turn_reset: Any
 
     def _reset_ceiling(self) -> None:
         """Per-reply state; one reply is one stream segment."""
@@ -259,8 +261,11 @@ class StreamCeilingMixin:
                 self._ceiling_opened() + self._ceiling_msgs(self._accumulated) - 1 > cap))):
             return False
         else:
+            if await self._settle_queued_final() and self._turn_reset():
+                return True  # /stop or /new landed during the look: publish nothing more
             tick = self._drain_queue()  # a finish() queued before the cancel carries the final text
-            await self._settle_media(tick)
+            if await self._settle_media(tick) and self._turn_reset():
+                return True
             if not (tick.got_done or self._handoff_due or self._handoff_final is not None):
                 # Only a partial is known: open nothing more. The gateway's own send delivers the
                 # complete reply (as a file, past the cap); the messages already shown stay.
