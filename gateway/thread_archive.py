@@ -67,6 +67,10 @@ def _pending(home: Path) -> list[tuple[Path, dict[str, Any]]]:
     return found
 
 
+def _is_archived(thread: dict[str, Any]) -> bool:
+    return bool((thread.get("thread_metadata") or {}).get("archived"))
+
+
 def _archive(thread_id: str) -> None:
     """Archive the thread and read it back. Runs under the scope of the profile that asked."""
     from tools.discord_tool import DiscordAPIError, _discord_request, _enrich_403, _get_bot_token
@@ -74,14 +78,16 @@ def _archive(thread_id: str) -> None:
     if not token:
         raise ArchiveFailed("DISCORD_BOT_TOKEN is not configured", retry=False)
     try:
-        _discord_request("PATCH", f"/channels/{thread_id}", token, body={"archived": True})
         thread = _discord_request("GET", f"/channels/{thread_id}", token)
+        if not _is_archived(thread):  # Discord refuses some edits of an archived thread (400, code 50083)
+            _discord_request("PATCH", f"/channels/{thread_id}", token, body={"archived": True})
+            thread = _discord_request("GET", f"/channels/{thread_id}", token)
     except DiscordAPIError as exc:
         reason = _enrich_403("archive_thread", exc.body) if exc.status == 403 else str(exc)
         raise ArchiveFailed(reason, retry=exc.status == 429 or exc.status >= 500) from exc
     except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
         raise ArchiveFailed(f"Discord was not reachable: {exc}", retry=True) from exc
-    if not (thread.get("thread_metadata") or {}).get("archived"):
+    if not _is_archived(thread):
         raise ArchiveFailed("Discord accepted the change, but the thread reads back as open", retry=True)
 
 

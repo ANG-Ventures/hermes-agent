@@ -90,6 +90,14 @@ async def test_a_turn_in_another_thread_does_not_hold_it(rig):
 
 
 @pytest.mark.asyncio
+async def test_a_thread_somebody_closed_first_is_done(rig):
+    ask(delay_s=0)
+    rig.discord.archived, rig.discord.fail = True, [discord_tool.DiscordAPIError(400, "Thread is archived")]
+    await thread_archive.tick(rig.runner)
+    assert stored(rig) == [] and rig.pages == []
+
+
+@pytest.mark.asyncio
 async def test_a_refused_archive_pages_once_and_says_why(rig):
     rig.discord.fail = [discord_tool.DiscordAPIError(403, "Missing Permissions")]
     ask(delay_s=0)
