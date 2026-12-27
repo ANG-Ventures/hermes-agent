@@ -249,12 +249,34 @@ def other_hold(cache: dict) -> Optional[str]:
     return kanban_pause_hold.local_destination_wait(cache)
 
 
+def guest_wait(what: str) -> Optional[str]:
+    """Why ``what`` does not start on this host whatever its load, or None: the board is here by a move
+    (``kanban_coordinator.guest_home``), and a home the board moved to runs no agent loop of its own."""
+    from hermes_cli.kanban_coordinator import guest_home
+    guest = guest_home()
+    return f"board_home_not_studio ({what}; {guest})" if guest else None
+
+
+def local_wait(cache: dict) -> Optional[str]:
+    """Why a review run with no pool host of its own does not start this tick: :func:`guest_wait`, else
+    :func:`other_hold`. Asked before the review lane leaves budget to such a row, so one that cannot start holds none."""
+    return guest_wait("a review run starts on the board's home") or other_hold(cache)
+
+
+def local_full(budget: Optional[int], spawned: int) -> bool:
+    """Whether the review loop ends at a row that would start here: this host's allowance for the tick is used. Not
+    on a home the board moved to, where the allowance is always 0: there each such row waits with :func:`local_wait`
+    and the reviews behind it that go to a pool host still start."""
+    from hermes_cli.kanban_coordinator import guest_home
+    return budget is not None and spawned >= budget and not guest_home()
+
+
 def start_hold(manual: bool, studio_loop: bool, cache: dict, *, book: bool = False) -> Optional[str]:
-    """Why a start whose loop would run on this host waits, or None. Every :func:`other_hold` refuses a ``manual`` start
-    (``kanban admit``), by name; its ``--studio-loop`` overrides the start line's load hold and nothing else. ``book``
-    counts this start on the line, so that a burst stops inside one tick."""
+    """Why a start whose loop would run on this host waits, or None. :func:`guest_wait` refuses every one. Every
+    :func:`other_hold` refuses a ``manual`` start (``kanban admit``), by name; its ``--studio-loop`` overrides the start
+    line's load hold and nothing else. ``book`` counts this start on the line, so that a burst stops inside one tick."""
     from hermes_cli import studio_agent_pause
-    other = other_hold(cache) if manual else None
+    other = guest_wait("its agent loop would run here") or (other_hold(cache) if manual else None)
     if other is not None:
         return other
     held = studio_agent_pause.load_hold(book=book)

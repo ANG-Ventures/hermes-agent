@@ -18,7 +18,7 @@ The move, run on a computer that is one of its two ends (the other is reached by
 0. a new home (or an ``--also`` computer) that has cards of its own is refused before anything is copied: only a home
    without cards, or one the board has left, is written over. So is a new home that is not fit (:func:`fit`): a
    SQLite with the WAL-reset bug or one that opens a new board outside WAL, another runtime commit, a pool host's
-   worker key missing, no pool host that answers it;
+   worker key missing, no pool host that answers it, or no pool at all on a computer that is not the board's first;
 1. copy while everything runs: an online backup of every ``kanban.db`` under the kanban home (the default board's and
    every named board's), then rsync of those copies, the attachment trees and the boards' own files. The first copy
    reserves the old home for this move (``coordinator-move/reserved``), so a second move is refused;
@@ -305,7 +305,9 @@ def fit(root: Path) -> dict:
             "pool_off": pool_off, "problems": problems}
 
 
-def _refuse_unfit(old: dict, new: dict) -> None:
+def _refuse_unfit(old: dict, new: dict, origin: str = "") -> None:
+    """``origin``: the computer the board first lived on (the old home's pointer; empty before a first move). Any
+    other new home starts no card on itself (:func:`guest_home`), so without a pool its dispatcher starts none."""
     problems = list(new["problems"])
     if new["commit"] != old["commit"]:
         problems.append(f"it runs commit {new['commit']}, the old home {old['host']} runs {old['commit']}")
@@ -315,6 +317,10 @@ def _refuse_unfit(old: dict, new: dict) -> None:
     elif old["pool_hosts"] and not new["pool_hosts"]:
         problems.append(f"{old['host']} places cards on {old['pool_hosts']} pool host(s); fleet/kanban-pool.json and "
                         "fleet/fleet-roles.json name none there")
+    elif new["host"] != (origin or old["host"]) and (new.get("pool_off") or not new["pool_hosts"]):
+        problems.append("its dispatcher would start no card: a home the board moved to starts none on itself, and it "
+                        "places none on a pool host ("
+                        + (new.get("pool_off") or "fleet/kanban-pool.json and fleet/fleet-roles.json name none there") + ")")
     if problems:
         raise MoveRefused(f"{new['host']} is not fit to be the board's home; nothing was changed: " + "; ".join(problems))
 
@@ -736,7 +742,7 @@ def move(plan: MovePlan) -> dict:
         raise MoveRefused(f"{new['host']} is giving its own board to another computer")
     for there in (new, *(End(host, plan.remote_cmd).call("status") for host in plan.also)):
         _refuse_own_boards(there)
-    _refuse_unfit(src.call("fit"), dst.call("fit"))
+    _refuse_unfit(src.call("fit"), dst.call("fit"), old["pointer"]["origin"])
     back = ("--state", HERE, "--epoch", str(old["pointer"]["epoch"]), "--home", old["host"], "--token", token)
     reach = plan.reach or (plan.to if plan.to != HERE else "")
     t0, stopped = clock(), False
