@@ -8317,7 +8317,7 @@ def _dispatch_once_locked(
         # The agent start line (t_5cacdb6f) holds a loop that runs on this host, whatever host the card is placed on: not
         # one on its pool host (kanban_loop_host). The claim asks again for the host it got; `kanban admit` asks there only.
         if wait is None and force_host is None:
-            _start_held = _start_held or _klh.start_hold(False, False, _pause_cache)
+            _start_held = _start_held or _klh.guest_wait("its agent loop would run here") or _sap.load_hold()
             wait = None if _start_held and _host_loop(
                 row, route, row["assignee"] or (_default_assignee if _default_assignee_resolved else None),
                 ask=functools.partial(provider_admission, book=False)) else _start_held
@@ -9235,7 +9235,7 @@ def _dispatch_once_locked(
                 result.placement_waits[row['id']] = spillover.refusal
                 continue
         _start_held = None if _host_loop(row, _review_origin_host, row["assignee"], fallback_selection) else (
-            _start_held or _klh.start_hold(False, False, _pause_cache, book=not dry_run))
+            _start_held or _klh.guest_wait("its agent loop would run here") or _sap.load_hold(book=not dry_run))
         if _start_held is not None:
             if _review_origin_host is not None:
                 spillover.release(_review_origin_host, _review_rid)
