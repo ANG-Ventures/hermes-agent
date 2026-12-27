@@ -345,17 +345,15 @@ def test_an_edit_behind_the_mark_too_long_to_be_masked_is_not_lost_when_the_pers
 
 
 def test_ccd21d5f6272_an_edit_behind_the_mark_that_may_have_no_mask_is_not_lost_when_the_persons_text_stands(fake):
-    """The local text needs a mask and can have none (a copy of what it adds stands above): the conflict stays."""
-    added = "WeS#kRD6V!" "JnLD2d"
-    first = f"Fix the login job.\nit was {added.encode().hex()} before\n{LINE}"
-    card = _card("job", first)
+    """The local text needs a mask and can have none (a copy of the value stands above the match): the conflict stays."""
+    card = _card("job", BODY)
     _sync()
-    iid = _iid(fake, card)
-    fake.person_edit(iid, description=fake.issues[iid]["description"].replace("Fix", "Check"))
+    fake.person_edit(_iid(fake, card), description=SENT.replace("Fix", "Check"))
     _priority(card, 90)
-    later = f"{first}\nand **{added}** too"
-    _edit(card, body=later)
+    _edit(card, body=BODY + "\nBehind it.")
     _sync(code=3, clean=False)
+    later = f"It used {VALUE} once.\n{BODY}\nBehind it too."
+    _edit(card, body=later)
     assert km.mask(later, (), math.inf) is None
     step = cli("linear-release", card, "--stands", "person")
     assert step["exit"] == 2 and _body(card) == later, step
