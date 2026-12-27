@@ -2087,31 +2087,51 @@ def get_tool_calls(turn_id: str) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+# Agent surfaces that run on the gateway's ``local`` route
+# (``gateway.session_policy.SURFACES`` values).
+_LOCAL_ROUTE_SURFACES = ("local", "cli", "tui", "desktop", "acp")
+
+
+def recorded_platforms(platform: str) -> tuple[str, ...]:
+    """Every ``turns.platform`` value a chat on route *platform* records under.
+
+    A CLI, TUI, desktop or editor chat runs on the ``local`` route, but its turns
+    carry the agent's own surface, and one chat can change surface while keeping
+    its chat id (the Bot Chat moves from a terminal to the desktop). Every other
+    route records under its own name (t_cde7ad8a).
+    """
+    return _LOCAL_ROUTE_SURFACES if platform == "local" else (platform or "",)
+
+
 def get_last_turn(platform: str, chat_id: str) -> dict[str, Any] | None:
+    platforms = recorded_platforms(platform)
     with _connect() as conn:
         row = conn.execute(
-            """
+            f"""
             SELECT t.*
             FROM last_turn lt
             JOIN turns t ON t.turn_id = lt.turn_id
-            WHERE lt.platform = ? AND lt.chat_id = ?
+            WHERE lt.platform IN ({','.join('?' * len(platforms))}) AND lt.chat_id = ?
+            ORDER BY t.ts_end DESC
+            LIMIT 1
             """,
-            (platform or "", chat_id or ""),
+            (*platforms, chat_id or ""),
         ).fetchone()
     return _row_to_dict(row)
 
 
 def session_rollup(platform: str, chat_id: str, limit: int = 50) -> dict[str, Any]:
+    platforms = recorded_platforms(platform)
     with _connect() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT turn_id, cost_usd, is_subagent, cost_receipts_json
             FROM turns
-            WHERE platform = ? AND chat_id = ?
+            WHERE platform IN ({','.join('?' * len(platforms))}) AND chat_id = ?
             ORDER BY ts_end DESC
             LIMIT ?
             """,
-            (platform or "", chat_id or "", int(limit)),
+            (*platforms, chat_id or "", int(limit)),
         ).fetchall()
     costs = [float(row["cost_usd"] or 0.0) for row in rows]
     total = sum(costs)
@@ -2199,16 +2219,17 @@ def subagent_rollup(platform: str, chat_id: str, limit: int = 200) -> dict[str, 
     if not platform or not chat_id:
         return {"count": 0, "total_usd": 0.0, "unpriced": 0,
                 "input_tokens": 0, "output_tokens": 0, "models": []}
+    platforms = recorded_platforms(platform)
     with _connect() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT cost_usd, input_tokens, output_tokens, cache_read, model
             FROM turns
-            WHERE is_subagent = 1 AND platform = ? AND chat_id = ?
+            WHERE is_subagent = 1 AND platform IN ({','.join('?' * len(platforms))}) AND chat_id = ?
             ORDER BY ts_end DESC
             LIMIT ?
             """,
-            (platform or "", chat_id or "", int(limit)),
+            (*platforms, chat_id or "", int(limit)),
         ).fetchall()
     total = 0.0
     unpriced = 0

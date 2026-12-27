@@ -24,10 +24,10 @@ def real_env(tmp_path, monkeypatch):
     return store, commands
 
 
-def _seed(store, *, turn_id="turn_x", platform="discord", chat_id="C1", cost=1.26):
+def _seed(store, *, turn_id="turn_x", platform="discord", chat_id="C1", cost=1.26, age=0.0, is_subagent=False):
     import time as _t
     from plugins.blackbox.record import TurnRecord
-    _now = _t.time()
+    _now = _t.time() - age
     rec = TurnRecord(
         turn_id=turn_id, profile="Aegis", provider="openai-codex",
         model="openai-codex/gpt-5.4", platform=platform, chat_id=chat_id,
@@ -36,7 +36,7 @@ def _seed(store, *, turn_id="turn_x", platform="discord", chat_id="C1", cost=1.2
         cache_write_tokens=1000, reasoning_tokens=10, context_used=500_000,
         context_length=1_050_000, cost_usd=cost, cost_status="estimated",
         ts_start=_now - 23.0, ts_end=_now,
-        user_text="hi", final_text="done",
+        user_text="hi", final_text="done", is_subagent=is_subagent,
     )
     store.insert_turn(rec)
     return rec
@@ -90,40 +90,59 @@ def test_cost_top_real(real_env, monkeypatch):
     assert "turn_b" in out  # priciest listed
 
 
-@pytest.mark.parametrize("surface", ["cli", "tui", "desktop"])
-def test_cost_finds_a_local_chats_turns_recorded_under_its_surface(real_env, surface):
-    """The gateway binds platform "local" for every CLI/TUI/desktop chat; the turn row
-    carries the surface. Real session binding, no channel mock (t_cde7ad8a)."""
+def _cost_on(commands, platform, chat_id, args):
+    """/cost under the gateway's real session binding, no channel mock."""
     from gateway.session_context import restore_session_vars, set_session_vars
 
+    tokens = set_session_vars(platform=platform, chat_id=chat_id)
+    try:
+        return commands.handle_cost(args)
+    finally:
+        restore_session_vars(tokens)
+
+
+@pytest.mark.parametrize("surface", ["cli", "tui", "desktop", "acp"])
+def test_cost_finds_a_local_chats_turns_recorded_under_its_surface(real_env, surface):
+    """The gateway binds platform "local" for every CLI/TUI/desktop/editor chat; the
+    turn row carries the surface (t_cde7ad8a)."""
     store, commands = real_env
     _seed(store, turn_id="mine", platform=surface, chat_id="local-a")
 
-    def cost(args, chat_id):
-        tokens = set_session_vars(platform="local", chat_id=chat_id)
-        try:
-            return commands.handle_cost(args)
-        finally:
-            restore_session_vars(tokens)
-
-    assert "Turn Cost: $1.26" in cost("", "local-a")
-    assert "Turn Cost: $1.26" in cost("mine", "local-a")
-    assert "$1.26 over 1 turns" in cost("session", "local-a")
-    assert f"platform={surface} chat_id=local-a" in cost("debug", "local-a")
+    assert "Turn Cost: $1.26" in _cost_on(commands, "local", "local-a", "")
+    assert "Turn Cost: $1.26" in _cost_on(commands, "local", "local-a", "mine")
+    assert "$1.26 over 1 turns" in _cost_on(commands, "local", "local-a", "session")
     # Another local chat still sees nothing of it.
-    assert cost("", "local-b") == commands._NO_TURNS
-    assert cost("mine", "local-b") == commands._NOT_FOUND
+    assert _cost_on(commands, "local", "local-b", "") == commands._NO_TURNS
+    assert _cost_on(commands, "local", "local-b", "mine") == commands._NOT_FOUND
+
+
+def test_cost_keeps_a_local_chats_turns_when_it_changes_surface(real_env):
+    """A terminal Bot Chat moves to the desktop with the same chat id; a messaging chat
+    that shares the id, though newer, is not part of it."""
+    store, commands = real_env
+    _seed(store, turn_id="old", platform="cli", chat_id="bot", cost=1.0, age=300)
+    _seed(store, turn_id="old-sub", platform="cli", chat_id="bot", cost=0.5, age=200,
+          is_subagent=True)
+    _seed(store, turn_id="new", platform="desktop", chat_id="bot", cost=2.0, age=100)
+    _seed(store, turn_id="tg", platform="telegram", chat_id="bot", cost=9.0)
+
+    assert "Turn Cost: $2" in _cost_on(commands, "local", "bot", "")
+    assert "Turn Cost: $1" in _cost_on(commands, "local", "bot", "old")
+    session = _cost_on(commands, "local", "bot", "session")
+    assert "$3.5 over 3 turns" in session and "Subagents: $0.5 across 1 turn(s)" in session
+    assert _cost_on(commands, "local", "bot", "tg") == commands._NOT_FOUND
 
 
 def test_cost_messaging_route_is_matched_exactly(real_env):
     """Only the "local" route is translated: a shared chat id on another platform stays hidden."""
-    from gateway.session_context import restore_session_vars, set_session_vars
-
     store, commands = real_env
     _seed(store, turn_id="tg", platform="telegram", chat_id="42")
-    tokens = set_session_vars(platform="discord", chat_id="42")
-    try:
-        assert commands.handle_cost("") == commands._NO_TURNS
-        assert commands.handle_cost("tg") == commands._NOT_FOUND
-    finally:
-        restore_session_vars(tokens)
+    _seed(store, turn_id="cli", platform="cli", chat_id="42")
+    assert _cost_on(commands, "discord", "42", "") == commands._NO_TURNS
+    assert _cost_on(commands, "discord", "42", "tg") == commands._NOT_FOUND
+    assert "$1.26 over 1 turns" in _cost_on(commands, "telegram", "42", "session")
+
+
+def test_cost_debug_reports_a_missing_store_as_missing(real_env):
+    _store, commands = real_env
+    assert "exists=False" in _cost_on(commands, "local", "local-a", "debug")
