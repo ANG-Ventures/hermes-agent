@@ -1435,8 +1435,8 @@ class MessageRepository(Protocol):
         """Whether any row of the session, of any visibility, carries the platform message id; rows whose display metadata sets ``unless_flag`` do not count."""
         ...
 
-    def knows_platform_message_id(self, platform_message_id: str, unless_flag: Optional[str] = None) -> bool:
-        """``has_platform_message_id`` over every session of the store. Only for a platform whose message ids are unique across its chats."""
+    def knows_platform_message_id(self, platform_message_id: str, *, unless_flag: str, transport_profile: Optional[str] = None) -> bool:
+        """``has_platform_message_id`` over every session of the store, without the sessions that name another ``transport_profile`` than the given one. Only for a platform whose message ids are unique across its chats."""
         ...
 
     def active_user_row_by_message_uid(self, session_id: SessionId, message_uid: str) -> Optional[tuple[MessageId, JsonValue, Optional[str]]]:

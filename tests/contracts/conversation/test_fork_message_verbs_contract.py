@@ -63,8 +63,16 @@ def test_a_platform_message_is_known_to_the_store_whatever_its_session(store):
     store.messages.append("other", NewMessage("user", "hi", platform_message_id="42"))
     _user(store, "voice", platform_message_id="43", display_metadata={UNANSWERED_VOICE_NOTE_KEY: True})
     knows = store.messages.knows_platform_message_id
-    assert (knows("42"), knows("4"), knows("43")) == (True, False, True)
-    assert (knows("42", unless_flag=UNANSWERED_VOICE_NOTE_KEY), knows("43", unless_flag=UNANSWERED_VOICE_NOTE_KEY)) == (True, False)
+    assert [knows(id_, unless_flag=UNANSWERED_VOICE_NOTE_KEY) for id_ in ("42", "4", "43")] == [True, False, False]
+
+
+def test_a_platform_message_another_bot_took_is_not_known_for_this_one(store):
+    store.sessions.create(NewSession("theirs", "discord", transport_profile="work"))
+    store.messages.append("theirs", NewMessage("user", "hi", platform_message_id="42"))
+    _user(store, "no bot named", platform_message_id="43")
+    found = {(id_, bot): store.messages.knows_platform_message_id(
+        id_, unless_flag=UNANSWERED_VOICE_NOTE_KEY, transport_profile=bot) for id_ in ("42", "43") for bot in ("work", "default")}
+    assert found == {("42", "work"): True, ("42", "default"): False, ("43", "work"): True, ("43", "default"): True}
 
 
 def test_a_steered_message_is_found_by_the_id_in_its_origin_header(store):

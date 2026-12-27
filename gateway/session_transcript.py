@@ -539,21 +539,26 @@ class SessionTranscriptMixin(SessionStoreHost):
             logger.debug("has_platform_message_id lookup failed", exc_info=True)
             return False
 
-    def knows_platform_message_id_answerable(self, platform_message_id: str) -> tuple[bool, bool]:
+    def knows_platform_message_id_answerable(self, platform_message_id: str, bot: Optional[str] = None) -> tuple[bool, bool]:
         """``has_platform_message_id_answerable`` over every session of every profile this gateway routes to: a
         message can be answered in another session than its channel's (a new thread, the session before a reset).
-        Only for a platform whose message ids are unique across its chats."""
+        Only for a platform whose message ids are unique across its chats. ``bot`` is the receiving bot's
+        ``transport_profile``: a message that names two bots of this gateway runs once for each, so a session of
+        another bot does not count, and neither does a profile this bot never routed to."""
         from gateway.auto_resume import UNANSWERED_VOICE_NOTE_KEY
         try:
             # One routing key per profile names that profile's store; None is the launch profile's.
-            keys = {None: None, **{self._named_profile_for_key(key): key for key in list(self._entries)}}
+            keys = {None: None, **{
+                self._named_profile_for_key(key): key for key, entry in list(self._entries.items())
+                if bot is None or getattr(entry, "transport_profile", None) in (None, bot)}}
             for profile, key in keys.items():
                 if profile is not None and self._profile_home_for_key(key) is None:
                     continue  # a deleted profile has no store left to ask
                 store = self._persistence_for_key(key)
                 if store is None:
                     return (False, False)
-                if store.messages.knows_platform_message_id(platform_message_id, unless_flag=UNANSWERED_VOICE_NOTE_KEY):
+                if store.messages.knows_platform_message_id(
+                        platform_message_id, unless_flag=UNANSWERED_VOICE_NOTE_KEY, transport_profile=bot):
                     return (True, True)
             return (True, False)
         except Exception:

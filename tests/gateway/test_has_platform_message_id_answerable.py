@@ -4,6 +4,7 @@ Unit-proves SessionStore.has_platform_message_id_answerable returns the
 tri-state (answered, present) — distinguishing "provably absent" from
 "could not determine" — which the backfill relies on to fail toward no-dup.
 """
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -88,6 +89,10 @@ def test_every_routed_profiles_store_is_asked(tmp_path, monkeypatch):
     try:
         assert store.knows_platform_message_id_answerable("42") == (True, True)
         assert store.knows_platform_message_id_answerable("43") == (True, False)
+        # A profile only another bot routed to is not asked, so its store cannot stop this bot's sweep.
+        store._entries["agent:work:discord:group:1"] = SimpleNamespace(transport_profile="work")
+        assert store.knows_platform_message_id_answerable("42", "default") == (True, False)
+        assert store.knows_platform_message_id_answerable("42", "work") == (True, True)
         monkeypatch.setattr(store, "_persistence_for_key", lambda _key: None)
         assert store.knows_platform_message_id_answerable("42") == (False, False)
     finally:

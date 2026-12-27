@@ -462,9 +462,12 @@ class MessageReadsMixin(MessageBase):
             and not (unless_flag and (row.message.display_metadata or {}).get(unless_flag))
             for row in transcript.rows)
 
-    def knows_platform_message_id(self, platform_message_id: str, unless_flag: Optional[str] = None) -> bool:
+    def knows_platform_message_id(self, platform_message_id: str, *, unless_flag: str, transport_profile: Optional[str] = None) -> bool:
+        scope = self._backend.scope
+        sessions = self._sessions(scope)
         return any(self.has_platform_message_id(SessionId(sid), platform_message_id, unless_flag)
-                   for sid in self._ns(self._backend.scope)["transcripts"])
+                   for sid in self._ns(scope)["transcripts"]
+                   if transport_profile is None or sessions.get(sid, {}).get("transport_profile") in (None, transport_profile))
 
     def _active_users(self, session_id: SessionId) -> list[_StoredRow]:
         transcript = self._transcript(self._backend.scope, session_id)

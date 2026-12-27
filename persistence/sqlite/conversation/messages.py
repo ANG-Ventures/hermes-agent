@@ -824,10 +824,10 @@ class SQLiteMessageRepository:
         with _refusals(holder, session_id):
             return has_platform_message_id(holder, session_id, platform_message_id, unless_flag)
 
-    def knows_platform_message_id(self, platform_message_id: str, unless_flag: Optional[str] = None) -> bool:
+    def knows_platform_message_id(self, platform_message_id: str, *, unless_flag: str, transport_profile: Optional[str] = None) -> bool:
         holder = self._store.holder()
         with _refusals(holder):
-            return knows_platform_message_id(holder, platform_message_id, unless_flag)
+            return knows_platform_message_id(holder, platform_message_id, unless_flag, transport_profile)
 
     def active_user_row_by_message_uid(self, session_id: SessionId, message_uid: str) -> Optional[tuple[MessageId, JsonValue, Optional[str]]]:
         holder = self._store.holder()

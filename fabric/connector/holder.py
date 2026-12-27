@@ -63,7 +63,7 @@ class Taken:
         sent_at = ((int(message_id) >> 22) + _DISCORD_EPOCH_MS) / 1000  # a Discord id begins with its time
         return True, sent_at < self._buffer.since or self._buffer.has_taken(message_id)
 
-    def knows_platform_message_id_answerable(self, message_id: str) -> tuple[bool, bool]:
+    def knows_platform_message_id_answerable(self, message_id: str, _bot: str | None = None) -> tuple[bool, bool]:
         return self.has_platform_message_id_answerable("", message_id)
 
 

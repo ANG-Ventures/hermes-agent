@@ -283,6 +283,31 @@ async def test_a_mention_answered_in_its_own_thread_is_not_run_again(_tmp_home, 
 
 
 @pytest.mark.asyncio
+async def test_a_mention_only_another_bot_of_the_gateway_ran_is_recovered(_tmp_home):
+    """One gateway, two bots: a message that names both runs once for each, so the other bot's row is no answer."""
+    adapter, store, db = _build_adapter_with_store(_tmp_home)
+    runner = adapter._message_handler.__self__
+    runner.config.multiplex_profiles = True
+    adapter.gateway_runner = runner
+    author = _FakeAuthor(11111)
+    channel = _FakeChannel(987030, [])
+    channel._messages = [_make_msg(70030, author, channel), _make_msg(70031, author, channel)]
+    for message_id, bot in (("70030", "work"), ("70031", "default")):
+        seed_session(db, f"sess-{bot}", "discord", transport_profile=bot)
+        append_row(db, session_id=f"sess-{bot}", role="user", content="hi", platform_message_id=message_id)
+
+    adapter._restart_recovery.mark_channel_active(str(channel.id))
+    adapter._client = SimpleNamespace(
+        user=_FakeAuthor(99999, "bot", bot=True),
+        get_channel=lambda _id: channel,
+        fetch_channel=AsyncMock(return_value=channel),
+    )
+
+    await adapter._backfill_missed_messages()
+    assert [m.id for m in adapter._dispatched] == [70030]
+
+
+@pytest.mark.asyncio
 async def test_backfill_when_transcript_authority_unavailable_does_not_double_inject(_tmp_home, monkeypatch):
     """AC-15 / INV-9: when the authority cannot answer (lookup raises), the
     channel's recovery is skipped — never recover on 'don't know'."""
