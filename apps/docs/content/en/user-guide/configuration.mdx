@@ -217,6 +217,7 @@ The kanban board can store facts about a card as rows instead of working them ou
 ```yaml
 records:
   prs: "off"   # which pull requests belong to a card
+  conversations: "off"   # one lasting id per chat, in gateway/conversations.db; the gateway writes it
 ```
 
 | Value | Effect |
@@ -226,6 +227,8 @@ records:
 | `"on"` | Rows are written. A row that fails also fails the board write |
 
 Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. With `records.prs` in `shadow` or `on`, `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
+
+For `records.conversations`, `shadow` and `on` do the same: a row that fails is logged, the message is still answered, and the next save of that route writes the row again.
 
 ## Environment Variable Substitution
 
