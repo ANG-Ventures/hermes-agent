@@ -63,6 +63,9 @@ class Taken:
         sent_at = ((int(message_id) >> 22) + _DISCORD_EPOCH_MS) / 1000  # a Discord id begins with its time
         return True, sent_at < self._buffer.since or self._buffer.has_taken(message_id)
 
+    def knows_platform_message_id_answerable(self, message_id: str) -> tuple[bool, bool]:
+        return self.has_platform_message_id_answerable("", message_id)
+
 
 class KeptShelf(MediaShelf):
     """The server's shelf on the buffer's file: an id is good as long as an event that names it waits, however long

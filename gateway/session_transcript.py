@@ -539,6 +539,27 @@ class SessionTranscriptMixin(SessionStoreHost):
             logger.debug("has_platform_message_id lookup failed", exc_info=True)
             return False
 
+    def knows_platform_message_id_answerable(self, platform_message_id: str) -> tuple[bool, bool]:
+        """``has_platform_message_id_answerable`` over every session of every profile this gateway routes to: a
+        message can be answered in another session than its channel's (a new thread, the session before a reset).
+        Only for a platform whose message ids are unique across its chats."""
+        from gateway.auto_resume import UNANSWERED_VOICE_NOTE_KEY
+        try:
+            # One routing key per profile names that profile's store; None is the launch profile's.
+            keys = {None: None, **{self._named_profile_for_key(key): key for key in list(self._entries)}}
+            for profile, key in keys.items():
+                if profile is not None and self._profile_home_for_key(key) is None:
+                    continue  # a deleted profile has no store left to ask
+                store = self._persistence_for_key(key)
+                if store is None:
+                    return (False, False)
+                if store.messages.knows_platform_message_id(platform_message_id, unless_flag=UNANSWERED_VOICE_NOTE_KEY):
+                    return (True, True)
+            return (True, False)
+        except Exception:
+            logger.debug("knows_platform_message_id lookup failed", exc_info=True)
+            return (False, False)
+
     def transcript_route(self, session_id: str) -> str:
         """The session id ``load_transcript`` reads for *session_id* (reroutes, then compression tip)."""
         return self._compression_tip_for_session_id(self._follow_reroutes(session_id)) or session_id

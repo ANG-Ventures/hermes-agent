@@ -416,7 +416,7 @@ except ImportError:
     from ffmpeg_utils import resolve_ffmpeg_executable
 
 from plugins.platforms.discord.restart_backfill_window import (
-    ConnectionOutageState, DiscordOutageMixin, anchor_epoch, read_missed_window, warn_uncovered_span)
+    ConnectionOutageState, DiscordOutageMixin, already_taken, anchor_epoch, read_missed_window, warn_uncovered_span)
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 
 from gateway.config import Platform, PlatformConfig, discord_channel_id_from_link
@@ -6150,23 +6150,16 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
                         # Transcript authority check with the INV-9 answerability
                         # gate: recover ONLY on a positive "absent" answer.
-                        if session_id is not None and store is not None:
-                            answered, present = store.has_platform_message_id_answerable(
-                                session_id, msg_id
-                            )
-                            if not answered:
-                                # Unanswerable authority: fail toward no-dup —
-                                # skip THIS channel's recovery for the sweep
-                                # (INV-9). Do not recover anything we cannot
-                                # confirm is absent.
-                                channel_unanswerable = True
-                                break
-                            if present:
-                                skipped_in_transcript += 1
-                                continue
-                        # session_id is None ⇒ no session ever for this channel ⇒
-                        # nothing persisted ⇒ vacuously absent ⇒ recover through
-                        # the normal auth path (D-7).
+                        answered, present = already_taken(store, session_id, msg_id)
+                        if not answered:
+                            # Unanswerable authority: fail toward no-dup — skip THIS channel's recovery
+                            # for the sweep (INV-9). Do not recover anything we cannot confirm is absent.
+                            channel_unanswerable = True
+                            break
+                        if present:
+                            skipped_in_transcript += 1
+                            continue
+                        # Absent from every session ⇒ recover through the normal auth path (D-7).
 
                         # Re-inject through the FULL normal handler (INV-4): same
                         # dedup / self / system / bot / allowlist / mention gates

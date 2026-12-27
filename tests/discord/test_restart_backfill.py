@@ -257,6 +257,31 @@ async def test_backfill_skips_message_already_in_transcript(_tmp_home):
     assert adapter._dispatched == []
 
 
+@pytest.mark.parametrize("channel_has_a_session", [True, False])
+@pytest.mark.asyncio
+async def test_a_mention_answered_in_its_own_thread_is_not_run_again(_tmp_home, channel_has_a_session):
+    """The mention was read in the channel and answered in a new thread, so its row is in the thread's session.
+    A second mention, which no session holds, is still recovered."""
+    adapter, store, db = _build_adapter_with_store(_tmp_home)
+    author = _FakeAuthor(11111)
+    channel = _FakeChannel(987020, [])
+    channel._messages = [_make_msg(70020, author, channel), _make_msg(70021, author, channel)]
+    if channel_has_a_session:
+        _seed_session_for_channel(adapter, store, db, channel, author)
+    seed_session(db, "sess-thread-70020", "discord")
+    append_row(db, session_id="sess-thread-70020", role="user", content="hi", platform_message_id="70020")
+
+    adapter._restart_recovery.mark_channel_active(str(channel.id))
+    adapter._client = SimpleNamespace(
+        user=_FakeAuthor(99999, "bot", bot=True),
+        get_channel=lambda _id: channel,
+        fetch_channel=AsyncMock(return_value=channel),
+    )
+
+    await adapter._backfill_missed_messages()
+    assert [m.id for m in adapter._dispatched] == [70021]
+
+
 @pytest.mark.asyncio
 async def test_backfill_when_transcript_authority_unavailable_does_not_double_inject(_tmp_home, monkeypatch):
     """AC-15 / INV-9: when the authority cannot answer (lookup raises), the

@@ -58,6 +58,15 @@ def test_a_flagged_row_does_not_count_as_a_delivered_platform_message(store):
     assert [m.content for m in store.messages.read_conversation(SID, ConversationRequest(repair_alternation=True))] == []
 
 
+def test_a_platform_message_is_known_to_the_store_whatever_its_session(store):
+    store.sessions.create(NewSession("other", "cli"))
+    store.messages.append("other", NewMessage("user", "hi", platform_message_id="42"))
+    _user(store, "voice", platform_message_id="43", display_metadata={UNANSWERED_VOICE_NOTE_KEY: True})
+    knows = store.messages.knows_platform_message_id
+    assert (knows("42"), knows("4"), knows("43")) == (True, False, True)
+    assert (knows("42", unless_flag=UNANSWERED_VOICE_NOTE_KEY), knows("43", unless_flag=UNANSWERED_VOICE_NOTE_KEY)) == (True, False)
+
+
 def test_a_steered_message_is_found_by_the_id_in_its_origin_header(store):
     _user(store, f'{STEER_ORIGIN_HEADER}\n{{"message_id": "77", "chat": 1}}\n\nhello')
     _user(store, "the prompt", display_kind="steer", api_content=f'{STEER_ORIGIN_HEADER}\n{{"message_id": 78, "chat": 1}}')

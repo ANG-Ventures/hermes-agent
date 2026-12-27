@@ -63,6 +63,19 @@ async def read_missed_window(channel: Any, *, anchor: Any, restart_anchor: Any, 
     return sorted(earlier + recent, key=lambda msg: int(msg.id)), True
 
 
+def already_taken(store: Any, session_id: Optional[str], message_id: str) -> tuple[bool, bool]:
+    """``(answered, present)``: whether a gateway session holds this message, so it must not run again.
+
+    The channel's own session is asked first, because it also knows the messages that came in by /steer. Then every
+    session: a mention answered in a new thread is stored under that thread, not under the channel it was read from.
+    """
+    if session_id is not None:
+        answered, present = store.has_platform_message_id_answerable(session_id, message_id)
+        if not answered or present:
+            return answered, present
+    return store.knows_platform_message_id_answerable(message_id)
+
+
 class ConnectionOutageState:
     """The first loss of the current outage, kept in the restart-recovery state file.
 
