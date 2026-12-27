@@ -275,6 +275,7 @@ def _other(home, conn, *acts):
     ([lambda c, t: kb.complete_task(c, t, summary="ok"), _raw_ready], "approved"),
     ([_raw_ready], "withdrawn"),
     ([lambda c, t: _raw(c, t, "done"), _raw_ready], "withdrawn"),
+    ([lambda c, t: _raw(c, t, "blocked"), lambda c, t: _raw(c, t, "review"), lambda c, t: _send_back(c, t)], "withdrawn"),
 ])
 def test_a_verdict_never_joins_a_review_that_another_process_ended(home, conn, ended, outcome):
     tid = _in_review(conn)
@@ -292,6 +293,7 @@ def test_a_verdict_never_joins_a_review_that_another_process_ended(home, conn, e
 
 @pytest.mark.parametrize("move", [_raw_ready, lambda c, t: _raw(c, t, "ready"),   # with a human assignee it goes on to todo
                                   lambda c, t: kb.block_task(c, t, kind="needs_input", reason="wait"),
+                                  lambda c, t: _wait_for_parent(c, t),
                                   lambda c, t: (_raw(c, t, "blocked"), _raw(c, t, "review"))])
 def test_a_verdict_on_a_card_another_process_took_out_of_review_has_no_cycle(home, conn, move):
     tid = _in_review(conn)
@@ -306,6 +308,16 @@ def test_a_raw_entry_from_a_block_another_process_made_is_another_review(home, c
     _other(home, conn, lambda c: kb.block_task(c, tid, kind="needs_input", reason="wait"))
     _raw(conn, tid, "review")
     assert [c[::2] for c in _cycles(conn)] == [("worker", "withdrawn"), (None, None)]
+
+
+def test_a_cycle_opened_late_still_ends_with_its_own_review(home, conn):
+    rec.switch(home, reviews="off")
+    tid = _in_review(conn)
+    rec.switch(home, reviews="shadow")
+    assert kb.assign_task(conn, tid, "human:two")   # opens the cycle, by an event that is no hand-off
+    _other(home, conn, *[lambda c, to=to: _raw(c, tid, to) for to in ("done", "todo", "review")])
+    kb.add_comment(conn, tid, "worker", APPROVE)
+    assert _verdicts(conn, "verdict", "cycle_id") == [("no_verdict", 1), ("approve", None)]
 
 
 def test_what_another_process_did_inside_a_review_leaves_it_the_same_one(home, conn):
