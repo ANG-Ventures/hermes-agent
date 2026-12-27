@@ -42,6 +42,7 @@ import argparse
 import dataclasses
 import json
 import math
+import statistics
 import sys
 import threading
 from pathlib import Path
@@ -283,6 +284,17 @@ def _estimate(klass, host, history, seed, *, p, window, min_rows):
     seeded = [ax for ax in AXES if v[ax] is None]
     return Estimate(**{ax: max(FLOOR[ax], v[ax] if v[ax] is not None else getattr(seed, ax)) for ax in AXES},
                     cpu_s=v["cpu_s"], wall_s=v["wall_s"], source=source), seeded
+
+
+def ram_spread(klass: str, host: str, history: Iterable[Mapping]) -> Optional[tuple]:
+    """(average, standard deviation, runs) of ram_gb over the runs estimate() reads for ``klass`` on ``host``: its last
+    WINDOW there, the fleet's when the host has fewer than MIN_ROWS; None when both do (t_41191d93)."""
+    rows, by_host = _class_rows(history, klass)
+    for pick in (by_host.get(host, []), rows):
+        xs = [float(r["ram_gb"]) for r in pick[-WINDOW:] if _num(r.get("ram_gb")) and r["ram_gb"] >= 0]
+        if len(xs) >= MIN_ROWS:
+            return statistics.fmean(xs), statistics.stdev(xs), len(xs)
+    return None
 
 
 def table_seed_for(table):
