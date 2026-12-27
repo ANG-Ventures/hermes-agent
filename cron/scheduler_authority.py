@@ -95,7 +95,10 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
               'extra_prompt': extra_prompt}
     root = get_hermes_home() / 'cron' / 'admissions'
     journal = journal_path(params['job_id'], params['request_id'])
-    record: dict[str, Any] = {'params': params, 'receipt': None}
+    # ``run_instructions``: what a person asked of this run, for the delivery a recovery finishes. ``params``
+    # cannot say it: its ``extra_prompt`` may be an event's data or carry the late-fire note.
+    record: dict[str, Any] = {'params': params, 'receipt': None, 'run_instructions': (
+        None if job.get('_run_prompt_from_event') else job.get('_run_prompt'))}
     if journal.exists():
         record = json.loads(journal.read_text(encoding='utf-8-sig'))
         if record['params'] != params:
@@ -305,7 +308,7 @@ def reconcile_pending(*, allow_connect=True):
             job = dict(state['job'], **(state.get('job_flags') or {}))
             job['execution_id'] = params['request_id']
             job['_run_session_id'] = state.get('session_id')
-            job['_run_prompt'] = params.get('extra_prompt')
+            job['_run_prompt'] = record.get('run_instructions')
             # The same result verdicts as the ordinary tail: an agent-declared [CRON_FAILURE] and a
             # blank answer are failures, whichever process books them.
             success, error, declared = _apply_agent_failure_marker(job, success, error, answer)

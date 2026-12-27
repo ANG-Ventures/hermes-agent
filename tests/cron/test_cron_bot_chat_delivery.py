@@ -160,14 +160,28 @@ def test_the_follow_up_turn_carries_the_jobs_own_prompt(tmp_path, monkeypatch, p
     assert "a" * 36 not in message and "opaque-demo-credential" not in message
 
 
+class _gateway_that_dies_on_submit:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
+    async def rpc(self, _method, **_params):
+        raise ConnectionError("gateway died")
+
+
+@pytest.mark.parametrize("given_by", ["a person", "an event"])
 @pytest.mark.parametrize("route", ["in process", "worker process", "recovered receipt"])
-def test_text_given_for_one_run_reaches_the_run_and_the_follow_up_turn(tmp_path, monkeypatch, route):
+def test_text_given_for_one_run_reaches_the_run_and_the_follow_up_turn(tmp_path, monkeypatch, route, given_by):
     """``cronjob(action='run', prompt=...)`` can carry a limit for that run alone. The turn that acts on the
-    output needs it as much as the stored prompt, whichever process ran or finished the job (t_a9a93455)."""
+    output needs it as much as the stored prompt, whichever process ran or finished the job. A webhook's event
+    text takes the same way into the run, but it is outside data: it never leaves as instructions (t_a9a93455)."""
     import json
 
     from bots import live_delivery as mailbox
     from cron import delivery_queue, executions, jobs, scheduler, scheduler_authority
+    from tools import cronjob_tools
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "state.db").write_text("")
@@ -194,14 +208,19 @@ def test_text_given_for_one_run_reaches_the_run_and_the_follow_up_turn(tmp_path,
             fire = executions.create_execution(job["id"], source="test")["id"]
             with executions._transaction() as conn:  # a firer that died before its tail
                 conn.execute("UPDATE executions SET process_id=?,pid=? WHERE id=?", ("old-owner", 999999, fire))
+            fired = dict(job, _run_prompt=only_now, **({"_run_prompt_from_event": True} if given_by == "an event" else {}))
+            monkeypatch.setattr("hermes_cli.gateway_client.connect_gateway", _gateway_that_dies_on_submit)
+            with pytest.raises(scheduler_authority.CronExecutionUnknown):
+                scheduler_authority.run_canonical_job(fired, extra_prompt=only_now, execution_id=fire)
             journal = scheduler_authority.journal_path(job["id"], fire)
-            journal.parent.mkdir(parents=True, exist_ok=True)
-            journal.write_text(json.dumps({
-                "params": {"job_id": job["id"], "request_id": fire, "extra_prompt": only_now},
+            journal.write_text(json.dumps(json.loads(journal.read_text()) | {
                 "refusal": [True, "document", "3 drafts ready", None], "job": job}))
             scheduler_authority.reconcile_pending()
         else:
-            scheduler.run_one_job(dict(job), extra_prompt=only_now)
+            if given_by == "an event":
+                cronjob_tools.execute_job_for_event(job["id"], only_now)
+            else:
+                scheduler.run_one_job(dict(job), extra_prompt=only_now)
             for payload in handed_off:  # what the worker process reads back
                 worker_job = json.loads(payload)
                 monkeypatch.setenv("_HERMES_CRON_EXTERNAL_WORKER", worker_job["execution_id"])
@@ -212,8 +231,11 @@ def test_text_given_for_one_run_reaches_the_run_and_the_follow_up_turn(tmp_path,
         assert only_now not in json.dumps(jobs.get_job(job["id"]))  # one run only
 
     [message] = admitted
-    assert message.index("Draft replies to new mail.") < message.index("do not contact Dana") \
-        < message.index("3 drafts ready")
+    assert message.index("Draft replies to new mail.") < message.index("3 drafts ready")
+    if given_by == "an event":
+        assert "do not contact Dana" not in message
+    else:
+        assert message.index("Draft replies") < message.index("do not contact Dana") < message.index("3 drafts ready")
     assert "a" * 36 not in message
 
 

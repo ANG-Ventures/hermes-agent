@@ -63,13 +63,19 @@ def test_room_target_resolves_and_posts_job_output(room_store, monkeypatch):
     assert posts[0]["actor"] == {"kind": "user", "id": "cron:j1", "display_name": "Digest"}
 
 
-def _member_prompt(db) -> str:
-    """The prompt of the turn the room's planner starts next."""
+def _member_prompt(db, *, reply: str | None = None) -> str:
+    """The prompt of the turn the room's planner starts next; with *reply*, that turn is then settled with it."""
     from gateway import hosted_room_discussion as discussion
+    profiles = ("alpha", "beta")
     with _handle(db) as store:
         room = dict(hosted_rooms.room_state(store, placement=_placement(db), room_id=ROOM_ID), members=MEMBERS)
         events = hosted_rooms.read_events(store, placement=_placement(db), room_id=ROOM_ID)["events"]
-    return discussion.plan_next_task(room, events, local_profiles=("alpha", "beta")).task.payload["prompt"]
+        task = discussion.plan_next_task(room, events, local_profiles=profiles).task
+        if reply is not None:
+            for event in discussion.plan_publication(room, events, task, status="settled", execution_generation=1,
+                                                     result={"text": reply}, local_profiles=profiles).events:
+                hosted_rooms.append_event(store, placement=_placement(db), **event.append_kwargs(ROOM_ID))
+    return task.payload["prompt"]
 
 
 def test_a_mentioned_members_turn_carries_the_jobs_own_limits(room_store):
@@ -85,6 +91,18 @@ def test_a_mentioned_members_turn_carries_the_jobs_own_limits(room_store):
     assert "a" * 36 not in str(post) and "opaque-demo-credential" not in str(post)
     prompt = _member_prompt(room_store)
     assert prompt.index("Never send an email.") < prompt.index("3 drafts ready")
+
+
+def test_a_long_reply_never_pushes_the_job_out_of_the_next_members_turn(room_store):
+    """Each member the job addressed acts on its output, so the output and its limits outlast a peer's long
+    reply in the prompt budget; the reply is what gets cut (t_a9a93455)."""
+    job = _job(prompt="Never send an email. " + "i" * 30_000)
+    assert delivery._deliver_result(job, "@all 3 drafts ready " + "o" * 50_000 + " END-OF-OUTPUT") is None
+
+    _member_prompt(room_store, reply="First take. " + "r" * 55_000)
+    prompt = _member_prompt(room_store)
+
+    assert prompt.index("Never send an email.") < prompt.index("END-OF-OUTPUT") < prompt.index("First take.")
 
 
 def test_a_post_that_mentions_nobody_records_no_instructions(room_store):

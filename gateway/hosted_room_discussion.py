@@ -677,17 +677,29 @@ def _build_prompt(
         "- Mention a teammate by handle to pull them into the next round; do not repeat points already made.",
         "- Never reveal content from private conversations. Your reply is published verbatim."]
     fixed_bytes = len("\n".join([*opening, *rules]).encode("utf-8"))
-    available = max(0, driver.MAX_PROMPT_BYTES - fixed_bytes - 1)
+    omitted = "  [Earlier content omitted to fit this turn.]"
+    available = max(0, driver.MAX_PROMPT_BYTES - fixed_bytes - len(omitted) - 2)
     selected: list[str] = []
+    # The post this member acts on, with its job's limits, is reserved first: a peer's long reply is cut, never it.
+    job_post = next((event for event in delta if event.payload.get("job_instructions")), None)
+    job_line = _truncate_utf8_text(
+        f"  {_format_message(job_post)}", max_bytes=max(0, available - 1)) if job_post is not None else ""
+    available -= len(job_line.encode("utf-8")) + 1 if job_line else 0
     for event in reversed(delta):
+        if event is job_post:
+            selected.append(job_line)
+            job_line = ""
+            continue
         line = f"  {_format_message(event)}"
         if (line_bytes := len(line.encode("utf-8")) + 1) > available:
             if not selected and available > 32:
-                selected.append(_truncate_utf8_text(line, max_bytes=available))
-            selected.append("  [Earlier content omitted to fit this turn.]")
+                selected.append(_truncate_utf8_text(line, max_bytes=available - 1))
+            selected.append(omitted)
             break
         selected.append(line)
         available -= line_bytes
+    if job_line:  # older than the cut above
+        selected.append(job_line)
     selected.reverse()
     if len((prompt := "\n".join([*opening, *selected, *rules])).encode("utf-8")) > driver.MAX_PROMPT_BYTES:
         raise DiscussionValidationError("Discussion prompt exceeds the driver limit")

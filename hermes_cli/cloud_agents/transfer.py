@@ -227,11 +227,9 @@ def check_receivable(status: dict[str, Any], name: str) -> None:
 def back_up(progress: Progress) -> tuple[Path, int]:
     """A full ``hermes backup --routines-paused`` of this Hermes home into its ``backups/`` folder,
     and how many scheduled jobs it carries paused. Pausing them in the archive, not only in the
-    receiver's restore, keeps a cloud agent older than ``--routines-paused`` from running them.
-    Prints the conversations the backup leaves out, which its captured output would hide from the sender."""
+    receiver's restore, keeps a cloud agent older than ``--routines-paused`` from running them."""
     from hermes_cli.backup import run_backup
     from hermes_cli.backup_keep_host import ROUTINES_PAUSED_LINE
-    from hermes_cli.backup_restore import print_left_out
     from hermes_constants import get_default_hermes_root
 
     out = get_default_hermes_root() / "backups" / f"hermes-transfer-{datetime.now():%Y-%m-%d-%H%M%S}.zip"
@@ -246,8 +244,6 @@ def back_up(progress: Progress) -> tuple[Path, int]:
     if not complete:
         out.unlink(missing_ok=True)
         raise TransferError("The backup did not complete, so nothing was sent.\n" + "\n".join(lines)[-600:])
-    with zipfile.ZipFile(out) as archive:
-        print_left_out(archive.comment)
     paused = next((line[len(ROUTINES_PAUSED_LINE):] for line in lines if line.startswith(ROUTINES_PAUSED_LINE)), "0")
     return out, int(paused) if paused.isdigit() else 0
 
@@ -380,8 +376,13 @@ def transfer(dashboard: AgentDashboard, name: str, progress: Progress,
     Nous sign-in's home, not necessarily the Hermes home this command was run for."""
     status = wait_reachable(dashboard, progress, sleep=sleep)
     check_receivable(status, name)
+    from hermes_cli.backup_restore import print_left_out
+
     archive, paused = source.run(back_up, progress)
     try:
+        # The backup's own output is captured, so the sender hears here which conversations are not sent.
+        with zipfile.ZipFile(archive) as backup:
+            print_left_out(backup.comment, limit=None)
         progress(f"Copying {archive.stat().st_size / 1e6:.1f} MB to {name} ...")
         size, upload_id = copy_archive(dashboard, archive, on_fraction, sleep=sleep)
     finally:
