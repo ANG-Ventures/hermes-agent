@@ -153,6 +153,114 @@ def test_rows_stored_before_the_ids_are_matched_by_text(rig):
     assert len(r.rows()) == 8
 
 
+def test_uid_is_refused_for_a_session_with_rows_without_ids(rig, caplog):
+    """A history where only some rows have ids stores rows again in ``uid``, so such a session keeps comparing text."""
+    stored = [row(None if i % 3 == 0 else f"u{i}", f"text {i}", "assistant" if i % 2 else "user") for i in range(12)]
+    kept, returned = {}, {}
+    for mode in ("content", "uid"):
+        r = rig(mode, mode).start().send(stored)
+        for _ in range(2):
+            r.start()
+            returned[mode] = r.engine._ingest_messages([dict(m) for m in [*without(stored, 5), row("new", "later")]])
+        kept[mode] = r.rows()
+    assert kept["uid"] == kept["content"] and returned["uid"] == returned["content"]
+    assert len([m for m in caplog.messages if "replay_identity=uid is refused for session=s" in m]) == 1
+    # The parent's rows count too.
+    r.engine.on_session_start("child", boundary_reason="compression", old_session_id=SID, platform="cli")
+    r.send([row("c1", "in the child")])
+    assert len([m for m in caplog.messages if "is refused for session=child" in m]) == 1
+
+
+NOT_IDS = ["42", "4.5", "true", '"s"', "null", '{"s": 1}', "[1, 2]", '["s", null]', '[["s"]]', '[{"s": []}]', '[""]', "{bad",
+           "[" * 100_000, json.dumps(["x"] * 9)]
+
+
+def put(r, sql, *args):
+    r.engine._store.connection.execute(sql, args)
+    r.engine._store.connection.commit()
+
+
+@pytest.mark.parametrize("value", NOT_IDS, ids=lambda v: v[:12])
+def test_an_unreadable_chain_changes_nothing_in_shadow(rig, caplog, value):
+    """Ingest, compaction, boundary and the child's first ingest, with a value extend_chain never writes."""
+    stored = [{**m, "content": m["content"] + " blah" * 160} for m in turns(20)]
+    seen = {}
+    for mode in ("content", "shadow"):
+        r = rig(mode, mode).start(leaf_chunk_tokens=800, fresh_tail_count=4, fresh_tail_token_budget_enabled=False)
+        r.send(stored)
+        for sid in (SID, "child"):
+            put(r, "INSERT INTO metadata(key, value) VALUES (?, ?)", f"host_uid_chain:{sid}", value)
+        live = [row("other", stored[0]["content"]), *stored[1:], row("new", "new")]
+        r.send(live)
+        summary = r.engine.compress([dict(m) for m in live], current_tokens=180_000, force=True)
+        put(r, "UPDATE metadata SET value = ? WHERE key = 'host_uid_chain:s'", value)
+        r.engine.on_session_start("child", boundary_reason="compression", old_session_id=SID, platform="cli")
+        put(r, "UPDATE metadata SET value = ? WHERE key = 'host_uid_chain:child'", value)
+        r.engine._host_uid_seen = None
+        returned = r.engine._ingest_messages([dict(m) for m in [*summary, row("c1", "in the child")]])
+        nodes = r.engine._store.connection.execute("SELECT summary FROM summary_nodes").fetchall()
+        assert nodes and len(r.rows()) == 21
+        seen[mode] = (r.rows(), r.rows("child"), nodes, summary, returned)
+    assert seen["shadow"] == seen["content"]
+    warned = [m for m in caplog.messages if "compaction chain" in m and "host_uid_chain:s" in m]
+    assert len(warned) == (value != "null")  # the store reads JSON null as "no value"
+
+
+@pytest.mark.parametrize("mode", ["shadow", "uid"])
+@pytest.mark.parametrize("value", [*NOT_IDS[:-1], b"\xff", 7], ids=lambda v: str(v)[:12])
+def test_unreadable_merged_ids_change_nothing(rig, caplog, mode, value):
+    stored = turns(6)
+    r = rig(mode).start().send(stored)
+    put(r, "UPDATE messages SET host_absorbed_uids = ? WHERE host_uid = 'u2'", value)
+    r.start().send([*stored, row("new", "new")]).send([*stored, row("new", "new"), row("next", "next")])
+    assert [u for u, _ in r.rows()] == [m[MESSAGE_UID] for m in stored] + ["new", "next"]
+    assert len([m for m in caplog.messages if "host_absorbed_uids" in m]) == 1
+
+
+@pytest.mark.parametrize("error", [TypeError, RuntimeError, sqlite3.DatabaseError, MemoryError])
+@pytest.mark.parametrize("broken", ["known", "has_unbound_rows", "new_rows", "uids_of", "extend_chain"])
+def test_no_error_in_the_comparison_reaches_a_shadow_ingest(rig, monkeypatch, caplog, broken, error):
+    def fail(*_, **__):
+        raise error("private text")
+
+    kept = {}
+    for mode in ("content", "shadow"):
+        r = rig(mode, mode)
+        with monkeypatch.context() as patched:
+            patched.setattr(reconcile.host_uid, broken, fail)
+            child = rotated(r, turns(12))
+            r.start("child").send([*without(child, 2), row("c2", "after a restart")]).send([row("c3", "x")])
+        kept[mode] = r.rows(), r.rows("child")
+    assert kept["shadow"] == kept["content"]
+    assert len([m for m in caplog.messages if "host id lookup failed" in m and "session=child" in m]) <= 1
+
+
+def test_a_shadow_turn_looks_up_only_its_new_row(rig, monkeypatch):
+    """The cost of one more message must not grow with the transcript."""
+    live, asked = turns(300), []
+    r = rig("shadow").start().send(live)
+    real = reconcile.host_uid.known
+    monkeypatch.setattr(reconcile.host_uid, "known", lambda store, sid, uids, *seen:
+                        real(store, sid, asked.append(list(uids)) or asked[-1], *seen))
+    for i in range(3):
+        live = [*live, row(f"n{i}", f"new {i}")]
+        r.send(live)
+    assert asked == [["n0"], ["n1"], ["n2"]]
+    r.engine._ingest_cursor = 0  # today would store the old rows again: they are looked up again
+    r.send(live)
+    assert len(asked[-1]) == 303
+
+
+def test_shadow_sees_a_merge_stored_after_its_first_read(rig, caplog):
+    first = turns(4)
+    both = merged(row("m1", "one"), row("m2", "two"))
+    with caplog.at_level(logging.INFO):
+        r = rig("shadow").start().send(first).send([*first, both])
+        r.send([*first, both, row("a", "answer", "assistant"), row("m2", "two")])
+    lines = [m for m in caplog.messages if "record_mismatch" in m]
+    assert len(lines) == 1 and "key=m2 " in lines[0] and "today=new by_id=stored" in lines[0] and "via=absorbed" in lines[0]
+
+
 @pytest.mark.parametrize("mode", ["shadow", "uid"])
 def test_a_failed_lookup_loses_nothing(rig, monkeypatch, caplog, mode):
     stored, new = turns(6), row("new", "a private new message")
@@ -343,12 +451,12 @@ def test_the_lookup_only_ever_reads_lcm_db(rig, monkeypatch):
         return SimpleNamespace(execute=lambda sql, args: statements.append(sql) or conn.execute(sql, args))
 
     monkeypatch.setattr(host_uid, "_connection", watched)
-    r = rig()
-    child = rotated(r, turns(12))
-    r.start("child").send([*without(child, 2), row("c2", "after a restart")])
-    r.start("child").send([row("c3", "asked in the child"), row("c4", "after a restart")])
+    for mode in ("uid", "shadow"):
+        r = rig(mode, mode)
+        child = rotated(r, turns(12))
+        r.start("child").send([*without(child, 2), row("c2", "after a restart")])
+        r.start("child").send([row("c3", "asked in the child"), row("c4", "after a restart")])
     assert files == {"lcm.db"}
-    assert {"MIN(store_id)" in s or "host_absorbed_uids" in s or "COUNT(*)" in s for s in statements} == {True}
     assert any("COUNT(*)" in s for s in statements) and all(s.startswith("SELECT ") for s in statements)
 
 

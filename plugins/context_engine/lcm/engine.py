@@ -27,6 +27,7 @@ from .codex_routing import (
     _codex_oauth_context_cap,
     _is_codex_gpt55_route,
 )
+from . import host_uid
 from .config import LCMConfig
 from .dag import SummaryDAG, SummaryNode
 from .diagnostics import _enforce_state_db_containment
@@ -756,6 +757,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._ignore_pattern_dropped_count: int = 0
         # Rows whose stored text was kept although the host sent the same message id with other text.
         self._uid_text_changed_count: int = 0
+        self._host_uid_seen: host_uid.Seen | None = None
 
         # Track which store_ids have been ingested into the DAG
         self._last_compacted_store_id: int = 0
@@ -6368,7 +6370,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             reconciled_this_call=reconciled_this_call,
             reconcile_consumed_durable_tail=reconcile_consumed_durable_tail,
         )
-        new_indexes = self._rows_to_store(messages, replay_messages, text_start, known_uids)
+        new_indexes = self._rows_to_store(
+            messages, replay_messages, text_start, known_uids, reconciled_this_call=reconciled_this_call
+        )
         if not new_indexes:
             if cursor < n:
                 self._ingest_cursor = n
