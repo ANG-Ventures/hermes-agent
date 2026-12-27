@@ -15,7 +15,8 @@ from __future__ import annotations
 import logging
 import os
 import re
-from collections.abc import Mapping
+import sqlite3
+from collections.abc import Iterable, Mapping
 from typing import Optional
 
 _log = logging.getLogger(__name__)
@@ -29,6 +30,19 @@ def harness_of(session_id: Optional[str]) -> Optional[str]:
     """The harness an external session's id names, or None for any other session."""
     match = _EXTERNAL_SESSION_ID.fullmatch(session_id or "")
     return match.group(1) if match else None
+
+
+def audit_author(session_ids: Iterable[str], profile: Optional[str]) -> str:
+    """Who signs the board's own comment about a mutation. A harness session signs as its harness: the profile it was
+    started from may be an operator's, and an operator's comment counts as a ruling (``find_ruled_parent``)."""
+    return next(filter(None, map(harness_of, session_ids)), None) or profile or "user"
+
+
+def harness_made(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Whether an external session created the card, by the session its ``created`` event was stamped with."""
+    row = conn.execute("SELECT actor_session_id FROM task_events WHERE task_id = ? AND kind = 'created' ORDER BY id LIMIT 1",
+                       (task_id,)).fetchone()
+    return bool(row and harness_of(row[0]))
 
 
 def resolve_kanban_worker_chat_identity(

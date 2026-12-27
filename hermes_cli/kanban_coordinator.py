@@ -971,12 +971,16 @@ def _serve_tool(payload: dict) -> int:
     """On the board's home: run one forwarded ``kanban_*`` tool call and print its answer as the last line."""
     _as_caller(payload)
     import tools.kanban_tools  # registers the toolset
+    from hermes_cli.kanban_identity import harness_of
+    from tools import kanban_external_session as external
     from tools.registry import registry, tool_error
     entry = registry.get_entry(str(payload["name"]))
     kw = {"task_id": payload["task_id"]} if payload.get("task_id") else {}
     with contextlib.redirect_stdout(sys.stderr):
         if entry is None or entry.toolset != "kanban":
             answer = tool_error(f"{payload['name']} is not a board tool")
+        elif harness_of(os.environ.get("HERMES_SESSION_ID")) and not external.enabled():
+            answer = tool_error(external.OFF_MESSAGE)       # the asking computer reads its own switch, not this one
         else:
             answer = entry.handler(dict(payload["args"]), **kw)
     print(answer)

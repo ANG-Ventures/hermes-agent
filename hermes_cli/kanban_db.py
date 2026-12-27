@@ -78,7 +78,7 @@ from hermes_cli import kanban_orphan_scan
 from hermes_cli import kanban_records as _krec
 from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_schema as _krs
-from hermes_cli.kanban_identity import harness_of
+from hermes_cli.kanban_identity import audit_author, harness_made, harness_of
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
 _log = logging.getLogger(__name__)
 
@@ -4977,7 +4977,7 @@ def _announce_foreign_change(
     except Exception:
         session_ref = None
     add_comment(
-        conn, task_id, author=actor.profile or "user",
+        conn, task_id, author=audit_author(actor.session_ids, actor.profile),
         body=_foreign_change_comment_body(actor, action),
         session_ref=session_ref,
     )
@@ -5024,7 +5024,7 @@ def _validate_foreign_action_comments(
     comment :func:`record_foreign_action` will write, before any mutation.
     Run where the override is ACCEPTED, so a reason those comments cannot carry
     is refused before any guarded write journals (t_705b1458, Prism 34b90ddab22b)."""
-    author = actor.profile or "user"
+    author = audit_author(actor.session_ids, actor.profile)
     if not actor.operator:
         _validate_comment_args(author, _takeover_comment_body(
             actor, action, prev_home, _takeover_new_home(action, actor),
@@ -5068,9 +5068,9 @@ def check_home_session(
         return None
     if home in actor.session_ids:
         return None
-    # Operator-homed (t_09fea045): owned by any operator-profile session and any session in another harness.
-    if is_operator_home(home) and (
-            any(map(harness_of, actor.session_ids)) or _actor_profiles(actor) & OPERATOR_PROFILES):
+    # Operator-homed (t_09fea045): any operator-profile session owns it; a harness-made one, any harness session too.
+    if is_operator_home(home) and (_actor_profiles(actor) & OPERATOR_PROFILES or (
+            any(map(harness_of, actor.session_ids)) and harness_made(conn, task_id))):
         return None
     # Execution lane: a dispatched worker always owns the card it was spawned
     # for. The assignee match lives below, on :func:`_actor_profiles` (session
@@ -5325,7 +5325,7 @@ def record_foreign_action(
     add_comment(
         conn,
         task_id,
-        author=actor.profile or "user",
+        author=audit_author(actor.session_ids, actor.profile),
         body=_takeover_comment_body(actor, action, prev_home, new_home),
         session_ref=session_ref,
     )

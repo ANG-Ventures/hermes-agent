@@ -14,6 +14,7 @@ from hermes_cli import kanban_coordinator
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_db_connect import connect
 from hermes_cli.kanban_identity import harness_of
+from hermes_cli.kanban_worker_policy import find_ruled_parent
 from tools import kanban_external_session as external
 
 
@@ -110,6 +111,33 @@ def test_a_takeover_leaves_the_card_with_its_chat(home):
     assert freed.get("ok"), freed
     with connect(board="default") as conn:
         assert conn.execute("SELECT session_id FROM tasks WHERE id = ?", (tid,)).fetchone()[0] == "chat-1"
+
+
+def test_a_named_profiles_session_does_not_own_the_operators_other_cards(writer):
+    """A cron's or script's card has the operator home too; only a harness-made card is any harness's to close."""
+    server = _build_server("codex")
+    with connect(board="default") as conn:
+        cron = kb.create_task(conn, title="a cron's", assignee="human", session_id=kb.OPERATOR_HOME_SESSION)
+        conn.execute("UPDATE task_events SET actor_session_id = 'cron_1_2' WHERE task_id = ?", (cron,))
+        conn.commit()
+    refused = _call(server, "kanban_complete", task_id=cron, summary="done")
+    assert kb.OPERATOR_HOME_SESSION in refused.get("error", ""), refused
+
+
+def test_a_takeover_from_the_default_profile_is_not_an_operators_ruling(home):
+    """The dispatcher lets a worker's child card run when an operator commented on its parent."""
+    server = _build_server("codex")
+    tid = _call(server, "kanban_create", title="x", assignee="human", board="default",
+                initial_status="blocked")["task_id"]
+    with connect(board="default") as conn:
+        conn.execute("UPDATE tasks SET session_id = 'chat-1' WHERE id = ?", (tid,))
+        conn.commit()
+    assert _call(server, "kanban_unblock", task_id=tid, foreign_ok="Input supplied").get("ok")
+    with connect(board="default") as conn:
+        authors = {row[0] for row in conn.execute("SELECT author FROM task_comments WHERE task_id = ?", (tid,))}
+        ruled = find_ruled_parent(conn, [tid])
+    assert authors == {"codex"}
+    assert (ruled or {}).get("why") != "ruling_comment"
 
 
 def test_a_worker_session_cannot_create(home, monkeypatch):

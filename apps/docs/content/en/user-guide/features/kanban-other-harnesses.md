@@ -137,7 +137,7 @@ export default function (pi: ExtensionAPI) {
 Ask in plain words: "put a card on the default board for this", "show t_1234abcd", "close it with a summary".
 
 - A created card goes to its assignee, a Hermes profile, and the dispatcher starts it. To only note something down, ask for it blocked or in triage.
-- Cards created this way belong to the operator, so a session in any harness, or an operator profile in Hermes, can close them. A card that belongs to a Hermes chat refuses the change unless you give a reason to take it over.
+- Cards created this way belong to the operator, so a session in any harness, or an operator profile in Hermes, can close them. A card that belongs to a Hermes chat, or that a scheduled job made, refuses the change unless you give a reason to take it over; a harness started from an operator profile can also change the scheduled job's card.
 - A session that is itself working a card (a worker lane) gets `kanban_show` only. It cannot create cards.
 
 ## Switching it off
@@ -147,7 +147,7 @@ kanban:
   external_sessions: false   # default: true
 ```
 
-Set it in the `config.yaml` of the Hermes home that holds the board; a profile's own file does not change it. It is read on every call: open sessions are refused at their next call, and new ones get no tools.
+Set it in the `config.yaml` of the Hermes home that holds the board; a profile's own file does not change it. It is read on every call: open sessions are refused at their next call, and new ones get no tools. If the board has moved to another computer, set it there: calls from a session on this computer are then refused, though it still lists the tools.
 
 ## How much it is used
 

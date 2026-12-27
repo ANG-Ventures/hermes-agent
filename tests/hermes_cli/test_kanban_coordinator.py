@@ -451,6 +451,24 @@ def test_a_forwarded_call_keeps_the_callers_input_identity_and_limits(hosts, mon
                                        (other,)).fetchone()[0])["from"] == "a"
 
 
+def test_the_boards_home_switches_off_another_computers_harness_sessions(hosts, monkeypatch):
+    """``kanban.external_sessions`` is the board owner's: the asking computer's default does not reach past it."""
+    import tools.kanban_tools
+    from tools.registry import registry
+    a, b = hosts("a"), hosts("b")
+    kco.write_pointer(a, kco.Pointer(state=kco.AWAY, home="b", ssh="b", remote_cmd=REMOTE_CMD, epoch=1))
+    with kbc.connect_closing() as conn:
+        task = kb.create_task(conn, title="on b", assignee="alpha")
+    hosts("a")
+    show = lambda: json.loads(registry.get_entry("kanban_show").handler({"task_id": task}))
+    monkeypatch.setenv("HERMES_SESSION_ID", "mcp-codex-0123456789ab")
+    assert show()["task"]["title"] == "on b"
+    (b / "config.yaml").write_text("kanban:\n  external_sessions: false\n")
+    assert "external_sessions" in show()["error"]
+    monkeypatch.setenv("HERMES_SESSION_ID", "20261227_051536_c8065d")      # a Hermes session is not switched off
+    assert show()["task"]["title"] == "on b"
+
+
 def test_the_receiver_drops_its_own_identity(monkeypatch):
     for name in (*kco.FORWARDED_ENV, "HERMES_KANBAN_TASK"):
         monkeypatch.setenv(name, "the receiver's")
