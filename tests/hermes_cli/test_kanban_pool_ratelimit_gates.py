@@ -467,6 +467,29 @@ def test_every_subscription_pin_is_held_like_bpx_when_its_seat_is_out_of_quota(h
                 **_events(conn, cards["claude-bpx-3"], "deferred")[-1], "provider": lane}
 
 
+@pytest.mark.parametrize("on_card", [True, False])
+def test_card_pinned_to_a_spent_seat_waits_instead_of_taking_the_profile_fallback(home, apr, bpr, on_card):
+    """The card named the seat, so it waits like a claude-bpx-3 card; a profile default still falls back."""
+    _lane_table(home)
+    apr.exhausted = ["sub-vps-3"]
+    _config(home, pool_health_urls=_urls(apr.url, bpr.url))
+    _profile(home, "fb", "claude-bpr" if on_card else "claude-alx-3")
+    config = home / "profiles" / "fb" / "config.yaml"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "fallback_providers": [
+        {"provider": "claude-bpr", "model": "m"}]}))
+    with kb.connect_closing() as conn:
+        # A model alone on the card pins no seat.
+        tid = kb.create_task(conn, title="x", assignee="fb", model_override="m",
+                             provider_override="claude-alx-3" if on_card else None)
+        seen: list = []
+        res = kbd.dispatch_once(conn, spawn_fn=_spawner(seen))
+        assert seen == ([] if on_card else [tid])
+        assert ((tid, "provider_capped") in res.respawn_guarded) is on_card
+        if on_card:
+            held = _events(conn, tid, "deferred")[-1]
+            assert (held["pin"], held["pin_fallback"]) == ("claude-alx-3", "wait")
+
+
 def test_fallback_rung_judged_on_its_own_pool(home, apr, bpr):
     """CLASS-SWEEP: available_profile_fallback must consult each rung's own
     pool, so a capped bpr card falls back to a healthy apr rung but never onto

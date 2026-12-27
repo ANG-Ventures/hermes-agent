@@ -223,6 +223,12 @@ def model_override(task) -> tuple[str | None, str | None]:
     return task.model_override, None
 
 
+def names_seat(task) -> bool:
+    """Whether the task's own route (not its profile's default) names one subscription seat."""
+    route = pool_route(model_override(task)[1])
+    return route is not None and route[1] is not None
+
+
 def configured_probes() -> dict:
     from hermes_cli.config import load_config
 
