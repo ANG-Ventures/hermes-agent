@@ -39,6 +39,26 @@ def test_removing_a_job_resolves_its_open_incidents_without_an_ack():
     assert incidents.upsert_incident(job_id, "provider 503") == (alerted, True)   # the same id used again alerts again
 
 
+def test_a_removal_in_another_store_resolves_only_that_stores_incident(tmp_path, monkeypatch):
+    """One process serves several homes, and two of them can hold the same job id."""
+    monkeypatch.setattr(executions, "EXECUTIONS_FILE", None)      # the real path lookup, one ledger per home
+    home_a, home_b, job_id = tmp_path / "a", tmp_path / "b", "sameidaaaaaa"
+    for home in (home_a, home_b):
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        with jobs.use_cron_store(home):
+            jobs.save_jobs([{"id": job_id, "name": "nightly", "enabled": True,
+                             "schedule": {"kind": "interval", "minutes": 60}}])
+        incident, _ = incidents.upsert_incident(job_id, "provider 503")
+
+    monkeypatch.setenv("HERMES_HOME", str(home_a))
+    with jobs.use_cron_store(home_b):
+        assert jobs.remove_job(job_id)
+
+    assert incidents.get_incident(incident)["state"] == "detected"      # A still has its job
+    monkeypatch.setenv("HERMES_HOME", str(home_b))
+    assert incidents.get_incident(incident)["state"] == "resolved"
+
+
 def test_a_one_shot_dropped_at_its_dispatch_limit_resolves_its_incidents_too():
     job_id = "wedgedaaaaaa"
     jobs.save_jobs([{"id": job_id, "name": "one-shot", "enabled": True, "repeat": {"times": 1, "completed": 1},

@@ -342,14 +342,13 @@ def due_prs(conn, task_id: str, about: set) -> Callable[[str, str], bool]:
     """``due(key, head)``: whether a handback about the PRs ``about`` (``"o/r#n"``) writes its results into this one.
     Never into a PR it is not about. Into a single one always. Of several, into those whose head moved since a handback
     last wrote their block: the evidence belongs to them (hermes-home#20673 got the results of #20739, both declared)."""
+    from hermes_cli.kanban_db import list_runs
     about = {key.lower() for key in about}
     written: dict = {}      # the head at which each block was last written
-    for (text,) in conn.execute(
-            "SELECT metadata FROM task_runs WHERE task_id = ? AND metadata LIKE '%handoff_freshness%' ORDER BY id",
-            (task_id,)).fetchall():
+    for run in list_runs(conn, task_id):
         try:
-            prs = json.loads(text)["handoff_freshness"]["prs"].items()
-        except (ValueError, KeyError, TypeError, AttributeError):
+            prs = (run.metadata or {})["handoff_freshness"]["prs"].items()
+        except (KeyError, TypeError, AttributeError):
             continue
         written.update({key.lower(): entry["head"] for key, entry in prs if isinstance(entry, dict) and entry.get("head")
                         and str(entry.get("intent")).startswith(("written", "unchanged"))})

@@ -50,24 +50,26 @@ _DURATION_RE = re.compile(
 _lock = threading.RLock()
 
 
-def _db_path() -> Path:
+def _db_path(cron_dir: Optional[Path] = None) -> Path:
     """Shared cron DB path. The ``cron.executions`` override wins when installed so redirecting the
     executions ledger also redirects the incident table (they must stay in the SAME database); then
-    this module's own override, then the canonical profile home."""
+    this module's own override, then *cron_dir* (a store the caller names), then the canonical profile home."""
     for override in (_executions.EXECUTIONS_FILE, EXECUTIONS_FILE):
         if override is not None:
             return Path(override)
+    if cron_dir is not None:
+        return cron_dir / "executions.db"
     return get_hermes_home().resolve() / "cron" / "executions.db"
 
 
-def _connect() -> sqlite3.Connection:
+def _connect(cron_dir: Optional[Path] = None) -> sqlite3.Connection:
     # Late imports: a scheduler daemon that outlives an on-disk upgrade already has the OLD
     # ``hermes_cli.sqlite_util`` / ``cron.jobs`` cached, so new names must be resolved at call time,
     # not at import time (the guarantee cron/ledger.py used to carry, see e24c8499).
     from cron.jobs import _ensure_cron_dir
     from hermes_cli.sqlite_util import open_db
 
-    path = _db_path()
+    path = _db_path(cron_dir)
     _ensure_cron_dir(path.parent)
     return open_db(path, db_label="cron/executions.db", synchronous_full=True, initialize=_initialize_schema)
 
@@ -104,10 +106,10 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
 
 
 @contextmanager
-def _transaction() -> Iterator[sqlite3.Connection]:
+def _transaction(cron_dir: Optional[Path] = None) -> Iterator[sqlite3.Connection]:
     from hermes_cli.sqlite_util import transaction
 
-    with _lock, transaction(_connect()) as conn:
+    with _lock, transaction(_connect(cron_dir)) as conn:
         yield conn
 
 
@@ -277,14 +279,16 @@ def resolve_delivery_incidents(job_id: str) -> int:
     return _resolve_open(job_id, "failure_type = ?")
 
 
-def resolve_incidents_of_removed_jobs(job_ids: Collection[str]) -> int:
+def resolve_incidents_of_removed_jobs(job_ids: Collection[str], cron_dir: Optional[Path] = None) -> int:
     """Mark every open incident of these removed jobs ``resolved``; returns how many. Nothing else can end them: a
     removed job never runs or sends again. The rows stay as history and ``acked_at`` stays empty, because nobody
-    acknowledged them; a job created later under the same id alerts again. A store without a ledger gets none."""
-    if not job_ids or not _db_path().exists():
+    acknowledged them; a job created later under the same id alerts again. *cron_dir* is the store the jobs
+    were removed from (default: the active home's): one process serves several, and two may hold the same id. A store
+    without a ledger gets none."""
+    if not job_ids or not _db_path(cron_dir).exists():
         return 0
     now = _hermes_now().isoformat()
-    with _transaction() as conn:
+    with _transaction(cron_dir) as conn:
         return sum(conn.execute(
             "UPDATE cron_incidents SET state='resolved', closed_at=? WHERE job_id=? AND state IN ('detected', 'alerted')",
             (now, str(job_id))).rowcount for job_id in job_ids)

@@ -4343,7 +4343,7 @@ def _resolve_removed_incidents(removed_ids: Optional[Collection[str]]) -> None:
     try:
         from cron.incidents import resolve_incidents_of_removed_jobs
 
-        resolve_incidents_of_removed_jobs({str(i) for i in removed_ids if i})
+        resolve_incidents_of_removed_jobs({str(i) for i in removed_ids if i}, _current_cron_store().cron_dir)
     except Exception:
         logger.warning("Open incidents of removed jobs %s not resolved", sorted(map(str, removed_ids)), exc_info=True)
 
