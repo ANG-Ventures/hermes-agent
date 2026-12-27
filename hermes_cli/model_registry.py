@@ -648,7 +648,7 @@ def registry_tier(model: Optional[str]) -> Optional[str]:
 
     Unlike the facts above, a BUILT-IN id's row counts: no built-in table holds a tier, so skipping the
     row would lift the ban on the day the id gets a built-in price. A slot resolves first, a ``lane/``
-    or ``provider:`` prefix and a ``:tag`` are dropped, and the declared spellings of an id (dotted, dated,
+    or ``provider:`` prefix and a ``:tag`` may be there or not, and the declared spellings of an id (dotted, dated,
     ``-900k``) read its row."""
     view = model_meta_view()
     if not view or not isinstance(model, str) or not model.strip():
@@ -657,10 +657,12 @@ def registry_tier(model: Optional[str]) -> Optional[str]:
     from agent.model_metadata import strip_codex_context_variant_suffix
 
     resolved = str(slot_resolve(model)[0]).strip().lower()
-    names = [resolved, _split_prefixed(resolved)[1]]
-    # Callers check before the provider is known, so ``openai-codex:<id>`` and ``<id>:free`` read every part.
-    for part in resolved.rsplit("/", 1)[-1].split(":"):
-        names += [*_spellings(part), strip_codex_context_variant_suffix(part)]
+    # Callers check before the provider is known, so every tail after a ``/`` or ``:`` may be the id, with its tag or not.
+    tails = [resolved] + [resolved[i + 1:] for i, char in enumerate(resolved) if char in "/:"]
+    names: list[str] = []
+    for tail in tails:
+        for name in (tail, tail.partition(":")[0]):
+            names += [*_spellings(name), strip_codex_context_variant_suffix(name)]
     tiers = (view.get(name, {}).get("tier") for name in names)
     return next((t.strip().lower() for t in tiers if isinstance(t, str) and t.strip()), None)
 

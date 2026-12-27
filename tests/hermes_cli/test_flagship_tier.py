@@ -44,6 +44,19 @@ def test_tier_row_matches_every_spelling(home, model):
         mp.validate_worker_model(model, config={})
 
 
+@pytest.mark.parametrize("key, model", [
+    (f"{NEW}:free", f"custom:openai/{NEW}:free"), (f"{NEW}:free", f"openrouter/openai/{NEW}:free"),
+    (f"{NEW}:free", f"custom:{NEW}:free"), (f"openai/{NEW}", f"custom:openai/{NEW}:free"),
+    (f"openai/{NEW}", f"openrouter/openai/{NEW}-900k"),
+])
+def test_tagged_or_vendor_row_key_is_found_behind_a_route_prefix(home, key, model):
+    _rows(home, {key: {"tier": "flagship"}})
+    with pytest.raises(CronFlagshipRefused):
+        admit("j", model, None)
+    if key.endswith(":free"):  # the untagged sibling is another id
+        assert mp.flagship_model_match(NEW, {}) is None
+
+
 def test_worker_dispatch_refuses_a_tier_flagship_until_overridden(home, all_assignees_spawnable):
     kb.init_db()
     spawned = []
