@@ -2035,7 +2035,11 @@ def _runtime_db_path() -> Path:
 
 def _record_mode() -> str:
     mode = _rs.overrides_mode()
-    return mode if mode != "0" and _rs.enabled() else "0"
+    if mode == "0" or not _split_store():
+        return "0"
+    if mode == "only" and not _rs.definitions_only():
+        raise RuntimeError("only mode requires HERMES_CRON_DEFINITIONS_ONLY=1")
+    return mode
 
 
 def _effective_disk_jobs(disk):
@@ -2059,21 +2063,17 @@ def _save_with_records(jobs: list[dict[str, Any]], mode: str, *, removed_ids: Op
     jobs = [{k: v for k, v in j.items() if k != _rs.STALE_KEY}
             if isinstance(j, dict) else j for j in jobs]
     disk = _peek_jobs_unlocked()
-    if disk is None:
-        if not replace:
-            raise RuntimeError(
-                f"Cron database corrupted; refusing to overwrite {_current_cron_store().jobs_file}")
-        _save_split_unlocked(jobs, removed_ids=removed_ids, replace=True, prune_runtime=prune_runtime)
-        return
+    if disk is None and not replace:
+        raise RuntimeError(f"Cron database corrupted; refusing to overwrite {_current_cron_store().jobs_file}")
     with _rs.connect(_current_cron_store().cron_dir) as conn:
         records = _rs.read_records(conn, isolate=True)
     baseline = getattr(_jobs_lock_state, "load_baseline", None)
     plan = _rs.plan_records(
-        [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in disk], records,
+        [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in (disk or [])], records,
         [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in jobs],
         None if baseline is None else {jid: _rs.strip_runtime(j) for jid, j in baseline.items()},
         removed=removed_ids or (), replace=replace, finished=finished)
-    if plan.local and not _current_cron_store().jobs_file.exists():
+    if disk is None or (plan.local and not _current_cron_store().jobs_file.exists()):
         plan.file_changed = True  # no jobs.json reads as "no store": a local job needs one, if empty
     before = None
     if plan.ids():
@@ -2082,7 +2082,7 @@ def _save_with_records(jobs: list[dict[str, Any]], mode: str, *, removed_ids: Op
         if _destructive_ok():
             with _runtime_txn(lands=False) as conn:
                 before = _rs.snapshot_records(conn, plan.ids())
-                _rs.write_records(conn, plan, _default_actor())
+                _rs.write_records(conn, plan, _default_actor(), replacing=replace)
         else:
             raise RuntimeError("cron records require the jobs lock")
     try:
@@ -2093,6 +2093,10 @@ def _save_with_records(jobs: list[dict[str, Any]], mode: str, *, removed_ids: Op
             with _runtime_txn(lands=False) as conn:
                 _rs.restore_records(conn, before)
         raise
+    # An omitted file job still needs its pause until the replacement has landed.
+    if replace and plan.forget and _destructive_ok():
+        with _runtime_txn() as conn:
+            _rs.forget_overrides(conn, plan.forget)
 
 
 def _split_store() -> bool:
@@ -2546,8 +2550,7 @@ def _flush_runtime_mirror_locked(store) -> bool:
                     raw = _peek_jobs_unlocked()
                     if raw is None:
                         raise RuntimeError("cannot strip unreadable jobs.json")
-                    # load_jobs already adopted live rows; never re-adopt a retired row.
-                    jobs = [_rs.strip_runtime(job) for job in raw]
+                    jobs = raw  # let the overlay adopt quarantined rows before stripping
                 _save_jobs_unlocked(jobs, overlay=_strip_runtime_list, definitions_only=True)
             else:
                 # jobs.json is not a mirror any more: certify the definitions file the mirror was
@@ -2588,7 +2591,7 @@ def _strip_runtime_list(payload: list[Any]) -> list[Any]:
               if isinstance(j, dict) and j.get("id") and _rs.has_runtime(j)}
     if pulled and _record_mode() == "only":
         with _rs.connect(_current_cron_store().cron_dir) as conn:
-            for jid in _rs.read_records(conn, isolate=True).retired:
+            for jid, in conn.execute("SELECT job_id FROM job_retired WHERE cleared_at IS NULL"):
                 pulled.pop(jid, None)
     if pulled:
         with _runtime_txn() as conn:

@@ -169,7 +169,10 @@ def test_failed_save_undo(live, monkeypatch):
     assert cj.get_job(J)["enabled"]
 
 
-def test_kill_after_commit(live):
+@pytest.mark.parametrize("replace", [False, True])
+def test_kill_after_commit(live, replace):
+    if replace:
+        cj.pause_job(J)
     import subprocess
     import sys
     child = """
@@ -178,12 +181,54 @@ os.environ['HERMES_HOME'] = sys.argv[1]
 from cron import jobs as cj
 cj._rs.overrides_mode = lambda: 'only'
 cj._save_split_unlocked = lambda *a, **kw: os._exit(31)
-cj.pause_job(sys.argv[2])
+cj.save_jobs([], replace=True) if sys.argv[3] == "True" else cj.pause_job(sys.argv[2])
 """
-    proc = subprocess.run([sys.executable, "-c", child, str(live.parent.parent), J],
+    proc = subprocess.run([sys.executable, "-c", child, str(live.parent.parent), J, str(replace)],
                           stdin=subprocess.DEVNULL, timeout=30)
     assert proc.returncode == 31
     assert not cj.load_jobs()[0]["enabled"]
+    if replace:
+        cj.save_jobs([], replace=True)
+        assert not cj.load_jobs()
+        with rs.connect(live.parent) as conn:
+            assert not rs.read_records(conn).overrides
+
+
+def test_replace_corrupt_file(live):
+    cj.save_jobs([_definition(J), _definition(K)])
+    live.write_text("{")
+    cj.save_jobs([], replace=True)
+    assert cj.load_jobs() == []
+
+
+def test_default_layout(live, monkeypatch):
+    monkeypatch.delenv("HERMES_CRON_DEFINITIONS_ONLY")
+    with pytest.raises(RuntimeError, match="HERMES_CRON_DEFINITIONS_ONLY"):
+        cj.pause_job(J)
+    assert json.loads(live.read_text())["jobs"][0]["enabled"]
+
+
+def test_rearm_completed(live):
+    from datetime import timedelta
+    job = _definition(J, enabled=False, state="completed", schedule={"kind": "once"}, repeat={"times": 1, "completed": 1})
+    live.write_text(json.dumps({"jobs": [job]}))
+    assert cj.rearm_oneshot(J, cj._hermes_now() + timedelta(minutes=5))["enabled"]
+    assert cj.get_job(J)["enabled"]
+
+
+def test_record_roundtrip(live):
+    job = _definition(J)
+    del job["enabled"], job["state"]
+    live.write_text(json.dumps({"jobs": [job]}))
+    cj.update_job(J, {"state": "scheduled"})
+    assert cj.get_job(J)["enabled"]
+    cj.save_jobs([dict(cj.get_job(J), model="b", fallback=[], deliver="other"), _definition(K)])
+    with rs.connect(live.parent) as conn:
+        records = rs.read_records(conn)
+        assert records.overrides[J].keys() == rs.LIVE_GROUPS.keys() and K in records.local
+    assert cj.remove_job(K)
+    with rs.connect(live.parent) as conn:
+        assert K in rs.read_records(conn).retired
 
 
 @pytest.mark.parametrize("local", [False, True])
@@ -226,7 +271,11 @@ def test_bad_local_and_unreadable_pause_isolate_once(live, caplog):
                      (K, json.dumps(_definition(J))))
         conn.execute('INSERT INTO job_override(job_id, "group", value_json, at, base_digest) '
                      "VALUES (?, 'pause', 'bad', '1', 'old')", (J,))
-    live.write_text(json.dumps({"jobs": [_definition(J), _definition("healthy")]}))
+    live.write_text(json.dumps({"jobs": [_definition(J, last_run_at="2026-01-01T00:00:00Z"), _definition("healthy")]}))
     for _ in range(2):
         assert [j["id"] for j in cj.load_jobs()] == ["healthy"]
     assert caplog.text.count("job_local") == caplog.text.count("job_override") == 1
+    cj.maybe_flush_runtime_mirror(force=True)
+    with rs.transaction(live.parent) as conn:
+        conn.execute("DELETE FROM job_override")
+    assert cj.get_job(J)["last_run_at"] == "2026-01-01T00:00:00Z"

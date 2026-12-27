@@ -1036,6 +1036,8 @@ def plan_records(file_jobs: List[Any], records: Records, defs: List[Any],
         for group in groups:
             prior = records.overrides.get(jid, {}).get(group)
             value = group_value(new, group)
+            if group == "pause" and not isinstance(value.setdefault("enabled", True), bool):
+                raise ValueError("invalid pause")
             for key in LIVE_REASONS:
                 if key in reasons.get(group, ()) or (prior and key in prior["value"]):
                     value[key] = new.get(key)
@@ -1046,6 +1048,10 @@ def plan_records(file_jobs: List[Any], records: Records, defs: List[Any],
         for source, target in ((file_by_id, edited_file), (records.local, plan.local)):
             if jid in source:
                 edit = _edited(source[jid], old, new)
+                # A new occurrence must clear the terminal fence in the definition itself.
+                if (source[jid].get("state") == "completed" and new.get("enabled") is True
+                        and new.get("state") == "scheduled" and new.get("schedule") != old.get("schedule")):
+                    edit.update(group_value(new, "pause"))
                 if edit != source[jid]:
                     target[jid] = edit
     for jid in (str(i) for i in removed if i):
@@ -1104,11 +1110,17 @@ def keep_definitions(conn: sqlite3.Connection, definitions: Dict[str, Dict[str, 
                      (jid, json.dumps(definition, ensure_ascii=False), actor, utc_now()))
 
 
-def write_records(conn: sqlite3.Connection, plan: RecordPlan, actor: str) -> None:
+def forget_overrides(conn, ids):
+    conn.executemany("DELETE FROM job_override WHERE job_id=?", ((jid,) for jid in ids))
+    mark_records_changed(conn)
+
+
+def write_records(conn: sqlite3.Connection, plan: RecordPlan, actor: str, *, replacing=False) -> None:
     """Write *plan* (caller owns the transaction and holds the jobs lock)."""
     now = utc_now()
     for jid in plan.forget:
-        conn.execute("DELETE FROM job_override WHERE job_id=?", (jid,))
+        if not replacing:
+            conn.execute("DELETE FROM job_override WHERE job_id=?", (jid,))
         conn.execute("DELETE FROM job_local WHERE job_id=?", (jid,))
     for (jid, group), rec in plan.overrides.items():
         conn.execute('INSERT OR REPLACE INTO job_override(job_id, "group", value_json, actor, reason, at,'
