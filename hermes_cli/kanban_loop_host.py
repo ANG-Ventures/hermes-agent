@@ -444,7 +444,7 @@ def _other_routes(conn: sqlite3.Connection, row: Any) -> Optional[list[tuple[Any
     try:
         with _worker_profile_scope(resolve_profile_env(normalize_profile_name(row["assignee"]))):
             chain = get_fallback_chain(load_config())
-    except (Exception, ConfigBackendUnavailable):       # the latter is a SystemExit: it would end the tick
+    except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- a chain source can raise anything, the latter is a SystemExit: neither may end the tick
         return None
     if task is None:
         return None
