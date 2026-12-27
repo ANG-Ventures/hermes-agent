@@ -39,6 +39,7 @@ __all__ = [
     "open_persistence_reader",
     "open_profile_repair",
     "open_store_admin",
+    "persistence_provider",
     "production_state_roots",
     "profile_scope",
     "session_file_settings",
@@ -244,6 +245,11 @@ def session_file_settings(home: Path) -> SessionFileSettings:
     if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
         raise ValueError(f"persistence.sessions.open_files_cap for {home} must be a whole number of at least 1, got {cap!r}")
     return SessionFileSettings(full_flush_each_tick=flush, open_files_cap=cap)
+
+
+def persistence_provider(scope: ProfileScope) -> str:
+    """The storage provider configured for ``scope``'s profile (``sqlite`` or ``sqlite-sessions``)."""
+    return _provider_for_home(scope.profile_dir)
 
 
 def _provider_for_home(home: Path) -> str:

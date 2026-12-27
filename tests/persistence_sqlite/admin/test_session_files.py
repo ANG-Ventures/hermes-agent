@@ -493,6 +493,27 @@ def test_a_file_that_is_not_a_database_is_damaged(backend, scope_a):
     assert _registry(scope_a, "one") == (None, None)
 
 
+def test_release_gives_back_a_session_whose_file_is_gone_and_refuses_any_other(backend, scope_a, caplog):
+    admin = _seeded(backend, scope_a, "one", "two")
+    before = _digests(scope_a)
+    admin.heat_session("one")
+    for session_id, reason in (("one", "present"), ("two", "state")):
+        with pytest.raises(SessionFileRefused) as refused:
+            admin.release_session_file(session_id)
+        assert refused.value.reason == reason
+    session_file.path_for(_home(scope_a), "one").unlink()
+    with pytest.raises(SessionFileMissing, match="hermes sessions release one --accept-loss"):
+        admin.fold_session("one")
+    told = admin.release_session_file("one", dry_run=True)
+    assert _registry(scope_a, "one")[0] == "file"  # asked what a release would leave: nothing changed
+    with caplog.at_level(logging.ERROR, logger="hermes_state"):
+        released = admin.release_session_file("one")
+    assert released == told
+    assert released.rows == 3 and released.version and released.last_id
+    assert len([record for record in caplog.records if "without its file" in record.getMessage()]) == 1
+    assert _registry(scope_a, "one") == (None, None) and _digests(scope_a) == before
+
+
 # ── versions ──
 
 
@@ -506,9 +527,10 @@ def test_a_file_that_cannot_be_looked_at_is_not_taken_as_gone(backend, scope_a):
     shard, before = session_file.path_for(_home(scope_a), "one").parent, _registry(scope_a, "one")
     os.chmod(shard, 0o600)
     try:
-        with pytest.raises(SessionFileRefused) as refused:
-            admin.fold_session("one")
-        assert refused.value.reason == "unknown"
+        for verb in (admin.release_session_file, admin.fold_session):  # release: the repro of Prism 820830c99c5a
+            with pytest.raises(SessionFileRefused) as refused:
+                verb("one")
+            assert refused.value.reason == "unknown"
         assert admin.sweep_session_files(now=time.time() + 10 ** 6) == {"trashed": 0, "deleted": 0}
     finally:
         os.chmod(shard, 0o700)
@@ -528,6 +550,7 @@ def test_a_link_to_nothing_and_a_directory_that_is_not_there_are_not_a_file_that
 
     def refused_as_unknown():
         for attempt in (lambda: admin.fold_session("one"), lambda: admin.fold_session("one", offline=True),
+                        lambda: admin.release_session_file("one"), lambda: admin.release_session_file("one", dry_run=True),
                         lambda: session_file.open_reader(path, "one"), lambda: pool.use("one").__enter__()):
             with pytest.raises(SessionFileRefused) as refused:
                 attempt()

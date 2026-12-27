@@ -17,7 +17,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
-from persistence.core.admin import SESSION_ID_BLOCK, SessionFileMove
+from persistence.core.admin import SESSION_ID_BLOCK, SessionFileMove, SessionFileRelease
 from persistence.core.errors import NotFound, SessionFileDamaged, SessionFileMissing, SessionFileRefused
 from storage_errors import is_sqlite_lock_error
 
@@ -378,6 +378,38 @@ def _give_up(admin: AdminFile, session_id: str, path: Path) -> None:
     kept = session_file.to_trash(path, suffix=".damaged")
     logger.error("the file of session %s is damaged and was kept as %s; the session has what state.db holds",
                  session_id, kept)
+
+
+def release(admin: AdminFile, session_id: str, *, dry_run: bool = False) -> SessionFileRelease:
+    """Give a session whose file is gone, or holds 0 bytes, back to the home file, in ONE home transaction, with what
+    the home file holds. What the file was given after the version the home file was brought up to is lost with the
+    file. With ``dry_run`` nothing changes: the answer is what the release would leave, after the same refusals."""
+    path = session_file.path_for(admin.db_path.parent, session_id)
+    empty: list[tuple[int, int]] = []
+
+    def give_back(conn: sqlite3.Connection) -> SessionFileRelease:
+        if (state := _state(conn, session_id)) != "file":
+            raise SessionFileRefused("state", f"session {session_id!r} is {state!r}, not in a file of its own")
+        if (found := session_file.look(path)) is not None:
+            if found.st_size:
+                raise SessionFileRefused("present", f"{path} is there: fold the session instead")
+            empty[:] = [(found.st_dev, found.st_ino)]
+        copied = conn.execute("SELECT version FROM session_file_positions WHERE session_id = ?", (session_id,)).fetchone()
+        rows, last_id = conn.execute("SELECT COUNT(*), MAX(id) FROM messages WHERE session_id = ?", (session_id,)).fetchone()
+        if not dry_run:
+            conn.execute("UPDATE sessions SET file_state = NULL WHERE id = ?", (session_id,))
+            conn.execute("DELETE FROM session_file_positions WHERE session_id = ?", (session_id,))
+        return SessionFileRelease(session_id, rows, last_id, copied[0] if copied else None)
+
+    with admin._writer("release_session_file") as holder:
+        if dry_run:
+            return holder._read_retrying_ioerr(give_back)
+        released = holder._execute_write(give_back)
+        if empty:  # the registry row went first; only that file, and only while no new heat has registered one
+            _put_aside(holder, session_id, path, empty[0])
+    logger.error("session %s was given back to state.db without its file %s: what the file held after version %s is lost",
+                 session_id, path, released.version)
+    return released
 
 
 def sweep(admin: AdminFile, *, now: Optional[float] = None) -> dict[str, int]:

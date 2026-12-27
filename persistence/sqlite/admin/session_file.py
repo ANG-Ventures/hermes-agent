@@ -178,7 +178,9 @@ def _connect(path: Path, session_id: str, *, write: bool, busy_s: float, new: bo
         if not found.st_size and not new:
             # What a cut-off write or a restore leaves. SQLite would open it as a database with no table; it is not
             # proof the session's rows are gone, so nothing gives the session up on it.
-            raise SessionFileRefused("empty", f"{path} is there and holds nothing; nothing was changed")
+            raise SessionFileRefused("empty", (
+                f"{path} is there and holds nothing; nothing was changed. `hermes sessions release {session_id} "
+                "--accept-loss` gives the session back to state.db with what state.db holds"))
         conn = _connect_tracked_db(path.as_uri() + "?mode=rw" if write else read_only_db_uri(path), tracking_path=path,
                                    uri=True, check_same_thread=False, timeout=busy_s, isolation_level=None)
     except sqlite3.OperationalError as exc:

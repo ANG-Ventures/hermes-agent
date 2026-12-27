@@ -22,7 +22,7 @@ from typing import Any, Callable, Collection, Iterable, Iterator, Literal, Mappi
 
 from persistence.sqlite._state.common import _id_chunks, _placeholders as _session_ids_placeholders
 from persistence import SessionId, SessionLedgered
-from persistence.core.admin import MoveProgress, ProfileRepairAdmin, SessionCopyMarks, SessionFileMove
+from persistence.core.admin import MoveProgress, ProfileRepairAdmin, SessionCopyMarks, SessionFileMove, SessionFileRelease
 from persistence.core.keys import session_key_profile
 from session_retention import emit_session_deleted
 from session_rules.route_entries import _session_key_namespace
@@ -407,6 +407,9 @@ class SQLiteProfileRepairAdmin(AdminFile):
                      on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
         self._require_writable("fold_session")
         return session_move.fold(self, session_id, offline=offline, on_step=on_step or (lambda step: None))
+
+    def release_session_file(self, session_id: str, *, dry_run: bool = False) -> SessionFileRelease:
+        return session_move.release(self, session_id, dry_run=dry_run)
 
     def sweep_session_files(self, *, now: Optional[float] = None) -> dict[str, int]:
         return session_move.sweep(self, now=now)

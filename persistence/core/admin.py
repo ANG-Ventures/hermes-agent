@@ -14,7 +14,7 @@ from .errors import PermanentStoreError, PersistenceError
 
 __all__ = [
     "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "MoveProgress", "MoveSourceUnreadable", "ProfileRepairAdmin", "RepairGuard", "SESSION_ID_BLOCK",
-    "SessionFileMove", "SessionCopyDelta", "SessionCopyMarks", "SessionCopyReader", "SessionCopyWentBack", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
+    "SessionFileMove", "SessionFileRelease", "SessionCopyDelta", "SessionCopyMarks", "SessionCopyReader", "SessionCopyWentBack", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
     "StoreAdmin",
 ]
 
@@ -89,6 +89,16 @@ class SessionFileMove:
     status: Literal["heated", "folded", "busy"]
     rows: int
     seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class SessionFileRelease:
+    """What ``release_session_file`` left a session with: the message ``rows`` the store holds for it, the highest of their ids, and the ``version`` of the lost file the store had been brought up to (None when no position row said). Whatever the file was given after that version is lost."""
+
+    session_id: str
+    rows: int
+    last_id: Optional[int]
+    version: Optional[int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -430,6 +440,10 @@ class ProfileRepairAdmin(Protocol):
     def fold_session(self, session_id: str, *, offline: bool = False,
                      on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
         """Check a session's file back into the store. ``busy`` when the file is being written. ``offline`` reads the file without marking it, for a home whose processes are stopped. ``SessionFileRefused``: ``state`` (the registry does not name this file as the session's), ``home_written`` (the store holds a message of the session written after the heat; nothing is deleted), ``differs`` (the store and the file did not compare equal); in each the session stays in its file. ``SessionFileMissing``: the file is not there, and is not made again. ``SessionFileDamaged``: the file cannot be read; the session keeps what the store holds and the file is kept in the trash. ``on_step``: ``fold:1`` to ``fold:4``."""
+        ...
+
+    def release_session_file(self, session_id: str, *, dry_run: bool = False) -> SessionFileRelease:
+        """Give a session whose file is gone, or holds 0 bytes, back to the store, with what the store holds: the one way out of ``SessionFileMissing`` and of an ``empty`` file (which goes to the trash). With ``dry_run`` nothing changes and the answer is what a release would leave, so a caller can say what is lost before it is. ``SessionFileRefused``: ``state`` (the registry does not say ``file``), ``present`` (the file is there and holds data: fold it), ``unknown`` (whether the file is there could not be told)."""
         ...
 
     def sweep_session_files(self, *, now: Optional[float] = None) -> dict[str, int]:

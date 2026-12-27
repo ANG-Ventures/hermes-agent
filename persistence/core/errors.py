@@ -297,7 +297,8 @@ class SessionFileMissing(PermanentStoreError):
 
     def __init__(self, session_id: str, path: object) -> None:
         self.session_id, self.path = session_id, str(path)
-        super().__init__(f"session {session_id!r} has no file at {path}")
+        super().__init__(f"session {session_id!r} has no file at {path}; `hermes sessions release {session_id} "
+                         "--accept-loss` gives it back to state.db with what state.db holds")
 
 
 class SessionFileDamaged(CorruptStoreError):
