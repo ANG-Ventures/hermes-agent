@@ -307,7 +307,7 @@ def _child_status(w: RunWorker) -> Optional[int]:
     from hermes_cli import kanban_db as kb
 
     child = _CHILDREN.get((w.task_id, w.id))
-    if child is None:
+    if child is None or child.pid != w.pid:   # a row id is given out again when its commit failed
         return None
     with kb._worker_processes_lock:   # out of the registry: whoever took it out reaps it (``_stop_own_spawn``)
         return child.poll() if kb._worker_processes.get(w.pid) is child else child.returncode
