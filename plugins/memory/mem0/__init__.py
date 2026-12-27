@@ -896,10 +896,8 @@ class Mem0MemoryProvider(MemoryProvider):
         # the epoch has moved on (Greptile P1: zombie overwrites fresh results).
         self._prefetch_epoch = 0
         self._prefetch_join_timeout_s = 10.0
-        # t_0b8b363a current-turn recall (read at initialize; a flip needs a restart). Off until
-        # initialize() reads true from the config.
-        self._prefetch_current_turn = False
-        self.prefetch_head_start = False
+        # Current-turn recall and its scheduling are opt-in at initialization.
+        self._prefetch_current_turn = self.prefetch_head_start = False
         self._prefetch_wait_s = _PREFETCH_WAIT_DEFAULT_S
         self._prefetch_query_chars = _PREFETCH_QUERY_CHARS_DEFAULT
         # No table of turn searches: each turn holds its own _TurnSearch handle. This counts
@@ -1490,8 +1488,7 @@ class Mem0MemoryProvider(MemoryProvider):
             self._prefetch_join_timeout_s = float(self._config.get("prefetch_join_timeout_s", 10.0) or 10.0)
         except (TypeError, ValueError):
             self._prefetch_join_timeout_s = 10.0
-        # t_6149c231: true searches THIS turn's message; absent or false (the default, so a deploy
-        # changes nothing until the operator switches a profile on) keeps the previous-message lookup.
+        # Default: keep the previous-message lookup.
         self._prefetch_current_turn = self._truthy(self._config.get("prefetch_on_current_turn", False))
         self.prefetch_head_start = (self._auto_recall and self._prefetch_current_turn
                                     and self._truthy(self._config.get("prefetch_head_start", False)))

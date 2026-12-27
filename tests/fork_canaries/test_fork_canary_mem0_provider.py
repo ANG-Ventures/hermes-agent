@@ -112,6 +112,25 @@ def test_configured_provider_is_the_forks_and_recall_reaches_the_model(agent, st
     assert search["user_id"] == "canary"
 
 
+def test_head_start_has_a_search_on_the_wire_during_prompt_setup(agent, store, monkeypatch):
+    import agent.turn_context as tc
+
+    provider = agent._memory_manager.get_provider("mem0")
+    monkeypatch.setattr(provider, "prefetch_head_start", True)
+    monkeypatch.setattr(tc, "_prompt_may_be_vetoed", lambda _: True)
+    store.rows.append({"id": "seed", "memory": "The workshop opens Tuesday.", "metadata": {}, "score": 0.9})
+    refresh = tc.refresh_warm_prompt
+
+    def during_setup(*args):
+        assert wait_until(lambda: store.sent("POST", "/search")), "search did not overlap prompt setup"
+        refresh(*args)
+
+    monkeypatch.setattr(tc, "refresh_warm_prompt", during_setup)
+    result = agent.run_conversation("When does the workshop open?", conversation_history=[])
+    assert result["completed"] and len(store.sent("POST", "/search")) == 1
+    assert "The workshop opens Tuesday." in json.dumps(agent.model_requests[0], default=str)
+
+
 def test_a_fact_saved_while_the_store_is_down_is_queued_and_lands_later(agent, store, home, monkeypatch):
     from plugins.memory.mem0 import capture_pipeline
     monkeypatch.setattr(capture_pipeline, "_CONCLUDE_FIRST_DRAIN_DELAY_S", 0.0)  # 15 s in production

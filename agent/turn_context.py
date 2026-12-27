@@ -1463,10 +1463,7 @@ def _memory_turn_start(
     agent: Any, original_user_message: Any, turn_author: Optional[dict[str, Any]] = None,
     previous_message: str = "",
 ) -> tuple[str, dict[Any, Any]]:
-    """Notify memory providers of the new turn; return the (card-masked) recall query and the
-    turn handles the providers handed back. Called at the top of build_turn_context(), so a
-    provider that starts its search here overlaps it with prompt assembly and compaction; with a
-    pre_llm_call hook registered it is called once the hooks have let the prompt through. The caller keeps both in locals and passes them to _memory_prefetch()."""
+    """After any prompt veto clears, return this turn's masked query and handles for _memory_prefetch."""
     if not agent._memory_manager:
         return "", {}
     _query = _memory_query_text(original_user_message)
@@ -1493,10 +1490,7 @@ def _memory_turn_start(
 
 
 def _memory_prefetch(agent: Any, _query: str, turn_handles: Optional[dict[Any, Any]] = None) -> str:
-    """Prefetch external memory once before the tool loop (skipped on trivial prompts with no
-    semantic signal). ``turn_handles`` are THIS turn's, from _memory_turn_start(): a provider that
-    searched at turn start serves only the search its handle names. Returns the prefetch text
-    (``""`` when nothing was injected)."""
+    """Collect only this turn's recall before stamping its user row. Trivial prompts get no lookup."""
     if not agent._memory_manager:
         return ""
     ext_prefetch_cache = ""
@@ -1891,22 +1885,14 @@ def build_turn_context(
     agent._user_turn_count += 1
     original_user_message = persist_user_message if persist_user_message is not None else user_message
 
-    def run_prompt_hooks() -> tuple[str, str]:
-        blocks: list[str] = []
-        context = _collect_pre_llm_call_context(
-            agent, effective_task_id=effective_task_id, turn_id=turn_id,
-            original_user_message=original_user_message, messages=messages,
-            conversation_history=conversation_history, blocks=blocks,
-        )
-        return context, blocks[0] if blocks else ""
-
-    # Policy needs the recovered history, staged row and resolved model. Move its verdict
-    # with the search, never send a speculative query past a possible veto.
+    # Move policy with recall: the recovered history, staged row and resolved model are now known.
+    hook_args = dict(effective_task_id=effective_task_id, turn_id=turn_id, original_user_message=original_user_message,
+                     messages=messages, conversation_history=conversation_history)
+    blocks: list[str] = []
+    memory_args = (agent, original_user_message, turn_author, previous_user_message)
     if early_recall:
-        plugin_user_context, plugin_block_message = run_prompt_hooks()
-        if not plugin_block_message:
-            _memory_query, _memory_turn_handles = _memory_turn_start(
-                agent, original_user_message, turn_author, previous_user_message)
+        plugin_user_context = _collect_pre_llm_call_context(agent, **hook_args, blocks=blocks)
+        recall = None if blocks else _memory_turn_start(*memory_args)
         _refresh_mcp_tools_between_turns(agent)
 
     # cache_ttl auto: a person's chat moves from 5m to 1h once this message finds its 5m entry expired.
@@ -1918,10 +1904,7 @@ def build_turn_context(
     should_review_memory = tick_memory_nudge(agent, persist_user_display_kind)
     _emit_reaction(agent, original_user_message, persist_user_display_kind)
     if not early_recall:
-        _memory_waits_for_veto = _prompt_may_be_vetoed(agent)
-        if not _memory_waits_for_veto:
-            _memory_query, _memory_turn_handles = _memory_turn_start(
-                agent, original_user_message, turn_author, previous_user_message)
+        recall = None if _prompt_may_be_vetoed(agent) else _memory_turn_start(*memory_args)
 
     if not agent.quiet_mode:
         agent._safe_print(
@@ -1962,10 +1945,10 @@ def build_turn_context(
         agent._flush_messages_to_session_db(conversation_history, conversation_history)
 
     if not early_recall:
-        plugin_user_context, plugin_block_message = run_prompt_hooks()
-        if _memory_waits_for_veto and not plugin_block_message:
-            _memory_query, _memory_turn_handles = _memory_turn_start(
-                agent, original_user_message, turn_author, previous_user_message)
+        plugin_user_context = _collect_pre_llm_call_context(agent, **hook_args, blocks=blocks)
+        if recall is None and not blocks:
+            recall = _memory_turn_start(*memory_args)
+    plugin_block_message = blocks[0] if blocks else ""
     compaction = CompactionOutcome(
         messages=messages, active_system_prompt=active_system_prompt,
         conversation_history=conversation_history, current_turn_user_idx=current_turn_user_idx,
@@ -1996,14 +1979,12 @@ def build_turn_context(
     )
 
     _bind_interrupt_scope(agent, ra)
-    # Stamp the completed recall on the user row immediately before persistence.
-    ext_prefetch_cache = ""
-    if not plugin_block_message:
-        if early_recall:
-            _maybe_title_session_at_turn_start(agent, messages, title_user_message)
-        ext_prefetch_cache = _memory_prefetch(agent, _memory_query, _memory_turn_handles)
-        if not early_recall:
-            _maybe_title_session_at_turn_start(agent, messages, title_user_message)
+    # No titling or recall on a veto. Both must finish setup before the user row is stamped.
+    if early_recall and not plugin_block_message:
+        _maybe_title_session_at_turn_start(agent, messages, title_user_message)
+    ext_prefetch_cache = _memory_prefetch(agent, *recall) if recall and not plugin_block_message else ""
+    if not early_recall and not plugin_block_message:
+        _maybe_title_session_at_turn_start(agent, messages, title_user_message)
 
     _stamp_turn_user_row(agent, messages, current_turn_user_idx, ext_prefetch_cache, plugin_user_context,
                          plugin_block_message, original_user_message)
