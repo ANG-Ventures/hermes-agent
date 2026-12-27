@@ -356,6 +356,18 @@ def test_fcf8ecd4cacb_a_value_too_long_to_be_masked_stays_hidden_in_a_later_text
     assert fake.issues[_iid(fake, card)]["description"] == "Look here." and value[:40] not in fake.sent_text()
 
 
+def test_ec0b16b27b97_a_new_value_beside_a_hidden_one_too_long_to_be_masked_stays_hidden_too(fake):
+    """Withheld for the length of a value hidden before: what the text names beside it is recorded all the same."""
+    value, new = "ab" * (km.LONG // 2 + 10), "Zq8vTn3k" "Lw5xRb7p"
+    card = _card("job", f"Look here.\nDB_PASSWORD={value}")
+    _sync(code=3)
+    _edit(card, body=f"Look here.\nIt used {value}\nDB_PASSWORD={new}")
+    cli("linear-sync")
+    _edit(card, body=f"Look here.\nIt used {new}")
+    cli("linear-sync")
+    assert new not in fake.sent_text() and value[:40] not in fake.sent_text()
+
+
 def test_ba22c755b71e_a_text_without_a_mark_that_was_let_stand_is_no_masked_one_later(fake):
     card = _card("job", BODY)
     _sync()

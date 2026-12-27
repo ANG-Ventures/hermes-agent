@@ -261,7 +261,7 @@ def test_a_copy_of_a_value_without_four_letters_in_a_row_withholds_the_text(boar
     assert km.mask(f"Look here.\nit was that before\n{line.format(value)}") is not None
 
 
-@pytest.mark.parametrize("word", ["(t_32ffa793),", "max_tokens=4096", "mask.py:1234", "localhost:8080"])
+@pytest.mark.parametrize("word", ["(t_32ffa793),", "max_tokens=4096", "mask.py:1234", "localhost:8080", "**mask.py:1234**", "`mask.py:1234`"])
 def test_an_ordinary_word_behind_the_mark_that_stands_above_it_too_withholds_nothing(board, word):
     """A card id in brackets, a setting, a file and line: made of ordinary parts only, so no value to look for above."""
     text = f"Follows {word} on the board.\nDB_PASSWORD={A}\nSee also {word} then restart."

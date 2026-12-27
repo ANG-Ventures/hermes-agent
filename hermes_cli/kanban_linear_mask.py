@@ -223,7 +223,7 @@ def _odd_words(text: str, whole: bool = False) -> set:
     if whole:   # not one made of ordinary parts only: ``(t_1234abcd)``, ``mask.py:12``, ``tries=2``
         words |= {word for word in forms.split() if not all(
             not part or part.isdigit() or _CARD_ID.fullmatch(part) or all(_USUAL.fullmatch(p) or p.isdigit() for p in re.split(r"[._/-]+", part) if p)
-            for part in _BETWEEN.split(word))}
+            for part in _BETWEEN.split(_core(word)))}   # without what is put around it: ``**mask.py:12**``
     words = {word for word in words | set(map(_core, words)) if not _CARD_ID.fullmatch(word)}
     words |= {part for word in words for part in _SIGN.split(word)}
     return {word for word in words if len(flat := _flat(word)) >= SHORT and not flat.isdigit()
@@ -573,7 +573,7 @@ def make(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str, te
         _record(conn, kind, key, field, text, *made)
         return True
     _, values, rests = _matches(text) or (None, set(), ())
-    if _too_long(rests) and not values <= before:   # withheld for its length alone: its values stay hidden all the same
+    if (_too_long(rests) or _too_long(_shown(text, before))) and not values <= before:   # withheld for a length alone: its values stay hidden
         with kb.write_txn(conn):
             _hide(conn, kind, key, field, values)
     if own:
