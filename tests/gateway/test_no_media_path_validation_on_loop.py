@@ -6,8 +6,9 @@ resolves thousands of denylist paths; the gateway loop stood still for 44 s, the
 went stale and the lane was dead for nine minutes. The fix is ``await asyncio.to_thread(...)``.
 
 ``VALIDATORS`` holds the validators plus the plain helpers known to call them, so a coroutine one
-hop away is caught too. DOES NOT COVER: a new plain helper that is not listed here, and the stream
-consumer's own plain helpers (``_visible_prefix``, ``_should_edit``, ...).
+hop away is caught too. The stream consumer strips tags in plain helpers that run on the loop, so there
+every function is checked, not only coroutines. DOES NOT COVER: a new plain helper in any other file
+that is not listed here.
 """
 import ast
 from pathlib import Path
@@ -29,19 +30,9 @@ VALIDATORS = frozenset({
     "_kanban_artifact_paths", "_crash_left_reply", "_clean_for_display", "_display_text",
 })
 
-# NOT endorsed, may only shrink: the stream consumer strips directives for display inline. It
-# validates only when the streamed text holds a MEDIA tag with an unknown extension, or one in
-# inline code, but then it does so on the loop.
-STREAM_DISPLAY_BASELINE = frozenset({
-    "gateway/stream_consumer.py _finalize_boundary_stream",
-    "gateway/stream_consumer.py _run_loop",
-    "gateway/stream_consumer_fallback.py _flush_segment_tail_on_edit_failure",
-    "gateway/stream_consumer_fallback.py _send_commentary",
-    "gateway/stream_consumer_fallback.py _send_fallback_final",
-    "gateway/stream_consumer_fallback.py _send_new_chunk",
-    "gateway/stream_consumer_transport.py _abandon_native_stream",
-    "gateway/stream_consumer_transport.py _send_or_edit",
-})
+# The stream consumer's helpers are plain ``def``s that run on the loop, so each names where its
+# answers come from: ``ask=`` (``SettledMediaPaths``). Without it the scan asks the filesystem.
+STREAM_CONSUMER_FILES = sorted((ROOT / "gateway").glob("stream_consumer*.py"))
 
 
 def _offenders(source: str, rel: str) -> dict[str, list[str]]:
@@ -58,12 +49,24 @@ def test_no_coroutine_validates_media_paths_on_the_event_loop():
     for root in SCAN_ROOTS:
         for path in sorted((ROOT / root).rglob("*.py")):
             found |= _offenders(path.read_text(encoding="utf-8"), path.relative_to(ROOT).as_posix())
-    added = {k: v for k, v in found.items() if k not in STREAM_DISPLAY_BASELINE}
-    assert not added, (
+    assert not found, (
         "media path validation inside a coroutine (event-loop block class); use asyncio.to_thread:\n  "
-        + "\n  ".join(f"{k}() calls {', '.join(v)}" for k, v in sorted(added.items())))
-    stale = STREAM_DISPLAY_BASELINE - found.keys()
-    assert not stale, f"no longer on the loop, delete from STREAM_DISPLAY_BASELINE: {sorted(stale)}"
+        + "\n  ".join(f"{k}() calls {', '.join(v)}" for k, v in sorted(found.items())))
+
+
+def _asks_the_filesystem(source: str) -> list[str]:
+    """Calls, in any function, that reach a validator without an ``ask=``."""
+    return [f"{node.lineno}: {name}" for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call)
+            and (name := getattr(node.func, "attr", getattr(node.func, "id", ""))) in VALIDATORS
+            and "ask" not in {kw.arg for kw in node.keywords}]
+
+
+def test_every_stream_consumer_helper_names_where_its_path_answers_come_from():
+    assert len(STREAM_CONSUMER_FILES) > 5
+    found = {path.name: hits for path in STREAM_CONSUMER_FILES
+             if (hits := _asks_the_filesystem(path.read_text(encoding="utf-8")))}
+    assert not found, f"these ask the filesystem on the event loop; use _settled_clean/_settled_display: {found}"
+    assert _asks_the_filesystem("def f(self, t):\n    return self._clean_for_display(t)\n") == ["2: _clean_for_display"]
 
 
 @pytest.mark.parametrize("name", [

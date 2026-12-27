@@ -12570,11 +12570,6 @@ def complete_task(
     # ``review`` is a reviewer/human approval and is left alone; so is a
     # claimed reviewer run approving with ``head_sha`` -- the PR it approved
     # is OPEN by definition and the land queue merges it from that record.
-    # Negative-handoff gate (t_4209baaa): a handoff that SAYS it did not land
-    # is Needs-Apollo, not done. Only an implementer's live run is gated: a
-    # review/claimed-review approval is not a handoff, and a ``blocked`` or
-    # ``ready`` card cannot enter review (request_review accepts
-    # running/ready only; operator closes of blocked cards must still work).
     # A human/reviewer who claimed the parked card (review -> running) and now
     # approves it is not an implementer handoff either (FleetReview #1447).
     review_claimed = (
@@ -12616,14 +12611,6 @@ def complete_task(
             conn, task_id, summary=summary, result=result, metadata=metadata,
             survivor_pr=survivor_pr,
         )
-    negative_trigger: Optional[str] = None
-    if (
-        candidate.status == 'running' and not review_claimed
-        and not approve_head_sha and not superseded_by and not external
-        and configured_negative_handoff_review()
-    ):
-        from hermes_cli import kanban_negative_handoff as _neg
-        negative_trigger = _neg.match(_neg.handoff_texts(summary, result), metadata)
     from hermes_cli import kanban_open_pr as _open_pr
     _pr_query = None
     worker_drafts: list = []   # t_3846fcfa: a worker's own drafts kept on the open-PR route
@@ -12710,7 +12697,7 @@ def complete_task(
         # (Prism 6dc02dcaa12e, r2).
         no_new = None
         if (still_open and expected_run_id is not None and candidate.status == 'running'
-                and not review_claimed and not negative_trigger):
+                and not review_claimed):
             from hermes_cli import kanban_handback_new_head as _nh
             no_new = _nh.verdict(conn, task_id, still_open)
         if still_open:
@@ -12848,14 +12835,13 @@ def complete_task(
             # seen, so the send-back stands and the card goes back to its worker.
             from hermes_cli import kanban_handback_new_head as _nh
             # The run's own handoff and artifacts survive the bounce (Prism 9c7fd6708b92).
-            from hermes_cli import kanban_negative_handoff as _neg
             bounce_meta, staged = _stage_routed_scratch_artifacts(
                 conn, task_id, dict(metadata or {}, no_new_head=no_new),
                 summary=summary, result=result,
             )
             ok = _nh.bounce(
                 conn, task_id, no_new, expected_run_id=expected_run_id,
-                summary=_neg.routed_summary(_nh.comment(no_new["seen"]), summary, result),
+                summary=_open_pr.routed_summary(_nh.comment(no_new["seen"]), summary, result),
                 metadata=bounce_meta,
             )
             _settle_routed_scratch_artifacts(conn, task_id, staged, ok)
@@ -12887,26 +12873,17 @@ def complete_task(
             routed_meta["own_prs"] = _open_pr.own_pr_slugs(metadata, survivor_pr=survivor_pr, proven=proven)
             if freshness.get("prs"):
                 routed_meta["handoff_freshness"] = freshness
-            from hermes_cli import kanban_negative_handoff as _neg
-            open_pr_reviewer = None
-            if negative_trigger:
-                # The handoff also says it did not land: escalate to Apollo
-                # with the marker instead of the ordinary reviewer.
-                note = "\n".join([_neg.route_note(negative_trigger), note])
-                routed_meta["negative_handoff"] = negative_trigger
-                open_pr_reviewer = _neg.REVIEWER
-            else:
-                # t_54f4fde6 D1: the machine holder waits for CI/Prism; the land evaluator hands the card to
-                # the operator when they settle. Unset knob: None, today's reviewer resolution.
-                open_pr_reviewer = configured_review_hold_assignee()
-                if open_pr_reviewer:
-                    routed_meta["review_hold"] = open_pr_reviewer
-                if any(not e.get("ok") for e in merge_held.values()) or worker_drafts:
-                    # t_12401145: a merge-hold PR still DRAFT runs no checks to settle; the human takes it now.
-                    _human = configured_review_assignee()
-                    open_pr_reviewer = (_human.casefold() if is_human_reviewer(_human)
-                                        else HUMAN_REVIEWER_SENTINEL)
-                    routed_meta.pop("review_hold", None)
+            # t_54f4fde6 D1: the machine holder waits for CI/Prism; the land evaluator hands the card to
+            # the operator when they settle. Unset knob: None, today's reviewer resolution.
+            open_pr_reviewer = configured_review_hold_assignee()
+            if open_pr_reviewer:
+                routed_meta["review_hold"] = open_pr_reviewer
+            if any(not e.get("ok") for e in merge_held.values()) or worker_drafts:
+                # t_12401145: a merge-hold PR still DRAFT runs no checks to settle; the human takes it now.
+                _human = configured_review_assignee()
+                open_pr_reviewer = (_human.casefold() if is_human_reviewer(_human)
+                                    else HUMAN_REVIEWER_SENTINEL)
+                routed_meta.pop("review_hold", None)
             if merge_held:
                 from hermes_cli import kanban_draft_merge_hold as _mh
                 note = "\n".join([note, *_mh.note(merge_held)])
@@ -12919,7 +12896,7 @@ def complete_task(
                         f"{', '.join(worker_drafts)}{sep}{rest}")
             if no_new_superseded:
                 routed_meta["no_new_head_superseded"] = no_new_superseded
-            routed_summary = _neg.routed_summary(note, summary, result)
+            routed_summary = _open_pr.routed_summary(note, summary, result)
             routed_meta, staged = _stage_routed_scratch_artifacts(
                 conn, task_id, routed_meta, summary=summary, result=result,
             )
@@ -12945,44 +12922,10 @@ def complete_task(
                         conn, task_id, "completion_routed_to_review",
                         {"open_prs": routed_meta["auto_routed_open_prs"], "note": note},
                     )
-                    if negative_trigger:
-                        _append_event(
-                            conn, task_id, "completion_routed_negative_handoff",
-                            {"trigger": negative_trigger, "reason": None,
-                             "open_prs": routed_meta["auto_routed_open_prs"]},
-                        )
                 # One durable line on the card (t_36d0114e): why it is not done,
                 # and the PR refs the review-card closer resolves on merged=true.
                 add_comment(conn, task_id, "kanban", _open_pr.route_comment(still_open))
             return bool(ok)
-    # Negative handoff with no open PR (t_d0aee724, t_b6eb2944): route to
-    # human:apollo. Default-off: kanban.negative_handoff_review.
-    if negative_trigger:
-        from hermes_cli import kanban_negative_handoff as _neg
-        trigger = negative_trigger
-        note = _neg.route_note(trigger)
-        routed_meta, staged = _stage_routed_scratch_artifacts(
-            conn, task_id, dict(metadata or {}, negative_handoff=trigger),
-            summary=summary, result=result,
-        )
-        ok, route_reason = request_review(
-            conn, task_id,
-            summary=_neg.routed_summary(note, summary, result),
-            metadata=routed_meta,
-            reviewer=_neg.REVIEWER, expected_run_id=expected_run_id,
-            force=True, with_reason=True,
-        )
-        _settle_routed_scratch_artifacts(conn, task_id, staged, ok)
-        with write_txn(conn):
-            _append_event(
-                conn, task_id,
-                "completion_routed_negative_handoff" if ok
-                else "completion_route_refused",
-                {"trigger": trigger, "reason": route_reason},
-            )
-        if ok:
-            add_comment(conn, task_id, "kanban", note)
-        return bool(ok)
     # Closed-unmerged done gate (t_a1550189): the card's own PR was closed
     # without merge (e.g. auto-closed when its stacked base was deleted), so
     # the work is not on default. Refuse done unless the handoff carries a
@@ -15428,15 +15371,6 @@ def configured_max_review_rounds() -> int:
     except Exception:
         return DEFAULT_MAX_REVIEW_ROUNDS
     return rounds if rounds >= 0 else DEFAULT_MAX_REVIEW_ROUNDS
-
-
-def configured_negative_handoff_review() -> bool:
-    """``kanban.negative_handoff_review`` — route negative handoffs to review (default off)."""
-    try:
-        value, _source = _kanban_review_setting("negative_handoff_review", False)
-    except Exception:
-        return False
-    return value is True or str(value).strip().casefold() in ("1", "true", "yes", "on")
 
 
 def configured_receipt_gate() -> bool:

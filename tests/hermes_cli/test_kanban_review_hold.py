@@ -111,17 +111,6 @@ def test_knob_set_parks_on_holder_and_is_not_awaiting_a_human(kanban_home):
         assert "review_stale_alerted" not in [k for k, _ in _stream(conn, tid)]
 
 
-def test_knob_set_negative_handoff_still_goes_to_operator(kanban_home, monkeypatch):
-    _set_knob(kanban_home, HOLD)
-    from hermes_cli import kanban_negative_handoff as neg
-    monkeypatch.setattr(neg, "match", lambda texts, metadata: "not landed")
-    monkeypatch.setattr(kb, "configured_negative_handoff_review", lambda: True)
-    with kb.connect() as conn:
-        tid = _handback(conn)
-        row = conn.execute("SELECT assignee FROM tasks WHERE id=?", (tid,)).fetchone()
-        assert row["assignee"] == neg.REVIEWER
-
-
 def test_holder_hands_to_operator_with_open_pr_and_keeps_implementer(kanban_home):
     _set_knob(kanban_home, HOLD)
     with kb.connect() as conn:

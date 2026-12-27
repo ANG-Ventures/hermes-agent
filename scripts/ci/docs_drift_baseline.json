@@ -83,7 +83,6 @@
   "kanban.mint_moratorium.denied_creators",
   "kanban.needs_input_pager",
   "kanban.needs_input_pager_dependency",
-  "kanban.negative_handoff_review",
   "kanban.notify_suppress.actionable_only",
   "kanban.notify_suppress.closers",
   "kanban.notify_suppress.enabled",
