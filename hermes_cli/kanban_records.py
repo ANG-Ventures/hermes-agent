@@ -105,7 +105,7 @@ def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_s
                 fn()
             else:
                 _own_transaction(conn, path, fn)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- whatever fails here, the board write stands; it is logged
             if getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_CORRUPT:
                 _DAMAGED.add(path)
             failed(name, exc)
