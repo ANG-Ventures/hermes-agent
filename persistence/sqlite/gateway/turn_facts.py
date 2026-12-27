@@ -5,9 +5,11 @@ from __future__ import annotations
 import secrets
 import time
 
+from persistence.authority.admissions import claim_order, moved_places, overtakes_hold
 from persistence.gateway.turn_facts import TurnFacts
 
 from .._backend import SQLiteStore, register_repository, translated
+from ..authority._queue_hold import add_held, held_requests
 from ..conversation._store.terminal import ADMISSION_PREFIX
 
 
@@ -28,10 +30,10 @@ def initialize(conn):
         UNIQUE(session_id, owner_epoch, generation))""")
 
 
-def note_admission(conn, *, admission_id, author_kind, wake_kind=None, coalesce_key=None):
-    conn.execute("""INSERT INTO admission_facts(admission_id, author_kind, wake_kind, coalesce_key, created_at)
-                    VALUES (?,?,?,?,?) ON CONFLICT(admission_id) DO NOTHING""",
-                 (admission_id, author_kind, wake_kind, coalesce_key, time.time()))
+def note_admission(conn, *, admission_id, author_kind, wake_kind=None, coalesce_key=None, rank=None):
+    conn.execute("""INSERT INTO admission_facts(admission_id, author_kind, wake_kind, coalesce_key, rank, created_at)
+                    VALUES (?,?,?,?,?,?) ON CONFLICT(admission_id) DO NOTHING""",
+                 (admission_id, author_kind, wake_kind, coalesce_key, rank, time.time()))
 
 
 def begin(conn, *, session_id, head_admission_id, owner_epoch, generation, cause, resume_of=None):
@@ -60,9 +62,20 @@ def prune(conn, cutoff):
         conn.execute(sql, (cutoff, ADMISSION_PREFIX))
 
 
-_QUEUE = """FROM session_admissions a JOIN admission_facts f USING(admission_id)
+#: One session's queued rows ``a`` with their facts ``f`` (NULL for a row admitted without any).
+QUEUED = """FROM session_admissions a LEFT JOIN admission_facts f USING(admission_id)
             WHERE a.status='queued' AND a.target_session_id=?"""
-_ORDER = ' ORDER BY COALESCE(f.rank, a.seq), a.seq'
+#: ``persistence.authority.admissions.claim_order`` in SQL.
+CLAIM_ORDER = """ORDER BY a.intent='redirect' DESC, COALESCE(f.author_kind, 'person')!='person',
+                 COALESCE(f.rank, a.seq), a.seq"""
+
+
+def hold_overtaking(conn, session_id):
+    """Hold the queued rows an admission or a move put ahead of a row a Stop holds (``overtakes_hold``)."""
+    held = held_requests(conn, session_id)
+    if held:
+        rows = conn.execute(f"SELECT a.request_id, a.seq {QUEUED} AND a.intent!='redirect' {CLAIM_ORDER}", (session_id,))
+        add_held(conn, session_id, overtakes_hold([tuple(row) for row in rows], held))
 
 
 def _move(conn, admission_id, before):
@@ -70,14 +83,15 @@ def _move(conn, admission_id, before):
                        (admission_id,)).fetchone()
     if row is None:
         return False
-    ids = [r[0] for r in conn.execute('SELECT a.admission_id ' + _QUEUE + _ORDER, (row[0],))]
-    if admission_id not in ids or (before is not None and before not in ids):
+    # A row without facts has nowhere to store a place, so it neither moves nor serves as the target.
+    queue = [(r['admission_id'], claim_order(intent=r['intent'], author_kind=r['author_kind'], rank=r['rank'], seq=r['seq']))
+             for r in conn.execute(f"""SELECT a.admission_id, a.intent, a.seq, f.author_kind, f.rank {QUEUED}
+                                       AND f.admission_id IS NOT NULL {CLAIM_ORDER}""", (row[0],))]
+    places = moved_places(queue, admission_id, before)
+    if places is None:
         return False
-    if before != admission_id:
-        ids.remove(admission_id)
-        ids.insert(len(ids) if before is None else ids.index(before), admission_id)
-        # Dense ranks avoid losing the gap after repeated moves to the same position.
-        conn.executemany('UPDATE admission_facts SET rank=? WHERE admission_id=?', enumerate(ids, 1))
+    conn.executemany('UPDATE admission_facts SET rank=? WHERE admission_id=?', [(rank, key) for key, rank in places.items()])
+    hold_overtaking(conn, row[0])
     return True
 
 
@@ -97,7 +111,7 @@ class SQLiteTurnFacts:
         return self._write(lambda conn: _move(conn, admission_id, before))
 
     def queued_with_key(self, *, session_id, coalesce_key):
-        rows = self._read('SELECT a.admission_id ' + _QUEUE + ' AND f.coalesce_key=?' + _ORDER + ' LIMIT 1',
+        rows = self._read(f'SELECT a.admission_id {QUEUED} AND f.coalesce_key=? {CLAIM_ORDER} LIMIT 1',
                           (session_id, coalesce_key))
         return rows[0][0] if rows else None
 

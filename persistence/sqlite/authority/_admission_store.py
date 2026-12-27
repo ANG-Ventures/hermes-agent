@@ -16,13 +16,14 @@ from collections.abc import Mapping
 from typing import Any, Literal
 
 from persistence.authority.vocabulary import (
-    ADMISSION_QUEUE_MAX, ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint, retry_input)
+    ADMISSION_QUEUE_MAX, ADMISSION_WAKE_MAX, ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint, retry_input)
 from persistence.authority.admissions import (
-    SteerEvidence, SteerTransfers, check_batch, check_return_batch, merged_wait, raise_gate, stopped_result, wait_values,
-    wait_view)
+    SteerEvidence, SteerTransfers, budget_depth, check_batch, check_return_batch, merged_wait, raise_gate, stopped_result,
+    wait_values, wait_view)
 from persistence.core.errors import AuthorityRefusal
 
 from .._schema import _delete_meta, _meta_row
+from ..gateway.turn_facts import CLAIM_ORDER, QUEUED, hold_overtaking, note_admission
 from ._admission_owner import authorize_admission, close_discarded_turn
 from ._queue_hold import add_held, held_requests, inherit_hold, release_hold, resume_hold
 from ._runtime import (
@@ -86,20 +87,20 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
                         request_id: str, payload: Mapping[str, Any], intent: str = 'queue',
                         gate=None, replaces=None, supersedes=None, api_target=None, rewrite=None,
                         hosted=None, fold=None, resumes_hold=False, inherits_hold_from=None,
-                        hold_result=None) -> tuple[dict, bool]:
+                        hold_result=None, facts=None) -> tuple[dict, bool]:
     """Admit input; ``(row, created)``. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every
     attempt) refuses a NEW write after the queue cap, then the typed extras run in the same write before the insert. Exact
     existing and terminal replays bypass both; ``replaces`` runs its replay check on the exact live replay. Only the
     write creating the row touches the queue hold: a held request this one replaces (``replaces``, ``supersedes``,
-    ``fold``) or moves from (``inherits_hold_from``) holds this one, ``resumes_hold`` releases it; ``hold_result``
-    receives that outcome from the same transaction."""
+    ``fold``, the row ``facts`` coalesces) or moves from (``inherits_hold_from``) holds this one, ``resumes_hold``
+    releases it; ``hold_result`` receives that outcome from the same transaction."""
     for value in (principal_id, session_id, request_id):
         _text(value)
     if intent not in ('queue', 'steer', 'redirect'):
         raise AuthorityRefusal('invalid_params')
     stored_payload = _sqlite_payload_json(payload)
     if hold_result is not None:  # stamped only by the write that creates the row
-        hold_result.held = hold_result.kept = False
+        hold_result.held, hold_result.kept, hold_result.coalesced = False, False, ()
     retired = retry_terminal_admission(holder, epoch=epoch, principal_id=principal_id, session_id=session_id,
         request_id=request_id, payload=payload, intent=intent)
     if retired is not None:
@@ -107,7 +108,7 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
     digest = admission_fingerprint(canonical_target=session_id, payload={'input': retry_input(json.loads(stored_payload)), 'intent': intent})
     def write(conn):
         if hold_result is not None:  # this attempt's outcome only: a retried write starts over
-            hold_result.held = hold_result.kept = False
+            hold_result.held, hold_result.kept, hold_result.coalesced = False, False, ()
         _epoch(conn, epoch)
         _session(conn, session_id)
         old = conn.execute('''SELECT * FROM session_admissions
@@ -119,14 +120,14 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
                 check_replaced_input(conn, replaces.admission_id,
                                      replacement_binding(principal_id, session_id, request_id))
             return _row(old), False
-        queued = conn.execute('''SELECT COUNT(*) FROM session_admissions WHERE target_session_id=?
-            AND status='queued' ''', (session_id,)).fetchone()[0]
+        queued = budget_depth(conn.execute('SELECT f.author_kind, f.coalesce_key ' + QUEUED, (session_id,)), facts)
+        cap = ADMISSION_WAKE_MAX if facts is not None and facts.is_wake else ADMISSION_QUEUE_MAX
         # Main's cap holds in both states: a FIFO paused behind an unknown turn runs every accepted
         # input after Discard, so it must not grow without bound while nobody resolves it.
-        if queued >= ADMISSION_QUEUE_MAX:
+        if queued >= cap:
             logger.warning(
                 'Admission refused (queue_full) for session %s: %d/%d queued (principal=%s)',
-                session_id, queued, ADMISSION_QUEUE_MAX, principal_id,
+                session_id, queued, cap, principal_id,
             )
             raise AuthorityRefusal('queue_full')
         raise_gate(gate)
@@ -139,16 +140,35 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
                 inherit_hold(conn, session_id, previous, request_id)
         if inherits_hold_from is not None and request_id in held_requests(conn, inherits_hold_from):
             add_held(conn, session_id, (request_id,))
+        replaced, rank = _coalesce(conn, session_id, facts, request_id)
         kept = resumes_hold and resume_hold(conn, session_id)
-        if hold_result is not None:  # ``kept`` is the fence's decision: an empty stored hold says nothing of it
-            hold_result.held, hold_result.kept = request_id in held_requests(conn, session_id), kept
         admission_id = uuid.uuid4().hex
         conn.execute('''INSERT INTO session_admissions(admission_id,request_id,principal_id,
             target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
             VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
             (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), stored_payload, digest, intent, epoch))
+        if facts is not None:
+            note_admission(conn, admission_id=admission_id, author_kind=facts.author_kind, wake_kind=facts.wake_kind,
+                           coalesce_key=facts.coalesce_key, rank=rank)
+            hold_overtaking(conn, session_id)
+        if hold_result is not None:  # ``kept`` is the fence's decision: an empty stored hold says nothing of it
+            hold_result.held, hold_result.kept = request_id in held_requests(conn, session_id), kept
+            hold_result.coalesced = replaced
         return _row(_admission(conn, admission_id)), True
     return holder._execute_write(write)
+
+
+def _coalesce(conn, session_id, facts, request_id) -> tuple[tuple[str, ...], float | None]:
+    """Cancel the session's queued rows under ``facts.coalesce_key``: their ids, and the first one's place for the new
+    row. Usually one row or none; a returned claim can leave a second (``AdmissionRepository.admit``)."""
+    if facts is None or facts.coalesce_key is None:
+        return (), None
+    rows = conn.execute(f'SELECT a.admission_id, COALESCE(f.rank, a.seq) {QUEUED} AND f.coalesce_key=? {CLAIM_ORDER}',
+                        (session_id, facts.coalesce_key)).fetchall()
+    for admission_id, _place in rows:
+        inherit_hold(conn, session_id, admission_id, request_id)
+        conn.execute(_CANCEL_QUEUED, (admission_id,))
+    return tuple(row[0] for row in rows), rows[0][1] if rows else None
 
 
 def get_session_admission(holder, *, admission_id: str) -> dict | None:
@@ -175,8 +195,9 @@ def list_session_admissions(holder, *, session_id: str, pending_only: bool = Tru
     with holder._read_ctx() as conn:
         # Pending is an explicit index-range IN, not ``!='terminal'``: a negated status cannot
         # bound the (target, status, seq) index, so every probe scanned the session's history.
-        sql = ("SELECT * FROM session_admissions WHERE target_session_id=? "
-               + ("AND status IN ('queued','started','unknown') " if pending_only else "") + "ORDER BY seq")
+        sql = ("SELECT a.*, f.author_kind, f.rank FROM session_admissions a LEFT JOIN admission_facts f USING(admission_id) "
+               "WHERE a.target_session_id=? "
+               + ("AND a.status IN ('queued','started','unknown') " if pending_only else "") + "ORDER BY a.seq")
         return [_row(row) for row in conn.execute(sql, (session_id,))]
 
 
@@ -204,7 +225,7 @@ _ANY_HEAD = object()
 
 def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=_ANY_HEAD,
                         batch=()) -> dict[str, Any] | Literal[False] | None:
-    """Claim the FIFO head. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every attempt)
+    """Claim the queue's head (``CLAIM_ORDER``). ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every attempt)
     refuses right after the epoch fence. ``head`` is the admission id the caller's preclaim checks validated (None: it saw nothing queued); if
     the head is another row by the time this write runs, nothing is claimed and False tells the caller to re-read and
     validate the row that is now first. The claimed row carries ``queued_owner_epoch``, the ``owner_epoch`` it held
@@ -225,18 +246,14 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
             raise AuthorityRefusal('unknown_execution')
         if blocked or workers:
             return None
-        row = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' "
-                           "ORDER BY (intent='redirect') DESC, seq LIMIT 1", (session_id,)).fetchone()
+        row, *siblings = conn.execute(f'SELECT a.* {QUEUED} {CLAIM_ORDER} LIMIT ?',
+                                      (session_id, 1 + len(batch))).fetchall() or (None,)
         if head is not _ANY_HEAD and (row['admission_id'] if row is not None else None) != head:
             return False
         if row is None:
             return None
-        siblings = []
-        if batch:
-            siblings = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' "
-                                    "AND seq>? ORDER BY seq LIMIT ?", (session_id, row['seq'], len(batch))).fetchall()
-            if tuple(sibling['admission_id'] for sibling in siblings) != batch:
-                return False
+        if batch and (row['intent'] == 'redirect' or tuple(sibling['admission_id'] for sibling in siblings) != batch):
+            return False
         # A person's Stop holds these rows until they resume the queue (``hold_session_queue``), across restarts.
         if held_requests(conn, session_id) & {member['request_id'] for member in (row, *siblings)}:
             raise AuthorityRefusal('queue_held')

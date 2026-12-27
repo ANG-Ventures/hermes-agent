@@ -14,6 +14,7 @@ from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import AuthorityRefusal
 
 from .._authority import session_runtime
+from ..gateway.turn_facts import order_key
 from . import admissions_rows as rows
 from .admissions_results import close_discarded_turn, compact_result, encode_result
 
@@ -44,15 +45,14 @@ class AdmissionWritesMixin:
                 raise rows.unknown("worker_execution", session_id)
             if blocked or workers:
                 return None
-            first = min((row for row in session_rows if row["status"] == "queued"),
-                        key=lambda row: row["intent"] != "redirect", default=None)
+            queued = sorted((row for row in session_rows if row["status"] == "queued"), key=lambda row: order_key(staged.scope, row))
+            first = queued[0] if queued else None
             if head is not ANY_HEAD and (first["admission_id"] if first is not None else None) != head:
                 return False
             if first is None:
                 return None
-            queued = [row for row in session_rows if row["status"] == "queued" and row["seq"] > first["seq"]]
-            siblings = queued[:len(batch)]
-            if tuple(row["admission_id"] for row in siblings) != batch:
+            siblings = queued[1:1 + len(batch)]
+            if batch and (first["intent"] == "redirect" or tuple(row["admission_id"] for row in siblings) != batch):
                 return False
             if rows.held_requests(authority, session_id) & {row["request_id"] for row in (first, *siblings)}:
                 raise AuthorityRefusal("queue_held")
