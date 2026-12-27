@@ -216,6 +216,28 @@ def _hold_ledger(raw: sqlite3.Connection) -> _HoldLedger | None:
         return None
 
 
+@contextmanager
+def _no_half_open_transaction(raw: sqlite3.Connection) -> Iterator[None]:
+    """Undo the BEGIN that Python issued for a write statement that then failed; runs under the guard lock.
+
+    Python opens a deferred transaction before the first INSERT/UPDATE/DELETE. When SQLite refuses that
+    statement (``database is locked``) the transaction stays open. The next read on the connection pins its
+    snapshot, and once anybody else has written, every later write here fails with SQLITE_BUSY_SNAPSHOT, at
+    once and with the lock free, until something rolls back (t_1792b8ac: a session whose summaries failed for
+    hours). Only a transaction that this one call opened and that changed no row is undone, so a caller's own
+    transaction, rows kept by ``INSERT OR FAIL`` and a failed constraint stay the caller's business.
+    """
+    was_open, changes = raw.in_transaction, raw.total_changes
+    try:
+        yield
+    except sqlite3.IntegrityError:
+        raise
+    except BaseException:
+        if not was_open and raw.in_transaction and raw.total_changes == changes:
+            raw.rollback()
+        raise
+
+
 class GuardedConnection:
     """A ``check_same_thread=False`` connection whose every use and whose ``close()`` share one lock.
 
@@ -243,8 +265,12 @@ class GuardedConnection:
     def _call(self, name: str, *args, **kwargs):
         with self._guard_lock:
             raw = self._live()
-            if self._ledger is not None and name in _LEDGERED_CALLS:
-                result = self._ledger.run(raw, name, args, kwargs)
+            if name in _LEDGERED_CALLS:
+                with _no_half_open_transaction(raw):
+                    if self._ledger is not None:
+                        result = self._ledger.run(raw, name, args, kwargs)
+                    else:
+                        result = getattr(raw, name)(*args, **kwargs)
             else:
                 result = getattr(raw, name)(*args, **kwargs)
             return GuardedCursor(result, self) if isinstance(result, sqlite3.Cursor) else result

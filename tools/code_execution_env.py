@@ -46,6 +46,8 @@ _HERMES_CHILD_ALLOWED = frozenset({
     "HERMES_AGENT",
     # Kanban-worker kill switch for gateway service writes (hermes_cli/gateway_service_owner.py).
     "HERMES_GATEWAY_INSTALL_DISABLED",
+    # A test rig's fence (agent/only_model_endpoint.py): dropped here, a script's own agent would reach a real lane.
+    "HERMES_ONLY_MODEL_ENDPOINT", "HERMES_MODEL_TEST_RIG",
 })
 
 # Git lane env from agent.process_env_files / gh-lane-env.sh (t_45c11886). The

@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 
 from agent.secret_scope import get_secret
 from agent.image_gen_provider import DEFAULT_ASPECT_RATIO, resolve_aspect_ratio, success_response
+from agent.only_model_endpoint import admit_model_client
 from plugins.image_gen._common import (
     StaticImageGenProvider, error_factory, import_openai, load_image_gen_config, materialize_image,
     prompt_required_error, size_for)
@@ -120,7 +121,7 @@ class DeepInfraImageGenProvider(StaticImageGenProvider):
         if err:
             return err
         fail = error_factory("deepinfra", aspect, model=model_id, prompt=prompt)
-        client = openai.OpenAI(api_key=api_key, base_url=deepinfra_base_url(di_cfg))
+        client = admit_model_client(openai.OpenAI(api_key=api_key, base_url=deepinfra_base_url(di_cfg)))
         try:
             response = client.images.generate(model=model_id, prompt=prompt, size=size, n=1)
         except Exception as exc:

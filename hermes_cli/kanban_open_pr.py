@@ -1087,6 +1087,15 @@ def route_note(refs) -> str:
     return "auto-routed: " + ", ".join(f"PR {r.repo}#{r.number}" for r in refs) + " still open"
 
 
+def routed_summary(note: str, summary: Optional[str], result: Optional[str]) -> str:
+    """The review handoff keeps the note, the summary AND the result (deduped)."""
+    parts: list[str] = [note]
+    for text in (summary, result):
+        if text and text.strip() and text not in parts:
+            parts.append(text)
+    return "\n".join(parts)
+
+
 def route_comment(refs) -> str:
     """The ONE comment a routed completion leaves (the closer reads PR refs from it)."""
     return f"{ROUTE_COMMENT} ({', '.join(f'{r.repo}#{r.number}' for r in refs)})"

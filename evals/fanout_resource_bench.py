@@ -168,6 +168,7 @@ def main() -> None:
 
     srv = _serve()
     port = srv.server_address[1]
+    os.environ["HERMES_ONLY_MODEL_ENDPOINT"] = f"127.0.0.1:{port}"
     from run_agent import AIAgent
     from agent.subagents import spawn as delegate_tool
 

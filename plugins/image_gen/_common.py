@@ -9,6 +9,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from agent.only_model_endpoint import require_model_endpoint
 from agent.image_gen_provider import (
     ImageGenProvider, error_response, normalize_reference_images, save_b64_image, save_url_image)
 
@@ -295,6 +296,7 @@ def post_json(
     backend-specific HTTP error text."""
     import requests
 
+    require_model_endpoint(url, "image call")
     read_timeout = timeout[1] if isinstance(timeout, tuple) else timeout
     try:
         response = requests.post(url, headers=headers, json=payload, timeout=timeout)

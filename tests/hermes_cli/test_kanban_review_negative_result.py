@@ -127,7 +127,7 @@ def test_metadata_is_scanned():
 
 
 @pytest.mark.parametrize("policy", ["milestone_only", "none"])
-def test_negative_handoff_routes_to_human_review(kanban_home, monkeypatch, policy):
+def test_negative_result_routes_to_human_review(kanban_home, monkeypatch, policy):
     monkeypatch.setattr(kb, "configured_review_policy", lambda: policy)
     with kb.connect() as conn:
         tid = kb.create_task(conn, title="slice: close-on soak", assignee="builder")
@@ -150,7 +150,7 @@ def test_negative_handoff_routes_to_human_review(kanban_home, monkeypatch, polic
     ("configured", "expected"),
     [("human:apollo", "human:apollo"), (None, "human"), ("argus", "human")],
 )
-def test_negative_handoff_resolves_configured_human_lane(
+def test_negative_result_resolves_configured_human_lane(
     kanban_home, monkeypatch, configured, expected,
 ):
     """The negative-result route lands on the board's named human lane, not the

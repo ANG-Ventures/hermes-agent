@@ -58,7 +58,9 @@ class Buffer:
             self._db.execute("CREATE TABLE IF NOT EXISTS born (one INTEGER PRIMARY KEY CHECK (one = 1), at REAL NOT NULL)")
             # host NULL: the session was released at that epoch. A file from before this table has no row.
             self._db.execute("CREATE TABLE IF NOT EXISTS held (session_id TEXT PRIMARY KEY, host TEXT, "
-                             "epoch INTEGER NOT NULL, chat TEXT, lost_chat INTEGER NOT NULL)")
+                             "epoch INTEGER NOT NULL, chat TEXT, lost_chat INTEGER NOT NULL, grant_shown TEXT)")
+            if "grant_shown" not in [column[1] for column in self._db.execute("PRAGMA table_info(held)")]:
+                self._db.execute("ALTER TABLE held ADD COLUMN grant_shown TEXT")  # a file from before the column
             self._db.execute("INSERT OR IGNORE INTO born VALUES (1, ?)", (time.time(),))
             self._forget_old()
         #: When this buffer first existed. It cannot say of an earlier message whether it was handled.
@@ -113,20 +115,24 @@ class Buffer:
         return self._db.execute("SELECT 1 FROM taken WHERE message_id = ?", (message_id,)).fetchone() is not None
 
     # -- who held what (``fabric.connector.ownership``) ---------------------------------------------------------------
-    def note_held(self, *rows: tuple[str, Optional[str], int, Optional[Chat], bool]) -> None:
-        """Keep each ``(session_id, host, epoch, chat, lost_chat)``, in place of what was kept for that session:
-        all of them, or on an error none. *host* is None for a session released at *epoch*."""
+    def note_held(self, *rows: tuple[str, Optional[str], int, Optional[Chat], bool, Any]) -> None:
+        """Keep each ``(session_id, host, epoch, chat, lost_chat, grant)``, in place of what was kept for that
+        session: all of them, or on an error none. *host* is None for a session released at *epoch*."""
         with self._db:
             self._db.executemany(
-                "INSERT OR REPLACE INTO held (session_id, host, epoch, chat, lost_chat) VALUES (?, ?, ?, ?, ?)", [
-                    (session_id, host, epoch, json.dumps(chat) if chat is not None else None, lost_chat)
-                    for session_id, host, epoch, chat, lost_chat in rows])
+                "INSERT OR REPLACE INTO held (session_id, host, epoch, chat, lost_chat, grant_shown) "
+                "VALUES (?, ?, ?, ?, ?, ?)", [
+                    (session_id, host, epoch, json.dumps(chat) if chat is not None else None, lost_chat,
+                     json.dumps(grant) if grant is not None else None)
+                    for session_id, host, epoch, chat, lost_chat, grant in rows])
 
-    def held(self) -> list[tuple[str, Optional[str], int, Optional[Chat], bool]]:
-        """``(session_id, host, epoch, chat, lost_chat)`` of every session noted."""
-        return [(session_id, host, epoch, tuple(json.loads(chat)) if chat is not None else None, bool(lost_chat))
-                for session_id, host, epoch, chat, lost_chat in self._db.execute(
-                    "SELECT session_id, host, epoch, chat, lost_chat FROM held")]
+    def held(self) -> list[tuple[str, Optional[str], int, Optional[Chat], bool, Any]]:
+        """``(session_id, host, epoch, chat, lost_chat, grant)`` of every session noted; the grant is the one
+        the session showed for this row, None for a released session and in a row from before grants were kept."""
+        return [(session_id, host, epoch, tuple(json.loads(chat)) if chat is not None else None, bool(lost_chat),
+                 json.loads(grant) if grant is not None else None)
+                for session_id, host, epoch, chat, lost_chat, grant in self._db.execute(
+                    "SELECT session_id, host, epoch, chat, lost_chat, grant_shown FROM held")]
 
     # -- the files the events name ------------------------------------------------------------------------------------
     def note_file(self, media_id: str, path: str) -> None:

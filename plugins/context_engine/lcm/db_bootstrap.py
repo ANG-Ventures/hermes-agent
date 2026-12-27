@@ -7,6 +7,7 @@ same schema-version marker, PRAGMA settings, and FTS repair behavior.
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from functools import lru_cache
 import logging
 import math
@@ -16,8 +17,25 @@ import shutil
 import sqlite3
 import threading
 import time
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 
+from .fts_index import (
+    ExternalContentFtsSpec,
+    _database_path_for_connection,
+    _fts_count_parity_mismatch,
+    _fts_needs_rebuild_structural,
+    _fts_size_hint,
+    _fts_structural_problem,
+    get_existing_table_names,
+    get_fts_shadow_table_names,
+    quote_sql_identifier,
+)
+from .fts_integrity import (
+    check_external_content_fts_integrity,
+    check_for_repair,
+    remove_leftover_clones_in_background,
+    run_at_low_priority,
+)
 from .sqlite_util import guard_connection
 
 logger = logging.getLogger(__name__)
@@ -57,23 +75,6 @@ REQUIRED_CORE_TABLES = (
     "messages_fts",
     "nodes_fts",
 )
-
-
-class ExternalContentFtsSpec:
-    def __init__(
-        self,
-        *,
-        table_name: str,
-        content_table: str,
-        content_rowid: str,
-        indexed_column: str,
-        trigger_sqls: Sequence[str],
-    ) -> None:
-        self.table_name = table_name
-        self.content_table = content_table
-        self.content_rowid = content_rowid
-        self.indexed_column = indexed_column
-        self.trigger_sqls = tuple(trigger_sqls)
 
 
 def configure_connection(conn: sqlite3.Connection) -> None:
@@ -2325,31 +2326,6 @@ def set_schema_version(conn: sqlite3.Connection, version: int = SCHEMA_VERSION) 
     )
 
 
-def get_existing_table_names(conn: sqlite3.Connection, names: Iterable[str]) -> set[str]:
-    existing: set[str] = set()
-    for name in names:
-        row = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name = ?",
-            (name,),
-        ).fetchone()
-        if row and row[0]:
-            existing.add(row[0])
-    return existing
-
-
-def _database_path_for_connection(conn: sqlite3.Connection | None, fallback: str = "") -> str:
-    if conn is None:
-        return fallback
-    try:
-        rows = conn.execute("PRAGMA database_list").fetchall()
-    except sqlite3.DatabaseError:
-        return fallback
-    for row in rows:
-        if len(row) >= 3 and row[1] == "main" and row[2]:
-            return str(row[2])
-    return fallback
-
-
 def inspect_lcm_schema_health(
     conn: sqlite3.Connection | None,
     *,
@@ -2388,132 +2364,6 @@ def inspect_lcm_schema_health(
     detail["existing_tables"] = existing
     detail["missing_tables"] = missing
     return detail
-
-
-def get_fts_shadow_table_names(table_name: str) -> list[str]:
-    return [
-        f"{table_name}_data",
-        f"{table_name}_idx",
-        f"{table_name}_docsize",
-        f"{table_name}_config",
-    ]
-
-
-def quote_sql_identifier(identifier: str) -> str:
-    if not identifier or not identifier.replace("_", "a").isalnum() or identifier[0].isdigit():
-        raise ValueError(f"invalid SQL identifier: {identifier}")
-    return f'"{identifier}"'
-
-
-def _fts_structural_problem(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> str:
-    """Why the FTS table needs a structural rebuild, or ``""`` when it is sound.
-
-    Returns a short reason so the caller can LOG it: a structural rebuild of a
-    2.5 M-row index is a 13-minute write transaction (measured 2026-09-24,
-    fleet DB, twice in one hour) and until then it ran silently — the only
-    trace was a ``PHASE=context_engine_load_slow`` line minutes later.
-    """
-    shadow_tables = get_fts_shadow_table_names(spec.table_name)
-    existing_tables = get_existing_table_names(conn, [spec.table_name, *shadow_tables])
-    if spec.table_name not in existing_tables:
-        return "fts table missing"
-    missing_shadows = [name for name in shadow_tables if name not in existing_tables]
-    if missing_shadows:
-        return "shadow table(s) missing: " + ", ".join(missing_shadows)
-
-    try:
-        info = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name = ?",
-            (spec.table_name,),
-        ).fetchone()
-        sql = (info[0] if info else "") or ""
-        normalized = sql.lower()
-        if "virtual table" not in normalized or "using fts5" not in normalized:
-            return f"not an fts5 virtual table: {sql[:120]!r}"
-
-        columns = conn.execute(
-            f"PRAGMA table_info({quote_sql_identifier(spec.table_name)})"
-        ).fetchall()
-        column_names = {row[1] for row in columns if len(row) > 1}
-        if spec.indexed_column not in column_names:
-            return (
-                f"indexed column {spec.indexed_column!r} not in table_info "
-                f"{sorted(column_names)!r}"
-            )
-    except sqlite3.DatabaseError as exc:
-        # NOTE: this also fires on a TRANSIENT error (SQLITE_BUSY on the
-        # schema read). Rebuilding on a transient error is a known hazard;
-        # the reason is logged by the caller so the next incident says so.
-        return f"schema probe raised {type(exc).__name__}: {exc}"
-
-    return ""
-
-
-def _fts_needs_rebuild_structural(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
-    return bool(_fts_structural_problem(conn, spec))
-
-
-def _fts_size_hint(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> int:
-    """O(1) size hint for log lines (max rowid, never COUNT(*))."""
-    try:
-        row = conn.execute(
-            f"SELECT MAX({quote_sql_identifier(spec.content_rowid)}) "
-            f"FROM {quote_sql_identifier(spec.content_table)}"
-        ).fetchone()
-        return int(row[0] or 0) if row else 0
-    except sqlite3.DatabaseError:
-        return -1
-
-
-def _fts_count_parity_mismatch(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
-    """True when the content table and the FTS index disagree on row count.
-
-    O(rows): ``COUNT(*)`` on the content table is a full traversal (SQLite
-    answers it from the smallest covering index, which is still a scan of every
-    row — 2.5 M rows / 11 s cold on the fleet's largest DB), and the
-    ``<fts>_docsize`` shadow count is a second full table scan. NEVER call this
-    on the engine-load path: until 2026-09-24 it ran inside
-    ``_fts_needs_rebuild_structural`` on every ``MessageStore``/``SummaryDAG``
-    construction, under ``plugins.context_engine._LOAD_LOCK`` — the third
-    Apollo boot-cost freeze (fork PR for card t_d3963974). It belongs to the
-    throttled parity lane (``_should_run_parity_check``, background thread) and
-    to explicit ``/lcm doctor`` paths only.
-    """
-    # Both counts MUST come from one read snapshot. Issued as two autocommit
-    # statements, any ingest committing between them (the FTS insert trigger
-    # runs inside the ingest's own transaction, so the pair is always
-    # consistent at any single instant) made the counts differ — measured
-    # 15/300 calls (5 %) under a concurrent writer — and the caller answered
-    # with a FULL index rebuild: 13 min + 6.5 min on the fleet DB on
-    # 2026-09-24, holding _LOAD_LOCK and the SQLite write lock, up to 12 turns
-    # queued, every ingest failing "database is locked". A restart burst
-    # (many concurrent loads + ingests) made at least one such false rebuild
-    # near-certain. Wrapping the pair in a deferred transaction pins one WAL
-    # snapshot for both reads without taking the write lock.
-    opened_txn = False
-    try:
-        if not conn.in_transaction:
-            conn.execute("BEGIN")
-            opened_txn = True
-        try:
-            content_count = conn.execute(
-                f"SELECT COUNT(*) FROM {quote_sql_identifier(spec.content_table)}"
-            ).fetchone()[0]
-            # For an external-content FTS5 table, ``COUNT(*) FROM <fts>`` reads
-            # through to the content table (so it can never reveal a lagging
-            # index) and is O(index size). The ``<fts>_docsize`` shadow table
-            # holds the true indexed-document count. Its existence is
-            # guaranteed by the structural check callers run first.
-            docsize_table = f"{spec.table_name}_docsize"
-            fts_count = conn.execute(
-                f"SELECT COUNT(*) FROM {quote_sql_identifier(docsize_table)}"
-            ).fetchone()[0]
-        finally:
-            if opened_txn:
-                conn.execute("COMMIT")
-    except sqlite3.DatabaseError:
-        return True
-    return int(content_count or 0) != int(fts_count or 0)
 
 
 PARITY_CHECK_INTERVAL_ENV = "LCM_FTS_PARITY_CHECK_INTERVAL_HOURS"
@@ -2669,7 +2519,8 @@ def _should_run_integrity_check(
 # production DB. When a deep check is due on the startup path we now run only the
 # cheap structural check synchronously and dispatch the deep scan to a daemon
 # thread that opens its OWN sqlite connection (never the store's — that
-# connection is not safe to drive from another thread). The background scan does
+# connection is not safe to drive from another thread) and checks a private copy
+# of the database (fts_integrity.py), so the live write lock stays free. The scan does
 # NOT rebuild: on corruption it records a ``fts_integrity_failed:<table>`` marker
 # that ``/lcm doctor`` surfaces, pointing operators at the explicit repair path.
 
@@ -2818,89 +2669,96 @@ def _run_background_integrity_scan(
     deep: bool = True,
     parity: bool = True,
 ) -> None:
-    """Daemon-thread body: deep-check ``spec`` on a private connection.
+    """Daemon-thread body: parity on a private read, the deep check on a private copy; on corruption flag, not rebuild.
 
-    Opens its own read/write connection for the scan (the FTS5 integrity-check is
-    issued as an INSERT command that rolls back inside a savepoint, so it never
-    mutates data, but it does require a writable handle) and a separate brief
-    connection to stamp the result. On corruption it flags rather than rebuilds.
+    The live file gets only short writes here: the started stamp (refreshed while the check runs, so a scan longer
+    than INTEGRITY_SCAN_STALE_SECONDS is not taken for dead and started twice) and the result.
     """
     key = (db_path, spec.table_name)
+    stamp = started_at
     try:
-        scan_conn = _open_background_connection(db_path)
-        try:
+        with closing(_open_background_connection(db_path)) as conn:
+
+            def restamp() -> None:
+                nonlocal stamp
+                now = time.time()
+                try:
+                    _record_scan_started(conn, spec, now=now)
+                    conn.commit()
+                    stamp = now
+                except sqlite3.OperationalError as exc:
+                    logger.debug("LCM index check could not refresh its started stamp: %s", exc)
+
             # Persist the scan-started stamp on this DB so a crash mid-scan is
             # detectable cross-process via the staleness window above.
-            _record_scan_started(scan_conn, spec, now=started_at)
-            scan_conn.commit()
+            _record_scan_started(conn, spec, now=started_at)
+            conn.commit()
             # Row-count parity (two O(rows) COUNTs) runs HERE, off the engine-load
             # path, at most once per LCM_FTS_PARITY_CHECK_INTERVAL_HOURS. A
             # mismatch is flagged for `/lcm doctor` exactly like a failed deep
             # check; the deep FTS5 integrity-check itself only runs when ITS
             # (longer) interval is due.
-            if _fts_needs_rebuild_structural(scan_conn, spec):
+            if _fts_needs_rebuild_structural(conn, spec):
                 result = {"status": "fail", "detail": _SCAN_DETAIL_STRUCTURAL}
-            elif parity and _fts_count_parity_mismatch(scan_conn, spec):
+            elif parity and _fts_count_parity_mismatch(conn, spec):
                 # Only when ITS interval is due: a deep-only dispatch must not
                 # run the O(rows) COUNTs (``<0`` = never on startup, #45).
                 result = {"status": "fail", "detail": _SCAN_DETAIL_PARITY}
             elif deep:
-                result = check_external_content_fts_integrity(scan_conn, spec, private_conn=True)
+                result = run_at_low_priority(
+                    lambda: check_external_content_fts_integrity(conn, spec),
+                    restamp, INTEGRITY_SCAN_STALE_SECONDS / 3)
             else:
                 result = {"status": "parity_pass", "detail": ""}
-        finally:
-            scan_conn.close()
-
-        meta_conn = _open_background_connection(db_path)
-        try:
-            status = result.get("status")
-            if parity and status in ("pass", "parity_pass", "fail"):
-                _record_parity_checked(meta_conn, spec, now=started_at)
-            if status == "pass":
-                _record_integrity_checked(meta_conn, spec, now=started_at)
-                _clear_integrity_failed(meta_conn, spec)
-            elif status == "parity_pass":
-                # A parity pass vouches only for what parity can see (structure,
-                # row counts). It must not erase a DEEP integrity-check failure
-                # (same-row-count drift parity is blind to): that flag stays until
-                # a deep pass or a repair. Erasing it made an ordinary open hide
-                # real corruption from `/lcm doctor` whenever this scan ran.
-                prior = load_integrity_failed(meta_conn, spec)
-                if prior is not None and prior["detail"] in _PARITY_LEVEL_DETAILS:
-                    _clear_integrity_failed(meta_conn, spec)
-            elif status == "fail":
-                _record_integrity_failed(
-                    meta_conn, spec, detail=result.get("detail", ""), now=started_at
-                )
-                logger.warning(
-                    "Background FTS integrity-check found corruption in '%s': %s. "
-                    "Run `/lcm doctor repair apply` to rebuild the index.",
-                    spec.table_name,
-                    result.get("detail", ""),
-                )
-            # 'unchecked' (e.g. a read-only DB): leave the throttle marker unset
-            # so the next bind retries; do not stamp or flag.
-            _clear_scan_started(meta_conn, spec, expected=started_at)
-            meta_conn.commit()
-        finally:
-            meta_conn.close()
+            _record_scan_result(conn, spec, result, started_at=started_at, stamp=stamp, parity=parity)
     except Exception:  # pragma: no cover - defensive
         logger.exception(
             "Background FTS integrity-check for '%s' failed", spec.table_name
         )
         try:
-            cleanup = _open_background_connection(db_path)
-            try:
-                _clear_scan_started(cleanup, spec, expected=started_at)
-                cleanup.commit()
-            finally:
-                cleanup.close()
+            with closing(_open_background_connection(db_path)) as conn:
+                _clear_scan_started(conn, spec, expected=stamp)
+                conn.commit()
         except sqlite3.DatabaseError:
             pass
     finally:
         with _integrity_scan_lock:
             if _integrity_scan_threads.get(key) is threading.current_thread():
                 _integrity_scan_threads.pop(key, None)
+
+
+def _record_scan_result(
+    conn: sqlite3.Connection, spec: ExternalContentFtsSpec, result: dict[str, str], *,
+    started_at: float, stamp: float, parity: bool,
+) -> None:
+    status = result.get("status")
+    if parity:  # whatever the deep check said, the counts were compared
+        _record_parity_checked(conn, spec, now=started_at)
+    if status == "pass":
+        _record_integrity_checked(conn, spec, now=started_at)
+        _clear_integrity_failed(conn, spec)
+    elif status == "parity_pass":
+        # A parity pass vouches only for what parity can see (structure,
+        # row counts). It must not erase a DEEP integrity-check failure
+        # (same-row-count drift parity is blind to): that flag stays until
+        # a deep pass or a repair. Erasing it made an ordinary open hide
+        # real corruption from `/lcm doctor` whenever this scan ran.
+        prior = load_integrity_failed(conn, spec)
+        if prior is not None and prior["detail"] in _PARITY_LEVEL_DETAILS:
+            _clear_integrity_failed(conn, spec)
+    elif status == "fail":
+        _record_integrity_failed(conn, spec, detail=result.get("detail", ""), now=started_at)
+        logger.warning(
+            "Background FTS integrity-check found corruption in '%s': %s. "
+            "Run `/lcm doctor repair apply` to rebuild the index.",
+            spec.table_name,
+            result.get("detail", ""),
+        )
+    else:
+        # 'unchecked': leave the integrity marker unset so the next bind retries; do not flag.
+        logger.info("LCM index check of '%s' not done: %s", spec.table_name, result.get("detail", ""))
+    _clear_scan_started(conn, spec, expected=stamp)
+    conn.commit()
 
 
 # The cross-process claim stamp below is best-effort. It is written from the
@@ -2991,7 +2849,8 @@ def _fts_needs_rebuild(
     *,
     now: float | None = None,
     throttle: bool = False,
-) -> bool:
+) -> tuple[bool, str]:
+    """``(rebuild it, "")``, or ``(False, why)`` when an explicit repair could not check the index."""
     problem = _fts_structural_problem(conn, spec)
     if problem:
         logger.warning(
@@ -3004,19 +2863,21 @@ def _fts_needs_rebuild(
             _fts_size_hint(conn, spec),
             throttle,
         )
-        return True
+        return True, ""
     if not throttle:
         # Explicit repair (``/lcm doctor repair apply``): full synchronous
         # verification — row-count parity, then the deep FTS5 integrity-check
         # that can also see same-row-count drift.
         if _fts_count_parity_mismatch(conn, spec):
             _record_parity_checked(conn, spec, now=now)
-            return True
+            return True, ""
+        # The check first, then both markers: a marker opens a write transaction on
+        # ``conn``, which would hold the lock for as long as the check takes.
+        result = check_for_repair(conn, spec)
         _record_parity_checked(conn, spec, now=now)
-        result = check_external_content_fts_integrity(conn, spec)
         if result["status"] == "pass":
             _record_integrity_checked(conn, spec, now=now)
-        return result["status"] == "fail"
+        return result["status"] == "fail", result["detail"] if result["status"] == "unchecked" else ""
 
     # Startup path (every engine load, under plugins.context_engine._LOAD_LOCK).
     # Nothing here may cost O(rows): the structural check above is the only
@@ -3028,92 +2889,25 @@ def _fts_needs_rebuild(
     parity_due = _should_run_parity_check(conn, spec, now=now)
     deep_due = _should_run_integrity_check(conn, spec, now=now)
     if not parity_due and not deep_due:
-        return False
+        return False, ""
     if _background_integrity_enabled():
         if _dispatch_background_integrity_scan(
             conn, spec, now=now, deep=deep_due, parity=parity_due
         ):
-            return False
+            return False, ""
     # Kill-switch / non-file DB: synchronous fallback, still marker-throttled.
     if parity_due:
         if _fts_count_parity_mismatch(conn, spec):
             _record_parity_checked(conn, spec, now=now)
-            return True
+            return True, ""
+    result = check_external_content_fts_integrity(conn, spec) if deep_due else {}
+    if parity_due:
         _record_parity_checked(conn, spec, now=now)
     if not deep_due:
-        return False
-    result = check_external_content_fts_integrity(conn, spec)
+        return False, ""
     if result["status"] == "pass":
         _record_integrity_checked(conn, spec, now=now)
-    return result["status"] == "fail"
-
-
-# SQLite/FTS5 error substrings that denote genuine corruption or index drift
-# (SQLITE_CORRUPT / SQLITE_NOTADB, and the FTS5 integrity-check's own
-# ``checksum mismatch`` for same-row-count stale drift). Everything else a
-# writable integrity-check can raise — SQLITE_BUSY / SQLITE_LOCKED "database is
-# locked", timeouts — is transient and must classify as ``unchecked``, never
-# ``fail`` (which records a corruption flag).
-_FTS_CORRUPTION_SIGNATURES = (
-    "malformed",
-    "disk image",
-    "not a database",
-    "corrupt",
-    "checksum mismatch",
-)
-
-
-def _is_fts_corruption_error(detail: str) -> bool:
-    lowered = detail.lower()
-    return any(signature in lowered for signature in _FTS_CORRUPTION_SIGNATURES)
-
-
-def check_external_content_fts_integrity(
-    conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, private_conn: bool = False
-) -> dict[str, str]:
-    """Run SQLite's FTS5 integrity-check for an external-content table.
-
-    FTS5 exposes this as a special INSERT command. Wrap it in a savepoint and
-    roll it back so diagnostics can verify the index without leaving any state
-    behind on the shared connection.
-    """
-    if _fts_needs_rebuild_structural(conn, spec) or _fts_count_parity_mismatch(conn, spec):
-        return {"status": "fail", "detail": "structural repair needed"}
-
-    savepoint_sql = quote_sql_identifier(f"lcm_fts_integrity_{spec.table_name}")
-    begin, undo = f"SAVEPOINT {savepoint_sql}", (f"ROLLBACK TO {savepoint_sql}", f"RELEASE {savepoint_sql}")
-    if private_conn:  # no other thread's rows to roll back; BEGIN IMMEDIATE lets the hold ledger tell wait from hold
-        begin, undo = "BEGIN IMMEDIATE", ("ROLLBACK",)
-    try:
-        conn.execute(begin)
-        conn.execute(
-            f"INSERT INTO {quote_sql_identifier(spec.table_name)}({quote_sql_identifier(spec.table_name)}, rank) VALUES('integrity-check', 1)"
-        )
-    except sqlite3.DatabaseError as exc:
-        try:
-            for sql in undo:
-                conn.execute(sql)
-        except sqlite3.DatabaseError:
-            pass
-        detail = str(exc)
-        lowered = detail.lower()
-        if "readonly" in lowered or "read-only" in lowered:
-            return {"status": "unchecked", "detail": detail}
-        if _is_fts_corruption_error(detail):
-            return {"status": "fail", "detail": detail}
-        # A transient lock/busy/timeout — or any other non-corruption error — must
-        # NOT be reported as corruption: the background scan would otherwise wedge
-        # a false ``fts_integrity_failed`` flag (F3). Only an actual corruption
-        # signature (malformed / disk image / not-a-database) fails the check.
-        return {"status": "unchecked", "detail": detail}
-
-    try:
-        for sql in undo:
-            conn.execute(sql)
-    except sqlite3.DatabaseError as exc:
-        return {"status": "fail", "detail": str(exc)}
-
-    return {"status": "pass", "detail": "ok"}
+    return result["status"] == "fail", ""
 
 
 # FTS5 shadow-table schemas (external content: no ``_content``). Used ONLY to let
@@ -3257,7 +3051,7 @@ def repair_external_content_fts(
     *,
     now: float | None = None,
     throttle: bool = False,
-) -> dict[str, bool]:
+) -> dict[str, Any]:
     caller_txn = conn.in_transaction
     if caller_txn:
         conn.execute("SAVEPOINT fts_repair")
@@ -3277,7 +3071,7 @@ def repair_external_content_fts(
 def _repair_external_content_fts_impl(
     conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *,
     now: float | None, throttle: bool, caller_txn: bool,
-) -> dict[str, bool]:
+) -> dict[str, Any]:
     # Captured at wrapper entry: pre-checks may write metadata and open an
     # implicit transaction even if the caller did not own one.
     if throttle and _fts_needs_rebuild_structural(conn, spec):
@@ -3287,10 +3081,11 @@ def _repair_external_content_fts_impl(
         deferred = _defer_structural_rebuild(conn, spec, now=now)
         if deferred is not None:
             return deferred
-    needs_rebuild = _fts_needs_rebuild(conn, spec, now=now, throttle=throttle)
+    needs_rebuild, unchecked = _fts_needs_rebuild(conn, spec, now=now, throttle=throttle)
     if not (needs_rebuild or _fts_missing_triggers(conn, spec) or _fts_stale_triggers(conn, spec)):
         # No-op pass (every ordinary engine load): take no write lock.
-        return _repair_external_content_fts_body(conn, spec, now=now, needs_rebuild=False, commit=not caller_txn)
+        result = _repair_external_content_fts_body(conn, spec, now=now, needs_rebuild=False, commit=not caller_txn)
+        return {**result, **_not_checked(conn, spec, unchecked)}
     # Any repair is ONE write transaction. Python's legacy sqlite3 isolation
     # opens no implicit transaction for DDL, so DROP TABLE / CREATE VIRTUAL TABLE /
     # DROP TRIGGER each autocommitted on their own. For the whole O(rows) rebuild
@@ -3303,14 +3098,23 @@ def _repair_external_content_fts_impl(
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
     try:
-        return _repair_external_content_fts_body(
+        result = _repair_external_content_fts_body(
             conn, spec, now=now, needs_rebuild=needs_rebuild, commit=not caller_txn
         )
+        return {**result, **_not_checked(conn, spec, unchecked)}
     except BaseException:
         # Roll back only our own transaction; a caller-owned one is theirs.
         if not caller_txn and conn.in_transaction:
             conn.rollback()
         raise
+
+
+def _not_checked(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, why: str) -> dict[str, str]:
+    """For an index the repair could not check: why, and the damage an earlier scan recorded and nobody repaired."""
+    if not why:
+        return {}
+    flag = load_integrity_failed(conn, spec)
+    return {"unchecked": why, "known_damage": str(flag["detail"] or "damaged") if flag else ""}
 
 
 def _repair_external_content_fts_body(
@@ -3584,6 +3388,9 @@ def ensure_external_content_fts(
 ) -> None:
     # Startup path: throttle the deep integrity-check. Explicit repair callers
     # use ``repair_external_content_fts(..., throttle=False)`` for a forced check.
+    db_path = _database_path_for_connection(conn)
+    if db_path:
+        remove_leftover_clones_in_background(db_path)
     repair_external_content_fts(conn, spec, now=now, throttle=True)
 
 
