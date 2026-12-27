@@ -13,7 +13,8 @@ commit is saved every loop runs here. No file, or a host it does not name as gre
 ``loop: host`` still needs a host that holds the generation. A host that refuses the start all the same costs one
 uncounted run: the card is ready again at once, and for this commit it goes to another such host. When every one of them
 has refused it, or none has taken it ``kanban.loop_host_fallback_minutes`` after a refusal (:func:`overdue`), the card is
-a loop on this host, and its run says why (:data:`FALLBACK`).
+a loop on this host, and its run says why (:data:`FALLBACK`). Every other run whose loop stays here although it was asked
+to run on a pool host says why too (:data:`STAYED`): ``json_extract(payload, '$.reason')`` of those events is the count.
 
 Whatever asked for it, a loop goes to a host only if it can log in to its provider there
 (:func:`hermes_cli.kanban_loop_stub.login_url`): after the loop has said hello nothing brings the card back here. A
@@ -44,6 +45,7 @@ READINESS_FILE = "loop-host-readiness.txt"
 ADMIT_FULL_LOOP = "admit_full_loop"  # placement_waits prefix: `kanban admit` of a loop that would run here, during a hold
 BOOKED = "loop_host_booked"         # on the run, written right before its stub starts
 FALLBACK = "loop_host_fallback"     # on the run instead: a loop on this host after a refusal, with the reason
+STAYED = "loop_stayed"              # on every run :func:`asked` for a pool host whose loop is here: reason, detail, hosts
 MAX_STUBS_DEFAULT = 40
 FALLBACK_MINUTES_DEFAULT = 10
 _LOOP_LINE = re.compile(r"^loop: (host|studio)[ \t\r]*$", re.MULTILINE)
@@ -71,6 +73,11 @@ def _fallback_minutes() -> int:
     return value if type(value) is int and value >= 0 else FALLBACK_MINUTES_DEFAULT
 
 
+class HostLoopLost(RuntimeError):
+    """A start that skipped the agent start line as a host loop would now be a loop on this host: a deploy moved the
+    commit, or the table changed, between the two. Nothing started; the card is ready again and asks the line."""
+
+
 def _readiness() -> str:
     """The saved readiness table; empty when it is absent, unreadable or about another commit than a stub would run."""
     from hermes_cli.kanban_db import kanban_home
@@ -95,6 +102,11 @@ def fit_hosts(body: Optional[str]) -> frozenset[str]:
     if "studio" in lines or not (lines or _default_is_host()):
         return frozenset()
     return frozenset(_HOLDS.findall(_readiness())) if lines else green_hosts()
+
+
+def asked(body: Optional[str]) -> bool:
+    """Whether the switch or the card's own line asks for loops on pool hosts, so that a loop here needs a reason."""
+    return _default_is_host() or "host" in _LOOP_LINE.findall(body or "")
 
 
 def _refusals(conn: sqlite3.Connection, task_id: str) -> list:
@@ -196,23 +208,64 @@ def _door_hosts(url: Optional[str]) -> Optional[frozenset[str]]:
 
 
 def loops_on_host(conn: sqlite3.Connection, task: Any, host: Any) -> bool:
-    """Whether ``task``, on the route it carries, runs its agent loop on ``host`` (see :func:`wanted`). A card that stays
-    here imports no loop code. A host that refused it is out, and every host once it is :func:`overdue`. A delegation unit is a runner of its own, never this loop."""
+    """Whether ``task``, on the route it carries, runs its agent loop on ``host`` (see :func:`wanted`): no reason in
+    :func:`stays` keeps it here."""
+    return stays(conn, task, host) is None
+
+
+def stays(conn: sqlite3.Connection, task: Any, host: Any) -> Optional[tuple[str, str]]:
+    """Why ``task``'s agent loop runs on this host and not on ``host``, as (code, detail); None when it runs there. A card
+    that stays here for its line or the table imports no loop code. A host that refused it is out, and every host once it
+    is :func:`overdue`. A delegation unit is a runner of its own, never this loop."""
     from hermes_cli.kanban_delegations_board import conn_is_delegations
     if _lane_there(task.assignee, host):
-        return not conn_is_delegations(conn)
-    if not wanted(task.body, host):
-        return False
-    from hermes_cli.kanban_loop_stub import login_url, opted_in
+        return ("delegation", "a delegation unit is no agent loop") if conn_is_delegations(conn) else None
+    if _pool_name(host) is None:
+        return "unplaced", "the card itself was placed on this host"
 
     def among(hosts: frozenset[str]) -> bool:
         return bool(hosts) if isinstance(host, str) else host.name in hosts
 
-    left = fit_hosts(task.body) - refused_by(conn, task.id)
-    if not among(left) or overdue(conn, task.id) is not None or conn_is_delegations(conn) or not opted_in(task):
-        return False
-    served = _door_hosts(login_url(task))
-    return served is None or among(left & served)
+    fit = fit_hosts(task.body)
+    if not among(fit):
+        return _unfit(task.body)
+    from hermes_cli.kanban_loop_stub import login_url, opted_in
+    refused = refused_by(conn, task.id)
+    left = fit - refused
+    late = overdue(conn, task.id)
+    if late is not None or not among(left):
+        return "refused", late or f"refused by {', '.join(sorted(refused))}"
+    if conn_is_delegations(conn):
+        return "delegation", "a delegation unit is no agent loop"
+    if not opted_in(task):
+        return "no_stub", "a goal-loop card, or a profile that runs a native lane or does not resolve"
+    url = login_url(task)
+    if not url:
+        return "no_login", "its provider has no login that can be sent to a pool host"
+    served = _door_hosts(url)
+    if served is None or among(left & served):
+        return None
+    return "no_door", f"its provider's door, port {urlsplit(url).port}, answers on {', '.join(sorted(served)) or 'no pool host'}"
+
+
+def _unfit(body: Optional[str]) -> tuple[str, str]:
+    """Why :func:`fit_hosts` leaves out the host a card is on."""
+    if "studio" in _LOOP_LINE.findall(body or ""):
+        return "card_line", "the card says loop: studio"
+    if not asked(body):
+        return "switch", "kanban.worker_loop_default is not host"
+    if not _readiness():
+        from hermes_cli.kanban_loop_stub import runtime_commit
+        return "no_table", f"no readiness table for the running commit {(runtime_commit() or 'unknown')[:12]}"
+    return "not_green", "the readiness table does not name the host as ready"
+
+
+def stay_note(conn: sqlite3.Connection, task: Any, host: Any) -> dict:
+    """The :data:`STAYED` payload of a start on ``host`` (None: unplaced) whose loop is here."""
+    from hermes_cli.kanban_provider_health import effective_provider
+    reason, detail = stays(conn, task, host) or ("changed", "a pool host became ready while this start was booked")
+    return {"reason": reason, "detail": detail, "host": _pool_name(host), "provider": effective_provider(task),
+            "hosts": sorted(fit_hosts(task.body))}
 
 
 def start_note(conn: sqlite3.Connection, task: Any, host: Any) -> tuple[Optional[str], dict]:
@@ -228,6 +281,24 @@ def start_note(conn: sqlite3.Connection, task: Any, host: Any) -> tuple[Optional
         return FALLBACK, {"reason": f"every green host refused it: {by}"}
     return FALLBACK, {"reason": overdue(conn, task.id)
                       or f"refused by {by}; no start on {left} (full, or not a host this card can use)"}
+
+
+def book_start(conn: sqlite3.Connection, task: Any, host: Any, exempt: bool = False) -> bool:
+    """Whether a claimed card starts as a stub on ``host``. Its run says so, or why its loop stays here. ``exempt``: the
+    start skipped the agent start line as a host loop, so it is one or raises :class:`HostLoopLost`."""
+    from hermes_cli import kanban_db as kb
+    kind, said = start_note(conn, task, host)
+    notes = [(kind, said)] if kind else []
+    if kind != BOOKED:
+        stay = stay_note(conn, task, host)
+        if exempt:
+            raise HostLoopLost(f"not started: it passed the agent start line as a loop on {stay['host']}, and now its "
+                               f"loop would run on this host ({stay['reason']}: {stay['detail']})")
+        notes.append((STAYED, stay))
+    with kb.write_txn(conn):
+        for name, payload in notes:
+            kb._append_event(conn, task.id, name, payload, run_id=task.current_run_id)
+    return kind == BOOKED
 
 
 def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: Optional[str], fallback: Any = None, *,
