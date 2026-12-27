@@ -68,6 +68,9 @@ PLACED_FILE = host_pin.PLACED_FILE
 #: In the profile home: session id -> the computer it left without that computer's word, until a reply said so.
 SILENT_FILE = "fabric-left-silent.json"
 RAN_HERE = ""
+#: In ``PLACED_FILE``: the session was placed, its computer confirmed that it left (stopped, rows in the central copy,
+#: lease given back), and no turn of it ran since. It is on no computer. Not a host name: ``host_pin.clean_host``.
+LEFT = "(left)"
 _noting = threading.Lock()      # two chats placed in one instant: each note reads the other's
 
 #: ``ssh_argv(host, commit) -> argv`` of the one connection that runs the session process on *host*.
@@ -253,7 +256,7 @@ class SessionHosts:
         known = self._where.get(session_id)
         if known is None:
             noted = was_placed(home).get(session_id)
-            known = (str(home), noted) if noted else None
+            known = (str(home), noted) if noted and noted != LEFT else None
         return known
 
     def force_local(self, session_id: str, home: Path) -> Optional[str]:
@@ -456,9 +459,13 @@ class SessionHosts:
         if earlier not in (None, session_id) and earlier in self._where:
             # After /new or a reset the chat's earlier session still holds it on its computer, and the holder gives a
             # chat to one session: that one leaves first.
-            await self._leave(earlier)
+            # A leave it confirms is written down: this gateway forgets the process, and a session the placed file
+            # still named would count as on a silent computer when it is resumed (model `new-forgets-leave`).
+            earlier_home, left = Path(self._where[earlier][0]), await self._leave(earlier)
             del self._where[earlier]
             self._ran.pop(earlier, None)
+            if left == "left":
+                await asyncio.to_thread(note_placed, earlier_home, earlier, LEFT)
         self._in_chat[session_key] = session_id
         was = await asyncio.to_thread(self._place, home, session_id)
         if was is not None and was[1].lower() != pin.lower():

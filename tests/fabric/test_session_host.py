@@ -441,6 +441,46 @@ def test_the_chats_earlier_session_leaves_its_computer_before_a_new_session_is_p
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("answer", ["left", "silent"])
+def test_a_leave_confirmed_at_new_is_kept_for_the_sessions_return(tmp_path, monkeypatch, answer):
+    """b105508b187d; model `new-forgets-leave`: the chat's earlier session left host-a for a new session, this gateway
+    forgot the process, and the placed file still named host-a. Resumed with no pin, the earlier session was refused
+    as on a silent computer although this gateway had its word. A leave it did not confirm still refuses."""
+    from fabric.session import stub
+
+    async def run():
+        store = SessionStore(config=GatewayConfig(), sessions_dir=tmp_path)
+        store._db = None
+        key = store.get_or_create_session(ALICE).session_key
+        host_pin.set_session_pin(store, key, "host-b")
+        hosts, old = holder(tmp_path), "the-old-session"
+        hosts._in_chat[key], hosts._where[old] = old, (str(tmp_path), "host-a")
+        stub.note_placed(tmp_path, old, "host-a")
+
+        async def leave(_session_id, _key=None):
+            return answer
+
+        def not_followed(*_a, **_k):                                # the new session's turn is not followed further
+            raise host_pin.PinnedHostUnavailable("host-b")
+        monkeypatch.setattr(hosts, "_leave", leave)
+        monkeypatch.setattr(host_pin, "admit", not_followed)
+        config = {"placement": {"sessions": "fabric"}, "fabric": {"coordinator": {"url": "http://127.0.0.1:9"}}}
+        with pytest.raises(host_pin.PinnedHostUnavailable):         # /new, and a message
+            await hosts.run(config, store, key, home=tmp_path, profile="default", session_id=SID, message="hello",
+                            chat=CHAT)
+        monkeypatch.undo()                                          # from here the real `_leave`
+        resumed = lambda: hosts.run(config, store, key, home=tmp_path, profile="default", session_id=old,
+                                    message="hello", chat=CHAT, pin="")
+        if answer == "left":
+            assert hosts.where(old, tmp_path) is None               # on no computer, and `/host` says so
+            assert await resumed() is None and stub.was_placed(tmp_path)[old] == stub.RAN_HERE
+        else:
+            assert hosts.where(old, tmp_path) == "host-a"
+            with pytest.raises(stub.HostUnavailable, match="host-a has not confirmed"):
+                await resumed()
+    asyncio.run(run())
+
+
 # ---- review round 2 of hermes-agent#1688, and the operator's list
 
 
