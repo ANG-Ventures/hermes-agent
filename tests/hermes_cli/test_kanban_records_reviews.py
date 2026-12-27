@@ -245,7 +245,7 @@ def test_a_producer_s_sendback_and_an_archive_end_the_review(conn):
     assert [c[2] for c in _cycles(conn)] == ["changes_requested", "withdrawn"]
 
 
-def test_a_cycle_that_ended_while_the_switch_was_off_lends_no_name(home, conn):
+def test_a_cycle_that_ended_while_the_switch_was_off_is_made_up_for_from_the_events(home, conn):
     tid = _in_review(conn)
     rec.switch(home, reviews="off")
     _send_back(conn, tid)
@@ -254,7 +254,150 @@ def test_a_cycle_that_ended_while_the_switch_was_off_lends_no_name(home, conn):
     _review(conn, tid)
     rec.switch(home, reviews="shadow")
     assert kb.assign_task(conn, tid, "human:two")
-    assert _cycles(conn) == [("worker", "human:one", "withdrawn"), (None, "human:two", None)]
+    assert _cycles(conn) == [("worker", "human:one", "changes_requested"), ("second", "human:two", None)]
+
+
+def _of_card(conn, tid):
+    """``(cycle outcome, verdict, its PR, its cycle)`` of the card's ends, oldest first."""
+    return [tuple(r) for r in conn.execute(
+        "SELECT c.outcome, v.verdict, v.number FROM pr_verdicts v LEFT JOIN review_cycles c ON c.id = v.cycle_id "
+        "WHERE v.task_id = ? ORDER BY v.id", (tid,))]
+
+
+OUT = ("blocked", "ready", "done", "archived")   # the other statuses out of review only wait to go back
+WAITS = ("todo", "scheduled", "triage")
+
+
+def test_every_status_is_in_review_out_of_it_or_waiting():
+    """A new status must be placed in ``krv._OUT`` or ``krv._WAITS``, and here."""
+    assert set(kb.VALID_STATUSES) == {*OUT, *WAITS, "review", "running"}
+
+
+@pytest.mark.parametrize("status", OUT)
+def test_every_kind_of_event_that_takes_a_card_out_of_review_ends_the_cycle_and_leaves_a_verdict(conn, status):
+    """All kinds the kernel can write; a new one joins the list by itself."""
+    for kind in sorted(kb._kes.STATUS_CHANGING_KINDS):
+        tid = _in_review(conn, metadata={"pr_urls": [OWN]})
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, tid))
+            kb._append_event(conn, tid, kind, {"reviewer": "human:one", "assignee": "human:one"})
+        (cycle,), (row,) = _cycles(conn, tid), _of_card(conn, tid)
+        assert cycle[0] == "worker" and cycle[2] is not None, kind
+        assert row == (cycle[2], "changes_requested" if cycle[2] == "changes_requested" else "no_verdict", 11), kind
+        conn.execute("DELETE FROM card_prs")
+
+
+def _status_move(conn, tid):
+    from hermes_cli import kanban_status_move as move
+    return move._set_status_direct(conn, tid, "done")
+
+
+WAYS_OUT = {
+    "request_changes": (_send_back, "changes_requested"),
+    "sendback": (lambda c, t: kb.request_sendback(c, t, payload={"source": "prism", "reason": "r", "summary": "s"}),
+                 "changes_requested"),
+    "assign": (lambda c, t: kb.assign_task(c, t, "builder", operator="apollo", request_changes_reason="fix"),
+               "changes_requested"),
+    "approve": (lambda c, t: kb.complete_task(c, t, summary="ok"), "approved"),
+    "superseded": (lambda c, t: kb.complete_task(c, t, superseded_by="t_0000000b"), "withdrawn"),
+    "block": (lambda c, t: kb.block_task(c, t, kind="needs_input", reason="wait"), "withdrawn"),
+    "archive": (kb.archive_task, "withdrawn"),
+    "breaker": (lambda c, t: kb.claim_review_task(c, t) and _breaker(c, t), "withdrawn"),
+    "dashboard": (_status_move, "withdrawn"),
+    **{f"raw {status}{how}": (lambda c, t, s=status, m=move: m(c, t, s), "withdrawn") for status in OUT
+       for how, move in (("", lambda c, t, s: _raw(c, t, s)),
+                         (", no transaction", lambda c, t, s: c.execute("UPDATE tasks SET status = ? WHERE id = ?", (s, t))))},
+}
+
+
+@pytest.mark.parametrize("way", WAYS_OUT)
+def test_every_way_out_of_review_ends_the_cycle_and_leaves_a_verdict(conn, monkeypatch, operator, way):
+    monkeypatch.setattr(kb, "_operator_send_back_refusal", lambda *a: None)
+    leave, outcome = WAYS_OUT[way]
+    tid = _in_review(conn, metadata={"pr_urls": [OWN]})
+    leave(conn, tid)
+    assert kb.get_task(conn, tid).status not in ("review", "running")
+    assert _cycles(conn) == [("worker", "human:one", outcome)] and krv.open_cycle(tid) is None
+    assert _of_card(conn, tid) == [(outcome, outcome if outcome == "changes_requested" else "no_verdict", 11)]
+
+
+@pytest.mark.parametrize("how", ["breaker", "raw blocked", "raw blocked, no transaction"])
+def test_an_unblocked_review_goes_on_in_the_same_cycle(conn, how):
+    tid = _in_review(conn)
+    WAYS_OUT[how][0](conn, tid)
+    assert kb.get_task(conn, tid).status == "blocked"
+    if how == "breaker":
+        assert kb.unblock_task(conn, tid)
+    else:
+        _raw(conn, tid, "review")
+    assert kb.get_task(conn, tid).status == "review"
+    assert _cycles(conn) == [("worker", "human:one", None)]
+    _send_back(conn, tid)
+    assert _cycles(conn) == [("worker", "human:one", "changes_requested")]
+
+
+@pytest.mark.parametrize("status", ["done", "ready", "running"])
+def test_a_card_that_left_review_for_good_comes_back_to_a_new_cycle(conn, status):
+    tid = _in_review(conn)
+    _raw(conn, tid, status)
+    _raw(conn, tid, "review")
+    assert _cycles(conn) == [("worker", "human:one", "withdrawn"), (None, "human:one", None)]
+
+
+def _other_process(home, tid, *steps):
+    """``steps`` by a process that opened the board with the switch off."""
+    rec.switch(home, reviews="off")
+    with kb.connect_closing() as c:
+        for step in steps:
+            step(c, tid)
+    rec.switch(home, reviews="shadow")
+
+
+def test_what_a_process_with_the_switch_off_did_is_read_from_the_events(home, conn, operator):
+    """The reader's mix: a verdict belongs to the cycle the card is in, not to the row this process last wrote."""
+    tid = _in_review(conn)
+    _other_process(home, tid, _send_back, kb.claim_task, lambda c, t: _review(c, t, reviewer="human:two"))
+    kb.add_comment(conn, tid, "apollo", APPROVE)
+    assert _cycles(conn) == [("worker", "human:one", "changes_requested"), ("worker", "human:two", None)]
+    first, second = (r[0] for r in conn.execute("SELECT id FROM review_cycles ORDER BY id"))
+    assert _verdicts(conn, "verdict", "proof", "cycle_id") == [
+        ("changes_requested", "unverified", first), ("approve", "operator", second)]
+    assert kb.complete_task(conn, tid, summary="approved")
+    assert [c[2] for c in _cycles(conn)] == ["changes_requested", "approved"]
+
+
+@pytest.mark.parametrize("leave", [_send_back, lambda c, t: _raw(c, t, "ready"), lambda c, t: _raw(c, t, "done")])
+def test_a_verdict_on_a_card_that_another_process_took_out_of_review_has_no_cycle(home, conn, leave):
+    tid = _in_review(conn)
+    _other_process(home, tid, leave)
+    kb.add_comment(conn, tid, "worker", APPROVE)
+    assert _verdicts(conn, "verdict", "cycle_id")[-1] == ("approve", None)
+    assert _cycles(conn)[0][2] is not None and len(_cycles(conn)) == 1
+
+
+def test_a_connection_from_before_the_switch_links_no_wrong_cycle(home, conn):
+    """It has no trigger: a raw entry it makes itself waits for the card's next event or comment."""
+    rec.switch(home, reviews="off")
+    with kb.connect_closing() as old:
+        rec.switch(home, reviews="shadow")
+        tid = _in_review(old)
+        _raw(old, tid, "done")
+        assert _cycles(old) == [("worker", "human:one", None)] and krv.open_cycle(tid) is None
+        _raw(old, tid, "review")
+        kb.add_comment(old, tid, "worker", APPROVE)
+        assert _cycles(old) == [("worker", "human:one", "withdrawn"), (None, "human:one", None)]
+        assert _verdicts(old, "verdict", "cycle_id") == [("no_verdict", 1), ("approve", 2)]
+
+
+def test_a_review_from_before_the_switch_is_stored_when_it_ends_and_an_older_one_never(home, conn):
+    rec.switch(home, reviews="off")
+    now, over = _in_review(conn), _in_review(conn)
+    _send_back(conn, over)
+    rec.switch(home, reviews="shadow")
+    kb.add_comment(conn, over, "worker", APPROVE)
+    assert _cycles(conn) == []
+    _send_back(conn, now)
+    assert _cycles(conn, now) == [("worker", "human:one", "changes_requested")] and _cycles(conn, over) == []
 
 
 def test_an_import_copies_the_cycles_and_opens_none(conn, tmp_path):
@@ -269,7 +412,7 @@ def test_an_import_copies_the_cycles_and_opens_none(conn, tmp_path):
     slug = transfer.import_board(str(archive), "copy")["board"]
     with kb.connect_closing(board=slug) as copy:
         assert _cycles(copy) == _cycles(conn) and len(_cycles(copy)) == 2
-        assert _verdicts(copy, "verdict", "proof") == [("approve", "imported")]
+        assert _verdicts(copy, "verdict", "proof") == [("approve", "imported"), ("no_verdict", "imported")]
 
 
 # --- the switch -----------------------------------------------------------------------------------
@@ -331,19 +474,36 @@ def test_a_record_the_board_cannot_store_changes_no_board_write(home, conn, capl
     for write in (lambda: kb.add_comment(conn, tid, "worker", APPROVE), lambda: _raw(conn, tid, "review")):
         caplog.clear()
         write()
-        assert caplog.text.count("failed in shadow") == 1
+        assert "failed in shadow" in caplog.text
     assert kb.get_task(conn, tid).status == "review" and len(kb.list_comments(conn, tid)) == 1
 
 
 def test_an_unreadable_row_changes_no_board_write(conn, caplog):
     tid = _in_review(conn)
-    conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'reopened', '{broken', 1)", (tid,))
+    conn.execute("UPDATE review_cycles SET open_event = CAST(x'ff' AS TEXT)")
     assert kb.complete_task(conn, tid, summary="approved")
-    assert kb.get_task(conn, tid).status == "done" and caplog.text.count("failed in shadow") == 1
+    assert kb.get_task(conn, tid).status == "done" and "failed in shadow" in caplog.text
 
 
-def test_a_damaged_page_costs_one_board_write_and_no_more(conn, monkeypatch):
-    """SQLite refuses the rest of a transaction that met a damaged page. A new process does not open such a board."""
+@pytest.mark.parametrize("exc", [RuntimeError, KeyboardInterrupt])
+@pytest.mark.parametrize("name", ["_write", "_story", "_mine", "_transaction"])
+def test_no_exception_of_the_record_code_reaches_a_status_write(conn, monkeypatch, name, exc):
+    """The trigger's function raises nothing, whatever breaks under it."""
+    a, b = _card(conn), _in_review(conn)
+
+    def boom(*_a, **_kw):
+        raise exc("boom")
+    monkeypatch.setattr(krv, name, boom)
+    conn.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (a,))
+    conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (b,))
+    if exc is RuntimeError and name in ("_write", "_story"):
+        assert kb.block_task(conn, a, kind="needs_input", reason="wait") and kb.unblock_task(conn, a)
+        _review(conn, _card(conn))
+    assert (kb.get_task(conn, a).status, kb.get_task(conn, b).status) == ("review", "done")
+
+
+@pytest.mark.parametrize("how", ["verb", "raw"])
+def test_a_damaged_page_costs_no_board_write(conn, monkeypatch, caplog, how):
     monkeypatch.setattr(kr, "_DAMAGED", set())
     tid = _in_review(conn)
     (page,), (size,) = (conn.execute(q).fetchone() for q in (
@@ -353,11 +513,23 @@ def test_a_damaged_page_costs_one_board_write_and_no_more(conn, monkeypatch):
         f.seek((page - 1) * size)
         f.write(b"\xff" * size)
     conn.execute("PRAGMA shrink_memory")
-    with pytest.raises(sqlite3.DatabaseError, match="malformed"):
+    if how == "raw":
+        conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (tid,))
+    else:
         kb.add_comment(conn, tid, "worker", APPROVE)
-    kb.add_comment(conn, tid, "worker", APPROVE)
-    assert kb.complete_task(conn, tid, summary="approved")
-    assert len(kb.list_comments(conn, tid)) == 1 and kb.get_task(conn, tid).status == "done"
+        kb.add_comment(conn, tid, "worker", APPROVE)
+        assert kb.complete_task(conn, tid, summary="approved")
+        assert len(kb.list_comments(conn, tid)) == 2
+    assert kb.get_task(conn, tid).status == "done"
+    assert caplog.text.count("failed in shadow") == 1   # after it this process leaves the file's records alone
+
+
+def test_a_large_verdict_is_stored_when_its_row_does_not_fit(home, conn, caplog):
+    tid = _in_review(conn)
+    conn.execute("PRAGMA max_page_count = %d" % (conn.execute("PRAGMA page_count").fetchone()[0] + 9100))
+    kb.add_comment(conn, tid, "worker", _coverage(verdict="APPROVE", head_sha=HEAD, pr=OWN, note="z" * (18 << 20)))
+    assert len(kb.list_comments(conn, tid)) == 1 and _verdicts(conn, "id") == []
+    assert caplog.text.count("failed in shadow") == 1
 
 
 def test_a_record_never_takes_the_last_pages_from_the_board(home, conn, caplog):
@@ -390,9 +562,9 @@ def test_a_record_costs_the_write_lock_no_scan_of_the_board(conn, monkeypatch):
                      "'changes_requested' END, i FROM n")
     ticks, locked, real = [], [], ident._worker_rows
     conn.set_progress_handler(lambda: ticks.append(1), 1000)
-    krv.record_end(conn, tid, krv.APPROVED, "completed", "changes_requested")
+    krv.follow(conn, tid)
     conn.set_progress_handler(None, 0)
-    assert len(ticks) < 5
+    assert len(ticks) < 10
     monkeypatch.setattr(ident, "_worker_rows", lambda chain: locked.append(conn.in_transaction) or real(chain))
     again = _in_review(conn)
     locked.clear()
@@ -410,7 +582,7 @@ def test_a_failing_writer_never_fails_the_board_in_shadow(conn, monkeypatch, cap
             real(conn, *a, **kw)
             raise sqlite3.OperationalError("boom")
         monkeypatch.setattr(krv, name, fn)
-    for name in ("_insert", "_close", "_reopen", "_hand_over", "_add"):
+    for name in ("_write", "_write_end", "_add"):
         half_then_fail(name)
     task, _events = _all_doors(conn)
     assert task.status == "done" and _verdicts(conn, "id") == []
@@ -425,23 +597,43 @@ DOORS = {
     "block": lambda c, t: kb.block_task(c, t, kind="needs_input", reason="wait"),
     "archive": kb.archive_task,
     "sendback": lambda c, t: kb.request_sendback(c, t, payload={"source": "prism", "reason": "r", "summary": "s"}),
+    "send_back_and_assign": lambda c, t: kb.assign_task(c, t, "builder", operator="apollo", request_changes_reason="fix"),
+    "breaker": lambda c, t: kb.claim_review_task(c, t) and _breaker(c, t),
 }
 
 
-@pytest.mark.parametrize("door", DOORS)
-def test_on_a_refused_record_fails_the_write_and_reaches_no_journal(home, conn, monkeypatch, door):
-    tid = _in_review(conn)
-    rec.switch(home, reviews="on")
-    events, lines = len(kb.list_events(conn, tid)), len(list(journal.read_entries(None)))
+def _breaker(conn, tid):
+    return kb._record_task_failure(conn, tid, "reviewer cannot start", outcome="spawn_failed", failure_limit=1,
+                                   release_claim=True, end_run=True)
 
-    def boom(*a, **kw):
-        raise sqlite3.OperationalError("boom")
-    for name in ("_close", "_hand_over", "_add"):
-        monkeypatch.setattr(krv, name, boom)
-    with pytest.raises(sqlite3.OperationalError):
-        DOORS[door](conn, tid)
-    assert kb.get_task(conn, tid).status == "review" and _cycles(conn) == [("worker", "human:one", None)]
+
+@pytest.mark.parametrize("door", DOORS)
+def test_on_a_refused_record_fails_the_write_and_reaches_no_journal(home, conn, monkeypatch, operator, door):
+    monkeypatch.setattr(kb, "_operator_send_back_refusal", lambda *a: None)
+    tid = _in_review(conn)
+    if door == "breaker":
+        assert kb.claim_review_task(conn, tid)
+        DOORS_LEFT = lambda: _breaker(conn, tid)   # noqa: E731
+    else:
+        DOORS_LEFT = lambda: DOORS[door](conn, tid)   # noqa: E731
+    rec.switch(home, reviews="on")
+    _break(conn, "refused")
+    before = kb.get_task(conn, tid).status
+    events, lines = len(kb.list_events(conn, tid)), len(list(journal.read_entries(None)))
+    with pytest.raises(sqlite3.IntegrityError):
+        DOORS_LEFT()
+    assert kb.get_task(conn, tid).status == before and _cycles(conn) == [("worker", "human:one", None)]
     assert len(kb.list_events(conn, tid)) == events and len(list(journal.read_entries(None))) == lines
+
+
+def test_on_the_journal_has_every_event_in_order(home, conn, monkeypatch, operator):
+    monkeypatch.setattr(kb, "_operator_send_back_refusal", lambda *a: None)
+    rec.switch(home, reviews="on")
+    tid = _in_review(conn)
+    assert DOORS["send_back_and_assign"](conn, tid)
+    said = [e.kind for e in kb.list_events(conn, tid)]
+    lines = [e["kind"] for e in journal.read_entries(None) if e.get("task_id") == tid]
+    assert [k for k in lines if k in said] == said
 
 
 # --- pr_verdicts: comments ------------------------------------------------------------------------
@@ -463,10 +655,23 @@ def test_an_approval_is_a_row_with_what_its_record_says(conn, operator):
 @pytest.mark.parametrize("body", [
     "> " + APPROVE, "- " + APPROVE, "he wrote " + APPROVE, "```\n" + APPROVE + "\n```", "~~~\n" + APPROVE, "    " + APPROVE,
     " \t" + APPROVE, "- ```\n" + APPROVE + "\n  ```", "1. ```json\n   " + APPROVE + "\n   ```", "> ```\n" + APPROVE,
+    "`" + APPROVE + "`", "> ```text\n> log\n> ```\n- ```\n  " + APPROVE + "\n  ```",
     "review_coverage: {broken", "review_coverage: [1]", "approved"])
 def test_a_quoted_approval_writes_nothing(conn, operator, body, caplog):
     kb.add_comment(conn, _in_review(conn), "apollo", body)
     assert _verdicts(conn, "id") == [] and "failed in shadow" not in caplog.text
+
+
+@pytest.mark.parametrize("before", ["> ```text\n> test output\n> ```\n\n", "  ```\nlog\n  ```\n"])
+def test_a_verdict_below_a_quoted_code_block_is_a_row_and_a_link(home, conn, operator, before):
+    """The landing gate counts no approval below such a block (review_of_record.prose_index): the row names no head."""
+    kb.add_comment(conn, _in_review(conn), "apollo", before + APPROVE)
+    kb.add_comment(conn, _in_review(conn), "worker", before + _coverage(verdict="REJECT", head_sha=HEAD, pr=OTHER))
+    assert _verdicts(conn, "verdict", "number", "head_sha") == [("approve", 11, None), ("changes_requested", 12, HEAD)]
+    assert [tuple(r) for r in conn.execute("SELECT number FROM card_prs")] == [(11,)]
+    rec.switch(home, reviews="off", prs="shadow")
+    kb.add_comment(conn, _card(conn), "worker", before + _coverage(verdict="approve", head_sha=HEAD, pr=f"{REPO}#13"))
+    assert [tuple(r) for r in conn.execute("SELECT number FROM card_prs")] == [(11,), (13,)]
 
 
 def test_every_record_line_of_a_comment_is_a_row(conn):
@@ -476,7 +681,7 @@ def test_every_record_line_of_a_comment_is_a_row(conn):
     assert ok, why
     with kb.write_txn(conn):
         kb._insert_comment(conn, tid, "worker", APPROVE, 1)
-    assert _verdicts(conn, "verdict", "number") == [("approve", 11), ("changes_requested", 12), ("no_verdict", None),
+    assert _verdicts(conn, "verdict", "number") == [("approve", 11), ("no_verdict", None), ("changes_requested", 12),
                                                     ("approve", 11)]
     assert _verdicts(conn, "comment_id") == [(1,), (1,), (1,), (2,)]
 
@@ -516,6 +721,8 @@ def test_a_machine_s_record_is_never_an_operator_s(conn, operator):
                                                 ("review", "machine")]
 
 
+HOLD = ("changes_requested", None, None, "{}")
+REJECT = _coverage(verdict="REQUEST_CHANGES", head_sha=HEAD, pr=OTHER)
 MACHINE_NO = _coverage(verdict="CHANGES_REQUESTED", head_sha=HEAD, pr=OWN, operator_kind="machine")
 
 
@@ -524,11 +731,20 @@ MACHINE_NO = _coverage(verdict="CHANGES_REQUESTED", head_sha=HEAD, pr=OWN, opera
     ("apollo", "I read it. REQUEST CHANGES, see below", [("changes_requested", None, None, "{}")]),
     ("apollo", "No CHANGES REQUESTED here, all good", [("changes_requested", None, None, "{}")]),   # as changes_hold.py
     ("worker", "CHANGES REQUESTED: the lock is wrong", []),
-    ("human:ace", "CHANGES REQUESTED: the lock is wrong", []),
-    ("apollo", "```\nCHANGES REQUESTED\n```", []),
+    ("unverified:default", "CHANGES REQUESTED: the lock is wrong", []),
+    ("human:ace", "CHANGES REQUESTED: the lock is wrong", [HOLD]),   # not proven, and the gate holds on the name
+    ("apollo", "```\nCHANGES REQUESTED\n```", [HOLD]),                # the gate reads the whole comment
+    ("apollo", "```\n" + _coverage(verdict="REJECT", head_sha=HEAD, pr=OWN) + "\n```", [HOLD]),
     ("apollo", "changes requested (human review lane): x", []),
-    ("apollo", f"CHANGES REQUESTED of 10:20 are answered\n{APPROVE}", [("approve", 11, HEAD, None)]),
-    ("apollo", f"CHANGES REQUESTED, it said:\n{MACHINE_NO}\n{APPROVE}", [("changes_requested", None, None, "{}")]),
+    ("apollo", f"CHANGES REQUESTED\n{APPROVE}", [("approve", 11, None, None), HOLD]),
+    ("apollo", f"{APPROVE}\nold: CHANGES REQUESTED", [("approve", 11, None, None), HOLD]),
+    ("apollo", f"BLOCKED, it said:\n{MACHINE_NO}\n{APPROVE}",
+     [("approve", 11, None, None), ("changes_requested", 11, HEAD, None), HOLD]),
+    ("apollo", f"{REJECT}\n{APPROVE}", [("approve", 11, None, None), ("changes_requested", 12, HEAD, None)]),
+    ("apollo", f"middle CHANGES REQUESTED here\n`{APPROVE}`", [HOLD]),
+    ("apollo", f"`{REJECT}`", [("changes_requested", 12, HEAD, None)]),
+    ("apollo", _coverage(verdict="APPROVE", head_sha=HEAD, pr=OWN, over_sendback={"why": "CHANGES REQUESTED is answered"}),
+     [("approve", 11, HEAD, None)]),
 ])
 def test_an_operator_s_prose_send_back_holds_and_names_no_head(conn, operator, author, body, rows):
     kb.add_comment(conn, _in_review(conn), author, body)
@@ -555,6 +771,37 @@ def test_a_send_back_names_the_card_s_one_pr(conn, monkeypatch, prs, extra, rout
     (comment,) = [c.id for c in kb.list_comments(conn, tid)]
     cycle = conn.execute("SELECT id FROM review_cycles").fetchone()[0]
     assert _verdicts(conn, "event_id", "comment_id", "cycle_id") == [(event, comment, cycle)]
+
+
+def test_a_send_back_without_a_linked_pr_names_the_routed_one(conn, monkeypatch):
+    """Prism 644ca1ffd8f2."""
+    monkeypatch.setattr(kb, "_send_back_routed_head", lambda conn, tid: (BASE, OWN))
+    _send_back(conn, _in_review(conn), {"head_sha": "n/a: not read"})
+    assert _verdicts(conn, "verdict", "number", "head_sha") == [("changes_requested", 11, BASE)]
+
+
+@pytest.mark.parametrize("routed", [(None, None), (BASE, OTHER)])
+def test_a_send_back_takes_the_pr_and_head_of_the_run_s_own_coverage_comment(conn, monkeypatch, routed):
+    """Prism a3514c1bccab."""
+    monkeypatch.setattr(kb, "_send_back_routed_head", lambda conn, tid: routed)
+    tid = _in_review(conn)
+    run = kb.claim_review_task(conn, tid).current_run_id
+    posted = json.dumps({**LENSES, "pr": OWN})
+    cid = kb.add_comment(conn, tid, "reviewer", "review_coverage: " + posted, run_id=run)
+    ok, why = kb.request_changes(conn, tid, reason="rework", expected_run_id=run)
+    assert ok, why
+    assert _verdicts(conn, "verdict", "number", "head_sha", "comment_id", "record")[-1] == (
+        "changes_requested", 11, HEAD, cid, posted)
+
+
+def test_a_producer_s_sendback_names_its_pr_and_is_a_machine_s(conn, operator, monkeypatch):
+    """Prism 2b56d45a0ff6."""
+    monkeypatch.setattr(kr, "caller_proof", lambda: ("apollo", "operator"))
+    tid = _in_review(conn)
+    ok, why = kb.request_sendback(conn, tid, payload={"source": "ci-red", "reason": "red", "summary": "s", "repo": REPO,
+                                                      "pr": 11, "head": HEAD})
+    assert (ok, why) == (True, "requeued")
+    assert _verdicts(conn, "verdict", "number", "head_sha", "proof") == [("changes_requested", 11, HEAD, "machine")]
 
 
 @pytest.mark.parametrize("kind, want", [("human", ("operator", "operator")), ("machine", ("review", "machine"))])

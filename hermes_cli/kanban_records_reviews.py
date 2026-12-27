@@ -31,7 +31,6 @@ from hermes_cli import record_switch
 from hermes_cli.kanban_records_prs import _key
 
 APPROVED, CHANGES_REQUESTED, WITHDRAWN = "approved", "changes_requested", "withdrawn"
-_BLOCKS = ("blocked", "block_loop_detected", "dependency_wait")
 _OUT = ("ready", "done", "archived")                      # a card here is not in review and does not wait to go back
 _WAITS = ("blocked", "todo", "scheduled", "triage")
 _OPERATOR_PROOFS = ("operator", "grant")
@@ -139,7 +138,14 @@ class _Event:
     def lands(self) -> Optional[str]:
         """The status the card has after it. An event with no stamp: from its kind."""
         said = status_events.status_after(self.payload) or self.payload.get("to_status") or self.payload.get("status")
-        return said or {"blocked": "blocked", "gave_up": "blocked", "archived": "archived"}.get(self.kind)
+        return said or {"gave_up": "blocked", "archived": "archived"}.get(self.kind)
+
+    @property
+    def blocks(self) -> bool:
+        """Somebody blocked the card; an unblock takes it back to the same turn. A wait for a parent that reopened is
+        no block: the review goes on by itself."""
+        return self.kind in ("blocked", "block_loop_detected") or self.lands == "blocked" or (
+            self.kind == "dependency_wait" and self.payload.get("kind") == "dependency")
 
 
 _COLS = "id, implementer, reviewer, opened_at, open_event, closed_at, close_event, outcome"
@@ -170,6 +176,7 @@ class _Story:
         self.ends: list[tuple[int, _Event, str]] = []   # (index of the turn, what ended it, its outcome)
         self.in_review = self.parked = self.completed = False
         self.given: Optional[str] = None      # who got the card while a block held it
+        self.last = 0                         # the newest event read
         row = conn.execute(f"SELECT {_COLS} FROM review_cycles WHERE task_id = ? ORDER BY id DESC LIMIT 1",
                            (task_id,)).fetchone()
         self.stored = _Turn(*row) if row else None
@@ -181,8 +188,11 @@ class _Story:
                                   (task_id,)).fetchone()[0] or 0) - 1
         if after < 0:
             return
-        for event in conn.execute(f"{_EVENTS} AND id > ? ORDER BY id", (task_id, *_KIND_ARGS, after)).fetchall():
-            self._read(_event(tuple(event)))
+        self.last = after
+        for row in conn.execute(f"{_EVENTS} AND id > ? ORDER BY id", (task_id, *_KIND_ARGS, after)).fetchall():
+            event = _event(tuple(row))
+            self._read(event)
+            self.last = event.id or after
         self._compare_with_now()
 
     def _resume_from(self, turn: _Turn) -> int:
@@ -195,7 +205,7 @@ class _Story:
         if end:
             event = _event(tuple(end))
             self.completed = event.kind == "completed"
-            self.parked = turn.outcome == WITHDRAWN and (event.kind in _BLOCKS or event.lands == "blocked")
+            self.parked = turn.outcome == WITHDRAWN and event.blocks
         return turn.close_event or 0
 
     @property
@@ -213,7 +223,7 @@ class _Story:
 
     def _close(self, event: _Event, outcome: str, *, parked: bool = False) -> None:
         self.turns[-1] = replace(self.turns[-1], closed_at=event.at, outcome=outcome,
-                                 close_event=event.id or _newest(self.conn, self.task_id))
+                                 close_event=event.id or self.last)
         self.ends.append((len(self.turns) - 1, event, outcome))
         self.in_review, self.parked, self.completed = False, parked, event.kind == "completed"
 
@@ -228,10 +238,8 @@ class _Story:
         reader = getattr(self, f"_on_{event.kind}", None)
         if reader:
             reader(event)
-        elif event.kind in _BLOCKS:
-            self._landed(event, "blocked")
         else:
-            self._landed(event, event.lands)
+            self._landed(event, "blocked" if event.blocks else event.lands)
 
     def _landed(self, event: _Event, status: Optional[str]) -> None:
         if status == "review":
@@ -262,11 +270,13 @@ class _Story:
             self._open(event, said.get("implementer"))
 
     def _came_back(self, event: _Event) -> bool:
-        """The card only waited since it last left review, by the board's own journal of status writes, which no writer
-        can skip: it is the same turn."""
+        """The card only waited since it last left review: it is the same turn."""
         left = event.payload.get("review_exit_id")
-        if not left or not self.turns or self.turns[-1].outcome not in (None, WITHDRAWN):
-            return False
+        return bool(left and self.turns) and self.turns[-1].outcome in (None, WITHDRAWN) and self._only_waited(left)
+
+    def _only_waited(self, left: int) -> bool:
+        """By the board's own journal of status writes, which no writer can skip, from the row that took the card out of
+        review."""
         path = []
         for (status,) in self.conn.execute(
                 "SELECT new_status FROM task_status_audit WHERE task_id = ? AND id >= ? AND old_status IS NOT new_status "
@@ -324,6 +334,10 @@ class _Story:
         status = now[0]
         if status == "running" and _retry_status_for_run(self.conn, self.task_id, now[1]) != "review":
             status = "ready"
+        elif status == "todo":   # also where a trigger puts a person's card that was made ready
+            left = self.conn.execute("SELECT max(id) FROM task_status_audit WHERE task_id = ? AND old_status = 'review' "
+                                     "AND new_status != 'review'", (self.task_id,)).fetchone()[0]
+            status = status if left is None or self._only_waited(left) else "ready"
         self._landed(_Event(None, "", {}, None, None, int(time.time())), status)
 
 
@@ -371,6 +385,9 @@ def raw_move(conn: sqlite3.Connection, task_id: str) -> None:
     nothing: the board's own statement is running. Inside ``write_txn`` the rows wait for its commit, by when the events
     are there. Outside it nothing runs after the statement, so they are written now, with no savepoint: a statement that
     fails undoes itself."""
+    if record_switch.mode("reviews") == "off":
+        return
+
     def now(path: Optional[str]) -> None:
         rec.leave_room(conn, path)
         _write(conn, task_id, _Mine(raw=True))
