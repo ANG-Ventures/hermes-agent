@@ -402,16 +402,16 @@ class OwnerReach:
         return " ".join(_one_line(f"{q.ask_id}: {q.text}", share) for q in asks)
 
     async def _text_code(self, q: _Question) -> str:
-        """The id with which he can answer by text, or ``""``: then the text says to answer in the chat. Only for
-        questions that wait in the chat (they have a ``ref``) and need no typed answer there."""
-        refs = [str(ask["ref"]) for ask in q.asks if ask.get("ref") and not ask.get("irreversible")]
-        if not q.chat or not refs or len(refs) < len(q.asks):
+        """The id with which he can answer by text, or ``""``: then the text says to answer in the chat. Only for one
+        question (a text names only the first of several) that waits in the chat (it has a ``ref``) and needs no typed
+        answer there."""
+        if not q.chat or len(q.asks) != 1 or not q.asks[0].get("ref") or q.asks[0].get("irreversible"):
             return ""
         try:
             out = await self._approve(
                 "question", "--key", q.key, "--question", _one_line(q.text, 300), "--origin", q.chat, "--session-key",
                 q.session_key, "--profile", self.profile, "--asked-at", str(q.since), "--link", q.link,
-                *(arg for ref in refs for arg in ("--ref", ref)), cap=CODE_CAP_S)
+                "--ref", str(q.asks[0]["ref"]), cap=CODE_CAP_S)
         except (OSError, RuntimeError):
             logger.warning("owner reach: no id to answer question %s by text", q.key, exc_info=True)
             return ""
@@ -514,8 +514,7 @@ class OwnerReach:
         argv = [str(script), kind, "--question", text]
         argv += ["--where", q.where, "--link", q.link] if kind == "text" else []
         if kind == "text" and q.code:
-            choices = q.asks[0]["choices"] if len(q.asks) == 1 else []
-            argv += ["--code", q.code, *(f"--choice={choice}" for choice in choices)]
+            argv += ["--code", q.code, *(f"--choice={choice}" for choice in q.asks[0]["choices"])]
         argv += [] if self.profile == "default" else ["--agent", self.profile.title()]
         if q.ask_id and kind == "text":
             argv = [str(self._approve_script), "text", "--id", q.ask_id]

@@ -776,7 +776,8 @@ async def test_the_text_carries_the_code_and_the_choices_to_answer_by_text(fleet
 @pytest.mark.parametrize("asks,source,approve", [
     ([REPLACEABLE], SOURCE, "sys.exit(2)"),  # switched off, or no ledger
     ([{**REPLACEABLE, "irreversible": True}], SOURCE, "print('A47')"),
-    ([REPLACEABLE, {**REPLACEABLE, "ref": None}], SOURCE, "print('A47')"),  # the agent is still waiting for it
+    ([{**REPLACEABLE, "ref": None}], SOURCE, "print('A47')"),  # the agent is still waiting for it
+    ([REPLACEABLE, {**REPLACEABLE, "ref": "r2"}], SOURCE, "print('A47')"),  # the text shows only the first
     ([REPLACEABLE], SessionSource(platform=Platform.TELEGRAM, chat_id="7", thread_id="3", user_id=OWNER), "print('A47')"),
     ([REPLACEABLE], SessionSource(platform=Platform.DISCORD, chat_id="7", user_id=OWNER, profile="other"), "print('A47')"),
 ])
