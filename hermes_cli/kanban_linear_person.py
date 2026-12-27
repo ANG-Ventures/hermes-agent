@@ -435,14 +435,24 @@ def _refuse_to_strand(conn: sqlite3.Connection, transport: Any, card: str, local
                               "agent). Nothing changed")
 
 
+def _refuse_to_overwrite(card: str, seen: Optional[str], local: dict, texts: dict) -> None:
+    """``linear-release`` would write ``texts`` over a description that an agent changed since the release judged ``seen``."""
+    if seen != local.get("body") != texts["body"]:
+        raise lo.LinearOutRefused("linear_conflict_unstable", f"refused: the description of {card} was changed on the board "
+                                  "during this release. That change stands and the card is still held. Read it, then release "
+                                  "again: with --stands person, Linear's description may replace it")
+
+
 def release(conn: sqlite3.Connection, transport: Any, card: str, reason: str, found: dict, local: dict, baseline: dict,
-            stands: str) -> tuple[dict, dict]:
+            stands: str, seen: Optional[str]) -> tuple[dict, dict]:
     """``linear-release`` by field: ``(texts of the card, baseline)``. ``person`` takes Linear's text of a held field and
     of one a person changed; what only an agent changed stays. ``agent`` settles the held fields only, so what a person
     changed besides them is merged by the next flush. A read-back mismatch names no field: all of it is decided.
     Refused where it would strand the agent's text (:func:`_refuse_to_strand`): ``agent`` only where the card has the
-    person's text already, so that nothing would be released."""
+    person's text already, so that nothing would be released. ``seen``: the card's description that Linear had in full
+    before the transaction, else the one it has now (:func:`_refuse_to_overwrite`)."""
     if reason == "readback_mismatch":
+        _refuse_to_overwrite(card, seen, local, found)
         return found, baseline
     held = set(reason.split()) & set(lo.GUARDED)
     if stands == "agent":
@@ -452,6 +462,7 @@ def release(conn: sqlite3.Connection, transport: Any, card: str, reason: str, fo
     rows = lo._rows(conn, card)
     texts = {f: found[f] if f in held or lo._guard(f, baseline[f]) not in rows.get(f, ()) else local[f]
              for f in lo.TEXT_FIELDS}
+    _refuse_to_overwrite(card, seen, local, texts)
     if any(lo._guard(f, text) != lo._guard(f, baseline[f]) for f, text in lo._text_values(texts).items()):
         own = lo._text_values({f: local[f] for f in lo.TEXT_FIELDS})
         _refuse_to_strand(conn, transport, card, local, texts, () if reason.endswith(f" {UNTAKEN}") else
