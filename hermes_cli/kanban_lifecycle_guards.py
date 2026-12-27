@@ -28,6 +28,29 @@ def install(conn: sqlite3.Connection) -> None:
     conn.execute("RELEASE lifecycle_guards_install")
 
 
+def install_session(conn: sqlite3.Connection) -> None:
+    """Per connection: a hand-off that ``tasks_review_handoff*`` made up opens the card's review cycle, with no
+    implementer (nobody handed it over), while ``records.reviews`` is not off (ontology D1 A2). A TEMP trigger, because
+    the switch is a function of this process: in the file it would break every writer that lacks the function. The
+    ``sqlite_master`` test keeps it still while a board import copies old events with those triggers dropped."""
+    from hermes_cli import record_switch
+
+    conn.create_function("kanban_reviews_recorded", 0, lambda: record_switch.mode("reviews") != "off")
+    conn.execute("""
+        CREATE TEMP TRIGGER IF NOT EXISTS kanban_review_cycle_entry
+        AFTER INSERT ON main.task_events
+        WHEN CASE WHEN NEW.kind = 'review_requested' AND json_valid(NEW.payload)
+                  THEN json_extract(NEW.payload, '$.source') = 'lifecycle_entry_repair' AND kanban_reviews_recorded()
+                       AND EXISTS (SELECT 1 FROM main.sqlite_master WHERE name = 'tasks_review_handoff')
+                       AND NOT EXISTS (SELECT 1 FROM review_cycles WHERE task_id = NEW.task_id AND closed_at IS NULL)
+                  ELSE 0 END
+        BEGIN
+            INSERT OR IGNORE INTO review_cycles(task_id, reviewer, opened_at, open_event)
+            VALUES(NEW.task_id, json_extract(NEW.payload, '$.reviewer'), NEW.created_at, NEW.id);
+        END
+    """)
+
+
 def _trigger_definitions() -> dict[str, str]:
     definitions = {}
     # Existing legacy rows remain readable/repairable. Only entering scheduled,

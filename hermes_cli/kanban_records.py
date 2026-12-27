@@ -83,14 +83,13 @@ def journal(conn: sqlite3.Connection, line: Callable[[], object]) -> None:
 
 
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
+_NESTED_FENCE = re.compile(r"[ \t>*+\-\d.)]*(?:`{3,}(?!.*`)|~{3,})")
 
 
-def coverage_records(body: str) -> list[dict]:
-    """The ``review_coverage:`` records of a comment: lines that start with it, outside a code block. A quoted or
-    fenced record is somebody else's words."""
-    from hermes_cli.kanban_db import _review_coverage_payload
-
-    out, fence = [], ""
+def prose_lines(body: str) -> Iterator[str]:
+    """The lines of a comment outside its code blocks. A fence inside a list item or a quote ends the read: where such
+    a block closes depends on its container, and a quoted record must never pass for the writer's own."""
+    fence = ""
     for line in body.splitlines():
         m = _FENCE.match(line)
         if fence:
@@ -100,7 +99,20 @@ def coverage_records(body: str) -> list[dict]:
         if m and not (m[1][0] == "`" and "`" in m[2]):
             fence = m[1]
             continue
-        payload = None if line.startswith(("    ", "\t")) else _review_coverage_payload(line)
+        if not m and _NESTED_FENCE.match(line):
+            return
+        if not line.expandtabs(4).startswith("    "):
+            yield line
+
+
+def coverage_lines(body: str) -> list[tuple[str, dict]]:
+    """``(JSON as posted, record)`` of each ``review_coverage:`` line of a comment: lines that start with it, outside a
+    code block. A quoted or fenced record is somebody else's words."""
+    from hermes_cli.kanban_db import _review_coverage_payload
+
+    out = []
+    for line in prose_lines(body):
+        payload = _review_coverage_payload(line)
         if payload is None:
             continue
         try:
@@ -108,8 +120,12 @@ def coverage_records(body: str) -> list[dict]:
         except ValueError:
             continue
         if isinstance(record, dict):
-            out.append(record)
+            out.append((payload, record))
     return out
+
+
+def coverage_records(body: str) -> list[dict]:
+    return [record for _payload, record in coverage_lines(body)]
 
 
 def caller_proof() -> tuple[str, str]:
@@ -124,6 +140,22 @@ def caller_proof() -> tuple[str, str]:
     if ident.is_operator_label(who):
         return who, "operator" if ident.operator_label_proven(who) else "unverified"
     return who, "machine"
+
+
+def comment_proof(author: str, *, run_id: Optional[int], grant_id: Optional[str]) -> str:
+    """The proof of a comment stored as ``author`` by this process. The label only ever lowers it: ``operator`` needs an
+    operator label AND :func:`kanban_identity.operator_label_proven`."""
+    from hermes_cli import kanban_identity as ident
+
+    if grant_id:
+        return "grant"
+    if run_id is not None or ident.worker_ancestor_profile():
+        return "worker_run"
+    if author.startswith(ident.UNVERIFIED_AUTHOR_PREFIX):
+        return "unverified"
+    if not ident.is_operator_label(author):
+        return "machine"
+    return "operator" if ident.operator_label_proven(author) else "unverified"
 
 
 def own_run(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
