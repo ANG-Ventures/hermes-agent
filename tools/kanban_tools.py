@@ -21,9 +21,8 @@ from typing import Any, Callable, Iterable, Optional
 from agent.delegation_context import owned_kanban_task
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
-from hermes_cli.kanban_identity import safe_comment_provenance, verified_profile_author
+from hermes_cli.kanban_identity import harness_of, safe_comment_provenance, verified_profile_author
 from tools.kanban_attach_source import Unreadable, read_attach_path
-from tools.kanban_external_session import harness_of
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_create_warnings import brief_warnings

@@ -7,12 +7,14 @@ This is not the same as a [worker lane](./kanban-worker-lanes.md). A worker lane
 ## The server
 
 ```bash
-python -P -m agent.transports.hermes_tools_mcp_server --kanban-only <harness>
+python -I -m agent.transports.hermes_tools_mcp_server --kanban-only <harness>
 ```
 
-It is a stdio MCP server with the kanban tools and nothing else: no browser, web or memory tools. `<harness>` is one of `claude-code`, `codex`, `agy`, `grok`, `pi`, `opencode`. It signs the cards and comments the session writes.
+It is a stdio MCP server with the kanban tools and nothing else: no browser, web or memory tools, and no `kanban_heartbeat`, which is for the worker that runs a card. `<harness>` is one of `claude-code`, `codex`, `agy`, `grok`, `pi`, `opencode`. It signs the cards and comments the session writes.
 
-In the entries below, `PYTHON` stands for the full path of the Python in your Hermes install, for example `/path/to/hermes-agent/venv/bin/python`. Keep `-P`: it stops a folder named `agent` or `tools` in your project from being imported in its place. Hermes is loaded when the session starts, which takes a few seconds, so give the server a startup limit of 60 seconds where the harness has one.
+In the entries below, `PYTHON` stands for the full path of the Python in your Hermes install, for example `/path/to/hermes-agent/venv/bin/python`. Keep `-I`: it stops a folder named `agent` or `tools` in your project, or a `PYTHONPATH` set there, from being imported in its place. Hermes is loaded when the session starts, which takes a few seconds, so give the server a startup limit of 60 seconds where the harness has one.
+
+Run the server on the computer the harness runs on, not over ssh: it recognises a session that is working a card from the processes around it, and ssh hides those.
 
 If your board is not under the default Hermes home, also set `HERMES_HOME` in the entry's environment.
 
@@ -21,7 +23,7 @@ If your board is not under the default Hermes home, also set `HERMES_HOME` in th
 ### Claude Code
 
 ```bash
-claude mcp add --scope user hermes-board -- PYTHON -P -m agent.transports.hermes_tools_mcp_server --kanban-only claude-code
+claude mcp add --scope user hermes-board -- PYTHON -I -m agent.transports.hermes_tools_mcp_server --kanban-only claude-code
 ```
 
 ### Codex
@@ -31,7 +33,7 @@ In `~/.codex/config.toml`:
 ```toml
 [mcp_servers.hermes-board]
 command = "PYTHON"
-args = ["-P", "-m", "agent.transports.hermes_tools_mcp_server", "--kanban-only", "codex"]
+args = ["-I", "-m", "agent.transports.hermes_tools_mcp_server", "--kanban-only", "codex"]
 startup_timeout_sec = 60
 ```
 
@@ -40,13 +42,13 @@ Codex asks before a tool call that changes something. `codex exec` cannot ask, s
 ### Antigravity
 
 ```bash
-agy mcp add hermes-board -- PYTHON -P -m agent.transports.hermes_tools_mcp_server --kanban-only agy
+agy mcp add hermes-board -- PYTHON -I -m agent.transports.hermes_tools_mcp_server --kanban-only agy
 ```
 
 ### Grok
 
 ```bash
-grok mcp add hermes-board -- PYTHON -P -m agent.transports.hermes_tools_mcp_server --kanban-only grok
+grok mcp add hermes-board -- PYTHON -I -m agent.transports.hermes_tools_mcp_server --kanban-only grok
 ```
 
 ### OpenCode
@@ -58,7 +60,7 @@ In `~/.config/opencode/opencode.json`:
   "mcp": {
     "hermes-board": {
       "type": "local",
-      "command": ["PYTHON", "-P", "-m", "agent.transports.hermes_tools_mcp_server", "--kanban-only", "opencode"],
+      "command": ["PYTHON", "-I", "-m", "agent.transports.hermes_tools_mcp_server", "--kanban-only", "opencode"],
       "timeout": 60000
     }
   }
@@ -75,7 +77,7 @@ import { createInterface } from "node:readline";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const PYTHON = "/path/to/hermes-agent/venv/bin/python";
-const ARGS = ["-P", "-m", "agent.transports.hermes_tools_mcp_server", "--kanban-only", "pi"];
+const ARGS = ["-I", "-m", "agent.transports.hermes_tools_mcp_server", "--kanban-only", "pi"];
 
 export default function (pi: ExtensionAPI) {
   let server: ChildProcess | undefined;
@@ -130,14 +132,6 @@ export default function (pi: ExtensionAPI) {
 }
 ```
 
-### A board on another computer
-
-Run the server there, over ssh. The harness's command is then `ssh` and its arguments are the host and the same command line:
-
-```bash
-claude mcp add --scope user hermes-board -- ssh HOST PYTHON -P -m agent.transports.hermes_tools_mcp_server --kanban-only claude-code
-```
-
 ## Using it
 
 Ask in plain words: "put a card on the default board for this", "show t_1234abcd", "close it with a summary".
@@ -153,7 +147,7 @@ kanban:
   external_sessions: false   # default: true
 ```
 
-This is read on every call: open sessions are refused at their next call, and new ones get no tools.
+Set it in the `config.yaml` of the Hermes home that holds the board; a profile's own file does not change it. It is read on every call: open sessions are refused at their next call, and new ones get no tools.
 
 ## How much it is used
 

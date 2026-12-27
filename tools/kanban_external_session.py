@@ -11,22 +11,14 @@ is a dispatched worker: it must not route the board, so there this mode offers `
 from __future__ import annotations
 
 import os
-import re
 import uuid
-from typing import Any, Optional
+from typing import Any
 
+from gateway.session_context import set_current_session_id
 from hermes_cli import kanban_coordinator
-from hermes_cli.config import load_config_readonly
-from hermes_cli.kanban_db import OPERATOR_HOME_SESSION
+from hermes_cli.kanban_db import OPERATOR_HOME_SESSION, _board_home_kanban_cfg
 from hermes_cli.kanban_identity import worker_ancestor_profile
 
-HARNESSES = ("claude-code", "codex", "agy", "grok", "pi", "opencode")
-
-BOARD_TOOLS = (
-    "kanban_show", "kanban_list", "kanban_create", "kanban_comment", "kanban_complete", "kanban_block",
-    "kanban_unblock", "kanban_schedule", "kanban_link", "kanban_request_review", "kanban_request_changes",
-    "kanban_heartbeat",
-)
 WORKER_TOOLS = ("kanban_show",)
 
 OFF_MESSAGE = "the board is switched off for sessions outside Hermes (kanban.external_sessions: false)"
@@ -41,13 +33,6 @@ WORKER_INSTRUCTIONS = "The Hermes kanban board, to read only: this session is wo
 
 # Set on a dispatched worker, on the harness a worker lane starts, and on every shell of a pool-host worker.
 _WORKER_MARKERS = ("HERMES_KANBAN_TASK", "KANBAN_LANE_RUN_UUID", "FLEET_WORKER_SESSION")
-_SESSION_ID = re.compile(rf"mcp-({'|'.join(HARNESSES)})-[0-9a-f]{{12}}")
-
-
-def harness_of(session_id: Optional[str]) -> Optional[str]:
-    """The harness an external session id names, or None for any other session."""
-    match = _SESSION_ID.fullmatch(session_id or "")
-    return match.group(1) if match else None
 
 
 def in_worker_session() -> bool:
@@ -71,19 +56,19 @@ def in_worker_session() -> bool:
 
 
 def enabled() -> bool:
-    """The kill switch, read on every call so it also stops a session that is already open."""
-    return (load_config_readonly().get("kanban") or {}).get("external_sessions", True) is not False
+    """The kill switch, read on every call so it also stops a session that is already open. It is the board
+    owner's setting: the profile a harness was started from shares the board and cannot turn it back on."""
+    return _board_home_kanban_cfg().get("external_sessions", True) is not False
 
 
-def start(harness: str) -> str:
+def start(harness: str) -> None:
     """Give this process its session id. An inherited Hermes chat identity is dropped: it is not this session's."""
     for name in [n for n in os.environ if n.startswith("HERMES_SESSION_")]:
         del os.environ[name]
     session_id = f"mcp-{harness}-{uuid.uuid4().hex[:12]}"
-    os.environ["HERMES_SESSION_ID"] = session_id
+    set_current_session_id(session_id)
     # Neither id has a state.db row, which is what kanban_create checks a session against.
     kanban_coordinator.vouched_sessions = frozenset({session_id, OPERATOR_HOME_SESSION})
-    return session_id
 
 
 def with_home(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:

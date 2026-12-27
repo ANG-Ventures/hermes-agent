@@ -14,10 +14,21 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import Mapping
 from typing import Optional
 
 _log = logging.getLogger(__name__)
+
+# Coding harnesses a person can use the board from (``tools/kanban_external_session.py``).
+HARNESSES = ("claude-code", "codex", "agy", "grok", "pi", "opencode")
+_EXTERNAL_SESSION_ID = re.compile(rf"mcp-({'|'.join(HARNESSES)})-[0-9a-f]{{12}}")
+
+
+def harness_of(session_id: Optional[str]) -> Optional[str]:
+    """The harness an external session's id names, or None for any other session."""
+    match = _EXTERNAL_SESSION_ID.fullmatch(session_id or "")
+    return match.group(1) if match else None
 
 
 def resolve_kanban_worker_chat_identity(

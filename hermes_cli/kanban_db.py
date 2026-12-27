@@ -78,6 +78,7 @@ from hermes_cli import kanban_orphan_scan
 from hermes_cli import kanban_records as _krec
 from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_schema as _krs
+from hermes_cli.kanban_identity import harness_of
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
 _log = logging.getLogger(__name__)
 
@@ -5067,9 +5068,9 @@ def check_home_session(
         return None
     if home in actor.session_ids:
         return None
-    # Operator-homed (cron/script minted): any operator-profile session owns
-    # it -- the whole point of the pseudo-session (t_09fea045).
-    if is_operator_home(home) and (_actor_profiles(actor) & OPERATOR_PROFILES):
+    # Operator-homed (t_09fea045): owned by any operator-profile session and any session in another harness.
+    if is_operator_home(home) and (
+            any(map(harness_of, actor.session_ids)) or _actor_profiles(actor) & OPERATOR_PROFILES):
         return None
     # Execution lane: a dispatched worker always owns the card it was spawned
     # for. The assignee match lives below, on :func:`_actor_profiles` (session
@@ -5197,11 +5198,10 @@ def _home_conversation(conn: sqlite3.Connection, task_id: str) -> list[dict]:
 def _can_adopt_home(session_id: str) -> bool:
     """True when *session_id* may become a card's home on ``--takeover``.
 
-    A cron run (``cron_<job>_<ts>``) or a ``delegate_task`` child is a sweep,
-    not a conversation: adopting would pull the card out of its home chat and
-    route its pings nowhere. The takeover event still records the actor.
+    A cron run (``cron_<job>_<ts>``) or a ``delegate_task`` child is a sweep, and another harness's session ends with
+    its process: adopting would route the card's pings nowhere. The takeover event still records the actor.
     """
-    if session_id.startswith("cron_"):
+    if session_id.startswith("cron_") or harness_of(session_id):
         return False
     try:
         from agent.delegation_context import is_delegated_child_process_context

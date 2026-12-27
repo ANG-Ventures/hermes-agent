@@ -9,9 +9,11 @@ import sys
 import pytest
 
 from agent.transports.hermes_tools_mcp_server import EXPOSED_TOOLS, _build_server
+from gateway import session_context
 from hermes_cli import kanban_coordinator
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_db_connect import connect
+from hermes_cli.kanban_identity import harness_of
 from tools import kanban_external_session as external
 
 
@@ -23,11 +25,23 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     for name in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_DB", "HERMES_PROFILE", kb.ALLOW_UNHOMED_CREATE_ENV):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("HERMES_SESSION_ID", "")  # start() writes it: monkeypatch puts it back
+    monkeypatch.setenv("HERMES_SESSION_ID", "")  # start() writes both: monkeypatch puts the variable back
+    token = session_context._SESSION_ID.set("")
     monkeypatch.setattr(kanban_coordinator, "vouched_sessions", frozenset())
     monkeypatch.setattr(external, "in_worker_session", lambda: False)
     connect(board="default").close()
-    return root
+    yield root
+    session_context._SESSION_ID.reset(token)
+
+
+@pytest.fixture
+def writer(home, monkeypatch):
+    """A harness started with the environment of a named profile that is not an operator's."""
+    profile = home / "profiles" / "writer"
+    profile.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    monkeypatch.setenv("HERMES_PROFILE", "writer")
+    return profile
 
 
 def _names(server):
@@ -42,8 +56,9 @@ def _call(server, name, **arguments):
 
 def test_only_the_board_is_served(home):
     names = _names(_build_server("claude-code"))
-    assert names == set(external.BOARD_TOOLS)
-    assert names == {name for name in EXPOSED_TOOLS if name.startswith("kanban_")}
+    # No heartbeat: this session never owns a run, and the call would refresh another worker's liveness.
+    assert names == {name for name in EXPOSED_TOOLS if name.startswith("kanban_")} - {"kanban_heartbeat"}
+    assert "kanban_create" in names
 
 
 def test_two_harnesses_share_a_card_and_each_write_names_its_harness(home, monkeypatch):
@@ -67,8 +82,34 @@ def test_two_harnesses_share_a_card_and_each_write_names_its_harness(home, monke
         actors = dict(conn.execute(
             "SELECT kind, actor_session_id FROM task_events WHERE task_id = ? AND kind IN ('created', 'completed')",
             (tid,)).fetchall())
-    assert external.harness_of(claude_session) == "claude-code" and external.harness_of(codex_session) == "codex"
+    assert harness_of(claude_session) == "claude-code" and harness_of(codex_session) == "codex"
     assert actors["completed"] == codex_session
+
+
+def test_a_session_from_a_named_profile_closes_a_harness_card_but_not_a_chats(writer):
+    codex = _build_server("codex")
+    tid = _call(codex, "kanban_create", title="mine", assignee="human", board="default")["task_id"]
+    chats = _call(codex, "kanban_create", title="a chat's", assignee="human", board="default")["task_id"]
+    with connect(board="default") as conn:
+        conn.execute("UPDATE tasks SET session_id = 'chat-1' WHERE id = ?", (chats,))
+        conn.commit()
+    closed = _call(codex, "kanban_complete", task_id=tid, summary="done")
+    assert closed.get("ok"), closed
+    assert "chat-1" in _call(codex, "kanban_complete", task_id=chats, summary="done")["error"]
+
+
+def test_a_takeover_leaves_the_card_with_its_chat(home):
+    """The session's id is gone when the harness exits, so a card homed to it would have no owner."""
+    server = _build_server("claude-code")
+    tid = _call(server, "kanban_create", title="x", assignee="human", board="default",
+                initial_status="blocked")["task_id"]
+    with connect(board="default") as conn:
+        conn.execute("UPDATE tasks SET session_id = 'chat-1' WHERE id = ?", (tid,))
+        conn.commit()
+    freed = _call(server, "kanban_unblock", task_id=tid, foreign_ok="Input supplied")
+    assert freed.get("ok"), freed
+    with connect(board="default") as conn:
+        assert conn.execute("SELECT session_id FROM tasks WHERE id = ?", (tid,)).fetchone()[0] == "chat-1"
 
 
 def test_a_worker_session_cannot_create(home, monkeypatch):
@@ -97,7 +138,14 @@ def test_the_switch_stops_an_open_session_and_a_new_one(home):
     assert _names(_build_server("grok")) == set()
 
 
+def test_the_board_owners_switch_reaches_a_named_profile(home, writer):
+    server = _build_server("codex")
+    (home / "config.yaml").write_text("kanban:\n  external_sessions: false\n")
+    assert "external_sessions" in _call(server, "kanban_list", board="default")["error"]
+    assert _names(_build_server("codex")) == set()
+
+
 def test_ordinary_sessions_keep_their_own_name():
-    assert external.harness_of("20261227_051536_c8065d") is None
-    assert external.harness_of("mcp-apollo-0123456789ab") is None
-    assert external.harness_of(None) is None
+    assert harness_of("20261227_051536_c8065d") is None
+    assert harness_of("mcp-apollo-0123456789ab") is None
+    assert harness_of(None) is None

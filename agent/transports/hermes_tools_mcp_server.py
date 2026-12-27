@@ -111,7 +111,9 @@ def _build_server(board_harness: Optional[str] = None) -> Any:
         if external.in_worker_session():  # it keeps the identity its dispatcher gave it
             exposed, instructions = external.WORKER_TOOLS, external.WORKER_INSTRUCTIONS
         else:
-            exposed, instructions = external.BOARD_TOOLS, external.INSTRUCTIONS
+            # No heartbeat: the session owns no run, and the call would refresh another worker's liveness.
+            exposed = tuple(n for n in EXPOSED_TOOLS if n.startswith("kanban_") and n != "kanban_heartbeat")
+            instructions = external.INSTRUCTIONS
             external.start(board_harness)
         if not external.enabled():
             exposed, instructions = (), external.OFF_MESSAGE
@@ -199,7 +201,7 @@ def _build_server(board_harness: Optional[str] = None) -> Any:
 
 def main(argv: Optional[list[str]] = None) -> int:
     """Entry point for `python -m agent.transports.hermes_tools_mcp_server`."""
-    from tools.kanban_external_session import HARNESSES
+    from hermes_cli.kanban_identity import HARNESSES
     parser = argparse.ArgumentParser(prog="hermes_tools_mcp_server", allow_abbrev=False)
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument("--kanban-only", metavar="HARNESS", choices=HARNESSES,
