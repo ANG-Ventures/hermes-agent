@@ -105,3 +105,18 @@ def test_a_cron_report_cut_after_its_first_part_ends_as_three_messages():
     router = DeliveryRouter(GatewayConfig(), {Platform.DISCORD: _adapter(channel)})
     result = asyncio.run(router._deliver_to_platform(DeliveryTarget.parse("discord:555"), REPLY, {"job_id": "report"}))
     assert result.success and channel.parts() == ["part-1", "part-2", "part-3"]
+
+
+def test_a_channel_lookup_that_times_out_does_not_end_the_retries():
+    channel, lookups = Channel({2: ConnectionResetError("connection reset")}), []
+
+    async def resolve(_target):
+        lookups.append(1)
+        if len(lookups) == 2:
+            raise asyncio.TimeoutError
+        return channel
+
+    adapter = _adapter(channel)
+    adapter._resolve_channel = resolve
+    assert asyncio.run(adapter._send_with_retry("555", REPLY)).success
+    assert channel.parts() == ["part-1", "part-2", "part-3"]

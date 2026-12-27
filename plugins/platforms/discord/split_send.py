@@ -70,13 +70,11 @@ class DiscordSplitSendMixin:
 
     @staticmethod
     def _name_owed_chunks(result: SendResult, owed: list[str], delivered: list[str], *, unknown: bool) -> None:
-        """``undelivered_chunks`` certainly did not arrive. After a timeout the chunk in flight may have, so only the
-        ones behind it are named, as ``unattempted_chunks``, and nothing sends the reply again by itself."""
+        """``undelivered_chunks`` certainly did not arrive. After a timeout the chunk in flight may have, so none is
+        named and nothing goes on by itself."""
         raw: dict[str, Any] = {}
         if unknown:
             result.error = _TIMED_OUT
-            if owed[1:]:
-                raw["unattempted_chunks"] = tuple(owed[1:])
         if delivered:
             raw.update(partial_overflow=True, delivered_chunks=len(delivered), total_chunks=len(delivered) + len(owed),
                        last_message_id=delivered[-1], delivered_message_ids=tuple(delivered))
@@ -111,7 +109,7 @@ class DiscordSplitSendMixin:
                                    metadata: Optional[dict[str, Any]]) -> Optional[SendResult]:
         """Send only the chunks still owed; ``None`` when none is known to be missing."""
         raw = result.raw_response if isinstance(result.raw_response, dict) else {}
-        owed: list[str] = list(raw.get("undelivered_chunks") or raw.get("unattempted_chunks") or ())
+        owed: list[str] = list(raw.get("undelivered_chunks") or ())
         if not owed:
             return None
         delivered: list[str] = list(raw.get("delivered_message_ids") or ())
@@ -122,6 +120,8 @@ class DiscordSplitSendMixin:
             try:
                 channel = await self._resolve_channel(target)
                 failure = SendResult(success=False, error=f"Channel {target} not found")
+            except TimeoutError:  # only the lookup timed out: nothing was sent, so the next try may go on
+                logger.warning("[%s] Channel lookup for the rest of a split send timed out", self.name)
             except Exception as e:  # health: allow BLE001 -- the lookup failed, so nothing more was sent
                 failure = await self._failed_send(e, target)
         if channel is None:
