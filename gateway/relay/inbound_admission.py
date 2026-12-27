@@ -10,9 +10,11 @@ _REGISTERED_POLL_S = 0.05
 #: How many of the gateway's connect timeouts a delivery waits for its adapter to be registered: 600 s as shipped.
 #: Boot registers the adapters once every platform has connected, each within one connect timeout, so a boot that
 #: still makes progress is far inside it, whatever ``gateway.platform_connect_timeout`` says; with 0 there (no
-#: limit on a connect) there is none here either. Past it the delivery fails with ``RedeliveryNeeded``, and so do
-#: the same chat's deliveries behind it from the same link: their frames stay unacknowledged, the transport drops
-#: the link, and the connector gives the buffered ones again, in order, on the next. One with no ``bufferId`` is lost.
+#: limit on a connect) there is none here either. Past it the delivery fails with ``RedeliveryNeeded``, and so does
+#: every delivery from the same link that is not admitted yet: their frames stay unacknowledged, the transport
+#: drops the link, and the connector gives them again, in order, on the next. A frame with no ``bufferId`` cannot
+#: come again: it names no link, is lost when it is given up on, and neither drops the link nor holds back what
+#: came after it.
 REGISTERED_WAIT_CONNECTS = 20
 #: How many times in a row a delivery's admission may fail before it is set aside. A failure is an error that is
 #: not a refusal: a refusal for good is acknowledged, and one for now (``runtime_draining``, ``queue_full``) leaves
@@ -28,6 +30,7 @@ class AdmissionLanes(dict):
     """``(platform, chat id)`` -> the chat's latest admission task: what admission keeps on its adapter."""
 
     set_aside = 0  #: deliveries whose admission failed ``ADMISSION_TRIES`` times in a row
+    gave_up_link = None  #: the link a delivery was last given up on: its unadmitted frames come again
 
 
 async def admit_relay_delivery(adapter, runner, event):
@@ -54,21 +57,24 @@ async def admit_relay_delivery(adapter, runner, event):
 
 
 async def _admit_after(previous, adapter, runner, event, registered_by):
-    link = getattr(event, '_relay_link', None)  # transports without the WS reader have none
+    link = getattr(event, '_relay_link', None)  # None: the frame cannot be given again (no bufferId, no WS reader)
     if previous is not None:
         await asyncio.wait([previous])  # its outcome is its own frame's ACK, not this one's
-        gave_up = None if previous.cancelled() else previous.exception()
-        if isinstance(gave_up, RedeliveryNeeded) and gave_up.link is link is not None:
-            raise RedeliveryNeeded(str(gave_up), link)  # admitted now, it would overtake the one given again
     # A connector writes what it held as soon as the link is up, and at boot the gateway registers its adapters
     # only once every platform has connected. Until then admission knows no owner for this adapter and would refuse
     # the message for good. An adapter that is never registered is disconnected, which cancels this task: no ACK.
     # One that stays connected and unregistered (a boot that hangs) must not leave a polling task per message.
     while not runner._owning_profile(adapter, adapter.platform)[0]:
+        _comes_again(adapter, link)
         if asyncio.get_running_loop().time() >= registered_by:
+            if link is not None:
+                adapter._admission_lanes.gave_up_link = link
             raise RedeliveryNeeded(f"the {adapter.platform.value} adapter was not registered "
                                    f"{REGISTERED_WAIT_CONNECTS} connect timeouts after a delivery came", link)
         await asyncio.sleep(_REGISTERED_POLL_S)
+    # Asked last, and of the link, not of the delivery before this one in the chat: that one may have named no
+    # link (no bufferId) and been admitted, with the given-up one before it.
+    _comes_again(adapter, link)
     for tries_left in reversed(range(ADMISSION_TRIES)):
         try:
             return await _admit(adapter, runner, event)
@@ -84,6 +90,13 @@ async def _admit_after(previous, adapter, runner, event, registered_by):
                          ADMISSION_TRIES, event.source.platform.value, event.source.chat_id, event.message_id,
                          adapter._admission_lanes.set_aside)
             raise
+
+
+def _comes_again(adapter, link):
+    """Raise for a delivery from a link a delivery was given up on: the connector gives every unacknowledged frame
+    of that link again on the next, the given-up one first, and admitted now this one would run before it."""
+    if link is not None and link is adapter._admission_lanes.gave_up_link:
+        raise RedeliveryNeeded("an earlier delivery on this link was given up on", link)
 
 
 async def _admit(adapter, runner, event):

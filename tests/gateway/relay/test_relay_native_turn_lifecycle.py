@@ -306,6 +306,126 @@ async def test_an_admission_that_fails_once_is_tried_again_in_its_place(tmp_path
         await async_wait_until(lambda: len(_acked(outgoing)) == 2, timeout=20, what='both ACKs')
         await async_wait_until(lambda: len(executed) == 2, timeout=20, what='both turns')
         assert (executed, tries['flaky'], adapter._admission_lanes.set_aside) == (['flaky', 'next'], 2, 0)
+@pytest.mark.asyncio
+async def test_a_frame_on_a_link_being_dropped_waits_for_the_next_link(tmp_path, monkeypatch):
+    """The reader's P2-a: between the give-up and the close the old link can still carry a newer message. Admitted
+    then, it would run before the one the connector gives again."""
+    async with _gateway(tmp_path, 'relay-late-frame', reconnect=True) as (runner, _authority, send, outgoing, adapter):
+        executed = _stub_model(runner, monkeypatch)
+        transport, closing = adapter._transport, asyncio.Event()
+        drop_link = transport._drop_link
+
+        async def slow_close(link):
+            await closing.wait()
+            await drop_link(link)
+        monkeypatch.setattr(transport, '_drop_link', slow_close)
+        monkeypatch.setenv('HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT', '0.01')
+        del runner.adapters[Platform.RELAY]
+        await send('1700000000.000800', 'D8', 'first')
+        await async_wait_until(lambda: transport._dropped_link is not None, timeout=20, what='the give-up')
+        runner.adapters[Platform.RELAY] = adapter
+        await send('1700000000.000900', 'D8', 'second')
+        await send('1700000000.000950', 'D7', 'read after it', buffered=False)
+        await async_wait_until(lambda: 'read after it' in executed, timeout=20, what='the reader got past it')
+        closing.set()
+        await async_wait_until(lambda: len(executed) >= 3, timeout=20, what='their turns')
+        assert executed == ['read after it', 'first', 'second']
+
+
+@pytest.mark.asyncio
+async def test_a_frame_being_prepared_when_the_link_is_dropped_waits_for_the_next_link(tmp_path, monkeypatch):
+    """Prism ecd440291326: the second message's media is still being fetched when the first is given up on.
+    Its chat's lane is empty by then, and admitted it would run before the first comes again."""
+    async with _gateway(tmp_path, 'relay-prepared-late', reconnect=True) as (
+            runner, _authority, send, outgoing, adapter):
+        executed = _stub_model(runner, monkeypatch)
+        localize, preparing, prepared = adapter._localize_inbound_media, [], asyncio.Event()
+        transport, closing = adapter._transport, asyncio.Event()
+        drop_link = transport._drop_link
+
+        async def slow_close(link):
+            await closing.wait()
+            await drop_link(link)
+
+        async def slow_media(event):
+            if event.text == 'second' and not preparing:
+                preparing.append(event.text)
+                await prepared.wait()
+            await localize(event)
+        monkeypatch.setattr(adapter, '_localize_inbound_media', slow_media)
+        monkeypatch.setattr(transport, '_drop_link', slow_close)
+        monkeypatch.setenv('HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT', '0.01')
+        del runner.adapters[Platform.RELAY]
+        await send('1700000000.000800', 'D8', 'first')
+        await send('1700000000.000900', 'D8', 'second')
+        await async_wait_until(lambda: preparing, timeout=10, what='the second is being prepared')
+        await async_wait_until(lambda: transport._dropped_link is not None, timeout=20, what='the drop')
+        runner.adapters[Platform.RELAY] = adapter
+        prepared.set()
+        await send('1700000000.000950', 'D7', 'read after it', buffered=False)
+        await async_wait_until(lambda: 'read after it' in executed, timeout=20, what='the reader got past it')
+        closing.set()
+        await async_wait_until(lambda: len(executed) >= 3, timeout=20, what='their turns')
+        assert executed == ['read after it', 'first', 'second']
+
+
+@pytest.mark.asyncio
+async def test_a_frame_with_no_link_between_two_buffered_ones_does_not_let_the_second_overtake_the_first(
+        tmp_path, monkeypatch):
+    """Prism 10d29f011eb0: the given-up delivery's link is asked about immediately before admission, so a frame
+    that names no link, between two buffered ones of a chat, does not hide the give-up from the second."""
+    async with _gateway(tmp_path, 'relay-order', reconnect=True) as (runner, _authority, send, outgoing, adapter):
+        executed = _stub_model(runner, monkeypatch)
+        monkeypatch.setenv('HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT', '0.1')  # a wait of 2 s
+        del runner.adapters[Platform.RELAY]
+        await send('1700000000.000800', 'D8', 'first')
+        await async_wait_until(lambda: adapter._admission_lanes, timeout=10, what='the first waits')
+        began = asyncio.get_running_loop().time()
+        await async_wait_until(lambda: asyncio.get_running_loop().time() - began >= 1.5, timeout=10, what='most of it')
+        await send('1700000000.000850', 'D8', 'not buffered', buffered=False)
+        await send('1700000000.000900', 'D8', 'second')
+        await async_wait_until(lambda: len(send.links) > 1, timeout=20, what='the link dialled again')
+        runner.adapters[Platform.RELAY] = adapter  # inside the wait of the frame with no link
+        await async_wait_until(lambda: {'buf-1700000000.000800', 'buf-1700000000.000900'} <= set(_acked(outgoing)),
+                               timeout=20, what='both ACKs')
+        await async_wait_until(lambda: {'first', 'second'} <= set(executed), timeout=20, what='their turns')
+        assert executed.index('first') < executed.index('second')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason', ['runtime_draining', 'queue_full'])
+async def test_a_refusal_for_now_leaves_the_frame_unacknowledged_and_the_link_up(tmp_path, monkeypatch, reason):
+    """The reader's blocker 2: a message refused while the gateway drains (or its queue is full) is not a failed
+    admission. Its frame stays unacknowledged, as ever; it is tried once and set aside by nobody; and the link stays,
+    so a finished answer of a running turn is not held back behind a new dial."""
+    from persistence.core.errors import AuthorityRefusal
+    async with _gateway(tmp_path, 'relay-' + reason, reconnect=True) as (runner, _authority, send, outgoing, adapter):
+        executed = _stub_model(runner, monkeypatch)
+        tries = _admission_failing(monkeypatch, {'refused': lambda: AuthorityRefusal(reason)})
+        await send('1700000000.002000', 'D-full', 'refused')
+        await send('1700000000.002100', 'D-other', 'hello')
+        await async_wait_until(lambda: _settled(outgoing, '1700000000.002100', (OK, False))(), timeout=20,
+                               what="the other chat's answer")
+        await async_wait_until(lambda: not adapter._admission_lanes, timeout=10, what='the refused one is over')
+        assert (executed, _acked(outgoing)) == (['hello'], ['buf-1700000000.002100'])
+        assert (tries['refused'], adapter._admission_lanes.set_aside, len(send.links)) == (1, 0, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_frame_that_cannot_come_again_does_not_drop_the_link(tmp_path, monkeypatch, caplog):
+    async with _gateway(tmp_path, 'relay-live-frame', reconnect=True) as (runner, _authority, send, outgoing, adapter):
+        """Nor does it take with it the same chat's message behind it, which still has time (Prism 6d3eab4c2165)."""
+        executed = _stub_model(runner, monkeypatch)
+        monkeypatch.setenv('HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT', '0.05')   # a wait of 1 s
+        del runner.adapters[Platform.RELAY]
+        await send('1700000000.000850', 'D9', 'not buffered', buffered=False)
+        began = asyncio.get_running_loop().time()
+        await async_wait_until(lambda: asyncio.get_running_loop().time() - began >= 0.6, what='most of the wait')
+        await send('1700000000.000900', 'D9', 'in time', buffered=False)
+        await async_wait_until(lambda: 'chat D9 that came with no bufferId' in caplog.text, timeout=20, what='the loss')
+        runner.adapters[Platform.RELAY] = adapter
+        await async_wait_until(lambda: executed == ['in time'], timeout=20, what='its turn')
+        assert len(send.links) == 1
 
 
 async def _raise(_event):
