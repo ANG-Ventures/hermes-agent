@@ -348,8 +348,8 @@ def _checks():
     from agent import request_body_budget as rbb
     from agent import usage_pricing as up
     from agent.fork_ext import relay_headers as rh
+    from hermes_cli import inventory
     from hermes_cli import model_policy as mp
-    from hermes_cli import model_switch as ms
     from tools import cronjob_tools as ct
 
     return {
@@ -389,7 +389,7 @@ def _checks():
         "model_policy.pin_needs_reason": lambda n: mp.pinned_sub_provider_error(None, n) is not None,
         "model_policy.personal_seat": lambda n: mp.personal_seat_pin_reason_error(None, n, "x") is not None,
         "model_policy.PRE_RENAME_PROVIDER_ALIAS_RE": lambda n: bool(mp.PRE_RENAME_PROVIDER_ALIAS_RE.match(n)),
-        "model_switch.picker_hidden": lambda n: bool(ms._PICKER_HIDDEN_FAILOVER_LANE_RE.match(n)),
+        "model_switch.picker_hidden": lambda n: not inventory._apply_desktop_picker_prefs([{"slug": n}]),
         "cronjob_tools.pool_for_single_sub": ct._pool_for_single_sub,
         "cron.jobs.default_fallback_chain": _default_cron_chain,
     }

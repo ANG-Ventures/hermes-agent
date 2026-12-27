@@ -24,6 +24,8 @@ from tests.hermes_cli.test_kanban_sub_pin_optin import (  # noqa: F401  (fixture
     registry,
 )
 
+pytestmark = pytest.mark.usefixtures("lane_names")
+
 SUB = "sub-vps-24"
 PINNED = "claude-bpx-24"
 

@@ -13,6 +13,8 @@ import pytest
 
 import tools.cronjob_tools as ct
 
+pytestmark = pytest.mark.usefixtures("lane_names")
+
 
 def _clear_agent_model():
     ct.set_current_agent_model(None, None)

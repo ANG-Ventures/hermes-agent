@@ -5,7 +5,6 @@ import contextlib
 import contextvars
 import json
 import logging
-import re
 import sys
 import threading
 import time
@@ -105,11 +104,8 @@ def _pool_for_single_sub(
     from providers import get_provider_profile
     profile = get_provider_profile(provider)
     canonical = profile.name if profile else provider
-    if re.fullmatch(r"claude-bpx-\d+", canonical):
-        pool = "claude-bpr"
-    elif re.fullmatch(r"claude-apx-\d+", canonical):
-        pool = "claude-apr"
-    else:
+    pool = None if canonical != canonical.strip() else sub_pin_family_pool(canonical)
+    if pool is None:
         return None
     if model is not None:
         model_vendor = _vendor_of(model, _MODEL_VENDOR_PREFIXES)
@@ -231,6 +227,7 @@ from cron.inbox import script_job_error as _inbox_script_job_error
 from cron import scheduler_preflight, scheduler_provider
 from agent.subagents.config import _get_max_async_children
 from tools.registry import registry, tool_error
+from hermes_cli.model_policy import sub_pin_family_pool
 
 
 def _dumps(payload: dict[str, Any]) -> str:
@@ -1280,7 +1277,7 @@ def _action_create(a: dict[str, Any]) -> str:
             timezone=_normalize_optional_job_value(a["timezone"]),
             grace_minutes=a["grace_minutes"],
             jitter_seconds=a["jitter_seconds"],
-            force_model_reason=a["force_model"],
+            force_model_reason=a["force_model"], pin_sub_reason=a["pin_sub_reason"],
             pinned=bool(a["pinned"]),
             failure_deliver=_resolve_cron_context_deliver(_normalize_deliver_param(a["failure_deliver"])),
             catch_up=a["catch_up"], wrap_response=_wrap_response_override(a["wrap_response"]),
@@ -1613,6 +1610,8 @@ def _action_update(job: dict[str, Any], a: dict[str, Any]) -> str:
         return tool_error(_admission_error, success=False)
     if a.get("force_model") and {"model", "provider", "fallback"}.intersection(updates):
         updates["force_model_reason"] = a["force_model"]
+    if str(a["pin_sub_reason"] or "").strip():
+        updates["model_repin_reason"] = a["pin_sub_reason"].strip()
     updated = update_job(job["id"], updates)
     if not updated:
         return tool_error(f"Failed to update cron job '{job['id']}'.", success=False)
@@ -1716,6 +1715,7 @@ def cronjob(
     grace_minutes: Optional[int | str] = None,
     force_model: Optional[str] = None,
     jitter_seconds: Optional[int | str] = None,
+    pin_sub_reason: Optional[str] = None,
     *, _owner_plugin: str | None = None,
 ) -> str:
     """Unified cron job management tool."""
@@ -2009,7 +2009,7 @@ _HANDLER_FORWARDED_ARGS = (
     "job_id", "prompt", "schedule", "name", "repeat", "deliver", "failure_deliver", "skill", "skills", "reason",
     "script", "context_from", "continuity", "enabled_toolsets", "workdir", "no_agent", "attach_to_session",
     "paused_reason", "pinned", "timezone", "grace_minutes", "jitter_seconds", "catch_up", "wrap_response",
-    "allow_flagship_reason")
+    "allow_flagship_reason", "pin_sub_reason")  # the refusal of a one-seat route names the last one, not the schema
 
 
 def _cronjob_handler(args, **kw):

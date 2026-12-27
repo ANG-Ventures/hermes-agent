@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pytest
 
+from tests.fixtures.lane_names import lane_names  # noqa: F401 - a fixture for these suites
+
 
 @pytest.fixture(autouse=True)
 def _isolate_kanban_process_registry(monkeypatch):
