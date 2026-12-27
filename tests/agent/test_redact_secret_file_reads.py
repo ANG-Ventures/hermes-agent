@@ -1,0 +1,92 @@
+"""Terminal reads of the Hermes home's credential files are masked locally, over one ``ssh``, and behind a
+filter that matched nothing. Every value is made up."""
+
+import json
+
+import pytest
+
+from agent.redact import redact_sensitive_text, redact_terminal_output
+
+ADMIN = "0f3a9c1e" * 8
+SERVICE = "Zk3vQ9xLmT2bR7nWc5HjY8pD4sGfA6uEo1KiVtXqMrBw"
+FIELDS = {"host": "http://memory.example:8080", "top_k": 10, "last_refresh": "2026-01-02T03:04:05Z", "scopes": ["user:profile"]}
+JSON = json.dumps({**FIELDS, "admin_api_key": ADMIN, "tokens": {"access_token": SERVICE}}, indent=2) + "\n"
+ENV = f"SERVICE_API_KEY={SERVICE}\nADMIN_API_KEY={ADMIN}\n"
+YAML = f"memory:\n  service_api_key: {SERVICE}\n  admin_api_key: {ADMIN}\n"
+# BSD sed reads ``\\|`` as a literal bar, so this filter passes every line through.
+NOOP_SED = r'sed "s/\(key\|token\|secret\)\(.*\):.*/\1\2: <r>/I"'
+READS = [
+    ("cat ~/.hermes/mem0.json", JSON),
+    ("cat ~/.hermes/auth.json", JSON),
+    ("head -40 /Users/u/.hermes/profiles/work/mem0.json", JSON),
+    ("cat $HERMES_HOME/mem0.json", JSON),
+    ("cat ~/.hermes/mem0.json.bak-20260101", JSON),
+    ("cat ~/.hermes/auth.json.bak", JSON),
+    ("cat ~/.hermes/auth.json.corrupt", JSON),
+    (f"cat ~/.hermes/mem0.json | {NOOP_SED}", JSON),
+    (f"{NOOP_SED} ~/.hermes/mem0.json", JSON),
+    ("cat ~/.hermes/config.yaml", YAML),
+    ("cat ~/.hermes/.env", ENV),
+]
+
+
+def _assert_masked(command: str, text: str) -> None:
+    out = redact_terminal_output(text, command, force=True)
+    assert ADMIN not in out and SERVICE not in out, command
+    assert "admin_api_key" in out.lower()  # the field name stays readable
+
+
+@pytest.mark.parametrize("wrap", ["{}", "ssh -n studio '{}'", "/usr/bin/ssh -nT -p 22 -o BatchMode=yes u@studio '{}' 2>&1"])
+@pytest.mark.parametrize(("command", "text"), READS)
+def test_home_secret_file_read_is_masked(wrap, command, text):
+    _assert_masked(wrap.format(command), text)
+
+
+@pytest.mark.parametrize("command", [
+    "ssh studio cat ~/.hermes/mem0.json",
+    r'ssh studio "cat \"\$HERMES_HOME/mem0.json\" | head"',
+    "ssh -p22 studio -n 'cat ~/.hermes/mem0.json'",
+    'ssh -i "/k/my key" studio -- "cat ~/.hermes/mem0.json"',
+    f"ssh -n studio 'cat ~/.hermes/mem0.json' | {NOOP_SED}",
+    "cd /srv && ssh studio 'cd ~/.hermes && cat ~/.hermes/mem0.json'",
+])
+def test_ssh_forms_are_masked(command):
+    _assert_masked(command, JSON)
+
+
+@pytest.mark.parametrize("command", ["grep -n . ~/.hermes/mem0.json", "ssh studio 'grep -n . ~/.hermes/mem0.json'"])
+def test_grep_n_masks_only_the_secret_fields(command):
+    numbered = "".join(f"{i}:{line}\n" for i, line in enumerate(JSON.splitlines(), 1))
+    out = redact_terminal_output(numbered, command, force=True)
+    changed = [a for a, b in zip(numbered.splitlines(), out.splitlines(), strict=True) if a != b]
+    assert len(changed) == 2 and ADMIN in changed[0] and SERVICE in changed[1]
+    assert ADMIN not in out and SERVICE not in out
+
+
+@pytest.mark.parametrize("command", [
+    "cat mem0.json",
+    "cat /srv/app/auth.json",
+    "cat ~/project/config.yaml",
+    "cat ~/.hermes/../project/auth.json",
+    "cat ~/.hermes/cron/jobs.json",
+    "ssh studio 'cat /srv/app/auth.json'",
+    "ssh studio 'cat ~/.hermes/../project/auth.json'",
+    "ssh studio 'ls ~/.hermes/auth.json'; cat package.json",
+    "echo ssh studio 'cat ~/.hermes/auth.json'",  # ssh is an argument here, not the executable
+    "ssh studio",
+])
+def test_reads_outside_the_home_tree_are_untouched(command):
+    for text in (JSON, YAML, '{"apiKey": "test", "max_tokens": 100}\n'):
+        assert redact_terminal_output(text, command, force=True) == text
+
+
+def test_ordinary_fields_of_a_masked_json_read_survive():
+    text = json.dumps(FIELDS, indent=2) + "\n"
+    assert redact_terminal_output(text, "ssh studio 'cat ~/.hermes/mem0.json'", force=True) == text
+    assert redact_sensitive_text(text, force=True, file_read=True, secret_file=True) == text
+
+
+def test_pgpass_line_starting_with_a_bracket_is_masked():
+    line = "[::1]:5432:app:bob:hunter2weak\n"
+    for command in ("cat ~/.pgpass", "ssh studio 'cat ~/.pgpass'"):
+        assert "hunter2weak" not in redact_terminal_output(line, command, force=True)

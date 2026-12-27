@@ -2,6 +2,7 @@
 import json
 import os
 import threading
+import time
 from datetime import datetime, timezone
 
 import pytest
@@ -210,7 +211,10 @@ async def test_external_signal_commit_survives_drain(home, cancel):
         assert planned == committed
     else:
         assert committed["token"] == "external"
-        assert planned == (dict(committed, reason="deploy") if cancel == "never" else None)
+        # This intent names nobody; the signal handler must not fill the gap.
+        assert planned == ({k: v for k, v in dict(committed, reason="deploy").items()
+                            if k not in ("initiator_profile", "origin_mode", "detail")}
+                           if cancel == "never" else None)
 
 
 def test_external_signal_does_not_create_a_second_identity(home):
@@ -221,3 +225,32 @@ def test_external_signal_does_not_create_a_second_identity(home):
     assert sentinel(home)["restart_id"] == "signal"
     life.record_startup(home)
     assert notice.read_planned_restart_for_sentinel(sentinel(home), home)["reason"] == "deploy"
+
+
+@pytest.mark.parametrize("kicked,banner", [
+    (True, " by aegis (full-reload: deploy) "),
+    (False, " by aegis (deploy) "),
+])
+@pytest.mark.asyncio
+async def test_signal_commit_names_the_requester(home, kicked, banner):
+    from unittest.mock import AsyncMock
+    from gateway.run import _start_gateway_make_restart_signal_handler
+    from tests.gateway.restart_test_helpers import make_restart_runner
+
+    runner, _ = make_restart_runner()
+    runner.stop = AsyncMock()
+    runner._restart_after_turn_timeout = 0.0
+    row = dict(token="X", pid_before=os.getpid(), initiator_profile="aegis", epoch=time.time())
+    append(home, dict(row, event="intent", reason="deploy", detail="origin_source=flags"))
+    if kicked:
+        append(home, dict(row, event="kickstart", detail="full-reload"))
+    _start_gateway_make_restart_signal_handler(runner)()
+    await runner._restart_task
+    committed = json.loads(notice._restart_ledger_path(home).read_text().splitlines()[-1])
+    assert (committed["event"], committed["token"]) == ("in_band", "X")
+    life.mark_exited(1, reason="shutdown_watchdog", home=home)
+    life.record_startup(home)
+    claim = sentinel(home)
+    planned = notice.read_planned_restart_for_sentinel(claim, home)
+    assert (planned["event"], planned["epoch"]) == ("in_band", committed["epoch"])
+    assert banner in notice.format_restart_notice(notice.classify_prior_life(claim, planned=planned))

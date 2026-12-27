@@ -223,6 +223,15 @@ def checkpoint_as_of(entry: Any) -> bool:
     return _switch(entry, AS_OF_KEY)
 
 
+PERSON_EDITS_KEY = "person_edits"
+
+
+def person_edits(entry: Any) -> bool:
+    """t_5ec46d74: what a person does in Linear is merged by field, their priority wins, a held card says so on its issue,
+    and edited or deleted comments are followed or put back (``kanban_linear_person``). Off: as before the key."""
+    return _switch(entry, PERSON_EDITS_KEY)
+
+
 PARTS_KEY = "comment_parts"
 
 
@@ -293,7 +302,7 @@ def compact_enrollment(entry: Any) -> bool:
 def check_switches(entry: Any) -> None:
     """ValueError for a malformed switch of a board's entry, before ``linear-sync`` opens the board."""
     for check in (large_enrollment, recovery_checkpoint, withheld_texts, checkpoint_as_of, reenrol_continues,
-                  drift_check, masked_texts, comment_parts):
+                  drift_check, masked_texts, comment_parts, person_edits):
         check(entry)
 
 
@@ -411,6 +420,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
         continues = reenrol_continues(entry)
         drift = drift_check(entry)
         masked = masked_texts(entry)
+        merges = person_edits(entry)
         parts = comment_parts(entry)
     except ValueError:
         if strict:
@@ -441,6 +451,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({DRIFT_CHECK_KEY: True} if drift else {})
             | ({MASKED_TEXTS_KEY: True} if masked else {})
             | {k: entry[k] for k in HISTORY_KEYS if k in entry}
+            | ({PERSON_EDITS_KEY: True} if merges else {})
             | ({ENROLLMENT_PROFILE_KEY: entry[ENROLLMENT_PROFILE_KEY]} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
             | ({PERSON_MOVES_KEY: movers} if movers is not None else {})
