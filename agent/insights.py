@@ -10,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from agent.usage_ledger import unattributed
 from agent.usage_pricing import CanonicalUsage, estimate_usage_cost, format_cost_label, format_duration_compact, has_known_pricing
 from hermes_cli.timefmt import coerce_epoch
 from hermes_time import safe_strftime
@@ -296,13 +297,10 @@ class InsightsEngine:
         # double-counting already-attributed route deltas.
         for s in sessions:
             totals = usage_totals[s["id"]]
-            residual = {k: max(0, (s.get(k) or 0) - totals[k]) for k in _TOKEN_KEYS + ("api_call_count",)}
-            residual["reasoning_tokens"] = 0
-            residual_cost = max(0.0, float(s.get("estimated_cost_usd") or 0.0) - totals["estimated_cost_usd"])
-            residual_actual = max(0.0, float(s.get("actual_cost_usd") or 0.0) - totals["actual_cost_usd"])
-            if any(residual.values()) or residual_cost or residual_actual:
-                _accumulate(s.get("model"), s.get("billing_provider"), s.get("billing_base_url"), s["id"], residual,
-                            stored_cost=residual_cost, actual_cost=residual_actual, cost_status=s.get("cost_status"))
+            residual = unattributed(s, totals, _TOKEN_KEYS + ("api_call_count", "estimated_cost_usd", "actual_cost_usd"))
+            if residual:
+                _accumulate(s.get("model"), s.get("billing_provider"), s.get("billing_base_url"), s["id"], {**residual, "reasoning_tokens": 0},
+                            stored_cost=residual["estimated_cost_usd"], actual_cost=residual["actual_cost_usd"], cost_status=s.get("cost_status"))
         for s in sessions:
             if s.get("tool_call_count"):
                 model_data[_short_model(s.get("model"))]["tool_calls"] += s["tool_call_count"]

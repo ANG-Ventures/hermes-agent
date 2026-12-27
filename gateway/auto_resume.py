@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from agent.message_metadata import UNANSWERED_VOICE_NOTE_KEY  # noqa: F401  (re-exported)
+from hermes_cli.config import cfg_get
 from session_rules.recovery import DANGLING_NOTICES, is_projected_orphan
 from session_rules.tool_outcomes import is_unfinished_tool_result
 
@@ -57,6 +58,51 @@ def resume_kind_for_reason(reason: str | None) -> str:
     """Return the authority-table resume kind for a persisted reason."""
     return RESUME_KIND_SELF if reason in _SELF_RESUME_REASONS else RESUME_KIND_SIBLING
 
+
+def _resume_reason_phrase(reason: str | None) -> str:
+    """Map a session ``resume_reason`` to the recovery-note phrase.
+
+    Used both to build the system note injected into the resumed turn and by
+    tests, so the wording has a single source of truth (no drift-prone mirror).
+    An unrecognized/None reason falls back to the generic phrasing.
+    """
+    _phrases: dict[str | None, str] = {
+        "restart_timeout": "a gateway restart",
+        "shutdown_timeout": "a gateway shutdown",
+        "reboot_interrupted": "a machine reboot",
+        "restart_consumed_interrupted": "a gateway restart",
+    }
+    return _phrases.get(reason, "a gateway interruption")
+
+
+def turn_resume_limit(requested_mode: str) -> int:
+    """How often one interrupted turn may auto-resume without progress: once in ``auto``,
+    ``agent.auto_resume_max_attempts_per_turn`` (default 3, clamped to [1, 100]) in ``always``."""
+    if requested_mode != "always":
+        return 1
+    from gateway.run import _load_gateway_config
+
+    raw = cfg_get(_load_gateway_config(), "agent", "auto_resume_max_attempts_per_turn")
+    try:
+        value = DEFAULT_AUTO_RESUME_MAX_ATTEMPTS_PER_TURN if raw is None else int(raw)
+    except (TypeError, ValueError):
+        value = DEFAULT_AUTO_RESUME_MAX_ATTEMPTS_PER_TURN
+    return max(1, min(value, 100))
+
+
+def fallback_has_standing_work(disposition: dict[str, Any], session_id: str | None) -> bool:
+    """True when an unattended resume fell back to prompt (it has a reason; configured prompt mode has
+    none) in a session with an active /goal or /loop: asking there would leave that work idle."""
+    from hermes_cli.loops import has_active_goal_or_loop
+
+    return bool(disposition.get("reason")) and has_active_goal_or_loop(session_id)
+
+
+def turn_credit_spent_reason(limit: int) -> str:
+    times = "once" if limit == 1 else f"{limit} times without progress"
+    return f"this interrupted turn was already auto-continued {times}"
+
+
 AUTO_RESUME_ATTEMPT_TTL_SECONDS = 7 * 24 * 60 * 60
 _STORE_VERSION = 1
 
@@ -71,6 +117,7 @@ _STORE_VERSION = 1
 # (see ``GatewayRunner._apply_post_turn_resume_gate``), so only resumes that
 # achieved nothing accumulate. ``<= 0`` disables the cap.
 DEFAULT_AUTO_RESUME_MAX_ATTEMPTS = 3
+DEFAULT_AUTO_RESUME_MAX_ATTEMPTS_PER_TURN = 3
 
 # Auto-resume is allowlist-based.  Unknown tools fail closed because plugins and
 # MCP servers can expose arbitrary side effects under names core cannot classify.
@@ -305,7 +352,7 @@ def _real_resume_result(row: dict[str, Any]) -> bool:
 
 
 def _stable_turn_rowid(rows: list[dict[str, Any]]) -> int | None:
-    """One automatic continuation per checkpoint, not one per boot.
+    """Automatic continuations are counted per checkpoint, not per boot.
 
     A synthetic empty user row and a new interrupt_close are not progress.
     Only advance past the original interruption for a new assistant batch
@@ -554,7 +601,7 @@ def _serialized_store_call(method):
 
 
 class AutoResumeAttemptStore:
-    """Seven-day durable once-ever auto-resume credits plus per-session counters.
+    """Seven-day durable per-turn auto-resume credits plus per-session counters.
 
     Two distinct store faults, with deliberately different handling, because
     both directions of "just latch it off" were measured causing real harm on
@@ -884,8 +931,8 @@ class AutoResumeAttemptStore:
                     pass
 
     @_serialized_store_call
-    def has_attempt(self, session_key: str, assistant_rowid: int) -> bool:
-        """True when this interrupted turn already spent its once-ever credit.
+    def has_attempt(self, session_key: str, assistant_rowid: int, limit: int = 1) -> bool:
+        """True when this interrupted turn already spent its ``limit`` credits.
 
         Fails CLOSED, and is the ONE consumer that still does. Two faults reach
         here and both mean the same thing for this question — the credit ledger
@@ -903,14 +950,18 @@ class AutoResumeAttemptStore:
         attempts = self._load()
         if attempts is None or self._credits_lost:
             return True
-        return any(
+        return self._spent(attempts, session_key, assistant_rowid) >= limit
+
+    @staticmethod
+    def _spent(attempts: list[dict[str, Any]], session_key: str, assistant_rowid: int) -> int:
+        return sum(
             item["session_key"] == session_key
             and item["assistant_rowid"] == assistant_rowid
             for item in attempts
         )
 
     @_serialized_store_call
-    def consume(self, session_key: str, assistant_rowid: int) -> bool:
+    def consume(self, session_key: str, assistant_rowid: int, limit: int = 1) -> bool:
         """Record a scheduled auto continuation; false means fail closed.
 
         Fails CLOSED alongside ``has_attempt``, and for the same reason: an
@@ -922,11 +973,7 @@ class AutoResumeAttemptStore:
         if state is None:
             return False
         attempts, session_attempts = state
-        if any(
-            item["session_key"] == session_key
-            and item["assistant_rowid"] == assistant_rowid
-            for item in attempts
-        ):
+        if self._spent(attempts, session_key, assistant_rowid) >= limit:
             return False
         attempts.append(
             {
