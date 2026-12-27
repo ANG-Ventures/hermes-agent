@@ -18,12 +18,12 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
-from typing import Any, Iterable, Iterator, Literal, Mapping, Optional
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Optional
 
 from persistence.sqlite._state.common import _id_chunks, _placeholders as _session_ids_placeholders
 from persistence import SessionId, SessionLedgered
 from persistence.conversation.sessions import MAX_TITLE_LENGTH
-from persistence.core.admin import SessionCopyMarks
+from persistence.core.admin import SessionCopyMarks, SessionFileMove
 from persistence.core.keys import session_key_profile
 from session_retention import emit_session_deleted
 from session_rules.route_entries import _session_key_namespace
@@ -38,7 +38,7 @@ from ..conversation._store.core import _delete_unreferenced_system_prompts
 from ..conversation._store.local import API_BINDING_PREFIX, POLICY_PREFIX
 from ..gateway._local_lineage import _receipt
 from .._backend import translated
-from . import session_copy
+from . import session_blocks, session_copy, session_file, session_move
 from ._base import AdminFile
 
 __all__ = ["SQLiteProfileRepairAdmin"]
@@ -406,6 +406,38 @@ class SQLiteProfileRepairAdmin(AdminFile):
             yield reader
         finally:
             holder.close()
+
+    def take_session_id_block(self, session_id: str) -> int:
+        with self._writer("take_session_id_block") as holder:
+            return holder._execute_write(lambda conn: session_blocks.take(conn, session_id))
+
+    def session_for_message_id(self, message_id: int) -> Optional[str]:
+        if self._absent():
+            return None
+        with self._reader() as holder:
+            return holder._read_retrying_ioerr(lambda conn: session_blocks.session_for(conn, message_id))
+
+    def prepare_session_files(self) -> int:
+        self._require_writable("prepare_session_files")
+        return session_file.prepare_home(self.db_path.parent)
+
+    def session_file_descriptors(self) -> tuple[Optional[int], Optional[int]]:
+        return session_file.descriptor_budget()
+
+    def sessions_in_files(self) -> list[str]:
+        return [] if self._absent() else session_move.sessions_in_files(self)
+
+    def heat_session(self, session_id: str, *, source: Optional[str] = None,
+                     on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
+        return session_move.heat(self, session_id, source=source, on_step=on_step or (lambda step: None))
+
+    def fold_session(self, session_id: str, *, offline: bool = False,
+                     on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
+        self._require_writable("fold_session")
+        return session_move.fold(self, session_id, offline=offline, on_step=on_step or (lambda step: None))
+
+    def sweep_session_files(self, *, now: Optional[float] = None) -> dict[str, int]:
+        return session_move.sweep(self, now=now)
 
     def import_moved_session(
         self, payload: Mapping[str, Any], *, profile_name: str, replace: bool = False,

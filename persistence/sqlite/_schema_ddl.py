@@ -290,6 +290,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     transcript_revision INTEGER NOT NULL DEFAULT 0,
     prompt_cache_clock TEXT,
     project_id TEXT,
+    -- Where the session's turn-owned data lives (the sqlite-sessions provider). NULL: in this file. 'file': the
+    -- session's own file is the truth for it. 'folding': that file is being checked back in. No release writes it yet.
+    file_state TEXT,
     FOREIGN KEY (parent_session_id) REFERENCES sessions(id),
     FOREIGN KEY (system_prompt_hash) REFERENCES system_prompts(hash)
 );
@@ -364,6 +367,23 @@ CREATE TABLE IF NOT EXISTS session_model_usage (
     cache_write_tokens_unknown INTEGER NOT NULL DEFAULT 0,
     usage_unknown INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session_id, model, billing_provider, billing_base_url, billing_mode, task)
+);
+
+-- What this file holds of a session's own file: the file (device, inode) and how far it was copied (the session-copy
+-- version, and the mark of that version). The filler writes a row in the transaction of the rows it copies.
+CREATE TABLE IF NOT EXISTS session_file_positions (
+    session_id TEXT PRIMARY KEY,
+    device INTEGER NOT NULL,
+    inode INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    mark INTEGER
+);
+
+-- The message ids handed to session files: a block is the SESSION_ID_BLOCK ids from first_id on, so a message id
+-- names one row in the whole home and its block names the session.
+CREATE TABLE IF NOT EXISTS session_id_blocks (
+    first_id INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS runtime_epoch (
@@ -675,6 +695,14 @@ WHEN {_LIST_REVISION_CHANGES}
 BEGIN
 {_list_revision_bump("new")}END;
 """
+
+PLATFORM_MSG_ID_INDEX_SQL = ("CREATE INDEX IF NOT EXISTS idx_messages_platform_msg_id "
+                             "ON messages(session_id, platform_message_id) WHERE platform_message_id IS NOT NULL")
+
+# The home-file pieces of the ``sqlite-sessions`` provider. A store the release before them wrote lacks them and no
+# read needs them: a read-only open (the dashboard's browse among them) serves it as it is, a writable open adds them.
+SESSION_FILE_HOME_TABLES = ("session_file_positions", "session_id_blocks")
+SESSION_FILE_HOME_COLUMNS = {"sessions": ("file_state",)}
 
 # Indexes on later-added columns must run AFTER _reconcile_columns(), or executescript fails on legacy DBs.
 # sessions_runtime_ledger_delete_guard: every delete path in this release retires a session's ledger rows

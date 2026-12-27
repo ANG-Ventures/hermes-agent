@@ -19,6 +19,7 @@ import os
 import re
 import threading
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable, Iterator, Mapping, Optional
@@ -40,6 +41,7 @@ __all__ = [
     "open_store_admin",
     "production_state_roots",
     "profile_scope",
+    "session_file_settings",
     "state_guard_bypass",
     "storage_health",
     "store_exists",
@@ -189,9 +191,9 @@ def _session_sources(section: Any, home: Path) -> tuple[str, ...]:
     return tuple(sources)
 
 
-def _provider_for_home(home: Path) -> str:
-    """The configured ``persistence.provider`` for ``home``: the process config for the current home, the target's own
-    ``config.yaml`` for another one. An absent section or file means ``sqlite``."""
+def _persistence_section(home: Path) -> Any:
+    """The ``persistence`` section configured for ``home``: the process config for the current home, the target's own
+    ``config.yaml`` for another one. None when the section or the file is absent."""
     from hermes_constants import get_hermes_home, hermes_home_key
 
     section: Any = None
@@ -213,6 +215,40 @@ def _provider_for_home(home: Path) -> str:
             loaded = None
         if isinstance(loaded, dict):
             section = loaded.get("persistence")
+    return section
+
+
+@dataclass(frozen=True, slots=True)
+class SessionFileSettings:
+    """``persistence.sessions.*`` as the session files of one home read them."""
+
+    # One F_FULLFSYNC (macOS; it flushes the whole drive) from the filler after the last commit of each tick, so a
+    # power cut loses at most that tick. The owner chose ON for the Studio at switch-on (Discord
+    # 1586642831592914944); it ships off and nothing turns it on.
+    full_flush_each_tick: bool = False
+    # Session files one process holds open for writing (3 descriptors each).
+    open_files_cap: int = 64
+
+
+def session_file_settings(home: Path) -> SessionFileSettings:
+    """The one accessor of ``persistence.sessions.full_flush_each_tick`` (a boolean, default false) and
+    ``persistence.sessions.open_files_cap`` (a whole number of at least 1, default 64) for ``home``; any other value
+    raises ``ValueError`` naming the key."""
+    section = _persistence_section(home)
+    sessions = section.get("sessions") if isinstance(section, dict) else None
+    sessions = sessions if isinstance(sessions, dict) else {}
+    flush = sessions.get("full_flush_each_tick", False)
+    if not isinstance(flush, bool):
+        raise ValueError(f"persistence.sessions.full_flush_each_tick for {home} must be true or false, got {flush!r}")
+    cap = sessions.get("open_files_cap", 64)
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+        raise ValueError(f"persistence.sessions.open_files_cap for {home} must be a whole number of at least 1, got {cap!r}")
+    return SessionFileSettings(full_flush_each_tick=flush, open_files_cap=cap)
+
+
+def _provider_for_home(home: Path) -> str:
+    """The configured ``persistence.provider`` for ``home``. An absent section or file means ``sqlite``."""
+    section = _persistence_section(home)
     provider = "sqlite"
     if isinstance(section, dict) and section.get("provider"):
         provider = str(section["provider"])

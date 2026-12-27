@@ -18,6 +18,7 @@ from typing import Any, Callable, Generator, Iterator, Optional
 from persistence.core.admin import SessionRecoveryError, SessionRecoverySafetyError, SessionRecoverySourceError
 
 from .._holder import StoreHolder
+from . import session_blocks
 from .._schema_ddl import FTS_STORAGE_VERSION, SCHEMA_VERSION
 from ..conversation._store.rules import EPOCH_MAX, EPOCH_MIN
 from ..gateway._delivery_ledger import _ensure_obligations_table
@@ -31,6 +32,9 @@ _CANONICAL_TABLES = (
     "async_delegations",
 )
 _TOPIC_TABLES = ("telegram_dm_topic_mode", "telegram_dm_topic_bindings")
+# Copied and counted when the source has them; a store older than the table is complete without it. The message-id
+# blocks handed to session files: a recovered store without them would hand the same range out a second time.
+_OPTIONAL_TABLES = ("session_id_blocks",)
 
 
 # state.db tables created lazily by a gateway module (the base schema never creates them on a fresh
@@ -47,7 +51,7 @@ _AUXILIARY_TABLES = tuple(_AUXILIARY_TABLE_SCHEMAS)
 # ordinary full backup/restore instead preserves the complete ledger for startup
 # reconciliation (started -> unknown; never blindly replay started work).
 _RUNTIME_TABLES = ("runtime_epoch", "session_admissions", "worker_executions", "worker_receipts")
-_INVENTORY_TABLES = (*_CANONICAL_TABLES, "state_meta", *_TOPIC_TABLES, *_AUXILIARY_TABLES, *_RUNTIME_TABLES)
+_INVENTORY_TABLES = (*_CANONICAL_TABLES, "state_meta", *_TOPIC_TABLES, *_AUXILIARY_TABLES, *_OPTIONAL_TABLES, *_RUNTIME_TABLES)
 
 # Derived-index / optional-schema markers: a fresh destination regenerates these, never copies them.
 _GENERATED_META_KEYS = frozenset({
@@ -855,7 +859,7 @@ def _verify_row_counts(
             verification["errors"].append(message)
     counts = {table: _count_rows(conn, table) for table in _INVENTORY_TABLES if _table_columns(conn, table)}
     verification["table_counts"] = counts
-    for table in ("sessions", "messages", *_AUXILIARY_TABLES):
+    for table in ("sessions", "messages", *_AUXILIARY_TABLES, *_OPTIONAL_TABLES):
         expected = expected_counts.get(table)
         if expected is not None and counts.get(table) != expected:
             flag(f"{table} count is {counts.get(table)}, expected {expected}", soft=allow_partial)
@@ -1244,7 +1248,7 @@ def _recover_session_database_output(
                 output, topic_tables=any(inspection["tables"][table].get("available") for table in _TOPIC_TABLES),
             )
             copy_report: dict[str, dict[str, Any]] = {}
-            for table in (*_CANONICAL_TABLES, "state_meta", *_TOPIC_TABLES, *_AUXILIARY_TABLES):
+            for table in (*_CANONICAL_TABLES, "state_meta", *_TOPIC_TABLES, *_AUXILIARY_TABLES, *_OPTIONAL_TABLES):
                 if table not in _CANONICAL_TABLES and not inspection["tables"][table].get("available"):
                     copy_report[table] = {"status": "missing", "copied_rows": 0}
                     continue
@@ -1255,6 +1259,8 @@ def _recover_session_database_output(
                     progress_cb=progress_cb, source_rows=inspection["tables"][table].get("rows"),
                 )
             orphan_cleanup = _cleanup_partial_orphans(destination_conn) if allow_partial else None
+            with _immediate_transaction(destination_conn):
+                session_blocks.keep_counter_above(destination_conn)
             derived_metadata = _finalize_derived_metadata(destination_conn)
         finally:
             source_conn.close()
@@ -1262,7 +1268,7 @@ def _recover_session_database_output(
                 destination_conn.close()
         expected_counts = {
             table: inspection["tables"][table].get("rows")
-            for table in (*_CANONICAL_TABLES, *_AUXILIARY_TABLES)
+            for table in (*_CANONICAL_TABLES, *_AUXILIARY_TABLES, *_OPTIONAL_TABLES)
             if table in _CANONICAL_TABLES or inspection["tables"].get(table, {}).get("available")
         }
         verification = _verify_recovered_database(

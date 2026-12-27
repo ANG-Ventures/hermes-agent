@@ -38,7 +38,7 @@ from ._last_active import (
     _backfill_effective_last_active, _needs_effective_last_active_backfill, _record_effective_last_active_backfill,
 )
 from ._schema_ddl import (
-    DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY,
+    DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY, PLATFORM_MSG_ID_INDEX_SQL, SESSION_FILE_HOME_COLUMNS, SESSION_FILE_HOME_TABLES,
     FTS_SQL, FTS_STALE_KEY, FTS_STORAGE_VERSION, FTS_TRIGRAM_SQL, LEGACY_FTS_SQL, LEGACY_FTS_TRIGRAM_SQL,
     SCHEMA_SQL, SCHEMA_VERSION, _FTS5_SHADOW_SUFFIXES, _non_continuation_child_sql, _FTS_TRIGGERS, _drop_orphan_fts_shadow_tables,
     SESSIONS_LIST_REVISION_SQL, create_state_meta_value_indexes,
@@ -255,13 +255,15 @@ def schema_read_probe_statements(home: Path) -> tuple:
     run these afterwards: a missing table/column raises at prepare time. Derived from
     SCHEMA_SQL (a hand-maintained list went stale within days). Columns are
     table-qualified: an unqualified double-quoted identifier that fails to resolve silently
-    degrades to a string literal (SQLite misfeature) and would pass on the stale store."""
+    degrades to a string literal (SQLite misfeature) and would pass on the stale store. The session-file pieces
+    (``SESSION_FILE_HOME_TABLES``, ``SESSION_FILE_HOME_COLUMNS``) are left out: no read needs them."""
     global _READ_PROBE_STATEMENTS
     if _READ_PROBE_STATEMENTS is None:
         tables = _parse_schema_columns(SCHEMA_SQL, home)
         _READ_PROBE_STATEMENTS = tuple(
-            "SELECT {} FROM {} LIMIT 0".format(", ".join(f"{_q(table)}.{_q(col)}" for col in cols), _q(table))
-            for table, cols in sorted(tables.items())
+            "SELECT {} FROM {} LIMIT 0".format(", ".join(
+                f"{_q(table)}.{_q(col)}" for col in cols if col not in SESSION_FILE_HOME_COLUMNS.get(table, ())), _q(table))
+            for table, cols in sorted(tables.items()) if table not in SESSION_FILE_HOME_TABLES
         )
     return _READ_PROBE_STATEMENTS
 
@@ -1140,10 +1142,7 @@ def _init_schema(holder: StoreHolder, *, for_fts_repair: bool = False):
     # written before the fix. It was previously gated at ``current_version < 12`` which never re-ran for
     # already-v12+ databases.
     try:
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_messages_platform_msg_id "
-            "ON messages(session_id, platform_message_id) WHERE platform_message_id IS NOT NULL"
-        )
+        cursor.execute(PLATFORM_MSG_ID_INDEX_SQL)
     except sqlite3.OperationalError as exc:
         logger.debug("idx_messages_platform_msg_id create skipped: %s", exc)
     _execute_ddl_skipping_settled_triggers(cursor, DEFERRED_INDEX_SQL)  # same ordering constraint (``active``)

@@ -12,8 +12,8 @@ from typing import Any, Callable, ContextManager, Iterable, Literal, Mapping, Op
 from .errors import PersistenceError
 
 __all__ = [
-    "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "ProfileRepairAdmin", "RepairGuard",
-    "SessionCopyDelta", "SessionCopyMarks", "SessionCopyReader", "SessionCopyWentBack", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
+    "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "ProfileRepairAdmin", "RepairGuard", "SESSION_ID_BLOCK",
+    "SessionFileMove", "SessionCopyDelta", "SessionCopyMarks", "SessionCopyReader", "SessionCopyWentBack", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
     "StoreAdmin",
 ]
 
@@ -28,6 +28,9 @@ WRITE_PROBE_SKIPPED = ("state.db write-health probe skipped: store is held by a 
 # and the purpose that lock records; a gateway booting meanwhile waits the budget out.
 BROWSE_RECONCILE_BUDGET_S = 3.0
 BROWSE_RECONCILE_PURPOSE = "browse_schema_reconcile"
+
+# How many message ids one block of ``ProfileRepairAdmin.take_session_id_block`` holds.
+SESSION_ID_BLOCK = 16_777_216
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +55,16 @@ class SessionRecoverySafetyError(SessionRecoveryError):
 
 class SessionRecoverySourceError(SessionRecoveryError):
     """Raised when the source cannot provide the required canonical tables."""
+
+
+@dataclass(frozen=True, slots=True)
+class SessionFileMove:
+    """What ``heat_session`` or ``fold_session`` did: ``heated``, ``folded``, or ``busy`` (a fold that found another connection writing the file and changed nothing). ``rows`` is the message rows copied into the file, or changed in the home store."""
+
+    session_id: str
+    status: Literal["heated", "folded", "busy"]
+    rows: int
+    seconds: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -363,6 +376,40 @@ class ProfileRepairAdmin(Protocol):
 
     def session_copy_reader(self, marks: SessionCopyMarks = ()) -> ContextManager[SessionCopyReader]:
         """A reader of those versions on its own read-only connection, going on from ``marks``; ``PermanentStoreError`` for a store not prepared."""
+        ...
+
+    def take_session_id_block(self, session_id: str) -> int:
+        """Hand ``session_id`` the next block of :data:`SESSION_ID_BLOCK` message ids, for a file of its own, and return the block's first id: a multiple of the block size above every message id the store has given out and above every block handed out before. One write transaction; no row of the store's own ``messages`` changes, and the next row it numbers lies above the block."""
+        ...
+
+    def session_for_message_id(self, message_id: int) -> Optional[str]:
+        """The session whose block (``take_session_id_block``) holds ``message_id``; None when no block does, as for every row the store numbered itself."""
+        ...
+
+    def prepare_session_files(self) -> int:
+        """Make the directories session files live in under this store's home, once, each synced to disk; how many were made. ``SessionFileRefused`` (``host``) on a network file system, where the interpreter's SQLite is not given WAL, or with fewer than 400 free descriptors."""
+        ...
+
+    def session_file_descriptors(self) -> tuple[Optional[int], Optional[int]]:
+        """``(this process's descriptor limit, descriptors open now)``; None where the system does not tell."""
+        ...
+
+    def sessions_in_files(self) -> list[str]:
+        """The sessions whose turn data is in a file of their own (``sessions.file_state = 'file'``)."""
+        ...
+
+    def heat_session(self, session_id: str, *, source: Optional[str] = None,
+                     on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
+        """Move a session's turn data from the store into a file of its own, the only way such a file is made. With ``source`` a session the store does not hold is created first; without, ``NotFound``. ``SessionFileRefused``: ``state`` (it already has a file), ``unprepared``, ``host``, ``name``, ``changed`` (it was written while it was copied; nothing changed). ``on_step`` is called after each step (``heat:1`` to ``heat:3``)."""
+        ...
+
+    def fold_session(self, session_id: str, *, offline: bool = False,
+                     on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
+        """Check a session's file back into the store. ``busy`` when the file is being written. ``offline`` reads the file without marking it, for a home whose processes are stopped. ``SessionFileRefused``: ``state`` (it has no file), ``differs`` (the store and the file did not compare equal; the session stays in its file). ``SessionFileMissing``: the file is not there, and is not made again. ``SessionFileDamaged``: the file cannot be read; the session keeps what the store holds and the file is kept in the trash. ``on_step``: ``fold:1`` to ``fold:4``."""
+        ...
+
+    def sweep_session_files(self, *, now: Optional[float] = None) -> dict[str, int]:
+        """Rename into the trash each session file no registry row names (ten minutes after a fold, 24 hours otherwise) and delete what has been in the trash for 24 hours: ``trashed`` and ``deleted``."""
         ...
 
     def import_moved_session(self, payload: Mapping[str, Any], *, profile_name: str,

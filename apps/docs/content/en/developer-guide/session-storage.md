@@ -126,6 +126,8 @@ ownership for a redelivered event.
 ├── sessions              — Session metadata, token counts, billing
 ├── messages              — Full message history per session
 ├── session_model_usage   — Per-model/per-task usage attribution rows
+├── session_file_positions — What this file holds of a session's own file (`sqlite-sessions`; empty until session files exist)
+├── session_id_blocks     — Blocks of 16,777,216 message ids handed to session files (`sqlite-sessions`)
 ├── messages_fts          — FTS5 virtual table (content + tool_name + tool_calls)
 ├── messages_fts_trigram  — FTS5 virtual table with trigram tokenizer (CJK / substring search)
 ├── state_meta            — Key/value metadata table
@@ -312,6 +314,7 @@ Notes:
 
 The listings above cover the tables most consumers query. `SCHEMA_SQL` also
 declares `schema_version`, `system_prompts`, `session_model_usage`,
+`session_file_positions`, `session_id_blocks`,
 `runtime_epoch`, `session_admissions`, `worker_executions`, `worker_receipts`,
 `state_meta`, `sessions_change_journal`, `gateway_routing`,
 `gateway_hygiene_state`, `conversation_generations`, `gateway_heartbeats`,
@@ -492,7 +495,7 @@ with open_persistence_reader("coder") as reader:
     count = reader.sessions.count_sessions()
 ```
 
-`persistence.provider` in a profile's `config.yaml` names the backend: `sqlite` (the default) or `sqlite-sessions`. An unknown name raises `ValueError` on the handle's first use. `sqlite-sessions` is being built: it will keep a session that is in use in a SQLite file of its own, for the session sources listed under `persistence.sessions.sources` (a list of names such as `telegram`, `cron`, `subagent`; anything else is refused by its key). Session files do not exist yet, so today it behaves exactly as `sqlite` whatever the list says, with the same `state.db` schema, and one INFO line says so when the list is not empty.
+`persistence.provider` in a profile's `config.yaml` names the backend: `sqlite` (the default) or `sqlite-sessions`. An unknown name raises `ValueError` on the handle's first use. `sqlite-sessions` is being built: it will keep a session that is in use in a SQLite file of its own, for the session sources listed under `persistence.sessions.sources` (a list of names such as `telegram`, `cron`, `subagent`; anything else is refused by its key). No turn makes or uses a session file yet, so today a store under it behaves exactly as `sqlite` whatever the list says, and one INFO line says so when the list is not empty. What exists is the file and the two verbs that move a session, on `ProfileRepairAdmin`: `prepare_session_files` makes `<home>/sessions/` and its 256 directories once (it refuses a network file system, a SQLite that is not given WAL and a process with fewer than 400 free descriptors); `heat_session` is the only code that makes `<home>/sessions/<2 hex>/<session id>.db`, copies the session into it and then sets `file_state = 'file'` in one `state.db` transaction; `fold_session` applies the file's rows to `state.db` by id, compares the two and sets `file_state` back to `NULL`; `sweep_session_files` moves files no row names into `sessions/.trash/`. An open of a file that is not there raises `SessionFileMissing` and never makes one. Two keys are read through `persistence_assembly.session_file_settings`: `persistence.sessions.full_flush_each_tick` (boolean, default `false`: one `F_FULLFSYNC` on macOS after the last commit of each tick of the filler, which is not built yet; the owner chose to turn it on for the Studio when session files are switched on, and nothing turns it on by itself) and `persistence.sessions.open_files_cap` (default `64`: the session files one process holds open for writing, 3 descriptors each). The pieces in `state.db` are in every store: the column `sessions.file_state` (`NULL`: `state.db` holds the session; `file`: the session's own file is the truth for the data a turn writes; `folding`: that file is being checked back in), and the tables `session_file_positions` and `session_id_blocks`. `ProfileRepairAdmin.take_session_id_block` hands a session the next block of message ids (and moves the `messages` id counter of `state.db` past it, so `state.db` numbers its own next message above the block) and `session_for_message_id` names the session of the block an id lies in. They were added without a schema version bump, so the release before them opens the store and ignores them.
 
 Handles on one agent share one backend per process. Opening a handle touches no file: the store opens on the handle's first use, or at once with `open_persistence(scope, eager=True)`, so an unopenable store raises its typed error there.
 

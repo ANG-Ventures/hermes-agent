@@ -1,0 +1,449 @@
+"""A session's own file (``sqlite-sessions``): its schema, who may make it, how it is opened, the cap on open files,
+and the two verbs ``heat`` and ``fold`` that move a session between ``state.db`` and its file."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import resource
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from persistence.core.admin import SESSION_ID_BLOCK
+from persistence.core.errors import NotFound, SessionFileDamaged, SessionFileMissing, SessionFileRefused
+from persistence.sqlite._schema_ddl import SCHEMA_SQL
+from persistence.sqlite.admin import session_file
+from tests.fixtures.storage_seed import seed_messages, seed_session, seed_usage
+from tests.persistence_sqlite.conftest import store_for
+
+TURN = ({"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}, {"role": "user", "content": "more"})
+FIXTURES = {1: "session_file_v1.sql"}  # a file as each version's release made it; the next version adds one line
+
+
+def _home(scope) -> Path:
+    return store_for(scope).parent
+
+
+def _seeded(backend, scope, *session_ids, prepare=True):
+    """The profile-repair door of a store holding each session with one turn and a usage row."""
+    store = backend.open(scope)
+    for session_id in session_ids:
+        seed_session(store, session_id, "telegram", system_prompt=f"prompt of {session_id}")
+        seed_messages(store, session_id, *TURN)
+        seed_usage(store, session_id, model="m1", input_tokens=7, output_tokens=3)
+    admin = backend.open_profile_repair(scope, read_only=False)
+    if prepare:
+        admin.prepare_session_files()
+    return admin
+
+
+def _digests(scope, session_id=None) -> dict[str, str]:
+    """A digest of every row of the three tables a session's turn data is in; ``file_state`` is left out on purpose."""
+    where, params = (" WHERE {} = ?", (session_id,)) if session_id else ("", ())
+    with closing(sqlite3.connect(store_for(scope))) as conn:
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(sessions)") if row[1] != "file_state"]
+        reads = {"messages": ("SELECT * FROM messages" + where.format("session_id") + " ORDER BY id"),
+                 "sessions": (f"SELECT {', '.join(columns)} FROM sessions" + where.format("id") + " ORDER BY id"),
+                 "session_model_usage": ("SELECT * FROM session_model_usage" + where.format("session_id")
+                                         + " ORDER BY session_id, model, billing_provider, billing_base_url, billing_mode, task")}
+        return {table: hashlib.sha256(repr(conn.execute(sql, params).fetchall()).encode()).hexdigest()
+                for table, sql in reads.items()}
+
+
+def _registry(scope, session_id):
+    with closing(sqlite3.connect(store_for(scope))) as conn:
+        return (conn.execute("SELECT file_state FROM sessions WHERE id = ?", (session_id,)).fetchone()[0],
+                conn.execute("SELECT device, inode FROM session_file_positions WHERE session_id = ?",
+                             (session_id,)).fetchone())
+
+
+def _files(scope) -> list[str]:
+    return sorted(path.name for path in (_home(scope) / "sessions").glob("??/*.db"))
+
+
+def _pool(admin, scope, cap=session_file.OPEN_FILES_CAP):
+    from persistence.sqlite.admin import session_move
+
+    return session_file.SessionFilePool(_home(scope), lambda sid: session_move.state_of(admin, sid), cap)
+
+
+# ── the schema ──
+
+
+def test_every_sessions_column_is_turn_owned_or_control_owned():
+    """A new column of ``sessions`` fails here until someone decides whose it is."""
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.executescript(SCHEMA_SQL)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+    assert not session_file.TURN_OWNED_COLUMNS & session_file.CONTROL_OWNED_COLUMNS
+    assert session_file.TURN_OWNED_COLUMNS | session_file.CONTROL_OWNED_COLUMNS == columns
+
+
+def test_a_session_file_holds_its_tables_five_message_indexes_and_no_full_text(backend, scope_a):
+    admin = _seeded(backend, scope_a)
+    admin.heat_session("empty", source="cli")
+    path = session_file.path_for(_home(scope_a), "empty")
+    assert path == _home(scope_a) / "sessions" / hashlib.sha256(b"empty").hexdigest()[:2] / "empty.db"
+    with closing(sqlite3.connect(path)) as conn:
+        found = conn.execute("SELECT type, name, tbl_name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").fetchall()
+        assert conn.execute("PRAGMA page_size").fetchone()[0] == 4096
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("SELECT version FROM schema_version").fetchall() == [(session_file.FILE_VERSION,)]
+        assert conn.execute("SELECT id, source FROM sessions").fetchall() == [("empty", "cli")]
+    assert {name for kind, name, _ in found if kind == "table"} == {
+        "schema_version", "system_prompts", "sessions", "messages", "tool_attempts", "session_model_usage",
+        "compression_locks", "session_turn_leases", "session_file_retired", "session_copy_format",
+        "session_copy_clock", "session_copy_rows", "session_copy_sessions", "session_copy_marks"}
+    assert {name for kind, name, table in found if kind == "index" and table in ("messages", "sessions")} == {
+        "idx_messages_session_uid", "idx_messages_session_any_uid", "idx_messages_platform_msg_id",
+        "idx_messages_display_identity", "idx_messages_display_page"}
+    triggers = {name for kind, name, _ in found if kind == "trigger"}
+    assert {"messages_transcript_revision_update", "messages_display_revision_update", "messages_message_uid_insert",
+            "messages_display_order_insert", "messages_display_identity_delete"} <= triggers
+    assert not [name for name in triggers if "fts" in name or "list_revision" in name]
+    assert not [name for _, name, _ in found if "fts" in name]
+    # The spec measured 135,168 bytes for this schema at the 4 KB page; the retired-mark table adds one page.
+    assert abs(path.stat().st_size - 135_168) <= 13_516
+
+
+# ── heat and fold ──
+
+
+def test_heat_then_fold_leaves_the_three_tables_of_the_home_file_as_they_were(backend, scope_a):
+    admin = _seeded(backend, scope_a, "one", "two")
+    before = _digests(scope_a)
+    heated = admin.heat_session("one")
+    assert (heated.status, heated.rows) == ("heated", 3) and admin.sessions_in_files() == ["one"]
+    path = session_file.path_for(_home(scope_a), "one")
+    state, position = _registry(scope_a, "one")
+    assert state == "file" and position == (path.stat().st_dev, path.stat().st_ino)
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT content FROM messages ORDER BY id").fetchall() == [(m["content"],) for m in TURN]
+        assert conn.execute("SELECT prompt FROM system_prompts").fetchall() == [("prompt of one",)]
+        assert conn.execute("SELECT input_tokens FROM session_model_usage").fetchall() == [(7,)]
+    folded = admin.fold_session("one")
+    assert (folded.status, folded.rows) == ("folded", 0)
+    assert _registry(scope_a, "one") == (None, None) and admin.sessions_in_files() == []
+    assert _digests(scope_a) == before
+    assert not Path(f"{path}-wal").exists() or Path(f"{path}-wal").stat().st_size == 0  # checkpointed and closed
+
+
+def test_what_the_file_was_given_comes_home_by_id(backend, scope_a):
+    """Rows written to the file take ids from its block; a fold inserts them, updates what changed, deletes what the
+    file no longer has, and brings the turn-owned columns, the usage rows and a new prompt text."""
+    admin = _seeded(backend, scope_a, "one", "two")
+    other = _digests(scope_a, "two")
+    first, second, third = [row[0] for row in sqlite3.connect(store_for(scope_a)).execute(
+        "SELECT id FROM messages WHERE session_id = 'one' ORDER BY id")]
+    admin.heat_session("one")
+    pool = _pool(admin, scope_a)
+    with pool.use("one") as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        new_id = conn.execute("INSERT INTO messages (session_id, role, content, timestamp, message_uid) "
+                              "VALUES ('one', 'assistant', 'from the file', 9.0, 'uid-new')").lastrowid
+        conn.execute("UPDATE messages SET content = 'rewritten' WHERE id = ?", (second,))
+        conn.execute("DELETE FROM messages WHERE id = ?", (third,))
+        conn.execute("INSERT INTO system_prompts (hash, prompt) VALUES (?, 'a new prompt')", ("f" * 64,))
+        conn.execute("UPDATE sessions SET message_count = 3, input_tokens = 99, system_prompt_hash = ?, "
+                     "title = 'a control column the file does not own'", ("f" * 64,))
+        conn.execute("UPDATE session_model_usage SET input_tokens = 99")
+        conn.execute("COMMIT")
+    pool.close()
+    assert new_id == SESSION_ID_BLOCK and admin.session_for_message_id(new_id) == "one"
+    assert admin.fold_session("one").rows == 3
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:
+        assert conn.execute("SELECT id, content FROM messages WHERE session_id = 'one' ORDER BY id").fetchall() == [
+            (first, "hello"), (second, "rewritten"), (new_id, "from the file")]
+        assert conn.execute("SELECT message_count, input_tokens, title, file_state FROM sessions WHERE id = 'one'"
+                            ).fetchone() == (3, 99, None, None)
+        assert conn.execute("SELECT p.prompt FROM sessions s JOIN system_prompts p ON p.hash = s.system_prompt_hash "
+                            "WHERE s.id = 'one'").fetchone() == ("a new prompt",)
+        assert conn.execute("SELECT input_tokens FROM session_model_usage WHERE session_id = 'one'").fetchall() == [(99,)]
+        # The home file numbers its own next message above the block.
+        assert conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'messages'").fetchone()[0] == 2 * SESSION_ID_BLOCK - 1
+    assert _digests(scope_a, "two") == other
+    assert admin.heat_session("one").rows == 3  # and again: the file the fold left is put aside
+
+
+def test_heat_is_refused_for_a_session_that_has_a_file_and_makes_a_new_session_only_with_a_source(backend, scope_a):
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    with pytest.raises(SessionFileRefused) as refused:
+        admin.heat_session("one")
+    assert refused.value.reason == "state"
+    with pytest.raises(NotFound):
+        admin.heat_session("nobody")
+    with pytest.raises(SessionFileRefused) as refused:
+        admin.heat_session("../escape", source="cli")
+    assert refused.value.reason == "name"
+    assert _files(scope_a) == ["one.db"]
+    admin.fold_session("one")
+    with pytest.raises(SessionFileRefused) as refused:
+        admin.fold_session("one")
+    assert refused.value.reason == "state"
+
+
+def test_a_home_that_was_not_prepared_gets_no_file_and_no_directory(backend, scope_a):
+    admin = _seeded(backend, scope_a, "one", prepare=False)
+    with pytest.raises(SessionFileRefused) as refused:
+        admin.heat_session("one")
+    assert refused.value.reason == "unprepared" and "hermes sessions prepare" in str(refused.value)
+    assert not (_home(scope_a) / "sessions").exists() and _registry(scope_a, "one") == (None, None)
+
+
+def test_heat_issues_one_full_flush_on_the_new_file(backend, scope_a, monkeypatch):
+    """On macOS that is the F_FULLFSYNC a power cut needs; elsewhere the helper does nothing."""
+    admin = _seeded(backend, scope_a, "one")
+    flushed = []
+    monkeypatch.setattr(session_file, "full_flush", flushed.append)
+    admin.heat_session("one")
+    assert flushed == [session_file.path_for(_home(scope_a), "one")]
+
+
+@pytest.mark.platforms("macos")
+def test_full_flush_is_f_fullfsync_on_macos(tmp_path, monkeypatch):
+    import fcntl
+
+    calls = []
+    monkeypatch.setattr(fcntl, "fcntl", lambda descriptor, command: calls.append(command))
+    (tmp_path / "f").write_bytes(b"x")
+    session_file.full_flush(tmp_path / "f")
+    assert calls == [fcntl.F_FULLFSYNC]
+
+
+def test_a_fold_that_finds_the_file_being_written_changes_nothing(backend, scope_a):
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    with closing(sqlite3.connect(session_file.path_for(_home(scope_a), "one"), isolation_level=None)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        assert admin.fold_session("one").status == "busy" and time.monotonic() - started < 1.0
+        writer.execute("ROLLBACK")
+    assert _registry(scope_a, "one")[0] == "file"
+    assert admin.fold_session("one").status == "folded"
+
+
+def test_a_fold_whose_two_sides_differ_stops_and_leaves_the_session_in_its_file(backend, scope_a, caplog):
+    """The home file holds another session's row under an id of this session's block, so the file's row cannot come
+    home: the fold stops, the registry still names the file, and the mark is cleared."""
+    admin = _seeded(backend, scope_a, "one", "two")
+    admin.heat_session("one")
+    path = session_file.path_for(_home(scope_a), "one")
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('one', 'user', 'late', 9.0)")
+        conn.commit()
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:
+        conn.execute("INSERT INTO messages (id, session_id, role, content, timestamp) VALUES (?, 'two', 'user', 'x', 9.0)",
+                     (SESSION_ID_BLOCK,))
+        conn.commit()
+    with caplog.at_level(logging.ERROR, logger="hermes_state"), pytest.raises(SessionFileRefused) as refused:
+        admin.fold_session("one")
+    assert refused.value.reason == "differs" and "messages" in str(refused.value)
+    assert len([record for record in caplog.records if "fold of session one stopped" in record.getMessage()]) == 1
+    assert _registry(scope_a, "one")[0] == "file"
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM session_file_retired").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 4
+
+
+def test_an_offline_fold_reads_the_file_and_does_not_mark_it(backend, scope_a):
+    admin = _seeded(backend, scope_a, "one")
+    before = _digests(scope_a)
+    admin.heat_session("one")
+    assert admin.fold_session("one", offline=True).status == "folded"
+    assert _registry(scope_a, "one") == (None, None) and _digests(scope_a) == before
+    assert not session_file.retired(session_file.path_for(_home(scope_a), "one"), "one")
+
+
+# ── only heat makes a file ──
+
+
+def test_an_open_of_a_missing_file_is_a_typed_error_and_makes_nothing(backend, scope_a, caplog):
+    admin = _seeded(backend, scope_a, "one", "two")
+    admin.heat_session("one")
+    admin.heat_session("two")
+    path = session_file.path_for(_home(scope_a), "one")
+    path.unlink()
+    with pytest.raises(SessionFileMissing):
+        session_file.open_writer(path, "one")
+    with pytest.raises(SessionFileMissing):
+        session_file.open_reader(path, "one")
+    pool = _pool(admin, scope_a)
+    with caplog.at_level(logging.ERROR, logger="hermes_state"):
+        with pytest.raises(SessionFileMissing), pool.use("one"):
+            pass
+        assert len([record for record in caplog.records if "is not there" in record.getMessage()]) == 1
+        with pytest.raises(SessionFileMissing):
+            admin.fold_session("one")
+    assert _files(scope_a) == ["two.db"] and _registry(scope_a, "one")[0] == "file"
+    with pool.use("two") as conn:  # the other session is as it was
+        assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 3
+    pool.close()
+    assert admin.fold_session("two").status == "folded"
+
+
+def test_a_file_cut_to_half_is_refused_kept_in_the_trash_and_the_session_keeps_the_home_rows(backend, scope_a, caplog):
+    admin = _seeded(backend, scope_a, "one", "two")
+    before = _digests(scope_a)
+    admin.heat_session("one")
+    admin.heat_session("two")
+    path = session_file.path_for(_home(scope_a), "one")
+    os.truncate(path, path.stat().st_size // 2)
+    with caplog.at_level(logging.ERROR, logger="hermes_state"), pytest.raises(SessionFileDamaged):
+        admin.fold_session("one")
+    assert len([record for record in caplog.records if "is damaged and was kept" in record.getMessage()]) == 1
+    kept = [entry.name for entry in (_home(scope_a) / "sessions" / ".trash").iterdir()]
+    assert len(kept) == 1 and kept[0].startswith("one.db.") and kept[0].endswith(".damaged")
+    assert _files(scope_a) == ["two.db"] and _registry(scope_a, "one") == (None, None)
+    assert admin.fold_session("two").status == "folded" and _digests(scope_a) == before
+    admin.sweep_session_files(now=time.time() + 10 * session_file.TRASH_KEEP_S)
+    assert [entry.name for entry in (_home(scope_a) / "sessions" / ".trash").iterdir()] == kept  # never deleted
+
+
+def test_a_file_that_is_not_a_database_is_damaged(backend, scope_a):
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    session_file.path_for(_home(scope_a), "one").write_bytes(b"not a database, and long enough to be read as a header" * 4)
+    with pytest.raises(SessionFileDamaged):
+        admin.fold_session("one")
+    assert _registry(scope_a, "one") == (None, None)
+
+
+# ── versions ──
+
+
+@pytest.mark.parametrize("version", sorted(FIXTURES))
+def test_a_file_of_each_version_opens_read_only_as_it_is_and_read_write_at_this_version(tmp_path, version):
+    path = tmp_path / "s.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.executescript((Path(__file__).parent / FIXTURES[version]).read_text())
+    with closing(session_file.open_reader(path, "s")) as reader:
+        assert reader.execute("SELECT version FROM schema_version").fetchone()[0] == version
+        assert reader.execute("SELECT content FROM messages").fetchall()[0][0] == "hello"
+        with pytest.raises(sqlite3.OperationalError):
+            reader.execute("UPDATE schema_version SET version = 99")
+    with closing(session_file.open_writer(path, "s")) as writer:
+        assert writer.execute("SELECT version FROM schema_version").fetchone()[0] == session_file.FILE_VERSION
+        assert writer.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 3
+    assert session_file.FILE_VERSION == max(FIXTURES)
+
+
+def test_a_file_of_a_later_release_is_refused(tmp_path):
+    path = tmp_path / "s.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.executescript((Path(__file__).parent / FIXTURES[1]).read_text())
+        conn.execute("UPDATE schema_version SET version = ?", (session_file.FILE_VERSION + 1,))
+        conn.commit()
+    for opener in (session_file.open_reader, session_file.open_writer):
+        with pytest.raises(SessionFileRefused) as refused:
+            opener(path, "s")
+        assert refused.value.reason == "version"
+
+
+# ── the cap ──
+
+
+def test_the_cap_closes_the_least_recently_used_file_and_never_one_in_use(backend, scope_a):
+    names = [f"s{index:02d}" for index in range(66)]
+    admin = _seeded(backend, scope_a, *names)
+    for name in names:
+        admin.heat_session(name)
+    pool = _pool(admin, scope_a)
+    assert pool.cap == 64
+    with pool.use(names[0]) as held:
+        for name in names[1:64]:
+            with pool.use(name):
+                pass
+        assert pool.open_ids() == names[:64]
+        with pool.use(names[64]):  # the 65th: the least recently used that is not in use goes
+            assert names[0] in pool.open_ids() and names[1] not in pool.open_ids() and len(pool.open_ids()) == 64
+        assert held.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 3
+    with pool.use(names[65]):
+        assert names[0] not in pool.open_ids()  # no longer in use, and now the oldest
+    pool.close()
+    small = _pool(admin, scope_a, cap=1)
+    with small.use(names[0]), pytest.raises(SessionFileRefused) as refused, small.use(names[1]):
+        pass
+    assert refused.value.reason == "in_use"
+    small.close()
+
+
+def test_an_open_for_writing_clears_the_mark_a_dead_fold_left_and_refuses_a_session_without_a_file(backend, scope_a):
+    admin = _seeded(backend, scope_a, "one", "two")
+    admin.heat_session("one")
+    path = session_file.path_for(_home(scope_a), "one")
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("INSERT INTO session_file_retired VALUES (1.0)")
+        conn.commit()
+    pool = _pool(admin, scope_a)
+    with pool.use("one") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM session_file_retired").fetchone()[0] == 0
+    with pytest.raises(SessionFileRefused) as refused, pool.use("two"):
+        pass
+    assert refused.value.reason == "state"
+    pool.close()
+
+
+# ── prepare ──
+
+
+def test_prepare_makes_the_directories_once(backend, scope_a):
+    admin = _seeded(backend, scope_a, prepare=False)
+    assert admin.prepare_session_files() == 257 and admin.prepare_session_files() == 0
+    made = sorted(entry.name for entry in (_home(scope_a) / "sessions").iterdir())
+    assert made == sorted([".trash", *(f"{byte:02x}" for byte in range(256))])
+    limit, used = admin.session_file_descriptors()
+    assert limit == resource.getrlimit(resource.RLIMIT_NOFILE)[0] and 0 < used < limit
+
+
+def test_prepare_refuses_a_network_home_a_sqlite_without_wal_and_too_few_descriptors(backend, scope_a, monkeypatch):
+    admin = _seeded(backend, scope_a, prepare=False)
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (admin.session_file_descriptors()[1] + 399, hard))
+    try:
+        with pytest.raises(SessionFileRefused) as refused:
+            admin.prepare_session_files()
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert refused.value.reason == "host" and "descriptors are free" in str(refused.value) and "400" in str(refused.value)
+    monkeypatch.setattr(session_file, "is_sqlite_wal_reset_vulnerable", lambda: True)
+    monkeypatch.setattr(session_file, "apply_wal_with_fallback", lambda conn, db_label: "delete")
+    with pytest.raises(SessionFileRefused) as refused:
+        admin.prepare_session_files()
+    assert "t_b61f9f3b" in str(refused.value) and "3.51.3" in str(refused.value)
+    monkeypatch.setattr(session_file, "network_file_system", lambda home: "an nfs mount, which is not local")
+    with pytest.raises(SessionFileRefused) as refused:
+        admin.prepare_session_files()
+    assert "local file system" in str(refused.value)
+    assert not list((_home(scope_a) / "sessions").glob("[0-9a-f][0-9a-f]"))
+
+
+@pytest.mark.platforms("linux")
+def test_the_test_home_is_on_a_local_file_system(tmp_path):
+    assert session_file.network_file_system(tmp_path) is None
+
+
+# ── sweep ──
+
+
+def test_sweep_trashes_a_folded_file_after_ten_minutes_an_unnamed_one_after_a_day_and_empties_old_trash(backend, scope_a):
+    admin = _seeded(backend, scope_a, "kept", "folded")
+    admin.heat_session("kept")
+    admin.heat_session("folded")
+    admin.fold_session("folded")
+    stray = session_file.path_for(_home(scope_a), "stray")
+    stray.write_bytes(b"left by a heat that died")
+    now = time.time()
+    assert admin.sweep_session_files(now=now + 60) == {"trashed": 0, "deleted": 0}
+    assert admin.sweep_session_files(now=now + session_file.TRASH_GRACE_S + 60) == {"trashed": 1, "deleted": 0}
+    assert _files(scope_a) == ["kept.db", "stray.db"]
+    trash = _home(scope_a) / "sessions" / ".trash"
+    assert {entry.name.split(".")[0] for entry in trash.iterdir()} == {"folded"}
+    # A day on: the unnamed file goes to the trash, and what the trash holds by then has been there a day.
+    assert admin.sweep_session_files(now=now + session_file.TRASH_KEEP_S + 60) == {"trashed": 1, "deleted": 2}  # the folded file and the unnamed one
+    assert _files(scope_a) == ["kept.db"] and not list(trash.iterdir()) and _registry(scope_a, "kept")[0] == "file"

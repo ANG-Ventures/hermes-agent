@@ -247,6 +247,8 @@ SCHEMA_HISTORY: dict[str, _TableHistory] = {
         ('39 2026-11-15T12:00Z feat/prompt-cache-clock', (('+', 'prompt_cache_clock', 'transcript_revision'),)),
         # Explicit tri-state project membership (NULL=infer, ""=detached, "<id>"=assigned).
         ('40 2026-12-02T22:00Z fix/project-membership-sync', (('+', 'project_id', 'prompt_cache_clock'),)),
+        # Where a session's turn-owned data lives under the sqlite-sessions provider (NULL = this file).
+        ('41 2026-12-27T08:00Z t_4b8db6f7', (('+', 'file_state', 'project_id'),)),
         ),
     ),
     "messages": _TableHistory(

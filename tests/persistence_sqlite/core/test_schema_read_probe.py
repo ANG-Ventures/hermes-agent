@@ -12,6 +12,7 @@ import sqlite3
 
 import pytest
 
+from persistence.sqlite._schema_ddl import SESSION_FILE_HOME_COLUMNS, SESSION_FILE_HOME_TABLES
 from persistence.sqlite._schema import _parse_schema_columns, schema_read_probe_statements
 from persistence.sqlite._schema_ddl import DEFERRED_INDEX_SQL, SCHEMA_SQL
 
@@ -38,8 +39,11 @@ class TestSchemaReadProbeStatements:
                 if f'FROM "{table}"' in statement:
                     by_table[table] = statement
         for table, cols in expected.items():
+            if table in SESSION_FILE_HOME_TABLES:  # no read needs them: a previous release's store is served
+                assert table not in by_table
+                continue
             assert table in by_table, f"no probe statement for table {table}"
-            for col in cols:
+            for col in set(cols) - set(SESSION_FILE_HOME_COLUMNS.get(table, ())):
                 assert f'"{table}"."{col}"' in by_table[table], (
                     f"column {table}.{col} declared in SCHEMA_SQL but not probed"
                 )
