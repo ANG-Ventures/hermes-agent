@@ -96,7 +96,8 @@ class TurnEndSettlement(NamedTuple):
     """What a turn's end settled in one step: the steer to hand back (``None`` after a Stop) and whether the
     pending interrupt was the user's Stop. The flags are cleared by then, so this is the turn's Stop decision,
     a Stop that landed after the loop (during finalizer cleanup) included. ``cleared`` is any stop the step
-    cleared, a person's or a system producer's: its ``interrupt_result_fields``, ``None`` when none was pending."""
+    cleared, a person's or a system producer's: its ``interrupt_result_fields``, ``None`` when none was pending
+    (or for a stand-in without the mixin)."""
 
     leftover: Optional[str]
     user_stop: bool
@@ -106,7 +107,7 @@ class TurnEndSettlement(NamedTuple):
 def _pending_stop(agent) -> Optional[dict[str, Any]]:
     """``TurnEndSettlement.cleared``, read before the flags are reset. A redirect raises the same flag to correct
     the turn, not to stop it."""
-    if getattr(agent, "_interrupt_requested", False) is not True or getattr(agent, "_pending_redirect", None):
+    if agent._interrupt_requested is not True or _ic_slot(agent, "_pending_redirect_lock", "_pending_redirect"):
         return None
     return interrupt_result_fields(agent)
 
@@ -118,7 +119,7 @@ def settle_turn_end_steer(agent) -> TurnEndSettlement:
     settle = getattr(agent, "_settle_turn_end_steer", None)
     if callable(settle):
         return settle()
-    user_stop, cleared = is_user_stop(agent), _pending_stop(agent)
+    user_stop = is_user_stop(agent)
     # Fork: the drain that also closes steering comes before the plain one (t_2b16f0e6).
     leftover = None if user_stop else (
         getattr(agent, "_drain_leftover_steer", None) or getattr(agent, "_drain_pending_steer_and_close", None)
@@ -127,7 +128,7 @@ def settle_turn_end_steer(agent) -> TurnEndSettlement:
         agent.clear_interrupt(hard_cancel=True)
     else:
         agent.clear_interrupt()
-    return TurnEndSettlement(leftover, user_stop, cleared)
+    return TurnEndSettlement(leftover, user_stop)
 
 
 def interrupt_result_fields(agent) -> dict[str, Any]:

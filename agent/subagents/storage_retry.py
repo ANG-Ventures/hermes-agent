@@ -2,6 +2,14 @@
 
 A kanban worker already does this (``agent/kanban_turn_recovery.py``) and shares its delays and its save step with
 this module. Its loop does not fit a child: it proves a board claim before each attempt, and a child has none.
+
+A turn is retried only when the retry loses nothing the failed turn left behind. What it can leave:
+
+- a stop: the turn's end clears its flags (``result["late_interrupt"]``). The child is not run again.
+- a steer: the turn's end drains it into ``result["pending_steer"]``. The retry's message carries it.
+- a transferred (ticketed) steer: it stays in the agent's buffer, and the retry's first tool result delivers it.
+- a correction (redirect): accepted only during a model request, it is a transcript row before any write can fail.
+- a tool call and its result, saved or not: rows of ``result["messages"]``, saved first and then the retry's history.
 """
 
 from __future__ import annotations
@@ -10,9 +18,11 @@ import logging
 import time
 from typing import Any, Optional
 
+from agent.agent_runtime_helpers import note_steer_injected
 from agent.kanban_turn_recovery import (
     RECOVERY_DELAYS_SECONDS, is_storage_busy, persist_pending_transcript, recovery_delay_seconds,
 )
+from agent.prompt_builder import steer_user_row
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the caller
 
@@ -20,14 +30,20 @@ _POLL_S = 0.5
 _PROGRESS_S = 15.0
 
 
-def _nudge(attempt: int) -> str:
-    return (
+def _nudge(child: Any, attempt: int, steer: Any) -> str:
+    """The retry's user message. *steer* is text the child accepted and the failed turn never showed its model."""
+    nudge = (
         "[System: your previous turn was stopped because session storage was busy (the state database write lock was "
         f"held). This is retry {attempt}/{len(RECOVERY_DELAYS_SECONDS)} in the SAME session, with your full context. "
         "Do NOT start over.\n"
         "If the turn stopped in the middle of a tool call, check whether that call took effect before you run it "
         "again. Then continue the task from where it stopped and finish with your final answer.]"
     )
+    if not (isinstance(steer, str) and steer.strip()):
+        return nudge
+    note_steer_injected(child, steer)  # delivered once a model reads it; until then it still counts as missed
+    return (f"{nudge}\n\n[System: this message arrived while that turn was stopping. You have not seen it before.]\n"
+            f"{steer_user_row(steer, agent=child)['content']}")
 
 
 def _stopped(child: Any) -> bool:
@@ -76,7 +92,8 @@ def run_child_turn(child: Any, user_message: Any, *, conversation_history: Optio
     """``child.run_conversation``, run again up to three times while it ends on a busy session database.
 
     Before each retry the failed turn's unsaved rows are written; when that write is refused too, the attempt is
-    spent without a model call. The last failed result is returned as it is, and the child stays resumable.
+    spent without a model call. The last failed result is returned as it is, and the child stays resumable. The
+    module docstring lists what a retry must not lose.
     """
     history = {} if conversation_history is None else {"conversation_history": conversation_history}
     result = child.run_conversation(user_message=user_message, **turn, **history)
@@ -97,6 +114,7 @@ def run_child_turn(child: Any, user_message: Any, *, conversation_history: Optio
             continue
         if _stopped(child):  # that write can wait out a held lock for minutes
             return _interrupted(child, result)
+        nudge = _nudge(child, attempt, result.get("pending_steer"))
         result = _joined(result, child.run_conversation(
-            user_message=_nudge(attempt), **turn, conversation_history=result["messages"]))
+            user_message=nudge, **turn, conversation_history=result["messages"]))
     return _interrupted(child, result) if _busy_but_stopped(child, result) else result

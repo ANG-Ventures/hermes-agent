@@ -1,6 +1,7 @@
 """A delegated child survives a busy session database: its turn is retried in place, and when every retry fails its
 record says how it may resume. On 2026-12-26, 53 of 197 children died on this error and none was resumed."""
 
+import copy
 import json
 import sqlite3
 import subprocess
@@ -13,6 +14,7 @@ import pytest
 
 from agent import kanban_turn_recovery, storage_busy
 from agent.subagents import storage_retry
+from agent.subagents.spawn import _SteerLedger
 from persistence.conversation.messages import ConversationRequest
 from tests.agent.test_tool_call_incremental_persistence import (
     _attach_real_session_db, _make_agent, _make_tool_defs, _mock_response, _mock_tool_call,
@@ -179,61 +181,186 @@ def _lock_held_by_another_process(path):
             holder.stdin.close()
 
 
+class _BlockedTurn:
+    """A real child turn on a real store. A second process takes the write lock at one write, *act* runs while that
+    write waits, and the lock is free again by the retry. ``requests`` is what each model call was sent."""
+
+    def __init__(self, tmp_path, monkeypatch, responses, *, blocked="tool-start write", act=None, on_call="call_1"):
+        self.agent, db, self.ran = _real_child(tmp_path, monkeypatch, patience_s=1.0)
+        self.ledger = _SteerLedger(None)
+        self.ledger.attach(self.agent)
+        self.requests, self.waits, self.acted = [], [], []
+        lock, held = _lock_held_by_another_process(tmp_path / "state.db"), []
+
+        def take_lock():
+            if not held:
+                held.append(1)
+                lock.__enter__()
+
+        def during(write):
+            """Run *write*, which waits a second for the lock, and *act* while it waits."""
+            if act is None or self.acted:
+                return write()
+            done = threading.Event()
+
+            def other_thread():
+                if not done.wait(0.2):
+                    self.acted.append(act(self.agent))
+            other = threading.Thread(target=other_thread)
+            other.start()
+            try:
+                return write()
+            finally:
+                done.set()
+                other.join()
+
+        record, save = type(db.messages).record_tool_attempt, self.agent._persist_session
+        flush = self.agent._flush_messages_to_session_db
+
+        def record_tool_attempt(store, *args, **kwargs):
+            started = on_call in repr((args, kwargs)) and not held
+            if started and blocked != "tool-result save":
+                take_lock()
+            if started and blocked == "tool-start write":
+                return during(lambda: record(store, *args, **kwargs))
+            return record(store, *args, **kwargs)
+
+        def persist_session(*args, **kwargs):
+            if blocked == "closing save" and held:
+                return during(lambda: save(*args, **kwargs))
+            return save(*args, **kwargs)
+
+        def flush_messages(messages, *args, **kwargs):
+            if blocked == "tool-result save" and messages[-1].get("tool_call_id") == on_call:
+                take_lock()
+            return flush(messages, *args, **kwargs)
+
+        def wait(_child, _delay):
+            self.waits.append(1)
+            if held == [1]:
+                held.append(2)
+                lock.__exit__(None, None, None)
+
+        def model(**kwargs):
+            self.requests.append(copy.deepcopy(kwargs["messages"]))
+            answer = responses[len(self.requests) - 1]
+            return answer(self.agent) if callable(answer) else answer
+
+        monkeypatch.setattr(type(db.messages), "record_tool_attempt", record_tool_attempt)
+        monkeypatch.setattr(self.agent, "_persist_session", persist_session)
+        monkeypatch.setattr(self.agent, "_flush_messages_to_session_db", flush_messages)
+        monkeypatch.setattr(storage_retry, "_wait", wait)
+        self.agent.client.chat.completions.create.side_effect = model
+        try:
+            self.result = storage_retry.run_child_turn(self.agent, "Look it up", task_id="t")
+        finally:
+            if held == [1]:
+                lock.__exit__(None, None, None)
+            db.close()
+
+    def times_sent(self, text):
+        """How often *text* stands in each request."""
+        return [json.dumps(request).count(text) for request in self.requests]
+
+
+def _calls_tool(call_id):
+    return _mock_response(content="", finish_reason="tool_calls", tool_calls=[_mock_tool_call(call_id=call_id)])
+
+
 @pytest.mark.parametrize("blocked", ["tool-start write", "closing save"])
 def test_a_child_stopped_while_a_write_waits_on_the_lock_is_not_run_again(tmp_path, monkeypatch, blocked):
     """The turn's end clears the interrupt flags, so the stop has to reach the retry through the turn's result."""
-    agent, db, ran = _real_child(tmp_path, monkeypatch, patience_s=1.0)
-    landed, lock = [], _lock_held_by_another_process(tmp_path / "state.db")
+    turn = _BlockedTurn(tmp_path, monkeypatch, [_calls_tool("call_1"), _mock_response(content="ran again")],
+                        blocked=blocked, act=lambda agent: agent.hard_interrupt("stop now"))
 
-    def stop_during(write):
-        """Run *write*, which waits a second for the lock, and stop the child while it waits."""
-        done = threading.Event()
+    assert (len(turn.acted), len(turn.requests), turn.waits, turn.ran) == (1, 1, [], [])
+    assert turn.result["failure_reason"] == BUSY
+    assert (turn.result["interrupted"], turn.result["interrupt_message"]) == (True, "stop now")
 
-        def stop():
-            if not done.wait(0.2):
-                landed.append(blocked)
-                agent.hard_interrupt("stop now")
-        stopper = threading.Thread(target=stop)
-        stopper.start()
-        try:
-            return write()
-        finally:
-            done.set()
-            stopper.join()
 
-    record, save, waits = type(db.messages).record_tool_attempt, agent._persist_session, []
+# What else a storage-failed turn can leave behind. Each must reach the retried turn, once.
 
-    def record_behind_a_holder(self, *args, **kwargs):
-        lock.__enter__()
-        def write():
-            return record(self, *args, **kwargs)
-        return stop_during(write) if blocked == "tool-start write" else write()
+@pytest.mark.parametrize("blocked", ["tool-start write", "closing save"])
+def test_a_steer_queued_while_a_write_waits_on_the_lock_reaches_the_retry_once(tmp_path, monkeypatch, blocked):
+    """The turn's end drains the steer into its result, so the retry's own message has to carry it."""
+    turn = _BlockedTurn(tmp_path, monkeypatch, [_calls_tool("call_1"), _calls_tool("call_2"), _mock_response("done")],
+                        blocked=blocked, act=lambda agent: agent.steer("use the staging endpoint"))
 
-    def closing_save(*args, **kwargs):
-        return stop_during(lambda: save(*args, **kwargs)) if blocked == "closing save" else save(*args, **kwargs)
+    assert turn.acted == [True] and turn.result["completed"] is True
+    assert turn.times_sent("use the staging endpoint") == [0, 1, 1]  # the third request replays the same row
+    carrier, = [m for m in turn.requests[1] if "use the staging endpoint" in str(m["content"])]
+    assert carrier["role"] == "user" and carrier is turn.requests[1][-1]
+    assert turn.ledger.missed() is None and not turn.result.get("pending_steer")  # not also reported as missed
 
-    def wait(_child, _delay):  # the lock is free by the retry, so only the stop can keep the model from being called
-        waits.append(1)
-        lock.__exit__(None, None, None)
 
-    monkeypatch.setattr(type(db.messages), "record_tool_attempt", record_behind_a_holder)
-    monkeypatch.setattr(agent, "_persist_session", closing_save)
-    monkeypatch.setattr(storage_retry, "_wait", wait)
-    model = agent.client.chat.completions.create
-    model.side_effect = [
-        _mock_response(content="", finish_reason="tool_calls", tool_calls=[_mock_tool_call(call_id="call_1")]),
-        _mock_response(content="ran again after the stop"),
-    ]
-    try:
-        result = storage_retry.run_child_turn(agent, "Look it up", task_id="t")
-    finally:
-        if not waits:
-            lock.__exit__(None, None, None)
-        db.close()
+def test_a_transferred_steer_stays_buffered_and_reaches_the_retry_once(tmp_path, monkeypatch):
+    """A ticketed steer is its owner's to withdraw: the turn's end leaves it in the buffer, not in the result."""
+    turn = _BlockedTurn(tmp_path, monkeypatch, [_calls_tool("call_1"), _calls_tool("call_2"), _mock_response("done")],
+                        act=lambda agent: agent.steer("use the staging endpoint", ticket="t1"))
 
-    assert (landed, model.call_count, waits, ran) == ([blocked], 1, [], [])
-    assert result["failure_reason"] == BUSY
-    assert (result["interrupted"], result["interrupt_message"]) == (True, "stop now")
+    assert turn.times_sent("use the staging endpoint") == [0, 0, 1]  # after the retry's first tool result
+    assert turn.agent.steer_evidence("t1") == "consumed" and turn.ledger.missed() is None
+
+
+def test_a_correction_taken_before_the_failure_reaches_the_retry_once(tmp_path, monkeypatch):
+    """A redirect is accepted only during a model request and becomes a row before any write can end the turn."""
+    def redirected(agent):
+        assert agent.redirect("use the staging endpoint")
+        return _mock_response("dropped answer")
+    turn = _BlockedTurn(tmp_path, monkeypatch, [redirected, _calls_tool("call_1"), _mock_response("done")])
+
+    assert turn.waits and turn.result["completed"] is True
+    assert turn.times_sent("use the staging endpoint") == [0, 1, 1]
+
+
+@pytest.mark.parametrize("blocked, on_call", [("tool-start write", "call_2"), ("tool-result save", "call_1")])
+def test_a_finished_tool_call_and_its_result_reach_the_retry_once(tmp_path, monkeypatch, blocked, on_call):
+    """Both a result the model already read and one whose save was refused: the tool is not run again for either."""
+    before = [_calls_tool("call_1"), _calls_tool("call_2")][:2 if on_call == "call_2" else 1]
+    turn = _BlockedTurn(tmp_path, monkeypatch, [*before, _mock_response("done")], blocked=blocked, on_call=on_call)
+
+    assert turn.waits and turn.result["completed"] is True and turn.ran == [1]
+    result, = [m for m in turn.requests[-1] if m.get("tool_call_id") == "call_1"]
+    assert "ok" in result["content"]
+    assert sum(call["id"] == "call_1" for m in turn.requests[-1] for call in m.get("tool_calls") or ()) == 1
+
+
+def test_a_steer_no_retry_delivered_is_still_reported_as_missed():
+    """The save before every retry is refused: the original result comes back with its steer. A retry that ends
+    before the model read the steer leaves it open in the child's ledger."""
+    class Child:
+        session_id, saves, buffered = "s", False, None
+
+        def __init__(self):
+            self.messages_sent, self.buffered = [], None
+
+        def steer(self, text):
+            self.buffered = text
+            return True
+
+        def _drain_pending_steer(self):
+            text, self.buffered = self.buffered, None
+            return text
+
+        def run_conversation(self, user_message, **_kw):
+            self.messages_sent.append(user_message)
+            if len(self.messages_sent) > 1:
+                return {"failed": True, "failure_reason": "provider", "messages": []}
+            self.steer("use staging")
+            return {"failed": True, "failure_reason": BUSY, "messages": [{"role": "user", "content": "x"}],
+                    "pending_steer": self._drain_pending_steer()}
+
+        def _flush_messages_to_session_db(self, _messages, _history):
+            return self.saves
+
+    refused, unread = Child(), Child()
+    unread.saves = True
+    for child in (refused, unread):
+        _SteerLedger(None).attach(child)
+        child.result = storage_retry.run_child_turn(child, "x")
+        assert child._steer_ledger.missed() == "use staging"
+    assert len(refused.messages_sent) == 1 and refused.result["pending_steer"] == "use staging"
+    assert len(unread.messages_sent) == 2
 
 
 def test_a_child_stopped_during_its_last_retry_is_not_left_resumable():

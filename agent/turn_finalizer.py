@@ -933,7 +933,8 @@ def finalize_turn(
         stopped = _turn_exit_reason == "session_persistence_failed"
         explained = stopped and bool(final_response)
         cause = agent._last_persistence_error_cause if stopped else None
-        stopped_by = getattr(agent, "_last_lock_wait", None)
+        from agent.storage_busy import last_lock_wait
+        stopped_by = last_lock_wait(agent)
         from agent.turn_usage import flush_pending_moa_usage
         with _tail.step("persist"):
             flush_pending_moa_usage(agent)
