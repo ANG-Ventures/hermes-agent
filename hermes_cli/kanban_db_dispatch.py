@@ -10421,22 +10421,17 @@ def _default_spawn(
         # profile-local worker sessions still register configured hooks.
         "--accept-hooks",
     ]
-    # Per-task force-loaded skills. Each name goes in its own
-    # `--skills X` pair rather than a single comma-joined arg: the CLI
-    # accepts both forms (action='append' + comma-split), but
-    # per-name pairs are easier to read in `ps` output and avoid any
-    # quoting ambiguity if a skill name ever contains unusual chars.
-    # Bundled kanban-worker skill — only inject when it actually resolves for
-    # the home the worker runs under (preloading a missing skill is fatal at
-    # CLI startup; the lifecycle contract still ships via KANBAN_GUIDANCE).
-    if _kb._kanban_worker_skill_available(env.get("HERMES_HOME")):
-        cmd.extend(["--skills", "kanban-worker"])
-    # Per-task force-loaded skills, one `--skills X` pair each. Dedupe against
-    # the built-in so we don't double-load kanban-worker.
-    if task.skills:
-        for sk in task.skills:
-            if sk and sk != "kanban-worker":
-                cmd.extend(["--skills", sk])
+    # The standing worker skill and the toolsets: the normal start, or the cut-down one the card's
+    # `loadout: closed` line asks for. A skill the home cannot load is left out: preloading a missing
+    # one is fatal at CLI startup, and the lifecycle contract still ships via KANBAN_GUIDANCE.
+    from hermes_cli.kanban_worker_loadout import standing_loadout
+    standing_skill, worker_toolsets = standing_loadout(
+        task, env.get("HERMES_HOME"), _root_kanban_cfg(), _resolve_worker_cli_toolsets(env.get("HERMES_HOME")),
+        _kb._kanban_worker_skill_available(env.get("HERMES_HOME")))
+    # One `--skills X` pair per name: easier to read in `ps`, no quoting ambiguity. Then the card's own.
+    for sk in dict.fromkeys([standing_skill, *(task.skills or ())]):
+        if sk and (sk == standing_skill or sk != "kanban-worker"):
+            cmd.extend(["--skills", sk])
     if task.model_override:
         # Provider resolution precedence: an explicit provider_override wins;
         # otherwise accept the fork's ``provider/model`` partition form encoded
@@ -10485,7 +10480,6 @@ def _default_spawn(
     # branch, not a nested one.
     if task.reasoning_effort:
         cmd.extend(["--reasoning", task.reasoning_effort])
-    worker_toolsets = _resolve_worker_cli_toolsets(env.get("HERMES_HOME"))
     if worker_toolsets:
         cmd.extend(["--toolsets", ",".join(worker_toolsets)])
     cmd.extend([
