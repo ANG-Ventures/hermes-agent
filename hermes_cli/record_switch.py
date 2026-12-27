@@ -59,6 +59,7 @@ def _parse(section: Any) -> Mapping[str, Mode]:
 def _read(path: Path) -> Mapping[str, Mode]:
     from utils import file_signature
     from hermes_cli import kanban_db as kb
+    from hermes_cli.config_backend import ConfigBackendUnavailable
 
     try:
         sig = file_signature(os.stat(path))
@@ -69,7 +70,8 @@ def _read(path: Path) -> Mapping[str, Mode]:
         return cached[1]
     try:
         out = _parse(kb._board_home_config_raw(path).get("records"))
-    except Exception as exc:   # not cached: a transient failure must not keep a writer off (Prism b487ee6273cb)
+    except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- off is the safe mode; logged below. The backend's outage is a SystemExit
+        # Not cached: a transient failure must not keep a writer off (Prism b487ee6273cb).
         if _WARNED.get(str(path)) != sig:
             _WARNED[str(path)] = sig
             _log.warning("records unreadable in %s (%s); every record switch reads off", path, type(exc).__name__)

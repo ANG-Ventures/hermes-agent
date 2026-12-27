@@ -18,6 +18,7 @@ from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
 from tests.hermes_cli import kanban_records_board as rec
 from hermes_cli import conversations
+from hermes_cli.config_backend import ConfigBackendUnavailable
 
 ROOM = "!room:example.org"
 ALICE, BOB = "@alice:example.org", "@bob:example.org"
@@ -248,7 +249,7 @@ def test_a_profile_rename_moves_every_conversation_of_the_profile(home):
     assert (row.profile, row.current_session_id) == ("new", route.session_id)
     assert conversations.get(leftover).conversation_id == cid
     assert _cli("cli-1", "new") == terminal
-    assert conversations.of_profile("old") == []
+    assert conversations.live("old") == []
     assert _id(store, other.session_key, "bystander")
 
 
@@ -279,7 +280,7 @@ def test_a_profile_renamed_while_the_gateway_is_down_keeps_its_conversations(hom
         store.get_or_create_session(_discord())
 
     assert _id(_loaded(store), key.replace(":old:", ":new:"), "new") == cid
-    assert conversations.of_profile("old") == []
+    assert conversations.live("old") == []
 
 
 def test_a_standalone_profile_gateway_writes_under_its_own_name(home, monkeypatch):
@@ -296,19 +297,29 @@ def test_a_standalone_profile_gateway_writes_under_its_own_name(home, monkeypatc
 
 # --- backfill, switch, failures ----------------------------------------------------------------------
 
-def test_the_backfill_gives_two_keys_of_one_chat_one_conversation(home, caplog):
-    """Both routes are live and name one address: the last used one has the row, the other's session is listed."""
+def test_two_live_routes_of_one_chat_never_lead_to_each_others_conversation(home, caplog):
+    """Both routes name one address: the last used one has it. The other has a conversation without an address
+    until a fold, so a lookup of its session never answers with the newer route's conversation."""
     older = _entry("agent:main:discord:dm:C1", "s-older", _discord(chat_type="dm"), age_h=5)
     newer = _entry("agent:main:discord:thread:C1:C1", "s-newer", _discord(chat_type="thread", thread_id="C1"))
     _seed_routes(home, older, newer, _entry("agent:main:discord:dm:C2", "s2", _discord("C2", "dm")))
     with caplog.at_level("WARNING"):
         store = _loaded(_open(home))
-        cid = _id(store, newer.session_key)
-    assert cid and _id(store, older.session_key) is None
-    assert conversations.get(cid).current_session_id == "s-newer"
-    assert conversations.of_session("s-older") == conversations.of_session("s-newer") == cid
-    assert conversations.of_session("s2") not in (None, cid)
+        cid, other = _id(store, newer.session_key), _id(store, older.session_key)
+    assert None not in (cid, other) and cid != other
+    assert (conversations.of_session("s-newer"), conversations.of_session("s-older")) == (cid, other)
+    assert conversations.get(other).current_session_id == "s-older"
+    assert (conversations.get(cid).chat_id, conversations.get(other).chat_id) == ("C1", "")
     assert any("name one chat" in record.message for record in caplog.records)
+
+    # The fold makes them one, and both ids and both sessions lead to it.
+    with store._lock:
+        kept = store._entries.pop(older.session_key)
+        store._conversation_moved(newer.session_key, [(older.session_key, kept),
+                                                      (newer.session_key, store._entries[newer.session_key])])
+    store._routes_saved()
+    assert _id(store, newer.session_key) == cid
+    assert conversations.get(other).conversation_id == conversations.of_session("s-older") == cid
 
 
 def test_off_writes_nothing_and_switching_on_needs_no_restart(home):
@@ -331,6 +342,81 @@ def test_off_writes_nothing_and_switching_on_needs_no_restart(home):
     path.rename(path.with_suffix(".aside"))
     store.update_session(group.session_key)
     assert _id(store, group.session_key) and _id(store, quiet.session_key)
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+def test_a_thread_that_cannot_start_never_reaches_the_save(home, monkeypatch, caplog, mode):
+    rec.switch(home, conversations=mode)
+    store = _open(home, _matrix_config(False))
+    real, refused = threading.Thread.start, []
+
+    def start(thread):
+        if thread.name == "conversation-writer":
+            refused.append(thread)
+            raise RuntimeError("can't start new thread")
+        real(thread)
+    monkeypatch.setattr(threading.Thread, "start", start)
+    with caplog.at_level("WARNING"):
+        dm = store.get_or_create_session(_matrix("dm"))
+        group = store.get_or_create_session(_matrix("group"))
+        fresh = store.reset_session(group.session_key)
+    assert store.peek_session_id(group.session_key) == fresh.session_id != dm.session_id
+    assert bool(refused) is (mode == "shadow"), "off starts no thread"
+    assert store._conversations.drain(0), "nothing is running, so nothing may wait for it"
+    assert len([r for r in caplog.records if "can't start new thread" in r.message]) == (mode == "shadow")
+
+    monkeypatch.setattr(threading.Thread, "start", real)
+    store.update_session(group.session_key)
+    _settled(store)
+    assert conversations.conversations_db_path().exists() is (mode == "shadow")
+    if mode == "shadow":
+        assert conversations.get(_id(store, group.session_key)).current_session_id == fresh.session_id
+
+
+@pytest.mark.parametrize("error", [RuntimeError("boom"), ConfigBackendUnavailable("config plane is down")])
+def test_a_switch_that_cannot_be_read_never_reaches_the_save(home, monkeypatch, error):
+    """The config backend reports its outage as a SystemExit, which would end the caller's turn."""
+    from hermes_cli import kanban_db
+
+    def fail(_path):
+        raise error
+    monkeypatch.setattr(kanban_db, "_board_home_config_raw", fail)
+    store = _open(home)
+    key = store.get_or_create_session(_discord()).session_key
+    assert store.reset_session(key).session_id == store.peek_session_id(key)
+    assert not conversations.conversations_db_path().exists()
+
+
+def test_off_queues_nothing(home):
+    rec.switch(home, conversations="off")
+    store = _open(home, _matrix_config(False))
+    store.get_or_create_session(_matrix("dm"))
+    store.get_or_create_session(_matrix("group"))
+    writer = store._conversations
+    assert (writer._thread, writer._moves, writer._due) == (None, [], False)
+
+
+def test_a_store_from_a_newer_release_is_left_alone_with_one_warning(home, caplog):
+    path = conversations.conversations_db_path()
+    path.parent.mkdir()
+    conn = sqlite3.connect(path)
+    for statement in (*conversations._SCHEMA, "PRAGMA user_version = 9999"):
+        conn.execute(statement)
+    conn.commit()
+    conn.close()
+    before = path.read_bytes()
+    with caplog.at_level("WARNING"):
+        store = _open(home)
+        key = store.get_or_create_session(_discord()).session_key
+        for _ in range(3):
+            _settled(store)
+            fresh = store.reset_session(key)
+        _settled(store)
+    assert store.peek_session_id(key) == fresh.session_id
+    assert path.read_bytes() == before
+    assert len([r for r in caplog.records if "9999" in r.message]) == 1
+    with pytest.raises(conversations.ConversationStoreUnavailable):  # not "no such conversation"
+        conversations.of_session("s1")
 
 
 def test_a_failed_write_is_logged_and_the_next_save_repairs_it(home, monkeypatch, caplog):
@@ -365,6 +451,68 @@ def test_a_key_change_whose_move_was_never_written_keeps_the_id(home):
     _settled(store).close_all_db_handles()
     rec.switch(home, conversations="on")
     assert _id(_loaded(_open(home, _matrix_config(False))), group.session_key) == cid
+
+
+def test_routes_another_process_changed_while_off_have_rows_after_a_reload(home):
+    """This process cannot see them before: it does not route by them either. So the check of the live step
+    runs after a restart."""
+    mine = _open(home)
+    changed, quiet = (mine.get_or_create_session(_discord(chat)) for chat in ("A", "B"))
+    cid = _id(mine, changed.session_key)
+    rec.switch(home, conversations="off")
+    other = _loaded(_open(home))
+    fresh = other.reset_session(changed.session_key)
+    added = other.get_or_create_session(_discord("C"))
+    other.close_all_db_handles()
+    rec.switch(home, conversations="shadow")
+
+    reloaded = _loaded(_open(home))
+
+    assert _id(reloaded, changed.session_key) == cid
+    assert conversations.get(cid).current_session_id == fresh.session_id
+    assert {row.session_key for row in conversations.live()} == {
+        changed.session_key, quiet.session_key, added.session_key}
+
+
+def test_a_rename_that_only_the_routes_show_keeps_every_id(home):
+    """Another process moved the routes while the switch was off, and no profile names its old name."""
+    config = GatewayConfig(multiplex_profiles=True)
+    store = _open(home, config)
+    routes = [store.get_or_create_session(_discord(chat, profile="old")) for chat in ("A", "B")]
+    ids = [_id(store, route.session_key, "old") for route in routes]
+    terminal = _cli("cli-1", "old")
+    store.close_all_db_handles()
+    rec.switch(home, conversations="off")
+    other = _loaded(_open(home, config))
+    assert other.rekey_profile_routing("old", "new") == 2
+    keys = [route.session_key.replace(":old:", ":new:") for route in routes]
+    other.reset_session(keys[1])  # this chat has a new session too: the other one shows the rename
+    other.close_all_db_handles()
+    rec.switch(home, conversations="shadow")
+
+    store = _loaded(_open(home, config))
+
+    assert [_id(store, key, "new") for key in keys] == ids
+    assert _cli("cli-1", "new") == terminal
+    assert conversations.live("old") == []
+
+
+def test_a_copy_of_a_profile_that_still_exists_never_takes_its_conversations(home):
+    (home / "profiles" / "work").mkdir(parents=True)
+    (home / "profiles" / "work" / "config.yaml").write_text("{}\n", encoding="utf-8")
+    theirs = conversations.upsert(_discord(), profile="work", session_id="s1", session_key="agent:work:discord:group:C1:U1")
+    _seed_routes(home, _entry("agent:copy:discord:group:C1:U1", "s1", _discord(profile="copy")))
+    mine = _id(_loaded(_open(home, GatewayConfig(multiplex_profiles=True))), "agent:copy:discord:group:C1:U1", "copy")
+    assert mine not in (None, theirs)
+    assert conversations.get(theirs).profile == "work"
+
+
+def test_an_empty_file_left_by_a_crash_becomes_the_store(home):
+    path = conversations.conversations_db_path()
+    path.parent.mkdir()
+    path.touch(mode=0o600)
+    store = _open(home)
+    assert _id(store, store.get_or_create_session(_discord()).session_key)
 
 
 def test_a_slow_store_holds_up_neither_the_turn_nor_the_event_loop(home, monkeypatch):
@@ -443,3 +591,47 @@ def test_a_keyless_move_sees_a_keyed_chat_that_holds_its_session(home):
         conversations.rekey(moving, None, profile="new")
     assert (refused.value.conversation_id, refused.value.holder_id) == (moving, there)
     assert conversations.get(moving).profile == "old"
+
+
+# --- the store: one session, several chats --------------------------------------------------------------
+
+def _keyed(chat, session, profile="default"):
+    return conversations.upsert(_discord(chat), profile=profile, session_key=f"k-{chat}", session_id=session)
+
+
+def test_a_session_that_several_chats_ran_is_never_guessed(home):
+    first, second = _keyed("C1", "s1"), _keyed("C2", "s1")
+    with pytest.raises(conversations.ConversationConflict) as unknown:
+        conversations.of_session("s1")
+    assert {unknown.value.conversation_id, unknown.value.holder_id} == {first, second}
+    _keyed("C2", "s2")
+    assert conversations.of_session("s1") == first, "only one of them still runs it"
+    _keyed("C1", "s3")
+    with pytest.raises(conversations.ConversationConflict):
+        conversations.of_session("s1")
+    conversations.merge(first, second)
+    assert conversations.of_session("s1") == second
+
+
+def test_a_rename_keeps_two_chats_that_share_a_session_apart(home):
+    ids = [_keyed("C1", "s1", "old"), _keyed("C2", "s1", "old"), _cli("s1", "old")]
+    assert conversations.rename_profile("old", "new", "agent:old:", "agent:new:") == []
+    assert [conversations.get(cid).conversation_id for cid in ids] == ids
+    assert {conversations.get(cid).profile for cid in ids} == {"new"}
+
+
+def test_a_session_without_a_key_that_gains_a_route_is_one_conversation(home):
+    """The same platform and session: the chat got a key. A chat of another platform that resumes it is another."""
+    def keyless(session):
+        return conversations.upsert(_discord("X"), profile="default", session_key=None, session_id=session)
+    first = keyless("solo")
+    assert _keyed("X", "solo") == first == keyless("solo")
+    assert conversations.get(first).session_key == "k-X"
+
+    second = keyless("later")  # and the route exists already
+    assert second != first and _keyed("X", "later") == first
+    assert conversations.get(second).conversation_id == conversations.of_session("later") == first
+
+    terminal = _cli("tty", "default")
+    assert _keyed("X", "tty") == first
+    assert conversations.get(terminal).conversation_id == terminal
