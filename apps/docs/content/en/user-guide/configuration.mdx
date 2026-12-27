@@ -1575,7 +1575,7 @@ context:
   engine: "lcm"          # must match the plugin's name
 ```
 
-LCM keeps its own database, `lcm.db`. A process that holds that database's write lock for 2 seconds or more records it (process, write name, seconds held, seconds in commit) in `lcm.db.lockholders/history.jsonl` next to the database, at most 8 MB. To switch the record off:
+LCM keeps its own database, `lcm.db`. A process that holds that database's write lock for 2 seconds or more records it (process, write name, seconds held, seconds in commit) in `lcm.db.lockholders/history.jsonl` next to the database, at most 8 MB. A record with `includes_wait: true` counts from before the write's first statement, so up to `first_stmt_s` of its `held_s` may be time spent waiting for the lock. To switch the record off:
 
 ```yaml
 lcm:

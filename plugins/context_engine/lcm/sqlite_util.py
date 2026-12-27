@@ -110,24 +110,23 @@ _LEDGERED_CALLS = frozenset({"execute", "executemany", "executescript", "commit"
 _COMMIT = re.compile(r"\s*(?:COMMIT|END)\b", re.I)
 _WRITE = re.compile(
     r"\s*(?:(?P<begin>BEGIN\s+(?:IMMEDIATE|EXCLUSIVE))\b"
-    r"|(?:(?P<dml>INSERT|REPLACE|UPDATE|DELETE)|CREATE|DROP|ALTER)\s+(?:OR\s+\w+\s+)?(?:UNIQUE\s+|VIRTUAL\s+)?"
+    r"|CREATE\s+TEMP(?:ORARY)?\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\"`\[]?(?P<temp>\w+)"
+    r"|(?:INSERT|REPLACE|UPDATE|DELETE|CREATE|DROP|ALTER)\s+(?:OR\s+\w+\s+)?(?:UNIQUE\s+|VIRTUAL\s+)?"
     r"(?:(?:INTO|FROM|TABLE|INDEX|TRIGGER)\s+)?(?:IF\s+(?:NOT\s+)?EXISTS\s+)?[\"`\[]?(?P<table>(?!TEMP\b)\w+))", re.I)
-# Written by every turn and every compaction, in Python's implicit transactions.
-_HOT_TABLES = frozenset({"messages", "summary_nodes"})
 _LEDGER_PLUMBING = frozenset({"_write_transaction", "_begin_write", "__enter__", "wrapper", "wrapped", "execute"})
-# Same floor as the ledger itself (lockowners._HOLD_RECORD_MIN_S).
-_AMBIGUOUS_STATEMENT_MIN_S = 2.0
 
 
 class _HoldLedger:
     """Records one connection's holds of the ``lcm.db`` write lock of 2 s or more, in the format and with the code
     state.db uses (``persistence_assembly.write_lock_ledger``), under ``<lcm.db>.lockholders/history.jsonl``.
+    It only observes: it never runs SQL of its own, and never opens, commits or rolls back a transaction.
     Every method runs under the connection's guard lock. Off: ``lcm.lock_hold_ledger: false``."""
 
-    __slots__ = ("_api", "_path", "_token")
+    __slots__ = ("_api", "_path", "_temp_tables", "_token")
 
     def __init__(self, api, path: str) -> None:
         self._api, self._path, self._token = api, path, None
+        self._temp_tables: set[str] = set()  # a write to one never takes the lock on lcm.db
 
     def run(self, raw: sqlite3.Connection, name: str, args: tuple, kwargs: dict):
         """Call ``raw.<name>`` and note where the write lock was taken and let go."""
@@ -140,48 +139,30 @@ class _HoldLedger:
             finally:
                 self.settle(raw)
         write = _WRITE.match(sql)
-        if write is None:
+        if write is not None and write["temp"]:
+            self._temp_tables.add(write["temp"].lower())
+        if write is None or write["temp"] or (write["table"] or "").lower() in self._temp_tables:
             return getattr(raw, name)(*args, **kwargs)
         self._api.ensure_watchdog()
-        started = time.monotonic()
-        exact, opened_here = write["begin"] is not None, False
-        if (write["dml"] and write["table"] in _HOT_TABLES
-                and raw.isolation_level is not None and not raw.in_transaction):
-            # Python would run a plain BEGIN here and the statement itself would then wait for the lock. IMMEDIATE
-            # takes the same lock with the same busy timeout, and tells the wait from the hold. Never for DDL: the
-            # CREATE ... IF NOT EXISTS of every engine load must not queue for the lock.
-            raw.execute("BEGIN IMMEDIATE")
-            opened_here = True
-            self._start(started)
+        began = self._api.hold_clock()
         try:
             result = getattr(raw, name)(*args, **kwargs)
-        except BaseException:
-            if opened_here and raw.in_transaction:
-                raw.rollback()  # nothing but the failed statement is in it, and the caller may never end it
-            self.settle(raw)
+        except sqlite3.IntegrityError:  # it had the lock, and keeps it while the caller's transaction is open
+            self._wait_plus_hold(raw, began)
             raise
-        if exact:
-            self._start(started)
-        elif self._token is None and not self._is_temp(raw, write["table"]):
-            self._ambiguous(raw, time.monotonic() - started)
+        if write["begin"]:
+            self._token = self._api.hold_started(self._path, _write_op(), defer=True,
+                                                 waited_s=round(time.monotonic() - began[0], 1))
+        else:
+            self._wait_plus_hold(raw, began)
         return result
 
-    @staticmethod
-    def _is_temp(raw: sqlite3.Connection, table: str | None) -> bool:
-        """A write to a TEMP table never takes the lock on lcm.db."""
-        return table is None or raw.execute(
-            "SELECT 1 FROM temp.sqlite_master WHERE name = ?", (table,)).fetchone() is not None
-
-    def _start(self, started: float) -> None:
-        self._token = self._api.hold_started(self._path, _write_op(), defer=True,
-                                             waited_s=round(time.monotonic() - started, 1))
-
-    def _ambiguous(self, raw: sqlite3.Connection, took: float) -> None:
-        """The lock was taken inside one statement (autocommit, DDL, or a write in a plain BEGIN or SAVEPOINT), so
-        its time may be waiting or holding. ``first_stmt_s`` says so; ``held_s`` counts only what came after it."""
-        slow = {"first_stmt_s": round(took, 1)} if took >= _AMBIGUOUS_STATEMENT_MIN_S else {}
-        if slow or raw.in_transaction:
-            self._token = self._api.hold_started(self._path, _write_op(), defer=True, record=bool(slow), **slow)
+    def _wait_plus_hold(self, raw: sqlite3.Connection, began: tuple) -> None:
+        """The lock was taken somewhere inside one statement (Python's implicit transaction, a SAVEPOINT, autocommit),
+        so the wait for it cannot be told from the hold. ``held_s`` runs from before that statement and is an upper
+        bound; without ``first_stmt_s``, the statement's own time, it is a lower bound."""
+        self._token = self._api.hold_started(self._path, _write_op(), defer=True, began=began, includes_wait=True,
+                                             first_stmt_s=round(time.monotonic() - began[0], 1))
         self.settle(raw)
 
     def run_exit(self, raw: sqlite3.Connection, exc: tuple):

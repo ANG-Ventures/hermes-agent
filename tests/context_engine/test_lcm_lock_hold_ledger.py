@@ -1,5 +1,5 @@
 """The lcm.db write-lock hold ledger (t_1792b8ac): which holds it records, what it calls them, and that it stays out
-of the way: no record for a waiter or a TEMP write, nothing written by the writer's thread, off by config."""
+of the way: no SQL of its own, no record for a TEMP write, nothing written by the writer's thread, off by config."""
 
 import json
 import sqlite3
@@ -50,7 +50,7 @@ def test_a_slow_ingest_batch_is_recorded_with_its_writer_name(tmp_path, monkeypa
     assert rec["state"] == "released" and rec["held_s"] >= 0.3 and "commit_s" in rec and "PID" in rec["who"]
 
 
-def test_the_wait_for_the_lock_is_not_counted_as_a_hold(tmp_path):
+def test_a_wait_inside_an_implicit_transaction_is_marked_and_can_be_subtracted(tmp_path):
     holder, waiter = _plain(tmp_path / "lcm.db"), _plain(tmp_path / "lcm.db", timeout=10)
     holder.execute("INSERT INTO messages VALUES (1)")
     release = threading.Timer(0.5, holder.commit)
@@ -58,7 +58,20 @@ def test_the_wait_for_the_lock_is_not_counted_as_a_hold(tmp_path):
     waiter.execute("INSERT INTO messages VALUES (2)")
     waiter.commit()
     release.join()
-    (rec,) = _records(tmp_path / "lcm.db")  # the holder's; the waiter waited 0.5 s and held for nothing
+    held, waited = sorted(_records(tmp_path / "lcm.db"), key=lambda r: r["first_stmt_s"])
+    assert held["held_s"] >= 0.4 and held["first_stmt_s"] < 0.3
+    assert waited["includes_wait"] and waited["held_s"] >= 0.4 and waited["held_s"] - waited["first_stmt_s"] < 0.3
+
+
+def test_the_wait_of_a_begin_immediate_is_not_counted_as_a_hold(tmp_path):
+    holder, waiter = _plain(tmp_path / "lcm.db"), _plain(tmp_path / "lcm.db", timeout=10)
+    holder.execute("BEGIN IMMEDIATE")
+    release = threading.Timer(0.5, holder.commit)
+    release.start()
+    waiter.execute("BEGIN IMMEDIATE")
+    waiter.commit()
+    release.join()
+    (rec,) = _records(tmp_path / "lcm.db")
     assert rec["held_s"] >= 0.4 and rec["waited_s"] == 0.0
 
 
@@ -114,6 +127,89 @@ def test_a_failed_write_does_not_keep_the_lock(tmp_path):
     other.close()
 
 
+def _switch(tmp_path, on: bool) -> None:
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    (home / "config.yaml").write_text(f"lcm:\n  lock_hold_ledger: {str(on).lower()}\n")
+    lcm_config._reset_config_yaml_cache()
+
+
+def _partial_insert(db: Path):
+    """INSERT OR FAIL keeps the rows it wrote before the violation; the caller catches the error and commits."""
+    conn = guard_connection(sqlite3.connect(db))
+    conn.execute("CREATE TABLE messages(id INTEGER PRIMARY KEY)")
+    with pytest.raises(sqlite3.Error) as err:
+        conn.execute("INSERT OR FAIL INTO messages (id) VALUES (1), (1)")
+    in_transaction = conn.in_transaction
+    conn.commit()
+    return conn._ledger, (type(err.value), str(err.value), in_transaction,
+                          conn.execute("SELECT id FROM messages").fetchall())
+
+
+def _two_threads_one_connection(db: Path):
+    """Thread B writes on the connection just before thread A's INSERT, which fails, reaches SQLite; then B commits."""
+
+    class Paused(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if "no_such_column" in sql:
+                insert = super().execute
+                other = threading.Thread(target=lambda: insert("INSERT INTO metadata VALUES ('B')"))
+                other.start()
+                other.join()
+            return super().execute(sql, *args)
+
+    raw = sqlite3.connect(db, factory=Paused, check_same_thread=False)
+    conn = guard_connection(raw)
+    conn.execute("CREATE TABLE messages(a)")
+    conn.execute("CREATE TABLE metadata(k)")
+    with pytest.raises(sqlite3.Error) as err:
+        conn.execute("INSERT INTO messages (no_such_column) VALUES (1)")
+    in_transaction = conn.in_transaction
+    raw.commit()
+    return conn._ledger, (type(err.value), str(err.value), in_transaction,
+                          conn.execute("SELECT k FROM metadata").fetchall())
+
+
+@pytest.mark.parametrize("scenario,rows", [(_partial_insert, [(1,)]), (_two_threads_one_connection, [("B",)])])
+def test_a_failed_write_leaves_the_same_rows_and_error_with_the_ledger_on_and_off(tmp_path, scenario, rows):
+    _switch(tmp_path, False)
+    ledger, off = scenario(tmp_path / "off.db")
+    assert ledger is None
+    _switch(tmp_path, True)
+    ledger, on = scenario(tmp_path / "on.db")
+    assert ledger is not None
+    assert on == off
+    assert on[-1] == rows
+
+
+def test_the_ledger_sends_sqlite_nothing_of_its_own(tmp_path):
+    seen = {}
+    for on in (False, True):
+        _switch(tmp_path, on)
+        raw = sqlite3.connect(tmp_path / f"{on}.db")
+        conn = guard_connection(raw)
+        raw.set_trace_callback(seen.setdefault(on, []).append)
+        conn.execute("CREATE TABLE messages(a)")
+        conn.execute("CREATE TEMP TABLE scratch(a)")
+        conn.execute("INSERT INTO scratch VALUES (1)")
+        conn.execute("INSERT INTO messages VALUES (1)")
+        conn.commit()
+        with conn:
+            conn.executemany("INSERT INTO messages VALUES (?)", [(2,), (3,)])
+        conn.close()
+    assert seen[True] == seen[False] and seen[True]
+
+
+def test_a_write_that_fails_on_a_constraint_is_a_hold_until_its_transaction_ends(tmp_path):
+    conn = guard_connection(sqlite3.connect(tmp_path / "lcm.db"))
+    conn.execute("CREATE TABLE messages(id INTEGER PRIMARY KEY)")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO messages VALUES (1), (1)")
+    _hold(0.2)
+    conn.rollback()
+    assert [r["held_s"] >= 0.2 for r in _records(tmp_path / "lcm.db")] == [True]
+
+
 def test_schema_statements_on_a_hot_table_do_not_wait_for_the_lock(tmp_path):
     other = _plain(tmp_path / "lcm.db")
     conn = guard_connection(sqlite3.connect(tmp_path / "lcm.db", timeout=0.1))
@@ -152,10 +248,7 @@ def test_the_writer_thread_writes_no_ledger_file(tmp_path, monkeypatch):
 
 
 def test_config_switches_it_off(tmp_path):
-    home = tmp_path / "home"
-    home.mkdir()
-    (home / "config.yaml").write_text("lcm:\n  lock_hold_ledger: false\n")
-    lcm_config._reset_config_yaml_cache()
+    _switch(tmp_path, False)
     conn = _plain(tmp_path / "lcm.db")
     conn.execute("BEGIN IMMEDIATE")
     _hold(0.2)

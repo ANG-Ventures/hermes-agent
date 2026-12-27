@@ -373,21 +373,29 @@ def ensure_watchdog() -> None:
         _safe_debug("state.db lock-holder watchdog did not start", exc_info=True)
 
 
-def hold_started(db_path, op: str, *, defer: bool = False, record: bool = False, **extra) -> Optional[int]:
+def hold_clock() -> tuple[float, Optional[float]]:
+    """Now, for ``hold_started(began=...)``."""
+    return time.monotonic(), _thread_cpu()
+
+
+def hold_started(db_path, op: str, *, defer: bool = False, began: Optional[tuple[float, Optional[float]]] = None,
+                 **extra) -> Optional[int]:
     """Register a write-lock hold that just began (BEGIN IMMEDIATE succeeded); returns its token.
     Never starts a thread: the caller ran ensure_watchdog() before it took the lock. Never raises:
     a failure here must not break the write. *defer*: the watchdog writes the finished record, not the
-    caller of hold_ended(). *record*: write it however short it is. *extra* fields go into the record."""
+    caller of hold_ended(). *began*: the hold counts from this earlier hold_clock(). *extra* fields go into the record."""
     global _hold_seq
     try:
+        now = hold_clock()
+        t0, cpu0 = began or now
         with _holds_lock:
             _hold_seq += 1
             token = _hold_seq
-            _active_holds[token] = {"db_path": db_path, "op": op, "t0": time.monotonic(), "since": time.time(),
+            _active_holds[token] = {"db_path": db_path, "op": op, "t0": t0, "since": time.time() - (now[0] - t0),
                                     "marked": False, "ended": False, "pid": os.getpid(), "who": None,
                                     "ledger": None, "seq": token, "commit_t0": None,
-                                    "tid": threading.get_ident(), "cpu0": _thread_cpu(), "callback_cpu_s": None,
-                                    "defer": defer, "record": record, "extra": extra}
+                                    "tid": threading.get_ident(), "cpu0": cpu0, "callback_cpu_s": None,
+                                    "defer": defer, "extra": extra}
             _wake.set()
         return token
     except Exception:
@@ -476,7 +484,7 @@ def _hold_ended(token: Optional[int]) -> None:
         return
     now = time.monotonic()
     held = now - hold["t0"]
-    if held >= _HOLD_RECORD_MIN_S or hold["marked"] or hold.get("record"):
+    if held >= _HOLD_RECORD_MIN_S or hold["marked"]:
         fields = _phase_fields(hold, now)
         if hold.get("commit_t0") is None:  # rolled back / raised before commit(): all of it was callback
             fields.update(callback_s=round(held, 1), callback_cpu_s=_callback_cpu(hold))

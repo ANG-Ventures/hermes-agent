@@ -3080,10 +3080,9 @@ def check_external_content_fts_integrity(
     if _fts_needs_rebuild_structural(conn, spec) or _fts_count_parity_mismatch(conn, spec):
         return {"status": "fail", "detail": "structural repair needed"}
 
-    # The INSERT holds the write lock throughout. BEGIN IMMEDIATE lets the hold ledger tell the wait from the hold; on a
-    # connection other threads write through, its ROLLBACK could discard their rows, so only the scan's own gets it.
-    begin, undo = "SAVEPOINT lcm_fts_integrity", ("ROLLBACK TO lcm_fts_integrity", "RELEASE lcm_fts_integrity")
-    if private_conn:
+    savepoint_sql = quote_sql_identifier(f"lcm_fts_integrity_{spec.table_name}")
+    begin, undo = f"SAVEPOINT {savepoint_sql}", (f"ROLLBACK TO {savepoint_sql}", f"RELEASE {savepoint_sql}")
+    if private_conn:  # no other thread's rows to roll back; BEGIN IMMEDIATE lets the hold ledger tell wait from hold
         begin, undo = "BEGIN IMMEDIATE", ("ROLLBACK",)
     try:
         conn.execute(begin)
