@@ -158,9 +158,12 @@ def test_importing_every_shipped_module_has_no_service_or_out_of_home_side_effec
         "LANG": "C.UTF-8",
     }
     safe = os.pathsep.join([str(tmp_path), str(Path("/dev"))])
+    argv = [sys.executable, "-c", _CHILD, str(ROOT), str(report), safe, ",".join(_SERVICE_MANAGERS),
+            str(module_list)]
+    # Linux alone refuses an argument of 128 KiB; this bound fails on macOS too, and earlier.
+    assert max(len(os.fsencode(arg)) for arg in argv) <= 100_000, "pass bulk data to the child by file, not argv"
     proc = subprocess.run(
-        [sys.executable, "-c", _CHILD, str(ROOT), str(report), safe, ",".join(_SERVICE_MANAGERS),
-         str(module_list)],
+        argv,
         cwd=str(tmp_path), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
         encoding="utf-8", errors="replace", timeout=900,
     )
