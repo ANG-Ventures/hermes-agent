@@ -858,7 +858,8 @@ class CLIModelSwitchMixin:
         if not isinstance(agent, GatewayAgent):
             # A kanban worker's in-process AIAgent has no ``once`` / ``restore``, and a pick made before the
             # first message left a snapshot whose key and URL were never resolved. The CLI's route is back:
-            # the next turn resolves it and rebuilds the agent on it, or refuses and says why.
+            # the next turn resolves it like any other turn (fallback chain and pins included) and
+            # rebuilds the agent on the result.
             self._active_agent_route_signature = None
             return
         if hasattr(agent, "switch_model"):
