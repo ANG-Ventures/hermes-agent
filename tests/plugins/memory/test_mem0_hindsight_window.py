@@ -159,6 +159,37 @@ def test_nothing_passes_a_row_the_store_did_not_take(opened, capsys, status):
     assert sorted(f["text"] for f in hs.facts.values() if f["state"] == "valid") == [OLD, UPS]
 
 
+@pytest.mark.parametrize("cmd", ["close", "replay"])
+def test_unknown_delete_requires_reconciliation(stores, make, monkeypatch, capsys, cmd):  # noqa: F811
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_atomic_delete=True)
+    doc = "private-document"
+    hs.retain({"document_id": doc, "content": OLD})
+    assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
+    assert _call(p, "mem0_delete", memory_id=doc)["held"]
+    assert _call(p, "mem0_conclude", conclusion=UPS)["held"]
+    real = hs.handle
+
+    def lost(method, path, *a):
+        result = real(method, path, *a)
+        return (200, {}) if path == "/ext/fleet/memory-delete" else result
+
+    with monkeypatch.context() as m:
+        m.setattr(hs, "handle", lost)
+        assert window.main([cmd, "--store", "hindsight"]) == 1
+    assert not hs.docs and len(hindsight_hold.held()) == 2 and hindsight_hold.active()
+    first = capsys.readouterr().out
+    hs.retain({"document_id": doc, "content": NEW})
+    hs.calls.clear()
+    assert _close("--dry-run") == 1 and "reconcile" in capsys.readouterr().out.lower()
+    rc = _close()
+    assert (rc, len(hs.calls), len(hindsight_hold.held())) == (1, 0, 2), first
+    assert hs.live(doc) == [NEW]
+    for out in (first, capsys.readouterr().out):
+        assert "delete outcome unknown" in out and "reconcile" in out.lower()
+        assert "run the same command" not in out and doc not in out and OLD not in out
+
+
 def test_a_failure_on_this_machine_is_not_blamed_on_the_store(opened, capsys, monkeypatch):
     import agent.secret_scope as scope
     from hermes_constants import get_hermes_home

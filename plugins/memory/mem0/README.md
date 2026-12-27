@@ -243,7 +243,7 @@ On `backend: hindsight` (`hindsight_backend.py`):
   With the setting off, document-only deletes and document scrubs use
   the legacy restore-before-delete sequence; interruption can leave forgotten facts live.
 - **Credentials.** A turn whose extracted facts carry a secret has its document deleted. Hindsight also keeps the turn's
-  text, which this plugin does not scan: the store's own credential scan (mem0-selfhost-deploy) must cover it first.
+  text. Only a scrub-only retry scans that text and the archive too; the store's credential scan must cover the first write.
 - **An outage**: automatic recall injects nothing and logs one line, `mem0_search` answers "store is DOWN", saves and
   turns are queued.
 - **Recall** is `POST /ext/fleet/recall`, one result per document with up to 3 of its facts joined. `rerank_deadline_ms`
@@ -612,7 +612,12 @@ Hourly caps, bulk caps and the secret check apply when a call is held, with the 
 
 `close` replays in the order the calls were made, each under the profile that made it, and keeps holding new writes until
 nothing is left, so none overtakes a held one. It stops at the first row the store does not take (exit 1, window still
-open, nothing passes that row): fix the store and run it again. A row the store refuses for good (HTTP 4xx) or that
+open, nothing passes that row). For an outage before sending, fix the store and retry. For **delete outcome unknown**,
+`replay` and `close` stop even after restart. Reconcile the first row of `hindsight-window-journal.jsonl.replaying`
+against the profile's destructive ledger and the store, including later saves and skipped IDs. With replay stopped,
+retain a private backup and remove only that row once every ID is resolved. Clear only its `delete_unknown` field
+instead if the entire batch is still safe to send. Keep mode 600. Check `--dry-run` before resuming.
+A row the store refuses for good (HTTP 4xx) or that
 cannot be read goes to `hindsight-window-rejected.jsonl`, exit 1. A save keeps the date it was said. A fact from
 `mem0_remember` is skipped at the replay only when the same text is already stored; the near-duplicate skip is off,
 because no reviewer is there to answer it. With `supersedes_retires`, a held correction hides the old fact at the

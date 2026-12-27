@@ -2713,19 +2713,15 @@ class Mem0MemoryProvider(MemoryProvider):
                 resp = self._get_client().search_meta_filtered(
                     "", {"capture_idem": key}, top_k=_CAPTURE_SCRUB_MAX_ROWS)
                 rows = self._unwrap_results(resp)
-                if len(rows) >= _CAPTURE_SCRUB_MAX_ROWS:
-                    raise RuntimeError(
-                        f"capture scrub read hit the {_CAPTURE_SCRUB_MAX_ROWS}-row cap for "
-                        f"capture_idem={key!r}; cannot prove the page is complete — failing closed")
                 erase_turn = self._backend == "hindsight" and self._truthy(self._config.get("hindsight_atomic_delete", False))
                 if scrub_only:
                     if not erase_turn:
                         raise RuntimeError("unfinished atomic scrub: enable hindsight_atomic_delete on this worker")
-                    if not rows:
-                        # A lost reply needs the same archive check as an acknowledged delete.
-                        self._get_client()._none_kept(key)
-                        if self._get_client().document_exists(key):
-                            raise RuntimeError("unfinished atomic scrub: the original document may remain")
+                    rows.extend(self._get_client().scrub_remainder(key))
+                if len(rows) >= _CAPTURE_SCRUB_MAX_ROWS:
+                    raise RuntimeError(
+                        f"capture scrub read hit the {_CAPTURE_SCRUB_MAX_ROWS}-row cap for "
+                        f"capture_idem={key!r}; cannot prove the page is complete — failing closed")
                 return [{"id": r.get("id", ""), "memory": r.get("memory", ""), "erase_turn": erase_turn}
                         for r in rows]
 
@@ -3370,7 +3366,8 @@ class Mem0MemoryProvider(MemoryProvider):
         n = sum(1 for r in results if r["outcome"] in ("fail", "skipped", "partial"))
         if part := sum(1 for r in results if r["outcome"] == "partial"):
             return {"error": f"{n} of {len(results)} ids failed, {part} of them in part: their results say which facts are hidden."}
-        return {"error": f"{n} of {len(results)} ids failed. {_write_failure_text(failure)}"}
+        return {"error": f"{n} of {len(results)} ids failed. {_write_failure_text(failure)}",
+                **({"delete_unknown": True} if getattr(failure, "delete_unknown", False) else {})}
 
     def _was(self, text: str, key: str = "was") -> dict:
         """The stored text for a tool reply or the ledger. On hindsight, none: a row there is a whole

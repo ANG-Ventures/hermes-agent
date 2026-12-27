@@ -7,8 +7,8 @@ fsynced) and answer "held". Never opened, a write pays one stat() of a missing f
 ``close`` keeps the flag up until the journal is empty, so a write made during the replay queues behind the held ones.
 The replay runs each call through the provider's own code, under the profile that made it. It stops at the first row
 the store did not take: the window stays open and nothing passes that row. A row that can never land (HTTP 4xx,
-unreadable) is moved to hindsight-window-rejected.jsonl instead. A crash repeats at most the row it was on, which is
-harmless: a save has a fixed document id, and a forget, restore or delete that is done already changes nothing.
+unreadable) is moved to hindsight-window-rejected.jsonl instead. An unknown delete blocks replay until reconciled:
+a later save may have reused the id.
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ FLAG_NAME = "hindsight-window.flag"
 JOURNAL_NAME = "hindsight-window-journal.jsonl"
 REJECTED_NAME = "hindsight-window-rejected.jsonl"
 REPLAY_LOCK_NAME = "hindsight-window-replay.lock"
+DELETE_UNKNOWN = "delete outcome unknown: reconcile the held delete with the store and check for a later save before proceeding"
 
 
 class Rejected(Exception):
@@ -39,6 +40,10 @@ class Rejected(Exception):
 
 class NotThisProfile(Exception):
     """The profile that made the call is not set up as it was then."""
+
+
+class DeleteUnknown(Exception):
+    """The held delete may have committed. Do not replay it automatically."""
 
 
 class StoreError(Exception):
@@ -206,11 +211,15 @@ def _apply(entry: Dict[str, Any]) -> str:
                     p._land_queued_conclude(args)
                 return ""
             out = p.remember(**args) if tool == "mem0_remember" else json.loads(p.handle_tool_call(tool, args))
+        if out.get("delete_unknown"):
+            raise DeleteUnknown
         if (why := str(out.get("not_retired") or "")).startswith("hiding it failed"):
             raise StoreError(why)  # the correction is stored, the old fact still live: the next run hides it
         if out.get("error"):  # one per id when there are ids: a row is rejected only if every failed id was
             errors = [StoreError(r["error"]) for r in out.get("results") or [] if r.get("error")] or [
                 StoreError(out["error"])]
+    except DeleteUnknown:
+        raise
     except Exception as e:
         errors = [e]
     for e in errors:
@@ -251,9 +260,16 @@ def replay() -> Tuple[int, int, int, str, Counter]:
                 return applied, rejected, 0, "", kept
             for i, line in enumerate(rows):
                 try:
-                    if why := _apply(_parse(line)):
+                    entry = _parse(line)
+                    if entry.get("delete_unknown"):
+                        return applied, rejected, len(held()), DELETE_UNKNOWN, kept
+                    if why := _apply(entry):
                         kept[why] += 1
                     applied += 1
+                except DeleteUnknown:
+                    # Keep the whole batch and its successors behind the same barrier on the next close.
+                    _rewrite(_replaying(), [json.dumps({**entry, "delete_unknown": True}), *rows[i + 1:]])
+                    return applied, rejected, len(held()), DELETE_UNKNOWN, kept
                 except Rejected as e:
                     logger.error("hindsight window replay: a row was set aside in %s: %s", REJECTED_NAME, e)
                     _append(_rejected(), line)
@@ -286,6 +302,8 @@ def dry_run() -> int:
     for line in held():
         try:
             e = _parse(line)
+            if e.get("delete_unknown"):
+                problems[DELETE_UNKNOWN] += 1
             verb = e["tool"].removeprefix("mem0_") if not e["args"].get("restore") else "restore"
             ids = len(e["args"].get("memory_ids") or []) or int(bool(e["args"].get("memory_id")))
             key = (verb, e["agent_id"], e["target"].partition("#")[2])

@@ -419,6 +419,17 @@ class HindsightClient(_DirectRestMem0Client):
     def _saved_text(self, doc: str) -> str:
         return str((self._request("GET", self._doc_path(doc), missing_ok=True) or {}).get("original_text") or "")
 
+    def scrub_remainder(self, doc: str) -> List[dict]:
+        """After a lost delete reply, a clean live fact says nothing about the rest of the turn."""
+        archived, _ = self._facts(document_id=doc, state="invalidated")
+        rows = [_fact_rows([f])[0] for f in archived]
+        original = self._request("GET", self._doc_path(doc), missing_ok=True)
+        if original is not None:
+            if not isinstance(original.get("original_text"), str):
+                raise RuntimeError("unfinished atomic scrub: cannot read original text")
+            rows.append({"id": doc, "memory": original["original_text"]})
+        return rows
+
     def document_exists(self, doc: str) -> bool:
         return self._request("GET", self._doc_path(doc), missing_ok=True) is not None
 
