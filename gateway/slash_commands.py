@@ -30,7 +30,7 @@ from gateway.session_detached import chat_running_key
 from gateway.session_transcript import TranscriptReadError
 from gateway.session_usage import publish_compacted_context
 from gateway.slash_commands_goals import GatewayGoalCommandsMixin
-from gateway import model_cmd_timing as _mct, slash_host
+from gateway import model_cmd_timing as _mct, slash_host, typed_restart_approval
 from gateway.slash_commands_model import GatewayModelCommandsMixin, _model_switch_skew_guard
 from gateway.slash_commands_branch_thread import merge_delta_rows
 from gateway.slash_commands_session import (
@@ -83,10 +83,6 @@ _VOICE_MODE_BY_ARG = {
 # /footer argument -> new enabled state ("" toggles; anything else is a usage error).
 _FOOTER_STATE_BY_ARG = {**dict.fromkeys(("on", "enable", "true", "1"), True),
                         **dict.fromkeys(("off", "disable", "false", "0"), False)}
-
-# /approve modifier tokens -> approval choice (default "once").
-_APPROVE_CHOICE_BY_ARG = {**dict.fromkeys(("always", "permanent", "permanently"), "always"),
-                          **dict.fromkeys(("session", "ses"), "session")}
 
 
 _WINDOWS_UPDATE_HELPER = """
@@ -1862,9 +1858,9 @@ class GatewaySlashCommandsMixin(
         args = event.get_command_args().strip().lower().split()
         session_key, stale, request_ids = self._blocking_approval_or_stale(
             event, "gateway.approval_expired", "gateway.approve.no_pending", resolve_all="all" in args)
-        if stale:
+        if stale := stale or await typed_restart_approval.refusal(self, event, session_key, request_ids, args):
             return stale
-        choices = {_APPROVE_CHOICE_BY_ARG[a] for a in args if a in _APPROVE_CHOICE_BY_ARG}
+        choices = {typed_restart_approval.APPROVE_CHOICE_BY_ARG.get(a, "once") for a in args}
         choice = "always" if "always" in choices else "session" if "session" in choices else "once"
         # Exactly the approvals the sender was checked against, never "the oldest" again. Each settles
         # at its own widest offered tier, so one request without Always never downgrades the batch.
