@@ -15,7 +15,7 @@ On a Webapp that Hermes Cloud itself serves, the section is called **Backup** an
 
 ## Back up
 
-**Back up** runs [`hermes backup`](../reference/cli-commands.md#hermes-backup) on the agent Settings is showing, then asks where to save the zip. The zip holds the whole Hermes home: every agent, memory, persona, skills, conversations, scheduled jobs, settings, and your keys and logins (`.env`, `auth.json`). Keep it private. To restore it, run `hermes import <zip>`.
+**Back up** runs [`hermes backup`](../reference/cli-commands.md#hermes-backup) on the agent Settings is showing, then asks where to save the zip. The zip holds the whole Hermes home: every agent, memory, persona, skills, the default agent's conversations, scheduled jobs, settings, and your keys and logins (`.env`, `auth.json`). The conversation history of named agents is left out, and the backup lists which. Keep it private. To restore it, run `hermes import <zip>`.
 
 ## Transfer to Hermes Cloud
 

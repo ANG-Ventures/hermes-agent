@@ -788,6 +788,24 @@ def test_arrive_reads_the_copy_again_after_it_waited_for_unsent_rows(tmp_path, m
     assert pulled == ["refused", {"n": 2}]
 
 
+def test_a_copy_read_before_the_loop_sent_this_homes_last_rows_is_read_again_not_imported(rig, monkeypatch):
+    """1c8dd56a4b51: the copy was read before the pull took the home's lock. Rows the loop sent in between were
+    acknowledged by then, so the pull replaced them with a copy that lacked them."""
+    _begin(rig)
+    rig.run(1)
+    seed_messages(rig.host.store, SID, said("user", "written here, not sent yet"))
+    reads = []
+
+    def read(_sid):
+        reads.append(_pulled_copy(rig))
+        if len(reads) == 1:
+            rig.run(20)         # the loop sends the row between this read and the pull's lock
+        return reads[-1]
+    monkeypatch.setattr(pull_module.time, "sleep", lambda _s: None)
+    assert arrive(rig.host.home, SID, 3, read, profile_name="default") is True
+    assert len(reads) == 2 and rig.host.rows()[-1]["content"] == "written here, not sent yet"
+
+
 # ---- the summary tree and the carry hook
 
 def _tree(messages, nodes, **files):
@@ -849,6 +867,8 @@ def test_a_tree_that_could_not_be_read_or_sent_is_owed_until_it_is_there(rig, ca
     rig.run(400)                        # the rows go at once; the sweep tries the tree again, and sends nothing without it
     assert rig.same() and len(rig.pushes()) == 1 and caplog.text.count("cannot be sent yet") == 2
     assert rig.loop.counts()[0]["behind"] == 1
+    # c737c90b5a9a: the rows are in the copy and its tree is not, so nothing is acknowledged to a pull or a move.
+    assert rig.central.position(SID)["version"] and pull_module._acked(rig.host.home, SID) == 0
     broken[0], send = False, rig.send
 
     def one_piece(name, args, size):    # a tree-only batch after the first piece is not let in
@@ -860,6 +880,7 @@ def test_a_tree_that_could_not_be_read_or_sent_is_owed_until_it_is_there(rig, ca
     rig.loop._send = send
     assert rig.loop.drain() and rig.loop.counts()[0]["behind"] == 0
     assert rig.central.export_session(SID)["lcm"]["messages"] == tree["messages"]
+    assert pull_module._acked(rig.host.home, SID) == rig.central.position(SID)["version"]
 
 
 def test_an_lcm_store_made_while_the_loop_runs_is_read(rig):

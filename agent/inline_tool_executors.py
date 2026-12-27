@@ -230,7 +230,12 @@ def _desktop_preview(agent, args: dict, ctx: InlineToolContext) -> Any:
 def _preview_is_default_vault_target(agent, task_id: str) -> bool:
     """An omitted ``browser_vault`` target means the in-app browser when this session can drive it (its
     ``drive_preview``, eager or deferred behind ``tool_call``) and has no managed browser page of its own:
-    a Desktop agent that opened a page with browser_exec keeps filling that page."""
+    a Desktop agent that opened a page with browser_exec keeps filling that page, and a chat on a named
+    browser stays on it."""
+    from browser import named
+
+    if named.chosen():
+        return False
     names = getattr(agent, "valid_tool_names", ()) or ()
     preview = "drive_preview" in names
     if not preview and "tool_call" in names:

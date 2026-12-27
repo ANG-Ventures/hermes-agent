@@ -15,6 +15,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from browser import named
+from browser.supervisor import SUPERVISOR_REGISTRY
 from hermes_cli._subprocess_compat import windows_hide_flags
 from tools.browser_tool_origin import origin as _bt
 from tools import browser_tool_cdp as _cdp
@@ -322,6 +324,24 @@ def _create_cdp_session(task_id: str, cdp_url: str) -> Dict[str, str]:
     return info
 
 
+def sync_named_browser(task_id: Optional[str]) -> None:
+    """Close the task's sessions (hybrid sidecar included) and supervisor that are not on the browser its chat has
+    chosen now: another name, no name any more, or the same browser restarted (new WebSocket URL). Run before a
+    tool call, after ``browser_rail_error``."""
+    task_id = task_id or "default"
+    now = named.current()
+    with _bt._cleanup_lock:
+        sessions = [s for key in (task_id, f"{task_id}{_bt._LOCAL_SUFFIX}") if (s := _bt._active_sessions.get(key))]
+    if any((s.get("named_browser") or "") != now.name or (now.name and s.get("cdp_url") != now.ws_url) for s in sessions):
+        _lifecycle.cleanup_browser(task_id)
+    supervisor = SUPERVISOR_REGISTRY.get(task_id)  # browser_exec's has no session here
+    if supervisor is None or not (now.name or named.named_browsers()):
+        return
+    if (supervisor.cdp_url != now.ws_url if now.name else
+            named.is_left_behind(supervisor.cdp_url, _cdp._get_cdp_override_raw())):
+        SUPERVISOR_REGISTRY.stop(task_id)
+
+
 def _create_cloud_session_or_fallback(task_id: str, provider) -> Dict[str, Any]:
     """Cloud session; fall back to local Chromium (marked degraded) on failure. ``cdp_url``
     is resolved here because some providers return an HTTP discovery URL, not a websocket."""
@@ -350,7 +370,12 @@ def _create_cloud_session_or_fallback(task_id: str, provider) -> Dict[str, Any]:
 
 def _create_session_for_key(task_id: str, force_local: bool) -> Dict[str, Any]:
     """Fresh session for ``task_id`` (runs OUTSIDE the lock: cloud mode makes a network call).
-    Precedence: CDP override > hybrid local sidecar (never real-profile) > cloud > local."""
+    Precedence: the chat's named browser > CDP override > hybrid local sidecar (never real-profile) > cloud > local."""
+    choice = named.current()
+    if choice.error:
+        raise RuntimeError(choice.error)
+    if choice.name:
+        return {**_create_cdp_session(task_id, choice.ws_url), "named_browser": choice.name}
     cdp_override = _cdp._get_cdp_override()
     if cdp_override and not force_local:
         return _create_cdp_session(task_id, cdp_override)

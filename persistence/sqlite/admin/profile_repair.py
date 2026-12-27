@@ -176,6 +176,21 @@ def _insert_row(conn, table: str, values: dict[str, Any], *, skip: frozenset) ->
         [values[c] for c in columns])
 
 
+def _session_row_payload(conn, session_id: str) -> dict[str, Any] | None:
+    """The row (every column) with the texts its content hashes name, which mean nothing in another store."""
+    session = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    if session is None:
+        return None
+
+    def _stored(prompt_hash):
+        row = conn.execute("SELECT prompt FROM system_prompts WHERE hash = ?", (prompt_hash,)).fetchone()
+        return row[0] if row else None
+    prompt = _stored(session["system_prompt_hash"]) if session["system_prompt_hash"] else None
+    # The tools[] pin is content-addressed the same way; a legacy inline list resolves to None.
+    tool_pin = _stored(session["tool_names"]) if session["tool_names"] else None
+    return {"session": dict(session), "system_prompt": prompt, "tool_pin": tool_pin}
+
+
 class SQLiteProfileRepairAdmin(AdminFile):
     """Per-store crossed-profile identity: find, relabel, sever, move, and settle routing/topic rows."""
 
@@ -344,21 +359,14 @@ class SQLiteProfileRepairAdmin(AdminFile):
             return None
 
         def _read(conn):
-            session = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
-            if session is None:
+            row = _session_row_payload(conn, session_id)
+            if row is None:
                 return None
-            def _stored(prompt_hash):
-                row = conn.execute("SELECT prompt FROM system_prompts WHERE hash = ?", (prompt_hash,)).fetchone()
-                return row[0] if row else None
-            prompt = _stored(session["system_prompt_hash"]) if session["system_prompt_hash"] else None
-            # The tools[] pin is content-addressed the same way; a legacy inline list resolves to None.
-            tool_pin = _stored(session["tool_names"]) if session["tool_names"] else None
             messages = [dict(r) for r in conn.execute(
                 "SELECT * FROM messages WHERE session_id = ? ORDER BY id", (session_id,))]
             usage = [dict(r) for r in conn.execute(
                 "SELECT * FROM session_model_usage WHERE session_id = ?", (session_id,))]
-            return {"session": dict(session), "system_prompt": prompt, "tool_pin": tool_pin, "messages": messages,
-                    "usage": usage}
+            return {**row, "messages": messages, "usage": usage}
         with self._reader() as holder:
             payload = holder._read_retrying_ioerr(_read)
             ledgered = payload is not None and session_id in _ledgered_session_ids(holder)
@@ -367,6 +375,16 @@ class SQLiteProfileRepairAdmin(AdminFile):
             # the session in both stores once the ledger's RESTRICT FK refuses the source delete.
             raise SessionLedgered(SessionId(session_id))
         return payload
+
+    def export_session_row(self, session_id: str) -> dict[str, Any] | None:
+        """The payload of :meth:`export_session_for_move` without ``messages`` and ``usage``, neither of which is
+        read. The source keeps the session, so one the gateway's ledger references is served too.
+        :meth:`import_moved_session` refuses it with ``replace``: it has no transcript to put in place of one. The
+        row is the source's as it stands, its message counters included."""
+        if self._absent():
+            return None
+        with self._reader() as holder:
+            return holder._read_retrying_ioerr(lambda conn: _session_row_payload(conn, session_id))
 
     def prepare_session_copy(self, *, remove: bool = False) -> bool:
         def _do(conn) -> bool:
@@ -403,6 +421,9 @@ class SQLiteProfileRepairAdmin(AdminFile):
         are unique per store only, so a title an unrelated row here already holds gets the moved
         row's id tail; the resident row keeps its name, since it is the one this profile's clients
         resolve by title."""
+        if replace and "messages" not in payload:
+            # A row alone (export_session_row) would replace the resident transcript with nothing.
+            raise ValueError("replace needs a payload with its messages")
         session = dict(payload["session"])
         session_id = session["id"]
 

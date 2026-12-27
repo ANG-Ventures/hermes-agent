@@ -23,6 +23,11 @@ missing or in another team does it read once more (``DriftRead``), because a rea
 - A person's own issue that the board took in is never created, moved, restored or written here: the card is held.
 - A comment is checked whatever became of its issue, because a rebuild reads the comments of an archived or trashed one
   too. One that cannot be sent there leaves its card unconfirmed, so no checkpoint promises it.
+- A comment on a further part of its card (kanban_linear_parts) is sent again there like any other. On a board with
+  ``comment_parts`` the part's own issue is asked about too. Archived or in the trash it is held under its own name
+  (:data:`PART_ARCHIVED`) until somebody restores it, and an archived mark on its comments is then no finding; its card
+  goes on. Deleted, it is missed by its comments, and the flush names it (``comment_part_missing``). Nothing else that is
+  done to a part is noticed. Without ``comment_parts`` no archived mark on a comment there is a finding.
 - A pause for Linear's request quota ends the check where it is (``Found.paced``). That is no finding and no failure: the
   same window is looked at again in the next run, and until then no checkpoint is certified.
 """
@@ -33,13 +38,14 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from hermes_cli import kanban_db_capture as cap, kanban_linear_checkpoint as cp, kanban_linear_out as lo
-from hermes_cli import linear_client as lc
+from hermes_cli import kanban_linear_parts as pt, linear_client as lc
 from hermes_cli.kanban_linear_request import LinearError, QuotaPaced
 
 WINDOW = 250   # the most ids of one kind in a request (Linear's page limit)
 DELETED, TRASHED = "linear_issue_deleted", "linear_issue_trashed"
 MOVED, ARCHIVED = "linear_issue_moved", "linear_issue_archived"
 COMMENT_DELETED = "linear_comment_deleted"
+PART_ARCHIVED = "comment_part_archived"   # said and kept under the part's name, <card>/part-<n>
 SENTENCES = {
     DELETED: "The card's issue is gone from Linear.",
     TRASHED: "The card's issue is in Linear's trash, so nothing is sent to it and the card cannot be claimed until somebody "
@@ -47,6 +53,8 @@ SENTENCES = {
     MOVED: "The card's issue is in another Linear team.",
     ARCHIVED: "The card's issue was archived in Linear while the card is open.",
     COMMENT_DELETED: "A comment of ours was deleted in Linear; it is sent again.",
+    PART_ARCHIVED: "An issue with more of the card's comments was archived in Linear or is in its trash; it is left as it is "
+                   "until somebody restores it there.",
 }
 # ``stops``: nothing is sent to the card's issue and it cannot be claimed (``kanban_linear_out.conflict_hold``).
 SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_drift (card TEXT PRIMARY KEY, code TEXT NOT NULL,"
@@ -74,15 +82,16 @@ class Window:
 
     issues: dict     # card -> issue id
     comments: dict   # comment key -> comment id
-    after: dict      # card | comment | held -> the key the next run starts behind ('' = from the start)
+    after: dict      # card | comment | held | part -> the key the next run starts behind ('' = from the start)
     reply: Optional[tuple] = None   # ({issue id: node}, {comment id: archivedAt}) as read
     unread: str = ""   # why Linear did not answer this part of the request
     team: dict = field(default_factory=dict)   # the team's settings, as read
+    parts: dict = field(default_factory=dict)   # <card>/part-<n> -> issue id, on a board with ``comment_parts``
 
 
 @dataclass
 class Found:
-    lines: dict = field(default_factory=dict)   # card -> (pending | conflict, code)
+    lines: dict = field(default_factory=dict)   # card, or <card>/part-<n> -> (pending | conflict, code)
     unread: str = ""
     paced: Optional[QuotaPaced] = None   # the quota pause that ended the check
     team: dict = field(default_factory=dict)
@@ -123,13 +132,18 @@ def _closed(conn: sqlite3.Connection, card: str) -> bool:
 def hold(conn: sqlite3.Connection, card: str) -> Optional[tuple[str, str]]:
     """``(code, sentence)`` of what the last sync found wrong with ``card``'s issue, for ``show`` and ``list``; None when
     nothing is. Local read, no request."""
-    code = _known(conn).get(card, ("", 0))[0]
-    return (code, SENTENCES[code]) if code and not (code == ARCHIVED and _closed(conn, card)) else None
+    known = _known(conn)
+    code = known.get(card, ("", 0))[0]
+    if code and not (code == ARCHIVED and _closed(conn, card)):
+        return code, SENTENCES[code]
+    part = min((name for name in known if name.startswith(f"{card}/")), default=None)
+    return (f"{PART_ARCHIVED}:{part}", SENTENCES[PART_ARCHIVED]) if part else None
 
 
-def window(conn: sqlite3.Connection) -> Optional[Window]:
+def window(conn: sqlite3.Connection, parts: bool = False) -> Optional[Window]:
     """The confirmed issues and comments this run asks about, and the cards with a finding: all of them in every run, or
-    in turns when they are more than half a window. None: none."""
+    in turns when they are more than half a window. ``parts``: the cards' further parts too, a quarter of a window at most.
+    None: none."""
     from hermes_cli.kanban_linear_transport import linear_id
     known, picked, after = _known(conn), {}, {}
     try:
@@ -138,10 +152,15 @@ def window(conn: sqlite3.Connection) -> Optional[Window]:
         starts = {}
     # An archived issue of a closed card is no finding: it takes its turn, or a team's old cards would fill the window.
     held = [c for c, (code, _) in sorted(known.items())
-            if c > starts.get("held", "") and (code != ARCHIVED or not _closed(conn, c))]
+            if "/" not in c and c > starts.get("held", "") and (code != ARCHIVED or not _closed(conn, c))]
     watched = held[:WINDOW // 2]
     after["held"] = watched[-1] if len(held) > len(watched) > 0 else ""
-    room = {"card": WINDOW - len(watched), "comment": WINDOW}
+    further = pt.further(conn) if parts else {}
+    names = sorted(name for name in further if name > starts.get("part", ""))
+    asked = names[:WINDOW // 4]
+    if further:
+        after["part"] = asked[-1] if len(names) > len(asked) > 0 else ""
+    room = {"card": WINDOW - len(watched) - len(asked), "comment": WINDOW}
     for kind, most in room.items():
         rows = conn.execute(
             "SELECT s.key, s.remote_id FROM kanban_linear_out_sent s JOIN kanban_linear_out_confirmed c "
@@ -155,7 +174,8 @@ def window(conn: sqlite3.Connection) -> Optional[Window]:
                                 (card,)).fetchone()):
             picked["card"][card] = linear_id(row[0])
     out = lo.excluded_cards(conn)
-    found = Window({c: i for c, i in picked["card"].items() if c not in out}, picked["comment"], after)
+    found = Window({c: i for c, i in picked["card"].items() if c not in out}, picked["comment"], after,
+                   parts={name: linear_id(further[name]) for name in asked if name.partition("/")[0] not in out})
     return found if found.issues or found.comments else None
 
 
@@ -169,8 +189,9 @@ class DriftRead:
         is bigger than the plain one) the plain one is sent, so a refused check never stops the poll."""
         w = self.drift
         if w is not None and w.reply is None and not w.unread:
-            asked = {"driftIssues": sorted(w.issues.values()), "driftComments": sorted(w.comments.values()),
-                     "ni": max(1, len(w.issues)), "nc": max(1, len(w.comments)), "driftTeam": self.team_id}
+            issues = sorted([*w.issues.values(), *w.parts.values()])
+            asked = {"driftIssues": issues, "driftComments": sorted(w.comments.values()),
+                     "ni": max(1, len(issues)), "nc": max(1, len(w.comments)), "driftTeam": self.team_id}
             try:
                 data, err, _ = self._request("Issues", doc.replace("query Issues(", f"query Issues({_ASK_VARS}", 1)
                                              .rstrip().removesuffix("}") + _ASK, {**variables, **asked})
@@ -208,6 +229,11 @@ def _code(node: Optional[dict], team: str) -> str:
     return ARCHIVED if node.get("archivedAt") else ""
 
 
+def _shelved(node: Optional[dict]) -> bool:
+    """Is that issue archived or in the trash?"""
+    return bool(node and (node.get("archivedAt") or node.get("trashed")))
+
+
 def _look_again(conn: sqlite3.Connection, tr: Any, w: Window, reply: tuple) -> tuple[dict, dict]:
     """``({issue id: node}, {missing comment key: its card})``. What the first read did not show, or showed in another
     team, is read a second time, with what proves an issue ours."""
@@ -216,13 +242,18 @@ def _look_again(conn: sqlite3.Connection, tr: Any, w: Window, reply: tuple) -> t
     known = _known(conn)
 
     def gone(key: str, card: str) -> bool:
-        away = {known.get(card, ("", 0))[0], _code(nodes.get(tr._card_iid(card)), tr.team_id)} & {ARCHIVED, TRASHED}
-        return w.comments[key] not in there or bool(there[w.comments[key]] and not away)
+        if w.comments[key] not in there or not there[w.comments[key]]:
+            return w.comments[key] not in there
+        if pt.part_of(conn, key) > 1:
+            return tr.comment_parts and not _shelved(nodes.get(tr._comment_home(card, key)[1]))
+        return not {known.get(card, ("", 0))[0], _code(nodes.get(tr._card_iid(card)), tr.team_id)} & {ARCHIVED, TRASHED}
 
     doubt = {iid for iid in w.issues.values() if _code(nodes.get(iid), tr.team_id) in (DELETED, MOVED)}
     lost = {key: state["task_id"] for key, cid in w.comments.items() if (cid not in there or there[cid])
             and (state := cap._state(conn, "comment", key)) and gone(key, state["task_id"])}
     doubt |= {iid for card in lost.values() if (iid := tr._card_iid(card))}
+    if tr.comment_parts:
+        doubt |= {iid for key, card in lost.items() if (iid := tr._comment_home(card, key)[1])}
     if not doubt:
         return nodes, {}
     nodes = {iid: node for iid, node in nodes.items() if iid not in doubt}
@@ -358,9 +389,19 @@ def check(conn: sqlite3.Connection, tr: Any) -> Found:
                     found.lines[card] = status, code
             elif known.get(card, (DELETED, 0)) != (DELETED, 0):
                 _note(conn, card)
+        for name, iid in w.parts.items():
+            if _shelved(nodes.get(iid)):
+                _note(conn, name, PART_ARCHIVED)
+                found.lines[name] = lo.CONFLICT, PART_ARCHIVED
+            elif name in known:
+                _note(conn, name)
         for key, card in sorted(lost.items(), key=lambda kv: int(kv[0])):
             if _code(nodes.get(tr._card_iid(card)), tr.team_id) != DELETED:   # else it goes with its issue
                 _send_again(conn, [("comment", key)])
+                if tr.comment_parts and pt.part_of(conn, key) > 1:
+                    part = nodes.get(tr._comment_home(card, key)[1])
+                    if part is None or part.get("trashed"):   # not sent: the flush refuses it and names the part
+                        continue
                 found.lines.setdefault(card, (lo.PENDING, COMMENT_DELETED))
         if any(w.after.values()) or conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'kanban_linear_out_drift_at'"
                                                  ).fetchone():
@@ -406,8 +447,9 @@ def report(found: Found) -> str:
     """What ``linear-sync`` prints: per card one ``pending|conflict <card>: <code>`` line, which the scheduled job reads,
     and what it means; whether the check was not answered; what the team's settings change by themselves."""
     lines = []
-    for card, (status, code) in sorted(found.lines.items()):
-        lines += [f"{status} {card}: {code}", f"drift: {card}: {SENTENCES[code]}"]
+    for name, (status, code) in sorted(found.lines.items()):
+        card, part, _ = name.partition("/")
+        lines += [f"{status} {card}: {code}{part and f':{name}'}", f"drift: {card}: {SENTENCES[code]}"]
     if found.unread:
         lines.append(f"drift: not checked: {found.unread}")
     team = found.team

@@ -48,6 +48,7 @@ from inspect import signature
 from typing import TYPE_CHECKING, Any, Generator, NamedTuple, Optional
 
 from agent.browser_page_backend import BrowserBackend, PageValue, is_page_value
+from browser import named
 from tools.browser_vault_context import plugin_errors_as_refusal, saved_origins, snapshot_refusal, write_backend_code
 
 if TYPE_CHECKING:
@@ -1749,14 +1750,27 @@ def _fenced_page_op(task_id: Optional[str], fn) -> str:
     from tools.rail_preflight import browser_capability_error
     if rail := browser_capability_error(identity=True):   # a credential is identity work (t_f935cb6f)
         return json.dumps({"success": False, "error": rail})
+    choice = named.current()
+    if choice.error:
+        return json.dumps({"success": False, "error_type": "browser_unavailable", "error": choice.error})
     from tools.browser_tool import _active_sessions, _last_session_key
-    from tools.browser_tool_session import run_fenced
+    from tools.browser_tool_session import run_fenced, sync_named_browser  # health: allow PLC0415 -- existing cycle: the session module imports browser_tool
+    sync_named_browser(task_id)
 
     from tools.browser_use_target import begin, browser_use_owns, end, route_for_task
 
     tid = task_id or "default"
-    owned = _page_backend(tid) is None and browser_use_owns(tid)  # a plugin page has no Browser Use target to pin
+    page_backend = _page_backend(tid)
+    if choice.name and page_backend is not None:
+        return json.dumps({"success": False, "error_type": "browser_unavailable", "error": (
+            f"This chat is on browser {choice.name!r}, and the {page_backend.name} page is another browser. "
+            "Nothing was written.")})
+    owned = page_backend is None and browser_use_owns(tid)  # a plugin page has no Browser Use target to pin
     route = route_for_task(tid) if owned else None
+    if choice.name and route is not None and route.cdp_url != choice.ws_url:
+        return json.dumps({"success": False, "error_type": "browser_unavailable", "error": (
+            f"The open page is not in browser {choice.name!r}. Open it again with browser_exec, then retry. "
+            "Nothing was written.")})
     session = ({"features": {"local": route.local}} if route is not None else
                _active_sessions.get(_last_session_key(tid)) or {})
 
