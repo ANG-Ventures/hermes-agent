@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 import time
+from contextvars import ContextVar
 from typing import Any, Callable, Iterable, Optional
 
 from hermes_cli import kanban_db as kb
@@ -118,3 +119,26 @@ def _task_to_dict(t: kb.Task) -> dict[str, Any]:
     d["unhomed"] = bool(getattr(t, "unhomed", False))
     d["no_worker"] = bool(getattr(t, "no_worker", False))
     return d
+
+
+# Where ``create`` leaves the id of the card it made, for the caller of :func:`with_created`.
+_CREATED: ContextVar[Optional[list]] = ContextVar("kanban_created", default=None)
+
+
+def _say_created(task_id: str, task: Any) -> None:
+    """``create``'s success line."""
+    print(f"Created {task_id}  ({task.status}, assignee={task.assignee or '-'})")
+    made = _CREATED.get()
+    if made is not None:
+        made.append(task_id)
+
+
+def with_created(run: Callable[[], str]) -> list:
+    """``[run()'s text, card id]``: the id of the card a ``create`` in ``run`` made and said so, else None. A
+    caller that acts on a new card reads the id here: a refusal's text can repeat the same words as typed."""
+    made: list = []
+    token = _CREATED.set(made)
+    try:
+        return [run(), made[0] if made else None]
+    finally:
+        _CREATED.reset(token)

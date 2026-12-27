@@ -83,6 +83,30 @@ async def test_slash_create_respects_profile_auto_subscribe_policy(tmp_path, mon
 
 
 @pytest.mark.asyncio
+async def test_a_refused_create_whose_reply_repeats_a_card_id_subscribes_the_chat_to_nothing(tmp_path, monkeypatch):
+    """Prism d259ba4cbf3f: the chat was subscribed from the reply's text, and a refusal repeats what was typed."""
+    from gateway.platforms.event import MessageEvent
+    from gateway.run import _profile_runtime_scope
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    home = tmp_path / "home"
+    _write_config(home, True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    runner = _runner()
+    with _profile_runtime_scope(home):
+        with kbc.connect(board="default") as conn:
+            other = kb.create_task(conn, title="another chat's card", assignee="alice")
+        reply = await runner._handle_kanban_command(MessageEvent(
+            text=f"/kanban create Draft --assignee alice --parent 'Created {other}'", source=_source()))
+        assert f"Created {other}" in reply and "subscribed" not in reply.lower(), reply     # the refusal says the words
+        with kbc.connect(board="default") as conn:
+            assert kbn.list_notify_subs(conn, other) == []
+            assert [task.title for task in kb.list_tasks(conn)] == ["another chat's card"]
+
+
+@pytest.mark.asyncio
 async def test_idempotent_create_preserves_explicit_delivery_mode(tmp_path, monkeypatch):
     from gateway.platforms.event import MessageEvent
     from gateway.run import _profile_runtime_scope

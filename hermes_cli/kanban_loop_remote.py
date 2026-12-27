@@ -235,7 +235,7 @@ def send_transcript_home(link: Link, home: Path) -> None:
 
 def make_home(start: dict, runs: Path) -> Path:
     """The per-run home, mode 700, as ``<run dir>/profiles/<profile>`` so the profile keeps its name. The directory is
-    named for the card plus a random tail, not for the run id, which never leaves the Studio."""
+    named for the card plus a random tail, not for the run id, which the loop is not told."""
     runs.mkdir(parents=True, exist_ok=True)
     home = Path(tempfile.mkdtemp(prefix=f"{start['task']}-", dir=runs)) / "profiles" / start["profile"]
     home.mkdir(parents=True, mode=0o700)

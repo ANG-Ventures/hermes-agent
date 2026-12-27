@@ -1588,6 +1588,13 @@ context:
   engine: "lcm"          # must match the plugin's name
 ```
 
+LCM keeps its own database, `lcm.db`. A process that holds that database's write lock for 2 seconds or more records it (process, write name, seconds held, seconds in commit) in `lcm.db.lockholders/history.jsonl` next to the database, at most 8 MB. A record with `includes_wait: true` counts from before the write's first statement, so up to `first_stmt_s` of its `held_s` may be time spent waiting for the lock. To switch the record off:
+
+```yaml
+lcm:
+  lock_hold_ledger: false   # default true; read when a connection opens
+```
+
 Plugin engines are **never auto-activated** — you must explicitly set `context.engine` to the plugin name. Available engines can be browsed and selected via `hermes plugins` → Provider Plugins → Context Engine.
 
 See [Memory Providers](./features/memory-providers.md) for the analogous single-select system for memory plugins.
