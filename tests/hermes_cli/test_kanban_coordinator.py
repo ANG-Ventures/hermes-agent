@@ -974,6 +974,8 @@ def test_the_dashboard_shows_and_writes_the_board_on_its_home(hosts, tmp_path):
     there = tmp_path / "picked-on-a.tar.gz"
     refused = client.post("/api/plugins/kanban/boards/default/export", json={"output": str(there)})
     assert refused.status_code == 409 and "is not sent there" in refused.json()["detail"] and not there.exists()
+    named_import = client.post("/api/plugins/kanban/boards/import/export", json={"output": str(there)})
+    assert named_import.status_code == 409 and not there.exists()       # a board named "import" is no exception
     said = client.post(f"/api/plugins/kanban/tasks/{task}/comments?board=default", json={"body": "typed on a"})
     assert said.status_code == 200, said.text
     sent = client.post(f"/api/plugins/kanban/tasks/{task}/attachments?board=default", files={"file": ("n.bin", b"\x00bytes")})

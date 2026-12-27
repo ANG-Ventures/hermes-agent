@@ -1092,13 +1092,15 @@ def board_route_class(plugin_file: str, mount: str, this_computer: tuple, not_se
                 path = request.scope["path"]
                 path = path[path.find(mount):] if mount in path else mount + path
                 sub = path[len(mount):]
-                if _served or any(sub == p or sub.startswith(p + "/") for p in this_computer) or away() is None:
+                if _served or away() is None:
                     return await local(request)
-                if any(fnmatchcase(sub, pattern) for pattern in not_sent):
+                if any(fnmatchcase(sub, pattern) for pattern in not_sent):   # first: a board may be named like a local path
                     home = away()
                     return JSONResponse({"detail": f"{home.line() if home else 'the board is away'}; {sub} writes a "
                                                    "file on the computer that holds the board, so it is not sent "
                                                    "there. Run it on that computer."}, status_code=409)
+                if any(sub == p or sub.startswith(p + "/") for p in this_computer):
+                    return await local(request)
                 if not rel:
                     return JSONResponse({"detail": f"the board is away and {file} is not below the bundled plugins "
                                                    f"directory {plugins}, so its home cannot be asked"}, status_code=503)
