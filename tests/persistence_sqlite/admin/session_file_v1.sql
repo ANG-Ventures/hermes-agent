@@ -211,13 +211,10 @@ CREATE TABLE sessions (
     transcript_revision INTEGER NOT NULL DEFAULT 0,
     prompt_cache_clock TEXT,
     project_id TEXT,
-    -- Where the session's turn-owned data lives (the sqlite-sessions provider). NULL: in this file. 'file': the
-    -- session's own file is the truth for it. 'folding': that file is being checked back in. No release writes it yet.
-    file_state TEXT,
     FOREIGN KEY (parent_session_id) REFERENCES sessions(id),
     FOREIGN KEY (system_prompt_hash) REFERENCES system_prompts(hash)
 );
-INSERT INTO "sessions" VALUES('s',0,0,'telegram','telegram',NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,'m1',NULL,NULL,'0a8b3d748b511f668cb45e89b5e5fff460aa5b166f8d4523d63b043457cea07d',NULL,1798380256.6899276,1798380256.6980345,NULL,NULL,3,0,7,3,0,0,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,NULL,NULL,NULL,0.0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,NULL,NULL,NULL,NULL,NULL,NULL,0,0,NULL,0,'profile-a',NULL,0,NULL,0,0,0,0,NULL,0,0,0,0,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,NULL,NULL,NULL);
+INSERT INTO "sessions" VALUES('s',0,0,'telegram','telegram',NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,'m1',NULL,NULL,'0a8b3d748b511f668cb45e89b5e5fff460aa5b166f8d4523d63b043457cea07d',NULL,1798380256.6899276,1798380256.6980345,NULL,NULL,3,0,7,3,0,0,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,NULL,NULL,NULL,0.0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,NULL,NULL,NULL,NULL,NULL,NULL,0,0,NULL,0,'profile-a',NULL,0,NULL,0,0,0,0,NULL,0,0,0,0,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,NULL,NULL);
 CREATE TABLE system_prompts (
     hash TEXT PRIMARY KEY,
     prompt TEXT NOT NULL

@@ -129,15 +129,40 @@ def schema_statements() -> tuple[tuple[str, ...], tuple[str, ...]]:
 
 
 def look(path: Path) -> Optional[os.stat_result]:
-    """What is at ``path``; None ONLY when nothing is. A look that fails any other way (no search permission on the
-    directory, an I/O error) is not an answer: it is refused, so no caller clears a registry row, releases a session or
-    moves a file on it. Every "is the file there" of this module and ``session_move`` is this call."""
+    """What is at ``path``; None ONLY when its directory is there and holds no entry of that name. Anything else is
+    not an answer and is refused, so no caller clears a registry row, releases a session or moves a file on it: a look
+    that fails another way (no search permission, an I/O error), a link to nothing at ``path``, and a directory that
+    is itself missing or a link to nothing (a volume that is not mounted). Every "is the file there" of this module
+    and ``session_move`` is this call."""
     try:
         return os.stat(path)
     except FileNotFoundError:
-        return None
+        pass
     except OSError as exc:
         raise SessionFileRefused("unknown", f"cannot tell whether {path} is there ({exc}); nothing was changed") from exc
+    try:
+        os.lstat(path)
+        why = "it is a link to nothing"
+    except FileNotFoundError:
+        try:
+            os.stat(path.parent)
+            return None
+        except OSError as exc:
+            why = f"its directory cannot be read: {exc}"
+    except OSError as exc:
+        why = str(exc)
+    raise SessionFileRefused("unknown", f"cannot tell whether {path} is there ({why}); nothing was changed")
+
+
+def made(directory: Path) -> bool:
+    """Whether a directory ``prepare_home`` makes has been made: False only when nothing at all is at its path."""
+    try:
+        os.lstat(directory)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise SessionFileRefused("unknown", f"cannot tell whether {directory} is there ({exc}); nothing was changed") from exc
+    return True
 
 
 def refuse_unsupported_system() -> None:
@@ -145,11 +170,15 @@ def refuse_unsupported_system() -> None:
         raise SessionFileRefused("host", "session files are not supported on Windows yet")
 
 
-def _connect(path: Path, session_id: str, *, write: bool, busy_s: float) -> sqlite3.Connection:
+def _connect(path: Path, session_id: str, *, write: bool, busy_s: float, new: bool = False) -> sqlite3.Connection:
     _ensure_test_isolation(path)
     try:
-        if look(path) is None:
+        if (found := look(path)) is None:
             raise SessionFileMissing(session_id, path)
+        if not found.st_size and not new:
+            # What a cut-off write or a restore leaves. SQLite would open it as a database with no table; it is not
+            # proof the session's rows are gone, so nothing gives the session up on it.
+            raise SessionFileRefused("empty", f"{path} is there and holds nothing; nothing was changed")
         conn = _connect_tracked_db(path.as_uri() + "?mode=rw" if write else read_only_db_uri(path), tracking_path=path,
                                    uri=True, check_same_thread=False, timeout=busy_s, isolation_level=None)
     except sqlite3.OperationalError as exc:
@@ -217,7 +246,7 @@ def create(path: Path, session_id: str, first_message_id: int) -> sqlite3.Connec
         os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     except FileNotFoundError as exc:
         raise SessionFileRefused("unprepared", f"{path.parent} is not there: run `hermes sessions prepare`") from exc
-    conn = _connect(path, session_id, write=True, busy_s=1.0)
+    conn = _connect(path, session_id, write=True, busy_s=1.0, new=True)
 
     def steps() -> None:
         conn.execute("PRAGMA page_size=4096")

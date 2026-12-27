@@ -29,6 +29,7 @@ from session_retention import emit_session_deleted
 from session_rules.route_entries import _session_key_namespace
 
 from .._holder import StoreHolder
+from .._schema_ddl import add_session_file_home, has_session_file_home
 from .._last_active import (
     _collect_orphan_effective_last_active_targets, _recompute_effective_last_active,
     _recompute_effective_last_active_for_session, _recompute_effective_last_active_many,
@@ -419,7 +420,11 @@ class SQLiteProfileRepairAdmin(AdminFile):
 
     def prepare_session_files(self) -> int:
         self._require_writable("prepare_session_files")
-        return session_file.prepare_home(self.db_path.parent)
+        made = session_file.prepare_home(self.db_path.parent)  # every refusal comes before the store is touched
+        with self._writer("prepare_session_files") as holder:
+            if not holder._read_retrying_ioerr(has_session_file_home):
+                holder._execute_write(add_session_file_home)
+        return made
 
     def session_file_descriptors(self) -> tuple[Optional[int], Optional[int]]:
         return session_file.descriptor_budget()

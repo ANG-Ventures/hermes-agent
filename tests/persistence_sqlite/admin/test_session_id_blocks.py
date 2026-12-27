@@ -9,8 +9,16 @@ from contextlib import closing
 import pytest
 
 from persistence.core.admin import SESSION_ID_BLOCK
+from persistence.core.errors import SessionFileRefused
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.persistence_sqlite.conftest import store_for
+
+
+def _prepared(backend, scope):
+    """The profile-repair door of a store that has the session-file pieces: only ``prepare`` gives them."""
+    admin = backend.open_profile_repair(scope, read_only=False)
+    admin.prepare_session_files()
+    return admin
 
 
 def _plant(backend, scope, message_id: int, *, delete: bool = False) -> None:
@@ -28,7 +36,7 @@ def _plant(backend, scope, message_id: int, *, delete: bool = False) -> None:
 
 
 def test_two_blocks_are_one_block_apart(backend, scope_a):
-    admin = backend.open_profile_repair(scope_a, read_only=False)
+    admin = _prepared(backend, scope_a)
     assert [admin.take_session_id_block(sid) for sid in ("a", "b", "c")] == [
         SESSION_ID_BLOCK, 2 * SESSION_ID_BLOCK, 3 * SESSION_ID_BLOCK]
     assert SESSION_ID_BLOCK == 16_777_216
@@ -42,7 +50,7 @@ def test_two_blocks_are_one_block_apart(backend, scope_a):
 ])
 def test_the_first_block_starts_above_the_highest_message_id(backend, scope_a, highest, first):
     _plant(backend, scope_a, highest)
-    admin = backend.open_profile_repair(scope_a, read_only=False)
+    admin = _prepared(backend, scope_a)
     assert admin.take_session_id_block("a") == first
     assert admin.session_for_message_id(highest) is None
     assert admin.take_session_id_block("b") == first + SESSION_ID_BLOCK
@@ -52,7 +60,7 @@ def test_an_id_the_store_gave_out_and_deleted_still_counts(backend, scope_a):
     """``messages`` never gives an id out twice: its next row follows the deleted one, inside the block a count of
     the rows alone would hand to a session."""
     _plant(backend, scope_a, SESSION_ID_BLOCK + 5, delete=True)
-    admin = backend.open_profile_repair(scope_a, read_only=False)
+    admin = _prepared(backend, scope_a)
     assert admin.take_session_id_block("a") == 2 * SESSION_ID_BLOCK
     (next_id,) = seed_messages(backend.open(scope_a), "s", {"role": "assistant", "content": "next"})
     assert next_id == 3 * SESSION_ID_BLOCK and admin.session_for_message_id(next_id) is None
@@ -67,7 +75,7 @@ def test_the_store_numbers_its_next_message_above_a_block_it_handed_out(backend,
         seed_session(store, "s", "cli")
     else:
         _plant(backend, scope_a, highest)
-    admin = backend.open_profile_repair(scope_a, read_only=False)
+    admin = _prepared(backend, scope_a)
     assert admin.take_session_id_block("a") == SESSION_ID_BLOCK
     (own,) = seed_messages(store, "s", {"role": "assistant", "content": "next"})
     assert own == 2 * SESSION_ID_BLOCK and admin.session_for_message_id(own) is None
@@ -76,12 +84,14 @@ def test_the_store_numbers_its_next_message_above_a_block_it_handed_out(backend,
     assert own == 4 * SESSION_ID_BLOCK and admin.session_for_message_id(own) is None
 
 
-def test_a_read_only_handle_on_a_store_without_the_table_names_no_session(backend, scope_a):
-    """The release before the table left such a store, and a read-only open adds nothing to it."""
+def test_a_handle_on_a_store_without_the_table_names_no_session_and_takes_no_block(backend, scope_a):
+    """A store that was never prepared for session files: no open and no verb but ``prepare`` adds the table."""
     seed_session(backend.open(scope_a), "s", "cli")
+    with pytest.raises(SessionFileRefused) as refused:
+        backend.open_profile_repair(scope_a, read_only=False).take_session_id_block("s")
+    assert refused.value.reason == "unprepared"
     with closing(sqlite3.connect(store_for(scope_a))) as conn:
-        conn.execute("DROP TABLE session_id_blocks")
-        conn.commit()
+        assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'session_id_blocks'").fetchall()
     assert backend.open_profile_repair(scope_a, read_only=True).session_for_message_id(SESSION_ID_BLOCK) is None
 
 
@@ -96,7 +106,7 @@ def test_a_recovered_store_keeps_its_blocks_and_numbers_above_them(backend, scop
     from persistence.sqlite.admin import SQLiteStoreAdmin
 
     _plant(backend, scope_a, 7)
-    admin = backend.open_profile_repair(scope_a, read_only=False)
+    admin = _prepared(backend, scope_a)
     assert [admin.take_session_id_block(sid) for sid in ("a", "b")] == [SESSION_ID_BLOCK, 2 * SESSION_ID_BLOCK]
     backend.close()
     output = tmp_path / "recovered.db"
@@ -114,8 +124,5 @@ def test_a_store_older_than_the_block_table_recovers_complete(backend, scope_a, 
 
     _plant(backend, scope_a, 7)
     backend.close()
-    with closing(sqlite3.connect(store_for(scope_a))) as conn:
-        conn.execute("DROP TABLE session_id_blocks")
-        conn.commit()
     report = SQLiteStoreAdmin.recover_transcripts(store_for(scope_a), tmp_path / "recovered.db")
     assert report["complete"] is True and report["copy"]["session_id_blocks"]["status"] == "missing"

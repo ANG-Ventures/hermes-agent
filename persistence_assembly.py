@@ -274,7 +274,7 @@ def _assemble(provider: str, stores: Mapping[str, Path], *, read_only: bool = Fa
         from persistence.sqlite import SQLiteBackend
 
         return SQLiteBackend(stores, read_only=read_only, read_patience_s=read_patience_s, check_drift=check_drift,
-                             record_init_error=record_init_error)
+                             record_init_error=record_init_error, session_files=provider == "sqlite-sessions")
     raise ValueError(f"unknown persistence provider {provider!r}")
 
 

@@ -379,7 +379,7 @@ class ProfileRepairAdmin(Protocol):
         ...
 
     def take_session_id_block(self, session_id: str) -> int:
-        """Hand ``session_id`` the next block of :data:`SESSION_ID_BLOCK` message ids, for a file of its own, and return the block's first id: a multiple of the block size above every message id the store has given out and above every block handed out before. One write transaction; no row of the store's own ``messages`` changes, and the next row it numbers lies above the block."""
+        """Hand ``session_id`` the next block of :data:`SESSION_ID_BLOCK` message ids, for a file of its own, and return the block's first id: a multiple of the block size above every message id the store has given out and above every block handed out before. One write transaction; no row of the store's own ``messages`` changes, and the next row it numbers lies above the block. ``SessionFileRefused`` (``unprepared``) on a store ``prepare_session_files`` has not been run on."""
         ...
 
     def session_for_message_id(self, message_id: int) -> Optional[str]:
@@ -387,7 +387,7 @@ class ProfileRepairAdmin(Protocol):
         ...
 
     def prepare_session_files(self) -> int:
-        """Make the directories session files live in under this store's home, once, each synced to disk; how many were made. ``SessionFileRefused`` (``host``) on a network file system, where the interpreter's SQLite is not given WAL, or with fewer than 400 free descriptors."""
+        """Make the directories session files live in under this store's home, once, each synced to disk, and add the store's own pieces of session files (``sessions.file_state`` and two tables; no row changes); how many directories were made. Only this verb and the open of a ``sqlite-sessions`` profile add those pieces: every other session-file verb refuses a store without them (``unprepared``). ``SessionFileRefused`` (``host``), before anything is made, on a network file system, where the interpreter's SQLite is not given WAL, or with fewer than 400 free descriptors."""
         ...
 
     def session_file_descriptors(self) -> tuple[Optional[int], Optional[int]]:

@@ -19,7 +19,7 @@ from persistence.core.admin import SessionRecoveryError, SessionRecoverySafetyEr
 
 from .._holder import StoreHolder
 from . import session_blocks
-from .._schema_ddl import FTS_STORAGE_VERSION, SCHEMA_VERSION
+from .._schema_ddl import FTS_STORAGE_VERSION, SCHEMA_VERSION, add_session_file_home, has_session_file_home
 from ..conversation._store.rules import EPOCH_MAX, EPOCH_MIN
 from ..gateway._delivery_ledger import _ensure_obligations_table
 from ..gateway._routes import apply_telegram_topic_migration
@@ -358,11 +358,14 @@ def inspect_session_database(source_path: Path, *, work_dir: Optional[Path] = No
         temp_dir.cleanup()
 
 
-def _fresh_destination(output: Path, *, topic_tables: bool = False) -> sqlite3.Connection:
-    """Initialize a current-schema database at ``output`` and open it with foreign keys off."""
+def _fresh_destination(output: Path, *, topic_tables: bool = False, session_files: bool = False) -> sqlite3.Connection:
+    """Initialize a current-schema database at ``output`` and open it with foreign keys off. With ``session_files``
+    it gets the home-file pieces of ``sqlite-sessions``, as the source has them."""
     with StoreHolder(output) as destination_db:
         if topic_tables:
             apply_telegram_topic_migration(destination_db)
+        if session_files:
+            destination_db._execute_write(add_session_file_home)
     conn = _connect(output)
     conn.execute("PRAGMA foreign_keys=OFF")
     return conn
@@ -1262,6 +1265,7 @@ def _recover_session_database_output(
         try:
             destination_conn = _fresh_destination(
                 output, topic_tables=any(inspection["tables"][table].get("available") for table in _TOPIC_TABLES),
+                session_files=has_session_file_home(source_conn),
             )
             copy_report: dict[str, dict[str, Any]] = {}
             for table in (*_CANONICAL_TABLES, "state_meta", *_TOPIC_TABLES, *_AUXILIARY_TABLES, *_OPTIONAL_TABLES):
@@ -1275,8 +1279,9 @@ def _recover_session_database_output(
                     progress_cb=progress_cb, source_rows=inspection["tables"][table].get("rows"),
                 )
             orphan_cleanup = _cleanup_partial_orphans(destination_conn) if allow_partial else None
-            with _immediate_transaction(destination_conn):
-                session_blocks.keep_counter_above(destination_conn)
+            if copy_report["session_id_blocks"]["status"] != "missing":
+                with _immediate_transaction(destination_conn):
+                    session_blocks.keep_counter_above(destination_conn)
             derived_metadata = _finalize_derived_metadata(destination_conn)
         finally:
             source_conn.close()

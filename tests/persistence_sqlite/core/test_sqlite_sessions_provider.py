@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+from collections import Counter
 from contextlib import closing
 
 import pytest
@@ -84,12 +85,23 @@ def _statements_of_one_turn(monkeypatch, provider: str) -> list[str]:
 def test_no_source_listed_runs_the_statements_of_sqlite_and_no_other(monkeypatch):
     plain = _statements_of_one_turn(monkeypatch, "sqlite")
     assert any(sql.startswith("INSERT INTO messages") for sql in plain) and len(plain) > 50
-    assert _statements_of_one_turn(monkeypatch, "sqlite-sessions") == plain
+    # Under ``sqlite-sessions`` the open adds the three home-file pieces to the new store, once; nothing else differs.
+    extra = Counter(_statements_of_one_turn(monkeypatch, "sqlite-sessions"))
+    extra.subtract(Counter(plain))
+    assert not [sql for sql, count in extra.items() if count < 0]
+    added = {sql for sql, count in extra.items() if count > 0}
+    assert {sql for sql in added if "session_" in sql or "file_state" in sql} == {
+        "ALTER TABLE sessions ADD COLUMN file_state TEXT",
+        "CREATE TABLE IF NOT EXISTS session_file_positions (session_id TEXT PRIMARY KEY, device INTEGER NOT NULL, "
+        "inode INTEGER NOT NULL, version INTEGER NOT NULL, mark INTEGER)",
+        "CREATE TABLE IF NOT EXISTS session_id_blocks (first_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL)"}
+    # The rest is the look that they are missing, the one transaction and what ALTER TABLE reads inside SQLite.
+    assert not [sql for sql in added if re.match("(INSERT|UPDATE|DELETE|REPLACE|DROP)", sql)]
 
 
 @pytest.mark.parametrize("sources", ["", "  sessions: {}\n", "  sessions:\n    sources: []\n",
                                      "  sessions:\n    sources: [telegram, cron]\n"])
-def test_the_source_list_changes_nothing_yet(sources):
+def test_the_source_list_changes_nothing_yet(sources):  # the open under this provider adds the three pieces, empty
     home = _home("listed", "sqlite-sessions", sources)
     assert persistence_assembly._provider_for_home(home) == "sqlite-sessions"
     with persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home)) as store:
@@ -169,21 +181,6 @@ def test_a_session_file_setting_of_the_wrong_kind_is_refused_by_its_key(line, ke
 # ── a store of the previous release ──
 
 
-def _previous_release_store(provider: str):
-    """A profile whose store is as the release before ``sqlite-sessions`` left it: no ``sessions.file_state``, neither
-    table, the same schema version (that release and this one stamp the same number)."""
-    home = _home(f"previous-{provider}", provider)
-    with persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home)) as store:
-        _one_turn(store)
-    persistence_assembly.close_all_stores()
-    with closing(sqlite3.connect(home / "state.db")) as conn:
-        conn.execute("ALTER TABLE sessions DROP COLUMN file_state")
-        for table in ADDED_TABLES:
-            conn.execute(f"DROP TABLE {table}")
-        conn.commit()
-    return home
-
-
 def _facts(home):
     """``(has file_state, the added tables there, schema version, session rows, message rows)`` of the store file."""
     with closing(sqlite3.connect(home / "state.db")) as conn:
@@ -193,6 +190,29 @@ def _facts(home):
                 conn.execute("SELECT version FROM schema_version").fetchone()[0],
                 conn.execute("SELECT id, source, message_count, end_reason FROM sessions").fetchall(),
                 conn.execute("SELECT id, role, content FROM messages ORDER BY id").fetchall())
+
+
+def _previous_release_store(provider: str):
+    """A profile whose store is as the release before ``sqlite-sessions`` left it, and as the default provider still
+    leaves it: no ``sessions.file_state``, neither table. Under ``sqlite-sessions`` the open added them: they are
+    taken out again."""
+    home = _home(f"previous-{provider}", provider)
+    with persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home)) as store:
+        _one_turn(store)
+    persistence_assembly.close_all_stores()
+    assert _facts(home)[:2] == ((False, []) if provider == "sqlite" else (True, list(ADDED_TABLES)))
+    if provider == "sqlite-sessions":
+        with closing(sqlite3.connect(home / "state.db")) as conn:
+            conn.execute("ALTER TABLE sessions DROP COLUMN file_state")
+            for table in ADDED_TABLES:
+                conn.execute(f"DROP TABLE {table}")
+            conn.commit()
+    return home
+
+
+def _schema(home) -> list:
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        return conn.execute("SELECT type, name, sql FROM sqlite_schema ORDER BY type, name").fetchall()
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
@@ -244,8 +264,43 @@ def test_every_read_the_dashboard_and_the_cli_make_is_served_from_a_previous_rel
     assert _facts(home) == before
 
 
-@pytest.mark.parametrize("provider", PROVIDERS)
-def test_a_writable_open_of_a_previous_release_store_adds_the_pieces_and_changes_no_row(provider):
+def test_fifty_turns_under_the_default_provider_run_no_statement_for_the_pieces_and_add_none(monkeypatch):
+    """Operator ruling on t_6bd54766 (named risk A): a gateway under the default provider gets nothing of session
+    files at its open or in a turn. Fifty turns with their reads, an edit and a delete on a store without the pieces:
+    its schema is the same object for object, no statement names a piece, and nothing is made under ``sessions/``."""
+    home = _previous_release_store("sqlite")
+    before, seen, connect = _schema(home), [], sqlite3.connect
+
+    def traced(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(seen.append)
+        return conn
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", traced)
+        with persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home), eager=True) as store:
+            for turn in range(50):
+                sid = f"default-{turn}"
+                seed_session(store, sid, "telegram", system_prompt="you are a test")
+                ids = seed_messages(store, sid, *TURN)
+                store.usage.queue_usage(sid, UsageDelta(tokens=TokenCounts(input_tokens=7, output_tokens=3), api_call_count=1))
+                assert store.usage.flush_usage()
+                assert [row.content for row in store.messages.read_transcript(sid)] == [message["content"] for message in TURN]
+                assert store.sessions.list_sessions(SessionQuery(), SessionWindow(limit=5), compact_rows=True)
+                assert store.sessions.set_title(sid, f"title {turn}")
+                store.sessions.end(sid, "idle")
+                if turn % 10 == 0:
+                    assert store.sessions.delete(sid, media_root=str(home / "media")) == (sid,)
+            assert ids and store.sessions.count_sessions() == 1 + 50 - 5
+        persistence_assembly.close_all_stores()
+    assert len(seen) > 2_000
+    assert not [sql for sql in seen if re.search("file_state|session_file_positions|session_id_blocks", sql)]
+    assert _schema(home) == before and _facts(home)[:2] == (False, [])
+    assert _db_files(home) == ["state.db"] and not list((home / "sessions").glob("[0-9a-f][0-9a-f]"))
+
+
+def test_a_writable_open_under_sqlite_sessions_adds_the_pieces_and_changes_no_row():
+    provider = "sqlite-sessions"
     home = _previous_release_store(provider)
     before = _facts(home)
     with persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home)) as store:

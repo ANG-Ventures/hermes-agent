@@ -16,7 +16,7 @@ import pytest
 
 from persistence.core.admin import SESSION_ID_BLOCK
 from persistence.core.errors import NotFound, SessionFileDamaged, SessionFileMissing, SessionFileRefused
-from persistence.sqlite._schema_ddl import SCHEMA_SQL
+from persistence.sqlite._schema_ddl import SCHEMA_SQL, add_session_file_home, has_session_file_home
 from persistence.sqlite.admin import session_file
 from tests.fixtures.storage_seed import seed_messages, seed_session, seed_usage
 from tests.persistence_sqlite.conftest import store_for
@@ -79,6 +79,7 @@ def test_every_sessions_column_is_turn_owned_or_control_owned():
     """A new column of ``sessions`` fails here until someone decides whose it is."""
     with closing(sqlite3.connect(":memory:")) as conn:
         conn.executescript(SCHEMA_SQL)
+        add_session_file_home(conn)  # the registry column is the home file's own, added only where session files are
         columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
     assert not session_file.TURN_OWNED_COLUMNS & session_file.CONTROL_OWNED_COLUMNS
     assert session_file.TURN_OWNED_COLUMNS | session_file.CONTROL_OWNED_COLUMNS == columns
@@ -107,9 +108,9 @@ def test_a_session_file_holds_its_tables_five_message_indexes_and_no_full_text(b
             "messages_display_order_insert", "messages_display_identity_delete", "messages_id_block"} <= triggers
     assert not [name for name in triggers if "fts" in name or "list_revision" in name]
     assert not [name for _, name, _ in found if "fts" in name]
-    # The spec measured 135,168 bytes for this schema at the 4 KB page; the retired mark and the block record are a
-    # page each.
-    assert abs(path.stat().st_size - 135_168) <= 13_516
+    # The spec measured 135,168 bytes (33 pages of 4 KB) for this schema. This file is 37: the retired mark and the
+    # block record are a page each, and the schema's own text (stored as declared, comments included) takes 8 pages.
+    assert abs(path.stat().st_size - 135_168) <= 4 * 4096
 
 
 # ── heat and fold ──
@@ -192,7 +193,21 @@ def test_a_home_that_was_not_prepared_gets_no_file_and_no_directory(backend, sco
     with pytest.raises(SessionFileRefused) as refused:
         admin.heat_session("one")
     assert refused.value.reason == "unprepared" and "hermes sessions prepare" in str(refused.value)
-    assert not (_home(scope_a) / "sessions").exists() and _registry(scope_a, "one") == (None, None)
+    with pytest.raises(SessionFileRefused) as refused:
+        admin.heat_session("new", source="cli")
+    assert refused.value.reason == "unprepared" and backend.open(scope_a).sessions.get("new") is None
+    for verb in (lambda: admin.fold_session("one"), lambda: admin.take_session_id_block("one")):
+        with pytest.raises(SessionFileRefused) as refused:
+            verb()
+        assert refused.value.reason == "unprepared"
+    assert admin.sessions_in_files() == [] and admin.sweep_session_files() == {"trashed": 0, "deleted": 0}
+    assert not (_home(scope_a) / "sessions").exists()
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:  # no verb but prepare gives the store its pieces
+        assert not has_session_file_home(conn)
+    admin.prepare_session_files()
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:
+        assert has_session_file_home(conn)
+    assert admin.heat_session("one").status == "heated" and _registry(scope_a, "one")[0] == "file"
 
 
 def test_heat_issues_one_full_flush_on_the_new_file(backend, scope_a, monkeypatch):
@@ -499,6 +514,72 @@ def test_a_file_that_cannot_be_looked_at_is_not_taken_as_gone(backend, scope_a):
         os.chmod(shard, 0o700)
     assert _registry(scope_a, "one") == before and _files(scope_a) == ["one.db"]
     assert admin.fold_session("one").status == "folded"
+
+
+@pytest.mark.platforms("posix")
+def test_a_link_to_nothing_and_a_directory_that_is_not_there_are_not_a_file_that_is_gone(backend, scope_a, tmp_path):
+    """Operator ruling on the reader's S6: a file is gone only when its directory is there and does not hold it. A
+    dangling link at the file, and a shard directory that is a link to a volume that is not mounted or is missing,
+    answer ``unknown``; nothing is cleared, moved or made on that."""
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    path, before = session_file.path_for(_home(scope_a), "one"), _registry(scope_a, "one")
+    shard, pool = path.parent, _pool(admin, scope_a)
+
+    def refused_as_unknown():
+        for attempt in (lambda: admin.fold_session("one"), lambda: admin.fold_session("one", offline=True),
+                        lambda: session_file.open_reader(path, "one"), lambda: pool.use("one").__enter__()):
+            with pytest.raises(SessionFileRefused) as refused:
+                attempt()
+            assert refused.value.reason == "unknown"
+        assert admin.sweep_session_files(now=time.time() + 10 ** 6) == {"trashed": 0, "deleted": 0}
+        assert _registry(scope_a, "one") == before
+
+    os.rename(path, tmp_path / "held.db")
+    os.symlink(tmp_path / "nowhere.db", path)
+    refused_as_unknown()
+    os.unlink(path)
+    os.rename(tmp_path / "held.db", path)
+    os.rename(shard, tmp_path / "shard")
+    refused_as_unknown()  # the directory is missing
+    os.symlink(tmp_path / "unmounted", shard)
+    refused_as_unknown()  # the directory is a link to nothing
+    os.unlink(shard)
+    os.rename(tmp_path / "shard", shard)
+    assert session_file.look(path.with_name("other.db")) is None  # its directory is there and does not hold it
+    assert admin.fold_session("one").status == "folded"
+
+
+def test_a_file_cut_to_nothing_is_refused_and_the_session_is_not_given_up(backend, scope_a):
+    """Operator ruling on the reader's S6: an empty file is not proof the rows are gone. No verb clears the registry
+    or moves the file on it without a flag (``release_session_file`` with the loss accepted)."""
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    path, before = session_file.path_for(_home(scope_a), "one"), _registry(scope_a, "one")
+    os.truncate(path, 0)
+    for attempt in (lambda: admin.fold_session("one"), lambda: admin.fold_session("one", offline=True),
+                    lambda: session_file.open_writer(path, "one"), lambda: session_file.open_reader(path, "one")):
+        with pytest.raises(SessionFileRefused) as refused:
+            attempt()
+        assert refused.value.reason == "empty"
+    assert _registry(scope_a, "one") == before and _files(scope_a) == ["one.db"] and path.stat().st_size == 0
+    assert not list((_home(scope_a) / "sessions" / ".trash").iterdir())
+
+
+def test_the_module_loads_where_fcntl_is_absent():
+    """Prism 2303a26a6d71: the backend loads this module on every system, and Windows has no ``fcntl``. Only the
+    macOS flush imports it. The module's own imports are run again with ``fcntl`` barred."""
+    import subprocess
+    import sys
+
+    code = ("import importlib, sys\n"
+            "import persistence.sqlite.admin.session_file as module\n"
+            "sys.modules['fcntl'] = None\n"
+            "module = importlib.reload(module)\n"
+            "if sys.platform != 'darwin':\n"
+            "    module.full_flush(module.Path('no-such-file'))\n")
+    done = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).parents[3], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
 
 
 def test_no_file_is_taken_as_gone_without_a_stat():

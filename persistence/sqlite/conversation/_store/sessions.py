@@ -1213,7 +1213,7 @@ def session_unread(session_row: dict[str, Any]) -> bool:
 
 
 _SESSION_COMPACT_EXCLUDED = frozenset(
-    {"system_prompt", "system_prompt_hash", "git_metadata_generation", "file_state"}
+    {"system_prompt", "system_prompt_hash", "git_metadata_generation"}
 )
 
 

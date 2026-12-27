@@ -22,6 +22,7 @@ from persistence.core.errors import NotFound, SessionFileDamaged, SessionFileMis
 from storage_errors import is_sqlite_lock_error
 
 from .._last_active import _recompute_effective_last_active_for_session
+from .._schema_ddl import has_session_file_home
 from ..conversation._store.sessions import _insert_session_row
 from . import session_blocks, session_copy, session_file
 from ._base import AdminFile
@@ -40,6 +41,7 @@ def _columns(conn: sqlite3.Connection, table: str) -> list[str]:
 
 
 def _state(conn: sqlite3.Connection, session_id: str) -> Optional[str]:
+    session_blocks.require_home(conn)
     row = conn.execute("SELECT file_state FROM sessions WHERE id = ?", (session_id,)).fetchone()
     if row is None:
         raise NotFound("session", session_id)
@@ -53,8 +55,14 @@ def state_of(admin: AdminFile, session_id: str) -> Optional[str]:
 
 
 def sessions_in_files(admin: AdminFile) -> list[str]:
+    """None in a store that was never prepared for session files."""
+    def named(conn: sqlite3.Connection) -> list[str]:
+        if not has_session_file_home(conn):
+            return []
+        return [row[0] for row in conn.execute("SELECT id FROM sessions WHERE file_state = 'file' ORDER BY id")]
+
     with admin._reader() as holder:
-        return [row[0] for row in holder._read_all("SELECT id FROM sessions WHERE file_state = 'file' ORDER BY id")]
+        return holder._read_retrying_ioerr(named)
 
 
 def _prompt_hashes(session: sqlite3.Row) -> list[str]:
@@ -193,6 +201,8 @@ def heat(admin: AdminFile, session_id: str, *, source: Optional[str] = None,
     def claim(conn: sqlite3.Connection) -> int:
         if (state := _state(conn, session_id)) is not None:
             raise SessionFileRefused("state", f"session {session_id!r} is already {state!r}")
+        if not session_file.made(path.parent):
+            raise SessionFileRefused("unprepared", f"{path.parent} is not there: run `hermes sessions prepare`")
         if session_file.look(path) is not None:  # what a heat that died, or a fold, left: no registry row names it
             session_file.to_trash(path)
         return session_blocks.take(conn, session_id)
@@ -228,6 +238,7 @@ def heat(admin: AdminFile, session_id: str, *, source: Optional[str] = None,
         conn.execute(_PUT_POSITION, (session_id, *position))
 
     with admin._writer("heat_session") as holder:
+        holder._read_retrying_ioerr(session_blocks.require_home)  # before a session row is made for it
         if source is not None:
             _insert_session_row(holder, session_id, source)
         file = session_file.create(path, session_id, holder._execute_write(claim))
@@ -375,7 +386,7 @@ def sweep(admin: AdminFile, *, now: Optional[float] = None) -> dict[str, int]:
     now = time.time() if now is None else now
     sessions = admin.db_path.parent / "sessions"
     done = {"trashed": 0, "deleted": 0}
-    if session_file.look(sessions / ".trash") is None:
+    if not session_file.made(sessions / ".trash"):
         return done
 
     def age(path: Path) -> float:
@@ -384,7 +395,8 @@ def sweep(admin: AdminFile, *, now: Optional[float] = None) -> dict[str, int]:
         return -1.0 if found is None else now - found.st_mtime
 
     def unnamed(conn: sqlite3.Connection, path: Path) -> bool:
-        row = conn.execute("SELECT file_state FROM sessions WHERE id = ?", (path.stem,)).fetchone()
+        row = (conn.execute("SELECT file_state FROM sessions WHERE id = ?", (path.stem,)).fetchone()
+               if has_session_file_home(conn) else None)  # an unprepared store names no file
         if (row is not None and row[0] is not None) or age(path) < 0:
             return False
         grace = session_file.TRASH_GRACE_S if session_file.retired(path, path.stem) else session_file.TRASH_KEEP_S

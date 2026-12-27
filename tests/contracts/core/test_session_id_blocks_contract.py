@@ -18,6 +18,7 @@ def test_each_block_is_one_block_above_the_last_and_names_its_session(backend, s
         # CONTRACT: a backend without physical admin answers the door; the verbs do not exist there.
         assert isinstance(admin, AdminUnsupported) and admin.capability == PHYSICAL_ADMIN
         return
+    admin.prepare_session_files()  # the store has no block table until its home is prepared for session files
     first, second = admin.take_session_id_block("one"), admin.take_session_id_block("two")
     # CONTRACT: a block starts on a multiple of the block size, above every id the store gave out and one block above the block before it.
     assert first % SESSION_ID_BLOCK == 0 and first > max(own_ids)
@@ -28,7 +29,9 @@ def test_each_block_is_one_block_above_the_last_and_names_its_session(backend, s
     assert [reader.session_for_message_id(i) for i in (*own_ids, first - 1, second + SESSION_ID_BLOCK)] == [None] * (len(own_ids) + 2)
     # CONTRACT: taking a block changes no message and no other profile's store, and a read-only handle takes none.
     assert [row.content for row in store.messages.read_transcript("one")] == ["hello", "hi"]
-    assert backend.open_profile_repair(scope_b, read_only=False).take_session_id_block("one") == SESSION_ID_BLOCK
+    other = backend.open_profile_repair(scope_b, read_only=False)
+    other.prepare_session_files()
+    assert other.take_session_id_block("one") == SESSION_ID_BLOCK
     with pytest.raises(PermanentStoreError):
         reader.take_session_id_block("three")
     assert admin.take_session_id_block("three") == second + SESSION_ID_BLOCK
