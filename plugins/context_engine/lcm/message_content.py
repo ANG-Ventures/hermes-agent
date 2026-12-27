@@ -54,12 +54,22 @@ def scrub_surrogates(value: Any) -> Any:
 
     SQLite and UTF-8 files take no surrogates, so one such character made the whole ingest batch fail, every
     turn. state.db replaces them the same way (``messages_sql._scrub_surrogates``), so a transcript replayed
-    from there still matches the rows stored here.
+    from there still matches the rows stored here. A scrubbed dict key that is already taken gets ``#2``, ``#3``, ...
+    in the dict's order, so no value is lost; a key without surrogates keeps its name.
     """
     if isinstance(value, str):
         return _sanitize_surrogates(value)
     if isinstance(value, dict):
-        clean = {scrub_surrogates(key): scrub_surrogates(item) for key, item in value.items()}
+        names = {key: scrub_surrogates(key) for key in value}
+        taken = {key for key, name in names.items() if name == key}
+        clean = {}
+        for key, item in value.items():
+            name, number = names[key], 1
+            while name != key and name in taken:
+                number += 1
+                name = f"{names[key]}#{number}"
+            taken.add(name)
+            clean[name] = scrub_surrogates(item)
         return value if all(key in clean and clean[key] is item for key, item in value.items()) else clean
     if isinstance(value, list):
         clean = [scrub_surrogates(item) for item in value]

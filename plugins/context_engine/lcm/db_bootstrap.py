@@ -17,7 +17,7 @@ import shutil
 import sqlite3
 import threading
 import time
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 
 from .fts_index import (
     ExternalContentFtsSpec,
@@ -2849,7 +2849,8 @@ def _fts_needs_rebuild(
     *,
     now: float | None = None,
     throttle: bool = False,
-) -> bool:
+) -> tuple[bool, str]:
+    """``(rebuild it, "")``, or ``(False, why)`` when an explicit repair could not check the index."""
     problem = _fts_structural_problem(conn, spec)
     if problem:
         logger.warning(
@@ -2862,21 +2863,21 @@ def _fts_needs_rebuild(
             _fts_size_hint(conn, spec),
             throttle,
         )
-        return True
+        return True, ""
     if not throttle:
         # Explicit repair (``/lcm doctor repair apply``): full synchronous
         # verification — row-count parity, then the deep FTS5 integrity-check
         # that can also see same-row-count drift.
         if _fts_count_parity_mismatch(conn, spec):
             _record_parity_checked(conn, spec, now=now)
-            return True
+            return True, ""
         # The check first, then both markers: a marker opens a write transaction on
         # ``conn``, which would hold the lock for as long as the check takes.
         result = check_for_repair(conn, spec)
         _record_parity_checked(conn, spec, now=now)
         if result["status"] == "pass":
             _record_integrity_checked(conn, spec, now=now)
-        return result["status"] == "fail"
+        return result["status"] == "fail", result["detail"] if result["status"] == "unchecked" else ""
 
     # Startup path (every engine load, under plugins.context_engine._LOAD_LOCK).
     # Nothing here may cost O(rows): the structural check above is the only
@@ -2888,25 +2889,25 @@ def _fts_needs_rebuild(
     parity_due = _should_run_parity_check(conn, spec, now=now)
     deep_due = _should_run_integrity_check(conn, spec, now=now)
     if not parity_due and not deep_due:
-        return False
+        return False, ""
     if _background_integrity_enabled():
         if _dispatch_background_integrity_scan(
             conn, spec, now=now, deep=deep_due, parity=parity_due
         ):
-            return False
+            return False, ""
     # Kill-switch / non-file DB: synchronous fallback, still marker-throttled.
     if parity_due:
         if _fts_count_parity_mismatch(conn, spec):
             _record_parity_checked(conn, spec, now=now)
-            return True
+            return True, ""
     result = check_external_content_fts_integrity(conn, spec) if deep_due else {}
     if parity_due:
         _record_parity_checked(conn, spec, now=now)
     if not deep_due:
-        return False
+        return False, ""
     if result["status"] == "pass":
         _record_integrity_checked(conn, spec, now=now)
-    return result["status"] == "fail"
+    return result["status"] == "fail", ""
 
 
 # FTS5 shadow-table schemas (external content: no ``_content``). Used ONLY to let
@@ -3050,7 +3051,7 @@ def repair_external_content_fts(
     *,
     now: float | None = None,
     throttle: bool = False,
-) -> dict[str, bool]:
+) -> dict[str, Any]:
     caller_txn = conn.in_transaction
     if caller_txn:
         conn.execute("SAVEPOINT fts_repair")
@@ -3070,7 +3071,7 @@ def repair_external_content_fts(
 def _repair_external_content_fts_impl(
     conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *,
     now: float | None, throttle: bool, caller_txn: bool,
-) -> dict[str, bool]:
+) -> dict[str, Any]:
     # Captured at wrapper entry: pre-checks may write metadata and open an
     # implicit transaction even if the caller did not own one.
     if throttle and _fts_needs_rebuild_structural(conn, spec):
@@ -3080,10 +3081,11 @@ def _repair_external_content_fts_impl(
         deferred = _defer_structural_rebuild(conn, spec, now=now)
         if deferred is not None:
             return deferred
-    needs_rebuild = _fts_needs_rebuild(conn, spec, now=now, throttle=throttle)
+    needs_rebuild, unchecked = _fts_needs_rebuild(conn, spec, now=now, throttle=throttle)
     if not (needs_rebuild or _fts_missing_triggers(conn, spec) or _fts_stale_triggers(conn, spec)):
         # No-op pass (every ordinary engine load): take no write lock.
-        return _repair_external_content_fts_body(conn, spec, now=now, needs_rebuild=False, commit=not caller_txn)
+        result = _repair_external_content_fts_body(conn, spec, now=now, needs_rebuild=False, commit=not caller_txn)
+        return {**result, **_not_checked(conn, spec, unchecked)}
     # Any repair is ONE write transaction. Python's legacy sqlite3 isolation
     # opens no implicit transaction for DDL, so DROP TABLE / CREATE VIRTUAL TABLE /
     # DROP TRIGGER each autocommitted on their own. For the whole O(rows) rebuild
@@ -3096,14 +3098,23 @@ def _repair_external_content_fts_impl(
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
     try:
-        return _repair_external_content_fts_body(
+        result = _repair_external_content_fts_body(
             conn, spec, now=now, needs_rebuild=needs_rebuild, commit=not caller_txn
         )
+        return {**result, **_not_checked(conn, spec, unchecked)}
     except BaseException:
         # Roll back only our own transaction; a caller-owned one is theirs.
         if not caller_txn and conn.in_transaction:
             conn.rollback()
         raise
+
+
+def _not_checked(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, why: str) -> dict[str, str]:
+    """For an index the repair could not check: why, and the damage an earlier scan recorded and nobody repaired."""
+    if not why:
+        return {}
+    flag = load_integrity_failed(conn, spec)
+    return {"unchecked": why, "known_damage": str(flag["detail"] or "damaged") if flag else ""}
 
 
 def _repair_external_content_fts_body(

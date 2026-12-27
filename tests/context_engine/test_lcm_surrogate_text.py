@@ -48,3 +48,24 @@ def test_a_surrogate_in_a_key_is_scrubbed_whatever_its_value(tmp_path, monkeypat
     engine._ingest_messages([{"role": "user", "content": [{"type": "text", "text": "kept", _LONE: None}]}])
     assert "kept" in engine._store.get_range("s")[0]["content"]
     engine.shutdown()
+
+
+def test_keys_that_scrub_to_the_same_name_keep_every_value(tmp_path, monkeypatch):
+    """Prism 089b2a3c790b: two such keys became one, and one value was lost without a word."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    part = {"type": "text", "text": "kept", _LONE: "first", "\ufffd": "own name", "\ude00": "second"}
+    clean = scrub_surrogates(part)
+    assert clean == {"type": "text", "text": "kept", "\ufffd#2": "first", "\ufffd": "own name", "\ufffd#3": "second"}
+    assert scrub_surrogates(clean) is clean
+
+    batch = [{"role": "user", "content": [part]}, {"role": "assistant", "content": "yes"}]
+    engine = _engine(tmp_path)
+    engine._ingest_messages(batch)
+    stored = engine._store.get_range("s")[0]["content"]
+    assert all(value in stored for value in ("first", "own name", "second"))
+    engine.shutdown()
+
+    again = _engine(tmp_path)
+    again._ingest_messages([*batch, {"role": "user", "content": "next"}])
+    assert [r["content"] for r in again._store.get_range("s")][2:] == ["next"]
+    again.shutdown()

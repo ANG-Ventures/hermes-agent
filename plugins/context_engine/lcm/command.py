@@ -47,7 +47,7 @@ from .presets import (
     suggest_preset_for_engine,
     unsupported_runtime_fields_text,
 )
-from .fts_integrity import check_external_content_fts_integrity, check_for_repair, repair_state, unchecked_reason
+from .fts_integrity import check_external_content_fts_integrity, check_for_repair, repair_apply_lines, repair_state, unchecked_reason
 from .maintenance import backup_database, rotate_backup_database
 from .assertion_rebuild import rebuild_assertions
 from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
@@ -1013,19 +1013,18 @@ def _doctor_repair_apply_text(engine) -> str:
             "note: backup was created before repair apply",
         ])
 
+    unchecked = messages_result.get("unchecked") or nodes_result.get("unchecked")
     return "\n".join([
         "LCM doctor repair apply",
-        "status: ok",
+        f"status: {'unchecked' if unchecked else 'ok'}",
         f"database_path: {backup['db_path']}",
         f"backup_path: {backup['backup_path']}",
         f"backup_size: {_fmt_size(int(backup['backup_size']))}",
-        f"messages_fts_rebuilt: {_fmt_bool(messages_result['rebuilt'])}",
-        f"messages_fts_triggers_recreated: {_fmt_bool(messages_result['triggers_recreated'])}",
-        f"messages_fts_degraded: {_fmt_bool(messages_result['degraded'])}",
-        f"nodes_fts_rebuilt: {_fmt_bool(nodes_result['rebuilt'])}",
-        f"nodes_fts_triggers_recreated: {_fmt_bool(nodes_result['triggers_recreated'])}",
-        f"nodes_fts_degraded: {_fmt_bool(nodes_result['degraded'])}",
+        *repair_apply_lines("messages_fts", messages_result),
+        *repair_apply_lines("nodes_fts", nodes_result),
         "note: backup created before repair apply",
+        *(["note: an unchecked index was not rebuilt; run `/lcm doctor repair apply` again once the cause is gone"]
+          if unchecked else []),
     ])
 
 

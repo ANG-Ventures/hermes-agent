@@ -144,6 +144,17 @@ def repair_state(item: dict[str, Any]) -> str:
     return f"unchecked: {item['integrity_detail']}" if item["integrity_status"] == "unchecked" else "ok"
 
 
+def repair_apply_lines(label: str, result: dict[str, Any]) -> list[str]:
+    """One index in ``/lcm doctor repair apply``; an index that could not be checked was not rebuilt, and says so."""
+    lines = [f"{label}_{key}: {'yes' if result[key] else 'no'}" for key in ("rebuilt", "triggers_recreated", "degraded")]
+    if result.get("unchecked"):
+        lines.insert(0, f"{label}: unchecked: {result['unchecked']}")
+        if result["known_damage"]:
+            lines.insert(1, f"{label}_known_damage: {result['known_damage']} (found by an earlier check; "
+                            "the index was NOT rebuilt)")
+    return lines
+
+
 def _run_check(private: sqlite3.Connection, spec: ExternalContentFtsSpec) -> dict[str, str]:
     """The check itself. Takes the write lock of *private*'s file; no other thread may be using that connection."""
     if _fts_needs_rebuild_structural(private, spec) or _fts_count_parity_mismatch(private, spec):
@@ -276,7 +287,8 @@ def _clone_file(source: str, target: str) -> None:
     try:
         done = subprocess.run(["cp", "--reflink=always", "--", source, target], stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              timeout=_CLONE_TIMEOUT_S, env={**os.environ, "LC_ALL": "C"})
+                              timeout=_CLONE_TIMEOUT_S,
+                              env={"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"})
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise NoSnapshot(f"cloning failed: {exc}") from exc
     if done.returncode != 0:

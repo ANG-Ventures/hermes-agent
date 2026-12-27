@@ -15,7 +15,7 @@ import time
 
 import pytest
 
-from plugins.context_engine.lcm import db_bootstrap, fts_integrity
+from plugins.context_engine.lcm import command, db_bootstrap, fts_integrity, maintenance
 from plugins.context_engine.lcm import tools as lcm_tools
 from plugins.context_engine.lcm.command import handle_lcm_command
 from plugins.context_engine.lcm.config import LCMConfig
@@ -298,6 +298,34 @@ def test_a_full_disk_is_unchecked_and_never_repair_needed(db, monkeypatch, where
     assert "status: unchecked" in text and "messages_fts: unchecked: no space" in text
     assert "repair-needed" not in text and on_live == []
     assert not list(db.parent.glob("lcm.db.check-*"))
+    engine.shutdown()
+
+
+def test_repair_apply_never_says_ok_for_an_index_it_could_not_check(db, monkeypatch):
+    """Prism 2d501315712d: its own backup used up the space, and it said ok over damage a scan had recorded."""
+    engine = _engine(db)
+    _drift(engine._store)
+    db_bootstrap._run_background_integrity_scan(str(db), SPEC, time.time())
+    found = db_bootstrap.load_integrity_failed(engine._store._conn, SPEC)
+    assert found is not None
+
+    def backup_then_full(engine):
+        result = maintenance.backup_database(engine)
+        during.setattr(fts_integrity.shutil, "disk_usage", lambda _path: shutil._ntuple_diskusage(1, 1, 0))
+        return result
+
+    with monkeypatch.context() as during:
+        during.setattr(fts_integrity, "COPY_IN_MEMORY_MAX_BYTES", 0)
+        during.setattr(command, "backup_database", backup_then_full)
+        text = handle_lcm_command("doctor repair apply", engine)
+    assert "status: unchecked" in text and "status: ok" not in text
+    assert "messages_fts: unchecked: no space" in text and "nodes_fts: unchecked: no space" in text
+    assert f"messages_fts_known_damage: {found['detail']}" in text and "the index was NOT rebuilt" in text
+    assert "nodes_fts_known_damage" not in text and "messages_fts_rebuilt: no" in text
+    assert db_bootstrap.load_integrity_failed(engine._store._conn, SPEC) == found
+
+    text = handle_lcm_command("doctor repair apply", engine)
+    assert "status: ok" in text and "messages_fts_rebuilt: yes" in text
     engine.shutdown()
 
 
