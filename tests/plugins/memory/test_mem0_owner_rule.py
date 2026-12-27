@@ -149,12 +149,13 @@ def test_the_switch_turns_the_label_off(stores, make):
     assert profile == UNCITED and owner_rule.LABEL not in auto
 
 
+@pytest.mark.parametrize("learned", ["", "(learned 2026-12-22) ", "- (learned 2026-12-22) "])
 @pytest.mark.parametrize("label", [owner_rule.LABEL, f"source: {MSG}"])
-def test_a_correction_may_copy_the_labelled_line(stores, make, label):
+def test_a_correction_may_copy_the_labelled_line(stores, make, label, learned):
     _, hs, _ = stores
     backends._save(hs, "old", "Ace ruled to use port 80.")
     out = make("hindsight", supersedes_retires=True).remember(
-        f"Ace ruled to use port 443 (Discord {MSG}).", supersedes=f"Ace ruled to use port 80. [{label}]")
+        f"Ace ruled to use port 443 (Discord {MSG}).", supersedes=f"{learned}Ace ruled to use port 80. [{label}]")
     assert out["retired"] == {"id": "old", "facts": 1}
 
 

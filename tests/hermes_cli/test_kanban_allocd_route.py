@@ -48,6 +48,14 @@ JOB_FIELDS = tuple(f.name for f in dataclasses.fields(placement.Job))
 
 # -- a fake allocd: allocd's /admit, /release, /renew over the vendored scorer ---------------
 
+def _join_start_reports():
+    """Wait for the ``/started`` reports, which kanban_headroom.report_started sends off the tick's thread."""
+    for t in threading.enumerate():
+        if t.name.startswith("alloc-started-"):
+            t.join(10)
+            assert not t.is_alive()
+
+
 class FakeAllocd:
     """``scripts/allocd.py`` do_admit / do_release / do_renew (hermes-home@58a2aeb6d3)
     over THIS checkout's placement + alloc_client, with an injected clock (the replay
@@ -753,11 +761,14 @@ def test_dispatch_off_worker_placed_has_no_route_marker(home, monkeypatch):
                               spillover=plan, reconcile_orphans=False)
             payload = json.loads(conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = ?",
                                               (tid, "worker_allocated")).fetchone()[0])
+            run_id = conn.execute("SELECT current_run_id FROM tasks WHERE id = ?", (tid,)).fetchone()[0]
             kb.complete_task(conn, tid, summary="done")
+        _join_start_reports()
     finally:
         loud.close()
     assert kh.RESERVATION_KEY in payload and kh.RESERVATION_VIA_KEY not in payload
-    assert loud.requests == []
+    # booked in-process: the one request is the start report
+    assert loud.requests == [("/started", {"reservation_id": payload[kh.RESERVATION_KEY], "start_ref": f"{tid}:{run_id}"})]
 
 
 
@@ -903,6 +914,7 @@ def test_a_pinned_runs_peak_is_recorded_like_any_other(home, allocd, monkeypatch
 
     monkeypatch.setattr(kh, "measure_run_footprint", measure)
     conn, tid, run_id = _dispatch_pinned(home)
+    rid = kh.run_reservation(conn, tid, run_id)[0]
     try:
         kb.complete_task(conn, tid, summary="done")
     finally:
@@ -912,7 +924,9 @@ def test_a_pinned_runs_peak_is_recorded_like_any_other(home, allocd, monkeypatch
     assert (row["host"], row["job_id"], row["ram_gb"], row["cpu_s"]) == ("ace-media", tid, 0.481, 120.0)
     assert row["class"] == placement.job_class_for("kanban")
     assert not placement.live_reservations(home / placement.RESERVATIONS_REL)
-    assert allocd.requests == []                                                # still booked and released in-process
+    _join_start_reports()
+    # still booked and released in-process: the one request is the start report
+    assert allocd.requests == [("/started", {"reservation_id": rid, "start_ref": f"{tid}:{run_id}"})]
 
 
 @pytest.mark.parametrize("measured_on,logged", [(None, "carries no actual"), ("some-other-box", "actual not recorded")])

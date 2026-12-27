@@ -14,6 +14,7 @@ from .config_schema import _truthy
 LABEL = "no source message, not proof of a rule"
 # Metadata of a cited save: Hindsight rewrites the text, and an exact id can be lost from it.
 SOURCE_KEY = "owner_rule_source"
+_LEARNED_RE = re.compile(r"^\s*(?:- )?\(learned \d{4}-\d\d-\d\d\) ")  # ``show_learned_date``
 _SUFFIX_RE = re.compile(rf" \[(?:{re.escape(LABEL)}|source: [^\[\]]+)\]\s*$")
 
 
@@ -78,4 +79,4 @@ def line(row: Any, config: Any) -> str:
 
 def unlabelled(text: str) -> str:
     """A line copied from the profile or the automatic recall, back to the stored text that ``supersedes`` names."""
-    return _SUFFIX_RE.sub("", text)
+    return _SUFFIX_RE.sub("", _LEARNED_RE.sub("", text))

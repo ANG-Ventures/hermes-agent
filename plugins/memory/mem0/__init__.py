@@ -42,7 +42,7 @@ from .temporal_parse import created_at_in_window, parse_temporal_window
 from . import conclude_gate
 from . import gbrain_recall
 from . import history_hint
-from . import owner_rule
+from . import learned_date, owner_rule
 from . import save_text
 from .rerank_guard import (
     RERANK_BUILTIN,
@@ -2416,7 +2416,7 @@ class Mem0MemoryProvider(MemoryProvider):
         # EXPLICIT like Gate A does — never rely on _prefetch_result being pre-cleared
         # by a preceding prefetch() (a double queue_prefetch could otherwise leave a
         # prior query's stale block; Greptile #212 P2).
-        lines = [owner_rule.line(r, self._config) for r in results if r.get("memory")] if results else []
+        lines = learned_date.lines(results, self._config, self._temporal_tz)
         text = "\n".join(f"- {l}" for l in lines)
         _injected = len(lines)
         # Final "what recall actually injected this turn" line — fires on EVERY
@@ -3072,7 +3072,7 @@ class Mem0MemoryProvider(MemoryProvider):
         shown = r.get("facts") or [{"id": self._mem_id(r), "memory": r.get("memory", "")}]
         best, *others = (owner_rule.noted(f, r.get("metadata"), self._config) for f in shown)
         return {**best, "score": r.get("score", 0), **({"document_id": self._mem_id(r)} if r.get("facts") else {}),
-                **({"same_document": others} if others else {})}
+                **learned_date.field(r, self._config, self._temporal_tz), **({"same_document": others} if others else {})}
 
     @staticmethod
     def _part_of(m: dict) -> dict:
