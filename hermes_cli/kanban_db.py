@@ -12643,20 +12643,7 @@ def complete_task(
             if not _ident:
                 _ident.append(_assignee_gh_env(candidate.assignee or ""))
             return _ident[0]
-        _base_query = _open_pr._default_query()
-        if _base_query is _open_pr.query_pr_state:
-            def _base_query(repo, number):
-                resolved, env = _card_ident()
-                if not resolved or env is None:
-                    return _open_pr.query_pr_state(repo, number)
-                mine = _open_pr.query_pr_state(repo, number, env=env)
-                if mine and mine.get("state") != _open_pr.NOT_FOUND:
-                    return mine
-                # The assignee did not find it: the ambient read decides, exactly as before this change. None
-                # (timeout, rate limit) stays fail-closed (Prism 3a5427313c61); a definite 404 stays NOT_FOUND even
-                # when the assignee read failed, e.g. a routed profile with no login of its own (Prism 3a5427313c61
-                # at df6d7581).
-                return _open_pr.query_pr_state(repo, number)
+        _base_query = _open_pr.assignee_first(_open_pr._default_query(), _card_ident, metadata, survivor_pr)
         _pr_query = _open_pr.memo_query(_base_query)
         unowned_prs: list = []
         branch_owned_prs: list = []
@@ -22316,10 +22303,10 @@ def _unused_operator_intent_after_pr(conn: sqlite3.Connection, task_id: str) -> 
         "AND (json_extract(i.payload, '$.after_comment_id') >= ? OR "
         "(json_type(i.payload, '$.after_comment_id') IS NULL AND i.created_at >= ?)) "
         "AND NOT EXISTS (SELECT 1 FROM task_events s WHERE s.task_id = i.task_id "
-        "AND s.kind = 'spawned' AND s.id > i.id "
-        # A continuation is consumed by a genuine SUCCESSOR spawn only: the re-routed run's own
-        # late-spawn audit (same run, claim lost) is not one (t_ecfd5591 c9e6038b0137).
-        # Operator intents keep "any later spawn consumes".
+        "AND s.kind = 'spawned' AND s.id > i.id AND NOT EXISTS (SELECT 1 FROM task_events r WHERE "
+        "r.task_id = s.task_id AND r.run_id = s.run_id AND r.kind = 'loop_host_refused') "  # no agent ran
+        # A continuation is consumed by a genuine SUCCESSOR spawn only, not by the re-routed run's own late-spawn
+        # audit (same run, claim lost; t_ecfd5591 c9e6038b0137). Operator intents: any spawn that ran an agent.
         f"AND NOT (i.kind IN ({cont}) AND (IFNULL(s.run_id = i.run_id, 0) "
         "OR IFNULL(json_extract(s.payload, '$.claim_lost'), 0) = 1))) LIMIT 1",
         (task_id, *_RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS, *_RESPAWN_GUARD_CONTINUATION_KINDS,

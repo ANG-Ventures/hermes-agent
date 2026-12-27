@@ -7,8 +7,11 @@ the last saved output of hermes-home ``scripts/loop-host-readiness.py``::
 
     python3 scripts/loop-host-readiness.py > <kanban home>/state/loop-host-readiness.txt
 
-No file, or a host it does not name as green, is a loop on this host. A row that has gone stale costs one uncounted
-start: the host refuses a commit it does not have, and the card's next run is a loop on this host.
+The table counts only for the commit it was read for, its ``Dispatcher commit`` line: a runtime deploy moves this
+host's tree up to half an hour before the pool hosts have that generation (t_16247594), so until a table for the new
+commit is saved every loop runs here. No file, or a host it does not name as green, is a loop on this host too, and
+``loop: host`` still needs a host that holds the generation. A host that refuses the start all the same costs one
+uncounted run: the card is ready again at once, and its next run is a loop on this host.
 
 Whatever asked for it, a loop goes to a host only if it can log in to its provider there
 (:func:`hermes_cli.kanban_loop_stub.login_url`): after the loop has said hello nothing brings the card back here.
@@ -30,6 +33,8 @@ BOOKED = "loop_host_booked"         # on the run, written right before its stub 
 MAX_STUBS_DEFAULT = 40
 _LOOP_LINE = re.compile(r"^loop: (host|studio)[ \t\r]*$", re.MULTILINE)
 _GREEN = re.compile(r"^Green in every column: (.*) \(\d+ of \d+\)$", re.MULTILINE)
+_HOLDS = re.compile(r"^\| ([^ |]+) \| ok\b", re.MULTILINE)      # the first column is the generation
+_COMMIT = re.compile(r"^Dispatcher commit: ([0-9a-f]{40})$", re.MULTILINE)
 _DOOR = re.compile(r"^Relay door asked: (\d+)\b", re.MULTILINE)
 
 
@@ -45,12 +50,15 @@ def _max_stubs() -> int:
 
 
 def _readiness() -> str:
-    """The saved readiness table; empty when it is absent or unreadable."""
+    """The saved readiness table; empty when it is absent, unreadable or about another commit than a stub would run."""
     from hermes_cli.kanban_db import kanban_home
+    from hermes_cli.kanban_loop_stub import runtime_commit
     try:
-        return (kanban_home() / "state" / READINESS_FILE).read_text(encoding="utf-8-sig")
+        text = (kanban_home() / "state" / READINESS_FILE).read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError):
         return ""
+    read_for = _COMMIT.search(text)
+    return text if read_for and read_for[1] == runtime_commit() else ""
 
 
 def green_hosts() -> frozenset[str]:
@@ -67,17 +75,15 @@ def wanted(body: Optional[str], host: Any) -> bool:
     if not is_pool_host(name) or host == "local":
         return False
     lines = _LOOP_LINE.findall(body or "")
-    if lines:
-        return "studio" not in lines
-    if not _default_is_host():
+    if "studio" in lines or not (lines or _default_is_host()):
         return False
-    green = green_hosts()
-    return bool(green) if isinstance(host, str) else name in green
+    fit = frozenset(_HOLDS.findall(_readiness())) if lines else green_hosts()
+    return bool(fit) if isinstance(host, str) else name in fit
 
 
 def _served_there(url: Optional[str]) -> bool:
     """Whether a pool host serves the provider at ``url``. A loopback one is a relay door each host runs itself, and
-    the readiness table names the only door it asked for. With no table (an explicit line) nothing is known against it."""
+    the readiness table names the only door it asked for."""
     if not url:
         return False
     parts, door = urlsplit(url), _DOOR.search(_readiness())
@@ -117,3 +123,24 @@ def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: O
     if fallback is not None:
         task.model_override, task.provider_override = fallback[0]
     return loops_on_host(conn, task, host)
+
+
+def requeue_refused(conn: sqlite3.Connection) -> None:
+    """Make every card ready again whose stub ended because the host refused the loop. No agent ran and the next run is a
+    loop on this host, so nothing is waited for: no failure, no cooldown. Runs before the crash sweep, which would book
+    the stub's exit code as ``infra_unavailable``."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_dispatch import _record_task_failure
+    from hermes_cli.kanban_loop_stub import REFUSED
+    for task in kb.list_tasks(conn, status="running"):
+        run_id = task.current_run_id
+        if not (task.worker_pid and run_id and str(task.claim_lock).startswith(kb._host_prefix())):
+            continue
+        refused = kb._latest_event(conn, task.id, REFUSED, run_id)
+        if refused is None or kb._recorded_worker_alive(conn, task.id, task.worker_pid, run_id):
+            continue
+        said = kb._json_dict(refused["payload"])
+        _record_task_failure(
+            conn, task.id, f"{said.get('host')} refused the worker loop (rc {said.get('rc')}); the next run is a loop on "
+            "this host. No failure counted.", outcome="reclaimed", infrastructure=True, release_claim=True, end_run=True,
+            expected_run_id=run_id)

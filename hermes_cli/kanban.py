@@ -5879,7 +5879,7 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                         - ({kbs.ENROLLMENT_PROFILE_KEY} if large else set())
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
-                              - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set())
+                              - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set()) - {kbs.PARTS_KEY}
                               - {kbs.PERSON_RELATIONS_KEY}
                               - {kbs.PERSON_MOVES_KEY, kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY,
                                  kbs.REENROL_KEY, kbs.DRIFT_CHECK_KEY, kbs.MASKED_TEXTS_KEY, *kbs.HISTORY_KEYS})
@@ -6068,9 +6068,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     lines, failed = relations.settle(conn, tr, enr, polled, dry_run=dry_run)   # t_51c4e13b: before the links go out
     held += failed
     sys.stdout.write(lines)
-    with kb.write_txn(conn):   # P2: reopened or newly linked cards are in before the cards to send are listed
-        lo.refresh_excluded(conn)
-    print(lo.disposition_text(conn) + lo.left_behind_text(conn))
+    lo.refresh_scope(conn, tr)   # P2: reopened or newly linked cards are in before the cards to send are listed
+    sys.stdout.write(f"{lo.disposition_text(conn)}{lo.left_behind_text(conn)}\n{tr.parts_warning()}")
     cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
     cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
     todo = []
@@ -6089,6 +6088,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     if tr.reserve and lo.enrolling(conn, todo):
         tr.reserve = lq.ENROL_RESERVE
     outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
+    tr.send_pointers()   # the run's last write to the issues, so before the read that lets the checkpoint go on
     polled = polled if drift.settle(conn, tr) else None
     lines, failed, unsent = say.flush_report(outs, todo)
     held += failed

@@ -33,7 +33,7 @@ drop_stale_root_modules()
 
 from agent.redact_approval_display import sanitize_command_for_display
 from hermes_cli.archive_safe import normalize_archive_parts
-from hermes_cli.home_data_layout import external_lands_on_proxy_token
+from hermes_cli.home_data_layout import PROFILE_HISTORY_STORES, external_lands_on_proxy_token
 from hermes_cli.import_record import protected_destination
 from hermes_constants import get_default_hermes_root, get_hermes_home, profile_name_for_home
 from persistence.core.admin import AdminUnsupported
@@ -426,6 +426,34 @@ def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
     except (OSError, PermissionError) as exc:
         logger.error("Failed to restore %s: %s", rel, exc)
         return False
+
+
+_LEFT_OUT_HEADER = "Not in this backup: conversation history of named profiles"
+
+
+def left_out_record(hermes_root: Path) -> bytes:
+    """The conversation stores a full backup of *hermes_root* leaves out, as the archive's zip comment; ``b""`` for
+    none. A comment, not a member: every release's import would write a member into the restored home.
+
+    Unprintable characters are escaped: raw ``PK\\x05\\x06`` in a comment reads as the zip's end record, and the
+    whole archive is then refused."""
+    stores = sorted(path.relative_to(hermes_root).as_posix() for name in PROFILE_HISTORY_STORES
+                    for path in hermes_root.glob(f"profiles/[!.]*/{name}") if path.is_file())
+    lines = ("".join(c if c.isprintable() else ascii(c)[1:-1] for c in store) for store in stores)
+    return "\n".join((_LEFT_OUT_HEADER, *lines)).encode() if stores else b""
+
+
+def print_left_out(record: bytes) -> None:
+    """Tell the user what :func:`left_out_record` recorded; silent for any other zip comment."""
+    header, *stores = record.decode("utf-8", "replace").split("\n")
+    if header != _LEFT_OUT_HEADER:
+        return
+    print(f"\n  {header} ({len(stores)} file(s)):")
+    for store in stores[:10]:
+        print(f"    {sanitize_command_for_display(store)}")
+    if len(stores) > 10:
+        print(f"    ... and {len(stores) - 10} more (full list: unzip -z <archive>)")
+    print("  Copy a profile's chats on the source machine with: hermes -p <name> backup --quick")
 
 
 def _validate_backup_zip(zf: zipfile.ZipFile) -> tuple[bool, str]:

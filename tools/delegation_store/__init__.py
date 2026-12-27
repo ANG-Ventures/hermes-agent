@@ -1,5 +1,6 @@
 """Parts of the durable background-delegation registry (``tools/async_delegation_store.py``).
 
+- ``caller_stack``: the caller frames stamped on a cancelled record.
 - ``sidecars``: bodies of settled records kept in files beside the registry, and the stubs left in it.
 - ``spill``: a finished result kept in a file while its unit cannot take the registry lock, and the lock retries.
 """

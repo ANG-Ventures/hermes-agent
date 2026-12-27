@@ -33,7 +33,7 @@
    "hermes_cli.kanban_linear_out.flush_cards",
    "hermes_cli.kanban_linear_out.left_behind_text",
    "hermes_cli.kanban_linear_out.past_cap_text",
-   "hermes_cli.kanban_linear_out.refresh_excluded",
+   "hermes_cli.kanban_linear_out.refresh_scope",
    "hermes_cli.kanban_linear_out.sendable",
    "hermes_cli.kanban_linear_out.status_hold",
    "hermes_cli.kanban_linear_out.unrecoverable_cards",
@@ -354,7 +354,7 @@
   "hermes_cli.kanban_linear_out.left_behind_text": "admin",
   "hermes_cli.kanban_linear_out.linear_settings": "local_policy",
   "hermes_cli.kanban_linear_out.past_cap_text": "admin",
-  "hermes_cli.kanban_linear_out.refresh_excluded": "admin",
+  "hermes_cli.kanban_linear_out.refresh_scope": "admin",
   "hermes_cli.kanban_linear_out.sendable": "admin",
   "hermes_cli.kanban_linear_out.status_hold": "admin",
   "hermes_cli.kanban_linear_out.unrecoverable_cards": "admin",
@@ -2260,12 +2260,6 @@
      "mode": "positional"
     },
     {
-     "callee": "hermes_cli.kanban_db.write_txn",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
      "callee": "hermes_cli.kanban_db_capture.enrollment",
      "count": 1,
      "kind": "handle",
@@ -2386,7 +2380,7 @@
      "mode": "positional"
     },
     {
-     "callee": "hermes_cli.kanban_linear_out.refresh_excluded",
+     "callee": "hermes_cli.kanban_linear_out.refresh_scope",
      "count": 1,
      "kind": "handle",
      "mode": "positional"

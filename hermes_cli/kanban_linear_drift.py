@@ -23,6 +23,10 @@ missing or in another team does it read once more (``DriftRead``), because a rea
 - A person's own issue that the board took in is never created, moved, restored or written here: the card is held.
 - A comment is checked whatever became of its issue, because a rebuild reads the comments of an archived or trashed one
   too. One that cannot be sent there leaves its card unconfirmed, so no checkpoint promises it.
+- A comment on a further part of its card (kanban_linear_parts) is sent again there like any other. The part's own issue
+  is not asked about. Deleted, it is missed by its comments, and the flush names it (``comment_part_missing``). In the
+  trash it is no finding until a comment has to go there. A part is a done issue, which Linear may archive by itself, so
+  no archived mark on a comment there is a finding.
 - A pause for Linear's request quota ends the check where it is (``Found.paced``). That is no finding and no failure: the
   same window is looked at again in the next run, and until then no checkpoint is certified.
 """
@@ -33,7 +37,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from hermes_cli import kanban_db_capture as cap, kanban_linear_checkpoint as cp, kanban_linear_out as lo
-from hermes_cli import linear_client as lc
+from hermes_cli import kanban_linear_parts as pt, linear_client as lc
 from hermes_cli.kanban_linear_request import LinearError, QuotaPaced
 
 WINDOW = 250   # the most ids of one kind in a request (Linear's page limit)
@@ -217,7 +221,7 @@ def _look_again(conn: sqlite3.Connection, tr: Any, w: Window, reply: tuple) -> t
 
     def gone(key: str, card: str) -> bool:
         away = {known.get(card, ("", 0))[0], _code(nodes.get(tr._card_iid(card)), tr.team_id)} & {ARCHIVED, TRASHED}
-        return w.comments[key] not in there or bool(there[w.comments[key]] and not away)
+        return w.comments[key] not in there or bool(there[w.comments[key]] and not away and pt.part_of(conn, key) == 1)
 
     doubt = {iid for iid in w.issues.values() if _code(nodes.get(iid), tr.team_id) in (DELETED, MOVED)}
     lost = {key: state["task_id"] for key, cid in w.comments.items() if (cid not in there or there[cid])

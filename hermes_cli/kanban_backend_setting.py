@@ -223,6 +223,18 @@ def checkpoint_as_of(entry: Any) -> bool:
     return _switch(entry, AS_OF_KEY)
 
 
+PARTS_KEY = "comment_parts"
+
+
+def comment_parts(entry: Any) -> bool:
+    """t_aa79af1e: a card with more comments than its Linear issue takes gets a sub-issue for the next ones, and so on
+    (kanban_linear_parts). Only the split index can say which. The switch is about new parts: those that exist are read
+    and written all the same. Turn it on only when every process that writes the board runs code that knows them."""
+    if _switch(entry, PARTS_KEY) and entry.get(ENROLLMENT_PROFILE_KEY) != SPLIT_ENROLLMENT:
+        raise ValueError(f"{PARTS_KEY} requires {ENROLLMENT_PROFILE_KEY}: {SPLIT_ENROLLMENT}")
+    return _switch(entry, PARTS_KEY)
+
+
 REENROL_KEY = "reenrol_continues"
 
 
@@ -281,7 +293,7 @@ def compact_enrollment(entry: Any) -> bool:
 def check_switches(entry: Any) -> None:
     """ValueError for a malformed switch of a board's entry, before ``linear-sync`` opens the board."""
     for check in (large_enrollment, recovery_checkpoint, withheld_texts, checkpoint_as_of, reenrol_continues,
-                  drift_check, masked_texts):
+                  drift_check, masked_texts, comment_parts):
         check(entry)
 
 
@@ -399,6 +411,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
         continues = reenrol_continues(entry)
         drift = drift_check(entry)
         masked = masked_texts(entry)
+        parts = comment_parts(entry)
     except ValueError:
         if strict:
             raise
@@ -423,6 +436,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({CHECKPOINT_KEY: True} if checkpoint else {})
             | ({WITHHELD_TEXTS_KEY: True} if texts else {})
             | ({AS_OF_KEY: True} if as_of else {})
+            | ({PARTS_KEY: True} if parts else {})
             | ({REENROL_KEY: True} if continues else {})
             | ({DRIFT_CHECK_KEY: True} if drift else {})
             | ({MASKED_TEXTS_KEY: True} if masked else {})

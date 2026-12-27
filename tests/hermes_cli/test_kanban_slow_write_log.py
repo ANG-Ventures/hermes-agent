@@ -59,7 +59,7 @@ def test_a_wait_logs_one_line_that_names_the_verb(board, caplog):
     holder.join(30)
     [(_level, wait_s, _hold, verb, pid)] = _slow(caplog)
     assert (verb, pid) == ("kanban_db.heartbeat_claim", os.getpid())
-    assert HELD - 0.3 <= wait_s < HELD + 5
+    assert 1 <= wait_s < HELD + 5       # not HELD: a paused runner can start the write late
 
 
 def test_a_wait_that_gives_up_logs_too(board, caplog, monkeypatch):
