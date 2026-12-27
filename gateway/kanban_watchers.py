@@ -2739,8 +2739,8 @@ class GatewayKanbanWatchersMixin:
                         _art_upload = False
                         if kind in ("completed", "review_requested"):
                             try:
-                                _art_paths = self._kanban_artifact_paths(
-                                    send_adapter, getattr(ev, "payload", None), task,
+                                _art_paths = await asyncio.to_thread(
+                                    self._kanban_artifact_paths, send_adapter, getattr(ev, "payload", None), task,
                                 )
                             except Exception as art_exc:
                                 logger.debug(
@@ -3499,7 +3499,7 @@ class GatewayKanbanWatchersMixin:
         """
         candidates = (
             list(paths) if paths is not None
-            else self._kanban_artifact_paths(adapter, event_payload, task)
+            else await asyncio.to_thread(self._kanban_artifact_paths, adapter, event_payload, task)
         )
         if not candidates:
             return

@@ -51,6 +51,7 @@ class H(BaseHTTPRequestHandler):
 
 srv = ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
 base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+os.environ["HERMES_ONLY_MODEL_ENDPOINT"] = f"127.0.0.1:{srv.server_address[1]}"
 
 import hermes_cli.auth as auth_mod
 auth_mod.resolve_nous_runtime_credentials = lambda **kw: {"api_key": FRESH, "base_url": base}

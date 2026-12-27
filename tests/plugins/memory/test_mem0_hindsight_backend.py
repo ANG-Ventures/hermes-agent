@@ -370,6 +370,21 @@ def test_hindsight_search_asks_the_route_for_what_top_k_needs(stores, make):
     assert (twenty["top_k"], twenty["max_tokens"]) == (20, 4096)
 
 
+def test_hindsight_search_says_how_much_of_the_answer_an_agent_sees(stores, make):
+    """Tool, automatic recall, and the duplicate lookup of a save: a reply can quote its one match, but that is no recall."""
+    _, hs, _ = stores
+    for i in range(7):
+        hs.retain({"document_id": f"d{i}", "content": "\n".join(f"the NAS fact {i} {n}" for n in range(5))})
+    p = make("hindsight")
+    seen = _call(p, "mem0_search", query="NAS facts", top_k=2)
+    p.queue_prefetch("what do we know of the NAS")
+    p._prefetch_future.result(timeout=10)
+    p._bgr_nearest(p._client, "the NAS is at .10")
+    said = [c[4]["X-Fleet-Shown"] for c in hs.calls if c[1] == "/ext/fleet/recall"]
+    assert said == ["2,3", "5,3", "0,3"]
+    assert seen["count"] == 2 and all(r["memory"].count("the NAS fact") == 3 for r in seen["results"])
+
+
 def test_hindsight_default_and_automatic_recall_send_no_new_field(stores, make):
     """Also with a kill flag that the canary set from mem0's results, and for a literal query (mem0: no rerank)."""
     _, hs, _ = stores

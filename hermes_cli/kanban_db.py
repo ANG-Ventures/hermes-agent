@@ -75,9 +75,12 @@ from hermes_cli import kanban_review_schema as _review_schema
 from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli import kanban_event_status as _kes
 from hermes_cli import kanban_orphan_scan
+from hermes_cli.kanban_lifecycle_guards import install_session
 from hermes_cli import kanban_records as _krec
 from hermes_cli import kanban_records_prs as _krp
+from hermes_cli import kanban_records_reviews as _krv
 from hermes_cli import kanban_records_schema as _krs
+from hermes_cli.kanban_identity import audit_author, harness_made, harness_of
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
 _log = logging.getLogger(__name__)
 
@@ -3382,6 +3385,7 @@ def _install_status_audit_marker(conn: sqlite3.Connection) -> None:
         f"BEGIN UPDATE task_status_audit SET source = 'kanban_db:{pid}' "
         "WHERE id = NEW.id; END"
     )
+    install_session(conn)
 NO_WORKER_BODY_RE = re.compile(r"do not dispatch a worker", re.IGNORECASE)
 """Body prose that marked a card operator-only before the ``no_worker``
 column existed. Used once, by the migration that adds the column."""
@@ -4976,7 +4980,7 @@ def _announce_foreign_change(
     except Exception:
         session_ref = None
     add_comment(
-        conn, task_id, author=actor.profile or "user",
+        conn, task_id, author=audit_author(actor.session_ids, actor.profile),
         body=_foreign_change_comment_body(actor, action),
         session_ref=session_ref,
     )
@@ -5023,7 +5027,7 @@ def _validate_foreign_action_comments(
     comment :func:`record_foreign_action` will write, before any mutation.
     Run where the override is ACCEPTED, so a reason those comments cannot carry
     is refused before any guarded write journals (t_705b1458, Prism 34b90ddab22b)."""
-    author = actor.profile or "user"
+    author = audit_author(actor.session_ids, actor.profile)
     if not actor.operator:
         _validate_comment_args(author, _takeover_comment_body(
             actor, action, prev_home, _takeover_new_home(action, actor),
@@ -5067,9 +5071,9 @@ def check_home_session(
         return None
     if home in actor.session_ids:
         return None
-    # Operator-homed (cron/script minted): any operator-profile session owns
-    # it -- the whole point of the pseudo-session (t_09fea045).
-    if is_operator_home(home) and (_actor_profiles(actor) & OPERATOR_PROFILES):
+    # Operator-homed (t_09fea045): any operator-profile session owns it; a harness-made one, any harness session too.
+    if is_operator_home(home) and (_actor_profiles(actor) & OPERATOR_PROFILES or (
+            any(map(harness_of, actor.session_ids)) and harness_made(conn, task_id))):
         return None
     # Execution lane: a dispatched worker always owns the card it was spawned
     # for. The assignee match lives below, on :func:`_actor_profiles` (session
@@ -5197,11 +5201,10 @@ def _home_conversation(conn: sqlite3.Connection, task_id: str) -> list[dict]:
 def _can_adopt_home(session_id: str) -> bool:
     """True when *session_id* may become a card's home on ``--takeover``.
 
-    A cron run (``cron_<job>_<ts>``) or a ``delegate_task`` child is a sweep,
-    not a conversation: adopting would pull the card out of its home chat and
-    route its pings nowhere. The takeover event still records the actor.
+    A cron run (``cron_<job>_<ts>``) or a ``delegate_task`` child is a sweep, and another harness's session ends with
+    its process: adopting would route the card's pings nowhere. The takeover event still records the actor.
     """
-    if session_id.startswith("cron_"):
+    if session_id.startswith("cron_") or harness_of(session_id):
         return False
     try:
         from agent.delegation_context import is_delegated_child_process_context
@@ -5325,7 +5328,7 @@ def record_foreign_action(
     add_comment(
         conn,
         task_id,
-        author=actor.profile or "user",
+        author=audit_author(actor.session_ids, actor.profile),
         body=_takeover_comment_body(actor, action, prev_home, new_home),
         session_ref=session_ref,
     )
@@ -6219,8 +6222,10 @@ def find_near_duplicates(
     rows = conn.execute(
         # Only the head of a body is compared; don't page whole bodies in.
         "SELECT id, title, substr(body, 1, 2000) AS body, created_at, status FROM tasks "
-        "WHERE created_at >= ? AND status != 'archived' AND tenant IS ?",
-        (since, tenant),
+        # By the created event: ``tasks`` has no index on created_at, and this runs under the write lock (t_0413fb9d).
+        "WHERE id IN (SELECT task_id FROM task_events WHERE kind = 'created' AND created_at >= ?) "
+        "AND created_at >= ? AND status != 'archived' AND +tenant IS ?",
+        (since, since, tenant),
     ).fetchall()
     hits: list[dict] = []
     for row in rows:
@@ -6854,6 +6859,12 @@ def create_task(
 
     card_origin = _krs.origin.facts({'title': title, 'body': body, 'created_by': created_by, 'signature': signature,
                                      'idempotency_key': idempotency_key}, started_by, owner_notices)  # before the lock
+    # Profile, config and plugin reads, no board row: made here so that no other writer waits for them (t_0413fb9d).
+    # A refusal is raised where it always was, under the lock, after the checks that come before it.
+    from hermes_cli.kanban_create_route import CreateRouteCheck
+    route_check = CreateRouteCheck(model_override, provider_override, bool(no_worker), flagship_override_reason,
+                                   _raw_flagship_reason)
+    route_check.ahead(assignee)
     # Retry once on the extremely unlikely id collision.
     for attempt in range(2):
         task_id = _new_task_id() if _fixed_id is None else _fixed_id.task_id
@@ -6982,26 +6993,11 @@ def create_task(
                 )
                 if assignee_err:
                     raise ValueError(assignee_err)
-                assignee = dispatchable_assignee(assignee, no_worker=bool(no_worker))
+                assignee, flagship_override_reason = route_check(assignee)
                 # Research / measure / review cards: no outside publish (t_20466ca9). Judged on the FINAL
                 # (post-remap) assignee and the final body (Prism a7ab844551c2).
                 from hermes_cli.kanban_publish_line import add_no_publish_line
                 body = add_no_publish_line(body, assignee)
-                if not no_worker:
-                    from hermes_cli.model_policy import validate_worker_alias_pin
-                    validate_worker_alias_pin(assignee, model_override, provider_override)
-                if not flagship_override_reason and not no_worker:
-                    # The assignee is a route choice too (t_9e7ba884): an
-                    # unpinned card on a flagship-default profile needs the same
-                    # --allow-flagship reason. Judged on the FINAL (post-remap)
-                    # assignee (Prism 311c94f92990); a refusal rolls back the txn.
-                    from hermes_cli.model_policy import validate_assignee_route
-
-                    flagship_override_reason = validate_assignee_route(
-                        assignee,
-                        model_override=model_override,
-                        allow_flagship_reason=_raw_flagship_reason,
-                    )
                 # The override comment is written after the card's first
                 # journaled event; judge it before the INSERT (Prism 8b7984d6e364 r14).
                 flagship_override_comment(flagship_override_author, flagship_override_reason, conn=conn,
@@ -7942,7 +7938,7 @@ def assign_task(
                 f"(changes_requested, status ready) or land/close the PR first."
             )
     implementer = None
-    with write_txn(conn):
+    with _krec.journal_at_commit(conn), write_txn(conn):
         # Judge before any write, under the writer lock: the route the card
         # ends on is ``profile``'s (a send-back only moves the assignee), and
         # a pin cleared since the preflight is seen here (Prism 5df499a16242,
@@ -8006,6 +8002,8 @@ def assign_task(
                 "implementer": _review_handoff_implementer(conn, task_id),
                 "reviewer": profile, "handed_from": row["assignee"],
             }, run_id=replaced["run_id"] if replaced else None)
+        if not restored:
+            _krv.record_assigned(conn, task_id, profile, status=row["status"])
     # Observer fires AFTER commit so subscribers see durable state.
     notify_task_updated(conn, task_id, ("assignee", "status") if sends_back else ("assignee",))
     return True
@@ -9155,6 +9153,8 @@ def _add_comment_txn(
 ) -> int:
     # ``allow_nested=True``: graph builders (kanban_swarm blackboard seeding)
     # compose comment writes under one outer commit.
+    signer = author.strip()
+    said = _krv.read_comment(signer, body, run_id=run_id, grant_id=grant_id)
     with write_txn(conn, allow_nested=True):
         if grant_id is not None:
             # A grant's expiry is judged when the write lock is held, not when the caller asked
@@ -9165,7 +9165,6 @@ def _add_comment_txn(
         ).fetchone()
         if not status_row:
             raise ValueError(f"unknown task {task_id}")
-        signer = author.strip()
         if grant_id is not None:
             from hermes_cli import kanban_sign_grants as ksg
 
@@ -9200,6 +9199,7 @@ def _add_comment_txn(
                 (task_id, author.strip(), body.strip(), run_id, session_ref, now),
             )
         _krp.record_comment(conn, task_id, body, run_id=run_id)  # may refuse: before the journal, which keeps its lines
+        _krv.record_comment(conn, task_id, said, cur.lastrowid)
         receipt = None
         if grant_id is None and not _is_delegated_child():
             receipt = _persist_cron_receipt(
@@ -9537,11 +9537,12 @@ def _insert_comment(
     check_comment(author, body)
     _check_flagship_override_body(author, body)
     run_id, session_ref = _inline_comment_provenance(task_id)
-    conn.execute(
+    cur = conn.execute(
         "INSERT INTO task_comments (task_id, author, body, run_id, session_ref, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)", (task_id, author, body, run_id, session_ref, created_at),
     )
     _krp.record_comment(conn, task_id, body, run_id=run_id)
+    _krv.record_comment(conn, task_id, _krv.read_comment(author, body, run_id=run_id), cur.lastrowid)
 
 
 _NO_JOURNAL_BOARD = object()
@@ -10086,7 +10087,7 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     from hermes_cli import kanban_after_merge as _am
     _am.release_prless_closed_parents(conn)
     promoted = 0
-    with write_txn(conn):
+    with _krec.journal_at_commit(conn), write_txn(conn):
         todo_rows = conn.execute(
             "SELECT id, status, assignee, consecutive_failures, max_retries "
             "FROM tasks WHERE status IN ('todo', 'blocked')"
@@ -10130,15 +10131,10 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
                     )
                     if failures >= effective_limit:
                         continue
-                    conn.execute(
-                        "UPDATE tasks SET status = ? "
-                        "WHERE id = ? AND status = 'blocked'", (resume_status, task_id),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE tasks SET status = ? WHERE id = ? AND status = 'todo'",
-                        (resume_status, task_id),
-                    )
+                if resume_status == "review":
+                    _krv.record_resume(conn, task_id)
+                conn.execute("UPDATE tasks SET status = ? WHERE id = ? AND status = ?",
+                             (resume_status, task_id, cur_status))
                 _append_event(
                     conn, task_id, "promoted",
                     {"status": resume_status} if resume_status != "ready" else None,
@@ -12577,11 +12573,6 @@ def complete_task(
     # ``review`` is a reviewer/human approval and is left alone; so is a
     # claimed reviewer run approving with ``head_sha`` -- the PR it approved
     # is OPEN by definition and the land queue merges it from that record.
-    # Negative-handoff gate (t_4209baaa): a handoff that SAYS it did not land
-    # is Needs-Apollo, not done. Only an implementer's live run is gated: a
-    # review/claimed-review approval is not a handoff, and a ``blocked`` or
-    # ``ready`` card cannot enter review (request_review accepts
-    # running/ready only; operator closes of blocked cards must still work).
     # A human/reviewer who claimed the parked card (review -> running) and now
     # approves it is not an implementer handoff either (FleetReview #1447).
     review_claimed = (
@@ -12623,14 +12614,6 @@ def complete_task(
             conn, task_id, summary=summary, result=result, metadata=metadata,
             survivor_pr=survivor_pr,
         )
-    negative_trigger: Optional[str] = None
-    if (
-        candidate.status == 'running' and not review_claimed
-        and not approve_head_sha and not superseded_by and not external
-        and configured_negative_handoff_review()
-    ):
-        from hermes_cli import kanban_negative_handoff as _neg
-        negative_trigger = _neg.match(_neg.handoff_texts(summary, result), metadata)
     from hermes_cli import kanban_open_pr as _open_pr
     _pr_query = None
     worker_drafts: list = []   # t_3846fcfa: a worker's own drafts kept on the open-PR route
@@ -12717,7 +12700,7 @@ def complete_task(
         # (Prism 6dc02dcaa12e, r2).
         no_new = None
         if (still_open and expected_run_id is not None and candidate.status == 'running'
-                and not review_claimed and not negative_trigger):
+                and not review_claimed):
             from hermes_cli import kanban_handback_new_head as _nh
             no_new = _nh.verdict(conn, task_id, still_open)
         if still_open:
@@ -12855,14 +12838,13 @@ def complete_task(
             # seen, so the send-back stands and the card goes back to its worker.
             from hermes_cli import kanban_handback_new_head as _nh
             # The run's own handoff and artifacts survive the bounce (Prism 9c7fd6708b92).
-            from hermes_cli import kanban_negative_handoff as _neg
             bounce_meta, staged = _stage_routed_scratch_artifacts(
                 conn, task_id, dict(metadata or {}, no_new_head=no_new),
                 summary=summary, result=result,
             )
             ok = _nh.bounce(
                 conn, task_id, no_new, expected_run_id=expected_run_id,
-                summary=_neg.routed_summary(_nh.comment(no_new["seen"]), summary, result),
+                summary=_open_pr.routed_summary(_nh.comment(no_new["seen"]), summary, result),
                 metadata=bounce_meta,
             )
             _settle_routed_scratch_artifacts(conn, task_id, staged, ok)
@@ -12894,26 +12876,17 @@ def complete_task(
             routed_meta["own_prs"] = _open_pr.own_pr_slugs(metadata, survivor_pr=survivor_pr, proven=proven)
             if freshness.get("prs"):
                 routed_meta["handoff_freshness"] = freshness
-            from hermes_cli import kanban_negative_handoff as _neg
-            open_pr_reviewer = None
-            if negative_trigger:
-                # The handoff also says it did not land: escalate to Apollo
-                # with the marker instead of the ordinary reviewer.
-                note = "\n".join([_neg.route_note(negative_trigger), note])
-                routed_meta["negative_handoff"] = negative_trigger
-                open_pr_reviewer = _neg.REVIEWER
-            else:
-                # t_54f4fde6 D1: the machine holder waits for CI/Prism; the land evaluator hands the card to
-                # the operator when they settle. Unset knob: None, today's reviewer resolution.
-                open_pr_reviewer = configured_review_hold_assignee()
-                if open_pr_reviewer:
-                    routed_meta["review_hold"] = open_pr_reviewer
-                if any(not e.get("ok") for e in merge_held.values()) or worker_drafts:
-                    # t_12401145: a merge-hold PR still DRAFT runs no checks to settle; the human takes it now.
-                    _human = configured_review_assignee()
-                    open_pr_reviewer = (_human.casefold() if is_human_reviewer(_human)
-                                        else HUMAN_REVIEWER_SENTINEL)
-                    routed_meta.pop("review_hold", None)
+            # t_54f4fde6 D1: the machine holder waits for CI/Prism; the land evaluator hands the card to
+            # the operator when they settle. Unset knob: None, today's reviewer resolution.
+            open_pr_reviewer = configured_review_hold_assignee()
+            if open_pr_reviewer:
+                routed_meta["review_hold"] = open_pr_reviewer
+            if any(not e.get("ok") for e in merge_held.values()) or worker_drafts:
+                # t_12401145: a merge-hold PR still DRAFT runs no checks to settle; the human takes it now.
+                _human = configured_review_assignee()
+                open_pr_reviewer = (_human.casefold() if is_human_reviewer(_human)
+                                    else HUMAN_REVIEWER_SENTINEL)
+                routed_meta.pop("review_hold", None)
             if merge_held:
                 from hermes_cli import kanban_draft_merge_hold as _mh
                 note = "\n".join([note, *_mh.note(merge_held)])
@@ -12926,7 +12899,7 @@ def complete_task(
                         f"{', '.join(worker_drafts)}{sep}{rest}")
             if no_new_superseded:
                 routed_meta["no_new_head_superseded"] = no_new_superseded
-            routed_summary = _neg.routed_summary(note, summary, result)
+            routed_summary = _open_pr.routed_summary(note, summary, result)
             routed_meta, staged = _stage_routed_scratch_artifacts(
                 conn, task_id, routed_meta, summary=summary, result=result,
             )
@@ -12952,44 +12925,10 @@ def complete_task(
                         conn, task_id, "completion_routed_to_review",
                         {"open_prs": routed_meta["auto_routed_open_prs"], "note": note},
                     )
-                    if negative_trigger:
-                        _append_event(
-                            conn, task_id, "completion_routed_negative_handoff",
-                            {"trigger": negative_trigger, "reason": None,
-                             "open_prs": routed_meta["auto_routed_open_prs"]},
-                        )
                 # One durable line on the card (t_36d0114e): why it is not done,
                 # and the PR refs the review-card closer resolves on merged=true.
                 add_comment(conn, task_id, "kanban", _open_pr.route_comment(still_open))
             return bool(ok)
-    # Negative handoff with no open PR (t_d0aee724, t_b6eb2944): route to
-    # human:apollo. Default-off: kanban.negative_handoff_review.
-    if negative_trigger:
-        from hermes_cli import kanban_negative_handoff as _neg
-        trigger = negative_trigger
-        note = _neg.route_note(trigger)
-        routed_meta, staged = _stage_routed_scratch_artifacts(
-            conn, task_id, dict(metadata or {}, negative_handoff=trigger),
-            summary=summary, result=result,
-        )
-        ok, route_reason = request_review(
-            conn, task_id,
-            summary=_neg.routed_summary(note, summary, result),
-            metadata=routed_meta,
-            reviewer=_neg.REVIEWER, expected_run_id=expected_run_id,
-            force=True, with_reason=True,
-        )
-        _settle_routed_scratch_artifacts(conn, task_id, staged, ok)
-        with write_txn(conn):
-            _append_event(
-                conn, task_id,
-                "completion_routed_negative_handoff" if ok
-                else "completion_route_refused",
-                {"trigger": trigger, "reason": route_reason},
-            )
-        if ok:
-            add_comment(conn, task_id, "kanban", note)
-        return bool(ok)
     # Closed-unmerged done gate (t_a1550189): the card's own PR was closed
     # without merge (e.g. auto-closed when its stacked base was deleted), so
     # the work is not on default. Refuse done unless the handoff carries a
@@ -13299,11 +13238,9 @@ def complete_task(
         # Permanent pointer on the tasks row; the run/comment rows it reads are pruned later.
         from hermes_cli import kanban_artifact_pointer as _kap
         _kap.stamp(conn, task_id)
-        _append_event(
-            conn, task_id, "completed",
-            completed_payload,
-            run_id=run_id,
-        )
+        _append_event(conn, task_id, "completed", completed_payload, run_id=run_id)
+        approved = (prior_status == "review" or review_claimed) and not superseded_by and not external
+        _krv.record_end(conn, task_id, _krv.APPROVED if approved else _krv.WITHDRAWN, "completed")
     # Prose-scan the summary + result for t_<hex> references that do
     # not resolve. Advisory — does not block the completion. Runs in
     # its own txn so the completion itself is already durable by the
@@ -14882,7 +14819,7 @@ def block_task(
         except ValueError as exc:
             raise BlockRefused(str(exc)) from None
     recurrences = 0
-    with write_txn(conn):
+    with _krec.journal_at_commit(conn), write_txn(conn):
         cur_row = conn.execute(
             "SELECT status, block_kind, block_recurrences, claim_lock, current_run_id FROM tasks WHERE id = ?",
             (task_id,),
@@ -15128,11 +15065,7 @@ def block_task(
                 )
             if cur.rowcount != 1:
                 return False
-            run_id = _end_run(
-                conn, task_id,
-                outcome="blocked", status="blocked",
-                summary=reason,
-            )
+            run_id = _end_run(conn, task_id, outcome="blocked", status="blocked", summary=reason)
             # Synthesize a run when blocking a never-claimed task so the
             # reason is preserved in attempt history.
             if run_id is None and reason:
@@ -15151,6 +15084,7 @@ def block_task(
                 },
                 run_id=run_id,
             )
+        _krv.record_end(conn, task_id, _krv.WITHDRAWN, *_krv.BLOCKS)
         _blocked_task = get_task(conn, task_id)
     _fire_kanban_lifecycle_hook(
         "kanban_task_blocked",
@@ -15161,35 +15095,6 @@ def block_task(
         reason=reason,
     )
     return True
-
-
-def _route_block(
-    kind: Optional[str], reason: Optional[str], source_status: str, *,
-    prev_kind: Optional[str], prev_recurrences: int,
-) -> tuple[str, str, str, tuple, dict]:
-    """``(new_status, event_kind, set_sql, params, payload)`` for :func:`block_task`.
-
-    ``dependency`` never enters the human ``blocked`` bucket: it waits in
-    ``todo`` for ``recompute_ready``, so a cron never sees a dependency-wait
-    as something to "unblock". Callers that pass ``dependency`` with no
-    incomplete parent are re-kinded to ``needs_input`` before this runs
-    (see :func:`block_task`). Every other kind counts unblock-loop
-    recurrences: block_task only fires from running/ready (AFTER an unblock
-    returned the task to the pool), so a stored ``block_kind`` equal to the
-    incoming one means blocked -> unblocked -> re-block for the same cause
-    (un-typed None compares equal to a prior un-typed block). At
-    ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human.
-    """
-    payload = {"reason": reason, "kind": kind, "source_status": source_status}
-    if kind == "dependency":
-        return "todo", "dependency_wait", "block_kind    = ?", (kind,), payload
-    recurrences = prev_recurrences + 1 if prev_kind == kind else 1
-    set_sql = "block_kind    = ?,\n                       block_recurrences = ?"
-    payload = {"reason": reason, "kind": kind, "recurrences": recurrences, "source_status": source_status}
-    if recurrences >= BLOCK_RECURRENCE_LIMIT:
-        payload["limit"] = BLOCK_RECURRENCE_LIMIT
-        return "triage", "block_loop_detected", set_sql, (kind, recurrences), payload
-    return "blocked", "blocked", set_sql, (kind, recurrences), payload
 
 
 def redact_review_value(value: Any) -> Any:
@@ -15435,15 +15340,6 @@ def configured_max_review_rounds() -> int:
     except Exception:
         return DEFAULT_MAX_REVIEW_ROUNDS
     return rounds if rounds >= 0 else DEFAULT_MAX_REVIEW_ROUNDS
-
-
-def configured_negative_handoff_review() -> bool:
-    """``kanban.negative_handoff_review`` — route negative handoffs to review (default off)."""
-    try:
-        value, _source = _kanban_review_setting("negative_handoff_review", False)
-    except Exception:
-        return False
-    return value is True or str(value).strip().casefold() in ("1", "true", "yes", "on")
 
 
 def configured_receipt_gate() -> bool:
@@ -16093,6 +15989,7 @@ def _request_review_txn(
                 if not _neg.draft_note_fits(cmds):
                     _insert_comment(conn, task_id, "kanban", _neg.draft_note_comment(cmds), int(time.time()))
         _append_event(conn, task_id, "review_requested", payload, run_id=run_id)
+        _krv.record_review(conn, task_id, implementer, reviewer, status=trow["status"], run_id=trow["current_run_id"])
         if negative_result is not None:
             _append_event(
                 conn, task_id, "review_negative_result",
@@ -16697,6 +16594,7 @@ def request_changes(
             },
             run_id=run_id,
         )
+        _krv.record_end(conn, task_id, _krv.CHANGES_REQUESTED, "changes_requested")
         if operator_reason is not None:
             by_profile, _sid = _event_actor()
             bound = _EVENT_ACTOR.get()
@@ -16849,7 +16747,7 @@ def request_sendback(
     for key in ("implementer", "reviewer", *RESUME_PHASE_KEYS):
         record.pop(key, None)
 
-    with write_txn(conn):
+    with _krec.journal_at_commit(conn), write_txn(conn):
         row = conn.execute(
             "SELECT status, assignee, current_run_id FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
@@ -16898,6 +16796,7 @@ def request_sendback(
                 {**record, "delivery": "requeued", "status": status,
                  "resume_status": status, **extra},
             )
+            _krv.record_end(conn, task_id, _krv.CHANGES_REQUESTED, SENDBACK_EVENT_KIND)
             return True, "requeued"
         if status == "review":
             implementer = _review_handoff_implementer(conn, task_id)
@@ -16918,6 +16817,7 @@ def request_sendback(
                 {**record, "delivery": "requeued", "status": new_status,
                  "resume_status": new_status, "implementer": implementer},
             )
+            _krv.record_end(conn, task_id, _krv.CHANGES_REQUESTED, SENDBACK_EVENT_KIND)
             return True, "requeued"
         return False, f"task is {status!r}; a sendback needs running/ready/todo/review"
 
@@ -17101,7 +17001,7 @@ def reopen_task(
     # OPEN goes back to the review lane -- owned by kanban.review_assignee --
     # where the review-card closer completes it on REST merged=true.
     review_assignee = configured_review_assignee() if to_status == "review" else None
-    with write_txn(conn):
+    with _krec.journal_at_commit(conn), write_txn(conn):
         if _task_status(conn, task_id) != "done":
             return False, f"task {task_id} changed state concurrently; retry"
         candidate_run = conn.execute(
@@ -17158,6 +17058,7 @@ def reopen_task(
                 **({"assignee": review_assignee} if review_assignee else {}),
             },
         )
+        _krv.record_reopened(conn, task_id, to_status, review_assignee)
 
         # This task is no longer ``done``, so any child promoted on that
         # premise now violates the invariant the dispatcher trusts: a ``ready``
@@ -17404,7 +17305,7 @@ def unblock_task(
     state) holds for the rest of this function's lifetime.
     """
     now = int(time.time())
-    with write_txn(conn):
+    with _krec.journal_at_commit(conn), write_txn(conn):
         if expect_card_text is not None:
             row = conn.execute("SELECT title, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None or tuple(row) != expect_card_text:
@@ -17433,6 +17334,8 @@ def unblock_task(
             if landing_status == "ready" and resume_status == "review"
             else landing_status
         )
+        if new_status == "review":
+            _krv.record_resume(conn, task_id)
         # ``block_kind``/``block_recurrences`` deliberately survive the unblock:
         # resetting them is the amnesia that let cron-unblock <-> re-block loop
         # unbounded; only complete_task clears them. ``consecutive_failures``
@@ -17763,11 +17666,13 @@ def triage_resolve_task(
         close_on_error = _close_on_refusal(actor.strip(), f"TRIAGE-RESOLVE -> {to}: {reason}")
         if close_on_error:
             return False, close_on_error
+        _run_id, _sess_ref = _inline_comment_provenance(task_id)
+        said = _krv.read_comment(actor, reason, run_id=_run_id)
 
     from hermes_cli.kanban_ruling_citation import validate_fields
     validate_fields(conn, [("reason", reason)])
     now = int(time.time())
-    with write_txn(conn):
+    with _krec.journal_at_commit(conn), write_txn(conn):
         row = conn.execute(
             "SELECT status FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
@@ -17830,8 +17735,7 @@ def triage_resolve_task(
         if actor and actor.strip():
             # Inline INSERT: we're already inside this function's write_txn and
             # ``add_comment`` would open a nested BEGIN IMMEDIATE.
-            _run_id, _sess_ref = _inline_comment_provenance(task_id)
-            conn.execute(
+            cur = conn.execute(
                 "INSERT INTO task_comments "
                 "(task_id, author, body, run_id, session_ref, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -17841,11 +17745,14 @@ def triage_resolve_task(
                 ),
             )
             _krp.record_comment(conn, task_id, reason, run_id=_run_id)
+            _krv.record_comment(conn, task_id, said, cur.lastrowid)
         _append_event(
             conn, task_id, "triage_resolved",
             {"to": to, "reason": reason, "actor": actor},
             run_id=run_id,
         )
+        if to != "todo":
+            _krv.record_end(conn, task_id, _krv.WITHDRAWN, "triage_resolved")
     # Outside the txn (recompute_ready opens its own IMMEDIATE txn). Resolving
     # to ``todo`` promotes straight to ``ready`` when parents allow; resolving
     # to ``done``/``archived`` unblocks any children this card was stranding.
@@ -18015,7 +17922,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
     # it was never signalled, and its workspace was reaped. Inside the txn a
     # later stamp is fenced by _set_worker_pid's run check (the run is ended
     # below) and the spawner terminates that orphan.
-    with write_txn(conn):
+    with _krec.journal_at_commit(conn), write_txn(conn):
         if reparent:
             _reparent_children(conn, task_id, reparent)
         elif not release_children:
@@ -18047,6 +17954,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
         from hermes_cli import kanban_artifact_pointer as _kap
         _kap.stamp(conn, task_id)   # t_328f78fc: survives retention of the rows it reads
         _append_event(conn, task_id, "archived", None, run_id=run_id)
+        _krv.record_end(conn, task_id, _krv.WITHDRAWN, "archived")
     # Stop the worker before its workspace is reaped below. Same identity-checked
     # host-local termination the reclaim paths use. Reap ONLY on proven death:
     # a host-local termination that reports ``terminated``. Anything else keeps
@@ -22737,15 +22645,17 @@ def _extract_reported_changed_files(text: Optional[str]) -> set[str]:
 def _load_dispatch_collision_scopes(
     conn: sqlite3.Connection,
 ) -> dict[str, set[str]]:
-    """Load reported file scopes for active/recently-blocked cards in 3 reads."""
+    """Load reported file scopes for active/recently-blocked cards in 3 reads.
+
+    ``IN``, not a correlated ``EXISTS``: that one walked every recent ``blocked`` event once per blocked card, seconds
+    on a board with hundreds of them, with the dispatcher's tick lock held (t_0413fb9d)."""
     cutoff = int(time.time()) - DISPATCH_COLLISION_RECENT_BLOCKED_SECONDS
     rows = conn.execute(
         "SELECT t.id FROM tasks t "
         "WHERE t.status IN ('running', 'review') "
-        "OR (t.status = 'blocked' AND EXISTS ("
-        "    SELECT 1 FROM task_events e "
-        "    WHERE e.task_id = t.id AND e.kind = 'blocked' "
-        "      AND e.created_at >= ?"
+        "OR (t.status = 'blocked' AND t.id IN ("
+        "    SELECT task_id FROM task_events "
+        "    WHERE kind = 'blocked' AND created_at >= ?"
         "))",
         (cutoff,),
     ).fetchall()
@@ -22757,10 +22667,9 @@ def _load_dispatch_collision_scopes(
         "JOIN tasks t ON t.id = r.task_id "
         "WHERE r.metadata IS NOT NULL AND ("
         "    t.status IN ('running', 'review') "
-        "    OR (t.status = 'blocked' AND EXISTS ("
-        "        SELECT 1 FROM task_events e "
-        "        WHERE e.task_id = t.id AND e.kind = 'blocked' "
-        "          AND e.created_at >= ?"
+        "    OR (t.status = 'blocked' AND t.id IN ("
+        "        SELECT task_id FROM task_events "
+        "        WHERE kind = 'blocked' AND created_at >= ?"
         "    ))"
         ")",
         (cutoff,),
@@ -22780,10 +22689,9 @@ def _load_dispatch_collision_scopes(
         "SELECT c.task_id, c.body FROM task_comments c "
         "JOIN tasks t ON t.id = c.task_id "
         "WHERE t.status IN ('running', 'review') "
-        "OR (t.status = 'blocked' AND EXISTS ("
-        "    SELECT 1 FROM task_events e "
-        "    WHERE e.task_id = t.id AND e.kind = 'blocked' "
-        "      AND e.created_at >= ?"
+        "OR (t.status = 'blocked' AND t.id IN ("
+        "    SELECT task_id FROM task_events "
+        "    WHERE kind = 'blocked' AND created_at >= ?"
         "))",
         (cutoff,),
     ):

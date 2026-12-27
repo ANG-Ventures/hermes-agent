@@ -27,7 +27,7 @@ from agent.redact_cards import (
     CONTEXT_LINE_CHARS, _card_spans, awaited_value_start, card_context, left_guard, mask_reply_text)
 from agent.redact_phone_policy import redact_for_chat_egress as _redact_for_egress
 from gateway.platforms.base import BasePlatformAdapter as _BasePlatformAdapter
-from gateway.platforms.base import _custom_unit_to_cp
+from gateway.platforms.base import _custom_unit_to_cp, ask_host
 from gateway.config import (
     DEFAULT_STREAMING_EDIT_INTERVAL as _DEFAULT_STREAMING_EDIT_INTERVAL,
     DEFAULT_STREAMING_BUFFER_THRESHOLD as _DEFAULT_STREAMING_BUFFER_THRESHOLD,
@@ -39,7 +39,8 @@ from gateway.response_filters import (
     ends_with_partial_silence_marker as _ends_with_partial_silence_marker,
     strip_internal_silence_marker_lines as _strip_internal_silence_marker_lines,
     strip_trailing_silence_marker as _strip_trailing_silence_marker)
-from gateway.stream_consumer_directives import has_pending_media_directive, strip_image_tags_for_display
+from gateway.stream_consumer_directives import (
+    SettledMediaPaths, has_pending_media_directive, strip_image_tags_for_display)
 from gateway.stream_consumer_fences import ensure_closed_code_fences, only_opens_code, resumable_cut
 from gateway.stream_consumer_redact import redact_settled, redact_to_fixpoint, settled_end
 from gateway.stream_consumer_transport import StreamTransportMixin
@@ -240,6 +241,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         # silence.  Released as commentary sends when the final is not silent, dropped when it is.
         self._internal_held: list[str] = []
         self._internal_final_text: Optional[str] = None
+        self._queued_final_text: Optional[str] = None  # finish()'s text, settled before the drain adopts it
+        self._media_paths = SettledMediaPaths()
         self._final_text_known = False  # finish() carried the complete reply: no value in it is cut short
         self._stopped = False  # the turn ended without it (a cancel, a reset, an error, a bare finish())
         self._delivered_segment_texts: list[str] = []  # finalized text per past segment
@@ -423,7 +426,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
 
     def _display_payload(self, text: str) -> str:
         """Normalize like ``_send_or_edit`` output: directive strip + fence close + strip."""
-        return ensure_closed_code_fences(self._clean_for_display(text or "")).strip()
+        return ensure_closed_code_fences(self._settled_clean(text or "")).strip()
 
     def _record_turn_final_payload(self, text: str) -> None:
         """Record what the user actually saw as this turn's final answer.  On a split ``text``
@@ -474,7 +477,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         ledger = self._stream_ledger
         if not ledger or self._display_payload(ledger) != target:
             return ()
-        shown = mask_reply_text(self._clean_for_display(_mask_card_values(ledger), mask=False))
+        shown = mask_reply_text(self._settled_clean(_mask_card_values(ledger), mask=False))
         return ensure_closed_code_fences(shown).strip(), self._display_payload(
             mask_reply_text(ledger, cut_short=True, stopped=self._stopped))
 
@@ -586,7 +589,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         if preserve_no_edit and self._message_id == "__no_edit__":
             return
         # Retain the segment's visible text so has_delivered_text still matches.
-        finalized = self._clean_for_display(self._last_sent_text).strip()
+        finalized = self._settled_clean(self._last_sent_text).strip()
         if finalized:
             self._delivered_segment_texts.append(finalized)
             self._last_segment_delivery = None
@@ -642,7 +645,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
     async def _finalize_boundary_stream(self, _reason: str) -> bool:
         """Close the open native stream at a boundary; send() the pre-prompt text if that
         fails.  False only when both finalize and the fallback send failed."""
-        finalize_text = self._clean_for_display(self._close_held_text()) or self._boundary_placeholder
+        finalize_text = self._settled_clean(self._close_held_text()) or self._boundary_placeholder
         try:
             if await self._send_frame(finalize_text, finalize=True):
                 logger.debug("%s boundary: finalized stream (chat=%s, turn=%s)",
@@ -679,6 +682,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         loop adopts it as the finalize payload.  ``completed``: the deltas already hold the whole
         reply.  Interrupt/error paths call ``finish()`` bare: the reply was stopped."""
         if final_text is not None or completed:
+            self._queued_final_text = final_text
             self._queue.put((_FINAL_TEXT, final_text))
         self._done_queued = True  # before the put: the drain that takes _DONE clears it
         self._queue.put(_DONE)
@@ -737,7 +741,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                         return
                     await asyncio.sleep(0.05)
                     continue
-                tick = self._drain_queue()
+                if (tick := await self._next_tick()) is None:
+                    continue
                 # Before anything that can publish: _drain_queue() stops at a commentary or
                 # segment boundary queued ahead of withdraw()'s _DONE (Prism 7ba620b2eecb).
                 if self._withdraw_requested:
@@ -772,7 +777,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                     # Internal-event turns use the internal rule (marker on its own
                     # first/last line beside at most a short note), human turns the exact rule.
                     _silence_fn = self._silence_predicate()
-                    if _silence_fn(self._clean_for_display(self._accumulated)):
+                    if _silence_fn(self._settled_clean(self._accumulated)):
                         self._internal_held = []
                         await self._suppress_silence_marker()
                         return
@@ -780,7 +785,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                         # Nothing streamed after the last held boundary: the gateway delivers
                         # (or silences) the final itself, so judge the held interim by that final.
                         if (not self._accumulated.strip() and self._internal_final_text is not None
-                                and _silence_fn(self._clean_for_display(self._internal_final_text))):
+                                and _silence_fn(self._settled_clean(self._internal_final_text))):
                             self._internal_held = []
                         else:
                             await self._release_internal_held()
@@ -838,8 +843,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
 
                 # Done last so the waiter unblocks only once everything queued
                 # before the barrier is on screen.
-                if tick.got_flush:
-                    self._signal_flush(tick.flush_event)
+                self._signal_flush(tick.flush_event)
 
                 await self._tick()  # Small yield to not busy-loop
 
@@ -940,8 +944,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
     def _adopt_recovered_reply(self, final_raw: str) -> bool:
         """Reconcile a marker-followed reply against its own prior segment, not older commentary."""
         if (self._message_id or self._cumulative_transport() or self._last_segment_delivery is None
-                or not _is_intentional_silence_response(self._clean_for_display(self._accumulated))
-                or self._silence_predicate()(self._clean_for_display(final_raw))):
+                or not _is_intentional_silence_response(self._settled_clean(self._accumulated))
+                or self._silence_predicate()(self._settled_clean(final_raw))):
             return False
         message_id, created_ts, prior_text, prior_ids = self._last_segment_delivery
         if len(prior_ids) == 1 and self._display_payload(prior_text) == self._display_payload(final_raw):
@@ -973,9 +977,9 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         if self._adopt_recovered_reply(final_raw):
             return
         if not self._turn_split_delivery:
-            final_payload = self._clean_for_display(final_raw)
-            if final_payload and final_payload != self._clean_for_display(self._accumulated) and (
-                    final_payload != self._clean_for_display(self._stream_ledger)):  # the same reply, scrubbed
+            final_payload = self._settled_clean(final_raw)
+            if final_payload and final_payload != self._settled_clean(self._accumulated) and (
+                    final_payload != self._settled_clean(self._stream_ledger)):  # the same reply, scrubbed
                 self._accumulated = final_raw
                 self._stream_ledger = final_raw
             return
@@ -1030,10 +1034,10 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         # a media-only reply cleans to "" at finish, which never edits the bubble away.
         if not should_edit or self.cfg.internal_event:
             return False
-        cleaned = self._display_text(self._accumulated)
+        cleaned = self._settled_display(self._accumulated)
         # The frame is the settled prefix: it can end inside a directive the buffer has completed.
         settled = self._redact_settled_text(done=False)
-        frame = self._display_text(self._accumulated[:settled])
+        frame = self._settled_display(self._accumulated[:settled])
         return not (_is_partial_silence_marker(cleaned)
                     # Raw buffer: an interim frame carries the cursor after the marker.
                     or _ends_with_partial_silence_marker(self._accumulated)
@@ -1502,7 +1506,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
     # unknown-extension path stays visible instead of being silently dropped (issue #34517). Streaming and
     # non-streaming paths share the same regex, so a tag is treated identically whichever path delivered the
     # text.
-    def _clean_for_display(text: str, *, mask: bool = True) -> str:
+    def _clean_for_display(text: str, *, mask: bool = True, ask=ask_host) -> str:
         """Hide MEDIA:<path> / [[audio_as_voice]] directives and markdown/HTML image tags; both are
         delivered post-stream as native attachments.
 
@@ -1520,17 +1524,48 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         through here, so this is where streamed text gets the same forced secret redaction the
         non-streamed final send applies in ``_sanitize_gateway_final_response`` (#56039).
         """
-        text = GatewayStreamConsumer._display_text(text)
+        text = GatewayStreamConsumer._display_text(text, ask=ask)
         if not mask:
             return redact_to_fixpoint(text)
         # Before the scrub too: it can rewrite a card, and the mask then misses the CVC beside it (t_060fd625).
         return mask_reply_text(redact_to_fixpoint(mask_reply_text(text)))
 
     @staticmethod
-    def _display_text(text: str) -> str:
+    def _display_text(text: str, *, ask=ask_host) -> str:
         """``_clean_for_display`` without redaction or card masking: for per-tick checks and for
         frames already redacted incrementally (``_redact_settled_text``)."""
-        return strip_image_tags_for_display(_BasePlatformAdapter.strip_media_directives_for_display(text))
+        return strip_image_tags_for_display(_BasePlatformAdapter.strip_media_directives_for_display(text, ask=ask))
+
+    async def _next_tick(self) -> Optional[_Tick]:
+        """Drain one tick and settle the MEDIA paths it can show. None when settling awaited and the
+        run loop must look at the turn and the adapter again first."""
+        if await self._settle_queued_final() and (self._turn_reset() or self.adapter is None):
+            return None  # nothing drained yet
+        tick = self._drain_queue()
+        if await self._settle_media(tick) and self._turn_reset():
+            self._signal_flush(tick.flush_event)  # /stop or /new landed meanwhile: the loop abandons the stream
+            return None
+        return tick
+
+    async def _settle_queued_final(self) -> bool:
+        """Before the drain compares a queued final with the buffer: ask again about both."""
+        if self._queued_final_text is None:
+            return False
+        return await self._media_paths.settle(
+            self._queued_final_text, self._accumulated, self._stream_ledger, refresh=True)
+
+    async def _settle_media(self, tick: _Tick) -> bool:
+        """Settle the MEDIA paths of all this tick can show, asking again when it ends the text."""
+        return await self._media_paths.settle(
+            self._accumulated, self._stream_ledger, self._queued_final_text, tick.commentary_text,
+            "\n".join(self._tool_progress_lines), *self._internal_held, refresh=self._tick_ends_text(tick))
+
+    def _settled_clean(self, text: str, *, mask: bool = True) -> str:
+        """``_clean_for_display`` for the event loop: settled answers only, never the filesystem."""
+        return self._clean_for_display(text, mask=mask, ask=self._media_paths.answer)
+
+    def _settled_display(self, text: str) -> str:
+        return self._display_text(text, ask=self._media_paths.answer)
 
     def _silence_predicate(self):
         if not self.cfg.internal_event:

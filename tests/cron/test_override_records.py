@@ -193,23 +193,706 @@ cj.pause_job(sys.argv[2])
     assert not cj.load_jobs()[0]["enabled"]
 
 
-@pytest.mark.parametrize("raw", [[_definition(J)], {"jobs": {J: _definition(J)}}, {"jobs": "bad"},
-                                 {"jobs": [_definition(J), "junk"]}])
-def test_repair_and_replace_leave_file_and_records_alone(live, raw):
+def _records(live):
+    with rs.connect(live.parent) as conn:
+        return [conn.execute(f"SELECT * FROM {t}").fetchall() for t in rs._RECORD_TABLES]
+
+
+def _snapshot(live):
+    """The files and every table."""
+    with rs.connect(live.parent) as conn:
+        rows = conn.execute("SELECT job_id, fields FROM job_runtime").fetchall()
+    return {f.name: f.read_bytes() for f in live.parent.glob("*.json")}, rows, _records(live)
+
+
+def _tear_pause(live, jid=J):
+    with rs.transaction(live.parent) as conn:
+        conn.execute('INSERT OR REPLACE INTO job_override(job_id, "group", value_json, at, base_digest) '
+                     "VALUES (?, 'pause', 'torn', '1', 'old')", (jid,))
+
+
+@pytest.mark.parametrize("mode,definitions_only", [("only", "1"), ("both", "1"), ("both", "0")])
+@pytest.mark.parametrize("torn", [False, True])
+@pytest.mark.parametrize("wrap", [lambda jobs: jobs, lambda jobs: {"jobs": {j["id"]: j for j in jobs}}])
+def test_repair_keeps_every_file_job_and_no_record_changes(live, monkeypatch, mode, definitions_only, torn, wrap):
+    monkeypatch.setattr(rs, "overrides_mode", lambda: mode)
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
     cj.save_jobs([_definition(J), _definition(K)])
     cj.pause_job(J)
-    live.write_text(json.dumps(raw))
-    def stored():
-        with rs.connect(live.parent) as conn:
-            return live.read_bytes(), [conn.execute(f"SELECT * FROM {t}").fetchall() for t in rs._RECORD_TABLES]
-    before = stored()
-    with cj._jobs_lock():
-        shown = {j["id"]: j["enabled"] for j in cj.load_jobs()}
-    assert shown == ({K: True} if raw == {"jobs": "bad"} else {J: False, K: True})
-    with pytest.raises(RuntimeError, match="replace"):
-        cj.save_jobs([], replace=True)
+    if torn:
+        _tear_pause(live)
+    live.write_text(json.dumps(wrap([_definition(J, last_run_at="2026-01-01T00:00:00Z"), _definition("other")])))
+    before = _records(live)
+    shown = {j["id"]: j["enabled"] for j in cj.load_jobs()}
+    assert shown == {"other": True, K: True, **({} if torn else {J: False})}
+    assert _records(live) == before
+    assert {J, "other"} <= {j["id"] for j in json.loads(live.read_text())["jobs"]}
+    cj.update_job("other", {"prompt": "changed"})  # the repaired file takes saves again
     cj.maybe_flush_runtime_mirror(force=True)
-    assert stored() == before
+    with rs.transaction(live.parent) as conn:
+        conn.execute("DELETE FROM job_override WHERE value_json='torn'")
+    assert {j["id"] for j in cj.load_jobs()} == {J, K, "other"}
+
+
+@pytest.mark.parametrize("raw,named", [({"jobs": "bad"}, J), ({"jobs": None}, J),
+                                       ({"jobs": {J: _definition(J), "torn-entry": "junk"}}, "torn-entry")])
+def test_repair_that_would_lose_a_job_stops_and_names_it(live, raw, named):
+    cj.update_job(J, {"last_run_at": "2026-01-01T00:00:00Z"})
+    cj.save_jobs([_definition(J), _definition(K)])
+    live.write_text(json.dumps(raw))
+    before = live.read_bytes(), _records(live)
+    with pytest.raises(RuntimeError, match=named):
+        cj.load_jobs()
+    assert (live.read_bytes(), _records(live)) == before
+
+
+@pytest.mark.parametrize("mode,definitions_only", [("only", "1"), ("both", "0")])
+@pytest.mark.parametrize("raw", ["[]", "{}", '{"jobs": {}}', '{"jobs": []}', None, "[{}]", '["junk"]'])
+@pytest.mark.parametrize("ran", [False, True])
+def test_empty_file_is_no_empty_store_while_a_job_is_known(live, monkeypatch, mode, definitions_only, raw, ran):
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    _mode(monkeypatch, mode)
+    if ran:
+        cj.update_job(J, {"last_run_at": "2026-01-01T00:00:00Z"})
+        cj.maybe_flush_runtime_mirror(force=True)
+    else:  # a job that never ran has no row: only the mirror names it
+        cj._runtime_mirror_file().write_bytes(live.read_bytes())
+    good = live.read_bytes()
+    live.write_text(raw) if raw else live.unlink()
+    before = _snapshot(live)
+    with pytest.raises(RuntimeError, match=J):
+        cj.load_jobs()
+    with pytest.raises(RuntimeError, match=J):
+        cj.update_job(J, {"prompt": "x"})
+    assert _snapshot(live) == before
+    live.write_bytes(good)
+    assert cj.get_job(J)["prompt"] == "do it"
+
+
+@pytest.mark.parametrize("mode,definitions_only", [("only", "1"), ("both", "0")])
+@pytest.mark.parametrize("raw", ["[]", "{}", '{"jobs": {}}', '{"jobs": []}', None])
+def test_new_store_starts_empty(live, monkeypatch, mode, definitions_only, raw):
+    """No id in the database, none in jobs.runtime.json."""
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    _mode(monkeypatch, mode)
+    live.write_text(raw) if raw else live.unlink()
+    assert cj.load_jobs() == []
+    job = cj.create_job(prompt="hi", schedule="every 5m")
+    cj.maybe_flush_runtime_mirror(force=True)
+    assert [j["id"] for j in cj.load_jobs()] == [job["id"]]
+    assert cj.remove_job(job["id"]) and cj.load_jobs() == []
+
+
+@pytest.mark.parametrize("mode", ["only", "both"])
+def test_last_oneshot_finishing_leaves_an_empty_store(live, monkeypatch, mode):
+    """It keeps no definition, and the runtime mirror still lists it until the next flush."""
+    _mode(monkeypatch, mode)
+    _write(live)
+    cj.save_jobs([_definition(J, schedule={"kind": "once"}, enabled=False, state="completed",
+                              repeat={"times": 1, "completed": 1}, last_run_at="2020-01-01T00:00:00Z")])
+    cj.maybe_flush_runtime_mirror(force=True)
+    trailing = cj._runtime_mirror_file().read_bytes()
+    assert J.encode() in trailing
+    cj.get_due_jobs()
+    cj._runtime_mirror_file().write_bytes(trailing)
+    assert cj.load_jobs() == []
+    with rs.transaction(live.parent) as conn:
+        rs.mark_due(conn)
+    cj.maybe_flush_runtime_mirror(force=True)
+    assert J not in cj._runtime_mirror_file().read_text() and cj.load_jobs() == []
+
+
+@pytest.mark.parametrize("blank", [{}, {"id": K}])
+def test_blank_map_entry_never_becomes_a_job(live, blank):
+    live.write_text(json.dumps({"jobs": {J: _definition(J), K: blank}}))
+    before = _snapshot(live)
+    with pytest.raises(RuntimeError, match=K):
+        cj.load_jobs()
+    assert _snapshot(live) == before
+
+
+def test_blank_list_entry_never_becomes_a_job(live):
+    _write(live, _definition(J), {})
+    before = live.read_bytes()
+    assert cj.load_jobs() == [_definition(J)] and live.read_bytes() == before
+
+
+@pytest.mark.parametrize("mode", ["only", "both"])
+@pytest.mark.parametrize("wrap", [lambda jobs: jobs, lambda jobs: {"jobs": jobs},
+                                  lambda jobs: {"jobs": dict(zip("xyz", jobs))}])
+def test_duplicate_ids_keep_the_first_entry(live, monkeypatch, caplog, mode, wrap):
+    _mode(monkeypatch, mode)
+    live.write_text(json.dumps(wrap([_definition(J), _definition(K), _definition(J, prompt="second")])))
+    for _ in range(2):
+        assert cj.load_jobs() == [_definition(J), _definition(K)]
+    assert json.loads(live.read_text())["jobs"] == [_definition(J), _definition(K)]
+    assert sum("more than once; kept the first" in m and J in m for m in caplog.messages) == 1
+
+
+@pytest.mark.parametrize("mode,definitions_only", [("only", "1"), ("both", "1"), ("both", "0")])
+@pytest.mark.parametrize("raw", [*(shape for second in (_definition(J), {}, "junk", {"prompt": "no id"})
+                                   for shape in ([_definition(J), second], {"jobs": [_definition(J), second]})),
+                                 {"jobs": {"x": _definition(J), "y": _definition(J)}},
+                                 {"jobs": {J: _definition(J), K: {}}}])
+def test_entry_that_names_no_other_job_hides_no_lost_one(live, monkeypatch, mode, definitions_only, raw):
+    """The mirror knows J and K; the file is damaged to J and an entry that is not K."""
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    _mode(monkeypatch, mode)
+    _write(live, _definition(J), _definition(K))
+    cj._runtime_mirror_file().write_bytes(live.read_bytes())
+    good = live.read_bytes()
+    live.write_text(json.dumps(raw))
+    before = _snapshot(live)
+    with pytest.raises(RuntimeError, match=rf"no longer defines job\(s\) {K};"):
+        cj.load_jobs()
+    with pytest.raises(RuntimeError, match=rf"job\(s\) {K} exist and are neither"):
+        cj.save_jobs([_definition(J)], replace=True)
+    assert _snapshot(live) == before
+    cj.save_jobs([_definition(J)], replace=True, removed_ids=[K])
+    assert [j["id"] for j in cj.load_jobs()] == [J]
+    assert cj.clear_retired_job(K, by="ace", why="w")
+    if definitions_only == "1":
+        assert cj.get_job(K) == _definition(K)
+    live.write_bytes(good)
+    assert [j["id"] for j in cj.load_jobs()] == [J, K]
+
+
+@pytest.mark.parametrize("wrap", [lambda jobs: jobs, lambda jobs: {"jobs": {j["id"]: j for j in jobs}}])
+@pytest.mark.parametrize("definitions_only", ["1", "0"])
+def test_repair_of_a_file_without_a_known_job_stops(live, monkeypatch, definitions_only, wrap):
+    """14136affd0a5: the merged layout unlinks the mirror with the repair, and K's last definition with it."""
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    _mode(monkeypatch, "both")
+    _write(live, _definition(J), _definition(K))
+    cj._runtime_mirror_file().write_bytes(live.read_bytes())
+    live.write_text(json.dumps(wrap([_definition(J)])))
+    before = _snapshot(live)
+    with pytest.raises(RuntimeError, match=rf"no longer defines job\(s\) {K};"):
+        cj.load_jobs()
+    with pytest.raises(RuntimeError, match=rf"job\(s\) {K} exist and are neither"):
+        cj.save_jobs([_definition(J)], replace=True)
+    assert _snapshot(live) == before
+    _write(live, _definition(J))  # nor does a whole file that lists fewer jobs, until K's removal is on record
+    with pytest.raises(RuntimeError, match=rf"no longer defines job\(s\) {K};"):
+        cj.load_jobs()
+    _retire(live, (K, "2026-12-25T10:00:00Z"))
+    assert [j["id"] for j in cj.load_jobs()] == [J]
+
+
+def _bytes(live):
+    """Every file of the store, without opening the database. Not the lock, and not what any reader of a WAL
+    database leaves when no other process has it open: its shared memory and an empty log."""
+    files = {f.name: f.read_bytes() for f in live.parent.iterdir() if f.is_file()}
+    return {name: data for name, data in files.items()
+            if not name.endswith((".lock", "-shm")) and (data or not name.endswith("-wal"))}
+
+
+def _seed_database(live, kind):
+    """A database that knows K, last closed by another process. ``old``: from before the records existed."""
+    import sqlite3
+    with sqlite3.connect(rs.db_path(live.parent)) as conn:
+        if kind == "wal":
+            conn.execute("PRAGMA journal_mode=WAL")
+        if kind != "old":
+            conn.executescript(rs._SCHEMA)
+        else:
+            conn.executescript("CREATE TABLE job_runtime(job_id TEXT PRIMARY KEY, fields TEXT NOT NULL,"
+                               " fire_claim_owner TEXT, run_claim_owner TEXT, updated_at REAL NOT NULL);"
+                               "CREATE TABLE pending_runtime(gen TEXT, job_id TEXT, fields TEXT, PRIMARY KEY(gen, job_id));")
+        if kind == "pending":  # a save jobs.json names, killed before its rows were applied
+            conn.execute("INSERT INTO pending_runtime(gen, job_id, fields, staged_at) VALUES ('g', ?, '{}', 1)", (K,))
+        else:
+            conn.execute("INSERT INTO job_runtime VALUES (?, '{}', NULL, NULL, 1)", (K,))
+    conn.close()
+
+
+@pytest.mark.parametrize("mode,definitions_only", [("only", "1"), ("both", "0")])
+@pytest.mark.parametrize("database", [None, "current", "wal", "old", "pending", "garbage"])
+@pytest.mark.parametrize("raw", [[_definition(J)], [_definition(J), _definition(J)], [_definition(J), {}], [], None, "{"])
+def test_refusal_names_every_lost_job_and_touches_no_file(live, monkeypatch, mode, definitions_only, database, raw):
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    _mode(monkeypatch, mode)
+    if raw == "{":
+        live.write_text(raw)
+    elif raw is None:
+        live.unlink()
+    else:
+        live.write_text(json.dumps({"jobs": raw, "runtime_gen": "g"}))
+    named = {"mirror-only"}
+    cj._runtime_mirror_file().write_text(json.dumps({"jobs": [_definition(J), _definition("mirror-only")]}))
+    if database == "garbage":
+        rs.db_path(live.parent).write_bytes(b"not a database" * 30)
+    elif database:
+        _seed_database(live, database)
+        if database != "pending" or isinstance(raw, list):  # else nothing says that save was committed
+            named.add(K)
+    before = _bytes(live)
+    for call in (cj.load_jobs, lambda: cj.save_jobs([_definition(J)]), lambda: cj.remove_job(J),
+                 lambda: cj.save_jobs([_definition(J)], replace=True)):
+        with pytest.raises(RuntimeError) as refused:
+            call()
+        assert all(jid in str(refused.value) for jid in named)
+        assert _bytes(live) == before
+
+
+@pytest.mark.parametrize("mirror", ["{", {"jobs": {K: _definition(K)}}, [_definition(K)]])
+def test_whole_file_beside_a_mirror_that_is_no_job_list(live, mirror):
+    """A job it still names is not dropped; one that says nothing does not stop the scheduler."""
+    cj._runtime_mirror_file().write_text(mirror if mirror == "{" else json.dumps(mirror))
+    if mirror == "{":
+        assert [j["id"] for j in cj.load_jobs()] == [J]
+        return
+    with pytest.raises(RuntimeError, match=K):
+        cj.load_jobs()
+
+
+@pytest.mark.parametrize("name", [[], {"a": 1}, 5, None])
+@pytest.mark.parametrize("mode", ["0", "only", "both"])
+def test_remove_job_whose_name_is_no_text(live, monkeypatch, mode, name):
+    _mode(monkeypatch, mode)
+    _write(live, _definition(J, name=name), _definition(K))
+    assert cj.remove_job(J)
+    assert [j["id"] for j in cj.load_jobs()] == [K]
+    if mode != "0":
+        assert cj.clear_retired_job(J, by="ace", why="w") and cj.get_job(J)["prompt"] == "do it"
+
+
+@pytest.mark.parametrize("mode", ["0", "only", "both"])
+def test_replace_that_omits_a_job(live, monkeypatch, mode):
+    """Records on: refused by name. Off: the omission is the removal, as it always was."""
+    _mode(monkeypatch, mode)
+    _write(live, _definition(J), _definition(K))
+    if mode == "0":
+        cj.save_jobs([_definition(J)], replace=True)
+        assert [j["id"] for j in cj.load_jobs()] == [J]
+        return
+    with pytest.raises(RuntimeError, match=rf"job\(s\) {K} exist and are neither"):
+        cj.save_jobs([_definition(J)], replace=True)
+    assert [j["id"] for j in cj.load_jobs()] == [J, K]
+
+
+def test_clear_refuses_a_job_nothing_defines(live):
+    """Cleared, it would be a known job without a definition, and every load would refuse."""
+    _retire(live, (K, "2026-12-25T10:00:00Z"))
+    assert [j["id"] for j in cj.load_jobs()] == [J]
+    with pytest.raises(RuntimeError, match=f"no definition of job {K} is left"):
+        cj.clear_retired_job(K, by="ace", why="w")
+    _write(live, _definition(J), _definition(K))
+    assert cj.clear_retired_job(K, by="ace", why="w") and cj.get_job(K)
+
+
+def test_kill_after_a_oneshot_finished_does_not_stop_the_next_load(live, monkeypatch):
+    """Its record is committed; its row, the mirror entry and the journal line are not settled yet."""
+    cj.save_jobs([_definition(J), _definition(K, schedule={"kind": "once"}, enabled=False, state="completed",
+                                              repeat={"times": 1, "completed": 1}, last_run_at="2020-01-01T00:00:00Z")])
+    cj.maybe_flush_runtime_mirror(force=True)
+
+    def die(*args, **kwargs):
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(cj, "_save_split_unlocked", die)
+        m.setattr(rs, "restore_records", lambda *a: None)
+        cj.get_due_jobs()
+    assert K in rs.read_all(live.parent)
+    assert [j["id"] for j in cj.load_jobs()] == [J]
+
+
+@pytest.mark.parametrize("raw", ["{", "[]"])
+@pytest.mark.parametrize("mirror", ["{", {"jobs": {K: _definition(K)}}, {"jobs": "bad"}])
+def test_unreadable_mirror_is_not_an_empty_one(live, raw, mirror):
+    """4887c76c6c9a"""
+    live.write_text(raw)
+    cj._runtime_mirror_file().write_text(mirror if isinstance(mirror, str) else json.dumps(mirror))
+    before = _snapshot(live)
+    with pytest.raises(RuntimeError, match="[Rr]epair (it|one of them) first"):
+        cj.save_jobs([_definition(J)], replace=True)
+    with pytest.raises(RuntimeError):
+        cj.load_jobs()
+    assert _snapshot(live) == before
+
+
+def test_unreadable_local_definition_does_not_stand_for_the_file(live):
+    """79ce054f6f12"""
+    cj._runtime_mirror_file().write_bytes(live.read_bytes())
+    with rs.transaction(live.parent) as conn:
+        conn.execute("INSERT INTO job_local(job_id, definition_json, at) VALUES (?, 'torn', '1')", (J,))
+    good = live.read_bytes()
+    live.write_text("[]")
+    before = _snapshot(live)
+    with pytest.raises(RuntimeError, match=J):
+        cj.load_jobs()
+    assert _snapshot(live) == before
+    live.write_bytes(good)
+    assert [j["id"] for j in cj.load_jobs()] == [J]
+
+
+def test_replace_refuses_an_id_supplied_twice(live):
+    """bd1fb2ac8a8a: the file keeps the first entry, the runtime rows the last."""
+    before = _snapshot(live)
+    with pytest.raises(RuntimeError, match=f"{J} are supplied more than once"):
+        cj.save_jobs([_definition(J), _definition(J, prompt="second")], replace=True)
+    assert _snapshot(live) == before
+
+
+@pytest.mark.parametrize("name", [[], {"a": 1}, 5, None])
+def test_replace_can_remove_a_job_whose_name_is_no_text(live, name):
+    """75fb9b50bef8: the retirement is written after the rename, so it must not be able to fail."""
+    _write(live, _definition(J, name=name), _definition(K))
+    cj.save_jobs([_definition(K)], replace=True, removed_ids=[J])
+    assert [j["id"] for j in cj.load_jobs()] == [K]
+    assert cj.clear_retired_job(J, by="ace", why="w") and cj.get_job(J)["prompt"] == "do it"
+
+
+def test_replace_refuses_before_the_rename_what_the_database_cannot_hold(live):
+    _write(live, _definition(J, prompt="\ud800"), _definition(K))
+    before = _snapshot(live)
+    with pytest.raises(ValueError):
+        cj.save_jobs([_definition(K)], replace=True, removed_ids=[J])
+    assert _snapshot(live) == before
+
+
+def test_fold_refuses_a_replacement_whose_records_are_not_applied(live, monkeypatch):
+    """de1f0d715a69"""
+    with monkeypatch.context() as m:
+        def die(*args, **kwargs):
+            raise KeyboardInterrupt
+        m.setattr(rs, "apply_pending", die)
+        with pytest.raises(KeyboardInterrupt):
+            cj.save_jobs([_definition(K)], replace=True, removed_ids=[J])
+    assert list(_file(live)) == [K] and not _table(live, "job_retired")
+    before = live.read_bytes()
+    assert not rs.fold_staged_copy(live.parent)
+    assert live.read_bytes() == before and rs.db_path(live.parent).exists()
+    assert [j["id"] for j in cj.load_jobs()] == [K] and _table(live, "job_retired")
+
+
+def test_replace_names_a_lost_job_beside_a_blank_map_entry(live):
+    """Accounting for the blank entry does not account for the job the file no longer lists at all."""
+    _write(live, _definition(J), _definition(K))
+    cj._runtime_mirror_file().write_bytes(live.read_bytes())
+    live.write_text(json.dumps({"jobs": {J: _definition(J), "x": {}}}))
+    with pytest.raises(RuntimeError, match=K):
+        cj.save_jobs([_definition(J)], replace=True, removed_ids=["x"])
+
+
+@pytest.mark.parametrize("mode,definitions_only", [("only", "1"), ("both", "1"), ("both", "0")])
+def test_list_with_junk_gives_a_removed_job_no_runtime_back(live, monkeypatch, mode, definitions_only):
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    _mode(monkeypatch, mode)
+    ran = {"last_run_at": "2026-01-01T00:00:00Z"}
+    _write(live, _definition(J, **ran), _definition(K, **ran))
+    cj.load_jobs()
+    cj.remove_job(J)
+    _write(live, _definition(J, **ran), _definition(K, **ran), "junk")
+    assert [j["id"] for j in cj.load_jobs()] == [K]
+    cj.maybe_flush_runtime_mirror(force=True)
+    assert rs.read_all(live.parent) == {K: ran}
+
+
+def test_list_entry_that_is_no_object_stays_in_the_file(live):
+    live.write_text(json.dumps([_definition(J), "junk"]))
+    before = live.read_bytes()
+    assert [j["id"] for j in cj.load_jobs()] == [J]
+    assert live.read_bytes() == before
+
+
+@pytest.mark.parametrize("raw", ["{", '{"jobs": "bad"}'])
+@pytest.mark.parametrize("local", [False, True])
+def test_replace_keeps_a_supplied_job_whose_override_is_unreadable(live, caplog, raw, local):
+    """af3275a8022b"""
+    if local:
+        cj.save_jobs([_definition(J), _definition(K)])
+    jid = K if local else J
+    _tear_pause(live, jid)
+    cj.maybe_flush_runtime_mirror(force=True)
+    live.write_text(raw)
+    cj.save_jobs([_definition(jid, prompt="supplied")], replace=True, removed_ids=[J] if local else [])
+    assert [(j["id"], j["prompt"]) for j in cj.load_jobs()] == [(jid, "supplied")]
+    assert any("ignored" in r.message and jid in r.getMessage() for r in caplog.records)
+
+
+def test_replace_shows_every_job_as_supplied(live):
+    cj.save_jobs([_definition(J), _definition(K), _definition("gone")])
+    cj.pause_job(J)
+    cj.remove_job(K)
+    live.write_text("{")
+    supplied = [_definition(J), _definition(K, prompt="back")]
+    cj.save_jobs(supplied, replace=True, removed_ids=["gone"])
+    assert cj.load_jobs() == supplied
+
+
+@pytest.mark.parametrize("raw", [None, "{", "[]", '{"jobs": "bad"}', '["junk"]'])
+@pytest.mark.parametrize("hidden", [False, True])
+@pytest.mark.parametrize("mode,definitions_only", [("only", "1"), ("both", "1"), ("both", "0")])
+def test_replace_accounts_for_every_job(live, monkeypatch, mode, definitions_only, hidden, raw):
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    _mode(monkeypatch, mode)
+    cj.save_jobs([_definition(J, last_run_at="2026-01-01T00:00:00Z"), _definition(K)])
+    older = json.dumps({"jobs": [_definition(J, prompt="older"), _definition(K)]})
+    if hidden:
+        _tear_pause(live)
+    cj.maybe_flush_runtime_mirror(force=True)
+    if raw:
+        live.write_text(raw)
+    before = _snapshot(live)
+    if definitions_only == "0" and raw in ("{", '{"jobs": "bad"}'):  # no mirror: a job that never ran is unknown
+        with pytest.raises(RuntimeError, match="Repair it first"):
+            cj.save_jobs([_definition(K)], replace=True, removed_ids=[J])
+        assert _snapshot(live) == before
+        return
+    with pytest.raises(RuntimeError, match=f"{J}.*neither"):
+        cj.save_jobs([_definition(K)], replace=True)
+    with pytest.raises(RuntimeError, match=f"{J}.*both"):
+        cj.save_jobs([_definition(J), _definition(K)], replace=True, removed_ids=[J])
+    assert _snapshot(live) == before
+    cj.save_jobs([_definition(K)], replace=True, removed_ids=[J, "unknown"])
+    live.write_text(older)
+    assert [j["id"] for j in cj.load_jobs()] == [K]
+    assert [r[0] for r in _table(live, "job_retired")] == [J] and J not in rs.read_all(live.parent)
+    assert cj.clear_retired_job(J, by="ace", why="w")
+    if hidden:  # still never run through a pause nobody can read
+        assert cj.get_job(J) is None
+        with rs.transaction(live.parent) as conn:
+            conn.execute("DELETE FROM job_override")
+    # Without the file and the mirror no definition was left to keep: the older file's is the only one.
+    assert cj.get_job(J)["prompt"] == ("older" if raw and definitions_only == "0" else "do it")
+
+
+@pytest.mark.parametrize("raw", ["{", '{"jobs": null}'])
+def test_replace_refuses_when_nothing_says_which_jobs_there_were(live, raw):
+    live.write_text(raw)
+    with pytest.raises(RuntimeError, match="Repair it first"):
+        cj.save_jobs([_definition(K)], replace=True)
+    assert live.read_text() == raw
+    live.unlink()
+    cj.save_jobs([_definition(K)], replace=True)
+    assert cj.load_jobs() == [_definition(K)]
+
+
+@pytest.mark.parametrize("mode,refusal", [("0", "degraded lock"), ("only", "degraded lock"),
+                                          ("only", "unaccounted"), ("both", "unaccounted")])
+def test_refused_replace_spends_no_draft_key(live, monkeypatch, mode, refusal):
+    """ec82f558b82d"""
+    from cron import job_definition
+    _mode(monkeypatch, mode)
+    fields = {"schedule": "every 5m", "prompt": "hello", "name": "draft", "paused": True}
+    draft = job_definition.create_paused_draft("key", **fields)["id"]
+    with monkeypatch.context() as m, pytest.raises(RuntimeError):
+        if refusal == "degraded lock":
+            m.setattr(cj, "_acquire_flock", lambda fd, timeout: False)
+        cj.save_jobs([_definition(K)], replace=True, removed_ids=[draft])
+    assert not list(live.parent.glob(".retired-draft-*"))
+    cj.save_jobs([_definition(K)], replace=True, removed_ids=[draft, J])
+    with pytest.raises(job_definition.PausedDraftConflict):
+        job_definition.create_paused_draft("key", **fields)
+
+
+def test_replace_brings_back_a_removed_job_whose_override_is_unreadable(live, caplog):
+    cj.pause_job(J)
+    cj.remove_job(J)
+    _tear_pause(live)
+    live.write_text("{")
+    cj.save_jobs([_definition(J)], replace=True)
+    assert cj.load_jobs() == [_definition(J)]
+    assert any("ignored" in r.message and J in r.getMessage() for r in caplog.records)
+
+
+def test_replace_drops_only_the_override_that_conflicts(live):
+    cj.save_jobs([_definition(J, model="model-b")])
+    cj.pause_job(J)
+    live.write_text("{")
+    supplied = [_definition(J, model="model-b")]
+    cj.save_jobs(supplied, replace=True)
+    assert cj.load_jobs() == supplied
+    with rs.connect(live.parent) as conn:
+        assert list(rs.read_records(conn).overrides[J]) == ["route"]
+
+
+@pytest.mark.parametrize("raw", ["{", '{"jobs": []}'])
+def test_replace_refuses_when_a_local_definition_is_unreadable(live, raw):
+    with rs.transaction(live.parent) as conn:
+        conn.execute("INSERT INTO job_local(job_id, definition_json, at) VALUES (?, 'torn', '1')", (K,))
+    cj.maybe_flush_runtime_mirror(force=True)
+    live.write_text(raw)
+    before = _records(live)
+    with pytest.raises(RuntimeError, match=K):
+        cj.save_jobs([_definition(J)], replace=True)
+    assert (live.read_text(), _records(live)) == (raw, before)
+    cj.save_jobs([_definition(J), _definition(K)], replace=True)
+    assert cj.load_jobs() == [_definition(J), _definition(K)]
+
+
+def test_stray_unreadable_override_does_not_block_a_replace(live):
+    _tear_pause(live, "stray")
+    cj.save_jobs([_definition(K)], replace=True, removed_ids=[J])
+    assert cj.load_jobs() == [_definition(K)]
+
+
+@pytest.mark.parametrize("mode", ["only", "both"])
+def test_repair_adopts_the_runtime_of_a_hidden_job(live, monkeypatch, mode):
+    monkeypatch.setattr(rs, "overrides_mode", lambda: mode)
+    _tear_pause(live)
+    ran = {"last_run_at": "2026-01-01T00:00:00Z"}
+    live.write_text(json.dumps({"jobs": {J: _definition(J, **ran)}}))
+    assert cj.load_jobs() == []
+    with rs.connect(live.parent) as conn:
+        assert rs.read_row(conn, J) == ran
+
+
+@pytest.mark.parametrize("mode,definitions_only", [("only", "1"), ("both", "1"), ("both", "0")])
+def test_repair_keeps_the_runtime_of_a_hidden_job_only_the_mirror_has(live, monkeypatch, mode, definitions_only):
+    monkeypatch.setattr(rs, "overrides_mode", lambda: mode)
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    ran = {"last_run_at": "2026-01-01T00:00:00Z"}
+    _tear_pause(live)
+    live.write_text(json.dumps({"jobs": {J: _definition(J)}}))
+    cj._runtime_mirror_file().write_text(json.dumps({"jobs": [_definition(J, **ran)]}))
+    cj.load_jobs()
+    cj.maybe_flush_runtime_mirror(force=True)
+    with rs.connect(live.parent) as conn:
+        assert rs.read_row(conn, J) == ran
+
+
+def test_replace_keeps_the_file_definition_over_an_unreadable_local_one(live):
+    """582011c9ae48: an unreadable local definition does not hide the job jobs.json defines."""
+    with rs.transaction(live.parent) as conn:
+        conn.execute("INSERT INTO job_local(job_id, definition_json, at) VALUES (?, 'torn', '1')", (J,))
+    assert [j["id"] for j in cj.load_jobs()] == [J]
+    cj.save_jobs([], replace=True, removed_ids=[J])
+    assert cj.load_jobs() == [] and cj.clear_retired_job(J, by="ace", why="w")
+    assert cj.load_jobs() == [_definition(J)]
+
+
+def test_kill_before_the_rename_keeps_runtime_when_no_record_changes(live, tmp_path, monkeypatch):
+    """b27069fd460c: the publish marker precedes the rename, so it must not commit the pruned rows."""
+    ran = {"last_run_at": "2026-01-01T00:00:00Z"}
+
+    def seed(home):
+        (home / "cron").mkdir(parents=True)
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        (home / "cron/jobs.json").write_text(json.dumps({"jobs": [_definition(J)]}))
+        cj.update_job(J, ran)
+
+    def observe(home):
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        shown = cj.load_jobs()
+        assert [j["last_run_at"] for j in shown] in ([], [ran["last_run_at"]])
+        return "old" if shown else "new"
+
+    seen = _kill_at_every_step(tmp_path, "only", "1", "prune", [], [J], seed, observe)
+    assert seen == sorted(seen, reverse=True) and seen.count("old") >= 2 and seen[-1] == "new"
+
+
+_KILL_CHILD = """
+import os, sys
+os.environ['HERMES_HOME'], mode, at = sys.argv[1], sys.argv[2], int(sys.argv[3])
+import json
+from cron import jobs as cj
+from cron import runtime_state as rs
+rs.overrides_mode = lambda: mode
+step = 0
+def write(fn):
+    def run(*a, **kw):
+        global step
+        out = fn(*a, **kw)
+        step += 1
+        if step == at:
+            os._exit(31)
+        return out
+    return run
+import contextlib
+real = rs.transaction
+@contextlib.contextmanager
+def transaction(cron_dir):
+    with real(cron_dir) as conn:
+        yield conn
+    write(lambda: None)()
+rs.transaction = transaction
+cj.atomic_replace = write(cj.atomic_replace)
+if sys.argv[4] != "repair":
+    cj.save_jobs(json.loads(sys.argv[5]), replace=True, removed_ids=json.loads(sys.argv[6]),
+                 prune_runtime=sys.argv[4] == "prune")
+else:
+    cj.load_jobs()
+"""
+
+
+def _kill_at_every_step(tmp_path, mode, definitions_only, op, supplied, removed, seed, observe):
+    """``observe`` after a kill behind each committed write of *op*; the last entry is the full run."""
+    import os
+    import subprocess
+    import sys
+    seen = []
+    for step in range(1, 30):
+        home = tmp_path / f"{op}-{step}"
+        seed(home)
+        proc = subprocess.run(
+            [sys.executable, "-c", _KILL_CHILD, str(home), mode, str(step), op, json.dumps(supplied),
+             json.dumps(removed)],
+            stdin=subprocess.DEVNULL, timeout=60, capture_output=True, text=True,
+            env={**os.environ, "HERMES_CRON_DEFINITIONS_ONLY": definitions_only, "HERMES_HOME": str(home)})
+        assert proc.returncode in (0, 31), proc.stderr
+        seen.append(observe(home))
+        if proc.returncode == 0:
+            return seen
+    raise AssertionError("the operation never finished")
+
+
+@pytest.mark.parametrize("mode,definitions_only", [("only", "1"), ("both", "1"), ("both", "0")])
+@pytest.mark.parametrize("op", ["replace", "repair"])
+def test_kill_at_every_step_leaves_the_old_or_the_new_jobs(live, tmp_path, monkeypatch, mode, definitions_only, op):
+    """a514ce450c34: a local job the replacement omits outlives every kill before jobs.json is replaced."""
+    monkeypatch.setattr(rs, "overrides_mode", lambda: mode)
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    supplied = [_definition(J, prompt="new"), _definition("fresh")]
+    corrupt = json.dumps({"jobs": {J: _definition(J)}}) if op == "repair" else (
+        "{" if definitions_only == "1" else "[]")
+
+    def seed(home):
+        (home / "cron").mkdir(parents=True)
+        (home / "cron/jobs.json").write_text(json.dumps({"jobs": [_definition(J)]}))
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        with rs.transaction(home / "cron") as conn:
+            for jid in (K, "omitted"):
+                conn.execute("INSERT INTO job_local(job_id, definition_json, at) VALUES (?, ?, '1')",
+                             (jid, json.dumps(_definition(jid))))
+        cj.pause_job(J)
+        cj.maybe_flush_runtime_mirror(force=True)
+        (home / "cron/jobs.json").write_text(corrupt)
+
+    def observe(home):
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        path = home / "cron/jobs.json"
+        if op == "replace" and path.read_text() == corrupt:  # not replaced: with its file fixed, the old store is all there
+            path.write_text(json.dumps({"jobs": [_definition(J)]}))
+            assert {j["id"]: j["enabled"] for j in cj.load_jobs()} == {J: False, K: True, "omitted": True}
+            return "old"
+        shown = {j["id"]: (j["prompt"], j["enabled"]) for j in cj.load_jobs()}
+        assert shown == ({J: ("new", True), "fresh": ("do it", True)} if op == "replace" else
+                         {J: ("do it", False), K: ("do it", True), "omitted": ("do it", True)})
+        if op == "replace":
+            assert {r[0] for r in _table(path, "job_retired")} == {K, "omitted"}
+            assert cj.clear_retired_job(K, by="ace", why="w") and cj.get_job(K)["prompt"] == "do it"
+        return "new"
+
+    seen = _kill_at_every_step(tmp_path, mode, definitions_only, op, supplied, [K, "omitted"], seed, observe)
+    assert seen[-1] == "new" and len(seen) > 1
+    if op == "replace":  # both sides of the rename were hit, in order
+        assert seen == sorted(seen, reverse=True) and seen.count("old") >= 2 and seen.count("new") >= 2
+
+
+@pytest.mark.parametrize("raw,ids", [
+    ([_definition(J)], [J]), ({"jobs": {J: _definition(J), "torn-entry": "junk"}}, [J]),
+    ({"jobs": "bad"}, []), ({"jobs": [_definition(J), "junk"]}, [J])])
+def test_switch_off_repairs_the_file_as_before(live, monkeypatch, raw, ids):
+    monkeypatch.setattr(rs, "overrides_mode", lambda: "0")
+    live.write_text(json.dumps(raw))
+    expected = [_definition(i) for i in ids]
+    assert cj.load_jobs() == expected
+    assert live.read_text() == json.dumps({"jobs": expected}, indent=2)
+    cj.save_jobs([_definition(K)], replace=True)
+    assert live.read_text() == json.dumps({"jobs": [_definition(K)]}, indent=2)
+    assert _records(live) == [[], [], []]
 
 
 @pytest.mark.parametrize("definitions_only", ["0", "1"])
@@ -280,7 +963,7 @@ def test_finished_oneshot_keeps_no_definition(live, monkeypatch, local, wedged):
     assert not cj.load_jobs()
     with rs.connect(live.parent) as conn:
         assert not conn.execute("SELECT * FROM job_local").fetchall()
-        assert conn.execute("SELECT reason FROM job_retired").fetchall() == ([] if local else [("finished",)])
+        assert conn.execute("SELECT reason FROM job_retired").fetchall() == [("finished",)]
         assert not rs.read_row(conn, J)
     assert bool(json.loads(live.read_text())["jobs"]) != local
 
@@ -504,3 +1187,46 @@ def test_clear_refuses_a_kept_definition_of_another_job(live):
     with pytest.raises(ValueError, match="does not match"):
         cj.clear_retired_job(J, by="ace", why="w")
     assert live.read_bytes() == before and cj.get_job(J) is None
+
+
+@pytest.mark.parametrize("mode,definitions_only", [("only", "1"), ("both", "1"), ("both", "0")])
+@pytest.mark.parametrize("inline", [False, True])
+def test_repair_records_a_new_retirement_and_revives_no_runtime(live, monkeypatch, mode, definitions_only, inline):
+    """The repair writes the hidden jobs back too: a retired one stays without a runtime row."""
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    _mode(monkeypatch, mode)
+    ran = {"last_run_at": "2026-01-01T00:00:00Z"}
+    cj._runtime_mirror_file().write_text(json.dumps({"jobs": [_definition(J, **ran), _definition(K, **ran)]}))
+    live.write_text(json.dumps({"jobs": {J: _definition(J, **(ran if inline else {})), K: _definition(K)}}))
+    _retire(live, (J, "2026-12-25T10:00:00Z"))
+    assert [j["id"] for j in cj.load_jobs()] == [K]
+    assert set(_file(live)) == {J, K} and len(_table(live, "job_retired")) == 1
+    assert rs.read_all(live.parent) == {K: ran}
+    cj.clear_retired_job(J, by="ace", why="w")
+    assert {j["id"]: j.get("last_run_at") for j in cj.load_jobs()} == {J: None, K: ran["last_run_at"]}
+
+
+def test_refused_repair_records_no_retirement(live):
+    live.write_text(json.dumps({"jobs": {J: _definition(J), "torn-entry": "junk"}}))
+    before = live.read_bytes()
+    _retire(live, (J, "2026-12-25T10:00:00Z"))
+    with pytest.raises(RuntimeError, match="torn-entry"):
+        cj.load_jobs()
+    assert live.read_bytes() == before and not _table(live, "job_retired")
+
+
+@pytest.mark.parametrize("value", ["both", "only"])
+@pytest.mark.parametrize("raw", [None, "{"])
+def test_replace_takes_new_retirements_in_first(live, monkeypatch, value, raw):
+    """As if a load had run before it: a supplied job shows, an omitted one keeps its last definition."""
+    _mode(monkeypatch, value)
+    _write(live, _definition(J), _definition(K, prompt="last"))
+    cj.mark_job_run(K, True)
+    cj.maybe_flush_runtime_mirror(force=True)
+    _retire(live, *[(jid, "2026-12-25T10:00:00Z") for jid in (J, K)])
+    if raw:
+        live.write_text(raw)
+    cj.save_jobs([_definition(J, prompt="supplied")], replace=True)
+    assert [(j["id"], j["prompt"]) for j in cj.load_jobs()] == [(J, "supplied")]
+    assert cj.clear_retired_job(K, by="ace", why="w")
+    assert cj.get_job(K)["prompt"] == "last"

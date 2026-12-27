@@ -155,13 +155,19 @@ def _effective_overdue_seconds(job: Optional[dict[str, Any]], next_run_at: Any) 
 
 
 def _not_fired_cause(job: Optional[dict[str, Any]]) -> str:
-    """Why an overdue job has not fired: the hold this host has on it, else the question about the scheduler.
+    """Why an overdue job has not fired: the hold this host has on it, else the question about the scheduler. A hold
+    is the whole answer only while the ticker is known alive: with a dead one the job stays overdue after the hold.
     *job* is a stored record or a ``/cron`` list row, which carries ``job_id``."""
     from cron.agent_hold import hold_reason
+    from cron.jobs import get_ticker_heartbeat_age, ticker_heartbeat_writer_alive
 
     job_id = (job.get("id") or job.get("job_id")) if job else None
     held = hold_reason(job_id) if job_id else None
-    return f"held on this host: {held}" if held else "is the scheduler running?"
+    if not held:
+        return "is the scheduler running?"
+    if _ticker_age_is_fresh(get_ticker_heartbeat_age()) and ticker_heartbeat_writer_alive():
+        return f"held on this host: {held}"
+    return f"held on this host: {held}; and no live ticker heartbeat, is the scheduler running?"
 
 
 def _next_run_row(job: dict[str, Any]) -> tuple[str, str]:

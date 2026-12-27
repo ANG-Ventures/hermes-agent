@@ -67,9 +67,17 @@
    "reason": "the SQLite store: card_prs",
    "approved": "t_a8509367"
   },
+  "hermes_cli/kanban_records_reviews.py": {
+   "reason": "the SQLite store: review_cycles and pr_verdicts",
+   "approved": "t_f120b8e5"
+  },
   "hermes_cli/kanban_records_schema.py": {
    "reason": "the SQLite store: schema of the typed card records",
    "approved": "t_f9dcfae5"
+  },
+  "hermes_cli/kanban_run_workers.py": {
+   "reason": "the SQLite store: run_workers",
+   "approved": "t_97531bff"
   }
  },
  "sites": {

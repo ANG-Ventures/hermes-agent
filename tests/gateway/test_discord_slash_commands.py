@@ -552,8 +552,11 @@ class _FakeThreadChannel(_discord_mod.Thread):
 
 def test_register_skill_command_callback_dispatches_by_name(adapter):
     """The /skill callback should look up the skill by ``name`` and
-    dispatch via ``_run_simple_slash`` with the real command key.
+    dispatch via ``_run_simple_slash`` with the real command key. Registration
+    does not scan: until the first scan ends the callback says so.
     """
+    import asyncio
+
     mock_categories = {
         "media": [
             ("gif-search", "Search for GIFs", "/gif-search"),
@@ -566,11 +569,19 @@ def test_register_skill_command_callback_dispatches_by_name(adapter):
     with patch(
         "hermes_cli.commands_platforms.discord_skill_commands_by_category",
         return_value=(mock_categories, mock_uncategorized, 0),
-    ):
+    ) as scan:
         adapter._register_slash_commands()
+        scan.assert_not_called()
+        skill_cmd = adapter._client.tree.commands["skill"]
 
-    skill_cmd = adapter._client.tree.commands["skill"]
-    assert skill_cmd.callback is not None
+        def reply_to(name):
+            interaction = SimpleNamespace(response=SimpleNamespace(send_message=AsyncMock()))
+            asyncio.run(skill_cmd.callback(interaction, name=name))
+            return interaction.response.send_message.await_args.args[0]
+
+        assert "still loading" in reply_to("gif-search")
+        asyncio.run(adapter.refresh_skill_group())
+        assert "Unknown skill" in reply_to("no-such-skill")
 
     # Stub out _run_simple_slash so we can verify the dispatched text.
     dispatched: list[str] = []
@@ -579,8 +590,6 @@ def test_register_skill_command_callback_dispatches_by_name(adapter):
         dispatched.append(text)
 
     adapter._run_simple_slash = fake_run
-
-    import asyncio
 
     fake_interaction = SimpleNamespace()
     # gif-search → /gif-search with no args

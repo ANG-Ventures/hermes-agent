@@ -116,7 +116,7 @@ def _validate_dashboard_cron_security(
         if updates and "pinned" in updates:
             # Resolve ``pinned`` into provider/model HERE, in the owning profile's scope, so
             # update_job stores exactly the pair checked below instead of re-resolving it unscoped.
-            from cron.jobs import _apply_pin_update
+            from cron.jobs_model_pin import _apply_pin_update
             _apply_pin_update(effective, updates)
             effective = {**effective, **updates}
         base_url_error = _validate_cron_base_url(effective.get("provider"), effective.get("base_url"))

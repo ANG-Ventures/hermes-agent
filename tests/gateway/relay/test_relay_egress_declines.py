@@ -683,7 +683,7 @@ def test_declined_stream_edit_does_not_send_the_unseen_tail():
 
     THE DOUBLE IS DELIBERATELY COMPLETE. An earlier version implemented only the
     guarded path, so removing either guard raised AttributeError inside the fake
-    (`_is_flood_error`, `_clean_for_display`) and the test went red for the wrong
+    (`_is_flood_error`, `_settled_clean`) and the test went red for the wrong
     reason, proving nothing. Each guard now dies on its OWN observable, and the
     two are different — state for the first, the wire for the second:
 
@@ -723,7 +723,7 @@ def test_declined_stream_edit_does_not_send_the_unseen_tail():
         def _is_flood_error(self, *a, **kw):
             return False
 
-        def _clean_for_display(self, text):
+        def _settled_clean(self, text):
             return text
 
         def _notify_new_message(self, *a, **kw):

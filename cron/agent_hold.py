@@ -1,4 +1,5 @@
-"""Recurring agent cron jobs this host holds back (the Studio agent pause and the agent start line), and what says so.
+"""Recurring agent cron jobs this host holds back (the Studio agent pause, and the agent start line when
+config ``studio_agent_pause.hold_cron_jobs`` is on), and what says so.
 
 A held job keeps its ``next_run_at``; when the hold ends, the missed-run rule (cron/missed_runs.py) runs that slot once or
 skips it. The start line can be set to hold for good, so a hold is never silent: the due scan logs each held job that is
@@ -18,7 +19,17 @@ from cron.lanes import job_lane
 logger = logging.getLogger("cron.scheduler")
 
 _RELOG_S = 3600.0
-_logged: dict[tuple[str, str], tuple[str, float]] = {}  # (cron dir, job id) -> (due slot, monotonic time of its line)
+# (cron dir, job id, "due" or "error") -> (due slot, "" for an error; monotonic time of its line)
+_logged: dict[tuple[str, str, str], tuple[str, float]] = {}
+
+
+def _log_now(key: tuple[str, str, str], slot: str) -> bool:
+    """Is the line *key* owed now? Once per *slot*, then again every ``_RELOG_S``; a True books it."""
+    last, mono = _logged.get(key), time.monotonic()
+    if last is not None and last[0] == slot and mono - last[1] < _RELOG_S:
+        return False
+    _logged[key] = (slot, mono)
+    return True
 
 
 def is_held(job: dict[str, Any], exempt: Collection[str]) -> bool:
@@ -28,12 +39,16 @@ def is_held(job: dict[str, Any], exempt: Collection[str]) -> bool:
 
 
 def hold_reason(job_id: str) -> Optional[str]:
-    """Why this host does not start the stored job *job_id* now, or None."""
+    """Why this host does not start the stored job *job_id* now, or None. A row that ``runs_on`` gives to another
+    computer is not this host's to hold."""
     from cron.jobs import get_job
+    from cron.runs_on import rows_for_this_host
     from hermes_cli import studio_agent_pause
 
     job = get_job(job_id)
-    return studio_agent_pause.start_wait() if job and is_held(job, studio_agent_pause.exempt_cron_jobs()) else None
+    if not job or not is_held(job, studio_agent_pause.exempt_cron_jobs()) or not rows_for_this_host([job]):
+        return None
+    return studio_agent_pause.cron_wait()
 
 
 def _on_release(job: dict[str, Any], due_at: datetime, now: datetime) -> str:
@@ -57,11 +72,8 @@ def _warn_if_due(job: dict[str, Any], reason: str, now: datetime, store: str) ->
     due_at = _parse_aware(slot)
     if due_at is None or not is_job_runnable(job) or _instant_after(due_at, now) or spread_holds(job, due_at, now):
         return
-    key, mono = (store, str(job.get("id"))), time.monotonic()
-    last = _logged.get(key)
-    if last is not None and last[0] == slot and mono - last[1] < _RELOG_S:
+    if not _log_now((store, str(job.get("id")), "due"), slot):
         return
-    _logged[key] = (slot, mono)
     logger.warning(
         "Cron job '%s' (%s) is due since %s and not fired: %s. %s; to run it anyway, list its id in config "
         "studio_agent_pause.exempt_cron_jobs",
@@ -81,5 +93,6 @@ def drop_held(jobs: list[dict[str, Any]], reason: str, exempt: Collection[str], 
         try:
             _warn_if_due(job, reason, now, store)
         except Exception:  # one malformed record must not abort the scan of the others
-            logger.exception("Cron job %r is held; could not say whether it is due", job.get("name") or job.get("id"))
+            if _log_now((store, str(job.get("id")), "error"), ""):
+                logger.exception("Cron job %r is held; could not say whether it is due", job.get("name") or job.get("id"))
     return kept

@@ -38,7 +38,8 @@ _CHILD = textwrap.dedent(r'''
     root, report = sys.argv[1], sys.argv[2]
     safe = tuple(os.path.realpath(p) for p in sys.argv[3].split(os.pathsep) if p)
     managers = set(sys.argv[4].split(","))
-    modules = json.loads(sys.argv[5])
+    with open(sys.argv[5], encoding="utf-8") as fh:
+        modules = json.load(fh)
     python_names = {os.path.basename(sys.executable), os.path.basename(os.path.realpath(sys.executable))}
     violations = []
     current = ["<startup>"]
@@ -145,6 +146,9 @@ def test_importing_every_shipped_module_has_no_service_or_out_of_home_side_effec
         stub.chmod(0o755)
 
     report = tmp_path / "report.json"
+    # A file, not argv: Linux refuses any single argument over 128 KiB and the list outgrew that.
+    module_list = tmp_path / "modules.json"
+    module_list.write_text(json.dumps(modules), encoding="utf-8")
     env = {
         "PATH": f"{stubs}{os.pathsep}/usr/bin{os.pathsep}/bin{os.pathsep}/usr/sbin{os.pathsep}/sbin",
         "HOME": str(home),
@@ -154,9 +158,12 @@ def test_importing_every_shipped_module_has_no_service_or_out_of_home_side_effec
         "LANG": "C.UTF-8",
     }
     safe = os.pathsep.join([str(tmp_path), str(Path("/dev"))])
+    argv = [sys.executable, "-c", _CHILD, str(ROOT), str(report), safe, ",".join(_SERVICE_MANAGERS),
+            str(module_list)]
+    # Linux alone refuses an argument of 128 KiB; this bound fails on macOS too, and earlier.
+    assert max(len(os.fsencode(arg)) for arg in argv) <= 100_000, "pass bulk data to the child by file, not argv"
     proc = subprocess.run(
-        [sys.executable, "-c", _CHILD, str(ROOT), str(report), safe, ",".join(_SERVICE_MANAGERS),
-         json.dumps(modules)],
+        argv,
         cwd=str(tmp_path), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
         encoding="utf-8", errors="replace", timeout=900,
     )

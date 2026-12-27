@@ -24,9 +24,10 @@ def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None) 
     try:
         runner.session_store._ensure_loaded()
         from gateway.delivery_ledger import ledger_enabled, pending_resume_sessions
-        # A saved reply still owed for a session means its turn was answered: recovery delivers
-        # that reply, and a resume here would generate a second one.
-        owed = pending_resume_sessions() if ledger_enabled() else set()
+        from gateway.session_lifecycle import reply_answers_cut_turn
+        # A saved reply still owed for the interrupted turn means that turn was answered: recovery
+        # delivers it, and a resume here would generate a second one. An earlier turn's reply holds nothing.
+        owed = pending_resume_sessions() if ledger_enabled() else {}
         with runner.session_store._lock:
             pending = [
                 entry for entry in runner.session_store._entries.values()
@@ -35,7 +36,7 @@ def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None) 
                 and entry.origin is not None
                 and (platform is None or entry.origin.platform == platform
                      or (callable(fronts) and fronts(entry.origin.platform)))
-                and entry.session_key not in owed
+                and not (entry.session_key in owed and reply_answers_cut_turn(entry, owed[entry.session_key]))
             ]
             candidates = [entry for entry in pending if entry.resume_reason in runner._AUTO_RESUME_REASONS]
             unknown = [(entry.session_key, entry.resume_reason) for entry in pending
