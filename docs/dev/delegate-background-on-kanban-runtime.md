@@ -270,6 +270,30 @@ by `_default_spawn` with the standard worker env (owner grant pending, board pin
    Snapshot reads (`locked_registry(write=False, snapshot=True)`, the runner's start-up read among them) take no
    lock; a delivery claim and the drain's check of a refused result keep it.
 
+### 5.3a The registry as rows (`records.delegation_units`)
+
+The registry is one JSON file that every state change rewrites. The switch, read from the `config.yaml` of the
+profile that owns the registry, adds one row per unit in `state/delegation_units.db` (`tools/delegation_store/units.py`,
+ontology D3, slices D3-19 to D3-21):
+
+| Value | Rows | Readers use |
+|---|---|---|
+| `off` (shipped) | the database is not opened | the file |
+| `shadow` | written | the file; a locked read compares the two and logs `record_mismatch name=delegation_units key=<id>` |
+| `on` | written | the rows |
+
+- **The file is written first, in every mode**, and stays complete until D3-20, so `off` is always a safe way back
+  and a script that reads the file sees every change.
+- The rows commit in one transaction with the hash of the file they equal. A different hash means the file is ahead
+  (a crash or a failed commit between the two writes, a process with the switch `off`): the next locked load copies the
+  difference (`delegation_units_repaired`), and a snapshot read answers from the file. The first load is the same step
+  (`delegation_units_imported`). With `on`, a missing file never empties the rows.
+- `delegation_units.body` is the whole record; `state`, `attempt_id`, `generation`, `owner_boot_id`, `outbox_event_id`,
+  `delivery_state` and `updated_at` are generated from it and cannot disagree with it. The full body of an offloaded
+  record is also in `delegation_unit_bodies`, which answers when the side file is gone.
+- With `on`, a database that cannot be read raises `RegistryError`. A finished result then waits in
+  `async-delegations.json.undelivered/` (step 8 above) until the database is readable or the switch is `off`.
+
 ### 5.4 Delivery (gateway)
 
 One delivery path for "owner gateway still up" and "owner gateway restarted". The card is the

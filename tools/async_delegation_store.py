@@ -1,17 +1,16 @@
 """Profile-scoped durable state for gateway background delegations.
 
-The JSON registry is an intent/outbox store, not a second delivery consumer.
-Live events continue to use ``process_registry.completion_queue``.
+The registry is an intent/outbox store, not a second delivery consumer.
+Live events continue to use ``process_registry.completion_queue``. It is one JSON file, and with
+``records.delegation_units`` also one row per unit (``tools/delegation_store/units.py``).
 """
 
 from __future__ import annotations
 
 import copy
 import contextlib
-import errno
 import hashlib
 import json
-import math
 import logging
 import os
 import re
@@ -35,11 +34,12 @@ from agent.subagents.runner_output import (
     isinstance_safe,
 )
 from hermes_constants import get_hermes_home
-from tools.delegation_store import spill
+from tools.delegation_store import spill, units
 from tools.delegation_store.caller_stack import capture_caller_stack
+from tools.delegation_store.records import RegistryError, has_usable_structure
 from tools.delegation_store.sidecars import (
     PLACEMENT_KEYS, fsync_directory, prepare_sidecar_dir, preview, preview_execution, preview_result, preview_source,
-    read_offloaded_record, sidecar_body, sidecar_path, unlink_unreferenced, write_sidecar,
+    sidecar_body, sidecar_path, unlink_unreferenced, write_sidecar,
 )
 from utils import atomic_json_write
 from utils.gil import copy_json_by_item, sha256_hex
@@ -57,14 +57,6 @@ ADMITTED_MAX_AGE_SECONDS = MAX_COMPLETION_REPLAY_AGE_SECONDS
 ACTIVE_STALE_SECONDS = 30 * 24 * 60 * 60
 # Lifecycle breadcrumb trail cap per record (oldest entries dropped first).
 MAX_LIFECYCLE_EVENTS = 50
-# sqlite3 binds Python ints as signed 64-bit INTEGER and raises OverflowError
-# outside this range. Persisted timestamps are bound as parameters by the
-# recovery/replay mirrors, so a wider int is not a usable number here.
-_SQLITE_INT_MIN = -(2 ** 63)
-_SQLITE_INT_MAX = 2 ** 63 - 1
-
-class RegistryError(RuntimeError):
-    """Registry cannot be safely read or mutated."""
 
 
 def append_lifecycle_event(
@@ -206,15 +198,36 @@ def _load(
     *,
     allow_invalid_records: bool = False,
     private: bool = False,
-    trusted_records: dict[str, tuple[str, bytes]] | None = None,
     verify_content: bool = False,
     shared: bool = False,
+    locked: units.Mode | None = None,
 ) -> dict[str, Any]:
     """Load a registry; strict mode raises on the first invalid record, lenient quarantines.
 
-    Served from ``_REGISTRY_CACHE`` while the file's (mtime_ns, size, inode, ctime_ns) is unchanged.
     Every result is a private copy nobody else holds, except that ``shared`` without ``private`` returns the
     cached object itself. A later load replaces that object and never changes it, so a reader may keep it.
+    ``records.delegation_units: on`` answers from the rows. ``locked``: the caller holds the registry lock and
+    read the switch as this; only such a load may write to the rows (import, repair) or compare them.
+    """
+    mode = units.mode(path) if locked is None else locked
+    if mode == "on":
+        registry, strict_error = units.load(path, lambda: _load_json(path, verify_content=True), _validate,
+                                            locked=locked is not None)
+    else:
+        registry, strict_error = _load_json(path, verify_content=verify_content)
+        if locked == "shadow":
+            units.compare(path, (registry, strict_error), _validate)
+    if strict_error is not None and not allow_invalid_records:
+        raise RegistryError(strict_error)
+    return registry if shared and not private else _copy_registry(registry)
+
+
+def _load_json(
+    path: Path, *, trusted_records: dict[str, tuple[str, bytes]] | None = None, verify_content: bool = False,
+) -> tuple[dict[str, Any], str | None]:
+    """The JSON file's registry (the cached object: nothing in it may be changed) and its strict error.
+
+    Served from ``_REGISTRY_CACHE`` while the file's (mtime_ns, size, inode, ctime_ns) is unchanged.
     ``trusted_records`` (the records this process just wrote and hashed) forces a re-parse and
     skips re-hashing a record only when the parsed record is EQUAL to the one written.
     ``verify_content`` confirms every cache hit by content hash: a read-modify-write never trusts
@@ -226,7 +239,7 @@ def _load(
         handle = path.open("rb")
     except FileNotFoundError:
         _invalidate_cache(path)
-        return empty_registry()
+        return empty_registry(), None
     with handle:
         st = os.fstat(handle.fileno())  # the inode we read, even if the path is replaced meanwhile
         stamp = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
@@ -248,26 +261,19 @@ def _load(
                     with _REGISTRY_CACHE_LOCK:
                         if _REGISTRY_CACHE.get(key) is cached:
                             _REGISTRY_CACHE[key] = cached[:2] + (now,) + cached[3:]
-                registry, strict_error = cached[3], cached[4]
-                if strict_error is not None and not allow_invalid_records:
-                    raise RegistryError(strict_error)
-                return registry if shared and not private else _copy_registry(registry)
+                return cached[3], cached[4]
         if raw is None:
             raw = handle.read()
     data, strict_error = _parse_registry(raw, path, trusted_records=trusted_records)
     with _REGISTRY_CACHE_LOCK:
         _REGISTRY_CACHE[key] = (stamp, hashlib.sha256(raw).hexdigest(), now, data, strict_error)
-    if strict_error is not None and not allow_invalid_records:
-        raise RegistryError(strict_error)
-    return data if shared and not private else _copy_registry(data)
+    return data, strict_error
 
 
 def _parse_registry(
     raw: bytes, path: Path, *, trusted_records: dict[str, tuple[str, bytes]] | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     """Lenient parse + per-record validation; also the strict error a strict load would raise."""
-    strict_error: str | None = None
-    trusted_records = trusted_records or {}
     try:
         data = json.loads(raw.decode("utf-8-sig"))
     except Exception as exc:
@@ -279,8 +285,20 @@ def _parse_registry(
         raise RegistryError(reason)
     if not isinstance(data.get("records"), dict):
         raise RegistryError("registry records must be an object")
+    invalid_record_ids, strict_error = _validate(data["records"], trusted_records)
+    if invalid_record_ids:
+        data["_invalid_record_ids"] = invalid_record_ids
+    return data, strict_error
+
+
+def _validate(
+    records: dict[str, Any], trusted_records: dict[str, tuple[str, bytes]] | None = None,
+) -> tuple[list[str], str | None]:
+    """The ids no reader may use, and the error a strict load raises for the first of them."""
+    strict_error: str | None = None
+    trusted_records = trusted_records or {}
     invalid_record_ids: list[str] = []
-    for delegation_id, record in data["records"].items():
+    for delegation_id, record in records.items():
         if not isinstance(record, dict):
             strict_error = strict_error or f"record {delegation_id} must be an object"
             invalid_record_ids.append(str(delegation_id))
@@ -289,79 +307,7 @@ def _parse_registry(
                 delegation_id,
             )
             continue
-        # Reuse the existing per-record quarantine for malformed structures.
-        # Sparse historical terminal outboxes may lack an embedded self ID;
-        # active records and any explicitly supplied self ID must match the key.
-        outbox = record.get("outbox", [])
-        state = record.get("state", "")
-        invalid_state = not isinstance(state, str)
-        invalid_identity = (
-            ((not invalid_state and state in {"running", "recoverable"})
-             or "delegation_id" in record)
-            and record.get("delegation_id") != delegation_id
-        )
-        invalid_outbox = (
-            not isinstance(outbox, list)
-            or any(
-                not isinstance(event, dict)
-                or (event.get("payload") is not None
-                    and not isinstance(event.get("payload"), dict))
-                # The deliverable path binds the ENVELOPE's own completed_at:
-                # _sync_completion writes payload["completed_at"] straight into
-                # the mirror's REAL column. Validating only the record-level
-                # terminal timestamp below let the same unbindable int reach
-                # SQLite through this sibling field and abort recovery for every
-                # healthy delegation in the profile.
-                or (isinstance(event, dict)
-                    and isinstance(event.get("payload"), dict)
-                    and not _is_optional_number(event["payload"].get("completed_at")))
-                # enqueue_pending_outbox ages the event with `now - created_at`
-                # and supersedes restart notices with
-                # `int(payload["attempt_generation"] or -1)`. Both conversions
-                # are unguarded, sit in the same per-record replay loop as the
-                # timestamps above, and raise on a value that merely LOOKS
-                # numeric: `-(10 ** 400)` overflows float(), and inf/nan cannot
-                # convert to int. One malformed sibling field would abort replay
-                # for every healthy delegation in the profile.
-                or (isinstance(event, dict)
-                    and not _is_optional_number(event.get("created_at")))
-                # The admitted-age ceiling computes `now - admitted_at` across the whole
-                # registry; an unconvertible value would abort it for every sibling (7aaf4b17dca7).
-                or (isinstance(event, dict)
-                    and not _is_optional_number(event.get("admitted_at")))
-                or (isinstance(event, dict)
-                    and isinstance(event.get("payload"), dict)
-                    and not _is_optional_number(event["payload"].get("attempt_generation")))
-                for event in outbox
-            )
-        )
-        # The recovery loops convert these without guards (float(created_at),
-        # int(generation/redispatch_count)) and .get() into attempt. A
-        # valid-checksum record carrying a bad scalar would raise out of the
-        # per-record loop and abort the WHOLE profile's recovery/replay, so it
-        # is quarantined here like any other malformed structure. bool is
-        # rejected explicitly: it is an int subclass, so `completed_at: true`
-        # would otherwise persist as timestamp 1.
-        attempt_field = record.get("attempt")
-        invalid_numeric = (
-            (attempt_field is not None and not isinstance(attempt_field, dict))
-            or not _is_optional_number(record.get("created_at"))
-            or not _is_optional_number(record.get("updated_at"))
-        )
-        if isinstance(attempt_field, dict) and not invalid_numeric:
-            invalid_numeric = (
-                not _is_optional_number(attempt_field.get("generation"))
-                or not _is_optional_number(attempt_field.get("redispatch_count"))
-                or not _is_optional_number(attempt_field.get("started_at"))
-                or not _is_optional_number(attempt_field.get("submitted_at"))
-            )
-        terminal_field = record.get("terminal")
-        if not invalid_numeric and terminal_field is not None:
-            invalid_numeric = (
-                not isinstance(terminal_field, dict)
-                or not _is_optional_number(terminal_field.get("completed_at"))
-            )
-        if invalid_state or invalid_identity or invalid_outbox or invalid_numeric:
+        if not has_usable_structure(delegation_id, record):
             strict_error = strict_error or f"record {delegation_id} has invalid state/identity/outbox structure"
             invalid_record_ids.append(str(delegation_id))
             logger.error("async_delegation_registry_invalid delegation_id=%s reason=structure",
@@ -380,9 +326,7 @@ def _parse_registry(
                 "async_delegation_registry_invalid delegation_id=%s reason=integrity",
                 delegation_id,
             )
-    if invalid_record_ids:
-        data["_invalid_record_ids"] = invalid_record_ids
-    return data, strict_error
+    return invalid_record_ids, strict_error
 
 
 def read_registry(profile_home: Path | None = None) -> dict[str, Any]:
@@ -398,7 +342,8 @@ def _prepare_directory(path: Path) -> None:
         pass
 
 
-def _write(path: Path, registry: dict[str, Any]) -> None:
+def _write(path: Path, registry: dict[str, Any]) -> dict[str, tuple[str, bytes]]:
+    """Replace the JSON file; returns the integrity and canonical bytes of every record it hashed."""
     _prepare_directory(path)
     registry["schema_version"] = SCHEMA_VERSION
     registry["updated_at"] = time.time()
@@ -417,13 +362,27 @@ def _write(path: Path, registry: dict[str, Any]) -> None:
     except BaseException:
         _invalidate_cache(path)
         raise
-    # Refresh the read cache from the bytes actually on disk (never this caller's object, which it
-    # may keep mutating). Records equal to what we just hashed are not re-hashed; anything else
-    # (quarantined records, a value that did not round-trip) is fully re-validated.
-    try:
-        _load(path, allow_invalid_records=True, trusted_records=written)
-    except Exception:
-        _invalidate_cache(path)
+    return written
+
+
+def _commit(path: Path, registry: dict[str, Any], rows: units.Mode) -> None:
+    """The end of a locked write: the file first, then the rows, then the side files nothing names any more.
+
+    Without rows to read, the read cache is refreshed from the bytes actually on disk (never this
+    caller's object, which it may keep mutating). Records equal to what we just hashed are not
+    re-hashed; anything else (quarantined records, a value that did not round-trip) is fully re-validated."""
+    # Sidecars of records dropped in this transaction are unlinked only after the registry
+    # that no longer references them is durably on disk (Prism de9f5c835503).
+    unlinks = registry.pop(_SIDECAR_UNLINKS_KEY, [])
+    written = _write(path, registry)
+    if rows != "on":
+        try:
+            _load_json(path, trusted_records=written)
+        except (OSError, RuntimeError, TypeError, ValueError):  # the write stands; the next read parses it
+            _invalidate_cache(path)
+    if rows != "off":
+        units.save(path, registry, _validate)
+    unlink_unreferenced(path, registry, unlinks)
 
 
 #: Default wait for the registry lock. Every holder loads (and a writer rewrites + fsyncs) the
@@ -508,6 +467,7 @@ def locked_registry(
     if snapshot and not write and os.name != "nt":
         yield _load(path, allow_invalid_records=True, shared=shared)
         return
+    rows = units.mode(path)  # once: the load and the write of one transaction never disagree
     lpath = path.with_suffix(".lock")  # Same captured home, even if cwd/symlink changes.
     _prepare_directory(path)
     if timeout is None:
@@ -559,14 +519,11 @@ def locked_registry(
                              f"argv={argv}".encode("utf-8", "replace"))
                 handle.flush()
         acquired_at = time.monotonic()
-        registry = _load(path, allow_invalid_records=True, private=write, verify_content=write, shared=shared)
+        registry = _load(path, allow_invalid_records=True, private=write, verify_content=write, shared=shared,
+                         locked=rows)
         yield registry
-        # Sidecars of records dropped in this transaction are unlinked only after the registry
-        # that no longer references them is durably on disk (Prism de9f5c835503).
-        unlinks = registry.pop(_SIDECAR_UNLINKS_KEY, [])
         if write:
-            _write(path, registry)
-            unlink_unreferenced(path, registry, unlinks)
+            _commit(path, registry, rows)
     finally:
         _log_lock_timing(path, write, started, acquired_at, caller)
         if acquired:
@@ -2397,42 +2354,6 @@ def _lookup_identity(identity, job_dir: Path, block) -> tuple[dict[str, Any] | N
         return None, False
 
 
-def _is_optional_number(value: Any) -> bool:
-    """True for None or a real finite number the consumers can actually use.
-
-    ``bool`` is a subclass of ``int``, so an ``isinstance`` check would accept
-    ``completed_at: true`` and persist it as timestamp ``1``.
-
-    An ``int`` must also survive the ``float()`` conversion the recovery and
-    replay loops perform: a checksum-valid ``created_at`` of ``10**400`` passes
-    a bare type check, then raises ``OverflowError`` mid-scan and aborts
-    recovery for every healthy delegation in the profile. A value the consumer
-    cannot convert is not a valid number.
-
-    ``float()`` is not the only conversion, and it is not the tightest one:
-    these numbers are bound as SQLite parameters, and sqlite3 refuses any int
-    outside the signed 64-bit range with ``OverflowError: Python int too large
-    to convert to SQLite INTEGER``. ``2 ** 100`` is a finite JSON integer whose
-    ``float()`` succeeds, so the isfinite check alone let it through validation
-    and it then raised out of the per-record recovery loop, aborting
-    restoration of every healthy sibling. Bound ints to what the consumer can
-    actually bind. Floats are NOT range-limited: sqlite3 binds any finite float
-    as REAL.
-    """
-    if value is None:
-        return True
-    if type(value) is int:
-        if not (_SQLITE_INT_MIN <= value <= _SQLITE_INT_MAX):
-            return False
-        try:
-            return math.isfinite(float(value))
-        except (OverflowError, ValueError):
-            return False
-    if type(value) is float:
-        return math.isfinite(value)
-    return False
-
-
 def canonical_terminal(registry, delegation_id, path: Path | None = None):
     """Validate terminal identity for both canonical and mirror consumers.
 
@@ -2492,7 +2413,7 @@ def canonical_terminal(registry, delegation_id, path: Path | None = None):
         # terminal.result is a bounded preview; the full result lives in the sidecar. Without a
         # readable sidecar, None keeps the SQLite mirror's existing result_json instead of
         # overwriting it with the preview.
-        full = read_offloaded_record(path, record) if path is not None else None
+        full = units.full_record(path, record) if path is not None else None
         terminal = full.get("terminal") if isinstance(full, dict) else None
         result = terminal.get("result") if isinstance(terminal, dict) else None
         if not isinstance(result, dict):

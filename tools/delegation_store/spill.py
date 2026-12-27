@@ -16,7 +16,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
-from tools.delegation_store.sidecars import SIDECAR_ID_UNSAFE, read_offloaded_record
+from tools.delegation_store.sidecars import SIDECAR_ID_UNSAFE
+from tools.delegation_store.units import full_record
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -96,7 +97,7 @@ def refusal(registry: dict[str, Any], path: Path, spilled: dict[str, Any]) -> st
         return "unknown_record"
     if (record.get("attempt") or {}).get("attempt_id") != spilled["attempt_id"]:
         return "superseded"
-    terminal = (read_offloaded_record(path, record) or record).get("terminal") or {}
+    terminal = (full_record(path, record) or record).get("terminal") or {}
     return None if terminal.get("result") == spilled["result"] else f"already_{record.get('state')}"
 
 
