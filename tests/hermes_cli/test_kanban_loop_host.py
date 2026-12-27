@@ -1966,6 +1966,24 @@ def test_a_door_on_a_host_the_card_cannot_use_leaves_the_other_hosts(root, load1
     assert res.placement_waits.get(tid) is None and spawned == [(tid, False)] and res.placed == [(tid, "ci-box")]
 
 
+@pytest.mark.parametrize("ci_box, placed", [
+    ({"reachable": False, "load1": None}, "ace-ai"),        # the probe failed: the loop runs here, the work on ace-ai
+    ({"reachable": None, "load1": None}, None),             # full, so not probed: the card waits for a slot
+    ({"reachable": False, "load1": 1.0}, None),             # it answered, with a stale pressure reading
+])
+def test_a_loop_host_that_did_not_answer_does_not_keep_the_card_from_a_free_one(root, load1, monkeypatch, ci_box, placed):
+    """Prism d097f8400728: ci-box is green in the saved table and dark now, and the card waited though ace-ai was free."""
+    _switch(root, monkeypatch, "ci-box")
+    plan = _plan()
+    plan.slots["ci-box"] = 0
+    plan.detail["ci-box"] = ci_box
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        res, spawned = _held_dispatch(conn, plan, spawn_limit=0)            # no last-resort start in a local slot
+    assert res.placed == ([(tid, placed)] if placed else []) and spawned == ([(tid, False)] if placed else [])
+    assert (res.placement_waits.get(tid) is None) == bool(placed)
+
+
 def test_an_unassigned_card_is_judged_as_the_default_assignee(root, load1, monkeypatch):
     _switch(root, monkeypatch, "ci-box", "ace-ai")
     load1[0] = 90.0
