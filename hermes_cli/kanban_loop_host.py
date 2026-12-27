@@ -35,6 +35,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
+from types import SimpleNamespace
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
@@ -294,6 +295,21 @@ def start_hold(manual: bool, studio_loop: bool, cache: dict, *, book: bool = Fal
         return other
     held = studio_agent_pause.load_hold(book=book)
     return None if studio_loop and studio_agent_pause.is_load_wait(held) else held
+
+
+def review_start_wait(row: Any, pin: Optional[str], host_loop: Callable[..., bool], cache: dict) -> Optional[str]:
+    """Why a review holds no start of this tick though its destination is open, or None: its loop would run on this
+    host and the agent start line holds. It runs here when the review is bound to no pool host, or the host it is
+    bound to (its resume ``pin``, else its origin where origins are enforced) does not run it. ``host_loop`` is the
+    dispatcher's own :func:`passes_start_line`, asked of that host as the launch asks it: a review that the launch
+    would hold keeps no start from a card that can begin."""
+    from hermes_cli import kanban_continuation, kanban_db_dispatch
+    held = start_hold(False, False, cache)
+    if held is None:
+        return None
+    enforced = kanban_continuation.mode(kanban_db_dispatch._root_kanban_cfg()) == "enforce"
+    bound = pin or (row["origin_host"] if enforced else None)
+    return None if bound and host_loop(row, SimpleNamespace(name=bound), row["assignee"]) else held
 
 
 def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: Any, *how: Any, route: str,

@@ -6957,6 +6957,7 @@ def _dispatch_once_locked(
             )
         return _lane_override_cache[key]
 
+    _host_loop = functools.partial(_klh.passes_start_line, conn, lane_of=_lane_override_for, now=_tick_now, capped=not _admit)
     for _lane_key, _ in result.expired_lane_models:
         result.expired_lane_successors[_lane_key] = _kb.lane_successor_label(
             _lane_override_for(None if _lane_key == "*" else _lane_key)
@@ -7520,6 +7521,7 @@ def _dispatch_once_locked(
                     _rwhy = _studio_deny_unrouted(conn, _rrow, _deny_ctx, "review", default_assignee)
                     if _rwhy is not None:
                         _review_deny_waits[_rrow["id"]] = _rwhy
+            _rwhy = _rwhy or _klh.review_start_wait(_rrow, _review_pause_pins.get(_rrow["id"]), _host_loop, _pause_cache)
             if _rwhy is not None:
                 result.placement_waits[_rrow["id"]] = _rwhy
                 continue
@@ -8253,8 +8255,6 @@ def _dispatch_once_locked(
     _portable_room: set = set()
     from hermes_cli import studio_agent_pause as _sap
     _start_held: Optional[str] = None       # the start line's reason, once it held a row of this tick
-    _host_loop = functools.partial(_klh.passes_start_line, conn, lane_of=_lane_override_for, now=_tick_now,
-                                   capped=not _admit)
     _lw.mark("route")
     _cap_excl_on = _kce.enabled(_root_kanban_cfg())  # kanban.placement.capability_block_excludes_host (t_ab345afe)
     for row_index, row in enumerate(ready_rows):
