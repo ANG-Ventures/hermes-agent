@@ -49,6 +49,7 @@ from .presets import (
     suggest_preset_for_engine,
     unsupported_runtime_fields_text,
 )
+from .fts_index import ExternalContentFtsSpec
 from .fts_integrity import check_external_content_fts_integrity, check_for_repair, repair_apply_lines, repair_state, unchecked_reason
 from .maintenance import backup_database, rotate_backup_database
 from .assertion_rebuild import rebuild_assertions
@@ -1287,6 +1288,18 @@ def _doctor_source_apply_text(engine) -> str:
     ])
 
 
+def _doctor_index_check(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> tuple[int | str, str, dict[str, str]]:
+    """``(row count, ok | fail | unchecked | error: ..., the check's result)``."""
+    try:
+        count = int(conn.execute(f"SELECT COUNT(*) FROM {spec.table_name}").fetchone()[0])
+        result = check_external_content_fts_integrity(conn, spec)
+    except Exception as exc:  # health: allow BLE001 -- the doctor reports whatever went wrong
+        if says_nothing_about_the_data(exc):
+            return f"error: {exc}", "unchecked", {"status": "unchecked", "detail": str(exc)}
+        return f"error: {exc}", f"error: {exc}", {"status": "fail", "detail": str(exc)}
+    return count, "ok" if result["status"] == "pass" else result["status"], result
+
+
 def _doctor_text(engine) -> str:
     db_path = Path(engine._store.db_path)
     runtime_identity = engine.get_runtime_identity()
@@ -1318,41 +1331,13 @@ def _doctor_text(engine) -> str:
         integrity = f"error: {exc}"
         issues.append("sqlite_integrity")
 
-    def _fts_text_status(result: dict[str, Any]) -> str:
-        status = str(result.get("status") or "fail")
-        return "ok" if status == "pass" else status
-
-    try:
-        store_fts_count = int(store_conn.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0])
-        store_fts_integrity = check_external_content_fts_integrity(store_conn, build_message_fts_spec())
-        store_fts = _fts_text_status(store_fts_integrity)
-        if store_fts == "fail":
-            issues.append("messages_fts")
-        elif store_fts == "unchecked":
-            recommended_actions.append("deep messages FTS check not done; `/lcm doctor repair` does it by hand and may block saves meanwhile")
-    except Exception as exc:  # pragma: no cover - defensive
-        store_fts_count = f"error: {exc}"
-        not_read = says_nothing_about_the_data(exc)
-        store_fts = "unchecked" if not_read else f"error: {exc}"
-        store_fts_integrity = {"status": "unchecked" if not_read else "fail", "detail": str(exc)}
-        if not not_read:
-            issues.append("messages_fts")
-
-    try:
-        node_fts_count = int(dag_conn.execute("SELECT COUNT(*) FROM nodes_fts").fetchone()[0])
-        node_fts_integrity = check_external_content_fts_integrity(dag_conn, build_nodes_fts_spec())
-        node_fts = _fts_text_status(node_fts_integrity)
-        if node_fts == "fail":
-            issues.append("nodes_fts")
-        elif node_fts == "unchecked":
-            recommended_actions.append("deep nodes FTS check not done; `/lcm doctor repair` does it by hand and may block saves meanwhile")
-    except Exception as exc:  # pragma: no cover - defensive
-        node_fts_count = f"error: {exc}"
-        not_read = says_nothing_about_the_data(exc)
-        node_fts = "unchecked" if not_read else f"error: {exc}"
-        node_fts_integrity = {"status": "unchecked" if not_read else "fail", "detail": str(exc)}
-        if not not_read:
-            issues.append("nodes_fts")
+    store_fts_count, store_fts, store_fts_integrity = _doctor_index_check(store_conn, build_message_fts_spec())
+    node_fts_count, node_fts, node_fts_integrity = _doctor_index_check(dag_conn, build_nodes_fts_spec())
+    for label, kind, status in (("messages_fts", "messages", store_fts), ("nodes_fts", "nodes", node_fts)):
+        if status == "unchecked":
+            recommended_actions.append(f"deep {kind} FTS check not done; `/lcm doctor repair` does it by hand and may block saves meanwhile")
+        elif status != "ok":
+            issues.append(label)
 
     # A prior non-blocking background integrity scan (issue #6) records a
     # persisted ``fts_integrity_failed:<table>`` flag when it finds corruption
