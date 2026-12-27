@@ -16,12 +16,18 @@ has refused it, or none has taken it ``kanban.loop_host_fallback_minutes`` after
 a loop on this host, and its run says why (:data:`FALLBACK`).
 
 Whatever asked for it, a loop goes to a host only if it can log in to its provider there
-(:func:`hermes_cli.kanban_loop_stub.login_url`): after the loop has said hello nothing brings the card back here.
+(:func:`hermes_cli.kanban_loop_stub.login_url`): after the loop has said hello nothing brings the card back here. A
+provider behind a loopback relay door is there only on the hosts the table says that door answers on: every green host
+for the door in ``Relay door asked``, the named ones for a door with an ``Also answers`` line (t_82e60f3c).
 
 A host loop passes the agent start line (``studio_load``), which protects this host from full loops. With the switch on,
 that exemption ends at ``kanban.worker_loop_max_stubs`` running stubs of the board: past it a start asks the line like
 any other. The stub is still what starts, never a full loop in its place. An operator's ``kanban admit`` is not counted
 against that number, and while the line holds it starts host loops only (:func:`held_reason`, t_80e24f69).
+
+A native lane with ``foreign_lane.pool_host: true`` (cc-worker, t_2bdd2c0b) has no agent loop here either: its lane
+runs on whatever pool host its card is placed on, from that host's skills mirror. So it is a host loop on every pool
+host, whatever the card's line, the switch and the readiness table say, and counts as one stub.
 """
 
 from __future__ import annotations
@@ -45,6 +51,7 @@ _GREEN = re.compile(r"^Green in every column: (.*) \(\d+ of \d+\)$", re.MULTILIN
 _HOLDS = re.compile(r"^\| ([^ |]+) \| ok\b", re.MULTILINE)      # the first column is the generation
 _COMMIT = re.compile(r"^Dispatcher commit: ([0-9a-f]{40})$", re.MULTILINE)
 _DOOR = re.compile(r"^Relay door asked: (\d+)\b", re.MULTILINE)
+_ALSO = re.compile(r"^Also answers: (\d+) \([^)\n]*\) on (.*)$", re.MULTILINE)     # one line per further door
 
 
 def _default_is_host() -> bool:
@@ -121,7 +128,8 @@ def loop_hosts(conn: sqlite3.Connection, row: Any, only: Any, plan: Any, assigne
     those that serve ``assignee``, can hold ``board``, are open to new work (a full one is; a drained, excluded,
     unreachable or fwa-held one is not) and have not refused it. Placement and the wake both ask here."""
     from hermes_cli import kanban_db as kb, kanban_pause_hold
-    left = fit_hosts(row["body"]) - refused_by(conn, row["id"])
+    from hermes_cli.kanban_native_worker import lane_on_pool
+    left = frozenset(plan.hosts) if lane_on_pool(assignee) else fit_hosts(row["body"]) - refused_by(conn, row["id"])
     names = {str(h).lower() for h in (plan.hosts if only is None else only)}
     board = kb._normalize_board_slug(board) or kb.get_current_board()
     return [n for n, host in plan.hosts.items() if n in left and n.lower() in names and assignee in host.profiles
@@ -148,36 +156,63 @@ def host_left(conn: sqlite3.Connection, board: Optional[str], rows: Any, plan: A
     return bool(loop_hosts(conn, row, only, plan, task.assignee, board, cache)), pin
 
 
+def _pool_name(host: Any) -> Optional[str]:
+    """The name of a pool host, or a card's route while no host is chosen yet; None for this host."""
+    from hermes_cli.kanban_worker_hosts import is_pool_host
+    name = getattr(host, "name", host)
+    return name if is_pool_host(name) and host != "local" else None
+
+
+def _lane_there(assignee: Optional[str], host: Any) -> bool:
+    """Whether ``assignee`` is a native lane that runs on ``host``, a pool host or a route to one."""
+    from hermes_cli.kanban_native_worker import lane_on_pool
+    return _pool_name(host) is not None and lane_on_pool(assignee)
+
+
 def wanted(body: Optional[str], host: Any) -> bool:
     """Whether the card's line, or without one the switch, puts its loop on ``host``: the placed pool host, or the card's
     route (a string) while no host is chosen yet, which then stands for any green host."""
-    from hermes_cli.kanban_worker_hosts import is_pool_host
-    name = getattr(host, "name", host)
-    if not is_pool_host(name) or host == "local":
+    name = _pool_name(host)
+    if name is None:
         return False
     fit = fit_hosts(body)
     return bool(fit) if isinstance(host, str) else name in fit
 
 
-def _served_there(url: Optional[str]) -> bool:
-    """Whether a pool host serves the provider at ``url``. A loopback one is a relay door each host runs itself, and
-    the readiness table names the only door it asked for."""
+def _also_answers() -> dict[int, frozenset[str]]:
+    """Port of each further relay door the readiness table asked for -> the hosts it answered on."""
+    return {int(port): frozenset(hosts.split(", ")) - {"none"} for port, hosts in _ALSO.findall(_readiness())}
+
+
+def _door_hosts(url: Optional[str]) -> Optional[frozenset[str]]:
+    """The pool hosts that serve the provider at ``url``; None is all of them. A loopback one is a relay door each host
+    runs itself: green covers the door every green host was asked for, and another door only where it answered."""
     if not url:
-        return False
+        return frozenset()
     parts, door = urlsplit(url), _DOOR.search(_readiness())
-    return parts.hostname not in ("127.0.0.1", "localhost", "::1") or door is None or parts.port == int(door[1])
+    if parts.hostname not in ("127.0.0.1", "localhost", "::1") or door is None or parts.port == int(door[1]):
+        return None
+    return _also_answers().get(parts.port or 0, frozenset())
 
 
 def loops_on_host(conn: sqlite3.Connection, task: Any, host: Any) -> bool:
     """Whether ``task``, on the route it carries, runs its agent loop on ``host`` (see :func:`wanted`). A card that stays
     here imports no loop code. A host that refused it is out, and every host once it is :func:`overdue`. A delegation unit is a runner of its own, never this loop."""
+    from hermes_cli.kanban_delegations_board import conn_is_delegations
+    if _lane_there(task.assignee, host):
+        return not conn_is_delegations(conn)
     if not wanted(task.body, host):
         return False
-    from hermes_cli.kanban_delegations_board import conn_is_delegations
     from hermes_cli.kanban_loop_stub import login_url, opted_in
+
+    def among(hosts: frozenset[str]) -> bool:
+        return bool(hosts) if isinstance(host, str) else host.name in hosts
+
     left = fit_hosts(task.body) - refused_by(conn, task.id)
-    return (bool(left) if isinstance(host, str) else host.name in left) and (
-        overdue(conn, task.id) is None and not conn_is_delegations(conn) and opted_in(task) and _served_there(login_url(task)))
+    if not among(left) or overdue(conn, task.id) is not None or conn_is_delegations(conn) or not opted_in(task):
+        return False
+    served = _door_hosts(login_url(task))
+    return served is None or among(left & served)
 
 
 def start_note(conn: sqlite3.Connection, task: Any, host: Any) -> tuple[Optional[str], dict]:
@@ -205,7 +240,7 @@ def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: O
     the stub cap out: only where the loop runs."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_graph import running_host_loops
-    if not assignee or not wanted(row["body"], host):
+    if not assignee or not (wanted(row["body"], host) or _lane_there(assignee, host)):
         return False
     if capped and _default_is_host() and running_host_loops(conn) >= _max_stubs():
         return False
@@ -265,13 +300,19 @@ def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: A
                     force_host: Optional[str], studio_loop: bool, cache: dict, conn: sqlite3.Connection,
                     board: Optional[str]) -> Any:
     """The hosts the allocator is asked for: the card's routed hosts ``only`` (None = every pool host), and once one has
-    refused its loop, the :func:`loop_hosts` of them until it is :func:`overdue`. For ``kanban admit --host any``, while :func:`start_hold` holds:
+    refused its loop, the :func:`loop_hosts` of them until it is :func:`overdue`. A green host without the relay door
+    this card's loop calls is left out while another host can run it. For ``kanban admit --host any``, while :func:`start_hold` holds:
     those that ``host_loop`` passes, so that a pick is a start. With none, ``only`` as it was: a loop on this host, which
     a hold refuses with :func:`held_reason`. A pin or an admit to one host is left alone. ``how``: assignee, fallback."""
     if route != "portable" or force_host not in (None, ADMIT_ANY):
         return only
     if fit_hosts(row["body"]) and refused_by(conn, row["id"]) and overdue(conn, row["id"]) is None:
         only = loop_hosts(conn, row, only, plan, how[0], board, cache) or only
+    doorless = green_hosts() - frozenset.intersection(*(_also_answers().values() or [green_hosts()]))
+    if doorless and host_loop(row, route, *how):
+        names = {str(h).lower() for h in (plan.hosts if only is None else only)}
+        only = [n for n, host in plan.hosts.items()
+                if n.lower() in names and (n not in doorless or host_loop(row, host, *how))] or only
     if force_host is None or start_hold(True, studio_loop, cache) is None:
         return only
     names = {str(h).lower() for h in (plan.hosts if only is None else only)}

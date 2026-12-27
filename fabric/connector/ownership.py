@@ -19,6 +19,9 @@ or why not}}``.
   when the session's loop has ended; one this holder has not heard for that session for ``STOP_AFTER_S`` (the quiet
   the coordinator asks before it grants elsewhere) went down without a release, and no longer keeps the chat. Once another computer has taken it, the
   silent one's session sends no frame until a hold of it gets a chat again, under whatever grant it shows next.
+* The same holds for every session that had a chat and has it no more: one whose chat another session took, also
+  on the same computer, and one that released while it had the chat. The mark and the session's epoch outlive the
+  release: a grant below the epoch it released at is refused (the checked model: skill ``verify-session-placement``).
 
 **Frames.** Every other action but a read carries ``frame_header`` (the contract's shape: session, epoch, key). A
 header below the session's epoch, from another computer, or for a session that showed no grant is refused and
@@ -93,7 +96,6 @@ class _Held:
     host: str
     epoch: int
     chat: Optional[Chat]
-    lost_chat: bool = False  # another computer took its chat while this one was silent: no frame until it holds one
 
 
 class ChatOwnership:
@@ -111,6 +113,8 @@ class ChatOwnership:
         self.coordinator_reachable = True
         self._started = self._clock()
         self._sessions: dict[str, _Held] = {}
+        self._lost: set[str] = set()  # sessions that had a chat and have it no more: no frame until they hold one
+        self._floor: dict[str, int] = {}  # session id -> the epoch it released at: an older grant does not return
         self._owners: dict[Chat, str] = {}  # chat -> session id
         self._heard: dict[tuple[str, str], float] = {}  # (session id, host) -> when
         self._told: set[Chat] = set()
@@ -157,8 +161,9 @@ class ChatOwnership:
         known = self._sessions.get(session_id)
         if grant["host"] != host:
             return f"the grant is for {grant['host']}"
-        if known is not None and (epoch < known.epoch or (epoch == known.epoch and known.host != host)):
-            return f"moved: the session is held at epoch {known.epoch}"
+        floor = known.epoch if known is not None else self._floor.get(session_id, 0)
+        if epoch < floor or (known is not None and epoch == known.epoch and known.host != host):
+            return f"moved: the session is held at epoch {floor}"
         if (known is None or epoch > known.epoch) and grant["expires_at_ms"] + wire.CALL_FRESH_MS < self._wall_ms():
             return "the grant ran out: renew it first"
         try:
@@ -170,16 +175,16 @@ class ChatOwnership:
             other = self._sessions[held_by].host
             if other != host and self.quiet_s(held_by, other) < STOP_AFTER_S:
                 return f"the chat is {other}'s"
-            # This computer's earlier session in the chat, or a silent computer's. A frame the silent one sent
-            # before it stopped can still arrive, under the grant it showed: it does not go out into this chat.
-            self._sessions[held_by].chat, self._sessions[held_by].lost_chat = None, other != host
+            # This computer's earlier session in the chat, or a silent computer's. A frame it sent before it
+            # stopped can still arrive, under the grant it showed: it does not go out into this chat.
+            self._sessions[held_by].chat = None
+            self._lost.add(held_by)
         if known is not None and known.chat not in (None, chat):
             del self._owners[known.chat]
-        # The mark outlives a newer grant and a move: only a chat of its own lifts it.
-        self._sessions[session_id] = _Held(host, epoch, chat,
-                                           lost_chat=known is not None and known.lost_chat and chat is None)
-        if chat is not None:
+        self._sessions[session_id] = _Held(host, epoch, chat)
+        if chat is not None:    # the mark outlives a newer grant, a move and a release: only a chat of its own lifts it
             self._owners[chat] = session_id
+            self._lost.discard(session_id)
         self._heard[(session_id, host)] = self._clock()
         return ""
 
@@ -188,9 +193,11 @@ class ChatOwnership:
         if held is None or (held.host, held.epoch) != (host, grant["epoch"]) or grant["host"] != host:
             return
         del self._sessions[grant["session_id"]]
+        self._floor[grant["session_id"]] = held.epoch
         self._heard.pop((grant["session_id"], host), None)
         if held.chat is not None:
             del self._owners[held.chat]
+            self._lost.add(grant["session_id"])
 
     async def _hold(self, link: Link, action: Mapping[str, Any], platform: str) -> dict[str, Any]:
         held: dict[str, str] = {}
@@ -221,8 +228,8 @@ class ChatOwnership:
             return f"stale epoch {header['epoch']}: the session is held at epoch {held.epoch}"
         if header["epoch"] > held.epoch or held.host != host:
             return "not the grant this session showed"
-        if held.lost_chat:
-            return "the session's chat went to another computer while this one was silent: hold it again first"
+        if header["session_id"] in self._lost:
+            return "the session had a chat and has it no more: hold it again first"
         self._heard[(header["session_id"], host)] = self._clock()
         return ""
 

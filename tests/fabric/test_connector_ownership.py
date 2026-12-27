@@ -326,6 +326,36 @@ async def test_a_newer_grant_that_names_no_chat_does_not_let_the_computer_that_l
     assert (await a.say("s1", 4, row="again"))["success"]
 
 
+@pytest.mark.asyncio
+async def test_a_session_whose_chat_went_to_another_on_the_same_computer_cannot_speak_into_it(rig, dial):
+    """28589b4cb4f5; model `same-computer-taker-unmarked` (card t_f608c341): only a taker on another computer
+    marked the session that lost the chat, so after /new on one computer the earlier session's late frame went out,
+    also once the newer session had released."""
+    a = await dial(A)
+    assert await a.hold(rig.grant("s1", A, 1)) == {"s1": ""}
+    assert await a.hold(rig.grant("s1", A, 1), rig.grant("s2", A, 1)) == {"s1": "", "s2": ""}   # s2 takes the chat
+    late = await a.say("s1", 1, row="late")
+    assert not late["success"] and late["code"] == "fenced" and rig.sent == []
+    assert await a.hold(rig.grant("s1", A, 1), chat=None, release=[rig.grant("s2", A, 1)]) == {"s1": ""}
+    assert not (await a.say("s1", 1, row="late"))["success"] and rig.sent == []     # the chat is nobody's now
+
+
+@pytest.mark.asyncio
+async def test_a_release_does_not_let_the_session_speak_again_or_an_older_grant_return(rig, dial):
+    """6a6c92e24d35; models `release-clears-fence` and `release-forgets-epoch`: a release dropped the session's
+    record, and with it the mark and the epoch, so a hold that named no chat let it speak and a grant below the
+    one it released was taken."""
+    a, b = await dial(A), await dial(B)
+    assert await a.hold(rig.grant("s1", A, 2)) == {"s1": ""}
+    assert await a.hold(release=[rig.grant("s1", A, 2)]) == {}
+    assert await a.hold(rig.grant("s1", A, 2), chat=None) == {"s1": ""}             # held again, in no chat
+    assert not (await a.say("s1", 2, row="late"))["success"] and rig.sent == []
+    assert await a.hold(release=[rig.grant("s1", A, 2)]) == {}
+    assert "moved" in (await b.hold(rig.grant("s1", B, 1)))["s1"]                   # below what it released at
+    assert await b.hold(rig.grant("s1", B, 3)) == {"s1": ""}                        # it gets the chat: it may speak
+    assert (await b.say("s1", 3))["success"]
+
+
 # ---- the buffer and its acknowledgements ----------------------------------------------------------------------------
 
 @pytest.mark.asyncio

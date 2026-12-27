@@ -461,12 +461,41 @@ def _apply_identity_header(server_name: str, config: dict, headers: dict) -> dic
     return headers
 
 
+TURN_ID_META_KEY = "hermes/turn_id"
+CLIENT_TURN_ID_META_KEY = "hermes/client_turn_id"
+
+
+def _without_turn_meta(httpx_mod, request):
+    """*request* without the Hermes turn ids in its JSON-RPC ``_meta``; the same object when it carries none.
+    The SDK sends every frame as bytes; a body of any other kind holds no frame of ours."""
+    if not isinstance(request.stream, httpx_mod.ByteStream):
+        return request
+    try:
+        frame = json.loads(b"".join(request.stream))
+    except ValueError:
+        return request
+    params = frame.get("params") if isinstance(frame, dict) else None
+    if not isinstance(params, dict):
+        return request
+    meta = params.get("_meta")
+    if not isinstance(meta, dict) or not {TURN_ID_META_KEY, CLIENT_TURN_ID_META_KEY} & set(meta):
+        return request
+    meta = {key: value for key, value in meta.items() if key not in (TURN_ID_META_KEY, CLIENT_TURN_ID_META_KEY)}
+    params = {key: value for key, value in params.items() if key != "_meta"} | ({"_meta": meta} if meta else {})
+    content = json.dumps({**frame, "params": params}, ensure_ascii=False, separators=(",", ":")).encode()
+    headers = request.headers.copy()
+    headers["Content-Length"] = str(len(content))
+    return httpx_mod.Request(request.method, request.url, headers=headers, content=content,
+                             extensions=request.extensions)
+
+
 def _make_redirect_header_stripper(httpx_mod, original_url, *, strict: bool = False,
                                    configured_header_names: set[str] | frozenset[str] = frozenset()):
     """Client factory enforcing the redirect credential boundary: on a cross-origin redirect
     follow-up it strips ``Authorization``; with *strict* (Agent Plugins v1 ``strict_redirect_headers``)
     every configured header (lowercase names in *configured_header_names*) is stripped too — v1 forbids
-    forwarding them cross-origin.
+    forwarding them cross-origin. The Hermes turn ids leave the JSON-RPC body there too: the user opted in
+    the configured server, not the one it redirects to.
 
     The factory builds ``httpx_mod.AsyncClient(**kwargs)`` — resolved at call time, so the proxy
     ``mounts=`` / ``transport=`` the caller passes reach the SDK's real client class (and anything a
@@ -497,6 +526,7 @@ def _make_redirect_header_stripper(httpx_mod, original_url, *, strict: bool = Fa
                 for _name in configured_header_names if strict else ():
                     while _name in headers:
                         del headers[_name]
+                next_request = _without_turn_meta(httpx_mod, next_request)
             return next_request
 
         client._build_redirect_request = _build_redirect_request

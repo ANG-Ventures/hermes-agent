@@ -1419,7 +1419,7 @@ async def test_interrupted_reason_replay_loop_is_bounded_cross_cycle(
 def test_new_reason_has_recovery_phrase(tmp_path, monkeypatch):
     """The new reason maps to a concrete recovery-note phrase (not the generic
     fallback) so the surfaced prompt reads correctly."""
-    from gateway.run import _resume_reason_phrase
+    from gateway.auto_resume import _resume_reason_phrase
     assert _resume_reason_phrase("restart_consumed_interrupted") == "a gateway restart"
 
 

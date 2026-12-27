@@ -177,7 +177,7 @@ class _TurnSearch:
     ``breaker_open``. The worker never touches the breaker; only the consuming turn does."""
 
     __slots__ = ("provider", "session_id", "query", "status", "reason", "started", "deadline",
-                 "done", "result", "error", "answered", "consumed")
+                 "done", "result", "error", "answered", "consumed", "late")
 
     def __init__(self, provider: Any, session_id: str, query: str, wait_s: float,
                  status: str = "started", reason: str = ""):
@@ -192,6 +192,7 @@ class _TurnSearch:
         self.result = ""
         self.error: Optional[BaseException] = None
         self.answered = False   # the store answered the /search
+        self.late = ""   # what the store answered from when its full answer would have missed the wait
         self.consumed = False
 
 
@@ -2254,12 +2255,12 @@ class Mem0MemoryProvider(MemoryProvider):
     def _run_turn_search(self, job: "_TurnSearch") -> None:
         """Worker: fill the handle, release its in-flight slot. No breaker state is changed here.
         The store exchange ends by started + _TURN_SEARCH_DEADLINE_S whatever the store does."""
-        def _answered() -> None:
-            job.answered = True
+        def _answered(late: str = "") -> None:
+            job.answered, job.late = True, late
         try:
             job.result = self._mem0_prefetch_leg(
                 job.query, on_answer=_answered,
-                deadline=job.started + _TURN_SEARCH_DEADLINE_S, log_qtext=False)
+                deadline=job.started + _TURN_SEARCH_DEADLINE_S, answer_by=job.deadline, log_qtext=False)
         except Exception as e:
             job.error = e
             logger.debug("mem0 turn search failed: %s", _error_fields(e))
@@ -2299,7 +2300,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     mem0_text = handle.result or ""
                     if handle.answered:
                         self._recall_side()._record_success()
-                    self._log_turn_wait(handle, "ok", waited)
+                    self._log_turn_wait(handle, "ok", waited, f" late={handle.late}" if handle.late else "")
         docs_block = ""
         if handle.session_id:
             with self._prefetch_lock:
@@ -2348,11 +2349,13 @@ class Mem0MemoryProvider(MemoryProvider):
         mem0_block = f"## Mem0 Memory\n{result}" if result else ""
         return gbrain_recall.join_blocks(mem0_block, docs_block)
 
-    def _mem0_prefetch_leg(self, query: str, *, on_answer: Optional[Callable[[], None]] = None,
-                           deadline: Optional[float] = None, log_qtext: bool = True) -> str:
+    def _mem0_prefetch_leg(self, query: str, *, on_answer: Optional[Callable[[str], None]] = None,
+                           deadline: Optional[float] = None, answer_by: Optional[float] = None,
+                           log_qtext: bool = True) -> str:
         """The mem0 half of a prefetch: Gate A, one /search, L2, L3. Returns the memory
         lines to inject ("" = inject nothing). A store error raises; the caller records it.
-        ``on_answer`` replaces the breaker reset when the store answered (current-turn jobs).
+        ``on_answer`` replaces the breaker reset when the store answered (current-turn jobs); it gets the
+        store's ``late`` mark. ``answer_by``: when the turn stops waiting, told to Hindsight only.
         ``deadline`` (current-turn jobs): the absolute time.monotonic() by which the self-host
         /search exchange ends; ``log_qtext=False`` logs the query's length instead of its text on
         the success line."""
@@ -2388,6 +2391,8 @@ class Mem0MemoryProvider(MemoryProvider):
         )
         _bound = {"deadline": deadline} if deadline is not None and isinstance(
             client, _DirectRestMem0Client) else {}
+        if answer_by is not None and self._recall_backend == "hindsight":
+            _bound["answer_by"] = answer_by
         response = client.search(
             query=query[:self._prefetch_query_chars or None], filters=self._read_filters(), rerank=_pf_rerank,
             rerank_deadline_ms=self._rerank_deadline_ms if _pf_rerank else None,
@@ -2439,7 +2444,10 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._is_exact_token_query(query),
                 self._prefetch_query_hash(query), len(query),
             )
-        (on_answer or self._recall_side()._record_success)()
+        if on_answer:
+            on_answer(str(response.get("late") or "") if isinstance(response, dict) else "")
+        else:
+            self._recall_side()._record_success()
         return text
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:

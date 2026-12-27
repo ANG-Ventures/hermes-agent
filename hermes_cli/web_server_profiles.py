@@ -338,61 +338,6 @@ def _plugin_terminal_backend_rows() -> list[dict[str, str]]:
     return rows
 
 
-# Token / cost analytics helpers.
-_AUX_COUNTERS = ("input_tokens", "output_tokens", "estimated_cost", "api_calls")
-
-
-def _token_volume(row: dict[str, Any]) -> Any:
-    return (row.get("input_tokens") or 0) + (row.get("output_tokens") or 0)
-
-
-def _aux_usage_rows(persistence, cutoff: float) -> list[dict[str, Any]]:
-    """Per-(model, task) auxiliary usage within the window: the task-dimension rows
-    (task != '') record_auxiliary_usage writes. [] when the store predates the task
-    column (older DB opened read-only by newer code) or the read fails.
-
-    See #23270.
-    """
-    try:
-        return persistence.usage_analytics.auxiliary_usage_by_model_task(started_after=cutoff)
-    except Exception:
-        return []
-
-
-def _merge_aux_into_by_model(
-    by_model: list[dict[str, Any]], aux_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Fold aux usage rows into the sessions-derived per-model list. Aux usage lives only in
-    session_model_usage (never in the sessions counters), so this cannot double-count;
-    models that ONLY appear via aux calls (e.g. a vision model) get their own entry."""
-    if not aux_rows:
-        return by_model
-    merged: dict[str, dict[str, Any]] = {row.get("model") or "unknown": row for row in by_model}
-    for aux in aux_rows:
-        model = aux.get("model") or "unknown"
-        target = merged.setdefault(model, {"model": model, "input_tokens": 0, "output_tokens": 0,
-                                           "estimated_cost": 0, "sessions": 0, "api_calls": 0})
-        for key in _AUX_COUNTERS:
-            target[key] = (target.get(key) or 0) + (aux.get(key) or 0)
-        target.setdefault("aux_tasks", []).append(
-            {"task": aux.get("task") or "", **{key: aux.get(key) or 0 for key in _AUX_COUNTERS}})
-    return sorted(merged.values(), key=_token_volume, reverse=True)
-
-
-def _aux_task_summary(aux_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Aggregate aux usage rows across models into a per-task summary."""
-    by_task: dict[str, dict[str, Any]] = {}
-    for aux in aux_rows:
-        task = aux.get("task") or ""
-        d = by_task.setdefault(task, {"task": task, "input_tokens": 0, "output_tokens": 0,
-                                      "estimated_cost": 0, "api_calls": 0, "models": []})
-        for key in _AUX_COUNTERS:
-            d[key] += aux.get(key) or 0
-        model = aux.get("model") or "unknown"
-        if model not in d["models"]:
-            d["models"].append(model)
-    return sorted(by_task.values(), key=_token_volume, reverse=True)
-
-
 def _profile_cli_args(profile: Optional[str]) -> list[str]:
     """``["-p", <name>]`` for a validated named profile, else ``[]``. Hub actions run in
     a fresh ``hermes`` subprocess whose ``_apply_profile_override()`` reads ``-p`` from argv —
