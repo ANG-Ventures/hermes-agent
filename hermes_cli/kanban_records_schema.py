@@ -259,6 +259,8 @@ CREATE TABLE IF NOT EXISTS run_workers (
     ended_at        INTEGER,
     UNIQUE (run_id, pid, fingerprint)
 );
+CREATE INDEX IF NOT EXISTS idx_run_workers_task ON run_workers(task_id);
+CREATE INDEX IF NOT EXISTS idx_run_workers_live ON run_workers(run_id) WHERE state = 'live';
 
 CREATE TABLE IF NOT EXISTS workspaces (
     id            TEXT PRIMARY KEY,  -- 'ws_' + 12 hex

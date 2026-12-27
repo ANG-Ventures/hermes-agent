@@ -27,6 +27,7 @@ from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 from hermes_cli import kanban_loop_host as _klh, kanban_orphan_scan
+from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
@@ -951,24 +952,6 @@ def _liveness_evidence(
     }
 
 
-def _process_group_evidence(pid: int) -> dict[str, Any]:
-    """``{ppid, pgid, sid}`` of a live ``pid``, read without forking.
-
-    Stamped on the ``spawned`` event so a later cohort death can say which
-    process group/session the dead workers lived in. Missing keys = unreadable.
-    """
-    out: dict[str, Any] = {}
-    for key, read in (("pgid", getattr(os, "getpgid", None)), ("sid", getattr(os, "getsid", None))):
-        if read is not None:
-            with contextlib.suppress(OSError):
-                out[key] = read(int(pid))
-    with contextlib.suppress(Exception):
-        import psutil
-
-        out["ppid"] = psutil.Process(int(pid)).ppid()
-    return out
-
-
 def _cohort_member_evidence(pid: int, spawn_group: Optional[int]) -> dict[str, Any]:
     """Death-time evidence for one cohort member.
 
@@ -990,22 +973,6 @@ def _cohort_member_evidence(pid: int, spawn_group: Optional[int]) -> dict[str, A
                     members.append(proc.pid)
         evidence["group_members"] = sorted(members)[:20]
     return evidence
-
-
-def _spawn_group(conn: sqlite3.Connection, task_id: str, run_id: Optional[int], pid: int) -> Optional[int]:
-    """The pgid the run's ``spawned`` event recorded for ``pid``, if any."""
-    if run_id is None:
-        return None
-    for ev in conn.execute(
-        "SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? "
-        "AND kind = 'spawned' ORDER BY id DESC",
-        (task_id, int(run_id)),
-    ):
-        with contextlib.suppress(TypeError, ValueError, AttributeError):
-            payload = json.loads(ev["payload"] or "{}")
-            if int(payload.get("pid", -1)) == int(pid) and payload.get("pgid") is not None:
-                return int(payload["pgid"])
-    return None
 
 
 def _worker_alive(pid: Optional[int], started_at) -> bool:
@@ -1300,7 +1267,7 @@ def _terminate_reclaimed_worker(
     return info
 
 
-def reap_terminal_workers(conn: sqlite3.Connection, *, signal_fn=None) -> list[str]:
+def reap_terminal_workers(conn: sqlite3.Connection, *, signal_fn=None, board: Optional[str] = None) -> list[str]:
     """End host-local workers that outlived their run (issue #111791) — a worker
     that called ``kanban_complete`` and then hung keeps its ``state.db`` sidecar
     fds open and no ``running``-only sweep can see it once ``tasks.worker_pid`` is
@@ -1311,26 +1278,32 @@ def reap_terminal_workers(conn: sqlite3.Connection, *, signal_fn=None) -> list[s
     alone so a worker still finalising after its own transition is not killed.
     One row's failure (signal, /proc probe) is logged and skips only that row.
     Returns the task ids whose worker was terminated."""
+    before = int(time.time()) - TERMINAL_WORKER_REAP_GRACE_SECONDS
     rows = conn.execute(
         "SELECT id, task_id, worker_pid, worker_started_at, claim_lock FROM task_runs "
         "WHERE ended_at IS NOT NULL AND ended_at <= ? "
         "AND worker_pid IS NOT NULL AND worker_started_at IS NOT NULL",
-        (int(time.time()) - TERMINAL_WORKER_REAP_GRACE_SECONDS,),
+        (before,),
     ).fetchall()
     host_prefix = _kb._host_prefix()
     reaped: list[str] = []
     for row in rows:
         try:
-            _reap_terminal_worker_row(conn, row, host_prefix, signal_fn, reaped)
+            _reap_terminal_worker_row(conn, row, host_prefix, signal_fn, reaped, board)
         except Exception:
             _kb._log.debug(
                 "kanban dispatch: terminal worker reap failed for run %s (task %s)",
                 row["id"], row["task_id"], exc_info=True,
             )
+    try:
+        _krw.end_unstamped(conn, before=before, board=board)
+    except Exception:  # health: allow BLE001 -- bookkeeping, retried next tick; never costs the tick
+        _kb._log.warning("kanban dispatch: worker rows of closed runs not ended", exc_info=True)
     return reaped
 
 
-def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: list[str]) -> None:
+def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: list[str],
+                              board: Optional[str] = None) -> None:
     pid, fingerprint = int(row["worker_pid"]), row["worker_started_at"]
     if pid == os.getpid() or not str(row["claim_lock"] or "").startswith(host_prefix):
         return
@@ -1357,6 +1330,7 @@ def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: li
                     _append_reap_event_once(conn, row, pid, fingerprint, termination)
             return  # still alive: try again next tick
     with _kb.write_txn(conn):
+        _krw.reaped(conn, row, killed=lambda: alive or _reap_event_recorded(conn, row, pid, fingerprint), board=board)
         cleared = conn.execute(
             "UPDATE task_runs SET worker_pid = NULL, worker_started_at = NULL "
             "WHERE id = ? AND worker_pid = ? AND worker_started_at = ?",
@@ -2401,7 +2375,7 @@ class _CrashSweep:
 def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> _CrashSweep:
     """Release every host-local ``running`` task whose worker PID is dead."""
     sweep = _CrashSweep()
-    with _kb.write_txn(conn):
+    with _krec.journal_at_commit(conn), _kb.write_txn(conn):
         rows = conn.execute(
             "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
             "FROM tasks "
@@ -2447,6 +2421,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 error=dead.error_text,
                 metadata=dict(dead.event_payload),
             )
+            _krw.died(conn, run_id, pid, _kb._row_get(row, "worker_started_at"), dead.kind, dead.code,
+                      protocol_violation=dead.protocol_violation)
             _kb._append_event(conn, row["id"], dead.event_kind, dead.event_payload, run_id=run_id)
             sweep.exited_hook_payloads.append({
                 "task_id": row["id"],
@@ -2614,7 +2590,7 @@ def detect_crashed_workers(
     # txn and fired only after every reclaim/accounting txn has committed.
     exited_hook_payloads: list[dict] = []
     _klh.requeue_refused(conn)
-    with _kbc.write_txn(conn):
+    with _krec.journal_at_commit(conn), _kbc.write_txn(conn):
         rows = conn.execute(
             "SELECT id, worker_pid, claim_lock, started_at, assignee, current_run_id, "
             "       last_heartbeat_at "
@@ -2763,7 +2739,7 @@ def detect_crashed_workers(
                     "cohort": sorted(cohort_ids)[:50],
                     "liveness": liveness[row["id"]],
                 }
-                _group = _spawn_group(conn, row["id"], row["current_run_id"], pid)
+                _group = _krw.spawn_group(conn, row["id"], row["current_run_id"], pid)
                 cohort_pids.update(p for p in (pid, _group) if p)
                 event_payload.update(_cohort_member_evidence(pid, _group))
                 if event_payload["pid_alive"]:
@@ -3022,11 +2998,9 @@ def detect_crashed_workers(
                     error=error_text,
                     metadata=dict(event_payload),
                 )
-                _kb._append_event(
-                    conn, row["id"], event_kind,
-                    event_payload,
-                    run_id=run_id,
-                )
+                _krw.died(conn, run_id, pid, liveness[row["id"]]["fingerprint_recorded"], kind, code,
+                          protocol_violation=protocol_violation)
+                _kb._append_event(conn, row["id"], event_kind, event_payload, run_id=run_id)
                 if _kdb.conn_is_delegations(conn):
                     _kdb.park_event(conn, row["id"], outcome=_run_outcome,
                                     retry_status=retry_status, run_id=run_id)
@@ -3646,16 +3620,7 @@ def _set_worker_pid(
     # pre-fingerprint row whose bare-PID kill authority a new spawn must not
     # inherit.
     started_at = _process_fingerprint(int(pid)) or UNVERIFIED_WORKER_FINGERPRINT
-    spawn_payload: dict[str, Any] = {"pid": int(pid), "started_at": started_at}
-    start_token = _kb._pid_start_token(int(pid))
-    if start_token is not None:
-        spawn_payload["start_token"] = start_token
-        boot_id = _kb._boot_id()
-        if boot_id:
-            spawn_payload["boot_id"] = boot_id
-    # Process group / session / parent at spawn: a cohort death names the
-    # group its members lived in and who else was still in it (t_5c37ab9d).
-    spawn_payload.update(_process_group_evidence(int(pid)))
+    spawn_payload = _krw.start_facts(int(pid), started_at)
     if pool is not None:
         # The relay pool this spawn was charged to (t_38be6b10).
         spawn_payload["pool"] = pool
@@ -3692,6 +3657,7 @@ def _set_worker_pid(
                 (task_id, int(run_id), claim_lock, claim_lock),
             ).fetchone()
             if held is None:
+                _krw.started(conn, task_id, int(run_id), spawn_payload, recorded_by="launcher", claim_lost=True)
                 _kb._append_event(
                     conn, task_id, "spawned",
                     {**spawn_payload, "late_spawn": True,
@@ -3713,6 +3679,7 @@ def _set_worker_pid(
                 "UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
                 (int(pid), started_at, run_id),
             )
+        _krw.started(conn, task_id, run_id, spawn_payload, recorded_by="launcher")
         _kb._append_event(conn, task_id, "spawned", spawn_payload, run_id=run_id)
         _write_placement(conn, task_id, run_id, placement)
     from hermes_cli.kanban_headroom import report_started
@@ -3785,6 +3752,8 @@ def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: i
                              (int(pid), started_at, task_id))
                 conn.execute("UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
                              (int(pid), started_at, int(run_id)))
+                _krw.started(conn, task_id, int(run_id), {"pid": int(pid), "started_at": started_at},
+                             recorded_by="worker")
                 _kb._append_event(conn, task_id, "worker_registered", {"pid": int(pid), "started_at": started_at},
                                   run_id=int(run_id))
             # A worker is running this run; if its launcher died before the placement write, record it now.
@@ -3810,6 +3779,7 @@ def _record_losing_worker(conn: sqlite3.Connection, task_id: str, run_id: int, p
     card's pid is left alone: a successor may own it."""
     if conn.execute("SELECT 1 FROM task_runs WHERE id = ? AND task_id = ?", (run_id, task_id)).fetchone() is None:
         return
+    _krw.started(conn, task_id, run_id, {"pid": pid, "started_at": started_at}, recorded_by="worker", claim_lost=True)
     from hermes_cli.kanban_placement_reasons import PLACEMENT_EVENT, kind_marks, kind_names
     if conn.execute("SELECT 1 FROM task_events WHERE run_id = ? AND kind IN ('spawned', 'worker_registered') LIMIT 1",
                     (run_id,)).fetchone() is None:
@@ -4780,7 +4750,7 @@ def _run_reclaim_phase(
 ) -> None:
     """Reclaim stale/orphaned/crashed/timed-out running tasks, then promote."""
     reap_worker_zombies()
-    result.reaped_terminal_workers = reap_terminal_workers(conn)
+    result.reaped_terminal_workers = reap_terminal_workers(conn, board=board)
     result.reclaimed = _kb.release_stale_claims(conn, failure_limit=failure_limit)
     if reconcile_orphans:
         result.reconciled_orphans = reconcile_orphaned_running(conn)
@@ -6908,7 +6878,7 @@ def _dispatch_once_locked(
     with _kts.step("reap/zombies"):
         exited_workers = reap_worker_zombies() if _sweeps else []
     with _kts.step("reap/terminal_workers"):
-        result_reaped_terminal = reap_terminal_workers(conn) if _sweeps else []
+        result_reaped_terminal = reap_terminal_workers(conn, board=board) if _sweeps else []
 
     result = DispatchResult()
     # Workers that outlived their closed run are terminated (upstream

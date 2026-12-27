@@ -216,14 +216,15 @@ The kanban board can store facts about a card as rows instead of working them ou
 
 ```yaml
 records:
-  prs: "off"   # which pull requests belong to a card
+  prs: "off"           # which pull requests belong to a card
+  run_workers: "off"   # each worker process of a run, with its exit code
 ```
 
 | Value | Effect |
 |---|---|
 | `"off"` | Nothing is written (default) |
-| `"shadow"` | Rows are written. A row that fails is logged and the board write still succeeds |
-| `"on"` | Rows are written. A row that fails also fails the board write |
+| `"shadow"` | Rows are written. A row that fails is logged and the board write still succeeds. Readers use the old source and log `record_mismatch` when a row differs from it |
+| `"on"` | Rows are written, and readers use them. A row that fails also fails the board write |
 
 Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. With `records.prs` in `shadow` or `on`, `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
 

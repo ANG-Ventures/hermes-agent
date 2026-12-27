@@ -1,0 +1,357 @@
+"""``run_workers`` (ontology D3, slice D3-03): each worker process of a run keeps its row, with its exit."""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+
+import pytest
+
+from tests.hermes_cli import kanban_records_board as rec
+from tests.hermes_cli import test_kanban_linear_transport as wire
+from hermes_cli import kanban_continuation as kcont
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_capture as cap
+from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_journal as journal
+from hermes_cli import kanban_linear_in as lin
+from hermes_cli import kanban_linear_intake as intake
+from hermes_cli import kanban_linear_out as lo
+from hermes_cli import kanban_records as kr
+from hermes_cli import kanban_run_workers as krw
+from hermes_cli.kanban_worker_exit import exit_file
+
+POOL = "pool-a"
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    home = rec.isolate(tmp_path, monkeypatch)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    rec.switch(home, run_workers="shadow")
+    kb.init_db()
+    return home
+
+
+@pytest.fixture
+def conn(home):
+    with kb.connect_closing() as c:
+        yield c
+
+
+@pytest.fixture
+def worker():
+    """Start a process that lives until its stdin closes, then exits with the given code."""
+    procs = []
+
+    def start(code=0):
+        procs.append(subprocess.Popen([sys.executable, "-c", f"import sys; sys.stdin.read(); sys.exit({code})"],
+                                      stdin=subprocess.PIPE, start_new_session=True))
+        return procs[-1]
+    yield start
+    for proc in procs:
+        proc.kill()
+        proc.wait()
+        proc.stdin.close()
+
+
+def _claimed(conn, host=POOL):
+    """A card claimed by this dispatcher and placed, as the launch path leaves it just before the worker starts."""
+    tid = kb.create_task(conn, title="alpha card", body="synthetic fixture note", assignee="worker")
+    assert kb.claim_task(conn, tid)
+    run_id = kb.get_task(conn, tid).current_run_id
+    assert kcont.record_placement(conn, tid, run_id, host)
+    with kb.write_txn(conn):
+        kb._append_event(conn, tid, "worker_allocated", {"host": host, "placement_reservation": "r1",
+                                                         "placement_reservation_via": "alloc_client"}, run_id=run_id)
+    return tid, run_id
+
+
+def _finish(conn, tid, run_id):
+    assert kb.complete_task(conn, tid, summary="ok", metadata={"verified": "x"}, force=True)
+    _age(conn, run_id)
+
+
+def _age(conn, run_id):
+    with kb.write_txn(conn):
+        conn.execute("UPDATE task_runs SET ended_at = ended_at - 600 WHERE id = ?", (run_id,))
+
+
+def _exit(proc):
+    proc.stdin.close()
+    code = proc.wait()
+    kb._record_worker_returncode(proc.pid, code)   # what ``reap_worker_zombies`` does for a retained child
+
+
+def _receipt(tid, run_id, code):
+    path = exit_file(kb.kanban_db_path(), tid, run_id)
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"exit_code": code}), encoding="utf-8")
+
+
+def _exits(conn, run_id):
+    return [(w.pid, w.state, w.exit_reason, w.exit_code) for w in krw.for_run(conn, run_id)]
+
+
+def _mismatches(caplog):
+    return [r.getMessage() for r in caplog.records if "record_mismatch" in r.getMessage()]
+
+
+# --- spawn to reap --------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_after_the_reaper_the_run_still_names_its_process_and_its_exit(home, conn, worker, caplog, mode):
+    rec.switch(home, run_workers=mode)
+    tid, run_id = _claimed(conn)
+    proc = worker(3)
+    assert kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+    _finish(conn, tid, run_id)
+    _exit(proc)
+    kbd.reap_terminal_workers(conn)
+    assert conn.execute("SELECT worker_pid FROM task_runs WHERE id = ?", (run_id,)).fetchone()[0] is None
+    (row,) = krw.for_run(conn, run_id)
+    assert (row.task_id, row.pid, row.process_host, row.exec_host) == (tid, proc.pid, "studio", POOL)
+    assert (row.state, row.exit_reason, row.exit_code) == ("ended", "nonzero", 3) and row.ended_at >= row.spawned_at
+    assert (row.pgid, row.sid, row.recorded_by, row.claim_lost) == (proc.pid, proc.pid, "launcher", 0)
+    assert (row.reservation_id, row.reservation_via) == ("r1", "alloc_client")
+    assert _mismatches(caplog) == []
+
+
+def test_a_worker_the_reaper_kills_is_reaped(conn, worker):
+    tid, run_id = _claimed(conn, host=None)
+    proc = worker()
+    assert kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+    _finish(conn, tid, run_id)
+
+    def kill(pid, sig):
+        proc.kill()
+        proc.wait()
+    assert kbd.reap_terminal_workers(conn, signal_fn=kill) == [tid]
+    (row,) = krw.for_run(conn, run_id)
+    assert (row.state, row.exit_reason) == ("ended", "reaped") and row.process_host == row.exec_host == "studio"
+
+
+@pytest.mark.parametrize("sweep", [kbd.detect_crashed_workers, kbd._reclaim_dead_workers])
+@pytest.mark.parametrize("code, reason", [(0, "protocol_violation"), (7, "nonzero"),
+                                          (kb.KANBAN_RATE_LIMIT_EXIT_CODE, "quota"), (None, "lost")])
+def test_a_dead_worker_s_row_ends_as_the_sweep_books_it(conn, worker, caplog, sweep, code, reason):
+    tid, run_id = _claimed(conn)
+    proc = worker(code or 0)
+    assert kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+    if code is None:   # nobody saw this one exit
+        proc.kill()
+        proc.wait()
+    else:
+        _exit(proc)
+    sweep(conn)
+    assert _exits(conn, run_id) == [(proc.pid, "ended", reason, code)]
+    _age(conn, run_id)
+    kbd.reap_terminal_workers(conn)   # finds the row ended, and compares it with the sweep's event
+    assert _exits(conn, run_id) == [(proc.pid, "ended", reason, code)] and _mismatches(caplog) == []
+
+
+def test_off_writes_no_row(home, conn, worker):
+    rec.switch(home, run_workers="off")
+    tid, run_id = _claimed(conn)
+    proc = worker()
+    assert kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+    _finish(conn, tid, run_id)
+    assert not kbd.adopt_worker_pid(conn, tid, run_id, os.getpid())
+    _exit(proc)
+    kbd.reap_terminal_workers(conn)
+    assert krw.for_run(conn, run_id) == []
+
+
+# --- two writers, two processes -------------------------------------------------------------------
+
+def test_a_late_spawn_has_a_row_that_ends_once_the_process_is_gone(conn, worker):
+    tid, run_id = _claimed(conn)
+    proc = worker(5)
+    _finish(conn, tid, run_id)
+    assert not kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+    (row,) = krw.for_run(conn, run_id)
+    assert (row.pid, row.claim_lost, row.state) == (proc.pid, 1, "live")
+    kbd.reap_terminal_workers(conn)
+    assert proc.poll() is None and _exits(conn, run_id) == [(proc.pid, "live", None, None)]
+    _exit(proc)
+    kbd.reap_terminal_workers(conn)
+    assert _exits(conn, run_id) == [(proc.pid, "ended", "nonzero", 5)]
+
+
+def test_a_worker_that_lost_its_run_records_itself(conn):
+    tid, run_id = _claimed(conn)
+    _finish(conn, tid, run_id)
+    assert not kbd.adopt_worker_pid(conn, tid, run_id, os.getpid())
+    (row,) = krw.for_run(conn, run_id)
+    assert (row.pid, row.recorded_by, row.claim_lost, row.sid) == (os.getpid(), "worker", 1, os.getsid(0))
+
+
+def test_a_worker_from_another_machine_is_not_on_the_dispatcher_s_host(conn):
+    tid, run_id = _claimed(conn)
+    _finish(conn, tid, run_id)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE task_runs SET claim_lock = 'elsewhere:1' WHERE id = ?", (run_id,))
+    assert not kbd.adopt_worker_pid(conn, tid, run_id, os.getpid())
+    assert [w.process_host for w in krw.for_run(conn, run_id)] == [kb._host_prefix()[:-1]]
+
+
+def test_the_worker_and_its_launcher_record_one_process(conn, worker, monkeypatch):
+    """The worker is first, before the reservation is on the run, and a clock step moves the launcher's reading."""
+    tid = kb.create_task(conn, title="t", assignee="worker")
+    assert kb.claim_task(conn, tid)
+    run_id = kb.get_task(conn, tid).current_run_id
+    proc = worker()
+    assert kbd.adopt_worker_pid(conn, tid, run_id, proc.pid)
+    with kb.write_txn(conn):
+        kb._append_event(conn, tid, "local_admitted", {"host": "local", "placement_reservation": "r2"}, run_id=run_id)
+    boot, _, start = kbd._process_fingerprint(proc.pid).rpartition("|")
+    monkeypatch.setattr(kbd, "_process_fingerprint", lambda pid: f"{boot}|{int(start) + 100}")
+    assert kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+    (row,) = krw.for_run(conn, run_id)
+    assert (row.recorded_by, row.reservation_id, row.reservation_via) == ("worker", "r2", None)
+    monkeypatch.undo()
+
+
+def _record(conn, run_id, pid, fingerprint):
+    with kb.write_txn(conn):
+        return krw.record(conn, run_id=run_id, task_id="t_1", process_host="studio", exec_host=None, pid=pid,
+                          fingerprint=fingerprint, recorded_by="launcher")
+
+
+def test_a_reused_pid_does_not_end_another_process_s_row(conn):
+    """Prism 55e9d625a476 on #1295."""
+    first, second = _record(conn, 1, 77, "boot-a|1000"), _record(conn, 1, 77, "boot-b|1000")
+    assert first != second
+    with kb.write_txn(conn):
+        assert not krw.end(conn, run_id=1, pid=77, fingerprint="boot-c|1000", exit_reason="clean", exit_code=0)
+        assert not krw.end(conn, run_id=1, pid=77, fingerprint="unverified", exit_reason="clean", exit_code=0)
+        assert krw.end(conn, run_id=1, pid=77, fingerprint="boot-b|1000", exit_reason="clean", exit_code=0)
+        assert not krw.end(conn, run_id=1, pid=77, fingerprint="boot-b|1000", exit_reason="lost")
+    assert [(w.id, w.state, w.exit_reason) for w in krw.for_run(conn, 1)] == [(first, "live", None),
+                                                                              (second, "ended", "clean")]
+
+
+def test_a_receipt_is_not_given_to_one_of_two_processes(conn, worker):
+    """The exit receipt is per run: with two processes on a run it cannot say whose exit it is."""
+    tid, run_id = _claimed(conn)
+    first, second = worker(), worker()
+    assert kbd._set_worker_pid(conn, tid, first.pid, run_id=run_id)
+    _finish(conn, tid, run_id)
+    assert not kbd._set_worker_pid(conn, tid, second.pid, run_id=run_id)
+    _receipt(tid, run_id, 9)
+    for proc in (first, second):
+        proc.kill()
+        proc.wait()
+    kbd.reap_terminal_workers(conn)
+    assert _exits(conn, run_id) == [(first.pid, "ended", "lost", None), (second.pid, "ended", "lost", None)]
+
+
+# --- switch ---------------------------------------------------------------------------------------
+
+def test_shadow_reads_the_event_and_names_the_difference_on_reads_the_row(home, conn, worker, caplog):
+    tid, run_id = _claimed(conn)
+    proc = worker()
+    assert kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+    assert krw.spawn_group(conn, tid, run_id, proc.pid) == proc.pid and _mismatches(caplog) == []
+    with kb.write_txn(conn):
+        conn.execute("UPDATE run_workers SET pgid = 5, exec_host = 'x'")
+    assert krw.spawn_group(conn, tid, run_id, proc.pid) == proc.pid
+    _finish(conn, tid, run_id)
+    _exit(proc)
+    kbd.reap_terminal_workers(conn)
+    key = f"record_mismatch name=run_workers key={run_id}:{proc.pid} "
+    assert _mismatches(caplog) == [f"{key}field=pgid old={proc.pid} new=5", f"{key}field=exec_host old='{POOL}' new='x'"]
+    rec.switch(home, run_workers="on")
+    assert krw.spawn_group(conn, tid, run_id, proc.pid) == 5
+    with kb.write_txn(conn):
+        conn.execute("DELETE FROM run_workers")
+    assert krw.spawn_group(conn, tid, run_id, proc.pid) == proc.pid   # none recorded: the old source
+
+
+def test_a_failed_row_costs_shadow_nothing_and_fails_the_write_in_on(home, conn, worker, monkeypatch, caplog):
+    def boom(*a, **kw):
+        raise sqlite3.OperationalError("boom")
+    monkeypatch.setattr(krw, "record", boom)
+    proc = worker()
+    tid, run_id = _claimed(conn)
+    assert kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+    assert "failed in shadow" in caplog.text and kb.get_task(conn, tid).worker_pid == proc.pid
+    rec.switch(home, run_workers="on")
+    tid, run_id = _claimed(conn)
+    before = len(list(journal.read_entries(None)))
+    with pytest.raises(sqlite3.OperationalError):
+        kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+    assert kb.get_task(conn, tid).worker_pid is None
+    assert len(list(journal.read_entries(None))) == before   # replay must not bring the refused spawn back
+
+
+def test_a_refused_end_leaves_no_line_of_the_sweep_in_the_journal(home, conn, worker, monkeypatch):
+    rec.switch(home, run_workers="on")
+    for _ in range(2):   # the first card's event is written before the second card's row fails
+        tid, run_id = _claimed(conn)
+        proc = worker(7)
+        assert kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+        _exit(proc)
+    real, calls = krw.end, []
+
+    def second_fails(*a, **kw):
+        calls.append(1)
+        if len(calls) == 2:
+            raise sqlite3.OperationalError("boom")
+        return real(*a, **kw)
+    monkeypatch.setattr(krw, "end", second_fails)
+    before = len(list(journal.read_entries(None)))
+    with pytest.raises(sqlite3.OperationalError):
+        kbd.detect_crashed_workers(conn)
+    assert len(calls) == 2 and len(list(journal.read_entries(None))) == before
+
+
+# --- schema, delete, Linear -----------------------------------------------------------------------
+
+def test_a_hard_delete_finds_the_card_s_rows_by_index_on_an_existing_board(home, conn):
+    for name in ("idx_run_workers_task", "idx_run_workers_live"):
+        conn.execute(f"DROP INDEX {name}")
+    conn.commit()
+    kb._INITIALIZED_PATHS.clear()
+    conn.execute("DROP TABLE IF EXISTS kanban_initialization")
+    conn.commit()
+    with kb.connect_closing() as again:
+        plan = " ".join(r[3] for r in again.execute("EXPLAIN QUERY PLAN DELETE FROM run_workers WHERE task_id = 't_1'"))
+    assert "idx_run_workers_task" in plan
+
+
+def test_a_linear_backed_board_gets_the_same_rows_and_a_rebuilt_one_reads_none(home, worker, monkeypatch):
+    monkeypatch.setattr(wire.lt, "READ_DELAYS", (0.0,))
+    fake = wire.FakeLinear()
+
+    def board(name):
+        kb.init_db(home / name)
+        conn = kb.connect(home / name)
+        transport = wire._transport(conn, fake)
+        e = cap.enrollment(conn)
+        return conn, transport, lin.InEnrollment(e.namespace, e.enrollment_id,
+                                                 intake.Enrollment(wire.NS, wire.ORG, wire.TEAM))
+    a, transport, _enr = board("a.db")
+    tid, run_id = _claimed(a)
+    proc = worker(3)
+    assert kbd._set_worker_pid(a, tid, proc.pid, run_id=run_id)
+    _finish(a, tid, run_id)
+    _exit(proc)
+    kbd.reap_terminal_workers(a)
+    assert _exits(a, run_id) == [(proc.pid, "ended", "nonzero", 3)]
+    lo.flush(a, tid, transport)
+    fake.person_edit(wire._rid(a, "card", tid))
+    b, transport, enr = board("b.db")
+    lin.rebuild(b, enr, transport)
+    assert [t.id for t in kb.list_tasks(b, include_archived=True)] == [tid]
+    assert krw.for_run(b, run_id) == [] and krw.spawn_group(b, tid, run_id, proc.pid) is None
+    a.close()
+    b.close()
+
+
+def test_a_board_without_the_table_is_unreadable_not_empty(conn):
+    conn.execute("DROP TABLE run_workers")
+    with pytest.raises(kr.RecordsUnreadable):
+        krw.for_run(conn, 1)
