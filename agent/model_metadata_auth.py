@@ -14,9 +14,13 @@ credentials; never log them.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import functools
 import logging
 import sys
 import time
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -38,39 +42,89 @@ logger = logging.getLogger(__name__)
 # lookup instead of reloading config and the credential pool per request; a config edit re-resolves.
 _TTL_SECONDS = 60.0
 _MAX_ENDPOINTS = 64
-# (home, url) -> (monotonic stamp, config version, key, headers)
-_resolved: dict[tuple[str, str], tuple[float, Any, str, dict[str, str]]] = {}
+_Route = tuple[str, str]  # (provider, requested_provider)
+# (home, url, routes in effect) -> (monotonic stamp, config version, key, headers)
+_resolved: dict[tuple[str, str, tuple[_Route, ...]], tuple[float, Any, str, dict[str, str]]] = {}
+_PROBE_ROUTE: contextvars.ContextVar[_Route | None] = contextvars.ContextVar("metadata_probe_route", default=None)
 
 
-def _main_entry_name(model_cfg: dict[str, Any], base_url: str) -> str | None:
-    """The named entry the configured main model runs on when it serves *base_url*: its key and headers go
-    on the probe, not a same-URL sibling's. None (no named main there) keeps the match by address."""
-    name = custom_runtime_name(str(model_cfg.get("provider") or ""), None, base_url)
+@contextlib.contextmanager
+def probe_route(provider: object, requested_provider: object = "") -> Iterator[None]:
+    """Probes in this block are for this route, so a named entry's own key and headers go on them. A bare
+    ``custom`` without a requested name says nothing about the entry and leaves the outer route in effect."""
+    route = (str(provider or "").strip(), str(requested_provider or "").strip())
+    if route[0].lower() in ("", "custom") and route[1].lower() in ("", "custom"):
+        yield
+        return
+    token = _PROBE_ROUTE.set(route)
+    try:
+        yield
+    finally:
+        _PROBE_ROUTE.reset(token)
+
+
+def probes_for_provider(resolve: Callable[..., int]) -> Callable[..., int]:
+    """Run ``get_model_context_length`` under :func:`probe_route` of its ``provider`` and ``requested_provider``:
+    a named entry's runtime is the bare ``custom`` transport, so only the second one names the entry."""
+    @functools.wraps(resolve)
+    def wrapper(
+        model: str, base_url: str = "", api_key: str = "", config_context_length: int | None = None,
+        provider: str = "", custom_providers: list | None = None, requested_provider: str = "",
+    ) -> int:
+        with probe_route(provider, requested_provider):
+            return resolve(model, base_url, api_key, config_context_length, provider, custom_providers, requested_provider)
+    return wrapper
+
+
+def _routes_in_effect() -> tuple[_Route, ...]:
+    """The route the caller probes for, then the context's live main runtime."""
+    routes = [_PROBE_ROUTE.get()]
+    live = getattr(sys.modules.get("agent.auxiliary_client"), "_runtime_main_value", None)
+    if live is not None:
+        routes.append((str(live("provider")), str(live("requested_provider"))))
+    return tuple(route for route in routes if route and any(route))
+
+
+def _entry_name(base_url: str, provider: str, requested_provider: str = "") -> str | None:
+    """The named entry a route runs on when that entry serves *base_url*, else None."""
+    name = custom_runtime_name(provider, requested_provider, base_url)
     return name if name and custom_entry_for_endpoint(base_url, name) else None
 
 
-def _configured_key(model_cfg: dict[str, Any], base_url: str) -> str:
-    own = main_endpoint_probe_selection(model_cfg, base_url)
+def _probed_entry(model_cfg: dict[str, Any], base_url: str, routes: tuple[_Route, ...]) -> tuple[str | None, bool]:
+    """``(name, is_main)`` of the entry whose key and headers go on a probe of *base_url*, not a same-URL
+    sibling's: the one a route in effect runs on, else the configured main model's. None (no named route
+    there) keeps the match by address."""
+    main = _entry_name(base_url, str(model_cfg.get("provider") or ""))
+    name = next((n for n in (_entry_name(base_url, *route) for route in routes) if n), None)
+    if name is None:
+        return main, True
+    return name, main is not None and custom_entry_for_endpoint(base_url, name) == custom_entry_for_endpoint(base_url, main)
+
+
+def _configured_key(model_cfg: dict[str, Any], base_url: str, entry_name: str | None, is_main: bool) -> str:
+    own = main_endpoint_probe_selection(model_cfg, base_url) if is_main else None
     if own is not None:  # "" = the runtime sends no saved key here (keyless row, key_cmd or Entra ID source)
         return own
     rp = _rp()
-    entry = _owning_entry(rp, base_url, _main_entry_name(model_cfg, base_url))
+    entry = _owning_entry(rp, base_url, entry_name)
     return (_named_entry_probe_key(rp, entry, base_url) or "") if entry else ""
 
 
-def _configured_headers(cfg: dict[str, Any], model_cfg: dict[str, Any], base_url: str) -> dict[str, str]:
+def _configured_headers(cfg: dict[str, Any], model_cfg: dict[str, Any], base_url: str, entry_name: str | None) -> dict[str, str]:
     headers: dict[str, str] = {}
     if _is_model_base_url(model_cfg, base_url):
         for name in ("default_headers", "extra_headers"):
             block = model_cfg.get(name)
             if isinstance(block, dict):
                 headers.update({str(k): str(v) for k, v in block.items() if v is not None})
-    headers.update(get_custom_provider_extra_headers(base_url, config=cfg, provider_name=_main_entry_name(model_cfg, base_url)))
+    headers.update(get_custom_provider_extra_headers(base_url, config=cfg, provider_name=entry_name))
     return headers
 
 
 def _resolve(base_url: str) -> tuple[str, dict[str, str]]:
-    slot, now = (str(get_hermes_home()), base_url.strip().rstrip("/")), time.monotonic()
+    routes = _routes_in_effect()
+    slot, now = (str(get_hermes_home()), base_url.strip().rstrip("/"), routes), time.monotonic()
     try:  # a remote config backend's version read can raise its outage (a SystemExit) too
         version = config_cache_version_or_none(get_config_path())
         hit = _resolved.get(slot)
@@ -79,7 +133,9 @@ def _resolve(base_url: str) -> tuple[str, dict[str, str]]:
         cfg = load_config()
         raw = cfg.get("model")
         model_cfg: dict[str, Any] = raw if isinstance(raw, dict) else {}
-        key, headers = _configured_key(model_cfg, slot[1]).strip(), _configured_headers(cfg, model_cfg, slot[1])
+        name, is_main = _probed_entry(model_cfg, slot[1], routes)
+        key = _configured_key(model_cfg, slot[1], name, is_main).strip()
+        headers = _configured_headers(cfg, model_cfg, slot[1], name)
     except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- probes are best-effort; tracebacks can contain credentials
         logger.debug("Probe credential lookup failed; probing without configured auth")
         return "", {}

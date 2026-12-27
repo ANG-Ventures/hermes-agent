@@ -237,6 +237,14 @@ def _rebind_caller_session_context(agent) -> None:
         logger.debug("post-compression session ContextVar rebind failed", exc_info=True)
 
 
+def _session_runtime(agent):
+    """Bind *agent*'s live route as the auxiliary main runtime unless the turn already bound one."""
+    from agent.auxiliary_client import _runtime_main_value, scoped_runtime_main
+    if _runtime_main_value("provider"):
+        return contextlib.nullcontext()
+    return scoped_runtime_main(agent._current_main_runtime())
+
+
 class CompressionFacadeMixin:
     """``_compress_context`` (see module docstring)."""
 
@@ -309,8 +317,9 @@ class CompressionFacadeMixin:
 
             def _run(fence=None, target_messages=None, same_turn_fallback_recovery=False):
                 target = target_messages if target_messages is not None else messages
-                # Out-of-turn compaction (/compress, gateway hygiene) has no turn floor; its summary call needs one.
-                with bind_session_data_use(data_use_requirement(target)):
+                # Out-of-turn compaction (/compress, gateway hygiene) has no turn floor; its summary call needs one,
+                # and the session's own route: a plugin engine's summary call names none.
+                with bind_session_data_use(data_use_requirement(target)), _session_runtime(self):
                     return compress_context(
                         self, target, system_message,
                         approx_tokens=approx_tokens, task_id=task_id, focus_topic=focus_topic, force=force,
