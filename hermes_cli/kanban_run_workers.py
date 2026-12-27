@@ -83,8 +83,10 @@ def for_run(conn: sqlite3.Connection, run_id: int) -> list[RunWorker]:
     try:
         cur = conn.execute("SELECT * FROM run_workers WHERE run_id = ? ORDER BY id", (run_id,))
         names = [c[0] for c in cur.description]
-        return [RunWorker(**{**dict(zip(names, row)), "fingerprint": str(row[names.index("fingerprint")])})
-                for row in cur]
+        rows: list[dict[str, Any]] = [dict(zip(names, row)) for row in cur]
+        for row in rows:
+            row["fingerprint"] = str(row["fingerprint"])   # a blob would break every comparison
+        return [RunWorker(**row) for row in rows]
     except sqlite3.Error as exc:
         raise rec.RecordsUnreadable(f"kanban records: run_workers of run {run_id}: {exc}") from exc
 
