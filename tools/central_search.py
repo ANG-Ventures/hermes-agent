@@ -38,6 +38,8 @@ WAIT_S = 10.0
 _FAILED = (AttributeError, OSError, HTTPException, KeyError, TypeError, ValueError)
 #: No word of any language. A row that does hold it (a transcript of this file) is missed by ``exact_query``.
 _NO_WORD = "zq7notaword4xk"
+_CUT = ("This computer's own sessions filled the central copy's answer: matches in sessions of other computers may be "
+        "missing. A narrower query can show them.")
 
 
 def exact_query(units: Iterable[str]) -> Optional[str]:
@@ -114,7 +116,8 @@ class CentralSearch:
         if len(answers) < len(found):
             self.close(f"none reachable within {WAIT_S:g} s")
             return None
-        self._said = next(filter(None, map(_age_line, answers)), "")
+        said = [next(filter(None, map(_age_line, answers)), ""), _CUT if any(one.cut for one in found) else ""]
+        self._said = " ".join(filter(None, said))
         self._doors = {answer.door for answer in answers}
         return found
 

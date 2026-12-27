@@ -18,7 +18,7 @@ from agent.context_engine.host import bind_engine_host
 from agent.message_metadata import stamp_data_use
 from fabric.contracts import wire
 from fabric.receiver import CentralStore, call, service
-from fabric.search import CentralReads, FallbackCopy, SearchableStore, central_reads, listen
+from fabric.search import CentralReads, FallbackCopy, SearchableStore, central_reads, door, listen
 from fabric.search.__main__ import check
 from fabric.search.client import merge
 from persistence import ProfileScope
@@ -320,6 +320,60 @@ def test_a_held_session_answers_from_the_own_store_and_any_other_from_the_centra
     assert merged("newest") == ["newest row", "as it went on", "elsewhere", "only here"]
     assert merged("oldest") == ["only here", "elsewhere", "as it went on", "newest row"]
     assert merged("relevance", 3) == ["newest row", "as it went on", "only here"]
+
+
+def _crowded(central, held_rows):
+    """A session held here with *held_rows* hits that rank above the one hit of a session held elsewhere."""
+    for session, rows in (("s-held", [("walnut", n) for n in range(held_rows)]),
+                          ("s-far", [("a walnut " + "and many other words " * 40, 0)])):
+        host = Host("gpu-box", 7, session=session)
+        for text, n in rows:
+            host.write(f"{session}-{n}", text, timestamp=AT + n)
+        export = {"session": {"id": session, "source": "cli", "started_at": AT}}
+        assert host.send(central, session_export=export, whole=True)["result"] == "applied"
+
+
+def _held_hits(count):
+    return [SearchHit(session_id="s-held", snippet="walnut", timestamp=AT + n) for n in range(count)]
+
+
+def test_a_page_full_of_held_sessions_hides_no_other_session(central):
+    """Prism b8dda6f0d842: the door cuts its page before the hits of the sessions held here are dropped from it."""
+    _crowded(central, 25)
+    sent = []
+
+    def counted(door, name, args, *key, **options):
+        sent.append((name, args.get("limit"), "context" in args.get("fields", ("context",))))
+        return call(door, name, args, *key, **options)
+    with _served(central) as url:
+        reads = CentralReads(url, (), *KEY, lambda session: session == "s-held", call=counted)
+        found = reads.search("walnut", _held_hits(20))
+        assert [hit.session_id for hit in found.hits[:3]] == ["s-held", "s-far", "s-held"] and len(found.hits) == 20
+        assert found.central is not None and not found.cut
+        assert [ask for ask in sent if ask[0] == "search"] == [("search", 20, True), ("search", door.MAX_HITS, False)]
+        sent.clear()
+        assert not reads.search("walnut", _held_hits(20), limit=20, sort="oldest").cut
+        assert len(sent) == 2       # by time the own rows are the page's first ones: nothing to ask again
+
+
+def test_a_page_still_cut_short_after_the_second_ask_says_so(central, monkeypatch):
+    _crowded(central, 25)
+    monkeypatch.setattr("fabric.search.client.MAX_HITS", 22)
+    with _served(central) as url:
+        reads = _reads(url, held=lambda session: session == "s-held")
+        short = reads.search("walnut", _held_hits(20))
+        assert {hit.session_id for hit in short.hits} == {"s-held"} and short.central is not None and short.cut
+        real, asked = reads._call, []
+
+        def gone(door, name, *args, **options):
+            asked.append(name)
+            if asked.count("search") > 1:
+                raise OSError("gone")
+            return real(door, name, *args, **options)
+        reads._call = gone
+        monkeypatch.setattr("fabric.search.client.MAX_HITS", door.MAX_HITS)
+        kept = reads.search("walnut", _held_hits(20))
+        assert asked.count("search") == 2 and kept.cut and kept.hits == short.hits      # the first answer stands
 
 
 def test_lcm_grep_over_all_sessions_takes_the_same_route(central):
@@ -702,6 +756,26 @@ def test_lcm_grep_counts_and_reaches_what_lies_past_the_limit(own, engine, centr
         answer = _grep(engine, query="walnut", sort="relevance", limit=2)
         assert [row["session_id"] for row in answer["results"]] == ["held", "far"] and answer["total_results"] == 4
         assert _grep(engine, query="walnut", sort="relevance", limit=1)["total_results"] == 4
+
+
+def test_both_tools_say_when_own_sessions_crowd_the_central_answer(own, engine, central, monkeypatch):
+    """Own sessions with more hits than the central copy gives in one answer: the tools find what lies behind them, or
+    say that something may."""
+    _crowded(central, 400)
+    seed_session(own, "s-held", "cli")
+    rows = [{"role": "user", "content": "walnut", "timestamp": AT + n} for n in range(400)]
+    seed_messages(own, "s-held", *rows)
+    engine._store.append_batch("s-held", rows)
+    asks = [lambda: _search(own, query="walnut"), lambda: _grep(engine, query="walnut", sort="relevance")]
+    with _served(central) as url:
+        _config(url)
+        for ask in asks:
+            answer = ask()
+            assert _sessions(answer) == {"s-held", "s-far"} and "may be missing" not in answer.get("central_copy", "")
+        monkeypatch.setattr("fabric.search.client.MAX_HITS", 350)
+        for ask in asks:
+            answer = ask()
+            assert _sessions(answer) == {"s-held"} and "may be missing" in answer["central_copy"]
 
 
 def test_an_own_row_past_the_limit_takes_the_place_of_a_session_that_moved(own, engine, central, source):
