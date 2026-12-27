@@ -75,6 +75,10 @@ def _apply_pin_update(job: dict[str, Any], updates: dict[str, Any]) -> None:
 
 def job_as_stored(job: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
     """*job* as the store will save it with *updates*, for a check made before the write."""
+    from cron.jobs import _resolve_stored_model_pair  # cron.jobs imports this module
     updates = dict(updates)
     _apply_pin_update(job, updates)
+    if "model" in updates or not job.get("id"):  # an alias is resolved when a model is written, not on other edits
+        written = updates if "model" in updates else job
+        updates["model"], updates["provider"] = _resolve_stored_model_pair(written.get("model"), written.get("provider"))
     return {**job, **updates}

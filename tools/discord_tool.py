@@ -418,7 +418,7 @@ def _archive_thread(token: str, channel_id: str, delay_s: Any = DEFAULT_ARCHIVE_
         "due_at": datetime.fromtimestamp(due_at).astimezone().isoformat(timespec="seconds"),
         "message": "Scheduled, not archived yet. The gateway archives the thread at due_at, or about 30 s after the "
                    "last turn in it if one is still running then. A failure is posted to #alerts. Any later message "
-                   "in the thread reopens it."})
+                   "in the thread reopens it. This replaces any earlier request for the same thread."})
 
 
 def _mutation(method: str, path: str, message: str):

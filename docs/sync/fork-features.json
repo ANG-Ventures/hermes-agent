@@ -9416,7 +9416,9 @@
     "paths": [
       "gateway/thread_archive.py",
       "gateway/run_startup.py",
+      "gateway/run_startup_*.py",
       "gateway/run_watchers.py",
+      "gateway/run_watchers_*.py",
       "tools/discord_tool.py"
     ],
     "why": "Ace 2026-12-27 (Discord 1586777015628079146): a chat must be able to close its own thread. A message reopens an archived thread, so the turn itself cannot do it, and agent sessions may not read the bot token. On a parity merge keep the action row in discord_tool and _thread_archive_watcher in _POST_RECONNECT_WATCHERS. Card t_ca7c591a.",

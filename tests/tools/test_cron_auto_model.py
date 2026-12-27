@@ -596,6 +596,17 @@ class TestCreateAutoModelE2E:
         released = json.loads(ct.cronjob(action="update", job_id=locked["job_id"], pinned=False))
         assert released["success"] is False and "crons never run on a flagship model" in released["error"]
 
+    @pytest.mark.parametrize("model", ["nightly", "claude-apr/claude-fable-5-1"])
+    def test_an_alias_is_checked_as_the_model_it_stands_for(self, model, monkeypatch):
+        aliases = {"nightly": {"model": "claude-fable-5-2", "provider": "claude-apr"}}
+        monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"model_aliases": aliases})
+        reason = {"allow_flagship_reason": "test"}
+        refused = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m", model=model, **reason))
+        assert refused["success"] is False and "crons never run on a flagship model" in refused["error"], refused
+        created = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m"))
+        refused = json.loads(ct.cronjob(action="update", job_id=created["job_id"], model=model, **reason))
+        assert refused["success"] is False and "crons never run on a flagship model" in refused["error"], refused
+
     def test_update_to_a_flagship_with_no_other_model_is_refused(self):
         created = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m"))
         assert created["success"] is True, created
