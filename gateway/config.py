@@ -526,9 +526,9 @@ class ChannelOverride:
         # A malformed value is ignored (the global one applies); a negative one is 0 (off), as globally.
         idle = None if isinstance(idle, bool) else _coerce_num(int, idle, None)
         values["idle_compact_after_seconds"] = None if idle is None else max(0, idle)
-        # A malformed chain stays declared: it loses its bad rungs, it never becomes the root chain.
+        # A malformed chain stays declared as no fallback: it is never a runnable rung, nor the root chain.
         chain = values["fallback_providers"]
-        values["fallback_providers"] = chain if chain is None or isinstance(chain, list) else [chain]
+        values["fallback_providers"] = chain if chain is None or isinstance(chain, list) else []
         values["pin"] = _gateway_bool(values["pin"], False) or None
         return cls(**values)
 
