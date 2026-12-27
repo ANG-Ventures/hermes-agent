@@ -89,6 +89,15 @@ def board_db_layout(home: Optional[Path] = None) -> list[tuple[str, Path]]:
     return out
 
 
+def holds_no_cards(path: Path) -> bool:
+    """A missing or zero-byte DB: SQLite never wrote a page to it, so there is no card to read. A bare
+    ``sqlite3 <path>`` on a board dir without a DB leaves the zero-byte file (t_5104273e)."""
+    try:
+        return path.stat().st_size == 0
+    except FileNotFoundError:
+        return True
+
+
 def _board_archived(board_path: Path, slug: str) -> bool:
     _kb = _facade()
     if slug == _kb.DEFAULT_BOARD:
@@ -214,23 +223,30 @@ def board_of_task(task_id: str) -> str:
     """The ONE board holding ``task_id``, probed read-only across every board on disk.
 
     Never guesses (S7 D3, GT6): zero hits -> :class:`KanbanCardNotFound`; two or more ->
-    :class:`KanbanCardAmbiguous` (archived hits marked); any unreadable board ->
-    :class:`KanbanBoardUnreadable` (fail closed: the card might be on it). A board dir with no
-    ``kanban.db`` holds no cards. Each probe is a ``mode=ro`` open (no init, no
-    migration, no mkdir) on the board's layout path.
+    :class:`KanbanCardAmbiguous`; any unreadable board -> :class:`KanbanBoardUnreadable` (fail
+    closed: the card might be on it). Two kinds of board are not opened: one that
+    :func:`holds_no_cards`, and one whose ``board.json`` says archived. Each probe is a
+    ``mode=ro`` open (no init, no migration, no mkdir) on the board's layout path.
     """
     _kb = _facade()
     tid = str(task_id or "").strip()
     if not tid:
         raise KanbanCardNotFound("kanban: a card id is required to derive its board.")
-    hits: list[tuple[str, bool]] = []
+    hits: list[str] = []
+    archived = 0
     with _kb.enumerating_boards():
         boards = board_db_layout()
         for slug, path in boards:
-            if not path.exists():
+            try:
+                if holds_no_cards(path):
+                    continue
+            except OSError as exc:
+                raise _unreadable(slug, exc) from exc
+            if _board_archived(path.parent, slug):
+                archived += 1
                 continue
             # One indexed SELECT per board on a ``mode=ro`` open (never creates, never migrates).
-            # A file without a ``tasks`` table (0-byte phantom, foreign sqlite) fails it with
+            # A file without a ``tasks`` table (a foreign sqlite) fails it with
             # ``no such table``: the same not-a-board verdict as ``connect_readonly``'s
             # ``assert_is_board_db``, without its second query per board (RC-2 cost).
             try:
@@ -244,13 +260,14 @@ def board_of_task(task_id: str) -> str:
             finally:
                 conn.close()
             if row is not None:
-                hits.append((slug, _board_archived(path.parent, slug)))
+                hits.append(slug)
     if not hits:
-        raise KanbanCardNotFound(f"kanban: {tid} is on no board (checked {len(boards)} boards).")
+        skipped = f"; skipped {archived} archived, pass --board <slug> to read one" if archived else ""
+        raise KanbanCardNotFound(
+            f"kanban: {tid} is on no board (checked {len(boards) - archived} boards{skipped}).")
     if len(hits) > 1:
-        named = ", ".join(f"{s} (archived)" if arch else s for s, arch in hits)
-        raise KanbanCardAmbiguous(f"kanban: {tid} exists on {named}; pass --board <slug>.")
-    return hits[0][0]
+        raise KanbanCardAmbiguous(f"kanban: {tid} exists on {', '.join(hits)}; pass --board <slug>.")
+    return hits[0]
 
 
 def locate(task_id: str) -> tuple[str, str]:

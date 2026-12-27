@@ -153,16 +153,16 @@ def _reading(what) -> Iterator[None]:
 
 
 def _layout() -> list:
-    """``(slug, path)`` of every board, plus a ``HERMES_KANBAN_DB`` pin no board owns. A board directory without a
-    ``kanban.db`` holds no card (``board_of_task``'s rule); a missing default board is unreadable."""
+    """``(slug, path)`` of every board, plus a ``HERMES_KANBAN_DB`` pin no board owns. A board directory with no
+    ``kanban.db``, or a zero-byte one, holds no card (``board_of_task``'s rule); a missing default board is unreadable."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_board_registry import board_db_layout
+    from hermes_cli.kanban_db_board_registry import board_db_layout, holds_no_cards
 
     boards = board_db_layout()
     pin = kb.raw_db_pin()
     if pin and kb.pinned_board() == kb.PINNED_SLUG:
         boards.append((kb.PINNED_SLUG, kb.Path(pin).expanduser()))
-    return [(slug, path) for slug, path in boards if slug == kb.DEFAULT_BOARD or path.exists()]
+    return [(slug, path) for slug, path in boards if slug == kb.DEFAULT_BOARD or not holds_no_cards(path)]
 
 
 def read_everywhere(cls: type[T], table: str, tail: str, args: tuple) -> list[T]:
