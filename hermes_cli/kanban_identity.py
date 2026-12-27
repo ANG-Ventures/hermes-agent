@@ -25,9 +25,17 @@ _log = logging.getLogger(__name__)
 HARNESSES = ("claude-code", "codex", "agy", "grok", "pi", "opencode")
 _EXTERNAL_SESSION_ID = re.compile(rf"mcp-({'|'.join(HARNESSES)})-[0-9a-f]{{12}}")
 
+# This process is a ``--kanban-only`` server, or answers a call one forwarded. An id alone proves nothing: a client of
+# the API server chooses its own session id.
+external_server = False
+
 
 def harness_of(session_id: Optional[str]) -> Optional[str]:
-    """The harness an external session's id names, or None for any other session."""
+    """The harness the calling session runs in, or None for a session that did not come through the board server."""
+    return _harness_named(session_id) if external_server else None
+
+
+def _harness_named(session_id: Optional[str]) -> Optional[str]:
     match = _EXTERNAL_SESSION_ID.fullmatch(session_id or "")
     return match.group(1) if match else None
 
@@ -42,7 +50,7 @@ def harness_made(conn: sqlite3.Connection, task_id: str) -> bool:
     """Whether an external session created the card, by the session its ``created`` event was stamped with."""
     row = conn.execute("SELECT actor_session_id FROM task_events WHERE task_id = ? AND kind = 'created' ORDER BY id LIMIT 1",
                        (task_id,)).fetchone()
-    return bool(row and harness_of(row[0]))
+    return bool(row and _harness_named(row[0]))
 
 
 def resolve_kanban_worker_chat_identity(

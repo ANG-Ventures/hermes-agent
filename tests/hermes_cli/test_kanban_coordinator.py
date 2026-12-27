@@ -461,11 +461,14 @@ def test_the_boards_home_switches_off_another_computers_harness_sessions(hosts, 
         task = kb.create_task(conn, title="on b", assignee="alpha")
     hosts("a")
     show = lambda: json.loads(registry.get_entry("kanban_show").handler({"task_id": task}))
+    monkeypatch.setattr(kanban_identity, "external_server", True)
     monkeypatch.setenv("HERMES_SESSION_ID", "mcp-codex-0123456789ab")
     assert show()["task"]["title"] == "on b"
     (b / "config.yaml").write_text("kanban:\n  external_sessions: false\n")
     assert "external_sessions" in show()["error"]
-    monkeypatch.setenv("HERMES_SESSION_ID", "20261227_051536_c8065d")      # a Hermes session is not switched off
+    monkeypatch.setenv("HERMES_SESSION_ID", "20261227_051536_c8065d")      # a worker keeps its dispatcher's id
+    assert "external_sessions" in show()["error"]
+    monkeypatch.setattr(kanban_identity, "external_server", False)         # a Hermes session is not switched off
     assert show()["task"]["title"] == "on b"
 
 

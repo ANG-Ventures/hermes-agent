@@ -10,12 +10,13 @@ import pytest
 
 from agent.transports.hermes_tools_mcp_server import EXPOSED_TOOLS, _build_server
 from gateway import session_context
-from hermes_cli import kanban_coordinator
+from hermes_cli import kanban_coordinator, kanban_identity
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_db_connect import connect
 from hermes_cli.kanban_identity import harness_of
 from hermes_cli.kanban_worker_policy import find_ruled_parent
 from tools import kanban_external_session as external
+from tools.registry import registry
 
 
 @pytest.fixture
@@ -29,6 +30,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_SESSION_ID", "")  # start() writes both: monkeypatch puts the variable back
     token = session_context._SESSION_ID.set("")
     monkeypatch.setattr(kanban_coordinator, "vouched_sessions", frozenset())
+    monkeypatch.setattr(kanban_identity, "external_server", False)
     monkeypatch.setattr(external, "in_worker_session", lambda: False)
     connect(board="default").close()
     yield root
@@ -173,7 +175,25 @@ def test_the_board_owners_switch_reaches_a_named_profile(home, writer):
     assert _names(_build_server("codex")) == set()
 
 
-def test_ordinary_sessions_keep_their_own_name():
+def test_an_id_spelled_like_a_harness_gives_no_rights_outside_the_board_server(writer, monkeypatch):
+    """A client of the API server chooses its own session id."""
+    server = _build_server("codex")
+    tid = _call(server, "kanban_create", title="x", assignee="human", board="default")["task_id"]
+    monkeypatch.setattr(kanban_identity, "external_server", False)
+    refused = json.loads(registry.get_entry("kanban_complete").handler({"task_id": tid, "summary": "done"}))
+    assert kb.OPERATOR_HOME_SESSION in refused.get("error", ""), refused
+
+
+def test_the_list_does_not_call_a_card_the_session_may_close_not_its_own(writer):
+    server = _build_server("codex")
+    tid = _call(server, "kanban_create", title="x", assignee="human", board="default")["task_id"]
+    listed = _call(server, "kanban_list", board="default")
+    assert [t["id"] for t in listed["tasks"]] == [tid]
+    assert "other_sessions" not in listed
+
+
+def test_ordinary_sessions_keep_their_own_name(monkeypatch):
+    monkeypatch.setattr(kanban_identity, "external_server", True)
     assert harness_of("20261227_051536_c8065d") is None
     assert harness_of("mcp-apollo-0123456789ab") is None
     assert harness_of(None) is None

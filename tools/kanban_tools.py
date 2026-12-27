@@ -1109,7 +1109,8 @@ def _handle_list(args: dict, **kw) -> str:
     """Task summaries with the same core filters as the CLI."""
     _require_orchestrator_tool("kanban_list")
     include_archived = _parse_bool_arg(args, "include_archived")
-    flat = _parse_bool_arg(args, "all")
+    # A harness session's own id homes no card, so grouping by it would call the cards it may change not its own.
+    flat = _parse_bool_arg(args, "all") or bool(harness_of(_current_session_id()))
     limit = args.get("limit")
     try:
         limit = KANBAN_LIST_DEFAULT_LIMIT if limit is None else int(limit)

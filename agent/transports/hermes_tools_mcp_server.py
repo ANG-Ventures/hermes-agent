@@ -101,6 +101,7 @@ def _build_server(board_harness: Optional[str] = None) -> Any:
 
     from agent.route_note_ingest import relabel_route_note_text
     from agent.skill_utils import parse_config_string_list
+    from hermes_cli import kanban_identity
     from hermes_cli.config import load_config_readonly
     from tools import kanban_external_session as external
     from tools.schemas import get_tool_definitions
@@ -108,6 +109,7 @@ def _build_server(board_harness: Optional[str] = None) -> Any:
 
     exposed, instructions = EXPOSED_TOOLS, _CODEX_INSTRUCTIONS
     if board_harness:
+        kanban_identity.external_server = True
         if external.in_worker_session():  # it keeps the identity its dispatcher gave it
             exposed, instructions = external.WORKER_TOOLS, external.WORKER_INSTRUCTIONS
         else:
