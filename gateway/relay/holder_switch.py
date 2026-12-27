@@ -32,6 +32,7 @@ logger = logging.getLogger("gateway.relay")
 THROUGH_HOLDER = "_through_holder"
 #: Per home: what :func:`discord_holder` answered, the reason it gave when the switch has no effect (``[]`` once
 #: logged), and what that was read from. One send asks several times, and an answer costs three reads of config.yaml.
+#: Only an answer the settings gave is kept: one from a read that failed says nothing about them.
 _answers: dict[str, tuple[Any, Optional["Holder"], list[str]]] = {}
 
 
@@ -82,20 +83,40 @@ def discord_holder(*, log: bool = False) -> Optional[Holder]:
 
     The answer is read again when what it is read from changes: the home, its config.yaml or the managed one, the
     process environment (the relay variables, and any ``${VAR}`` the YAML names), the secret scope in force (inside
-    one a ``${VAR}`` takes the scope's value), or whether a routed profile asks."""
+    one a ``${VAR}`` takes the scope's value), or whether a routed profile asks.
+
+    A config.yaml that cannot be read just now (too many open files, half a write) changes nothing: the same asker
+    keeps the last answer the settings gave, so a gateway behind a holder does not open a second connection for
+    the same bot, and the next call reads again. With no such answer yet (the first read of a process) it is None,
+    as for a config.yaml the gateway loader itself drops: the loader then enables no relay either, and a bot with
+    no connection at all would be deaf."""
     from agent.secret_scope import current_secret_scope, override_names_routed_home
     from hermes_constants import get_hermes_home
 
     home = get_hermes_home()
     scope = current_secret_scope()
-    read_from = (_yaml_version(home), frozenset(os.environ.items()),
-                 frozenset(scope.items()) if scope is not None else None, override_names_routed_home())
+    asker = (frozenset(scope.items()) if scope is not None else None, override_names_routed_home())
+    try:
+        read_from: Optional[tuple] = (_yaml_version(home), frozenset(os.environ.items()), *asker)
+    except (KeyError, RuntimeError):
+        # Another thread took a variable out while the environment was copied, here or in the config backend's
+        # first use: this ask is answered from the settings, without the kept answer.
+        read_from = None
     known = _answers.get(str(home))
-    if known is None or known[0] != read_from:
-        known = _answers[str(home)] = (read_from, *_read_holder(home))
+    if read_from is None or known is None or known[0] != read_from:
+        holder, why_not, was_read = _read_holder(home)
+        if not was_read:
+            return known[1] if known is not None and known[0][2:] == asker else None
+        known = (read_from, holder, why_not)
+        if read_from is not None:
+            _answers[str(home)] = known
     if log and known[2]:
+        try:
+            why_not = known[2].pop()
+        except IndexError:  # another thread logged it between the two lines
+            return known[1]
         logger.error("platforms.discord.connection has no effect, this gateway connects to Discord itself: %s",
-                     known[2].pop())
+                     why_not)
     return known[1]
 
 
@@ -110,23 +131,29 @@ def _yaml_version(home: Any) -> tuple:
             config_version_or_none(managed / "config.yaml") if managed is not None else None)
 
 
-def _read_holder(home: Any) -> tuple[Optional[Holder], list[str]]:
-    """``(holder, why not)`` from *home*'s settings as they are now."""
+def _read_holder(home: Any) -> tuple[Optional[Holder], list[str], bool]:
+    """``(holder, why not, was read)`` from *home*'s settings as they are now; *was read* is False when
+    config.yaml could not be read or processed, and the answer is then the one for no config.yaml."""
     from gateway.config import PlatformConfig
     from gateway.config_loader import with_yaml_fallback
     from gateway.relay import relay_explicitly_disabled
 
-    def read() -> tuple[dict, PlatformConfig]:
+    def read() -> tuple[dict, Optional[PlatformConfig]]:
         cfg, block = platform_blocks(home, "discord")
         return cfg, PlatformConfig.from_dict(block)
 
-    cfg, config = with_yaml_fallback(home, read, lambda: ({}, PlatformConfig()))
+    def unread() -> tuple[dict, Optional[PlatformConfig]]:
+        return {}, None
+
+    cfg, config = with_yaml_fallback(home, read, unread)
+    if config is None:
+        return None, [], False
     if "connection" not in config.extra or (config.extra.get("_enabled_explicit") and not config.enabled):
-        return None, []
+        return None, [], True
     try:
         holder = parse_holder(config.extra)
         if holder is None:
-            return None, []
+            return None, [], True
         gateway: Any = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
         relay = PlatformConfig.from_dict(platform_blocks(home, "relay")[1])
         if os.environ.get("GATEWAY_RELAY_URL", "").strip() or gateway.get("relay_url") or relay.extra.get("relay_url"):
@@ -138,9 +165,9 @@ def _read_holder(home: Any) -> tuple[Optional[Holder], list[str]]:
         from agent.secret_scope import override_names_routed_home
         if override_names_routed_home():
             raise ValueError("only the profile the gateway was started for can use a holder")
-        return holder, []
+        return holder, [], True
     except ValueError as exc:
-        return None, [str(exc)]
+        return None, [str(exc)], True
 
 
 def connects_elsewhere(config: Any) -> bool:

@@ -27,25 +27,32 @@ EYES, OK, FAIL = '👀', '✅', '❌'
 
 
 @asynccontextmanager
-async def _relay(runner, *, refusing_chats=()):
+async def _relay(runner, *, refusing_chats=(), reconnect=False):
     """A real relay transport + adapter fronting Slack (``react`` advertised) against a fixture
     connector that answers every outbound frame; every ``send`` to a chat in ``refusing_chats`` is
-    refused. Yields ``(send, outgoing, adapter)``."""
+    refused. With *reconnect* the transport dials again when its link ends, and the connector writes
+    again, in order, what it sent with a ``bufferId`` and has no ACK for (``send.links`` counts the
+    links). Yields ``(send, outgoing, adapter)``."""
     from gateway.relay.adapter import RelayAdapter
     from gateway.relay.descriptor import CapabilityDescriptor
     from gateway.relay.ws_transport import WebSocketRelayTransport
 
-    outgoing, ready = [], asyncio.Queue()
+    outgoing, ready, links, owed = [], asyncio.Queue(), [], {}
     descriptor = CapabilityDescriptor(1, 'slack', 'Fixture', 4096, False, True, True, 'plain', 'chars',
                                       supported_ops=('send', 'edit', 'typing', 'react'))
 
     async def connector(ws):
         await ws.recv()  # hello
         await ws.send(json.dumps({'type': 'descriptor', 'descriptor': json.loads(descriptor.to_json())}) + '\n')
+        links.append(ws)
+        for again in list(owed.values()):
+            await ws.send(again)
         await ready.put(ws)
         async for line in ws:
             frame = json.loads(line)
             outgoing.append(frame)
+            if frame['type'] == 'inbound_ack':
+                owed.pop(frame['bufferId'], None)
             if frame['type'] == 'outbound':
                 refused = frame['action'].get('op') == 'send' and frame['action'].get('chat_id') in refusing_chats
                 result = {'success': False, 'error': 'refused'} if refused else {'success': True, 'message_id': 'sent'}
@@ -55,22 +62,27 @@ async def _relay(runner, *, refusing_chats=()):
     async with websockets.serve(connector, '127.0.0.1', 0) as server:
         transport = WebSocketRelayTransport(
             f'ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/relay', 'slack', 'fixture-bot',
-            gateway_id='fixture-gateway', upgrade_secret='fixture-secret', reconnect=False)
+            gateway_id='fixture-gateway', upgrade_secret='fixture-secret', reconnect=reconnect,
+            reconnect_backoff_s=0.01, reconnect_max_backoff_s=0.01)
         adapter = RelayAdapter(PlatformConfig(enabled=True), descriptor, transport)
         adapter.gateway_runner = runner
         runner.adapters[Platform.RELAY] = adapter
         runner._wire_adapter_handlers(adapter)
         try:
             assert await adapter.connect()
-            ws = await asyncio.wait_for(ready.get(), 5)
+            await asyncio.wait_for(ready.get(), 5)
 
-            async def send(message_id, chat_id, text, thread_id=None):
+            async def send(message_id, chat_id, text, thread_id=None, buffered=True):
                 source = {'platform': 'slack', 'chat_type': 'dm', 'chat_id': chat_id, 'user_id': 'U-' + chat_id}
                 if thread_id is not None:
                     source['thread_id'] = thread_id  # a reply in that message's thread: its session
-                event = {'text': text, 'message_id': message_id, 'source': source}
-                await ws.send(json.dumps({'type': 'inbound', 'event': event, 'bufferId': 'buf-' + message_id}) + '\n')
+                frame = {'type': 'inbound', 'event': {'text': text, 'message_id': message_id, 'source': source}}
+                if buffered:
+                    frame['bufferId'] = 'buf-' + message_id
+                    owed[frame['bufferId']] = json.dumps(frame) + '\n'
+                await links[-1].send(json.dumps(frame) + '\n')
 
+            send.links = links
             yield send, outgoing, adapter
         finally:
             await adapter.disconnect()
@@ -209,10 +221,33 @@ async def test_a_delivery_waits_for_its_adapter_to_be_registered_but_not_for_eve
         await asyncio.wait([waiting], timeout=10)
         assert waiting.done() and isinstance(waiting.exception(), TimeoutError)
         assert (adapter._admission_lanes, executed) == ({}, ['early', 'slow boot'])
-        runner.adapters[Platform.RELAY] = adapter
-        await send('1700000000.000900', 'D8', 'later')
-        await async_wait_until(lambda: 'buf-1700000000.000900' in _acked(outgoing), timeout=20, what='the next ACK')
         assert 'buf-1700000000.000800' not in _acked(outgoing)
+
+
+@pytest.mark.asyncio
+async def test_a_delivery_given_up_on_comes_again_on_a_new_link_before_what_came_after_it(
+        tmp_path, monkeypatch, caplog):
+    """The reader's F5: a connector gives an unacknowledged frame again only on a new link. So giving up on a
+    delivery drops the link, and the same chat's deliveries behind it give up with it instead of overtaking it.
+    A frame that came with no bufferId cannot come again: the log says which chat lost a message."""
+    async with _gateway(tmp_path, 'relay-given-again', reconnect=True) as (runner, _authority, send, outgoing, adapter):
+        executed = _stub_model(runner, monkeypatch)
+        monkeypatch.setenv('HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT', '0.01')
+        del runner.adapters[Platform.RELAY]
+        await send('1700000000.000800', 'D8', 'first')
+        await send('1700000000.000850', 'D9', 'not buffered', buffered=False)
+        await async_wait_until(lambda: len(adapter._admission_lanes) == 2, timeout=10, what='both wait')
+        began = asyncio.get_running_loop().time()  # on its own clock the second would outwait the first's give-up
+        await async_wait_until(lambda: asyncio.get_running_loop().time() - began >= 0.1, what='half the wait')
+        await send('1700000000.000900', 'D8', 'second')
+        await async_wait_until(lambda: len(send.links) > 1, timeout=20, what='the link dialled again')
+        runner.adapters[Platform.RELAY] = adapter
+        await async_wait_until(lambda: {'buf-1700000000.000800', 'buf-1700000000.000900'} <= set(_acked(outgoing)),
+                               timeout=20, what='both ACKs')
+        await async_wait_until(lambda: len(executed) >= 2, timeout=20, what='their turns')
+        assert executed == ['first', 'second']
+        assert [record.levelname for record in caplog.records
+                if 'chat D9 that came with no bufferId' in record.getMessage()] == ['ERROR']
 
 
 async def _raise(_event):
