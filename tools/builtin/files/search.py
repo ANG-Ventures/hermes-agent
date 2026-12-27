@@ -842,6 +842,21 @@ class Searcher:
                 self.shell, _rows_command(f"{enter}{' '.join(words)} | {_head_records(fetch_limit, nul)}"), timeout)
         return _read_rows(result, tool="rg")
 
+    @staticmethod
+    def _names_by_path(rg_names: Callable[[str, int, float], _Rows], fetch: int, timeout: float,
+                       call: SearchCall) -> _Rows:
+        """The first ``fetch`` names of ``rg_names(sort, most, seconds)`` in path order. rg's threads print in
+        another order each time, and pages cut from that lose and repeat names. Its own sort walks with one
+        thread, slow where matches are rare: only for a list too long to sort here."""
+        most = max(fetch, _SORTED_HERE)
+        rows = rg_names("sort=none", most, timeout)
+        names = _split_names(rows.text)
+        if not rows.limit_reason and (len(names) >= most or rows.exit_code == 141):
+            if not call.too_late():
+                return rg_names("sort=path", fetch, engine_seconds(call.deadline, _SEARCH_SECONDS))
+            rows = rows._replace(exit_code=124, limit_reason="search_timeout")
+        return rows._replace(text="".join(f"{name}\0" for name in sorted(names, key=_path_order)[:fetch]))
+
     def _rg_hint_counts(self, words: list[str], limit: int, timeout: int,
                         call: Optional[SearchCall] = None) -> tuple[dict[str, int], int]:
         """``({path: count}, exit code)`` of an rg count run: the first ``limit`` files the read rules allow.
@@ -1051,6 +1066,9 @@ class Searcher:
             except ValueError:  # a home the backend does not know
                 missing.append(p)
                 continue
+            if self._refused_below(expanded, call) is None:  # also when it is not there: the note must not tell which
+                refused.append(p)
+                continue
             probe = self._path_exists_probe(expanded)
             # With the session directory gone a part that needs it is not "missing": it was never looked up.
             (unresolved if probe.cwd_error else existing if "exists" in probe.stdout else missing).append(expanded)
@@ -1065,8 +1083,10 @@ class Searcher:
             children = [merged]
         else:
             merged, children = SearchResult(), []
+            # A page of names is cut from the whole list, not from each root's own page.
+            skip, most = (0, offset + limit) if output_mode == "files_only" else (offset, limit)
             for root in existing:
-                sub = self._search_content(pattern, root, file_glob, limit, offset, output_mode, context, call)
+                sub = self._search_content(pattern, root, file_glob, most, skip, output_mode, context, call)
                 if sub.error:
                     return sub
                 self._add_hidden_note(sub, pattern, root, file_glob, call)
@@ -1078,7 +1098,8 @@ class Searcher:
                 merged.truncated = merged.truncated or sub.truncated
                 merged.limit_reason = merged.limit_reason or sub.limit_reason
             merged.matches = merged.matches[:limit]
-            merged.files = merged.files[:limit]
+            merged.truncated = merged.truncated or len(merged.files) > offset + limit
+            merged.files = merged.files[offset:offset + limit]
         note = f"path contained {len(parts)} entries; searched {len(existing)} that exist"
         if missing:
             note += "; skipped missing: " + ", ".join(missing[:3])
@@ -1612,16 +1633,7 @@ class Searcher:
 
             if order == "modified":
                 return rg_files("sortr=modified", fetch, timeout)
-            # rg's threads print in another order each time, and pages cut from that lose and repeat names. Its own
-            # sort walks with one thread, slow where matches are rare: only for a list too long to sort here.
-            most = max(fetch, _SORTED_HERE)
-            rows = rg_files("sort=none", most, timeout)
-            names = _split_names(rows.text)
-            if not rows.limit_reason and (len(names) >= most or rows.exit_code == 141):
-                if not call.too_late():
-                    return rg_files("sort=path", fetch, engine_seconds(call.deadline, _SEARCH_SECONDS))
-                rows = rows._replace(exit_code=124, limit_reason="search_timeout")
-            return rows._replace(text="".join(f"{name}\0" for name in sorted(names, key=_path_order)[:fetch]))
+            return self._names_by_path(rg_files, fetch, timeout, call)
 
         def split(text: str) -> tuple[list[tuple[str, str]], int]:
             names = _split_names(text)
@@ -1742,12 +1754,19 @@ class Searcher:
                 elif not nul:
                     pipeline += f" | LC_ALL=C cut -b1-{_PATH_BYTES + _LINE_BYTES}"
                 return self._folded_errors(_read_rows(run_command(self.shell, _rows_command(pipeline), timeout)), root)
-            rows = self._run_rg_rows(cmd_parts, fetch, timeout, nul=nul)
+
+            def rg_rows() -> _Rows:
+                if not nul:
+                    return self._run_rg_rows(cmd_parts, fetch, timeout)
+                return self._names_by_path(lambda sort, most, seconds: self._run_rg_rows(
+                    [cmd_parts[0], f"--{sort}", *cmd_parts[1:]], most, seconds, nul=True), fetch, timeout, call)
+
+            rows = rg_rows()
             # fork (#615): belt-and-braces — rg rejected PCRE2-only syntax the detector
             # does not know; retry once on the PCRE2 engine instead of surfacing a parse error.
             if "--pcre2" not in cmd_parts and _is_pcre2_only_syntax_error(rows.diagnostics):
                 cmd_parts = [cmd_parts[0], "--pcre2", *cmd_parts[1:]]
-                rows = self._run_rg_rows(cmd_parts, fetch, timeout, nul=nul)
+                rows = rg_rows()
             return rows
 
         def split(text: str) -> tuple[list[tuple[str, str]], int]:

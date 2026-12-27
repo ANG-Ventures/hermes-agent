@@ -193,3 +193,34 @@ def test_grouped_text_is_not_used_for_a_path_that_reads_like_a_row(tmp_path, mon
     ops.shell.run(f"cd {ops.shell.quote(str(tmp_path))}")
     reply = _j(search_tool(pattern="needle", path="  5: d", task_id="t-rowlike"))
     assert "matches_text" not in reply and [m["path"] for m in reply["matches"]] == ["  5: d/a.txt"] * 5
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("piece", [
+    "home/auth.json", "{}/home/auth.json", "home/vault", "home/vault/deep/b.txt", "proj/.env", "proj/../home/auth.json", "link"])
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_a_refused_piece_of_a_search_path_reads_the_same_whether_or_not_it_exists(tmp_path, monkeypatch, lane, piece):
+    """The note said "searched 2 that exist" for one that is there, and "skipped missing" for one that is not."""
+    _bind_local(monkeypatch, tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    piece = piece.format(tmp_path)
+    for name in ("proj/m.txt", "home/r.txt"):
+        (tmp_path / name).parent.mkdir()
+        (tmp_path / name).write_text("needle\n", encoding="utf-8")
+    (tmp_path / "link").symlink_to(tmp_path / "home" / "auth.json")
+    task = f"t-piece-{lane}"
+    _lane_ops(monkeypatch, lane, task)
+    searches = [dict(path=path, **args) for path in (f"proj/m.txt {piece}", f"{piece},proj", f"no.txt {piece}")
+                for args in (dict(pattern="needle"), dict(pattern="needle", output_mode="files_only"),
+                             dict(pattern="*.txt", target="files"))]
+    replies = []
+    for there in (False, True):
+        if there:
+            _refused_tree(tmp_path / "home")
+            (tmp_path / "proj" / ".env").write_text("needle\n", encoding="utf-8")
+        replies.append([_j(search_tool(task_id=task, **args)) for args in searches])
+    assert replies[0] == replies[1]
+    for reply in replies[1][:6]:
+        if "Access denied" in reply.get("error", ""):
+            continue  # the string as a whole reads as a refused place, as in ``home/vault/deep/b.txt,proj``
+        assert f"searched 1 that exist; not searched, the read rules refuse: {piece}" in reply["warning"], reply

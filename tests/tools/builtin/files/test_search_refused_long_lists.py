@@ -110,6 +110,24 @@ def test_pages_of_file_names_hold_every_name_once(tmp_path, monkeypatch, ops, li
     assert sorted(pages) == sorted(names)
 
 
+@pytest.mark.parametrize("lane,roots", [
+    ("native", ["work"]), ("shell", ["work"]), ("native", ["work/z", "work/a"]), ("shell", ["work/z", "work/a"]),
+    ("grep", ["work/z", "work/a"])], indirect=["lane"])
+@pytest.mark.parametrize("sorted_here", [20_000, 5])
+def test_pages_of_matching_files_hold_every_file_once(tmp_path, monkeypatch, ops, roots, sorted_here):
+    """A ``files_only`` page came in the order rg's threads printed, and one of several roots from each root's own page."""
+    monkeypatch.setattr(file_search, "_SORTED_HERE", sorted_here)
+    names = [str(_write(tmp_path / "work" / folder / f"{n}.txt")) for folder in ("a", "a/b", "z", "z/c/d") for n in range(12)]
+    pages, limit = [], 5
+    for offset in range(0, len(names) + limit, limit):
+        reply = json.loads(search_tool(pattern="needle", path=",".join(str(tmp_path / root) for root in roots),
+                                       output_mode="files_only", limit=limit, offset=offset, task_id=f"t-match-page-{offset}"))
+        pages += reply.get("files", [])
+        if not reply.get("truncated"):
+            break
+    assert sorted(pages) == sorted(names)
+
+
 @pytest.mark.parametrize("lane", ["native", "shell"], indirect=True)
 def test_a_long_list_from_several_roots_starts_with_the_first_path(tmp_path, monkeypatch, ops):
     monkeypatch.setattr(file_search, "_SORTED_HERE", 5)
