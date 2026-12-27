@@ -250,6 +250,64 @@ async def test_a_delivery_given_up_on_comes_again_on_a_new_link_before_what_came
                 if 'chat D9 that came with no bufferId' in record.getMessage()] == ['ERROR']
 
 
+def _admission_failing(monkeypatch, failures):
+    """Admission raises what ``failures[text]()`` returns for a message with that text (None: it goes through), and
+    counts each try in the result."""
+    from gateway.platforms import webhook_ingress
+    from gateway.relay import inbound_admission
+    real, tries = webhook_ingress.admit_producer, {}
+
+    async def admit(adapter, event):
+        tries[event.text] = tries.get(event.text, 0) + 1
+        failure = failures[event.text]() if event.text in failures else None
+        if failure is not None:
+            raise failure
+        return await real(adapter, event)
+
+    monkeypatch.setattr(webhook_ingress, 'admit_producer', admit)
+    monkeypatch.setattr(inbound_admission, '_RETRY_S', 0.01, raising=False)
+    return tries
+
+
+@pytest.mark.asyncio
+async def test_a_message_whose_admission_always_fails_is_set_aside_and_the_bot_goes_on(tmp_path, monkeypatch, caplog):
+    """The reader's blocker 1 (Prism 45c6c872e973): one message that fails admission every time must not cost the
+    link every chat shares. It is tried three times (``ADMISSION_TRIES``), logged with its chat and id, counted and left
+    unacknowledged; the other chats' messages and the same chat's next one run."""
+    async with _gateway(tmp_path, 'relay-set-aside', reconnect=True) as (runner, _authority, send, outgoing, adapter):
+        executed = _stub_model(runner, monkeypatch)
+        tries = _admission_failing(monkeypatch, {'poison': lambda: RuntimeError('admission exploded')})
+        await send('1700000000.001000', 'D-bad', 'poison')
+        others = [(f'1700000000.0011{n:02d}', f'D-{n}', f'hello {n}') for n in range(10)]
+        for message_id, chat, text in others:
+            await send(message_id, chat, text)
+        await send('1700000000.001200', 'D-bad', 'after it')
+        wanted = {'buf-' + message_id for message_id, _chat, _text in others} | {'buf-1700000000.001200'}
+        await async_wait_until(lambda: wanted <= set(_acked(outgoing)), timeout=30, what='the other ACKs')
+        await async_wait_until(lambda: len(executed) == 11, timeout=30, what='the other turns')
+        assert 'poison' not in executed and 'buf-1700000000.001000' not in _acked(outgoing)
+        assert (tries['poison'], len(send.links)) == (3, 1)
+        assert adapter._admission_lanes.set_aside == 1
+        said = [record.getMessage() for record in caplog.records
+                if record.levelname == 'ERROR' and 'relay inbound set aside' in record.getMessage()]
+        assert len(said) == 1 and 'chat=D-bad' in said[0] and 'message=1700000000.001000' in said[0]
+
+
+@pytest.mark.asyncio
+async def test_an_admission_that_fails_once_is_tried_again_in_its_place(tmp_path, monkeypatch):
+    """A failure that passes (the store busy for a moment) costs no message and no order: the chat's next delivery
+    waits behind the retry."""
+    async with _gateway(tmp_path, 'relay-retry') as (runner, _authority, send, outgoing, adapter):
+        executed = _stub_model(runner, monkeypatch)
+        once = [RuntimeError('store busy')]
+        tries = _admission_failing(monkeypatch, {'flaky': lambda: once.pop() if once else None})
+        await send('1700000000.003000', 'D-flaky', 'flaky')
+        await send('1700000000.003100', 'D-flaky', 'next')
+        await async_wait_until(lambda: len(_acked(outgoing)) == 2, timeout=20, what='both ACKs')
+        await async_wait_until(lambda: len(executed) == 2, timeout=20, what='both turns')
+        assert (executed, tries['flaky'], adapter._admission_lanes.set_aside) == (['flaky', 'next'], 2, 0)
+
+
 async def _raise(_event):
     raise RuntimeError('model exploded')
 

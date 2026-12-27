@@ -163,6 +163,28 @@ def test_a_config_that_cannot_be_read_just_now_keeps_the_last_answer(load, monke
     assert discord_holder() == Holder(URL, "999", "aegis")
 
 
+def test_the_relay_veto_comes_from_the_read_that_named_the_holder(load, monkeypatch):
+    """The reader's H5: ``platforms.relay.enabled: false`` forbids the holder. Asked in a read of its own, a read
+    that failed just then said "no veto", and the holder was named and kept after reads worked again."""
+    load({"connection": "holder", "holder": HOLDER}, relay={"enabled": False})
+    assert discord_holder() is None
+    working, reads = config_loader.read_yaml_layers, []
+
+    def only_the_first_two_work(*args, **kwargs):
+        reads.append(args)
+        if len(reads) > 2:
+            raise OSError(errno.EMFILE, "Too many open files")
+        return working(*args, **kwargs)
+
+    with monkeypatch.context() as failing:
+        failing.setattr(config_loader, "read_yaml_layers", only_the_first_two_work)
+        failing.setenv("HOLDER_TEST_OTHER", "1")                 # the answer is read again
+        assert discord_holder() is None
+        assert reads
+    monkeypatch.setenv("HOLDER_TEST_OTHER", "1")                 # as it was then: the kept answer is given
+    assert discord_holder() is None
+
+
 def test_a_variable_that_goes_while_the_environment_is_copied_does_not_fail_the_ask(load, monkeypatch):
     """Another thread's ``del os.environ[name]`` (a .env reload) during the copy raises KeyError out of
     ``os.environ.items()``. The ask is then answered from the settings, without the kept answer."""

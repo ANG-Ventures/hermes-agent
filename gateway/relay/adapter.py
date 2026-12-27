@@ -39,6 +39,7 @@ from gateway.relay.egress import (
     log_decline,
 )
 from gateway.relay.holder_link import framed
+from gateway.relay.inbound_admission import AdmissionLanes, admit_relay_delivery
 from gateway.relay.media import RelayMediaClient
 from gateway.relay.transport import RelayCredentialsMissing, RelayTransport
 from datetime import UTC
@@ -169,7 +170,7 @@ class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePl
         self._discord_chat_labels: dict[tuple, tuple] = {}
         self._discord_labels_recorded: dict[tuple, tuple] = {}
         # (platform, chat_id) -> the chat's latest off-reader admission task (inbound_admission).
-        self._admission_lanes: dict[tuple[str, str], asyncio.Task] = {}
+        self._admission_lanes = AdmissionLanes()
         # Live cards: draft_key -> draft_id of the OPEN native stream. Armed by
         # send_draft; consumed by send() to convert the turn-final into
         # draft(final=true) instead of a duplicate post. Keyed by _draft_key (chat +
@@ -891,22 +892,21 @@ class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePl
             if await self._consume_prompt_response(event):
                 return
             await self._localize_inbound_media(event)
-        except asyncio.CancelledError:
-            # Teardown cancels the reader mid-frame, before admission and before the ACK, so the
-            # connector replays this frame; the replay must be admitted, not dropped as seen.
+            if not native:
+                await self.handle_message(event)
+                return None
+        except BaseException:
+            # Cancelled by teardown mid-frame, or failed, before it was accepted and before the ACK: the connector
+            # replays this frame, and the replay must be handled, not dropped as seen (and then acknowledged).
             if dedupe_key is not None:
                 self._seen_inbound.pop(dedupe_key, None)
             raise
-        if native:
-            from datetime import datetime
-            from gateway.relay.inbound_admission import admit_relay_delivery
-            # The connector does not transmit a provider timestamp. Local arrival
-            # time must not change the fingerprint of a retried provider identity.
-            event.timestamp = datetime.fromtimestamp(0, UTC)
-            # Never wait for inference or outbound ACKs (those need this same WS reader).
-            return await admit_relay_delivery(self, runner, event)
-        await self.handle_message(event)
-        return None
+        from datetime import datetime
+        # The connector does not transmit a provider timestamp. Local arrival
+        # time must not change the fingerprint of a retried provider identity.
+        event.timestamp = datetime.fromtimestamp(0, UTC)
+        # Never wait for inference or outbound ACKs (those need this same WS reader).
+        return await admit_relay_delivery(self, runner, event)
 
     _SEEN_INBOUND_MAX = 512
 
