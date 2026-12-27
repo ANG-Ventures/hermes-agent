@@ -1375,6 +1375,7 @@ platform:
         arg_name: "Watter vaardigheid om uit te voer"
         arg_args: "Opsionele argumente vir die vaardigheid"
         unknown: "Onbekende vaardigheid: `{name}`. Begin tik vir outovoltooi-voorstelle."
+        loading: "Die lys van vaardighede laai nog. Probeer `{name}` oor 'n oomblik weer."
       auto_args_description: "Argumente: {args_hint}"
       auto_description_fallback: "Voer /{name} uit"
     forum:
