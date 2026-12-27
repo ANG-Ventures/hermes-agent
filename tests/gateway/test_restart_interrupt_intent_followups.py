@@ -48,7 +48,7 @@ def _write_intent(home: Path, **overrides) -> dict:
         "origin_mode": "external",
         "token": "3f9a7d6c34f7",
         "pid_before": os.getpid(),
-        "epoch": round(time.time(), 3),
+        "epoch": time.time(),
     }
     row.update(overrides)
     with (home / "logs" / "gateway-restart-ledger.jsonl").open("a") as fh:
@@ -312,7 +312,7 @@ async def test_in_band_restart_logs_requester_and_reads_planned(home, caplog):
     assert rows[0]["initiator_profile"].startswith("self:sigusr1_handler@")
 
     ended = datetime.now(timezone.utc).isoformat()
-    planned = read_planned_restart(ended, home)
+    planned = read_planned_restart(ended, home, prior_pid=os.getpid())
     assert planned is not None and planned["event"] == "in_band"
 
 
@@ -324,7 +324,7 @@ async def test_named_launch_without_profile_env_honors_intent_and_planned_notice
     monkeypatch.delenv("HERMES_PROFILE", raising=False)
     row = _write_intent(named, target_profile="qa-profile", drain_cap_s=0.2)
     assert read_interrupt_restart_intent() == row
-    assert read_planned_restart(datetime.now(timezone.utc).isoformat()) == row
+    assert read_planned_restart(datetime.now(timezone.utc).isoformat(), prior_pid=os.getpid()) == row
 
     runner, _ = make_restart_runner()
     runner.stop = AsyncMock()
@@ -344,4 +344,4 @@ def test_named_profile_does_not_accept_default_ledger_row(tmp_path, monkeypatch)
     monkeypatch.delenv("HERMES_PROFILE", raising=False)
     _write_intent(named, target_profile="default")
     assert read_interrupt_restart_intent() is None
-    assert read_planned_restart(datetime.now(timezone.utc).isoformat()) is None
+    assert read_planned_restart(datetime.now(timezone.utc).isoformat(), prior_pid=os.getpid()) is None

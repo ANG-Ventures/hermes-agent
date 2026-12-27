@@ -27,6 +27,7 @@ from ..gateway.hosted_rooms import (
     HostedRoomRepository,
 )
 from ..gateway.routing import RoutingRepository
+from ..gateway.turn_facts import TurnFactsRepository
 from ..housekeeping.maintenance import SessionMaintenance
 from ..housekeeping.profile_identity import ProfileIdentityRepository
 from ..housekeeping.state_meta import StateMetaRepository
@@ -56,6 +57,7 @@ class PersistenceStore(Protocol):
     usage: UsageRepository
     usage_analytics: UsageAnalytics
     admissions: AdmissionRepository
+    turn_facts: TurnFactsRepository
     runtime: SessionRuntimeRepository
     bindings: SessionBindingRepository
     coordination: CoordinationRepository

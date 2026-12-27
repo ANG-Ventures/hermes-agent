@@ -48,7 +48,9 @@ def _ensure_obligations_table(conn) -> None:
             owner_started_at INTEGER,
             last_error TEXT,
             adapter_profile TEXT,
-            routing_metadata TEXT
+            routing_metadata TEXT,
+            error_kind TEXT,
+            retry_after REAL
         )"""
     )
     columns = {row[1] for row in conn.execute("PRAGMA table_info(delivery_obligations)")}
@@ -56,6 +58,10 @@ def _ensure_obligations_table(conn) -> None:
         add_column_if_missing(conn, "delivery_obligations", "adapter_profile", "adapter_profile TEXT")
     if "routing_metadata" not in columns:
         add_column_if_missing(conn, "delivery_obligations", "routing_metadata", "routing_metadata TEXT")
+    if "error_kind" not in columns:
+        add_column_if_missing(conn, "delivery_obligations", "error_kind", "error_kind TEXT")
+    if "retry_after" not in columns:
+        add_column_if_missing(conn, "delivery_obligations", "retry_after", "retry_after REAL")
 
 
 # Abandons stale failed rows, drops settled rows past retention, then bounds the rows no resend will deliver and
@@ -73,25 +79,25 @@ def _prune_unlocked(conn, now: float) -> None:
     # Own bound for rows that will never be resent: abandoned rows (oldest first), then failed rows whose
     # chat is dead or whose retries are spent (oldest first). Any other failed row is still owed (reconnect,
     # flood, backoff, boot sweep) and is neither counted nor evicted; pending/attempting rows are in flight.
-    terminal = [oid for oid, state, platform, err, attempts in conn.execute(
-        """SELECT obligation_id, state, platform, last_error, attempts FROM delivery_obligations
+    terminal = [oid for oid, state, platform, err, attempts, kind in conn.execute(
+        """SELECT obligation_id, state, platform, last_error, attempts, error_kind FROM delivery_obligations
            WHERE state IN ('failed', 'abandoned')
            ORDER BY CASE state WHEN 'abandoned' THEN 0 ELSE 1 END, created_at ASC""").fetchall()
-        if state == "abandoned" or is_unresendable(platform, err, attempts, max_attempts=OBLIGATION_MAX_ATTEMPTS)]
+        if state == "abandoned" or is_unresendable(platform, err, attempts, max_attempts=OBLIGATION_MAX_ATTEMPTS, error_kind=kind)]
     excess = len(terminal) - OBLIGATION_MAX_UNDELIVERED_ROWS
     if excess > 0:
         conn.executemany("DELETE FROM delivery_obligations WHERE obligation_id=?", [(oid,) for oid in terminal[:excess]])
     total = conn.execute("SELECT COUNT(*) FROM delivery_obligations").fetchone()[0]
     if total > OBLIGATION_MAX_ROWS:
         # Shared cap: delivered first, then rows no resend will deliver, then the owed/in-flight rest.
-        def _rank(state, platform, err, attempts):
+        def _rank(state, platform, err, attempts, kind):
             if state in ("delivered", "abandoned"):
                 return 0 if state == "delivered" else 1
-            dead = state == "failed" and is_unresendable(platform, err, attempts, max_attempts=OBLIGATION_MAX_ATTEMPTS)
+            dead = state == "failed" and is_unresendable(platform, err, attempts, max_attempts=OBLIGATION_MAX_ATTEMPTS, error_kind=kind)
             return 2 if dead else 3
         rows = sorted(conn.execute(
-            "SELECT obligation_id, state, platform, last_error, attempts, updated_at FROM delivery_obligations"
-        ).fetchall(), key=lambda r: (_rank(r[1], r[2], r[3], r[4]), r[5]))
+            "SELECT obligation_id, state, platform, last_error, attempts, error_kind, updated_at FROM delivery_obligations"
+        ).fetchall(), key=lambda r: (_rank(*r[1:6]), r[6]))
         conn.executemany("DELETE FROM delivery_obligations WHERE obligation_id=?",
                          [(r[0],) for r in rows[:total - OBLIGATION_MAX_ROWS]])
 
@@ -173,13 +179,14 @@ class DeliveryObligationVerbs:
             self._obligation_write(_do)
 
     # Sets one row's state and error whatever its owner; the error keeps its first 500 characters.
-    def _update_state(self, obligation_id: str, state: str, error: str = "") -> None:
+    def _update_state(self, obligation_id: str, state: str, error: str = "",
+                      error_kind: Optional[str] = None, retry_after: Optional[float] = None) -> None:
         def _do(conn):
             conn.execute(
                 """UPDATE delivery_obligations
-                   SET state=?, updated_at=?, last_error=?
+                   SET state=?, updated_at=?, last_error=?, error_kind=?, retry_after=?
                    WHERE obligation_id=?""",
-                (state, time.time(), error[:500] if error else None, obligation_id))
+                (state, time.time(), error[:500] if error else None, error_kind, retry_after, obligation_id))
         with translated():
             self._obligation_write(_do)
 
@@ -189,8 +196,9 @@ class DeliveryObligationVerbs:
     def mark_obligation_delivered(self, *, obligation_id: str) -> None:
         self._update_state(obligation_id, "delivered")
 
-    def mark_obligation_failed(self, *, obligation_id: str, error: str = '') -> None:
-        self._update_state(obligation_id, "failed", error=error)
+    def mark_obligation_failed(self, *, obligation_id: str, error: str = "",
+                               error_kind: Optional[str] = None, retry_after: Optional[float] = None) -> None:
+        self._update_state(obligation_id, "failed", error, error_kind, retry_after)
 
     def release_runtime_obligation_claim(self, *, obligation_id: str, error: str = '', owner: OwnerStamp) -> bool:
         """Return an unsent runtime claim to ``failed`` without spending an attempt, fail-closed to the exact
@@ -203,7 +211,8 @@ class DeliveryObligationVerbs:
                 """UPDATE delivery_obligations
                    SET state='failed', attempts=CASE
                            WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
-                       updated_at=?, last_error=?
+                       updated_at=?, last_error=?,
+                       error_kind=CASE WHEN error_kind='rate_limited' THEN error_kind END
                    WHERE obligation_id=? AND state='attempting'
                      AND owner_pid IS ? AND owner_started_at IS ?""",
                 (time.time(), error[:500] if error else None, obligation_id, pid, started))
@@ -227,15 +236,16 @@ class DeliveryObligationVerbs:
             rows = conn.execute(
                 """SELECT obligation_id, session_key, platform, chat_id, thread_id,
                           content, state, attempts, created_at,
-                          owner_pid, owner_started_at, adapter_profile, last_error, updated_at, routing_metadata
+                          owner_pid, owner_started_at, adapter_profile, last_error, updated_at, routing_metadata, error_kind, retry_after
                    FROM delivery_obligations
                    WHERE state IN ('pending', 'attempting', 'failed')"""
             ).fetchall()
             for (oid, session_key, platform, chat_id, thread_id, content, state, attempts, created_at,
-                 owner_pid, owner_started_at, adapter_profile, last_error, updated_at, routing_metadata) in rows:
+                 owner_pid, owner_started_at, adapter_profile, last_error, updated_at, routing_metadata, error_kind, retry_after) in rows:
                 if RecordedOwner(pid=owner_pid, started_at=owner_started_at) not in dead_owners:
                     continue  # a live gateway still owns this row
-                if attempts >= OBLIGATION_MAX_ATTEMPTS or (now - created_at) > OBLIGATION_STALE_AFTER_SECONDS:
+                if (attempts >= OBLIGATION_MAX_ATTEMPTS or (now - created_at) > OBLIGATION_STALE_AFTER_SECONDS
+                        or (state == "failed" and platform == "discord" and error_kind == "not_found")):
                     conn.execute(
                         """UPDATE delivery_obligations
                            SET state='abandoned', updated_at=? WHERE obligation_id=?""", (now, oid))
@@ -244,8 +254,8 @@ class DeliveryObligationVerbs:
                         or (deliverable_targets is not None
                             and (platform, adapter_profile) not in deliverable_targets)):
                     continue  # no adapter this boot: claiming would spend an attempt on a no-op
-                flood_row = state == "failed" and is_flood_error(last_error)
-                if flood_row and now < flood_not_before(updated_at, last_error):
+                flood_row = state == "failed" and is_flood_error(last_error, error_kind, retry_after)
+                if flood_row and now < flood_not_before(updated_at, last_error, error_kind, retry_after):
                     # Still inside the platform's wait: adopt the dead owner's row without spending an attempt.
                     cursor = conn.execute(
                         """UPDATE delivery_obligations
@@ -257,7 +267,7 @@ class DeliveryObligationVerbs:
                         claimed.append(ClaimedObligation(
                             obligation_id=oid, session_key=session_key, platform=platform, chat_id=chat_id,
                             thread_id=thread_id, content=content, profile=adapter_profile or "default",
-                            attempts=attempts, adopted=True, not_before=flood_not_before(updated_at, last_error)))
+                            attempts=attempts, adopted=True, not_before=flood_not_before(updated_at, last_error, error_kind, retry_after)))
                     continue
                 # Every claim starts a send, so the row leaves 'pending'/'failed' for 'attempting' in the same CAS; a
                 # claimed flood row also drops its stale refusal.
@@ -296,7 +306,7 @@ class DeliveryObligationVerbs:
             rows = conn.execute(
                 """SELECT obligation_id, session_key, platform, chat_id, thread_id,
                           content, attempts, created_at, owner_pid,
-                          owner_started_at, last_error, adapter_profile, updated_at, routing_metadata
+                          owner_started_at, last_error, adapter_profile, updated_at, routing_metadata, error_kind, retry_after
                    FROM delivery_obligations
                    WHERE state='failed' AND platform=?""", (platform,)).fetchall()
             current = {row[0]: row for row in rows}
@@ -305,11 +315,12 @@ class DeliveryObligationVerbs:
                 if row is None:
                     continue
                 (oid, session_key, row_platform, chat_id, thread_id, content, attempts, created_at,
-                 owner_pid, owner_started_at, last_error, adapter_profile, updated_at, routing_metadata) = row
+                 owner_pid, owner_started_at, last_error, adapter_profile, updated_at, routing_metadata, error_kind, retry_after) = row
                 # Exact process-start matching prevents PID reuse from stealing work.
                 if adapter_profile != expected_profile or owner_pid != pid or owner_started_at != started:
                     continue
-                if (updated_at, last_error, attempts) != (item.updated_at, item.last_error, item.attempts):
+                if (updated_at, last_error, attempts, error_kind, retry_after) != (
+                        item.updated_at, item.last_error, item.attempts, item.error_kind, item.retry_after):
                     continue  # changed since the candidate read
                 owner_guard = (now, oid, owner_pid, owner_started_at)
                 if attempts >= OBLIGATION_MAX_ATTEMPTS or (now - created_at) > OBLIGATION_STALE_AFTER_SECONDS:
@@ -321,7 +332,8 @@ class DeliveryObligationVerbs:
                     continue
                 if now < item.not_before:
                     continue  # the platform's wait or the backoff has not passed
-                # The claim clears the stale error: this is a fresh attempt.
+                # Keep typed fields until settlement: an unsent claim can be refunded
+                # without losing the platform wait, even if the error text was opaque.
                 cursor = conn.execute(
                     """UPDATE delivery_obligations
                        SET state='attempting', attempts=attempts+1, updated_at=?, last_error=NULL
@@ -330,7 +342,7 @@ class DeliveryObligationVerbs:
                 if cursor.rowcount:
                     claimed.append(_claimed_row(oid, session_key, row_platform, chat_id, thread_id, content,
                                                 attempts, adapter_profile, needs_marker=True, runtime=True,
-                                                flood=is_flood_error(last_error), last_error=last_error,
+                                                flood=is_flood_error(last_error, error_kind, retry_after), last_error=last_error,
                                                 routing_metadata=routing_metadata))
             return tuple(claimed)
         with translated():
@@ -343,14 +355,15 @@ class DeliveryObligationVerbs:
             return ()
         def _read(conn):
             return conn.execute(
-                """SELECT platform, adapter_profile, updated_at, last_error, attempts, created_at
+                """SELECT obligation_id, platform, adapter_profile, updated_at, last_error, attempts, created_at, error_kind, retry_after
                    FROM delivery_obligations
                    WHERE state='failed' AND owner_pid IS ? AND owner_started_at IS ?""", (pid, started)).fetchall()
         with translated():
             rows = self._obligation_read(_read)
-        return tuple(FailedObligationRow(platform=platform, adapter_profile=adapter_profile, updated_at=updated_at,
-                                         last_error=last_error, attempts=attempts, created_at=created_at)
-                     for platform, adapter_profile, updated_at, last_error, attempts, created_at in rows)
+        return tuple(FailedObligationRow(obligation_id=oid, platform=platform, adapter_profile=adapter_profile, updated_at=updated_at,
+                                         last_error=last_error, attempts=attempts, created_at=created_at,
+                                         error_kind=error_kind, retry_after=retry_after)
+                     for oid, platform, adapter_profile, updated_at, last_error, attempts, created_at, error_kind, retry_after in rows)
 
     # The read behind the gateway's failed-day report.
     def list_undelivered_chats(self, *, since: float) -> tuple[UndeliveredChat, ...]:
@@ -386,14 +399,15 @@ class DeliveryObligationVerbs:
             return conn.execute(
                 """SELECT obligation_id, session_key, platform, chat_id, thread_id,
                           content, attempts, created_at, owner_pid,
-                          owner_started_at, last_error, adapter_profile, updated_at
+                          owner_started_at, last_error, adapter_profile, updated_at, error_kind, retry_after
                    FROM delivery_obligations
                    WHERE state='failed' AND platform=?""", (platform,)).fetchall()
         with translated():
             rows = self._obligation_read(_read)
-        return tuple(RetryCandidate(obligation_id=oid, updated_at=updated_at, last_error=last_error, attempts=attempts)
+        return tuple(RetryCandidate(obligation_id=oid, updated_at=updated_at, last_error=last_error, attempts=attempts,
+                                    error_kind=error_kind, retry_after=retry_after)
                      for (oid, _session_key, _platform, _chat_id, _thread_id, _content, attempts, _created_at,
-                          owner_pid, owner_started_at, last_error, adapter_profile, updated_at) in rows
+                          owner_pid, owner_started_at, last_error, adapter_profile, updated_at, error_kind, retry_after) in rows
                      if adapter_profile == expected_profile and owner_pid == pid and owner_started_at == started)
 
     # Non-creating probe read: sessions with an undelivered obligation, keeping the handle's own lock wait.

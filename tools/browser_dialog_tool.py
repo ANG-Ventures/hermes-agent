@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, Optional
 
+from browser import named
 from browser.supervisor import SUPERVISOR_REGISTRY
+from tools.browser_tool_session import sync_named_browser
 from tools.registry import registry
 
 BROWSER_DIALOG_SCHEMA: dict[str, Any] = {
@@ -71,6 +73,9 @@ def browser_dialog(
     task_id: Optional[str] = None,
 ) -> str:
     """Respond to a pending dialog on the active task's CDP supervisor."""
+    if closed := named.unavailable_error():
+        return json.dumps({"success": False, "error": closed})
+    sync_named_browser(task_id)
     supervisor = SUPERVISOR_REGISTRY.get(task_id or "default")
     if supervisor is None:
         return json.dumps({

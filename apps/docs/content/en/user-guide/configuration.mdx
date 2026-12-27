@@ -3373,6 +3373,8 @@ browser:
   # Optional CDP override — when set, the browser tools attach to your own
   # Chromium-family browser (as /browser connect does) instead of launching one.
   cdp_url: ""
+  # Several local browsers a chat picks by name (see Browser Automation → Named local browsers)
+  named_browsers: {}             # e.g. {work: "http://127.0.0.1:9401", shop: "http://127.0.0.1:9402"}
   use_real_profile: false        # Browse on a managed copy of your real browser profile (opt-in)
   # Dialog supervisor — how native JS dialogs (alert / confirm / prompt / beforeunload) are handled
   dialog_policy: must_respond    # must_respond | auto_dismiss | auto_accept
