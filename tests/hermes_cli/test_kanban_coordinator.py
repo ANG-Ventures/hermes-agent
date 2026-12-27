@@ -1196,6 +1196,20 @@ def test_put_backs_that_could_not_be_crossed_out_on_disk_are_still_owed(tmp_path
     assert khl.HomeLink(link.path).owed == [put_back]
 
 
+def test_a_cursor_write_that_could_not_be_written_down_is_still_sent_on_the_next_tick(tmp_path, monkeypatch):
+    from gateway import kanban_home_link as khl
+    from utils import files
+    link = khl.HomeLink(tmp_path / "gateway" / khl.STATE_FILENAME)
+    rewind = {"board": "default", "op": "rewind_notify_cursor", "sub": {"task_id": "t_1"}, "extra": {"old_cursor": 10}}
+    with monkeypatch.context() as full:
+        full.setattr(files, "atomic_json_write", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+        with pytest.raises(OSError):
+            link.owe([rewind])
+    assert link.owed == [rewind]                        # what the next tick sends before it claims
+    link.settled(list(link.owed), [0])                  # the disk is back; the home refuses it once more
+    assert khl.HomeLink(link.path).owed[0]["op"] == "rewind_notify_cursor"
+
+
 def test_a_put_back_owed_to_the_home_the_board_left_is_made_here_when_the_board_is_back(hosts, monkeypatch):
     from gateway import kanban_home_link as khl
     from hermes_cli import kanban_db_notify as kbn
@@ -1266,6 +1280,34 @@ def test_a_close_by_a_live_alerts_home_on_the_boards_home_still_wakes_it_for_the
     hosts("a")
     chat = _one_gateway_tick(monkeypatch)
     assert len(woken) == 1 and child in woken[0], (chat.sent, chat.woken, woken)
+
+
+@_TICKS
+def test_a_close_by_a_live_alerts_home_wakes_it_when_the_boards_home_did_not_say_what_it_made_ready(hosts, monkeypatch):
+    from types import SimpleNamespace
+    from gateway import kanban_alerts_home as alh
+    task = _review_handoff_on_b(_board_on_b_stale_copy_on_a(hosts) and hosts)
+    with kbc.connect_closing() as conn:
+        child = kb.create_task(conn, title="waits for it", assignee="alpha", parents=[task])
+    hosts("a")
+    woken = []
+
+    async def wake_home(_runner, _entry, text, **_kw):
+        woken.append(text)
+    monkeypatch.setattr(alh, "live_alerts_home", lambda _store, sid, _read: SimpleNamespace(session_id=sid) if sid else None)
+    monkeypatch.setattr(alh, "wake_home", wake_home)
+    _one_gateway_tick(monkeypatch)                                      # the handoff
+    del woken[:]
+    hosts("b")
+    monkeypatch.setenv("HERMES_SESSION_ID", "sess-home")                # that session closes its own card
+    with kbc.connect_closing() as conn:
+        kb.complete_task(conn, task, summary="finished on b")
+    monkeypatch.delenv("HERMES_SESSION_ID")
+    hosts("a")
+    with monkeypatch.context() as line:
+        _home_goes_quiet(line, lambda reader: reader == "notify-facts", hangs=True)
+        chat = _one_gateway_tick(line)
+    assert len(woken) == 1 and task in woken[0], (child, chat.sent, chat.woken, woken)
 
 
 class _ChatWithFiles(_Chat):

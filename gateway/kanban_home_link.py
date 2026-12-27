@@ -59,17 +59,22 @@ class HomeLink:
     def _keep(self, owed: list[dict]) -> None:
         """``owed`` is what is owed from now on. On disk first: a list that could not be written is not forgotten
         here either, so the next tick still sends it. Lock held."""
+        self._write(owed)
+        self.owed = owed
+
+    def _write(self, owed: list[dict]) -> None:
         from utils.files import atomic_json_write
         self.path.parent.mkdir(parents=True, exist_ok=True)
         atomic_json_write(self.path, {"owed": owed})
-        self.owed = owed
 
     def owe(self, items: list[dict]) -> None:
-        """Remember operations the home has not confirmed."""
+        """Remember operations the home has not confirmed. In memory first: one that could not be written is
+        still sent on the next tick, and the caller still gets the error."""
         if not items:
             return
         with self._lock:
-            self._keep(self.owed + [dict(item) for item in items])
+            self.owed = self.owed + [dict(item) for item in items]
+            self._write(self.owed)
 
     def claim_answered(self, put_backs: list[dict]) -> None:
         """The home answered a claim: the put-backs written down before it was asked are not owed."""

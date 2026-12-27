@@ -870,7 +870,8 @@ class _Collector:
                 facts["suppressed"].pop(ev_id, None)
                 facts["wake_noise"].pop(ev_id, None)
             # A path in a handoff names a file of the board's home; a file at that path here is another file.
-            self.deliveries.append({**self._delivery(row, extra, facts), "files_elsewhere": True})
+            self.deliveries.append({**self._delivery(row, extra, facts), "files_elsewhere": True,
+                                    "facts_unread": "error" in answer})
         return self.deliveries
 
     # -- the board on this computer --
