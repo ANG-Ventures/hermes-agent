@@ -305,13 +305,21 @@ def _kanban_rows(home):
     return [r for r in rows if r.get("consumer") == "kanban"]
 
 
+@pytest.fixture
+def fake_allocd(home, monkeypatch):
+    from tests.hermes_cli.test_kanban_allocd_route import FakeAllocd
+    fake = FakeAllocd()
+    monkeypatch.setenv("ALLOCD_URL", fake.url)
+    yield fake
+    fake.close()
+
+
 def _plan_mode(home, fleet, allocd, monkeypatch):
-    if allocd == "on":       # alloc_client's in-process fallback (router-off): the same ledger, allocd's own path
+    if allocd == "on":       # allocd's own host: allocd books the row, in the ledger file this dispatcher also reads
         from hermes_cli.fleet_placement import alloc_client
-        (home / "var" / "alloc").mkdir(parents=True, exist_ok=True)
-        (home / "var" / "alloc" / "router-off").write_text("", encoding="utf-8")
         monkeypatch.setattr(alloc_client, "ledger_is_local", lambda table=None, root=None: True)
-        # the fallback scores on the collector's document, not the plan's probe: the same fleet, written there
+        # allocd scores on the collector's document, not the plan's probe: the same fleet, written there
+        (home / "var").mkdir(parents=True, exist_ok=True)
         (home / "var" / "fleet-pressure.json").write_text(json.dumps({"at": fleet.t0, "hosts": {
             h: {**json.loads(fleet.text(h)), "age_s": fleet.age, "load1": 10.0, "load5": 10.0} for h in HOSTS}}),
             encoding="utf-8")
@@ -328,7 +336,7 @@ def _plan_mode(home, fleet, allocd, monkeypatch):
 @pytest.mark.parametrize("allocd", ["off", "on"])
 @pytest.mark.parametrize("unified", ["1", "0"])
 def test_two_concurrent_takes_where_only_one_fits_the_class_rule_admit_exactly_one(home, monkeypatch, allocd,
-                                                                                   unified):
+                                                                                   unified, fake_allocd):
     """Prism c8d0343d7fb6: unified_filter ran BEFORE the ledger lock, so dispatcher A passed the class rule, B booked,
     and A's locked admit() (today's rule, no holdback) booked too: two kanban leases where the holdback leaves room
     for one. ci-box at 0.880 with Prism queued: 1 kanban = 0.880 + 2/256 + 2 held = 0.8956 fits, 2 = 0.9034 does not;
@@ -338,6 +346,7 @@ def test_two_concurrent_takes_where_only_one_fits_the_class_rule_admit_exactly_o
     f = Fleet(t0)
     f.busy["ci-box"] = 0.880
     write_demand("prism", 64, PRISM_UNIT, hosts=["ci-box"], root=home, now=t0)
+    fake_allocd.clock = lambda: t0
     a, b = _plan_mode(home, f, allocd, monkeypatch), _plan_mode(home, f, allocd, monkeypatch)
     real, raced = kh.unified_filter, []
 
@@ -358,6 +367,8 @@ def test_two_concurrent_takes_where_only_one_fits_the_class_rule_admit_exactly_o
         assert "held_back:kanban for prism" in (a.refusal or b.refusal), (a.refusal, b.refusal)
     else:
         assert len(admitted) == 2 and len(rows) == 2, (a.refusal, b.refusal)
+    asked = [r["job_id"].split("#")[0] for path, r in fake_allocd.requests if path == "/admit"]
+    assert asked == (["t_b", "t_a"] if allocd == "on" else [])
 
 
 @pytest.mark.parametrize("unified,booked", [("1", (6.0, 12.0)), ("0", (2.0, 3.0))])
@@ -577,7 +588,6 @@ def remote_allocd(home, monkeypatch):
 
     def make(fleet, *, legacy=False):
         plan = _plan_mode(home, fleet, "on", monkeypatch)
-        (home / "var" / "alloc" / "router-off").unlink()
         monkeypatch.setattr(alloc_client, "ledger_is_local", lambda table=None, root=None: False)
         monkeypatch.setattr(kh, "unified_filter", lambda plan, names, job: (list(names), {}))
         fake = FakeAllocd()

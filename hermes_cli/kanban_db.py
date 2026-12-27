@@ -9706,7 +9706,7 @@ def _end_run(
         # t_26acfaa2: the release carries the run's use measured on its pool host (read after commit, never here),
         # whoever booked it: a pinned run is booked in-process, not by alloc_client (t_b160accf)
         _fp = _kh.run_footprint_target(conn, task_id, run_id)
-        on_commit(conn, lambda: _kh.release_run_reservation(_rid, _via, _fp))
+        on_commit(conn, lambda: _kh.release_run_reservation(conn, task_id, run_id, _rid, _via, _fp))
     return run_id
 
 
