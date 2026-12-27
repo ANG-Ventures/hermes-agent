@@ -155,6 +155,38 @@ def test_a_worker_the_reaper_kills_keeps_the_status_it_died_with(conn, worker, m
         assert _exits(conn, run_id) == [(proc.pid, "ended", "reaped", -signal.SIGTERM)]
 
 
+@pytest.mark.parametrize("handler", [False, True])
+def test_a_signal_after_the_signed_receipt_is_how_the_worker_ended(conn, monkeypatch, handler):
+    """Prism c1239cbc9609: it signs its receipt, hangs, and the reaper stops it. ``handler``: it catches the signal,
+    signs 128+signum and exits 0, so only the receipt names the signal."""
+    tid, run_id = _claimed(conn)
+    path = exit_file(kb.kanban_db_path(), tid, run_id)
+    path.parent.mkdir(exist_ok=True)
+    env = {**os.environ, "HERMES_KANBAN_EXIT_FILE": str(path), "HERMES_KANBAN_TASK": tid,
+           "HERMES_KANBAN_RUN_ID": str(run_id), "PYTHONPATH": os.getcwd()}
+    script = ("import os, signal, sys, time; from hermes_cli.kanban_worker_exit import write_exit_status as w\n"
+              "if sys.argv[1] == 'True': signal.signal(signal.SIGTERM, lambda s, f: "
+              "(w(128 + s, exit_class='signaled'), os._exit(0)))\n"
+              "w(0); print('signed', flush=True); time.sleep(60)")
+    proc = subprocess.Popen([sys.executable, "-c", script, str(handler)], stdout=subprocess.PIPE,
+                            env=env, start_new_session=True)
+    try:
+        monkeypatch.setitem(kb._worker_processes, proc.pid, proc)
+        assert kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+        assert proc.stdout.readline() == b"signed\n"
+        _finish(conn, tid, run_id)
+
+        def kill(pid, sig):
+            os.kill(pid, sig)
+            assert wait_until(lambda: not kb._pid_alive(pid))
+        assert kbd.reap_terminal_workers(conn, signal_fn=kill) == [tid]
+        assert _exits(conn, run_id) == [(proc.pid, "ended", "reaped", -signal.SIGTERM)]
+    finally:
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
+
+
 @pytest.mark.parametrize("sweep", [kbd.detect_crashed_workers, kbd._reclaim_dead_workers])
 @pytest.mark.parametrize("code, reason", [(0, "protocol_violation"), (7, "nonzero"),
                                           (kb.KANBAN_RATE_LIMIT_EXIT_CODE, "quota"), (None, "lost")])
@@ -366,6 +398,24 @@ def test_a_row_ends_with_its_run_where_the_reaper_does_not_reach(conn, worker, l
         proc.wait()
         kbd.reap_terminal_workers(conn)
     assert _exits(conn, run_id) == lost
+
+
+def test_the_first_end_of_a_row_stands(conn, worker, monkeypatch):
+    """Prism 726f88194843: another dispatcher ends the row between the sweep's read and its write."""
+    tid, run_id = _claimed(conn)
+    proc = worker()
+    _finish(conn, tid, run_id)
+    assert not kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+    proc.kill()
+    proc.wait()
+
+    def ended_meanwhile(pid, fingerprint):
+        with kb.connect_closing() as other, kb.write_txn(other):
+            assert krw.end(other, run_id=run_id, pid=pid, fingerprint=fingerprint, exit_reason="nonzero", exit_code=7)
+        return False
+    monkeypatch.setattr(kbd, "_worker_alive", ended_meanwhile)
+    kbd.reap_terminal_workers(conn)
+    assert _exits(conn, run_id) == [(proc.pid, "ended", "nonzero", 7)]
 
 
 def test_a_later_reading_replaces_one_that_failed(conn, worker, monkeypatch):

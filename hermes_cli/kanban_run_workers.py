@@ -129,7 +129,9 @@ def _live(conn: sqlite3.Connection, run_id: int, pid: int, fingerprint: Optional
 
 
 def _close(conn: sqlite3.Connection, row_id: int, exit_reason: str, exit_code: Optional[int]) -> None:
-    conn.execute("UPDATE run_workers SET state = 'ended', exit_reason = ?, exit_code = ?, ended_at = ? WHERE id = ?",
+    """The first end stands: the sweep reads its row before it holds the write lock."""
+    conn.execute("UPDATE run_workers SET state = 'ended', exit_reason = ?, exit_code = ?, ended_at = ? "
+                 "WHERE id = ? AND state = 'live'",
                  (exit_reason, exit_code, int(time.time()), row_id))
 
 
@@ -292,17 +294,20 @@ def _exit_seen(conn: sqlite3.Connection, w: RunWorker) -> tuple[str, Optional[in
     from hermes_cli.kanban_db_dispatch import _classify_worker_exit
     from hermes_cli.kanban_worker_exit import exit_file, read_exit_process
 
+    seen: tuple[str, Optional[int]] = ("unknown", None)
+    if _launched(w) and not kb._pid_alive(w.pid):   # alive: somebody else holds the pid now
+        child = kb._worker_processes.get(w.pid)
+        code = child.poll() if child is not None else None
+        if code is not None:   # gone since the last ``reap_worker_zombies``, which still finds it there
+            kb._record_worker_returncode(w.pid, code)
+        seen = _classify_worker_exit(w.pid)
+    if seen[0] == "signaled":   # a receipt is written before the exit: a signal that came after it ended the process
+        return seen
     path = _file(conn)
     signed = read_exit_process(exit_file(Path(path), w.task_id, w.run_id)) if path else None
     if signed is not None and signed[0] == w.pid and _same_process(signed[1], w.fingerprint):
         return kb._classify_run_exit(conn, w.task_id, w.run_id, 0)   # pid 0: the receipt only
-    if not _launched(w) or kb._pid_alive(w.pid):   # alive: somebody else holds the pid now
-        return "unknown", None
-    child = kb._worker_processes.get(w.pid)
-    code = child.poll() if child is not None else None
-    if code is not None:   # gone since the last ``reap_worker_zombies``, which still finds it there
-        kb._record_worker_returncode(w.pid, code)
-    return _classify_worker_exit(w.pid)
+    return seen
 
 
 def died(conn: sqlite3.Connection, run_id: Optional[int], pid: int, fingerprint, kind: str, code: Optional[int], *,
