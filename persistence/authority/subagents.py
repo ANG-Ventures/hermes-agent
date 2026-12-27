@@ -228,8 +228,8 @@ class SubagentLedger(Protocol):
 
     # ── run records ──
 
-    def put_subagent(self, *, subagent_id: str, write: SubagentWrite, expected: Optional[SubagentRecord], limits: Optional[SubagentLimits] = None, now: Optional[float] = None) -> bool:
-        """Upsert the row while the stored one equals ``expected`` (None: no row yet); ``created_at`` is kept on update. A cancellation on a manual claim or a running child survives a running write and overrides a resumable outcome (``stopped`` also unpins; see :meth:`supersede_subagents_for_session`). With ``limits``, :meth:`apply_subagent_limits` runs in the same write (a stopped record's write). False when the row moved, with nothing written."""
+    def put_subagent(self, *, subagent_id: str, write: SubagentWrite, expected: Optional[SubagentRecord], limits: Optional[SubagentLimits] = None, now: Optional[float] = None, patient: bool = False) -> bool:
+        """Upsert the row while the stored one equals ``expected`` (None: no row yet); ``created_at`` is kept on update. A cancellation on a manual claim or a running child survives a running write and overrides a resumable outcome (``stopped`` also unpins; see :meth:`supersede_subagents_for_session`). With ``limits``, :meth:`apply_subagent_limits` runs in the same write (a stopped record's write). ``patient`` waits for a busy store as long as a transcript write does (a child's stop record), instead of the ledgers' shorter wait. False when the row moved, with nothing written."""
         ...
 
     def start_auto_resumed_run(self, *, subagent_id: str, write: SubagentWrite, expected: SubagentRecord, owner_pid: int, now: Optional[float] = None) -> AutoStart:
