@@ -166,6 +166,30 @@ def test_the_backup_a_transfer_sends_carries_every_job_paused(tmp_path, monkeypa
             assert [j["state"] for j in cron_jobs.list_jobs(include_disabled=True)] == ["scheduled"]
 
 
+def test_a_transfer_names_the_agents_whose_chats_it_leaves_behind(tmp_path, monkeypatch, capsys):
+    """The transfer sends a full backup, which leaves out every named agent's conversations, and it hides that
+    backup's own output, so the sender has to be told here (t_a9a93455)."""
+    import sqlite3
+    import zipfile
+
+    from hermes_cli.cloud_agents import cli, transfer
+
+    home = tmp_path / ".hermes"
+    (home / "profiles" / "work").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    (home / "config.yaml").write_text("model: {}\n")
+    with sqlite3.connect(home / "profiles" / "work" / "state.db") as conn:
+        conn.execute("CREATE TABLE messages (x)")
+    conn.close()
+
+    archive, _paused = transfer.back_up(cli._say)
+
+    with zipfile.ZipFile(archive) as zf:
+        assert "profiles/work/state.db" not in zf.namelist()  # the premise: the chats are not sent
+    printed = capsys.readouterr().out
+    assert "Not in this backup" in printed and "profiles/work/state.db" in printed
+
+
 def test_a_restore_that_may_finish_on_a_second_run_lists_only_its_skipped_files_and_says_so(
         tmp_path, monkeypatch, capsys, install_memory_provider):
     """The text a failed transfer shows is the import's skipped files, not the guidance lines printed

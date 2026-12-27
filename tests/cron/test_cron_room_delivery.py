@@ -63,6 +63,36 @@ def test_room_target_resolves_and_posts_job_output(room_store, monkeypatch):
     assert posts[0]["actor"] == {"kind": "user", "id": "cron:j1", "display_name": "Digest"}
 
 
+def _member_prompt(db) -> str:
+    """The prompt of the turn the room's planner starts next."""
+    from gateway import hosted_room_discussion as discussion
+    with _handle(db) as store:
+        room = dict(hosted_rooms.room_state(store, placement=_placement(db), room_id=ROOM_ID), members=MEMBERS)
+        events = hosted_rooms.read_events(store, placement=_placement(db), room_id=ROOM_ID)["events"]
+    return discussion.plan_next_task(room, events, local_profiles=("alpha", "beta")).task.payload["prompt"]
+
+
+def test_a_mentioned_members_turn_carries_the_jobs_own_limits(room_store):
+    """An @mention starts a turn that acts on the output, so that member needs the limits the job ran under;
+    the message people read in the room stays the output alone (t_a9a93455)."""
+    job = _job(prompt="Draft replies to new mail. Never send an email. Key: ghp_" + "a" * 36
+                      + " Fetch https://example.test/inbox?token=opaque-demo-credential")
+
+    assert delivery._deliver_result(job, "@alpha 3 drafts ready") is None
+
+    [post] = _posts(room_store)
+    assert post["payload"]["text"] == "@alpha 3 drafts ready"
+    assert "a" * 36 not in str(post) and "opaque-demo-credential" not in str(post)
+    prompt = _member_prompt(room_store)
+    assert prompt.index("Never send an email.") < prompt.index("3 drafts ready")
+
+
+def test_a_post_that_mentions_nobody_records_no_instructions(room_store):
+    """It starts no turn, and every post counts against the gateway's room log budget."""
+    assert delivery._deliver_result(_job(prompt="Never send an email."), "3 drafts ready") is None
+    assert "Never send an email." not in str(_posts(room_store))
+
+
 def test_unknown_room_reports_a_delivery_error(room_store):
     error = delivery._deliver_result(_job(deliver="room:nope"), "x")
 

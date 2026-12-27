@@ -4191,6 +4191,12 @@ def run_one_job(
 
     execution_id = str(job["execution_id"])
     note_cron_execution(job)
+    if extra_prompt is None:
+        # From the process that handed this run over, or stamped by trigger_job for a gateway-forwarded
+        # manual run and consumed by that occurrence's fire. Single-fire: mark_job_run clears the stamp.
+        extra_prompt = job.get("_run_prompt") or (job.get("manual_run_at") and job.get("manual_run_prompt")) or None
+    if extra_prompt:  # on this run's copy of the job: the worker process and the delivery read it there
+        job["_run_prompt"] = extra_prompt
     external_owner = os.environ.get("_HERMES_CRON_EXTERNAL_WORKER") == execution_id
     if not external_owner:
         try:
@@ -4241,12 +4247,6 @@ def run_one_job(
 
             record_unknown_worker_outcome(job, adapters=adapters, loop=loop)
             return True
-    if extra_prompt is None:
-        # Gateway-forwarded manual run stamps its prompt on the job via trigger_job; the fire that
-        # consumes the manual occurrence picks it up here. Single-fire: mark_job_run clears it.
-        _stamped = job.get("manual_run_prompt")
-        if _stamped and job.get("manual_run_at"):
-            extra_prompt = str(_stamped)
     claim = job.get("fire_claim")
     fire_owner = str(claim.get("by") or "") if isinstance(claim, dict) else ""
     execution_token = object()

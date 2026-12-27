@@ -24,9 +24,14 @@ _warned: set[Path] = set()
 
 
 def bot_chat_instructions(job: dict) -> str:
-    """The scrubbed prompt *job* ran under; empty for a script-only job, which never uses a prompt it still stores."""
+    """The scrubbed prompt *job* ran under, with the text given for this run alone; empty for a script-only job,
+    which never uses a prompt it still stores."""
     from cron.scheduler_delivery import _redact_cron_payload
-    prompt = "" if job.get("no_agent") else str(job.get("prompt") or "").strip()
+    if job.get("no_agent"):
+        return ""
+    prompt, run_prompt = (str(job.get(key) or "").strip() for key in ("prompt", "_run_prompt"))
+    if run_prompt:  # the heading the run itself saw (scheduler_prompt._build_job_prompt)
+        prompt = f"{prompt}\n\n## Run Context\n{run_prompt}".strip()
     return _redact_cron_payload(prompt, "job prompt", url_credentials=True)
 
 

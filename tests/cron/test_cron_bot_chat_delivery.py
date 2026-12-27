@@ -160,6 +160,63 @@ def test_the_follow_up_turn_carries_the_jobs_own_prompt(tmp_path, monkeypatch, p
     assert "a" * 36 not in message and "opaque-demo-credential" not in message
 
 
+@pytest.mark.parametrize("route", ["in process", "worker process", "recovered receipt"])
+def test_text_given_for_one_run_reaches_the_run_and_the_follow_up_turn(tmp_path, monkeypatch, route):
+    """``cronjob(action='run', prompt=...)`` can carry a limit for that run alone. The turn that acts on the
+    output needs it as much as the stored prompt, whichever process ran or finished the job (t_a9a93455)."""
+    import json
+
+    from bots import live_delivery as mailbox
+    from cron import delivery_queue, executions, jobs, scheduler, scheduler_authority
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "state.db").write_text("")
+    monkeypatch.setattr(delivery_queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    admitted, ran_with, handed_off = [], [], []
+
+    def fake_deliver(home, owner, message, *, delivery_id, notification_category="result"):
+        admitted.append(message)
+        return {"status": "settled", "message": message, "delivery_id": delivery_id}
+
+    def fake_run_job(job, *, extra_prompt=None, **_kw):
+        ran_with.append(extra_prompt)
+        return True, "document", "3 drafts ready", None
+
+    monkeypatch.setattr(mailbox, "find_canonical_live_owner", lambda home: {"session_id": "bot"})
+    monkeypatch.setattr(mailbox, "deliver_to_live_owner", fake_deliver)
+    monkeypatch.setattr(scheduler, "run_job", fake_run_job)
+    monkeypatch.setattr(scheduler, "_launch_external_cron_worker",
+                        lambda job: route == "worker process" and not handed_off.append(json.dumps(job)))
+    only_now = "Only today: do not contact Dana. Key: ghp_" + "a" * 36
+    with jobs.use_cron_store(tmp_path):
+        job = jobs.create_job(prompt="Draft replies to new mail.", schedule="every 1h", deliver="bot-chat")
+        if route == "recovered receipt":
+            fire = executions.create_execution(job["id"], source="test")["id"]
+            with executions._transaction() as conn:  # a firer that died before its tail
+                conn.execute("UPDATE executions SET process_id=?,pid=? WHERE id=?", ("old-owner", 999999, fire))
+            journal = scheduler_authority.journal_path(job["id"], fire)
+            journal.parent.mkdir(parents=True, exist_ok=True)
+            journal.write_text(json.dumps({
+                "params": {"job_id": job["id"], "request_id": fire, "extra_prompt": only_now},
+                "refusal": [True, "document", "3 drafts ready", None], "job": job}))
+            scheduler_authority.reconcile_pending()
+        else:
+            scheduler.run_one_job(dict(job), extra_prompt=only_now)
+            for payload in handed_off:  # what the worker process reads back
+                worker_job = json.loads(payload)
+                monkeypatch.setenv("_HERMES_CRON_EXTERNAL_WORKER", worker_job["execution_id"])
+                scheduler.run_one_job(worker_job)
+            assert ran_with == [only_now]
+        delivery_queue.drain(lambda queued, text, for_failure: scheduler._deliver_result(
+            queued, text, for_failure=for_failure))
+        assert only_now not in json.dumps(jobs.get_job(job["id"]))  # one run only
+
+    [message] = admitted
+    assert message.index("Draft replies to new mail.") < message.index("do not contact Dana") \
+        < message.index("3 drafts ready")
+    assert "a" * 36 not in message
+
+
 def test_failure_notice_reaches_the_owner_as_a_diagnostic(tmp_path, monkeypatch):
     """A delivered ``for_failure`` notice keeps ``notification_category="diagnostic"`` through
     the owner transport (R1/R2 minor: the category was accepted but dropped)."""
