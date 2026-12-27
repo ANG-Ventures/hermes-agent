@@ -323,16 +323,16 @@ def _refuse_unfit(old: dict, new: dict, origin: str = "") -> None:
     other new home starts no card on itself (:func:`guest_home`), so without a pool its dispatcher starts none. A
     return to the first computer is never refused for its count of pool hosts: it starts its own cards."""
     problems = list(new["problems"])
-    first = new["host"] == (origin or old["host"])
+    home_again = bool(origin) and new["host"] == origin
     if new["commit"] != old["commit"]:
         problems.append(f"it runs commit {new['commit']}, the old home {old['host']} runs {old['commit']}")
     if old["pool_hosts"] and new.get("pool_off"):
         problems.append(f"{old['host']} places cards on {old['pool_hosts']} pool host(s) and the dispatcher there "
                         f"would place none: {new['pool_off']}")
-    elif old["pool_hosts"] and not new["pool_hosts"] and not first:
+    elif old["pool_hosts"] and not new["pool_hosts"] and not home_again:
         problems.append(f"{old['host']} places cards on {old['pool_hosts']} pool host(s); fleet/kanban-pool.json and "
                         "fleet/fleet-roles.json name none there")
-    elif not first and (new.get("pool_off") or not new["pool_hosts"]):
+    elif new["host"] != (origin or old["host"]) and (new.get("pool_off") or not new["pool_hosts"]):
         problems.append("its dispatcher would start no card: a home the board moved to starts none on itself, and it "
                         "places none on a pool host ("
                         + (new.get("pool_off") or "fleet/kanban-pool.json and fleet/fleet-roles.json name none there") + ")")
