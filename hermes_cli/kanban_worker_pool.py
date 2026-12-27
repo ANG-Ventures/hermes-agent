@@ -60,6 +60,7 @@ from hermes_cli import placement_ledger as _ledger
 from hermes_cli import allocation_policy as _policy
 from hermes_cli.config_backend import config_exists
 from hermes_cli.kanban_coordinator import key_here
+from hermes_cli.kanban_host_capabilities import read_ssh_skills, skill_host_bound
 
 logger = logging.getLogger(__name__)
 
@@ -280,9 +281,7 @@ class PoolConfig:
     # ``{host: {alias: user}}``: the login ``ssh -G <alias>`` resolves to for
     # the worker user on that host (:func:`read_reach_logins`, t_8c580b20).
     reach_logins: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
-    # Skills whose card drives a fleet HOST over ssh, from the skill index
-    # (:func:`kanban_host_capabilities.ssh_skills`, t_7648ee45): the card is
-    # host-bound. None = no verified index: any skill binds (fail closed).
+    # Index skills that drive a fleet HOST over ssh (:func:`read_ssh_skills`). None = no verified index: any binds.
     ssh_skills: Optional[frozenset] = None
 
 
@@ -425,7 +424,6 @@ def derived_profiles(profiles_dir: Path, studio_only: Iterable[str]) -> Tuple[st
 def read_pool(fleet_dir: Path, *, kanban_cfg: Optional[Mapping] = None) -> PoolConfig:
     """The pool, drift-checked (PRD §5.1). Never raises: a refusal is an empty
     pool plus a warning."""
-    from hermes_cli import kanban_host_capabilities as _khc
     fleet_dir = Path(fleet_dir)
     try:
         roles_doc = _read_json(fleet_dir / ROLES_FILE)
@@ -555,7 +553,7 @@ def read_pool(fleet_dir: Path, *, kanban_cfg: Optional[Mapping] = None) -> PoolC
         pin_aliases=pin_aliases(fleet_dir),
         caps=caps,
         reach_logins=reach_logins,
-        ssh_skills=_khc.ssh_skills(fleet_dir),
+        ssh_skills=read_ssh_skills(fleet_dir),
     )
 
 
@@ -985,8 +983,8 @@ def known_ssh_hosts(fleet_dir: Path, *, ssh_config: Optional[Path] = None) -> Op
 
 
 # A declared reach target (t_efd1497a): ``reach: dell-rugged`` / ``reach: ci-box, nas-fleet``. Only this line (or a
-# skill the index marks fleet-ssh / a manifest target) binds host_reach in :func:`reach_allowed_hosts`. An ssh example in prose
-# (what :func:`host_bound_targets` reads) is reported by :func:`host_reach_prose` and does not pin (Apollo 2026-11-19:
+# skill the index marks fleet-ssh / a manifest target) binds host_reach in :func:`reach_allowed_hosts`. An ssh example
+# in prose (what :func:`host_bound_targets` reads) is reported by :func:`host_reach_prose` and does not pin (Apollo 2026-11-19:
 # t_a0f9580e, a design-only card, was held on host_reach for quoting ``ssh root@dell-rugged true``).
 REACH_LINE_RE = re.compile(r"^[ \t]*reach:[ \t]*(.*?)[ \t]*\r?$", re.IGNORECASE | re.MULTILINE)
 _REACH_NOTE_RE = re.compile(r"\s(?:\u2014|\u2013|--|#)|[(#]")
@@ -1016,24 +1014,14 @@ def host_reach_prose(body: Optional[str], aliases: Iterable[str], *, pin_hosts: 
     return tuple(a for a in named if a not in declared)
 
 
-def skill_host_bound(skills: Iterable[str], ssh_skills: Optional[Collection[str]]) -> bool:
-    """Does one of the card's skills drive a fleet host over ssh? ``ssh_skills`` is
-    :attr:`PoolConfig.ssh_skills`; None (no verified index) = any skill does. Ids compare on their last part,
-    ignoring case (``operations/ssh-machines``, Prism e5e1f41acb09)."""
-    from hermes_cli import kanban_host_capabilities as _khc
-    keys = {_khc.skill_key(s) for s in (skills or ())} - {""}
-    return bool(keys) if ssh_skills is None else not keys.isdisjoint(ssh_skills)
-
-
 def host_bound_targets(body: Optional[str], skills: Iterable[str], aliases: Iterable[str],
                        *, pin_hosts: Iterable[str] = (),
                        ssh_hosts: Optional[Collection[str]] = None,
                        ssh_skills: Optional[Collection[str]] = None,
                        ) -> Tuple[bool, Tuple[str, ...]]:
-    """``(host_bound, targets)``: is this card host-bound (a skill
-    :func:`skill_host_bound` names, or a body line that addresses a probed ssh alias in an ssh shape),
-    and which aliases it names. A skill-bound card with no named alias has
-    targets ``()``: it needs a host that reaches EVERYTHING the matrix probed.
+    """``(host_bound, targets)``: is this card host-bound (:func:`skill_host_bound`, or
+    a body line that addresses a probed ssh alias in an ssh shape), and which aliases it names. A skill-bound card with
+    no named alias has targets ``()``: it needs a host that reaches EVERYTHING the matrix probed.
 
     Only ssh-shaped mentions count (``ssh [opts] [user@]ace-ai``,
     ``ace-ai:/path``, ``-H ace-ai``), never a bare word: "ci-box burst 2/6"

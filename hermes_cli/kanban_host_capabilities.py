@@ -43,7 +43,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Collection, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from hermes_cli.kanban_placement_reasons import ACCESS_CONTROL_PLANE_READ as _ACCESS_CONTROL_PLANE_READ
 
@@ -59,7 +59,7 @@ DEFAULT_MODE = WARN
 # from every SKILL.md and compares it against ``source_hash``.
 INDEX_GENERATOR = "fleet-host capabilities --sync"
 DEFAULT_ENFORCE = ("browser-session", "screen")
-# A skill that needs this drives a fleet host over ssh: its card is host-bound (:func:`ssh_skills`).
+# A skill that needs this drives a fleet host over ssh: its card is host-bound (:func:`skill_host_bound`).
 FLEET_SSH = "fleet-ssh"
 # t_f935cb6f: ``browser-session`` split into ``browser-identity`` (a signed-in identity, by lease),
 # ``browser-public`` (the agent's own Chromium) and ``lan-reach``. The old word stays an alias of
@@ -436,7 +436,7 @@ def _read_index_bytes(path: Path) -> Optional[bytes]:
     return data
 
 
-def ssh_skills(fleet_dir: Path) -> Optional[frozenset]:
+def read_ssh_skills(fleet_dir: Path) -> Optional[frozenset]:
     """The skill keys whose index row lists :data:`FLEET_SSH`. An index that is absent, unreadable or not the
     generator's verified output answers with the last one of this process that passed; None when there is none
     (the caller treats every skill as one of them). Read whatever the layer's mode is. Never raises."""
@@ -451,6 +451,14 @@ def ssh_skills(fleet_dir: Path) -> Optional[frozenset]:
     except (OSError, ValueError):
         pass   # tick() logs a bad index; here the last good one decides
     return _LAST_GOOD_SSH_SKILLS.get(str(path))
+
+
+def skill_host_bound(skills: Iterable[str], ssh_skills: Optional[Collection[str]]) -> bool:
+    """Does one of the card's skills drive a fleet host over ssh? ``ssh_skills`` is :func:`read_ssh_skills`; None
+    (no verified index) = any skill does. Ids compare on :func:`skill_key` (``operations/ssh-machines``, Prism
+    e5e1f41acb09)."""
+    keys = {skill_key(s) for s in (skills or ())} - {""}
+    return bool(keys) if ssh_skills is None else not keys.isdisjoint(ssh_skills)
 
 
 def load_map(fleet_dir: Path) -> Optional[CapabilityMap]:

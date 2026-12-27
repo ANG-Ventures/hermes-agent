@@ -61,7 +61,8 @@ def _row(at=NOW, **rc):
 def _pool(fleet: Path) -> kwp.PoolConfig:
     reach, aliases, status = kwp.read_reach(fleet, now=NOW)
     return kwp.PoolConfig(hosts=("ci-box", "ace-ai", "ace-media"), profiles=("alpha",),
-                          reach=reach, reach_aliases=aliases, reach_status=status)
+                          reach=reach, reach_aliases=aliases, reach_status=status,
+                          ssh_skills=frozenset({"ssh-machines", "fleet-host-diagnosis"}))
 
 
 def _portable(pool, *, body=None, skills=()):
