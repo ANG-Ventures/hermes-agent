@@ -1456,7 +1456,9 @@ def _cmd_list(args: argparse.Namespace) -> int:
         except Exception:
             refusals = {}
         held = klh.holds(conn, tasks)
-    if _json_out(args, [{**_task_to_dict(t), **klh.field(held.get(t.id))} for t in tasks]):
+        origins = _krs.card_origins(conn) if getattr(args, "json", False) else {}
+    if _json_out(args, [{**_task_to_dict(t), **klh.field(held.get(t.id)),
+                         **({"card_origin": origins[t.id]} if t.id in origins else {})} for t in tasks]):
         return 0
     # Passive discoverability: only multi-board users see which board this is.
     try:
