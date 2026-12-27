@@ -1,9 +1,12 @@
 """Archive a Discord thread after a delay, from the gateway (``discord_admin`` action ``archive_thread``).
 
 Any message posted to an archived thread reopens it, so a chat cannot archive its own thread during its turn: the
-final reply undoes it. The tool stores a request, one file per thread under ``<HERMES_HOME>/state``, and answers at
+final reply undoes it. The tool stores a request, one new file each under ``<HERMES_HOME>/state``, and answers at
 once. The gateway archives the thread when the delay is over and no turn runs in it, then reads the thread back. A
 request survives a gateway restart. One that fails pages #alerts, because the chat that asked is already closed.
+
+The tool may run in another process than the gateway. It only adds files; only the watcher rewrites or removes them, so
+a request made while an older one for the same thread is being carried out is never lost.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ import urllib.error
 from pathlib import Path
 from typing import Any, Optional
 
+from gateway.run_watchers_idle import _adapters
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write
 
@@ -25,6 +29,7 @@ TICK_S = 5.0
 SETTLE_S = 30.0  # after a turn was last seen running: its final messages are still being sent
 RETRY_S = 30.0
 MAX_ATTEMPTS = 4
+_unreadable: set[Path] = set()  # logged once each, not on every tick
 
 
 class ArchiveFailed(Exception):
@@ -46,25 +51,36 @@ def gateway_serves_home() -> bool:
 
 
 def request(thread_id: str, name: str, delay_s: int) -> float:
-    """Store the request (a later one for the same thread replaces it); returns when it is due."""
-    due_at = time.time() + delay_s
-    atomic_json_write(_requests_dir(get_hermes_home()) / f"{thread_id}.json",
+    """Store the request (a later one for the same thread replaces it); returns when it is due.
+
+    Never sooner than SETTLE_S: the turn that asks can end, its reply unsent, before the watcher first looks."""
+    due_at = time.time() + max(delay_s, SETTLE_S)
+    atomic_json_write(_requests_dir(get_hermes_home()) / f"{thread_id}-{time.time_ns()}.json",
                       {"thread_id": thread_id, "name": name, "due_at": due_at, "attempts": 0})
     return due_at
 
 
 def _pending(home: Path) -> list[tuple[Path, dict[str, Any]]]:
-    found = []
-    for path in sorted(_requests_dir(home).glob("[0-9]*.json")):
+    """The newest request of each thread; older ones are removed."""
+    found: dict[str, tuple[Path, dict[str, Any]]] = {}
+    for path in sorted(_requests_dir(home).glob("[0-9]*.json")):  # by thread, then by time of the request
         try:
             entry = json.loads(path.read_text(encoding="utf-8-sig"))
-            found.append((path, {**entry, "due_at": float(entry["due_at"]), "thread_id": str(entry["thread_id"])}))
-        except FileNotFoundError:
+            entry = {**entry, "due_at": float(entry["due_at"]), "thread_id": str(entry["thread_id"])}
+        except OSError:
+            if path not in _unreadable:
+                _unreadable.add(path)
+                logger.error("thread archive: request %s cannot be read; kept", path.name, exc_info=True)
             continue
-        except (OSError, ValueError, KeyError, TypeError):
-            logger.error("thread archive: request %s is unreadable; dropped", path.name, exc_info=True)
+        except (ValueError, KeyError, TypeError):
+            logger.error("thread archive: request %s is not valid; dropped", path.name, exc_info=True)
             path.unlink(missing_ok=True)
-    return found
+            continue
+        older = found.get(entry["thread_id"])
+        if older:
+            older[0].unlink(missing_ok=True)
+        found[entry["thread_id"]] = (path, entry)
+    return list(found.values())
 
 
 def _is_archived(thread: dict[str, Any]) -> bool:
@@ -100,7 +116,11 @@ def _page(text: str) -> bool:
 
 
 def _turn_running(runner: Any, thread_id: str) -> bool:
-    return any(thread_id in key.split(":") for key, _agent in runner._running_agent_items())
+    """A turn runs in the thread, or its adapter is still sending the reply (``_active_sessions``)."""
+    keys = [key for key, _agent in runner._running_agent_items()]
+    for adapter in _adapters(runner):
+        keys.extend(getattr(adapter, "_active_sessions", None) or ())
+    return any(thread_id in key.split(":") for key in keys)
 
 
 async def _due(runner: Any, home: Path) -> list[tuple[Path, dict[str, Any]]]:
@@ -108,7 +128,7 @@ async def _due(runner: Any, home: Path) -> list[tuple[Path, dict[str, Any]]]:
     due = []
     for path, entry in await asyncio.to_thread(_pending, home):
         now = time.time()
-        if _turn_running(runner, entry["thread_id"]):
+        if "page" not in entry and _turn_running(runner, entry["thread_id"]):
             if entry["due_at"] < now + SETTLE_S:
                 await asyncio.to_thread(atomic_json_write, path, {**entry, "due_at": now + SETTLE_S})
         elif entry["due_at"] <= now:
@@ -116,24 +136,36 @@ async def _due(runner: Any, home: Path) -> list[tuple[Path, dict[str, Any]]]:
     return due
 
 
+async def _try_again(path: Path, entry: dict[str, Any], why: str) -> bool:
+    """Keep the request for another attempt; False when the attempts are used up."""
+    attempts = int(entry.get("attempts", 0)) + 1
+    logger.warning("thread archive: %s attempt %d failed: %s", entry["thread_id"], attempts, why)
+    if attempts >= MAX_ATTEMPTS:
+        return False
+    await asyncio.to_thread(atomic_json_write, path, {
+        **entry, "attempts": attempts, "due_at": time.time() + RETRY_S * attempts})
+    return True
+
+
 async def _carry_out(path: Path, entry: dict[str, Any]) -> None:
-    """Archive the thread and drop the request, or keep it for another attempt."""
+    """Archive the thread and drop the request, or keep it for another attempt. A request that failed for good
+    carries its #alerts line as ``page`` until that is posted."""
     thread_id = entry["thread_id"]
-    try:
-        await asyncio.to_thread(_archive, thread_id)
-    except ArchiveFailed as exc:
-        attempts = int(entry.get("attempts", 0)) + 1
-        if exc.retry and attempts < MAX_ATTEMPTS:
-            logger.warning("thread archive: %s attempt %d failed: %s", thread_id, attempts, exc)
-            await asyncio.to_thread(atomic_json_write, path, {
-                **entry, "attempts": attempts, "due_at": time.time() + RETRY_S * attempts})
+    if "page" not in entry:
+        try:
+            await asyncio.to_thread(_archive, thread_id)
+        except ArchiveFailed as exc:
+            if exc.retry and await _try_again(path, entry, str(exc)):
+                return
+            logger.error("thread archive: %s failed: %s", thread_id, exc)
+            entry = {**entry, "attempts": 0, "page": (
+                f"⚠️ Discord thread not archived: **{entry.get('name') or thread_id}** (<#{thread_id}>). {exc}")}
+        else:
+            logger.info("thread archive: %s archived, read back as archived", thread_id)
+    if "page" in entry and not await asyncio.to_thread(_page, entry["page"]):
+        if await _try_again(path, entry, "the #alerts line was not posted"):
             return
-        logger.error("thread archive: %s failed after %d attempt(s): %s", thread_id, attempts, exc)
-        text = f"⚠️ Discord thread not archived: **{entry.get('name') or thread_id}** (<#{thread_id}>). {exc}"
-        if not await asyncio.to_thread(_page, text):
-            logger.error("thread archive: the #alerts line for %s was not posted", thread_id)
-    else:
-        logger.info("thread archive: %s archived, read back as archived", thread_id)
+        logger.error("thread archive: gave up posting the #alerts line for %s", thread_id)
     await asyncio.to_thread(path.unlink, missing_ok=True)
 
 
@@ -154,7 +186,9 @@ async def tick(runner: Any) -> None:
             continue
         async with _profile_scope(profile_home):
             for path, entry in due:
-                await _carry_out(path, entry)
+                # Looked at again: the requests before this one can take a minute when Discord is slow.
+                if "page" in entry or not _turn_running(runner, entry["thread_id"]):
+                    await _carry_out(path, entry)
 
 
 async def watch(runner: Any) -> None:

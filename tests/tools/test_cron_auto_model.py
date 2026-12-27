@@ -574,6 +574,18 @@ class TestCreateAutoModelE2E:
         assert refused["success"] is False and "crons never run on a flagship model" in refused["error"]
         assert not JOBS_FILE.exists() or json.loads(JOBS_FILE.read_text())["jobs"] == []
 
+    @pytest.mark.parametrize("config", ["cron: {model: claude-fable-5-2}\n", "model: {default: claude-fable-5-2}\n"])
+    def test_a_job_that_inherits_a_flagship_only_default_is_refused(self, config):
+        from hermes_constants import get_hermes_home
+
+        get_hermes_home().joinpath("config.yaml").write_text(config)
+        refused = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m"))
+        assert refused["success"] is False and "crons never run on a flagship model" in refused["error"]
+        get_hermes_home().joinpath("config.yaml").write_text(
+            config + "fallback_providers: [{provider: claude-apr, model: claude-opus-5-5}]\n")
+        stored = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m"))
+        assert stored["success"] is True and not stored["job"].get("model"), stored  # still follows the default
+
     def test_update_to_a_flagship_with_no_other_model_is_refused(self):
         created = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m"))
         assert created["success"] is True, created

@@ -66,18 +66,25 @@ def admit(job_id: str, model: str, chain: Optional[list]) -> CronRoute:
 
 def admission_error(job: dict) -> Optional[str]:
     """Why a job about to be stored would be refused at its first run, or None. Told at create and update time, so
-    the caller learns it in the same turn (t_ca7c591a: a chat promised a time, and the run was refused at that time)."""
-    model = str(job.get("model") or "")
-    if job.get("no_agent") or not job.get("enabled", True) or not is_flagship(model):
+    the caller learns it in the same turn (t_ca7c591a: a chat promised a time, and the run was refused at that time).
+    The model is the one a run would resolve now, so a job without its own is checked on the default it inherits."""
+    if job.get("no_agent") or not job.get("enabled", True):
         return None
     from cron.jobs import _apply_a_lane_default_fallback
-    from cron.scheduler import _job_fallback_chain, load_config  # the scheduler imports this module
+    from cron.scheduler import _job_fallback_chain, _load_cron_job_config  # the scheduler imports this module
+    job_id = str(job.get("id") or "new")
+    try:
+        config = _load_cron_job_config(job, job_id, str(job.get("name") or job_id))
+    except RuntimeError:  # no model is configured at all: not a flagship, and the run says so
+        return None
+    if not is_flagship(config.model):
+        return None
     if not job.get("id"):  # create_job gives a new A-lane job this chain, in place of the global one
         job = dict(job)
         _apply_a_lane_default_fallback(job)
     try:
-        admit(str(job.get("id") or "new"), model, _job_fallback_chain(job, load_config() or {}))
+        admit(job_id, config.model, _job_fallback_chain(job, config.cfg))
     except CronFlagshipRefused:
-        return (f"Model '{model}' cannot run this job: {REASON}, and the job has no other model to fall back to. "
+        return (f"Model '{config.model}' cannot run this job: {REASON}, and the job has no other model to fall back to. "
                 "Nothing was saved. Pass a model that is not a flagship; 'auto' means this session's own model.")
     return None
