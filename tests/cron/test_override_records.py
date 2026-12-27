@@ -266,7 +266,7 @@ def test_record_roundtrip(live):
 
 @pytest.mark.parametrize("local", [False, True])
 @pytest.mark.parametrize("wedged", [False, True])
-def test_finished_oneshot_keeps_no_definition(live, local, wedged):
+def test_finished_oneshot_keeps_no_definition(live, monkeypatch, local, wedged):
     job = _definition(J, schedule={"kind": "once"}, repeat={"times": 1, "completed": 1})
     if not wedged:
         job.update(enabled=False, state="completed", last_run_at="2020-01-01T00:00:00Z")
@@ -315,3 +315,174 @@ def test_bad_local_and_unreadable_pause_isolate_once(live, caplog, edit):
     with rs.transaction(live.parent) as conn:
         conn.execute("DELETE FROM job_override")
     assert cj.get_job(J)["last_run_at"] == "2026-01-01T00:00:00Z"
+
+
+def _mode(monkeypatch, value):
+    """A restart of the scheduler in that mode."""
+    monkeypatch.setattr(rs, "overrides_mode", lambda: value)
+    cj._defs_cache.clear()
+
+
+def _write(path, *jobs):
+    path.write_text(json.dumps({"jobs": jobs}))
+
+
+def _file(path):
+    return {j["id"]: j for j in json.loads(path.read_text())["jobs"]}
+
+
+def _retire(path, *entries):
+    path.with_name("retired.json").write_text(json.dumps(
+        [{"id": jid, "name": "n", "retired_at": at, "by": "ace", "reason": "done", "card": "t_x"}
+         for jid, at in entries]))
+
+
+def _table(path, table):
+    with rs.connect(path.parent) as conn:
+        return conn.execute(f"SELECT * FROM {table}").fetchall()
+
+
+def _due(path):
+    """What the scheduler would fire, with every slot in the past."""
+    past = (cj._hermes_now() - cj.timedelta(seconds=5)).isoformat()
+    for job in cj.load_jobs():
+        rs.write_rows(path.parent, {job["id"]: {"next_run_at": past}})
+    return {j["id"] for j in cj.get_due_jobs()}
+
+
+def test_retired_job_stays_out_when_older_files_come_back(live, monkeypatch):
+    old = json.dumps({"jobs": [_definition(J), _definition(K)]})
+    _write(live, _definition(K))
+    _retire(live, (J, "2026-12-25T10:00:00Z"))
+    assert _due(live) == {K}
+    _retire(live)
+    for value in ("only", "both"):
+        _mode(monkeypatch, value)
+        live.write_text(old)
+        assert _due(live) == {K} and cj.get_job(J) is None and not cj.claim_job_for_fire(J)
+    assert len(_table(live, "job_retired")) == 1
+
+
+@pytest.mark.parametrize("value", ["both", "only"])
+def test_cleared_retirement_survives_a_rollback_and_a_later_one_counts(live, monkeypatch, value):
+    _mode(monkeypatch, value)
+    _write(live, _definition(J), _definition(K))
+    rs.write_rows(live.parent, {J: {"last_run_at": "x"}})
+    _retire(live, (J, "2026-12-25T10:00:00Z"))
+    assert _due(live) == {K} and J not in rs.read_all(live.parent)
+    journal = live.with_name("lifecycle.jsonl")
+    last = json.loads(journal.read_text().splitlines()[-1])
+    assert (last["event"], last["actor"], last["reason"]) == ("removed", "ace", "retired.json: done t_x")
+    with pytest.raises(ValueError):
+        cj.clear_retired_job(J, by="ace", why=" ")
+    assert cj.clear_retired_job(J, by="ace", why="needed") == ["2026-12-25T10:00:00+00:00"]
+    last = json.loads(journal.read_text().splitlines()[-1])
+    assert (last["event"], last["actor"], last["reason"]) == ("created", "ace", "retirement cleared: needed")
+    assert _table(live, "job_retired")[0][-2:] == ("ace", "needed")
+    assert _due(live) == {J, K}  # the file that still lists J
+    _retire(live, (J, "2026-12-25T11:00:00+01:00"))
+    assert _due(live) == {J, K}  # the same instant, spelled differently
+    _retire(live)
+    assert _due(live) == {J, K} and cj.clear_retired_job(J, by="ace", why="again") == []
+    _retire(live, (J, "2026-12-26T10:00:00Z"))
+    assert _due(live) == {K} and len(_table(live, "job_retired")) == 2
+
+
+@pytest.mark.parametrize("value", ["both", "only"])
+@pytest.mark.parametrize("again", [False, True])
+@pytest.mark.parametrize("loaded", [False, True])
+def test_clear_with_an_older_file_brings_the_last_definition_back(live, monkeypatch, value, again, loaded):
+    """3d8c6261fd36, 9496b35a483f and, with a load in between, 34606e35f40a."""
+    old = live.read_bytes()
+    cj.update_job(J, {"prompt": "v2"})
+    cj.pause_job(J, reason="r")
+    cj.remove_job(J)
+    _mode(monkeypatch, value)
+    live.write_bytes(old)
+    if again:
+        _retire(live, (J, "2036-12-25T10:00:00Z"))
+    assert not loaded or cj.load_jobs() == []
+    assert len(cj.clear_retired_job(J, by="ace", why="w")) == 1 + again
+    assert (cj.get_job(J)["prompt"], cj.get_job(J)["enabled"]) == ("v2", False)
+    assert _file(live)[J]["prompt"] == "v2"
+
+
+@pytest.mark.parametrize("text", ["{not json", '{"id": "x"}', '["junk", GOOD]', '[{"id": "x"}, GOOD]', *(
+    json.dumps([{"id": K, "retired_at": "2026-12-25T10:00:00Z", key: bad}])[:-1] + ", GOOD]"
+    for key in ("id", "name", "by", "reason", "card", "retired_at") for bad in (["ops"], {"a": 1}))])
+def test_unusable_file_or_entry_is_skipped(live, caplog, text):
+    """64f5ec5e6616: a list or an object in a text field."""
+    _write(live, _definition(J), _definition(K))
+    live.with_name("retired.json").write_text(
+        text.replace("GOOD", json.dumps({"id": J, "retired_at": "2026-12-25T10:00:00Z"})))
+    assert _due(live) == ({K} if text[0] == "[" else {J, K})
+    assert "retired.json" in caplog.text
+
+
+def test_mode_0_takes_no_new_retirement(live, monkeypatch):
+    _mode(monkeypatch, "0")
+    before = live.read_bytes()
+    _retire(live, (J, "2026-12-25T10:00:00Z"))
+    assert cj.load_jobs() and cj.get_job(J) and live.read_bytes() == before
+    assert not _table(live, "job_retired")
+    with pytest.raises(RuntimeError, match="records on"):
+        cj.clear_retired_job(J, by="ace", why="w")
+
+
+def test_degraded_lock_hides_the_job_and_writes_nothing(live, monkeypatch):
+    _retire(live, (J, "2026-12-25T10:00:00Z"))
+    before = live.read_bytes()
+    with monkeypatch.context() as m:
+        m.setattr(cj, "_acquire_flock", lambda fd, timeout: False)
+        assert cj.load_jobs() == [] and not _table(live, "job_retired")
+        with pytest.raises(cj.CronLockDegraded):
+            cj.clear_retired_job(J, by="ace", why="w")
+    assert live.read_bytes() == before
+    assert cj.load_jobs() == [] and _table(live, "job_retired")
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_clear_restores_no_old_runtime(live, inline):
+    """b65226c52022: neither from jobs.json nor from the mirror."""
+    cj.mark_job_run(J, True)
+    cj.maybe_flush_runtime_mirror(force=True)
+    if inline:
+        _write(live, _definition(J, last_run_at="2026-12-01T00:00:00Z"))
+    _retire(live, (J, "2026-12-25T10:00:00Z"))
+    assert cj.clear_retired_job(J, by="ace", why="w")
+    assert cj.get_job(J)["prompt"] == "do it" and not cj.get_job(J).get("last_run_at")
+
+
+def test_retirement_is_recorded_while_jobs_json_is_missing(live):
+    """e31655c610a8"""
+    old = live.read_bytes()
+    live.unlink()
+    _retire(live, (J, "2026-12-25T10:00:00Z"))
+    assert cj.load_jobs() == [] and len(_table(live, "job_retired")) == 1
+    _retire(live)
+    live.write_bytes(old)
+    assert cj.get_job(J) is None
+
+
+def test_clear_after_a_pr_took_the_definition_out(live):
+    """186bff7fc533, and 93eb61e8aa43: an entry listed twice is one removal."""
+    cj.mark_job_run(J, True)
+    cj.maybe_flush_runtime_mirror(force=True)
+    _write(live)
+    _retire(live, *[(J, "2026-12-25T10:00:00Z")] * 2)
+    assert cj.load_jobs() == []
+    assert live.with_name("lifecycle.jsonl").read_text().count('"removed"') == 1
+    assert cj.clear_retired_job(J, by="ace", why="w")
+    assert rs.strip_runtime(cj.get_job(J)) == _definition(J)
+
+
+def test_clear_refuses_a_kept_definition_of_another_job(live):
+    """b724a2c3eb0b"""
+    _write(live, _definition(J), _definition(K))
+    before = live.read_bytes()
+    cj.remove_job(J)
+    with rs.transaction(live.parent) as conn:
+        conn.execute("UPDATE job_local SET definition_json=?", (json.dumps(_definition(K)),))
+    with pytest.raises(ValueError, match="does not match"):
+        cj.clear_retired_job(J, by="ace", why="w")
+    assert live.read_bytes() == before and cj.get_job(J) is None
