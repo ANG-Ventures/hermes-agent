@@ -8059,18 +8059,17 @@ class GatewayRunner(
                 marked_this_stop.add(session_key)
             except Exception:
                 pass
-        marked = self.session_store.mark_resume_pending(session_key, reason)
+        state = self._peek_session_state(session_key)
+        marked = self.session_store.mark_resume_pending(
+            session_key, reason, turn_started_at=state.turn.started_at() if state is not None else None)
         # PHASE observability (spec 2026-07-01 restart-reboot-continuity, INV-6):
         # make the per-session mark DECISION visible — the reason chosen, whether
         # this pass counted as an interrupted-turn mark, and whether a replay-mark
         # was recorded. Session key + flags only, NO transcript content (INV-6).
         # FAIL-OPEN (INV-3): a broken/blocking-then-raising log sink must NEVER
         # abort the resume-mark (losing the mark = losing the interrupted work).
-        # Single line, no fan-out — same shape as the sibling "Shutdown phase:"
-        # logs already in stop(). LEVEL: an INTERRUPTED mark (or a replay-marked
-        # one) is the diagnostic case an operator greps when a restart goes wrong,
-        # so it logs at WARNING (survives a raised gateway.run threshold, matching
-        # the sibling drain-timeout warning); a routine clean mark stays INFO.
+        # LEVEL: an INTERRUPTED (or replay-marked) mark is what an operator greps when a
+        # restart goes wrong, so it logs at WARNING; a routine clean mark stays INFO.
         try:
             _lvl = logging.WARNING if (interrupted or alert) else logging.INFO
             logger.log(
