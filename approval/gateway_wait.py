@@ -167,7 +167,8 @@ def _await_coalesced_leader(session_key: str, leader, payload: dict):
 
 
 def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *, surface: str = "gateway",
-                            identity: str | None = None, coalesce: bool = True) -> dict:
+                            identity: str | None = None, coalesce: bool = True,
+                            authority: dict | None = None) -> dict:
     """Enqueue *approval_data*, notify the user, and block until resolved or timed
     out. Shared by the terminal command guard, the execute_code guard, the plugin
     escalation gate, and MCP elicitation. Returns ``{"resolved", "choice",
@@ -183,7 +184,9 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
 
     ``coalesce=False`` keeps this request its own prompt: a once-only action (a connector send the
     card could not fully name) is consent for this one call, so neither a parallel call nor any
-    answer to another prompt may decide it."""
+    answer to another prompt may decide it.
+
+    *authority* replaces who may answer (default: ``approval.context.exec_prompt_authority``)."""
     from approval import gate as _approval
     from agent.terminal_approval_batch import approval_published, preparing_terminal_approval, register_prepared_approval
 
@@ -201,6 +204,8 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
     owner = current(session_key)
     keys = list(approval_data.get("pattern_keys") or [])
     entry = _ApprovalEntry(approval_data)
+    if authority is not None:
+        entry.authority = authority
     if identity is not None:
         # Two commands that render alike after redaction must not share one session/always answer.
         entry.identity = _identity_digest(identity)

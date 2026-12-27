@@ -1,9 +1,11 @@
 """``gateway_restart``: an agent asks for a restart of the gateway it runs in.
 
 The terminal guard refuses a restart command typed inside the gateway (it would kill its own turn). This is the
-call that refusal names. It asks the user through the ordinary approval prompt, every time and whatever
-``approvals.mode`` says, and files a deferred request (``gateway/deferred_restart.py``) only on a yes. The
-gateway restarts once the calling turn has ended and its reply is delivered; the session then resumes.
+call that refusal names. It asks through the ordinary approval prompt, every time and whatever
+``approvals.mode`` says, and files a deferred request (``gateway/deferred_restart.py``) only on a yes from an
+admin listed for the chat (or the gateway's one owner, in their direct chat), whatever ``approvals.approvers``
+says: a restart cuts every chat on the gateway. The gateway restarts once the calling turn has ended and its reply
+is delivered; the session then resumes.
 """
 
 import json
@@ -17,7 +19,10 @@ from agent.turn_facade import detached_fork_origin
 from approval import context, gate
 from approval.prompt import request_elicitation_consent
 from gateway import systemd_scope
+from gateway.owner_reach import configured_owner_ids
+from gateway.pairing import _configured_allowlist
 from gateway.session_context import get_session_env
+from gateway.slash_access import is_private_chat, policy_for_runner_source
 from tools.registry import registry, tool_error
 
 logger = logging.getLogger(__name__)
@@ -48,6 +53,35 @@ def _nobody_to_ask(runner, session_key: str) -> str | None:
     return None
 
 
+def _is_owner(platform: str, user: str) -> bool:
+    """Whether *user* is the one person this gateway already knows as its owner on *platform*: an account in the
+    host's ``gateway.owner_reach.owner_ids``, or, with no entry there, the only id the platform's allowed-users
+    setting names."""
+    if accounts := configured_owner_ids().get(platform):
+        return user in accounts
+    return (_configured_allowlist(platform) or ("", ()))[1] == [user]
+
+
+def _approvers(runner, session_key: str) -> tuple[str, list[str], str | None]:
+    """``(who may say yes, their ids beside the listed admins, why nobody here can or None)``.
+
+    The chat's LISTED slash-command admins, as for ``session_model``'s target: no list means nobody, unlike for a
+    typed command. A direct chat with no list falls back to the gateway's one owner."""
+    entry = runner.session_store._entries.get(session_key)
+    source = runner._restored_source(entry) if entry is not None else None
+    if source is None:
+        return "", [], "this session has no chat whose admins could be asked"
+    policy = policy_for_runner_source(runner, source)
+    platform, private, user = source.platform.value, is_private_chat(source), str(source.user_id or "")
+    who = f"an admin listed in {platform}'s extra.{policy.admin_key}"
+    if policy.admin_user_ids:
+        refusal = f"only {who} may give it, and the person in this chat is not"
+        return who, [], refusal if private and user not in policy.admin_user_ids else None
+    if private and user and _is_owner(platform, user):
+        return "the owner of this gateway", [user], None
+    return who, [], f"only {who} may give it, and nobody is listed there (the owner can add their id in config.yaml)"
+
+
 def _requester() -> str:
     """The person whose message this turn answers, or what started a turn no person did."""
     actor, name, platform = (get_session_env(f"HERMES_SESSION_{key}", "") for key in (
@@ -72,18 +106,22 @@ def gateway_restart_tool(reason: str) -> str:
         return tool_error("gateway_restart needs a reason. Nothing was filed.")
     runner, session_key = _runner(), context.get_current_session_key("")
     if refusal := _nobody_to_ask(runner, session_key):
-        return tool_error(f"gateway_restart needs the user's yes, and {refusal}. Nothing was filed.")
+        return tool_error(f"gateway_restart needs an admin's yes, and {refusal}. Nothing was filed.")
+    who, approvers, refusal = _approvers(runner, session_key)
+    if refusal:
+        return tool_error(f"gateway_restart needs a yes, and {refusal}. Nothing was filed. The owner can send /restart.")
     coordinator = runner._get_deferred_restart_coordinator()
     if pending := coordinator.pending_for_session(session_key):
         return _filed(pending, "already filed")
     verdict = request_elicitation_consent(
         f"Restart the gateway: {reason}",
-        "Restarts the Hermes gateway after this turn ends. Every chat on this gateway is affected. "
-        "This approval covers one restart.",
+        f"Only {who} can approve. Restarts the Hermes gateway after this turn ends; every chat on this gateway is "
+        "affected. This approval covers one restart.",
         surface="gateway-restart", title="Restart the gateway?",
-        always_ask=True)  # approvals.mode: off does not answer it: each restart needs the owner's yes
+        always_ask=True,  # approvals.mode: off does not answer it: each restart needs the owner's yes
+        only_approvers=approvers)
     if verdict != "accept":
-        why = "the user did not answer" if verdict == "cancel" else "it was not approved"
+        why = "no admin answered" if verdict == "cancel" else "it was not approved"
         return tool_error(f"The gateway restart was not filed: {why}. Do not retry it or restart another way.")
     with _FILE_LOCK:
         if pending := coordinator.pending_for_session(session_key):
@@ -101,7 +139,7 @@ def check_gateway_restart_requirements() -> bool:
 GATEWAY_RESTART_SCHEMA = {
     "name": "gateway_restart",
     "description": (
-        "Request a restart of the gateway process this chat runs in. Asks the user to approve, then restarts after "
+        "Request a restart of the gateway process this chat runs in. Asks an admin to approve, then restarts after "
         "your current turn ends; this session resumes afterwards. The only way to restart it from here: shell "
         "restart commands are refused."
     ),

@@ -499,6 +499,11 @@ CALL_SITES = {
     ("tools/connectors/run.py", "open_and_drive"): STILL_ASKS,
     ("tools/connectors/run.py", "run_operation"): STILL_ASKS,
     ("tools/context.py", "prompt_callback_accessors"): NOT_A_PROMPT,  # carries the channel to a worker thread
+    # Its own ruling: restarting an agent's own gateway outside the automatic idle window needs the owner's yes for that
+    # instance (Discord 1586629784438440007, confirmed 2026-12-26, Discord 1586453263870591117). The tool exists by his
+    # option A: keep the guard, add a request call (Discord 1586254259731697754; card t_ac0f52a9).
+    ("tools/gateway_restart_tool.py", "_nobody_to_ask"): NOT_A_PROMPT,  # channel lookup
+    ("tools/gateway_restart_tool.py", "gateway_restart_tool"): STILL_ASKS,
     ("tools/mcp/elicitation.py", "ElicitationHandler._ask"): "mcp_approval",
     ("tools/mcp/elicitation.py", "ask_form"): "mcp_approval",
     ("tools/mcp/events.py", "_consent_error"): "mcp_event",
