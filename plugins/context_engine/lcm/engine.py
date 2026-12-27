@@ -6374,7 +6374,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             reconcile_consumed_durable_tail=reconcile_consumed_durable_tail,
         )
         new_indexes = self._rows_to_store(
-            messages, replay_messages, text_start, known_uids, reconciled_this_call=reconciled_this_call
+            messages, replay_messages, text_start, known_uids, ignored=ignored_original_messages,
+            reconciled_this_call=reconciled_this_call,
         )
         if not new_indexes:
             if cursor < n:

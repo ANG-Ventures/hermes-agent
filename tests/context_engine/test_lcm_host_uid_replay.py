@@ -7,13 +7,14 @@ import json
 import logging
 import sqlite3
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from persistence_assembly import open_persistence, profile_scope
-from plugins.context_engine.lcm import engine as lcm_engine, reconcile
+from plugins.context_engine.lcm import command, engine as lcm_engine, reconcile
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.engine import LCMEngine
 from session_rules.turns import ABSORBED_MESSAGE_UIDS, MESSAGE_UID, record_absorbed_message
@@ -480,6 +481,69 @@ def test_an_ignored_row_does_not_reserve_its_id(rig):
     assert r.rows() == [("u1", "Keep this note")]
 
 
+@pytest.mark.parametrize("already_passed", [False, True], ids=["new rows", "rows before the cursor"])
+def test_a_row_ignored_through_its_stored_copy_does_not_reserve_its_id(rig, caplog, already_passed):
+    """The row's own text matches no pattern; the stored row its ``store_id`` names does, so it is dropped."""
+    kept = {}
+    for mode in ("content", "shadow", "uid"):
+        r = rig(mode, mode).start().send([row("seed", "heartbeat"), *turns(6)])
+        seed, = r.engine._store.connection.execute("SELECT store_id FROM messages WHERE host_uid = 'seed'").fetchone()
+        r.engine._compiled_ignore_message_patterns = [
+            SimpleNamespace(pattern="^heartbeat$", search=lambda text, timeout: text == "heartbeat")]
+        pair = [row("fresh", "placeholder", store_id=seed), row("fresh", "Keep this note")]
+        with caplog.at_level(logging.INFO):
+            for _ in range(2):
+                r.send(pair if already_passed else [row("seed", "heartbeat"), *turns(6), *pair])
+        kept[mode] = [c for u, c in r.rows() if u == "fresh"]
+    assert kept["uid"] == ["Keep this note"]
+    assert kept["shadow"] == kept["content"] == ([] if already_passed else ["Keep this note"])
+    logged = [m for m in caplog.messages if "record_mismatch" in m]
+    assert len(logged) == already_passed and all("today=stored by_id=new" in m for m in logged)
+
+
+def test_a_chain_write_leaves_another_transaction_alone(rig, caplog):
+    """``/lcm doctor clean apply`` deletes in one transaction on the same connection, without the store's write lock.
+    A compaction boundary in the middle must not commit it: when the cleanup then fails, its deletes roll back."""
+    r = rig("shadow").start("old").send(turns(4)).start("current")
+
+    def boundary_then_failure(*_, **__):
+        assert r.engine._store.connection.execute("SELECT COUNT(*) FROM messages").fetchone() == (0,)
+        r.engine._record_compaction_child("parent", "child")
+        raise sqlite3.OperationalError("disk I/O error")
+
+    r.engine._archive_chunks_for_messages = boundary_then_failure
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O"):
+        command._delete_clean_candidates_atomically(r.engine, {"old"})
+    assert len(r.rows("old")) == 4
+    assert len([m for m in caplog.messages if "compaction chain write failed" in m]) == 1
+    r.engine._record_compaction_child("parent", "child")  # the connection is free again
+    assert r.engine._store.read_metadata_json("host_uid_chain:child") == ["parent"]
+
+
+def test_no_transaction_can_start_inside_a_chain_write(rig, monkeypatch):
+    r = rig("shadow").start()
+    store = r.engine._store
+    conn, real, started = store.connection, store.write_metadata_json, threading.Event()
+
+    def begin():
+        conn.execute("BEGIN IMMEDIATE")
+        started.set()
+
+    cleanup = threading.Thread(target=begin)
+
+    def write(*args, **kwargs):
+        cleanup.start()
+        assert not started.wait(0.2)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "write_metadata_json", write)
+    reconcile.host_uid.extend_chain(store, "parent", "child")
+    cleanup.join(10)
+    assert started.is_set() and conn.in_transaction  # the cleanup's own, not committed by the chain write
+    conn.rollback()
+    assert store.read_metadata_json("host_uid_chain:child") == ["parent"]
+
+
 def test_new_rows_with_the_text_of_cached_ones_keep_their_own_ids(rig):
     """No restart: the engine reuses its cached copy of rows with equal text, and that copy has the old ids."""
     r = rig().start().send([row("u1", "yes"), row("a1", "ok", "assistant")])
@@ -549,7 +613,8 @@ def test_the_lookup_only_ever_reads_lcm_db(rig, monkeypatch):
     def watched(store):
         conn = real(store)
         files.update(Path(name).name for _, _, name in conn.execute("PRAGMA database_list").fetchall())
-        return SimpleNamespace(execute=lambda sql, args: statements.append(sql) or conn.execute(sql, args))
+        return SimpleNamespace(execute=lambda sql, args: statements.append(sql) or conn.execute(sql, args),
+                               in_transaction=conn.in_transaction, _guard_lock=conn._guard_lock)
 
     monkeypatch.setattr(host_uid, "_connection", watched)
     for mode in ("uid", "shadow"):
@@ -557,6 +622,7 @@ def test_the_lookup_only_ever_reads_lcm_db(rig, monkeypatch):
         child = rotated(r, turns(12))
         r.start("child").send([*without(child, 2), row("c2", "after a restart")])
         r.start("child").send([row("c3", "asked in the child"), row("c4", "after a restart")])
+        assert r.engine._store.read_metadata_json("host_uid_chain:child") == [SID]  # the ancestors were looked up too
     assert files == {"lcm.db"}
     assert any("COUNT(*)" in s for s in statements) and all(s.startswith("SELECT ") for s in statements)
 

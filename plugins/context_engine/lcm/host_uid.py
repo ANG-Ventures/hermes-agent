@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, TypeGuard
 
 from .config import REPLAY_IDENTITY_MODES as MODES
-from .sqlite_util import StoreClosed
+from .sqlite_util import GuardedConnection, StoreClosed
 from .store import MessageStore
 
 __all__ = ["MODES", "Known", "Seen", "extend_chain", "first_time", "has_unbound_rows", "known", "new_rows",
@@ -70,7 +70,7 @@ def same_ids(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
     return all(one.get(key) == other.get(key) for key in ("message_uid", "_absorbed_message_uids"))
 
 
-def _connection(store: MessageStore) -> sqlite3.Connection:
+def _connection(store: MessageStore) -> GuardedConnection:
     conn = store.connection
     if conn is None:
         raise StoreClosed(f"LCM message store {store.db_path} is closed")
@@ -203,16 +203,19 @@ def _chain(store: MessageStore, session_id: str, seen: Seen | None = None) -> li
 
 
 def extend_chain(store: MessageStore, parent: str, child: str) -> None:
-    """Record that a compaction of *parent* opened *child*. A write that fails halfway is rolled back: an open
-    transaction would keep the file locked for every other writer."""
+    """Record that a compaction of *parent* opened *child*, in a transaction of its own. The connection's lock keeps
+    another thread's transaction (``/lcm doctor clean apply`` takes no store lock) from starting halfway, and one that is
+    already open is left alone: this commit would make it permanent. Without the record, a kept row can be stored twice
+    but none is lost. A write that fails halfway is rolled back, or it would keep the file locked for every writer."""
     ancestors = [sid for sid in _chain(store, parent) if sid != child][:_MAX_ANCESTORS]
     conn = _connection(store)
-    with store._write_lock:  # so that the transaction rolled back is this one
-        within = conn.in_transaction
+    with store._write_lock, conn._guard_lock:
+        if conn.in_transaction:
+            raise sqlite3.OperationalError("another transaction is open on this connection")
         try:
             store.write_metadata_json([_chain_key(child)], json.dumps(ancestors), skip_unchanged=True)
         finally:
-            if conn.in_transaction and not within:
+            if conn.in_transaction:
                 conn.rollback()
 
 

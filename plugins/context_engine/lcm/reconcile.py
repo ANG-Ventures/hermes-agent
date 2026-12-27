@@ -1181,28 +1181,32 @@ class ReconcileMixin:
         start: int,
         known: Optional[dict[str, host_uid.Known]],
         *,
+        ignored: List[bool],
         reconciled_this_call: bool,
     ) -> list[int]:
         """Indexes of the rows to store. Today's answer is every row from ``start``. The ids answer for each row that
-        has one; ``uid`` uses their answer, ``shadow`` uses today's and logs each difference."""
+        has one; ``uid`` uses their answer, ``shadow`` uses today's and logs each difference. ``ignored`` marks the
+        rows this ingest drops, also those only their stored copy shows to match an ignore pattern."""
         todays = list(range(start, len(messages)))
         if self._config.replay_identity == "shadow":
             if reconciled_this_call:
                 self._host_uid_seen = None
             with self._comparison_guard("comparison"):
-                self._log_id_differences(messages, replay_messages, start)
+                self._log_id_differences(messages, replay_messages, start, ignored)
         if known is None:
             return todays
         with_id = self._rows_missed_by_text(messages, range(start), known)
-        # An ignored row is never stored, so its id must not make a later row with that id a repeat.
         with_id += [idx for idx in todays if host_uid.uids_of(messages[idx]) and not self._is_ignored_row(messages[idx])]
+        # An ignored row is never stored, so its id must not make a later row with that id a repeat.
+        with_id = [idx for idx in with_id if not ignored[idx]]
         new = {with_id[at] for at in host_uid.new_rows([messages[idx] for idx in with_id], known)}
         again = [idx for idx in with_id if idx not in new]
         self._count_changed_texts(replay_messages, [idx for idx in again if idx >= start], known)
         return sorted(new.union(todays).difference(again))
 
     def _log_id_differences(
-        self: LCMEngine, messages: List[Dict[str, Any]], replay_messages: List[Dict[str, Any]], start: int
+        self: LCMEngine, messages: List[Dict[str, Any]], replay_messages: List[Dict[str, Any]], start: int,
+        ignored: List[bool],
     ) -> None:
         """``shadow``: log each row where the ids and today's answer differ. Compares the rows today stores and the
         earlier ones not compared since the last rebind."""
@@ -1220,6 +1224,7 @@ class ReconcileMixin:
         if missed and host_uid.has_unbound_rows(self._store, self._session_id, seen):
             missed = []  # the unknown id may be that row's: stored before the ids, or before the host gave it one
         with_id = missed + [idx for idx in uids if idx >= start and not self._is_ignored_row(messages[idx])]
+        with_id = [idx for idx in with_id if not ignored[idx]]
         new = {with_id[at] for at in host_uid.new_rows([messages[idx] for idx in with_id], known)}
         again = [idx for idx in with_id if idx >= start and idx not in new]
         self._count_changed_texts(replay_messages, again, known)
