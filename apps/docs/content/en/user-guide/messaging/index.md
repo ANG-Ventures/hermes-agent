@@ -397,7 +397,7 @@ gateway:
   the API server cancels nothing, unless it answers the question itself.
 - The call is placed only when the text was confirmed as received. At most 8 texts go out per day. Calls have no cap of their own.
 - Open questions are kept in memory: a restart forgets them. If a gateway on the host restarted or reconnected
-  since the question, nothing is sent. While one is starting or does not report, the text or call waits, at most 15
+  since the question, nothing is sent. While one is starting, does not report or is behind with reading, the text or call waits, at most 15
   minutes past its time; then the question is dropped.
 - Nothing is sent either while a gateway runs a platform from `owner_ids` that is down or cannot report every inbound
   event. Discord, Telegram and Matrix can; Discord cannot while the bot is in a voice channel, and Telegram cannot in

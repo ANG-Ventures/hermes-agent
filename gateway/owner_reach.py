@@ -12,7 +12,7 @@ reach no gateway: they are read from the host's text store before every text and
 Each gateway is its own process, so each writes a small beat file under ``<root>/state/owner-reach/gateways``:
 since when it has listened without a gap, up to when every platform is known to have been read, and the owner's last
 event there. A text or call needs every live gateway on this host that runs such a platform to have been read up to
-the due time. While one still starts or does not report, it waits, at most ``HOLD_S`` past the due time. A gateway that
+the due time. While one still starts, does not report or has not read that far, it waits, at most ``HOLD_S`` past the due time. A gateway that
 restarted or reconnected since the question was asked means "unknown", and so does a clock set back. Unknown means no
 text, no call. Known limit: a clock that jumps forward makes a question look older than it is, so its text can go out
 early.
@@ -303,6 +303,8 @@ class OwnerReach:
             return _NotYet(f"unknown: {name} does not report")
         if beat["listening_since"] is None or beat["listening_since"] > q.since:
             return f"unknown: {name} was not listening the whole time ({beat['deaf']})"
+        if beat["heard_until"] < q.due:  # after a stall the platform's next answer still brings what he sent meanwhile
+            return _NotYet(f"unknown: {name} has not read its input up to the due time")
         return float(beat["heard_until"])
 
     def _hand_contact(self, q: _Question) -> str:
@@ -778,7 +780,7 @@ def _intake(runner: Any, ids: dict[str, frozenset[str]]) -> tuple[str, Optional[
             if platform.value not in ids:
                 continue
             age = adapter.intake_age
-            if age is None or age > BEAT_STALE_S:
+            if age is None:
                 return f"{platform.value} intake not certain", 0.0
             oldest = max(oldest or 0.0, age)
     return "", oldest
