@@ -2312,22 +2312,25 @@ _CONVERSATION_SCOPED_STATE: tuple = (
     "_transcript_lag_streaks")
 
 
-def _resolve_runtime_agent_kwargs(target_model: Optional[str] = None) -> dict:
+def _resolve_runtime_agent_kwargs(target_model: Optional[str] = None, channel: Optional[ChannelOverride] = None) -> dict:
     """Resolve provider credentials for gateway-created AIAgent instances.
     ``resolve_runtime_provider()`` may fall back to env vars; behavioral config is config.yaml only.
     An ``AuthError`` from the primary walks the configured fallback chain through the shared
-    ``resolve_runtime_with_fallback`` (the gateway keeps no resolver loop of its own). ``target_model``: a provider-less override's."""
+    ``resolve_runtime_with_fallback`` (the gateway keeps no resolver loop of its own). ``target_model``: a provider-less override's.
+    ``channel``: an override with its own ``fallback_providers``; its provider and chain replace the root ones."""
+    from gateway.channel_pin import channel_fallback_chain
     from hermes_cli.runtime_provider import (
         resolve_runtime_with_fallback, format_runtime_provider_error, _get_model_config)
 
-    # Capture primary provider/model from config before the try block so we
-    # can include it in the fallback notice if the primary fails (#74349).
+    # Read before the try block: the fallback notice names the primary that failed (#74349).
     _model_cfg = _get_model_config()
     _primary_model = (target_model or _model_cfg.get("default") or "").strip()
-    _primary_provider = (_model_cfg.get("provider") or "").strip()
+    _own_provider = channel.provider if channel else None
+    _primary_provider = (_own_provider or _model_cfg.get("provider") or "").strip()
 
     try:
-        runtime, fallback_entry = resolve_runtime_with_fallback(_load_gateway_config(), target_model=_primary_model or None)
+        _cfg = {"fallback_providers": channel_fallback_chain(channel)} if channel else _load_gateway_config()
+        runtime, fallback_entry = resolve_runtime_with_fallback(_cfg, requested=_own_provider, target_model=_primary_model or None)
     except Exception as exc:
         raise RuntimeError(format_runtime_provider_error(exc)) from exc
 
@@ -2937,8 +2940,8 @@ def _get_channel_override(
     config: GatewayConfig, platform: Platform, chat_id: str, *, thread_id: Optional[str] = None,
     parent_id: Optional[str] = None) -> Optional[ChannelOverride]:
     """Per-channel override via chat_id, then thread_id, then parent_id, then the platform's
-    ``'*'`` entry (per-platform default); None if absent. A persisted chat pin still wins: the
-    session tier is applied after this lookup."""
+    ``'*'`` entry (per-platform default); None if absent. A persisted chat pin still wins (the
+    session tier is applied after this lookup) unless the entry sets ``pin``."""
     platforms = getattr(config, "platforms", None)
     if not platforms:
         return None
@@ -6873,20 +6876,17 @@ class GatewayRunner(
         cfg = self._channel_overrides_config(source) if source is not None else None
         if cfg and source is not None:
             ch = _get_channel_override(
-                cfg,
-                source.platform,
-                str(source.chat_id or ""),
+                cfg, source.platform, str(source.chat_id or ""),
                 thread_id=str(source.thread_id) if source.thread_id else None,
-                parent_id=str(source.parent_chat_id) if source.parent_chat_id else None,
-            )
+                parent_id=str(source.parent_chat_id) if source.parent_chat_id else None)
             if ch:
                 if ch.model:
                     model = ch.model
                 if ch.provider:
                     provider = str(ch.provider).strip().lower()
-                    _, _, api_mode = self._configured_route_identity(
-                        {"model": {"provider": provider}}
-                    )
+                    _, _, api_mode = self._configured_route_identity({"model": {"provider": provider}})
+                if ch.pin:
+                    return model, provider, api_mode
 
         lookup = persisted_route_lookup or (
             self._persisted_session_route_identity(resolved_key)

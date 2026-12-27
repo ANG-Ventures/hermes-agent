@@ -5,6 +5,8 @@ from copy import copy, deepcopy
 from typing import TYPE_CHECKING, TypedDict
 from urllib.parse import urlsplit, urlunsplit
 
+from gateway.channel_pin import is_pinned
+
 if TYPE_CHECKING:
     from gateway.session import SessionSource
 
@@ -50,8 +52,8 @@ def _resolve_session_model_settings(runner, source, cfg):
     key = runner._session_key_for_source(source)
     # A restart leaves the persisted /model pick unloaded until the next turn; read it, never rehydrate.
     store = getattr(runner, "session_store", None)
-    override = runner._session_model_override(key) or (store and store.get_model_override(key)) or {}
     channel = runner._channel_override_for(source)
+    override = {} if is_pinned(channel) else runner._session_model_override(key) or (store and store.get_model_override(key)) or {}
     defaults = {
         "model": model_cfg.get("default") or model_cfg.get("model") or "",
         "provider": model_cfg.get("provider") or "openrouter",

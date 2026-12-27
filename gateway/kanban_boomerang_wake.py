@@ -3376,6 +3376,7 @@ def _db_parent(runner: Any, home: Any) -> Any:
     usable Opus lane the parent keeps the home route and ``_cold_refusal`` says why: the dispatcher
     runs an operator override off it, and never the parent's own model."""
     from run_agent import AIAgent
+    from gateway.channel_pin import fallback_chain_for_source
     from gateway.kanban_wake_child_route import NoColdLane, cold_route
     from gateway.run_config_loaders import provider_routing_agent_kwargs
 
@@ -3389,7 +3390,7 @@ def _db_parent(runner: Any, home: Any) -> Any:
     model, runtime = runner._resolve_session_agent_runtime(
         source=home.origin, session_key=home.session_key, background=True,
     )
-    home_provider, refusal, chain = runtime.get("provider"), None, runner._refresh_fallback_model()
+    home_provider, refusal, chain = runtime.get("provider"), None, fallback_chain_for_source(runner, home.origin)
     try:
         model, runtime, chain = cold_route(model, runtime, chain, getattr(runner, "_provider_routing", None))
     except NoColdLane as exc:
@@ -3398,8 +3399,7 @@ def _db_parent(runner: Any, home: Any) -> Any:
     kw.pop("_fallback_notice", None)
     # The runtime kwargs carry no model unless a fallback route chose one; without it the child's
     # every turn sent model="" (400, puppet lane 2026-10-24). Same precedence as a gateway turn.
-    kw["model"] = model
-    kw["fallback_model"] = chain
+    kw.update(model=model, fallback_model=chain)
     # The same routing filters a live gateway turn builds its agent with; the child inherits them.
     kw.update(provider_routing_agent_kwargs(getattr(runner, "_provider_routing", None) or {}))
     agent = AIAgent(**kw, session_id=getattr(home, "session_id", None), quiet_mode=True,

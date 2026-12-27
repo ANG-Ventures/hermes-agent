@@ -18,6 +18,7 @@ from typing import Any, Optional
 
 from agent.i18n import t
 from gateway import model_cmd_timing as _mct
+from gateway.channel_pin import command_refusal, is_pinned, pick_refusal
 from gateway.platforms.event import MessageEvent
 from hermes_cli.config import atomic_config_write
 from hermes_cli.runtime_provider_missing_key import switch_probe_key
@@ -321,7 +322,7 @@ class GatewayModelCommandsMixin:
         from gateway.run import _load_gateway_config
         from hermes_cli.model_switch import canonicalise_switch_result, switch_model
 
-        skew_error = _model_switch_skew_guard()
+        skew_error = pick_refusal(self, source) or _model_switch_skew_guard()
         if skew_error:
             return None, skew_error
         # Off-loop: switch_model() can hit a synchronous models.dev fetch (15s) on a cold cache.
@@ -528,15 +529,8 @@ class GatewayModelCommandsMixin:
 
     def _channel_override_for(self, source):
         """This chat's ``channel_overrides`` entry (model/provider), or None."""
-        from gateway.run import _get_channel_override
-        cfg = self._serving_channel_config(source) if source is not None else None
-        if not cfg:
-            return None
-        return _get_channel_override(
-            cfg, source.platform, str(source.chat_id) if source.chat_id else "",
-            thread_id=str(source.thread_id) if getattr(source, "thread_id", None) else None,
-            parent_id=str(source.parent_chat_id) if getattr(source, "parent_chat_id", None) else None,
-        )
+        from gateway.run_turn_prepare import _channel_override
+        return _channel_override(self, source)
 
     def _model_switch_locks(self) -> _KeyedLocks:
         locks = self.__dict__.get("_model_switch_lock_table")
@@ -955,6 +949,8 @@ class GatewayModelCommandsMixin:
             if event.source is not None and (denied := self._check_slash_access(event.source, "model-runtime")):
                 return denied
             return await self._handle_codex_runtime_command(event, args=runtime_args)
+        if refusal := command_refusal(self, event):
+            return refusal
         timing = _mct.begin()  # phase lock_wait: a /model on any other session queues here
         exc: Optional[BaseException] = None
         render = getattr(event, "_model_selection_render", None)
@@ -1006,6 +1002,8 @@ class GatewayModelCommandsMixin:
         if request.errors:
             return None, f"❌ {request.error_messages()[0]}"
         source = self._agent_route_source(session_key)
+        if refusal := pick_refusal(self, source):
+            return None, refusal
         profile_home = None
         if source is not None and getattr(getattr(self, "config", None), "multiplex_profiles", False):
             profile_home = self._resolve_profile_home_for_source(source)
@@ -1278,7 +1276,7 @@ class GatewayModelCommandsMixin:
         channel = None
         with contextlib.suppress(Exception):
             channel = self._channel_override_for(self._agent_route_source(session_key))
-        if override:
+        if override and not is_pinned(channel):
             model = {"model": override.get("model"), "provider": override.get("provider"),
                      "source": "session override (/model)"}
         elif channel is not None and (channel.model or channel.provider):

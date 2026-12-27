@@ -482,9 +482,29 @@ Details:
 
 - `model`, `provider`, and `system_prompt` are optional. Unset fields fall back to the global defaults. A room can also set intentional silence with `allow_silence`, which overrides the platform's own `allow_silence` (below).
 - Lookup order is exact channel/thread id first, then the **parent** channel/forum id — so Discord threads inherit their parent channel's override automatically.
-- Resolution priority for the model is: session `/model` override → `channel_overrides` → global config. A user running `/model` in a chat still wins over the channel default.
+- Resolution priority for the model is: session `/model` override → `channel_overrides` → global config. A user running `/model` in a chat still wins over the channel default, unless the entry sets `pin: true`.
+- `pin: true` fixes the channel's model: `/model <name>`, the model picker and `/moa` are refused there with one line naming the channel's model, and a model someone picked in that chat earlier is ignored. `/model reset` still works and clears such a saved pick.
+- `fallback_providers` gives the channel its own [fallback chain](../features/fallback-providers.md), in the same shape as the top-level key. When it is set, a turn in that channel uses only this chain after its primary; the top-level chain is not appended. `[]` means no fallback. Unset uses the top-level chain.
 - The `system_prompt` override replaces the global gateway prompt for that channel (it is ephemeral — injected per turn, not stored in history).
-- `idle_compact_after_seconds` sets [`compression.idle_compact_after_seconds`](../configuration.mdx#context-compression) for that channel only: a positive value compacts this channel's idle chats after that many seconds (in the background, before the next message), `0` turns idle compaction off there even when the global value is on. Unset keeps the global value. It is a channel policy, so it also applies after `/new`; like the other `channel_overrides` fields, an edit takes effect after a gateway restart.
+- `idle_compact_after_seconds` sets [`compression.idle_compact_after_seconds`](../configuration.mdx#context-compression) for that channel only: a positive value compacts this channel's idle chats after that many seconds (in the background, before the next message), `0` turns idle compaction off there even when the global value is on. Unset keeps the global value. It is a channel policy, so it also applies after `/new`.
+- A running gateway picks up `channel_overrides` edits in `config.yaml` within about 30 seconds, from the next turn on. A gateway started with an explicit `--config` file needs a restart.
+
+To keep a channel (here a forum and every post in it) on chosen models only, set all three:
+
+```yaml
+platforms:
+  discord:
+    channel_overrides:
+      "123456789012345678":        # forum channel id; posts inherit it
+        model: anthropic/claude-sonnet-4.6
+        provider: anthropic
+        pin: true
+        fallback_providers:
+          - provider: openrouter
+            model: anthropic/claude-sonnet-4.6
+```
+
+The chain covers the channel's turns, `/bg` tasks and the subagents that inherit it. Auxiliary calls (compression, titles) keep their own [auxiliary settings](../configuration.mdx).
 
 ## Per-Platform and Per-Room Intentional Silence
 

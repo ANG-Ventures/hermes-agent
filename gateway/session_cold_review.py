@@ -51,6 +51,7 @@ def cold_review_parent(runner, source, session_key, session_id):
     builds one, minus the turn-only prompt pieces), inside the session's policy scope. On exit only its
     own LLM clients are released: ``close()`` would tear down the session's terminal and browser, and the
     reviewer it dispatched is detached and builds its own clients."""
+    from gateway.channel_pin import fallback_chain_for_source
     from gateway.run import _load_gateway_config, _platform_config_key
     from gateway.session_api_turn import api_runtime_locked
     from gateway.session_authorities import active_authority
@@ -88,7 +89,7 @@ def cold_review_parent(runner, source, session_key, session_id):
             session_id=session_id, platform=platform_key, gateway_session_key=session_key,
             persistence=getattr(runner, "persistence", None),
             # The session's backup providers, as its next turn would carry them: the reviewer inherits the chain.
-            fallback_model=None if api_runtime_locked() else runner._refresh_fallback_model(),
+            fallback_model=None if api_runtime_locked() else fallback_chain_for_source(runner, source),
             # The reviewer reads the transcript excerpt; this agent never runs a turn of its own.
             skip_memory=True)
         agent._end_session_on_close = False
