@@ -111,7 +111,13 @@ _EMPTY_DIR_PROTECTED_TOP_LEVEL = frozenset({
     # Per-profile user trees bootstrapped by ``profiles.py::_PROFILE_DIRS`` (#112859).
     "workspace", "plans", "home",
     # Kanban owns its own lifecycle (workspaces GC'd at terminal state, attachments live with the task).
-    "kanban"})
+    "kanban",
+    # Stores where an empty dir is structure. Git rejects a repo without ``refs/``, and packing the refs
+    # (``git gc``, a prune) leaves only empty dirs there. ``checkpoints``: the file-undo git store;
+    # ``mirrors``: bare mirrors that ``hermes kanban clone`` checkouts borrow objects from;
+    # ``sandboxes``: containers' persistent /root and /workspace (user repos, database data dirs);
+    # ``plugin-data``: plugins' and MCP servers' own stores, in formats Hermes does not know.
+    "checkpoints", "mirrors", "sandboxes", "plugin-data"})
 
 _EMPTY_DIR_SWEEP_PRUNE_DIRS = frozenset({
     ".git", "node_modules", "venv", ".venv", "site-packages", "__pycache__"})
