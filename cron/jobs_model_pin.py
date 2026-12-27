@@ -80,5 +80,7 @@ def job_as_stored(job: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any
     _apply_pin_update(job, updates)
     if "model" in updates or not job.get("id"):  # an alias is resolved when a model is written, not on other edits
         written = updates if "model" in updates else job
-        updates["model"], updates["provider"] = _resolve_stored_model_pair(written.get("model"), written.get("provider"))
+        model, provider = _resolve_stored_model_pair(written.get("model"), written.get("provider"))
+        if model != written.get("model"):  # a plain model id is still checked against the job's own provider
+            updates["model"], updates["provider"] = model, provider
     return {**job, **updates}
