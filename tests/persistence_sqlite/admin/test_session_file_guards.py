@@ -413,3 +413,39 @@ def test_prepare_leaves_a_file_that_is_at_the_name_its_probe_used_to_take(backen
     admin.prepare_session_files()
     assert theirs.read_bytes() == b"not the probe's"
     assert [entry.name for entry in (_home(scope_a) / "sessions").glob(".probe-*")] == [theirs.name]
+
+
+# ── a recovery of a store with a session in a file ──
+
+
+def test_a_recovery_reads_the_registry_whatever_else_the_store_lost_and_keeps_the_positions(backend, scope_a, tmp_path):
+    """Prism e66421b18666: with ``session_id_blocks`` gone the output had no ``file_state`` column, so the session
+    in a file was copied as one the store held whole and the report said complete. Prism 8de9c18cf7c1: the output
+    had no ``session_file_positions`` row, so put back beside the files it could neither fold nor release."""
+    from persistence.sqlite.admin import SQLiteStoreAdmin
+
+    admin = _seeded(backend, scope_a, "one", "two")
+    admin.heat_session("one")
+    path = session_file.path_for(_home(scope_a), "one")
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(INSERT, ("only in the file", "u1"))
+        conn.commit()
+    backend.close()
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:
+        positions = conn.execute("SELECT * FROM session_file_positions").fetchall()
+        conn.execute("DROP TABLE session_id_blocks")
+        conn.commit()
+    report = SQLiteStoreAdmin.recover_transcripts(store_for(scope_a), tmp_path / "recovered.db")
+    assert report["complete"] is False and report["verification"]["sessions_in_files"] == ["one"]
+    with closing(sqlite3.connect(tmp_path / "recovered.db")) as conn:
+        assert conn.execute("SELECT * FROM session_file_positions").fetchall() == positions and positions
+        assert conn.execute("SELECT COUNT(*) FROM messages WHERE session_id = 'one'").fetchone()[0] == 3
+        assert has_session_file_home(conn)  # with the guards, made after the rows were copied in
+    # Put back beside the file, the recovered store checks the session in.
+    os.replace(tmp_path / "recovered.db", store_for(scope_a))
+    for side in ("-wal", "-shm"):
+        store_for(scope_a).with_name(store_for(scope_a).name + side).unlink(missing_ok=True)
+    admin = backend.open_profile_repair(scope_a, read_only=False)
+    assert admin.fold_session("one").status == "folded"
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM messages WHERE content = 'only in the file'").fetchone()[0] == 1

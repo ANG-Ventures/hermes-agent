@@ -780,9 +780,10 @@ def has_session_file_home(conn: sqlite3.Connection) -> bool:
     return has_session_file_tables(conn) and has_session_file_guards(conn)
 
 
-def add_session_file_home(conn: sqlite3.Connection) -> None:
+def add_session_file_home(conn: sqlite3.Connection, *, guards: bool = True) -> None:
     """Add the home-file pieces a store lacks, inside the caller's write transaction. They only add: no row changes.
-    A guard trigger an earlier release declared otherwise is made again."""
+    A guard trigger an earlier release declared otherwise is made again. Without ``guards`` the triggers are left
+    for a later call: a recovery copies the rows of a session in a file into the store first."""
     for statement in SESSION_FILE_HOME_SQL:
         conn.execute(statement)
     for table, columns in SESSION_FILE_HOME_COLUMNS.items():
@@ -790,6 +791,8 @@ def add_session_file_home(conn: sqlite3.Connection) -> None:
         for column, kind in columns.items():
             if column not in there:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+    if not guards:
+        return
     found = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE ?",
                               (f"{SESSION_FILE_GUARD}%",)))
     for name, sql in session_file_guards().items():
