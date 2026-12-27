@@ -515,6 +515,7 @@ os.environ.pop("HERMES_GH_LANE", None)
 try:
     from agent.delegation_context import claim_kanban_worker_authority
     from agent.execution import enter_process, from_process_env
+    import hermes_cli.record_switch  # noqa: F401 -- the grant's questions read it; an update must not after its move
 
     claim_kanban_worker_authority()
     enter_process(from_process_env())

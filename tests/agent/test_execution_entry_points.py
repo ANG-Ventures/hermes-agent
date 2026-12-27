@@ -30,7 +30,6 @@ def clean(monkeypatch, tmp_path):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ex, "_PROCESS", ex._UNKNOWN, raising=False)
-    monkeypatch.setattr(ex, "_OWNER_PID", None, raising=False)
     monkeypatch.setattr(dc, "_LOGGED_MISMATCHES", set(), raising=False)
     return monkeypatch
 
@@ -75,7 +74,7 @@ start = {"env": {"HERMES_KANBAN_TASK": "t_1", "HERMES_KANBAN_WORKSPACE": os.getc
 m.Link = lambda *_: SimpleNamespace(read_start=lambda: start, watch=lambda: None, request=lambda *_a, **_k: None)
 m.check_ready, m.make_home, m.forward_board = (lambda _: None), (lambda *_: home), report
 out = os.dup(1)
-setsid, os.setsid = os.setsid, lambda: os.dup2(out, 1)  # main() has just sent stdout to stderr; the report needs it
+os.setsid = lambda: os.dup2(out, 1)  # main() has just sent stdout to stderr; the report needs it
 m.main()
 """
 
@@ -89,7 +88,8 @@ m.main()
                  "dispatched_worker", id="native"),
     pytest.param("import hermes_cli.main; from tools import delegation_unit_worker as m; m.read_unit = report; m.run()",
                  "delegation_unit", id="unit"),
-    pytest.param(_LOOP_REMOTE, "dispatched_worker", id="loop-remote"),
+    pytest.param(_LOOP_REMOTE, "dispatched_worker", id="loop-remote",
+                 marks=pytest.mark.platforms("posix")),  # it calls os.setsid: pool hosts are POSIX
 ])
 def test_a_worker_process_owns_its_card_and_a_hermes_started_from_it_does_not(clean, start, kind):
     nested = f"NESTED = ''\n{_REPORT}\n{_CLI}"
@@ -255,13 +255,14 @@ def test_a_new_thread_is_still_the_process_and_a_copied_context_still_the_child(
 
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("entered", ["process", "context"])
-def test_a_forked_child_of_a_worker_owns_nothing(worker, entered):
-    """Prism f09196ad711f: the child inherits the value, and a context copied before the fork, but not the pid."""
+def test_a_forked_child_of_a_worker_owns_nothing(worker, request, entered):
+    """Prism f09196ad711f: the child inherits the value, and a context copied before the fork, but not the pid. Entering
+    the inherited value in the child does not bring the card back (0b7da8b0477e)."""
     _switch("on")
     parent = ex.current()
     if entered == "context":
         worker.setattr(ex, "_PROCESS", ex._UNKNOWN)
-        ex.push(parent)
+        request.addfinalizer(lambda token=ex.push(parent): ex.pop(token))
     copied = contextvars.copy_context()
 
     def look():
@@ -274,14 +275,18 @@ def test_a_forked_child_of_a_worker_owns_nothing(worker, entered):
     pid = os.fork()  # windows-footgun: ok — posix-only test
     if pid == 0:
         try:
-            os.write(write, json.dumps([look(), copied.run(look)]).encode())
+            seen = [look(), copied.run(look)]
+            with ex.enter(parent):
+                seen.append(look())
+            ex.enter_process(parent)
+            os.write(write, json.dumps([*seen, look()]).encode())
         finally:
             os._exit(0)
     os.close(write)
     os.waitpid(pid, 0)
     with os.fdopen(read, encoding="utf-8") as pipe:
         answers = json.loads(pipe.read())
-    assert answers == [["nested", False, parent.execution_id, False, False, False, ""]] * 2
+    assert answers == [["nested", False, parent.execution_id, False, False, False, ""]] * 4
     assert look()[3:] == [True, True, True, "t_1"]
 
 

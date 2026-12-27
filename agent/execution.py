@@ -12,7 +12,7 @@ import os
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Iterator
 
 KINDS = ("dispatched_worker", "delegate_child", "delegation_unit", "cron_job",
@@ -30,28 +30,22 @@ class Execution:
     run_id: int | None
     board_id: str | None
     owns_card: bool
+    pid: int = field(default_factory=os.getpid)  # where it was made; a fork inherits the value, not this pid
 
 
 _UNKNOWN = Execution(execution_id="unknown", kind="unknown", parent_id=None, session_id="", root_session_id="",
                      task_id=None, run_id=None, board_id=None, owns_card=False)
 _PROCESS = _UNKNOWN
 _ENTERED: ContextVar[tuple[Execution, ...]] = ContextVar("hermes_execution", default=())  # outermost first
-_OWNER_PID: int | None = None  # the process that entered an owning value; a fork inherits the value, not this pid
 
 
 def _in_this_process(execution: Execution) -> Execution:
-    """*execution*, or what it is in a process forked from its owner: nested, and owning nothing. Checked at each read,
+    """*execution*, or what it is in a process forked from the one that made it: nested, owning nothing. Checked at each read,
     not in an at-fork hook, so that a context copied before the fork cannot bring the ownership back."""
-    if not execution.owns_card or _OWNER_PID == os.getpid():
+    if not execution.owns_card or execution.pid == os.getpid():
         return execution
     return replace(execution, execution_id=f"{execution.execution_id}.{os.getpid()}", kind="nested",
                    parent_id=execution.execution_id, owns_card=False)
-
-
-def _note_owner(execution: Execution) -> None:
-    global _OWNER_PID
-    if execution.owns_card:
-        _OWNER_PID = os.getpid()
 
 
 def current() -> Execution:
@@ -68,13 +62,11 @@ def lineage() -> tuple[Execution, ...]:
 def enter_process(execution: Execution) -> None:
     """Make *execution* what this process is, in every thread. Only a process's entry point calls this."""
     global _PROCESS
-    _note_owner(execution)
     _PROCESS = execution
 
 
 def push(execution: Execution) -> Token[tuple[Execution, ...]]:
     """Token form of :func:`enter`, undone by :func:`pop`."""
-    _note_owner(execution)
     return _ENTERED.set((*_ENTERED.get(), execution))
 
 
