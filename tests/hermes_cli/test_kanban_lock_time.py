@@ -97,7 +97,9 @@ def test_a_heartbeat_commits_without_an_fsync_and_the_next_write_has_one_again(b
 
 
 @pytest.mark.requires_wal
-@pytest.mark.parametrize("note, at_commit", [(None, [1, 0]), ("checkpoint reached", [2, 100])])
+# From SQLite 3.51 an ordinary commit runs its checkpoint itself, after COMMIT (kanban_lock_time.commit).
+@pytest.mark.parametrize("note, at_commit", [
+    (None, [1, 0]), ("checkpoint reached", [2, 0 if sqlite3.sqlite_version_info >= (3, 51, 0) else 100])])
 def test_only_a_heartbeat_without_a_note_skips_the_commit_fsync(board, monkeypatch, note, at_commit):
     conn, tid = board
     seen, boundary = [], kbc._execute_boundary_with_retry
