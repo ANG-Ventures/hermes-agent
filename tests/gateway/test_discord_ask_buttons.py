@@ -715,6 +715,16 @@ async def test_a_question_of_a_woken_turn_in_a_thread_is_texted_with_the_link_to
 
 
 @pytest.mark.asyncio
+async def test_closing_the_first_card_does_not_leave_the_text_linked_to_it(reach):
+    adapter = _adapter()
+    adapter.channel.id, adapter.channel.guild = THREAD, SimpleNamespace(id=9)
+    await _posted(adapter, {**_question(), "ref": "r1"}, {**_question("Pay?"), "ref": "r2"})
+    from gateway import owner_reach
+    owner_reach.close("s", ["r1"])
+    assert [(q.text, q.link) for q in reach.questions.values()] == [("Pay?", "https://discord.com/channels/9/555")]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_link_lookup_keeps_the_question_and_he_can_still_cancel_it(reach):
     adapter = _adapter()
 

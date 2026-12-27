@@ -716,8 +716,11 @@ async def test_the_link_is_the_chat_when_the_message_may_not_hold_the_question(f
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kinds,exact", [((True, False), False), ((False, False), True)])
-async def test_a_batch_split_over_two_messages_has_no_exact_message(monkeypatch, kinds, exact):
+@pytest.mark.parametrize("kinds,blocking,exact", [
+    ((True, False), (True, True), False), ((True, True), (True, True), True),
+    ((False, False), (True, True), False),  # one message each: he may still need the second
+    ((False, False), (True, False), True), ((False, False), (False, True), False)])
+async def test_only_a_message_with_every_blocking_question_is_exact(monkeypatch, kinds, blocking, exact):
     from gateway import run_turn_runner_clarify_delivery as delivery
     got = []
 
@@ -730,5 +733,6 @@ async def test_a_batch_split_over_two_messages_has_no_exact_message(monkeypatch,
     monkeypatch.setattr(delivery.Asked, "posted", posted)
     ctx = SimpleNamespace(_status_chat_id="7", source=SOURCE, session_key="s", _status_thread_metadata=None)
     runner = SimpleNamespace(_ctx=ctx, _status_adapter_now=lambda: SimpleNamespace(send_ask=send_ask))
-    await delivery.ask_poster(runner, None, [{"question": "Q?", "irreversible": k, "blocking": True} for k in kinds])()
+    await delivery.ask_poster(runner, None, [
+        {"question": "Q?", "irreversible": k, "blocking": b} for k, b in zip(kinds, blocking)])()
     assert got == [exact]
