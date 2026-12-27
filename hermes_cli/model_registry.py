@@ -648,7 +648,8 @@ def registry_tier(model: Optional[str]) -> Optional[str]:
 
     Unlike the facts above, a BUILT-IN id's row counts: no built-in table holds a tier, so skipping the
     row would lift the ban on the day the id gets a built-in price. A slot resolves first, a ``lane/``
-    prefix is dropped, and the declared spellings of an id (dotted, dated, ``-900k``) read its row."""
+    or ``provider:`` prefix and a ``:tag`` are dropped, and the declared spellings of an id (dotted, dated,
+    ``-900k``) read its row."""
     view = model_meta_view()
     if not view or not isinstance(model, str) or not model.strip():
         return None
@@ -656,8 +657,10 @@ def registry_tier(model: Optional[str]) -> Optional[str]:
     from agent.model_metadata import strip_codex_context_variant_suffix
 
     resolved = str(slot_resolve(model)[0]).strip().lower()
-    bare = resolved.rsplit("/", 1)[-1]
-    names = [resolved, _split_prefixed(resolved)[1], *_spellings(bare), strip_codex_context_variant_suffix(bare)]
+    names = [resolved, _split_prefixed(resolved)[1]]
+    # Callers check before the provider is known, so ``openai-codex:<id>`` and ``<id>:free`` read every part.
+    for part in resolved.rsplit("/", 1)[-1].split(":"):
+        names += [*_spellings(part), strip_codex_context_variant_suffix(part)]
     tiers = (view.get(name, {}).get("tier") for name in names)
     return next((t.strip().lower() for t in tiers if isinstance(t, str) and t.strip()), None)
 

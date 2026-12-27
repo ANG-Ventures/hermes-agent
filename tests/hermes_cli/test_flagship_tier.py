@@ -36,6 +36,7 @@ def _rows(root, rows):
 @pytest.mark.parametrize("model", [
     NEW, "GPT-9-Nova", f"cpa/{NEW}", f"openrouter/openai/{NEW}", "nova", "cpa/nova", f"{NEW}-900k",
     "claude-nova-9.1", "claude-nova-9-1-20270101",
+    f"openai-codex:{NEW}", f"openai-codex:{NEW}-900k", "anthropic:claude-nova-9.1", f"openai/{NEW}:free",
 ])
 def test_tier_row_matches_every_spelling(home, model):
     assert mp.flagship_model_match(model, {}) == "tier: flagship"
@@ -63,6 +64,8 @@ def test_cron_run_refuses_a_tier_flagship(home):
     sol = {"provider": "cpa", "model": "gpt-9-sol"}
     with pytest.raises(CronFlagshipRefused):
         admit("j", NEW, None)
+    with pytest.raises(CronFlagshipRefused):
+        admit("j", f"openai-codex:{NEW}", None)  # the agent strips the prefix after this check
     route = admit("j", "gpt-9-sol", [{"provider": "cpa", "model": NEW}, sol])
     assert (route.chain, route.refused) == ([sol], [f"cpa/{NEW}"])
 
@@ -70,7 +73,7 @@ def test_cron_run_refuses_a_tier_flagship(home):
 def test_word_test_stays_without_a_row_or_a_tier(home):
     assert mp.flagship_model_match("claude-fable-9", {}) == "fable"  # no row
     assert mp.flagship_model_match("gpt-9-astra", {}) == "astra"  # a row without a tier
-    for ordinary in ("gpt-9-sol", "sol", "gpt-9-nova-mini", "no-such-model"):
+    for ordinary in ("gpt-9-sol", "sol", "gpt-9-nova-mini", "no-such-model", "openai-codex:gpt-9-sol", "qwen3:8b"):
         assert mp.flagship_model_match(ordinary, {}) is None
 
 
