@@ -26,6 +26,7 @@ from gateway.platforms.base_log_safety import _log_safe_path, describe_proxy_err
 from gateway.platforms.base_image_sniff import _looks_like_image
 from gateway.platforms.base_media_flags import pad_inline_flags
 from gateway.platforms.base_kanban_media import _kanban_attachment_roots, _kanban_board_db_paths
+from gateway.platforms.resolved_path_cache import ResolvedPathCache
 from gateway.run_plugin_rewire import snapshot_platform_factories, wire_platform_handlers
 from gateway.runtime_footer import footer_onto_photo_caption, send_footer_unless_captioned
 from gateway.platforms.session_model import _SessionModelSettingsMixin
@@ -1268,19 +1269,17 @@ def _resolve_path(path: Path, *, strict: bool = False, expand: bool = False) -> 
         return None
 
 
+_resolved_denied_paths = ResolvedPathCache()
+
+
 def _path_under_denied_prefix(resolved: Path) -> bool:
     """True if ``resolved`` lives under a deny-listed system path — except a denied prefix that
     IS the running user's own home: ``/root`` is listed so a non-root gateway can't deliver
     another user's home, but a root-run gateway's own deliverables live under ``$HOME=/root``.
     Credential sub-dirs (``~/.ssh``, ``~/.hermes/.env``) stay blocked (more-specific entries)."""
     home = _resolve_path(Path(os.path.expanduser("~")))
-    for denied in _media_delivery_denied_paths():
-        resolved_denied = _resolve_path(denied, expand=True)
-        if resolved_denied is None:
-            continue
-        if deny_path_under(resolved, resolved_denied) and resolved_denied != home:
-            return True
-    return False
+    denied_paths = _resolved_denied_paths.get(_media_delivery_denied_paths(), lambda p: _resolve_path(p, expand=True))
+    return any(deny_path_under(resolved, denied) and denied != home for denied in denied_paths)
 
 
 def _file_is_recently_produced(resolved: Path, window_seconds: float) -> bool:
@@ -5376,19 +5375,19 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         pre_extract = response
         # Rebind the routed profile for Docker translation and bare-path validation (#109024).
         with self._media_delivery_scope(event.source):
-            media_files, response = self.extract_media(response)
-            media_files = self.filter_media_delivery_paths(media_files, session_key=session_key)
+            media_files, response = await asyncio.to_thread(self.extract_media, response)
+            media_files = await asyncio.to_thread(self.filter_media_delivery_paths, media_files, session_key=session_key)
             images, text_content = self.extract_images(response)
             # Strip any remaining internal directives from message body (fixes #1561). _strip_media_directives
             # shares MEDIA_TAG_CLEANUP_RE, so a MEDIA: tag with an unknown extension is intentionally left in
             # the body for extract_local_files below to pick up rather than silently dropped (#34517).
-            text_content = _strip_media_directives(text_content).strip()
+            text_content = (await asyncio.to_thread(_strip_media_directives, text_content)).strip()
             if images:
                 logger.info("[%s] extract_images found %d image(s) in response (%d chars)", self.name, len(images), len(response))
             local_files = []
             if not is_ephemeral_response:
                 local_files, text_content = self.extract_local_files(text_content)
-                local_files = self.filter_local_delivery_paths(local_files, session_key=session_key)
+                local_files = await asyncio.to_thread(self.filter_local_delivery_paths, local_files, session_key=session_key)
         history = (await self._bounded_history_media_paths_for_session(session_key)
                    if local_files else None)
         if history:
@@ -5401,7 +5400,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             logger.info("[%s] extract_local_files found %d file(s) in response", self.name, len(local_files))
         # Recover text only when extraction left no attachments (#29346).
         if not (text_content or images or local_files or media_files):
-            _recovered = _strip_media_directives(response).strip()
+            _recovered = (await asyncio.to_thread(_strip_media_directives, response)).strip()
             if _recovered:
                 logger.warning("[%s] response_delivery_recovered: extract pipeline "
                                "reduced a non-empty response (%d chars) to empty with "

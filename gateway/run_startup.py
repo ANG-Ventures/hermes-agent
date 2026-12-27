@@ -345,10 +345,10 @@ class GatewayStartupMixin:
         """Kick off the boot turn-machinery warm-up so it overlaps the network-bound platform
         connects; ``_finish_startup_restore`` awaits it (bounded)."""
         from gateway.run import _startup_warmup_timeout_secs
-        if _startup_warmup_timeout_secs() <= 0:
-            self._startup_warmup_task = None
-            return
-        self._startup_warmup_task = asyncio.ensure_future(self._warm_turn_prerequisites())
+        from gateway.platforms.resolved_path_cache import warm_media_denylist
+        self._media_denylist_warmup_task = asyncio.ensure_future(warm_media_denylist())  # retained, never awaited
+        self._startup_warmup_task = (
+            asyncio.ensure_future(self._warm_turn_prerequisites()) if _startup_warmup_timeout_secs() > 0 else None)
 
     async def _run_boot_probe_in_launch_scope(self, fn):
         """Run a boot probe on the default executor, under the LAUNCH profile's scope when multiplexing (the
@@ -1108,8 +1108,8 @@ class GatewayStartupMixin:
             # Raw rows, not the replay-repaired transcript: the repair prunes a tool call left
             # unanswered by the kill, so narration written just before it would read as a final
             # reply, get ledgered, and the boot claim would clear the resume the turn needs.
-            text = self._crash_left_reply(await self.async_session_store.load_transcript_rows(session_id),
-                                          started, origin, silence_decision=decision, active_token=token)
+            text = await asyncio.to_thread(self._crash_left_reply, await self.async_session_store.load_transcript_rows(session_id),
+                                           started, origin, silence_decision=decision, active_token=token)
             if text is None or (text and not ledger_on):
                 continue  # no final reply to deliver: the turn resumes
             if text:

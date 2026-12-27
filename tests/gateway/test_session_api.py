@@ -1618,3 +1618,64 @@ async def test_session_sse_disconnect_during_flush_keeps_the_completed_reply(ada
     record = adapter._run_statuses[next(iter(adapter._run_statuses))]
     assert record["status"] == "completed", record
     assert record.get("output") == "Done."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails, output", [(False, "converted Done."), (True, "Done.")])
+async def test_session_sse_disconnect_during_media_conversion_keeps_the_completed_reply(
+    adapter, session_db, monkeypatch, fails, output,
+):
+    """The agent has returned and its reply is being converted (MEDIA: tags to data URLs) on a
+    worker thread. A disconnect in that window cancels the run task; the finished run must still
+    be recorded as completed with its converted output (Prism f7dadba853ab on #1878)."""
+    import gateway.platforms.api_server as api_mod
+
+    converting, release = threading.Event(), threading.Event()
+
+    def slow_conversion(text):
+        converting.set()
+        release.wait(10)
+        if fails:
+            raise RuntimeError("conversion failed")
+        return f"converted {text}"
+
+    monkeypatch.setattr(api_mod, "_resolve_media_to_data_urls", slow_conversion)
+    session_id = seed_session(session_db, "convert-disconnect-session", "api_server")
+
+    async def finished_run(**_kw):
+        return {"final_response": "Done.", "session_id": session_id}, {"total_tokens": 7}
+
+    class DisconnectDuringConversion:
+        async def prepare(self, request):
+            del request
+
+        async def write(self, payload):
+            del payload
+            assert await asyncio.to_thread(converting.wait, 10)
+            raise ConnectionResetError("simulated client disconnect during media conversion")
+
+    request = MagicMock()
+    request.headers = {}
+    request.match_info = {"session_id": session_id}
+    try:
+        with patch.object(
+            adapter, "_get_existing_session_or_404", return_value=({"id": session_id}, None)
+        ), patch.object(
+            adapter, "_read_json_body", return_value=({"message": "go"}, None)
+        ), patch.object(adapter, "_run_agent", side_effect=finished_run), patch(
+            "gateway.platforms.api_server.web.StreamResponse", return_value=DisconnectDuringConversion(),
+        ):
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait_for(adapter._handle_session_chat_stream(request), timeout=10)
+        [run_id] = adapter._run_statuses
+        assert adapter._run_statuses[run_id]["status"] == "running"  # cancelled by the disconnect, not yet settled
+        assert run_id in adapter._run_owners  # its caller may still poll it
+    finally:
+        release.set()
+    for _ in range(1000):
+        if adapter._run_statuses[run_id]["status"] != "running":
+            break
+        await asyncio.sleep(0.005)
+    record = adapter._run_statuses[run_id]
+    assert (record["status"], record.get("output"), record.get("usage")) == (
+        "completed", output, {"total_tokens": 7}), record
