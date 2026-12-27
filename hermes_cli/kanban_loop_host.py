@@ -353,17 +353,27 @@ def no_door(task: Any, lane: Any) -> Optional[str]:
     return f"its provider {name} has no door on any pool host: port {urlsplit(url).port} answers on none of {', '.join(sorted(hosts))}"
 
 
-def door_wait(conn: sqlite3.Connection, held: str, row: Any, route: Any, assignee: Optional[str],
-              lane_of: Callable[[Optional[str]], Any]) -> str:
-    """What a card the start line holds (``held``) is told: :data:`NO_LOOP_HOST` with the missing door when its loop is for
-    a pool host and none serves its provider, because then this host's load is not what it waits for. Else ``held``."""
+def line_wait(conn: sqlite3.Connection, held: str, row: Any, route: Any, assignee: Optional[str], host_loop: Callable[..., bool],
+              *, lane_of: Callable[[Optional[str]], Any], ask: Callable[[str, str], tuple[bool, Any]]) -> Optional[str]:
+    """Why this card waits while the start line holds (``held``); None when ``host_loop`` (:func:`passes_start_line`) lets
+    it past. :data:`NO_LOOP_HOST` with the missing door when its loop is for a pool host and none serves its provider,
+    because then this host's load is not what it waits for. The provider is the one the line judged: ``ask``'s fallback
+    when the card's own is capped."""
+    if host_loop(row, route, assignee, ask=ask):
+        return None
     from hermes_cli import kanban_db as kb
     from hermes_cli.studio_agent_pause import is_load_wait
-    task = kb.get_task(conn, row["id"]) if assignee and is_load_wait(held) and _pool_name(route) is not None else None
+    if not assignee or not is_load_wait(held) or _pool_name(route) is None:
+        return held
+    task = kb.get_task(conn, row["id"])
     if task is None:
         return held
     task.assignee = assignee
-    door = no_door(task, lane_of(assignee))
+    kb.apply_lane_model_override(task, lane_of(assignee))
+    fallback = ask(row["id"], assignee)[1]
+    if fallback is not None:
+        task.model_override, task.provider_override = fallback[0]
+    door = no_door(task, None)
     return f"{NO_LOOP_HOST} ({door})" if door else held
 
 

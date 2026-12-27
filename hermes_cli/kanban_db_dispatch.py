@@ -8285,12 +8285,9 @@ def _dispatch_once_locked(
         # one on its pool host (kanban_loop_host). The claim asks again for the host it got; `kanban admit` asks there only.
         if wait is None and force_host is None:
             _start_held = _start_held or _sap.load_hold()
-            wait = None if _start_held and _host_loop(
-                row, route, row["assignee"] or (_default_assignee if _default_assignee_resolved else None),
-                ask=functools.partial(provider_admission, book=False)) else _start_held
-            if wait is not None:
-                wait = _klh.door_wait(conn, wait, row, route, row["assignee"] or (
-                    _default_assignee if _default_assignee_resolved else None), _lane_override_for)
+            wait = _start_held and _klh.line_wait(
+                conn, _start_held, row, route, row["assignee"] or (_default_assignee if _default_assignee_resolved else None),
+                _host_loop, lane_of=_lane_override_for, ask=functools.partial(provider_admission, book=False))
         if wait is not None:
             result.placement_waits[row["id"]] = wait
             continue

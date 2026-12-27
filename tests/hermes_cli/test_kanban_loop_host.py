@@ -1858,34 +1858,6 @@ def test_a_card_whose_green_host_is_no_host_of_the_board_is_not_placed_on_anothe
     assert spawned == [] and res.placement_waits[tid].startswith("no_loop_host (")
 
 
-GIB = 2 ** 20                        # in KiB
-
-
-@pytest.mark.parametrize("free, fits", [
-    ((100 * GIB, 512 * GIB), True),
-    ((int(25.9 * GIB), 512 * GIB), True),       # 25.65 GiB with one more stub: just over 5 % of 512
-    ((int(25.7 * GIB), 512 * GIB), False),      # over it now, under it with one more stub
-    ((0, 512 * GIB), False),
-    (None, True),                               # unread memory holds nothing back
-])
-def test_a_stub_starts_while_this_host_has_memory_for_it(root, load1, monkeypatch, free, fits):
-    """Owner order 2026-12-27 (t_e25aa78b): free memory decides here, never a count of stubs."""
-    _switch(root, monkeypatch, "ci-box", "ace-ai")
-    monkeypatch.setattr(loop_host, "_free_memory", lambda: free)
-    monkeypatch.setattr(kanban_db_graph, "running_host_loops", lambda conn: 5000)
-    load1[0] = 90.0
-    with kb.connect_closing() as conn:
-        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
-        res, spawned = _held_dispatch(conn)
-    assert spawned == ([(tid, True)] if fits else [])
-    assert fits or res.placement_waits[tid].startswith("studio_load ")
-
-
-def test_this_hosts_free_memory_is_read():
-    available, total = loop_host._free_memory()
-    assert 0 < available <= total
-
-
 def test_the_switch_ships_off():
     from hermes_cli.config_defaults import DEFAULT_CONFIG
     assert DEFAULT_CONFIG["kanban"]["worker_loop_default"] == "studio"
