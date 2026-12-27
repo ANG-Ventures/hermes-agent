@@ -119,29 +119,31 @@ def test_a_slow_journal_append_is_named(board, caplog, monkeypatch):
 
 
 @pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 51, 0), reason="wal_checkpoint(NOOP) is SQLite 3.51")
-def test_the_checkpoint_runs_after_the_hold_and_still_runs(board, caplog, monkeypatch):
+def test_the_checkpoint_runs_after_the_hold_and_still_runs(board, caplog):
     """Another writer gets the lock while this one checkpoints; the hold does not count that time."""
     conn, _ = board
     conn.execute("PRAGMA wal_autocheckpoint=1")
     other = sqlite3.connect(kb.kanban_db_path(), isolation_level=None, timeout=0)
-    real, seen = kanban_slow_write.TimedConnection.execute, []
+    lock_free = []
 
-    def execute(self, sql, *args):
+    def slow_checkpoint(sql):       # SQLite calls it as the statement starts, inside ``execute``
         if sql == "PRAGMA wal_checkpoint(PASSIVE)":
-            other.execute("BEGIN IMMEDIATE")        # raises "database is locked" if the lock is still held
-            other.execute("ROLLBACK")
+            try:
+                other.execute("BEGIN IMMEDIATE")
+                other.execute("ROLLBACK")
+                lock_free.append(True)
+            except sqlite3.OperationalError:
+                lock_free.append(False)
             threading.Event().wait(1.2)     # health: allow HX013 -- the length of the checkpoint is the behaviour under test
-            cur = real(self, sql, *args)
-            seen.append(tuple(cur.fetchone()))
-            return real(self, sql, *args)
-        return real(self, sql, *args)
 
-    monkeypatch.setattr(kanban_slow_write.TimedConnection, "execute", execute)
+    conn.set_trace_callback(slow_checkpoint)
     with kbc.write_txn(conn):
         conn.execute("UPDATE tasks SET priority = 2")
         threading.Event().wait(1.1)     # health: allow HX013 -- how long the lock is held is the behaviour under test
+    conn.set_trace_callback(None)
     other.close()
-    [(busy, log, done)] = seen
+    assert lock_free == [True]
+    busy, log, done = conn.execute("PRAGMA wal_checkpoint(NOOP)").fetchone()
     assert busy == 0 and log == done > 0
     found = _detail(caplog)
     assert float(found["checkpoint_s"]) >= 1.2 and 1.1 <= float(found["hold_s"]) < 2.2

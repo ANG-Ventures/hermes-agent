@@ -10,7 +10,7 @@ import sqlite3
 from typing import Optional
 
 from hermes_cli import kanban_db_connect as kbc, kanban_journal
-from hermes_cli.kanban_slow_write import TxnClock, journal_step
+from hermes_cli.kanban_slow_write import TimedConnection, TxnClock, journal_step
 
 
 def _open_journal(conn: sqlite3.Connection, board: Optional[str]) -> Optional[kanban_journal.OpenJournal]:
@@ -44,8 +44,10 @@ def commit(conn: sqlite3.Connection, clock: TxnClock) -> None:
 
     SQLite runs its automatic checkpoint after it has released the write lock but before COMMIT returns, so a slow one
     was counted as a hold (t_0413fb9d). This is the same checkpoint, at the same number of WAL frames and with the same
-    ``synchronous``. Before SQLite 3.51 the number of frames cannot be asked for: COMMIT keeps its checkpoint there."""
-    own = conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] if sqlite3.sqlite_version_info >= (3, 51, 0) else 0
+    ``synchronous``. Before SQLite 3.51 the number of frames cannot be asked for: COMMIT keeps its checkpoint there, as
+    it does on a connection that is not timed."""
+    split = isinstance(conn, TimedConnection) and sqlite3.sqlite_version_info >= (3, 51, 0)
+    own = conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] if split else 0
     if own <= 0:
         kbc._execute_boundary_with_retry(conn, "COMMIT")
         clock.released()
