@@ -813,6 +813,11 @@ jobs:
           # The upgrade start version is the newest release behind HEAD (tests/e2e/core/upgrade/_install_helpers.upgrade_base).
           fetch-depth: 0
           fetch-tags: true
+        env:
+          # A fetch under 1 MB/s for 3 minutes is dropped and the action tries again (3 tries). 5 of 312 of these
+          # fetches (1.2 GB) sat for 48 to 66 minutes and held the main run open; the rest took 143 s at most.
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000000"
+          GIT_HTTP_LOW_SPEED_TIME: "180"
 
       - name: Persist the runner's git alternate
         # ace-e2e-vm runners (t_78d851d1) export GIT_ALTERNATE_OBJECT_DIRECTORIES so
