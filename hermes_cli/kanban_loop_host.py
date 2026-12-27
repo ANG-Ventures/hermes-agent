@@ -300,19 +300,22 @@ def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: A
                     force_host: Optional[str], studio_loop: bool, cache: dict, conn: sqlite3.Connection,
                     board: Optional[str]) -> Any:
     """The hosts the allocator is asked for: the card's routed hosts ``only`` (None = every pool host), and once one has
-    refused its loop, the :func:`loop_hosts` of them until it is :func:`overdue`. A green host without the relay door
-    this card's loop calls is left out while another host can run it. For ``kanban admit --host any``, while :func:`start_hold` holds:
+    refused its loop, the :func:`loop_hosts` of them until it is :func:`overdue`. While one of those
+    :func:`loop_hosts` has the relay door this card's loop calls, every host that cannot run it is left out; one that
+    did not answer this tick's probe does not count (a full one does). For ``kanban admit --host any``, while :func:`start_hold` holds:
     those that ``host_loop`` passes, so that a pick is a start. With none, ``only`` as it was: a loop on this host, which
     a hold refuses with :func:`held_reason`. A pin or an admit to one host is left alone. ``how``: assignee, fallback."""
     if route != "portable" or force_host not in (None, ADMIT_ANY):
         return only
-    if fit_hosts(row["body"]) and refused_by(conn, row["id"]) and overdue(conn, row["id"]) is None:
+    fit = fit_hosts(row["body"])
+    if fit and refused_by(conn, row["id"]) and overdue(conn, row["id"]) is None:
         only = loop_hosts(conn, row, only, plan, how[0], board, cache) or only
-    doorless = green_hosts() - frozenset.intersection(*(_also_answers().values() or [green_hosts()]))
-    if doorless and host_loop(row, route, *how):
-        names = {str(h).lower() for h in (plan.hosts if only is None else only)}
-        only = [n for n, host in plan.hosts.items()
-                if n.lower() in names and (n not in doorless or host_loop(row, host, *how))] or only
+    every_door = fit.intersection(*_also_answers().values())
+    if fit and not every_door.issuperset(plan.hosts) and host_loop(row, route, *how):
+        # No load sample: an answer with a stale pressure reading is also ``reachable: False``, and allocd may still pick it.
+        silent = {n for n, d in plan.detail.items() if d.get("reachable") is False and d.get("load1") is None}
+        only = [n for n in loop_hosts(conn, row, only, plan, how[0], board, cache) if n not in silent
+                if n in every_door or host_loop(row, plan.hosts[n], *how)] or only
     if force_host is None or start_hold(True, studio_loop, cache) is None:
         return only
     names = {str(h).lower() for h in (plan.hosts if only is None else only)}
