@@ -4,6 +4,7 @@ The copy runs against the real ``/api/ops/transfer/chunk`` route served over HTT
 against a real HTTP server standing in for Nous Portal. Only the machine-pass mint is replaced.
 """
 
+import contextlib
 import json
 import os
 import threading
@@ -164,6 +165,53 @@ def test_the_backup_a_transfer_sends_carries_every_job_paused(tmp_path, monkeypa
     for store in (home, home / "profiles" / "work"):
         with cron_jobs.use_cron_store(store):
             assert [j["state"] for j in cron_jobs.list_jobs(include_disabled=True)] == ["scheduled"]
+
+
+@pytest.mark.parametrize("stdout_open", [True, False])
+def test_a_transfer_names_the_agents_whose_chats_it_leaves_behind(tmp_path, monkeypatch, capsys, stdout_open):
+    """The transfer sends a full backup, which leaves out every named agent's conversations, and it hides that
+    backup's own output, so the sender has to be told here: every agent, since the archive is deleted, and
+    deleted also when the telling fails, since it holds every key (t_a9a93455)."""
+    import contextvars
+    import sqlite3
+    import zipfile
+
+    from hermes_cli import backup_restore
+    from hermes_cli.cloud_agents import transfer
+
+    home = tmp_path / ".hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    agents = [f"agent{n:02}" for n in range(12)]
+    for agent in agents:
+        (home / "profiles" / agent).mkdir(parents=True)
+        with sqlite3.connect(home / "profiles" / agent / "state.db") as conn:
+            conn.execute("CREATE TABLE messages (x)")
+        conn.close()
+    (home / "config.yaml").write_text("model: {}\n")
+    sent = []
+
+    def copy(_dashboard, archive, _on_fraction, **_kw):
+        with zipfile.ZipFile(archive) as zf:
+            sent.extend(zf.namelist())
+        return 1, "upload"
+
+    def closed_pipe(*_args, **_kw):
+        raise BrokenPipeError
+
+    monkeypatch.setattr(transfer, "wait_reachable", lambda *_a, **_kw: {"import_keep_host": True})
+    monkeypatch.setattr(transfer, "copy_archive", copy)
+    monkeypatch.setattr(transfer, "restore", lambda *_a, **_kw: transfer.TransferResult("", (), 0, False))
+    if not stdout_open:
+        monkeypatch.setattr(backup_restore, "print_left_out", closed_pipe)
+
+    with contextlib.nullcontext() if stdout_open else pytest.raises(BrokenPipeError):
+        transfer.transfer(None, "vps", lambda _line: None, lambda _f: None, source=contextvars.copy_context())
+
+    assert not list((home / "backups").glob("*.zip"))
+    if stdout_open:
+        assert not [name for name in sent if name.endswith("state.db")]  # the premise: the chats are not sent
+        printed = capsys.readouterr().out
+        assert "Not in this backup" in printed and [a for a in agents if f"profiles/{a}/state.db" in printed] == agents
 
 
 def test_a_restore_that_may_finish_on_a_second_run_lists_only_its_skipped_files_and_says_so(

@@ -36,6 +36,7 @@ MAX_DISCUSSION_ROUNDS = 3
 MAX_DISCUSSION_MESSAGES = 10
 MAX_DISCUSSION_DELTA_LINES = 24
 MAX_USER_TEXT_BYTES = 64 * 1024
+MAX_JOB_INSTRUCTIONS_BYTES = 32 * 1024  # with a full text still well inside driver.MAX_PROMPT_BYTES
 MAX_MEMBER_TEXT_BYTES = 64 * 1024
 _TRUNCATED_REPLY_NOTICE = "\n\n[Reply truncated. Ask the Bot to share the full result as a file.]"
 # A settled reply's tool calls (name, outcome, duration), for the person reading the room only. No prompt
@@ -435,7 +436,15 @@ def _validate_turn_coordinates(payload: Mapping[str, Any], room: DiscussionRoom)
 # -- per-kind event payload validators (dispatched by _validate_event) ---------
 # Each takes (kind, payload, actor, room) and returns the payload to record.
 def _validate_user_event(kind: str, payload: Payload, actor: Payload, room: DiscussionRoom) -> Payload:
-    payload = validate_user_payload(payload)
+    # Only the scheduler's own post carries its job's instructions; ``groups.send`` refuses the field.
+    instructions = payload.get("job_instructions") if scheduled_post_kind(actor) == "post" else None
+    if instructions is None:
+        payload = validate_user_payload(payload)
+    else:
+        if not isinstance(instructions, str) or len(instructions.encode("utf-8")) > MAX_JOB_INSTRUCTIONS_BYTES:
+            raise DiscussionValidationError("job_instructions must be a bounded string")
+        payload = validate_user_payload({k: v for k, v in payload.items() if k != "job_instructions"})
+        payload["job_instructions"] = instructions
     if actor.get("kind") != "user":
         raise DiscussionValidationError("message.user requires a user actor")
     return payload
@@ -612,7 +621,12 @@ def _format_message(event: _ValidatedEvent) -> str:
         return f"User (user): {event.payload['text']}"
     # Scheduled output is agent-written too (often a summary of fetched content), so it gets the same
     # control-frame relabel as a member reply; only the human's own lines stay verbatim.
-    text = _MEMBER_CONTROL_FRAME_RE.sub(_MEMBER_CONTROL_FRAME_RELABEL, event.payload["text"])
+    text, instructions = (_MEMBER_CONTROL_FRAME_RE.sub(_MEMBER_CONTROL_FRAME_RELABEL, event.payload.get(key, ""))
+                          for key in ("text", "job_instructions"))
+    if instructions:  # before the output, so a cut to fit the prompt never drops the limits
+        return (f'Scheduled job "{job}" (automated post, not the user). The job already ran: do not run it again, but '
+                f"every limit in its instructions applies to you too.\nIts instructions:\n{instructions}\n"
+                f"Its output:\n{text}")
     if event.kind == "message.user":
         return f'Scheduled job "{job}" (automated post, not the user): {text}'
     return f"@{event.member_handle}: {text}"
@@ -663,17 +677,31 @@ def _build_prompt(
         "- Mention a teammate by handle to pull them into the next round; do not repeat points already made.",
         "- Never reveal content from private conversations. Your reply is published verbatim."]
     fixed_bytes = len("\n".join([*opening, *rules]).encode("utf-8"))
-    available = max(0, driver.MAX_PROMPT_BYTES - fixed_bytes - 1)
+    omitted = "  [Earlier content omitted to fit this turn.]"
+    available = max(0, driver.MAX_PROMPT_BYTES - fixed_bytes - len(omitted) - 2)
     selected: list[str] = []
+    # A job post that opened this discussion is reserved first, limits included: a peer's long reply is cut, never
+    # it. Once the user has written after it, the user's message is the one to act on and nothing outranks it.
+    opener = next((event for event in reversed(delta) if event.kind == "message.user"), None)
+    job_post = opener if opener is not None and opener.payload.get("job_instructions") else None
+    job_line = _truncate_utf8_text(
+        f"  {_format_message(job_post)}", max_bytes=max(0, available - 1)) if job_post is not None else ""
+    available -= len(job_line.encode("utf-8")) + 1 if job_line else 0
     for event in reversed(delta):
+        if event is job_post:
+            selected.append(job_line)
+            job_line = ""
+            continue
         line = f"  {_format_message(event)}"
         if (line_bytes := len(line.encode("utf-8")) + 1) > available:
-            if not selected and available > 32:
-                selected.append(_truncate_utf8_text(line, max_bytes=available))
-            selected.append("  [Earlier content omitted to fit this turn.]")
+            if (not selected or event.payload.get("job_instructions")) and available > 32:
+                selected.append(_truncate_utf8_text(line, max_bytes=available - 1))
+            selected.append(omitted)
             break
         selected.append(line)
         available -= line_bytes
+    if job_line:  # older than the cut above
+        selected.append(job_line)
     selected.reverse()
     if len((prompt := "\n".join([*opening, *selected, *rules])).encode("utf-8")) > driver.MAX_PROMPT_BYTES:
         raise DiscussionValidationError("Discussion prompt exceeds the driver limit")
