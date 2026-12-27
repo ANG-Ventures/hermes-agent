@@ -643,6 +643,25 @@ def registry_family(model: Optional[str]) -> Optional[str]:
     return family.strip().lower() if isinstance(family, str) and family.strip() else None
 
 
+def registry_tier(model: Optional[str]) -> Optional[str]:
+    """The row's ``tier`` (lower-cased; ``flagship`` is the only one rendered), else None.
+
+    Unlike the facts above, a BUILT-IN id's row counts: no built-in table holds a tier, so skipping the
+    row would lift the ban on the day the id gets a built-in price. A slot resolves first, a ``lane/``
+    prefix is dropped, and the declared spellings of an id (dotted, dated, ``-900k``) read its row."""
+    view = model_meta_view()
+    if not view or not isinstance(model, str) or not model.strip():
+        return None
+    from agent.model_identity import _spellings
+    from agent.model_metadata import strip_codex_context_variant_suffix
+
+    resolved = str(slot_resolve(model)[0]).strip().lower()
+    bare = resolved.rsplit("/", 1)[-1]
+    names = [resolved, _split_prefixed(resolved)[1], *_spellings(bare), strip_codex_context_variant_suffix(bare)]
+    tiers = (view.get(name, {}).get("tier") for name in names)
+    return next((t.strip().lower() for t in tiers if isinstance(t, str) and t.strip()), None)
+
+
 __all__ = [
     "CATALOG_TTL_SECONDS",
     "PRICING_KEYS",
@@ -650,6 +669,7 @@ __all__ = [
     "registry_context_length",
     "registry_family",
     "registry_pricing",
+    "registry_tier",
     "slot_canonicalise",
     "slot_resolve",
     "slot_store_note",

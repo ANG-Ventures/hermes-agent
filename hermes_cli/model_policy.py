@@ -93,19 +93,22 @@ def flagship_model_match(
     model: Optional[str],
     config: Optional[Mapping[str, Any]] = None,
 ) -> Optional[str]:
-    """Return the banned substring matched by ``model``, if any.
+    """Return the banned substring matched by ``model``, else ``"tier: flagship"`` when its registry
+    row says so, else ``None``.
 
     A slot name (``opus``) is also matched as the id it resolves to, so a slot pin cannot step
-    around the ban."""
+    around the ban. A list the operator configured is the whole ban: the tier then adds nothing."""
     folded = (model or "").casefold()
     if not folded:
         return None
-    from hermes_cli.model_registry import slot_resolve
+    from hermes_cli.model_registry import registry_tier, slot_resolve
     names = (folded, str(slot_resolve(model)[0] or "").casefold())
-    return next(
-        (part for part in banned_worker_model_substrings(config) if any(part in n for n in names)),
-        None,
-    )
+    banned = banned_worker_model_substrings(config)
+    word = next((part for part in banned if any(part in n for n in names)), None)
+    # Identity, not equality: the constant itself comes back only when no list is configured.
+    if word or banned is not FLAGSHIP_MODEL_SUBSTRINGS:
+        return word
+    return "tier: flagship" if registry_tier(model) == "flagship" else None
 
 
 def flagship_model_error(model: str) -> str:
