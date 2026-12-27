@@ -1,6 +1,7 @@
 # Design note: mask home-tree secrets by value (t_0058e65e)
 
-Status: proposal, 2026-12-26. Nothing here is built. Read at `7ce1a1c594a`.
+Status: approved 2026-12-26 with option A (digests). Steps 1 and 2 of the build plan are built
+(`agent/redact_home_files.py`); steps 3 and 4 are not. Read at `7ce1a1c594a`.
 
 On 12-26 a pool-host worker read the Studio's `mem0.json` over ssh and two keys were printed into its transcript
 (t_8e0008fd). Recognising such reads from the shell command (PR 1747) broke in every review round.
