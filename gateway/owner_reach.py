@@ -303,8 +303,10 @@ class OwnerReach:
             return _NotYet(f"unknown: {name} does not report")
         if beat["listening_since"] is None or beat["listening_since"] > q.since:
             return f"unknown: {name} was not listening the whole time ({beat['deaf']})"
-        if beat["heard_until"] < q.due:  # after a stall the platform's next answer still brings what he sent meanwhile
-            return _NotYet(f"unknown: {name} has not read its input up to the due time")
+        # After a stall the platform's next answer still brings what he sent meanwhile, also when the last read before
+        # it had reached the due time.
+        if beat["heard_until"] < q.due or self.clock() - beat["heard_until"] > BEAT_STALE_S:
+            return _NotYet(f"unknown: {name} is behind with reading its input")
         return float(beat["heard_until"])
 
     def _hand_contact(self, q: _Question) -> str:

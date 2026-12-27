@@ -389,7 +389,7 @@ async def test_a_gateway_that_ticks_again_before_its_platform_answers(fleet, sta
         assert fleet.gateways["default"].questions and fleet.sent == []
         telegram.intake_age += TICK_S
         await fleet.run(TICK_S)
-        assert fleet.why() == [f"unknown: {stalled} has not read its input up to the due time"]
+        assert fleet.why() == [f"unknown: {stalled} is behind with reading its input"]
         return
     telegram.intake_age = None if ends == "adapter reconnected" else 0.0
     await fleet.run(TICK_S)
@@ -397,6 +397,30 @@ async def test_a_gateway_that_ticks_again_before_its_platform_answers(fleet, sta
     await fleet.run(TEXT_AFTER_S)
     assert [kind for kind, *_ in fleet.sent] == (["text"] if ends == "reads again" else [])
     assert len(fleet.why()) == (ends == "adapter reconnected")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stalled", ["default", "aegis"])
+@pytest.mark.parametrize("he_wrote", [False, True])
+async def test_a_read_from_before_a_stall_sends_nothing_although_it_reached_the_due_time(fleet, stalled, he_wrote):
+    await _two_gateways(fleet)
+    reach, telegram = fleet.gateways[stalled], SimpleNamespace(intake_age=0.0)
+    tick = reach.tick
+    reach.tick = lambda *_: tick(*owner_reach._intake(_runner({Platform.TELEGRAM: telegram}), IDS))
+    await fleet.ask()
+    await fleet.run(TEXT_AFTER_S)  # read up to the due time; the next tick would send
+    assert fleet.sent == [] and fleet.gateways["default"].questions
+    fleet.clock.now += 200
+    telegram.intake_age = 200.0
+    for _ in range(3):
+        telegram.intake_age += TICK_S
+        await fleet.run(TICK_S)
+    assert fleet.sent == [] and fleet.why() == []
+    if he_wrote:
+        reach.saw("telegram", "message")
+    telegram.intake_age = 0.0
+    await fleet.run(4 * TICK_S)
+    assert [kind for kind, *_ in fleet.sent] == ([] if he_wrote else ["text"])
 
 
 @pytest.mark.asyncio
