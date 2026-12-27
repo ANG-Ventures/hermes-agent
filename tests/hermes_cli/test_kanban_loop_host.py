@@ -328,6 +328,15 @@ def test_a_refused_start_requeues_and_counts_against_the_host_for_that_commit(ca
         assert loop_host.refused_by(conn, card) == frozenset()
 
 
+@pytest.mark.parametrize("assignee", ["human:apollo", "_review-hold", "no-such-profile"])
+def test_a_card_whose_assignee_is_no_profile_does_not_loop_on_a_host_and_does_not_raise(card, assignee):
+    """A dispatch tick asks this about review rows too; an exception here ends the whole tick."""
+    with kb.connect_closing() as conn:
+        task = kb.get_task(conn, card)
+    task.assignee = assignee
+    assert stub_mod.opted_in(task) is False
+
+
 def test_the_host_refuses_another_commit():
     from hermes_cli import kanban_loop_remote as remote
     with pytest.raises(SystemExit, match="not " + "0" * 40):
