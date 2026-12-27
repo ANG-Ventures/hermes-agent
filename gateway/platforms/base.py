@@ -3602,7 +3602,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         """Send ``(url, alt)`` images (``http(s)://`` or ``file://``) one by one (GIFs via ``send_animation``,
         local files via ``send_image_file``); override to bundle natively (Signal). Returns success when at
         least one image was delivered (a ``link_fallback`` text is not one, #160210), which every override must return or a
-        media-only turn reports FAILURE (#106153). ``raw_response["undelivered_images"]``: each image not delivered -> its error."""
+        media-only turn reports FAILURE (#106153). ``raw_response["undelivered_images"]``: each lost image the chat was not told of -> its error ("" = no answer)."""
         undelivered, delivered, shown = {}, False, False  # shown: a link or notice reached the chat, so a failed batch says link_fallback
         for image_url, alt_text in images:
             if human_delay > 0:
@@ -3617,10 +3617,10 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
                 else:
                     sender, url_kw = self.send_image, {"image_url": image_url}
                 img_result = await sender(chat_id=chat_id, **url_kw, caption=alt_text or None, metadata=metadata)
-                shown = shown or img_result.success or bool(isinstance(r := img_result.raw_response, dict) and r.get("failure_notice_sent"))
+                shown = (told := bool(isinstance(r := img_result.raw_response, dict) and r.get("failure_notice_sent"))) or shown or img_result.success
                 delivered = delivered or (img_result.success and not img_result.link_fallback)
                 if not img_result.success:
-                    undelivered[image_url] = str(img_result.error or "")
+                    undelivered.update({} if told else {image_url: str(img_result.error or "")})
                     logger.error("[%s] Failed to send image: %s", self.name, img_result.error)
             except Exception as img_err:
                 undelivered[image_url] = "" if isinstance(img_err, TimeoutError) else str(img_err) or type(img_err).__name__

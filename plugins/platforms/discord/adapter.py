@@ -3657,7 +3657,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 "[%s] Failed to create forum thread with file in %s: %s", self.name,
                 getattr(forum_channel, "id", "?"), e,
             )
-            return SendResult(success=False, error=f"Forum thread creation failed: {e}")
+            return SendResult(success=False, error=f"Forum thread creation failed: {'timed out' if isinstance(e, TimeoutError) else e}")
         _thread_channel, thread_id, starter_msg, message_id = self._forum_thread_parts(thread)
         if file is not None or files:
             attachments = getattr(starter_msg, "attachments", None) or []

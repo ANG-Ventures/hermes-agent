@@ -36,16 +36,18 @@ class _Upload(Enum):
 def _outcome(result: Any) -> _Upload:
     from gateway.platforms.base import BasePlatformAdapter, classify_send_error
 
+    raw = getattr(result, "raw_response", None)
+    raw = raw if isinstance(raw, dict) else {}
+    if raw.get("ambiguous") or raw.get("delivery_uncertain"):  # Telegram and Relay call a lost receipt a success
+        return _Upload.UNKNOWN
     # Adapters that return nothing keep the "no exception == delivered" contract of the text send.
     if getattr(result, "success", True) is not False:
         return _Upload.SENT
-    raw = result.raw_response if isinstance(result.raw_response, dict) else {}
     if result.link_fallback or any(raw.get(key) for key in ("failure_notice_sent", "linked", "deferred")):
         return _Upload.SENT
     error = str(result.error or "")
     # discord.py's request timeout has no text, so an empty error is one too.
-    if (not error or raw.get("ambiguous") or raw.get("delivery_uncertain")
-            or BasePlatformAdapter._is_timeout_error(error)):
+    if not error or BasePlatformAdapter._is_timeout_error(error):
         return _Upload.UNKNOWN
     if result.message_id or (result.error_kind or classify_send_error(None, error)) in _FINAL_KINDS:
         return _Upload.FAILED
@@ -65,20 +67,24 @@ async def _upload(send: Any, what: str, **kwargs: Any) -> Any:
 
 
 async def _send_images(adapter: Any, target: dict, paths: list[str]) -> dict[str, _Upload]:
-    """One batch (an album on Signal, Slack, Discord). A batch that got only part of its images across succeeds and
-    gives the error of each other one in ``raw_response["undelivered_images"]``."""
+    """One batch (an album on Signal, Slack, Discord, Telegram). ``raw_response`` gives the error of each image that did
+    not arrive: ``undelivered_images`` by URL, or Telegram's ``failed``, where ``deferred`` ones are on their way."""
     from gateway.platforms.base import SendResult
 
     urls = {f"file://{quote(path)}": path for path in paths}
     result = await _upload(adapter.send_multiple_images, f"{len(paths)} image(s)",
                            images=[(url, "") for url in urls], **target)
-    outcome = _outcome(result)
     raw = getattr(result, "raw_response", None)
-    missed = raw.get("undelivered_images") if isinstance(raw, dict) else None
-    if not missed or getattr(result, "link_fallback", False):
-        return dict.fromkeys(paths, outcome)
-    return {path: _outcome(SendResult(success=False, error=missed[url])) if url in missed else outcome
-            for url, path in urls.items()}
+    raw = raw if isinstance(raw, dict) else {}
+    missed = {**dict(raw.get("failed") or ()), **(raw.get("undelivered_images") or {})}
+    outcomes = {}
+    for url, path in urls.items():
+        error = missed.get(url, missed.get(path))
+        if url in (raw.get("deferred") or ()) or url in (raw.get("linked") or ()):
+            outcomes[path] = _Upload.SENT
+        else:
+            outcomes[path] = _outcome(result if error is None else SendResult(success=False, error=error))
+    return outcomes
 
 
 async def _send_each(adapter: Any, target: dict, paths: list[str]) -> dict[str, _Upload]:

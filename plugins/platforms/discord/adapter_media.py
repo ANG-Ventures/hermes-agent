@@ -74,7 +74,15 @@ def _ogg_opus_duration(data: bytes) -> Optional[float]:
     return secs if secs > 0 else None
 
 
+def _without(errors: dict[str, str], urls: list[str]) -> dict[str, str]:
+    return {url: error for url, error in errors.items() if url not in urls}
+
+
 class DiscordMediaMixin:
+    name: str
+    warning_notifications_enabled: Any
+    _is_forum_parent: Any
+    _forum_post_file: Any
     REPLY_FILE_MAX_BYTES = _DISCORD_REPLY_FILE_MAX_BYTES
 
     async def _collect_turn_media(self, message: Any, others: list, files_only: list) -> tuple:
@@ -234,6 +242,26 @@ class DiscordMediaMixin:
         return SendResult(success=True, message_id=str(msg.id))
 
 
+    async def _post_images(self, channel: Any, content: Optional[str], files: list) -> Optional[str]:
+        """Post one message with ``files``. ``None`` when it arrived, the error of a refused forum post, "" when Discord
+        gave no answer: the images may be in the chat, so the caller must not upload them again. Raises otherwise."""
+        try:
+            if self._is_forum_parent(channel):
+                result = await self._forum_post_file(channel, content=(content or "").strip(), files=files)
+                return None if result.success else str(result.error or "")
+            await channel.send(content=content, files=files)
+        except TimeoutError:
+            logger.warning("[%s] No answer to an upload of %d image(s); not sending them again", self.name, len(files))
+            return ""
+        return None
+
+    def _after_post(self, undelivered: dict[str, str], missed: Optional[str], posted: list[str],
+                    oversized: list[str]) -> dict[str, str]:
+        """``undelivered`` after a post of the images ``posted`` with the skip notices for ``oversized``."""
+        if missed is not None:
+            return {**undelivered, **dict.fromkeys(posted, missed)}
+        return _without(undelivered, oversized) if self.warning_notifications_enabled() else undelivered
+
     async def send_multiple_images(
         self, chat_id: str, images: list[tuple[str, str]],
         metadata: Optional[dict[str, Any]] = None, human_delay: float = 0.0,
@@ -262,7 +290,7 @@ class DiscordMediaMixin:
             return await super().send_multiple_images(chat_id, images, metadata, human_delay)
         CHUNK = 10
         chunks = [images[i:i + CHUNK] for i in range(0, len(images), CHUNK)]
-        undelivered: dict[str, str] = {}  # local images that did not arrive -> error
+        undelivered: dict[str, str] = {}  # as the base method reports it
         delivered = told = False  # told: a skip notice or link reached the chat (no second notice)
         for chunk_idx, chunk in enumerate(chunks):
             if human_delay > 0 and chunk_idx > 0:
@@ -270,6 +298,8 @@ class DiscordMediaMixin:
             files: list[Any] = []
             captions: list[str] = []
             skip_notices: list[str] = []
+            posted: list[str] = []  # the URL of each of ``files``
+            oversized: list[str] = []  # the URL of each of ``skip_notices``
             aiohttp_session = None
             try:
                 for image_url, alt_text in chunk:
@@ -305,8 +335,11 @@ class DiscordMediaMixin:
                                 filename=os.path.basename(local_path),
                                 size_mb=f"{_img_size / (1024 * 1024):.1f}",
                                 limit_mb=f"{_img_limit / (1024 * 1024):.0f}"))
+                            oversized.append(image_url)
+                            undelivered[image_url] = "Image too large for Discord"
                             continue
                         files.append(_discord_mod.File(local_path, filename=os.path.basename(local_path)))
+                        posted.append(image_url)
                     else:
                         if not is_safe_url(image_url):
                             logger.warning("[%s] Blocked unsafe image URL in batch", self.name)
@@ -331,6 +364,7 @@ class DiscordMediaMixin:
                                 continue
                             ext = _image_ext_from_content_type(headers.get("content-type", "image/png"))
                             files.append(_discord_mod.File(_io.BytesIO(data), filename=f"image_{len(files)}.{ext}"))
+                            posted.append(image_url)
                         except Exception as dl_err:
                             logger.warning("[%s] Download failed for %s: %s", self.name, image_url[:80], dl_err)
                             continue
@@ -347,6 +381,7 @@ class DiscordMediaMixin:
                         try:
                             await channel.send(content="\n".join(skip_notices))
                             told = True
+                            undelivered = _without(undelivered, oversized)
                         except Exception:
                             logger.debug(
                                 "[%s] Failed to send oversized-image notices",
@@ -361,13 +396,9 @@ class DiscordMediaMixin:
                     "[%s] Sending %d image(s) as single Discord message (chunk %d/%d)",
                     self.name, len(files), chunk_idx + 1, len(chunks),
                 )
-                if self._is_forum_parent(channel):
-                    await self._forum_post_file(
-                        channel, content=(content or "").strip(), files=files,
-                    )
-                else:
-                    await channel.send(content=content, files=files)
-                delivered = True
+                missed = await self._post_images(channel, content, files)
+                delivered = delivered or not missed
+                undelivered = self._after_post(undelivered, missed, posted, oversized)
             except Exception as e:
                 logger.warning(
                     "[%s] Multi-image Discord send failed (chunk %d/%d), falling back to per-image: %s",
@@ -375,7 +406,8 @@ class DiscordMediaMixin:
                 )
                 fallback = await super().send_multiple_images(chat_id, chunk, metadata, human_delay=human_delay)
                 delivered, told = delivered or fallback.success, told or fallback.link_fallback
-                undelivered.update((fallback.raw_response or {}).get("undelivered_images") or {})
+                undelivered = {**_without(undelivered, [url for url, _ in chunk]),
+                               **((fallback.raw_response or {}).get("undelivered_images") or {})}
             finally:
                 if aiohttp_session is not None:
                     try:
