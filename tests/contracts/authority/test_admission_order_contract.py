@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from persistence import AuthorityRefusal
-from persistence.authority.admissions import AdmissionFacts, AdmissionHold
+from persistence.authority.admissions import AdmissionFacts, AdmissionHold, QueuedReplacement
 from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX, ADMISSION_WAKE_MAX
 from persistence.conversation.sessions import NewSession
 
@@ -375,4 +375,20 @@ def test_a_wake_that_replaces_a_held_one_is_held(queue):
     outcome = AdmissionHold()
     queue.admit("w2", _card("card:a"), hold_result=outcome)
     assert outcome.held
+    _assert_held(queue)
+
+
+@pytest.mark.parametrize("way", ["edited", "superseded", "same key"])
+def test_replacing_a_held_row_holds_nothing_else(queue, way):
+    facts = _card("card:a") if way == "same key" else None
+    queue.admit("ahead", facts and WAKE)
+    held = queue.admit("held", facts)
+    queue.store.admissions.hold_queue(epoch=queue.epoch, session_id=SESSION, request_ids=["held"])
+    extras = {"edited": {"replaces": QueuedReplacement(held.admission_id)}, "superseded": {"supersedes": held.admission_id}}
+    queue.admit("held-new", facts, **extras.get(way, {}))
+    # CONTRACT: the row ahead overtook nothing, so it still runs; the replacement stays held.
+    assert queue.store.admissions.queue_hold(session_id=SESSION) == {"held", "held-new"}
+    first = queue.claim()
+    assert first.request_id == "ahead"
+    queue.store.admissions.settle(epoch=queue.epoch, admission_id=first.admission_id, generation=first.generation, outcome="completed")
     _assert_held(queue)

@@ -339,7 +339,7 @@ def moved_places(queue: Sequence[tuple[str, tuple[bool, bool, float, int]]], adm
 
 
 def overtakes_hold(before: Sequence[tuple[str, str]], after: Sequence[tuple[str, str]], held: frozenset[str]) -> frozenset[str]:
-    """The request ids that an admission or a move put ahead of a held row. ``before`` and ``after`` are the queue in claim order (admission id, request id), redirects left out; a row missing from ``before`` waited behind all of it. A Stop holds the rows queued when it lands and a later row waits behind them; one put ahead must be held too, or it would run in a stopped queue. ``seq`` cannot tell: a row that took another's place is newer than the rows it stands ahead of."""
+    """The request ids that an admission or a move put ahead of a held row. ``before`` and ``after`` are the queue in claim order (admission id, request id), redirects left out; a row missing from ``before`` waited behind all of it, so an admission holds at most its own row. A Stop holds the rows queued when it lands and a later row waits behind them; one put ahead must be held too, or it would run in a stopped queue. ``seq`` cannot tell: a row that took another's place is newer than the rows it stands ahead of."""
     def held_behind(order):
         behind, seen = {}, frozenset()
         for admission_id, request_id in reversed(order):
@@ -347,9 +347,10 @@ def overtakes_hold(before: Sequence[tuple[str, str]], after: Sequence[tuple[str,
             if request_id in held:
                 seen |= {admission_id}
         return behind
-    earlier, now = held_behind(before), held_behind(after)
+    known = frozenset(before)
+    earlier, now = held_behind([*before, *(row for row in after if row not in known)]), held_behind(after)
     return frozenset(request_id for admission_id, request_id in after
-                     if now[admission_id] - earlier.get(admission_id, frozenset())) - held
+                     if now[admission_id] - earlier[admission_id]) - held
 
 
 @dataclass(slots=True)
