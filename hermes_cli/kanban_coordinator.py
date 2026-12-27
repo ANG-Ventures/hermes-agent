@@ -319,17 +319,19 @@ def fit(root: Path) -> dict:
 
 def _refuse_unfit(old: dict, new: dict, origin: str = "") -> None:
     """``origin``: the computer the board first lived on (the old home's pointer; empty before a first move). Any
-    other new home starts no card on itself (:func:`guest_home`), so without a pool its dispatcher starts none."""
+    other new home starts no card on itself (:func:`guest_home`), so without a pool its dispatcher starts none. A
+    return to the first computer is never refused for its count of pool hosts: it starts its own cards."""
     problems = list(new["problems"])
+    first = new["host"] == (origin or old["host"])
     if new["commit"] != old["commit"]:
         problems.append(f"it runs commit {new['commit']}, the old home {old['host']} runs {old['commit']}")
     if old["pool_hosts"] and new.get("pool_off"):
         problems.append(f"{old['host']} places cards on {old['pool_hosts']} pool host(s) and the dispatcher there "
                         f"would place none: {new['pool_off']}")
-    elif old["pool_hosts"] and not new["pool_hosts"]:
+    elif old["pool_hosts"] and not new["pool_hosts"] and not first:
         problems.append(f"{old['host']} places cards on {old['pool_hosts']} pool host(s); fleet/kanban-pool.json and "
                         "fleet/fleet-roles.json name none there")
-    elif new["host"] != (origin or old["host"]) and (new.get("pool_off") or not new["pool_hosts"]):
+    elif not first and (new.get("pool_off") or not new["pool_hosts"]):
         problems.append("its dispatcher would start no card: a home the board moved to starts none on itself, and it "
                         "places none on a pool host ("
                         + (new.get("pool_off") or "fleet/kanban-pool.json and fleet/fleet-roles.json name none there") + ")")

@@ -6,8 +6,10 @@ can never start held the tick's budget and ended the review loop), 45a2d09fc00d 
 """
 from __future__ import annotations
 
+import functools
 import json
 import socket
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -19,7 +21,7 @@ from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_loop_host as loop_host
 
 from tests.hermes_cli.test_agent_start_line import load  # noqa: F401  (fixture)
-from tests.hermes_cli.test_kanban_loop_host import _switch
+from tests.hermes_cli.test_kanban_loop_host import _profile, _provider, _switch
 from tests.hermes_cli.test_kanban_pause_hold import _manifest, _no_real_spawn, _plan, _set, home  # noqa: F401  (fixtures)
 
 pytestmark = pytest.mark.platforms("linux", "macos")
@@ -148,6 +150,45 @@ def test_a_review_bound_to_a_host_that_cannot_run_its_loop_holds_no_budget(moved
         assert res.placement_waits[review].startswith("board_home_not_studio (its agent loop would run here; ")
 
 
+def _door_7002_only_on_ace_ai(moved, monkeypatch) -> None:
+    """Both pool hosts can run a loop; the relay door alpha's provider calls answers on ace-ai only."""
+    _switch(moved, monkeypatch, "ci-box", "ace-ai", default="studio", also="Also answers: 7002 (cpa) on ace-ai\n")
+    _profile(moved, config=_provider(key_env="RIG_KEY", base_url="http://127.0.0.1:7002/v1"))
+
+
+def test_a_review_bound_to_a_host_without_its_providers_door_holds_no_budget(moved, monkeypatch):
+    _door_7002_only_on_ace_ai(moved, monkeypatch)
+    monkeypatch.setattr(kbd, "_root_kanban_cfg", lambda: {"placement": {"continuation": "enforce"}})
+    with kb.connect_closing() as conn:
+        review = kb.create_task(conn, title="r", assignee="alpha", body=HOSTED, priority=9)
+        _set(conn, review, status="review", origin_host="ci-box")
+        monkeypatch.setattr(kcont, "origin_route", lambda conn, row, pool, **kw: (
+            ("origin", "ci-box") if row["id"] == review else None))
+        hosted = kb.create_task(conn, title="h", assignee="alpha", body=HOSTED)
+        res, spawned = _tick(conn, max_spawn=1)           # one start this tick, and the review outranks the card
+        assert spawned == [(hosted, "ace-ai", True)], res.placement_waits
+        assert res.placement_waits[review].startswith("board_home_not_studio (its agent loop would run here; ")
+
+
+def test_a_review_holds_budget_for_a_host_exactly_when_its_launch_there_runs_the_loop(moved, monkeypatch):
+    """The reservation (``off_origin_wait``) and the launch check (``passes_start_line``) for one card and host."""
+    _door_7002_only_on_ace_ai(moved, monkeypatch)
+    seen = []
+    with kb.connect_closing() as conn:
+        host_loop = functools.partial(loop_host.passes_start_line, conn, lane_of=lambda assignee: None, now=0, capped=False)
+        rows = [conn.execute("SELECT * FROM tasks WHERE id = ?", (kb.create_task(conn, title="r", assignee="alpha", body=body),)
+                             ).fetchone() for body in (HOSTED, "review it", "review it\nloop: studio\n")]
+        for this_computer in ("", "ace-ai"):
+            if this_computer:
+                _this_computer_is_pool_host(moved, this_computer)
+            for row in rows:
+                for host in ("ace-ai", "ci-box", "red-1", "studio-local"):
+                    launches = host_loop(row, SimpleNamespace(name=host), "alpha")
+                    assert (loop_host.off_origin_wait(row, host, host_loop) is None) is launches, (row["body"], host)
+                    seen.append((this_computer, host, launches))
+    assert ("", "ace-ai", True) in seen and ("ace-ai", "ace-ai", True) not in seen and ("", "ci-box", True) not in seen
+
+
 def _this_computer_is_pool_host(root, host, key="") -> None:
     """The fleet's files under ``root`` name one pool host, ``host``, and say it is this computer."""
     (root / "fleet").mkdir(exist_ok=True)
@@ -180,6 +221,22 @@ def test_the_move_does_not_count_the_new_home_itself_among_its_pool_hosts(tmp_pa
     assert kco.fit(tmp_path)["pool_hosts"] == 1
 
 
+def test_a_native_lane_that_runs_on_its_pool_host_still_starts_from_a_moved_home(moved, monkeypatch):
+    from hermes_cli.profiles import resolve_profile_env
+    lane = "foreign_lane:\n  worker_command: [/bin/true]\n"
+    config = Path(resolve_profile_env("alpha")) / "config.yaml"
+    config.write_text(lane + "  pool_host: true\n")
+    _this_computer_is_pool_host(moved, "ci-box")            # the allocator's first pick is this computer
+    with kb.connect_closing() as conn:
+        card = kb.create_task(conn, title="n", assignee="alpha", body="do it")
+        res, spawned = _tick(conn)
+        assert spawned == [(card, "ace-ai", False)], res.placement_waits     # on the other machine, and no loop stub
+        config.write_text(lane)                             # without the switch the lane runs here: it waits
+        local = kb.create_task(conn, title="l", assignee="alpha", body="do it")
+        res, spawned = _tick(conn)
+        assert spawned == [] and res.placement_waits[local].startswith("board_home_not_studio ("), res.placement_waits
+
+
 def test_at_the_stub_cap_a_moved_home_still_starts_a_loop_that_runs_on_its_pool_host(moved, monkeypatch):
     _switch(moved, monkeypatch, "ci-box", "ace-ai", default="host", cap=0)
     with kb.connect_closing() as conn:
@@ -208,3 +265,7 @@ def test_a_move_to_a_home_without_a_pool_is_refused_unless_it_is_the_boards_firs
         kco._refuse_unfit(old, off, "the-studio")
     kco._refuse_unfit(old, {**bare, "pool_hosts": 3}, "the-studio")  # a pool: cards start there
     kco._refuse_unfit(old, bare, "linux-2")                         # back to the first home: it starts its own cards
+    pooled = {**old, "pool_hosts": 1}                               # the home it returns from places cards on a pool host
+    kco._refuse_unfit(pooled, bare, "linux-2")                      # and the first home's only pool entry is itself
+    with pytest.raises(kco.MoveRefused, match="name none there"):
+        kco._refuse_unfit(pooled, bare, "the-studio")

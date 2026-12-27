@@ -31,6 +31,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
+from types import SimpleNamespace
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
@@ -225,6 +226,8 @@ def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: O
     the stub cap out: only where the loop runs."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_graph import running_host_loops
+    if assignee and native_off_home(assignee, host):
+        return True
     if not assignee or not wanted(row["body"], host):
         return False
     if capped and _default_is_host() and running_host_loops(conn) >= _max_stubs():
@@ -239,6 +242,24 @@ def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: O
     if fallback is not None:
         task.model_override, task.provider_override = fallback[0]
     return loops_on_host(conn, task, host)
+
+
+def native_off_home(assignee: str, host: Any) -> bool:
+    """On a home the board moved to: whether ``assignee``'s native lane runs on another computer when placed on
+    ``host`` (a pool host other than this computer, or a route while none is chosen). Such a lane
+    (``foreign_lane.pool_host: true``) runs over ssh on its host and has no agent loop, so nothing of it runs here."""
+    from hermes_cli import kanban_coordinator as kco
+    from hermes_cli.kanban_native_worker import runs_on_pool, worker_command
+    from hermes_cli.kanban_worker_hosts import is_pool_host
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+    name = getattr(host, "name", host)
+    if not is_pool_host(name) or host == "local" or not kco.guest_home() or str(name).lower() == kco.own_pool_host():
+        return False
+    try:
+        home = resolve_profile_env(normalize_profile_name(assignee))
+    except FileNotFoundError:
+        return False
+    return worker_command(home) is not None and runs_on_pool(home)
 
 
 def requeue_refused(conn: sqlite3.Connection) -> None:
@@ -283,22 +304,22 @@ def local_wait(cache: dict) -> Optional[str]:
     return guest_wait("a review run starts on the board's home") or other_hold(cache)
 
 
-def origin_review_wait(closed: Optional[str], row: Any, cache: dict) -> Optional[str]:
+def origin_review_wait(closed: Optional[str], row: Any, cache: dict, host_loop: Callable[..., bool]) -> Optional[str]:
     """Why a review bound to its origin host holds no budget this tick, or None. ``closed`` (its origin takes no new
     work) counts only when it could not start here either. On a home the board moved to, one whose loop would run
     here (``loop: studio``, or no line and the switch off) starts nowhere: it waits like a review without an origin."""
     if closed is not None and local_wait(cache) is not None:
         return closed
-    return off_origin_wait(row, row["origin_host"])
+    return off_origin_wait(row, row["origin_host"], host_loop)
 
 
-def off_origin_wait(row: Any, origin: str) -> Optional[str]:
+def off_origin_wait(row: Any, origin: str, host_loop: Callable[..., bool]) -> Optional[str]:
     """Why a review bound to ``origin`` (its origin host, or a resume pin) starts nowhere on a home the board moved
-    to, or None: its loop does not run on ``origin`` (the card's line, or that host cannot run a loop now), so it
-    would run here. Asked of the host itself: that some other host can run the loop starts nothing on this one."""
-    from hermes_cli.kanban_worker_hosts import is_pool_host
-    on_origin = is_pool_host(origin) and origin.lower() in {name.lower() for name in fit_hosts(row["body"])}
-    return None if on_origin else guest_wait("its agent loop would run here")
+    to, or None: ``origin`` does not run its loop, so it would run here. ``host_loop`` is the dispatcher's own
+    :func:`passes_start_line`, asked of that host as the launch asks it: a review holds budget only where it starts."""
+    if guest_wait("") is None or host_loop(row, SimpleNamespace(name=origin), row["assignee"]):
+        return None
+    return guest_wait("its agent loop would run here")
 
 
 def local_full(budget: Optional[int], spawned: int) -> bool:
