@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+from dataclasses import replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -33,9 +34,13 @@ class _Upload(Enum):
     UNKNOWN = "unknown"  # no answer: the file may have arrived, so it is never sent again
 
 
-def _outcome(result: Any) -> _Upload:
+def _outcome(result: Any, path: str) -> _Upload:
+    from gateway.platforms._shared import WarnedInstead
     from gateway.platforms.base import BasePlatformAdapter, classify_send_error
 
+    warning = getattr(result, "error", None)
+    if isinstance(warning, WarnedInstead):  # some warnings do not say which file
+        return _Upload.SENT if os.path.basename(path) in warning else _Upload.FAILED
     raw = getattr(result, "raw_response", None)
     raw = raw if isinstance(raw, dict) else {}
     if raw.get("ambiguous") or raw.get("delivery_uncertain"):  # Telegram and Relay call a lost receipt a success
@@ -77,13 +82,15 @@ async def _send_images(adapter: Any, target: dict, paths: list[str]) -> dict[str
     raw = getattr(result, "raw_response", None)
     raw = raw if isinstance(raw, dict) else {}
     missed = {**dict(raw.get("failed") or ()), **(raw.get("undelivered_images") or {})}
+    # A batch that names its unconfirmed images confirms the others.
+    rest = replace(result, raw_response={**raw, "ambiguous": False}) if raw.get("undelivered_images") else result
     outcomes = {}
     for url, path in urls.items():
         error = missed.get(url, missed.get(path))
         if url in (raw.get("deferred") or ()) or url in (raw.get("linked") or ()):
             outcomes[path] = _Upload.SENT
         else:
-            outcomes[path] = _outcome(result if error is None else SendResult(success=False, error=error))
+            outcomes[path] = _outcome(rest if error is None else SendResult(success=False, error=error), path)
     return outcomes
 
 
@@ -97,7 +104,7 @@ async def _send_each(adapter: Any, target: dict, paths: list[str]) -> dict[str, 
             result = await _upload(adapter.send_video, path, video_path=path, **target)
         else:
             result = await _upload(adapter.send_document, path, file_path=path, **target)
-        outcomes[path] = _outcome(result)
+        outcomes[path] = _outcome(result, path)
     return outcomes
 
 

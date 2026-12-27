@@ -16,7 +16,7 @@ import os
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Optional
 
 # Profile-scoped secret reader for multiplexing support (PR #50094)
@@ -591,9 +591,21 @@ def request_never_left(exc: BaseException) -> bool:
     return False
 
 
+class WarnedInstead(str):
+    """The text of a warning the chat got in place of a file: the file did not arrive, and another try would warn again."""
+
+
+def warned_instead(receipt: Any, warning: str) -> Any:
+    """The receipt of ``warning``, which its sender reports as the file's: still a success, with the ``error`` that
+    tells the two apart."""
+    return replace(receipt, error=WarnedInstead(warning)) if receipt.success else receipt
+
+
 def undelivered_error(result: Any) -> Optional[str]:
     """Why an image sent on its own is missing from the chat, for a batch's ``undelivered_images``: ``None`` when it
     arrived or the chat was told, "" when the platform gave no answer (Relay and Telegram call that a success)."""
+    if isinstance(result.error, WarnedInstead):
+        return result.error
     raw = result.raw_response if isinstance(result.raw_response, dict) else {}
     if raw.get("ambiguous") or raw.get("delivery_uncertain"):
         return ""

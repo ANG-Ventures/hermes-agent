@@ -29,7 +29,7 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms._shared import (
     apply_yaml_bridge as _apply_yaml_bridge, env_is_connected as _env_is_connected,
     extra_or_secret as _extra_or_secret, get_scoped_secret as _get_scoped_secret,
-    merge_undelivered, send_error
+    merge_undelivered, request_never_left, send_error
 )
 
 logger = logging.getLogger(__name__)
@@ -68,9 +68,14 @@ def _channel_id_set(raw: Any) -> set:
     return {str(c).strip() for c in items if str(c).strip()}
 
 
+class _NoAnswer(dict):
+    """The empty answer of ``_api`` when the request may have been carried out."""
+
+
 def _post_result(data: dict[str, Any], error: str) -> SendResult:
     if not data or "id" not in data:
-        return SendResult(success=False, error=error)
+        lost = isinstance(data, _NoAnswer)
+        return SendResult(success=False, error=error, raw_response={"delivery_uncertain": True} if lost else None)
     return SendResult(success=True, message_id=data["id"])
 
 
@@ -194,7 +199,7 @@ class MattermostAdapter(BasePlatformAdapter):
             if is_post:
                 self._last_post_error = str(exc)
             logger.error("MM API %s %s network error: %s", method, path, exc)
-            return {}
+            return {} if request_never_left(exc) else _NoAnswer()
 
     async def _api_get(self, path: str) -> dict[str, Any]:
         return await self._api("GET", path)

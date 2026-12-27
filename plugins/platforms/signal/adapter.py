@@ -39,7 +39,7 @@ from plugins.platforms.signal.signal_rate_limit import (
     SIGNAL_BATCH_PACING_NOTICE_THRESHOLD, SIGNAL_MAX_ATTACHMENTS_PER_MSG, SIGNAL_RATE_LIMIT_MAX_ATTEMPTS,
     SignalRateLimitError, _extract_retry_after_seconds, _format_wait, _is_signal_rate_limit_error,
     _signal_send_timeout, get_scheduler)
-from gateway.platforms._shared import get_scoped_secret as _sig_secret
+from gateway.platforms._shared import get_scoped_secret as _sig_secret, request_never_left
 from utils import TRUTHY_STRINGS
 
 logger = logging.getLogger(__name__)
@@ -610,10 +610,11 @@ class SignalAdapter(BasePlatformAdapter):
         return await cache(raw_data, ext), ext
 
     async def _rpc(self, method: str, params: dict, rpc_id: str | None = None, *, log_failures: bool = True,
-                   raise_on_rate_limit: bool = False, timeout: float = 30.0) -> Any:
+                   raise_on_rate_limit: bool = False, raise_on_lost_answer: bool = False, timeout: float = 30.0) -> Any:
         """Send a JSON-RPC 2.0 request to signal-cli. ``log_failures=False`` logs failures at DEBUG (typing
         path: silence NETWORK_FAILURE spam); ``raise_on_rate_limit=True`` raises ``SignalRateLimitError``
-        on a 429 / RateLimitException instead of swallowing it."""
+        on a 429 / RateLimitException instead of swallowing it; ``raise_on_lost_answer=True`` raises the
+        ``httpx.TransportError`` of a request that signal-cli may have carried out."""
         if not self.client:
             logger.warning("Signal: RPC called but client not connected")
             return None
@@ -642,6 +643,8 @@ class SignalAdapter(BasePlatformAdapter):
             raise
         except Exception as e:
             logger.log(fail_level, "Signal RPC %s failed: %s", method, e)
+            if raise_on_lost_answer and isinstance(e, httpx.TransportError) and not request_never_left(e):
+                raise
             return None
 
     def format_message(self, content: str) -> str:
@@ -706,9 +709,9 @@ class SignalAdapter(BasePlatformAdapter):
             return chunks
         return [(f"{txt} ({idx}/{len(chunks)})", st) for idx, (txt, st) in enumerate(chunks, start=1)]
 
-    async def _rpc_send(self, params: dict[str, Any], fail_error: str) -> tuple[Any, Optional[SendResult]]:
+    async def _rpc_send(self, params: dict[str, Any], fail_error: str, **rpc_options: Any) -> tuple[Any, Optional[SendResult]]:
         """Run a ``send`` RPC, validate and track it; ``(result, None)`` or ``(None, failed SendResult)``."""
-        if (result := await self._rpc("send", params)) is None:
+        if (result := await self._rpc("send", params, **rpc_options)) is None:
             return None, SendResult(success=False, error=fail_error)
         success, err_msg = self._validate_send_result(result)
         if not success:
@@ -902,7 +905,10 @@ class SignalAdapter(BasePlatformAdapter):
         """Send one local file as a Signal attachment via the ``send`` RPC."""
         params = await self._with_target(
             {"account": self.account, "message": caption or "", "attachments": [file_path]}, chat_id)
-        _, err = await self._rpc_send(params, fail_error)
+        try:
+            _, err = await self._rpc_send(params, fail_error, raise_on_lost_answer=True)
+        except httpx.TransportError:  # the file may be in the chat
+            return SendResult(success=False, error=fail_error, raw_response={"delivery_uncertain": True})
         return err or SendResult(success=True)
 
     async def _send_attachment(self, chat_id: str, file_path: str, media_label: str,

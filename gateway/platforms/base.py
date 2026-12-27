@@ -3711,15 +3711,14 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
     ) -> SendResult:
         """Present an optional media diagnostic without losing the requested caption.
 
-        Preserve the legacy fallback-text receipt when shown (``shown_metadata`` is the exact
-        metadata the legacy shown path passed; default None keeps callers that sent none
-        byte-identical). When hidden, preserve the media failure even if the independent
-        caption itself was delivered.
-        """
+        Preserve the legacy fallback-text receipt when shown, marked as a warning's (``shown_metadata`` is the exact
+        metadata the legacy shown path passed; default None keeps callers that sent none byte-identical). When
+        hidden, preserve the media failure even if the independent caption itself was delivered."""
+        from gateway.platforms._shared import warned_instead
         result = await self.emit_warning(chat_id, f"{caption}\n{notice}" if caption else notice,
                                          reply_to=reply_to, metadata=shown_metadata)
         if result is not None:
-            return result
+            return warned_instead(result, notice)
         if caption:
             await self.send(chat_id, caption, reply_to=reply_to, metadata=metadata)
         return SendResult(success=False, error=notice)

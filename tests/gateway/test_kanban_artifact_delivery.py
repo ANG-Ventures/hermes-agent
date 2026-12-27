@@ -273,3 +273,144 @@ def test_a_native_batch_names_the_image_it_lost(monkeypatch, tmp_path, platform,
         adapter._send_attachment_batch, adapter._stop_typing_indicator = batch, nothing
     result = asyncio.run(adapter.send_multiple_images("+1555", [(p.as_uri(), "") for p in (bad, good)]))
     assert result.success and result.raw_response == {"undelivered_images": {bad.as_uri(): error}}
+
+
+def test_a_forum_post_whose_connection_timed_out_is_tried_again(monkeypatch, tmp_path):
+    """The post never left, so the image is still owed; the chat is not told that it may have arrived."""
+    from aiohttp import ConnectionTimeoutError
+    from plugins.platforms.discord.adapter import DiscordAdapter
+
+    faults, posts = [ConnectionTimeoutError("Connection timeout to host")], []
+
+    async def create_thread(files, **_kwargs):
+        if faults:
+            raise faults.pop()
+        posts.append([f.filename for f in files])
+        return SimpleNamespace(id=2, message=SimpleNamespace(id=3, attachments=files), thread=SimpleNamespace(id=2))
+
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
+    forum = SimpleNamespace(id=1, guild=None, create_thread=create_thread)
+    adapter._client = MagicMock(get_channel=lambda _id: forum, user=SimpleNamespace(id=1))
+    adapter._is_forum_parent = lambda _channel: True
+    assert _deliver_through(adapter, monkeypatch, tmp_path, ["a.png"]) == []
+    assert posts == [["a.png"]]
+
+
+def test_an_image_slack_only_warned_about_is_named_and_not_warned_about_again(monkeypatch, tmp_path):
+    """The receipt of "Couldn't deliver the image" is not the image's, and that line does not say which one."""
+    from plugins.platforms.slack.adapter import SlackAdapter
+
+    adapter, tries = SlackAdapter(PlatformConfig(enabled=True, token="t")), []
+
+    async def upload(file_uploads=None, file=None, **_kwargs):
+        if file_uploads:
+            raise RuntimeError("batch refused")
+        tries.append(file.rsplit("/", 1)[-1])
+        if "bad" in file:
+            raise RuntimeError("refused")
+        return {"ok": True}
+
+    async def same(chat_id, _metadata):
+        return chat_id
+
+    adapter._app = MagicMock()
+    adapter._dm_target, adapter._client_for = same, lambda *_a: SimpleNamespace(files_upload_v2=upload)
+    lines = _deliver_through(adapter, monkeypatch, tmp_path, ["good.png", "bad.png"])
+    assert tries == ["good.png", "bad.png"]
+    assert len(lines) == 2 and "bad.png" not in lines[0]
+    assert "could not send" in lines[1] and "bad.png" in lines[1] and "good.png" not in lines[1]
+
+
+def test_a_document_slack_already_named_in_its_warning_is_not_reported_twice(monkeypatch, tmp_path):
+    from plugins.platforms.slack.adapter import SlackAdapter
+
+    async def refuse(**_kwargs):
+        raise RuntimeError("refused")
+
+    async def same(chat_id, _metadata):
+        return chat_id
+
+    adapter = SlackAdapter(PlatformConfig(enabled=True, token="t"))
+    adapter._app = MagicMock()
+    adapter._dm_target, adapter._client_for = same, lambda *_a: SimpleNamespace(files_upload_v2=refuse)
+    lines = _deliver_through(adapter, monkeypatch, tmp_path, ["a.pdf"])
+    assert len(lines) == 1 and "a.pdf" in lines[0]
+
+
+class _Answer:
+    """An aiohttp response, or the ``error`` met while it is awaited."""
+
+    status = 201
+
+    def __init__(self, body=None, error=None):
+        self.body, self.error = body, error
+
+    async def __aenter__(self):
+        if self.error:
+            raise self.error
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    async def json(self):
+        return self.body
+
+
+@pytest.mark.parametrize("error, posts, told", [("SocketTimeoutError", 1, 1), ("ConnectionTimeoutError", 2, 0)])
+def test_a_mattermost_file_is_posted_again_only_if_the_post_never_left(monkeypatch, tmp_path, error, posts, told):
+    import aiohttp
+    from plugins.platforms.mattermost.adapter import MattermostAdapter
+
+    adapter, faults, seen = MattermostAdapter(PlatformConfig(enabled=True, token="t")), [getattr(aiohttp, error)("timeout")], []
+
+    def post(url, **_kwargs):
+        if url.endswith("/files"):
+            return _Answer({"file_infos": [{"id": "f"}]})
+        seen.append(url)
+        return _Answer(error=faults.pop()) if faults else _Answer({"id": "p"})
+
+    adapter._session = SimpleNamespace(post=post)
+    lines = _deliver_through(adapter, monkeypatch, tmp_path, ["report.pdf"])
+    assert len(seen) == posts and len(lines) == told and all("no confirmation" in line for line in lines)
+
+
+@pytest.mark.parametrize("error, posts, told", [("ReadTimeout", 1, 1), ("ConnectTimeout", 2, 0)])
+def test_a_signal_file_is_sent_again_only_if_the_request_never_left(monkeypatch, tmp_path, error, posts, told):
+    import httpx
+    from plugins.platforms.signal.adapter import SignalAdapter
+
+    adapter = SignalAdapter(PlatformConfig(enabled=True, extra={"http_url": "http://x", "account": "+1"}))
+    faults, seen = [getattr(httpx, error)("timeout")], []
+
+    async def post(_url, json, **_kwargs):
+        if json["method"] == "send":
+            seen.append(json)
+            if faults:
+                raise faults.pop()
+        return httpx.Response(200, json={"result": {"timestamp": 1}}, request=httpx.Request("POST", "http://x"))
+
+    adapter.client = SimpleNamespace(post=post)
+    lines = _deliver_through(adapter, monkeypatch, tmp_path, ["report.pdf"])
+    assert len(seen) == posts and len(lines) == told and all("no confirmation" in line for line in lines)
+
+
+def test_only_the_telegram_images_without_a_receipt_are_reported(monkeypatch, tmp_path):
+    from telegram.error import TimedOut
+    from plugins.platforms.telegram.adapter import TelegramAdapter
+
+    adapter, albums = TelegramAdapter(PlatformConfig(enabled=True, token="1:t")), []
+
+    async def album(media, **_kwargs):
+        albums.append(len(media))
+        if len(albums) == 2:
+            raise TimedOut
+        return [SimpleNamespace(message_id=1)]
+
+    adapter._bot = MagicMock(send_media_group=album)
+    adapter._compress_image_to_jpeg = lambda _path: None
+    names = [f"{n:02}.png" for n in range(11)]
+    lines = _deliver_through(adapter, monkeypatch, tmp_path, names)
+    assert albums == [10, 1]
+    assert len(lines) == 1 and "no confirmation" in lines[0]
+    assert [name for name in names if name in lines[0]] == ["10.png"]
