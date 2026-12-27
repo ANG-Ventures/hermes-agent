@@ -457,7 +457,7 @@ async def test_the_door_gets_the_question_the_chat_and_the_link(fleet):
     script.parent.mkdir(parents=True)
     script.write_text("import sys, json; import os; print(json.dumps([*sys.argv[1:], os.environ['ATTENTION_SEND_ID']])); print('RESULT: X'); sys.exit(3)")
     reach = fleet.start("aegis")
-    q = SimpleNamespace(where="Discord, G / #ops", link="https://discord.com/channels/9/7/55", ask_id="")
+    q = SimpleNamespace(where="Discord, G / #ops", link="https://discord.com/channels/9/7/55", ask_id="", code="")
     rc, out = await OwnerReach._door(reach, "text", q, "Ship it?", "s1")
     assert rc == 3
     assert json.loads(out.splitlines()[0]) == [
@@ -735,3 +735,51 @@ async def test_only_a_message_with_every_blocking_question_is_exact(monkeypatch,
     runner = SimpleNamespace(_ctx=ctx, _status_adapter_now=lambda: SimpleNamespace(send_ask=send_ask))
     await delivery.ask_poster(runner, None, [{"question": "Q?", "irreversible": False, "blocking": b} for b in blocking])()
     assert got == [exact]
+
+
+REPLACEABLE = {"question": "Restart now?", "choices": ["Yes", "-- Wait"], "blocking": True, "irreversible": False, "ref": "r1"}
+
+
+async def _texted(fleet, monkeypatch, asks, source=SOURCE, approve="print('A47')"):
+    """What the door was run with for a question he did not see. ``approve`` stands in for approve.py."""
+    for path, body in (("scripts/approvals/approve.py", approve),
+                       ("skills-shared/communication/get-ace-attention/scripts/get_attention.py", "")):
+        script = fleet.root / path
+        script.parent.mkdir(parents=True)
+        script.write_text("import json, sys, pathlib\n"
+                          "pathlib.Path(__file__ + '.log').open('a').write(json.dumps(sys.argv[1:]) + chr(10))\n" + body)
+    reach = fleet.start()
+    del reach._door  # the real one
+    await fleet.run(60)
+    monkeypatch.setattr(owner_reach, "_active", reach)
+    monkeypatch.setattr(owner_reach.time, "time", fleet.clock)
+    await owner_reach.Asked(asks, "key-1").posted(source, SendResult(success=True, message_id="55"))
+    await fleet.run(TEXT_AFTER_S + 60)
+
+    def ran(path):
+        log = fleet.root / (path + ".log")
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    return ran("scripts/approvals/approve.py"), ran("skills-shared/communication/get-ace-attention/scripts/get_attention.py")
+
+
+@pytest.mark.asyncio
+async def test_the_text_carries_the_code_and_the_choices_to_answer_by_text(fleet, monkeypatch):
+    (registered,), (text,) = await _texted(fleet, monkeypatch, [REPLACEABLE])
+    assert registered[0] == "question" and text[0] == "text"
+    given = dict(zip(registered[1::2], registered[2::2]))
+    assert (given["--origin"], given["--session-key"], given["--profile"], given["--ref"], given["--link"]) == (
+        "discord:7", "key-1", "default", "r1", "https://discord.com/channels/9/7/55")
+    assert text[-4:] == ["--code", "A47", "--choice=Yes", "--choice=-- Wait"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asks,source,approve", [
+    ([REPLACEABLE], SOURCE, "sys.exit(2)"),  # switched off, or no ledger
+    ([{**REPLACEABLE, "irreversible": True}], SOURCE, "print('A47')"),
+    ([REPLACEABLE, {**REPLACEABLE, "ref": None}], SOURCE, "print('A47')"),  # the agent is still waiting for it
+    ([REPLACEABLE], SessionSource(platform=Platform.TELEGRAM, chat_id="7", thread_id="3", user_id=OWNER), "print('A47')"),
+    ([REPLACEABLE], SessionSource(platform=Platform.DISCORD, chat_id="7", user_id=OWNER, profile="other"), "print('A47')"),
+])
+async def test_without_a_code_the_text_still_goes_out(fleet, monkeypatch, asks, source, approve):
+    registered, (text,) = await _texted(fleet, monkeypatch, asks, source, approve)
+    assert "--code" not in text and text[0] == "text" and len(registered) == ("exit" in approve)

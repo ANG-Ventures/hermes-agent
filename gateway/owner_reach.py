@@ -69,6 +69,7 @@ _REFUSED = frozenset({2, 3})  # get_attention.py exit codes: nothing was sent
 _NOT_NOW = 3  # another session texted him just now, or is texting him
 _APPROVE_REFUSED = frozenset({1, 2, 13})  # approve.py exit codes: nothing was sent
 INBOX_READ_CAP_S = 2.0
+CODE_CAP_S = 20.0  # the reader of his texts can hold the ledger's lock while it sends one
 CHAT_LINK_CAP_S = 10.0
 _NAMED_ASK = re.compile(r"\b(A\d+): ")  # as ``approve.py blocking-brief`` names each ask it reads out
 
@@ -86,6 +87,8 @@ class _Question:
     texted: bool = False
     busy: bool = False
     ask_id: str = ""  # an ask filed in the approvals ledger, not a ``clarify`` question
+    chat: str = ""  # ``platform:chat_id`` when his answer can come by text
+    code: str = ""  # the id he starts that text with
     called: bool = False  # a call that read out the open asks was placed before this one's text
     hold_until: float = field(init=False)
 
@@ -195,7 +198,11 @@ class OwnerReach:
             link = f"{chat_link}/{message_id}" if message_id else chat_link
             if message_id:  # get_attention.py takes "Discord, ..." only with a link to a message
                 where = f"Discord, {name}"
-        self.questions[key] = _Question(key, text, where, link, since, self.clock() + TEXT_AFTER_S, asks, session_key)
+        # His texted answer goes to ``chat_id``: not a topic beside it, nor another profile's session.
+        own_chat = (source.thread_id or source.prospective_thread_id or source.chat_id) == source.chat_id
+        by_text = own_chat and ":" not in source.chat_id and source.profile in (None, "", self.profile)
+        self.questions[key] = _Question(key, text, where, link, since, self.clock() + TEXT_AFTER_S, asks, session_key,
+                                        chat=f"{platform}:{source.chat_id}" if by_text else "")
         await self._log("asked", key, where=where, link=link)
 
     @staticmethod
@@ -394,13 +401,29 @@ class OwnerReach:
         share = MAX_CHARS["call"] // len(asks) - 1
         return " ".join(_one_line(f"{q.ask_id}: {q.text}", share) for q in asks)
 
-    async def _approve(self, *args: str) -> str:
+    async def _text_code(self, q: _Question) -> str:
+        """The id with which he can answer by text, or ``""``: then the text says to answer in the chat. Only for
+        questions that wait in the chat (they have a ``ref``) and need no typed answer there."""
+        refs = [str(ask["ref"]) for ask in q.asks if ask.get("ref") and not ask.get("irreversible")]
+        if not q.chat or not refs or len(refs) < len(q.asks):
+            return ""
+        try:
+            out = await self._approve(
+                "question", "--key", q.key, "--question", _one_line(q.text, 300), "--origin", q.chat, "--session-key",
+                q.session_key, "--profile", self.profile, "--asked-at", str(q.since), "--link", q.link,
+                *(arg for ref in refs for arg in ("--ref", ref)), cap=CODE_CAP_S)
+        except (OSError, RuntimeError):
+            logger.warning("owner reach: no id to answer question %s by text", q.key, exc_info=True)
+            return ""
+        return out.strip()
+
+    async def _approve(self, *args: str, cap: float = INBOX_READ_CAP_S) -> str:
         from terminal_backends.local import hermes_subprocess_env
         proc = await asyncio.create_subprocess_exec(
             sys.executable, str(self._approve_script), *args, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=hermes_subprocess_env())
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=INBOX_READ_CAP_S)
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=cap)
         finally:
             if proc.returncode is None:
                 proc.kill()  # not awaited: the cap is spent, and the loop reaps it
@@ -432,6 +455,8 @@ class OwnerReach:
                 words = await self._call_words(asks)
                 if not words:
                     return  # the next tick reads the ledger again and decides
+            if kind == "text" and not q.ask_id:
+                q.code = await self._text_code(q)  # before the last look at what he did meanwhile
             send = uuid.uuid4().hex
             why = await asyncio.to_thread(self._reserve, kind, q, _one_line(words or q.text, MAX_CHARS[kind]), send)
             if why:
@@ -488,6 +513,9 @@ class OwnerReach:
         script = self.root / "skills-shared/communication/get-ace-attention/scripts/get_attention.py"
         argv = [str(script), kind, "--question", text]
         argv += ["--where", q.where, "--link", q.link] if kind == "text" else []
+        if kind == "text" and q.code:
+            choices = q.asks[0]["choices"] if len(q.asks) == 1 else []
+            argv += ["--code", q.code, *(f"--choice={choice}" for choice in choices)]
         argv += [] if self.profile == "default" else ["--agent", self.profile.title()]
         if q.ask_id and kind == "text":
             argv = [str(self._approve_script), "text", "--id", q.ask_id]
