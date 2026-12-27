@@ -31,13 +31,13 @@ A last sync with no writes has to send everything but the refused texts and what
 A copy that was enrolled before and rolled back is enrolled again: the fake first gets what the earlier enrolment left in
 Linear, made from the copy's id map (``linear_rehearse_earlier.py`` says what is made up). With ``reenrol_continues: true``
 every one of those issues has to follow its card; without it a card closed since fails the rehearsal, and is named.
-``--synthetic N`` needs no copy: it makes HOME, with 120 made-up active cards, N comments on the first, a refused title
+``--synthetic N`` needs no copy: it makes HOME, with 120 made-up active cards (``--cards M``: M of them), N comments on the first, a refused title
 on the second, a refused comment on the fourth, and 2,000 closed cards. Its board has ``comment_parts: true``, so the
 comments past the cap of an issue must be in Linear too, in further parts. ``--enrolled-before`` gives that board an
 earlier enrolment, rolled back, and changes it since.
 
     <venv>/bin/python scripts/linear_rehearse.py HOME [--board SLUG ...] [--json REPORT.json]
-    <venv>/bin/python scripts/linear_rehearse.py HOME --synthetic 2500 [--enrolled-before] --write-every 0.2
+    <venv>/bin/python scripts/linear_rehearse.py HOME --synthetic 2500 [--cards 3000] [--enrolled-before] --write-every 0.2
 
 Exit 0: every check passed (refused texts are listed, and are no failure when every reader names them); 1: a check
 failed; 2: refused to run.
@@ -230,7 +230,7 @@ class Writers(threading.Thread):
         self.join()
 
 
-def make_synthetic(home: Path, comments: int, launched: list) -> None:
+def make_synthetic(home: Path, comments: int, launched: list, cards: int = 120) -> None:
     """A made-up home: one routed board, :data:`SYNTHETIC`. The second card's title is over the cap, so its comments wait
     behind it, and one comment of the fourth looks like a token: the send filter refuses both."""
     if home.exists() or any(root == home or root in home.parents for root in launched):
@@ -241,7 +241,7 @@ def make_synthetic(home: Path, comments: int, launched: list) -> None:
     (home / "config.yaml").write_text(SYNTHETIC, encoding="utf-8")
     from hermes_cli import kanban_db as kb
     kb.init_db()
-    active, closed = [f"t_{i:08x}" for i in range(120)], [f"t_c{i:07x}" for i in range(2_000)]
+    active, closed = [f"t_{i:08x}" for i in range(cards)], [f"t_c{i:07x}" for i in range(2_000)]
     done = set(closed)
     counts = {card: 0 if n % 3 else n % 40 for n, card in enumerate(active)} | dict.fromkeys(closed, 3) | {active[0]: comments}
     counts[active[1]], over = 126, "a title over the cap " + "x" * 512
@@ -796,11 +796,14 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--board", action="append", default=[], help="only this board (repeatable; default: every linear one)")
     ap.add_argument("--write-every", type=float, default=0, metavar="S", help="change the board while it syncs, every S seconds")
     ap.add_argument("--synthetic", type=int, metavar="N", help="make HOME: a made-up board with N comments on one card")
+    ap.add_argument("--cards", type=int, default=120, metavar="M", help="with --synthetic: M active cards, 120 or more")
     ap.add_argument("--enrolled-before", action="store_true", help="with --synthetic: the board was enrolled and rolled back")
     ap.add_argument("--json", type=Path, help="also write the report here; the file must not exist")
     args = ap.parse_args(argv)
     if args.enrolled_before and args.synthetic is None:
         ap.error("--enrolled-before needs --synthetic; a copy says itself whether it was enrolled")
+    if args.cards < 120 or (args.cards != 120 and args.synthetic is None):
+        ap.error("--cards needs --synthetic, and at least 120")
     home = args.home.resolve()
     sys.path.insert(0, str(REPO))
     launched = launch_roots()
@@ -813,7 +816,7 @@ def main(argv: list | None = None) -> int:
     tried = deny_network()
     try:
         if args.synthetic is not None:
-            make_synthetic(home, args.synthetic, launched)
+            make_synthetic(home, args.synthetic, launched, args.cards)
         boards = boards_of(home, args.board, launched)
         # A new file, made before the run: an existing path may be, or link to, a live board.
         report_file = args.json.open("x", encoding="utf-8") if args.json else None

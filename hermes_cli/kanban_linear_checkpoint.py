@@ -117,6 +117,9 @@ AS_OF = "checkpoint_as_of"
 # form. Absent: none. Written only where the board's config has this same key ``true``, as :data:`TEXTS` is.
 MASKED = "masked_texts"
 _CLEAN_ONLY = ("withheld", TEXTS, PAST_CAP, AS_OF, MASKED)
+# t_3ef6fab5: the second bounds the cards of a board. A re-enrolment that the quota stops early names each one as changed
+# and as unread, 38 bytes a card: with some withheld texts about 6,000 fill it. ``lo.SPLIT_MAX_CARDS`` is asked for at enrolment
+# only and stays below that: a card that closes stays in scope, so an enrolled board goes on growing.
 MAX_BYTES, TEXTS_MAX_BYTES = 4096, 262_144
 _FIELD = re.compile(r"title|body|(?:comment|author|created_at):[1-9][0-9]{0,18}")
 _CODE = re.compile(r"egress:[a-z_]+")

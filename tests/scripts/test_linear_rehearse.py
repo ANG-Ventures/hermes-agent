@@ -266,19 +266,19 @@ def test_writers_on_a_board_without_checkpoint_as_of_are_a_failure(home):
     assert writers["confirmed_syncs"] == 0 and writers["writes"] == writers["before_checkpoint"] == len(board["syncs"]), done.stdout
 
 
-@pytest.mark.slow_test(240, reason="a whole rehearsal of 130 cards in a subprocess, twice enrolled: past 60 s on a loaded CI host")
+@pytest.mark.slow_test(240, reason="a whole rehearsal of 125 cards in a subprocess, twice enrolled: past 60 s on a loaded CI host")
 def test_a_board_enrolled_before_and_rolled_back(tmp_path):
     """t_3d8f660f: the fake has only what the copy says of the earlier enrolment, and the eight checks hold."""
     home = tmp_path / "made"
-    done, report = _rehearse(home, "--synthetic", "130", "--enrolled-before", "--write-every", "0.1")
+    done, report = _rehearse(home, "--synthetic", "130", "--cards", "125", "--enrolled-before", "--write-every", "0.1")
     assert done.returncode == 0, done.stdout + done.stderr
     (board,) = report["boards"]
     assert len(board["checks"]) == 8 and all(board["checks"].values()) and board["left_behind"] == [], done.stdout
     earlier = board["earlier"]
     # without the card whose title is refused and its link; that card, that link and the refused comment have an id each
-    assert (earlier["cards"], earlier["links"], earlier["unconfirmed"], earlier["made_up_texts"]) == (119, 23, 43, 10)
+    assert (earlier["cards"], earlier["links"], earlier["unconfirmed"], earlier["made_up_texts"]) == (124, 24, 43, 10)
     assert earlier["not_made"] == [] and earlier["comments"] < board["sent"]["comment"], done.stdout
-    assert board["requests"]["total"] < 300, done.stdout                     # 120 issues are read, not made again
+    assert board["requests"]["total"] < 300, done.stdout                     # 124 issues are read, not made again
 
 
 def test_a_rolled_back_copy_whose_closed_card_is_out_of_scope_fails_and_is_named(home, monkeypatch):

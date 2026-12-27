@@ -2635,10 +2635,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
             # `kanban show` under "Withheld notifications".
             "actionable_only": True,
         },
-        # True: a completion whose handoff says it did not land ("NOT
-        # DEPLOYED", "STOP finding", outcome=partial, ...) goes to review
-        # (human:apollo) instead of done. See kanban_negative_handoff.py.
-        "negative_handoff_review": False,
         # True: a worker's completion of a running card with no receipt (no
         # PR, survivor, attachment or structured metadata beyond bookkeeping)
         # is refused with reason code no_receipt (t_e21aa11c). Lint the board:
