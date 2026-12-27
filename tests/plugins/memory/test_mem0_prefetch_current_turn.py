@@ -449,7 +449,6 @@ def test_head_start_overlaps_setup_only_after_permission(monkeypatch, tmp_path, 
 
     p = _provider(monkeypatch, tmp_path, **({"prefetch_head_start": True} if early else {}))
     a = _agent_on(p, "session")
-    a._cached_system_prompt = None
     order = []
     client = _Client()
     monkeypatch.setattr(p, "_get_client", lambda: client)
@@ -463,25 +462,22 @@ def test_head_start_overlaps_setup_only_after_permission(monkeypatch, tmp_path, 
             kwargs["blocks"].append("blocked")
         return "hook note"
 
-    def restore(agent, *args):
-        order.append("prompt")
-        agent._cached_system_prompt = "SYSTEM"
-
+    monkeypatch.setattr(tc, "_ensure_session_row", lambda *args: order.append("session"))
     monkeypatch.setattr(tc, "_collect_pre_llm_call_context", hooks)
     monkeypatch.setattr(tc, "_refresh_mcp_tools_between_turns", lambda agent: order.append("tools"))
     monkeypatch.setattr(tc, "_maybe_title_session_at_turn_start", lambda *args: order.append("title"))
     monkeypatch.setattr(p, "on_turn_start", lambda *a, **k: order.append("start") or start(*a, **k))
     monkeypatch.setattr(tc, "_memory_prefetch", lambda *a: order.append("collect") or collect(*a))
     q = "where is the backup schedule for the nas"
-    ctx = _build(a, user_message="framed question", persist_user_message=q, restore_or_build_system_prompt=restore)
+    ctx = _build(a, user_message="framed question", persist_user_message=q)
     if veto:
         assert not client.calls and not ctx.ext_prefetch_cache and ctx.plugin_block_message == "blocked"
-        assert order == ["policy", "tools", "prompt"]
+        assert order == ["policy", "tools", "session"]
     else:
         assert [call["query"] for call in client.calls] == [q]
         assert q in ctx.ext_prefetch_cache and "hook note" in ctx.plugin_user_context
-        assert order == (["policy", "start", "tools", "prompt", "title", "collect"] if early else
-                         ["tools", "prompt", "policy", "start", "collect", "title"])
+        assert order == (["policy", "start", "tools", "session", "title", "collect"] if early else
+                         ["tools", "session", "policy", "start", "collect", "title"])
 
 
 def _overlapping_builds(monkeypatch, c, agent_a, agent_b, q_a, q_b, *, release_first="a",

@@ -459,11 +459,11 @@ re-opens it for another 2 minutes. Only a success closes it.
 ### Which message the automatic lookup answers
 
 With current-turn automatic recall enabled, `prefetch_head_start: true` in `mem0.json`
-runs the prompt hooks once the message and its history are staged, before tool refresh,
-prompt assembly and session-row setup. Only an allowed message starts a lookup. The turn
-collects it after title setup, just before stamping the user row. The wait budget still
-starts at search start. The default is false; leave it off for hooks that require the
-new session row or a built prompt. Reload the provider after changing this setting.
+lets a warm turn run the prompt hooks after staging the message and checking for a prompt
+refresh, before tool refresh and session-row setup. Cold or invalidated prompts keep the
+normal hook order: session initialization can supply veto policy. A veto starts no lookup.
+The turn collects after title setup, just before stamping the user row. The wait budget
+still starts at search start. Default false; restart the gateway after changing it.
 
 Off by default: with `prefetch_on_current_turn` absent or false the block answers the previous
 message (the old lookup). With `prefetch_on_current_turn: true` in a profile's mem0.json, the mem0

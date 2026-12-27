@@ -112,21 +112,47 @@ def test_configured_provider_is_the_forks_and_recall_reaches_the_model(agent, st
     assert search["user_id"] == "canary"
 
 
-def test_head_start_has_a_search_on_the_wire_during_prompt_setup(agent, store, monkeypatch):
+def test_head_start_waits_for_a_fresh_sessions_policy(agent, store, monkeypatch):
+    from hermes_cli import lifecycle
+
+    monkeypatch.setattr(agent._memory_manager.get_provider("mem0"), "prefetch_head_start", True)
+    denied, events = set(), []
+
+    def hook(name, **kwargs):
+        if name == "on_session_start":
+            events.append(name)
+            denied.add(kwargs["session_id"])
+        if name == "pre_llm_call":
+            events.append(name)
+            if kwargs["session_id"] in denied:
+                return [{"action": "block", "message": "blocked by session policy"}]
+        return []
+
+    monkeypatch.setattr(lifecycle, "invoke_hook", hook)
+    result = agent.run_conversation("When does the workshop open?", conversation_history=[])
+    assert events == ["on_session_start", "pre_llm_call"]
+    assert result["final_response"] == "blocked by session policy"
+    assert not store.sent("POST", "/search") and not agent.model_requests
+
+
+def test_head_start_has_a_search_on_the_wire_during_warm_setup(agent, store, monkeypatch):
     import agent.turn_context as tc
 
     provider = agent._memory_manager.get_provider("mem0")
     monkeypatch.setattr(provider, "prefetch_head_start", True)
     monkeypatch.setattr(tc, "_prompt_may_be_vetoed", lambda _: True)
     store.rows.append({"id": "seed", "memory": "The workshop opens Tuesday.", "metadata": {}, "score": 0.9})
-    refresh = tc.refresh_warm_prompt
+    first = agent.run_conversation("hello", conversation_history=[])
+    assert first["completed"] and not store.sent("POST", "/search")
+    agent.model_requests.clear()
+    refresh = tc._refresh_mcp_tools_between_turns
 
     def during_setup(*args):
-        assert wait_until(lambda: store.sent("POST", "/search")), "search did not overlap prompt setup"
+        assert wait_until(lambda: store.sent("POST", "/search")), "search did not overlap tool setup"
         refresh(*args)
 
-    monkeypatch.setattr(tc, "refresh_warm_prompt", during_setup)
-    result = agent.run_conversation("When does the workshop open?", conversation_history=[])
+    monkeypatch.setattr(tc, "_refresh_mcp_tools_between_turns", during_setup)
+    result = agent.run_conversation("When does the workshop open?", conversation_history=first["messages"])
     assert result["completed"] and len(store.sent("POST", "/search")) == 1
     assert "The workshop opens Tuesday." in json.dumps(agent.model_requests[0], default=str)
 

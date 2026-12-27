@@ -1508,6 +1508,16 @@ def _memory_prefetch(agent: Any, _query: str, turn_handles: Optional[dict[Any, A
     return ext_prefetch_cache
 
 
+def _collect_recall_and_title(agent, messages, title_user_message, recall, head_start) -> str:
+    """Both need the clean row. On opt-in the title setup overlaps the outstanding search too."""
+    if head_start:
+        _maybe_title_session_at_turn_start(agent, messages, title_user_message)
+    result = _memory_prefetch(agent, *recall)
+    if not head_start:
+        _maybe_title_session_at_turn_start(agent, messages, title_user_message)
+    return result
+
+
 def _record_voice_transcript(agent: Any, msg: dict[str, Any]) -> None:
     """Record the spoken exchange this turn's voice note carries (set with the note by
     gateway/session_surface.py or tui_gateway/prompt_turn.py) on the user row, as structured data
@@ -1827,8 +1837,8 @@ def build_turn_context(
     refresh_slot_for_turn(agent)
     _publish_runtime_main(agent)
     _publish_cron_auto_model(agent)
-    early_recall = getattr(agent._memory_manager, "prefetch_head_start", False) is True
-    if not early_recall:
+    head_start = getattr(agent._memory_manager, "prefetch_head_start", False) is True
+    if not head_start:
         _refresh_mcp_tools_between_turns(agent)
     _reset_per_turn_agent_state(agent)
 
@@ -1890,21 +1900,25 @@ def build_turn_context(
                      messages=messages, conversation_history=conversation_history)
     blocks: list[str] = []
     memory_args = (agent, original_user_message, turn_author, previous_user_message)
+    # A cold or invalidated prompt can fire on_session_start, which may initialize veto policy.
+    if head_start:
+        refresh_warm_prompt(agent, system_message, conversation_history)
+    early_recall = head_start and agent._cached_system_prompt is not None
     if early_recall:
         plugin_user_context = _collect_pre_llm_call_context(agent, **hook_args, blocks=blocks)
         recall = None if blocks else _memory_turn_start(*memory_args)
+    if head_start:
         _refresh_mcp_tools_between_turns(agent)
 
     # cache_ttl auto: a person's chat moves from 5m to 1h once this message finds its 5m entry expired.
     maybe_upgrade_cache_tier(agent)
-    # Turn-initiator state for per-request provider headers: the first API call of this
-    # user turn is user-initiated; tool-loop follow-ups are agent-initiated.
+    # Only the first call, not tool-loop follow-ups, is user-initiated.
     agent._is_user_initiated_turn = True
 
     should_review_memory = tick_memory_nudge(agent, persist_user_display_kind)
     _emit_reaction(agent, original_user_message, persist_user_display_kind)
     if not early_recall:
-        recall = None if _prompt_may_be_vetoed(agent) else _memory_turn_start(*memory_args)
+        recall = None if head_start or _prompt_may_be_vetoed(agent) else _memory_turn_start(*memory_args)
 
     if not agent.quiet_mode:
         agent._safe_print(
@@ -1912,9 +1926,8 @@ def build_turn_context(
             f"{'...' if len(_preview_text) > 60 else ''}'"
         )
 
-    # System prompt is cached per session for prefix caching. A warm agent (kept across turns)
-    # first adopts any `hermes sessions refresh-prompts` request recorded since it set its prompt.
-    refresh_warm_prompt(agent, system_message, conversation_history)
+    if not head_start:
+        refresh_warm_prompt(agent, system_message, conversation_history)
     if agent._cached_system_prompt is None:
         restore_or_build_system_prompt(agent, system_message, conversation_history)
     active_system_prompt = agent._cached_system_prompt
@@ -1933,9 +1946,7 @@ def build_turn_context(
 
     _ensure_session_row(agent, pending_cli_message)
 
-    # A turn interrupted before admission could not write its accepted input because
-    # it did not own the session lease. Persist that carried-forward row now, before
-    # compaction can rewrite or drop it.
+    # Persist an interrupted pre-admission row now that we hold the lease, before compaction.
     from agent.session_persistence import _PERSIST_AFTER_ADMISSION_INTERRUPT
 
     if conversation_history and any(
@@ -1979,12 +1990,8 @@ def build_turn_context(
     )
 
     _bind_interrupt_scope(agent, ra)
-    # No titling or recall on a veto. Both must finish setup before the user row is stamped.
-    if early_recall and not plugin_block_message:
-        _maybe_title_session_at_turn_start(agent, messages, title_user_message)
-    ext_prefetch_cache = _memory_prefetch(agent, *recall) if recall and not plugin_block_message else ""
-    if not early_recall and not plugin_block_message:
-        _maybe_title_session_at_turn_start(agent, messages, title_user_message)
+    ext_prefetch_cache = "" if plugin_block_message else _collect_recall_and_title(
+        agent, messages, title_user_message, recall, head_start)
 
     _stamp_turn_user_row(agent, messages, current_turn_user_idx, ext_prefetch_cache, plugin_user_context,
                          plugin_block_message, original_user_message)
