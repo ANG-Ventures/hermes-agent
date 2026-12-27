@@ -388,6 +388,41 @@ def test_a_held_job_that_is_due_says_so_in_the_log_and_in_cron_list(home, vclock
     assert "a" in [r["name"] for r in map(json.loads, control.runs.read_text(encoding="utf-8").splitlines())]
 
 
+def test_the_held_line_promises_only_the_run_that_the_release_scan_gives(home, vclock, monkeypatch, caplog):
+    """t_12c62771: with catch-up off a slot held past its window is skipped, so the line must not promise a run."""
+    from cron import agent_hold
+    from cron.jobs import get_job, update_job
+    from cron.scheduler import tick
+    from hermes_cli import studio_agent_pause as sap
+
+    monkeypatch.setattr(agent_hold, "_RELOG_S", 0.0)
+    clock, control = vclock
+    until, skipped = "It fires once if the hold ends by ", "This slot is skipped when the hold ends; the next run is "
+    cases = {  # name: (fields, the line while the slot is just late, the line 25 min late, runs on release)
+        "catches-up": ({}, "It fires once when the hold ends;", "It fires once when the hold ends;", True),
+        "catch-up-off": ({"catch_up": False}, until, skipped, False),
+        "grace-60m": ({"grace_minutes": 60}, until, until, True),
+    }
+    ids = {name: _agent_job(name)["id"] for name in cases}
+    for name, (fields, *_) in cases.items():
+        update_job(ids[name], fields)
+    sap.marker_path().parent.mkdir(parents=True, exist_ok=True)
+    sap.marker_path().write_text(json.dumps({"reason": "hot", "by": "ace", "until": None}), encoding="utf-8")
+    clock.advance(301)
+    tick(verbose=False, sync=True)
+    clock.advance(1200)
+    tick(verbose=False, sync=True)
+    lines = {name: [r.getMessage() for r in caplog.records if ids[name] in r.getMessage() and "not fired" in r.getMessage()]
+             for name in cases}
+    for name, (_, first, last, _runs) in cases.items():
+        assert first in lines[name][0] and last in lines[name][1], lines[name]
+    sap.marker_path().unlink()
+    tick(verbose=False, sync=True)
+    started = {r["name"] for r in map(json.loads, control.runs.read_text(encoding="utf-8").splitlines())}
+    assert started == {name for name, case in cases.items() if case[3]}
+    assert f"the next run is {get_job(ids['catch-up-off'])['next_run_at']} at the earliest" in lines["catch-up-off"][1]
+
+
 def test_studio_agent_pause_exempt_cron_jobs_run(home, vclock):
     """t_85bc3b5c: jobs listed by id or by name run while paused, another is held; unpaused, it runs too."""
     from cron.scheduler import tick

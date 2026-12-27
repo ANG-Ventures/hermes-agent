@@ -6273,7 +6273,7 @@ def get_due_jobs(lane: str = "all", *, hold_recurring_agents: Optional[str] = No
     jobs; records of the other lane are left untouched (no claim, no re-anchor, no requeue).
 
     ``hold_recurring_agents`` (the reason of a hold, cron/agent_hold.py) leaves recurring agent jobs untouched the same way:
-    each stays due and fires once after the resume. A one-shot agent job still runs: held past its grace it would be
+    each stays due, and the missed-run rule decides after the resume. A one-shot agent job still runs: held past its grace it would be
     dropped, and it is usually a reminder somebody asked for. So does a job whose id or exact name is in ``hold_exempt``.
 
     A row whose ``runs_on`` names another computer is left untouched the same way, and with ``named_rows_only`` so is
@@ -6821,11 +6821,9 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
 
     if not manual_run and kind == "cron" and _reanchor_stale_cron(d):
         return False
-    grace = _compute_grace_seconds(d.schedule, job.get("grace_minutes"))
-    if spread_s := int(job.get("_spread_seconds") or 0):
-        grace = max(grace, spread_s + 60)
-    from cron.missed_runs import fast_forward_missed_recurring
+    from cron.missed_runs import fast_forward_missed_recurring, late_window_seconds
 
+    grace = late_window_seconds(job)
     if not manual_run and recurring and fast_forward_missed_recurring(d, grace):
         return False
     if kind == "once":
