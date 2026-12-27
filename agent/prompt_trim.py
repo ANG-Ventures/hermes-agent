@@ -5,7 +5,8 @@ index, omits the "Finishing the job" and "Parallel tool calls" texts, and drops 
 
 Two switches turn it off for every session started afterwards: ``agent.prompt_trim.enabled: false``, or a file named
 :data:`OFF_FILE` in the profile home (no config edit). Each agent resolves the trim once, at its first prompt build, so a
-flipped switch never changes the prompt of a conversation that is already running.
+flipped switch never changes the prompt of a conversation that is already running. A loop on a pool host runs from a
+copied home without the file: ``hermes_cli.kanban_loop_stub.home_tar`` turns the trim off in the config it sends.
 """
 from __future__ import annotations
 
