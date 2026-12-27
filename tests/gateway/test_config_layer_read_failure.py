@@ -185,3 +185,68 @@ def test_a_first_load_with_no_managed_file_reads_config_yaml_as_before(_home):
     config = load_gateway_config()
     assert (config.yaml_unreadable, os.environ.get(ALLOW_ALL)) == (False, "true")
     assert config.platforms[Platform.DISCORD].extra["allow_from"] == "111"
+
+
+# ── a served (secondary) profile under the multiplexer ──────────────────────────────────────────
+
+
+async def _secondary(tmp_path, monkeypatch, config):
+    """A multiplexer serving profile ``alpha`` whose only platform is in its config.yaml."""
+    from tests.gateway.test_multiplex_secondary_connect_parallel import _FakeAsyncAdapter, _make_runner, _mkprofile
+
+    async def connects(adapter, *, is_reconnect=False):
+        return True
+
+    runner, root = _make_runner(tmp_path, monkeypatch)
+    _mkprofile(root, "alpha", config_yaml=yaml.safe_dump(config))
+    runner._create_adapter = lambda platform, cfg: _FakeAsyncAdapter(platform, cfg, connects)
+    return runner
+
+
+TELEGRAM_IN_YAML = {"platforms": {"telegram": {"enabled": True, "token": "tok-alpha"}}}
+
+
+@pytest.mark.asyncio
+async def test_a_secondary_started_without_its_managed_layer_gets_its_yaml_platforms_once_it_reads(
+        _home, unreadable, tmp_path, monkeypatch):
+    """Prism 5450d2d6c0f2: the start's fallback is not a finished load. The watcher reads again with no edit
+    to any file, keeps the fallback while the read still fails, and starts the YAML-only adapter when it works."""
+    from tests.gateway.test_multiplex_secondary_connect_parallel import _drain_background_tasks
+    runner = await _secondary(tmp_path, monkeypatch, TELEGRAM_IN_YAML)
+    _write(_home.managed, {"timezone": "UTC"})
+    failed = unreadable(_home.managed)
+    try:
+        assert await runner._start_secondary_profile_adapters() == 0
+        assert runner._profile_configs["alpha"].yaml_unreadable is True
+        runner._running = True
+        await runner.reconcile_served_profiles(reason="watcher")  # still out of descriptors
+        assert "alpha" in runner._served_profile_homes and not runner._profile_adapters.get("alpha")
+        assert runner._profile_configs["alpha"].yaml_unreadable is True
+
+        failed.clear()
+        await runner.reconcile_served_profiles(reason="watcher")
+        assert Platform.TELEGRAM in runner._profile_adapters["alpha"]
+        assert runner._profile_configs["alpha"].yaml_unreadable is False
+    finally:
+        await _drain_background_tasks(runner)
+
+
+@pytest.mark.asyncio
+async def test_an_edit_to_the_managed_file_reaches_a_served_profile(_home, tmp_path, monkeypatch):
+    """The watcher's change detector covers the managed config.yaml: the administrator turning a platform
+    off stops it on a profile whose own files did not change."""
+    from tests.gateway.test_multiplex_secondary_connect_parallel import _drain_background_tasks
+    runner = await _secondary(tmp_path, monkeypatch, TELEGRAM_IN_YAML)
+    _write(_home.managed, {"timezone": "UTC"})
+    try:
+        assert await runner._start_secondary_profile_adapters() == 1
+        runner._running = True
+        await runner.reconcile_served_profiles(reason="watcher")
+        adapter = runner._profile_adapters["alpha"][Platform.TELEGRAM]
+
+        _write(_home.managed, {"platforms": {"telegram": {"enabled": False}}})
+        await runner.reconcile_served_profiles(reason="watcher")
+        assert Platform.TELEGRAM not in runner._profile_adapters.get("alpha", {})
+        assert adapter.disconnect_calls == 1
+    finally:
+        await _drain_background_tasks(runner)
