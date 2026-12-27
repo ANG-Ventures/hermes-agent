@@ -164,12 +164,14 @@ class DiscordMediaMixin:
         notice = t(
             "platform.discord.media.upload_too_large",
             filename=filename, size_mb=f"{size_mb:.1f}", limit_mb=f"{limit_mb:.0f}")
+        told = False
         try:
             shown = self.warning_notifications_enabled()
             if shown:
                 # Legacy: the notice is posted in-channel only (forum parents get no bare notice).
                 if not self._is_forum_parent(channel):
                     await channel.send(content=notice)
+                    told = True
             elif caption:
                 # Hidden: the requested caption still travels, on the channel's native shape.
                 if self._is_forum_parent(channel):
@@ -178,7 +180,7 @@ class DiscordMediaMixin:
                     await channel.send(content=caption)
         except Exception:
             logger.debug("[%s] Failed to send oversized-file notice for %s", self.name, filename, exc_info=True)
-        return SendResult(success=False, error=error)
+        return SendResult(success=False, error=error, raw_response={"failure_notice_sent": True} if told else None)
 
     async def _send_file_attachment(
         self, chat_id: str, file_path: str, caption: Optional[str] = None,
@@ -260,6 +262,7 @@ class DiscordMediaMixin:
             return await super().send_multiple_images(chat_id, images, metadata, human_delay)
         CHUNK = 10
         chunks = [images[i:i + CHUNK] for i in range(0, len(images), CHUNK)]
+        undelivered: dict[str, str] = {}  # local images that did not arrive -> error
         delivered = told = False  # told: a skip notice or link reached the chat (no second notice)
         for chunk_idx, chunk in enumerate(chunks):
             if human_delay > 0 and chunk_idx > 0:
@@ -276,6 +279,7 @@ class DiscordMediaMixin:
                         local_path = _unquote(image_url[7:])
                         if not os.path.exists(local_path):
                             logger.warning("[%s] Skipping missing image: %s", self.name, local_path)
+                            undelivered[image_url] = "Image file not found"
                             continue
                         # Same preflight as _send_file_attachment (#50846): an oversized
                         # local image would 413 the whole chunk and drop its siblings
@@ -287,6 +291,7 @@ class DiscordMediaMixin:
                                 "[%s] Skipping unreadable image %s: %s",
                                 self.name, local_path, stat_err,
                             )
+                            undelivered[image_url] = f"Cannot read image: {stat_err}"
                             continue
                         _img_limit = self._discord_upload_limit_bytes(channel)
                         if _img_size > _img_limit:
@@ -370,6 +375,7 @@ class DiscordMediaMixin:
                 )
                 fallback = await super().send_multiple_images(chat_id, chunk, metadata, human_delay=human_delay)
                 delivered, told = delivered or fallback.success, told or fallback.link_fallback
+                undelivered.update((fallback.raw_response or {}).get("undelivered_images") or {})
             finally:
                 if aiohttp_session is not None:
                     try:
@@ -377,7 +383,8 @@ class DiscordMediaMixin:
                     except Exception:
                         pass
         return SendResult(success=delivered, error=None if delivered else "all images failed to send",
-                          link_fallback=told and not delivered)
+                          link_fallback=told and not delivered,
+                          raw_response={"undelivered_images": undelivered} if undelivered else None)
 
 
     async def send_voice(

@@ -3598,19 +3598,17 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         await self.stop_typing(chat_id)
 
     async def send_multiple_images(
-        self, chat_id: str, images: list[tuple[str, str]],
-        metadata: Optional[dict[str, Any]] = None, human_delay: float = 0.0) -> SendResult:
+        self, chat_id: str, images: list[tuple[str, str]], metadata: Optional[dict[str, Any]] = None, human_delay: float = 0.0) -> SendResult:
         """Send ``(url, alt)`` images (``http(s)://`` or ``file://``) one by one (GIFs via ``send_animation``,
         local files via ``send_image_file``); override to bundle natively (Signal). Returns success when at
-        least one image was delivered (a ``link_fallback`` text is not one, #160210) — the outcome the turn-level
-        delivery tracker records; every override must return it, or a media-only turn reports FAILURE (#106153)."""
-        delivered = shown = False  # shown: a link or notice reached the chat, so a failed batch says link_fallback
+        least one image was delivered (a ``link_fallback`` text is not one, #160210), which every override must return or a
+        media-only turn reports FAILURE (#106153). ``raw_response["undelivered_images"]``: each image not delivered -> its error."""
+        undelivered, delivered, shown = {}, False, False  # shown: a link or notice reached the chat, so a failed batch says link_fallback
         for image_url, alt_text in images:
             if human_delay > 0:
                 await asyncio.sleep(human_delay)
             try:
-                logger.info("[%s] Sending image: %s (alt=%d chars)", self.name,
-                            safe_url_for_log(image_url), len(alt_text or ""))
+                logger.info("[%s] Sending image: %s (alt=%d chars)", self.name, safe_url_for_log(image_url), len(alt_text or ""))
                 if image_url.startswith("file://"):
                     from urllib.request import url2pathname
                     sender, url_kw = self.send_image_file, {"image_path": url2pathname(image_url[7:])}
@@ -3620,15 +3618,17 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
                     sender, url_kw = self.send_image, {"image_url": image_url}
                 img_result = await sender(chat_id=chat_id, **url_kw, caption=alt_text or None, metadata=metadata)
                 shown = shown or img_result.success or bool(isinstance(r := img_result.raw_response, dict) and r.get("failure_notice_sent"))
+                delivered = delivered or (img_result.success and not img_result.link_fallback)
                 if not img_result.success:
+                    undelivered[image_url] = str(img_result.error or "")
                     logger.error("[%s] Failed to send image: %s", self.name, img_result.error)
-                else:
-                    delivered = delivered or not img_result.link_fallback
             except Exception as img_err:
+                undelivered[image_url] = "" if isinstance(img_err, TimeoutError) else str(img_err) or type(img_err).__name__
                 logger.error("[%s] Error sending image: %s", self.name, img_err, exc_info=True)
         if not images:
             return SendResult(success=False, error="no images to send")
-        return SendResult(success=delivered, error=None if delivered else "all images failed to send", link_fallback=shown and not delivered)
+        return SendResult(success=delivered, error=None if delivered else "all images failed to send", link_fallback=shown and not delivered,
+                          raw_response={"undelivered_images": undelivered} if undelivered else None)
 
     async def send_image(
         self, chat_id: str, image_url: str, caption: Optional[str] = None,
