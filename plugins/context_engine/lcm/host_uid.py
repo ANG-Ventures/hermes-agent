@@ -22,7 +22,8 @@ from .config import REPLAY_IDENTITY_MODES as MODES
 from .sqlite_util import StoreClosed
 from .store import MessageStore
 
-__all__ = ["MODES", "Known", "Seen", "extend_chain", "first_time", "has_unbound_rows", "known", "new_rows", "uids_of"]
+__all__ = ["MODES", "Known", "Seen", "extend_chain", "first_time", "has_unbound_rows", "known", "new_rows", "uids_of",
+           "with_ids_of"]
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +64,15 @@ def uids_of(msg: Mapping[str, Any]) -> tuple[str, ...]:
         return (own,)
     others = absorbed if isinstance(absorbed, list) else []
     return tuple(dict.fromkeys([own, *(uid for uid in others if isinstance(uid, str) and uid)]))
+
+
+def with_ids_of(incoming: Mapping[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+    """*row* under the ids of *incoming*. The engine reuses a cached row for one with equal text, old ids included."""
+    keys = ("message_uid", "_absorbed_message_uids")
+    if all(row.get(key) == incoming.get(key) for key in keys):
+        return row
+    return {key: value for key, value in row.items() if key not in keys} | {
+        key: incoming[key] for key in keys if key in incoming}
 
 
 def _connection(store: MessageStore) -> sqlite3.Connection:

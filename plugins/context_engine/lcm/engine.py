@@ -6605,6 +6605,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     )
                 ):
                     store_msg = original_msg
+                elif known_uids is not None:
+                    store_msg = host_uid.with_ids_of(original_msg, replay_msg)
                 kept.append((absolute_idx, store_msg))
             messages_to_store_with_index = kept
 

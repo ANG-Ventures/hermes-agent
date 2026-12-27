@@ -404,6 +404,41 @@ def test_rows_the_engine_leaves_out_stay_out(rig):
     assert r.engine._ignored_message_count == 1
 
 
+def test_an_ignored_row_does_not_reserve_its_id(rig):
+    r = rig().start()
+    r.engine._compiled_ignore_message_patterns = [
+        SimpleNamespace(pattern="^heartbeat$", search=lambda text, timeout: text == "heartbeat")]
+    r.send([row("u1", "heartbeat"), row("u1", "Keep this note")])
+    assert r.rows() == [("u1", "Keep this note")]
+
+
+def test_new_rows_with_the_text_of_cached_ones_keep_their_own_ids(rig):
+    """No restart: the engine reuses its cached copy of rows with equal text, and that copy has the old ids."""
+    r = rig().start().send([row("u1", "yes"), row("a1", "ok", "assistant")])
+    for _ in range(2):
+        r.send([row("u2", "yes"), row("a2", "ok", "assistant")])
+    assert [u for u, _ in r.rows()] == ["u1", "a1", "u2", "a2"]
+
+
+@pytest.mark.parametrize("mode", ["shadow", "uid"])
+def test_a_damaged_stored_row_does_not_stop_new_ones(rig, monkeypatch, mode):
+    """The host's kept tail is stored with the parent, and reading its text back fails in an unforeseen way."""
+    r = rig(mode)
+    child = rotated(r, turns(12))
+    r.start("child")
+    real = r.engine._message_replay_identity
+
+    def broken(msg, *, stored_row=False):
+        if stored_row and msg["content"] in {m["content"] for m in child[1:5]}:
+            raise AttributeError("'list' object has no attribute 'get'")
+        return real(msg, stored_row=stored_row)
+
+    monkeypatch.setattr(r.engine, "_message_replay_identity", broken)
+    r.engine._ingest_cursor_needs_reconcile, r.engine._ingest_cursor = False, 1
+    r.send([*child, row("n1", "new question")])
+    assert r.rows("child")[-1] == ("n1", "new question")
+
+
 def test_a_new_message_merged_into_a_summary_is_stored_once(rig):
     """The host joins neighbouring user rows, so a person's new words can arrive inside the engine's own summary row."""
     stored = turns(4)
