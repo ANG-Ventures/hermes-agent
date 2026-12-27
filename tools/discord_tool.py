@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -31,6 +32,8 @@ DISCORD_API_BASE = "https://discord.com/api/v10"
 # auto_archive_duration is Discord-native and DEPRECATED as an archiver: it now only
 # controls how long the thread stays in the channel LIST, not when it archives.
 DEFAULT_THREAD_AUTO_ARCHIVE_MINUTES = 10080
+DEFAULT_ARCHIVE_DELAY_S = 60
+MAX_ARCHIVE_DELAY_S = 7 * 24 * 3600
 _DISCORD_RESPONSE_BODY_MAX_BYTES = 4 * 1024 * 1024
 _DISCORD_ERROR_BODY_MAX_BYTES = 64 * 1024
 
@@ -397,6 +400,27 @@ def _create_thread(
     return json.dumps({"success": True, "thread_id": thread["id"], "name": thread.get("name")})
 
 
+def _archive_thread(token: str, channel_id: str, delay_s: Any = DEFAULT_ARCHIVE_DELAY_S, **_kwargs: Any) -> str:
+    """Hand the archive to the gateway: a reply posted after it would reopen the thread."""
+    from gateway import thread_archive
+    _validate_snowflake(channel_id, "channel_id")
+    if isinstance(delay_s, bool) or not isinstance(delay_s, int) or not 0 <= delay_s <= MAX_ARCHIVE_DELAY_S:
+        raise ValueError(f"delay_s must be a whole number of seconds from 0 to {MAX_ARCHIVE_DELAY_S}, got {delay_s!r}")
+    thread = _discord_request("GET", f"/channels/{channel_id}", token)
+    kind = _channel_type_name(thread["type"])
+    if not kind.endswith("_thread"):
+        raise ValueError(f"{channel_id} is a {kind} channel, not a thread; only a thread can be archived")
+    if not thread_archive.gateway_serves_home():
+        return tool_error("No gateway is running for this profile, so nothing would archive the thread. Nothing was scheduled.")
+    due_at = thread_archive.request(str(channel_id), thread.get("name") or "", delay_s)
+    return json.dumps({
+        "success": True, "status": "scheduled", "thread_id": str(channel_id), "name": thread.get("name"),
+        "due_at": datetime.fromtimestamp(due_at).astimezone().isoformat(timespec="seconds"),
+        "message": "Scheduled, not archived yet. The gateway archives the thread at due_at, or about 30 s after the "
+                   "last turn in it if one is still running then. A failure is posted to #alerts. Any later message "
+                   "in the thread reopens it."})
+
+
 def _mutation(method: str, path: str, message: str):
     """Body-less write action: ``path``/``message`` are format templates over the action kwargs."""
     path_id_fields = re.findall(r"\{(\w+)\}", path)
@@ -437,6 +461,8 @@ _ACTION_MANIFEST = [
     ("unpin_message", _unpin_message, "(channel_id, message_id)", "unpin a message"),
     ("delete_message", _delete_message, "(channel_id, message_id)", "delete a message"),
     ("create_thread", _create_thread, "(channel_id, name)", "create a public thread; optional message_id anchor"),
+    ("archive_thread", _archive_thread, "(channel_id)",
+     "close a thread after delay_s, also the one you are talking in; reversible"),
     ("add_role", _add_role, "(guild_id, user_id, role_id)", "assign a role"),
     ("remove_role", _remove_role, "(guild_id, user_id, role_id)", "remove a role"),
 ]
@@ -525,6 +551,12 @@ _SCHEMA_PROPERTIES: dict[str, Any] = {
         "enum": [60, 1440, 4320, 10080],
         "description": "Minutes the thread stays in the channel list (create_thread, default 10080 = Discord max).",
     },
+    "delay_s": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": MAX_ARCHIVE_DELAY_S,
+        "description": f"Seconds to wait before archiving (archive_thread, default {DEFAULT_ARCHIVE_DELAY_S}).",
+    },
 }
 
 _CONTENT_NOTE = (
@@ -586,6 +618,7 @@ _ACTION_403_HINT = {
     "unpin_message": f"{_NO_MANAGE_MESSAGES}.",
     "delete_message": f"{_NO_MANAGE_MESSAGES}, or cannot view the channel/message.",
     "create_thread": "Bot lacks CREATE_PUBLIC_THREADS in this channel, or cannot view it.",
+    "archive_thread": "Bot lacks MANAGE_THREADS in this channel, or cannot view the thread.",
     "add_role": (
         f"{_ROLE_HIERARCHY} Roles can only be assigned below the bot's own position in the role hierarchy."),
     "remove_role": _ROLE_HIERARCHY,
@@ -613,7 +646,8 @@ def check_discord_tool_requirements() -> bool:
 # ── handlers ─────────────────────────────────────────────────────────────────
 _HANDLER_DEFAULTS = {
     "guild_id": "", "channel_id": "", "user_id": "", "role_id": "", "message_id": "", "query": "",
-    "name": "", "limit": 50, "before": "", "after": "", "auto_archive_duration": DEFAULT_THREAD_AUTO_ARCHIVE_MINUTES}
+    "name": "", "limit": 50, "before": "", "after": "", "auto_archive_duration": DEFAULT_THREAD_AUTO_ARCHIVE_MINUTES,
+    "delay_s": DEFAULT_ARCHIVE_DELAY_S}
 
 
 def _run_discord_action(action: str, valid_actions: dict[str, Any], tool_label: str, **params: Any) -> str:
