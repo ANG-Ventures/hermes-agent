@@ -9,7 +9,11 @@ Gives ``agent.redact_secret_sources`` the values a process can read for itself: 
 * ``<fleet root>/state/secret-guard-off`` turns it off, like the op-cache mask (``agent.secret_served``).
 
 Four fixed names in two directories, never a listing: any read or stat of a trap credential pages the owner, so every
-path and link is compared with the trap registry before it is touched. Memory only; a log line names a file, no value.
+path and link is compared with the trap registry before it is touched, by its real path and by every path this process
+has named a home or fleet root by. Memory only; a log line names a file, no value.
+
+Known limit: every user's home counts as ``~``, so a trap in one user's home also leaves the file at the same place in
+another's (root's, say) unread and its values unmasked. That way round no trap is opened.
 """
 
 from __future__ import annotations
@@ -67,6 +71,7 @@ _HELD: dict[str, _Held] = {}                  # directory -> its values
 _VIEWS: dict[str, HomeValues] = {}            # home key -> what is masked for it
 _DUE: dict[str, float] = {}                   # home key -> monotonic time of the next look at its files
 _ROOTS: dict[str, Path] = {}                  # home key -> its fleet root
+_NAMED: dict[str, str] = {}                   # a home or fleet root as this process names it -> its real path
 _FAILED: set[str] = set()                     # names already reported as not read
 _LOAD = threading.Lock()
 _LOCAL = threading.local()                    # busy: this thread is loading, a line it logs uses what is held
@@ -84,10 +89,20 @@ def home_file_values(home: str) -> HomeValues:
 
 def _fleet_root(home: str) -> Path:
     """From the home as this process names it: the key is resolved, and a linked profile resolves out of its root."""
-    from hermes_constants import fleet_home_for, get_hermes_home, hermes_home_key
+    from hermes_constants import fleet_home_for, get_process_hermes_home, get_hermes_home, hermes_home_key
 
-    current = get_hermes_home()
-    return fleet_home_for(current if hermes_home_key(current) == home else home)
+    names = [named for named in (get_hermes_home(), get_process_hermes_home()) if hermes_home_key(named) == home]
+    roots = [fleet_home_for(named) for named in (*names, home)]
+    return next((root for root in roots if hermes_home_key(root) != home), roots[0])
+
+
+def _note_names() -> None:
+    """The key is resolved, and the trap registry can name a linked home by its link: keep the names in use."""
+    from hermes_constants import fleet_home_for, get_process_hermes_home, get_hermes_home
+
+    for named in (get_hermes_home(), get_process_hermes_home()):
+        if str(named) not in _NAMED:
+            _NAMED.update((str(path), os.path.realpath(path)) for path in (fleet_home_for(named), named))
 
 
 def _refresh(home: str, root: str) -> None:
@@ -98,6 +113,7 @@ def _refresh(home: str, root: str) -> None:
     try:
         if time.monotonic() < _DUE.get(home, 0.0):  # loaded while this thread waited
             return
+        _note_names()
         traps = _trap_paths(Path(root))
         for directory in dict.fromkeys((home, root)):
             failed += _read_directory(directory, _HELD.setdefault(directory, _Held()), traps)
@@ -202,7 +218,8 @@ def _is_trap(path: str, traps: frozenset[str]) -> bool:
     """Whether *path*, or a link it goes through, is a trap. Each step is compared before the next one is read."""
     for _ in range(16 if traps else 0):
         real = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))  # through linked folders
-        if {_canonical(path), _canonical(real)} & traps:
+        names = [name + real[len(home):] for name, home in _NAMED.items() if real.startswith(os.path.join(home, ""))]
+        if not traps.isdisjoint(map(_canonical, (path, real, *names))):
             return True
         if not os.path.islink(real):
             return False

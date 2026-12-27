@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -32,7 +33,7 @@ OWN = {"work": "Aa1Bb2Cc3mnop4Ee5Ff6Gg7H", "play": "Zz9Yy8Xx7mnop6Vv5Uu4Tt3S"}
 @pytest.fixture
 def fleet(tmp_path, monkeypatch):
     """A fleet root and two profiles. Every call looks at the files again (``_RECHECK_S`` 0)."""
-    for name in ("_HELD", "_VIEWS", "_DUE", "_ROOTS"):
+    for name in ("_HELD", "_VIEWS", "_DUE", "_ROOTS", "_NAMED"):
         monkeypatch.setattr(redact_home_files, name, {})
     monkeypatch.setattr(redact_home_files, "_FAILED", set())
     monkeypatch.setattr(redact_secret_sources, "_VALUES_BY_HOME", {})
@@ -154,6 +155,13 @@ def test_a_registered_trap_is_never_touched(fleet, tmp_path, monkeypatch, linked
     (fleet / "fleet").mkdir()
     _write(fleet / "fleet" / "credential-canaries.json",
            json.dumps({"canaries": [{"id": "x", "location": f"this host {trap} (made up)"}]}))
+    touched = _touched(monkeypatch)
+    assert _masked(fleet, f"{ACCESS} {ADMIN}") == f"{ACCESS} {MASK}"
+    assert str(fleet / "mem0.json") in touched and str(trap) not in touched
+
+
+def _touched(monkeypatch):
+    """Every path given to ``os.stat``, ``os.lstat``, ``os.readlink`` or ``open`` from here on."""
     touched = []
 
     def recorded(real):
@@ -168,8 +176,37 @@ def test_a_registered_trap_is_never_touched(fleet, tmp_path, monkeypatch, linked
 
     for name in ("stat", "lstat", "readlink"):
         monkeypatch.setattr(os, name, recorded(getattr(os, name)))
-    assert _masked(fleet, f"{ACCESS} {ADMIN}") == f"{ACCESS} {MASK}"
-    assert str(fleet / "mem0.json") in touched and str(trap) not in touched
+    monkeypatch.setattr(io, "open", recorded(io.open))        # what Path.read_bytes and read_text call
+    return touched
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize(("link", "home", "file"), [
+    ("fleet/profiles/moved", "fleet/profiles/moved", "auth.json"),      # a linked profile
+    ("linked", "linked", "auth.json"),                                  # a linked fleet root
+    ("linked", "linked/profiles/work", "auth.json"),                    # its profile reads the root's file
+    ("linked", "linked/profiles/work", "profiles/work/auth.json")])     # and its own
+@pytest.mark.parametrize("named_by", ["the turn", "the process"])
+def test_a_trap_registered_by_the_link_to_a_home_is_never_touched(fleet, tmp_path, monkeypatch, link, home, file, named_by):
+    """The home key is resolved, so the first look at the files goes by a path the registry does not name."""
+    if link == "linked":
+        (tmp_path / link).symlink_to(fleet)
+    else:
+        (tmp_path / "elsewhere").mkdir()
+        (tmp_path / link).symlink_to(tmp_path / "elsewhere")
+    trap = tmp_path / link / file
+    _write(fleet / "auth.json", "{}")
+    _write(trap, json.dumps({"access_token": ACCESS}))
+    (fleet / "fleet").mkdir()
+    _write(fleet / "fleet" / "credential-canaries.json", json.dumps({"canaries": [{"path": str(trap)}]}))
+    spellings, turn = {str(trap), os.path.realpath(trap)}, tmp_path / home
+    if named_by == "the process":       # the turn is bound to the resolved path
+        monkeypatch.setenv("HERMES_HOME", str(turn))
+        turn = turn.resolve()
+    touched = _touched(monkeypatch)
+    assert _masked(turn, f"{ACCESS} x") == f"{ACCESS} x"
+    assert not spellings & set(touched)
+    assert any(path.endswith("/.env") for path in touched)
 
 
 @pytest.mark.parametrize("row", ["the made-up host ~/.hermes/auth.json (x)", "$HOME/.hermes/auth.json", "${HOME}/.hermes/auth.json",
