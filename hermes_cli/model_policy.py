@@ -104,13 +104,14 @@ def flagship_model_match(
     if not folded:
         return None
     from hermes_cli.model_registry import registry_tier, slot_resolve
-    names = (folded, str(slot_resolve(model)[0] or "").casefold())
+    resolved = slot_resolve(model)[0]
+    names = (folded, str(resolved or "").casefold())
     banned = banned_worker_model_substrings(config)
     word = next((part for part in banned if any(part in n for n in names)), None)
     # Identity, not equality: the constant itself comes back only when no list is configured.
     if word or banned is not FLAGSHIP_MODEL_SUBSTRINGS:
         return word
-    return "tier: flagship" if registry_tier(model, provider) == "flagship" else None
+    return "tier: flagship" if registry_tier(resolved, provider) == "flagship" else None
 
 
 def flagship_model_error(model: str) -> str:

@@ -132,6 +132,39 @@ def test_word_test_stays_without_a_row_or_a_tier(home):
         assert mp.flagship_model_match(ordinary, {}) is None
 
 
+def test_a_miss_spells_the_name_for_every_provider_only_once(home, monkeypatch):
+    """The dispatcher asks for every candidate card of a tick; one miss is dozens of normalizations."""
+    from hermes_cli import model_normalize
+
+    real, calls = model_normalize.normalize_model_for_provider, []
+    monkeypatch.setattr(model_normalize, "normalize_model_for_provider", lambda *a: calls.append(a) or real(*a))
+    mp.flagship_model_match("gpt-9-sol", {})  # provider discovery is done after this
+    calls.clear()
+    assert mp.flagship_model_match("kimi-k9", {}) is None
+    once = len(calls)
+    for _ in range(99):
+        assert mp.flagship_model_match("kimi-k9", {}) is None
+    assert (once > 0, len(calls)) == (True, once)
+
+
+def test_a_remembered_miss_ends_when_what_it_was_read_from_changes(home):
+    from hermes_cli import provider_seam
+
+    named, late = f"custom:box:{NEW}", f"late-provider:{NEW}"
+    assert [mp.flagship_model_match(m, {}) for m in (named, late, "gpt-9-sol")] == [None] * 3
+    (home / "config.yaml").write_text(json.dumps({"providers": {"box": {"base_url": "http://127.0.0.1:1/v1"}}}))
+    assert mp.flagship_model_match(named, {}) == "tier: flagship"
+    before = provider_seam.snapshot()
+    try:
+        provider_seam.publish({"_KNOWN_PROVIDER_NAMES": ["late-provider"]})
+        assert mp.flagship_model_match(late, {}) == "tier: flagship"
+    finally:
+        provider_seam._restore(before)
+    _rows(home, {"gpt-9-sol": {"tier": "flagship"}})
+    assert mp.flagship_model_match("gpt-9-sol", {}) == "tier: flagship"
+    assert mp.flagship_model_match("sol", {}) == "tier: flagship"
+
+
 def test_builtin_id_reads_its_tier(home):
     from agent.model_identity import model_identity
 

@@ -17,6 +17,7 @@ verdict says so, and the dispatcher re-checks on every tick.
 """
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import os
@@ -25,6 +26,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -387,8 +389,15 @@ def _drop_view(key: str) -> None:
         _view_memo.pop(key, None)
 
 
-def _cached_view(filename: str, parse: Callable[[Any], Any], empty: Any) -> Any:
-    """``parse(json)`` of ``<root>/config/<filename>``, stat-cached (see ``_view_memo``).
+@functools.lru_cache(maxsize=32)
+def _view_path(root: Path, filename: str) -> Path:
+    """Joined once per root: a card's flagship check reads two views, and joining costs as much as the stat."""
+    return root / "config" / filename
+
+
+def _cached_view(filename: str, parse: Callable[[Any], Any], empty: Any, root: Optional[Path] = None) -> Any:
+    """``parse(json)`` of ``<root>/config/<filename>``, stat-cached (see ``_view_memo``). ``root`` is for a
+    caller that already has the default root.
 
     A missing file means ``empty`` (fail open); a file that cannot be read or parsed (a
     checkout rewriting it mid-read) keeps the last good parse.
@@ -398,7 +407,7 @@ def _cached_view(filename: str, parse: Callable[[Any], Any], empty: Any) -> Any:
         import json
         from hermes_constants import get_default_hermes_root
 
-        path = get_default_hermes_root() / "config" / filename
+        path = _view_path(root or get_default_hermes_root(), filename)
         key = str(path)
         with _view_lock:
             hit = _view_memo.get(key)
@@ -701,26 +710,64 @@ def _tier_names(model: str, provider: Optional[str]) -> list[str]:
     return names
 
 
+#: ``bound home -> (state, {(model, provider): tier})``: :func:`registry_tier` runs for every candidate card of a
+#: dispatcher tick, and spelling one name for every provider takes milliseconds. ``state`` is what the answers were
+#: made from: the tiers read, the home's provider plugins and the provider tables. A change in any of them starts an
+#: empty dict. Config decides only where a ``custom:<name>:`` prefix ends, so just those keys carry its version.
+_tier_answers: dict[str, tuple[tuple, dict[tuple, Optional[str]]]] = {}
+_TIER_ANSWERS_MAX = 1024
+
+
 def registry_tier(model: Optional[str], provider: Optional[str] = None) -> Optional[str]:
+    """The ``tier`` of the row of ``model``, a slot already resolved (:func:`slot_resolve`), else None.
+    Remembered in ``_tier_answers``; the rules are in :func:`_read_tier`."""
+    from hermes_cli import provider_seam
+    from hermes_constants import get_default_hermes_root
+    from providers import bound_registry_key
+
+    root = get_default_hermes_root()
+    _cached_view("model-meta.json", _parse_meta_view, {}, root)  # reads the file when it changed: updates _tier_memo
+    rows = _tier_memo.get(str(root))
+    if not rows or not isinstance(model, str) or not model.strip():
+        return None
+    name = model.strip().lower()
+    key: tuple = (name, provider)
+    if ":" in name:
+        prefix = name.partition(":")[0].strip()
+        provider_seam.refresh("typed", prefix or None)  # a plugin may publish this provider now, as when it is typed
+        if prefix == "custom":
+            from hermes_cli.config import _load_config_cache_sig, get_config_path
+
+            key += (_load_config_cache_sig(get_config_path())[1],)
+    home, plugins = bound_registry_key()
+    state = (rows, plugins, provider_seam.current())
+    seen = _tier_answers.get(home)
+    if seen is None or seen[0] != state:
+        seen = _tier_answers[home] = (state, {})
+    answers = seen[1]
+    if key in answers:
+        return answers[key]
+    if len(answers) >= _TIER_ANSWERS_MAX:
+        answers.clear()
+    answers[key] = tier = _read_tier(rows, name, provider)
+    return tier
+
+
+def _read_tier(rows: dict[str, str], model: str, provider: Optional[str]) -> Optional[str]:
     """The row's ``tier`` (lower-cased; ``flagship`` is the only one rendered), else None.
 
     Unlike the facts above, a BUILT-IN id's row counts: no built-in table holds a tier, so skipping the
-    row would lift the ban on the day the id gets a built-in price. A slot resolves first; a ``lane/`` or
-    ``provider:`` prefix may be there or not; the declared spellings of an id (dotted, dated, ``-900k``) and
-    the id ``provider`` turns it into (any provider when None) read its row. A ``:tag`` is a price plan of the
+    row would lift the ban on the day the id gets a built-in price. A ``lane/`` or ``provider:`` prefix may
+    be there or not; the declared spellings of an id (dotted, dated, ``-900k``) and the id ``provider``
+    turns it into (any provider when None) read its row. A ``:tag`` is a price plan of the
     same model, so it counts neither in ``model`` nor in a row key; when rows disagree, ``flagship`` wins.
     A view gone bad keeps the last tiers this process read (``_tier_memo``)."""
     from agent.model_identity import _CLAUDE_DOTTED_RE
-    from hermes_constants import get_default_hermes_root
 
     def undotted(name: str) -> str:  # a row key may be the dotted spelling too
         return _CLAUDE_DOTTED_RE.sub(r"\1-\2", name) if "claude-" in name else name
 
-    model_meta_view()  # reads the file when it changed, which updates the memo
-    rows = _tier_memo.get(str(get_default_hermes_root()))
-    if not rows or not isinstance(model, str) or not model.strip():
-        return None
-    names = set(map(undotted, _tier_names(str(slot_resolve(model)[0]).strip().lower(), provider)))
+    names = set(map(undotted, _tier_names(model, provider)))
     found = [tier for key, tier in rows.items()
              if not names.isdisjoint((undotted(key), undotted(re.sub(r":[^/]*$", "", key))))]
     return "flagship" if "flagship" in found else next(iter(found), None)
