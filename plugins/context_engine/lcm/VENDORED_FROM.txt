@@ -62,6 +62,13 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     be made the check answers `unchecked`; only `/lcm doctor repair` then checks the live file (`check_for_repair`).
     command.py and diagnostics.py say so; `/lcm doctor repair apply` is never `ok` for an index it could not check.
     Canary: tests/context_engine/test_lcm_index_check_on_a_copy.py.
+  - FTS rebuild beside the live index (t_01b29a43, 2026-12-27): fts_rebuild.py (fork-only). Upstream rebuilds in one
+    statement under the write lock. db_bootstrap.py uses it for more than INLINE_STRUCTURAL_REBUILD_MAX_ROWS rows
+    (`_rebuild_beside`) and finishes an interrupted one at engine start; its drop helpers moved to fts_index.py, whose
+    `_drop_fts_table` also copes with a missing `_data` table. command.py repairs on a connection of its own.
+    Canary: tests/context_engine/test_lcm_fts_rebuild_beside.py.
+  - A lock, an interrupt or a full disk is no sign of index damage (t_01b29a43): sqlite_util.py
+    `says_nothing_about_the_data`, used by fts_index.py, fts_integrity.py and command.py. Same canary.
   - A refused write leaves no transaction open (t_18e89bb6): sqlite_util.py `_no_half_open_transaction`, inside
     `GuardedConnection`, so it covers every writer. Canary: tests/context_engine/test_lcm_refused_write_leaves_no_transaction.py.
   - Lone surrogates are stored as U+FFFD (t_18e89bb6): message_content.py `scrub_surrogates` (dict keys too; one already

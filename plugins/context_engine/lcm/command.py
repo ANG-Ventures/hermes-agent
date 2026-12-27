@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from enum import Enum
@@ -17,6 +18,7 @@ from typing import Any
 import uuid
 
 from .db_bootstrap import (
+    _open_background_connection,
     external_content_fts_needs_repair,
     inspect_lcm_schema_health,
     join_background_integrity_scans,
@@ -54,7 +56,7 @@ from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
 from . import rollup_builder
 from .rollup_store import RollupStore
 from .session_patterns import build_session_match_keys, matches_session_pattern
-from .sqlite_util import connect_read
+from .sqlite_util import connect_read, says_nothing_about_the_data
 from .store import build_message_fts_spec
 from .chunking import (
     VALID_CONTENT_POLICIES,
@@ -944,13 +946,14 @@ def _scan_fts_repair(engine) -> dict[str, Any]:
                 "integrity_detail": integrity_check.get("detail"),
                 "error": None,
             }
-        except Exception as exc:  # pragma: no cover - defensive
+        except Exception as exc:
+            not_read = says_nothing_about_the_data(exc)
             checks[label] = {
                 "ok": False,
-                "needs_repair": True,
+                "needs_repair": not not_read,
                 "content_rows": None,
                 "fts_rows": None,
-                "integrity_status": "error",
+                "integrity_status": "unchecked" if not_read else "error",
                 "integrity_detail": str(exc),
                 "error": str(exc),
             }
@@ -998,10 +1001,12 @@ def _doctor_repair_apply_text(engine) -> str:
     # via a race (F3).
     join_background_integrity_scans()
 
-    conn = engine._store.connection
     try:
-        messages_result = repair_external_content_fts(conn, build_message_fts_spec())
-        nodes_result = repair_external_content_fts(conn, build_nodes_fts_spec())
+        # A connection of its own: on the shared one another thread's open ingest would make the repair part of that
+        # transaction, and the whole rebuild would then hold the write lock.
+        with closing(_open_background_connection(str(backup["db_path"]))) as conn:
+            messages_result = repair_external_content_fts(conn, build_message_fts_spec())
+            nodes_result = repair_external_content_fts(conn, build_nodes_fts_spec())
     except sqlite3.Error as exc:
         return "\n".join([
             "LCM doctor repair apply",
@@ -1327,9 +1332,11 @@ def _doctor_text(engine) -> str:
             recommended_actions.append("deep messages FTS check not done; `/lcm doctor repair` does it by hand and may block saves meanwhile")
     except Exception as exc:  # pragma: no cover - defensive
         store_fts_count = f"error: {exc}"
-        store_fts = f"error: {exc}"
-        store_fts_integrity = {"status": "fail", "detail": str(exc)}
-        issues.append("messages_fts")
+        not_read = says_nothing_about_the_data(exc)
+        store_fts = "unchecked" if not_read else f"error: {exc}"
+        store_fts_integrity = {"status": "unchecked" if not_read else "fail", "detail": str(exc)}
+        if not not_read:
+            issues.append("messages_fts")
 
     try:
         node_fts_count = int(dag_conn.execute("SELECT COUNT(*) FROM nodes_fts").fetchone()[0])
@@ -1341,9 +1348,11 @@ def _doctor_text(engine) -> str:
             recommended_actions.append("deep nodes FTS check not done; `/lcm doctor repair` does it by hand and may block saves meanwhile")
     except Exception as exc:  # pragma: no cover - defensive
         node_fts_count = f"error: {exc}"
-        node_fts = f"error: {exc}"
-        node_fts_integrity = {"status": "fail", "detail": str(exc)}
-        issues.append("nodes_fts")
+        not_read = says_nothing_about_the_data(exc)
+        node_fts = "unchecked" if not_read else f"error: {exc}"
+        node_fts_integrity = {"status": "unchecked" if not_read else "fail", "detail": str(exc)}
+        if not not_read:
+            issues.append("nodes_fts")
 
     # A prior non-blocking background integrity scan (issue #6) records a
     # persisted ``fts_integrity_failed:<table>`` flag when it finds corruption

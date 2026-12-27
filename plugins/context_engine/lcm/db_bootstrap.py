@@ -22,6 +22,9 @@ from typing import Any, Iterable, Sequence
 from .fts_index import (
     ExternalContentFtsSpec,
     _database_path_for_connection,
+    _drop_fts_table,
+    _drop_fts_triggers,
+    _extract_trigger_name,
     _fts_count_parity_mismatch,
     _fts_needs_rebuild_structural,
     _fts_size_hint,
@@ -35,6 +38,13 @@ from .fts_integrity import (
     check_for_repair,
     remove_leftover_clones_in_background,
     run_at_low_priority,
+)
+from .fts_rebuild import (
+    delete_leftovers,
+    rebuild_beside,
+    rebuild_is_running,
+    rebuild_was_interrupted,
+    rebuild_was_started,
 )
 from .sqlite_util import guard_connection
 
@@ -2855,9 +2865,7 @@ def _fts_needs_rebuild(
     if problem:
         logger.warning(
             "LCM FTS '%s' needs a structural rebuild: %s (content rows ~%d, "
-            "startup_path=%s). A rebuild is ONE write transaction over every "
-            "row — minutes on a large DB — and it holds the engine-load lock "
-            "when it runs on the startup path.",
+            "startup_path=%s)",
             spec.table_name,
             problem,
             _fts_size_hint(conn, spec),
@@ -2908,58 +2916,6 @@ def _fts_needs_rebuild(
     if result["status"] == "pass":
         _record_integrity_checked(conn, spec, now=now)
     return result["status"] == "fail", ""
-
-
-# FTS5 shadow-table schemas (external content: no ``_content``). Used ONLY to let
-# a DROP succeed on an index whose shadow table is gone.
-_FTS5_SHADOW_STUBS = (
-    ("_data", "(id INTEGER PRIMARY KEY, block BLOB)"),
-    ("_idx", "(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID"),
-    ("_docsize", "(id INTEGER PRIMARY KEY, sz BLOB)"),
-    ("_config", "(k PRIMARY KEY, v) WITHOUT ROWID"),
-)
-
-
-def _drop_fts_table(conn: sqlite3.Connection, table_name: str) -> None:
-    quoted = quote_sql_identifier(table_name)
-    try:
-        conn.execute(f"DROP TABLE IF EXISTS {quoted}")
-    except sqlite3.OperationalError:
-        # DROP of an FTS5 table runs its constructor, which fails when
-        # ``<name>_config`` is missing ("vtable constructor failed"). A
-        # connection that had built the vtable before the damage hides this; any
-        # fresh connection (every restart, the background rebuild) could never
-        # repair it. Restore stub shadow tables plus the version row, then retry.
-        # The caller's repair transaction still covers all of it.
-        for suffix, columns in _FTS5_SHADOW_STUBS:
-            conn.execute(
-                f"CREATE TABLE IF NOT EXISTS {quote_sql_identifier(table_name + suffix)} {columns}"
-            )
-        conn.execute(
-            f"INSERT OR IGNORE INTO {quote_sql_identifier(table_name + '_config')}(k, v) "
-            "VALUES('version', 4)"
-        )
-        conn.execute(f"DROP TABLE IF EXISTS {quoted}")
-    for shadow_name in get_fts_shadow_table_names(table_name):
-        conn.execute(f"DROP TABLE IF EXISTS {quote_sql_identifier(shadow_name)}")
-
-
-def _extract_trigger_name(trigger_sql: str) -> str | None:
-    match = re.search(
-        r"CREATE\s+TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_]*))",
-        trigger_sql,
-        re.IGNORECASE | re.DOTALL,
-    )
-    if not match:
-        return None
-    return match.group(1) or match.group(2)
-
-
-def _drop_fts_triggers(conn: sqlite3.Connection, trigger_sqls: Sequence[str]) -> None:
-    for trigger_sql in trigger_sqls:
-        trigger_name = _extract_trigger_name(trigger_sql)
-        if trigger_name:
-            conn.execute(f"DROP TRIGGER IF EXISTS {quote_sql_identifier(trigger_name)}")
 
 
 def _drop_fts_artifacts(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
@@ -3086,7 +3042,16 @@ def _repair_external_content_fts_impl(
         # No-op pass (every ordinary engine load): take no write lock.
         result = _repair_external_content_fts_body(conn, spec, now=now, needs_rebuild=False, commit=not caller_txn)
         return {**result, **_not_checked(conn, spec, unchecked)}
-    # Any repair is ONE write transaction. Python's legacy sqlite3 isolation
+    db_path = _database_path_for_connection(conn)
+    if needs_rebuild and db_path and not caller_txn and _content_rows_exceed(
+            conn, spec, INLINE_STRUCTURAL_REBUILD_MAX_ROWS):
+        if conn.in_transaction:
+            conn.commit()  # the checks' own markers; the rebuild writes on another connection
+        with closing(_open_background_connection(db_path)) as rebuild_conn:
+            triggers_were_bad = _fts_missing_triggers(conn, spec) or _fts_stale_triggers(conn, spec)
+            _rebuild_beside(rebuild_conn, spec, now=now)  # ty: ignore[invalid-argument-type]
+        return {"rebuilt": True, "degraded": False, "triggers_recreated": triggers_were_bad}
+    # Any other repair is ONE write transaction. Python's legacy sqlite3 isolation
     # opens no implicit transaction for DDL, so DROP TABLE / CREATE VIRTUAL TABLE /
     # DROP TRIGGER each autocommitted on their own. For the whole O(rows) rebuild
     # (~13-28 min on the 11.9 GB fleet store) every other connection saw the index
@@ -3107,6 +3072,18 @@ def _repair_external_content_fts_impl(
         if not caller_txn and conn.in_transaction:
             conn.rollback()
         raise
+
+
+def _rebuild_beside(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, now: float | None) -> None:
+    def replaced() -> None:
+        _drop_fts_triggers(conn, spec.trigger_sqls)
+        for trigger_sql in spec.trigger_sqls:
+            conn.execute(trigger_sql)
+        _record_integrity_checked(conn, spec, now=now)
+        _clear_integrity_failed(conn, spec)
+
+    ensure_metadata_table(conn)
+    rebuild_beside(conn, spec, replaced)
 
 
 def _not_checked(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, why: str) -> dict[str, str]:
@@ -3221,10 +3198,9 @@ def _repair_external_content_fts_body(
 # The load path therefore does only the O(1) part synchronously: drop the
 # triggers so ingest keeps working, and set ``fts_integrity_failed`` so
 # `/lcm doctor` shows the state. The O(rows) rebuild runs on a daemon thread with
-# its own connection, as ONE BEGIN IMMEDIATE transaction (#971). It re-reads the
-# whole content table and recreates the triggers before its single COMMIT, so
-# rows ingested during the window are indexed and nothing drifts. A process that
-# dies mid-rebuild rolls back; the next engine load finds the damage and retries.
+# its own connection, beside the damaged index and in short transactions
+# (fts_rebuild.py). Rows ingested meanwhile are indexed and nothing drifts. After
+# a process dies mid-rebuild, a later engine load goes on where it stopped.
 # Kill-switch (LCM_FTS_INTEGRITY_BACKGROUND=false) or an in-memory DB keeps the
 # old inline rebuild.
 
@@ -3303,43 +3279,64 @@ def _mark_structural_rebuild_pending(
 def _run_background_fts_rebuild(
     db_path: str, spec: ExternalContentFtsSpec, started_at: float
 ) -> None:
-    """Daemon-thread body: the atomic structural rebuild on a private connection."""
+    """Daemon-thread body: start or finish a rebuild (``fts_rebuild``) on a private connection."""
     key = _rebuild_thread_key(db_path, spec)
     began = time.monotonic()
     try:
         rebuild_conn = _open_background_connection(db_path)
         try:
             rebuild_conn.execute("PRAGMA synchronous=FULL")
-            rebuild_conn.execute("BEGIN IMMEDIATE")
-            try:
-                # Re-check under the write lock: another process may have
-                # repaired it first. Then this pass only restores triggers.
-                needs_rebuild = _fts_needs_rebuild_structural(rebuild_conn, spec)
-                result = _repair_external_content_fts_body(
-                    rebuild_conn, spec, now=started_at, needs_rebuild=needs_rebuild
-                )
-            except BaseException:
-                if rebuild_conn.in_transaction:
-                    rebuild_conn.rollback()
-                raise
+            if rebuild_is_running(rebuild_conn, spec):
+                return  # in another process
+            # Look again: another process may have repaired it first. Then this pass only restores triggers.
+            rebuilt = _fts_needs_rebuild_structural(rebuild_conn, spec) or rebuild_was_started(rebuild_conn, spec)
+            if rebuilt:
+                _rebuild_beside(rebuild_conn, spec, now=started_at)
+            else:
+                rebuild_conn.execute("BEGIN IMMEDIATE")
+                try:
+                    _repair_external_content_fts_body(rebuild_conn, spec, now=started_at, needs_rebuild=False)
+                except BaseException:
+                    if rebuild_conn.in_transaction:
+                        rebuild_conn.rollback()
+                    raise
+                delete_leftovers(rebuild_conn, spec)  # ty: ignore[invalid-argument-type]
         finally:
             rebuild_conn.close()
         logger.info(
-            "Background FTS rebuild of '%s' committed in %.1fs: %s",
+            "Background FTS rebuild of '%s' finished in %.1fs (rebuilt: %s)",
             spec.table_name,
             time.monotonic() - began,
-            result,
+            rebuilt,
         )
     except Exception:
         logger.exception(
-            "Background FTS rebuild of '%s' failed; index left as it was (search "
-            "stays on LIKE); the next engine load retries",
+            "Background FTS rebuild of '%s' did not finish; the index is as it was; "
+            "a later engine load goes on with it",
             spec.table_name,
         )
     finally:
         with _integrity_scan_lock:
             if _integrity_scan_threads.get(key) is threading.current_thread():
                 _integrity_scan_threads.pop(key, None)
+
+
+def _start_background_fts_rebuild(key: tuple[str, str], spec: ExternalContentFtsSpec, now: float) -> None:
+    """Caller holds ``_integrity_scan_lock``."""
+    thread = threading.Thread(target=_run_background_fts_rebuild, args=(key[0], spec, now),
+                              name=f"lcm-fts-rebuild-{spec.table_name}", daemon=True)
+    _integrity_scan_threads[key] = thread
+    thread.start()
+
+
+def _finish_interrupted_rebuild(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, db_path: str) -> None:
+    """Go on with a rebuild whose process died, or delete the old index it left; one schema lookup when there is none."""
+    if not _background_integrity_enabled() or not rebuild_was_interrupted(conn, spec):
+        return
+    key = _rebuild_thread_key(db_path, spec)
+    with _integrity_scan_lock:
+        if key not in _integrity_scan_threads:
+            _start_background_fts_rebuild(key, spec, time.time())
 
 
 def _defer_structural_rebuild(
@@ -3367,14 +3364,7 @@ def _defer_structural_rebuild(
             # Mark only when no rebuild is in flight here: an in-flight rebuild
             # holds the write lock, and it recreates the triggers itself.
             _mark_structural_rebuild_pending(conn, spec, now=current)
-            thread = threading.Thread(
-                target=_run_background_fts_rebuild,
-                args=(db_path, spec, current),
-                name=f"lcm-fts-rebuild-{spec.table_name}",
-                daemon=True,
-            )
-            _integrity_scan_threads[key] = thread
-            thread.start()
+            _start_background_fts_rebuild(key, spec, current)
     return {
         "rebuilt": False,
         "degraded": True,
@@ -3392,6 +3382,8 @@ def ensure_external_content_fts(
     if db_path:
         remove_leftover_clones_in_background(db_path)
     repair_external_content_fts(conn, spec, now=now, throttle=True)
+    if db_path:
+        _finish_interrupted_rebuild(conn, spec, db_path)
 
 
 def ensure_messages_dedup_columns(conn: sqlite3.Connection) -> None:

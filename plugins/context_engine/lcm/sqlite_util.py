@@ -35,6 +35,18 @@ def _is_sqlite_locked_error(exc: BaseException) -> bool:
     return False
 
 
+_NOTHING_ABOUT_THE_DATA = frozenset({sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_PROTOCOL,
+                                     sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_FULL})
+
+
+def says_nothing_about_the_data(exc: BaseException) -> bool:
+    """A lock, an interrupt, a full disk or a closed connection stopped the statement: no evidence of damage."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xFF in _NOTHING_ABOUT_THE_DATA
+    return isinstance(exc, StoreClosed) or _is_sqlite_locked_error(exc)
+
+
 def _sqlite_busy_timeout_ms(conn: sqlite3.Connection) -> int:
     row = conn.execute("PRAGMA busy_timeout").fetchone()
     return int(row[0]) if row and row[0] is not None else 0

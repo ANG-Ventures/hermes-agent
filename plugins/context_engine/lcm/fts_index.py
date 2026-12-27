@@ -6,8 +6,11 @@ scheduling) share it without importing each other.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from typing import Iterable, Sequence
+
+from .sqlite_util import says_nothing_about_the_data
 
 
 class ExternalContentFtsSpec:
@@ -74,6 +77,7 @@ def _fts_structural_problem(conn: sqlite3.Connection, spec: ExternalContentFtsSp
     2.5 M-row index is a 13-minute write transaction (measured 2026-09-24,
     fleet DB, twice in one hour) and until then it ran silently — the only
     trace was a ``PHASE=context_engine_load_slow`` line minutes later.
+    Raises when a lock or an interrupt stopped the look: that is no sign of damage.
     """
     shadow_tables = get_fts_shadow_table_names(spec.table_name)
     existing_tables = get_existing_table_names(conn, [spec.table_name, *shadow_tables])
@@ -103,9 +107,8 @@ def _fts_structural_problem(conn: sqlite3.Connection, spec: ExternalContentFtsSp
                 f"{sorted(column_names)!r}"
             )
     except sqlite3.DatabaseError as exc:
-        # NOTE: this also fires on a TRANSIENT error (SQLITE_BUSY on the
-        # schema read). Rebuilding on a transient error is a known hazard;
-        # the reason is logged by the caller so the next incident says so.
+        if says_nothing_about_the_data(exc):
+            raise
         return f"schema probe raised {type(exc).__name__}: {exc}"
 
     return ""
@@ -128,7 +131,8 @@ def _fts_size_hint(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> in
 
 
 def _fts_count_parity_mismatch(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
-    """True when the content table and the FTS index disagree on row count.
+    """True when the content table and the FTS index disagree on row count. Raises when a lock or an interrupt
+    stopped the count: that is no sign of damage.
 
     O(rows): ``COUNT(*)`` on the content table is a full traversal (SQLite
     answers it from the smallest covering index, which is still a scan of every
@@ -173,6 +177,67 @@ def _fts_count_parity_mismatch(conn: sqlite3.Connection, spec: ExternalContentFt
         finally:
             if opened_txn:
                 conn.execute("COMMIT")
-    except sqlite3.DatabaseError:
+    except sqlite3.DatabaseError as exc:
+        if says_nothing_about_the_data(exc):
+            raise
         return True
     return int(content_count or 0) != int(fts_count or 0)
+
+
+# FTS5 shadow-table schemas (external content: no ``_content``). Used ONLY to let
+# a DROP succeed on an index whose shadow table is gone.
+_FTS5_SHADOW_STUBS = (
+    ("_data", "(id INTEGER PRIMARY KEY, block BLOB)"),
+    ("_idx", "(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID"),
+    ("_docsize", "(id INTEGER PRIMARY KEY, sz BLOB)"),
+    ("_config", "(k PRIMARY KEY, v) WITHOUT ROWID"),
+)
+
+
+def _drop_fts_table(conn: sqlite3.Connection, table_name: str) -> None:
+    quoted = quote_sql_identifier(table_name)
+    try:
+        conn.execute(f"DROP TABLE IF EXISTS {quoted}")
+    except sqlite3.DatabaseError as exc:
+        if says_nothing_about_the_data(exc):
+            raise
+        # DROP of an FTS5 table runs its constructor, which fails when
+        # ``<name>_config`` is missing ("vtable constructor failed"). A
+        # connection that had built the vtable before the damage hides this; any
+        # fresh connection (every restart, the background rebuild) could never
+        # repair it. Restore stub shadow tables plus the version row, then retry.
+        # The caller's repair transaction still covers all of it.
+        for suffix, columns in _FTS5_SHADOW_STUBS:
+            conn.execute(
+                f"CREATE TABLE IF NOT EXISTS {quote_sql_identifier(table_name + suffix)} {columns}"
+            )
+        conn.execute(
+            f"INSERT OR IGNORE INTO {quote_sql_identifier(table_name + '_config')}(k, v) "
+            "VALUES('version', 4)"
+        )
+        # The two records an empty index has; without them the constructor calls the index corrupt.
+        conn.execute(
+            f"INSERT OR IGNORE INTO {quote_sql_identifier(table_name + '_data')}(id, block) "
+            "VALUES(1, x''), (10, x'00000000000000')"
+        )
+        conn.execute(f"DROP TABLE IF EXISTS {quoted}")
+    for shadow_name in get_fts_shadow_table_names(table_name):
+        conn.execute(f"DROP TABLE IF EXISTS {quote_sql_identifier(shadow_name)}")
+
+
+def _extract_trigger_name(trigger_sql: str) -> str | None:
+    match = re.search(
+        r"CREATE\s+TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_]*))",
+        trigger_sql,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not match:
+        return None
+    return match.group(1) or match.group(2)
+
+
+def _drop_fts_triggers(conn: sqlite3.Connection, trigger_sqls: Sequence[str]) -> None:
+    for trigger_sql in trigger_sqls:
+        trigger_name = _extract_trigger_name(trigger_sql)
+        if trigger_name:
+            conn.execute(f"DROP TRIGGER IF EXISTS {quote_sql_identifier(trigger_name)}")
