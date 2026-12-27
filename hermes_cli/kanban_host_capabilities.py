@@ -39,6 +39,7 @@ placement watch) imports this module's results.
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,6 +59,8 @@ DEFAULT_MODE = WARN
 # from every SKILL.md and compares it against ``source_hash``.
 INDEX_GENERATOR = "fleet-host capabilities --sync"
 DEFAULT_ENFORCE = ("browser-session", "screen")
+# A skill that needs this drives a fleet host over ssh: its card is host-bound (:func:`ssh_skills`).
+FLEET_SSH = "fleet-ssh"
 # t_f935cb6f: ``browser-session`` split into ``browser-identity`` (a signed-in identity, by lease),
 # ``browser-public`` (the agent's own Chromium) and ``lan-reach``. The old word stays an alias of
 # ``browser-identity`` for one release (``capabilities.browser-session.alias_of`` in the map). Both
@@ -409,6 +412,47 @@ def _read_bytes(path: Path) -> Optional[bytes]:
         return None
 
 
+# The last index read, ``(path, stat signature, bytes)``: the pool read and the capability tick both need the file
+# in one dispatcher tick, and an unchanged file is read once (t_7648ee45). One tuple, replaced whole (thread safe).
+_INDEX_READ: Optional[Tuple[str, Tuple[int, ...], bytes]] = None
+# ``{index path: skills that need fleet-ssh}`` from the last index of this process that passed its hash check.
+_LAST_GOOD_SSH_SKILLS: Dict[str, frozenset] = {}
+
+
+def _read_index_bytes(path: Path) -> Optional[bytes]:
+    global _INDEX_READ
+    try:
+        with open(path, "rb") as fh:
+            # Signed before the read: a write that lands in between changes the next signature.
+            st = os.fstat(fh.fileno())
+            sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            last = _INDEX_READ
+            if last is not None and last[:2] == (str(path), sig):
+                return last[2]
+            data = fh.read()
+    except FileNotFoundError:
+        return None
+    _INDEX_READ = (str(path), sig, data)
+    return data
+
+
+def ssh_skills(fleet_dir: Path) -> Optional[frozenset]:
+    """The skill keys whose index row lists :data:`FLEET_SSH`. An index that is absent, unreadable or not the
+    generator's verified output answers with the last one of this process that passed; None when there is none
+    (the caller treats every skill as one of them). Read whatever the layer's mode is. Never raises."""
+    path = Path(fleet_dir) / INDEX_FILE
+    try:
+        raw = _read_index_bytes(path)
+        doc = json.loads(raw.decode("utf-8-sig")) if raw is not None else None
+        index = _parse_index(doc)
+        if _index_unverified(doc) is None:
+            _LAST_GOOD_SSH_SKILLS[str(path)] = frozenset(
+                skill_key(name) for name, caps in index.items() if FLEET_SSH in caps)
+    except (OSError, ValueError):
+        pass   # tick() logs a bad index; here the last good one decides
+    return _LAST_GOOD_SSH_SKILLS.get(str(path))
+
+
 def load_map(fleet_dir: Path) -> Optional[CapabilityMap]:
     """The map, or None when ``host-capabilities.json`` is absent (layer off).
     Never raises: a bad file is a map with ``error`` set (F11)."""
@@ -418,7 +462,7 @@ def load_map(fleet_dir: Path) -> Optional[CapabilityMap]:
     except OSError as exc:
         return CapabilityMap(error=f"{MAP_FILE}: unreadable: {exc}")
     try:
-        index_bytes, index_read_error = _read_bytes(fleet_dir / INDEX_FILE), None
+        index_bytes, index_read_error = _read_index_bytes(fleet_dir / INDEX_FILE), None
     except OSError as exc:
         index_bytes, index_read_error = None, f"{INDEX_FILE}: {exc}"
     return map_from_bytes(map_bytes, index_bytes, index_read_error=index_read_error)
