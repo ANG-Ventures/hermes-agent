@@ -12,6 +12,7 @@ import time
 from persistence.conversation.sessions import NewSession, SessionQuery, SessionWindow
 from persistence.conversation.usage import TokenCounts, UsageDelta
 from persistence.core.identity import SessionId
+from tests.contracts._sqlite_backend import SQLITE_BACKENDS
 
 SID = SessionId("usage-barrier")
 
@@ -19,7 +20,7 @@ SID = SessionId("usage-barrier")
 def _hold_usage_writer(backend_name: str, monkeypatch) -> tuple[threading.Event, threading.Event]:
     """``(entered, release)``: on SQLite the holder's writer blocks inside its first apply, as behind another connection's write lock, until ``release`` is set; on the reference nothing is held and ``entered`` is already set."""
     entered, release = threading.Event(), threading.Event()
-    if backend_name != "sqlite":
+    if backend_name not in SQLITE_BACKENDS:
         entered.set()
         return entered, release
     from persistence.sqlite import _holder

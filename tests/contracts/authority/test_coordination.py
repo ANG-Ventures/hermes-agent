@@ -21,6 +21,7 @@ from persistence.conversation.sessions import END_REASON_COMPRESSION, NewSession
 from tests.contracts.conftest import require_capability
 from tests.contracts._concurrency import run_concurrently
 from tests.contracts._scopes import profile_scope
+from tests.contracts._sqlite_backend import SQLITE_BACKENDS
 from tests.contracts._waiting import wait_past
 
 ROOT = SessionId("lease-root")
@@ -263,7 +264,7 @@ def test_turn_lease_is_shared_by_every_handle_on_the_profile(backend, scope_a):
 def test_turn_lease_attempt_under_a_held_writer_gives_up_within_the_attempt_patience(backend, backend_name, scope_a):
     """SQLite arm: one attempt given the waiting loop's per-attempt patience (``patience_s=0.5``) against a writer held by another connection gives up with ``StoreContention`` within that patience, not the store's routine 20 s write patience, so ``acquire_turn_lease_waiting`` keeps its deadline."""
     store_a = backend.open(scope_a)
-    if backend_name != "sqlite":
+    if backend_name not in SQLITE_BACKENDS:
         return
     import sqlite3
 
