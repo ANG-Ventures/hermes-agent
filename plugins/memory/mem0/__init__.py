@@ -3635,7 +3635,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     continue
                 failure = e
                 # abort-on-first-error for irreversible delete (ladder the rest)
-                lost, why = {"queued_save_dropped": True} if getattr(e, "queued_save_dropped", False) else {}, str(e)[:120]
+                lost, why = {"queued_save_dropped": True} if getattr(e, "queued_save_dropped", False) else {}, str(e)[:getattr(e, "shown", 120)]
                 if lost:   # a change, so it counts against the hourly cap
                     self._ledger_append({"op": "delete", "mode": "id", "id": mid, **lost, "rows": 1, "outcome": "ok"})
                 # not for a linked or a confirmed one: the save that waits may not be what was shown
@@ -3859,8 +3859,8 @@ class Mem0MemoryProvider(MemoryProvider):
                 failure = e
                 lost = {"queued_save_dropped": True} if getattr(e, "queued_save_dropped", False) else {}
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid, **lost,
-                                     "outcome": "fail", "error": str(e)[:120]})
-                results.append({"id": mid, "outcome": "fail", "error": str(e)[:120], **lost})
+                                     "outcome": "fail", "error": str(e)[:getattr(e, "shown", 120)]})
+                results.append({"id": mid, "outcome": "fail", "error": str(e)[:getattr(e, "shown", 120)], **lost})
                 for r in ids[ids.index(mid) + 1:]:
                     results.append({"id": r, "outcome": "skipped"})
                 break
