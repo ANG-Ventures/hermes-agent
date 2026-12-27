@@ -54,6 +54,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "keyword_search": _BOOL,
     "prefetch_join_timeout_s": _NUM,
     "prefetch_on_current_turn": _BOOL + _STR,  # default false: absent = previous-message lookup
+    "prefetch_head_start": _BOOL + _STR,
     "prefetch_wait_s": _NUM,
     "prefetch_query_chars": _NUM,  # default 0: the whole message (up to 4,000 characters) is sent
     "temporal_search": _BOOL + _STR,

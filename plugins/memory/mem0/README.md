@@ -458,6 +458,13 @@ re-opens it for another 2 minutes. Only a success closes it.
 
 ### Which message the automatic lookup answers
 
+With current-turn automatic recall enabled, `prefetch_head_start: true` in `mem0.json`
+runs the prompt hooks once the message and its history are staged, before tool refresh,
+prompt assembly and session-row setup. Only an allowed message starts a lookup. The turn
+collects it after title setup, just before stamping the user row. The wait budget still
+starts at search start. The default is false; leave it off for hooks that require the
+new session row or a built prompt. Reload the provider after changing this setting.
+
 Off by default: with `prefetch_on_current_turn` absent or false the block answers the previous
 message (the old lookup). With `prefetch_on_current_turn: true` in a profile's mem0.json, the mem0
 block on a turn comes from a search on that turn's own message. The search starts when

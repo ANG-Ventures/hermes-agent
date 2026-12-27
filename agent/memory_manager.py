@@ -400,6 +400,13 @@ class MemoryManager:
     def providers(self) -> list[MemoryProvider]:
         return list(self._providers)
 
+    @property
+    def prefetch_head_start(self) -> bool:
+        """Only move turn setup when every recipient opted in and the turn can actually use memory."""
+        return (bool(self._providers) and not self._fork_turn_hooks_suppressed()
+                and all(getattr(p, "prefetch_head_start", False) is True for p in self._providers)
+                and self._owner_allows("on_turn_start"))
+
     def get_provider(self, name: str) -> Optional[MemoryProvider]:
         return next((p for p in self._providers if p.name == name), None)
 

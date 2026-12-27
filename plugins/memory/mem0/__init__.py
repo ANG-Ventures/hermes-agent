@@ -899,6 +899,7 @@ class Mem0MemoryProvider(MemoryProvider):
         # t_0b8b363a current-turn recall (read at initialize; a flip needs a restart). Off until
         # initialize() reads true from the config.
         self._prefetch_current_turn = False
+        self.prefetch_head_start = False
         self._prefetch_wait_s = _PREFETCH_WAIT_DEFAULT_S
         self._prefetch_query_chars = _PREFETCH_QUERY_CHARS_DEFAULT
         # No table of turn searches: each turn holds its own _TurnSearch handle. This counts
@@ -1492,6 +1493,8 @@ class Mem0MemoryProvider(MemoryProvider):
         # t_6149c231: true searches THIS turn's message; absent or false (the default, so a deploy
         # changes nothing until the operator switches a profile on) keeps the previous-message lookup.
         self._prefetch_current_turn = self._truthy(self._config.get("prefetch_on_current_turn", False))
+        self.prefetch_head_start = (self._auto_recall and self._prefetch_current_turn
+                                    and self._truthy(self._config.get("prefetch_head_start", False)))
         try:
             _wait = float(self._config.get("prefetch_wait_s", _PREFETCH_WAIT_DEFAULT_S))
             self._prefetch_wait_s = _wait if math.isfinite(_wait) and _wait > 0 else _PREFETCH_WAIT_DEFAULT_S
