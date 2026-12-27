@@ -9407,5 +9407,28 @@
       "gateway"
     ],
     "proposed_canary": "tests/fork_canaries/test_fork_canary_owner_inbox_note.py (RED-proven t_ba3a77a3: each of the 8 calls removed alone fails at least one case)"
+  },
+  {
+    "feature": "hermes_tools_mcp_server --kanban-only <harness>: the board alone, for a person's own session in Claude Code, Codex, agy, Grok, OpenCode or Pi (kanban.external_sessions)",
+    "tests": [
+      "tests/tools/test_kanban_external_session.py"
+    ],
+    "paths": [
+      "agent/transports/hermes_tools_mcp_server.py",
+      "tools/kanban_external_session.py",
+      "tools/kanban_tools.py",
+      "tools/kanban_tools_*.py",
+      "hermes_cli/config_defaults.py",
+      "hermes_cli/config_defaults_*.py",
+      "apps/docs/content/en/user-guide/features/kanban-other-harnesses.md"
+    ],
+    "why": "Ace 2026-12-27 (Discord 1586717107431800963): try the software factory study's proposal 3. Upstream owns the server file, and a merge that takes it drops the flag; the config entries people installed would then serve the browser and web tools as well. A trial: remove it if no card is created or closed this way in the first month after the entries are installed. Card t_4e93b6c8.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "kanban"
+    ],
+    "proposed_canary": "tests/tools/test_kanban_external_session.py"
   }
 ]
