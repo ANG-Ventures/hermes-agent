@@ -35,6 +35,7 @@ class Requests:
     reserve = 0.0   # the share of the quota this caller leaves (kanban_linear_quota)
     waits: bool   # sleep and ask again when one operation's own limit refuses it; a claim or an inline verb does not
     quota_paced: Optional[QuotaPaced] = None   # why the last request was not sent
+    refused: frozenset = frozenset()   # what the last request's reply refused for good (``linear_client.Reply.refused``)
 
     def _init_requests(self: Any, token_source: Any, team_id: str) -> None:
         self.quota = lq.Quota(token_source)
@@ -102,9 +103,12 @@ class Requests:
         """The one network request: ``(data, lower-cased error text, first path element of every error)``.
         :class:`QuotaPaced`, with nothing slept: Linear refuses requests as a whole now, or did so to this one."""
         from hermes_cli import kanban_linear_transport as lt
+        self.refused = frozenset()
         self._check_quota(0.0)
         if self.verify_creator:   # t_b4f6da79: the issue node's creator (``... creator { id } state {``) only
             doc = doc.replace(lt._ISSUE_CREATOR, lt._ISSUE_CREATOR_VERIFIED)
+        if self.person_edits:
+            doc, variables = self._own_comments_too(doc, variables)
         variables = self._wire_variables(variables)
         for _ in range(3):
             if self.token is None:
@@ -119,7 +123,10 @@ class Requests:
             self.quota.note(r.headers)
             if 300 <= r.status < 400:
                 raise LinearError(f"{op}: redirect refused")
-            if r.auth_failed:
+            self.refused = r.refused
+            # On a ``person_edits`` board a permission that one write lacks is that write's refusal, not the token's.
+            if r.auth_failed and not (self.person_edits and r.data is not None and r.paths and r.paths == r.refused
+                                      and lt.is_mutation(doc)):
                 drop = getattr(self.token_source, "invalidate", None)
                 if drop is not None:
                     drop(self.token)   # a cached token Linear refused is never used again, nor its viewer reply
@@ -143,3 +150,19 @@ class Requests:
                 self._join_reply(r.data)
             return r.data, r.error, r.paths
         raise LinearError(f"{op}: rate limited")
+
+    def _all_comments(self: Any, n: dict) -> list:
+        """What others wrote on the issue, paged to the end: an issue counts as read only with all of it read."""
+        from hermes_cli.kanban_linear_transport import POLL_COMMENTS
+        conn_ = n.get("comments") or {}
+        nodes = list(conn_.get("nodes") or [])
+        while (conn_.get("pageInfo") or {}).get("hasNextPage"):
+            data, err, _ = self._request("Comments", POLL_COMMENTS, {
+                "id": n["id"], "after": conn_["pageInfo"].get("endCursor"), "me": self.me})
+            if err or not isinstance(data.get("issue"), dict):
+                raise LinearError("Comments: read failed")  # an error is never read as a team move
+            conn_ = self._scoped(data["issue"]).get("comments")  # the issue may have moved team meanwhile
+            if not isinstance(conn_, dict) or not isinstance(conn_.get("nodes"), list):
+                raise LinearError("Comments: read failed")
+            nodes += conn_["nodes"]
+        return nodes

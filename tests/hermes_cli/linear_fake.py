@@ -264,6 +264,12 @@ class FakeLinear:
                     for cid in v["comments"] or [] for c in [self.comments.get(cid)] if c]
         return {"issues": {"nodes": issues[:v["ni"]]}, "comments": {"nodes": comments[:v["nc"]]}}, None
 
+    def _CommentPlaces(self, v):
+        """t_5ec46d74: which of a card's comments are still somewhere; one that does not exist is simply absent."""
+        return {"comments": {"nodes": [{"id": c["id"], "archivedAt": c.get("archivedAt"), "issue": {
+            "id": c["issue"], "archivedAt": self.issues[c["issue"]].get("archivedAt")}}
+            for cid in v["comments"] for c in [self.comments.get(cid)] if c][:v["n"]]}}, None
+
     def _PanelIssues(self, v):
         """t_3fe03113: the live panel's read. An issue that is gone or in another team is absent, not an error."""
         return {"issues": {"nodes": [{"id": i, "team": {"id": v["team"]}} for i in v["ids"]
@@ -484,6 +490,13 @@ class FakeLinear:
         self.comments[inp["id"]] = {"id": inp["id"], "body": inp["body"], "issue": inp["issueId"], "user": ME}
         return {"commentCreate": {"success": True, "comment": {"id": inp["id"], "body": inp["body"]}}}, None
 
+    def _CommentUpdate(self, v):
+        if v["id"] not in self.comments:
+            return {"commentUpdate": None}, "Entity not found: Comment"
+        self.comments[v["id"]]["body"] = v["input"]["body"]
+        self.issues[self.comments[v["id"]]["issue"]]["updatedAt"] = self._now()
+        return {"commentUpdate": {"success": True}}, None
+
     def _AttachmentCreate(self, v):
         inp = v["input"]
         att = self.issues[inp["issueId"]]["attachments"]
@@ -517,6 +530,15 @@ class FakeLinear:
     def person_comment(self, iid: str, cid: str, body: str) -> None:
         self.comments[cid] = {"id": cid, "body": body, "issue": iid, "user": PERSON}
         self.issues[iid]["updatedAt"] = self._now()  # a comment moves updatedAt but writes no issue history
+
+    def person_comment_edit(self, cid: str, body: str) -> None:
+        """A person edits any comment. Assumed, not measured on live Linear: this moves the issue's updatedAt."""
+        self.comments[cid]["body"] = body
+        self.issues[self.comments[cid]["issue"]]["updatedAt"] = self._now()
+
+    def person_comment_delete(self, cid: str) -> None:
+        """As :meth:`person_comment_edit`."""
+        self.issues[self.comments.pop(cid)["issue"]]["updatedAt"] = self._now()
 
     def purge(self, iid: str) -> None:
         """The issue is gone for good, with its comments and records."""
