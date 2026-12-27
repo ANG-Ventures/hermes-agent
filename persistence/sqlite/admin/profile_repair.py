@@ -406,10 +406,12 @@ class SQLiteProfileRepairAdmin(AdminFile):
     def fold_session(self, session_id: str, *, offline: bool = False,
                      on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
         self._require_writable("fold_session")
-        return session_move.fold(self, session_id, offline=offline, on_step=on_step or (lambda step: None))
+        with translated():  # a failure of the session's file is the contract's error too, not a raw sqlite3 one
+            return session_move.fold(self, session_id, offline=offline, on_step=on_step or (lambda step: None))
 
-    def release_session_file(self, session_id: str, *, dry_run: bool = False) -> SessionFileRelease:
-        return session_move.release(self, session_id, dry_run=dry_run)
+    def release_session_file(self, session_id: str, *, dry_run: bool = False,
+                             discard_file: bool = False) -> SessionFileRelease:
+        return session_move.release(self, session_id, dry_run=dry_run, discard_file=discard_file)
 
     def sweep_session_files(self, *, now: Optional[float] = None) -> dict[str, int]:
         return session_move.sweep(self, now=now)

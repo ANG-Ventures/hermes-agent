@@ -3,7 +3,7 @@
 No turn makes or uses a session file yet. These four commands are the only way one comes to be and goes away:
 ``prepare`` makes the directories once, ``heat`` moves a session out of ``state.db`` into its file, ``fold`` checks it
 back in, and ``release`` gives a session whose file is gone or empty back to ``state.db`` with what ``state.db`` holds,
-saying what is lost before it does. Each
+saying what is lost before it does; with ``--discard-file`` also one whose file is there and will not fold. Each
 prints one line per session: id, rows, seconds, result.
 """
 from __future__ import annotations
@@ -75,16 +75,21 @@ def _fold(admin, args) -> int:
 
 
 def _release(admin, args) -> int:
-    held = admin.release_session_file(args.session_id, dry_run=True)  # every refusal comes here, before the loss line
+    # Every refusal comes here, before the loss line.
+    held = admin.release_session_file(args.session_id, dry_run=True, discard_file=args.discard_file)
     after = "since it was heated" if held.version is None else f"after its version {held.version}"
+    if held.file_rows is None:
+        lost = "and how many cannot be read without the file."
+    else:
+        lost = (f"its file holds {held.file_rows} message rows: {held.only_in_file} only the file has (lost to state.db; "
+                f"the file is kept in sessions/.trash as *.released) and {held.only_in_store} only state.db has (kept).")
     print(f"{held.session_id}: a release gives it back to state.db WITHOUT its file. state.db holds {held.rows} "
-          f"message rows (highest id {held.last_id}); every row the file was given {after} is lost, and how many "
-          "cannot be read without the file.")
+          f"message rows (highest id {held.last_id}); every row the file was given {after} is lost, {lost}")
     if not args.accept_loss:
         print("✗ Nothing was changed. Pass --accept-loss to release it.")
         return 1
     started = time.monotonic()
-    done = admin.release_session_file(args.session_id)
+    done = admin.release_session_file(args.session_id, discard_file=args.discard_file)
     _line(done.session_id, done.rows, time.monotonic() - started, "released")
     return 0
 

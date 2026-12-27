@@ -16,6 +16,7 @@ import logging
 import os
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -69,25 +70,16 @@ _BLOCK_TRIGGER_SQL = (
     "(SELECT first_id FROM session_file_block) AND "
     f"(SELECT first_id FROM session_file_block) + {SESSION_ID_BLOCK - 1} "
     f"BEGIN SELECT RAISE(ABORT, '{_BLOCK_FULL}'); END")
+# The same for a row whose id is changed: without it an UPDATE could move a row out of the block.
+_BLOCK_UPDATE_TRIGGER_SQL = (
+    "CREATE TRIGGER IF NOT EXISTS messages_id_block_update AFTER UPDATE OF id ON messages WHEN new.id NOT BETWEEN "
+    "(SELECT first_id FROM session_file_block) AND "
+    f"(SELECT first_id FROM session_file_block) + {SESSION_ID_BLOCK - 1} "
+    "BEGIN SELECT RAISE(ABORT, 'session_file_block: a message id of this file stays inside its block'); END")
 # _MIGRATIONS[n - 1] takes a file from version n to n + 1. A migration only adds.
-_MIGRATIONS: tuple[tuple[str, ...], ...] = ()
+_MIGRATIONS: tuple[tuple[str, ...], ...] = ((_BLOCK_UPDATE_TRIGGER_SQL,),)
 FILE_VERSION = len(_MIGRATIONS) + 1
 
-#: The columns of ``sessions`` a turn writes: while ``file_state`` is ``file`` their truth is the session's file.
-TURN_OWNED_COLUMNS = frozenset({
-    "message_count", "tool_call_count", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
-    "reasoning_tokens", "input_tokens_unknown", "output_tokens_unknown", "cache_read_tokens_unknown",
-    "cache_write_tokens_unknown", "usage_unknown", "last_turn_input_tokens", "last_turn_output_tokens",
-    "last_turn_cache_read_tokens", "last_turn_cache_write_tokens", "last_turn_reasoning_tokens",
-    "last_turn_input_tokens_unknown", "last_turn_output_tokens_unknown", "last_turn_cache_read_tokens_unknown",
-    "last_turn_cache_write_tokens_unknown", "last_turn_usage_unknown", "api_call_count", "estimated_cost_usd",
-    "actual_cost_usd", "cost_status", "cost_source", "pricing_version", "billing_provider", "billing_base_url",
-    "billing_mode", "last_activity_at", "last_activity_description", "last_activity_provenance", "system_prompt",
-    "system_prompt_hash", "system_prompt_static_len", "tool_names", "transcript_revision", "prompt_cache_clock",
-    "rewind_count", "redo_count", "compression_failure_cooldown_until", "compression_failure_error",
-    "compression_skew_history", "compression_fallback_streak", "compression_ineffective_count",
-    "compression_recovery_deadline", "compression_overload_streak",
-})
 #: Every other column: its truth is the home file's row, whatever the session's file says.
 CONTROL_OWNED_COLUMNS = frozenset({
     "id", "runtime_revision", "runtime_generation", "source", "created_source", "user_id", "session_key", "chat_id",
@@ -112,8 +104,8 @@ def path_for(home: Path, session_id: str) -> Path:
 @lru_cache(maxsize=1)
 def schema_statements() -> tuple[tuple[str, ...], tuple[str, ...]]:
     """``(tables and indexes, triggers on messages)`` of a session file, each as the home file's DDL declares it: no
-    index on ``sessions``, no full-text table or trigger, no list-revision trigger, no control table. The last trigger
-    is the file's own: it keeps the ids the file gives out inside its block."""
+    index on ``sessions``, no full-text table or trigger, no list-revision trigger, no control table. The last two
+    triggers are the file's own: they keep the ids of its rows inside its block."""
     reference = sqlite3.connect(":memory:")
     try:
         reference.executescript(SCHEMA_SQL)
@@ -125,7 +117,8 @@ def schema_statements() -> tuple[tuple[str, ...], tuple[str, ...]]:
         reference.close()
     declared = {name: sql for _, name, _, sql in rows}
     return (tuple(declared[name] for name in (*_TABLES, *_INDEXES)),
-            (*(sql for kind, _, table, sql in rows if kind == "trigger" and table == "messages"), _BLOCK_TRIGGER_SQL))
+            (*(sql for kind, _, table, sql in rows if kind == "trigger" and table == "messages"), _BLOCK_TRIGGER_SQL,
+             _BLOCK_UPDATE_TRIGGER_SQL))
 
 
 def look(path: Path) -> Optional[os.stat_result]:
@@ -272,19 +265,20 @@ def create(path: Path, session_id: str, first_message_id: int) -> sqlite3.Connec
 
 
 def open_writer(path: Path, session_id: str, *, busy_s: float = 1.0,
-                still_file: Optional[Callable[[], bool]] = None) -> sqlite3.Connection:
+                registered: Optional[Callable[[], Optional[int]]] = None) -> sqlite3.Connection:
     """Open for writing a file that is there. It is brought to this release's version first, in one BEGIN IMMEDIATE
-    before any other statement on its tables. With ``still_file`` (the registry read again under the file's write
-    lock) a mark left by a ``fold`` that died is cleared, and a file the registry no longer names is refused."""
+    before any other statement on its tables. With ``registered`` (the generation the registry names for the session,
+    read under the file's write lock) a mark left by a ``fold`` that died is cleared, and a file the registry does not
+    name, one an earlier heat made among them, is refused."""
     conn = _connect(path, session_id, write=True, busy_s=busy_s)
 
     def steps() -> None:
         _configure_writer(conn)
         conn.execute("BEGIN IMMEDIATE")
         version = _check(conn, path, session_id)
-        if still_file is not None:
-            if not still_file():
-                raise SessionFileRefused("state", f"session {session_id!r} is not in a file of its own")
+        if registered is not None:
+            if registered() != block_of(conn):
+                raise SessionFileRefused("state", f"{path} is not the file the registry names for session {session_id!r}")
             conn.execute("DELETE FROM session_file_retired")
         for statements in _MIGRATIONS[version - 1:]:
             for statement in statements:
@@ -303,7 +297,9 @@ def open_reader(path: Path, session_id: str) -> sqlite3.Connection:
 
 
 def block_of(conn: sqlite3.Connection) -> int:
-    """The first id of the block the file was given when it was made, read from its record."""
+    """The first id of the block the file was given when it was made, read from its record. No two files of a home
+    were given the same block, and a copy of the file carries it: it is the file's generation, the one thing the
+    registry (``session_file_positions.generation``) names a session's file by."""
     return conn.execute("SELECT first_id FROM session_file_block").fetchone()[0]
 
 
@@ -337,10 +333,13 @@ def _fsync_dir(directory: Path) -> None:
 
 def to_trash(path: Path, *, suffix: str = "") -> Path:
     """Rename a file, with its WAL and shared memory, into ``sessions/.trash/``. The registry row was changed first.
-    Never a file this process has open."""
+    Never a file this process has open, and refused with nothing moved when ``.trash/`` is not there."""
     if has_live_connection(path):
         raise SessionFileRefused("in_use", f"{path} is open in this process")
-    target = path.parent.parent / ".trash" / f"{path.name}.{time.time_ns()}{suffix}"
+    trash = path.parent.parent / ".trash"
+    if not made(trash):
+        raise SessionFileRefused("unprepared", f"{trash} is not there, so {path} was not moved: run `hermes sessions prepare`")
+    target = trash / f"{path.name}.{time.time_ns()}{suffix}"
     for side in ("", "-wal", "-shm"):
         with suppress(FileNotFoundError):
             os.rename(f"{path}{side}", f"{target}{side}")
@@ -396,7 +395,9 @@ def network_file_system(directory: Path) -> Optional[str]:
 
 
 def _gives_wal(sessions: Path) -> bool:
-    probe = sessions / f".probe-{os.getpid()}.db"
+    descriptor, name = tempfile.mkstemp(prefix=".probe-", suffix=".db", dir=sessions)  # a file this call made
+    os.close(descriptor)
+    probe = Path(name)
     conn = sqlite3.connect(probe, isolation_level=None)
     try:
         return apply_wal_with_fallback(conn, db_label=_LABEL) == "wal"
@@ -437,17 +438,20 @@ def prepare_home(home: Path) -> int:
 
 @dataclass(slots=True)
 class _Open:
-    conn: sqlite3.Connection
+    conn: Optional[sqlite3.Connection] = None  # opened by the first use, outside the pool's lock
+    block: int = 0  # the generation of the file ``conn`` is open on
     uses: int = 0  # under way or waiting now
     turn: threading.Lock = field(default_factory=threading.Lock)  # one write transaction on the connection at a time
 
 
 class SessionFilePool:
     """The session files one process has open for writing: at most ``cap``, the least recently used closed first,
-    never one in use. ``state_of`` is the registry's word for a session (``sessions.file_state``)."""
+    never one in use. ``generation_of`` is the registry's word for a session: the generation of its file
+    (``session_file_positions.generation``) while ``sessions.file_state`` is ``file``, else None. The pool's lock is
+    held for bookkeeping only: a file is opened, and one put out is closed, outside it."""
 
-    def __init__(self, home: Path, state_of: Callable[[str], Optional[str]], cap: int = OPEN_FILES_CAP) -> None:
-        self._home, self._state_of, self.cap = Path(home), state_of, cap
+    def __init__(self, home: Path, generation_of: Callable[[str], Optional[int]], cap: int = OPEN_FILES_CAP) -> None:
+        self._home, self._generation_of, self.cap = Path(home), generation_of, cap
         self._lock = threading.Lock()
         self._open: OrderedDict[str, _Open] = OrderedDict()
 
@@ -459,22 +463,23 @@ class SessionFilePool:
     def use(self, session_id: str) -> Iterator[sqlite3.Connection]:
         """The session's writer inside one write transaction, marked in use for the block: committed when the block
         ends, rolled back when it raises. EVERY entry, one that finds the file already open included, reads the
-        registry under the file's write lock: a file a ``fold`` has checked in is refused and closed, and the mark of
-        a fold that has not settled is cleared (that fold then answers ``busy``). A row numbered outside the file's
-        block is refused (``block_full``) with nothing written."""
-        with self._lock:
-            entry = self._open.get(session_id)
-            if entry is None:
-                entry = self._open[session_id] = _Open(self._opened(session_id))
-            self._open.move_to_end(session_id)
-            entry.uses += 1
+        registry under the file's write lock: a connection to a file that is not the one the registry names now (the
+        session was folded, or folded and heated again into a new file) is refused and closed with nothing written,
+        and the mark of a fold that has not settled is cleared (that fold then answers ``busy``). A row numbered
+        outside the file's block is refused (``block_full``) with nothing written."""
+        entry = self._entered(session_id)
         gone = False
         try:
             with entry.turn:
+                if entry.conn is None:
+                    entry.conn = self._opened(session_id)
+                    entry.block = block_of(entry.conn)
                 entry.conn.execute("BEGIN IMMEDIATE")
                 try:
-                    if gone := self._state_of(session_id) != "file":
-                        raise SessionFileRefused("state", f"session {session_id!r} is not in a file of its own")
+                    if gone := self._generation_of(session_id) != entry.block:
+                        raise SessionFileRefused("state", (
+                            f"the file this process has open for session {session_id!r} is no longer its file; "
+                            "nothing was written"))
                     entry.conn.execute("DELETE FROM session_file_retired")
                     yield entry.conn
                     entry.conn.execute("COMMIT")
@@ -489,36 +494,57 @@ class SessionFilePool:
         finally:
             with self._lock:
                 entry.uses -= 1
-                if gone and not entry.uses and self._open.get(session_id) is entry:
+                dropped = (gone or entry.conn is None) and not entry.uses and self._open.get(session_id) is entry
+                if dropped:
                     del self._open[session_id]
-                    entry.conn.close()
+            if dropped and entry.conn is not None:
+                entry.conn.close()
+
+    def _entered(self, session_id: str) -> _Open:
+        """The session's entry, counted in use; one that is new has no connection yet. Files over the cap are closed
+        after the lock is let go."""
+        put_out: list[_Open] = []
+        try:
+            with self._lock:
+                entry = self._open.get(session_id)
+                if entry is None:
+                    while len(self._open) >= self.cap:
+                        idle = next((sid for sid, held in self._open.items() if not held.uses), None)
+                        if idle is None:
+                            raise SessionFileRefused("in_use", f"all {self.cap} session files this process may write are in use")
+                        put_out.append(self._open.pop(idle))
+                    entry = self._open[session_id] = _Open()
+                self._open.move_to_end(session_id)
+                entry.uses += 1
+                return entry
+        finally:
+            for held in put_out:
+                _closed(held)
 
     def _opened(self, session_id: str) -> sqlite3.Connection:
         path = path_for(self._home, session_id)
-        if self._state_of(session_id) != "file":
+        if self._generation_of(session_id) is None:
             raise SessionFileRefused("state", f"session {session_id!r} is not in a file of its own")
-        while len(self._open) >= self.cap:
-            idle = next((sid for sid, entry in self._open.items() if not entry.uses), None)
-            if idle is None:
-                raise SessionFileRefused("in_use", f"all {self.cap} session files this process may write are in use")
-            self._closed(idle)
         # The read pool's gate: it counts every descriptor of the process, these three for each file among them.
         if not readpool._fd_headroom_ok(need=FDS_PER_WRITER, fresh=True):
             raise SessionFileRefused("host", "too few free descriptors to open another session file")
         try:
-            return open_writer(path, session_id, still_file=lambda: self._state_of(session_id) == "file")
+            return open_writer(path, session_id, registered=lambda: self._generation_of(session_id))
         except SessionFileMissing:
             logger.error("session %s is registered in a file of its own and %s is not there; it is not made again",
                          session_id, path)
             raise
 
-    def _closed(self, session_id: str) -> None:
-        conn = self._open.pop(session_id).conn
-        with suppress(sqlite3.Error):  # a busy reader keeps the WAL; the next checkpoint takes it
-            checkpoint(conn)
-        conn.close()
-
     def close(self) -> None:
         with self._lock:
-            for session_id in list(self._open):
-                self._closed(session_id)
+            held, self._open = list(self._open.values()), OrderedDict()
+        for entry in held:
+            _closed(entry)
+
+
+def _closed(entry: _Open) -> None:
+    if entry.conn is None:
+        return
+    with suppress(sqlite3.Error):  # a busy reader keeps the WAL; the next checkpoint takes it
+        checkpoint(entry.conn)
+    entry.conn.close()
