@@ -16,7 +16,7 @@ import sqlite3
 import threading
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, TypeGuard
+from typing import Any, TypeGuard, cast
 
 from .config import REPLAY_IDENTITY_MODES as MODES
 from .sqlite_util import GuardedConnection, StoreClosed
@@ -70,7 +70,7 @@ def same_ids(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
     return all(one.get(key) == other.get(key) for key in ("message_uid", "_absorbed_message_uids"))
 
 
-def _connection(store: MessageStore) -> GuardedConnection:
+def _connection(store: MessageStore) -> sqlite3.Connection:
     conn = store.connection
     if conn is None:
         raise StoreClosed(f"LCM message store {store.db_path} is closed")
@@ -208,7 +208,7 @@ def extend_chain(store: MessageStore, parent: str, child: str) -> None:
     already open is left alone: this commit would make it permanent. Without the record, a kept row can be stored twice
     but none is lost. A write that fails halfway is rolled back, or it would keep the file locked for every writer."""
     ancestors = [sid for sid in _chain(store, parent) if sid != child][:_MAX_ANCESTORS]
-    conn = _connection(store)
+    conn = cast(GuardedConnection, _connection(store))
     with store._write_lock, conn._guard_lock:
         if conn.in_transaction:
             raise sqlite3.OperationalError("another transaction is open on this connection")
