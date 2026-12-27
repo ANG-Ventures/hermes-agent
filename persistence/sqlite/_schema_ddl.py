@@ -794,7 +794,8 @@ def add_session_file_home(conn: sqlite3.Connection) -> None:
                               (f"{SESSION_FILE_GUARD}%",)))
     for name, sql in session_file_guards().items():
         if found.get(name) != sql:
-            conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            if name in found:
+                conn.execute(f"DROP TRIGGER {name}")
             conn.execute(sql)
 
 # Indexes on later-added columns must run AFTER _reconcile_columns(), or executescript fails on legacy DBs.
