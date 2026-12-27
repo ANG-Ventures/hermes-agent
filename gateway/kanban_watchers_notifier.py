@@ -774,7 +774,7 @@ class _Collector:
                 {"board": row["board"], "sub": row["sub"], "events": got["events"],
                  "ask": {**ask, "self_ids": sorted(ask["self_ids"])}}
                 for row, got, (_extra, ask) in zip(rows, claimed, local)])
-        except KanbanBoardAway as exc:
+        except Exception as exc:  # health: allow BLE001 -- the cursors have moved: a call that times out, too, costs only the facts
             answers = [{"error": str(exc)}] * len(rows)
         for row, (extra, _ask), answer in zip(rows, local, answers):
             if "error" in answer:

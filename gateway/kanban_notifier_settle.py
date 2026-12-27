@@ -21,7 +21,8 @@ class Unfinished:
     """What one subscription's batch carries from a put-back to its next try; gone once it is settled."""
     posted: set[int] = field(default_factory=set)    # events whose line went out
     given_up: set[int] = field(default_factory=set)  # events whose line cannot be made: passed over
-    broke: int = 0                                   # exceptions in a row that no step handled
+    # Exceptions no step handled, counted by the event they came at; None: before or after the lines.
+    broke: dict[int | None, int] = field(default_factory=dict)
 
 
 def each_delivery(deliveries: list) -> Iterator[Any]:
@@ -99,19 +100,19 @@ async def settle(runner: Any, d: dict) -> None:
 
 
 async def _broke(runner: Any, d: dict, exc: Exception) -> None:
-    """An exception no step of the delivery handles. The batch is put back every time; after MAX_SEND_FAILURES in a
-    row the event it was at is given up, and the rest of the batch goes out. With no event to blame nothing is given
+    """An exception no step of the delivery handles. The batch is put back every time; an event it was at
+    MAX_SEND_FAILURES times is given up, and the rest of the batch goes out. With no event to blame nothing is given
     up: the batch waits until the fault is gone."""
     sub, at = d["sub"], d.get("at")
     if d.get("settled"):
         logger.warning("kanban notifier: %s was delivered, its clean-up failed: %s", sub["task_id"], exc)
         return
     batch = unfinished(runner, d)
-    batch.broke += 1
+    fails = batch.broke[at] = batch.broke.get(at, 0) + 1
     logger.warning("kanban notifier: delivery for %s on board %s broke at event %s (attempt %d/%d): %s",
-                   sub["task_id"], d.get("board"), at, batch.broke, MAX_SEND_FAILURES, exc, exc_info=True)
-    if batch.broke >= MAX_SEND_FAILURES:
-        batch.broke = 0
+                   sub["task_id"], d.get("board"), at, fails, MAX_SEND_FAILURES, exc, exc_info=True)
+    if fails >= MAX_SEND_FAILURES:
+        batch.broke.pop(at)
         if at is None:
             logger.error("kanban notifier: delivery for %s keeps failing outside its lines, events %s wait: %s",
                          sub["task_id"], _event_ids(d), exc)

@@ -10,6 +10,7 @@ import importlib
 import json
 import logging
 import sqlite3
+import subprocess
 import time
 from types import SimpleNamespace
 
@@ -249,6 +250,36 @@ def test_a_fault_outside_the_lines_never_gives_the_batch_up(one_board, monkeypat
     assert (len(chat.lines), len(chat.wakes)) == (2, 1)
 
 
+def test_only_an_events_own_failures_count_towards_giving_it_up(one_board, monkeypatch):
+    """Eleven ticks break before the lines, the twelfth at the first event, the thirteenth at the second. Neither
+    event has failed more than once, so both lines post."""
+    tid = _card(("status", {"status": "first"}), ("status", {"status": "second"}), mode="notify+wake")
+    before, at_line = [1] * 11, ["first", "second"]
+    real = kanban_lifecycle_inbox.foreign_card
+
+    def lookup(*args):
+        if before:
+            before.pop()
+            raise OSError("session store unreadable")
+
+    calls = []
+
+    def foreign_card(kind, home_res, sub):
+        calls.append(kind)
+        # One call per line: the first call of the tick is the first event, the second call the second event.
+        if at_line == ["first", "second"] or (at_line == ["second"] and len(calls) == 3):
+            at_line.pop(0)
+            raise RuntimeError("no route")
+        return real(kind, home_res, sub)
+
+    monkeypatch.setattr(kanban_alerts_home, "live_alerts_home", lookup)
+    monkeypatch.setattr(kanban_lifecycle_inbox, "foreign_card", foreign_card)
+    chat = Chat()
+    _run_ticks(monkeypatch, chat, 14)
+    assert not before and not at_line
+    assert (chat.count("first"), chat.count("second"), chat.count(tid)) == (1, 1, 2)
+
+
 def test_a_lane_notice_planned_again_still_names_the_card_that_broke(one_board, monkeypatch):
     """Two cards fail for one cause. The first, which carries the notice, breaks at an earlier event; the second's
     notice then opens the lane's quiet window, so it has to name both."""
@@ -278,25 +309,45 @@ def test_a_line_held_for_the_digest_survives_a_restart_before_the_retry(one_boar
     assert sum(tid in json.loads(line)["text"] for line in out.read_text(encoding="utf-8").splitlines()) == 1
 
 
-def test_with_the_board_away_an_unread_input_costs_no_claim(one_board, monkeypatch):
-    """The board's home is played by this process: every call to it runs its reader here, through JSON."""
-    cards = [_card(("status", {"status": "ready"})) for _ in range(2)]
-    away = [SimpleNamespace(home="b")]
+def _board_away(monkeypatch, timed_out=()):
+    """The board's home is played by this process: every question to it runs its reader here, through JSON. The ssh
+    call of each reader named in ``timed_out`` gets no answer in time, once."""
+    away = [SimpleNamespace(home="b", ssh="b", state="live", line=lambda: "the board is on b")]
+    timed_out = list(timed_out)
     monkeypatch.setattr(kco, "away", lambda: away[0])
 
-    def at_home(reader, pointer, **kwargs):
-        module, name = kco.READERS[reader].split(":")
+    def send(pointer, verb, payload, **_kwargs):
+        ask = json.loads(json.dumps(payload))
+        if ask["reader"] in timed_out:
+            timed_out.remove(ask["reader"])
+            raise subprocess.TimeoutExpired("ssh", 600)
+        module, name = kco.READERS[ask["reader"]].split(":")
         away[0] = None
         try:
-            answer = getattr(importlib.import_module(module), name)(**json.loads(json.dumps(kwargs)))
-            return json.loads(json.dumps(answer))
+            answer = getattr(importlib.import_module(module), name)(**ask["kwargs"])
         finally:
             away[0] = pointer
+        return subprocess.CompletedProcess("ssh", 0, stdout=json.dumps(answer), stderr="")
 
-    monkeypatch.setattr(kco, "at_home", at_home)
+    monkeypatch.setattr(kco, "_send", send)
+    return timed_out
+
+
+def test_with_the_board_away_an_unread_input_costs_no_claim(one_board, monkeypatch):
+    cards = [_card(("status", {"status": "ready"})) for _ in range(2)]
+    _board_away(monkeypatch)
     _fail_once(monkeypatch, _Collector, "_local_inputs", sqlite3.OperationalError("disk I/O error"))
     chat = Chat()
     _run_ticks(monkeypatch, chat, 1)
     assert sorted(chat.count(tid) for tid in cards) == [0, 1]
     _run_ticks(monkeypatch, chat, 1)
+    assert [chat.count(tid) for tid in cards] == [1, 1]
+
+
+def test_with_the_board_away_a_facts_call_that_times_out_costs_no_claim(one_board, monkeypatch):
+    cards = [_card(("status", {"status": "ready"})) for _ in range(2)]
+    timed_out = _board_away(monkeypatch, timed_out=["notify-facts"])
+    chat = Chat()
+    _run_ticks(monkeypatch, chat, 2)
+    assert not timed_out, "the call that times out was never made"
     assert [chat.count(tid) for tid in cards] == [1, 1]
