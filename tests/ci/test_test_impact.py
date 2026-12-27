@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from scripts import run_tests_parallel as rtp
+from scripts.ci import classify_changes
 
 _REPO = Path(__file__).resolve().parents[2]
 _PATH = _REPO / "scripts" / "ci" / "test_impact.py"
@@ -277,6 +278,23 @@ def test_a_change_the_split_stream_tests_depend_on_selects_all_three(tmp_path: P
         _write(tmp_path, rel, (_REPO / rel).read_text(encoding="utf-8"))
     files, reason = ti.select([changed], tmp_path, {}, max_share=1.0)
     assert files == _STREAM_STOP_TESTS, reason
+
+
+_REFUSED_TESTS = [f"tests/tools/builtin/files/test_search_refused{part}.py" for part in ("", "_long_lists", "_odd_cases")]
+_REFUSED_LANES = "tests/tools/builtin/files/search_refused_lanes.py"
+
+
+@pytest.mark.parametrize("changed", [_REFUSED_LANES, "tools/builtin/files/refused.py", "tools/terminal_tool.py"])
+def test_a_change_the_split_search_tests_depend_on_selects_all_three(tmp_path: Path, changed: str) -> None:
+    """The selector follows only the imports at the top of a helper, so ``terminal_tool`` has to be one there."""
+    for rel in {*_REFUSED_TESTS, _REFUSED_LANES, changed}:
+        _write(tmp_path, rel, (_REPO / rel).read_text(encoding="utf-8"))
+    files, reason = ti.select([changed], tmp_path, {}, max_share=1.0)
+    assert files == _REFUSED_TESTS, reason
+
+
+def test_a_change_to_the_split_search_tests_helper_starts_the_os_lanes() -> None:
+    assert classify_changes.classify([_REFUSED_LANES], root=_REPO)["os_tests"]
 
 
 def test_runner_generates_matrix_from_files_from(tmp_path: Path) -> None:
