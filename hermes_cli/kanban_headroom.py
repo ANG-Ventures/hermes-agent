@@ -1005,8 +1005,9 @@ _UNLOGGED_PEAK_BYTES = 64 * 2 ** 20
 _FOOTPRINT_GPU_SH = (
     'g=-; if command -v nvidia-smi >/dev/null 2>&1 && '
     'q=$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null); then '
-    'g=$(printf "%s\\n" "$q" | awk -F", *" \'NR==FNR{a[$1];next} ($1 in a){s+=$2} END{print s+0}\' '
-    '"$d/cgroup.procs" -) || g=-; fi; ')
+    'k=; [ ! -d "$d/cmds" ] || k="$d/loop/cgroup.procs $d/cmds/cgroup.procs"; '   # terminal_backends.loop_oom_order
+    'g=$(printf "%s\\n" "$q" | awk -F", *" \'!/,/{a[$1];next} ($1 in a){s+=$2} END{print s+0}\' '
+    '"$d/cgroup.procs" $k -) || g=-; fi; ')
 # MESSAGE_IDs of systemd's records: a unit's resources; a system unit deactivated successfully; a unit started (a user
 # manager logs its scopes' deactivation at debug level, so there "started" is what proves the journal knew the scope).
 _MSG_RESOURCES, _MSG_DEACTIVATED, _MSG_STARTED = (

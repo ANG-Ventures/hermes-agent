@@ -23,6 +23,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
+from hermes_cli import kanban_identity
 
 pytestmark = pytest.mark.platforms("posix")      # ssh, rsync and a /bin/sh stand-in for ssh
 

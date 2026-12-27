@@ -49,6 +49,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from agent.only_model_endpoint import require_model_endpoint
+
 try:
     from .config_schema import REQUIRED, MissingConfigKey, require
 except ImportError:  # loaded as a top-level module (tests / live_e2e harness)
@@ -440,6 +442,7 @@ class BridgeExtractor:
 
     @staticmethod
     def _default_http(url: str, body: bytes, headers: Dict[str, str], timeout: float) -> str:
+        require_model_endpoint(url, "capture call")
         req = urllib.request.Request(url, data=body, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.read().decode("utf-8")

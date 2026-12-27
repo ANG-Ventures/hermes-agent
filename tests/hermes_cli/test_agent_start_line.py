@@ -1,5 +1,5 @@
-"""The agent start line (t_5cacdb6f): while this host's run queue is long, kanban workers and recurring agent cron jobs
-wait in their own queue. Both ask it, and nothing else does.
+"""The agent start line (t_5cacdb6f): while this host's run queue is long, kanban workers wait in their own queue,
+and recurring agent cron jobs do when studio_agent_pause.hold_cron_jobs is on. Nothing else asks it.
 
 The rule itself is tested in hermes-home (scripts/tests/test_studio_agent_pause.py)."""
 
@@ -143,7 +143,11 @@ def test_a_held_tick_is_not_a_stuck_dispatcher(home, load):
 
 def test_a_recurring_agent_cron_job_waits_and_fires_on_release(cron_home, vclock, monkeypatch):
     from cron.scheduler import tick
+    from hermes_cli.config import get_config_path
     load, (clock, control) = _line(monkeypatch), vclock
+    exempt = _agent_job("listed")["id"]
+    with get_config_path().open("a", encoding="utf-8") as fh:   # vclock's home here is the kanban suite's
+        fh.write(f'studio_agent_pause:\n  hold_cron_jobs: true\n  exempt_cron_jobs: ["{exempt}"]\n')
     _script_job("s")
     _agent_job("a")
     clock.advance(301)
@@ -154,10 +158,10 @@ def test_a_recurring_agent_cron_job_waits_and_fires_on_release(cron_home, vclock
 
     load[0] = 90.0
     tick(verbose=False, sync=True)
-    assert started() == ["s"]
+    assert started() == ["listed", "s"]
     load[0] = 10.0
     tick(verbose=False, sync=True)
-    assert started() == ["a", "s"]
+    assert started() == ["a", "listed", "s"]
 
 
 # -- recording mode (t_f906ef9e) ----------------------------------------------------

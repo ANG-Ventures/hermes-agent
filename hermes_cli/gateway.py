@@ -4891,6 +4891,8 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, fo
     idle_exit: a client auto-started this unsupervised gateway, so it exits once idle
     (``gateway.unmanaged_idle_exit_seconds``); sessions_only: no bots, no cron ticker (gateway.run_sessions_only)."""
     _guard_shadow_cwd()  # fork #1615/#1618: refuse a cwd/sys.path[0] that shadows the install
+    from hermes_cli.gateway_lifecycle_guards import refuse_model_test_rig
+    refuse_model_test_rig()  # before the guards below can stop a healthy gateway for this start
     from gateway.webapp_listener import ListenAddressError, resolve_listen_override, scoped_listen_override
     try:
         resolve_listen_override(listen)
@@ -4910,7 +4912,6 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, fo
     _apply_startup_watchdog_config()
     from hermes_cli.observability.shared_metrics_process import begin_process
     begin_process("gateway")
-
     # Detached Windows runs (HERMES_GATEWAY_DETACHED=1, or non-TTY for older wrappers) ignore
     # console-control broadcasts from sibling CLIs; foreground runs keep Ctrl+C-to-stop.
     stdin_is_tty = bool(_stdin_is_tty())
@@ -4919,7 +4920,6 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, fo
     _absorb = _windows_gateway_should_absorb_console_controls()
     if _absorb:
         _absorb_windows_console_controls()
-
     # A system-level unit execs us without XDG_RUNTIME_DIR/DBUS_SESSION_BUS_ADDRESS; adopt our own
     # user bus before any worker env snapshot so `systemd-run --user --scope` works (#104893).
     if is_linux() and os.environ.get("INVOCATION_ID"):

@@ -22,6 +22,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 
+from agent.only_model_endpoint import require_model_endpoint
 from .config import LCMConfig
 from .tokens import count_tokens
 
@@ -322,6 +323,7 @@ def _default_http_transport(
     timeout: float,
 ) -> HttpResponse:
     """POST JSON using urllib while preserving HTTP error response bodies."""
+    require_model_endpoint(url, "embedding call")
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),

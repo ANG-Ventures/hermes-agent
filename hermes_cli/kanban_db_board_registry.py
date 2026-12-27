@@ -100,6 +100,12 @@ def _board_archived(board_path: Path, slug: str) -> bool:
         return False
 
 
+def empty_archived_leftover(slug: str, path: Path) -> bool:
+    """A zero-byte DB in an archived board's dir: a bare ``sqlite3 <path>`` there creates one (t_5104273e). On a
+    live board a zero-byte DB is a lost DB, never "no cards"."""
+    return _board_archived(path.parent, slug) and path.exists() and path.stat().st_size == 0
+
+
 def pinned_board() -> Optional[str]:
     """Slug of the board ``HERMES_KANBAN_DB`` names; ``None`` only when there is no pin.
 
@@ -214,19 +220,23 @@ def board_of_task(task_id: str) -> str:
     """The ONE board holding ``task_id``, probed read-only across every board on disk.
 
     Never guesses (S7 D3, GT6): zero hits -> :class:`KanbanCardNotFound`; two or more ->
-    :class:`KanbanCardAmbiguous` (archived hits marked); any unreadable board ->
-    :class:`KanbanBoardUnreadable` (fail closed: the card might be on it). A board dir with no
-    ``kanban.db`` holds no cards. Each probe is a ``mode=ro`` open (no init, no
-    migration, no mkdir) on the board's layout path.
+    :class:`KanbanCardAmbiguous`; any unreadable board -> :class:`KanbanBoardUnreadable` (fail
+    closed: the card might be on it). A board whose ``board.json`` says archived is not opened,
+    whatever its DB looks like. A live board dir with no ``kanban.db`` holds no cards. Each probe
+    is a ``mode=ro`` open (no init, no migration, no mkdir) on the board's layout path.
     """
     _kb = _facade()
     tid = str(task_id or "").strip()
     if not tid:
         raise KanbanCardNotFound("kanban: a card id is required to derive its board.")
-    hits: list[tuple[str, bool]] = []
+    hits: list[str] = []
+    archived = 0
     with _kb.enumerating_boards():
         boards = board_db_layout()
         for slug, path in boards:
+            if _board_archived(path.parent, slug):
+                archived += 1
+                continue
             if not path.exists():
                 continue
             # One indexed SELECT per board on a ``mode=ro`` open (never creates, never migrates).
@@ -244,13 +254,14 @@ def board_of_task(task_id: str) -> str:
             finally:
                 conn.close()
             if row is not None:
-                hits.append((slug, _board_archived(path.parent, slug)))
+                hits.append(slug)
     if not hits:
-        raise KanbanCardNotFound(f"kanban: {tid} is on no board (checked {len(boards)} boards).")
+        skipped = f"; skipped {archived} archived, pass --board <slug> to read one" if archived else ""
+        raise KanbanCardNotFound(
+            f"kanban: {tid} is on no board (checked {len(boards) - archived} boards{skipped}).")
     if len(hits) > 1:
-        named = ", ".join(f"{s} (archived)" if arch else s for s, arch in hits)
-        raise KanbanCardAmbiguous(f"kanban: {tid} exists on {named}; pass --board <slug>.")
-    return hits[0][0]
+        raise KanbanCardAmbiguous(f"kanban: {tid} exists on {', '.join(hits)}; pass --board <slug>.")
+    return hits[0]
 
 
 def locate(task_id: str) -> tuple[str, str]:

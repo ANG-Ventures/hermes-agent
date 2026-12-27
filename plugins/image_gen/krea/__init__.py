@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 
+from agent.only_model_endpoint import require_model_endpoint
 from agent.secret_scope import get_secret
 from agent.image_gen_provider import DEFAULT_ASPECT_RATIO, resolve_aspect_ratio, save_url_image, success_response
 from plugins.image_gen._common import (
@@ -296,6 +297,7 @@ def _enhance_image(
 ) -> Optional[str]:
     """Krea Enhance on ``image_url`` → enhanced URL, or ``None`` on any failure (best-effort: an
     upscale failure must never destroy an already-successful generation)."""
+    require_model_endpoint(base_url, "image call")
     # The prompt guides detail; default ai_strength (0.4) adds detail without redrawing.
     payload = {"image_url": image_url, "image_scaling_factor": _ENHANCE_SCALE_FACTOR, "prompt": prompt}
     try:

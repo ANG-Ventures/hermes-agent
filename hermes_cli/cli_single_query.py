@@ -228,6 +228,19 @@ def _raise_worker_exit(cli, result, code: int):
     raise exc
 
 
+def _refuse_model_test_rig() -> None:
+    """End a real Kanban worker that inherited a test rig's model switch: its first model call could only fail.
+    EX_CONFIG, so the dispatcher blocks the card on this first run with the refusal as the worker's last output.
+    A nested ``hermes chat`` inside a worker owns no card: that is a rig, and it starts."""
+    from agent.delegation_context import owned_kanban_task
+    from agent.only_model_endpoint import real_start_refusal
+    from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+    from hermes_cli.quiet_single_query import exit_single_query
+    if owned_kanban_task() and (refusal := real_start_refusal("kanban worker")):
+        print(refusal, file=sys.stderr, flush=True)
+        exit_single_query(KANBAN_TERMINAL_PROVIDER_EXIT_CODE)
+
+
 def _run_quiet_single_query(cli, effective_query, emitter=None):
     """Quiet (-Q) one-shot turn: run, print the response (stderr for errors/session_id), then sys.exit with the automation exit code.
     With a ``StreamJsonEmitter`` the final answer and the exit line become the terminal ``result`` JSONL record instead.
@@ -670,6 +683,7 @@ def _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json: bool 
             # No exit trailer: the task log now belongs to the run that replaced this one.
             print(t("cli.single_query.kanban_run_reclaimed"), file=sys.stderr)
             sys.exit(0)
+        _refuse_model_test_rig()
         # Layer 0 (t_ecfd5591, F1): a placed worker whose host lacks an enforced hard
         # requirement ends here, before the first model call (and before the --skills
         # preload is folded in, F14).
