@@ -114,6 +114,8 @@ def _state(start: str, **card: str) -> str:
     pytest.param("from agent.transports import hermes_tools_mcp_server as m; m._build_server = report; m.main()",
                  id="codex-tools-server"),  # codex_app_server hands the card to this process alone
     pytest.param("from agent import legacy_cli as m; m.main(['-q', 'x'], run=report)", id="hermes-agent"),
+    pytest.param("from tui_gateway import compute_host as m; m.run_host = report; m.main([])",
+                 id="compute-host"),  # HostSupervisor starts it with this process's environment, unsealed
     pytest.param("import fire, runpy; fire.Fire = report; runpy.run_path('cli.py', run_name='__main__')", id="cli.py"),
 ])
 def test_a_process_given_a_card_without_an_owner_stamp_owns_it(clean, start):

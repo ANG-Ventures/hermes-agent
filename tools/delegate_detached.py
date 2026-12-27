@@ -914,6 +914,7 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--job", required=True)
     args = parser.parse_args(argv)
     _boot_dependencies()
+    # health: allow PLC0415 -- the agent package loads jiter: not before the dependency boot
     from agent.execution import enter_process, from_process_env
     from tools.delegation_code_pin import pin_code
 

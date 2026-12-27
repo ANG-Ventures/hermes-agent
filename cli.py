@@ -2096,7 +2096,6 @@ def main(
 
     atexit.register(_run_cleanup)  # interactive mode registers again in run() (idempotent)
     _install_single_query_signal_handlers(cli)
-
     if query or image:
         _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json=output_format == "stream-json")
         return
@@ -2105,8 +2104,6 @@ def main(
 
 if __name__ == "__main__":
     import fire
-
     from agent.execution import enter_process, from_process_env
-
     enter_process(from_process_env())  # ``hermes`` does this in hermes_cli.main, which this start bypasses
     fire.Fire(main)
