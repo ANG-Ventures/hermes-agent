@@ -681,3 +681,55 @@ async def test_tap_on_a_question_the_agent_closed_is_refused():
     await ask_buttons.handle_interaction(adapter, _tap(buttons[2]))
     adapter.handle_message.assert_awaited_once()
     assert not list(adapter._asks_dir.glob("*.json"))
+
+
+# ── the text to the owner about a question he has not seen ──────────────────────────────────────
+
+@pytest.fixture
+def reach(tmp_path, monkeypatch):
+    from gateway import owner_reach
+    reach = owner_reach.OwnerReach(tmp_path, tmp_path, {"discord": frozenset({OWNER})})
+    monkeypatch.setattr(owner_reach, "_active", reach)
+    return reach
+
+
+async def _posted(adapter, *questions):
+    """``questions`` as a turn that a wake started asks them in a thread: its source names no guild."""
+    from gateway.run_turn_runner_clarify_delivery import ask_poster
+    source = _source(chat_name="Daemonarchy / #apollo / Fleet")
+    assert source.guild_id is None
+    ctx = SimpleNamespace(_status_chat_id=str(THREAD), source=source, session_key="s", _status_thread_metadata=None)
+    runner = SimpleNamespace(_ctx=ctx, _status_adapter_now=lambda: adapter)
+    await ask_poster(runner, None, [{**q, "blocking": True} for q in questions])()
+
+
+@pytest.mark.asyncio
+async def test_a_question_of_a_woken_turn_in_a_thread_is_texted_with_the_link_to_its_message(reach):
+    adapter = _adapter()
+    adapter.channel.id, adapter.channel.guild = THREAD, SimpleNamespace(id=9)
+    await _posted(adapter, _question())
+    await _posted(adapter, _question(), _question("Pay?", irreversible=True))  # two messages: only the thread is sure
+    assert [(q.link, q.where) for q in reach.questions.values()] == [
+        ("https://discord.com/channels/9/555/9001", "Discord, Daemonarchy / #apollo / Fleet"),
+        ("https://discord.com/channels/9/555", "Chat Daemonarchy / #apollo / Fleet on Discord")]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_link_lookup_keeps_the_question_and_he_can_still_cancel_it(reach):
+    adapter = _adapter()
+
+    async def fails(_chat_id):
+        raise RuntimeError("Discord is down")
+
+    adapter.chat_link = fails
+    await _posted(adapter, _question())
+    assert [q.link for q in reach.questions.values()] == [""]
+    reach.questions.clear()
+
+    async def he_writes(_chat_id):
+        reach.saw("discord", "message")
+        return "https://discord.com/channels/9/555"
+
+    adapter.chat_link = he_writes
+    await _posted(adapter, _question())
+    assert reach.questions == {}

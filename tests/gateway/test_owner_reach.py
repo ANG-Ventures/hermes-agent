@@ -704,13 +704,14 @@ def test_telegram_reports_a_person_or_a_gap(seen, user, message, expected):
 
 
 @pytest.mark.asyncio
-async def test_no_link_when_the_message_may_not_hold_the_question(fleet, monkeypatch):
+async def test_the_link_is_the_chat_when_the_message_may_not_hold_the_question(fleet, monkeypatch):
     reach = fleet.start()
     monkeypatch.setattr(owner_reach, "_active", reach)
     asked = owner_reach.Asked([{"question": "Ship?", "blocking": True}])
     await asked.posted(SOURCE, SendResult(success=True, message_id="1"), exact=False)
     (q,) = reach.questions.values()
-    assert q.link == "" and not q.where.startswith("Discord")  # the door refuses "Discord" without a link
+    assert q.link == "https://discord.com/channels/9/7"
+    assert not q.where.startswith("Discord")  # the door refuses "Discord" without a link to a message
     assert "#ops" in q.where
 
 
@@ -720,7 +721,7 @@ async def test_a_batch_split_over_two_messages_has_no_exact_message(monkeypatch,
     from gateway import run_turn_runner_clarify_delivery as delivery
     got = []
 
-    async def posted(self, source, result, *, exact=True):
+    async def posted(self, source, result, *, exact=True, adapter=None):
         got.append(exact)
 
     async def send_ask(*args, **kwargs):

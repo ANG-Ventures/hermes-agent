@@ -69,6 +69,7 @@ _REFUSED = frozenset({2, 3})  # get_attention.py exit codes: nothing was sent
 _NOT_NOW = 3  # another session texted him just now, or is texting him
 _APPROVE_REFUSED = frozenset({1, 2, 13})  # approve.py exit codes: nothing was sent
 INBOX_READ_CAP_S = 2.0
+CHAT_LINK_CAP_S = 10.0
 _NAMED_ASK = re.compile(r"\b(A\d+): ")  # as ``approve.py blocking-brief`` names each ask it reads out
 
 
@@ -176,12 +177,13 @@ class OwnerReach:
         self._clock_offset = offset
 
     async def arm(self, key: str, text: str, source: Any, *, since: float, message_id: Optional[str],
-                  asks: list[dict], session_key: str) -> None:
+                  asks: list[dict], session_key: str, adapter: Any = None) -> None:
         platform = source.platform.value
         if not self.is_owner(platform, source.user_id):
             await self._log("not_armed", key, why="the turn does not answer the owner")
             return
-        if self.last_event and self.last_event["at"] >= since:
+        chat_link = await self._discord_chat_link(source, adapter) if platform == "discord" else ""
+        if self.last_event and self.last_event["at"] >= since:  # after every await: he may have written meanwhile
             await self._log("cancelled", key, why="owner event before the question was posted")
             return
         if since > self.clock():
@@ -189,12 +191,28 @@ class OwnerReach:
             return
         name = source.chat_name or source.chat_id
         where, link = f"Chat {name} on {platform.title()}", ""
-        if platform == "discord" and source.guild_id and message_id:
-            where = f"Discord, {name}"
-            chat = source.thread_id or source.prospective_thread_id or source.chat_id
-            link = f"https://discord.com/channels/{source.guild_id}/{chat}/{message_id}"
+        if chat_link:
+            link = f"{chat_link}/{message_id}" if message_id else chat_link
+            if message_id:  # get_attention.py takes "Discord, ..." only with a link to a message
+                where = f"Discord, {name}"
         self.questions[key] = _Question(key, text, where, link, since, self.clock() + TEXT_AFTER_S, asks, session_key)
         await self._log("asked", key, where=where, link=link)
+
+    @staticmethod
+    async def _discord_chat_link(source: Any, adapter: Any) -> str:
+        """The thread or channel the question is in. A turn that a wake started has no guild in its source, so then
+        the adapter is asked. A link that cannot be found costs the text its link, never the text."""
+        chat = source.thread_id or source.prospective_thread_id or source.chat_id
+        if source.guild_id:
+            return f"https://discord.com/channels/{source.guild_id}/{chat}"
+        if adapter is None:
+            return ""
+        try:
+            async with asyncio.timeout(CHAT_LINK_CAP_S):
+                return await adapter.chat_link(chat)
+        except Exception:  # health: allow BLE001 -- a REST error of any kind; the question must still be timed
+            logger.warning("owner reach: no link for chat %s; its text goes out without one", chat, exc_info=True)
+            return ""
 
     def withdraw(self, key: str) -> None:
         """The question is no longer open (answered, cancelled or timed out). Runs on the agent thread."""
@@ -717,13 +735,13 @@ class Asked:
         self.questions = [q for q in questions if q.get("blocking")]
 
     @_hook
-    async def posted(self, source: Any, result: Any, *, exact: bool = True) -> None:
+    async def posted(self, source: Any, result: Any, *, exact: bool = True, adapter: Any = None) -> None:
         """The message is in the chat: start the timer. ``exact``: ``result`` names the message with the question."""
         if _active is None or not self.questions or not result.success:
             return
         await _active.arm(self.key, _summary(self.questions), source, since=self.since,
                           message_id=result.message_id if exact and not result.continuation_message_ids else None,
-                          asks=self.questions, session_key=self.session_key)
+                          asks=self.questions, session_key=self.session_key, adapter=adapter)
         _active.close(self.session_key)  # what the agent closed while the message was being sent
         if not self.questions:  # closed meanwhile, on the agent thread
             self.closed()

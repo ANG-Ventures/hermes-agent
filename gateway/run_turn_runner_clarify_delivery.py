@@ -254,14 +254,16 @@ def ask_poster(runner, adapter, questions) -> Callable[[], Any]:
 
     async def post() -> None:
         asked._read(questions)  # ``close_asks`` may have taken some out since: he is not reached about those
-        result = await (runner._status_adapter_now() or adapter).send_ask(
+        poster = runner._status_adapter_now() or adapter
+        result = await poster.send_ask(
             ctx._status_chat_id, questions, source=ctx.source, session_key=ctx.session_key,
             metadata=ctx._status_thread_metadata)
         if not result.success:
             logger.warning("Question could not be posted (session=%s): %s", ctx.session_key, result.error)
         # Discord gives each question with buttons its own message and names the first one only.
         kinds = {q.get("irreversible") for q in questions}
-        await asked.posted(ctx.source, result, exact=kinds == {True} or (len(kinds) == 1 and bool(questions[0].get("blocking"))))
+        await asked.posted(ctx.source, result, adapter=poster,
+                           exact=kinds == {True} or (len(kinds) == 1 and bool(questions[0].get("blocking"))))
     return post
 
 
@@ -275,7 +277,7 @@ async def deliver_clarify(runner, entry, send):
         runner._publish_execution("message.interim", {"text": text, "already_streamed": False})
     asked = getattr(runner, "_asked", None)
     if asked is not None and asked.questions:
-        await asked.posted(runner._ctx.source, result)
+        await asked.posted(runner._ctx.source, result, adapter=runner._status_adapter_now())
     if runner._approval_owner is not None and result.success:
         authority, session_id, generation = runner._approval_owner
         from gateway import local_viewer_events

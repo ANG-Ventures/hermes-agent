@@ -7007,6 +7007,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 chat_id, typed, source=source, session_key=session_key, metadata=metadata))
         return next((r for r in results if not r.success), results[0])
 
+    async def chat_link(self, chat_id: str) -> str:
+        channel = await self._resolve_channel(chat_id)
+        return f"https://discord.com/channels/{channel.guild.id}/{channel.id}" if getattr(channel, "guild", None) else ""
+
     @property
     def asks_have_buttons(self) -> bool:
         return ask_buttons.enabled(self)
