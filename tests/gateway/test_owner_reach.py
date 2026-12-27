@@ -891,14 +891,14 @@ async def _texted(fleet, monkeypatch, asks, source=SOURCE, approve="print('A47')
 
 
 @pytest.mark.asyncio
-async def test_the_text_carries_the_code_and_the_choices_to_answer_by_text(fleet, monkeypatch):
+async def test_the_text_carries_the_code_to_answer_by_text(fleet, monkeypatch):
     (registered,), (text,) = await _texted(fleet, monkeypatch, [REPLACEABLE])
     assert registered[0] == "question" and text[0] == "text"
     assert registered[-2:] == ["--choice=Yes", "--choice=-- Wait"]
     given = dict(zip(registered[1::2], registered[2::2]))
     assert (given["--origin"], given["--session-key"], given["--profile"], given["--ref"], given["--link"]) == (
         "discord:7", "key-1", "default", "r1", "https://discord.com/channels/9/7/55")
-    assert text[-4:] == ["--code", "A47", "--choice=Yes", "--choice=-- Wait"]
+    assert text[-2:] == ["--code", "A47"]
 
 
 @pytest.mark.asyncio
@@ -961,7 +961,7 @@ async def test_a_telegram_dm_gets_a_code_with_the_needs_you_list_off(fleet, monk
 async def test_a_door_that_does_not_know_the_code_sends_the_text_without_it(fleet, monkeypatch):
     door = "if '--code' in sys.argv: sys.exit(2)\nprint('RESULT: DELIVERED received=true')"
     _, (refused, sent) = await _texted(fleet, monkeypatch, [REPLACEABLE], door=door)
-    assert "--code" in refused and "--code" not in sent and "--choice=Yes" not in sent
+    assert "--code" in refused and "--code" not in sent
     (q,) = owner_reach._active.questions.values()
     assert q.texted
 
@@ -970,11 +970,11 @@ async def test_a_door_that_does_not_know_the_code_sends_the_text_without_it(flee
 async def test_a_question_closed_just_before_its_text_is_run_is_no_error(fleet, monkeypatch):
     reach = fleet.start()
     del reach._door
-    q = owner_reach._Question("k", "Q?", "Discord, G", "l", 0.0, 0.0, [], code="A47", choices=["Yes"])  # ``close`` ran
+    q = owner_reach._Question("k", "Q?", "Discord, G", "l", 0.0, 0.0, [], code="A47")  # ``close`` ran
     script = fleet.root / "skills-shared/communication/get-ace-attention/scripts/get_attention.py"
     script.parent.mkdir(parents=True)
     script.write_text("import sys; print(sys.argv[-1])")
-    assert await reach._door("text", q, "Q?", "s1") == (0, "--choice=Yes\n")
+    assert await reach._door("text", q, "Q?", "s1") == (0, "A47\n")
 
 
 @pytest.mark.asyncio

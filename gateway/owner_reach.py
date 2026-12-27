@@ -94,8 +94,7 @@ class _Question:
     busy: bool = False
     ask_id: str = ""  # an ask filed in the approvals ledger, not a ``clarify`` question
     chat: str = ""  # ``platform:chat_id`` when his answer can come by text
-    code: str = ""  # the id he starts that text with
-    choices: list[str] = field(default_factory=list)  # as they were when the code was given: ``close`` empties ``asks``
+    code: str = ""  # the id his text names
     called: bool = False  # a call that read out the open asks was placed before this one's text
     hold_until: float = field(init=False)
 
@@ -425,7 +424,6 @@ class OwnerReach:
         if len(" ".join(q.text.split())) > MAX_CHARS["text"]:
             return ""
         ask, saved = q.asks[0], None
-        q.choices = [str(choice) for choice in ask["choices"]]
         try:
             if ask.get("unsaved"):  # approve.py gives an id only to a question it can look up
                 kept = {k: v for k, v in ask.items() if k != "unsaved"}
@@ -433,7 +431,7 @@ class OwnerReach:
             out = await self._approve(
                 "question", "--key", q.key, "--question", q.text, "--origin", q.chat, "--session-key",
                 q.session_key, "--profile", self.profile, "--asked-at", str(q.since), "--link", q.link,
-                "--ref", str(ask["ref"]), *(f"--choice={choice}" for choice in q.choices), cap=CODE_CAP_S)
+                "--ref", str(ask["ref"]), *(f"--choice={choice}" for choice in ask["choices"]), cap=CODE_CAP_S)
         except (OSError, RuntimeError):
             logger.warning("owner reach: no id to answer question %s by text", q.key, exc_info=True)
             if saved:
@@ -544,7 +542,7 @@ class OwnerReach:
         argv = [str(script), kind, "--question", text]
         argv += ["--where", q.where, "--link", q.link] if kind == "text" else []
         if kind == "text" and q.code:
-            argv += ["--code", q.code, *(f"--choice={choice}" for choice in q.choices)]
+            argv += ["--code", q.code]
         argv += [] if self.profile == "default" else ["--agent", self.profile.title()]
         if q.ask_id and kind == "text":
             argv = [str(self._approve_script), "text", "--id", q.ask_id]
