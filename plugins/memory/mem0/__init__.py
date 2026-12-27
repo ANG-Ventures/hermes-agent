@@ -406,6 +406,7 @@ def _load_config() -> dict:
         "mode": _scoped_env("MEM0_MODE") or "platform",
         "host": _scoped_env("MEM0_HOST"),
         "admin_api_key": get_secret("MEM0_ADMIN_API_KEY", ""),
+        "hindsight_api_key": get_secret("MEM0_HINDSIGHT_API_KEY", ""),
         "ca_bundle": _scoped_env("MEM0_CA_BUNDLE"),
         "agent_id": _scoped_env("MEM0_AGENT_ID") or "hermes",
         # Default-off safety gate for single-user fleets that want one shared
