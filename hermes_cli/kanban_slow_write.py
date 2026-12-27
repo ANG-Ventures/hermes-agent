@@ -21,6 +21,8 @@ import time
 from pathlib import Path
 from typing import Iterator, Optional
 
+from hermes_cli.kanban_lock_priority import Lift
+
 logger = logging.getLogger(__name__)
 
 SLOW_S = 1.0
@@ -29,7 +31,8 @@ _SQL_CHARS = 80
 
 class TxnClock:
     """Times one ``write_txn``: enter it around BEGIN, call :meth:`ended` once COMMIT or ROLLBACK is done. The lock is
-    held until :meth:`released`, or until :meth:`ended` when nobody called that."""
+    held until :meth:`released`, or until :meth:`ended` when nobody called that. Over the same span the thread is
+    lifted out of macOS's Utility tier (``kanban_lock_priority``)."""
 
     def __init__(self, conn: Optional[sqlite3.Connection] = None) -> None:
         self._conn = conn if isinstance(conn, TimedConnection) else None
@@ -40,6 +43,7 @@ class TxnClock:
         self._spent = {"statements": 0.0, "journal": 0.0, "commit": 0.0}
         self._journal_after = 0.0
         self._gap, self._gap_after, self._last_sql = 0.0, "", "BEGIN"
+        self._lift = Lift()
         self._asked = time.monotonic()
 
     def __exit__(self, failed, *_exc) -> None:
@@ -62,11 +66,12 @@ class TxnClock:
             self._last_end = time.monotonic()
             self._last_sql = sql or name
             self._spent[name] += self._last_end - start
+            self._lift.check()
 
     def released(self) -> None:
         """COMMIT has returned: the write lock is free. What runs on the connection from here is not part of the hold."""
         self._released = time.monotonic()
-        self._detach()
+        self.detach()
 
     @contextlib.contextmanager
     def journal_after_lock(self) -> Iterator[None]:
@@ -76,13 +81,14 @@ class TxnClock:
         finally:
             self._journal_after += time.monotonic() - start
 
-    def _detach(self) -> None:
+    def detach(self) -> None:
+        self._lift.end()
         if self._conn is not None:
             self._conn.txn_clock = None
 
     def ended(self) -> None:
         now = time.monotonic()
-        self._detach()
+        self.detach()
         wait_s = (self._begun or now) - self._asked
         free = self._released or now
         hold_s = free - self._begun if self._begun else 0.0
