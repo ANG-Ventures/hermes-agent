@@ -648,13 +648,35 @@ def git_works_in(args: list[str], cwd: str | None, env: dict[str, str] | None, p
     return any(inside((env or {}).get(key, "")) for key in _GIT_LOCATION_ENV)
 
 
-def _could_write(uid: int | None, git_dir: Path) -> bool:
-    """A process running as ``uid`` may write ``git_dir`` (root, its owner, or a group/world-writable dir)."""
+def _groups_of(pid_dir: Path) -> set[int] | None:
+    """Every group a process runs with, from its world-readable ``status``; None when it cannot be read."""
+    try:
+        rows = dict(line.split(b":", 1) for line in (pid_dir / "status").read_bytes().splitlines() if b":" in line)
+        return {int(gid) for gid in rows[b"Gid"].split() + rows[b"Groups"].split()}
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def _could_write(uid: int | None, git_dir: Path, groups: set[int] | None = None) -> bool:
+    """A process running as ``uid`` may write ``git_dir`` (root, its owner, a world-writable dir, or a group-writable
+    one unless ``groups``, the process's own, are known to miss it)."""
     try:
         st = os.stat(git_dir)
     except OSError:
         return True
-    return uid is None or uid in (0, st.st_uid) or bool(st.st_mode & 0o022)
+    if uid is None or uid in (0, st.st_uid) or st.st_mode & 0o002:
+        return True
+    if not st.st_mode & 0o020:
+        return False
+    # With an ACL the group bits are its mask: they may stand for a user or group it names.
+    return groups is None or st.st_gid in groups or _has_acl(git_dir)
+
+
+def _has_acl(path: Path) -> bool:
+    try:
+        return "system.posix_acl_access" in os.listxattr(path)
+    except (AttributeError, OSError):  # not Linux, or a filesystem that cannot say
+        return True
 
 
 def _held_open(path: Path, root: Path | None = None, *, any_git: bool = False) -> _Holder | bool | None:
@@ -732,7 +754,7 @@ def _held_open_proc(path: Path, root: Path | None, any_git: bool) -> _Holder | b
             args = _git_argv((pid_dir / "cmdline").read_bytes())
             comm = (pid_dir / "comm").read_bytes().decode("ascii", "replace").strip()
         except OSError:
-            if pid_dir.exists() and _could_write(uid, path.parent):
+            if pid_dir.exists() and _could_write(uid, path.parent, _groups_of(pid_dir)):
                 unknowable = True  # hidden from us (hidepid) yet able to write here: it may be a git
             continue
         if not args:
@@ -750,7 +772,7 @@ def _held_open_proc(path: Path, root: Path | None, any_git: bool) -> _Holder | b
                 continue  # exited since its argv was read: no cwd/environ left, and it holds nothing
             if git_works_in(args, None, None, places):
                 return _Holder(f"pid {pid_dir.name} ({name(args, pid_dir)})")
-            if pid_dir.exists() and _could_write(uid, path.parent):
+            if pid_dir.exists() and _could_write(uid, path.parent, _groups_of(pid_dir)):
                 unknowable = True  # a lock-keeping git we cannot place may be working here
             continue
         if git_works_in(args, cwd, env, places):

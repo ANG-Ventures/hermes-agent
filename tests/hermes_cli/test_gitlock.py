@@ -563,6 +563,34 @@ def test_a_git_elsewhere_exiting_mid_scan_is_gone_not_a_hidden_holder(repo: Path
         proc.wait(timeout=20)
 
 
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize(("mode", "groups", "acl", "writes"), [
+    (0o755, "outside", False, False),
+    (0o775, "outside", False, False),  # umask 002: a CI user's git elsewhere on the host is no holder
+    (0o775, "inside", False, True),
+    (0o775, "unreadable", False, True),
+    (0o775, "outside", True, True),  # the group bits are the ACL's mask: it may name that user
+    (0o777, "outside", False, True),
+])
+def test_another_users_git_counts_only_if_it_could_write_the_git_dir(tmp_path, monkeypatch, mode, groups, acl, writes):
+    from hermes_cli import _early_recovery as er
+
+    tmp_path.chmod(mode)
+    st = tmp_path.stat()
+    monkeypatch.setattr(er.os, "listxattr", lambda _path: ["system.posix_acl_access"] if acl else [])
+    known = {"outside": {st.st_gid + 1}, "inside": {st.st_gid}, "unreadable": None}[groups]
+    assert er._could_write(st.st_uid + 1, tmp_path, known) is writes
+    assert er._could_write(0, tmp_path, known) and er._could_write(st.st_uid, tmp_path, known)
+
+
+@pytest.mark.platforms("linux")
+def test_a_processs_groups_are_read_from_proc() -> None:
+    from hermes_cli import _early_recovery as er
+
+    assert er._groups_of(Path("/proc/self")) == {*os.getgroups(), *os.getresgid()}
+    assert er._groups_of(Path("/proc/none")) is None
+
+
 def test_lock_keeping_git_is_recognised_in_every_form_and_by_path_components(tmp_path: Path, monkeypatch) -> None:
     """Review P1/secondary, the hosts with no /proc: the macOS branch had only an (empty) ``lsof``,
     and the Windows scan matched ``git.exe`` alone and compared paths with ``startswith``

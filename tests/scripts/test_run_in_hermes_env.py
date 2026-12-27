@@ -181,3 +181,19 @@ def test_no_command_is_a_usage_error(checkout: Path):
     run = _run_in(checkout, sentinel=None)
     assert run.returncode == 2
     assert "usage" in run.stderr
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize(("home", "store"), [
+    ("root", "root"), ("root/profiles/work", "root"), ("root/profiles/work/", "root"),
+    ("profiles/ace/.hermes", "profiles/ace/.hermes"),  # a home that only sits below a "profiles" folder
+])
+def test_bootstrap_python_is_found_where_pm_installs_it_for_a_profile(tmp_path: Path, home: str, store: str):
+    python = tmp_path / store / "tools" / "python-3" / "bin" / "python3"
+    _shim(python)
+    env = {k: v for k, v in os.environ.items() if k != "HERMES_RUNTIME_DIR"}
+    found = subprocess.run(
+        [bash(), "-c", '. "$1"; hermes_bootstrap_python "$2"', "bash",
+         str(REPO_ROOT / "scripts" / "_activation.sh"), str(tmp_path / "checkout" / "repo")],
+        capture_output=True, text=True, env={**env, "HERMES_HOME": f"{tmp_path}/{home}"}, timeout=60, check=False)
+    assert found.stdout.strip() == str(python), found.stderr
