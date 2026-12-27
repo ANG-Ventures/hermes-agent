@@ -114,7 +114,8 @@ def _standalone_send(
         return _failed(e)
 
 
-def _queue_for_live_reconnect(t: _TargetDelivery, content: str, media_files: list, delivery_errors: list) -> bool:
+def _queue_for_live_reconnect(t: _TargetDelivery, content: str, media_files: list, delivery_errors: list,
+                              after: str = "") -> bool:
     """Hand a payload the live lane rejected retryably and the standalone lane then definitively
     failed (or provably could not attempt) to the delivery ledger, as a failed row owned by the
     adapter that rejected it: the post-reconnect sweep / retry timer redelivers it (#125363).
@@ -124,7 +125,8 @@ def _queue_for_live_reconnect(t: _TargetDelivery, content: str, media_files: lis
     rebuilds; the same wording with ``retryable=False`` is a permanent fatal. Only reached when the standalone
     lane proved nothing was sent (a sender dict's explicit ``retryable``, or a failure before the
     sender ran); a timeout, a lost answer or a partial send is NOT queued, so a replay cannot
-    duplicate. The ledger carries text only; dropped attachments are reported."""
+    duplicate. The ledger carries text only; dropped attachments are reported. ``after``: the message that
+    ``content`` goes on from, so that the equal tails of two reports stay two rows."""
     queued = False
     try:
         from gateway.delivery_ledger import (
@@ -134,7 +136,7 @@ def _queue_for_live_reconnect(t: _TargetDelivery, content: str, media_files: lis
         if not retryable_live_rejection or not ledger_enabled():
             return False
         session_key = f"cron:{t.platform_name}:{t.chat_id}" + (f":{t.thread_id}" if t.thread_id else "")
-        obligation_id = compute_obligation_id(session_key, f"job:{t.job.get('id', '?')}", content)
+        obligation_id = compute_obligation_id(session_key, f"job:{t.job.get('id', '?')}" + (f":after:{after}" if after else ""), content)
         record_obligation(
             obligation_id=obligation_id, session_key=session_key, platform=t.platform_name,
             chat_id=str(t.chat_id), thread_id=t.thread_id, content=content,
@@ -180,7 +182,7 @@ def _live_send_was_cut(t: _TargetDelivery, ex: Exception, delivery_errors: list)
             f"{raw.get('total_chunks', '?')} chunks, then failed: {ex}", delivery_errors)
         if raw.get("undelivered_text"):  # only an adapter whose chunks can be formatted again names it
             t.live_error, t.live_retryable = str(ex), getattr(ex.result, "retryable", None)
-            _queue_for_live_reconnect(t, raw["undelivered_text"], [], delivery_errors)
+            _queue_for_live_reconnect(t, raw["undelivered_text"], [], delivery_errors, after=str(raw["last_message_id"]))
         return True
     return False
 

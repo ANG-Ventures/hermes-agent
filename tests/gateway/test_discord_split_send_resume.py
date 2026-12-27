@@ -24,7 +24,7 @@ class Channel:
 
     def __init__(self, faults, lands=()):
         self.id, self.guild, self.faults, self.lands = 555, None, faults, lands
-        self.shown, self.posts, self.references = [], 0, []
+        self.shown, self.posts, self.references, self.first_id = [], 0, [], 9000
 
     async def send(self, content=None, reference=None, **_kwargs):
         self.posts += 1
@@ -34,7 +34,7 @@ class Channel:
             self.references.append(reference)
         if fault is not None:
             raise fault
-        return SimpleNamespace(id=9000 + self.posts)
+        return SimpleNamespace(id=self.first_id + self.posts)
 
     def parts(self):
         return [next(f"part-{n}" for n in (1, 2, 3) if f"part-{n}" in text) for text in self.shown]
@@ -132,7 +132,7 @@ def cron(tmp_path, monkeypatch):
     loop = asyncio.new_event_loop()
     threading.Thread(target=loop.run_forever, daemon=True).start()
 
-    def run(channel):
+    def run(channel, *, reconnect=True):
         adapter, standalone, errors = _adapter(channel), [], []
         monkeypatch.setattr(sd, "_standalone_send", lambda t, content, media: standalone.append(content) or ({}, None))
 
@@ -152,7 +152,7 @@ def cron(tmp_path, monkeypatch):
                 t, REPLY, [], target_errors=soft, delivery_errors=errors, unverified_targets=[]):
             sd._deliver_standalone(t, REPLY, [], soft, errors)
         return SimpleNamespace(standalone=standalone, errors=errors,
-                               owed=[row["content"] for row in dl.sweep_failed_for_runtime("discord")])
+                               owed=[row["content"] for row in dl.sweep_failed_for_runtime("discord")] if reconnect else None)
 
     yield run
     loop.call_soon_threadsafe(loop.stop)
@@ -163,6 +163,15 @@ def test_the_rest_of_a_cron_report_waits_for_the_reconnect(cron):
     run = cron(channel)
     assert channel.parts() == ["part-1"] and run.standalone == []
     assert len(run.owed) == 1 and "part-1" not in run.owed[0] and "part-2" in run.owed[0] and "part-3" in run.owed[0]
+
+
+def test_two_cut_reports_that_end_alike_are_both_finished(cron):
+    """The same job ran twice before Discord came back; only the first parts differ."""
+    for first_id, reconnect in ((9000, False), (9500, True)):
+        channel = Channel({n: ConnectionResetError("connection reset") for n in (2, 3, 4)})
+        channel.first_id = first_id
+        run = cron(channel, reconnect=reconnect)
+    assert len(run.owed) == 2
 
 
 def test_the_parts_a_reconnect_sends_survive_a_second_formatting():
