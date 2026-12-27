@@ -79,9 +79,9 @@ def _executions_mode() -> str:
             from hermes_cli.record_switch import active_mode
 
             mode = active_mode("executions")
-        except Exception as exc:  # health: allow BLE001 -- trimmed install, corrupt config: a question must be answered
+        except execution.FAULTS as exc:  # trimmed install, corrupt config, backend down: a question must be answered
             mode = "off"
-            _log.warning("records.executions could not be read, off for this process: %r", exc)
+            execution.warn(_log, "records.executions could not be read, off for this process: %r", exc)
         _MODES[home] = mode
         if mode == "off":
             _OFF_HOMES.add(home)
@@ -94,7 +94,7 @@ def _answer(old: Callable[[], _T], new: Callable[[], _T]) -> _T:
         return new()
     was = old()
     if mode == "shadow":
-        with suppress(Exception):  # shadow only watches: neither the new answer nor the log may reach the caller
+        with suppress(*execution.FAULTS):  # shadow only watches: neither the new answer nor the log may reach the caller
             _log_difference(was, new)
     return was
 
@@ -106,7 +106,7 @@ def _log_difference(was: bool | str, new: Callable[[], bool | str]) -> None:
         if now == was:
             return
         kind = execution.current().kind
-    except Exception as exc:  # health: allow BLE001 -- shadow: the fault is the difference logged below
+    except execution.FAULTS as exc:  # the fault is the difference logged below
         now, kind = exc, "error"
     predicate = caller = sys._getframe(2)
     while caller.f_code.co_filename == __file__ and caller.f_back:
@@ -222,8 +222,8 @@ def delegated_child_context(session_id: str | None = None, *, delegation_id: str
     try:
         from gateway.session_context import scoped_current_session_id  # lazy: it calls is_delegated_child_context()
 
-        child = execution.started_here("delegate_child", session_id=session_id or "",
-                                       root_session_id=_DELEGATION_ROOT.get())
+        child = execution.started_or_unknown("delegate_child", session_id=session_id or "",
+                                             root_session_id=_DELEGATION_ROOT.get())
         with execution.enter(child), scoped_current_session_id(session_id):
             yield
     finally:
@@ -344,8 +344,8 @@ _CronTokens = tuple[Token[bool], Token[tuple[execution.Execution, ...]]]
 
 def enter_non_dispatcher_owned_context(session_id: str = "") -> _CronTokens:
     """Token form of :func:`non_dispatcher_owned_context` for long try/finally scopes. *session_id*: the cron job's."""
-    return (_NON_DISPATCHER_OWNED_CONTEXT.set(True),
-            execution.push(execution.started_here("cron_job", session_id=session_id)))
+    job = execution.started_or_unknown("cron_job", session_id=session_id)  # first: a flag set before a fault would stay
+    return _NON_DISPATCHER_OWNED_CONTEXT.set(True), execution.push(job)
 
 
 def exit_non_dispatcher_owned_context(tokens: _CronTokens) -> None:

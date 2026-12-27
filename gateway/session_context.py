@@ -250,17 +250,18 @@ def set_session_vars(
     # subprocess-env bridge uses this to switch from "os.environ fallback" to
     # "ContextVar-authoritative, strip on _UNSET" — see session_context_engaged.
     engage_session_context()
+    # A binding without a key is not a turn (a cron job, a settings page). Before the variables: a key set before a
+    # fault would stay.
+    turn = [execution.push_turn(session_id)] if session_key else []
     values = (
         platform, source, chat_id, chat_type, chat_name, thread_id, user_id, user_id_alt,
         user_name, scope_id, session_key, session_id, ui_session_id, message_id, profile,
         cron_session, parent_chat_id, user_id if actor_id is None else actor_id, user_name if actor_name is None else actor_name,
     )
-    tokens = [var.set(value) for var, value in zip(_SESSION_VARS, values)]
+    tokens = turn + [var.set(value) for var, value in zip(_SESSION_VARS, values)]
     tokens.append(_SESSION_ASYNC_DELIVERY.set(bool(async_delivery)))
     tokens.append(_SESSION_HISTORY_DELIVERY.set(_UNSET if session_history_delivery is None else session_history_delivery))
     tokens.append(_SESSION_TURN_EVENT.set(turn_event))
-    if session_key:  # a binding without one is not a turn (a cron job, a settings page)
-        tokens.append(execution.push_turn(session_id))
     try:
         # Keep the cwd token: restore_session_vars() unwinds nested scopes by token.
         from agent.runtime_cwd import set_session_cwd

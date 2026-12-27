@@ -1375,6 +1375,7 @@ platform:
         arg_name: "要运行的技能"
         arg_args: "传给技能的可选参数"
         unknown: "未知技能：`{name}`。开始输入即可获得自动补全建议。"
+        loading: "技能列表仍在加载中。请稍后再试一次 `{name}`。"
       auto_args_description: "参数：{args_hint}"
       auto_description_fallback: "运行 /{name}"
     forum:

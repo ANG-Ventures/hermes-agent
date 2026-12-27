@@ -103,14 +103,16 @@ def _deployed_before(moves: str, head: Optional[str]) -> Optional[str]:
 
 def opted_in(task: Any) -> bool:
     """Whether a card that is to loop on a host can. No for a goal-loop card (its judge loop reads the board in
-    process) and for a native-lane profile (it runs no agent loop): each runs the old way."""
+    process) and for a native-lane profile (it runs no agent loop): each runs the old way. No as well for an assignee
+    that is no profile at all (``human:<name>``, the review-hold lane): its name is refused with ValueError, and a
+    dispatch tick that asks about such a card must get an answer, not the exception."""
     from hermes_cli.kanban_native_worker import worker_command
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
     if not (task.assignee and runtime_commit()) or task.goal_mode:
         return False
     try:
         return worker_command(resolve_profile_env(normalize_profile_name(task.assignee))) is None
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         return False
 
 

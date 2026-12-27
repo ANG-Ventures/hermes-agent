@@ -423,6 +423,61 @@ def start_hold(manual: bool, studio_loop: bool, cache: dict, *, book: bool = Fal
     return None if studio_loop and studio_agent_pause.is_load_wait(held) else held
 
 
+def pool_host(plan: Any, name: Optional[str]) -> Any:
+    """The registered pool host ``name`` names, matched without case as a resume pin is admitted; None for no such host."""
+    low = str(name or "").lower()
+    return next((h for h in plan.config.pool_hosts if h.name.lower() == low), None) if plan is not None and low else None
+
+
+def _other_routes(conn: sqlite3.Connection, row: Any) -> Optional[list[tuple[Any, str]]]:
+    """Every ``(model, provider)`` besides its own that the launch may start this card on, when its own route is capped:
+    the rungs of its profile's fallback chain and a pinned sub's family pool. None when they cannot be read."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.config import load_config
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from hermes_cli.fallback_config import get_fallback_chain
+    from hermes_cli.kanban_db_dispatch import _worker_profile_scope
+    from hermes_cli.kanban_provider_health import effective_provider
+    from hermes_cli.model_policy import sub_pin_family_pool
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+    task = kb.get_task(conn, row["id"])
+    try:
+        with _worker_profile_scope(resolve_profile_env(normalize_profile_name(row["assignee"]))):
+            chain = get_fallback_chain(load_config())
+    except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- a chain source can raise anything, the latter is a SystemExit: neither may end the tick
+        return None
+    if task is None:
+        return None
+    routes = [(r.get("model"), r["provider"]) for r in chain if isinstance(r.get("provider"), str) and r["provider"]]
+    family = sub_pin_family_pool(effective_provider(task)) if task.pin_sub_reason else None
+    return routes + ([(task.model_override, family)] if family else [])
+
+
+def review_start_wait(conn: sqlite3.Connection, row: Any, pin: Optional[str], plan: Any,
+                      host_loop: Callable[..., bool], cache: dict) -> Optional[str]:
+    """Why a review holds no start of this tick though its destination is open, or None: its loop would run on this
+    host and the agent start line holds. It runs here when the review is bound to no pool host, or the host it is
+    bound to (its resume ``pin``, else its origin where origins are enforced; :func:`pool_host`, as the launch
+    resolves a pin) does not run it. ``host_loop`` is the dispatcher's own :func:`passes_start_line`.
+
+    The rule is unsure = keep: only a review the launch is PROVEN to hold is dropped. The launch judges it on the
+    route it starts on, which is a fallback when its own route is capped, and no provider is probed before the
+    reservations. So a bound review is dropped only when its loop runs on its host on none of the routes the launch
+    could pick: its own, and every one of :func:`_other_routes`. Unreadable routes keep it; the launch decides."""
+    from hermes_cli import kanban_continuation, kanban_db_dispatch
+    held = start_hold(False, False, cache)
+    if held is None:
+        return None
+    enforced = kanban_continuation.mode(kanban_db_dispatch._root_kanban_cfg()) == "enforce"
+    host = pool_host(plan, pin or (row["origin_host"] if enforced else None))
+    if host is None:
+        return held
+    if host_loop(row, host, row["assignee"]):
+        return None
+    others = _other_routes(conn, row)
+    return None if others is None or any(host_loop(row, host, row["assignee"], (r, None)) for r in others) else held
+
+
 def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: Any, *how: Any, route: str,
                     force_host: Optional[str], studio_loop: bool, cache: dict, conn: sqlite3.Connection,
                     board: Optional[str]) -> Any:

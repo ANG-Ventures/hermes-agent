@@ -1643,7 +1643,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # A kanban-eligible unit whose card cannot spawn: "detached" runs it as a detached child process
         # (survives a restart; never a gateway thread). "in_process" is the kill switch (t_49e02567).
         "background_kanban_fallback": "detached",
-        "unit_store": "home",  # a kanban unit's session store; "own" = a file per unit, which nothing imports back yet
+        "unit_store": "home",  # a kanban unit's session store; "own" = a file per unit, which the gateway imports when it ends
         # Where a delegate_task child's terminal/file/execute_code commands run (tools/delegate_pool_placement.py):
         #   "off"     - on this host; a task's placement="pool" is not honoured (kill switch).
         #   "opt_in"  - on this host, unless the task says placement="pool": a fleet pool host leased from the
@@ -2289,9 +2289,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "templates_roots": [],
     },
     # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here).
-    # prs: the board owner's (root) config.yaml; shadow writes rows; on: a failed row also fails the board write.
-    # executions: each profile's own; which of its two answers agent/delegation_context.py gives (shadow: logs both).
-    "records": {"prs": "off", "executions": "off"},
+    # prs, run_workers: the board owner's (root) config.yaml; shadow writes rows; on: a failed row also fails the write.
+    # executions: each profile's own, read once per process: a change takes effect at the next process start. Which of
+    # its two answers agent/delegation_context.py gives (shadow: logs where they differ).
+    "records": {"prs": "off", "run_workers": "off", "executions": "off"},
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
     # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.

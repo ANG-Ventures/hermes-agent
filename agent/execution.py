@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, replace
 from typing import Iterator
@@ -19,6 +19,8 @@ _log = logging.getLogger(__name__)
 
 KINDS = ("dispatched_worker", "delegate_child", "delegation_unit", "cron_job",
          "gateway_turn", "cli", "nested", "unknown")
+# What a guard here and in delegation_context catches. SystemExit too: ``ConfigBackendUnavailable`` is one.
+FAULTS = (Exception, SystemExit)
 
 
 @dataclass(frozen=True)
@@ -37,7 +39,9 @@ class Execution:
 
 _UNKNOWN = Execution(execution_id="unknown", kind="unknown", parent_id=None, session_id="", root_session_id="",
                      task_id=None, run_id=None, board_id=None, owns_card=False)
+_UNKNOWN_TURN = replace(_UNKNOWN)  # a gateway turn that could not be described; leave_turn() knows it by identity
 _PROCESS = _UNKNOWN
+_BOOT_FAULT_LOGGED = False
 _ENTERED: ContextVar[tuple[Execution, ...]] = ContextVar("hermes_execution", default=())  # outermost first
 
 
@@ -48,6 +52,12 @@ def _in_this_process(execution: Execution) -> Execution:
         return execution
     return replace(execution, execution_id=f"{execution.execution_id}.{os.getpid()}", kind="nested",
                    parent_id=execution.execution_id, owns_card=False)
+
+
+def warn(log: logging.Logger, message: str, *args: object) -> None:
+    """Log a fault that was survived. The log call can fail too, and must not undo that."""
+    with suppress(*FAULTS):
+        log.warning(message, *args)
 
 
 def current() -> Execution:
@@ -69,13 +79,17 @@ def enter_process(execution: Execution) -> None:
 
 def enter_process_from_env(kind: str = "") -> None:
     """What every entry point calls, once, after ``claim_kanban_worker_authority()``. *kind* replaces the one the
-    environment gives. A fault here never stops a start: the process goes on as ``unknown``, which owns nothing."""
+    environment gives. A fault here never stops a start: the process goes on as ``unknown``, which owns nothing, and
+    says so once (a delegation unit enters twice: as the CLI, then as itself)."""
+    global _BOOT_FAULT_LOGGED
     try:
         execution = from_process_env()
         enter_process(replace(execution, kind=kind) if kind else execution)
-    except Exception as exc:  # health: allow BLE001 -- must never stop a start; one line, not a traceback at each boot
+    except FAULTS as exc:  # one line, not a traceback at each boot
         enter_process(_UNKNOWN)
-        _log.warning("execution unknown: this process could not be described from its environment: %r", exc)
+        if not _BOOT_FAULT_LOGGED:
+            _BOOT_FAULT_LOGGED = True
+            warn(_log, "execution unknown: this process could not be described from its environment: %r", exc)
 
 
 def push(execution: Execution) -> Token[tuple[Execution, ...]]:
@@ -97,37 +111,42 @@ def enter(execution: Execution) -> Iterator[Execution]:
         pop(token)
 
 
-def _starter() -> Execution:
-    """:func:`current`, or ``unknown`` if it fails: a child, a cron job and a turn start whatever this module does."""
-    try:
-        return current() or _UNKNOWN
-    except Exception as exc:  # health: allow BLE001 -- must never stop a turn, a cron job or a child
-        _log.warning("execution unknown: what starts here has no known parent: %r", exc)
-        return _UNKNOWN
-
-
 def started_here(kind: str, *, session_id: str = "", root_session_id: str = "") -> Execution:
     """A new execution of *kind* started by the current one. It runs under the same card and never owns it."""
-    parent = _starter()
+    parent = current()
     return replace(parent, execution_id=f"exe_{uuid.uuid4().hex}", kind=kind, session_id=session_id,
                    parent_id=None if parent.kind == "unknown" else parent.execution_id,
                    root_session_id=root_session_id or session_id, owns_card=False)
 
 
+def started_or_unknown(kind: str, *, session_id: str = "", root_session_id: str = "") -> Execution:
+    """:func:`started_here` for a child and a cron job: they start whatever this module does."""
+    try:
+        return started_here(kind, session_id=session_id, root_session_id=root_session_id)
+    except FAULTS as exc:
+        warn(_log, "execution unknown: a %s could not be described: %r", kind, exc)
+        return _UNKNOWN
+
+
 def push_turn(session_id: str) -> Token[tuple[Execution, ...]]:
     """Enter a gateway turn. A turn replaces the one its task was copied from: they are peers, not parent and child.
-    A card's worker that binds the chat it reports to (a delegation unit) enters none: it stays that worker."""
-    if _starter().owns_card:
-        return _ENTERED.set(_ENTERED.get())
+    A card's worker that binds the chat it reports to (a delegation unit) enters none: it stays that worker. Like
+    :func:`started_or_unknown`, it never fails."""
     token = leave_turn()
-    push(started_here("gateway_turn", session_id=session_id))
+    try:
+        if not current().owns_card:
+            push(started_here("gateway_turn", session_id=session_id))
+    except FAULTS as exc:
+        warn(_log, "execution unknown: a gateway_turn could not be described: %r", exc)
+        push(_UNKNOWN_TURN)
     return token
 
 
 def leave_turn() -> Token[tuple[Execution, ...]]:
     """Drop the gateway turn this context is directly in, if any."""
     entered = _ENTERED.get()
-    return _ENTERED.set(entered[:-1] if entered and entered[-1].kind == "gateway_turn" else entered)
+    in_turn = entered and (entered[-1].kind == "gateway_turn" or entered[-1] is _UNKNOWN_TURN)
+    return _ENTERED.set(entered[:-1] if in_turn else entered)
 
 
 def _env(name: str) -> str:

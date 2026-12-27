@@ -61,6 +61,17 @@ def obligation_wake(text: str, *, now: Optional[float] = None) -> tuple[str, dic
     }}
 
 
+def _refuse_the_copy_left_behind() -> None:
+    """Raises while the board is on another computer. The file here is the copy it left behind: a card made since
+    is missing from it and every other card still holds its old status, so a read of it would drop live wakes.
+    Each reader below treats a failed read as "keep the wake"."""
+    from hermes_cli.kanban_coordinator import KanbanBoardAway, away
+
+    pointer = away()
+    if pointer is not None:
+        raise KanbanBoardAway(pointer.line())
+
+
 def filter_obligations(event: Any, *, now: Optional[float] = None) -> bool:
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_work_obligations import OPEN_STATES, post_logs
@@ -73,6 +84,7 @@ def filter_obligations(event: Any, *, now: Optional[float] = None) -> bool:
     live, removed = [], []
     for row in meta["rows"]:
         try:
+            _refuse_the_copy_left_behind()
             conn = kb.connect_readonly(board=row["board"])
             try:
                 current = conn.execute("SELECT state FROM obligations WHERE id = ? AND task_id = ?",
@@ -166,6 +178,7 @@ def read_status(board: Optional[str], task_id: str) -> Optional[str]:
     """:func:`current_status` on ``board``. Raises if the board can't be read."""
     from hermes_cli import kanban_db as kb
 
+    _refuse_the_copy_left_behind()
     conn = kb.connect_readonly(board=board or None)
     try:
         return current_status(conn, task_id)
@@ -273,6 +286,7 @@ def _session_acted(board: Optional[str], task_id: str, session_id: str, since: f
     from hermes_cli.kanban_close_on_guard import is_operator_approve_stamp
 
     marks = ",".join("?" * len(_DECIDING_KINDS))
+    _refuse_the_copy_left_behind()
     conn = kb.connect_readonly(board=board or None)
     try:
         if timer:

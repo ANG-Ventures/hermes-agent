@@ -984,7 +984,7 @@ class TestSlashRestartRecovery:
         gateway, _ = make_restart_runner(adapter)
         gateway.adapters = {Platform.SLACK: adapter}
         gateway.session_store.mark_turn_active = lambda _sk, **_kw: marks.append("active") or "tok"
-        gateway.session_store.mark_resume_pending = lambda _sk, _why: marks.append("shutdown")
+        gateway.session_store.mark_resume_pending = lambda _sk, _why, **_kw: marks.append("shutdown")
         monkeypatch.setattr(ledger, "ledger_enabled", lambda: True)
         monkeypatch.setattr(ledger, "record_obligation", lambda **_kw: marks.append("ledger"))
         monkeypatch.setattr(ledger, "mark_attempting", lambda _oid: None)
@@ -1014,7 +1014,7 @@ class TestSlashRestartRecovery:
         authority, wire, find, gates, _failing = await _shared_session_drain(adapter, monkeypatch)
         runner, stand_in, marks = authority.runner, authority.runner._handle_message, []
         runner.session_store.mark_turn_active = lambda _sk, **_kw: marks.append("active") or "tok"
-        runner.session_store.mark_resume_pending = lambda _sk, _why: marks.append("shutdown")
+        runner.session_store.mark_resume_pending = lambda _sk, _why, **_kw: marks.append("shutdown")
         monkeypatch.setattr(ledger, "ledger_enabled", lambda: True)
         monkeypatch.setattr(ledger, "record_obligation", lambda **_kw: marks.append("ledger"))
         monkeypatch.setattr(ledger, "mark_attempting", lambda _oid: None)
@@ -1086,7 +1086,7 @@ class TestSlashRestartRecovery:
         gateway, _ = make_restart_runner(adapter)
         gateway.adapters = {Platform.SLACK: adapter}
         marks = []
-        gateway.session_store.mark_resume_pending = lambda sk, _why: marks.append(sk)
+        gateway.session_store.mark_resume_pending = lambda sk, _why, **_kw: marks.append(sk)
         monkeypatch.setattr(ledger, "ledger_enabled", lambda: True)
         monkeypatch.setattr(ledger, "record_obligation", lambda **kw: marks.append(kw["content"]))
         monkeypatch.setattr(ledger, "mark_attempting", lambda _oid: None)

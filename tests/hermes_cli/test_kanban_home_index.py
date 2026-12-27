@@ -198,7 +198,7 @@ def test_sync_hook_lives_inside_write_txn_commit_path():
         elif isinstance(c.func, ast.Attribute):
             calls.append(c.func.attr)
     assert "_sync_home_index" in calls
-    assert src.index("_sync_home_index") > src.index('"COMMIT"')
+    assert src.index("_sync_home_index") > src.index("commit(conn, clock)")
 
 
 def test_cli_home_index_check_exit_codes(home, capsys):

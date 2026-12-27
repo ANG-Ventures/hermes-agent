@@ -1425,6 +1425,7 @@ platform:
         arg_name: "Which skill to run"
         arg_args: "Optional arguments for the skill"
         unknown: "Unknown skill: `{name}`. Start typing for autocomplete suggestions."
+        loading: "The skill list is still loading. Try `{name}` again in a moment."
       auto_args_description: "Arguments: {args_hint}"
       auto_description_fallback: "Run /{name}"
     forum:

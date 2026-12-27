@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -31,6 +32,7 @@ def clean(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ex, "_PROCESS", ex._UNKNOWN, raising=False)
     monkeypatch.setattr(dc, "_LOGGED_MISMATCHES", set(), raising=False)
+    monkeypatch.delenv("HERMES_CONFIG_BACKEND", raising=False)
     _forget_the_switch()
     return monkeypatch
 
@@ -215,7 +217,15 @@ def test_a_fault_in_describing_the_process_does_not_stop_its_start(clean, tmp_pa
                           stderr=subprocess.STDOUT, text=True, encoding="utf-8", timeout=120, check=False)
     assert 'REPORT ["unknown", false, null]' in done.stdout, done.stdout[-3000:]
     logs = [path.read_text(encoding="utf-8") for path in tmp_path.rglob("agent.log")]  # once logging is set up
-    assert "RuntimeError('boot fault')" in "".join([done.stdout, *logs])  # and says so
+    assert "".join([done.stdout, *logs]).count("RuntimeError('boot fault')") == 1  # and says so, once
+
+
+@pytest.mark.parametrize("start", [
+    pytest.param(_CLI, id="cli"), pytest.param(_LOOP_STUB, id="loop-stub"), pytest.param(_NATIVE, id="native"),
+    pytest.param(_UNIT, id="unit"), pytest.param(_DETACHED, id="detached"), *_UNSTAMPED])
+def test_a_boot_fault_that_cannot_be_logged_does_not_stop_the_start_either(clean, start):
+    assert _state(f"{_BOOT_FAULT}\nagent.execution._log.warning = boom\n{start}", HERMES_KANBAN_TASK="t_1") == \
+        'REPORT ["unknown", false, null]'
 
 
 def test_a_fault_in_describing_a_managed_worker_does_not_stop_its_start(clean):
@@ -418,6 +428,59 @@ def test_a_fault_in_the_new_code_never_reaches_the_caller(worker, mode, place, m
     assert _PLACES[place](_answers) == expected
 
 
+def _no_id(monkeypatch, fault):
+    def fail():
+        raise fault
+    monkeypatch.setattr(ex, "uuid", SimpleNamespace(uuid4=fail))
+
+
+@pytest.mark.parametrize("mode", ["absent", "off", "shadow"])
+@pytest.mark.parametrize("place", ["delegate", "cron", "turn"])
+def test_a_start_that_gets_no_execution_id_goes_on_as_unknown(clean, caplog, mode, place):
+    if mode != "absent":
+        _switch(mode)
+    process = ex.current()
+    before = _answers(), _bound()
+    expected = _PLACES[place](_answers)
+    _no_id(clean, OSError("no entropy"))
+    assert _PLACES[place](lambda: (ex.current().kind, len(ex.lineage()))) == ("unknown", 2)
+    [line] = [r.getMessage() for r in caplog.records]
+    assert line.startswith("execution unknown: a ") and "no entropy" in line
+    assert _PLACES[place](_answers) == expected
+    assert (_answers(), _bound()) == before
+    assert ex.lineage() == (process,)
+
+
+def _bound() -> tuple:
+    from gateway import session_context as sc
+
+    return dc._DELEGATED_CHILD_CONTEXT.get(), dc._NON_DISPATCHER_OWNED_CONTEXT.get(), sc.get_session_env("HERMES_SESSION_KEY", "") or ""
+
+
+@pytest.mark.parametrize("place", ["delegate", "cron", "turn"])
+def test_a_start_that_is_stopped_leaves_nothing_behind(clean, place):
+    """Ctrl-C is no fault to survive: it ends the start, before the cron flag or the session key is set."""
+    before = _bound()
+    _no_id(clean, KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        _PLACES[place](_answers)
+    assert _bound() == before and len(ex.lineage()) == 1
+
+
+def test_a_turn_that_gets_no_execution_id_is_left_like_any_other(clean):
+    from gateway import session_context as sc
+
+    process = ex.current()
+    _no_id(clean, OSError("no entropy"))
+    outer = sc.set_session_vars(session_key="k1", session_id="s_1")
+    inner = sc.set_session_vars(session_key="k2", session_id="s_2")
+    assert len(ex.lineage()) == 2  # peers
+    sc.restore_session_vars(inner)
+    assert (len(ex.lineage()), sc.get_session_env("HERMES_SESSION_KEY")) == (2, "k1")
+    sc.clear_session_vars(outer)
+    assert ex.lineage() == (process,)
+
+
 def test_shadow_logs_a_fault_in_the_new_answer_as_a_difference(worker, caplog):
     _switch("shadow")
     worker.setattr(ex, "lineage", _boom)
@@ -436,6 +499,22 @@ def test_a_switch_that_cannot_be_read_is_off(worker):
     ex.enter_process(ex._UNKNOWN)  # the two answers differ
     worker.setattr(policy, "_policy", policy._SafeWorkerPolicy(os.getpid(), False, False, "{"))
     assert _answers() == expected
+
+
+@pytest.mark.parametrize("log_works", [True, False])
+@pytest.mark.parametrize("place", ["process", "delegate", "cron", "turn"])
+def test_an_unavailable_config_backend_is_off(worker, caplog, place, log_works):
+    """``ConfigBackendUnavailable`` is a SystemExit, which ``except Exception`` lets through."""
+    _switch("off")
+    expected = _PLACES[place](_answers)
+    _switch("on")
+    ex.enter_process(ex._UNKNOWN)  # the two answers differ
+    worker.setenv("HERMES_CONFIG_BACKEND", "no_such_backend")
+    if not log_works:
+        worker.setattr(dc._log, "warning", _boom)
+    assert _PLACES[place](_answers) == expected
+    lines = [r.getMessage() for r in caplog.records]
+    assert len(lines) == log_works and all("records.executions could not be read" in line for line in lines)
 
 
 def test_a_process_reads_the_switch_once_per_profile(clean, tmp_path):
