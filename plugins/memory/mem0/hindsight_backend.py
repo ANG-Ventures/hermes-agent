@@ -28,7 +28,7 @@ from tools.context import is_interrupted
 
 from . import _FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields, is_read_only
 from .capture_pipeline import default_queue_path
-from .capture_queue import KIND_CONCLUDE, conclude_idem_key
+from .capture_queue import KIND_CONCLUDE, conclude_idem_key, held_by_delete
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +50,7 @@ _SELECT_TIMEOUT_S = 120.0   # it reads every text of the bank once
 _DELETE_WAIT_S = 30.0   # one tool call waits this long for writes of the memories it deletes (a retain takes 7 s at p50)
 _DELETE_POLL_S = 0.5
 _DELETE_CALL_S = 300.0  # one tool call starts no delete after this; the tools are given 420 s
-_HOLD_S = 300.0         # a delete that died gives the queued write it held back after this; longer than any one request to the store
+_HOLD_S = 300.0         # the queue drops the write that a delete held when no answer came in this time; longer than any one request to the store
 _FACT = "fact:"         # what the id of one fact starts with (hindsight/ext/fleet_curate.py's own form)
 
 
@@ -570,12 +570,14 @@ class HindsightClient(_DirectRestMem0Client):
 
     def _hold_queued(self, doc: str, *, erase: bool) -> Optional[float]:
         """Keep the queued write of ``doc`` (any with ``erase``, else a deliberate one) from the workers while the store is asked:
-        leased, until the time returned. It leaves the queue only after the store's answer (``_end_hold``); if this process dies
-        before that, the queue's reaper gives it back when the lease ends. 0: none is queued. None, and nothing held, when it is
-        being sent, or is a turn that may not be dropped."""
+        leased, until the time returned. Only this delete gives it back (``_end_hold``), when nothing was deleted. If the process
+        dies first, the queue's reaper drops it when the lease ends and says so in this profile's ledger. 0: none is queued. None,
+        and nothing held, when it is being sent, or is a turn that may not be dropped."""
         self._require_writable()  # the queue holds other profiles' saves too
         if not os.path.exists(path := default_queue_path()):
             return 0.0
+        from hermes_constants import get_hermes_home
+        mark = held_by_delete(get_hermes_home() / "mem0-destructive-ledger.jsonl", self._agent_id)
         conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
         until = time.time() + _HOLD_S
         try:
@@ -584,7 +586,7 @@ class HindsightClient(_DirectRestMem0Client):
                                {"doc": doc, "target": self._target}).fetchone()   # idem_key is the primary key
             free = row and row[0] == "pending" and (erase or row[1] == KIND_CONCLUDE)
             if free:
-                conn.execute("UPDATE capture_queue SET status='inflight', leased_until=?, model_verdict=NULL WHERE idem_key=?", (until, doc))
+                conn.execute("UPDATE capture_queue SET status='inflight', leased_until=?, model_verdict=? WHERE idem_key=?", (until, mark, doc))
             conn.execute("COMMIT")
             return until if free else None if row else 0.0
         finally:
@@ -592,7 +594,7 @@ class HindsightClient(_DirectRestMem0Client):
 
     def _end_hold(self, doc: str, until: float, *, keep: bool) -> None:
         if until:
-            self._on_queue(doc, ("UPDATE capture_queue SET status='pending', leased_until=NULL" if keep else "DELETE FROM capture_queue")
+            self._on_queue(doc, ("UPDATE capture_queue SET status='pending', leased_until=NULL, model_verdict=NULL" if keep else "DELETE FROM capture_queue")
                            + " WHERE idem_key=:doc AND status='inflight' AND leased_until=:until", until=until)
 
     def _end_hold_after(self, e: Exception, doc: str, until: float) -> None:

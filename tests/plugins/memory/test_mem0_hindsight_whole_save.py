@@ -179,8 +179,9 @@ p.handle_tool_call("mem0_delete", {"memory_id": "turn"})
 """
 
 
+@pytest.mark.parametrize("applied", [True, False])
 @pytest.mark.parametrize("curate", [True, False])
-def test_a_process_that_dies_during_a_delete_loses_no_queued_write(stores, make, monkeypatch, curate):
+def test_a_process_that_dies_during_a_delete_never_brings_the_memory_back(stores, make, monkeypatch, tmp_path, curate, applied):
     _, hs, home = stores
     p = make("hindsight", hindsight_curate=curate)
     hs.retain({"document_id": "turn", "content": "one"})
@@ -190,6 +191,8 @@ def test_a_process_that_dies_during_a_delete_loses_no_queued_write(stores, make,
 
     def never_answered(method, path, *a):
         if path == "/ext/fleet/memory-delete" or method == "DELETE":
+            if applied:
+                real(method, path, *a)
             asked.set()
             end.wait(30)
             return 503, {}
@@ -205,8 +208,28 @@ def test_a_process_that_dies_during_a_delete_loses_no_queued_write(stores, make,
         end.set()
     monkeypatch.setattr(hs, "handle", real)
     assert sum(pipe._queue.reap().values()) == 0   # the lease has not ended
-    assert pipe._queue.reap(now=time.time() + hindsight_backend._HOLD_S + 1)["requeued_env"] == 1
-    assert pipe._queue.counts()["pending"] == 1 and hs.live("turn") == ["one"]
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))   # another profile's worker may be the one that reaps
+    late = time.time() + hindsight_backend._HOLD_S + 1
+    assert pipe._queue.reap(now=late)["dropped"] == 1 and sum(pipe._queue.reap(now=late).values()) == 0
+    _drain(pipe)
+    assert hs.live("turn") == ([] if applied else ["one"]) and ("turn" in hs.docs) != applied
+    last = _ledger(home)[-1]
+    assert (last["op"], last["id"], last["queued_save_dropped"], last["outcome"]) == ("delete", "turn", True, "unknown")
+    assert last["agent_id"] == p._agent_id and [r["outcome"] for r in _ledger(home)] == ["pending", "unknown"]
+
+
+def test_a_refused_delete_gives_the_queued_save_back_unmarked(stores, make, monkeypatch):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=False)
+    hs.retain({"document_id": "turn", "content": "one"})
+    _waiting(p._get_client()._target)
+    real = hs.handle
+    monkeypatch.setattr(hs, "handle", lambda m, *a: (403, {}) if m == "DELETE" else real(m, *a))
+    assert _call(p, "mem0_delete", memory_id="turn")["results"][0]["outcome"] == "fail"
+    queue = p._get_capture_pipeline()._queue
+    assert queue.counts()["pending"] == 1
+    assert queue.lease_one(lease_s=1)["idem_key"] == "turn"   # the worker that has it now dies: that is no delete's hold
+    assert queue.reap(now=time.time() + 2)["requeued_env"] == 1
 
 
 def test_a_failed_look_at_the_archive_after_a_delete_does_not_bring_the_memory_back(stores, make, monkeypatch):

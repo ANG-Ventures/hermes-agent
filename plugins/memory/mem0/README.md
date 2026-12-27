@@ -200,9 +200,11 @@ On `backend: hindsight` (`hindsight_backend.py`):
   all, for all its ids, starts no delete after 300 s, and stops when the turn is interrupted. If the write takes longer the
   reply is "not applied, retry", and nothing was changed: a queued write that the delete had taken out is back in the queue, as
   after every answer that refuses the delete. Only when it is not known whether the store applied it does the write stay out,
-  and the reply and the ledger say so (`queued_save_dropped`). The write leaves the queue only after the store has answered, with
-  or without the switch: when the process dies during the delete, the queue gives it back after 5 minutes. **Limit:** if the
-  store had applied the delete by then, that write stores the memory again. Without the switch it fails at once, and the store's own refusal is an HTTP
+  and the reply and the ledger say so (`queued_save_dropped`). With or without the switch,
+  only the delete itself puts the write back, on an answer that nothing was deleted. When the process dies before the answer,
+  the queue drops the write after 5 minutes, because the store may have deleted the memory, and the ledger gets a row with
+  `queued_save_dropped` and outcome `unknown`. **Limit:** the same text saved again to the queue in those 5 minutes is that
+  same row, and goes with it. Without the switch it fails at once, and the store's own refusal is an HTTP
   500. **Limit:** a turn that another machine is sending is not seen; when one fact of it was deleted, the store refuses what
   that machine sends.
 - **Forget and delete** drop a write of that memory, for this bank on this host, that is still queued, so it cannot come

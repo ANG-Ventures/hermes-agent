@@ -3122,20 +3122,9 @@ class Mem0MemoryProvider(MemoryProvider):
         then a terminal `ok`/`fail` record after. Two rows, never a rewrite.
         """
         record = {"ts": time.time(), "agent_id": self._agent_id, **record}
-        path = self._ledger_path()
+        from .capture_queue import append_ledger
         with self._ledger_lock:
-            newfile = not path.exists()
-            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            try:
-                if newfile:
-                    try:
-                        os.fchmod(fd, 0o600)
-                    except OSError:
-                        pass
-                os.write(fd, (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            append_ledger(self._ledger_path(), record)
 
     def _velocity_count(self, op: str) -> int:
         """C8d: count trailing-hour terminal `ok` records of an op-type from the
