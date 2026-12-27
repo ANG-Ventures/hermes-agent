@@ -1154,8 +1154,8 @@ export default function ModelsPage() {
   const [error, setError] = useState<string | null>(null);
   const [saveKey, setSaveKey] = useState(0);
   // Gate the token/cost UI on `dashboard.show_token_analytics`.  See
-  // hermes_cli/config.py for the rationale: the numbers exclude auxiliary
-  // calls and retries, so they're misleading next to provider billing.
+  // hermes_cli/config.py for the rationale: the numbers exclude
+  // retries and cache writes, so they're misleading next to provider billing.
   const [showTokens, setShowTokens] = useState(false);
   const { t } = useI18n();
   const { setAfterTitle, setEnd } = usePageHeader();
@@ -1325,9 +1325,8 @@ export default function ModelsPage() {
               {!showTokens && (
                 <p className="mt-4 text-xs text-text-tertiary leading-relaxed">
                   Token & cost analytics are hidden because the local counts
-                  exclude auxiliary calls (compression, vision, web extract,
-                  …) and provider retries, so they diverge from your provider
-                  bill. Enable{" "}
+                  exclude provider retries and cache writes, so they diverge
+                  from your provider bill. Enable{" "}
                   <span className="font-mono">dashboard.show_token_analytics</span>{" "}
                   in <a href="/config" className="underline">Config</a> to
                   show the local debug estimate anyway.
