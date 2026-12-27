@@ -9,7 +9,7 @@ There are two distinct resume kinds:
 
 This module supports the existing boot-resume scheduler in ``gateway.run``. It
 classifies persisted tool-call tails, names the taxonomy, and stores the
-once-ever SIBLING auto-resume credit; it does not schedule turns itself.
+SIBLING auto-resume credit per durable checkpoint; it does not schedule turns itself.
 
 Session counters live in a separate sessions-v2 ledger, migrated once from v1.
 Rollback to any legacy release is supported: legacy gateways do not enforce the
@@ -37,7 +37,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from agent.message_metadata import UNANSWERED_VOICE_NOTE_KEY  # noqa: F401  (re-exported)
-from agent.replay_cleanup import is_interrupted_tool_result
+from session_rules.recovery import DANGLING_NOTICES, is_projected_orphan
+from session_rules.tool_outcomes import is_unfinished_tool_result
 
 logger = logging.getLogger(__name__)
 
@@ -295,18 +296,22 @@ def _turn_segment(messages: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows[start:]
 
 
+def _real_resume_result(row: dict[str, Any]) -> bool:
+    """Synthetic repairs, timeouts and interrupted calls are not receipts."""
+    content = row.get("content")
+    if is_projected_orphan(row) or content in DANGLING_NOTICES:
+        return False
+    return not is_unfinished_tool_result(row)
+
+
 def _stable_turn_rowid(rows: list[dict[str, Any]]) -> int | None:
-    """Return the original interrupted turn's cross-boot-stable assistant rowid.
+    """One automatic continuation per checkpoint, not one per boot.
 
-    Startup resume notes are API-only and persist an empty user row.  On a second
-    interruption, assistant rows have been appended after that synthetic boundary;
-    choosing the last assistant would mint a fresh credit.  The assistant immediately
-    before the first empty synthetic user remains the original turn's last assistant
-    row across every restart.  Before any synthetic boundary exists, the first
-    ``interrupt_close`` row is the original interruption marker; otherwise use the
-    current last assistant row.
+    A synthetic empty user row and a new interrupt_close are not progress.
+    Only advance past the original interruption for a new assistant batch
+    with a matching persisted result. A second boot seeing the same work
+    gets the same id. The independent session and restart caps still apply.
     """
-
     for index, row in enumerate(rows):
         if row.get("role") == "user" and row.get("content") == "":
             prior = [
@@ -315,7 +320,30 @@ def _stable_turn_rowid(rows: list[dict[str, Any]]) -> int | None:
                 if candidate.get("role") == "assistant"
             ]
             prior = [rowid for rowid in prior if rowid is not None]
-            return prior[-1] if prior else None
+            if not prior:
+                return None
+            checkpoint = prior[-1]
+            batch: int | None = None
+            pending: set[str] = set()
+            for item in rows[index + 1:]:
+                role = item.get("role")
+                if role in ("assistant", "user"):
+                    pending.clear()
+                    batch = _message_id(item) if role == "assistant" else None
+                    calls = item.get("tool_calls")
+                    if batch and isinstance(calls, list):
+                        for call in calls:
+                            name, call_id = _tool_name(call)
+                            if name and call_id:
+                                pending.add(call_id)
+                elif role == "tool" and batch and batch > checkpoint:
+                    call_id = item.get("tool_call_id")
+                    content = item.get("content")
+                    if (isinstance(call_id, str) and call_id in pending
+                            and isinstance(content, str) and content.strip()
+                            and _real_resume_result(item)):
+                        checkpoint = batch
+            return checkpoint
 
     interrupted = [
         _message_id(row)
@@ -379,7 +407,7 @@ def assess_interrupted_turn(
                 auto_eligible=False,
                 reason="unclassifiable tool result",
             )
-        results.setdefault(call_id, []).append((index, row.get("content")))
+        results.setdefault(call_id, []).append((index, row))
 
     seen_call_ids: set[str] = set()
     for index, row in enumerate(rows):
@@ -410,8 +438,8 @@ def assess_interrupted_turn(
                 )
             seen_call_ids.add(call_id)
             completed = any(
-                position > index and not is_interrupted_tool_result(content)
-                for position, content in results.get(call_id, [])
+                position > index and _real_resume_result(result)
+                for position, result in results.get(call_id, [])
             )
             if name in _READ_ONLY_TOOLS:
                 continue
@@ -463,9 +491,7 @@ def describe_inflight_tool_calls(messages: Iterable[dict[str, Any]]) -> str | No
         if row.get("role") != "tool":
             continue
         call_id = row.get("tool_call_id")
-        if isinstance(call_id, str) and call_id and not is_interrupted_tool_result(
-            row.get("content")
-        ):
+        if isinstance(call_id, str) and call_id and _real_resume_result(row):
             answered.add(call_id)
 
     pending: list[tuple[str, bool]] = []
