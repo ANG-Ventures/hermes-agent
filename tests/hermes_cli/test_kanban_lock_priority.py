@@ -1,6 +1,9 @@
 """A Utility-tier worker is not paused while it holds the board's write lock (t_6ed5ec48)."""
+import ctypes
 import json
+import logging
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -27,11 +30,19 @@ def lifts(conn, monkeypatch):
     seen = []
 
     class Recorder:
-        def __init__(self):
+        applied = ended_early = False
+
+        def __init__(self, _conn):
+            self.on = False
+
+        def start(self):
             self.on = True
             seen.append(("start", conn.in_transaction))
 
         def check(self):
+            pass
+
+        def raise_if_interrupted(self, exc):
             pass
 
         def end(self):
@@ -77,6 +88,131 @@ def test_nothing_is_touched_off_macos():
     lift.end()
 
 
+class _Kernel:
+    """A thread at the Utility ceiling, as far as ``Lift`` asks the kernel about it."""
+
+    policy = 1
+
+    def pthread_self(self):
+        return 1
+
+    pthread_mach_thread_np = staticmethod(lambda _thread: 7)
+
+    def thread_info(self, _thread, _flavor, words, _count):
+        words[5], words[11] = self.policy, klp.UTILITY_CEILING
+        return 0
+
+    def thread_policy_set(self, _thread, policy, _words, _count):
+        self.policy = policy
+        return 0
+
+
+@pytest.fixture
+def kernel(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    kernel, words = _Kernel(), (ctypes.c_uint32 * 4)()
+    monkeypatch.setattr(klp, "_darwin", lambda: klp._Darwin(kernel, words, words))
+    klp._switched_off.cache_clear()
+    yield kernel
+    klp._switched_off.cache_clear()
+
+
+LONG = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 300000) SELECT count(*) FROM r"
+
+
+def test_the_switch_file_turns_the_lift_off_for_a_process_that_starts_after_it(conn, kernel, tmp_path):
+    def held():
+        with kbc.write_txn(conn):
+            return kernel.policy
+
+    assert held() == 2
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "kanban-lock-lift.off").touch()
+    assert held() == 2                      # looked at once per process
+    klp._switched_off.cache_clear()         # the next process
+    assert held() == 1
+
+
+def test_a_long_statement_ends_the_lift_while_it_runs(conn, kernel, monkeypatch):
+    monkeypatch.setattr(klp, "MAX_CPU_S", 0.0)
+    seen = []
+    conn.create_function("policy", 0, lambda: seen.append(kernel.policy))
+    with kbc.write_txn(conn):
+        # The BEGIN is over the limit of 0 too, so start this statement lifted.
+        clock = conn.txn_clock
+        clock._lift.end()
+        clock._lift = klp.Lift(conn)
+        clock._lift.start()
+        conn.execute(f"SELECT policy(), ({LONG}), policy()").fetchall()
+    assert seen == [2, 1]
+
+
+def test_an_interrupt_while_the_write_is_set_up_ends_the_lift(conn, kernel, monkeypatch):
+    def interrupted(_conn):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(kbc, "_post_commit_open", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        with kbc.write_txn(conn):
+            pass
+    assert kernel.policy == 1
+
+
+def test_a_write_on_another_board_keeps_to_the_outer_limit_and_leaves_the_lift_to_it(conn, kernel, monkeypatch):
+    other = sqlite3.connect(":memory:", isolation_level=None, factory=kanban_slow_write.TimedConnection)
+    with kbc.write_txn(conn):
+        with kbc.write_txn(other):
+            other.execute("SELECT 1")
+        assert kernel.policy == 2
+        with kbc.write_txn(other):
+            monkeypatch.setattr(klp, "MAX_CPU_S", 0.0)
+            other.execute("SELECT 1")
+            assert kernel.policy == 1
+    other.close()
+
+
+def test_the_progress_handler_is_gone_after_the_write(conn, kernel, monkeypatch):
+    calls = []
+    monkeypatch.setattr(klp.Lift, "check", lambda self: calls.append(1) and None)
+    with kbc.write_txn(conn):
+        calls.clear()
+        conn.execute(LONG).fetchall()
+        assert len(calls) > 1
+    calls.clear()
+    conn.execute(LONG).fetchall()
+    assert calls == []
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="needs an interval timer")
+def test_ctrl_c_in_a_long_statement_is_still_a_keyboard_interrupt(conn, kernel):
+    def pressed(*_):
+        raise KeyboardInterrupt
+
+    before = signal.signal(signal.SIGALRM, pressed)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            with kbc.write_txn(conn):
+                signal.setitimer(signal.ITIMER_REAL, 0.05)
+                conn.execute(LONG.replace("300000", "30000000")).fetchall()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+    assert kernel.policy == 1 and not conn.in_transaction
+
+
+@pytest.mark.parametrize("ceiling, max_cpu_s, found", [
+    (klp.UTILITY_CEILING, 60.0, "lifted=1"), (klp.UTILITY_CEILING, 0.0, "lifted=1 lift_ended_early=1"),
+    (63, 60.0, "lifted=0")])
+def test_the_slow_write_line_says_if_the_hold_was_lifted(conn, kernel, monkeypatch, caplog, ceiling, max_cpu_s, found):
+    monkeypatch.setattr(kanban_slow_write, "SLOW_S", 0.0)
+    monkeypatch.setattr(klp, "MAX_CPU_S", max_cpu_s)
+    monkeypatch.setattr(klp, "_info", lambda _lib, _thread: (kernel.policy, ceiling))
+    caplog.set_level(logging.INFO, logger=kanban_slow_write.logger.name)
+    with kbc.write_txn(conn):
+        conn.execute("INSERT INTO t VALUES (1)")
+    assert caplog.messages[-1].endswith(" " + found)
+
+
 # Prints [policy, highest allowed priority] of the thread at each point; policy 2 is the time-constraint policy.
 _CHILD = """
 import json, sqlite3, sys, time
@@ -102,13 +238,17 @@ with kbc.write_txn(a):
     while time.thread_time() < end: pass
     a.execute("INSERT INTO t VALUES (1)")
     out["held, over the CPU limit"] = now()
+with kbc.write_txn(a):
+    a.create_function("seen", 0, lambda: out.__setitem__("inside a long statement", now()))
+    a.execute("SELECT (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 30000000)"
+              " SELECT count(*) FROM r), seen()").fetchall()
 print(json.dumps(out))
 """
 
 
-def _states(tmp_path, *prefix):
+def _states(tmp_path, *prefix, home):
     done = subprocess.run([*prefix, sys.executable, "-c", _CHILD, str(tmp_path / "x")], capture_output=True, text=True,
-                          timeout=120, env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+                          timeout=120, env={**os.environ, "HERMES_HOME": str(home), "PYTHONPATH": os.pathsep.join(sys.path)})
     assert done.returncode == 0, done.stderr
     return {point: tuple(state) for point, state in json.loads(done.stdout).items()}
 
@@ -116,9 +256,17 @@ def _states(tmp_path, *prefix):
 @pytest.mark.platforms("macos")
 def test_a_utility_process_is_lifted_only_while_it_holds_the_lock(tmp_path):
     utility, lifted = (1, klp.UTILITY_CEILING), (2, klp.UTILITY_CEILING)
-    assert _states(tmp_path, kb.WORKER_DARWIN_TASKPOLICY, "-c", "utility") == {
+    assert _states(tmp_path, kb.WORKER_DARWIN_TASKPOLICY, "-c", "utility", home=tmp_path) == {
         "before": utility, "held": lifted, "held, after a write on another board": lifted, "committed": utility,
-        "held, over the CPU limit": utility}
+        "held, over the CPU limit": utility, "inside a long statement": utility}
+
+
+@pytest.mark.platforms("macos")
+def test_a_utility_process_is_not_lifted_when_the_switch_file_is_there(tmp_path):
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "kanban-lock-lift.off").touch()
+    states = _states(tmp_path, kb.WORKER_DARWIN_TASKPOLICY, "-c", "utility", home=tmp_path)
+    assert set(states.values()) == {(1, klp.UTILITY_CEILING)}
 
 
 _REVIEW = """

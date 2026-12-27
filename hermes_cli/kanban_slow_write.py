@@ -9,6 +9,9 @@ The line also says which board, and where a hold went (t_0413fb9d): ``statements
 (the append to the board's journal; on a WAL board that touches no file), ``commit``, and ``code``, everything else that
 ran between them, fetching rows included. After the lock was released, when only this caller waits: ``journal_after_s``,
 the write to the journal file, and ``checkpoint_s``, the WAL checkpoint.
+
+``lifted=1``: the thread was lifted out of macOS's Utility tier for this write (``kanban_lock_priority``).
+``lift_ended_early=1``: the lift ended before the write did, at its CPU limit.
 """
 from __future__ import annotations
 
@@ -36,6 +39,7 @@ class TxnClock:
 
     def __init__(self, conn: Optional[sqlite3.Connection] = None) -> None:
         self._conn = conn if isinstance(conn, TimedConnection) else None
+        self._lift = Lift(self._conn)
 
     def __enter__(self) -> None:
         self._begun: Optional[float] = None
@@ -43,7 +47,7 @@ class TxnClock:
         self._spent = {"statements": 0.0, "journal": 0.0, "commit": 0.0}
         self._journal_after = 0.0
         self._gap, self._gap_after, self._last_sql = 0.0, "", "BEGIN"
-        self._lift = Lift()
+        self._lift.start()
         self._asked = time.monotonic()
 
     def __exit__(self, failed, *_exc) -> None:
@@ -99,9 +103,13 @@ class TxnClock:
                                 or frame.f_code.co_name in ("write_txn", "heartbeat_txn")):
             frame = frame.f_back
         logger.log(logging.WARNING if hold_s >= SLOW_S else logging.INFO,
-                   "kanban.db slow write: wait_s=%.1f hold_s=%.1f verb=%s.%s pid=%d%s", wait_s, hold_s,
+                   "kanban.db slow write: wait_s=%.1f hold_s=%.1f verb=%s.%s pid=%d%s lifted=%d%s", wait_s, hold_s,
                    Path(frame.f_code.co_filename).stem, frame.f_code.co_name, os.getpid(),
-                   self._detail(hold_s, now - free) if self._begun else " (gave up waiting)")
+                   self._detail(hold_s, now - free) if self._begun else " (gave up waiting)",
+                   self._lift.applied, " lift_ended_early=1" if self._lift.ended_early else "")
+
+    def raise_if_interrupted(self, exc: Exception) -> None:
+        self._lift.raise_if_interrupted(exc)
 
     def _detail(self, hold_s: float, after_s: float) -> str:
         if self._conn is None:
