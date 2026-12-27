@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.i18n import t
+from gateway.platforms._shared import merge_undelivered, request_never_left
 from gateway.platforms.base import SendResult
 
 logger = logging.getLogger("plugins.platforms.discord.adapter")
@@ -250,7 +251,9 @@ class DiscordMediaMixin:
                 result = await self._forum_post_file(channel, content=(content or "").strip(), files=files)
                 return None if result.success else str(result.error or "")
             await channel.send(content=content, files=files)
-        except TimeoutError:
+        except TimeoutError as e:
+            if request_never_left(e):
+                raise
             logger.warning("[%s] No answer to an upload of %d image(s); not sending them again", self.name, len(files))
             return ""
         return None
@@ -397,7 +400,7 @@ class DiscordMediaMixin:
                     self.name, len(files), chunk_idx + 1, len(chunks),
                 )
                 missed = await self._post_images(channel, content, files)
-                delivered = delivered or not missed
+                delivered = delivered or missed is None
                 undelivered = self._after_post(undelivered, missed, posted, oversized)
             except Exception as e:
                 logger.warning(
@@ -406,8 +409,7 @@ class DiscordMediaMixin:
                 )
                 fallback = await super().send_multiple_images(chat_id, chunk, metadata, human_delay=human_delay)
                 delivered, told = delivered or fallback.success, told or fallback.link_fallback
-                undelivered = {**_without(undelivered, [url for url, _ in chunk]),
-                               **((fallback.raw_response or {}).get("undelivered_images") or {})}
+                merge_undelivered(undelivered, chunk, fallback)
             finally:
                 if aiohttp_session is not None:
                     try:
@@ -534,7 +536,9 @@ class DiscordMediaMixin:
             return SendResult(success=False, error=f"{not_found}: {path}")
         except Exception as e:  # pragma: no cover - defensive logging
             logger.error("[%s] Failed to send %s: %s", self.name, kind, e, exc_info=True)
-            return SendResult(success=False, error=str(e))
+            if isinstance(e, TimeoutError) and not request_never_left(e):  # the file may be in the chat
+                return SendResult(success=False, error=str(e) or "timed out", raw_response={"delivery_uncertain": True})
+            return SendResult(success=False, error=str(e) or type(e).__name__)
 
 
     async def send_image_file(

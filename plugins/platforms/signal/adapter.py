@@ -802,13 +802,17 @@ class SignalAdapter(BasePlatformAdapter):
                     chat_id[:30], scheduler.state())
         await self._stop_typing_indicator(chat_id)
         attachments: list[str] = []
+        urls: list[str] = []  # the URL of each of ``attachments``
+        undelivered: dict[str, str] = {}  # as the base method reports it
         skipped = {"download": 0, "missing": 0, "oversize": 0}
         for image_url, _alt_text in images:
             file_path, reason, detail = await self._resolve_image_path(image_url)
             if not reason:
                 attachments.append(file_path)
+                urls.append(image_url)
                 continue
             skipped[reason] += 1
+            undelivered[image_url] = f"Image not sent ({reason}): {detail}"
             logger.warning(*_SKIP_IMAGE_LOG[reason](image_url, detail))
         if not attachments:
             logger.error("Signal: no valid images in batch of %d (download=%d missing=%d oversize=%d)", len(images),
@@ -829,9 +833,13 @@ class SignalAdapter(BasePlatformAdapter):
             if await self._send_attachment_batch(scheduler, dict(base_params, attachments=att_batch), n,
                                                  f"{idx}/{n_batches}"):
                 delivered = True
+            else:
+                # An RPC timeout ends here too and it was retried already: "" keeps a caller from uploading it again.
+                undelivered.update(dict.fromkeys(urls[(idx - 1) * per:idx * per], ""))
         return SendResult(
             success=delivered,
-            error=None if delivered else "all Signal attachment batches failed")
+            error=None if delivered else "all Signal attachment batches failed",
+            raw_response={"undelivered_images": undelivered} if undelivered else None)
 
     async def _send_attachment_batch(self, scheduler, params: dict[str, Any], n: int, label: str) -> bool:
         """Send one attachment batch with rate-limit pacing and a single transient retry. Tokens are

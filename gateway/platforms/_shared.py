@@ -591,6 +591,22 @@ def request_never_left(exc: BaseException) -> bool:
     return False
 
 
+def undelivered_error(result: Any) -> Optional[str]:
+    """Why an image sent on its own is missing from the chat, for a batch's ``undelivered_images``: ``None`` when it
+    arrived or the chat was told, "" when the platform gave no answer (Relay and Telegram call that a success)."""
+    raw = result.raw_response if isinstance(result.raw_response, dict) else {}
+    if raw.get("ambiguous") or raw.get("delivery_uncertain"):
+        return ""
+    return None if result.success or raw.get("failure_notice_sent") else str(result.error or "")
+
+
+def merge_undelivered(undelivered: dict[str, str], retried: list[tuple[str, str]], fallback: Any) -> None:
+    """Replace what a batch's ``undelivered_images`` says of the ``retried`` images by the ``fallback`` batch's answer."""
+    for url, _alt in retried:
+        undelivered.pop(url, None)
+    undelivered.update((fallback.raw_response or {}).get("undelivered_images") or {})
+
+
 # What a standalone send put in the chat, as ``delivery_state`` reads it off a result dict. Only
 # NONE licenses a whole-payload replay; PARTIAL carries the ids that landed in
 # ``delivered_message_ids``; UNCERTAIN is a request that may have landed without a receipt.

@@ -90,8 +90,9 @@ def test_only_the_refused_file_is_tried_again(one_board, monkeypatch, tmp_path):
     assert _notices(channel) == []
 
 
-def test_an_upload_with_no_answer_is_not_sent_again(one_board, monkeypatch, tmp_path):
-    channel, _ = _hand_off(monkeypatch, tmp_path, ["a.pdf"], {"a.pdf": [asyncio.TimeoutError()]})
+@pytest.mark.parametrize("text", ["", "Timeout on reading data from socket"])
+def test_an_upload_with_no_answer_is_not_sent_again(one_board, monkeypatch, tmp_path, text):
+    channel, _ = _hand_off(monkeypatch, tmp_path, ["a.pdf"], {"a.pdf": [asyncio.TimeoutError(text)]})
     assert channel.tries == ["a.pdf"]
     assert len(_notices(channel)) == 1 and "no confirmation" in _notices(channel)[0] and "a.pdf" in _notices(channel)[0]
 
@@ -171,3 +172,104 @@ def test_a_photo_telegram_queued_for_later_is_not_uploaded_again(monkeypatch, tm
     raw = {"failed": [(str(path), "503 upstream")], "deferred": [path.as_uri()] if deferred else []}
     tries, posted = _deliver(monkeypatch, tmp_path, "a.png", SendResult(success=False, error="all images failed", raw_response=raw))
     assert (tries, len(posted)) == (uploads, lines)
+
+
+def test_an_image_batch_with_no_answer_is_not_a_confirmed_delivery(tmp_path):
+    from plugins.platforms.discord.adapter import DiscordAdapter
+
+    image = tmp_path / "a.png"
+    image.write_bytes(b"x")
+    channel = Channel({"a.png": [asyncio.TimeoutError()]})
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
+    adapter._client = MagicMock(get_channel=lambda _id: channel, user=SimpleNamespace(id=1))
+    result = asyncio.run(adapter.send_multiple_images("555", [(image.as_uri(), "")]))
+    assert not result.success and channel.tries == ["a.png"]
+    assert result.raw_response == {"undelivered_images": {image.as_uri(): ""}}
+
+
+def _deliver_through(adapter, monkeypatch, tmp_path, names):
+    """Deliver ``names`` through ``adapter``'s own batch code, and the lines it posted."""
+    monkeypatch.setattr(kanban_artifact_delivery, "_RETRY_DELAYS_S", (0, 0))
+    lines = []
+
+    async def send(chat_id, content, **_kwargs):
+        lines.append(content)
+        return SendResult(success=True)
+
+    for name in names:
+        (tmp_path / name).write_bytes(b"x")
+    adapter.send = send
+    asyncio.run(kanban_artifact_delivery.deliver_artifacts(
+        adapter, chat_id="1", metadata={}, paths=[str(tmp_path / name) for name in names], task_id="t_1"))
+    return lines
+
+
+def test_a_relay_image_whose_receipt_is_lost_is_reported(monkeypatch, tmp_path):
+    from tests.gateway.relay.test_relay_media import _adapter
+
+    adapter, stub, _fake = _adapter()
+    stub.next_media_result = {"success": False, "error": "relay outbound timed out", "ambiguous": True}
+    lines = _deliver_through(adapter, monkeypatch, tmp_path, ["a.png"])
+    assert [action["op"] for action in stub.sent] == ["send_media"]
+    assert len(lines) == 1 and "no confirmation" in lines[0] and "a.png" in lines[0]
+
+
+@pytest.mark.parametrize("refusals, posts, told", [(1, [["b.png"], ["a.png"]], 0), (9, [["b.png"]], 1)])
+def test_an_image_mattermost_refused_beside_an_accepted_one_is_still_owed(monkeypatch, tmp_path, refusals, posts, told):
+    from plugins.platforms.mattermost.adapter import MattermostAdapter
+
+    adapter, left, posted = MattermostAdapter(PlatformConfig(enabled=True, token="t")), [refusals], []
+
+    async def upload(_chat_id, _data, name, _content_type):
+        if name == "a.png" and left[0]:
+            left[0] -= 1
+            return None
+        return name
+
+    async def post(_chat_id, _text, _reply_to, _metadata, file_ids):
+        posted.append(file_ids)
+        return {"id": "post"}
+
+    adapter._upload_file, adapter._post_message = upload, post
+    lines = _deliver_through(adapter, monkeypatch, tmp_path, ["a.png", "b.png"])
+    assert posted == posts, "the accepted image is posted once"
+    assert len(lines) == told and all("a.png" in line and "b.png" not in line for line in lines)
+
+
+@pytest.mark.parametrize("platform, error", [("matrix", "refused"), ("slack", "refused"), ("signal", "")])
+def test_a_native_batch_names_the_image_it_lost(monkeypatch, tmp_path, platform, error):
+    """Signal retries a batch itself and cannot tell a refusal from a lost answer, so it reports no answer."""
+    from importlib import import_module
+
+    bad, good = (tmp_path / "bad.png", tmp_path / "good.png")
+    for path in (bad, good):
+        path.write_bytes(b"\x89PNG\r\n\x1a\n")
+    config = PlatformConfig(enabled=True, token="t", extra={"http_url": "http://x", "account": "+1", "homeserver": "https://x"})
+    module = import_module(f"plugins.platforms.{platform}.adapter")
+    adapter = getattr(module, f"{platform.capitalize()}Adapter")(config)
+
+    async def one(chat_id, image_path, **_kwargs):
+        return SendResult(success="bad" not in image_path, error="refused" if "bad" in image_path else None)
+
+    adapter.send_image_file = one
+    if platform == "slack":
+        adapter._app = MagicMock()
+
+        async def refuse(**_kwargs):
+            raise RuntimeError("batch refused")
+
+        async def same(chat_id, _metadata):
+            return chat_id
+
+        adapter._dm_target, adapter._client_for = same, lambda *_a: SimpleNamespace(files_upload_v2=refuse)
+    if platform == "signal":
+        async def batch(_scheduler, params, _n, _label):
+            return "bad" not in params["attachments"][0]
+
+        async def nothing(*_args):
+            return None
+
+        monkeypatch.setattr(module, "SIGNAL_MAX_ATTACHMENTS_PER_MSG", 1)
+        adapter._send_attachment_batch, adapter._stop_typing_indicator = batch, nothing
+    result = asyncio.run(adapter.send_multiple_images("+1555", [(p.as_uri(), "") for p in (bad, good)]))
+    assert result.success and result.raw_response == {"undelivered_images": {bad.as_uri(): error}}
