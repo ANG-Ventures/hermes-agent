@@ -169,16 +169,18 @@ class Sandbox:
 
     def _stop_gateways(self) -> None:
         """Under the attach model a TUI starts the gateway daemon (setsid, outside the dashboard's
-        process group), which outlives its viewer by design: stop it the way a user would."""
+        process group), which outlives its viewer by design: stop it the way a user would. ``--yes``:
+        without a terminal the verb refuses while the gateway has live work, and teardown means it."""
         for home in (self.hermes_home, *sorted((self.hermes_home / "profiles").glob("*"))):
             if not (home / "gateway.pid").exists():
                 print(f"teardown: gateway stop skipped, no gateway.pid in {home}", file=sys.stderr)
                 continue
             try:
-                r = subprocess.run([sys.executable, "-m", "hermes_cli.main", "gateway", "stop"],
+                r = subprocess.run([sys.executable, "-m", "hermes_cli.main", "gateway", "stop", "--yes"],
                                    env=self.env({"HERMES_HOME": str(home)}), cwd=str(self.home),
                                    capture_output=True, timeout=60, check=False)
-                print(f"teardown: gateway stop exited {r.returncode} for {home}", file=sys.stderr)
+                said = (r.stdout + r.stderr).decode(errors="replace").strip()
+                print(f"teardown: gateway stop exited {r.returncode} for {home}: {said}", file=sys.stderr)
             except Exception as exc:
                 print(f"teardown: gateway stop did not finish for {home}: {exc!r}", file=sys.stderr)
 
