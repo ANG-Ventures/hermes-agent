@@ -267,14 +267,16 @@ class HindsightClient(_DirectRestMem0Client):
     # ---- reads -------------------------------------------------------------
     def search(self, query=None, filters=None, rerank=None, top_k=None, keyword_search=None,
                reference_date=None, rerank_deadline_ms=None, no_recall_log=False, deadline=None,
-               temporal_window=None, rerank_off=False, keyword_off=False, answer_by=None, **kwargs):
+               temporal_window=None, rerank_off=False, keyword_off=False, answer_by=None, shown=None, **kwargs):
         """``POST /ext/fleet/recall``. ``rerank`` and ``keyword_search`` are mem0's flags and are not
         sent: the provider clears ``rerank`` for a literal query, which this route handles itself.
         ``rerank_off`` / ``keyword_off`` leave that leg out of this one search.
         ``filters``: agent_id and write_kind; any other key raises, a dropped filter would widen the answer.
         ``rerank_deadline_ms`` bounds the whole exchange, since it cannot bound the rerank alone.
         ``answer_by`` (time.monotonic()): when the caller stops waiting. The store is told, and may then answer
-        from keywords in time (its ``fleet_late_keywords_ms``); such an answer has ``late``."""
+        from keywords in time (its ``fleet_late_keywords_ms``); such an answer has ``late``.
+        ``shown``: how many of the documents an agent will see (None = ``top_k``, 0 = no recall: the duplicate lookup of a save). The store's
+        recall log can then hold those alone (its ``FLEET_LOG_SHOWN``), and not every fact it returned."""
         body: Dict[str, Any] = {"bank_id": self.bank, "query": query or "",
                                 "types": ["world", "experience"], "budget": "mid",
                                 "max_tokens": _MAX_TOKENS, "include": {"entities": None}}
@@ -298,6 +300,8 @@ class HindsightClient(_DirectRestMem0Client):
             own = time.monotonic() + float(rerank_deadline_ms) / 1000.0
             deadline = own if deadline is None else min(deadline, own)
         headers = {"X-Mem0-No-Recall-Log": "1"} if no_recall_log else {}
+        if top_k or shown is not None:
+            headers["X-Fleet-Shown"] = f"{int(top_k if shown is None else shown)},{_FACTS_PER_ROW}"
         if answer_by is not None:
             headers["X-Fleet-Answer-Within-Ms"] = str(max(0, int((answer_by - time.monotonic()) * 1000)))
         response = self._request("POST", "/ext/fleet/recall", body=body, deadline=deadline, headers=headers)
