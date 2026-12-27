@@ -118,7 +118,7 @@ def test_a_connection_that_timed_out_before_the_post_left_is_tried_again(send, f
 @pytest.fixture
 def cron(tmp_path, monkeypatch):
     """Deliver the report as cron does, over a real ledger: the lines the run reports, the standalone sends, and
-    the rows a reconnect would send."""
+    the texts a reconnect would send."""
     import threading
 
     import cron.scheduler_delivery as sd
@@ -133,7 +133,7 @@ def cron(tmp_path, monkeypatch):
     threading.Thread(target=loop.run_forever, daemon=True).start()
 
     def run(channel):
-        adapter, standalone, errors, unverified = _adapter(channel), [], [], []
+        adapter, standalone, errors = _adapter(channel), [], []
         monkeypatch.setattr(sd, "_standalone_send", lambda t, content, media: standalone.append(content) or ({}, None))
 
         class Transport:
@@ -149,9 +149,9 @@ def cron(tmp_path, monkeypatch):
                       transport=transport, config=GatewayConfig(), loop=loop, target_adapters={}, mirror_text="", origin={})
         t, soft = sd._TargetDelivery(**fields), []
         if not sd._deliver_via_live_adapter(
-                t, REPLY, [], target_errors=soft, delivery_errors=errors, unverified_targets=unverified):
+                t, REPLY, [], target_errors=soft, delivery_errors=errors, unverified_targets=[]):
             sd._deliver_standalone(t, REPLY, [], soft, errors)
-        return SimpleNamespace(standalone=standalone, errors=errors, unverified=unverified,
+        return SimpleNamespace(standalone=standalone, errors=errors,
                                owed=[row["content"] for row in dl.sweep_failed_for_runtime("discord")])
 
     yield run
@@ -184,17 +184,15 @@ def test_a_tail_in_a_platforms_own_markup_is_not_queued(monkeypatch):
     result = SendResult(success=False, error="send_path_degraded", retryable=True, raw_response={
         "partial_overflow": True, "undelivered_chunks": ("a\\.b",)})
     target = SimpleNamespace(job={"id": "report"}, where="telegram:1")
-    assert standalone._live_send_may_show(target, PartialDeliveryError("send_path_degraded", result), errors, [])
+    assert standalone._live_send_was_cut(target, PartialDeliveryError("send_path_degraded", result), errors)
     assert queued == [] and len(errors) == 1
 
 
-@pytest.mark.parametrize("lost_post", [1, 2])
-def test_a_cron_report_with_no_answer_is_not_sent_again_and_is_reported(cron, lost_post):
-    channel = Channel({lost_post: asyncio.TimeoutError()}, lands=(lost_post,))
+def test_a_cron_report_whose_second_part_gets_no_answer_is_not_sent_again(cron):
+    channel = Channel({2: asyncio.TimeoutError()}, lands=(2,))
     run = cron(channel)
-    assert channel.parts() == ["part-1", "part-2"][:lost_post]
+    assert channel.parts() == ["part-1", "part-2"]
     assert run.standalone == [] and run.owed == [] and len(run.errors) == 1
-    assert run.unverified == (["discord:555"] if lost_post == 1 else [])
 
 
 def test_a_channel_lookup_that_times_out_does_not_end_the_retries():

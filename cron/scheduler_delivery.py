@@ -1432,7 +1432,7 @@ def _live_send_text(
             job["id"], t.platform_name, t.chat_id)
         return True, True, None
     except Exception as ex:
-        if _live_send_may_show(t, ex, delivery_errors, unverified_targets):
+        if _live_send_was_cut(t, ex, delivery_errors):
             return True, False, None
         # Real send error (not a slow confirmation): fall through to standalone. The router raises
         # a failed SendResult's error string, so this is where send_path_degraded arrives. The
@@ -2128,5 +2128,5 @@ from cron.scheduler_delivery_media import _send_media_via_adapter
 from cron import scheduler_preflight as _preflight
 from cron import scheduler_script as _script
 from cron.scheduler_delivery_standalone import (
-    _live_send_may_show, _queue_for_live_reconnect, _standalone_send)
+    _live_send_was_cut, _queue_for_live_reconnect, _standalone_send)
 from cron import scheduler_delivery_unloaded as _unloaded

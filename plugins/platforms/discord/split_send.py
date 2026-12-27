@@ -76,7 +76,6 @@ class DiscordSplitSendMixin:
         raw: dict[str, Any] = {}
         if unknown:
             result.error = _TIMED_OUT
-            raw["delivery_uncertain"] = True
         if delivered:
             raw.update(partial_overflow=True, delivered_chunks=len(delivered), total_chunks=len(delivered) + len(owed),
                        last_message_id=delivered[-1], delivered_message_ids=tuple(delivered))
