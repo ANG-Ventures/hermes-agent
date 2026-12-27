@@ -5,7 +5,8 @@ queue, and the board only records ``allocation_wait`` rows. ``priority_starved``
 line after 2 h, only for a card that lower-priority work overtook, and the owner-wake does not read that event. On
 2026-12-24 t_12d5e882 waited 02:21 to 05:15 and its home session got no turn.
 
-Rule: a READY, assigned card held by the start line without a break for the configured minutes gets one
+Rule: a READY, assigned card held by the start line (``studio_load``, or ``no_loop_host``: the line holds and no host
+that runs its loop is open) without a break for the configured minutes gets one
 ``mechanical_wake`` event (source :data:`WAKE_SOURCE`), and another at most every :data:`REPEAT_S` while it is still held. The gateway
 owner-wake makes that a turn in the home session (all cards due for one session in a tick share a turn), never a
 boomerang child per card: a child is one more agent on the host that is refusing starts.
@@ -47,6 +48,7 @@ def _hold_start(events) -> Optional[int]:
     its window passes."""
     from hermes_cli import kanban_placement_reasons as _pr
     from hermes_cli.fleet_placement.admission import START_CODE
+    from hermes_cli.kanban_loop_host import NO_LOOP_HOST
     waits = _pr.kind_names(_pr.PLACEMENT_WAIT_EVENT)
     first = None
     for i in range(len(events) - 1, -1, -1):
@@ -57,7 +59,7 @@ def _hold_start(events) -> Optional[int]:
             continue
         p = e.payload or {}
         code, detail = _pr.split_reason(p.get("reason"))
-        if START_CODE not in (detail.split("|") if code == _pr.FLAPPING and detail else (code,)):
+        if not {START_CODE, NO_LOOP_HOST}.intersection(detail.split("|") if code == _pr.FLAPPING and detail else (code,)):
             break
         first = i
     return first
@@ -77,13 +79,14 @@ def _loops_on_host(conn, task, host: Optional[str], now: int) -> bool:
 
 
 def wake_text(task_id: str, reason: str, minutes: int, host: Optional[str], board: Optional[str],
-              loop_on_host: bool, late: Optional[str] = None) -> str:
+              loop_on_host: bool, late: Optional[str] = None, doorless: Optional[str] = None) -> str:
     from hermes_cli import kanban_db as _kb
     from hermes_cli.fleet_placement.admission import START_OFF_REL
     if not loop_on_host:
+        why = late or doorless
         return (f"{task_id} is ready and the Studio start line has refused it for {minutes} min: {reason}. Its agent loop "
-                f"would run on the Studio{f' ({late})' if late else ''}, so `kanban admit` does not help. What moves it: " + (
-                "the line clearing" if late else
+                f"would run on the Studio{f' ({why})' if why else ''}, so `kanban admit` does not help. What moves it: " + (
+                "the line clearing" if late else "that provider on a pool host, or another model for the card" if doorless else
                 f"{'another host than ' + host if host else 'a pool host'} that can run its loop (green in "
                 "state/loop-host-readiness.txt for the running commit, has not refused this card, serves its assignee and its provider "
                 "login; no `loop: studio` line)") +
@@ -101,7 +104,7 @@ def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, bo
     """Write the wakes due this tick for ``waits`` (``{task id: wait reason}``). Returns the ids woken. The dispatcher's
     ``routed`` says whether a host the card is routed to can still run its loop, and its pin (``kanban_loop_host``)."""
     from hermes_cli import kanban_db as _kb
-    from hermes_cli.kanban_loop_host import overdue
+    from hermes_cli.kanban_loop_host import NO_LOOP_HOST, no_door, overdue
     from hermes_cli.studio_agent_pause import is_load_wait
     after = after_seconds(kcfg)
     if after is None:
@@ -109,7 +112,7 @@ def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, bo
     now = int(time.time()) if now is None else int(now)
     woke = []
     for tid, reason in (waits or {}).items():
-        if not is_load_wait(reason):
+        if not (is_load_wait(reason) or str(reason).startswith(NO_LOOP_HOST + " ")):    # the line holds for both
             continue
         try:
             task = _kb.get_task(conn, tid)
@@ -125,7 +128,8 @@ def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, bo
                 continue
             left, host = routed(task)
             on_host = _loops_on_host(conn, task, host, now) and left
-            text = wake_text(tid, reason, (now - since) // 60, host, board, on_host, overdue(conn, tid))
+            text = wake_text(tid, reason, (now - since) // 60, host, board, on_host, overdue(conn, tid),
+                             None if on_host else no_door(task, _kb.get_lane_model_override(conn, assignee=task.assignee)))
             with _kb.write_txn(conn):
                 _kb._append_event(conn, tid, WAKE_EVENT, {"source": WAKE_SOURCE, "held_since": since, "text": text})
             woke.append(tid)

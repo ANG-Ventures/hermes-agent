@@ -24,7 +24,7 @@ import time
 import socket
 from dataclasses import dataclass, field
 from agent.deadline import poll_until
-from hermes_cli.kanban_slow_write import TxnClock
+from hermes_cli.kanban_slow_write import TimedConnection, TxnClock
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing, is_busy_error
 from pathlib import Path
 from typing import Any, Optional
@@ -93,9 +93,8 @@ def _sqlite_connect(path: Path) -> sqlite3.Connection:
         _refuse_archived_tombstone(path)
     conn = connect_tracked(
         path,
-        connect_fn=sqlite3.connect,
-        isolation_level=None,
-        timeout=busy_timeout_ms / 1000.0,
+        connect_fn=sqlite3.connect, factory=TimedConnection,
+        isolation_level=None, timeout=busy_timeout_ms / 1000.0,
     )
     try:
         # The (dev, ino) of the file this connection has OPEN, for board_for_conn: the path can be
@@ -2264,6 +2263,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
     since those side effects would fire while the outer txn can still roll back.
     """
     from hermes_cli.kanban_linear_checkpoint import name_refusal
+    from hermes_cli.kanban_lock_time import commit
 
     _kb._assert_not_delegated_child_mutation(_main_db_file(conn))
     if getattr(conn, "in_transaction", False):
@@ -2290,7 +2290,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
             conn.execute(f"RELEASE {savepoint}")
         return
 
-    clock = TxnClock()
+    clock = TxnClock(conn)
     with clock:
         _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
     _post_commit_open(conn)
@@ -2311,7 +2311,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
         raise
     else:
         try:
-            _execute_boundary_with_retry(conn, "COMMIT")
+            commit(conn, clock)
         except Exception:
             # COMMIT exhausted retries with the txn still open; roll back so the
             # connection isn't poisoned for the next BEGIN IMMEDIATE.

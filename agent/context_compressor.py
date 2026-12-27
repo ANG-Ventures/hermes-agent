@@ -61,6 +61,7 @@ from agent.model_metadata import (
 )
 from agent.replayed_reasoning import codex_reasoning_replay_tokens, strip_opaque_replay_items
 from agent.context_default_record import last_defaulted_context_length
+from agent.custom_entry_pool import live_entry_name
 from agent.redact import redact_derived_text, redact_sensitive_text, redact_signing_material
 from session_rules import turns as _turns, voice_transcripts as _voice_transcripts
 from session_rules.checkpoints import newest_checkpoint_carrier, without_checkpoints
@@ -2163,7 +2164,7 @@ class ContextCompressor(
         if self._resolved_context_length is None:
             self._resolved_context_length = get_model_context_length(
                 self.model, base_url=self.base_url, api_key=self.api_key, config_context_length=self._config_context_length,
-                provider=self.provider, custom_providers=self.custom_providers)
+                provider=self.provider, custom_providers=self.custom_providers, requested_provider=self.requested_provider)
             self._context_default = (self.model, self.base_url, last_defaulted_context_length())  # agent.context_pin label
             # Raise-only small-context floor; must run after context_length resolves and before threshold_tokens derives.
             self.threshold_percent = self._effective_threshold_percent(self._resolved_context_length, self._base_threshold_percent)
@@ -3678,9 +3679,8 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         agent = owner() if callable(owner) else None
         on_owner_route = agent is not None and (agent.provider, agent.base_url) == (self.provider, self.base_url)
         return {
-            "model": self.model, "provider": self.provider, "base_url": self.base_url,
-            "api_key": self.api_key, "api_mode": self.api_mode,
-            "requested_provider": getattr(agent if on_owner_route else self, "requested_provider", ""),
+            "model": self.model, "provider": self.provider, "base_url": self.base_url, "api_key": self.api_key, "api_mode": self.api_mode,
+            "requested_provider": getattr(agent if on_owner_route else self, "requested_provider", "") or live_entry_name(self),
         }
 
     def _summary_refusal_call_route(self, route: dict[str, Any]) -> dict[str, Any]:

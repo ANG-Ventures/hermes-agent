@@ -3,11 +3,14 @@
 The dispatcher starts this module where it starts ``hermes chat`` today, so its pid is the worker pid: claim, liveness,
 timeout and exit receipt are unchanged. It claims the owner grant, sends the loop a per-run home and environment over
 ONE ssh connection, then blocks on that pipe and answers the loop's requests (one JSON line each,
-``hermes_cli.kanban_loop_remote``) with the existing kanban handlers. The grant, the run id and ``auth.json`` never leave
-this host, and the board is opened only here. No timer thread: the loop's ``tick`` carries the heartbeat.
+``hermes_cli.kanban_loop_remote``) with the existing kanban handlers. The grant and ``auth.json`` never leave this
+host, the loop is not told its run id, and the board is opened only here. No timer thread: the loop's ``tick`` carries
+the heartbeat.
 
 This process lives as long as the run, so a deploy can replace the tree under it. Its imports are pinned to the commit
-it started from (``hermes_cli.pinned_imports``), which is also the commit the loop runs. Third-party imports stay in the
+it started from (``hermes_cli.pinned_imports``), which is also the commit the loop runs. For a host that does not have
+the last deploy yet the dispatcher names the commit before it (:data:`COMMIT_ENV`), and this process then runs that
+commit's stub (:func:`_main_at`), so the two ends of the protocol are always one commit. Third-party imports stay in the
 venv it started in (:func:`stub_argv`).
 
 Every import beyond the standard library and the stdlib-only ``_startup_fast`` is inside a function: the dispatcher
@@ -17,6 +20,7 @@ imports this module only for an opted-in card, and then only for :func:`opted_in
 from __future__ import annotations
 
 import base64
+import functools
 import gzip
 import io
 import json
@@ -41,6 +45,7 @@ HOST_GATE = "/opt/hermes-gate/hooks/gate_portable.py"
 INFRA_EXIT = 126           # in kanban_db.KANBAN_INFRA_EXIT_CODES: requeue, no failure counted
 FREE_LOSSES = 3            # connection losses per card before a loss exits 1 and the normal counter applies
 EXIT_WAIT_SECONDS = 60     # the loop's own teardown after its receipt, then ssh is ended
+COMMIT_ENV = "HERMES_KANBAN_LOOP_COMMIT"     # dispatcher to stub: the commit both ends run; internal, not a setting
 STARTED, REFUSED, LOST = "loop_host_started", "loop_host_refused", "loop_host_lost"
 
 # What the dispatcher stamped on this process that the loop needs too. The grant, run id, claim lock, board path and
@@ -51,12 +56,12 @@ _SPAWN_NAMES = (
     "KANBAN_PLACEMENT_CAPS", "KANBAN_DEADLINE_EPOCH", "KANBAN_MAX_RUNTIME_S", "TERMINAL_TIMEOUT",
     "TERMINAL_MAX_FOREGROUND_TIMEOUT", "HERMES_PROFILE", "HERMES_SESSION_SOURCE", "HERMES_TENANT", "GH_CALLER",
     "HERMES_GATEWAY_INSTALL_DISABLED", "BROWSER_LEASE_URL", "BROWSER_LEASE_TOKEN", "BROWSER_LEASE_CLASS",
-    "BROWSER_LEASE_EXPIRES_AT", "BROWSER_RUN_TOKEN")
+    "BROWSER_LEASE_EXPIRES_AT", "BROWSER_RUN_TOKEN", "HERMES_ONLY_MODEL_ENDPOINT", "HERMES_MODEL_TEST_RIG")
 # Never taken from the profile's .env, like every HERMES_KANBAN_* name: board authority, and what is the host's own.
 _NEVER_SENT = frozenset({
     "KANBAN_OPERATOR_TOKEN", "KANBAN_WORKER_PLACEMENT", "HERMES_HOME", "HOME", "PATH", "PYTHONPATH", "TMPDIR",
     "MEM0_CA_BUNDLE"})      # a file of the Studio's
-_SKILLS = re.compile(r"^(?:~|\$HOME|\$\{HOME\}|/Users/[^/]+)/\.hermes/skills-shared(?=/|$)")
+_SKILLS = re.compile(r"^(?:~|\$HOME|\$\{HOME\}|/(?:Users|home)/[^/]+)/\.hermes/skills-shared(?=/|$)")
 _HOST_SKILLS = "${HOME}/.hermes-worker/skills-shared"     # the hosts' existing one-way mirror
 MEMORY = "mem0.json"
 # A key in that file -> the variable the provider also reads it from.
@@ -72,16 +77,42 @@ def runtime_commit() -> Optional[str]:
     return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
 
 
+def previous_commit() -> Optional[str]:
+    """Full sha deployed here before this process's tree's own, from the checkout's log of HEAD; None when that cannot be
+    read or does not name HEAD. What a pool host may still have right after a deploy."""
+    try:
+        moves = (ROOT / ".git" / "logs" / "HEAD").read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return None
+    return _deployed_before(moves, runtime_commit())
+
+
+@functools.lru_cache(maxsize=1)      # a dispatcher tick asks for every card, about the same log
+def _deployed_before(moves: str, head: Optional[str]) -> Optional[str]:
+    """The commit before ``head`` in a log of HEAD. A move back to an earlier commit takes back what came after it: the one
+    a rollback left is not the one before (t_17bbd9ce)."""
+    before: dict[Optional[str], Optional[str]] = {}      # each commit not taken back -> the one before it
+    last: Optional[str] = None
+    for sha in (sha for move in moves.splitlines() for sha in move.split(" ", 2)[:2] if sha.strip("0")):
+        while sha in before and last != sha:
+            last = before.pop(last)
+        before.setdefault(sha, last)
+        last = sha
+    return before.get(head)
+
+
 def opted_in(task: Any) -> bool:
     """Whether a card that is to loop on a host can. No for a goal-loop card (its judge loop reads the board in
-    process) and for a native-lane profile (it runs no agent loop): each runs the old way."""
+    process) and for a native-lane profile (it runs no agent loop): each runs the old way. No as well for an assignee
+    that is no profile at all (``human:<name>``, the review-hold lane): its name is refused with ValueError, and a
+    dispatch tick that asks about such a card must get an answer, not the exception."""
     from hermes_cli.kanban_native_worker import worker_command
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
     if not (task.assignee and runtime_commit()) or task.goal_mode:
         return False
     try:
         return worker_command(resolve_profile_env(normalize_profile_name(task.assignee))) is None
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         return False
 
 
@@ -262,11 +293,15 @@ def _add_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
 
 def home_tar(home: Path) -> bytes:
     """The per-run home: derived config, soul, memory settings, and the provider and enabled plugins (the model lane is
-    one of them)."""
+    one of them). The profile's ``prompt-trim.off`` is not sent: the config that is sent says off instead."""
     import hermes_yaml as yaml
+    from agent.prompt_trim import OFF_FILE
     from hermes_cli.config import read_user_config_raw
     cfg = read_user_config_raw(home / "config.yaml")
-    text = yaml.safe_dump(derive_config(cfg), sort_keys=False).encode()
+    sent = derive_config(cfg)
+    if (home / OFF_FILE).exists():
+        sent["agent"] = {**(sent.get("agent") or {}), "prompt_trim": {"enabled": False}}
+    text = yaml.safe_dump(sent, sort_keys=False).encode()
     out = io.BytesIO()
     with _HomeTar.open(fileobj=out, mode="w:gz", dereference=True) as tar:
         _add_bytes(tar, "config.yaml", text)
@@ -287,14 +322,19 @@ def host_ssh_argv(host: Any, remote: str) -> list[str]:
 
 
 def placed_ssh_argv(remote: str) -> list[str]:
-    """argv of one connection to this run's placed host that runs ``remote`` there."""
+    """argv of one connection to this run's placed host that runs ``remote`` there. The connection's systemd scope holds
+    the whole worker, so it is registered for the run first: the release records the run's memory from the registered
+    scopes (``kanban_headroom.measure_run_footprint``), and without this one it read only those of this side's own
+    file reads (an attach), about 0.01 GB (t_338ca78b). In bash by name: the host's login shell can be another."""
     from hermes_cli.kanban_worker_pool import PoolHost
+    from terminal_backends.ssh import _register_scope
     placed = json.loads(os.environ["KANBAN_WORKER_PLACEMENT"])
     env = placed["env"]
     host = PoolHost(name=placed["host"], ssh_host=env["TERMINAL_SSH_HOST"], ssh_user=env["TERMINAL_SSH_USER"],
                     ssh_port=int(env.get("TERMINAL_SSH_PORT") or 22), ssh_identity=env.get("TERMINAL_SSH_KEY"),
                     slots=None, capacity_pct=100.0, absence="", profiles=(), state="up", enabled=True, priority=0)
-    return host_ssh_argv(host, remote)
+    register = _register_scope(env.get("TERMINAL_SSH_CONTROL_SCOPE") or "")
+    return host_ssh_argv(host, (f"bash -c {shlex.quote(register)}; " if register else "") + remote)
 
 
 def boot_remote(commit: str, entry: str = "hermes_cli.kanban_loop_remote", before: str = "") -> str:
@@ -484,7 +524,21 @@ def serve(proc: subprocess.Popen, start: dict, stub: Stub) -> int:
     return stub.ended(rc) if stub.code is None else stub.code
 
 
+def _main_at(commit: str) -> int:
+    """:func:`main` of ``commit``'s own copy of this module, every import after it from ``commit`` too. A commit that is
+    not in this checkout raises: no other one may run in its place."""
+    import importlib
+    from hermes_cli.pinned_imports import pin_imports
+    pin_imports(ROOT, commit)
+    then = importlib.import_module("hermes_cli.kanban_loop_stub")     # this one is ``__main__``
+    vars(then)["runtime_commit"] = lambda: commit                     # its own answer is the tree's HEAD
+    return then.main()
+
+
 def main() -> int:
+    asked = os.environ.pop(COMMIT_ENV, None)
+    if asked and asked != runtime_commit():
+        return _main_at(asked)
     from hermes_cli.pinned_imports import pin_imports
     commit = runtime_commit() or ""
     try:
@@ -494,22 +548,33 @@ def main() -> int:
     from agent.delegation_context import claim_kanban_worker_authority
     claim_kanban_worker_authority()
     home = Path(os.environ["HERMES_HOME"])
+    from agent.redact_home_files import masks_for_loop
     from hermes_cli.config import load_config_readonly
     from hermes_cli.env_loader import load_hermes_dotenv
     from hermes_cli.kanban_provider_health import _usage_registry_path
     from hermes_cli.model_registry import slot_view
     from hermes_cli.process_env_files import apply_process_env_files
+    from hermes_constants import hermes_home_key
     env, secret_names = loop_env(home)  # before this process loads the profile's .env for its own handlers
     load_hermes_dotenv(hermes_home=home)
     apply_process_env_files(load_config_readonly())
+    from agent.only_model_endpoint import real_start_refusal
+    if refusal := real_start_refusal("kanban worker"):
+        from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+        from hermes_cli.kanban_worker_exit import write_exit_status
+        _log(refusal)
+        write_exit_status(KANBAN_TERMINAL_PROVIDER_EXIT_CODE)
+        return KANBAN_TERMINAL_PROVIDER_EXIT_CODE
     stub = Stub(commit)
     if not stub.kt.register_current_worker_from_env():
         return 0                        # the run was already reclaimed
     stub.on_tick({})                    # seeds the comment watermark: what is on the card now is in kanban_show
     _log(f"loop on {stub.host} at {commit[:12]}; environment names sent: {' '.join(sorted(env))}")
+    masks = masks_for_loop(hermes_home_key(home))  # digests only: this adds no value to what is sent
+    _log("credential digests sent: " + (str(sum(map(len, masks["sizes"].values()))) if masks else "none, masking is off"))
     registry = _usage_registry_path()   # the lane plugins mint ``claude-alr`` only where they can read it
     start = {"commit": commit, "task": stub.task, "argv": sys.argv[1:], "env": env, "secret_names": secret_names,
-             "profile": os.environ["HERMES_PROFILE"], "home": base64.b64encode(home_tar(home)).decode(),
+             "masks": masks, "profile": os.environ["HERMES_PROFILE"], "home": base64.b64encode(home_tar(home)).decode(),
              "slots": slot_view(),      # a file of the root, not the profile; a bare ``opus`` gets no cache markers
              "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else ""}
     proc = subprocess.Popen(ssh_argv(commit, stub.task), stdin=subprocess.PIPE, stdout=subprocess.PIPE)

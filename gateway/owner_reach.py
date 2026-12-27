@@ -12,9 +12,10 @@ reach no gateway: they are read from the host's text store before every text and
 Each gateway is its own process, so each writes a small beat file under ``<root>/state/owner-reach/gateways``:
 since when it has listened without a gap, up to when every platform is known to have been read, and the owner's last
 event there. A text or call needs every live gateway on this host that runs such a platform to have been read up to
-the due time; while one still starts, it waits. A gateway that restarted, reconnected or does not report since the
-question was asked means "unknown", and so does a clock set back. Unknown means no text, no call. Known limit: a clock that jumps forward makes a question look older than it is, so its
-text can go out early.
+the due time. While one still starts, does not report or has not read that far, it waits, at most ``HOLD_S`` past the due time. A gateway that
+restarted or reconnected since the question was asked means "unknown", and so does a clock set back. Unknown means no
+text, no call. Known limit: a clock that jumps forward makes a question look older than it is, so its text can go out
+early.
 
 The hooks on the intake and turn paths (``_hook``) never raise into their caller; one that fails is a gap.
 
@@ -59,7 +60,7 @@ CALL_AFTER_TEXT_S = 15 * 60
 TICK_S = 15
 BEAT_STALE_S = 120  # also the slack for gateway_state.json, which is re-stamped every 60 s
 RETRY_S = 60  # another session texted him inside the door's 10-minute gap
-HOLD_S = 15 * 60  # how long such a text may wait before it is dropped
+HOLD_S = 15 * 60  # how long past its due time such a text, or a send held by a ``_NotYet``, may wait before it is dropped
 TEXTS_A_DAY = 8  # calls have no cap of their own: each needs its own delivered text
 MAX_CHARS = {"text": 400, "call": 300}  # get_attention.py's own limits
 DOOR_TIMEOUT_S = {"text": 1000, "call": 1200}  # above get_attention.py's own bounds
@@ -73,6 +74,10 @@ INBOX_READ_CAP_S = 2.0
 CODE_CAP_S = 20.0  # the reader of his texts can hold the ledger's lock while it sends one
 CHAT_LINK_CAP_S = 10.0
 _NAMED_ASK = re.compile(r"\b(A\d+): ")  # as ``approve.py blocking-brief`` names each ask it reads out
+
+
+class _NotYet(str):
+    """An unknown that can still clear up by itself: it holds a send back and drops the question only after ``HOLD_S``."""
 
 
 @dataclass
@@ -284,13 +289,16 @@ class OwnerReach:
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
             logger.warning("owner reach: state not readable, question dropped", exc_info=True)
             return f"unknown: {type(exc).__name__}", 0.0
-        why = why or next((b for b in beats if isinstance(b, str)), "")
+        reasons = [b for b in beats if isinstance(b, str)]
+        why = why or next((b for b in reasons if not isinstance(b, _NotYet)), "")
+        if reasons and not why:
+            return reasons[0] if self.clock() >= q.hold_until else "", 0.0
         ats = [b for b in beats if isinstance(b, float)]
         return why, min(ats, default=0.0)
 
     def _gateway_beat(self, home: Path, q: _Question) -> float | str | None:
-        """Up to when the gateway has handled its events, a reason to drop ``q``, or None when it does not count:
-        down all along, or without a platform that has an owner id."""
+        """Up to when the gateway has handled its events, a reason to drop ``q`` (``_NotYet``: to wait), or None when it
+        does not count: down all along, or without a platform that has an owner id."""
         from gateway.status import (
             live_gateway_pid_for_home, normalize_updated_at, read_runtime_status, runtime_status_pid_is_live)
         name = "default" if home == self.root else home.name
@@ -299,10 +307,13 @@ class OwnerReach:
         state = read_runtime_status(path)
         beat_path = self._beat_path(name)
         beat = json.loads(beat_path.read_text(encoding="utf-8-sig")) if beat_path.exists() else None
+        event = beat and beat["owner"]
+        if event and event["at"] >= q.since:  # also in an old beat: the process that wrote it may be gone
+            return f"owner event: {event['platform']} {event['kind']} on {name}"
         serves = self.serves if own else beat is None or beat.get("serves", True)
         if (not own and state and (state.get("gateway_state") == "starting" or not serves)
                 and runtime_status_pid_is_live(state) and (beat is None or beat["pid"] != state["pid"])):
-            return 0.0  # its first beat tells whether it counts: wait for that
+            return _NotYet(f"unknown: {name} is still starting")  # its first beat tells whether it counts
         if not serves:
             return None
         if not own:
@@ -317,12 +328,13 @@ class OwnerReach:
                 down_before = stamp and datetime.fromisoformat(stamp).timestamp() < q.since - BEAT_STALE_S
                 return None if down_before else f"unknown: {name} stopped after the question"
         if beat is None or beat["pid"] != (state["pid"] if state and not own else os.getpid()) or abs(self.clock() - beat["at"]) > BEAT_STALE_S:
-            return f"unknown: {name} does not report"
-        event = beat["owner"]
-        if event and event["at"] >= q.since:
-            return f"owner event: {event['platform']} {event['kind']} on {name}"
+            return _NotYet(f"unknown: {name} does not report")
         if beat["listening_since"] is None or beat["listening_since"] > q.since:
             return f"unknown: {name} was not listening the whole time ({beat['deaf']})"
+        # After a stall the platform's next answer still brings what he sent meanwhile, also when the last read before
+        # it had reached the due time.
+        if beat["heard_until"] < q.due or self.clock() - beat["heard_until"] > BEAT_STALE_S:
+            return _NotYet(f"unknown: {name} is behind with reading its input")
         return float(beat["heard_until"])
 
     def _hand_contact(self, q: _Question) -> str:
@@ -484,7 +496,7 @@ class OwnerReach:
                 await self._drop(q, why)
                 return
             if heard_until < q.due:
-                await self._log(f"{kind}_refused", q.key, why="a gateway started just before the send")
+                await self._log(f"{kind}_refused", q.key, why="a gateway started or went quiet just before the send")
                 return  # the next tick decides again
             dialled = True
             rc, out = await self._door(kind, q, text, send)
@@ -520,6 +532,7 @@ class OwnerReach:
             if q.called:
                 await self._drop(q, "covered by the call about another ask")
             q.texted, q.due = True, self.clock() + CALL_AFTER_TEXT_S
+            q.hold_until = q.due + HOLD_S
         elif rc == _NOT_NOW and not q.ask_id and self.clock() + RETRY_S <= q.hold_until:
             q.due = self.clock() + RETRY_S
         else:
@@ -845,7 +858,7 @@ def _intake(runner: Any, ids: dict[str, frozenset[str]]) -> tuple[str, Optional[
             if platform.value not in ids:
                 continue
             age = adapter.intake_age
-            if age is None or age > BEAT_STALE_S:
+            if age is None:
                 return f"{platform.value} intake not certain", 0.0
             oldest = max(oldest or 0.0, age)
     return "", oldest

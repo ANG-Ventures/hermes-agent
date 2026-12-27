@@ -25,6 +25,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from terminal_backends.loop_oom_order import protect_loop
+
 TICK_SECONDS = 20.0         # one request for the operator's new comments and the heartbeat
 END_GRACE_SECONDS = 30.0    # after the input closes: SIGTERM, this long to finish, SIGKILL
 REGISTRY = "usage-registry.json"
@@ -235,7 +237,7 @@ def send_transcript_home(link: Link, home: Path) -> None:
 
 def make_home(start: dict, runs: Path) -> Path:
     """The per-run home, mode 700, as ``<run dir>/profiles/<profile>`` so the profile keeps its name. The directory is
-    named for the card plus a random tail, not for the run id, which never leaves the Studio."""
+    named for the card plus a random tail, not for the run id, which the loop is not told."""
     runs.mkdir(parents=True, exist_ok=True)
     home = Path(tempfile.mkdtemp(prefix=f"{start['task']}-", dir=runs)) / "profiles" / start["profile"]
     home.mkdir(parents=True, mode=0o700)
@@ -267,12 +269,16 @@ def main() -> None:
         os.setsid()  # windows-footgun: ok — pool hosts are POSIX
     start = link.read_start()
     check_ready(start)
+    protect_loop()      # before this process starts anything
     home = make_home(start, Path.home() / ".hermes-worker" / "runs")
     os.environ.update(start["env"])
     # Set here, not sent: the marker only tells this process apart from its children. The grant is the stub's.
     os.environ.update(HERMES_HOME=str(home), HERMES_KANBAN_OWNER_PID=str(os.getpid()), HERMES_KANBAN_DB=NO_BOARD,
                       HERMES_KANBAN_EXIT_FILE="forwarded-to-the-stub",
                       HERMES_USAGE_REGISTRY=str(home.parents[1] / "config" / REGISTRY))
+    from agent.redact_home_files import take_masks
+    from hermes_constants import hermes_home_key
+    take_masks(hermes_home_key(home), start.get("masks"), {name: start["env"][name] for name in start["secret_names"]})
     os.chdir(os.environ["HERMES_KANBAN_WORKSPACE"])
     link.watch()
     link.request("hello", home=str(home), transcript=str(home / "state.db"))

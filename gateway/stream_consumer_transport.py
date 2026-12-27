@@ -32,6 +32,8 @@ class StreamTransportMixin:
     adapter: Any
     cfg: Any
     _text_held: Any
+    _settled_clean: Any
+    _settled_display: Any
     _withdraw_requested: Any
     _publish_held_text: Any
 
@@ -252,7 +254,7 @@ class StreamTransportMixin:
             return False
         try:
             await self.adapter.abandon_open_draft(
-                self.chat_id, (not held and self._last_sent_text) or self._clean_for_display(self._close_held_text()),
+                self.chat_id, (not held and self._last_sent_text) or self._settled_clean(self._close_held_text()),
                 metadata=self._draft_metadata())
         except Exception as e:
             logger.debug("abandon_open_draft failed (best-effort): %s", e)
@@ -374,8 +376,8 @@ class StreamTransportMixin:
         # Native and draft frames are append-only streams (Slack refuses a frame that rewrites sent
         # text): they go out unmasked; the edit and first-send paths below are masked (t_abd83687).
         # Known limit (accepted 2026-11-28): a streamed Slack reply holding a card keeps the whole number here.
-        text = (self._display_text(text) if redacted and not finalize
-                else self._clean_for_display(text, mask=False))
+        text = (self._settled_display(text) if redacted and not finalize
+                else self._settled_clean(text, mask=False))
         # Stream-is-the-message draft frames must stay prefix-stable: a closing ```
         # on a mid-code-block frame makes frame N not a prefix of N+1 and the
         # connector re-appends the whole snapshot.  The final is still fence-closed.

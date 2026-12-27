@@ -42,7 +42,7 @@ from .temporal_parse import created_at_in_window, parse_temporal_window
 from . import conclude_gate
 from . import gbrain_recall
 from . import history_hint
-from . import owner_rule
+from . import learned_date, owner_rule
 from . import save_text
 from .rerank_guard import (
     RERANK_BUILTIN,
@@ -177,7 +177,7 @@ class _TurnSearch:
     ``breaker_open``. The worker never touches the breaker; only the consuming turn does."""
 
     __slots__ = ("provider", "session_id", "query", "status", "reason", "started", "deadline",
-                 "done", "result", "error", "answered", "consumed")
+                 "done", "result", "error", "answered", "consumed", "late")
 
     def __init__(self, provider: Any, session_id: str, query: str, wait_s: float,
                  status: str = "started", reason: str = ""):
@@ -192,6 +192,7 @@ class _TurnSearch:
         self.result = ""
         self.error: Optional[BaseException] = None
         self.answered = False   # the store answered the /search
+        self.late = ""   # what the store answered from when its full answer would have missed the wait
         self.consumed = False
 
 
@@ -911,6 +912,7 @@ class Mem0MemoryProvider(MemoryProvider):
         self._gbrain_cfg = gbrain_recall.load_gbrain_config(None)
         self._gbrain_block = "mem0_gbrain"
         self._gbrain_enabled = False
+        self._gbrain_hidden: tuple = ()  # private slug prefixes this chat may not see
         self._gbrain_prefetch_enabled = False
         self._gbrain_search_enabled = False
         # lcm_grep hint for identifier queries (default off; t_1d8d5081).
@@ -1614,13 +1616,10 @@ class Mem0MemoryProvider(MemoryProvider):
         # reply is byte-identical to a mem0-only reply.
         self._gbrain_block, gb_raw = gbrain_recall.gbrain_block(self._config)
         self._gbrain_cfg = gbrain_recall.load_gbrain_config(gb_raw)
-        self._gbrain_enabled = self._truthy(self._gbrain_cfg.get("enabled", False))
-        self._gbrain_prefetch_enabled = self._gbrain_enabled and self._truthy(
-            self._gbrain_cfg.get("prefetch_enabled", True)
-        )
-        self._gbrain_search_enabled = self._gbrain_enabled and self._truthy(
-            self._gbrain_cfg.get("search_enabled", True)
-        )
+        (self._gbrain_enabled, self._gbrain_prefetch_enabled, self._gbrain_search_enabled,
+         self._gbrain_hidden) = gbrain_recall.leg_state(
+            self._gbrain_block, gb_raw, self._gbrain_cfg, self._truthy,
+            kwargs.get("chat_id"), kwargs.get("thread_id"))
         # `mem0_history_hint` block (default OFF): an identifier-shaped mem0_search query gets an
         # additive `history_hint` key pointing the model at lcm_grep. Off -> byte-identical reply.
         self._history_hint_cfg = history_hint.load_history_hint_config(
@@ -2147,7 +2146,8 @@ class Mem0MemoryProvider(MemoryProvider):
         """Run the read-only gbrain document leg (Phase 2b). Returns
         [{file,title,score,line,docid}] pointers, and is
         degraded-safe — ANY failure (serve down, auth broken, deadline hit) -> []
-        so a down gbrain never breaks a turn and never falls back to blocking."""
+        so a down gbrain never breaks a turn and never falls back to blocking.
+        Pages under a `private_slug_prefixes` prefix this chat is not listed for are dropped here."""
         if not self._gbrain_enabled:
             return []
         cfg = self._gbrain_cfg
@@ -2160,14 +2160,15 @@ class Mem0MemoryProvider(MemoryProvider):
                 logger.error("gbrain document leg off: %s", e)
             return []
         try:
-            return gbrain_recall.gbrain_search(
+            rows = gbrain_recall.gbrain_search(
                 query,
-                limit=int(limit),
+                limit=int(limit) + (gbrain_recall.HIDDEN_EXTRA_ROWS if self._gbrain_hidden else 0),
                 min_score=float(cfg.get("min_score", 0.5)),
                 deadline_s=float(deadline_s),
                 url=url,
                 creds_path=creds_path,
             )
+            return gbrain_recall.visible(rows, self._gbrain_hidden, int(limit)) if self._gbrain_hidden else rows
         except Exception as e:  # belt-and-suspenders; gbrain_search already swallows
             logger.debug("gbrain prefetch leg failed: %s", e)
             return []
@@ -2254,12 +2255,12 @@ class Mem0MemoryProvider(MemoryProvider):
     def _run_turn_search(self, job: "_TurnSearch") -> None:
         """Worker: fill the handle, release its in-flight slot. No breaker state is changed here.
         The store exchange ends by started + _TURN_SEARCH_DEADLINE_S whatever the store does."""
-        def _answered() -> None:
-            job.answered = True
+        def _answered(late: str = "") -> None:
+            job.answered, job.late = True, late
         try:
             job.result = self._mem0_prefetch_leg(
                 job.query, on_answer=_answered,
-                deadline=job.started + _TURN_SEARCH_DEADLINE_S, log_qtext=False)
+                deadline=job.started + _TURN_SEARCH_DEADLINE_S, answer_by=job.deadline, log_qtext=False)
         except Exception as e:
             job.error = e
             logger.debug("mem0 turn search failed: %s", _error_fields(e))
@@ -2299,7 +2300,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     mem0_text = handle.result or ""
                     if handle.answered:
                         self._recall_side()._record_success()
-                    self._log_turn_wait(handle, "ok", waited)
+                    self._log_turn_wait(handle, "ok", waited, f" late={handle.late}" if handle.late else "")
         docs_block = ""
         if handle.session_id:
             with self._prefetch_lock:
@@ -2348,11 +2349,13 @@ class Mem0MemoryProvider(MemoryProvider):
         mem0_block = f"## Mem0 Memory\n{result}" if result else ""
         return gbrain_recall.join_blocks(mem0_block, docs_block)
 
-    def _mem0_prefetch_leg(self, query: str, *, on_answer: Optional[Callable[[], None]] = None,
-                           deadline: Optional[float] = None, log_qtext: bool = True) -> str:
+    def _mem0_prefetch_leg(self, query: str, *, on_answer: Optional[Callable[[str], None]] = None,
+                           deadline: Optional[float] = None, answer_by: Optional[float] = None,
+                           log_qtext: bool = True) -> str:
         """The mem0 half of a prefetch: Gate A, one /search, L2, L3. Returns the memory
         lines to inject ("" = inject nothing). A store error raises; the caller records it.
-        ``on_answer`` replaces the breaker reset when the store answered (current-turn jobs).
+        ``on_answer`` replaces the breaker reset when the store answered (current-turn jobs); it gets the
+        store's ``late`` mark. ``answer_by``: when the turn stops waiting, told to Hindsight only.
         ``deadline`` (current-turn jobs): the absolute time.monotonic() by which the self-host
         /search exchange ends; ``log_qtext=False`` logs the query's length instead of its text on
         the success line."""
@@ -2388,6 +2391,8 @@ class Mem0MemoryProvider(MemoryProvider):
         )
         _bound = {"deadline": deadline} if deadline is not None and isinstance(
             client, _DirectRestMem0Client) else {}
+        if answer_by is not None and self._recall_backend == "hindsight":
+            _bound["answer_by"] = answer_by
         response = client.search(
             query=query[:self._prefetch_query_chars or None], filters=self._read_filters(), rerank=_pf_rerank,
             rerank_deadline_ms=self._rerank_deadline_ms if _pf_rerank else None,
@@ -2416,7 +2421,7 @@ class Mem0MemoryProvider(MemoryProvider):
         # EXPLICIT like Gate A does — never rely on _prefetch_result being pre-cleared
         # by a preceding prefetch() (a double queue_prefetch could otherwise leave a
         # prior query's stale block; Greptile #212 P2).
-        lines = [owner_rule.line(r, self._config) for r in results if r.get("memory")] if results else []
+        lines = learned_date.lines(results, self._config, self._temporal_tz)
         text = "\n".join(f"- {l}" for l in lines)
         _injected = len(lines)
         # Final "what recall actually injected this turn" line — fires on EVERY
@@ -2439,7 +2444,10 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._is_exact_token_query(query),
                 self._prefetch_query_hash(query), len(query),
             )
-        (on_answer or self._recall_side()._record_success)()
+        if on_answer:
+            on_answer(str(response.get("late") or "") if isinstance(response, dict) else "")
+        else:
+            self._recall_side()._record_success()
         return text
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
@@ -3072,7 +3080,7 @@ class Mem0MemoryProvider(MemoryProvider):
         shown = r.get("facts") or [{"id": self._mem_id(r), "memory": r.get("memory", "")}]
         best, *others = (owner_rule.noted(f, r.get("metadata"), self._config) for f in shown)
         return {**best, "score": r.get("score", 0), **({"document_id": self._mem_id(r)} if r.get("facts") else {}),
-                **({"same_document": others} if others else {})}
+                **learned_date.field(r, self._config, self._temporal_tz), **({"same_document": others} if others else {})}
 
     @staticmethod
     def _part_of(m: dict) -> dict:
@@ -3635,7 +3643,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     continue
                 failure = e
                 # abort-on-first-error for irreversible delete (ladder the rest)
-                lost, why = {"queued_save_dropped": True} if getattr(e, "queued_save_dropped", False) else {}, str(e)[:120]
+                lost, why = {"queued_save_dropped": True} if getattr(e, "queued_save_dropped", False) else {}, str(e)[:getattr(e, "shown", 120)]
                 if lost:   # a change, so it counts against the hourly cap
                     self._ledger_append({"op": "delete", "mode": "id", "id": mid, **lost, "rows": 1, "outcome": "ok"})
                 # not for a linked or a confirmed one: the save that waits may not be what was shown
@@ -3859,8 +3867,8 @@ class Mem0MemoryProvider(MemoryProvider):
                 failure = e
                 lost = {"queued_save_dropped": True} if getattr(e, "queued_save_dropped", False) else {}
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid, **lost,
-                                     "outcome": "fail", "error": str(e)[:120]})
-                results.append({"id": mid, "outcome": "fail", "error": str(e)[:120], **lost})
+                                     "outcome": "fail", "error": str(e)[:getattr(e, "shown", 120)]})
+                results.append({"id": mid, "outcome": "fail", "error": str(e)[:getattr(e, "shown", 120)], **lost})
                 for r in ids[ids.index(mid) + 1:]:
                     results.append({"id": r, "outcome": "skipped"})
                 break

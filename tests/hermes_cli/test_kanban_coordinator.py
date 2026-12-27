@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -28,7 +29,7 @@ pytestmark = pytest.mark.platforms("posix")      # ssh, rsync and a /bin/sh stan
 REPO = Path(__file__).resolve().parents[2]
 REMOTE_CMD = f"{sys.executable} -m hermes_cli.main"
 FAKE_SSH = """#!/bin/sh
-while [ $# -gt 0 ]; do case "$1" in -o) shift 2;; -*) shift;; *) break;; esac; done
+while [ $# -gt 0 ]; do case "$1" in -o|-i) shift 2;; -*) shift;; *) break;; esac; done
 home=$(cat "$FAKE_SSH_HOSTS/$1"); shift
 HERMES_HOME="$home" HERMES_KANBAN_HOME="$home" exec /bin/sh -c "$*"
 """
@@ -97,6 +98,8 @@ def test_attachment_rows_follow_the_board_to_the_new_root(hosts):
     assert Path(row.stored_path).read_bytes() == b"the attached report"
     assert taken["dbs"]["kanban.db"]["attachments_reanchored"] == 1
     assert kco.read_pointer(b).state == kco.HERE and kco.read_pointer(b).epoch == 1
+    import socket
+    assert kco.read_pointer(b).origin == socket.gethostname() and kco.guest_home(b) == ""    # the board's first home
 
 
 def test_a_macos_root_is_rewritten_and_a_row_outside_it_is_left(tmp_path):
@@ -303,8 +306,10 @@ def test_a_lost_answer_never_leaves_two_homes_writing(hosts, monkeypatch, acts, 
     if state == "away":
         assert kco.move(plan)["epoch"] == 1
     else:
-        with pytest.raises(kco.MoveRefused, match="did not say" if deaf else "rc 255"):
+        with pytest.raises(kco.MoveRefused, match="did not say" if deaf else "rc 255") as refused:
             kco.move(plan)
+        if deaf:        # the command it prints for the old home names the hermes command of the new one
+            assert f"--ssh <how to reach it> --remote-cmd {shlex.quote(REMOTE_CMD)} --epoch" in str(refused.value)
     assert kco.read_pointer(a).state == state
     b = hosts("b")
     assert (b / "kanban.db").exists() is acts
@@ -355,7 +360,7 @@ def test_a_board_or_token_removed_on_the_new_home_does_not_come_back(hosts):
     (b / "kanban" / "operator-token").unlink()
     kb.remove_board("temporary", archive=False)
     hosts("a")
-    kco.move(kco.MovePlan(to="here"))
+    kco.move(kco.MovePlan(to="here", reach="a"))
     assert not kb.board_exists("temporary") and not (a / "kanban" / "operator-token").exists()
     assert _attachment(task)[1].id == task
 
@@ -508,7 +513,7 @@ def test_move_to_the_other_computer_work_the_card_there_and_move_back(hosts, mon
     assert Path(row.stored_path).read_bytes() == b"named board file"
 
     hosts("a")
-    back = kco.move(kco.MovePlan(to="here"))
+    back = kco.move(kco.MovePlan(to="here", reach="a"))
     assert back["epoch"] == 2 and back["to"] == there["from"]
     row, card = _attachment(task)
     assert card.status == "done"
@@ -674,3 +679,397 @@ def test_the_move_never_deletes_or_moves_a_directory_whole(tmp_path):
     with pytest.raises(kco.MoveRefused, match="not a staging directory"):
         kco._discard(tmp_path, f"in-/../../{kco.STAGING}/..")
     assert kept.is_dir()
+
+# -- readers inside a long-lived process: with the board away, each one's answer is the home's (t_6701f86d) --------
+
+def _board_on_b_stale_copy_on_a(hosts) -> tuple:
+    """The board lives on b; a holds an older copy with one card the board no longer shows that way, and points at b."""
+    a = hosts("a")
+    with kbc.connect_closing() as conn:
+        kb.create_task(conn, title="only in the stale copy", assignee="alpha")
+    kco.write_pointer(a, kco.Pointer(kco.AWAY, "b-host", "b", REMOTE_CMD, 1))
+    hosts("b")
+    with kbc.connect_closing() as conn:
+        task = kb.create_task(conn, title="lives on b", assignee="alpha")
+    return a, task
+
+
+def test_slash_typed_in_a_chat_is_answered_by_the_boards_home(hosts):
+    from hermes_cli import kanban
+    _a, task = _board_on_b_stale_copy_on_a(hosts)
+    at_home = {rest: kanban.run_slash(rest) for rest in (
+        "--board default list", f"show {task}", "help", "--board default list --nope")}
+    assert task in at_home["--board default list"] and "only in the stale copy" not in at_home["--board default list"]
+    hosts("a")
+    assert {rest: kco.run_slash(rest) for rest in at_home} == at_home
+    made = kco.run_slash("--board default create 'typed on a' --assignee alpha", session_id="sess-a")
+    # a caller that acts on the new card gets its id from the create on the home; a refusal that repeats the words has none
+    text, second = kco.run_slash_created("--board default create 'a card to act on' --assignee alpha", session_id="sess-a")
+    assert second and text.startswith(f"Created {second}")
+    refused, none = kco.run_slash_created(f"create Draft --assignee alpha --parent 'Created {task}'", session_id="sess-a")
+    assert none is None and f"Created {task}" in refused
+    assert "is not sent there" in kco.run_slash("--board default gc")
+    assert kco.run_slash("dispatch-pause --reason x", chat_admin=False) == kanban.chat_admin_refusal("dispatch-pause", "allow_admin_from")
+    from hermes_cli import kanban_db_notify as kbn
+    new_id = made.split()[1]
+    # a raw Discord 'channel' is stored 'group' by the home's add_notify_sub, asked over the wire or on the home itself
+    wire = {"platform": "discord", "chat_id": "c1", "chat_type": "channel", "delivery_mode": "notify+wake"}
+    assert kbn.subscribe_chat(new_id, None, wire)
+    hosts("b")
+    assert kbn.subscribe_chat(task, None, {**wire, "chat_id": "c2"})
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, new_id).title == "typed on a"
+        assert [(s["platform"], s["chat_id"], s["chat_type"]) for card in (new_id, task)
+                for s in kbn.list_notify_subs(conn, card)] == [("discord", "c1", "group"), ("discord", "c2", "group")]
+    # b gave the board on and a was not told: b's old copy is not an answer
+    kco.write_pointer(hosts("b"), kco.Pointer(kco.AWAY, "c-host", "c", REMOTE_CMD, 2))
+    hosts("a")
+    assert "not forwarded again" in kco.run_slash("--board default list")
+
+
+# What the delivery loop decides with and only the board can say (gateway.kanban_watchers_notifier.board_facts).
+_BOARD_FACTS = ("suppressed", "home_echo_ids", "close_gates", "wake_noise", "red_state", "red_keys", "ready_state")
+
+
+def _notifier_deliveries(monkeypatch) -> list:
+    from types import SimpleNamespace
+    from gateway.config import Platform
+    from gateway import kanban_watchers  # noqa: F401 -- the loop's module takes the adapter lookup by name: before the patch
+    from gateway import kanban_watchers_notifier as kwn
+    monkeypatch.setattr(kwn, "_adapter_for_subscription", lambda *a, **k: object())
+    runner = SimpleNamespace(adapters={Platform.DISCORD: object()}, _profile_adapters={}, config=None,
+                             _owns_kanban_dispatcher_lock=lambda: True)
+    got = kwn._notifier_collect(runner, kb, notifier_profile="default", gc_due=True, gc_retention_days=30)
+    return [(d["board"], d["sub"]["task_id"], d["sub"]["chat_id"], d["old_cursor"], d["cursor"],
+             [(e.id, e.kind, e.payload) for e in d["events"]], d["task"],
+             {key: d[key] for key in ("home", "self_event_ids", *_BOARD_FACTS)}) for d in got]
+
+
+def test_the_notifier_claims_and_settles_on_the_boards_home(hosts, monkeypatch):
+    from gateway import kanban_watchers_notifier as kwn
+    from hermes_cli import kanban_db_notify as kbn
+    _a, task = _board_on_b_stale_copy_on_a(hosts)
+    with kbc.connect_closing() as conn:
+        kbn.add_notify_sub(conn, task_id=task, platform="discord", chat_id="c1", notifier_profile="default",
+                           delivery_mode="notify+wake")
+        waiting = kb.create_task(conn, title="waits for it", assignee="alpha", parents=[task])
+        kb.complete_task(conn, task, summary="finished on b")
+    sub = {"task_id": task, "platform": "discord", "chat_id": "c1", "thread_id": ""}
+
+    hosts("a")
+    away = _notifier_deliveries(monkeypatch)
+    assert len(away) == 1 and away[0][5][-1][1] == "completed" and away[0][6].title == "lives on b"
+    # read from the board on its home, not from the copy here: the card the close made ready rides the wake
+    assert [kid["id"] for kid in away[0][7]["ready_state"][away[0][5][-1][0]]] == [waiting]
+    assert _notifier_deliveries(monkeypatch) == []                      # claimed on the home: not claimed twice
+    kwn.sub_op("default", "rewind_notify_cursor", sub, claimed_cursor=away[0][4], old_cursor=away[0][3])
+    hosts("b")
+    assert _notifier_deliveries(monkeypatch) == away                    # the home's own tick reads the same
+    hosts("a")
+    kwn.sub_op("default", "rewind_notify_cursor", sub, claimed_cursor=away[0][4], old_cursor=away[0][3])
+    assert _notifier_deliveries(monkeypatch) == away
+    kwn.sub_op("default", "advance_notify_cursor", sub, new_cursor=away[0][4])
+    with pytest.raises(ValueError):
+        kwn.sub_op("default", "add_notify_sub", sub)
+    hosts("b")
+    with kbc.connect_closing() as conn:
+        assert kbn.list_notify_subs(conn, task)[0]["last_event_id"] == away[0][4]
+
+
+class _Chat:
+    def __init__(self):
+        self.sent, self.woken = [], []
+
+    async def send(self, chat_id, text, metadata=None):
+        self.sent.append((chat_id, text))
+
+    async def handle_message(self, event):
+        self.woken.append(event.text)
+        event._gateway_accepted = True
+
+
+def _one_gateway_tick(monkeypatch) -> _Chat:
+    """One tick of the gateway's own notifier loop on this computer; what its Discord adapter sent and woke."""
+    import asyncio
+    from gateway.config import Platform
+    from gateway.run import GatewayRunner
+    chat = _Chat()
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner._running = True
+    runner.adapters = {Platform.DISCORD: chat}
+    runner._kanban_dispatcher_lock_handle = object()
+    real_sleep = asyncio.sleep
+
+    async def sleep(delay):
+        if delay != 5:                      # 5: the loop's wait for the adapters at start
+            runner._running = False
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    asyncio.run(runner._kanban_notifier_watcher(interval=1))
+    return chat
+
+
+@pytest.mark.slow_test(180, reason="three ticks of the gateway loop, each several calls answered by the other home in "
+                                   "a child process; 59 to 63 s measured on a pool host at load 240")
+def test_the_running_gateway_tells_the_chat_about_a_card_worked_on_the_boards_home(hosts, monkeypatch):
+    from hermes_cli import kanban_db_notify as kbn
+    _board_on_b_stale_copy_on_a(hosts)
+    with kbc.connect_closing() as conn:     # made on b after the board left a: a's copy has no such card
+        task = kb.create_task(conn, title="made on b", assignee="alpha", session_id="sess-home")
+        kbn.add_notify_sub(conn, task_id=task, platform="discord", chat_id="c1", chat_type="dm",
+                           notifier_profile="default", delivery_mode="notify+wake")
+        kb.claim_task(conn, task)
+        assert kb.request_review(conn, task, summary="PR ready on b", expected_run_id=kb.get_task(conn, task).current_run_id)
+
+    hosts("a")                              # the chat's adapter stayed on the computer the board left
+    chat = _one_gateway_tick(monkeypatch)
+    assert [to for to, _text in chat.sent] == ["c1"] and task in chat.sent[0][1]
+    assert len(chat.woken) == 1 and task in chat.woken[0] and "PR ready on b" in chat.woken[0]
+    again = _one_gateway_tick(monkeypatch)                              # settled on the home: not told twice
+    assert (again.sent, again.woken) == ([], [])
+
+    hosts("b")
+    monkeypatch.setenv("HERMES_SESSION_ID", "sess-home")                # the card's own home session closes it
+    with kbc.connect_closing() as conn:
+        kb.complete_task(conn, task, summary="finished on b")
+    monkeypatch.delenv("HERMES_SESSION_ID")
+    hosts("a")
+    chat = _one_gateway_tick(monkeypatch)
+    # the line posts; the wake is the home session's own echo, which only the board can say, and is withheld
+    assert len(chat.sent) == 1 and "finished on b" in chat.sent[0][1] and chat.woken == []
+    hosts("b")
+    with kbc.connect_closing() as conn:
+        receipts = [e.payload for e in kb.list_events(conn, task) if e.kind == "notify_suppressed"]
+        assert [(r["kind"], r["reason"], r["path"]) for r in receipts] == [("completed", "own-session-echo", "notifier-wake")]
+        assert kbn.list_notify_subs(conn, task) == []                   # a finished card's subscription ends there
+
+
+def _dashboard(plugin_file: Path) -> tuple:
+    """The kanban dashboard plugin loaded from ``plugin_file`` and a signed-in client of its router."""
+    import importlib.util
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    spec = importlib.util.spec_from_file_location("kanban_dashboard_under_test", plugin_file)
+    plugin = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = plugin
+    spec.loader.exec_module(plugin)
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def signed_in(request, call_next):        # what the dashboard's auth middleware leaves on the request
+        request.state.session = SimpleNamespace(provider="oidc", display_name="Ada", user_id="ada@example.org")
+        return await call_next(request)
+    app.include_router(plugin.router, prefix="/api/plugins/kanban")
+    return plugin, TestClient(app)
+
+
+@pytest.mark.parametrize("bundled", [True, False])
+def test_the_dashboard_loads_from_a_plugins_directory_outside_the_project(hosts, tmp_path, monkeypatch, bundled):
+    """A packaged install keeps bundled plugins outside the project root (HERMES_BUNDLED_PLUGINS). With the board
+    here every route answers wherever the plugin file lies; a file the loader's directory does not hold is only
+    refused the forwarding, with the reason."""
+    store = tmp_path / "store" / "plugins"
+    shutil.copytree(REPO / "plugins" / "kanban", store / "kanban")
+    if bundled:
+        monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(store))
+    _a, task = _board_on_b_stale_copy_on_a(hosts)
+    plugin, client = _dashboard(store / "kanban" / "dashboard" / "plugin_api.py")
+    assert {type(r).__name__ for r in plugin.router.routes if hasattr(r, "methods")} == {"BoardRoute"}
+    for path in ("board?board=default", f"tasks/{task}?board=default", "boards", "config"):
+        assert client.get(f"/api/plugins/kanban/{path}").status_code == 200, path
+    hosts("a")
+    asked = client.get(f"/api/plugins/kanban/tasks/{task}?board=default")
+    if bundled:
+        assert asked.status_code == 200 and asked.json()["task"]["title"] == "lives on b"
+    else:
+        assert asked.status_code == 503 and "is not below the bundled plugins directory" in asked.json()["detail"]
+    assert client.get("/api/plugins/kanban/config").status_code == 200
+
+
+def test_the_dashboard_shows_and_writes_the_board_on_its_home(hosts):
+    plugin, client = _dashboard(REPO / "plugins" / "kanban" / "dashboard" / "plugin_api.py")
+    _a, task = _board_on_b_stale_copy_on_a(hosts)
+
+    def read() -> dict:
+        board = client.get("/api/plugins/kanban/board?board=default").json()
+        card = client.get(f"/api/plugins/kanban/tasks/{task}?board=default").json()
+        card["task"].pop("age")         # seconds since the card was made: a clock, not the board
+        return {"titles": sorted(t["title"] for col in board["columns"] for t in col["tasks"]),
+                "card": card, "missing": client.get("/api/plugins/kanban/tasks/t_nope?board=default").status_code,
+                "events": plugin.board_events("default", 0)}
+    kb.create_board("imported", name="Imported")
+    at_home = read()
+    assert at_home["titles"] == ["lives on b"] and at_home["missing"] == 404
+    hosts("a")
+    assert read() == at_home
+    assert client.get("/api/plugins/kanban/config").status_code == 200           # about this computer: answered here
+    tail = plugin._EventTail("default")              # a stream opened before the board moved holds the copy here
+    tail._conn = sqlite3.connect(kb.kanban_db_path())
+    tail._conn.row_factory = sqlite3.Row
+    assert list(tail._fetch(0)) == at_home["events"] and tail._conn is None
+    # a board whose slug begins like a path of this computer ("/boards/import") is still a board: asked at its home
+    assert client.patch("/api/plugins/kanban/boards/imported", json={"name": "renamed on a"}).status_code == 200
+    said = client.post(f"/api/plugins/kanban/tasks/{task}/comments?board=default", json={"body": "typed on a"})
+    assert said.status_code == 200, said.text
+    sent = client.post(f"/api/plugins/kanban/tasks/{task}/attachments?board=default", files={"file": ("n.bin", b"\x00bytes")})
+    assert sent.status_code == 200, sent.text
+    assert client.get(f"/api/plugins/kanban/attachments/{sent.json()['attachment']['id']}?board=default").content == b"\x00bytes"
+    hosts("b")
+    with kbc.connect_closing() as conn:
+        assert [(c.author, c.body) for c in kb.list_comments(conn, task)] == [("Ada", "typed on a")]
+    assert kb.read_board_metadata("imported")["name"] == "renamed on a"
+
+
+def test_a_home_the_board_moved_to_starts_no_card_on_itself(hosts, monkeypatch):
+    import socket
+    a = hosts("a")
+    task = _card_with_file()
+    monkeypatch.setattr(kbd, "_system_memory_sample", dict, raising=False)
+    monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda name: True, raising=False)
+    spawned = []
+
+    def tick():
+        with kbc.connect_closing() as conn:
+            return kbd.dispatch_once(conn, max_spawn=4, reconcile_orphans=False,
+                                     spawn_fn=lambda t, workspace, **_kw: spawned.append(t.id) or os.getpid())
+    kco.write_pointer(a, kco.Pointer(kco.HERE, socket.gethostname(), epoch=1, origin="the-studio"))
+    assert "the-studio" in kco.guest_home(a)
+    with kbc.connect_closing() as conn:     # a directory of the first home: never made here, empty, and started in
+        folder = kb.create_task(conn, title="in a project", assignee="alpha", workspace_kind="dir",
+                                workspace_path=str(a / "project-on-the-studio"))
+    waits = tick().placement_waits
+    assert {task, folder} <= set(waits) and spawned == []       # no pool file here: nowhere to run, so they wait
+    assert not (a / "project-on-the-studio").exists()
+    with kbc.connect_closing() as conn:
+        conn.execute("DELETE FROM tasks WHERE id = ?", (folder,))
+        conn.commit()
+    kco.write_pointer(a, kco.Pointer(kco.HERE, socket.gethostname(), epoch=2, origin=socket.gethostname()))
+    tick()
+    assert spawned == [task]                       # back on the computer it started on: as before
+
+
+def test_a_linux_homes_shared_skills_path_maps_to_the_pool_hosts_mirror():
+    from hermes_cli.kanban_loop_stub import _portable
+    mirror = "${HOME}/.hermes-worker/skills-shared"
+    assert _portable({"skills": {"external_dirs": ["/home/ace/.hermes/skills-shared", "/Users/x/.hermes/skills-shared/a"]}}) == {
+        "skills": {"external_dirs": [mirror, mirror + "/a"]}}
+
+
+# -- what a live move needs beyond the copy (t_6701f86d) -----------------------------------------------------------
+
+def _pool_of_one(root: Path, key: Path) -> None:
+    (root / "fleet").mkdir()
+    (root / "fleet" / "fleet-roles.json").write_text(json.dumps(
+        {"schema": 1, "hosts": {"h1": {"roles": {"kanban-worker": {}}, "state": "active"}}}))
+    (root / "fleet" / "kanban-pool.json").write_text(json.dumps(
+        {"schema": 1, "ssh_user": "ace", "ssh_identity": str(key), "capacity_pct": 0.8, "priority": ["h1"],
+         "profiles": ["alpha"], "hosts": {"h1": {"enabled": True, "absence": "optional"}}}))
+
+
+@needs_rsync
+def test_a_computer_that_cannot_be_the_boards_home_is_refused_before_the_board_stops(hosts, tmp_path, monkeypatch):
+    a = hosts("a")
+    task = _card_with_file()
+    fit = kco.fit(a)
+    assert fit["problems"] == [] and fit["journal_mode"] == "wal" and fit["pool_hosts"] == 0
+    key = tmp_path / "worker-key"
+    _pool_of_one(a, key)
+    assert "is not readable here" in kco.fit(a)["problems"][0]
+    key.write_text("key")
+    assert "no pool host answers" in kco.fit(a)["problems"][0]
+    (Path(os.environ["FAKE_SSH_HOSTS"]) / "ace@h1").write_text(str(a))
+    monkeypatch.setenv("FLEET_WORKER_SESSION", "1")         # what the worker key's forced command sets on a pool host
+    fit = kco.fit(a)
+    assert fit["problems"] == [] and fit["pool_host_that_answered"] == "h1"
+    # a home whose dispatcher has the pool switched off, or refuses it, would take the board and start nothing
+    old = {"host": "a-host", "commit": fit["commit"], "pool_hosts": 1}
+    for setting, said in (("worker_pool: {enabled: false}", "kanban.worker_pool.enabled is false"),
+                          ("worker_hosts: [h9]", "kanban.worker_hosts is set")):
+        (a / "config.yaml").write_text(f"kanban:\n  {setting}\n")
+        with pytest.raises(kco.MoveRefused, match=f"nothing was changed.*{said}"):
+            kco._refuse_unfit(old, kco.fit(a))
+    (a / "config.yaml").unlink()
+    kco._refuse_unfit(old, kco.fit(a))
+    # the move asks both ends: b has no pool file, so the cards a places on h1 would wait there for ever
+    with pytest.raises(kco.MoveRefused, match="not fit to be the board's home; nothing was changed.*name none there"):
+        kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD, stop_cmd="false"))     # refused before the stop command
+    assert kco.read_pointer(a).state == kco.HERE and not kco._reservation(a).exists()
+    assert not (tmp_path / "b" / "kanban.db").exists() and not list((tmp_path / "b" / "kanban" / kco.STAGING).glob("in-*"))
+    with kbc.connect_closing() as conn:
+        kb.add_comment(conn, task, "op", "still written here")
+    old = {"host": "a-host", "commit": "1" * 40, "pool_hosts": 0}
+    with pytest.raises(kco.MoveRefused, match="WAL-reset; it runs commit 2222"):
+        kco._refuse_unfit(old, {"host": "b-host", "commit": "2" * 40, "pool_hosts": 0, "problems": ["WAL-reset"]})
+    kco._refuse_unfit(old, {**old, "problems": []})
+
+
+@needs_rsync
+def test_the_board_comes_back_only_with_a_route_for_the_home_it_leaves(hosts):
+    a = hosts("a")
+    task = _card_with_file()
+    kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD))
+    with pytest.raises(kco.MoveRefused, match="needs --reach"):
+        kco.move(kco.MovePlan(to="here"))
+    assert kco.read_pointer(a).state == kco.AWAY and kco.read_pointer(hosts("b")).state == kco.HERE
+    hosts("a")
+    kco.move(kco.MovePlan(to="here", reach="a", remote_cmd=REMOTE_CMD))
+    b = hosts("b")
+    assert kco.read_pointer(b).ssh == "a" and _cli("show", task, "--json").returncode == 0      # b's calls reach a
+    hosts("a")
+    kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD))
+    kco.move(kco.MovePlan(to="here", no_route=True))
+    assert kco.read_pointer(b).state == kco.AWAY and kco.read_pointer(b).ssh == ""
+
+
+def test_a_home_that_died_between_its_receipt_and_its_pointer_still_answers_taken(hosts, monkeypatch):
+    a = hosts("a")
+    _card_with_file()
+    kco.pack(a, final=True, token="one")
+    b = hosts("b")
+    shutil.copytree(a / "kanban" / "attachments", b / "kanban" / "attachments")
+    shutil.copytree(a / "kanban" / kco.STAGING / "out", b / "kanban" / kco.STAGING / "in-one" / "db")
+    write = kco.write_pointer
+
+    def dies_before_here(root, pointer):
+        if pointer.state == kco.HERE:
+            raise KeyboardInterrupt
+        return write(root, pointer)
+    with monkeypatch.context() as patched:
+        patched.setattr(kco, "write_pointer", dies_before_here)
+        with pytest.raises(KeyboardInterrupt):
+            kco.unpack(b, "one")
+    assert kco.read_pointer(b).state == kco.MOVING              # it wrote nothing as the board's home yet
+    assert kco.settle(b, "one") == {"taken": True, "epoch": 1, "dbs": {}}
+    assert kco.read_pointer(b).state == kco.HERE
+    kco.pack(b, final=True, token="two")
+    kco.point(b, state=kco.AWAY, home="c-host", epoch=2, token="two")
+    assert kco.settle(b, "one")["taken"] is True                # also after the board moved on
+
+
+@needs_rsync
+def test_history_without_a_board_is_not_written_over_and_a_stopped_dispatcher_is_named(hosts, tmp_path):
+    b = hosts("b")
+    (b / "kanban-archive.db").write_bytes(b"history of cards deleted here")
+    assert kco.own_boards(b) == ["kanban-archive.db (history without a board)"]
+    a = hosts("a")
+    task = _card_with_file()
+    with pytest.raises(kco.MoveRefused, match="board of its own"):
+        kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD))
+    assert (b / "kanban-archive.db").read_bytes() == b"history of cards deleted here"
+    (b / "kanban-archive.db").unlink()
+    with kbc.connect_closing() as conn:
+        kb.claim_task(conn, task, claimer="other-host:1")
+    stopped = tmp_path / "dispatcher-stopped"
+    with pytest.raises(kco.MoveRefused, match=f"{task}.*had already run on .*: its dispatcher is stopped"):
+        kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD, stop_cmd=f"touch {stopped}"))
+    assert stopped.exists() and kco.read_pointer(a).state == kco.HERE
+
+
+def test_no_board_is_chosen_by_the_callers_environment_so_none_is_carried(hosts, monkeypatch):
+    """A forwarded call's board is its ``--board`` or its card id, both in the call; a database pin is refused."""
+    hosts("a")
+    kb.create_board("team", name="Team")
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "team")
+    assert kb.get_current_board() == kb.DEFAULT_BOARD

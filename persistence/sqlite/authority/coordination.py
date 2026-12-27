@@ -191,9 +191,12 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
     def __init__(self, store: SQLiteStore) -> None:
         self._store = store
 
-    def _ledger_write(self, fn):
-        """One ledger transaction on the store's writer (BEGIN IMMEDIATE) with the ledgers' lock wait."""
-        return self._store.holder()._execute_write(fn, patience_s=LEDGER_PATIENCE_S)
+    def _ledger_write(self, fn, *, patient: bool = False):
+        """One ledger transaction on the store's writer (BEGIN IMMEDIATE) with the ledgers' lock wait, or with the
+        transcript writes' when *patient*."""
+        holder = self._store.holder()
+        return holder._execute_write(
+            fn, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S if patient else LEDGER_PATIENCE_S)
 
     def _ledger_read(self, read):
         """``read(conn)`` on a read connection with the ledgers' lock wait."""

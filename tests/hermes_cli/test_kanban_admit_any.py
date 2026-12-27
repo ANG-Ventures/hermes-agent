@@ -120,7 +120,7 @@ def test_any_in_a_hold_asks_only_for_hosts_that_can_run_the_loop(pool, monkeypat
     monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: host.name == "box-c")
     stubs = []
 
-    def _booked(task, workspace, **kw):
+    def _booked(task, workspace, host_loop=False, **kw):
         stubs.append(kbd._book_host_loop(task, None, kw["placement"]))
         return _spawn(task, workspace, **kw)
     _allocd_sees({"box-a": 120.0, "box-b": 1.0, "box-c": 60.0})

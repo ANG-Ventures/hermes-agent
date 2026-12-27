@@ -88,6 +88,7 @@ def scenario(name, provider="openai-codex", replay=True):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    os.environ["HERMES_ONLY_MODEL_ENDPOINT"] = f"127.0.0.1:{server.server_port}"
     agent = run_agent.AIAgent(
         model="gpt-5-codex", provider=provider, api_mode="codex_responses",
         base_url=f"http://127.0.0.1:{server.server_port}/v1", api_key="local-fixture-key",

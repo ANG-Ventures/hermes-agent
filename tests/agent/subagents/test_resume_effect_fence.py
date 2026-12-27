@@ -321,7 +321,8 @@ def test_continuation_transient_lineage_failure_does_not_strand_child(remote, tm
 
     from contextlib import nullcontext
     monkeypatch.setattr(reg_mod, "durable_owner_id", _flaky_owner)
-    monkeypatch.setattr(cont_mod, "_transcript_store", lambda p: nullcontext(object()))
+    monkeypatch.setattr(cont_mod, "_transcript_store", lambda p: nullcontext(
+        SimpleNamespace(scope=SimpleNamespace(store_dir=None, profile_dir=tmp_path))))
     monkeypatch.setattr(cont_mod, "_segment_tip", lambda db, s, orig: orig)
     monkeypatch.setattr(cont_mod, "_conversation", lambda db, s: history)
     monkeypatch.setattr("agent.subagents.spawn._oneshot_spawn_budget", lambda p, n: None)

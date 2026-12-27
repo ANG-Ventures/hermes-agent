@@ -225,6 +225,37 @@ def test_a_command_starts_one_sampler_that_keeps_the_non_reclaimable_peak(host):
     assert lines == ["s", str(GIB), str(3 * GIB), f"e {9 * GIB}"]
 
 
+def test_a_split_scope_is_registered_and_sampled_as_one(host):
+    """t_541afab7: a loop's connection is split into <scope>/loop and <scope>/cmds; the run's memory is the scope's."""
+    unit = "session-12.scope"
+    host.usage(unit, 2 * GIB, [], anon=2 * GIB)
+    for part, procs in (("loop", ""), ("cmds", f"{os.getpid()}\n")):
+        d = host.tmp / "cg" / host.path(unit)[1:] / part
+        d.mkdir()
+        (d / "cgroup.procs").write_text(procs)
+    (host.tmp / "self").write_text(f"0::{host.path(unit)}/loop\n")
+    host.sh(ssh_env._register_scope("run7"))
+    assert (host.register / f"{BOOT}_{unit}").read_text() == host.path(unit) + "\n"
+    sampler_file(host, unit, lambda x: x == ["s", str(2 * GIB)])
+    host.usage(unit, 3 * GIB, [], anon=3 * GIB)
+    sampler_file(host, unit, lambda x: x == ["s", str(2 * GIB), str(3 * GIB)])    # a command still runs, so it still looks
+    (host.tmp / "cg" / host.path(unit)[1:] / "cmds/cgroup.procs").write_text("")
+    sampler_file(host, unit, lambda x: x[-1].startswith("e"))
+
+
+def test_gpu_memory_of_a_split_scope_counts_both_parts(host):
+    """t_541afab7: a command's pid is in <scope>/cmds; the scope's own cgroup.procs is empty."""
+    unit = "session-12.scope"
+    host.live(unit, 2 * GIB, 1_000_000)
+    d = host.tmp / "cg" / host.path(unit)[1:]
+    (d / "cgroup.procs").write_text("")
+    for part, pid in (("loop", 40), ("cmds", 41)):
+        (d / part).mkdir()
+        (d / part / "cgroup.procs").write_text(f"{pid}\n")
+    (host.tmp / "bin" / "nvidia-smi").write_text("#!/bin/sh\nprintf '41, 6000\\n99, 500\\n'\n")
+    assert measure(host)["gpu_mib"] == 6000.0
+
+
 def test_samplers_that_share_a_scope_do_not_keep_each_other_up(host):
     """t_5de799a4, gpu-box 2026-12-25: 22 samplers of different runs in one login session, each taking the others
     for work, none ever ending. Any other process still keeps them all, even a bash that looks almost like one."""
@@ -432,6 +463,34 @@ def test_the_read_does_not_depend_on_the_accounts_login_shell(host):
     host.live("session-1.scope", 1 * GIB, 1_000_000)
     host.ended("fleetwork-41-ab.scope", 2 * GIB, 1_000_000_000)
     assert measure(host)["ram_gb"] == 2.0
+
+
+@pytest.mark.parametrize("login_shell", ["bash", "sh"])
+@pytest.mark.parametrize("worker", ["loop", "native lane"])
+def test_a_worker_that_runs_on_the_host_is_recorded_not_only_its_last_attach(host, monkeypatch, worker, login_shell):
+    """t_338ca78b, run 139275 on msa2-3: the loop held over 1 GB in the one connection the stub opened, which nobody
+    registered. The stub's own ssh for a kanban_attach at the end was, so the run was recorded at 0.01 GB."""
+    from hermes_cli.kanban_loop_stub import ssh_argv
+    from hermes_cli.kanban_native_worker import host_argv
+    host.login_shell = login_shell
+    monkeypatch.setenv("KANBAN_WORKER_PLACEMENT", json.dumps({"host": "ace-media", "env": {
+        "TERMINAL_SSH_HOST": "ace-media", "TERMINAL_SSH_USER": "ace", "TERMINAL_SSH_CONTROL_SCOPE": "run7"}}))
+    argv = (ssh_argv("a" * 40, "t_0a1b2c3d") if worker == "loop" else
+            host_argv(["python3", "/Users/x/.hermes/skills-shared/lane/run_lane.py"], "t_0a1b2c3d"))
+    host.live("session-1.scope", int(1.1 * GIB), 60_000_000, register=False)
+    host.enter("session-1.scope")
+    started = host.sh(argv[-1])         # no generation and no lane script on this host: it ends after the register line
+    assert started.returncode in (96, 2) and started.stdout == ""
+    for f in host.registered():
+        os.utime(f, (time.time() - 600,) * 2)
+    host.live("session-2.scope", int(0.01 * GIB), 1_000_000, register=False)
+    host.enter("session-2.scope")
+    host.login_shell = "bash"           # an attach's own command names bash itself
+    host.sh(ssh_env._register_scope("run7"))
+    attached = host.register / f"{BOOT}_session-2.scope"
+    os.utime(attached, (time.time() - 30,) * 2)
+    got = measure(host)
+    assert got["ram_gb"] == pytest.approx(1.11, abs=0.01) and got["wall_s"] == pytest.approx(600, abs=5)
 
 
 def test_a_register_that_cannot_be_written_never_stops_the_command(host):

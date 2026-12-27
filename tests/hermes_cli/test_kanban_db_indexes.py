@@ -21,6 +21,7 @@ from hermes_cli import kanban_after_merge as am
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli.kanban_parser import live_priority_band
+from tools import async_delegation_kanban as akb
 
 NEW_INDEXES = {"idx_events_kind_created": "task_events", "idx_runs_ended": "task_runs"}
 
@@ -102,6 +103,33 @@ def test_rate_limit_circuit_tick_query_searches_the_ended_index(kanban_home):
         plan = _plan(conn, sql)
     assert plan[0].startswith("SEARCH r USING INDEX idx_runs_ended"), plan
     assert not any("TEMP B-TREE" in p for p in plan), plan
+
+
+def test_ended_cards_cost_per_card_does_not_grow_with_the_board(kanban_home):
+    """The card-end watcher's 5 s read (t_cab93b5e): by kind, each ended card walks every drained event."""
+    def add(conn, ids, drained=True):
+        conn.executemany("INSERT INTO tasks (id, title, status, created_at) VALUES (?, 'u', 'archived', 1)",
+                         [(i,) for i in ids])
+        kinds = ("created", akb.DRAINED_EVENT if drained else "completed")
+        conn.executemany("INSERT INTO task_events (task_id, kind, created_at) VALUES (?, ?, ?)",
+                         [(i, kind, at) for i in ids for at, kind in enumerate(kinds, 1)])
+
+    def steps(conn):
+        ticks = []
+        conn.set_progress_handler(lambda: ticks.append(1), 1)
+        try:
+            rows = akb._ended_cards(conn)
+        finally:
+            conn.set_progress_handler(None, 0)
+        assert [(r["id"], r["ended_at"]) for r in rows] == [("open", 2)]
+        return len(ticks)
+
+    with kb.connect() as conn:
+        add(conn, ["open"], drained=False)
+        add(conn, [f"a{i}" for i in range(50)])
+        small = steps(conn)
+        add(conn, [f"b{i}" for i in range(350)])
+        assert steps(conn) < small * 8 * 1.5  # eight times the cards, about eight times the work
 
 
 OLD_AFTER_MERGE = (

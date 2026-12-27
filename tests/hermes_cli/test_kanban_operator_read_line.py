@@ -94,6 +94,18 @@ def test_create_warns_once_that_a_line_without_a_reason_holds_only_kept_paths(op
     assert all("`operator-read: required -- <why>`" in ln for ln in lines)
 
 
+@pytest.mark.parametrize("body,said", [
+    (REQUIRED, 0),
+    ("operator-read: required -- live credentials\n", 1),
+    ("operator-read: required \u2014 live credentials\n", 1),
+    (NOT_NEEDED, 0),
+])
+def test_create_says_once_that_a_line_with_a_reason_holds_every_pr(operator, capsys, body, said):
+    """t_768e456e: hermes-home#20858 holds every PR of such a card the first time it is seen."""
+    assert _create(body, "daedalus") == 0
+    assert capsys.readouterr().err.count("held at first sight") == said
+
+
 @pytest.mark.parametrize("body", [
     NEITHER,
     BOTH,
@@ -114,6 +126,16 @@ def test_operator_worker_create_without_exactly_one_line_is_refused(operator, bo
     assert "operator-read: required" in err and "operator-read: not-needed -- <reason>" in err
     assert len(err.strip().splitlines()) == 1
     assert _ids() == []
+
+
+def test_refusal_offers_the_three_forms_and_says_what_each_holds(operator, capsys):
+    """t_88b0440b: the refusal offered only the bare line, which leaves a PR outside the kept paths unread."""
+    assert _create(NEITHER, "daedalus") == 2
+    err = capsys.readouterr().err
+    offered = ["'operator-read: required -- <why>' (holds any PR of the card)",
+               "'operator-read: required' (holds only a PR that changes a kept path, every PR while auto-approve is paused)",
+               "'operator-read: not-needed -- <reason>' (adds no hold;"]
+    assert [form for form in offered if form not in err] == []
 
 
 def test_create_preflight_reports_the_operator_read_refusal(operator, capsys):

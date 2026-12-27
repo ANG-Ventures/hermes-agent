@@ -28,6 +28,8 @@ def _add_rename_and_discard(sessions_subparsers) -> None:
     add_discard_parser(sessions_subparsers)
     from hermes_cli.sessions_adopt import add_adopt_parser
     add_adopt_parser(sessions_subparsers)
+    from hermes_cli.sessions_cmd_import_unit import add_import_unit_parser
+    add_import_unit_parser(sessions_subparsers)
 
 
 def _add_refresh_prompts(sessions_subparsers) -> None:
@@ -44,6 +46,38 @@ def _add_refresh_prompts(sessions_subparsers) -> None:
 
 
 _ALL_HELP = "Show every source (cron, webhook, push, kanban, tool, one-shot) and sessions with no messages"
+
+
+def _add_session_files(sessions_subparsers) -> None:
+    """The four by-hand commands of a session's own file (``persistence.provider: sqlite-sessions``)."""
+    note = (" Needs `persistence.provider: sqlite-sessions`. No turn uses a session file yet, and until step 2c (card "
+            "t_b3219f37) fold is NOT safe on a session whose state.db rows were written after the heat: a new message "
+            "there makes the fold refuse and leaves the session in its file, and an edit, a rewind, a cleared "
+            "transcript or usage written there is put back to what the file holds. Heat only a session no process is "
+            "writing, and fold it before one writes it again.")
+    sessions_subparsers.add_parser(
+        "prepare", help="Make the directories session files live in (once per home)",
+        description="Make <home>/sessions/ and its 256 directories and sync each to disk. Refuses a home on a network "
+            "file system, a SQLite that is not given WAL, and a process with fewer than 400 free descriptors." + note)
+    heat = sessions_subparsers.add_parser(
+        "heat", help="Move a session out of state.db into a SQLite file of its own",
+        description="Make the session's file, copy the session into it, then record it in state.db." + note)
+    heat.add_argument("session_id", help="Session to move into its own file")
+    fold = sessions_subparsers.add_parser(
+        "fold", help="Check a session's own file back into state.db",
+        description="Apply the file's rows to state.db by id, compare the two, then record the session as held by "
+            "state.db again. A file being written is reported busy and left alone." + note)
+    fold.add_argument("session_id", nargs="?", default=None, help="Session to check back in")
+    _flag(fold, "--all", help="Check in every session that has a file")
+    _flag(fold, "--offline", help="For a home whose processes are stopped: read each file read-only and do not mark it; "
+                                  "refused while another process holds state.db")
+    release = sessions_subparsers.add_parser(
+        "release", help="Give a session whose file is gone or empty back to state.db, losing what only the file held",
+        description="For a session recorded as held by a file that is no longer there, or holds 0 bytes. It prints "
+            "what state.db holds and what is lost, and changes nothing without --accept-loss. state.db keeps the rows "
+            "it holds; every row the file was given after the last copy into state.db is lost." + note)
+    release.add_argument("session_id", help="Session whose file is missing or empty")
+    _flag(release, "--accept-loss", help="Do it: rows only the file held are lost. Without it the loss is only printed")
 
 
 def _add_browse(sessions_subparsers) -> None:
@@ -282,6 +316,7 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
     sessions_repair_prompts.add_argument("session_id", nargs="?", default=None,
         help="Destructive override: clear this session even when its stored prompt is healthy")
     _add_refresh_prompts(sessions_subparsers)
+    _add_session_files(sessions_subparsers)
 
     sessions_recover = sessions_subparsers.add_parser(
         "recover", help="Rebuild canonical session data into a separate clean database",

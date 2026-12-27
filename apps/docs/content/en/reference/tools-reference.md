@@ -400,5 +400,5 @@ Registered on the `hermes-discord` platform toolset. Moderation actions require 
 
 | Tool | Description | Requires environment |
 |------|-------------|----------------------|
-| `discord_admin` | Manage a Discord server via the REST API: list guilds/channels/roles, create/edit/delete channels, manage role grants, timeouts, kicks, and bans. | `DISCORD_BOT_TOKEN` + bot permissions |
+| `discord_admin` | Manage a Discord server via the REST API: list guilds/channels/roles, create/edit/delete channels, manage role grants, timeouts, kicks, and bans, and archive a thread after a delay (`archive_thread`: the gateway does it once no turn runs in the thread, so a chat can close its own thread). | `DISCORD_BOT_TOKEN` + bot permissions |
 

@@ -105,6 +105,15 @@ session; the capture itself follows at once.
 `read_only` is a lock in this client. The Hindsight API key is one key with full rights, so whoever can read `mem0.json`
 can still write with another client. The store logs every search under the profile's `agent_id`, read-only or not.
 
+### When a fact was learned
+
+| key | default | |
+|---|---|---|
+| `show_learned_date` | `false` | `true`: each recalled fact carries the day it was learned, in `temporal_tz`. The automatic recall shows `- (learned 2026-12-22) <fact>`, `mem0_search` adds `"learned": "2026-12-22"` to each result. The day is the store's `created_at` (Hindsight: the fact's `mentioned_at`, for a captured turn the day of the turn, for an imported memory the day mem0 stored it). A fact without a date shows none. `supersedes` takes a line with or without the date |
+
+Some facts already end in `| When: <date>`. That is the day of the event they tell of, written by the extraction, and not every
+fact has one. Ranking does not change.
+
 **What a background review may save.** Two `mem0.json` keys, read when a provider is built. Both leave today's behaviour
 when absent, and neither touches a foreground save or a replayed fact.
 
@@ -317,6 +326,20 @@ SHAs; dates, clock times, `run 10`, `build 2026` do not count) gets one additive
 identifiers and telling the model to call `lcm_grep` with them (`session_scope='all'`). The plugin reads no session
 text itself: `lcm_grep` searches the session store under the normal tool-result path and its masking. Off, or a query
 with no identifier: the reply is byte-identical to before. Keys: `enabled`, `max_terms` 6. Design: card t_1d8d5081.
+
+## Private gbrain pages (`mem0_gbrain.private_slug_prefixes`, default absent)
+
+The gbrain document block and the `docs` key of `mem0_search` list page slugs and titles from the whole brain, in
+every chat. `private_slug_prefixes` keeps the pages under a slug prefix out of both, except in the chats that own them:
+
+```json
+"mem0_gbrain": {"private_slug_prefixes": {"clients/acme/": ["1234567890"]}}
+```
+
+Each prefix maps to a list of chat or thread ids; an empty list hides the pages everywhere. A session with no chat id
+(CLI, cron, subagent) is on no list. The match ignores case. gbrain's own search tool is not filtered. A value of any
+other shape (`null` too) turns the whole document leg off and logs one error per session. Absent or `{}`: no filter.
+Read when the provider is built, so a change needs a gateway restart.
 
 ## OSS (Self-Hosted) Mode
 

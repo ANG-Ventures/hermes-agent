@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from agent.message_sanitization import _sanitize_surrogates
+
 _TEXT_PART_TYPES = {"text", "input_text", "output_text"}
 
 
@@ -31,18 +33,48 @@ def normalize_content_value(content: Any) -> str | None:
     """Return a stable text representation for message content.
 
     ``None`` remains ``None`` so callers that distinguish SQL NULL from an empty
-    string can preserve that behavior. Strings are returned unchanged. Structured
+    string can preserve that behavior. Strings are returned unchanged, except that
+    a lone surrogate becomes U+FFFD (see :func:`scrub_surrogates`). Structured
     content is serialized deterministically so storage, source-id matching, and
     token accounting all see the same value.
     """
     if content is None:
         return None
+    content = scrub_surrogates(content)
     if isinstance(content, str):
         return content
     try:
         return json.dumps(content, ensure_ascii=False, sort_keys=True)
     except (TypeError, ValueError):
-        return str(content)
+        return scrub_surrogates(str(content))
+
+
+def scrub_surrogates(value: Any) -> Any:
+    """*value* with every lone surrogate in its strings replaced by U+FFFD; the same object when it has none.
+
+    SQLite and UTF-8 files take no surrogates, so one such character made the whole ingest batch fail, every
+    turn. state.db replaces them the same way (``messages_sql._scrub_surrogates``), so a transcript replayed
+    from there still matches the rows stored here. A scrubbed dict key that is already taken gets ``#2``, ``#3``, ...
+    in the dict's order, so no value is lost; a key without surrogates keeps its name.
+    """
+    if isinstance(value, str):
+        return _sanitize_surrogates(value)
+    if isinstance(value, dict):
+        names = {key: scrub_surrogates(key) for key in value}
+        taken = {key for key, name in names.items() if name == key}
+        clean = {}
+        for key, item in value.items():
+            name, number = names[key], 1
+            while name != key and name in taken:
+                number += 1
+                name = f"{names[key]}#{number}"
+            taken.add(name)
+            clean[name] = scrub_surrogates(item)
+        return value if all(key in clean and clean[key] is item for key, item in value.items()) else clean
+    if isinstance(value, list):
+        clean = [scrub_surrogates(item) for item in value]
+        return value if all(new is old for new, old in zip(clean, value)) else clean
+    return value
 
 
 def text_content_for_pattern_matching(content: Any) -> str | None:

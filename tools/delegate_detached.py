@@ -856,6 +856,7 @@ def _child_main(job_dir: Path, *, code_moved: Optional[str] = None) -> int:
         GatewayStartupMixin._register_config_hooks(
             "shell-hook/webhook registration failed in detached delegation child", level=logging.WARNING)
         heartbeat.set_phase("agent")
+        from agent.subagents.auth_lock_retry import with_auth_lock_retry  # health: allow PLC0415 -- third-party deps boot first
         from hermes_cli.config import load_config
         from gateway.run import _resolve_runtime_agent_kwargs, _resolve_runtime_agent_kwargs_for_provider
 
@@ -863,8 +864,9 @@ def _child_main(job_dir: Path, *, code_moved: Optional[str] = None) -> int:
         continuation = spec.get("continuation")
         runner, _interrupt, parent = build_parent_and_runner(
             record, continuation, (load_config() or {}).get("delegation") or {},
-            resolve_default=_resolve_runtime_agent_kwargs,
-            resolve_for_provider=_resolve_runtime_agent_kwargs_for_provider,
+            resolve_default=lambda: with_auth_lock_retry(_resolve_runtime_agent_kwargs),
+            resolve_for_provider=lambda provider, **kw: with_auth_lock_retry(
+                lambda: _resolve_runtime_agent_kwargs_for_provider(provider, **kw)),
             source="gateway_recovery" if continuation else "gateway_detached",
         )
         parent_box["parent"] = parent
@@ -912,10 +914,15 @@ def main(argv: Optional[list] = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m tools.delegate_detached")
     parser.add_argument("--job", required=True)
     args = parser.parse_args(argv)
+    job_dir = Path(args.job)
+    boot_env = dict(os.environ)  # a restarted unit boots its dependencies again: the marker is still in here
     _boot_dependencies()
     from tools.delegation_code_pin import pin_code
 
-    return _child_main(Path(args.job), code_moved=pin_code())
+    return _child_main(job_dir, code_moved=pin_code(
+        restart_env=boot_env,
+        # A new phase is progress to the gateway's stall monitor, which sees nothing else while a unit loads.
+        on_restart=lambda number: _Heartbeat(job_dir).set_phase(f"code restart {number}")))
 
 
 if __name__ == "__main__":

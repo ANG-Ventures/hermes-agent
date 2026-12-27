@@ -97,12 +97,11 @@ async def test_user_message_to_idle_session_during_drain_still_refused(home):
 
 @pytest.mark.asyncio
 async def test_internal_event_not_spooled_when_stopping_not_restarting(home):
-    """Plain stop (no restart) has no next boot to replay into: unchanged refusal."""
+    """Plain stop (no restart) has no next boot to replay into: refused, and the chat is not told."""
     runner, _adapter = _draining_runner(restart_requested=False)
     event = MessageEvent(
         text="wake", message_type=MessageType.TEXT,
         source=make_restart_source(chat_id="9"), internal=True,
     )
-    reply = await runner._handle_message(event)
-    assert "not accepting new work" in str(reply)
+    assert await runner._handle_message(event) is None
     assert rf.take_followups()[0] == []

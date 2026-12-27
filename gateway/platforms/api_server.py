@@ -3084,8 +3084,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return store_error_response(_openai_error, exc)
         is_dict = isinstance(result, dict)
         effective_session_id = result.get("session_id") if is_dict else session_id
-        final_response = _resolve_media_to_data_urls(
-            result.get("final_response", "") if is_dict else "")
+        final_response = await asyncio.to_thread(
+            _resolve_media_to_data_urls, result.get("final_response", "") if is_dict else "")
         headers = self._session_headers(effective_session_id or session_id, gateway_session_key)
         return web.json_response(
             {"object": "hermes.session.chat.completion", "status": _response_status(result),
@@ -3147,8 +3147,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         approval_notify = self._register_session_stream_approval(run_id, events, message_id)
 
         async def _run_and_signal() -> None:
-            # Set once the turn's outcome is recorded; a disconnect that cancels the flush after
-            # that point must not overwrite it with "cancelled".
+            # Set once the turn's outcome is certain to be recorded; a disconnect that cancels
+            # this task after that point must not overwrite it with "cancelled".
             outcome_recorded = False
             try:
                 await queue.put(_event_payload("run.started", {
@@ -3163,22 +3163,18 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     active_run_id=run_id, approval_notify_callback=approval_notify,
                     approval_session_key=run_id, **ctx["run_kwargs"])
                 is_dict = isinstance(result, dict)
-                final_response = _resolve_media_to_data_urls(result.get("final_response", "") if is_dict else "")
                 effective_session_id = result.get("session_id", session_id) if is_dict else session_id
                 turn_messages = self._turn_transcript_messages(history, user_message, result) if is_dict else []
                 effective_runtime = self._effective_turn_runtime(runtime_request, result, usage)
                 # Terminal status and flags come from the result (interrupted -> cancelled,
                 # unfinished -> failed); a late steer rides along as ``pending_steer`` for replay.
                 status, fields = _api_runs.terminal_run_status(result if is_dict else {})
-                # Record before the flush below: it suspends, and a disconnect handled then
-                # (agent already gone) cancels this task.
-                self._set_run_status(
-                    run_id, status, session_id=effective_session_id,
-                    # The reply text, so a caller whose stream died can still read it from
-                    # GET /v1/runs/{run_id}; POST /v1/runs already records output in `_finish`.
-                    output=final_response, usage=usage,
-                    last_event=f"run.{status}", **fields)
+                # Recorded by a task of its own, before the flush below: both suspend, and a
+                # disconnect handled then (agent already gone) cancels only this task.
                 outcome_recorded = True
+                final_response = await _api_runs.settle_run(
+                    self, run_id, status, result.get("final_response", "") if is_dict else "",
+                    _resolve_media_to_data_urls, session_id=effective_session_id, usage=usage, **fields)
                 await events.flush()  # thread-side events land before assistant.completed
                 await queue.put(_event_payload("assistant.completed", {
                     "session_id": effective_session_id, "message_id": message_id,

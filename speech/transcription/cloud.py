@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import urljoin
 
+from agent.only_model_endpoint import admit_model_client, require_model_endpoint
 from hermes_cli.version_info import hermes_user_agent
 from utils import is_truthy_value
 from speech.elevenlabs_error import elevenlabs_error_detail
@@ -39,7 +40,7 @@ _ASR_TEXT_RE = re.compile(
 
 def _has_xai_stt_credentials() -> bool:
     from hermes_cli.auth_xai import resolve_xai_http_credentials  # health: allow PLC0415 -- call-time import keeps the auth stack off this module's import path
-    return bool(resolve_xai_http_credentials().get("api_key"))
+    return bool(resolve_xai_http_credentials(probe=True).get("api_key"))
 
 
 def _with_openai_client(api_key: str, base_url: Optional[str], file_path: str, log_label: str, body):
@@ -54,12 +55,12 @@ def _with_openai_client(api_key: str, base_url: Optional[str], file_path: str, l
         from speech.transcription.settings import DEFAULT_STT_TIMEOUT, _config_number
         from speech.transcription.transcriber import _load_stt_config
         openai_config = _get_stt_section(_load_stt_config(), "openai")
-        client = OpenAI(
+        client = admit_model_client(OpenAI(
             api_key=api_key,
             base_url=base_url,
             timeout=_config_number(openai_config, "timeout", DEFAULT_STT_TIMEOUT),
             max_retries=_config_number(openai_config, "max_retries", 1, cast=int),
-        )
+        ))
         try:
             return body(client)
         finally:
@@ -264,6 +265,7 @@ def _transcribe_mistral(
 
 # ---- REST multipart backends (xAI, ElevenLabs) ----------------------------
 def _post_audio_multipart(url: str, headers: dict[str, str], file_path: str, data: dict[str, str]):
+    require_model_endpoint(url, "transcription call")
     import requests
     with open(file_path, "rb") as audio_file:
         return requests.post(url, headers=headers, files={"file": (Path(file_path).name, audio_file)},
@@ -455,6 +457,7 @@ def _transcribe_gemini(
     base_url = str(gemini_config.get("base_url") or GEMINI_STT_BASE_URL).strip().rstrip("/")
     # Language: hook override > stt.gemini.language > stt.language; empty = automatic detection.
     language = language or _resolve_stt_language("gemini", stt_config)
+    require_model_endpoint(base_url, "transcription call")
     transcription_config: dict[str, Any] = {"language_codes": [language]} if language else {}
     if str(gemini_config.get("mode") or "").strip().lower() == "smart":
         transcription_config["mode"] = "smart"

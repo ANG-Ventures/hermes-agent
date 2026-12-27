@@ -411,7 +411,7 @@ export default function AnalyticsPage() {
   const [error, setError] = useState<string | null>(null);
   // Gated on `dashboard.show_token_analytics` (default off).  When off the
   // page renders an explanation card instead of fetching analytics — the
-  // local token counts exclude auxiliary calls and provider retries, so
+  // local token counts exclude provider retries and cache writes, so
   // they diverge from provider billing in ways that mislead users.
   const [showTokens, setShowTokens] = useState<boolean | null>(null);
   const { t } = useI18n();
@@ -495,19 +495,16 @@ export default function AnalyticsPage() {
               </h2>
               <p>
                 The token, cost, and per-day analytics on this page are a
-                local debug estimate. They only count successful main-agent
-                responses with a usable <span className="font-mono">usage</span>{" "}
-                block, and silently exclude auxiliary calls (context
-                compression, title generation, vision, session search, web
-                extract, smart approvals, MCP routing, plugin LLM access)
-                plus provider-side retries and fallback attempts. Cache
-                writes are missing entirely.
+                local debug estimate. They count successful main-agent and
+                auxiliary responses with a usable{" "}
+                <span className="font-mono">usage</span> block, and exclude
+                provider-side retries and failed attempts. Cache writes are
+                missing entirely.
               </p>
               <p>
-                On models with heavy auxiliary traffic (Kimi K2.6, MiniMax
-                M2.7) the local total can be 10x–100x lower than what your
-                provider bills. Hiding these numbers is safer than letting
-                them look authoritative.
+                The local total can be lower than what your provider bills.
+                Hiding these numbers is safer than letting them look
+                authoritative.
               </p>
               <p>
                 Check your provider dashboard (OpenRouter, Anthropic, etc.)

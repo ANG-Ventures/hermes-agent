@@ -1,0 +1,132 @@
+"""``hermes sessions import-unit``: a background unit's own store that the gateway left (``delegation.unit_store``)."""
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+
+def cmd_import_unit(args) -> int:
+    from persistence_assembly import profile_scope
+    from tools.delegation_unit_store import delete_imported, import_pending, left_note, unit_store_dir, waits_for_import
+
+    home = profile_scope().profile_dir
+    if args.list or not args.attempt:
+        return _list(home)
+    directory = unit_store_dir(home, args.attempt)
+    if import_pending(home, {"attempt_id": args.attempt}) and not args.set_aside:
+        print(f"✗ {directory.name} was not left: the gateway imports it when the unit has ended. To give up on it: --set-aside.")
+        return 1
+    if not waits_for_import(directory) and not left_note(directory).exists():
+        if not list(directory.parent.glob(f"{directory.name}.*.done")):
+            print(f"✗ No background unit's store at {directory}.")
+            return 1
+        if args.set_aside:
+            print(f"✗ Nothing to set aside: the sessions of {directory.name} are in the session store. Its leftover files "
+                  "were not touched; without --set-aside this deletes them.")
+            return 1
+        if not delete_imported(directory):
+            print(f"✗ The sessions of {directory.name} are in the session store, but what is left of it cannot be deleted.")
+            return 1
+        print(f"✓ The sessions of {directory.name} were in the session store; its leftover files are deleted.")
+        return 0
+    if why := _may_be_written(home, directory):
+        if not args.force:
+            print(f"✗ {directory} was not touched: {why}. Stop the unit first, then run this again. --force goes "
+                  "on anyway.")
+            return 1
+        print(f"! {why[0].upper()}{why[1:]}. Going on because of --force: what a running unit writes from now on is "
+              "refused or lost.")
+    if args.set_aside:
+        return _set_aside(home, directory, args.yes)
+    return _import(home, directory)
+
+
+def _set_aside(home: Path, directory: Path, yes: bool) -> int:
+    from hermes_cli.sessions_cmd import _confirm_or_exit_code
+    from tools.delegation_unit_store import HOME_STORE_FAILURES, set_aside, stays_out
+
+    try:
+        lines = stays_out(home, directory)
+    except HOME_STORE_FAILURES as exc:
+        print(f"✗ The session store cannot be read, so nothing says what it lacks; nothing was changed, run this again: {exc}")
+        return 1
+    print(f"Setting {directory.name} aside gives up on what the session store does not have of it:")
+    for line in lines or ["the unit's store holds no session of its own"]:
+        print(f"  {line}")
+    print("What stays out begins at the first difference named here and is kept only in the files set aside.")
+    if not yes and (code := _confirm_or_exit_code("Set it aside? [y/N] ")) is not None:
+        return code
+    try:
+        kept = set_aside(directory)
+    except FileNotFoundError:
+        print("✗ The gateway has just moved it; nothing was set aside. See --list.")
+        return 1
+    print(f"✓ Set aside, not imported: {kept}. Nothing reads it any more; delete it when you do not need it.")
+    return 0
+
+
+def _may_be_written(home: Path, directory: Path) -> str:
+    """Why nothing proves that the unit's process has ended; "" when that is proven."""
+    from tools.async_delegation_kanban import cards_of_unit, runner_gone
+    from tools.delegation_unit_store import proves_owner
+
+    if not proves_owner(directory):
+        return "it belongs to another user, so the unit ran as that user and this one cannot tell whether it has ended"
+    cards = sorted(cards_of_unit(home, directory))
+    if not cards:
+        return "neither the store nor the registry names its card, so nothing proves that its process has ended"
+    if not all(runner_gone(card, directory) for card in cards):
+        return f"a process of card {', '.join(cards)} may still write it"
+    return ""
+
+
+def _import(home: Path, directory: Path) -> int:
+    from tools.delegation_unit_store import HOME_STORE_FAILURES, import_unit_store, left_note, why_left
+
+    try:
+        done = import_unit_store(home, directory)
+    except (*HOME_STORE_FAILURES, OSError) as exc:
+        print(f"✗ The session store is busy or unusable; nothing was lost, run this again: {exc}")
+        return 1
+    if not done:
+        print("✗ A process holds the write lock of the unit's store; nothing was lost, run this again when it has ended. "
+              "--set-aside gives up on the store.")
+        return 1
+    if left_note(directory).exists():
+        print(f"✗ Not imported, still in {directory.parent}: {why_left(directory)}")
+        return 1
+    print(f"✓ The sessions of {directory.name} are in the session store.")
+    return 0
+
+
+def _list(home: Path) -> int:
+    from tools.async_delegation_kanban import dropped_results
+    from tools.delegation_unit_store import unit_stores
+
+    stores, dropped = unit_stores(home), dropped_results(home)
+    for name, state in stores.items():
+        print(f"{name}  {state}")
+    for delegation_id, at in dropped.items():
+        print(f"{delegation_id}  result dropped {time.strftime('%Y-%m-%d %H:%M', time.localtime(at))}: it had waited more than 48 hours")
+    if not stores and not dropped:
+        print("No background unit's store is waiting, and no result was dropped.")
+    return 0
+
+
+def add_import_unit_parser(sessions_subparsers) -> None:
+    parser = sessions_subparsers.add_parser(
+        "import-unit", help="Import a background unit's transcripts that the gateway could not import",
+        description="With `delegation.unit_store: own` a background unit writes its own session store, and the gateway "
+            "imports it when the unit has ended; with `home` it leaves such stores alone. A store it could not import "
+            "stays in delegation-units/, with the reason in delegation-units/<attempt>.left. Run this when the cause is gone; sessions that are "
+            "already in the session store are not imported twice. It refuses while nothing proves that the unit's "
+            "process has ended, and always for a unit that ran as another user (under sudo, for one).")
+    parser.add_argument("attempt", nargs="?", help="The name of the unit's directory under delegation-units/")
+    parser.add_argument("--list", action="store_true",
+                        help="List the stores that are not imported and the results that were dropped after 48 hours")
+    parser.add_argument("--set-aside", action="store_true",
+                        help="Give up on importing it: keep the files under another name that nothing reads. Shows first what the "
+                             "session store lacks, and asks")
+    parser.add_argument("--yes", "-y", action="store_true", help="With --set-aside: do not ask")
+    parser.add_argument("--force", action="store_true",
+                        help="Go on although the unit's process may still run; what it writes afterwards can be lost")
