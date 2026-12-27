@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from agent.execution import enter_process_from_env
+from agent.subagents.auth_lock_retry import with_auth_lock_retry
 from tools.delegation_store import spill
 
 logger = logging.getLogger("tools.delegation_unit_worker")
@@ -265,15 +266,15 @@ def build_parent(record: Dict[str, Any]):
     execution = record.get("execution") or {}
     route = execution.get("route") or {}
     session_route = record.get("route") or {}
-    runtime = resolve_runtime_provider(
+    runtime = with_auth_lock_retry(lambda: resolve_runtime_provider(
         requested=route.get("requested_provider") or None,
         target_model=route.get("model") or execution.get("model") or None,
-        explicit_base_url=route.get("explicit_base_url") or None)
+        explicit_base_url=route.get("explicit_base_url") or None))
     cfg = load_config() or {}
     pr = cfg.get("provider_routing") or {}
     kwargs: Dict[str, Any] = {
-        "api_key": _delegation_api_key(execution, cfg) or _parent_own_key(
-            execution, route, runtime, record.get("delegation_id")),
+        "api_key": _delegation_api_key(execution, cfg) or with_auth_lock_retry(
+            lambda: _parent_own_key(execution, route, runtime, record.get("delegation_id"))),
         "base_url": runtime.get("base_url"),
         "provider": runtime.get("provider"), "requested_provider": runtime.get("requested_provider"),
         "api_mode": runtime.get("api_mode"), "command": runtime.get("command"),
@@ -366,6 +367,17 @@ def _record_lanes_on_signal(parent_box: Dict[str, Any]) -> Dict[int, Any]:
     return previous
 
 
+def _fail(store: Any, delegation_id: str, attempt_id: str, error: str, home: Path) -> int:
+    """Write ``error`` as the unit's result. The exit code: 1 when it only reached the spill file."""
+    try:
+        store.fail_attempt(delegation_id, attempt_id, error, profile_home=home, queued_boot_id=None,
+                           budget_seconds=spill.TERMINAL_BUDGET_SECONDS, hand_to_drain=True)
+    except spill.ResultSpilled as kept:
+        _log(str(kept))
+        return 1
+    return 0
+
+
 def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[], Any]]] = None,
         parent_factory: Optional[Callable[[Dict[str, Any]], Any]] = None,
         code_moved: Optional[str] = None) -> int:
@@ -388,10 +400,9 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
         complete_card(task_id, "superseded", {"delegation_id": delegation_id, "outcome": "superseded"})
         return 0
     if code_moved:
-        store.fail_attempt(delegation_id, attempt_id, code_moved, profile_home=home, queued_boot_id=None,
-                           budget_seconds=spill.TERMINAL_BUDGET_SECONDS, hand_to_drain=True)
+        exit_code = _fail(store, delegation_id, attempt_id, code_moved, home)
         complete_card(task_id, "error", {"delegation_id": delegation_id, "status": "error"})
-        return 0
+        return exit_code
     parent_box: Dict[str, Any] = {}
 
     def _cancel() -> None:
@@ -466,13 +477,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
         tail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-2000:]
         _log(f"unit crashed: {tail}")
         status = "error"
-        try:
-            store.fail_attempt(delegation_id, attempt_id, f"{type(exc).__name__}: {exc}\n{tail}",
-                               profile_home=home, queued_boot_id=None,
-                               budget_seconds=spill.TERMINAL_BUDGET_SECONDS, hand_to_drain=True)
-        except spill.ResultSpilled as kept:
-            _log(str(kept))
-            exit_code = 1
+        exit_code = _fail(store, delegation_id, attempt_id, f"{type(exc).__name__}: {exc}\n{tail}", home)
     finally:
         beat.stop.set()
         _restore_signal_handlers(replaced)

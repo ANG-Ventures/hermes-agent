@@ -118,6 +118,14 @@ def set_aside(spill: Path, reason: str) -> None:
     logger.error("async_delegation_result_unclaimed reason=%s path=%s", reason, target)
 
 
+def remove(spill: Path) -> None:
+    """Delete a file whose result the registry holds. Never raises: the write is done, and its caller must deliver it."""
+    try:
+        spill.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("async_delegation_spill_not_removed path=%s", spill, exc_info=True)
+
+
 def prune_unclaimed(registry: Path) -> None:
     folder = spill_path(registry, "_").parent
     for files, keep_seconds in (((folder / "unclaimed").glob("*.json"), UNCLAIMED_KEEP_SECONDS),
@@ -177,7 +185,7 @@ def write_or_spill(write: Callable[[float], T], spill: Path, content: dict[str, 
             try:
                 out = write(timeout)
                 if out is not None:
-                    spill.unlink(missing_ok=True)
+                    remove(spill)
                 return out
             except (OSError, RuntimeError) as exc:
                 remaining = deadline - time.monotonic()

@@ -5,7 +5,7 @@
       "stable": 1836,
       "volatile": 1246
     },
-    "tool_tokens": 16724,
+    "tool_tokens": 16849,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -29,6 +29,7 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "gateway_restart",
       "manage_connections",
       "mem0_remember",
       "memory",
@@ -56,7 +57,7 @@
       "stable": 1225,
       "volatile": 1246
     },
-    "tool_tokens": 16724,
+    "tool_tokens": 16849,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -80,6 +81,7 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "gateway_restart",
       "manage_connections",
       "mem0_remember",
       "memory",
@@ -107,7 +109,7 @@
       "stable": 1646,
       "volatile": 1245
     },
-    "tool_tokens": 16724,
+    "tool_tokens": 16849,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -131,6 +133,7 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "gateway_restart",
       "manage_connections",
       "mem0_remember",
       "memory",
@@ -158,7 +161,7 @@
       "stable": 2420,
       "volatile": 1243
     },
-    "tool_tokens": 16804,
+    "tool_tokens": 16929,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -182,6 +185,7 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "gateway_restart",
       "manage_connections",
       "mem0_remember",
       "memory",
@@ -209,7 +213,7 @@
       "stable": 1225,
       "volatile": 1246
     },
-    "tool_tokens": 16724,
+    "tool_tokens": 16849,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -233,6 +237,7 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "gateway_restart",
       "manage_connections",
       "mem0_remember",
       "memory",
@@ -260,7 +265,7 @@
       "stable": 1018,
       "volatile": 1247
     },
-    "tool_tokens": 17204,
+    "tool_tokens": 17329,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -284,6 +289,7 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "gateway_restart",
       "manage_connections",
       "mem0_remember",
       "memory",
@@ -312,7 +318,7 @@
       "stable": 1532,
       "volatile": 1247
     },
-    "tool_tokens": 17387,
+    "tool_tokens": 17512,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -336,6 +342,7 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "gateway_restart",
       "manage_connections",
       "mem0_remember",
       "memory",
@@ -364,7 +371,7 @@
       "stable": 1244,
       "volatile": 1247
     },
-    "tool_tokens": 17204,
+    "tool_tokens": 17329,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -388,6 +395,7 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "gateway_restart",
       "manage_connections",
       "mem0_remember",
       "memory",
@@ -416,7 +424,7 @@
       "stable": 1330,
       "volatile": 1248
     },
-    "tool_tokens": 17204,
+    "tool_tokens": 17329,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -440,6 +448,7 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "gateway_restart",
       "manage_connections",
       "mem0_remember",
       "memory",
