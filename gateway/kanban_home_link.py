@@ -56,35 +56,40 @@ class HomeLink:
             logger.error("kanban notifier: %s cannot be read (%s); cursor writes owed to the board's home before "
                          "this start are forgotten", path, exc)
 
-    def _save(self) -> None:
+    def _keep(self, owed: list[dict]) -> None:
+        """``owed`` is what is owed from now on. On disk first: a list that could not be written is not forgotten
+        here either, so the next tick still sends it. Lock held."""
         from utils.files import atomic_json_write
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_json_write(self.path, {"owed": self.owed})
+        atomic_json_write(self.path, {"owed": owed})
+        self.owed = owed
 
     def owe(self, items: list[dict]) -> None:
         """Remember operations the home has not confirmed."""
         if not items:
             return
         with self._lock:
-            self.owed.extend(dict(item) for item in items)
-            self._save()
+            self._keep(self.owed + [dict(item) for item in items])
 
     def claim_answered(self, put_backs: list[dict]) -> None:
         """The home answered a claim: the put-backs written down before it was asked are not owed."""
         if not put_backs:
             return
         with self._lock:
-            self.owed = [o for o in self.owed if not (
-                o["op"] == "unclaim_notify_cursor" and any(_same_sub(o, item) for item in put_backs))]
-            self._save()
+            self._keep([o for o in self.owed if not (
+                o["op"] == "unclaim_notify_cursor" and any(_same_sub(o, item) for item in put_backs))])
 
     def settled(self, sent: list[dict], failed: list) -> None:
-        """The home answered for ``sent``: all but those at the ``failed`` places are done. One its board has
-        refused for :data:`OWED_MAX_AGE_S`, counted from the first refusal, is given up."""
+        """The home answered for ``sent``: all but those at the ``failed`` places are done. The first of a
+        subscription's failed ones is the one its board refused; the ones behind it were not tried and wait. One
+        refused for :data:`OWED_MAX_AGE_S`, counted from its first refusal, is given up."""
         now = time.time()
-        keep = []
-        for i in failed:
-            item = sent[int(i)]
+        keep, refused = [], []
+        for item in (sent[int(i)] for i in sorted(failed, key=int)):
+            if any(_same_sub(item, first) for first in refused):
+                keep.append(item)
+                continue
+            refused.append(item)
             if now - float(item.setdefault("refused", now)) > OWED_MAX_AGE_S:
                 logger.error("kanban notifier: %s for %s on board %s was refused by the board's home for over %d "
                              "min and is given up", item["op"], item["sub"].get("task_id"), item["board"],
@@ -92,8 +97,7 @@ class HomeLink:
             else:
                 keep.append(item)
         with self._lock:
-            self.owed = keep + self.owed[len(sent):]
-            self._save()
+            self._keep(keep + self.owed[len(sent):])
 
     def owes(self, board: Any, sub: dict) -> bool:
         probe = {"board": board, "sub": sub}

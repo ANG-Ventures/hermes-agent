@@ -68,6 +68,14 @@ def own_session_ids(entry: Any, home_sid: Optional[str]) -> set[str]:
     return {str(home_sid or ""), str(getattr(entry, "session_id", "") or "")} - {""}
 
 
+def own_event_ids(delivery: dict, ids: set, own: set[str]) -> set:
+    """Those of ``ids`` the home session made itself: its own echo, no wake. With the board on another computer
+    (``files_elsewhere``) a close that made children ready is not one: the owner-wake scan, which gives the home
+    its turn for them when the board is here, reads the copy on this computer and never sees that close."""
+    ready = set(delivery.get("ready_state") or ()) if delivery.get("files_elsewhere") else set()
+    return {ev.id for ev in delivery["events"] if ev.id in ids and ev.actor_session_id in own} - ready
+
+
 async def wake_home(runner: Any, entry: Any, text: str, *, board: Optional[str], task_id: str,
                     title: str, kinds: Any, event_ts: Any, carried_ids: Any = ()) -> None:
     """Enqueue the notifier's wake turn into the #alerts home ``entry``. Raises when the turn was

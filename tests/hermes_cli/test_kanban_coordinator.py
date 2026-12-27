@@ -1164,6 +1164,38 @@ def test_a_refused_cursor_write_is_given_up_an_hour_after_its_first_refusal_not_
     assert link.owed == []
 
 
+def test_a_write_waiting_behind_a_refused_one_is_not_given_up_with_it(tmp_path, monkeypatch):
+    from gateway import kanban_home_link as khl
+    clock = [1_000_000.0]
+    monkeypatch.setattr(khl.time, "time", lambda: clock[0])
+    link = khl.HomeLink(tmp_path / "gateway" / khl.STATE_FILENAME)
+    sub = {"task_id": "t_1", "platform": "discord", "chat_id": "c1", "thread_id": ""}
+    link.owe([{"board": "default", "op": "advance_notify_cursor", "sub": sub, "extra": {"new_cursor": 20}},
+              {"board": "default", "op": "unclaim_notify_cursor", "sub": sub, "extra": {"old_cursor": 10}}])
+    link.settled(list(link.owed), [0, 1])               # the advance is refused; the home did not try the put-back
+    clock[0] += 2 * khl.OWED_MAX_AGE_S
+    link.settled(list(link.owed), [0, 1])
+    assert [item["op"] for item in link.owed] == ["unclaim_notify_cursor"]  # its hour begins when it is tried
+    link.settled(list(link.owed), [0])
+    assert len(link.owed) == 1
+
+
+def test_put_backs_that_could_not_be_crossed_out_on_disk_are_still_owed(tmp_path, monkeypatch):
+    from gateway import kanban_home_link as khl
+    from utils import files
+    link = khl.HomeLink(tmp_path / "gateway" / khl.STATE_FILENAME)
+    put_back = {"board": "default", "op": "unclaim_notify_cursor", "sub": {"task_id": "t_1"}, "extra": {"old_cursor": 0}}
+    link.owe([put_back])
+    with monkeypatch.context() as full:
+        full.setattr(files, "atomic_json_write", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+        with pytest.raises(OSError):                    # the tick ends here, before anything is delivered
+            link.claim_answered([put_back])
+    other = {**put_back, "sub": {"task_id": "t_2"}}
+    link.owe([other])
+    link.claim_answered([other])                        # the next tick's claim, for another subscription
+    assert khl.HomeLink(link.path).owed == [put_back]
+
+
 def test_a_put_back_owed_to_the_home_the_board_left_is_made_here_when_the_board_is_back(hosts, monkeypatch):
     from gateway import kanban_home_link as khl
     from hermes_cli import kanban_db_notify as kbn
@@ -1207,6 +1239,33 @@ def test_a_close_by_the_cards_own_chat_on_the_boards_home_still_wakes_it_for_the
     hosts("a")
     chat = _one_gateway_tick(monkeypatch)
     assert len(chat.woken) == 1 and child in chat.woken[0], (chat.sent, chat.woken)
+
+
+@_TICKS
+def test_a_close_by_a_live_alerts_home_on_the_boards_home_still_wakes_it_for_the_children_made_ready(hosts, monkeypatch):
+    from types import SimpleNamespace
+    from gateway import kanban_alerts_home as alh
+    task = _review_handoff_on_b(_board_on_b_stale_copy_on_a(hosts) and hosts)
+    with kbc.connect_closing() as conn:
+        child = kb.create_task(conn, title="waits for it", assignee="alpha", parents=[task])
+    hosts("a")
+    woken = []
+
+    async def wake_home(_runner, _entry, text, **_kw):
+        woken.append(text)
+    # this gateway's session store says: sess-home is a live session whose chat is #alerts
+    monkeypatch.setattr(alh, "live_alerts_home", lambda _store, sid, _read: SimpleNamespace(session_id=sid) if sid else None)
+    monkeypatch.setattr(alh, "wake_home", wake_home)
+    _one_gateway_tick(monkeypatch)                                      # the handoff
+    del woken[:]
+    hosts("b")
+    monkeypatch.setenv("HERMES_SESSION_ID", "sess-home")                # that session closes its own card
+    with kbc.connect_closing() as conn:
+        kb.complete_task(conn, task, summary="finished on b")
+    monkeypatch.delenv("HERMES_SESSION_ID")
+    hosts("a")
+    chat = _one_gateway_tick(monkeypatch)
+    assert len(woken) == 1 and child in woken[0], (chat.sent, chat.woken, woken)
 
 
 class _ChatWithFiles(_Chat):
