@@ -1,6 +1,6 @@
 """Which sentences say the owner ruled something, and which of them name their source.
 
-The text matcher of hermes-home's ``scripts/lints/ruling-citation-lint.py`` at 3cebcde4eccf, which checks kanban cards,
+The text matcher of hermes-home's ``scripts/lints/ruling-citation-lint.py`` at 02ce4f8d320e, which checks kanban cards,
 without that file's board, git and command-line parts. Change a pattern there first, then here: a card and a memory must
 judge the same sentence alike. One difference: a card may cite a mem0 id, a memory may not, because a memory does not
 prove another one. ``tests/plugins/memory/test_mem0_owner_rule.py`` holds its self-test cases.
@@ -24,9 +24,11 @@ _ACE = _name("ace")
 # "if it is wrong, the owner says stop" name who decides, not something he said.
 _OWNER = _name(r"the\s+owner")
 _DATE = r"\d{4}-\d{2}-\d{2}"
+# "Ace's standing worker-lane policy": up to two words before the noun; not "it is Ace's to rule".
+_ADJ = r"(?:(?!(?:to|in)\s)[\w-]+\s+){0,2}"
 CLAIM_RE = re.compile(
     r"(?:"
-    + _ACE + r"(?:'s|’s)[*_]{0,3}\s+(?:call|ruling|decision|words|rule)\b"
+    + _ACE + r"(?:'s|’s)[*_]{0,3}\s+" + _ADJ + r"(?:call|ruling|decision|words|rule|policy)\b"
     + r"|" + _ACE + r"\s+(?:has\s+)?(?:said|says|told|ruled|rules|decided|decides|wants|wanted|approved|instructed|ruling)\b"
     + r"|" + _OWNER + r"(?:'s|’s)[*_]{0,3}\s+(?:ruling|words|rule)\b"
     + r"|" + _OWNER + r"\s+(?:has\s+)?(?:said|told|ruled|decided|wants|wanted|approved|instructed|ruling)\b"

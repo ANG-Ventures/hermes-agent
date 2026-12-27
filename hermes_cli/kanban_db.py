@@ -22888,14 +22888,12 @@ def _record_dispatch_collision_warning(
             )
 
 
-def _record_dispatch_scope_event(
-    conn: sqlite3.Connection,
-    task_id: str,
-    kind: str,
-    payload: dict,
-) -> None:
+def _record_dispatch_scope_event(conn: sqlite3.Connection, task_id: str, kind: str, payload: dict) -> None:
+    """At most one ``kind`` row per card. A waiting card is checked every tick and the board's active set
+    differs each time, so comparing payloads stored the list again on every tick."""
     with write_txn(conn):
-        if not _dispatch_event_payload_seen(conn, task_id, kind, payload):
+        seen = conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND kind = ? LIMIT 1", (task_id, kind))
+        if seen.fetchone() is None:
             _append_event(conn, task_id, kind, payload)
 
 
@@ -22947,7 +22945,8 @@ def _check_dispatch_file_collisions(
                 conn,
                 task_id,
                 "dispatch_scope_partial",
-                {"unchecked_task_ids": unreported},
+                # a sample: the log line above and the DispatchResult carry every id
+                {"unchecked_count": len(unreported), "unchecked_task_ids": unreported[:20]},
             )
 
     collisions: list[tuple[str, list[str]]] = []
