@@ -151,6 +151,14 @@ def current() -> Current:
     return Current(name, ws_url)
 
 
+def is_left_behind(cdp_url: str, ordinary: str) -> bool:
+    """``cdp_url`` is on a configured named browser while the chat has none chosen (it went back to the ordinary
+    browser, or asked for an identity lease) and ``ordinary``, the override in force, is not that browser."""
+    address = urlsplit(cdp_url).netloc
+    named_addresses = {urlsplit(_loopback_url(a)).netloc for a in named_browsers().values()}
+    return address in named_addresses and address != urlsplit(ordinary).netloc
+
+
 def unavailable_error() -> Optional[str]:
     """Why the chat's named browser cannot be used right now, or None (also when it chose none)."""
     return current().error

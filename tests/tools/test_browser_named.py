@@ -44,7 +44,7 @@ class DevTools:
         self.port = self.server.server_port
         self.url = f"http://127.0.0.1:{self.port}"
         self.restart("1")
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
 
     def restart(self, browser_id: str) -> None:
         self.ws = f"ws://127.0.0.1:{self.port}/devtools/browser/{browser_id}"
@@ -273,6 +273,29 @@ def test_supervisor_of_the_previous_browser_is_never_used(rig, monkeypatch, tool
     out = _call("A", tool, **args)
     assert ("No CDP supervisor" if shop_open else "'work' is closed") in out["error"]
     assert used == []
+
+
+@pytest.mark.parametrize("leave,kept", [("default", False), ("refused lease", False), ("lease", False), ("same address", True)])
+def test_leaving_a_named_browser_leaves_its_supervisor(rig, monkeypatch, leave, kept):
+    """No session here, as under browser_exec. ``same address``: the ordinary browser is that very browser."""
+    refused_page = "http://127.0.0.1:8000/"
+    used: list = []
+    _call("A", "browser_navigate", url=refused_page, browser="work")
+    monkeypatch.setitem(SUPERVISOR_REGISTRY._by_task, "sid-A", SimpleNamespace(
+        cdp_url=rig.work.ws, stop=lambda: None, respond_to_dialog=lambda **_k: used.append("dialog") or {"ok": True}))
+    if "lease" in leave:
+        def open_lease(*_a, **_k):
+            monkeypatch.setattr(browser_lease, "_selected", ("id", "read"))  # selected before the gate answers
+            return (None, "not granted") if leave == "refused lease" else (SimpleNamespace(url=rig.shop.url), None)
+        monkeypatch.setattr(rail_preflight, "_owned_task", lambda: "t_1")
+        monkeypatch.setattr(browser_lease, "open_lease", open_lease)
+        _call("A", "browser_navigate", url=refused_page, lease_identity="id")
+    else:
+        if kept:
+            _configure({"named_browsers": {"work": rig.work.url}, "cdp_url": rig.work.url})
+        _call("A", "browser_navigate", url=refused_page, browser="default")
+    assert _call("A", "browser_dialog", action="accept").get("success") is kept
+    assert used == (["dialog"] if kept else [])
 
 
 def test_vault_refuses_a_browser_exec_page_in_another_browser(rig, monkeypatch):
