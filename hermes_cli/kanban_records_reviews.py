@@ -6,8 +6,8 @@ A hand-over from one reviewer to the next stays inside it: ``implementer`` keeps
 follows. A card that enters review with no hand-off gets a cycle whose ``implementer`` is NULL
 (:func:`kanban_lifecycle_guards.install_session`).
 
-A verdict is one row for each ``review_coverage:`` line of a comment, for a send-back, and for an operator's prose
-"CHANGES REQUESTED". A row with no ``head_sha`` holds and never permits. ``proof`` says how the writer was proven; a
+A verdict is one row for each ``review_coverage:`` line of a comment, for each end of a review (:func:`_close`), and
+for an operator's prose "CHANGES REQUESTED". A row with no ``head_sha`` holds and never permits. ``proof`` says how the writer was proven; a
 reader that lets a PR through checks it.
 
 Processes with the switch off, or with a connection older than the switch, write the same board. So an open row is
@@ -29,6 +29,7 @@ from hermes_cli.kanban_records_prs import _key
 
 APPROVED, CHANGES_REQUESTED, WITHDRAWN = "approved", "changes_requested", "withdrawn"
 BLOCKS = ("blocked", "block_loop_detected", "dependency_wait")
+OUT = ("ready", "blocked", "done", "archived")   # a card with one of these statuses is in no review
 _OPERATOR_PROOFS = ("operator", "grant")
 _VERDICTS = {**dict.fromkeys(("approve", "approved"), "approve"),
              **dict.fromkeys(("changes_requested", "request_changes", "changes_needed", "block", "blocked", "reject",
@@ -137,9 +138,74 @@ def _seen(conn: sqlite3.Connection, task_id: str, *kinds: str, moved: bool = Fal
     return _Seen(event or 0, audit, status[0] if status else "")
 
 
-def _close(conn: sqlite3.Connection, cycle_id: int, outcome: str, event_id: Optional[int], at: Optional[int] = None) -> None:
+def _close(conn: sqlite3.Connection, task_id: str, cycle: tuple, outcome: str, seen: _Seen,
+           by: Optional[tuple[str, str]], *, raw: bool = False) -> None:
+    """The one place a review ends, whoever ended it: ``cycle`` (:func:`_open_row`) is closed and its verdict written.
+    ``raw``: the move left no event, so ``close_event`` is the card's newest one: :func:`_parked` counts from there."""
+    at = conn.execute("SELECT created_at FROM task_events WHERE id = ?", (seen.event,)).fetchone()
     conn.execute("UPDATE review_cycles SET closed_at = ?, close_event = ?, outcome = ? WHERE id = ?",
-                 (int(time.time()) if at is None else at, event_id, outcome, cycle_id))
+                 (int(time.time()) if raw or at is None else at[0], seen.event - raw, outcome, cycle[0]))
+    _conclude(conn, task_id, cycle[0], cycle[1] or 0, outcome, seen, by, raw=raw)
+
+
+def _conclude(conn: sqlite3.Connection, task_id: str, cycle_id: Optional[int], opened: int, outcome: str, seen: _Seen,
+              by: Optional[tuple[str, str]], *, raw: bool = False) -> None:
+    """The verdict a review ended with: ``changes_requested``, else ``no_verdict``. A completed card is no approval of a
+    head: only a posted record is. The PR and the head come from the newest record the reviewer's run posted, then from
+    the event and the card's own PR; what nobody named stays NULL. ``by`` None: another process ended it."""
+    event = None if raw else conn.execute(
+        "SELECT kind, payload, actor_profile FROM task_events WHERE id = ?", (seen.event,)).fetchone()
+    kind, said, actor = (event[0], json.loads(event[1] or "{}") or {}, event[2]) if event else ("", {}, None)
+    if event:
+        have = conn.execute("SELECT id FROM pr_verdicts WHERE task_id = ? AND event_id = ?", (task_id, seen.event)).fetchone()
+        if have:   # another process saw this end first; who did it is known here
+            if by:
+                conn.execute("UPDATE pr_verdicts SET by_actor = ?, proof = ? WHERE id = ?", (*by, have[0]))
+            return
+    run = conn.execute(f"SELECT run_id {_EVENTS} ('claimed') AND id > ? AND id <= ? AND json_extract(payload, "
+                       "'$.source_status') = 'review' ORDER BY id DESC LIMIT 1", (task_id, opened, seen.event)).fetchone()
+    record, comment_id = _run_record(conn, task_id, run[0]) if run and run[0] is not None else ({}, None)
+    pr, head = _pr(record), _sha(record.get("head_sha"))
+    named = (str(said.get("repo") or "").lower(), said.get("pr")) if kind == "sendback" else _routed(conn, task_id)
+    read = _sha(said.get("head" if kind == "sendback" else "head_sha"))   # the head of ``named``
+    if type(named[1]) is not int or not named[0]:
+        named = (None, None)
+    if pr[1] is None:
+        mine = conn.execute("SELECT repo, number FROM card_prs WHERE task_id = ? AND role = 'implements' "
+                            "AND ended_at IS NULL", (task_id,)).fetchall()
+        pr = named if kind == "sendback" and named[1] else tuple(mine[0]) if len(mine) == 1 else \
+            named if head in (None, read) else pr
+    if head is None and pr in (named, (None, None)):   # never another PR's head
+        head = read
+    who, proof = by or (actor or "unknown", "unverified")
+    if kind == "sendback" or _text(said.get("operator_kind")) == "machine":
+        record = {**record, "operator_kind": "machine"}
+    _add(conn, task_id, record, verdict=CHANGES_REQUESTED if outcome == CHANGES_REQUESTED else "no_verdict", head=head,
+         by=who, proof=proof, posted=json.dumps(record) if comment_id else "{}", pr=pr, cycle_id=cycle_id,
+         comment_id=comment_id, event_id=seen.event if event else None, run_id=run[0] if run else None)
+
+
+def _run_record(conn: sqlite3.Connection, task_id: str, run_id: int) -> tuple[dict, Optional[int]]:
+    from hermes_cli.kanban_db import _latest_review_coverage
+
+    for row in conn.execute("SELECT id, body FROM task_comments WHERE task_id = ? AND run_id = ? AND "
+                            "body LIKE '%review_coverage:%' ORDER BY id DESC", (task_id, run_id)).fetchall():
+        record = _latest_review_coverage([{"body": row[1]}])[0]
+        if record is not None:
+            return record, row[0]
+    return {}, None
+
+
+def _routed(conn: sqlite3.Connection, task_id: str) -> tuple:
+    """The PR ``request_changes`` reads the head of (``kanban_verb_input._routed_pr_head``), without its network read."""
+    from hermes_cli.kanban_open_pr import extract_pr_refs, recorded_pr_refs, split_fleet
+
+    for (metadata,) in conn.execute("SELECT metadata FROM task_runs WHERE task_id = ? AND metadata IS NOT NULL "
+                                    "ORDER BY id DESC", (task_id,)):
+        refs = split_fleet(extract_pr_refs(*recorded_pr_refs(json.loads(metadata))))[0]
+        if refs:
+            return _key(refs[0].repo, refs[0].number)
+    return None, None
 
 
 def _reopen(conn: sqlite3.Connection, cycle_id: int, reviewer: Optional[str] = None) -> None:
@@ -167,7 +233,7 @@ def _open_row(conn: sqlite3.Connection, task_id: str) -> Optional[tuple]:
 
 
 def _ended_by_event(conn: sqlite3.Connection, task_id: str, after: int, before: int) -> Optional[tuple]:
-    """``(outcome, event, time)`` of the first event between the two that ended a review and was not undone."""
+    """``(outcome, event)`` of the first event between the two that ended a review and was not undone."""
     end = None
     for event, kind, payload, at in conn.execute(
             f"SELECT id, kind, payload, created_at {_EVENTS} ('changes_requested', 'sendback', 'completed', 'archived', "
@@ -175,17 +241,17 @@ def _ended_by_event(conn: sqlite3.Connection, task_id: str, after: int, before: 
         said = json.loads(payload or "{}") or {}
         if kind == "reopened":   # voids the completion: the review goes on, or was withdrawn
             if end and said.get("to_status") != "review":
-                return WITHDRAWN, *end[1:]
+                return WITHDRAWN, end[1]
             end = None
         elif end:
             return end
         elif kind in ("changes_requested", "sendback"):
-            return CHANGES_REQUESTED, event, at
+            return CHANGES_REQUESTED, event
         elif kind == "completed":
             approved = not said.get("superseded_by") and not said.get("external") and _was_review(conn, task_id, "new_status = 'done' AND changed_at <= ?", at)
-            end = (APPROVED if approved else WITHDRAWN), event, at
+            end = (APPROVED if approved else WITHDRAWN), event
         elif kind == "archived" or said.get("to") != "todo":
-            return WITHDRAWN, event, at
+            return WITHDRAWN, event
     return end
 
 
@@ -199,40 +265,49 @@ def _was_review(conn: sqlite3.Connection, task_id: str, which: str, bound: int) 
         row[0] == "running" and row[1] is not None and _retry_status_for_run(conn, task_id, row[1]) == "review"))
 
 
-def _ended_raw(conn: sqlite3.Connection, task_id: str, row: tuple, audit: int) -> bool:
+def _ended_raw(conn: sqlite3.Connection, task_id: str, row: tuple, seen: _Seen) -> bool:
     """The card was ready, done or archived after it entered the review of ``row`` (:func:`_open_row`) and has moved on.
     Whoever moved it: the file's own trigger writes the audit. A completion that ``reopen_task`` voided does not count."""
     opened = conn.execute("SELECT payload FROM task_events WHERE id = ?", (row[1],)).fetchone()
     gone = json.loads(opened[0] or "{}").get("review_exit_id") if opened else None
     entries = "FROM task_status_audit WHERE task_id = ? AND new_status = 'review' AND old_status != 'review'"
+    for event, left in conn.execute(   # blocked and back in review with no unblock: another review
+            f"SELECT id, json_extract(payload, '$.review_exit_id') {_EVENTS} ('review_requested') AND id > ? AND id < ? "
+            "AND json_extract(payload, '$.source') = 'lifecycle_entry_repair'", (task_id, row[1] or 0, seen.event)).fetchall():
+        came = conn.execute(f"SELECT old_status {entries} AND id > ? ORDER BY id LIMIT 1", (task_id, left)).fetchone()
+        then = conn.execute("SELECT kind FROM task_events WHERE task_id = ? AND id > ? ORDER BY id LIMIT 1",
+                            (task_id, event)).fetchone()
+        if came and came[0] == "blocked" and (then is None or then[0] not in ("unblocked", "promoted")):
+            return True
     entered = conn.execute(f"SELECT min(id) {entries} AND id > ?", (task_id, gone)).fetchone()[0] or gone \
         if gone is not None else conn.execute(f"SELECT max(id) {entries} AND changed_at <= ?", (task_id, row[2])).fetchone()[0]
     return conn.execute(
         "SELECT 1 FROM task_status_audit WHERE task_id = ? AND id > ? AND id <= ? AND old_status IS NOT new_status "
         "AND (old_status IN ('ready', 'archived') OR (old_status = 'done' AND "
         "NOT EXISTS (SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'reopened' AND id > ?))) LIMIT 1",
-        (task_id, entered or 0, audit, task_id, row[1] or 0)).fetchone() is not None
+        (task_id, entered or 0, seen.audit, task_id, row[1] or 0)).fetchone() is not None
 
 
-def _current(conn: sqlite3.Connection, task_id: str, seen: _Seen) -> Optional[int]:
-    """The open cycle the card is in at ``seen``, before its event. A row whose review ended with no row written (the
+def _current(conn: sqlite3.Connection, task_id: str, seen: _Seen) -> Optional[tuple]:
+    """The open cycle (:func:`_open_row`) the card is in at ``seen``, before its event. A row whose review ended with no row written (the
     switch was off, a raw move) is closed here as the board tells it: it would lend its name to a later review. A row
     that goes on gets the reviewer of the card's newest hand-over."""
     row = _open_row(conn, task_id)
     if row is None or (row[1] or 0) > seen.event:
         return None
     end = _ended_by_event(conn, task_id, row[1] or 0, seen.event)
-    if end is None and _ended_raw(conn, task_id, row, seen.audit):
-        end = WITHDRAWN, None, None
     if end is not None:
-        _close(conn, row[0], *end)
+        _close(conn, task_id, row, end[0], seen._replace(event=end[1]), None)
+        return None
+    if _ended_raw(conn, task_id, row, seen):
+        _close(conn, task_id, row, WITHDRAWN, seen, None, raw=True)
         return None
     given = conn.execute(f"SELECT kind, payload {_EVENTS} ('assigned', 'review_requested') AND id > ? AND id < ? "
                          "ORDER BY id DESC LIMIT 1", (task_id, row[1] or 0, seen.event)).fetchone()
     if given:
         conn.execute("UPDATE review_cycles SET reviewer = ? WHERE id = ?", (
             json.loads(given[1]).get("assignee" if given[0] == "assigned" else "reviewer"), row[0]))
-    return row[0]
+    return row
 
 
 def _parked(conn: sqlite3.Connection, task_id: str, seen: _Seen) -> Optional[int]:
@@ -251,7 +326,7 @@ def _hand_over(conn: sqlite3.Connection, task_id: str, reviewer: Optional[str], 
                in_review: bool = True) -> None:
     cycle = _current(conn, task_id, seen)
     if cycle is not None:
-        conn.execute("UPDATE review_cycles SET reviewer = ? WHERE id = ?", (reviewer, cycle))
+        conn.execute("UPDATE review_cycles SET reviewer = ? WHERE id = ?", (reviewer, cycle[0]))
     elif in_review:   # it began before the switch was on: who built the card is not known here
         _insert(conn, task_id, None, reviewer, seen.event)
 
@@ -261,7 +336,8 @@ def record_entry(conn: sqlite3.Connection, task_id: str, event_id: int, reviewer
     have built it. Nothing while a board import copies old events, which it does with the board's triggers dropped."""
     if not conn.execute("SELECT 1 FROM main.sqlite_master WHERE name = 'tasks_review_handoff'").fetchone():
         return
-    seen = _seen(conn, task_id)._replace(event=event_id)
+    # A raw entry is judged itself: from blocked, it is another review. A verb's own event (unblocked) is yet to come.
+    seen = _seen(conn, task_id)._replace(event=event_id + (not rec.in_verb()))
 
     def rows() -> None:
         if _current(conn, task_id, seen) is None:
@@ -271,17 +347,21 @@ def record_entry(conn: sqlite3.Connection, task_id: str, event_id: int, reviewer
 
 
 def record_exit(conn: sqlite3.Connection, task_id: str) -> None:
-    """A raw move took the card out of review (:func:`kanban_lifecycle_guards.install_session`); a verb records its
-    own. It leaves no event, so ``close_event`` is the card's newest one: :func:`_parked` counts from there."""
-    if rec.in_verb():
-        return
-    seen = _seen(conn, task_id)
+    """The card was moved out of review and no verb has recorded it (:func:`kanban_lifecycle_guards.install_session`,
+    :func:`kanban_records.journal_at_commit`)."""
+    seen, by = _seen(conn, task_id), []
+
+    def open_now() -> bool:
+        if _open_row(conn, task_id) is None or seen.status not in OUT:
+            return False
+        by.append(rec.caller_proof())
+        return True
 
     def rows() -> None:
-        cycle = _current(conn, task_id, seen)
+        cycle = _current(conn, task_id, seen) if by or open_now() else None
         if cycle is not None:
-            _close(conn, cycle, WITHDRAWN, seen.event - 1)
-    rec.write(conn, "reviews", rows, in_statement=True, when=lambda: _open_row(conn, task_id))
+            _close(conn, task_id, cycle, WITHDRAWN, seen, by[0], raw=True)
+    rec.write(conn, "reviews", rows, in_statement=True, when=open_now)
 
 
 def record_review(conn: sqlite3.Connection, task_id: str, implementer: Optional[str], reviewer: Optional[str], *,
@@ -312,7 +392,7 @@ def record_review(conn: sqlite3.Connection, task_id: str, implementer: Optional[
         else:
             old = _current(conn, task_id, seen)
             if old is not None:
-                _close(conn, old, WITHDRAWN, seen.event)
+                _close(conn, task_id, old, WITHDRAWN, seen, None)
             _insert(conn, task_id, implementer, reviewer, seen.event)
     rec.write(conn, "reviews", rows)
 
@@ -328,16 +408,32 @@ def record_assigned(conn: sqlite3.Connection, task_id: str, reviewer: Optional[s
 
 
 def record_end(conn: sqlite3.Connection, task_id: str, outcome: str, *kinds: str) -> None:
-    """The open cycle, if any, ended with the newest event of ``kinds``."""
-    seen = rec.prepare("reviews", lambda: _seen(conn, task_id, *kinds, moved=True))
-    if seen is None:
+    """A verb ended the review, if the card was in one, with the newest event of ``kinds``."""
+    def read() -> tuple[_Seen, bool]:
+        return _seen(conn, task_id, *kinds, moved=True), _was_review(conn, task_id, "id <= ?", sys.maxsize)
+
+    now = rec.prepare("reviews", read)
+    if now is None:
         return
+    (seen, in_review), by = now, []
+    rec.end_named(task_id)
+
+    def ended() -> bool:
+        if not in_review and _open_row(conn, task_id) is None:
+            return False
+        by.append(rec.caller_proof())
+        return True
 
     def rows() -> None:
+        if not by and not ended():
+            return
         cycle = _current(conn, task_id, seen)
         if cycle is not None:
-            _close(conn, cycle, outcome, seen.event)
-    rec.write(conn, "reviews", rows, when=lambda: _open_row(conn, task_id))
+            _close(conn, task_id, cycle, outcome, seen, by[0])
+        elif in_review:   # it began before the switch was on, or another process has closed it
+            asked = _newest(conn, task_id, "review_requested") or 0
+            _conclude(conn, task_id, None, asked, outcome, seen, by[0])
+    rec.write(conn, "reviews", rows, when=ended)
 
 
 def record_resume(conn: sqlite3.Connection, task_id: str) -> None:
@@ -354,11 +450,11 @@ def record_resume(conn: sqlite3.Connection, task_id: str) -> None:
     def rows() -> None:
         cycle = _current(conn, task_id, seen)
         if cycle is None:
-            cycle = _parked(conn, task_id, seen)
-            if cycle is None:
-                return
-            _reopen(conn, cycle)
-        conn.execute("UPDATE review_cycles SET reviewer = ? WHERE id = ?", (reviewer, cycle))
+            parked = _parked(conn, task_id, seen)
+            if parked is not None:
+                _reopen(conn, parked, reviewer)
+            return
+        conn.execute("UPDATE review_cycles SET reviewer = ? WHERE id = ?", (reviewer, cycle[0]))
     rec.write(conn, "reviews", rows)
 
 
@@ -378,7 +474,7 @@ def record_reopened(conn: sqlite3.Connection, task_id: str, to_status: str, revi
         cycle = _current(conn, task_id, seen)
         if cycle is not None:   # the completion was a raw move that no row knows
             if to_status != "review":
-                _close(conn, cycle, WITHDRAWN, seen.event)
+                _close(conn, task_id, cycle, WITHDRAWN, seen, None)
             return
         row = conn.execute("SELECT id FROM review_cycles WHERE task_id = ? AND close_event = ?", (task_id, done)).fetchone()
         if to_status != "review":
@@ -480,10 +576,10 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Optional[Sai
 
     def rows() -> None:
         cycle = _current(conn, task_id, seen)
-        if cycle is not None and seen.status in ("ready", "done", "archived"):
-            _close(conn, cycle, WITHDRAWN, None)
+        if cycle is not None and seen.status in OUT:   # moved by a process that wrote no row
+            _close(conn, task_id, cycle, WITHDRAWN, seen, None, raw=True)
             cycle = None
-        common: dict[str, Any] = {"by": comment.author, "proof": comment.proof, "cycle_id": cycle,
+        common: dict[str, Any] = {"by": comment.author, "proof": comment.proof, "cycle_id": cycle[0] if cycle else None,
                                   "comment_id": comment_id, "grant_id": comment.grant_id, "run_id": comment.run_id}
         if comment.holds:
             _add(conn, task_id, {}, verdict=CHANGES_REQUESTED, head=None, posted="{}", pr=(None, None), **common)
@@ -496,48 +592,4 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Optional[Sai
                     or comment.holds or pr in held or held and (None, None) in (pr, *held)):
                 head = None   # nor may an approval permit what its own comment holds
             _add(conn, task_id, record, verdict=verdict, head=head, posted=posted.text, pr=pr, **common)
-    rec.write(conn, "reviews", rows)
-
-
-def caller() -> Optional[tuple[str, str]]:
-    """``rec.caller_proof()`` for :func:`record_send_back`, before the write lock (:func:`read_comment`)."""
-    return rec.prepare("reviews", rec.caller_proof)
-
-
-def record_send_back(conn: sqlite3.Connection, task_id: str, *, run_id: Optional[int], routed: tuple, machine: bool,
-                     coverage: Optional[str], comment_id: Optional[int], caller: Optional[tuple[str, str]]) -> None:
-    """``request_changes``: the cycle ends, and the PR has a ``changes_requested`` verdict. ``coverage`` is the record
-    the call posted itself, as comment ``comment_id``; without it, the one the run posted before names the PR and the
-    head. ``routed`` is the ``(head, pr)`` the call read from GitHub, ``caller`` its :func:`caller`."""
-    def read() -> tuple[_Seen, dict]:
-        if coverage:
-            record = json.loads(coverage)
-        else:
-            from hermes_cli.kanban_db import _latest_review_coverage
-
-            record = _latest_review_coverage(conn.execute(
-                "SELECT body FROM task_comments WHERE task_id = ? AND run_id = ? ORDER BY id DESC",
-                (task_id, run_id)).fetchall())[0] or {}
-        return _seen(conn, task_id, "changes_requested", moved=True), record
-
-    now = rec.prepare("reviews", read)
-    if now is None:
-        return
-    seen, record = now
-
-    def rows() -> None:
-        cycle = _current(conn, task_id, seen)
-        if cycle is not None:
-            _close(conn, cycle, CHANGES_REQUESTED, seen.event)
-        pr, head, theirs = _pr(record), _sha(record.get("head_sha")), _pr({"pr": routed[1]})
-        if pr[1] is None:
-            mine = conn.execute("SELECT repo, number FROM card_prs WHERE task_id = ? AND role = 'implements' "
-                                "AND ended_at IS NULL", (task_id,)).fetchall()
-            pr = tuple(mine[0]) if len(mine) == 1 else theirs if head in (None, _sha(routed[0])) else pr
-        if head is None and pr in (theirs, (None, None)):   # never another PR's head
-            head = _sha(routed[0])
-        who, proof = caller or rec.caller_proof()
-        _add(conn, task_id, {**record, "operator_kind": "machine"} if machine else record, verdict=CHANGES_REQUESTED,
-             head=head, by=who, proof=proof, posted=coverage or "{}", pr=pr, cycle_id=cycle, comment_id=comment_id,
-             event_id=seen.event, run_id=run_id)
     rec.write(conn, "reviews", rows)

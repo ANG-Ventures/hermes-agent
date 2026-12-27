@@ -16404,15 +16404,15 @@ class _SendBackRefused(Exception):
         self.detail = detail
 
 
-def _send_back_routed_head(conn: sqlite3.Connection, task_id: str) -> tuple[Optional[str], Optional[str]]:
-    """``(head sha, PR)`` of the card's routed PR, or two Nones (no PR, unreadable head, any fault)."""
+def _send_back_routed_head(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """Head sha of the card's routed PR, or None (no PR, unreadable head, any fault)."""
     try:
         from hermes_cli.kanban_verb_input import _routed_pr_head
 
-        head, pr = _routed_pr_head(conn, task_id)
+        head, _pr = _routed_pr_head(conn, task_id)
     except Exception:  # fail-open: the reader side holds a headless send-back
-        return None, None
-    return (head, pr) if head else (None, None)
+        return None
+    return head or None
 
 
 @_home_session_guarded("request-changes")
@@ -16517,8 +16517,7 @@ def request_changes(
     # read by hermes-home changes_hold._request_head). Read before the txn (gh REST);
     # an unreadable head writes nothing and refuses nothing. A nested send-back is
     # inside the caller's write txn, so it skips the network read.
-    routed_head, routed_pr = (None, None) if nested else _send_back_routed_head(conn, task_id)
-    caller = _krv.caller()
+    routed_head = None if nested else _send_back_routed_head(conn, task_id)
 
     opened: list[int] = []
     posted: list[tuple[int, int, int]] = []  # (comment_id, run_id, created_at)
@@ -16668,9 +16667,7 @@ def request_changes(
             },
             run_id=run_id,
         )
-        _krv.record_send_back(conn, task_id, run_id=run_id, routed=(routed_head, routed_pr),
-                              machine=kind == OPERATOR_KIND_MACHINE, coverage=coverage_text or None,
-                              comment_id=posted[0][0] if posted else None, caller=caller)
+        _krv.record_end(conn, task_id, _krv.CHANGES_REQUESTED, "changes_requested")
         if operator_reason is not None:
             by_profile, _sid = _event_actor()
             bound = _EVENT_ACTOR.get()

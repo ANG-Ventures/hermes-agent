@@ -283,18 +283,29 @@ def test_a_verdict_never_joins_a_review_that_another_process_ended(home, conn, e
            lambda c: kb.claim_task(c, tid), lambda c: _review(c, tid, reviewer="human:two"))
     assert kb.get_task(conn, tid).assignee == "human:two" and _cycles(conn) == [("worker", "human:one", None)]
     kb.add_comment(conn, tid, "worker", APPROVE)
-    assert _verdicts(conn, "verdict", "cycle_id") == [("approve", None)]
+    end = "changes_requested" if outcome == "changes_requested" else "no_verdict"
+    assert _verdicts(conn, "verdict", "cycle_id", "proof")[:2] == [(end, 1, "unverified"), ("approve", None, "machine")]
     assert _cycles(conn) == [("worker", "human:one", outcome)]
     assert kb.complete_task(conn, tid, summary="approved")
     assert _cycles(conn) == [("worker", "human:one", outcome)]
 
 
-@pytest.mark.parametrize("move", [_raw_ready, lambda c, t: _raw(c, t, "ready")])   # with a human assignee it goes on to todo
+@pytest.mark.parametrize("move", [_raw_ready, lambda c, t: _raw(c, t, "ready"),   # with a human assignee it goes on to todo
+                                  lambda c, t: kb.block_task(c, t, kind="needs_input", reason="wait"),
+                                  lambda c, t: (_raw(c, t, "blocked"), _raw(c, t, "review"))])
 def test_a_verdict_on_a_card_another_process_took_out_of_review_has_no_cycle(home, conn, move):
     tid = _in_review(conn)
     _other(home, conn, lambda c: move(c, tid))
     kb.add_comment(conn, tid, "worker", APPROVE)
-    assert _verdicts(conn, "cycle_id") == [(None,)] and _cycles(conn) == [("worker", "human:one", "withdrawn")]
+    assert _verdicts(conn, "verdict", "cycle_id") == [("no_verdict", 1), ("approve", None)]
+    assert _cycles(conn) == [("worker", "human:one", "withdrawn")]
+
+
+def test_a_raw_entry_from_a_block_another_process_made_is_another_review(home, conn):
+    tid = _in_review(conn)
+    _other(home, conn, lambda c: kb.block_task(c, tid, kind="needs_input", reason="wait"))
+    _raw(conn, tid, "review")
+    assert [c[::2] for c in _cycles(conn)] == [("worker", "withdrawn"), (None, None)]
 
 
 def test_what_another_process_did_inside_a_review_leaves_it_the_same_one(home, conn):
@@ -368,7 +379,7 @@ def test_an_import_copies_the_cycles_and_opens_none(conn, tmp_path):
     slug = transfer.import_board(str(archive), "copy")["board"]
     with kb.connect_closing(board=slug) as copy:
         assert _cycles(copy) == _cycles(conn) and len(_cycles(copy)) == 2
-        assert _verdicts(copy, "verdict", "proof") == [("approve", "imported")]
+        assert _verdicts(copy, "verdict", "proof") == [("approve", "imported"), ("no_verdict", "imported")]
 
 
 # --- the switch -----------------------------------------------------------------------------------
@@ -468,6 +479,8 @@ def test_no_exception_leaves_the_function_a_trigger_calls(home, monkeypatch, cap
     monkeypatch.setattr(krv, "record_exit", fail)
     with kb.connect_closing() as conn:
         tid, raw = _in_review(conn), _card(conn)
+        if boom is RuntimeError:   # a verb's second look runs after the commit, where a Ctrl-C is a Ctrl-C
+            _forgetful_verb(conn, _in_review(conn))
         assert kb.block_task(conn, tid, kind="needs_input", reason="wait") and kb.unblock_task(conn, tid)
         _raw(conn, raw, "review")
         conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (raw,))
@@ -685,11 +698,16 @@ def test_an_operator_s_prose_send_back_holds_and_names_no_head(conn, operator, a
     ([OWN], {"pr": OTHER, "head_sha": HEAD[:9]}, (BASE, OWN), (12, None)),
     ([], {"head_sha": "n/a: not read"}, (BASE, OWN), (11, BASE)),
     ([], {}, (HEAD, OWN), (11, HEAD)),
+    ([], {}, (None, OWN), (None, HEAD)),
     ([], {}, (BASE, OWN), (None, HEAD)),
 ])
-def test_a_send_back_names_the_card_s_one_pr(conn, monkeypatch, prs, extra, routed, want):
-    monkeypatch.setattr(kb, "_send_back_routed_head", lambda conn, tid: routed or (None, None))
-    tid = _in_review(conn, metadata={"pr_urls": prs} if prs else None)
+def test_a_send_back_names_the_card_s_one_pr(home, conn, monkeypatch, prs, extra, routed, want):
+    """``routed``: the head and PR ``request_changes`` reads from GitHub; with no ``prs`` the card has no typed PR row."""
+    if not prs:
+        rec.switch(home, reviews="shadow")
+    monkeypatch.setattr(kb, "_send_back_routed_head", lambda conn, tid: routed[0] if routed else None)
+    prs = prs or (routed or [])[1:]
+    tid = _in_review(conn, metadata={"pr_urls": list(prs)} if prs else None)
     _send_back(conn, tid, {**extra, "verdict": "approve"})   # the act decides, not the word in the record
     assert _verdicts(conn, "verdict", "number", "head_sha") == [("changes_requested", *want)]
     (event,) = [e.id for e in kb.list_events(conn, tid) if e.kind == "changes_requested"]
@@ -705,7 +723,95 @@ def test_a_send_back_names_the_pr_and_head_of_the_record_its_run_posted_before(c
     kb.add_comment(conn, tid, "reviewer", _coverage(**LENSES, pr=OWN), run_id=run)
     ok, why = kb.request_changes(conn, tid, reason="fix x", expected_run_id=run)
     assert ok, why
-    assert _verdicts(conn, "verdict", "number", "head_sha", "record")[1:] == [("changes_requested", 11, HEAD, "{}")]
+    comment = kb.list_comments(conn, tid)[0].id
+    assert _verdicts(conn, "verdict", "number", "head_sha", "comment_id") == [
+        ("no_verdict", 11, HEAD, comment), ("changes_requested", 11, HEAD, comment)]
+
+
+# --- pr_verdicts: every way out of review ----------------------------------------------------------
+
+def _held(conn, tid):
+    """A reviewer's run holds the card and has posted its record."""
+    assert kb.claim_review_task(conn, tid)
+    run = kb.list_runs(conn, tid)[-1].id
+    kb.add_comment(conn, tid, "reviewer", _coverage(**LENSES, pr=OWN), run_id=run)
+    return run
+
+
+def _breaker(conn, tid):
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    assert kbd._record_task_failure(conn, tid, "boom", outcome="crashed", failure_limit=1, release_claim=True, end_run=True)
+
+
+def _wait_for_parent(conn, tid):
+    kb.link_tasks(conn, kb.create_task(conn, title="p", assignee="worker"), tid)
+    assert kb.block_task(conn, tid, kind="dependency", reason="wait")
+
+
+def _drag(conn, tid, *statuses):
+    from hermes_cli import kanban_status_move as move
+
+    for status in statuses:
+        assert move._set_status_direct(conn, tid, status)
+
+
+def _forgetful_verb(conn, tid):
+    """A verb nobody has written yet: it moves the card and names no end of the review."""
+    with kr.journal_at_commit(conn), kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (tid,))
+
+
+SENDBACK = {"source": "ci-red", "reason": "red", "summary": "s", "repo": REPO, "pr": 11, "head": BASE}
+# From the list of ``UPDATE tasks SET status`` writes. Status writes of no verb (the dispatcher's, a drag, a raw one) all
+# end at one trigger, and so does a verb that names no end.
+WAYS_OUT = {
+    "request_changes": (_send_back, "changes_requested"),
+    "request_changes of the run": (lambda c, t: kb.request_changes(c, t, reason="x", expected_run_id=_held(c, t)), "changes_requested"),
+    "assign --request-changes": (lambda c, t: kb.assign_task(c, t, "second", request_changes_reason="x", operator="apollo: x"),
+                                 "changes_requested"),
+    "request_sendback": (lambda c, t: kb.request_sendback(c, t, payload=dict(SENDBACK)), "changes_requested"),
+    "complete": (lambda c, t: kb.complete_task(c, t, summary="ok"), "no_verdict"),
+    "complete of the run": (lambda c, t: _held(c, t) and kb.complete_task(c, t, summary="ok"), "no_verdict"),
+    "complete, superseded": (lambda c, t: kb.complete_task(c, t, superseded_by="t_0000000b"), "no_verdict"),
+    "block": (lambda c, t: kb.block_task(c, t, kind="needs_input", reason="x"), "no_verdict"),
+    "block on a parent": (_wait_for_parent, "no_verdict"),
+    "archive": (kb.archive_task, "no_verdict"),
+    "triage-resolve": (lambda c, t: (_drag_to_triage(c, t), kb.triage_resolve_task(c, t, to="done", reason="ok", actor="w")),
+                       "no_verdict"),
+    "breaker": (lambda c, t: (_held(c, t), _breaker(c, t)), "no_verdict"),
+    "drag": (lambda c, t: _drag(c, t, "blocked"), "no_verdict"),
+    **{f"raw {to}": (lambda c, t, to=to: _raw(c, t, to), "no_verdict") for to in krv.OUT},
+    "a verb that forgot": (_forgetful_verb, "no_verdict"),
+}
+
+
+def _drag_to_triage(conn, tid):
+    assert kb.block_task(conn, tid, kind="deferred", reason="wait", until=int(kb.time.time()) + 3600)
+    _drag(conn, tid, "triage")
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+@pytest.mark.parametrize("way", WAYS_OUT)
+def test_every_way_out_of_review_closes_the_cycle_and_writes_one_verdict_with_the_pr(home, conn, monkeypatch, mode, way):
+    monkeypatch.setattr(kb, "_operator_send_back_refusal", lambda *a: None)
+    tid = _in_review(conn, metadata={"pr_urls": [OWN]})
+    rec.switch(home, reviews=mode, prs="shadow")
+    leave, verdict = WAYS_OUT[way]
+    leave(conn, tid)
+    (end,) = conn.execute("SELECT closed_at IS NOT NULL, outcome FROM review_cycles").fetchall()
+    assert end[0] and (end[1] == "changes_requested") == (verdict == "changes_requested")
+    head = BASE if way == "request_sendback" else HEAD if way == "request_changes" or "run" in way or way == "breaker" else None
+    assert _verdicts(conn, "verdict", "cycle_id", "number", "head_sha")[-1] == (verdict, 1, 11, head)
+    assert len(_verdicts(conn, "id")) == 1 + ("run" in way or way == "breaker")   # and the record its run posted
+
+
+def test_a_producer_s_sendback_is_a_machine_s(conn, monkeypatch, operator):
+    monkeypatch.setattr(kr, "caller_proof", lambda: ("apollo", "operator"))
+    tid = _in_review(conn)
+    ok, why = kb.request_sendback(conn, tid, payload=dict(SENDBACK))
+    assert ok, why
+    assert _verdicts(conn, "verdict", "kind", "proof") == [("changes_requested", "review", "machine")]
 
 
 @pytest.mark.parametrize("kind, want", [("human", ("operator", "operator")), ("machine", ("review", "machine"))])

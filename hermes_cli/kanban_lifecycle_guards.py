@@ -40,7 +40,7 @@ def install_session(conn: sqlite3.Connection) -> None:
 
     if record_switch.mode("reviews") == "off":
         return
-    from hermes_cli.kanban_records import failed
+    from hermes_cli.kanban_records import failed, left_review
     from hermes_cli.kanban_records_reviews import record_entry, record_exit
 
     own = weakref.ref(conn)   # the connection owns the function: no cycle that keeps it open
@@ -52,7 +52,8 @@ def install_session(conn: sqlite3.Connection) -> None:
             if mode == "off" or caller is None:
                 return
             if event_id is None or at is None:
-                record_exit(caller, task_id)
+                if not left_review(task_id):
+                    record_exit(caller, task_id)
             else:
                 record_entry(caller, task_id, event_id, reviewer, at)
         except BaseException as exc:   # SQLite would fail the board's statement for any of them

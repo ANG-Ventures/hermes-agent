@@ -132,26 +132,54 @@ def prepare(name: str, fn: Callable[[], Optional[T]]) -> Optional[T]:
 # The kanban journal is a file: a rollback does not take its lines back. In ``on`` a refused record rolls back a whole
 # board write, so a verb that journals before its record holds its lines until the commit.
 _AT_COMMIT: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_journal_at_commit", default=False)
-_IN_VERB: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_records_in_verb", default=False)
+_LEFT: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar("kanban_records_left_review", default=None)
 
 
 @contextlib.contextmanager
 def journal_at_commit(conn: sqlite3.Connection) -> Iterator[None]:
     """Put it around the ``write_txn`` of a verb that writes records. Holds journal lines only when a record switch is
     ``on``. Inside a caller's transaction it does what the caller does: lines it held alone would be overtaken by the
-    caller's later ones, and lines it let through would outlive the caller's refusal."""
+    caller's later ones, and lines it let through would outlive the caller's refusal.
+
+    Such a verb names the end of a review itself. The cards it took out of review (:func:`left_review`) are looked at
+    once more after its commit, so that a verb which forgot leaves a record too."""
     at_commit = _AT_COMMIT.set(_AT_COMMIT.get() if conn.in_transaction else "on" in record_switch.modes().values())
-    in_verb = _IN_VERB.set(True)
+    outer = _LEFT.get()
+    left = _LEFT.set([] if outer is None else outer)
     try:
         yield
+        moved = [] if outer is not None else _LEFT.get() or []
     finally:
-        _IN_VERB.reset(in_verb)
+        _LEFT.reset(left)
         _AT_COMMIT.reset(at_commit)
+    if moved:
+        from hermes_cli.kanban_records_reviews import record_exit
+
+        for task_id in dict.fromkeys(moved):
+            try:
+                record_exit(conn, task_id)
+            except Exception as exc:  # health: allow BLE001 -- the board write is committed: too late to fail it; logged
+                failed("reviews", exc)
 
 
 def in_verb() -> bool:
-    """A verb that records its own status moves is running; any other move is a raw one."""
-    return _IN_VERB.get()
+    return _LEFT.get() is not None
+
+
+def left_review(task_id: str) -> bool:
+    """A status write took the card out of review. True: a verb is running and will be asked about it."""
+    left = _LEFT.get()
+    if left is None:
+        return False
+    left.append(task_id)
+    return True
+
+
+def end_named(task_id: str) -> None:
+    """The verb names the end of the card's review: no second look."""
+    left = _LEFT.get()
+    if left and task_id in left:
+        left[:] = [t for t in left if t != task_id]
 
 
 def journal(conn: sqlite3.Connection, line: Callable[[], object]) -> None:
@@ -164,7 +192,38 @@ def journal(conn: sqlite3.Connection, line: Callable[[], object]) -> None:
     on_commit(conn, line)
 
 
-_FENCE = re.compile(r"(`{3,}|~{3,})(.*)$")
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def coverage_records(body: str) -> list[dict]:
+    """The ``review_coverage:`` records of a comment: lines that start with it, outside a code block. A quoted or
+    fenced record is somebody else's words."""
+    from hermes_cli.kanban_db import _review_coverage_payload
+
+    out, fence = [], ""
+    for line in body.splitlines():
+        m = _FENCE.match(line)
+        if fence:
+            if m and m[1].startswith(fence) and not m[2].strip():
+                fence = ""
+            continue
+        if m and not (m[1][0] == "`" and "`" in m[2]):
+            fence = m[1]
+            continue
+        payload = None if line.startswith(("    ", "\t")) else _review_coverage_payload(line)
+        if payload is None:
+            continue
+        try:
+            record = json.loads(payload)
+        except ValueError:
+            continue
+        if isinstance(record, dict):
+            out.append(record)
+    return out
+
+
+# The verdict rows are read more strictly than ``records.prs`` above: as the landing gate reads a comment.
+_TOP_FENCE = re.compile(r"(`{3,}|~{3,})(.*)$")
 _FENCE_ELSEWHERE = re.compile(r"[ \t>*+\-\d.)]*(?:`{3,}|~{3,})")
 _INDENTED_FENCE = re.compile(r" {1,3}(?:`{3,}|~{3,})")
 
@@ -177,7 +236,7 @@ def _prose(lines: list[str]) -> set[int]:
     out: set[int] = set()
     fence = ""
     for i, line in enumerate(lines):
-        m = _FENCE.match(line)
+        m = _TOP_FENCE.match(line)
         if fence:
             if m and m[1].startswith(fence) and not m[2].strip():
                 fence = ""
@@ -218,11 +277,6 @@ def coverage_lines(body: str) -> tuple[list[Posted], list[str]]:
         else:
             rest.append(line)
     return posted, rest
-
-
-def coverage_records(body: str) -> list[dict]:
-    """The records the comment's writer states: not the quoted ones."""
-    return [p.record for p in coverage_lines(body)[0] if p.prose]
 
 
 def caller_proof() -> tuple[str, str]:
