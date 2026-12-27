@@ -269,17 +269,39 @@ def test_show_without_board_answers_beside_an_archived_leftover(home):
     assert db.stat().st_size == 0
 
 
-def test_zero_byte_db_of_a_live_board_holds_no_card(home):
+@pytest.mark.parametrize("mode", [0o644, 0o000])
+def test_zero_byte_db_of_a_live_board_refuses(home, mode):
+    """A live board's empty DB is a lost DB: its cards may be in a backup, so no verb may act as if it had none."""
+    from hermes_cli import kanban_records
+
+    kb.init_db()
+    kb.create_board("alpha")
+    tid = _card("alpha")
+    kb.create_board("lost")
+    db = kb.board_dir("lost") / "kanban.db"
+    db.unlink()
+    db.touch()
+    db.chmod(mode)
+    for card in (tid, "t_deadbeef"):
+        with pytest.raises(kb.KanbanBoardUnreadable, match="board lost is unreadable"):
+            kb.board_of_task(card)
+    assert "board lost is unreadable" in kanban.run_slash(f"comment {tid} hello")
+    with kbc.connect_closing(board="alpha") as conn:
+        assert kb.list_comments(conn, tid) == []
+    with pytest.raises(kanban_records.RecordsUnreadable, match="lost"):
+        kanban_records.read_everywhere(dict, "tasks", "", ())
+
+
+def test_records_skip_an_archived_leftover_but_not_an_empty_pin(home, monkeypatch, tmp_path):
     from hermes_cli import kanban_records
 
     kb.create_board("alpha")
-    tid = _card("alpha")
-    kb.create_board("empty")
-    db = kb.board_dir("empty") / "kanban.db"
-    db.unlink()
-    db.touch()
-    assert kb.board_of_task(tid) == "alpha"
-    assert "empty" not in dict(kanban_records._layout())
+    _tombstone_with_empty_db("old")
+    assert "old" not in dict(kanban_records._layout())
+    pin = tmp_path / "pinned.db"
+    pin.touch()
+    _pin(monkeypatch, pin)
+    assert dict(kanban_records._layout())[kb.PINNED_SLUG] == pin
 
 
 def test_board_of_task_fails_closed_on_an_unreadable_board(home):
