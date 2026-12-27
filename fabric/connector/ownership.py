@@ -18,7 +18,7 @@ or why not}}``.
 * A chat that another computer's session holds is refused to a different session. That computer ``release``s it
   when the session's loop has ended; one this holder has not heard for that session for ``STOP_AFTER_S`` (the quiet
   the coordinator asks before it grants elsewhere) went down without a release, and no longer keeps the chat. Once another computer has taken it, the
-  silent one's session sends no frame until a hold of it gets a chat again.
+  silent one's session sends no frame until a hold of it gets a chat again, under whatever grant it shows next.
 
 **Frames.** Every other action but a read carries ``frame_header`` (the contract's shape: session, epoch, key). A
 header below the session's epoch, from another computer, or for a session that showed no grant is refused and
@@ -175,8 +175,9 @@ class ChatOwnership:
             self._sessions[held_by].chat, self._sessions[held_by].lost_chat = None, other != host
         if known is not None and known.chat not in (None, chat):
             del self._owners[known.chat]
-        self._sessions[session_id] = _Held(host, epoch, chat, lost_chat=known is not None and known.lost_chat
-                                           and known.host == host and epoch == known.epoch and chat is None)
+        # The mark outlives a newer grant and a move: only a chat of its own lifts it.
+        self._sessions[session_id] = _Held(host, epoch, chat,
+                                           lost_chat=known is not None and known.lost_chat and chat is None)
         if chat is not None:
             self._owners[chat] = session_id
         self._heard[(session_id, host)] = self._clock()

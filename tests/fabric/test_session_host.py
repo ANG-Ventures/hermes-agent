@@ -541,6 +541,75 @@ def test_a_cleared_pin_ends_the_session_on_its_computer_and_it_is_not_placed_aga
     asyncio.run(run())
 
 
+def test_a_switch_to_local_runs_nothing_here_until_the_pool_computer_confirms_it_stopped(tmp_path, monkeypatch):
+    """7b537d986aa8: with the pool computer silent or behind, the turn ran here and the route was dropped, so one
+    conversation could run on two computers."""
+    from fabric.session import stub
+
+    async def run():
+        hosts, connection = holder(tmp_path), Connection()
+        waiting = asyncio.ensure_future(pinned(tmp_path, monkeypatch, hosts, "host-a", connection)())
+        await async_wait_until(lambda: connection.sent)
+        hosts._processes[str(tmp_path), "host-a"] = connection
+        hosts._ended(connection)                                    # the connection drops mid-turn
+        assert (await waiting)["failed"] is True
+        local = pinned(tmp_path, monkeypatch, hosts, "", connection)
+        for _message in range(2):                                   # every message asks again; none runs here
+            with pytest.raises(stub.HostUnavailable, match="has not confirmed that it stopped") as refused:
+                await local()
+            assert "Nothing ran" in str(refused.value) and "`/host clear --force`" in str(refused.value)
+            assert hosts.where(SID) == "host-a" and stub.was_placed(tmp_path)[SID] == "host-a"
+
+        back = hosts._processes[str(tmp_path), "host-a"] = Connection()
+        behind = asyncio.ensure_future(local())
+        await async_wait_until(lambda: back.sent)
+        hosts._released("host-a", {"session_id": SID, "released": False, "copied": False})
+        with pytest.raises(stub.HostUnavailable, match="has not confirmed that it stopped"):
+            await behind
+        assert hosts.where(SID) == "host-a"
+
+        confirmed = asyncio.ensure_future(local())
+        await async_wait_until(lambda: len(back.sent) == 2)
+        assert back.sent == [{"op": "end", "session_id": SID}] * 2
+        hosts._released("host-a", {"session_id": SID, "released": True, "copied": True})
+        assert await confirmed is None                              # it left: this message runs here
+        assert hosts.where(SID) is None and stub.was_placed(tmp_path)[SID] == stub.RAN_HERE
+    asyncio.run(run())
+
+
+def test_a_forced_local_run_waits_until_the_pool_computer_was_quiet_for_as_long_as_its_lease_lets_it_work(
+        tmp_path, monkeypatch):
+    """7b537d986aa8: only `/host clear --force` runs a chat here that its pool computer did not give back, and
+    not before that computer has stopped itself."""
+    from fabric.session import stub
+    from gateway import slash_host
+
+    async def run():
+        hosts, quiet = holder(tmp_path), [STOP_AFTER_S - 5]
+        monkeypatch.setattr(hosts, "quiet_s", lambda _session_id, _host: quiet[0])
+        store = SessionStore(config=GatewayConfig(), sessions_dir=tmp_path)
+        store._db = None
+        key = store.get_or_create_session(ALICE).session_key
+        force = lambda _key: hosts.force_local(SID)     # what the gateway's handler passes
+        said = slash_host.run("clear --force", store=store, session_key=key, force=force)
+        assert "nothing to force" in said and SID not in hosts._forced      # it is on no pool computer
+        hosts._where[SID] = (str(tmp_path), "host-a")   # it ran on host-a, whose connection is gone
+        stub.note_placed(tmp_path, SID, "host-a")
+        local = pinned(tmp_path, monkeypatch, hosts, "", Connection())
+        quiet[0] = STOP_AFTER_S + 60
+        with pytest.raises(stub.HostUnavailable, match="has not confirmed"):     # quiet, and nobody forced it
+            await local()
+        quiet[0] = STOP_AFTER_S - 5
+        assert "host-a" in slash_host.run("clear --force", store=store, session_key=key, force=force)
+        with pytest.raises(stub.HostUnavailable, match="again in 5 s"):         # forced, and heard 40 s ago
+            await local()
+        assert hosts.where(SID) == "host-a"
+        quiet[0] = STOP_AFTER_S
+        assert await local() is None and hosts.where(SID) is None
+        assert stub.was_placed(tmp_path)[SID] == stub.RAN_HERE and SID not in hosts._forced
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("how", ["the run is no longer current", "the wait is cancelled"])
 def test_a_turn_the_user_stops_is_stopped_on_its_computer(tmp_path, monkeypatch, how):
     """The operator's list, 1a: /stop ended the gateway's wait and the far turn went on."""

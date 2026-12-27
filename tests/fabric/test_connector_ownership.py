@@ -308,6 +308,24 @@ async def test_a_computer_that_lost_its_chat_to_another_cannot_speak_until_it_ho
     assert (await a.say("s1", 1, row="again"))["success"]
 
 
+@pytest.mark.asyncio
+async def test_a_newer_grant_that_names_no_chat_does_not_let_the_computer_that_lost_its_chat_speak(rig, dial):
+    """6f636c3341a5: a hold of the session under a newer epoch, or from another computer, dropped the mark while
+    the other computer's session still held the chat."""
+    a, b = await dial(A), await dial(B)
+    assert await a.hold(rig.grant("s1", A, 1)) == {"s1": ""}
+    rig.clock += 45
+    assert await b.hold(rig.grant("s2", B, 1)) == {"s2": ""}               # B takes the chat A went silent in
+    assert await a.hold(rig.grant("s1", A, 2), chat=None) == {"s1": ""}    # A's session, a newer grant, no chat
+    late = await a.say("s1", 2, row="late")
+    assert not late["success"] and late["code"] == "fenced" and rig.sent == []
+    assert await b.hold(rig.grant("s1", B, 3), chat=None) == {"s1": ""}    # the session moves, still in no chat
+    assert not (await b.say("s1", 3, row="late"))["success"] and rig.sent == []
+    rig.clock += 45
+    assert await a.hold(rig.grant("s1", A, 4)) == {"s1": ""}               # it gets a chat again: it may speak
+    assert (await a.say("s1", 4, row="again"))["success"]
+
+
 # ---- the buffer and its acknowledgements ----------------------------------------------------------------------------
 
 @pytest.mark.asyncio

@@ -21,9 +21,11 @@ grants the new computer only after its own rule (75 s without a renewal, and 45 
 computer, which ``quiet_s`` gives), and the reply says that the last messages may be missing.
 
 **A pin that is cleared, or the switch set back to ``local``,** ends the session on the computer it ran on before the
-turn runs here. ``PLACED_FILE`` in the profile home keeps, for every session that was placed, whether a turn of it ran
-in the gateway since: those messages are in no copy, so such a session is not placed again. Neither is a chat that has
-messages and was never placed: nothing copies a gateway-run chat yet.
+turn runs here. A computer that does not say it left (silent, or its rows not copied yet) keeps the chat: the turn is
+refused and the next message asks again. ``/host clear --force`` runs it here once that computer was quiet for 45 s.
+``PLACED_FILE`` in the profile home keeps, for every session that was placed, whether a turn of it ran in the gateway
+since: those messages are in no copy, so such a session is not placed again. Neither is a chat that has messages and
+was never placed: nothing copies a gateway-run chat yet.
 
 **A turn the user stops** (the wait is cancelled, or the run is no longer current) sends ``stop`` to the computer.
 
@@ -44,7 +46,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Optional
 
 from fabric.connector.ownership import FENCED, ChatOwnership
-from fabric.lease import http_post, sleep_counting_clock
+from fabric.lease import STOP_AFTER_S, http_post, sleep_counting_clock
 from gateway import host_pin
 
 logger = logging.getLogger(__name__)
@@ -172,6 +174,7 @@ class SessionHosts:
         self._starting = asyncio.Lock()                             # one start of a session process at a time
         self._turns: dict[str, dict[str, Any]] = {}                 # turn id -> {"done": future, "reply": text}
         self._leaving: dict[tuple[str, str], asyncio.Future] = {}   # (host, session id) -> its "released"
+        self._forced: set[str] = set()                              # session ids an operator forced to run here
         self._ownership: Optional[ChatOwnership] = None
 
     # ---- the holder ----------------------------------------------------------------------------------------------
@@ -220,6 +223,14 @@ class SessionHosts:
 
     def quiet_s(self, session_id: str, host: str) -> float:
         return self._ownership.quiet_s(session_id, host) if self._ownership is not None else 0.0
+
+    def force_local(self, session_id: str) -> Optional[str]:
+        """``/host clear --force``: the session may run here without its pool computer's word that it left, once
+        that computer has been quiet for the lease's time. The computer's name, or None for a session on none."""
+        if session_id not in self._where:
+            return None
+        self._forced.add(session_id)
+        return self._where[session_id][1]
 
     # ---- the connection's asks -----------------------------------------------------------------------------------
 
@@ -354,9 +365,24 @@ class SessionHosts:
             pin = await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host) if on else ""
         if not pin:
             # The pin was cleared or the switch is off: the turn runs here, so the computer the session ran on stops
-            # it first, and the messages from now on are in no copy.
+            # it first, and the messages from now on are in no copy. One conversation never runs on two computers:
+            # until that computer says it left, the turn is refused and where it ran is kept, so the next message
+            # asks again. Forced (`/host clear --force`), it runs here once this holder has not heard that computer
+            # for the session for ``STOP_AFTER_S``: a session process stops itself 30 s after its holder's last
+            # answer (``HOLDER_LOST_S``).
             if session_id in self._where:
-                await self._leave(session_id)
+                far = self._where[session_id][1]
+                left = await self._leave(session_id)
+                quiet = self.quiet_s(session_id, far)       # read after the ask: a hold it sent meanwhile counts
+                if left != "left" and not (session_id in self._forced and quiet >= STOP_AFTER_S):
+                    forced = (f" It is forced: {far} was last heard {quiet:.0f} s ago; send the message again in "
+                              f"{STOP_AFTER_S - quiet:.0f} s." if session_id in self._forced else "")
+                    raise HostUnavailable(
+                        f"{far} has not confirmed that it stopped this chat, and one conversation never runs on two "
+                        f"computers. Nothing ran. The next message asks {far} again. An operator can force it with "
+                        f"`/host clear --force`: the chat then runs here once {far} has been quiet for "
+                        f"{STOP_AFTER_S:.0f} s, without the last messages it wrote there.{forced}")
+                self._forced.discard(session_id)
                 del self._where[session_id]
             if session_id in was_placed(home):
                 note_placed(home, session_id, RAN_HERE)
