@@ -80,6 +80,7 @@ from hermes_cli import kanban_records as _krec
 from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
 from hermes_cli import kanban_records_schema as _krs
+from hermes_cli.kanban_identity import audit_author, harness_made, harness_of
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
 _log = logging.getLogger(__name__)
 
@@ -4979,7 +4980,7 @@ def _announce_foreign_change(
     except Exception:
         session_ref = None
     add_comment(
-        conn, task_id, author=actor.profile or "user",
+        conn, task_id, author=audit_author(actor.session_ids, actor.profile),
         body=_foreign_change_comment_body(actor, action),
         session_ref=session_ref,
     )
@@ -5026,7 +5027,7 @@ def _validate_foreign_action_comments(
     comment :func:`record_foreign_action` will write, before any mutation.
     Run where the override is ACCEPTED, so a reason those comments cannot carry
     is refused before any guarded write journals (t_705b1458, Prism 34b90ddab22b)."""
-    author = actor.profile or "user"
+    author = audit_author(actor.session_ids, actor.profile)
     if not actor.operator:
         _validate_comment_args(author, _takeover_comment_body(
             actor, action, prev_home, _takeover_new_home(action, actor),
@@ -5070,9 +5071,9 @@ def check_home_session(
         return None
     if home in actor.session_ids:
         return None
-    # Operator-homed (cron/script minted): any operator-profile session owns
-    # it -- the whole point of the pseudo-session (t_09fea045).
-    if is_operator_home(home) and (_actor_profiles(actor) & OPERATOR_PROFILES):
+    # Operator-homed (t_09fea045): any operator-profile session owns it; a harness-made one, any harness session too.
+    if is_operator_home(home) and (_actor_profiles(actor) & OPERATOR_PROFILES or (
+            any(map(harness_of, actor.session_ids)) and harness_made(conn, task_id))):
         return None
     # Execution lane: a dispatched worker always owns the card it was spawned
     # for. The assignee match lives below, on :func:`_actor_profiles` (session
@@ -5200,11 +5201,10 @@ def _home_conversation(conn: sqlite3.Connection, task_id: str) -> list[dict]:
 def _can_adopt_home(session_id: str) -> bool:
     """True when *session_id* may become a card's home on ``--takeover``.
 
-    A cron run (``cron_<job>_<ts>``) or a ``delegate_task`` child is a sweep,
-    not a conversation: adopting would pull the card out of its home chat and
-    route its pings nowhere. The takeover event still records the actor.
+    A cron run (``cron_<job>_<ts>``) or a ``delegate_task`` child is a sweep, and another harness's session ends with
+    its process: adopting would route the card's pings nowhere. The takeover event still records the actor.
     """
-    if session_id.startswith("cron_"):
+    if session_id.startswith("cron_") or harness_of(session_id):
         return False
     try:
         from agent.delegation_context import is_delegated_child_process_context
@@ -5328,7 +5328,7 @@ def record_foreign_action(
     add_comment(
         conn,
         task_id,
-        author=actor.profile or "user",
+        author=audit_author(actor.session_ids, actor.profile),
         body=_takeover_comment_body(actor, action, prev_home, new_home),
         session_ref=session_ref,
     )

@@ -8,6 +8,7 @@
     "../codex-app-server-runtime",
     "../kanban-tutorial",
     "../kanban-worker-lanes",
+    "../kanban-other-harnesses",
     "../kanban-multi-gateway",
     "../goals",
     "../heartbeat",
