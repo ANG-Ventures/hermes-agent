@@ -11,6 +11,10 @@ that runs its loop is open) without a break for the configured minutes gets one
 owner-wake makes that a turn in the home session (all cards due for one session in a tick share a turn), never a
 boomerang child per card: a child is one more agent on the host that is refusing starts.
 
+One tick wakes at most :data:`HOMES_PER_TICK` home sessions, the longest-held card's first; the others stay due for the
+next tick. Cards one line holds come due together: on 2026-12-26 76 reminders in 5 minutes woke about 20 chats within
+3 seconds, on the host that was already too loaded to start a card (t_d0295a8e).
+
 Config: ``kanban.studio_load_wake_minutes`` in the ROOT config.yaml, read every tick. Default 30; 0 or false = off.
 """
 from __future__ import annotations
@@ -26,6 +30,7 @@ WAKE_EVENT = "mechanical_wake"
 CONFIG_KEY = "studio_load_wake_minutes"
 DEFAULT_MINUTES = 30
 REPEAT_S = 2 * 3600
+HOMES_PER_TICK = 3
 
 
 def after_seconds(kcfg: Optional[Mapping]) -> Optional[float]:
@@ -112,7 +117,7 @@ def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, bo
     if after is None:
         return []
     now = int(time.time()) if now is None else int(now)
-    woke = []
+    due, woke = [], []
     for tid, reason in (waits or {}).items():
         if not is_load_wait(reason):
             continue
@@ -128,15 +133,26 @@ def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, bo
             # Only wakes after the hold's first event count, by order: an earlier hold's wake can share its second.
             if now - since < after or now - _last_wake(events[first:]) < REPEAT_S:
                 continue
-            left, host = routed(task)
-            on_host = _loops_on_host(conn, task, host, now) and left
-            text = wake_text(tid, reason, (now - since) // 60, host, board, on_host, overdue(conn, tid),
-                             None if on_host else no_door(task, _kb.get_lane_model_override(conn, assignee=task.assignee)))
-            with _kb.write_txn(conn):
-                _kb._append_event(conn, tid, WAKE_EVENT, {"source": WAKE_SOURCE, "held_since": since, "text": text})
-            woke.append(tid)
+            due.append((since, task, reason))
         except Exception:  # health: allow BLE001 -- one bad card never stops a dispatch tick; the traceback is logged
             _kb._log.exception("kanban studio-load wake on %s failed", tid)
+    homes: set = set()
+    for since, task, reason in sorted(due, key=lambda d: d[0]):
+        # A card with no home session wakes no chat, so it takes no place.
+        if task.session_id and task.session_id not in homes and len(homes) >= HOMES_PER_TICK:
+            continue
+        try:
+            left, host = routed(task)
+            on_host = _loops_on_host(conn, task, host, now) and left
+            text = wake_text(task.id, reason, (now - since) // 60, host, board, on_host, overdue(conn, task.id),
+                             None if on_host else no_door(task, _kb.get_lane_model_override(conn, assignee=task.assignee)))
+            with _kb.write_txn(conn):
+                _kb._append_event(conn, task.id, WAKE_EVENT, {"source": WAKE_SOURCE, "held_since": since, "text": text})
+            if task.session_id:
+                homes.add(task.session_id)
+            woke.append(task.id)
+        except Exception:  # health: allow BLE001 -- one bad card never stops a dispatch tick; the traceback is logged
+            _kb._log.exception("kanban studio-load wake on %s failed", task.id)
     return woke
 
 
