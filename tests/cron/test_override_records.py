@@ -336,6 +336,63 @@ def test_repair_adopts_the_runtime_of_a_hidden_job(live, monkeypatch, mode):
         assert rs.read_row(conn, J) == ran
 
 
+@pytest.mark.parametrize("mode,definitions_only", [("only", "1"), ("both", "1"), ("both", "0")])
+@pytest.mark.parametrize("op", ["repair", "replace"])
+def test_hidden_job_keeps_runtime_only_the_mirror_has(live, monkeypatch, mode, definitions_only, op):
+    monkeypatch.setattr(rs, "overrides_mode", lambda: mode)
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    ran = {"last_run_at": "2026-01-01T00:00:00Z"}
+    _tear_pause(live)
+    live.write_text(json.dumps({"jobs": {J: _definition(J)}}))
+    cj._runtime_mirror_file().write_text(json.dumps({"jobs": [_definition(J, **ran)]}))
+    if op == "repair":
+        cj.load_jobs()
+    else:
+        cj.save_jobs([], replace=True)
+    cj.maybe_flush_runtime_mirror(force=True)
+    with rs.connect(live.parent) as conn:
+        assert rs.read_row(conn, J) == ran
+
+
+def test_replace_drops_an_omitted_job_the_caller_could_see(live):
+    """582011c9ae48: an unreadable local definition does not hide the job jobs.json defines."""
+    with rs.transaction(live.parent) as conn:
+        conn.execute("INSERT INTO job_local(job_id, definition_json, at) VALUES (?, 'torn', '1')", (J,))
+    assert [j["id"] for j in cj.load_jobs()] == [J]
+    cj.save_jobs([], replace=True)
+    assert cj.load_jobs() == [] and not _records(live)[1]
+
+
+def test_replace_keeps_a_hidden_local_job_whose_definition_is_readable(live):
+    """4887c76c6c9a: a torn override does not make the stored local definition unreadable."""
+    cj.save_jobs([_definition(J), _definition(K)])
+    _tear_pause(live, K)
+    cj.save_jobs([], replace=True)
+    with rs.transaction(live.parent) as conn:
+        conn.execute("DELETE FROM job_override")
+    assert cj.load_jobs() == [_definition(K)]
+
+
+def test_kill_before_the_rename_keeps_runtime_when_no_record_changes(live, tmp_path, monkeypatch):
+    """b27069fd460c: the publish marker precedes the rename, so it must not commit the pruned rows."""
+    ran = {"last_run_at": "2026-01-01T00:00:00Z"}
+
+    def seed(home):
+        (home / "cron").mkdir(parents=True)
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        (home / "cron/jobs.json").write_text(json.dumps({"jobs": [_definition(J)]}))
+        cj.update_job(J, ran)
+
+    def observe(home):
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        shown = cj.load_jobs()
+        assert [j["last_run_at"] for j in shown] in ([], [ran["last_run_at"]])
+        return "old" if shown else "new"
+
+    seen = _kill_at_every_step(tmp_path, "only", "1", "prune", [], seed, observe)
+    assert seen == sorted(seen, reverse=True) and seen.count("old") >= 2 and seen[-1] == "new"
+
+
 _KILL_CHILD = """
 import os, sys
 os.environ['HERMES_HOME'], mode, at = sys.argv[1], sys.argv[2], int(sys.argv[3])
@@ -362,8 +419,8 @@ def transaction(cron_dir):
     write(lambda: None)()
 rs.transaction = transaction
 cj.atomic_replace = write(cj.atomic_replace)
-if sys.argv[4] == "replace":
-    cj.save_jobs(json.loads(sys.argv[5]), replace=True)
+if sys.argv[4] != "repair":
+    cj.save_jobs(json.loads(sys.argv[5]), replace=True, prune_runtime=sys.argv[4] == "prune")
 else:
     cj.load_jobs()
 """

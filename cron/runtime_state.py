@@ -1080,8 +1080,9 @@ def plan_records(file_jobs: List[Any], records: Records, defs: List[Any],
 
 
 def plan_replacement(conn: sqlite3.Connection, records: Records, defs: Dict[str, Dict[str, Any]],
-                     hidden: Collection[str], actor: str) -> Optional[Dict[str, Any]]:
-    """What a wholesale replace of jobs.json by *defs* (definitions by id) does to the records, or None:
+                     hidden: Collection[str], actor: str) -> Dict[str, Any]:
+    """What a wholesale replace of jobs.json by *defs* (definitions by id) does to the records. Never
+    None, even with nothing to do: it is also what makes the rename the generation's only commit;
     afterwards every job of *defs* shows as supplied, and no other job does. *hidden*: ids with an
     unreadable record that *defs* lacks; everything stored for them stays."""
     def differs(jid: str, group: str, rec: Dict[str, Any]) -> bool:
@@ -1091,7 +1092,8 @@ def plan_replacement(conn: sqlite3.Connection, records: Records, defs: Dict[str,
 
     stored = {r[0] for r in conn.execute("SELECT job_id FROM job_local")}
     standing = records.retired - records.unreadable
-    plan = {
+    return {
+        "actor": actor,
         # A removed job keeps its records: its retirement must outlive a file that brings it back.
         "drop": sorted((records.unreadable | set(records.local) | set(records.overrides))
                        - set(defs) - set(hidden) - standing),
@@ -1101,7 +1103,6 @@ def plan_replacement(conn: sqlite3.Connection, records: Records, defs: Dict[str,
         "local": {jid: defs[jid] for jid in defs if jid in stored},
         "clear": sorted(standing & set(defs)),
     }
-    return {**plan, "actor": actor} if any(plan.values()) else None
 
 
 def _apply_replacement(conn: sqlite3.Connection, plan: Dict[str, Any]) -> None:

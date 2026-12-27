@@ -2103,6 +2103,9 @@ def _persist_repair(jobs, file_jobs, read_stamp, repair: str, *, replace: bool) 
         return  # rewritten since the read: the next load judges the new file
     else:
         rows = _rs.read_all(_current_cron_store().cron_dir)
+        # Hidden jobs too: load_jobs adopted for the visible ones, and the mirror goes with this write.
+        if adopt := _runtime_from_mirror(file_jobs, rows):
+            rows = _adopt_file_runtime(adopt, rows)
         _save_jobs_unlocked(
             file_jobs, replace=True, definitions_only=_rs.definitions_only(),
             overlay=_strip_runtime_list if _rs.definitions_only() else lambda payload: [
@@ -2124,13 +2127,16 @@ def _replace_with_records(jobs: list[dict[str, Any]], *, removed_ids: Optional[C
     _recover_pending_now()
     jobs = [{k: v for k, v in j.items() if k != _rs.STALE_KEY} if isinstance(j, dict) else j for j in jobs]
     defs = {str(j["id"]): _rs.strip_runtime(j) for j in jobs if isinstance(j, dict) and j.get("id")}
+    in_file = {str(j.get("id")): j for j in _readable_file_jobs()}
     with _rs.connect(_current_cron_store().cron_dir) as conn:
         records = _rs.read_records(conn, isolate=True)  # ty: ignore[invalid-argument-type]
         rows = _rs._rows_of(conn)  # ty: ignore[invalid-argument-type]
         stored = {r[0] for r in conn.execute("SELECT job_id FROM job_local")}  # ty: ignore[missing-union-attribute]
-        hidden = records.unreadable - set(defs) - {str(i) for i in removed_ids or ()}
+        # A bad override hides its job; a bad local definition does so only when jobs.json has none.
+        hidden = {jid for jid in records.unreadable if jid in records.retired or jid not in in_file}
+        hidden -= set(defs) | {str(i) for i in removed_ids or ()}
         plan = _rs.plan_replacement(conn, records, defs, hidden, _default_actor())  # ty: ignore[invalid-argument-type]
-    known = {**records.local, **{str(j.get("id")): j for j in _readable_file_jobs()}}
+    known = {**records.local, **in_file}
     lost = hidden - set(known)
     if _peek_jobs_unlocked() is not None:
         lost &= stored  # a readable file without the job: a stray override alone names no job
@@ -2143,6 +2149,8 @@ def _replace_with_records(jobs: list[dict[str, Any]], *, removed_ids: Optional[C
                        sorted(ignored), sorted(hidden))
     kept = [_rs.overlay_row(known[jid], rows[jid]) if jid in rows else known[jid]
             for jid in sorted(hidden & set(known))]
+    mirrored = {str(j["id"]): j for j in _runtime_from_mirror(kept, rows)}
+    kept = [mirrored.get(str(j["id"]), j) for j in kept]
     _save_split_unlocked(jobs + kept, removed_ids=removed_ids, replace=True, prune_runtime=prune_runtime,
                          records=plan)
 
