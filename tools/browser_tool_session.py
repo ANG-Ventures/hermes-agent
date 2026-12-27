@@ -335,8 +335,10 @@ def sync_named_browser(task_id: Optional[str]) -> None:
     if any((s.get("named_browser") or "") != now.name or (now.name and s.get("cdp_url") != now.ws_url) for s in sessions):
         _lifecycle.cleanup_browser(task_id)
     supervisor = SUPERVISOR_REGISTRY.get(task_id)  # browser_exec's has no session here
-    if supervisor is not None and (supervisor.cdp_url != now.ws_url if now.name else
-                                   named.is_left_behind(supervisor.cdp_url, _cdp._get_cdp_override_raw())):
+    if supervisor is None or not (now.name or named.named_browsers()):
+        return
+    if (supervisor.cdp_url != now.ws_url if now.name else
+            named.is_left_behind(supervisor.cdp_url, _cdp._get_cdp_override_raw())):
         SUPERVISOR_REGISTRY.stop(task_id)
 
 
