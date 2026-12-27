@@ -1401,7 +1401,9 @@ _SPECS = [
              "mirror lacks. A local-path source is cloned with --no-local (never hard-linked), "
              "borrowing from its origin's mirror when that is a fleet repo. Other URLs are "
              "cloned normally. Common git-clone options (-q, -b, --depth, --filter, "
-             "--no-checkout, --single-branch, --no-tags, --origin, ...) are forwarded."
+             "--no-checkout, --single-branch, --no-tags, --origin, ...) are forwarded. A fleet repo "
+             "clone fetches one branch (-b, else the default; plus the default branch with -b): get another "
+             "with `git fetch origin <branch>`, or every branch with --no-single-branch."
          )),
     _cmd("base-check", setup=_base_check_setup,
          help="fail if a worker branch sits on a stale/foreign base (run before push/handback)",
