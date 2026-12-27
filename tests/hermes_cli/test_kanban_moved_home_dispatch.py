@@ -230,7 +230,7 @@ def test_a_native_lane_that_runs_on_its_pool_host_still_starts_from_a_moved_home
     with kb.connect_closing() as conn:
         card = kb.create_task(conn, title="n", assignee="alpha", body="do it")
         res, spawned = _tick(conn)
-        assert spawned == [(card, "ace-ai", False)], res.placement_waits     # on the other machine, and no loop stub
+        assert spawned == [(card, "ace-ai", True)], res.placement_waits      # on the other machine, counted as a stub
         config.write_text(lane)                             # without the switch the lane runs here: it waits
         local = kb.create_task(conn, title="l", assignee="alpha", body="do it")
         res, spawned = _tick(conn)
