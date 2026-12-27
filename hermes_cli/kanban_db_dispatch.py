@@ -8504,8 +8504,8 @@ def _dispatch_once_locked(
             if isinstance(_only, _ProsePreferred):
                 _only, _prefer = _only.fallback, tuple(_only)
             _pref_kw = {"prefer": _prefer} if _prefer and not _any_host else {}
-            _only = _klh.admit_hosts(_only, spillover, _host_loop, row, row_assignee, fallback_selection,
-                                     route=route, force_host=force_host, studio_loop=studio_loop, cache=_pause_cache)
+            _only = _klh.candidate_hosts(_only, spillover, _host_loop, row, row_assignee, fallback_selection,
+                                     route=route, force_host=force_host, studio_loop=studio_loop, cache=_pause_cache, conn=conn)
             # FWA destination fence (Prism 71b4b90b5c73): a live fwa hold on lane kanban closes a host to NEW work
             # whatever the card's origin. A pin to it waits; a portable pick skips it.
             _held_dest = _kph.held_destinations(list(spillover.hosts), _pause_cache)
@@ -10068,15 +10068,15 @@ def _defer_on_capacity(conn, result, task_id: str, payload: dict, book: bool, dr
 
 
 def _book_host_loop(task, board: Optional[str], host) -> bool:
-    """Whether this claimed card starts as a stub (kanban_loop_host). If so its run says so, for ``running_host_loops``."""
-    if not _klh.wanted(task.body, host):
+    """Whether this claimed card starts as a stub (kanban_loop_host). Its run says so, or why not after a refusal."""
+    if not _klh.wanted(task.body, "portable"):     # on no host at all
         return False
     with _kb.connect_closing(board=board) as conn:
-        looped = _klh.loops_on_host(conn, task, host)
-        if looped:
+        kind, said = _klh.start_note(conn, task, host)
+        if kind:
             with _kbc.write_txn(conn):
-                _kb._append_event(conn, task.id, _klh.BOOKED, {"host": host.name}, run_id=task.current_run_id)
-    return looped
+                _kb._append_event(conn, task.id, kind, said, run_id=task.current_run_id)
+    return kind == _klh.BOOKED
 
 
 def task_and_events(task_id: str) -> tuple:
@@ -10519,7 +10519,7 @@ def _default_spawn(
         # chose the native path is the code that runs it. The runner drops it
         # again before it starts the lane.
         env["PYTHONPATH"] = project_root_str()
-    elif placement is not None and _book_host_loop(task, board, placement):
+    elif _book_host_loop(task, board, placement):
         # The same worker command, run on the host behind a stub with this pid.
         from hermes_cli.kanban_loop_stub import stub_argv
         cmd = stub_argv(cmd[len(_resolve_hermes_argv()):])

@@ -1555,6 +1555,25 @@ def test_admit_whose_spawn_returns_no_pid_keeps_the_claim_and_says_starting(boar
                             (t.current_run_id,)).fetchone()[0] is None
 
 
+@pytest.mark.parametrize("booked, says", [
+    (True, "its agent loop runs on ace-ai"), (False, "its agent loop runs on the Studio, only its commands run on ace-ai")])
+def test_admit_says_where_the_agent_loop_runs(board, monkeypatch, capsys, booked, says):
+    """t_46ec20a5: t_22df2f70 was admitted to gpu-box and its loop was a Studio process; the output did not say so."""
+    from hermes_cli.kanban_loop_host import BOOKED
+
+    def spawn(task, *a, **kw):
+        if booked:
+            with kb.connect_closing() as conn, kb.write_txn(conn):
+                kb._append_event(conn, task.id, BOOKED, {"host": "ace-ai"}, run_id=task.current_run_id)
+        return _spawn(task, *a, **kw)
+
+    monkeypatch.setattr(kbd, "_default_spawn", spawn)
+    monkeypatch.setattr(ka, "measure_remote", lambda host, signal, **kw: _remote()(host, signal))
+    tid = _card()
+    assert ka.cmd_admit(argparse.Namespace(task_id=tid, host="ace-ai", reason="Ace: proceed", studio_loop=False)) == 0
+    assert f"kanban admit: {tid}: {says}\n" in capsys.readouterr().out
+
+
 def test_admit_records_the_worker_pid_never_its_own(board, monkeypatch):
     import os
     _hot_local(monkeypatch)

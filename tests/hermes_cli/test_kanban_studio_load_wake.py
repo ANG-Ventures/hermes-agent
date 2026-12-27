@@ -56,14 +56,28 @@ def test_a_card_held_30_minutes_wakes_once_then_every_2_hours_through_dispatch(l
         wake, = _wakes(conn, tid)
         assert wake["source"] == slw.WAKE_SOURCE
         assert tid in wake["text"] and "31 min" in wake["text"] and "load 90" in wake["text"]
-        assert f"hermes kanban --board default admit {tid} --host" in wake["text"]
-        assert "refuses one whose loop would run on the Studio" in wake["text"]
+        assert "--host" not in wake["text"] and "state/agent-start-line.off" in wake["text"]    # its loop runs here
         _age(conn, tid, 119)
         _dispatch(conn)
         assert len(_wakes(conn, tid)) == 1
         _age(conn, tid, 2)
         _dispatch(conn)
         assert len(_wakes(conn, tid)) == 2
+
+
+@pytest.mark.usefixtures("home")
+def test_admit_is_named_only_for_a_card_whose_loop_runs_on_a_pool_host(monkeypatch):
+    """t_46ec20a5: t_22df2f70 was admitted to gpu-box as the wake said, and its loop ran on the Studio."""
+    from hermes_cli import kanban_loop_host
+    asked = []
+    monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: asked.append(host) or len(asked) == 1)
+    with kb.connect_closing() as conn:
+        stub, full = _cards(conn, 2)
+        for t in (stub, full):
+            _row(conn, t, 90)
+        assert slw.notify(conn, {stub: WHY, full: WHY}) == [stub, full]
+        assert f"hermes kanban --board default admit {stub} --host any" in _wakes(conn, stub)[0]["text"]
+        assert "--host" not in _wakes(conn, full)[0]["text"] and asked == ["portable"] * 2
 
 
 def test_a_hold_that_clears_inside_30_minutes_says_nothing(load):  # health: allow F811 -- pytest injects the imported fixture by parameter name
@@ -158,7 +172,14 @@ def test_a_flapping_row_between_other_reasons_ends_the_hold():
         assert slw.notify(conn, {tid: WHY}) == []
 
 
-@pytest.mark.usefixtures("home")
+@pytest.fixture
+def host_loops(monkeypatch):
+    """Every card's loop runs on its pool host."""
+    from hermes_cli import kanban_loop_host
+    monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: True)
+
+
+@pytest.mark.usefixtures("home", "host_loops")
 def test_an_unassigned_card_is_skipped_and_the_text_promises_no_start():
     """Prism 1defcde46693: the start line is checked before the other gates, so it may not be the only one."""
     with kb.connect_closing() as conn:
@@ -172,7 +193,7 @@ def test_an_unassigned_card_is_skipped_and_the_text_promises_no_start():
         assert "only" not in text and "by itself" not in text
 
 
-@pytest.mark.usefixtures("home")
+@pytest.mark.usefixtures("home", "host_loops")
 def test_a_pinned_card_names_its_host_in_the_command():
     with kb.connect_closing() as conn:
         tid, = _cards(conn, 1)

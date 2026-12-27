@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 import time
+from types import SimpleNamespace
 from typing import Mapping, Optional
 
 WAKE_SOURCE = "studio-load-hold"
@@ -68,8 +69,25 @@ def _last_wake(events) -> int:
                 if e.kind == WAKE_EVENT and (e.payload or {}).get("source") == WAKE_SOURCE), default=0)
 
 
-def wake_text(task_id: str, reason: str, minutes: int, host: Optional[str], board: Optional[str]) -> str:
+def _loops_on_host(conn, task, host: Optional[str], now: int) -> bool:
+    """Whether the card's loop would run on ``host`` (None: on some pool host), on the route its lane gives it."""
     from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_loop_host import loops_on_host
+    _kb.apply_lane_model_override(task, _kb.get_lane_model_override(conn, assignee=task.assignee, now=now), now=now)
+    return loops_on_host(conn, task, SimpleNamespace(name=host) if host else "portable")
+
+
+def wake_text(task_id: str, reason: str, minutes: int, host: Optional[str], board: Optional[str],
+              loop_on_host: bool) -> str:
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli.fleet_placement.admission import START_OFF_REL
+    if not loop_on_host:
+        return (f"{task_id} is ready and the Studio start line has refused it for {minutes} min: {reason}. Its agent loop "
+                f"would run on the Studio, so `kanban admit` does not help. What moves it: "
+                f"{'another host than ' + host if host else 'a pool host'} that can run its loop (green in "
+                "state/loop-host-readiness.txt for the running commit, has not refused this card, serves its provider "
+                f"login; no `loop: studio` line), or the line's kill switch, the file {START_OFF_REL}: only the operator "
+                "creates it, on the owner's word, because it lets every held loop start on the Studio.")
     admit = _kb.render_operator_command(board or _kb.get_current_board(), "admit", task_id,
                                         "--host", host or "any", "--reason", "<why>")
     return (f"{task_id} is ready and the Studio start line has refused it for {minutes} min: {reason}. "
@@ -102,10 +120,9 @@ def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, bo
             # Only wakes after the hold's first event count, by order: an earlier hold's wake can share its second.
             if now - since < after or now - _last_wake(events[first:]) < REPEAT_S:
                 continue
+            text = wake_text(tid, reason, (now - since) // 60, host, board, _loops_on_host(conn, task, host, now))
             with _kb.write_txn(conn):
-                _kb._append_event(conn, tid, WAKE_EVENT, {
-                    "source": WAKE_SOURCE, "held_since": since,
-                    "text": wake_text(tid, reason, (now - since) // 60, host, board)})
+                _kb._append_event(conn, tid, WAKE_EVENT, {"source": WAKE_SOURCE, "held_since": since, "text": text})
             woke.append(tid)
         except Exception:  # health: allow BLE001 -- one bad card never stops a dispatch tick; the traceback is logged
             _kb._log.exception("kanban studio-load wake on %s failed", tid)
