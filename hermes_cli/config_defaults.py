@@ -1250,9 +1250,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "compute_host_heartbeat_secs": 15,
         "compute_host_respawn_max": 3,
         # Token/cost analytics surfaces are hidden by default: the numbers are a local LOWER-BOUND
-        # estimate, not billing — only successful main-agent responses with a response.usage count;
-        # auxiliary calls, retries, fallbacks and cache writes are missed, so the total can be
-        # 10x-100x under the provider bill.
+        # estimate, not billing — only successful responses with a response.usage count; retries, failed
+        # attempts and cache writes are missed, so the total can be far under the provider bill.
         "show_token_analytics": False,
         # IPs / bounded CIDRs of reverse proxies trusted to supply X-Forwarded-Proto/-For. Loopback
         # always trusted; wildcards and /0 rejected (spoofing guard).

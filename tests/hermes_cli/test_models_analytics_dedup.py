@@ -1,8 +1,7 @@
 """Models analytics must emit one row per (model, provider) pair (#89631).
 
-``_aux_usage_rows`` groups by (model, task, billing_provider), so a model
-used for several auxiliary tasks returns several rows for the SAME (model,
-billing_provider) pair. Appending them unconditionally rendered one
+A model used for several auxiliary tasks has several per-call rows for the
+SAME (model, billing_provider) pair. Rendering them separately drew one
 duplicate card per aux task, and their session counts summed past
 ``totals.total_sessions`` because aux usage happens inside sessions the
 sessions-derived row already counted.
@@ -13,7 +12,7 @@ import time
 import pytest
 
 from hermes_cli.web_routers import analytics as web_server
-from persistence.conversation.usage import TokenCounts
+from persistence.conversation.usage import BillingRoute, TokenCounts, UsageDelta
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
@@ -74,6 +73,10 @@ def test_distinct_models_counts_aux_only_models(db, analytics):
     header never counted (#89631).
     """
     _session(db, "s1", "gpt-5.6-terra", "openai-codex")
+    db.usage.queue_usage("s1", UsageDelta(
+        tokens=TokenCounts(input_tokens=100, output_tokens=10), api_call_count=1,
+        route=BillingRoute(model="gpt-5.6-terra", billing_provider="openai-codex")))
+    assert db.usage.flush_usage()
     db.usage.record_auxiliary_usage(
         "s1", "title_generation", model="gpt-5.4-mini", billing_provider="openai-codex",
         tokens=TokenCounts(input_tokens=50, output_tokens=5),
