@@ -614,6 +614,35 @@ class TestCreateAutoModelE2E:
         updated = json.loads(ct.cronjob(action="update", job_id=created["job_id"], model="auto"))
         assert updated["success"] is False and "crons never run on a flagship model" in updated["error"]
 
+    def test_a_model_only_update_is_checked_without_the_old_provider(self):
+        # Prism 24229a19ec7f: the store drops the old provider with the old model, so its fallback is no longer
+        # the job's own. The check counted it, saved the job, and the scheduler refused the run.
+        from cron.jobs import JOBS_FILE
+        from hermes_constants import get_hermes_home
+
+        get_hermes_home().joinpath("config.yaml").write_text(
+            "fallback_providers: [{provider: claude-bpr, model: claude-opus-5-5}]\n")
+        created = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m",
+                                        model="claude-opus-5-5", provider="claude-bpr"))
+        assert created["success"] is True, created
+        before = JOBS_FILE.read_text()
+        update = {"action": "update", "job_id": created["job_id"], "model": "claude-fable-5-1",
+                  "allow_flagship_reason": "test"}
+        refused = json.loads(ct.cronjob(**update))
+        assert refused["success"] is False and "crons never run on a flagship model" in refused["error"], refused
+        assert JOBS_FILE.read_text() == before
+        kept = json.loads(ct.cronjob(**update, provider="claude-bpr"))  # the fallback is on the job's own provider
+        assert kept["success"] is True, kept
+
+    def test_an_alias_named_as_its_model_is_checked_with_its_own_provider(self, monkeypatch):
+        created = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m",
+                                        model="gpt-5.6-sol", provider="openai-codex"))
+        assert created["success"] is True, created
+        aliases = {"claude-opus-5-5": {"model": "claude-opus-5-5", "provider": "claude-bpr"}}
+        monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"model_aliases": aliases})
+        updated = json.loads(ct.cronjob(action="update", job_id=created["job_id"], model="claude-opus-5-5"))
+        assert updated["success"] is True and updated["job"]["provider"] == "claude-bpr", updated
+
     def test_update_auto_explicit_flagship_reason_wins(self):
         from cron.jobs import JOBS_FILE
         _write_opus_fallback()

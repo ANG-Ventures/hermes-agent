@@ -1604,11 +1604,11 @@ def _action_update(job: dict[str, Any], a: dict[str, Any]) -> str:
                                           _pick(updates, job, "deliver"), _pick(updates, job, "failure_deliver"))
     if inbox_error:
         return tool_error(inbox_error, success=False)
-    # Re-validate the admission gates on the EFFECTIVE job (Rules #20b, #5 I1, #4a): an update may
-    # supply only `model` or only `provider`, so the cross-vendor check must run against the merged
-    # pair, and an update that flips deliver->origin, tightens the cadence or re-enables a paused
-    # job can introduce the sub-hourly-origin shape. Refuse here, not after a failed fire.
-    _admission_error = _creation_admission_error(job_as_stored(job, updates))
+    # Gates (Rules #20b, #5 I1, #4a) read the job as stored; a dropped provider still refuses another vendor's model.
+    stored = job_as_stored(job, updates)
+    dropped = "model" in updates and "provider" not in updates and not stored.get("provider")
+    _admission_error = _creation_admission_error(stored) or (
+        dropped and _model_provider_vendor_error(stored.get("model"), job.get("provider")))
     if _admission_error:
         return tool_error(_admission_error, success=False)
     if a.get("force_model") and {"model", "provider", "fallback"}.intersection(updates):
