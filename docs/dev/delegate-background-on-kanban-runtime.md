@@ -287,7 +287,15 @@ ontology D3, slices D3-19 to D3-21):
 - The rows commit in one transaction with the hash of the file they equal. A different hash means the file is ahead
   (a crash or a failed commit between the two writes, a process with the switch `off`): the next locked load copies the
   difference (`delegation_units_repaired`), and a snapshot read answers from the file. The first load is the same step
-  (`delegation_units_imported`). With `on`, a missing file never empties the rows.
+  (`delegation_units_imported`).
+- **With `on`, a lost file is rebuilt from the rows** (`delegation_units_file_rebuilt`). A missing file takes back every
+  unit. A file started anew by a process with the switch `off` takes back the unfinished ones, except where that process
+  may have dropped the unit itself: a row unchanged for 7 days, or a file within one record of the cap.
+- **`shadow` never slows or fails an operation.** It waits 50 ms for a locked database, at most four times per state
+  change; a row write that gets no lock is skipped with one `delegation_units_skipped` line and the next write repairs
+  it. A wrong row is reported once per unit and process.
+- A damaged row (not JSON, wrong type, wrong checksum, missing) makes the database unreadable; it is never copied into
+  the file.
 - `delegation_units.body` is the whole record; `state`, `attempt_id`, `generation`, `owner_boot_id`, `outbox_event_id`,
   `delivery_state` and `updated_at` are generated from it and cannot disagree with it. The full body of an offloaded
   record is also in `delegation_unit_bodies`, which answers when the side file is gone.

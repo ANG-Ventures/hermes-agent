@@ -211,8 +211,9 @@ def _load(
     """
     mode = units.mode(path) if locked is None else locked
     if mode == "on":
-        registry, strict_error = units.load(path, lambda: _load_json(path, verify_content=True), _validate,
-                                            locked=locked is not None)
+        file = units.JsonFile(lambda: _load_json(path, verify_content=True),
+                              lambda registry: _write(path, _copy_registry(registry)), _lost_with_the_file)
+        registry, strict_error = units.load(path, file, _validate, locked=locked is not None)
     else:
         registry, strict_error = _load_json(path, verify_content=verify_content)
         if locked == "shadow":
@@ -381,7 +382,7 @@ def _commit(path: Path, registry: dict[str, Any], rows: units.Mode) -> None:
         except (OSError, RuntimeError, TypeError, ValueError):  # the write stands; the next read parses it
             _invalidate_cache(path)
     if rows != "off":
-        units.save(path, registry, _validate)
+        units.save(path, registry, _validate, shadow=rows == "shadow")
     unlink_unreferenced(path, registry, unlinks)
 
 
@@ -936,6 +937,17 @@ def _prune(registry: dict[str, Any], now: float, path: Path, *, limit: int | Non
         if len(records) <= cap:
             break
         _remove_sidecar(registry, path, records.pop(delegation_id, None))
+
+
+def _lost_with_the_file(record: dict[str, Any], records: dict[str, Any]) -> bool:
+    """A row that the JSON file's ``records`` lack is a unit lost with an older file, not one the file dropped.
+
+    A process with the switch off drops only settled units (``_prune``): past their retention time, or at the cap.
+    Where either can be the reason, the row is only out of date, and bringing it back would run its unit again."""
+    settled = record.get("state") in _TERMINAL_STATES and not _terminal_pending(record)
+    changed = float(record.get("updated_at") or record.get("created_at") or 0.0)
+    return (not settled and len(records) < MAX_REGISTRY_RECORDS - 1
+            and time.time() - changed < TERMINAL_RETENTION_SECONDS)
 
 
 def _attempt_id(delegation_id: str, generation: int) -> str:
@@ -1721,7 +1733,7 @@ def cancel_matching(
     by a DIFFERENT boot that is still ALIVE is skipped; a record owned by a
     dead boot (crash recovery) or carrying no owner (legacy) stays cancellable.
     """
-    if not registry_path(profile_home).exists():
+    if not units.has_registry(registry_path(profile_home)):
         return 0
     cancelled: list[str] = []
     with locked_registry(profile_home) as registry:
@@ -2162,7 +2174,7 @@ def claim_detached_adoptions(
     whose effect is not confirmed yet): the caller re-runs the pass later in the same boot."""
     adopted: list[dict[str, Any]] = []
     kill: list[dict[str, Any]] = []
-    if not registry_path(profile_home).exists():
+    if not units.has_registry(registry_path(profile_home)):
         return adopted, kill
     home = registry_path(profile_home).parent.parent
     unfenced = stand_down_unknown(home) if stand_down_unknown else []
