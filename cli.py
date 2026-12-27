@@ -2106,4 +2106,7 @@ def main(
 if __name__ == "__main__":
     import fire
 
+    from agent.execution import enter_process, from_process_env
+
+    enter_process(from_process_env())  # ``hermes`` does this in hermes_cli.main, which this start bypasses
     fire.Fire(main)
