@@ -1017,6 +1017,23 @@ def test_corrected_titles_of_more_than_one_batch_are_all_taken(b):
     assert b.sync()["exit"] == 0 and b.held == [] and [b.fake.issues[i]["title"] for i in issues] == [HUMAN, HUMAN]
 
 
+def test_a_move_we_undo_does_not_hold_the_card_anew_at_every_sync(tmp_path, monkeypatch, all_assignees_spawnable):
+    """``person_moves: []``: the move of somebody not listed is undone by our next write, which the title keeps in. That
+    write is ours, nothing to settle with the person: one hold comment, however many syncs."""
+    b = Board(tmp_path, monkeypatch, split=True)
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + "        person_moves: []\n")
+    _took(b, LINE, "import")
+    b.edit("--body", "alpha step")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"] and len(b.said()) == 1
+    b.fake.person_edit(b.iid, description="alpha step", state="state-done")
+    for _ in range(4):
+        assert b.sync()["exit"] == 3 and len(b.said()) == 1
+    b.fake.person_edit(b.iid, title=HUMAN)
+    b.sync()
+    assert b.sync()["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED and len(b.said()) == 1
+
+
 def _took(b, title, how):
     """The card has the person's ``title``, which this board may not send, and nothing of the agent's is unsent."""
     if how == "release":

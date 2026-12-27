@@ -329,7 +329,8 @@ def _same_texts(conn: sqlite3.Connection, rev: lo.Revision, remote: dict) -> boo
 def _only_record_differs(conn: sqlite3.Connection, rev: lo.Revision, remote: dict) -> bool:
     """Linear does not confirm the card ``rev``, but no text is left to settle with a person, nor anything else they
     changed: a hold would ask them for nothing. What is unsent waits for the send filter."""
-    return not (remote.get("status_request") or lo._matches(remote, rev.payload, lo._loose(conn, rev))
+    return not (remote.get("status_request") not in (None, lo.write_back(conn, rev.key))
+                or lo._matches(remote, rev.payload, lo._loose(conn, rev))
                 or edits(conn, rev, remote)) and _same_texts(conn, rev, remote)
 
 
