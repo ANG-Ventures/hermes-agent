@@ -440,6 +440,15 @@ def runtime_header_name(runtime: Optional[dict], base_url: Optional[str], api_ke
     return custom_header_name(runtime.get("provider"), runtime.get("requested_provider"), base_url, api_key)
 
 
+def named_custom_runtime(provider: Any, requested_provider: Any, base_url: Any, api_key: Any) -> dict[str, Any]:
+    """The ``main_runtime`` kwarg of a client on the live runtime's own endpoint and key when a resolved named
+    entry reports itself as bare ``custom``: its name binds the entry's headers (:func:`runtime_header_name`).
+    Empty for any other route."""
+    if provider != "custom" or not requested_provider or not base_url or not api_key:
+        return {}
+    return {"main_runtime": {"provider": provider, "requested_provider": requested_provider, "base_url": base_url, "api_key": api_key}}
+
+
 def runtime_entry_owner(provider: Optional[str], requested_provider: Optional[str], base_url: Optional[str]) -> Optional[dict[str, Any]]:
     """Credential provenance of the entry that owns a custom runtime, for its ``_primary_runtime``
     snapshot: matched in the config the route runs on (the frozen scope, else the profile's), the way

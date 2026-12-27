@@ -23,6 +23,7 @@ from typing import Any
 from agent.cache_bounds import evict_oldest
 from agent.command_token_source import materialize_probe_api_key
 from agent.credential_persistence import fingerprint_secret_value
+from agent.custom_entry_pool import custom_entry_for_endpoint, custom_runtime_name
 from agent.model_metadata_memo_keys import endpoint_memo_key
 from hermes_cli.config import get_config_path, load_config
 from hermes_cli.config_backend import ConfigBackendUnavailable, config_cache_version_or_none
@@ -41,12 +42,19 @@ _MAX_ENDPOINTS = 64
 _resolved: dict[tuple[str, str], tuple[float, Any, str, dict[str, str]]] = {}
 
 
+def _main_entry_name(model_cfg: dict[str, Any], base_url: str) -> str | None:
+    """The named entry the configured main model runs on when it serves *base_url*: its key and headers go
+    on the probe, not a same-URL sibling's. None (no named main there) keeps the match by address."""
+    name = custom_runtime_name(str(model_cfg.get("provider") or ""), None, base_url)
+    return name if name and custom_entry_for_endpoint(base_url, name) else None
+
+
 def _configured_key(model_cfg: dict[str, Any], base_url: str) -> str:
     own = main_endpoint_probe_selection(model_cfg, base_url)
     if own is not None:  # "" = the runtime sends no saved key here (keyless row, key_cmd or Entra ID source)
         return own
     rp = _rp()
-    entry = _owning_entry(rp, base_url)
+    entry = _owning_entry(rp, base_url, _main_entry_name(model_cfg, base_url))
     return (_named_entry_probe_key(rp, entry, base_url) or "") if entry else ""
 
 
@@ -57,7 +65,7 @@ def _configured_headers(cfg: dict[str, Any], model_cfg: dict[str, Any], base_url
             block = model_cfg.get(name)
             if isinstance(block, dict):
                 headers.update({str(k): str(v) for k, v in block.items() if v is not None})
-    headers.update(get_custom_provider_extra_headers(base_url, config=cfg))
+    headers.update(get_custom_provider_extra_headers(base_url, config=cfg, provider_name=_main_entry_name(model_cfg, base_url)))
     return headers
 
 

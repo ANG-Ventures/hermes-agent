@@ -225,7 +225,7 @@ def _session_runtime(authority, ref):
         # one-shot fails with 5030 instead of walking the route's fallback chain, because that walk
         # sets the runner-wide fallback notice the next turn would report.
         model, kwargs = _resolve_policy_agent_runtime(authority.runner, policy, fallback=False)
-        runtime = {key: kwargs[key] for key in ('provider', 'base_url', 'api_key', 'api_mode') if kwargs.get(key)}
+        runtime = {key: kwargs[key] for key in ('provider', 'requested_provider', 'base_url', 'api_key', 'api_mode') if kwargs.get(key)}
         return {**runtime, 'model': model} if model else runtime or None
     return resolve
 
