@@ -371,7 +371,7 @@ def open_profile_repair(scope: ProfileScope, *, read_only: bool) -> ProfileRepai
 def store_home_key(store: Any) -> Optional[str]:
     """Which profile's store *store* (a Persistence handle or SessionDB) writes, or None."""
     if isinstance(store, Persistence):
-        return store.scope.hermes_home_key
+        return store.scope.home_scope.hermes_home_key
     path = getattr(store, "db_path", None)
     if path is None:
         return None

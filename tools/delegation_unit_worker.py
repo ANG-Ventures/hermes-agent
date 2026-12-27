@@ -433,7 +433,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
         if runner_factory is None:
             from tools.delegate_detached import _acquire_session_db, bind_parent_store
 
-            session_db = _acquire_session_db()
+            session_db = _acquire_session_db(attempt_id, record.get("route"))
             bind_parent_store(parent, session_db)
             setattr(parent, "_end_session_on_close", False)
         try:
