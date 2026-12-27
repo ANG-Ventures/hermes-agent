@@ -56,7 +56,9 @@ def _recorded_platforms(platform: str) -> tuple[str, ...]:
 
 def _session_rollup(platform: str, chat_id: str) -> dict:
     """The chat's rollup over every surface it ran on (newest 50 turns of each)."""
-    parts = [store.session_rollup(p, chat_id, limit=50) or {} for p in _recorded_platforms(platform)]
+    # handle_cost refuses before any handler runs when the store is missing.
+    rollup = store.session_rollup  # ty: ignore[missing-union-attribute]
+    parts = [rollup(p, chat_id, limit=50) or {} for p in _recorded_platforms(platform)]
     if len(parts) == 1:
         return parts[0]
     merged: dict[str, Any] = {
@@ -105,7 +107,8 @@ def _handle_latest() -> str:
     if not platform or not chat_id:
         return _NO_TURNS
 
-    records = [r for p in _recorded_platforms(platform) if (r := store.get_last_turn(p, chat_id))]
+    last_turn = store.get_last_turn  # ty: ignore[missing-union-attribute]
+    records = [r for p in _recorded_platforms(platform) if (r := last_turn(p, chat_id))]
     if not records:
         return _NO_TURNS
     return _render_card(max(records, key=lambda r: r.get("ts_end") or 0))
@@ -184,7 +187,8 @@ def _handle_session() -> str:
     # "+N unpriced" note when some subagent turns lack a cost).
     sub_count = int(rollup.get("subagent_count") or 0)
     if sub_count:
-        subs = [store.subagent_rollup(p, chat_id, limit=200) or {} for p in _recorded_platforms(platform)]
+        subagents = store.subagent_rollup  # ty: ignore[missing-union-attribute]
+        subs = [subagents(p, chat_id, limit=200) or {} for p in _recorded_platforms(platform)]
         sub_usd = _fmt_usd(rollup.get("subagent_usd"))
         unpriced = sum(int(sub.get("unpriced") or 0) for sub in subs)
         unpriced_note = f", +{unpriced} unpriced" if unpriced else ""
