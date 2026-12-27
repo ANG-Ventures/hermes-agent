@@ -125,6 +125,7 @@ def decompose_triage_task(
     # (create_task, link_tasks, add_comment) must not be called in here.
     now = int(time.time())
     from hermes_cli import kanban_boomerang_default as _kbd
+    from hermes_cli import kanban_records_schema as _krs
     from hermes_cli.kanban_db_connect import write_card_boomerang_wake
 
     policy_boomerang = _kbd.policy_default()
@@ -227,6 +228,7 @@ def decompose_triage_task(
                 'boomerang_wake': 1 if child_boomerang else 0,
             })
             write_card_boomerang_wake(conn, new_id, 1 if child_boomerang else 0)
+            _krs.inherit_card_origin(conn, task_id, new_id)
             _append_event(
                 conn, new_id, "created",
                 {"by": author or "decomposer", "from_decompose_of": task_id,

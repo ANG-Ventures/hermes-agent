@@ -457,7 +457,7 @@ async def test_the_door_gets_the_question_the_chat_and_the_link(fleet):
     script.parent.mkdir(parents=True)
     script.write_text("import sys, json; import os; print(json.dumps([*sys.argv[1:], os.environ['ATTENTION_SEND_ID']])); print('RESULT: X'); sys.exit(3)")
     reach = fleet.start("aegis")
-    q = SimpleNamespace(where="Discord, G / #ops", link="https://discord.com/channels/9/7/55")
+    q = SimpleNamespace(where="Discord, G / #ops", link="https://discord.com/channels/9/7/55", ask_id="")
     rc, out = await OwnerReach._door(reach, "text", q, "Ship it?", "s1")
     assert rc == 3
     assert json.loads(out.splitlines()[0]) == [

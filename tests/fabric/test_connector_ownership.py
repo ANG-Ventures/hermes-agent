@@ -14,13 +14,16 @@ import aiohttp
 import pytest
 import pytest_asyncio
 
+from fabric.connector.buffer import KEEP_S, Buffer
 from fabric.connector.core import MAX_FRAME_BYTES, ConnectorServer
 from fabric.connector.discord.inbound import discord_descriptor
+from fabric.connector.holder import KeptShelf, open_buffer
 from fabric.connector.ownership import (
     COORDINATOR_DOWN_LINE,
     FENCED,
     QUIET_CALL,
     QUIET_PATH,
+    TOO_LARGE_LINE,
     ChatOwnership,
 )
 from fabric.contracts import wire
@@ -45,13 +48,13 @@ FABRIC_ON = {"placement": {"sessions": "fabric"}}
 class Rig:
     """A holder on loopback: its platform, its coordinator and its clocks are the test's."""
 
-    def __init__(self):
+    def __init__(self, home=""):
         self.clock, self.wall_ms, self.coordinator = 1000.0, NOW_MS, True
         self.sent, self.said, self.platform_result = [], [], {"success": True}
         self.server = ConnectorServer(lambda host: [SECRET] if host in (A, B) else [])
         self.server.front("999", discord_descriptor(2000, ["send", "edit", "typing"]))
         self.own = ChatOwnership(self.server, KEYS, self._send, say=self._say, coordinator_up=self._coordinator_up,
-                                 clock=lambda: self.clock, wall_ms=lambda: self.wall_ms)
+                                 home=home, clock=lambda: self.clock, wall_ms=lambda: self.wall_ms)
 
     async def _send(self, _link, frame):
         self.sent.append(frame["action"])
@@ -70,9 +73,9 @@ class Rig:
                                 "expires_at_ms": self.wall_ms + expires_in_ms, "coordinator_epoch": 1,
                                 "held_until_ms": 0, "hold_reason": ""}, KEY_ID, KEY)
 
-    async def message(self, number, chat_id="13"):
+    async def message(self, number, chat_id="13", session_key="1"):
         """One message from the platform, as the inbound adapter hands it over."""
-        await self.own.take(SimpleNamespace(wire={
+        await self.own.take(SimpleNamespace(session_key=session_key, wire={
             "text": f"message {number}", "message_type": "text", "message_id": str(number),
             "source": {"platform": "discord", "chat_id": chat_id, "scope_id": "1"}}))
 
@@ -146,6 +149,21 @@ async def rig():
     made = Rig()
     await made.server.start("127.0.0.1", 0)
     yield made
+    await made.server.stop()
+
+
+@pytest_asyncio.fixture
+async def dial_home():
+    """A holder whose home is A, and how to dial it."""
+    made, hosts = Rig(home=A), []
+    await made.server.start("127.0.0.1", 0)
+
+    async def dial_one(host_id):
+        hosts.append(await Host.dial(made, host_id))
+        return hosts[-1]
+    yield made, dial_one
+    for host in hosts:
+        await host.close()
     await made.server.stop()
 
 
@@ -242,6 +260,19 @@ async def test_a_claimed_chat_goes_only_to_its_host_and_a_second_claim_is_refuse
     assert (a.messages(), b.messages()) == (["1"], ["2", "3"])
 
 
+@pytest.mark.asyncio
+async def test_two_users_sessions_in_one_channel_can_be_on_two_computers(rig, dial):
+    a, b = await dial(A), await dial(B)
+    for host, session_id, user in ((a, "s1", "42"), (b, "s2", "43")):
+        key = f"agent:main:discord:group:13:{user}"
+        assert await host.hold(rig.grant(session_id, host.id, 1), chat={"scope_id": key, "chat_id": "13"}) == {
+            session_id: ""}
+    await rig.message(1, session_key="agent:main:discord:group:13:42")
+    await rig.message(2, session_key="agent:main:discord:group:13:43")
+    await async_wait_until(lambda: a.inbound and b.inbound, what="both deliveries")
+    assert (a.messages(), b.messages()) == (["1"], ["2"])
+
+
 # ---- the buffer and its acknowledgements ----------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -309,7 +340,7 @@ async def test_an_event_too_large_for_one_frame_is_dropped_and_what_follows_it_s
     a = await dial(A)
     await a.hold(rig.grant("s1", A, 1))
     with caplog.at_level(logging.ERROR, logger="fabric.connector.ownership"):
-        await rig.own.take(SimpleNamespace(wire={
+        await rig.own.take(SimpleNamespace(session_key="1", wire={
             "text": "x" * (MAX_FRAME_BYTES + 1), "message_type": "text", "message_id": "1",
             "source": {"platform": "discord", "chat_id": "13", "scope_id": "1"}}))
         await rig.message(2)
@@ -317,6 +348,108 @@ async def test_an_event_too_large_for_one_frame_is_dropped_and_what_follows_it_s
     assert a.messages() == ["2"]
     assert rig.own.buffer.unacked({("discord", "1", "13")})[0].event["message_id"] == "2"
     assert "dropped" in caplog.text
+    assert rig.said == [("13", TOO_LARGE_LINE)]
+
+
+# ---- the home gateway, and what outlives the holder -----------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_the_home_gets_and_answers_every_chat_no_other_computer_holds(dial_home):
+    rig, dial = dial_home
+    home, b = await dial(A), await dial(B)
+    await rig.message(1)
+    await async_wait_until(lambda: home.messages() == ["1"], what="the home has the message")
+    assert (await home.call(op="send", chat_id="13", content="no header"))["success"]
+    assert (await b.call(op="send", chat_id="13", content="not the home"))["code"] == FENCED
+
+    await b.hold(rig.grant("s1", B, 1))
+    await rig.message(2)
+    await async_wait_until(lambda: b.messages() == ["1", "2"], what="the new holder of the chat has its messages")
+    assert (await home.call(op="send", chat_id="13", content="too late"))["code"] == FENCED
+    assert (await home.call(op="send", chat_id="12", content="x", metadata={"thread_id": "13"}))["code"] == FENCED
+    assert (await home.call(op="send", chat_id="14", content="another chat"))["success"]
+    assert [sent["content"] for sent in rig.sent] == ["no header", "another chat"]
+
+
+@pytest.mark.asyncio
+async def test_a_chat_that_goes_to_another_computer_during_a_write_takes_the_rest_with_it(dial_home, monkeypatch):
+    rig, dial = dial_home
+    b = await dial(B)
+    await rig.message(1)
+    await rig.message(2)                  # both wait for the home
+    deliver, written = rig.server.deliver, []
+
+    async def slow(host, event, buffer_id):
+        written.append((host, event["message_id"]))
+        if len(written) == 1:
+            await b.hold(rig.grant("s1", B, 1))
+        return await deliver(host, event, buffer_id)
+    monkeypatch.setattr(rig.server, "deliver", slow)
+    home = await dial(A)
+    await async_wait_until(lambda: b.messages() == ["1", "2"], what="the chat's new computer has both")
+    await home.call(op="get_chat_info", chat_id="13")
+    assert (home.messages(), [message for host, message in written if host == A]) == (["1"], ["1"])
+
+
+@pytest.mark.asyncio
+async def test_a_hold_that_leaves_its_chat_out_is_refused(rig, dial):
+    a = await dial(A)
+    held = await a.call(op="fabric_hold", holds=[{"grant": rig.grant("s1", A, 1)}])
+    assert "name the session's chat" in held["held"]["s1"]
+    assert rig.own.owner(("discord", "1", "13")) is None
+
+
+def test_what_nobody_acknowledged_outlives_the_holder(tmp_path):
+    chat, path = ("discord", "1", "13"), tmp_path / "holder.db"
+    before = Buffer(path=path)
+    before.ack(before.add(chat, {"text": "taken"}, ["1", "2"]).buffer_id)
+    owed = before.add(chat, {"text": "owed"}, ["3"])
+    before.note_file("abc", "/cache/notes.txt")
+
+    after = Buffer(path=path)
+    assert [(entry.buffer_id, entry.event) for entry in after.unacked({chat})] == [(owed.buffer_id, {"text": "owed"})]
+    assert [after.has_taken(message_id) for message_id in ("1", "2", "3", "4")] == [True, True, True, False]
+    assert (after.file("abc"), after.file("abd")) == ("/cache/notes.txt", None)
+    assert after.add(chat, {"text": "new"}).buffer_id != owed.buffer_id
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_waiting_event_keeps_its_files_and_the_rest_is_forgotten_while_the_holder_runs(tmp_path, monkeypatch):
+    now = [1_000_000.0]
+    monkeypatch.setattr("fabric.connector.buffer.time", SimpleNamespace(time=lambda: now[0]))
+    note, buffer = tmp_path / "notes.txt", Buffer(path=tmp_path / "holder.db")
+    note.touch()
+    media_id = KeptShelf(buffer).put(note)
+    KeptShelf(buffer).put(note)                      # named by no event
+    chat = ("discord", "key", "13")
+    waiting = buffer.add(chat, {"media_urls": [f"http://127.0.0.1/relay/media/{media_id}"]}, ["1"])
+
+    now[0] += KEEP_S + 1
+    assert KeptShelf(buffer).get(media_id) == note   # the holder stayed up
+    buffer = Buffer(path=tmp_path / "holder.db")     # and after a restart
+    assert KeptShelf(buffer).get(media_id) == note
+    assert buffer._db.execute("SELECT count(*) FROM file").fetchone() == (1,)
+
+    buffer.ack(waiting.buffer_id)
+    buffer.add(chat, {"text": "the next message"}, ["2"])
+    assert KeptShelf(buffer).get(media_id) is None
+    assert (buffer.has_taken("1"), buffer.has_taken("2")) == (False, True)
+
+
+@pytest.mark.platforms("posix")
+def test_a_file_others_could_read_is_closed_to_them(tmp_path):
+    path = tmp_path / "holder.db"
+    path.touch()
+    path.chmod(0o644)
+    Buffer(path=path)
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_another_bot_in_the_same_home_gets_nothing_of_the_first(tmp_path):
+    chat = ("discord", "", "13")
+    open_buffer(tmp_path, "1").add(chat, {"text": "to the first bot"})
+    assert open_buffer(tmp_path, "2").chats() == set()
+    assert open_buffer(tmp_path, "1").chats() == {chat}
 
 
 # ---- the key on outbound frames -------------------------------------------------------------------------------------

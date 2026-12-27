@@ -31,7 +31,7 @@ from gateway.session_detached import chat_running_key
 from gateway.session_transcript import TranscriptReadError
 from gateway.session_usage import publish_compacted_context
 from gateway.slash_commands_goals import GatewayGoalCommandsMixin
-from gateway import model_cmd_timing as _mct
+from gateway import model_cmd_timing as _mct, slash_host
 from gateway.slash_commands_model import GatewayModelCommandsMixin, _model_switch_skew_guard
 from gateway.slash_commands_branch_thread import merge_delta_rows
 from gateway.slash_commands_session import (
@@ -423,7 +423,7 @@ class GatewaySlashCommandsMixin(
     GatewayModelCommandsMixin,
     GatewaySessionCommandsMixin,
     GatewayStatusCommandsMixin,
-    GatewayGoalCommandsMixin):
+    GatewayGoalCommandsMixin, slash_host.GatewayHostCommandMixin):
     """In-session slash-command handlers for GatewayRunner (plus the helpers the sibling mixins share)."""
 
     async_session_store: AsyncSessionStore

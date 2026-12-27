@@ -1222,6 +1222,7 @@ The backup uses SQLite's `backup()` API for safe copying, so it works correctly 
 - Unix sockets, devices, and symlinks — a zip cannot hold them; before they were excluded, a stray `gateway.sock` made every full backup report `Backup incomplete`.
 - `portal-recovery/` and `lost+found/` at the root of `~/.hermes` — the host's own state (Hermes Cloud's recovery snapshots, often unreadable by the agent, and the volume's `lost+found/`). `hermes import` skips them in older archives that still carry them. Same-named folders in a skill or a named agent are kept.
 - The `hermes-agent` code itself (this is a user-data backup, not a repo snapshot).
+- Each named agent's conversation stores: `state.db`, `lcm.db` and `lcm-archive.db` directly under `profiles/<name>/` (they can reach tens of GB). The default agent's own stores are included. The backup lists what it left out in its output and in the zip's comment (`unzip -z <archive>`), and `hermes import` repeats the list. `hermes -p <name> backup --quick` copies an agent's `state.db` to `profiles/<name>/state-snapshots/`.
 
 ### Examples
 

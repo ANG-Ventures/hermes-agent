@@ -2613,6 +2613,7 @@ def detect_crashed_workers(
     # Worker-exit observer payloads (RFC #58548), collected inside the main
     # txn and fired only after every reclaim/accounting txn has committed.
     exited_hook_payloads: list[dict] = []
+    _klh.requeue_refused(conn)
     with _kbc.write_txn(conn):
         rows = conn.execute(
             "SELECT id, worker_pid, claim_lock, started_at, assignee, current_run_id, "
@@ -2902,8 +2903,7 @@ def detect_crashed_workers(
                 )
                 event_kind = "infra_unavailable"
                 event_payload = {
-                    "pid": pid,
-                    "claimer": row["claim_lock"],
+                    "pid": pid, "claimer": row["claim_lock"],
                     "exit_code": code,
                     "exit_class": "infra_unavailable",
                     "next_eligible_at": int(time.time()) + _kb._resolve_rate_limit_cooldown_seconds(),
@@ -10528,11 +10528,11 @@ def _default_spawn(
     # its first run still needs a boundary) and BEFORE Popen, so everything
     # the child writes lands after it (both descriptors are O_APPEND).
     _kb._stamp_worker_log_run_boundary(log_path)
-    # Worker CPU priority (kanban.worker_cpu_priority; default "normal" = no
-    # nice, no QoS clamp since 2026-10-19). When an operator opts a host into
-    # "background"/"idle", niceness is inherited across fork/exec, so it covers
-    # every process the worker later spawns (terminal-tool children included).
-    cpu_priority_mode, cpu_nice = _kb.worker_cpu_priority_config()
+    # Worker CPU priority (kanban.worker_cpu_priority; default "normal" = no nice, no QoS clamp since 2026-10-19).
+    # "background"/"idle" is inherited by every process the worker later spawns. Never a host loop's stub: it runs none of
+    # the agent's commands, only gate and board calls, and lowered it could not hand work back on a busy host (t_ec935137).
+    host_stub = "hermes_cli.kanban_loop_stub" in cmd
+    cpu_priority_mode, cpu_nice = ("normal", 0) if host_stub else _kb.worker_cpu_priority_config()
     # Process-table ceiling for the whole worker tree (t_368e9873): a
     # self-respawning scratch script held 9,6xx of the uid's 10,666 slots on
     # 2026-10-01 and every fork on the host failed. RLIMIT_NPROC counts the

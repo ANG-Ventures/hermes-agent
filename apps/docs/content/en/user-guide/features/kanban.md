@@ -143,6 +143,15 @@ They also coexist inside one run. A kanban task executes in an isolated managed 
 
 ## Core concepts
 
+The dispatcher reminds the home session about undated `human:apollo` todo cards
+with no open dependency after 24 quiet hours. A reminder starts another 24-hour
+window without changing card status. Longest quiet first, the dispatcher sends up to
+`kanban.apollo_idle_wake_per_tick` (default 3) reminders per tick and
+`kanban.apollo_idle_wake_per_day` (default 12) per board per calendar day in the
+configured time zone. Set `kanban.apollo_idle_wake: false` in the
+board home's `config.yaml` to disable these reminders without disabling timed wakes.
+
+
 - **Board** — a standalone queue of tasks with its own SQLite DB, workspaces
   directory, and dispatcher loop. A single install can have many boards
   (e.g. one per project, repo, or domain); see [Boards (multi-project)](#boards-multi-project)
@@ -413,6 +422,19 @@ After the move, `<home>/kanban/coordinator.json` on the old computer names the n
 For a suspected database problem, `hermes kanban --board restored repair` checks integrity. This can **modify the board**: for supported index-only corruption it backs up the damaged database and rebuilds the affected indexes. It reports other corruption without repairing it.
 
 For a multi-line task, use `hermes kanban create "Review the report" --body-file brief.md` or `--body-file -` to read stdin instead of `--body`. When subscribing with `hermes kanban notify-subscribe`, `--notifier-profile` selects the agent that delivers the notification, not the worker assigned to the card. It defaults to the active agent.
+
+### What started a card
+
+Two optional facts say why a card exists and what its result is worth to you. They are for measurement only: nothing is
+gated, ordered or refused by them, and a create without them succeeds and prints one line asking for them.
+
+- `--started-by`: `owner-ask`, `owner-fault`, `found-fault`, `pipeline-repair`, `upkeep` or `agent-idea`. Add the message
+  id for the first two (`owner-ask:<id>`). When it is absent, a card from a main-red or CI producer is recorded as
+  `pipeline-repair`, and a card whose body cites a Discord message id as `owner-ask`.
+- `--owner-notices`: one line on what you will notice when it is done, or `nothing`.
+
+`hermes kanban edit <id>` takes the same flags, the `kanban_create` tool takes `started_by` and `owner_notices`, and
+`hermes kanban show <id>` prints both.
 
 ## File attachments
 
@@ -1218,7 +1240,7 @@ Config knobs (all under `kanban:` in `~/.hermes/config.yaml`):
 | `lifecycle_home_digest_seconds` | `120` | Fold home-chat lines into one post per home chat once the oldest is this old. `0` = one post per line. |
 | `wake_owner_session` | `true` | A card event that needs its owner enqueues a handoff TURN into the card's home session when that session is live in an operator gateway: a `needs_input` block, a block whose reason names a time or precondition, a stalled/crashed/gave-up/timed-out worker, the last blocker of open children going done, or a review handback whose PR is red or dirty. One wake per card per 10 min; all cards due for one session go in one turn. The lifecycle line still posts. A card body line `wake: off` opts that card out. |
 | `studio_load_wake_minutes` | `30` | Minutes a ready card may wait on the agent start line (`studio_load`, the host's run queue is too long for new agents) before its home session gets a turn naming the card, the wait, the gate's reason and the `hermes kanban admit` command. Repeats at most every 2 h while the card is still held. `0` or `false` turns it off. Set `kanban.studio_load_wake_minutes` in the root `config.yaml`; read every dispatcher tick. |
-| `worker_loop_default` | `"studio"` | Where a worker's agent loop runs when its card has no `loop:` line. `"studio"` runs it on the board's host. `"host"` runs it on the card's pool host, behind a small stub process on the board's host, when `state/loop-host-readiness.txt` under the kanban home (the saved output of the fleet's readiness check) lists that host as green in every column. A body line `loop: studio` or `loop: host` decides for one card. A card whose provider does not log in with a variable of its profile's `.env` (OAuth, `auth.json`, a key command) keeps its loop on the board's host. Set `kanban.worker_loop_default` in the root `config.yaml`; read at every start. |
+| `worker_loop_default` | `"studio"` | Where a worker's agent loop runs when its card has no `loop:` line. `"studio"` runs it on the board's host. `"host"` runs it on the card's pool host, behind a small stub process on the board's host, when `state/loop-host-readiness.txt` under the kanban home (the saved output of the fleet's readiness check) was read for the commit the board's host runs now and lists that host as green in every column; after an update every loop runs on the board's host until that file is refreshed. A body line `loop: studio` or `loop: host` decides for one card; `loop: host` needs only a host that the file lists as holding that commit's generation. A card whose provider does not log in with a variable of its profile's `.env` (OAuth, `auth.json`, a key command) keeps its loop on the board's host. Set `kanban.worker_loop_default` in the root `config.yaml`; read at every start. |
 | `worker_loop_max_stubs` | `40` | With `worker_loop_default: "host"`: starts whose loop runs on a pool host skip the agent start line (`studio_load`) while fewer than this many of them run on the board. Past it they wait for the line like any other start. Set `kanban.worker_loop_max_stubs` in the root `config.yaml`. |
 | `wake_owner_profiles` | `["default", "aegis"]` | Gateway profiles whose sessions count as operator sessions for `wake_owner_session`. |
 
@@ -1443,6 +1465,7 @@ hermes kanban create "<title>" [--body ...] [--assignee <profile>]
                                 [--max-retries N]
                                 [--goal] [--goal-max-turns N]
                                 [--skill <name>]...
+                                [--started-by CLASS[:MESSAGE_ID]] [--owner-notices "<one line>"]
                                 [--json]
 hermes kanban list [--mine] [--assignee P] [--status S] [--tenant T] [--archived]
         [--workflow-template-id <id>] [--current-step-key <key>]

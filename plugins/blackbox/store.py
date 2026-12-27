@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from agent.duet_receipt import has_derived, is_duet_route
+from agent.fork_ext.relay_headers import route_id_origin
 from agent.redact import redact_sensitive_text
 from agent.usage_pricing import CanonicalUsage, get_pricing_entry, resolve_billing_route
 from hermes_constants import get_hermes_home
@@ -273,6 +274,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             -- (a proxy's own credential token, or 'none' = no attempt served); it
             -- has no safe sub-key mapping, so sub_key stays NULL. NULL elsewhere.
             served_by_receipt TEXT,
+            cpa_trace_id TEXT, cpa_request_id TEXT,  -- X-Cpa-Trace-Id: see insert_api_call
             -- x-hermes-call-id sent on this attempt (bridge lanes only; the
             -- bridge journal logs it, cachehop joins on it). NULL elsewhere.
             call_id TEXT,
@@ -457,13 +459,12 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
                       ("route_id", "TEXT"),
                       ("cache_write_5m", "INT"), ("cache_write_1h", "INT"),
                       ("cache_ttl_requested", "TEXT"), ("lane_family", "TEXT"),
-                      ("call_id", "TEXT"), ("parent_call_id", "INT"),
-                      ("sub_harness", "TEXT"), ("route_id_origin", "TEXT"),
-                      ("vendor", "TEXT"), ("served_provider", "TEXT"),
-                      ("usage_invariant_violation", "TEXT"),
-                      ("corrected_prompt_tokens", "INT"),
+                      ("call_id", "TEXT"), ("parent_call_id", "INT"), ("sub_harness", "TEXT"),
+                      ("route_id_origin", "TEXT"), ("vendor", "TEXT"), ("served_provider", "TEXT"),
+                      ("usage_invariant_violation", "TEXT"), ("corrected_prompt_tokens", "INT"),
                       ("upstream_requests", "INT"), ("usage_deferred", "INT"),
-                      ("served_by_receipt", "TEXT")):
+                      ("served_by_receipt", "TEXT"),
+                      ("cpa_trace_id", "TEXT"), ("cpa_request_id", "TEXT")):
         if col not in _api_existing:
             try:
                 conn.execute(f"ALTER TABLE turn_api_calls ADD COLUMN {col} {kind}")
@@ -1321,15 +1322,6 @@ def ledger_turn_usage(
     return usage
 
 
-def _route_id_origin(route_id: str | None) -> str | None:
-    """S7 D1: ``relay`` | ``harness`` | ``cli`` from the id grammar, else None."""
-    if not route_id:
-        return None
-    from agent.fork_ext.relay_headers import route_id_origin
-
-    return route_id_origin(route_id)
-
-
 def _measured(usage: CanonicalUsage, field: str) -> int | None:
     """A bucket the provider did not report is stored NULL, never a measured 0."""
     # Per-bucket provenance only: an unavailable aggregate total (usage_unknown)
@@ -1345,6 +1337,7 @@ def insert_api_call(
     http_status: int | None = None, relay_synthetic: bool = False,
     route_id: str | None = None,
     served_by_receipt: str | None = None,
+    cpa_trace_id: str | None = None, cpa_request_id: str | None = None,
     cache_write_5m: int | None = None,
     cache_write_1h: int | None = None,
     cache_ttl_requested: str | None = None,
@@ -1353,12 +1346,16 @@ def insert_api_call(
     corrected_prompt_tokens: int | None = None,
     upstream_requests: int | None = None,
     usage_deferred: bool = False,
+    session_id: str | None = None,
 ) -> None:
     """Append one call, including zero-usage failures, without changing turn totals.
 
     The accumulator owns sequence allocation. Duplicate keys and invalid
     provenance raise rather than silently replacing or dropping ledger rows.
     Calls may arrive before their parent turn is finalized.
+
+    ``cpa_trace_id`` is the response's raw ``X-Cpa-Trace-Id``; ``cpa_request_id`` is the request id parsed
+    from it, the proxy's ``external_calls.request_id``. No header: both NULL; malformed: the id is NULL.
     """
     aux = is_aux_attribution(attribution)
     if not aux and attribution not in ("wire", "pinned", "inferred", "external"):
@@ -1381,9 +1378,10 @@ def insert_api_call(
                 cache_write_1h, cache_ttl_requested, lane_family, call_id,
                 route_id_origin, vendor, served_provider,
                 usage_invariant_violation, corrected_prompt_tokens,
-                upstream_requests, usage_deferred, served_by_receipt
+                upstream_requests, usage_deferred, served_by_receipt,
+                cpa_trace_id, cpa_request_id
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                      ?, ?, ?, ?, ?)
+                      ?, ?, ?, ?, ?, ?, ?)
             """,
             (turn_id, seq, ts, provider, sub_key, model,
              _measured(usage, "input_tokens"), _measured(usage, "output_tokens"),
@@ -1392,10 +1390,10 @@ def insert_api_call(
              _bool_int(relay_synthetic), route_id, cache_write_5m,
              cache_write_1h, cache_ttl_requested,
              AUX_LANE_FAMILY if aux else lane_family(provider), call_id,
-             _route_id_origin(route_id), *_route_columns(provider, model)[1:],
+             route_id_origin(route_id), *_route_columns(provider, model)[1:],
              usage_invariant_violation, _int_or_none(corrected_prompt_tokens),
              _int_or_none(upstream_requests), 1 if usage_deferred else None,
-             served_by_receipt),
+             served_by_receipt, cpa_trace_id, cpa_request_id),
         )
         _refresh_cache_monitoring(conn, turn_id)
         if conn.execute("SELECT 1 FROM turns WHERE turn_id = ?", (turn_id,)).fetchone():
@@ -1403,7 +1401,10 @@ def insert_api_call(
             _refresh_turn_route(conn, turn_id)
             _refresh_context_invariant(conn, turn_id)
         if http_status in (None, 200):
-            _backfill_fallback_next_call(conn, turn_id, ts, usage)
+            # Legacy direct writers pass only a generated id.
+            if session_id is None:
+                session_id = str(turn_id).split(":", 1)[0]
+            _backfill_fallback_next_call(conn, session_id, ts, usage)
 
 
 _USAGE_SUM_COLUMNS = ("input_tokens", "output_tokens", "cache_read",
@@ -1427,7 +1428,8 @@ def insert_composite_calls(
 
     Entry keys: ``seq`` (allocated by the caller from the turn's shared
     allocator), ``ts``, ``provider``, ``model``, ``usage`` (CanonicalUsage),
-    ``sub_key``, ``attribution``, ``http_status``, ``route_id``.
+    ``sub_key``, ``attribution``, ``http_status``, ``route_id``,
+    ``cpa_trace_id``, ``cpa_request_id``.
     """
     if not sub_harness:
         raise ValueError("composite calls need a sub_harness")
@@ -1475,8 +1477,8 @@ def insert_composite_calls(
                     output_tokens, cache_read, cache_write, reasoning,
                     attribution, http_status, relay_synthetic, route_id,
                     lane_family, parent_call_id, sub_harness, route_id_origin,
-                    vendor, served_provider
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+                    vendor, served_provider, cpa_trace_id, cpa_request_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (turn_id, seq, call.get("ts"), provider, call.get("sub_key"),
                  str(call.get("model") or ""), values["input_tokens"],
@@ -1484,8 +1486,9 @@ def insert_composite_calls(
                  values["cache_write"], values["reasoning"], attribution,
                  call.get("http_status"), call.get("route_id"),
                  lane_family(provider), parent_seq, sub_harness,
-                 _route_id_origin(call.get("route_id")),
-                 *_route_columns(provider, call.get("model"))[1:]),
+                 route_id_origin(call.get("route_id")),
+                 *_route_columns(provider, call.get("model"))[1:],
+                 call.get("cpa_trace_id"), call.get("cpa_request_id")),
             )
         conn.execute(
             "UPDATE turn_api_calls SET sub_harness = ?, "
@@ -1568,13 +1571,12 @@ def insert_fallback_event(row: dict[str, Any]) -> None:
         )
 
 
-def _backfill_fallback_next_call(conn: sqlite3.Connection, turn_id: str,
+def _backfill_fallback_next_call(conn: sqlite3.Connection, session_id: str,
                                  ts: float, usage: CanonicalUsage) -> None:
     """Stamp the cache outcome of the session's first 200 call after each
     failover/recovery row (the cost of the route change). Cold = cache_read
     under half the prompt (the evidence scripts' convention)."""
     try:
-        session_id = str(turn_id).split(":", 1)[0]
         cr = int(usage.cache_read_tokens or 0)
         cw = int(usage.cache_write_tokens or 0)
         prompt = int(usage.input_tokens or 0) + cr + cw

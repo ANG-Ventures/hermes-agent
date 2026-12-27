@@ -20,6 +20,8 @@ from types import SimpleNamespace
 import pytest
 
 from agent.subagents import background as ad
+from agent.subagents import live_log
+from agent.subagents.live_log import create_live_transcripts, live_transcript_root, update_manifest_statuses
 from tools import async_delegation_kanban as akb
 from tools import async_delegation_store as store
 from tools import delegation_unit_worker as duw
@@ -186,6 +188,73 @@ def test_parent_build_failure_is_delivered_as_an_error(unit):
 
     assert duw.run(runner_factory=Model().factory, parent_factory=broken) == 0
     assert _record(unit.did)["state"] == "failed"
+
+
+def _killed(unit, home):
+    """The runner is gone without a word: the crash sweep parked its card and the gateway's drain finds it."""
+    from hermes_cli import kanban_db as kb
+
+    with kb.connect_closing(board="delegations") as conn:
+        conn.execute("UPDATE tasks SET status='blocked' WHERE id=?", (unit.task_id,))
+        conn.commit()
+    akb.drain_profile(home, BOOT, scan=lambda _task_id: [])
+
+
+def _broken_parent(record):
+    raise ValueError("no credentials for custom:x")
+
+
+@pytest.mark.parametrize("ending, status, reason", [
+    (lambda unit, home: duw.run(runner_factory=Model(raises=RuntimeError("provider exploded")).factory,
+                                parent_factory=_parent), "failed", "provider exploded"),
+    (lambda unit, home: duw.run(runner_factory=Model().factory, parent_factory=_broken_parent),
+     "failed", "no credentials for custom:x"),
+    (_killed, "failed", "unit worker ended without a result"),
+    (lambda unit, home: store.cancel_matching(parent_session_id="parent-1", reason="/stop"), "cancelled", "/stop"),
+], ids=["crash", "before its children run", "killed", "stopped"])
+def test_a_unit_that_never_finished_settles_its_manifest(unit, home, ending, status, reason):
+    """Only a normal finish writes the manifest from inside the unit. Every other end reaches the registry, which
+    settles the tasks still at ``running``; one that already has its outcome keeps it."""
+    create_live_transcripts([{"goal": "g"}, {"goal": "refused"}], delegation_id=unit.did, home=home)
+    update_manifest_statuses(unit.did, [{"task_index": 1, "status": "rejected"}], home=home, completed=False)
+    ending(unit, home)
+    manifest = json.loads((live_transcript_root(home) / unit.did / "manifest.json").read_text(encoding="utf-8"))
+    task, settled = manifest["tasks"]
+    assert task["status"] == status and reason in task["error"] and manifest["completed"]
+    assert reason in Path(task["result"]).read_text(encoding="utf-8")
+    assert settled["status"] == "rejected" and "error" not in settled
+
+
+def test_a_stop_does_not_replace_the_answer_of_a_unit_that_finishes_meanwhile(unit, home, monkeypatch):
+    """The stop has read the task as ``running`` when the unit writes its answer: the answer is what stays."""
+    create_live_transcripts([{"goal": "g"}], delegation_id=unit.did, home=home)
+    done = {"task_index": 0, "status": "completed", "summary": "the full answer"}
+    finish = threading.Thread(target=update_manifest_statuses, args=(unit.did, [done]), kwargs={"home": home})
+
+    def settle_while_the_unit_finishes(*args, **kwargs):
+        finish.start()
+        finish.join(1)  # the unit's write either lands here or waits for the stop's
+        update_manifest_statuses(*args, **kwargs)
+
+    monkeypatch.setattr(live_log, "update_manifest_statuses", settle_while_the_unit_finishes)
+    assert store.cancel_matching(parent_session_id="parent-1", reason="/stop") == 1
+    finish.join(30)
+    [task] = json.loads((live_transcript_root(home) / unit.did / "manifest.json").read_text(encoding="utf-8"))["tasks"]
+    assert task["status"] == "completed" and "error" not in task
+    assert "the full answer" in Path(task["result"]).read_text(encoding="utf-8")
+
+
+def test_a_unit_killed_between_its_answer_and_its_manifest_keeps_the_answer(unit, home, monkeypatch):
+    """The answer is on disk, the manifest still says ``running``: settling it must not replace the answer."""
+    create_live_transcripts([{"goal": "g"}], delegation_id=unit.did, home=home)
+    with monkeypatch.context() as died:
+        died.setattr(live_log, "atomic_json_write", lambda *a, **k: (_ for _ in ()).throw(OSError("killed here")))
+        update_manifest_statuses(unit.did, [{"task_index": 0, "status": "completed", "summary": "the full answer"}],
+                                 home=home)
+    _killed(unit, home)
+    [task] = json.loads((live_transcript_root(home) / unit.did / "manifest.json").read_text(encoding="utf-8"))["tasks"]
+    assert task["status"] == "failed" and "unit worker ended without a result" in task["error"]
+    assert "the full answer" in Path(task["result"]).read_text(encoding="utf-8")
 
 
 def test_without_a_card_env_the_runner_refuses(monkeypatch):

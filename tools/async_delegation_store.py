@@ -19,11 +19,11 @@ import sys
 import tempfile
 import threading
 import time
-import traceback
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from agent.subagents.live_log import settle_unfinished
 from agent.subagents.redaction import redact_child_result, unwrap_parent_copies
 from agent.subagents.runner_output import (
     _MISSING,
@@ -36,6 +36,7 @@ from agent.subagents.runner_output import (
 )
 from hermes_constants import get_hermes_home
 from tools.delegation_store import spill
+from tools.delegation_store.caller_stack import capture_caller_stack
 from tools.delegation_store.sidecars import (
     PLACEMENT_KEYS, fsync_directory, prepare_sidecar_dir, preview, preview_execution, preview_result, preview_source,
     read_offloaded_record, sidecar_body, sidecar_path, unlink_unreferenced, write_sidecar,
@@ -56,8 +57,6 @@ ADMITTED_MAX_AGE_SECONDS = MAX_COMPLETION_REPLAY_AGE_SECONDS
 ACTIVE_STALE_SECONDS = 30 * 24 * 60 * 60
 # Lifecycle breadcrumb trail cap per record (oldest entries dropped first).
 MAX_LIFECYCLE_EVENTS = 50
-# Caller-stack frames captured for cancel attribution (innermost frames).
-MAX_ATTRIBUTION_FRAMES = 12
 # sqlite3 binds Python ints as signed 64-bit INTEGER and raises OverflowError
 # outside this range. Persisted timestamps are bound as parameters by the
 # recovery/replay mirrors, so a wider int is not a usable number here.
@@ -66,26 +65,6 @@ _SQLITE_INT_MAX = 2 ** 63 - 1
 
 class RegistryError(RuntimeError):
     """Registry cannot be safely read or mutated."""
-
-
-def _capture_caller_stack(*, skip_frames: int = 3) -> list[str]:
-    """Innermost caller frames as compact ``file:line:func`` strings.
-
-    ``skip_frames`` drops this helper, ``_stamp_cancel_attribution``, and
-    the store-internal cancel writer (``cancel_matching`` /
-    ``transition_owned``) so the trail starts at the runtime code that
-    requested the cancellation — the WHO for Phase-0 cancel forensics.
-    """
-    try:
-        frames = traceback.extract_stack()
-        if skip_frames:
-            frames = frames[:-skip_frames]
-        return [
-            f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
-            for frame in frames[-MAX_ATTRIBUTION_FRAMES:]
-        ]
-    except Exception:  # pragma: no cover - forensics must never break a cancel
-        return []
 
 
 def append_lifecycle_event(
@@ -139,7 +118,7 @@ def _stamp_cancel_attribution(
             "caller": str(caller or "unknown"),
             "via": str(via),
             "cancelled_at": now,
-            "stack": _capture_caller_stack(skip_frames=3),
+            "stack": capture_caller_stack(skip_frames=3),
         }
         if selector:
             attribution["selector"] = {
@@ -1498,10 +1477,14 @@ def append_terminal(
 
     kept = {"delegation_id": delegation_id, "attempt_id": attempt_id, "status": _envelope_safe(status),
             "result": redacted_archive if redacted_archive is not None else output}
-    return spill.write_or_spill(write, spill.spill_path(path, attempt_id), kept,
-                                lock_timeout=LOCK_TIMEOUT_SECONDS, budget=budget,
-                                prepare=lambda: shrink_registry(path),
-                                hand_to_drain_of=path if hand_to_drain and redacted_archive is not None else None)
+    payload = spill.write_or_spill(write, spill.spill_path(path, attempt_id), kept,
+                                   lock_timeout=LOCK_TIMEOUT_SECONDS, budget=budget,
+                                   prepare=lambda: shrink_registry(path),
+                                   hand_to_drain_of=path if hand_to_drain and redacted_archive is not None else None)
+    if payload is not None:
+        settle_unfinished(delegation_id, payload["status"], payload.get("error"), path.parent.parent,
+                          results=payload.get("results"), summary=payload.get("summary"))
+    return payload
 
 
 def _append_terminal_once(
@@ -1783,7 +1766,7 @@ def cancel_matching(
     """
     if not registry_path(profile_home).exists():
         return 0
-    count = 0
+    cancelled: list[str] = []
     with locked_registry(profile_home) as registry:
         now = time.time()
         invalid_record_ids = set(registry.get("_invalid_record_ids", []))
@@ -1865,8 +1848,10 @@ def cancel_matching(
                     event["state"] = "dropped"
                     event["drop_reason"] = "cancelled"
                     event["delivered_at"] = now
-            count += 1
-    return count
+            cancelled.append(str(delegation_id))
+    for delegation_id in cancelled:  # a unit still unwinding overwrites this with its children's own outcomes
+        settle_unfinished(delegation_id, "cancelled", f"stopped: {reason}", registry_path(profile_home).parent.parent)
+    return len(cancelled)
 
 
 def is_boot_id_alive(boot_id: str) -> bool:
@@ -1918,13 +1903,14 @@ def _restart_payload(
 
 
 def _fail_recovery_record(
-    record: dict[str, Any], error: str, now: float, *, emit_event: bool,
+    record: dict[str, Any], error: str, now: float, *, home: Path, emit_event: bool,
     event_suffix: str | None = None,
 ) -> None:
     record["state"] = "failed"
     record["updated_at"] = now
     record["terminal"] = {"status": "error", "error": _envelope_safe(error),
                           "completed_at": now}
+    settle_unfinished(str(record.get("delegation_id")), "error", error, home)
     # A checksum-valid record can carry a truthy NON-DICT route; `or {}` only
     # catches falsy values, so route.get() below would raise and abort the
     # whole claim_recoveries loop, stranding every later healthy delegation.
@@ -1977,6 +1963,7 @@ def claim_recoveries(
         return [], summary
     claimed: list[dict[str, Any]] = []
     now = time.time()
+    home = registry_path(profile_home).parent.parent
     with locked_registry(profile_home) as registry:
         invalid_record_ids = set(registry.get("_invalid_record_ids", []))
         for delegation_id, record in list(registry["records"].items()):
@@ -2025,6 +2012,7 @@ def claim_recoveries(
                     record,
                     error,
                     now,
+                    home=home,
                     emit_event=bool(route.get("platform") and route.get("session_key")),
                 )
                 summary["failed_validation"] += 1
@@ -2044,7 +2032,7 @@ def claim_recoveries(
                 continue
             summary["eligible"] += 1
             if now - float(record.get("created_at") or now) > ACTIVE_STALE_SECONDS:
-                _fail_recovery_record(record, "stale_record", now,
+                _fail_recovery_record(record, "stale_record", now, home=home,
                                       emit_event=True, event_suffix="stale")
                 continue
             # RC-1: a dead boot's claim with no executor-submission telemetry did
@@ -2053,7 +2041,7 @@ def claim_recoveries(
             if int(attempt.get("generation") or 0) > 0 and attempt.get("submitted_at") is None:
                 redispatch_count = max(0, redispatch_count - 1)
             if redispatch_count >= MAX_REDISPATCH_ATTEMPTS:
-                _fail_recovery_record(record, "restart_attempts_exhausted", now,
+                _fail_recovery_record(record, "restart_attempts_exhausted", now, home=home,
                                       emit_event=True, event_suffix="exhausted")
                 summary["exhausted"] += 1
                 logger.warning(
@@ -2308,7 +2296,7 @@ def claim_detached_adoptions(
                                           "attempt_id": attempt.get("attempt_id")}
                 else:
                     record.pop("detached", None)
-                _fail_recovery_record(record, "stale_record", now, emit_event=True, event_suffix="stale")
+                _fail_recovery_record(record, "stale_record", now, home=home, emit_event=True, event_suffix="stale")
                 continue
             status = probe(job_dir, block)
             if status == "dead" and survivors is not None:

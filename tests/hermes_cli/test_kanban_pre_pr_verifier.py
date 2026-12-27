@@ -493,7 +493,7 @@ def test_candidate_query_keeps_an_indeterminate_ambient_read(kanban_home, tmp_pa
     as a candidate (fail-closed, t_1bd02e0b) and the verifier runs on it."""
     seen = []
 
-    def fake_query(repo, number, env=None):
+    def fake_query(repo, number, env=None, timeout=None):
         seen.append(env is not None)
         return {"state": op.NOT_FOUND} if env is not None else None
 
@@ -519,7 +519,7 @@ def test_candidate_query_keeps_a_definite_ambient_404_when_the_assignee_read_fai
     Before, the None from the assignee read made the ref indeterminate and completion failed closed on every retry."""
     seen = []
 
-    def fake_query(repo, number, env=None):
+    def fake_query(repo, number, env=None, timeout=None):
         seen.append(env is not None)
         return None if env is not None else {"state": op.NOT_FOUND}
 
@@ -534,6 +534,54 @@ def test_candidate_query_keeps_a_definite_ambient_404_when_the_assignee_read_fai
         assert "completion_blocked_pre_pr" not in _kinds(conn, tid)
     assert seen[:2] == [True, False], seen
     assert not calls.exists()
+
+
+@pytest.mark.parametrize("summary, metadata, reads, status", [
+    ("shipped", {"pr_url": "ang-ventures/r#7"}, [("daedalus-token", 5)], "review"),
+    ("shipped ang-ventures/r#7", None, [("daedalus-token", 5)], "review"),
+    # Prism 7b0a5caed65d: unread, a prose mention beside a declared PR is dropped, so it keeps the full read. RED: done
+    ("shipped. Follow-up: ang-ventures/r#7", {"pr_url": "ang-ventures/r#1"}, [("daedalus-token", 10)], "review"),
+])
+def test_a_slow_pr_read_is_cut_short_only_where_unread_means_review(
+        kanban_home, monkeypatch, summary, metadata, reads, status):
+    """t_ec935137: GitHub needs 9 s for the card's open PR #7, which only the assignee can see."""
+    from types import SimpleNamespace
+
+    from hermes_cli import kanban_pr_freshness as fr
+    clock, asked, real_run = [1000.0], [], op.subprocess.run
+
+    def gh(argv, timeout=None, env=None, **kw):
+        if argv[0] != "gh":
+            return real_run(argv, timeout=timeout, env=env, **kw)
+
+        def answer(rc, out="", err=""):
+            return op.subprocess.CompletedProcess(argv, rc, out, err)
+
+        if argv[-1].endswith("/pulls/1"):
+            return answer(0, json.dumps({"state": "closed", "merged_at": "x", "head": {"ref": "main-work"}}))
+        if not argv[-1].endswith("/pulls/7"):
+            return answer(1, err="gh: HTTP 500")
+        who = (env or os.environ).get("GH_TOKEN")
+        asked.append((who, timeout))
+        clock[0] += min(timeout, 9)
+        if timeout < 9:
+            raise op.subprocess.TimeoutExpired(argv, timeout)
+        if who != "daedalus-token":
+            return answer(1, err="gh: Not Found (HTTP 404)")
+        return answer(0, json.dumps({"state": "open", "head": {"ref": f"daedalus/{tid}-fix", "sha": "a" * 40}}))
+
+    monkeypatch.setenv("GH_TOKEN", "launch-token")
+    monkeypatch.setattr(op, "time", SimpleNamespace(monotonic=lambda: clock[0], time=op.time.time))
+    monkeypatch.setattr(op.subprocess, "run", gh)
+    monkeypatch.setattr(op, "_default_query", lambda: op.query_pr_state)
+    monkeypatch.setattr(fr, "_default_gh", lambda: None)
+    monkeypatch.setattr(kb, "_assignee_gh_env", lambda who: (True, {"GH_TOKEN": "daedalus-token"}))
+    monkeypatch.setattr("hermes_cli.kanban_survivor.preserve", lambda *a, **k: None)
+    with kb.connect() as conn:
+        tid = _card(conn)
+        assert kb.complete_task(conn, tid, summary=summary, metadata=metadata) is True
+        assert conn.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()["status"] == status
+    assert asked == reads
 
 
 @pytest.mark.platforms("posix")

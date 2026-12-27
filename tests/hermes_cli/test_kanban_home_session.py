@@ -78,6 +78,7 @@ def test_foreign_session_mutation_is_refused(kanban_home):
     lambda c, t: kb.archive_task(c, t),
     lambda c, t: kb.assign_task(c, t, "someone-else"),
     lambda c, t: kb.set_task_model(c, t, "some-model"),
+    lambda c, t: kb.set_schedule_wake(c, t, wake_at=2_000_000_000, actor="apollo"),
     lambda c, t: kb.set_task_session(c, t, "hijack"),
     lambda c, t: kb.triage_resolve_task(c, t, to="todo", reason="r"),
 ])

@@ -23,10 +23,15 @@ from typing import Any, Optional
 
 from gateway.dead_targets import classify_dead_error
 from hermes_constants import get_process_hermes_home
-from persistence.authority.coordination import ClaimedObligation, OwnerStamp, RetryDue
+from persistence.authority.coordination import (
+    ClaimedObligation, OwnerStamp, RetryDue, flood_not_before as typed_flood_deadline,
+)
 
 logger = logging.getLogger(__name__)
 _DB_LOCK = threading.Lock()
+# A restart authorizes the reserved attempt even when boot must defer it.
+# Only this process can claim its adoptions; another restart re-adopts them.
+_deferred_boot_claims: set[str] = set()
 
 # Redelivery policy knobs (deliberately not config — the ledger is gated by
 # ``gateway.delivery_ledger`` and these only matter in the rare recovery path).
@@ -151,24 +156,40 @@ def flood_not_before(updated_at: Any, last_error: Any) -> float:
     return _failed_stamp(updated_at) + flood_wait_seconds(last_error)
 
 
-def retry_not_before(updated_at: Any, last_error: Any, attempts: Any) -> Optional[float]:
+def retry_not_before(updated_at: Any, last_error: Any, attempts: Any, *, platform: str = "",
+                     error_kind: Optional[str] = None, retry_after: Optional[float] = None,
+                     obligation_id: str = "") -> Optional[float]:
     """Earliest moment a failed row may be resent, or ``None`` for a row the runtime must leave alone:
     a flood refusal keeps the platform's own wait, an allowlisted reconnect error is due at once, a
     whole-chat death is final, and any other rejection backs off by the attempts already spent — but
-    never spends the LAST budgeted attempt. An unclassified outage can outlast any timer, and a row
+    reserves the LAST budgeted attempt for boot (including a deferred boot claim). An unclassified outage can outlast any timer, and a row
     the timer abandoned would be lost for good; leaving one attempt keeps it recoverable by the boot
     sweep after a restart, which is a real recovery signal."""
-    if is_flood_error(last_error):
-        return flood_not_before(updated_at, last_error)
+    # A permission denial can be lifted; keep the legacy dead-chat check and backoff.
+    if platform == "discord" and error_kind == "not_found":
+        return None
+    # Metadata can extend the old deadline, never bypass a terminal or budget guard.
     text = str(last_error or "").strip().lower()
-    if is_reconnect_only(text):
-        return _failed_stamp(updated_at)
-    if classify_dead_error(text):
-        return None
-    spent = int(attempts or 0)
-    if spent >= MAX_ATTEMPTS - 1:
-        return None
-    return _failed_stamp(updated_at) + _RETRY_BACKOFF_SECONDS[spent]
+    if is_flood_error(text):
+        due = flood_not_before(updated_at, text)
+    elif is_reconnect_only(text):
+        due = _failed_stamp(updated_at)
+    else:
+        spent = int(attempts or 0)
+        if classify_dead_error(text) or spent >= MAX_ATTEMPTS:
+            return None
+        if spent == MAX_ATTEMPTS - 1:
+            # This is the delayed boot send, not a new runtime retry.
+            if obligation_id not in _deferred_boot_claims:
+                return None
+            # Boot can only have deferred a positive wait (or the typed default).
+            if retry_after == 0 or (error_kind != "rate_limited" and (retry_after or 0) <= 0):
+                return None
+            return typed_flood_deadline(updated_at, last_error, error_kind, retry_after)
+        due = _failed_stamp(updated_at) + _RETRY_BACKOFF_SECONDS[spent]
+    if error_kind == "rate_limited" or (retry_after is not None and retry_after >= 0):
+        due = max(due, typed_flood_deadline(updated_at, last_error, error_kind, retry_after))
+    return due
 
 
 def _scope():
@@ -245,6 +266,7 @@ def record_obligation(*, obligation_id: str, session_key: str, platform: str, ch
             thread_id=thread_id, content=content, adapter_profile=adapter_profile,
             owner=OwnerStamp(pid=pid, started_at=started),
             routing_metadata=json.dumps(_routing_snapshot(routing_metadata)))
+        _deferred_boot_claims.discard(obligation_id)
 
 
 def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
@@ -268,11 +290,15 @@ def mark_attempting(obligation_id: str) -> None:
 def mark_delivered(obligation_id: str) -> None:
     with _DB_LOCK, _store() as store:
         store.coordination.mark_obligation_delivered(obligation_id=obligation_id)
+        _deferred_boot_claims.discard(obligation_id)
 
 
-def mark_failed(obligation_id: str, error: str = "") -> None:
+def mark_failed(obligation_id: str, error: str = "", *, error_kind: Optional[str] = None,
+                retry_after: Optional[float] = None) -> None:
     with _DB_LOCK, _store() as store:
-        store.coordination.mark_obligation_failed(obligation_id=obligation_id, error=error)
+        store.coordination.mark_obligation_failed(
+            obligation_id=obligation_id, error=error, error_kind=error_kind, retry_after=retry_after)
+        _deferred_boot_claims.discard(obligation_id)
     try:
         report_failed_day()
     except Exception as exc:  # visibility only: never let it touch the send path
@@ -397,6 +423,9 @@ def sweep_recoverable(now: Optional[float] = None, *, deliverable_platforms: Opt
             deliverable_platforms=None if deliverable_platforms is None else frozenset(deliverable_platforms),
             deliverable_targets=None if deliverable_targets is None else frozenset(deliverable_targets),
             owner=OwnerStamp(pid=pid, started_at=started), dead_owners=dead)
+        for row in claimed:
+            if row.adopted and row.attempts == MAX_ATTEMPTS - 1 and row.not_before is not None:
+                _deferred_boot_claims.add(row.obligation_id)
     return [_claimed_dict(row) for row in claimed]
 
 
@@ -422,14 +451,17 @@ def sweep_failed_for_runtime(platform: str, now: Optional[float] = None, *,
         # it is as the read saw it; a row with no deadline is left alone.
         due = []
         for row in store.coordination.list_runtime_retry_candidates(platform, profile=profile, owner=owner):
-            if relay_reconnected and row.last_error == "relay transport not connected":
+            if relay_reconnected and not row.error_kind and row.retry_after is None and row.last_error == "relay transport not connected":
                 # The handshake is the recovery signal for a send refused before writing a frame.
                 not_before = now
             else:
-                not_before = retry_not_before(row.updated_at, row.last_error, row.attempts)
+                not_before = retry_not_before(row.updated_at, row.last_error, row.attempts, platform=platform,
+                                              obligation_id=row.obligation_id, error_kind=row.error_kind,
+                                              retry_after=row.retry_after)
             if not_before is not None:
                 due.append(RetryDue(obligation_id=row.obligation_id, updated_at=row.updated_at,
-                                    last_error=row.last_error, attempts=row.attempts, not_before=not_before))
+                                    last_error=row.last_error, attempts=row.attempts, not_before=not_before,
+                                    error_kind=row.error_kind, retry_after=row.retry_after))
         claimed = store.coordination.sweep_failed_obligations_for_runtime(
             platform, now=now, profile=profile, owner=owner, due=due)
     return [_claimed_dict(row) for row in claimed]
@@ -469,9 +501,10 @@ def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:
     for row in rows:
         # Reconnect-only rows (a claim released because the adapter was gone) are re-claimed by the
         # reconnect sweep; a timer would claim and release them every tick until the adapter is back.
-        if is_reconnect_only(row.last_error):
+        if not row.error_kind and row.retry_after is None and is_reconnect_only(row.last_error):
             continue
-        due = retry_not_before(row.updated_at, row.last_error, row.attempts)
+        due = retry_not_before(row.updated_at, row.last_error, row.attempts, platform=row.platform,
+                               obligation_id=row.obligation_id, error_kind=row.error_kind, retry_after=row.retry_after)
         if due is None or row.attempts >= MAX_ATTEMPTS or (now - row.created_at) > STALE_AFTER_SECONDS:
             continue
         key = (row.platform, row.adapter_profile or "default")
