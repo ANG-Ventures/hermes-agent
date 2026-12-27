@@ -5,7 +5,7 @@ A turn needs two of them: the skills index the session would build now
 (``tools.skill_search``). Working either out walks every skill folder. In a busy gateway each file
 call hands the GIL to another thread, so a walk of 0.02 s alone took over 10 s in front of the
 reply. A turn therefore only :func:`read`\\ s the newest kept answer; one background thread works
-all of them out again every ``REFRESH_SECONDS``, and at once after an in-process skill write
+all of them out again ``REFRESH_SECONDS`` after the end of its last full pass, and at once after an in-process skill write
 (:func:`expire`). Within one pass every skill folder is walked once, whoever asks (:data:`WALKED`).
 ``skills.background_refresh: false`` turns the background work off for a profile: each turn then
 works both answers out itself.
@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextvars
 import functools
 import logging
+import math
 import threading
 import time
 from collections import OrderedDict
@@ -168,5 +169,10 @@ def _loop() -> None:
         with _lock:
             everything = time.monotonic() >= _next_pass
             if everything:
-                _next_pass = time.monotonic() + REFRESH_SECONDS
+                _next_pass = math.inf
         refresh(everything=everything)
+        with _lock:
+            # From the END of the pass: on a loaded host one takes as long as the interval, and counted from its start
+            # the next followed at once, in every process (t_80e24f69). An expire() during the pass still stands.
+            if _next_pass == math.inf:
+                _next_pass = time.monotonic() + REFRESH_SECONDS
