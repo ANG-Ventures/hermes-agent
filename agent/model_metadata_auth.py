@@ -17,7 +17,6 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
-import inspect
 import logging
 import sys
 import time
@@ -65,15 +64,15 @@ def probe_route(provider: object, requested_provider: object = "") -> Iterator[N
 
 
 def probes_for_provider(resolve: Callable[..., int]) -> Callable[..., int]:
-    """Run *resolve* under :func:`probe_route` of its own ``provider`` and ``requested_provider`` arguments:
+    """Run ``get_model_context_length`` under :func:`probe_route` of its ``provider`` and ``requested_provider``:
     a named entry's runtime is the bare ``custom`` transport, so only the second one names the entry."""
-    signature = inspect.signature(resolve)
-
     @functools.wraps(resolve)
-    def wrapper(*args, **kwargs):
-        given = signature.bind_partial(*args, **kwargs).arguments
-        with probe_route(given.get("provider"), given.get("requested_provider")):
-            return resolve(*args, **kwargs)
+    def wrapper(
+        model: str, base_url: str = "", api_key: str = "", config_context_length: int | None = None,
+        provider: str = "", custom_providers: list | None = None, requested_provider: str = "",
+    ) -> int:
+        with probe_route(provider, requested_provider):
+            return resolve(model, base_url, api_key, config_context_length, provider, custom_providers, requested_provider)
     return wrapper
 
 
