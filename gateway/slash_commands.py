@@ -12,7 +12,6 @@ import importlib
 import inspect
 import logging
 import os
-import re
 import shlex
 import sys
 import time
@@ -624,7 +623,7 @@ class GatewaySlashCommandsMixin(
         while an agent runs: the board is profile-agnostic and never touches agent state."""
         from hermes_cli.config_backend import ConfigBackendUnavailable
         from hermes_cli.kanban import _HOME_GUARDED_ACTIONS
-        from hermes_cli.kanban_coordinator import run_slash  # asks the board's home when the board is away
+        from hermes_cli.kanban_coordinator import run_slash_created  # asks the board's home when the board is away
 
         # Strip the leading "/kanban" (with or without slash), leaving args.
         text = (event.text or "").strip().lstrip("/")
@@ -698,19 +697,17 @@ class GatewaySlashCommandsMixin(
             chat_admin, admin_key = False, "allow_admin_from"
 
         try:
-            output = await asyncio.to_thread(
-                run_slash, text, session_id=invoking_session_id, chat_admin=chat_admin,
+            output, task_id = await asyncio.to_thread(
+                run_slash_created, text, session_id=invoking_session_id, chat_admin=chat_admin,
                 chat_admin_key=admin_key,
             )
         except Exception as exc:  # pragma: no cover - defensive
             return t("gateway.kanban.error_prefix", error=exc)
 
-        # Auto-subscribe on create, parsing the task id from the CLI's standard success line
-        # ("Created t_abcd  (ready, ...)"). With --json there is no such line, so a scripting user
-        # gets no subscription and can call /kanban notify-subscribe explicitly.
-        m = re.search(r"Created\s+(t_[0-9a-f]+)\b", output) if is_create and output else None
-        if m:
-            task_id = m.group(1)
+        # Auto-subscribe on create, from the id the create itself reports, never from the reply's text: a refusal
+        # can repeat what was typed. With --json nothing is reported, so a scripting user gets no subscription
+        # and can call /kanban notify-subscribe explicitly.
+        if task_id:
             try:
                 if await self._kanban_auto_subscribe(event, task_id, requested_board):
                     output = output.rstrip() + "\n" + t("gateway.kanban.subscribed_suffix", task_id=task_id)
