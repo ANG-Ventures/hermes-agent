@@ -208,6 +208,20 @@ def _migrate_kanban_board_owners(old_canon: str, new_canon: str) -> bool:
     return True
 
 
+def _record_conversation_rename(old_canon: str, new_canon: str) -> bool:
+    """Record the rename for ``gateway/conversations.db``, whose rows the next gateway moves on that record only."""
+    from hermes_cli import conversations
+    try:
+        conversations.record_rename(conversations.new_rename(old_canon, new_canon))
+    except OSError as exc:
+        print(
+            f"⚠ Profile was renamed, but its conversation ids were not carried over ({exc}). Retry with:\n"
+            f"    hermes profile migrate-identity {old_canon} {new_canon}",
+            file=sys.stderr)
+        return False
+    return True
+
+
 def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool) -> bool:
     """Rekey renamed-profile identity without racing a live gateway's in-memory routing index.
 
@@ -245,7 +259,7 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool) ->
     from hermes_constants import get_default_hermes_root
     from persistence_assembly import open_persistence, profile_scope, store_exists, store_location
     root = get_default_hermes_root()
-    migrated = checkpoint_migrated
+    migrated = _record_conversation_rename(old_canon, new_canon) and checkpoint_migrated  # a live gateway records it itself
     for scope in (profile_scope(home=root), profile_scope(home=get_profile_dir(new_canon))):
         if not store_exists(scope):
             continue

@@ -255,7 +255,7 @@ def test_a_profile_rename_moves_every_conversation_of_the_profile(home):
 
 @pytest.mark.parametrize("multiplex", [True, False], ids=["one gateway for all", "its own gateway"])
 def test_a_profile_renamed_while_the_gateway_is_down_keeps_its_conversations(home, monkeypatch, multiplex):
-    from hermes_cli.profile_identity import _migrate_profile_identity, _record_profile_rename
+    from hermes_cli.profile_identity import _migrate_profile_identity
 
     def gateway(name):
         if not multiplex:
@@ -274,7 +274,6 @@ def test_a_profile_renamed_while_the_gateway_is_down_keeps_its_conversations(hom
 
     old.rename(new)
     assert _migrate_profile_identity("old", "new", live_mux=False)
-    _record_profile_rename(new, "old")
     store = gateway("new")
     if not multiplex:  # the index names its sessions directory, which moved
         store.get_or_create_session(_discord())
@@ -393,7 +392,7 @@ def test_off_queues_nothing(home):
     store.get_or_create_session(_matrix("dm"))
     store.get_or_create_session(_matrix("group"))
     writer = store._conversations
-    assert (writer._thread, writer._moves, writer._due) == (None, [], False)
+    assert (writer._thread, writer._waiting, writer._due) == (None, [], False)
 
 
 def test_a_store_from_a_newer_release_is_left_alone_with_one_warning(home, caplog):
@@ -474,8 +473,8 @@ def test_routes_another_process_changed_while_off_have_rows_after_a_reload(home)
         changed.session_key, quiet.session_key, added.session_key}
 
 
-def test_a_rename_that_only_the_routes_show_keeps_every_id(home):
-    """Another process moved the routes while the switch was off, and no profile names its old name."""
+def test_a_rename_made_while_the_switch_was_off_is_followed(home):
+    """Another process moved the routes then. It recorded the rename, and that is what the next pass goes by."""
     config = GatewayConfig(multiplex_profiles=True)
     store = _open(home, config)
     routes = [store.get_or_create_session(_discord(chat, profile="old")) for chat in ("A", "B")]
@@ -486,7 +485,7 @@ def test_a_rename_that_only_the_routes_show_keeps_every_id(home):
     other = _loaded(_open(home, config))
     assert other.rekey_profile_routing("old", "new") == 2
     keys = [route.session_key.replace(":old:", ":new:") for route in routes]
-    other.reset_session(keys[1])  # this chat has a new session too: the other one shows the rename
+    other.reset_session(keys[1])  # a new session under the new name
     other.close_all_db_handles()
     rec.switch(home, conversations="shadow")
 
@@ -560,6 +559,207 @@ def test_a_restored_route_keeps_the_receiving_bot(home):
     assert conversations.get(cid).transport_profile == "relay-bot"
 
 
+# --- what a save took is never lost: the operator's ruling of 2026-12-27 -----------------------------
+
+def _paused(store: SessionStore) -> threading.Event:
+    """The writer takes no further look at the index until the event is set."""
+    release, real = threading.Event(), store._conversations._sync
+
+    def wait_then_sync():
+        assert release.wait(30)
+        real()
+    store._conversations._sync = wait_then_sync
+    return release
+
+
+def test_a_session_replaced_before_the_writer_looks_still_leads_to_its_chat(home):
+    """e63361f93d18, af9c877a21a5: only the last of the sessions between two looks had a row."""
+    store = _open(home, _matrix_config(False))
+    dm = store.get_or_create_session(_matrix("dm"))
+    cid = _id(store, dm.session_key)
+    release = _paused(store)
+    ran = [dm.session_id, *(store.reset_session(dm.session_key).session_id for _ in range(2))]
+    group = store.get_or_create_session(_matrix("group"))  # a new key in between
+    ran += [store.reset_session(group.session_key).session_id for _ in range(2)]
+    release.set()
+    assert _id(store, group.session_key) == cid
+    assert len(set(ran)) == 5 and [conversations.of_session(session) for session in ran] == [cid] * 5
+    assert conversations.get(cid).current_session_id == ran[-1]
+
+
+def test_the_session_a_restart_loaded_is_listed_when_it_is_replaced_at_once(home):
+    entry = _entry("agent:main:discord:dm:C1", "loaded", _discord(chat_type="dm"))
+    _seed_routes(home, entry)
+    store = _open(home)
+    release = _paused(store)
+    store.reset_session(entry.session_key)
+    release.set()
+    assert _id(store, entry.session_key) == conversations.of_session("loaded") is not None
+
+
+def _slack(scope=None) -> SessionSource:
+    return SessionSource(platform=Platform.SLACK, chat_id="D1", chat_type="dm", user_id="U1", scope_id=scope)
+
+
+def test_a_store_that_is_locked_at_the_first_pass_loses_no_move(home, monkeypatch):
+    """42d92acfff75: the move was off the queue before the store was found locked. Its address changes too, so
+    nothing else leads the route back to its conversation."""
+    store = _open(home)
+    before = store.get_or_create_session(_slack())
+    old_key, session, cid = before.session_key, before.session_id, _id(store, before.session_key)
+    store.close_all_db_handles()
+
+    monkeypatch.setattr(conversations, "_BUSY_TIMEOUT_S", 0.1)
+    store = _open(home)
+    other = sqlite3.connect(conversations.conversations_db_path(), isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    try:
+        after = store.get_or_create_session(_slack("T9"))
+        fresh = store.reset_session(after.session_key)
+        _settled(store)
+    finally:
+        other.close()
+    monkeypatch.setattr(conversations, "_BUSY_TIMEOUT_S", 5.0)
+    assert after.session_key != old_key
+    store.update_session(after.session_key)
+    assert _id(store, after.session_key) == cid
+    assert conversations.of_session(session) == conversations.of_session(fresh.session_id) == cid
+    assert _id(store, old_key) is None
+
+
+def test_a_full_waiting_list_is_a_logged_gap_and_never_reaches_the_save(home, monkeypatch, caplog):
+    from gateway import session_persistence
+
+    monkeypatch.setattr(session_persistence, "_MAX_WAITING", 3)
+    store = _open(home, _matrix_config(False))
+    dm = store.get_or_create_session(_matrix("dm"))
+    cid = _id(store, dm.session_key)
+    release = _paused(store)
+    with caplog.at_level("WARNING"):
+        ran = [store.reset_session(dm.session_key).session_id for _ in range(3)]
+        group = store.get_or_create_session(_matrix("group"))  # a move and a session: the two oldest go
+        ran.append(store.reset_session(group.session_key).session_id)
+        assert len(store._conversations._waiting) == 3
+        release.set()
+        assert _id(store, group.session_key) == cid, "a key change goes last"
+    known = [conversations.of_session(session) for session in ran]
+    assert known[-1] == cid and None in known
+    assert conversations.get(cid).current_session_id == ran[-1]
+    gaps = [r.getMessage() for r in caplog.records if "waiting" in r.message]
+    assert len(gaps) == 2, gaps  # when it starts, and how many it was
+
+
+def test_a_session_of_a_route_whose_save_is_still_running_waits_for_it(home, monkeypatch):
+    """Another chat's save wakes the writer meanwhile: the new route has no row before its save landed."""
+    store = _open(home)
+    other = store.get_or_create_session(_discord("C2"))
+    _settled(store)
+    seen, real = [], store._persist_routing_data
+
+    def slow(data, generation, **kwargs):
+        if not seen:
+            seen.append(None)
+            store._conversations.kick()
+            _settled(store)
+            seen.append(conversations.live())
+        return real(data, generation, **kwargs)
+    monkeypatch.setattr(store, "_persist_routing_data", slow)
+    route = store.get_or_create_session(_discord("C1"))
+    assert [row.session_key for row in seen[1]] == [other.session_key]
+    assert _id(store, route.session_key)
+
+
+# --- a profile's rows move on a recorded rename only ---------------------------------------------------
+
+def _profile(home, name):
+    path = home / "profiles" / name
+    path.mkdir(parents=True)
+    (path / "config.yaml").write_text("{}\n", encoding="utf-8")
+    return path
+
+
+def test_a_name_that_was_used_again_and_deleted_keeps_its_own_history(home):
+    """3fb15524ae8d: "no profile is called red" is not "every row of red is blue's"."""
+    from hermes_cli.profile_identity import _record_profile_rename
+
+    config = GatewayConfig(multiplex_profiles=True)
+    red = _profile(home, "red")
+    store = _open(home, config)
+    first = store.get_or_create_session(_discord(profile="red"))
+    cid = _id(store, first.session_key, "red")
+    red.rename(home / "profiles" / "blue")
+    _record_profile_rename(home / "profiles" / "blue", "red")
+    store.rekey_profile_routing("red", "blue")
+    again = _profile(home, "red")
+    theirs = _id(store, store.get_or_create_session(_discord(profile="red")).session_key, "red")
+    assert theirs not in (None, cid)
+    store.purge_profile_routing("red")
+    (again / "config.yaml").unlink()
+    again.rmdir()
+    store.close_all_db_handles()
+
+    store = _settled(_loaded(_open(home, config)))
+
+    assert (conversations.get(cid).profile, conversations.get(theirs).profile) == ("blue", "red")
+    assert conversations.get(theirs).conversation_id == theirs
+
+
+def test_a_clone_whose_source_was_deleted_gets_its_own_conversations(home):
+    """c09a20992398: the same chats and sessions under another name, and the source is gone."""
+    lanes = ("discord:group:C1:U1", "discord:group:C2:U1")
+    theirs = [conversations.upsert(_discord(lane.split(":")[2]), profile="alpha", session_key=f"agent:alpha:{lane}",
+                                   session_id=f"s{i}") for i, lane in enumerate(lanes)]
+    _profile(home, "beta")
+    _seed_routes(home, *(_entry(f"agent:beta:{lane}", f"s{i}", _discord(lane.split(":")[2], profile="beta"))
+                         for i, lane in enumerate(lanes)))
+    store = _loaded(_open(home, GatewayConfig(multiplex_profiles=True)))
+    mine = [_id(store, f"agent:beta:{lane}", "beta") for lane in lanes]
+    assert None not in mine and not set(mine) & set(theirs)
+    assert [conversations.get(cid).profile for cid in theirs] == ["alpha", "alpha"]
+
+
+def test_a_rename_is_followed_when_the_gateway_dies_before_it_is_written(home):
+    config = GatewayConfig(multiplex_profiles=True)
+    store = _open(home, config)
+    route = store.get_or_create_session(_discord(profile="old"))
+    cid = _id(store, route.session_key, "old")
+    _paused(store)  # and never released
+    store.rekey_profile_routing("old", "new")
+
+    store = _loaded(_open(home, config))
+
+    assert _id(store, route.session_key.replace(":old:", ":new:"), "new") == cid
+    assert conversations.live("old") == []
+
+
+@pytest.mark.parametrize("off_meanwhile", [False, True])
+def test_a_rename_never_overtakes_the_sessions_of_the_old_name(home, off_meanwhile):
+    """They wait on the list when the rename is recorded: written after it, they would found a second chat."""
+    store = _open(home, GatewayConfig(multiplex_profiles=True))
+    route = store.get_or_create_session(_discord(profile="old"))
+    cid = _id(store, route.session_key, "old")
+    release = _paused(store)
+    late = store.reset_session(route.session_key)
+    if off_meanwhile:
+        rec.switch(home, conversations="off")
+    store.rekey_profile_routing("old", "new")
+    rec.switch(home, conversations="shadow")
+    key = route.session_key.replace(":old:", ":new:")
+    fresh = store.reset_session(key)
+    release.set()
+    assert _id(store, key, "new") == cid
+    assert conversations.of_session(late.session_id) == conversations.of_session(fresh.session_id) == cid
+    assert _rows("SELECT count(*) FROM conversations") == [(1,)]
+
+
+def test_a_rename_writes_no_record_while_there_is_no_store(home):
+    rec.switch(home, conversations="off")
+    store = _open(home, GatewayConfig(multiplex_profiles=True))
+    store.get_or_create_session(_discord(profile="old"))
+    assert store.rekey_profile_routing("old", "new") == 1
+    assert not list(home.glob("gateway/conversations*"))
+
+
 # --- the store: review findings on D3-01 (hermes-agent PR 1626) -------------------------------------
 
 def test_a_merged_row_never_hands_out_a_survivor_of_another_profile(home):
@@ -615,7 +815,7 @@ def test_a_session_that_several_chats_ran_is_never_guessed(home):
 
 def test_a_rename_keeps_two_chats_that_share_a_session_apart(home):
     ids = [_keyed("C1", "s1", "old"), _keyed("C2", "s1", "old"), _cli("s1", "old")]
-    assert conversations.rename_profile("old", "new", "agent:old:", "agent:new:") == []
+    assert conversations.rename_profile(conversations.new_rename("old", "new"), "agent:old:", "agent:new:") == []
     assert [conversations.get(cid).conversation_id for cid in ids] == ids
     assert {conversations.get(cid).profile for cid in ids} == {"new"}
 
@@ -635,3 +835,57 @@ def test_a_session_without_a_key_that_gains_a_route_is_one_conversation(home):
     terminal = _cli("tty", "default")
     assert _keyed("X", "tty") == first
     assert conversations.get(terminal).conversation_id == terminal
+
+# The two tables of the release before this one (hermes-agent PR 1626), whose session belongs to one chat.
+_VERSION_0 = """
+CREATE TABLE conversations (
+  conversation_id TEXT PRIMARY KEY, profile TEXT NOT NULL, session_key TEXT, platform TEXT NOT NULL,
+  scope_id TEXT NOT NULL DEFAULT '', chat_id TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL DEFAULT '',
+  participant_id TEXT NOT NULL DEFAULT '', participant_alt_id TEXT, chat_type TEXT, transport_profile TEXT,
+  current_session_id TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('live','dead')), merged_into TEXT,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE (profile, session_key));
+CREATE UNIQUE INDEX idx_conversations_address ON conversations
+  (profile, platform, scope_id, chat_id, thread_id, participant_id) WHERE chat_id <> '';
+CREATE TABLE conversation_sessions (
+  profile TEXT NOT NULL, session_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+  started_at INTEGER NOT NULL, PRIMARY KEY (session_id, profile));
+INSERT INTO conversations VALUES ('cnv_a','default','k-A','discord','','A','','',NULL,'group',NULL,'s1','live',NULL,1,2);
+INSERT INTO conversations VALUES ('cnv_b','default','k-B','discord','','B','','',NULL,'group',NULL,'s1','live',NULL,1,3);
+INSERT INTO conversation_sessions VALUES ('default','s0','cnv_a',1), ('default','s1','cnv_a',2);
+"""
+
+
+def _version_0() -> None:
+    path = conversations.conversations_db_path()
+    path.parent.mkdir()
+    conn = sqlite3.connect(path)
+    conn.executescript(_VERSION_0)
+    conn.close()
+
+
+def test_a_store_of_the_first_release_is_migrated_with_its_rows(home):
+    """58e8adca2c38: under the old primary key the second chat of a session was skipped without a word."""
+    _version_0()
+    with pytest.raises(conversations.ConversationStoreUnavailable):
+        conversations.of_session("s1")  # the old table names one chat only: no answer before it is migrated
+    first, second = _keyed("C1", "s2"), _keyed("C2", "s2")
+    with pytest.raises(conversations.ConversationConflict) as unknown:
+        conversations.of_session("s2")
+    assert {unknown.value.conversation_id, unknown.value.holder_id} == {first, second}
+    assert conversations.of_session("s0") == "cnv_a"
+    with pytest.raises(conversations.ConversationConflict) as unknown:
+        conversations.of_session("s1")  # cnv_b runs it too, as its own row always said
+    assert {unknown.value.conversation_id, unknown.value.holder_id} == {"cnv_a", "cnv_b"}
+    assert _rows("PRAGMA user_version") == [(1,)]
+    assert _rows("SELECT started_at FROM conversation_sessions WHERE session_id = 's0'") == [(1,)]
+
+
+def test_a_migration_that_fails_changes_nothing(home, monkeypatch):
+    _version_0()
+    def rows():
+        return _rows("SELECT * FROM conversation_sessions ORDER BY 2"), _rows("SELECT name, sql FROM sqlite_master ORDER BY 1")
+    before = rows()
+    monkeypatch.setattr(conversations, "_SCHEMA", (*conversations._SCHEMA, "CREATE TABLE broken ("))
+    with pytest.raises(conversations.ConversationStoreUnavailable):
+        _keyed("C1", "s2")
+    assert rows() == before and _rows("PRAGMA user_version") == [(0,)]

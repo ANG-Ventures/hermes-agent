@@ -1905,12 +1905,11 @@ class SessionStore(
                 held[new_key] = {**data, "session_key": new_key,
                                  "origin": {**origin, "profile": new} if origin.get("profile") == old else origin}
             self._state.drop_routes_locked([*moving, *moving_held])
+            rename = self._profile_renamed_locked(old, new)  # before the save lists the new keys
             save = self._routing_save_locked(*(new_ns + key[len(old_ns):] for key in moving)) if moving or moving_held else None
-            self._conversations_renamed(old, new, old_ns, new_ns)
+        self._record_profile_rename(rename)  # the profile's conversations without a route move too
         if save is not None:
             self._persist_routing_data(*save)
-        else:
-            self._routes_saved()  # the profile's conversations without a route move too
         return len(moving) + len(moving_held)
 
     def purge_profile_routing(self, profile: str) -> int:

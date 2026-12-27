@@ -7,15 +7,21 @@ or a wake subscription that stores the key loses the chat. Here the key is an at
 ``None`` and ``False`` mean the store was read and has no such row. A store that cannot be read, a
 missing file and one of a newer release included, raises :class:`ConversationStoreUnavailable`: the
 caller must keep its wake.
+
+A profile's rows move to another name on a recorded rename only (:func:`record_rename`): that no profile has a name
+now, or that two profiles have the same chats, proves none.
 """
 
 from __future__ import annotations
 
 import contextlib
+import json
+import logging
+import os
 import secrets
 import sqlite3
 import time
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator, Literal, Optional
 
@@ -29,9 +35,10 @@ if TYPE_CHECKING:
     from gateway.session import SessionSource
 
 _BUSY_TIMEOUT_S = 5.0
-_USER_VERSION = 0  # a release that changes the schema raises it; an older one then leaves the file alone
+_USER_VERSION = 1  # a release that changes the schema raises it; an older one then leaves the file alone
+_log = logging.getLogger(__name__)
 
-# Run inside each upsert's transaction, so two first writers cannot race and no reader sees half of it.
+# Run inside a write's transaction (:func:`_migrate`), so two first writers cannot race and no reader sees half of it.
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS conversations (
   conversation_id TEXT PRIMARY KEY,      -- 'cnv_' + 16 hex, never reused
@@ -56,6 +63,8 @@ _SCHEMA = (
   started_at INTEGER NOT NULL, PRIMARY KEY (session_id, profile, conversation_id))""",
     "CREATE INDEX IF NOT EXISTS idx_conversation_sessions_owner ON conversation_sessions (conversation_id)",
     "CREATE INDEX IF NOT EXISTS idx_conversations_current ON conversations (current_session_id)",
+    # The recorded renames these rows have followed: a second time would take the rows of a later profile of that name.
+    "CREATE TABLE IF NOT EXISTS followed_renames (rename_id TEXT PRIMARY KEY, followed_at INTEGER NOT NULL)",
 )
 
 
@@ -107,21 +116,54 @@ def _available(path: Path) -> Iterator[None]:
         raise ConversationStoreUnavailable(f"{path}: {exc}") from exc
 
 
-def _refuse_newer(conn: sqlite3.Connection) -> None:
+def _version(conn: sqlite3.Connection) -> int:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version > _USER_VERSION:
         raise sqlite3.DatabaseError(f"written by a newer release (user_version {version}), left alone")
+    return version
+
+
+def _migrate(conn: sqlite3.Connection, *, create: bool) -> None:
+    """Bring an older store, or an empty one when it may *create*, to this release's schema in the caller's transaction.
+
+    Version 0 listed a session under one chat of a profile. The second one's row was skipped, but its own row in
+    ``conversations`` says what it runs, so that one is listed now.
+    """
+    if _version(conn) == _USER_VERSION:
+        return
+    old = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_sessions'").fetchone()
+    if not old and not create:
+        raise sqlite3.DatabaseError("an empty file, not a conversation store")
+    if old:
+        conn.execute("ALTER TABLE conversation_sessions RENAME TO conversation_sessions_0")
+        conn.execute("DROP INDEX IF EXISTS idx_conversation_sessions_owner")  # it went along, and keeps its name
+    for statement in _SCHEMA:
+        conn.execute(statement)
+    if old:
+        columns = "profile, session_id, conversation_id, started_at"
+        conn.execute(f"INSERT INTO conversation_sessions ({columns}) SELECT {columns} FROM conversation_sessions_0")
+        conn.execute("DROP TABLE conversation_sessions_0")
+        conn.execute(f"INSERT OR IGNORE INTO conversation_sessions ({columns}) SELECT profile, current_session_id, "
+                     "conversation_id, updated_at FROM conversations WHERE state = 'live'")
+    conn.execute(f"PRAGMA user_version = {_USER_VERSION}")
+
+
+@contextlib.contextmanager
+def _open_read_only(path: Path) -> Iterator[sqlite3.Connection]:
+    with contextlib.closing(
+        connect_tracked(read_only_db_uri(path), uri=True, timeout=_BUSY_TIMEOUT_S, tracking_path=path)
+    ) as conn:
+        yield conn
 
 
 @contextlib.contextmanager
 def _read() -> Iterator[sqlite3.Connection]:
     """Read-only, so a read never creates the file and an absent one is an error, not an empty store."""
     path = conversations_db_path()
-    with _available(path), contextlib.closing(
-        connect_tracked(read_only_db_uri(path), uri=True, timeout=_BUSY_TIMEOUT_S, tracking_path=path)
-    ) as conn:
+    with _available(path), _open_read_only(path) as conn:
         conn.row_factory = sqlite3.Row
-        _refuse_newer(conn)
+        if (version := _version(conn)) < _USER_VERSION:
+            raise sqlite3.DatabaseError(f"user_version {version} is not migrated yet: the next write does it")
         yield conn
 
 
@@ -134,14 +176,12 @@ def _write(*, create: bool = False) -> Iterator[sqlite3.Connection]:
             raise FileNotFoundError("no conversation store")
         path.parent.mkdir(parents=True, exist_ok=True)
         secure_db_files(path, create_main=create)  # before the first row: it holds every profile's chat addresses
-        with _read():  # open_db may already change the file of a newer release
-            pass
+        with _open_read_only(path) as conn:  # open_db may already change the file of a newer release
+            _version(conn)
         with contextlib.closing(
             open_db(path, db_label="conversations.db", busy_timeout_ms=int(_BUSY_TIMEOUT_S * 1000))
         ) as conn, write_txn(conn):
-            _refuse_newer(conn)
-            for statement in _SCHEMA if create else ():
-                conn.execute(statement)
+            _migrate(conn, create=create)
             yield conn
 
 
@@ -323,23 +363,76 @@ def rekey(conversation_id: str, new_key: Optional[str], *, profile: Optional[str
         return True
 
 
-def rename_profile(old: str, new: str, old_prefix: str, new_prefix: str) -> list[tuple[str, str]]:
-    """Move every conversation of *old* to its new name, all or none; returns ``(loser, survivor)`` of each merge.
+@dataclass(frozen=True)
+class Rename:
+    """One rename of a profile, as the code that made it recorded it."""
+    rename_id: str
+    old: str
+    new: str
+
+
+def new_rename(old: str, new: str) -> Rename:
+    return Rename(f"rnm_{secrets.token_hex(8)}", old, new)
+
+
+def renames_path() -> Path:
+    # Beside the store and not in it: a rename is recorded while the store is locked or its switch is off too.
+    return conversations_db_path().with_name("conversations-renames.jsonl")
+
+
+def record_rename(rename: Rename) -> None:
+    """Record that *rename* was made; the gateway's next pass moves the rows (:func:`rename_profile`).
+
+    Called where the rename is made, and nowhere else. Without a store there is no row to move, and nothing
+    is written. Raises ``OSError`` when the record cannot be written.
+    """
+    if not conversations_db_path().exists():
+        return
+    fd = os.open(renames_path(), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with open(fd, "a", encoding="utf-8") as file:
+        file.write(json.dumps({**asdict(rename), "at": int(time.time())}) + "\n")
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def recorded_renames() -> list[Rename]:
+    """Every recorded rename, the oldest first. A line that cannot be read is logged and left out."""
+    found = []
+    try:
+        lines = renames_path().read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        return found
+    for line in lines:
+        try:
+            row = json.loads(line)
+            found.append(Rename(*(str(row[field.name]) for field in fields(Rename))))
+        except (ValueError, KeyError, TypeError):
+            _log.warning("%s: not a rename: %r", renames_path(), line)
+    return found
+
+
+def rename_profile(rename: Rename, old_prefix: str, new_prefix: str) -> list[tuple[str, str]]:
+    """Move every conversation of the old name to the new one, all or none; returns ``(loser, survivor)`` of each merge.
+
+    Once per *rename*: a profile that takes the old name later has rows of its own there.
 
     No live profile had the new name, so a conversation that is in the way there is from a deleted one that
     did: it is merged into the one that moves. Two that move together may share a session and stay two.
     """
     with _write() as conn:
+        if not conn.execute("INSERT OR IGNORE INTO followed_renames VALUES (?, ?)",
+                            (rename.rename_id, int(time.time()))).rowcount:
+            return []
         moving = conn.execute(
             "SELECT conversation_id, session_key FROM conversations WHERE profile = ? AND state = 'live' "
-            "ORDER BY session_key IS NOT NULL, conversation_id", (old,)).fetchall()
+            "ORDER BY session_key IS NOT NULL, conversation_id", (rename.old,)).fetchall()
         together, merged = frozenset(row[0] for row in moving), []
         for conversation_id, key in moving:
             if key and key.startswith(old_prefix):
                 key = new_prefix + key[len(old_prefix):]
             while True:
                 try:
-                    _rekey(conn, conversation_id, key, new, together)
+                    _rekey(conn, conversation_id, key, rename.new, together)
                     break
                 except ConversationConflict as exc:
                     _merge(conn, exc.holder_id, conversation_id)
