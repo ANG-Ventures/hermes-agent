@@ -7,7 +7,9 @@ ONE ssh connection, then blocks on that pipe and answers the loop's requests (on
 this host, and the board is opened only here. No timer thread: the loop's ``tick`` carries the heartbeat.
 
 This process lives as long as the run, so a deploy can replace the tree under it. Its imports are pinned to the commit
-it started from (``hermes_cli.pinned_imports``), which is also the commit the loop runs. Third-party imports stay in the
+it started from (``hermes_cli.pinned_imports``), which is also the commit the loop runs. For a host that does not have
+the last deploy yet the dispatcher names the commit before it (:data:`COMMIT_ENV`), and this process then runs that
+commit's stub (:func:`_main_at`), so the two ends of the protocol are always one commit. Third-party imports stay in the
 venv it started in (:func:`stub_argv`).
 
 Every import beyond the standard library and the stdlib-only ``_startup_fast`` is inside a function: the dispatcher
@@ -41,6 +43,7 @@ HOST_GATE = "/opt/hermes-gate/hooks/gate_portable.py"
 INFRA_EXIT = 126           # in kanban_db.KANBAN_INFRA_EXIT_CODES: requeue, no failure counted
 FREE_LOSSES = 3            # connection losses per card before a loss exits 1 and the normal counter applies
 EXIT_WAIT_SECONDS = 60     # the loop's own teardown after its receipt, then ssh is ended
+COMMIT_ENV = "HERMES_KANBAN_LOOP_COMMIT"     # dispatcher to stub: the commit both ends run; internal, not a setting
 STARTED, REFUSED, LOST = "loop_host_started", "loop_host_refused", "loop_host_lost"
 
 # What the dispatcher stamped on this process that the loop needs too. The grant, run id, claim lock, board path and
@@ -70,6 +73,17 @@ def runtime_commit() -> Optional[str]:
     from hermes_cli.checkout_bytecode import _read_git_revision_fingerprint
     sha = (_read_git_revision_fingerprint(ROOT) or "").rsplit(":", 1)[-1]
     return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
+
+
+def previous_commit() -> Optional[str]:
+    """Full sha this process's tree was at before its last move to another commit, from the checkout's own log of HEAD;
+    None when that cannot be read. What a pool host may still have right after a deploy."""
+    head = runtime_commit()
+    try:
+        moves = (ROOT / ".git" / "logs" / "HEAD").read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return None
+    return next((old for old, _new in (m.split(" ", 2)[:2] for m in reversed(moves)) if old != head), None)
 
 
 def opted_in(task: Any) -> bool:
@@ -488,7 +502,21 @@ def serve(proc: subprocess.Popen, start: dict, stub: Stub) -> int:
     return stub.ended(rc) if stub.code is None else stub.code
 
 
+def _main_at(commit: str) -> int:
+    """:func:`main` of ``commit``'s own copy of this module, every import after it from ``commit`` too. A commit that is
+    not in this checkout raises: no other one may run in its place."""
+    import importlib
+    from hermes_cli.pinned_imports import pin_imports
+    pin_imports(ROOT, commit)
+    then = importlib.import_module("hermes_cli.kanban_loop_stub")     # this one is ``__main__``
+    vars(then)["runtime_commit"] = lambda: commit                     # its own answer is the tree's HEAD
+    return then.main()
+
+
 def main() -> int:
+    asked = os.environ.pop(COMMIT_ENV, None)
+    if asked and asked != runtime_commit():
+        return _main_at(asked)
     from hermes_cli.pinned_imports import pin_imports
     commit = runtime_commit() or ""
     try:

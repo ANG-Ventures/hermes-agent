@@ -10514,7 +10514,7 @@ def _default_spawn(
         # The same worker command, run on the host behind a stub with this pid.
         from hermes_cli.kanban_loop_stub import stub_argv
         cmd = stub_argv(cmd[len(_resolve_hermes_argv()):])
-        env["PYTHONPATH"] = project_root_str()
+        env.update(_klh.stub_env(placement), PYTHONPATH=project_root_str())
     log_path = _kb.worker_log_path(task.id, board=board)
     # Rotates, then opens for append (a re-run on unblock never overwrites) with a private mode.
     log_f = _open_worker_log(task, board)
