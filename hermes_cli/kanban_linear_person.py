@@ -24,7 +24,7 @@ from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_
 from hermes_cli import kanban_linear_parts as pt, linear_client as lc
 from hermes_cli.kanban_linear_unarchive import ISSUE_ID_OPS
 
-MOVED = "newer_write"                     # the card changed on the board while a person's edit was being taken
+MOVED = "newer_write"                     # the card, or its issue, changed while a person's edit was being taken
 DURING_SEND = "person_edit_during_send"   # the next flush merges it
 REFUSED = "linear_comment_put_back_refused"   # the event of :func:`give_up`
 # The last word of a hold's reason: only the person changed the text, and the board cannot take it, or not send it (judge).
@@ -288,6 +288,15 @@ def refused_card(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, why
     return "stop", (lo.PENDING, why)
 
 
+def _seen(conn: sqlite3.Connection, card: str, remote: Optional[dict], body: Optional[str]) -> Any:
+    """What the read ``remote`` found in Linear, to compare two reads by. ``body``: the card's own at that read. Over a split
+    receipt the read names it as it is; the description it shows depends on what the receipt says by then."""
+    if remote and remote.get("ack_issue"):
+        return remote["ack_observed"]
+    found = lo._guarded(remote)
+    return found and _guards(conn, card, lo._text_values(found, body, remote=True))
+
+
 def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Optional[dict]) -> tuple:
     """``(revision, pre-read, verdict)``: what :func:`judge` says of the card ``rev``, once what it lets in of the person's is
     in the card and what both sides now agree on is the confirmed baseline. A field that is held stays as it is on both sides.
@@ -298,7 +307,8 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
         return rev, remote, Verdict(why=lo._refusal(conn, transport, rev))
     state = rev.payload["state"]
     live = lo._text_values(found, state["body"], remote=True)
-    if not _adopt_first_send(conn, transport, rev, remote, live["body"]):
+    if not _adopt_first_send(conn, transport, rev, remote, live["body"]) \
+            or remote.get("ack_issue") and not remote["ack_observed"]:   # a split receipt, and not all of what it is for was read
         return rev, remote, Verdict(tuple(edits(conn, rev, remote)), why=lo._refusal(conn, transport, rev))
     with kb.write_txn(conn):   # no edit, whoever wrote it: Linear has it in full, so no mask is made of it below
         lo._set_texts(conn, rev.key, {f: live[f] for f, text in lo._text_values(lo._texts(rev.payload) or {}).items()
@@ -327,11 +337,13 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
         snap = lo._snapshot(conn, enr, rev.kind, rev.key) if enr is not None else None
         if snap is None:
             raise TransportRefused(MOVED)
-        rev = lo.Revision(rev.kind, rev.key, snap[0], rev.remote_id, snap[1])
+        rev, first = lo.Revision(rev.kind, rev.key, snap[0], rev.remote_id, snap[1]), remote
         try:
-            remote = transport.read(rev.kind, rev.remote_id)   # the same reply, against the card as it is now
+            remote = transport.read(rev.kind, rev.remote_id)   # in a batch the same reply, against the card as it is now
         except (LinearError, OSError):
             raise TransportRefused("read_failed") from None
+        if _seen(conn, rev.key, first, state["body"]) != _seen(conn, rev.key, remote, rev.payload["state"]["body"]):
+            raise TransportRefused(MOVED)   # the verdict is of the first read: a newer edit is judged by the next flush
         why = lo._refusal(conn, transport, rev)   # a person's text goes into our record: judged like any other
     return rev, remote, replace(verdict, why=verdict.why or why)
 
@@ -353,8 +365,8 @@ def edited_during_send(conn: sqlite3.Connection, rev: lo.Revision, remote: Optio
 def take_corrected(conn: sqlite3.Connection, transport: Any) -> None:
     """At the end of a poll: each card held as :data:`UNTAKEN` is judged again (:func:`merge`), so what the person corrected
     in Linear goes into the card, and the hold ends when :func:`judge` says no. A hold for other fields, or a collision by now,
-    takes its place and is said anew; so does the hold for a status the person set meanwhile. One read for all such cards, none
-    without one or below the caller's share of the quota. Caller holds the board sync lock."""
+    takes its place and is said anew; the hold for a status the person set meanwhile goes before a collision. One read for all
+    such cards, none without one or below the caller's share of the quota. Caller holds the board sync lock."""
     from hermes_cli.kanban_linear_transport import LinearError, TransportRefused
     enr = cap.enrollment(conn) if getattr(transport, "person_edits", False) else None
     if enr is None:
@@ -381,14 +393,17 @@ def take_corrected(conn: sqlite3.Connection, transport: Any) -> None:
 
 
 def _judge_again(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: dict, held: list) -> None:
-    """One card of :func:`take_corrected`, ``held`` for these words."""
+    """One card of :func:`take_corrected`, ``held`` for these words. A collision beside a move waits for the move, as in
+    ``lo._before_send``: only a release ends a collision, and there is none while the status is asked about."""
     rev, remote, verdict = merge(conn, transport, rev, remote)
-    if verdict.held and list(verdict.held) != held:
-        lo._hold(conn, rev, remote, lo._hold_reason(rev, remote, verdict.held), None)
-    elif not verdict.held:
+    moved = remote.get("status_request") not in (None, lo.write_back(conn, rev.key))
+    if verdict.held and (UNTAKEN in verdict.held or not moved):
+        if list(verdict.held) != held:
+            lo._hold(conn, rev, remote, lo._hold_reason(rev, remote, verdict.held), None)
+    else:
         with lo._txn(conn):
             conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (rev.key,))
-            if remote.get("status_request"):   # the poll could not record it over the hold that ends here
+            if moved:   # the poll could not record it over the hold that ends here
                 lo.status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
 
 

@@ -637,10 +637,10 @@
    "why": "`%<number>%` is a candidate prefilter on run-metadata JSON; each matched row is re-parsed by _run_meta_pr_keys and intersected with the exact `owner/repo#N` key, so the LIKE cannot admit a wrong PR.",
    "where": "hermes_cli/kanban_sign_grants.py:188 authored_pr_keys"
   },
-  "hermes_cli/kanban_linear_person.py::take_corrected::sql::c.reason LIKE::\"SELECT c.key, s.remote_id FROM kanban_linear_out_conflict c JOIN kanban_linear_out_sent s ON s.kind = c.kind AND \"": {
+  "hermes_cli/kanban_linear_person.py::take_corrected::sql::c.reason LIKE::\"SELECT c.key, s.remote_id, c.reason FROM kanban_linear_out_conflict c JOIN kanban_linear_out_sent s ON s.kind = c.kind \"": {
    "verdict": "kept",
    "why": "Not a key: `reason` is why a card is held, text this code writes itself ('person_edit ... untaken'); the pattern picks holds by that text's first and last word. The card key is compared with `=`.",
-   "where": "hermes_cli/kanban_linear_person.py:299 take_corrected"
+   "where": "hermes_cli/kanban_linear_person.py:375 take_corrected"
   },
   "hermes_cli/kanban_linear_relations.py::_boards_own::affix::actor_profile::return not made or not (made[-1].actor_profile or \"\").startswith(\"linear:\") # none: pruned while the card was closed": {
    "verdict": "kept",
