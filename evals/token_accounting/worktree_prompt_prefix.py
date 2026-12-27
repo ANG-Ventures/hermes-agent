@@ -124,6 +124,7 @@ if len(sys.argv) == 1:
     print(json.dumps(diff, indent=2))
 else:
     # Fresh credential-free process, real production imports; no prompt seams mocked.
+    os.environ["HERMES_ONLY_MODEL_ENDPOINT"] = "127.0.0.1:9"  # nothing listens there: any real model is refused
     sys.path.insert(0, str(SRC))
     from run_agent import AIAgent
     from agent.system_prompt import build_system_prompt, build_system_prompt_parts

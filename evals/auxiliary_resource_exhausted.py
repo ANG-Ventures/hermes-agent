@@ -69,6 +69,7 @@ def main():
         fallback_thread.start()
         base_url = f"http://127.0.0.1:{server.server_port}/v1"
         fallback_url = f"http://127.0.0.1:{fallback_server.server_port}/v1"
+        os.environ["HERMES_ONLY_MODEL_ENDPOINT"] = f"127.0.0.1:{server.server_port},127.0.0.1:{fallback_server.server_port}"
         # The primary is the real ``nvidia`` profile pointed at the local listener; the fallback is a
         # named custom provider (its own credential label, like a second vendor in the field).
         config = {"model": {"provider": "local-fallback", "model": "fallback-probe"},

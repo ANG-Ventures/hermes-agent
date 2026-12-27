@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
+from agent.only_model_endpoint import require_model_endpoint
 from tools.registry import tool_error
 from hermes_cli.auth_xai import resolve_xai_http_credentials
 from hermes_cli.version_info import hermes_user_agent
@@ -170,6 +171,7 @@ def _error_json(error: str, exc: BaseException) -> str:
 
 def _post_with_retries(url: str, headers: dict[str, str], payload: dict[str, Any]) -> requests.Response:
     """POST with retries on 5xx / timeout / connection errors; re-raises the last failure."""
+    require_model_endpoint(url, "search call")
     timeout_seconds = _get_x_search_int("timeout_seconds", DEFAULT_X_SEARCH_TIMEOUT_SECONDS, 30)
     max_retries = _get_x_search_int("retries", DEFAULT_X_SEARCH_RETRIES, 0)
     for attempt in range(max_retries + 1):

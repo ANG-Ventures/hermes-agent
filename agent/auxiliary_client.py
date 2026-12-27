@@ -75,7 +75,7 @@ class _OpenAIProxy:
     __slots__ = ()
 
     def __call__(self, *args, **kwargs):
-        return _load_openai_cls()(*args, **kwargs)
+        return install_llm_response_hook(_load_openai_cls()(*args, **kwargs))
 
     def __instancecheck__(self, obj):
         return isinstance(obj, _load_openai_cls())
@@ -5797,9 +5797,9 @@ def _resolve_external_process_branch(req: _ResolveRequest, creds: dict[str, Any]
             logger.warning("resolve_provider_client: %s requested but external process credentials are incomplete", provider)
             return None, None
         try:
-            client = _extproc_profile.create_client(
+            client = install_llm_response_hook(_extproc_profile.create_client(
                 api_key=api_key, base_url=base_url,
-                command=str(creds.get("command", "")).strip() or None, args=list(creds.get("args") or []))
+                command=str(creds.get("command", "")).strip() or None, args=list(creds.get("args") or [])))
         except Exception:
             logger.warning("resolve_provider_client: profile %r failed to create an external-process client",
                            provider, exc_info=True)

@@ -27,6 +27,10 @@ wrapped `hermes` select another environment.
 If the suite does not reach your change, run the directory under `tests/e2e/core/` that does with the same command
 (`providers/`, `compaction/`, `cli_tmux/`, `mcp_plugins/`, `kanban/`), or add a case there.
 
+Driving the agent by hand against your own fake model instead: set `HERMES_ONLY_MODEL_ENDPOINT=127.0.0.1:<port>` and
+`HERMES_MODEL_TEST_RIG=1` in the rig's environment first, before any gateway for that home is running. Without them one
+wrong path in the fake's URL sends the run down the profile's `fallback_providers` to a paid model.
+
 ## Pass
 
 `8 tests passed, 0 failed` and `rc=0`. For a fix, the case that covers it fails at the base commit.

@@ -64,6 +64,7 @@ def scenario(model, path="/anthropic"):
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    os.environ["HERMES_ONLY_MODEL_ENDPOINT"] = f"127.0.0.1:{server.server_port}"
     agent = run_agent.AIAgent(
         model=model, provider="custom", base_url=f"http://127.0.0.1:{server.server_port}{path}",
         api_key="local-fixture-key", enabled_toolsets=["terminal"], max_iterations=1, quiet_mode=True,
