@@ -12,7 +12,7 @@ from typing import Any, Callable, ContextManager, Iterable, Literal, Mapping, Op
 from .errors import PersistenceError
 
 __all__ = [
-    "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "ProfileRepairAdmin", "RepairGuard", "SESSION_ID_BLOCK",
+    "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "ProfileRepairAdmin", "RepairGuard",
     "SessionCopyDelta", "SessionCopyMarks", "SessionCopyReader", "SessionCopyWentBack", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
     "StoreAdmin",
 ]
@@ -28,9 +28,6 @@ WRITE_PROBE_SKIPPED = ("state.db write-health probe skipped: store is held by a 
 # and the purpose that lock records; a gateway booting meanwhile waits the budget out.
 BROWSE_RECONCILE_BUDGET_S = 3.0
 BROWSE_RECONCILE_PURPOSE = "browse_schema_reconcile"
-
-# How many message ids one block of ``ProfileRepairAdmin.take_session_id_block`` holds.
-SESSION_ID_BLOCK = 16_777_216
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,14 +363,6 @@ class ProfileRepairAdmin(Protocol):
 
     def session_copy_reader(self, marks: SessionCopyMarks = ()) -> ContextManager[SessionCopyReader]:
         """A reader of those versions on its own read-only connection, going on from ``marks``; ``PermanentStoreError`` for a store not prepared."""
-        ...
-
-    def take_session_id_block(self, session_id: str) -> int:
-        """Hand ``session_id`` the next block of :data:`SESSION_ID_BLOCK` message ids, for a file of its own, and return the block's first id: a multiple of the block size above every message id the store has given out and above every block handed out before. One write transaction; no row of the store's own ``messages`` changes, and the next row it numbers lies above the block."""
-        ...
-
-    def session_for_message_id(self, message_id: int) -> Optional[str]:
-        """The session whose block (``take_session_id_block``) holds ``message_id``; None when no block does, as for every row the store numbered itself."""
         ...
 
     def import_moved_session(self, payload: Mapping[str, Any], *, profile_name: str,

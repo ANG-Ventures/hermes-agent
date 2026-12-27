@@ -1,5 +1,5 @@
 """``persistence.provider: sqlite-sessions`` while session files are not built: the same store as ``sqlite``, statement
-for statement, whatever ``persistence.sessions.sources`` lists; and a store of the previous release under both names."""
+for statement and with the same schema, whatever ``persistence.sessions.sources`` lists."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.persistence_sqlite.conftest import profile_home
 
 PROVIDERS = ("sqlite", "sqlite-sessions")
-ADDED_TABLES = ("session_file_positions", "session_id_blocks")
 SID = "turn-1"
 TURN = (
     {"role": "user", "content": "list the files"},
@@ -36,6 +35,21 @@ def _home(name: str, provider: str, sources: str = ""):
 def _db_files(home) -> list[str]:
     """Every SQLite database under the profile home, sidecars aside: a session file would be one more."""
     return sorted(str(path.relative_to(home)) for path in home.rglob("*.db"))
+
+
+def _made(name: str, provider: str):
+    """A profile home whose store ``provider`` made and one turn wrote."""
+    home = _home(name, provider)
+    with persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home)) as store:
+        _one_turn(store)
+    persistence_assembly.close_all_stores()
+    return home
+
+
+def _schema(home) -> list:
+    """Every object of the store file as SQLite keeps it: type, name, table and the SQL text that made it."""
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        return conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").fetchall()
 
 
 def _one_turn(store) -> list[str]:
@@ -93,10 +107,9 @@ def test_the_source_list_changes_nothing_yet(sources):
     assert persistence_assembly._provider_for_home(home) == "sqlite-sessions"
     with persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home)) as store:
         _one_turn(store)
+    persistence_assembly.close_all_stores()
     assert _db_files(home) == ["state.db"]
-    with closing(sqlite3.connect(home / "state.db")) as conn:
-        assert conn.execute("SELECT file_state FROM sessions").fetchall() == [(None,)]
-        assert [conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in ADDED_TABLES] == [0, 0]
+    assert _schema(home) == _schema(_made("plain", "sqlite"))
 
 
 def test_a_listed_source_is_said_once_to_have_no_effect_yet(caplog):
@@ -122,60 +135,3 @@ def test_a_source_list_that_is_not_a_list_of_names_is_refused_by_its_key(sources
     assert not (home / "state.db").exists()
     # ``sqlite`` never reads the key: a profile that sets it by mistake keeps working as before.
     assert persistence_assembly._provider_for_home(_home("unread", "sqlite", f"  sessions:\n    sources: {sources}\n")) == "sqlite"
-
-
-# ── a store of the previous release ──
-
-
-def _previous_release_store(provider: str):
-    """A profile whose store is as the release before ``sqlite-sessions`` left it: no ``sessions.file_state``, neither
-    table, the same schema version (that release and this one stamp the same number)."""
-    home = _home(f"previous-{provider}", provider)
-    with persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home)) as store:
-        _one_turn(store)
-    persistence_assembly.close_all_stores()
-    with closing(sqlite3.connect(home / "state.db")) as conn:
-        conn.execute("ALTER TABLE sessions DROP COLUMN file_state")
-        for table in ADDED_TABLES:
-            conn.execute(f"DROP TABLE {table}")
-        conn.commit()
-    return home
-
-
-def _facts(home):
-    """``(has file_state, the added tables there, schema version, session rows, message rows)`` of the store file."""
-    with closing(sqlite3.connect(home / "state.db")) as conn:
-        columns = [row[1] for row in conn.execute("PRAGMA table_info(sessions)")]
-        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
-        return ("file_state" in columns, sorted(tables & set(ADDED_TABLES)),
-                conn.execute("SELECT version FROM schema_version").fetchone()[0],
-                conn.execute("SELECT id, source, message_count, end_reason FROM sessions").fetchall(),
-                conn.execute("SELECT id, role, content FROM messages ORDER BY id").fetchall())
-
-
-@pytest.mark.parametrize("provider", PROVIDERS)
-def test_a_read_only_open_of_a_previous_release_store_reads_it_and_leaves_it_alone(provider):
-    home = _previous_release_store(provider)
-    before = _facts(home)
-    assert before[:2] == (False, [])
-    with persistence_assembly.open_persistence_reader(home) as reader:
-        assert _read(reader) == [message["content"] for message in TURN] + ["idle"]
-        assert reader.sessions.list_row(SID) is not None
-    assert _facts(home) == before
-
-
-@pytest.mark.parametrize("provider", PROVIDERS)
-def test_a_writable_open_of_a_previous_release_store_adds_the_pieces_and_changes_no_row(provider):
-    home = _previous_release_store(provider)
-    before = _facts(home)
-    with persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home)) as store:
-        assert _read(store) == [message["content"] for message in TURN] + ["idle"]
-        seed_session(store, "turn-2", "cli")
-        seed_messages(store, "turn-2", TURN[0])
-    persistence_assembly.close_all_stores()
-    after = _facts(home)
-    # The version is the previous release's own: that release opens the store again and ignores what it does not name.
-    assert after[:3] == (True, list(ADDED_TABLES), before[2])
-    assert after[3][0] == before[3][0] and after[4][:len(before[4])] == before[4] and len(after[4]) == len(before[4]) + 1
-    with closing(sqlite3.connect(home / "state.db")) as conn:
-        assert conn.execute("SELECT DISTINCT file_state FROM sessions").fetchall() == [(None,)]
