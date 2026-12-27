@@ -1,19 +1,21 @@
 """One value that says who is running this code (docs/ontology/d3-runs-homes-wakes-delegations.md, section 13).
 
-A process builds its value once at boot with ``from_process_env()`` and enters it for its whole life with
-``enter_process()``; work started inside the process (a delegate child, a cron job, a gateway turn) enters its own on
-top. Readers ask ``current()``. The process's value is a plain global, because a new thread starts with an empty
-context: a worker's heartbeat thread is still that worker. What is entered on top travels as any ContextVar does
-(``copy_context``).
+A process enters its value once at boot, for its whole life, with ``enter_process_from_env()``; work started inside the
+process (a delegate child, a cron job, a gateway turn) enters its own on top. Readers ask ``current()``. The process's
+value is a plain global, because a new thread starts with an empty context: a worker's heartbeat thread is still that
+worker. What is entered on top travels as any ContextVar does (``copy_context``).
 """
 from __future__ import annotations
 
+import logging
 import os
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, replace
 from typing import Iterator
+
+_log = logging.getLogger(__name__)
 
 KINDS = ("dispatched_worker", "delegate_child", "delegation_unit", "cron_job",
          "gateway_turn", "cli", "nested", "unknown")
@@ -65,6 +67,17 @@ def enter_process(execution: Execution) -> None:
     _PROCESS = execution
 
 
+def enter_process_from_env(kind: str = "") -> None:
+    """What every entry point calls, once, after ``claim_kanban_worker_authority()``. *kind* replaces the one the
+    environment gives. A fault here never stops a start: the process goes on as ``unknown``, which owns nothing."""
+    try:
+        execution = from_process_env()
+        enter_process(replace(execution, kind=kind) if kind else execution)
+    except Exception as exc:
+        enter_process(_UNKNOWN)
+        _log.warning("execution unknown: this process could not be described from its environment: %r", exc)
+
+
 def push(execution: Execution) -> Token[tuple[Execution, ...]]:
     """Token form of :func:`enter`, undone by :func:`pop`."""
     return _ENTERED.set((*_ENTERED.get(), execution))
@@ -84,16 +97,28 @@ def enter(execution: Execution) -> Iterator[Execution]:
         pop(token)
 
 
+def _starter() -> Execution:
+    """:func:`current`, or ``unknown`` if it fails: a child, a cron job and a turn start whatever this module does."""
+    try:
+        return current() or _UNKNOWN
+    except Exception as exc:
+        _log.warning("execution unknown: what starts here has no known parent: %r", exc)
+        return _UNKNOWN
+
+
 def started_here(kind: str, *, session_id: str = "", root_session_id: str = "") -> Execution:
     """A new execution of *kind* started by the current one. It runs under the same card and never owns it."""
-    parent = current()
+    parent = _starter()
     return replace(parent, execution_id=f"exe_{uuid.uuid4().hex}", kind=kind, session_id=session_id,
                    parent_id=None if parent.kind == "unknown" else parent.execution_id,
                    root_session_id=root_session_id or session_id, owns_card=False)
 
 
 def push_turn(session_id: str) -> Token[tuple[Execution, ...]]:
-    """Enter a gateway turn. A turn replaces the one its task was copied from: they are peers, not parent and child."""
+    """Enter a gateway turn. A turn replaces the one its task was copied from: they are peers, not parent and child.
+    A card's worker that binds the chat it reports to (a delegation unit) enters none: it stays that worker."""
+    if _starter().owns_card:
+        return _ENTERED.set(_ENTERED.get())
     token = leave_turn()
     push(started_here("gateway_turn", session_id=session_id))
     return token

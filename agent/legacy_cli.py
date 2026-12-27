@@ -76,8 +76,8 @@ def main(argv: Optional[list[str]] = None, *, run: Optional[Callable[..., object
 
     from hermes_constants import export_fleet_home_env
     export_fleet_home_env()
-    from agent.execution import enter_process, from_process_env
-    enter_process(from_process_env())  # this console script bypasses hermes_cli.main, which does the same
+    from agent.execution import enter_process_from_env
+    enter_process_from_env()  # this console script bypasses hermes_cli.main, which does the same
     if run is None:
         from run_agent import main as run
 

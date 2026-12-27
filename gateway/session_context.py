@@ -259,9 +259,7 @@ def set_session_vars(
     tokens.append(_SESSION_ASYNC_DELIVERY.set(bool(async_delivery)))
     tokens.append(_SESSION_HISTORY_DELIVERY.set(_UNSET if session_history_delivery is None else session_history_delivery))
     tokens.append(_SESSION_TURN_EVENT.set(turn_event))
-    # A binding with no session key is not a turn (a cron job, a settings page). A card's worker that binds the chat it
-    # reports to (a delegation unit) stays that worker.
-    if session_key and not execution.current().owns_card:
+    if session_key:  # a binding without one is not a turn (a cron job, a settings page)
         tokens.append(execution.push_turn(session_id))
     try:
         # Keep the cwd token: restore_session_vars() unwinds nested scopes by token.

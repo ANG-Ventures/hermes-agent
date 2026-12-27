@@ -240,6 +240,8 @@ records:
 | `"shadow"` | The same, and `record_mismatch name=executions` is logged where the typed value would answer differently |
 | `"on"` | The typed value decides |
 
+A process reads `records.executions` once per profile. Restart the gateway after changing it; a card's worker started later reads the new value.
+
 ## Environment Variable Substitution
 
 You can reference environment variables in `config.yaml` using `${VAR_NAME}` syntax:

@@ -508,8 +508,8 @@ def execute(frame, channel, controls_in=None):
     store.records_tool_dispatch = owner_requests_tool_dispatch(frame)
     from gateway.session_kanban import bind_worker_context
     bind_worker_context(frame)
-    from agent.execution import enter_process, from_process_env
-    enter_process(from_process_env())  # only now: a card's variables come in the frame, not in this process's start
+    from agent.execution import enter_process_from_env
+    enter_process_from_env()  # only now: a card's variables come in the frame, not in this process's start
     # Background processes a previous admission of this session started outlive that worker
     # (F24); adopt them so process_manage in this turn can poll and kill them.
     from terminal_backends.process_registry import process_registry

@@ -11,11 +11,12 @@ import logging
 import os
 import sys
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
 from typing import Callable, Iterator, Mapping, MutableMapping, TypeVar, overload
 
 from agent import execution
+from hermes_scope import current_state
 
 _log = logging.getLogger(__name__)
 _T = TypeVar("_T", bool, str)
@@ -61,17 +62,29 @@ KANBAN_ENV_KEYS: tuple[str, ...] = (
 
 
 _LOGGED_MISMATCHES: set[tuple[str, str, str]] = set()
+# ``records.executions`` per profile home bound in ``hermes_scope`` (None: the process's own), read at the first question
+# and kept: these predicates run on every tool call. _OFF_HOMES repeats the homes that read off, for the hot path.
+_MODES: dict[str | None, str] = {}
+_OFF_HOMES: set[str | None] = set()
 
 
 def _executions_mode() -> str:
-    """``records.executions`` of the active profile: which of its two answers a predicate below gives. ``off``: the
-    variables and context flags. ``shadow``: the same, and log where ``agent.execution`` differs. ``on``:
-    ``agent.execution``. The values are entered in every mode, so the switch can change while a process runs."""
-    try:
-        from hermes_cli.record_switch import active_mode
-    except ImportError:  # a trimmed install
-        return "off"
-    return active_mode("executions")
+    """Which of its two answers a predicate below gives. ``off``: the variables and context flags. ``shadow``: the
+    same, and log where ``agent.execution`` differs. ``on``: ``agent.execution``. A switch that cannot be read is off."""
+    home = current_state().home
+    mode = _MODES.get(home)
+    if mode is None:
+        try:
+            from hermes_cli.record_switch import active_mode
+
+            mode = active_mode("executions")
+        except Exception as exc:  # a trimmed install, a corrupt frozen config
+            mode = "off"
+            _log.warning("records.executions could not be read, off for this process: %r", exc)
+        _MODES[home] = mode
+        if mode == "off":
+            _OFF_HOMES.add(home)
+    return mode
 
 
 def _answer(old: Callable[[], _T], new: Callable[[], _T]) -> _T:
@@ -79,17 +92,29 @@ def _answer(old: Callable[[], _T], new: Callable[[], _T]) -> _T:
     if mode == "on":
         return new()
     was = old()
-    if mode == "shadow" and (now := new()) != was:
-        predicate = caller = sys._getframe(1)
-        while caller.f_code.co_filename == __file__ and caller.f_back:
-            caller = caller.f_back
-        where = f"{caller.f_code.co_filename}:{caller.f_lineno}"
-        kind, name = execution.current().kind, predicate.f_code.co_name
-        if (key := (name, where, kind)) not in _LOGGED_MISMATCHES:  # once per call site: some run on every tool call
-            _LOGGED_MISMATCHES.add(key)
-            _log.warning("record_mismatch name=executions key=%s old=%r new=%r kind=%s pid=%d caller=%s",
-                         name, was, now, kind, os.getpid(), where)
+    if mode == "shadow":
+        with suppress(Exception):  # shadow only watches: neither the new answer nor the log may reach the caller
+            _log_difference(was, new)
     return was
+
+
+def _log_difference(was: bool | str, new: Callable[[], bool | str]) -> None:
+    now: object
+    try:
+        now = new()
+        if now == was:
+            return
+        kind = execution.current().kind
+    except Exception as exc:
+        now, kind = exc, "error"
+    predicate = caller = sys._getframe(2)
+    while caller.f_code.co_filename == __file__ and caller.f_back:
+        caller = caller.f_back
+    where, name = f"{caller.f_code.co_filename}:{caller.f_lineno}", predicate.f_code.co_name
+    if (key := (name, where, kind)) not in _LOGGED_MISMATCHES:  # once per call site: some run on every tool call
+        _LOGGED_MISMATCHES.add(key)
+        _log.warning("record_mismatch name=executions key=%s old=%r new=%r kind=%s pid=%d caller=%s",
+                     name, was, now, kind, os.getpid(), where)
 
 
 def _live_dispatched_worker_roots(procs: list) -> set[int]:
@@ -230,6 +255,8 @@ def delegation_root_session_id() -> str:
 
 def is_delegated_child_context() -> bool:
     """Return True while code is running for a delegate_task child."""
+    if current_state().home in _OFF_HOMES:  # the hot path: within twice the cost of the bare flag
+        return _DELEGATED_CHILD_CONTEXT.get()
     return _answer(_DELEGATED_CHILD_CONTEXT.get,
                    lambda: any(e.kind == "delegate_child" for e in execution.lineage()))
 

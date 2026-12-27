@@ -619,8 +619,8 @@ def run_host(stdin: Any = None, stdout: Any = None) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     argparse.ArgumentParser(description="Dashboard compute-host process").parse_args(argv)
-    from agent.execution import enter_process, from_process_env
-    enter_process(from_process_env())  # HostSupervisor hands its environment on, a card's variables included
+    from agent.execution import enter_process_from_env
+    enter_process_from_env()  # HostSupervisor hands its environment on, a card's variables included
     run_host()
     return 0
 

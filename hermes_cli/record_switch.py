@@ -13,7 +13,8 @@ so two profiles must never write one board under different modes. A record in ``
 belongs to one profile and follows that profile's own ``config.yaml`` (:func:`profile_mode`).
 
 An absent, unreadable or unknown value is ``off``. A YAML boolean is not a mode: write ``'on'`` quoted, because YAML
-1.1 reads a bare ``on``, ``yes`` and ``true`` as the same value. Re-read when the file changes: no restart needed.
+1.1 reads a bare ``on``, ``yes`` and ``true`` as the same value. Re-read when the file changes: no restart needed,
+except ``executions``: ``agent/delegation_context.py`` asks once per process and profile.
 """
 from __future__ import annotations
 

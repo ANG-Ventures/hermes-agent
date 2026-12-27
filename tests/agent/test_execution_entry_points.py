@@ -26,11 +26,12 @@ _PREDICATES = (dc.is_delegated_child_context, dc.owns_kanban_worker_authority, d
 
 @pytest.fixture
 def clean(monkeypatch, tmp_path):
-    for key in (*dc.KANBAN_ENV_KEYS, dc.DELEGATED_CHILD_ENV_MARKER, "HERMES_SESSION_ID"):
+    for key in (*dc.KANBAN_ENV_KEYS, dc.DELEGATED_CHILD_ENV_MARKER, "HERMES_SESSION_ID", "HERMES_IGNORE_USER_CONFIG"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ex, "_PROCESS", ex._UNKNOWN, raising=False)
     monkeypatch.setattr(dc, "_LOGGED_MISMATCHES", set(), raising=False)
+    _forget_the_switch()
     return monkeypatch
 
 
@@ -44,7 +45,14 @@ def worker(clean):
     return clean
 
 
+def _forget_the_switch() -> None:
+    """What a new process starts with: the switch is read once per process and profile."""
+    dc._MODES.clear()
+    dc._OFF_HOMES.clear()
+
+
 def _switch(mode: str) -> None:
+    _forget_the_switch()
     (Path(os.environ["HERMES_HOME"]) / "config.yaml").write_text(f"records: {{executions: '{mode}'}}\n", encoding="utf-8")
 
 
@@ -53,11 +61,12 @@ def _answers() -> list:
 
 
 _REPORT = """
-import json, os, subprocess, sys
+import json, logging, os, subprocess, sys
 def report(*_a, **_k):
     from agent.execution import current
     now = current()
     print("REPORT", json.dumps([now.kind, now.owns_card, now.task_id]), flush=True)
+    logging.shutdown()
     if len(sys.argv) < 2 or sys.argv[1] != "nested":
         subprocess.run([sys.executable, "-c", "import sys; sys.argv = ['hermes', 'nested']\\n" + NESTED], check=True)
     os._exit(0)
@@ -79,15 +88,29 @@ m.main()
 """
 
 
+_LOOP_STUB = """
+from hermes_cli import kanban_loop_stub as m, pinned_imports; m.loop_env = report
+pinned_imports.pin_imports = lambda *_: None  # else it runs the last commit, not this tree
+m.main()
+"""
+_NATIVE = "from hermes_cli import kanban_native_worker as m; m.worker_command = report; m.run()"
+_UNIT = "import hermes_cli.main; from tools import delegation_unit_worker as m; m.read_unit = report; m.run()"
+_DETACHED = "from tools import delegate_detached as m; m._child_main = report; m.main(['--job', 'x'])"
+_UNSTAMPED = [
+    pytest.param("from agent.transports import hermes_tools_mcp_server as m; m._build_server = report; m.main()",
+                 id="codex-tools-server"),  # codex_app_server hands the card to this process alone
+    pytest.param("from agent import legacy_cli as m; m.main(['-q', 'x'], run=report)", id="hermes-agent"),
+    pytest.param("from tui_gateway import compute_host as m; m.run_host = report; m.main([])",
+                 id="compute-host"),  # HostSupervisor starts it with this process's environment, unsealed
+    pytest.param("import fire, runpy; fire.Fire = report; runpy.run_path('cli.py', run_name='__main__')", id="cli.py"),
+]
+
+
 @pytest.mark.parametrize(("start", "kind"), [
     pytest.param(_CLI, "dispatched_worker", id="cli"),
-    pytest.param("from hermes_cli import kanban_loop_stub as m, pinned_imports; m.loop_env = report\n"
-                 "pinned_imports.pin_imports = lambda *_: None  # else it runs the last commit, not this tree\n"
-                 "m.main()", "dispatched_worker", id="loop-stub"),
-    pytest.param("from hermes_cli import kanban_native_worker as m; m.worker_command = report; m.run()",
-                 "dispatched_worker", id="native"),
-    pytest.param("import hermes_cli.main; from tools import delegation_unit_worker as m; m.read_unit = report; m.run()",
-                 "delegation_unit", id="unit"),
+    pytest.param(_LOOP_STUB, "dispatched_worker", id="loop-stub"),
+    pytest.param(_NATIVE, "dispatched_worker", id="native"),
+    pytest.param(_UNIT, "delegation_unit", id="unit"),
     pytest.param(_LOOP_REMOTE, "dispatched_worker", id="loop-remote",
                  marks=pytest.mark.platforms("posix")),  # it calls os.setsid: pool hosts are POSIX
 ])
@@ -110,22 +133,14 @@ def _state(start: str, **card: str) -> str:
     return found[0] if found else done.stdout[-3000:]
 
 
-@pytest.mark.parametrize("start", [
-    pytest.param("from agent.transports import hermes_tools_mcp_server as m; m._build_server = report; m.main()",
-                 id="codex-tools-server"),  # codex_app_server hands the card to this process alone
-    pytest.param("from agent import legacy_cli as m; m.main(['-q', 'x'], run=report)", id="hermes-agent"),
-    pytest.param("from tui_gateway import compute_host as m; m.run_host = report; m.main([])",
-                 id="compute-host"),  # HostSupervisor starts it with this process's environment, unsealed
-    pytest.param("import fire, runpy; fire.Fire = report; runpy.run_path('cli.py', run_name='__main__')", id="cli.py"),
-])
+@pytest.mark.parametrize("start", _UNSTAMPED)
 def test_a_process_given_a_card_without_an_owner_stamp_owns_it(clean, start):
     assert _state(start, HERMES_KANBAN_TASK="t_1") == 'REPORT ["dispatched_worker", true, "t_1"]'
 
 
-def test_a_detached_delegation_is_a_delegation_unit_and_owns_no_card(clean, tmp_path):
+def test_a_detached_delegation_is_a_delegation_unit_and_owns_no_card(clean):
     """``spawn_child`` seals the environment: a card its starter was given arrives with the starter's pid as owner."""
-    start = f"from tools import delegate_detached as m; m._child_main = report; m.main(['--job', {str(tmp_path)!r}])"
-    assert _state(start, HERMES_KANBAN_TASK="t_1", **{dc.KANBAN_OWNER_PID_ENV: "1"}) == \
+    assert _state(_DETACHED, HERMES_KANBAN_TASK="t_1", **{dc.KANBAN_OWNER_PID_ENV: "1"}) == \
         'REPORT ["delegation_unit", false, "t_1"]'
 
 
@@ -180,6 +195,32 @@ policy = {"source": sys.argv[1], "kanban_json": sys.argv[2], "config_json": '{"r
 m.execute({"home": os.environ["HERMES_HOME"], "scope": scope, "policy": policy, "route": "r", "ignore_user_config": False,
            "safe_mode": False}, None)
 """
+
+
+_BOOT_FAULT = """
+import agent.execution
+def boom():
+    raise RuntimeError("boot fault")
+agent.execution.from_process_env = boom
+"""
+
+
+@pytest.mark.parametrize("start", [
+    pytest.param(_CLI, id="cli"), pytest.param(_LOOP_STUB, id="loop-stub"), pytest.param(_NATIVE, id="native"),
+    pytest.param(_UNIT, id="unit"), pytest.param(_DETACHED, id="detached"), *_UNSTAMPED])
+def test_a_fault_in_describing_the_process_does_not_stop_its_start(clean, tmp_path, start):
+    done = subprocess.run([sys.executable, "-c", f"{_REPORT}\n{_BOOT_FAULT}\nsys.argv = ['x', 'nested']\n{start}"],
+                          cwd=_REPO_ROOT, env={**os.environ, "HERMES_KANBAN_TASK": "t_1"}, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, encoding="utf-8", timeout=120, check=False)
+    assert 'REPORT ["unknown", false, null]' in done.stdout, done.stdout[-3000:]
+    logs = [path.read_text(encoding="utf-8") for path in tmp_path.rglob("agent.log")]  # once logging is set up
+    assert "RuntimeError('boot fault')" in "".join([done.stdout, *logs])  # and says so
+
+
+def test_a_fault_in_describing_a_managed_worker_does_not_stop_its_start(clean):
+    done = subprocess.run([sys.executable, "-c", f"{_BOOT_FAULT}\n{_MANAGED}", "tui", "null"], cwd=_REPO_ROOT,
+                          capture_output=True, text=True, encoding="utf-8", timeout=120, check=False)
+    assert 'REPORT ["unknown", false, null, false, false, ""]' in done.stdout, done.stderr[-3000:]
 
 
 def test_a_delegate_child_is_a_child_of_what_started_it(worker):
@@ -357,6 +398,61 @@ def test_shadow_logs_a_difference_once_per_caller_and_keeps_the_old_answer(clean
     assert dc.owned_kanban_task() == ""
 
 
+def _boom(*_a, **_k):
+    raise RuntimeError("boom")
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+@pytest.mark.parametrize("place", ["process", "delegate", "cron", "turn"])
+@pytest.mark.parametrize(("module", "name", "broken"), [
+    (ex, "lineage", _boom), (ex, "current", _boom), (ex, "current", lambda: None), (dc._log, "warning", _boom)],
+    ids=["lineage", "current", "current-none", "logger"])
+def test_a_fault_in_the_new_code_never_reaches_the_caller(worker, mode, place, module, name, broken):
+    """Neither a question nor the start of a child, a cron job or a turn."""
+    ex.enter_process(ex._UNKNOWN)  # the two answers differ, so shadow gets as far as the logger
+    _switch("off")
+    expected = _PLACES[place](_answers)
+    _switch(mode)
+    worker.setattr(module, name, broken)
+    assert _PLACES[place](_answers) == expected
+
+
+def test_shadow_logs_a_fault_in_the_new_answer_as_a_difference(worker, caplog):
+    _switch("shadow")
+    worker.setattr(ex, "lineage", _boom)
+    assert dc.owns_kanban_worker_authority() is True
+    [line] = [r.getMessage() for r in caplog.records]
+    assert line.startswith("record_mismatch name=executions key=owns_kanban_worker_authority old=True "
+                           "new=RuntimeError('boom') kind=error")
+
+
+def test_a_switch_that_cannot_be_read_is_off(worker):
+    from agent import safe_worker_policy as policy
+
+    _switch("off")
+    expected = _answers()
+    _switch("on")
+    ex.enter_process(ex._UNKNOWN)  # the two answers differ
+    worker.setattr(policy, "_policy", policy._SafeWorkerPolicy(os.getpid(), False, False, "{"))
+    assert _answers() == expected
+
+
+def test_a_process_reads_the_switch_once_per_profile(clean, tmp_path):
+    from hermes_cli import record_switch
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    read = []
+    clean.setattr(record_switch, "active_mode", lambda name: read.append(name) or "off")
+    for home in (None, tmp_path / "other", None, tmp_path / "other"):
+        token = set_hermes_home_override(home)
+        try:
+            for _ in range(10):
+                _answers()
+        finally:
+            reset_hermes_home_override(token)
+    assert read == ["executions"] * 2
+
+
 def test_the_switch_is_the_active_profiles_and_no_board_record(clean, tmp_path):
     from hermes_cli import record_switch
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
@@ -380,8 +476,10 @@ def test_a_process_that_may_not_read_the_profiles_config_does_not(clean):
     clean.setenv("HERMES_KANBAN_TASK", "t_1")
     _switch("on")
     clean.setenv("HERMES_IGNORE_USER_CONFIG", "1")
+    _forget_the_switch()
     assert dc.owned_kanban_task() == "t_1"
     clean.delenv("HERMES_IGNORE_USER_CONFIG")
     for frozen, answer in (("{}", "t_1"), ('{"records": {"executions": "on"}}', "")):  # a managed worker's own copy
         clean.setattr(policy, "_policy", policy._SafeWorkerPolicy(os.getpid(), False, False, frozen))
+        _forget_the_switch()
         assert dc.owned_kanban_task() == answer

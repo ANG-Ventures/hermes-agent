@@ -25,7 +25,6 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -915,11 +914,11 @@ def main(argv: Optional[list] = None) -> int:
     args = parser.parse_args(argv)
     _boot_dependencies()
     # health: allow PLC0415 -- the agent package loads jiter: not before the dependency boot
-    from agent.execution import enter_process, from_process_env
+    from agent.execution import enter_process_from_env
     from tools.delegation_code_pin import pin_code
 
     code_moved = pin_code()
-    enter_process(replace(from_process_env(), kind="delegation_unit"))  # after the pin: it loads the CLI, which enters
+    enter_process_from_env("delegation_unit")  # after the pin: it loads the CLI, which enters
     return _child_main(Path(args.job), code_moved=code_moved)
 
 
