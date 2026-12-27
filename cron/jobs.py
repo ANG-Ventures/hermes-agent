@@ -1869,10 +1869,8 @@ def load_jobs() -> list[dict[str, Any]]:
             with _jobs_lock():
                 return load_jobs()
         jobs, pre_read_stamp, repair, unshown = _effective_view(jobs, pre_read_stamp, repair, data)
-        if unshown is not None and not locked:  # before the rows: that creates the database, and the load may refuse
-            with _jobs_lock():
-                return load_jobs()
-        rows = _read_runtime_rows(file_gen)
+        relock = unshown is not None and not locked
+        rows = {} if relock else _read_runtime_rows(file_gen)  # that creates the database; the locked load may refuse
         adopt = [j for j in jobs if str(j.get("id") or "") and str(j.get("id")) not in rows
                  and _rs.has_runtime(j)]
         # t_3c8fa4d6: a definitions-only jobs.json carries no runtime, so the untracked merged
@@ -1884,7 +1882,7 @@ def load_jobs() -> list[dict[str, Any]]:
         # mirror, so it must be adopted here first. A merged jobs.json leaves no candidates
         # (runtime-carrying jobs adopt from the file above), and a missing mirror adopts nothing.
         adopt += _runtime_from_mirror(jobs, rows)
-        if adopt and not locked:
+        if relock or (adopt and not locked):
             with _jobs_lock():
                 return load_jobs()
         if adopt and not _write_refused_by_r4():
