@@ -2290,8 +2290,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here).
     # prs, run_workers: the board owner's (root) config.yaml; shadow writes rows; on: a failed row also fails the write.
-    # executions: each profile's own, read once per process: a change takes effect at the next process start. Which of
-    # its two answers agent/delegation_context.py gives (shadow: logs where they differ).
+    # executions: each profile's own, read once per process (a change waits for the next start): delegation_context.py.
     "records": {"prs": "off", "run_workers": "off", "executions": "off"},
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
