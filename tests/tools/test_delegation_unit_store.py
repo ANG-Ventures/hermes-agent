@@ -58,6 +58,14 @@ m.SQLiteMessageRepository.append_batch = acked
 StoreHolder._WRITE_PATIENCE_S = 3.0
 sys.exit(duw.main())
 '''
+# The ledger writes (five resume records, one mirror) wait on a patience of their own, 10 s each, which the line above does
+# not reach. Only for the test whose home lock is never released: elsewhere such a write must wait out a sibling.
+_SHORT_LEDGER_WAIT = '''
+from persistence.sqlite.authority import coordination, delegation_mirror
+for module in (coordination, delegation_mirror):
+    assert module.LEDGER_PATIENCE_S > 1.0
+    module.LEDGER_PATIENCE_S = 1.0
+'''
 _HOLD = '''
 import sqlite3, sys, time
 conn = sqlite3.connect(sys.argv[1], isolation_level=None)
@@ -87,9 +95,9 @@ def _prepare(home, unit_store, llm):
         record["route"].update(user_id="alice")
 
 
-def _spawn_unit():
+def _spawn_unit(setup=""):
     root = Path(duw.__file__).resolve().parents[1]
-    return subprocess.Popen([sys.executable, "-c", _UNIT], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    return subprocess.Popen([sys.executable, "-c", setup + _UNIT], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, env={**os.environ, "PYTHONPATH": str(root), "OPENAI_API_KEY": "sk-fake-e2e"})
 
 
@@ -110,7 +118,7 @@ def test_own_completes_while_another_process_holds_the_home_write_lock(home, uni
         holder = subprocess.Popen([sys.executable, "-c", _HOLD, str(home / "state.db")], stdout=subprocess.PIPE, text=True)
         try:
             assert holder.stdout.readline() == "held\n"
-            run = _spawn_unit()
+            run = _spawn_unit(_SHORT_LEDGER_WAIT)
             out, _ = run.communicate(timeout=240)
             assert holder.poll() is None, "the lock was held for the unit's whole life"
         finally:
@@ -118,6 +126,7 @@ def test_own_completes_while_another_process_holds_the_home_write_lock(home, uni
             holder.communicate()
             run.kill()
         assert run.returncode == 0, out
+    assert "terminal mirror failed: database is locked" in out, "a home write met the held lock and gave up"
     with store.locked_registry(home, write=False) as registry:
         assert registry["records"][unit.did]["state"] == "done", out
     assert _children(unit_store_dir(home, unit.attempt) / "state.db") == [

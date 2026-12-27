@@ -15,7 +15,8 @@ next run.
 * **One team.** Right before each request its issues are looked up in the approved team. Linear has no conditional
   write, so nothing comes between the two: a rate-limited write is not waited for, the next run asks again.
 * **Claims come first.** No batch starts while less of the hourly quota is left than ``linear-sync`` leaves for claims.
-* **Every text** passes the send path's secret check, whole, before it is cut; a refused one is shown as withheld.
+* **Every text** passes the send path's secret check, whole, before it is cut; a refused one is shown as withheld. So is
+  one that repeats a value hidden in a text of its card (``kanban_linear_mask.repeats``).
 """
 from __future__ import annotations
 
@@ -27,7 +28,7 @@ from typing import Any, Iterator, Optional
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_out as lo
 from hermes_cli import kanban_linear_secret_release as sr, kanban_linear_transport as lt
-from hermes_cli import kanban_linear_in as li
+from hermes_cli import kanban_linear_in as li, kanban_linear_mask as km
 from hermes_cli.kanban_backend_setting import LIVE_PANEL_KEY
 from hermes_cli.kanban_human_ask import _UNBLOCK_WHEN
 from hermes_cli.kanban_open_pr import extract_pr_refs
@@ -62,7 +63,7 @@ def sync(conn: sqlite3.Connection, tr: lt.LinearTransport, settings: dict, enrol
         if dry_run:
             with sr.one_store_reading():
                 for one in todo:
-                    print(f"panel: {one['card']}: {_render(conn, one['facts'])['title']}")
+                    print(f"panel: {one['card']}: {_render(conn, one['card'], one['facts'])['title']}")
             print(f"dry run: would send panels={len(todo)}")
             return
         for at in range(0, len(todo), BATCH):
@@ -124,7 +125,7 @@ def _reason(conn: sqlite3.Connection, card: str, status: str) -> str:
     return str(payload.get("reason") or "").strip() if kind in kb._BLOCK_REASON_EVENTS else ""
 
 
-def _passed(conn: sqlite3.Connection, field: str, text: str) -> Optional[str]:
+def _passed(conn: sqlite3.Connection, card: str, field: str, text: str) -> Optional[str]:
     """``text`` when it may leave, else None. One refused for a known secret stays refused after that secret left the
     store, as on the send path, which judges a block reason as the comment the ``block`` verb makes of it. Unreadable
     secret stores refuse every text: then no panel goes at all."""
@@ -137,17 +138,17 @@ def _passed(conn: sqlite3.Connection, field: str, text: str) -> Optional[str]:
             raise
         sr.note_refused(conn, text)
         return None
-    return text
+    return None if km.repeats(conn, [card], text) else text
 
 
 def _cut(text: str, most: int) -> str:
     return text if len(text) <= most else text[:most - 1] + "…"
 
 
-def _render(conn: sqlite3.Connection, facts: dict) -> dict:
+def _render(conn: sqlite3.Connection, card: str, facts: dict) -> dict:
     """The attachment's ``title``, ``subtitle`` and ``metadata`` (Linear's rich attachment fields)."""
     def line(field: str) -> str:
-        return _cut(_passed(conn, field, facts[field]) or WITHHELD, LINE_MAX) if facts[field] else ""
+        return _cut(_passed(conn, card, field, facts[field]) or WITHHELD, LINE_MAX) if facts[field] else ""
 
     state = _STATES.get(facts["status"], facts["status"])
     worker, host, reason = line("worker"), line("host"), facts["reason"]
@@ -161,12 +162,12 @@ def _render(conn: sqlite3.Connection, facts: dict) -> dict:
         meta["stoppedAt"] = _iso(facts["at"])
     else:
         title, subtitle = state, "No worker has run this card"
-    why = _passed(conn, "reason", reason) if reason else ""
+    why = _passed(conn, card, "reason", reason) if reason else ""
     until = [found.strip() for found in _UNBLOCK_WHEN.findall(why or "") if found.strip()]
     attributes = [("State", state), ("Worker", worker), ("Host", host), ("Assignee", line("assignee") or "nobody"),
                   ("Unblocks when", _cut(until[-1], LINE_MAX) if until else ""),
                   ("Panel written at", time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()))]
-    messages = [("Pull requests", "\n".join(_passed(conn, "pr", url) or WITHHELD for url in facts["prs"])),
+    messages = [("Pull requests", "\n".join(_passed(conn, card, "pr", url) or WITHHELD for url in facts["prs"])),
                 ("Why it is blocked", _cut(why or f"reason {WITHHELD}", REASON_MAX) if reason else "")]
     return {"title": title, "subtitle": subtitle, "metadata": {
         **meta, "title": title, "attributes": [{"name": n, "value": v} for n, v in attributes if v],
@@ -184,7 +185,7 @@ def _send(conn: sqlite3.Connection, tr: lt.LinearTransport, enrollment_id: str, 
         enr = cap.enrollment(conn)
         if enr is None or enr.enrollment_id != enrollment_id:
             raise lt.TransportRefused("enrollment_changed")
-        queued = [("AttachmentCreate", {"input": {"issueId": one["issue"], "url": one["url"], **_render(conn, one["facts"])}})
+        queued = [("AttachmentCreate", {"input": {"issueId": one["issue"], "url": one["url"], **_render(conn, one["card"], one["facts"])}})
                   for one in batch]
         for landed, gone, refused, why in _write(tr, queued, list(range(len(queued)))):
             if gone:   # nothing to show it on; asked again when the card changes, not on every run

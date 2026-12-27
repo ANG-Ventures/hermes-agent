@@ -384,6 +384,32 @@ def test_hindsight_default_and_automatic_recall_send_no_new_field(stores, make):
         assert body["max_tokens"] == 4096
 
 
+def test_hindsight_automatic_recall_names_its_wait_and_logs_a_late_answer(stores, make, monkeypatch, caplog):
+    """The store may answer from keywords only for a turn that stops waiting, and that answer is never counted as a full one."""
+    _, hs, _ = stores
+    hs.retain({"document_id": "d", "content": "the NAS is at 10.0.0.10"})
+    said, request, answer = [], hindsight_backend.HindsightClient._request, {}
+
+    def spy(self, method, path, **kw):
+        said.append((kw.get("headers") or {}).get("X-Fleet-Answer-Within-Ms"))
+        return {**request(self, method, path, **kw), **answer}
+    monkeypatch.setattr(hindsight_backend.HindsightClient, "_request", spy)
+    p = make("hindsight", prefetch_on_current_turn=True, prefetch_wait_s=60)
+    q = "where is the NAS in the house"
+
+    def turn():
+        with caplog.at_level(logging.INFO):
+            caplog.clear()
+            assert "10.0.0.10" in p.prefetch(q, turn_handle=p.on_turn_start(1, q))
+        return next(r.getMessage() for r in caplog.records if "mem0.prefetch_wait" in r.getMessage())
+    assert "late=" not in turn()
+    assert 0 < int(said[-1]) <= 60000
+    answer["fleet"] = {"late": "keywords"}
+    assert "outcome=ok" in (line := turn()) and line.endswith(" late=keywords")
+    _call(p, "mem0_search", query=q)
+    assert said[-1] is None   # an agent's own search waits for the full answer
+
+
 def test_hindsight_kill_turns_a_leg_off_without_a_restart(stores, make):
     _, hs, home = stores
     p = make("hindsight")

@@ -35,7 +35,7 @@ from hermes_cli import kanban_swarm as ks
 from hermes_cli import kanban_workflow
 from hermes_cli.kanban_output import (
     _ATTACHMENT_FIELDS, _RUNS_RUN_FIELDS, _SHOW_RUN_FIELDS, _STATUS_ICONS, _TASK_DICT_FIELDS,
-    _bulk_apply, _err, _fmt_counts, _fmt_ts, _json_out, _obj_dict, _print_json,
+    _bulk_apply, _err, _fmt_counts, _fmt_ts, _json_out, _obj_dict, _print_json, _say_created,
 )
 # ``_fmt_task_line`` / ``_task_to_dict`` are defined below, not imported: the fork
 # versions carry the workspace-refusal flag, pin badge and home/pin/no_worker
@@ -1304,7 +1304,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
         _print_json(dict(_task_to_dict(task), home=("unhomed" if task.unhomed else task.session_id),
                          wake_route=route, card_origin=dict(card_origin, ask=origin_ask)))
     else:
-        print(f"Created {task_id}  ({task.status}, assignee={task.assignee or '-'})")
+        _say_created(task_id, task)
         from hermes_cli.model_registry import slot_store_note
         if (_canon := slot_store_note(getattr(args, "model_override", None), task.model_override)):
             print(f"Model {_canon}")

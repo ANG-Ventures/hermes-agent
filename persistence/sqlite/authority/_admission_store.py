@@ -16,7 +16,8 @@ from collections.abc import Mapping
 from typing import Any, Literal
 
 from persistence.authority.vocabulary import (
-    ADMISSION_QUEUE_MAX, ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint, retry_input)
+    ADMISSION_QUEUE_MAX, ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint, retry_input,
+    unnamed_input)
 from persistence.authority.admissions import (
     SteerEvidence, SteerTransfers, check_batch, check_return_batch, merged_wait, raise_gate, stopped_result, wait_values,
     wait_view)
@@ -143,10 +144,14 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
         if hold_result is not None:  # ``kept`` is the fence's decision: an empty stored hold says nothing of it
             hold_result.held, hold_result.kept = request_id in held_requests(conn, session_id), kept
         admission_id = uuid.uuid4().hex
+        # Decided here, not by the caller: another producer can queue its input until this write holds the store.
+        behind = conn.execute("SELECT 1 FROM session_admissions WHERE target_session_id=? "
+                              "AND status IN ('queued','started','unknown') LIMIT 1", (session_id,)).fetchone()
+        kept_payload = stored_payload if behind is None else _sqlite_payload_json(unnamed_input(payload))
         conn.execute('''INSERT INTO session_admissions(admission_id,request_id,principal_id,
             target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
             VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
-            (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), stored_payload, digest, intent, epoch))
+            (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), kept_payload, digest, intent, epoch))
         return _row(_admission(conn, admission_id)), True
     return holder._execute_write(write)
 

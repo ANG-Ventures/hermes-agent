@@ -65,11 +65,14 @@ async def queue_busy_moa(runner, event, session_key, source):
     """A ``/moa <prompt>`` while a turn runs: its own queued admission with the preset, behind the
     running turn (whose model is untouched). Without an authority to admit it, the old refusal."""
     from agent.i18n import t
+    from gateway.channel_pin import pick_refusal
     from gateway.run_busy import _busy_accepted
     from hermes_cli.moa_config import moa_usage
     prompt = event.get_command_args().strip()
     if not prompt:
         return moa_usage()
+    if refusal := pick_refusal(runner, source):
+        return refusal
     adapter = runner._delivery_adapter_for(source)
     queued = runner._queued_turn_event(event, prompt, False)
     epoch = runner._route_stop_epoch(session_key)  # before the config read: a /stop during it drops this
