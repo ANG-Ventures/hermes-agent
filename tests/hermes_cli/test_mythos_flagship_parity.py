@@ -106,6 +106,15 @@ def test_profile_allowance_parity(tmp_path):
 
 
 @pytest.fixture
+def opus_fallback(tmp_path):
+    """A flagship cron is stored only when it has another model to run on (cron/fork_ext/fable_refusal.py). Not an
+    A-lane: create_job gives those jobs a chain of the same flagship."""
+    (tmp_path / "config.yaml").write_text(
+        "fallback_providers:\n  - {provider: claude-bpr, model: claude-opus-5-5}\n"
+        "  - {provider: openai-codex, model: gpt-5.6-sol}\n")
+
+
+@pytest.fixture
 def kanban_home(tmp_path, monkeypatch, proven_operator):
     home = tmp_path / ".hermes"
     home.mkdir()
@@ -198,17 +207,17 @@ def test_dispatch_refuses_direct_db_pin_and_honours_override(
 
 
 @pytest.mark.parametrize("model", ["claude-fable-5-2", "claude-mythos-5-2"])
-def test_cron_tool_create_refuses_then_accepts_reason(tmp_path, monkeypatch, model):
+def test_cron_tool_create_refuses_then_accepts_reason(tmp_path, monkeypatch, opus_fallback, model):
     from cron.jobs import get_job
     from tools.cronjob_tools import cronjob
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     refused = json.loads(cronjob(action="create", schedule="every 1h", prompt="Check status",
-                                 model=model, provider="claude-alr"))
+                                 model=model, provider="claude-bpr"))
     assert refused["success"] is False
     assert "--allow-flagship" in refused["error"]
     accepted = json.loads(cronjob(action="create", schedule="every 1h", prompt="Check status",
-                                  model=model, provider="claude-alr", allow_flagship_reason="incident"))
+                                  model=model, provider="claude-bpr", allow_flagship_reason="incident"))
     assert accepted["success"] is True, accepted
     assert get_job(accepted["job_id"])["allow_flagship_reason"] == "incident"
 
@@ -241,13 +250,13 @@ def test_cron_store_checks_resolved_alias(tmp_path, monkeypatch, model):
 
 
 @pytest.mark.parametrize("model", ["claude-fable-5-2", "claude-mythos-5-2"])
-def test_cron_auto_pin_inherits_creating_primary(tmp_path, monkeypatch, model):
+def test_cron_auto_pin_inherits_creating_primary(tmp_path, monkeypatch, opus_fallback, model):
     """An interactive session on the flagship may still auto-pin its own model (audited)."""
     from cron.jobs import get_job
     from tools.cronjob_tools import cronjob, set_current_agent_model
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    set_current_agent_model("claude-alr", model)
+    set_current_agent_model("claude-bpr", model)
     try:
         result = json.loads(cronjob(action="create", schedule="every 1h", prompt="Check status", model="auto"))
     finally:
@@ -257,13 +266,13 @@ def test_cron_auto_pin_inherits_creating_primary(tmp_path, monkeypatch, model):
 
 
 @pytest.mark.parametrize("model", ["claude-fable-5-2", "claude-mythos-5-2"])
-def test_cron_literal_flagship_config_default_refused(tmp_path, monkeypatch, model):
+def test_cron_literal_flagship_config_default_refused(tmp_path, monkeypatch, opus_fallback, model):
     from tools.cronjob_tools import cronjob, set_current_agent_model
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     set_current_agent_model(None, None)
     with patch("hermes_cli.config.load_config",
-               return_value={"cron": {"default_model": model, "default_provider": "claude-alr"}}):
+               return_value={"cron": {"default_model": model, "default_provider": "claude-bpr"}}):
         refused = json.loads(cronjob(action="create", schedule="every 1h", prompt="Check status"))
     assert refused["success"] is False
     assert "--allow-flagship" in refused["error"]
