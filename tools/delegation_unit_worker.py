@@ -365,6 +365,17 @@ def _record_lanes_on_signal(parent_box: Dict[str, Any]) -> Dict[int, Any]:
     return previous
 
 
+def _fail(store: Any, delegation_id: str, attempt_id: str, error: str, home: Path) -> int:
+    """Write ``error`` as the unit's result. The exit code: 1 when it only reached the spill file."""
+    try:
+        store.fail_attempt(delegation_id, attempt_id, error, profile_home=home, queued_boot_id=None,
+                           budget_seconds=spill.TERMINAL_BUDGET_SECONDS, hand_to_drain=True)
+    except spill.ResultSpilled as kept:
+        _log(str(kept))
+        return 1
+    return 0
+
+
 def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[], Any]]] = None,
         parent_factory: Optional[Callable[[Dict[str, Any]], Any]] = None,
         code_moved: Optional[str] = None) -> int:
@@ -386,10 +397,9 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
         complete_card(task_id, "superseded", {"delegation_id": delegation_id, "outcome": "superseded"})
         return 0
     if code_moved:
-        store.fail_attempt(delegation_id, attempt_id, code_moved, profile_home=home, queued_boot_id=None,
-                           budget_seconds=spill.TERMINAL_BUDGET_SECONDS, hand_to_drain=True)
+        exit_code = _fail(store, delegation_id, attempt_id, code_moved, home)
         complete_card(task_id, "error", {"delegation_id": delegation_id, "status": "error"})
-        return 0
+        return exit_code
     parent_box: Dict[str, Any] = {}
 
     def _cancel() -> None:
@@ -464,13 +474,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
         tail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-2000:]
         _log(f"unit crashed: {tail}")
         status = "error"
-        try:
-            store.fail_attempt(delegation_id, attempt_id, f"{type(exc).__name__}: {exc}\n{tail}",
-                               profile_home=home, queued_boot_id=None,
-                               budget_seconds=spill.TERMINAL_BUDGET_SECONDS, hand_to_drain=True)
-        except spill.ResultSpilled as kept:
-            _log(str(kept))
-            exit_code = 1
+        exit_code = _fail(store, delegation_id, attempt_id, f"{type(exc).__name__}: {exc}\n{tail}", home)
     finally:
         beat.stop.set()
         _restore_signal_handlers(replaced)

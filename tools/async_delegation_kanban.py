@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from tools import async_delegation_store as _store
-from tools.delegation_store.spill import prune_unclaimed, refusal, set_aside, spilled_results
+from tools.delegation_store.spill import prune_unclaimed, refusal, remove, set_aside, spilled_results
 
 logger = logging.getLogger("agent.subagents.background")
 
@@ -757,10 +757,11 @@ def _deliver_spilled(profile_home: Path, boot_id: str, out: dict[str, int]) -> N
                 with _store.locked_registry(profile_home, write=False) as registry:
                     why = refusal(registry, path, spilled)
                 if why is None:
-                    spill.unlink(missing_ok=True)
+                    remove(spill)
                 else:
                     set_aside(spill, why)
-        except OSError as exc:  # a lock timeout, a full disk: the file stays for the next tick
+        except (OSError, _store.RegistryError) as exc:  # a lock timeout, a full disk, an unreadable registry:
+            # nothing was refused, so the file stays for the next tick
             logger.warning("async_delegation_spill_pending delegation_id=%s: %s", delegation_id, exc)
             return
         except Exception as exc:

@@ -217,19 +217,62 @@ def test_fifty_refused_results_stay_on_disk_and_none_is_delivered(home, tmp_path
     assert out["queued"] == 0 and completions.empty() and _undelivered() == []
 
 
-def test_a_registry_nobody_can_read_keeps_the_result(unit, home, completions, capsys):
+@pytest.mark.parametrize("damage", ["{ not json", '{"schema_version": 999, "records": {}}'])
+def test_a_result_that_met_an_unreadable_registry_is_delivered_once_it_reads_again(
+        unit, home, completions, capsys, damage):
+    good = store.registry_path().read_bytes()
+
     def factory(record, parent):
         def runner():
-            store.registry_path().write_text("{ not json")
+            store.registry_path().write_text(damage)
             return {"status": "completed", "summary": "81 minutes of work"}
         return runner
 
     assert duw.run(runner_factory=factory, parent_factory=_parent) == 1
     (kept,) = _undelivered()
     assert str(kept) in capsys.readouterr().out
+    for _ in range(3):
+        akb.drain_profile(home, "200:2.0", scan=lambda task_id: [])
+    assert _undelivered() == [kept] and _unclaimed() == [] and completions.empty()
+
+    store.registry_path().write_bytes(good)
+    for _ in range(2):
+        akb.drain_profile(home, "200:2.0", scan=lambda task_id: [])
+    assert completions.get_nowait()["summary"] == "81 minutes of work"
+    assert completions.empty() and _undelivered() == [] and _unclaimed() == []
+
+
+def test_a_kept_file_that_cannot_be_deleted_is_still_delivered_once(home, tmp_path, short_waits, completions, monkeypatch):
+    _spill("d", _in_process("d", tmp_path), monkeypatch)
+
+    def refuse(*args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(spill.Path, "unlink", refuse)
+        for _ in range(2):
+            akb._deliver_spilled(home, "200:2.0", {"queued": 0})
     akb._deliver_spilled(home, "200:2.0", {"queued": 0})
-    (kept,) = _unclaimed()
-    assert "81 minutes of work" in kept.read_text() and ".RegistryError." in kept.name
+    assert completions.get_nowait()["summary"] == "finished"
+    assert completions.empty() and _undelivered() == [] and _unclaimed() == []
+
+
+def test_a_unit_refused_for_moved_code_behind_a_held_lock_ends_its_card(unit, short_waits, monkeypatch, capsys):
+    monkeypatch.setattr(spill, "TERMINAL_BUDGET_SECONDS", 0.3)
+    holder = _hold_lock(1.5)
+    assert duw.main(code_moved="moved from A to B") == 1
+    (kept,) = _undelivered()
+    assert str(kept) in capsys.readouterr().out and "moved from A to B" in kept.read_text()
+    assert _card(unit.task_id).status == "done"
+    holder.join(5)
+
+
+def test_a_preview_cut_again_keeps_the_count_of_the_original_text():
+    once = sidecars.preview("x" * 50_000)
+    assert once.endswith("... [49700 chars offloaded]")
+    assert sidecars.preview(once) == once
+    longer = "x" * 2000 + "... [48000 chars offloaded]"  # a stub from before previews were this short
+    assert sidecars.preview(longer) == once
 
 
 def test_a_full_disk_leaves_the_result_for_the_next_tick(home, tmp_path, short_waits, completions, monkeypatch):
