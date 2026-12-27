@@ -369,6 +369,26 @@ def test_a_move_never_starts_a_stopped_queue(queue):
     _assert_held(queue)
 
 
+@pytest.mark.parametrize("move_the_held_row", [False, True])
+def test_a_redirect_moved_ahead_of_a_held_redirect_is_held(queue, move_the_held_row):
+    held = queue.admit("r1", PERSON, intent="redirect")
+    queue.store.admissions.hold_queue(epoch=queue.epoch, session_id=SESSION, request_ids=["r1"])
+    later = queue.admit("r2", PERSON, intent="redirect")
+    # CONTRACT: an admission holds no redirect; it waits behind the held one until a move puts it ahead.
+    assert queue.store.admissions.queue_hold(session_id=SESSION) == {"r1"}
+    assert queue.move(held) if move_the_held_row else queue.move(later, before=held)
+    _assert_held(queue)
+
+
+def test_a_move_does_not_hold_a_redirect_that_already_stood_ahead(queue):
+    queue.admit("p1", PERSON)
+    queue.store.admissions.hold_queue(epoch=queue.epoch, session_id=SESSION, request_ids=["p1"])
+    first, second = (queue.admit(name, PERSON, intent="redirect") for name in ("r1", "r2"))
+    assert queue.move(second, before=first)
+    assert queue.store.admissions.queue_hold(session_id=SESSION) == {"p1"}
+    assert queue.claim().request_id == "r2"
+
+
 def test_a_wake_that_replaces_a_held_one_is_held(queue):
     queue.admit("w1", _card("card:a"))
     queue.store.admissions.hold_queue(epoch=queue.epoch, session_id=SESSION, request_ids=["w1"])

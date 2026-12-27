@@ -44,12 +44,13 @@ def queued_ids(tables, authority, session_id, coalesce_key):
             if facts.get(row['admission_id'], {}).get('coalesce_key') == coalesce_key]
 
 
-def _waiting(tables, authority, session_id):
-    return [(row['admission_id'], row['request_id']) for row in _queued(tables, authority, session_id) if row['intent'] != 'redirect']
+def _waiting(tables, authority, session_id, *, redirects):
+    return [(row['admission_id'], row['request_id']) for row in _queued(tables, authority, session_id)
+            if redirects or row['intent'] != 'redirect']
 
 
 def hold_overtaking(tables, authority, session_id, admission_id, before=None):
-    after = _waiting(tables, authority, session_id)
+    after = _waiting(tables, authority, session_id, redirects=before is not None)
     if before is None:
         before = [row for row in after if row[0] != admission_id]
     admission_rows.add_held(authority, session_id, overtakes_hold(before, after, admission_rows.held_requests(authority, session_id)))
@@ -93,7 +94,7 @@ class InMemoryTurnFacts:
             queue = [(other['admission_id'], order_key(staged.scope, other))
                      for other in _queued(staged.scope, authority, row['target_session_id']) if other['admission_id'] in facts]
             places = moved_places(queue, admission_id, before)
-            waiting = _waiting(staged.scope, authority, row['target_session_id'])
+            waiting = _waiting(staged.scope, authority, row['target_session_id'], redirects=True)
             for key, rank in (places or {}).items():
                 facts[key]['rank'] = rank
             hold_overtaking(staged.scope, authority, row['target_session_id'], admission_id, waiting)

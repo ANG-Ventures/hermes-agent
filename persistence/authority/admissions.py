@@ -339,7 +339,7 @@ def moved_places(queue: Sequence[tuple[str, tuple[bool, bool, float, int]]], adm
 
 
 def overtakes_hold(before: Sequence[tuple[str, str]], after: Sequence[tuple[str, str]], held: frozenset[str]) -> frozenset[str]:
-    """The request ids that an admission or a move put ahead of a held row. ``before`` and ``after`` are the queue in claim order (admission id, request id), redirects left out; a row missing from ``before`` waited behind all of it, so an admission holds at most its own row. A Stop holds the rows queued when it lands and a later row waits behind them; one put ahead must be held too, or it would run in a stopped queue. ``seq`` cannot tell: a row that took another's place is newer than the rows it stands ahead of."""
+    """The request ids that an admission or a move put ahead of a held row. ``before`` and ``after`` are the queue in claim order (admission id, request id), without redirects for an admission, which never holds one; a row missing from ``before`` waited behind all of it, so an admission holds at most its own row. A Stop holds the rows queued when it lands and a later row waits behind them; one put ahead must be held too, or it would run in a stopped queue. ``seq`` cannot tell: a row that took another's place is newer than the rows it stands ahead of."""
     def held_behind(order):
         behind, seen = {}, frozenset()
         for admission_id, request_id in reversed(order):
