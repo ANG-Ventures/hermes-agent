@@ -50,6 +50,7 @@ _SELECT_TIMEOUT_S = 120.0   # it reads every text of the bank once
 _DELETE_WAIT_S = 30.0   # one tool call waits this long for writes of the memories it deletes (a retain takes 7 s at p50)
 _DELETE_POLL_S = 0.5
 _DELETE_CALL_S = 300.0  # one tool call starts no delete after this; the tools are given 420 s
+_QUEUED_HERE = "queued on this machine"   # the state of a save that no worker has sent to the store yet
 _HOLD_S = 300.0         # the queue drops the write that a delete held when no answer came in this time; longer than any one request to the store
 _FACT = "fact:"         # what the id of one fact starts with (hindsight/ext/fleet_curate.py's own form)
 
@@ -82,15 +83,16 @@ class Closed(RuntimeError):
     """The store refused a retain: a fact of its document was deleted, and that document takes no text any more."""
 
 
-def _way_out(saves: str, queued: str = "") -> str:
-    """What the agent that reads a refusal can do about the open save behind it. ``saves``: its state, or several. ``queued``: the
-    document of one that waits on this machine. Nothing sends a captured turn while capture is off, so waiting may not end it."""
-    if queued:
-        return (f"ask again later; if it still waits, mem0_delete by id {queued} alone (no delete_linked, no confirm_token) "
-                "drops it and deletes every fact saved with it")
-    if "failed" in saves or "cancelled" in saves:
-        return "that save does not end by itself: mem0_delete by this id alone (no delete_linked, no confirm_token) deletes this memory and drops that save"
-    return "that save ends by itself: ask again later"
+def _way_out(saves: str, doc: str) -> str:
+    """What the agent that reads a refusal can do about the open save of ``doc`` behind it. ``saves``: its state, or several.
+    Nothing sends a captured turn while capture is off, so waiting may not end one that is queued here."""
+    here = saves == _QUEUED_HERE
+    if not here and "failed" not in saves and "cancelled" not in saves:
+        return "that save ends by itself: ask again later"
+    return (("" if here else "that save does not end by itself: ")
+            + f"mem0_delete by id {doc} alone (no delete_linked, no confirm_token) drops it and deletes the WHOLE saved turn, every fact "
+            "in it, not only the one asked for; use it only if all of it should go, otherwise leave it"
+            + (" and ask again later" if here else ""))
 
 
 class KeptLive(RuntimeError):
@@ -98,8 +100,8 @@ class KeptLive(RuntimeError):
 
     kept = rejected = True
 
-    def __init__(self, saves: str = "", queued: str = ""):
-        super().__init__(f"left alone: a save of it is {saves}; {_way_out(saves, queued)}" if saves else "left alone: it is live, so nothing replaced it for good")
+    def __init__(self, saves: str = "", doc: str = ""):
+        super().__init__(f"left alone: a save of it is {saves}; {_way_out(saves, doc)}" if saves else "left alone: it is live, so nothing replaced it for good")
 
 
 class Changed(RuntimeError):
@@ -107,12 +109,12 @@ class Changed(RuntimeError):
     state). The message is a 4xx: asking again is no use."""
 
     rejected = True
-    shown = 300   # how much of the message a reply shows: the way out comes last
+    shown = 500   # how much of the message a reply shows: the way out comes last
 
-    def __init__(self, saves: str = "", queued: str = ""):
+    def __init__(self, saves: str = "", doc: str = ""):
         super().__init__("refused (HTTP 409): " + (f"a save of this memory is {saves}" if saves else
                          "this memory changed since the delete was confirmed") + ", so it was not deleted"
-                         + (f"; {_way_out(saves, queued)}" if saves else ""))
+                         + (f"; {_way_out(saves, doc)}" if saves else ""))
 
 
 class FactGone(RuntimeError):
@@ -188,7 +190,7 @@ class HindsightClient(_DirectRestMem0Client):
 
     # ---- transport ---------------------------------------------------------
     def _request(self, method, path, *, body=None, params=None, headers=None, missing_ok=False, busy_ok=False,
-                 **extra):
+                 doc="", **extra):
         headers = {"X-Fleet-Caller": self._agent_id, **(headers or {})}
         if self._key:
             headers["Authorization"] = f"Bearer {self._key}"
@@ -199,7 +201,7 @@ class HindsightClient(_DirectRestMem0Client):
             if e.code == 404 and missing_ok and self._object_missing(e):
                 return None
             if e.code == 409 and (why := {"live": KeptLive, "changed": Changed}.get(self._answer(e).get("reason"))):
-                raise why(str(self._answer(e).get("saves") or "")) from None
+                raise why(str(self._answer(e).get("saves") or ""), doc) from None
             if e.code == 409 and busy_ok:   # /ext/fleet/memory-delete: a worker is writing it, nothing was changed
                 return False
             if e.code == 503 and busy_ok and self._detail(e).startswith("not applied"):   # its own word, not a proxy's
@@ -564,13 +566,13 @@ class HindsightClient(_DirectRestMem0Client):
         confirmed: it is not taken out, and the memory is left alone."""
         self._require_writable()
         if terms and self.has_queued(doc):
-            raise (KeptLive if terms.get("linked") else Changed)("queued on this machine", doc)
+            raise (KeptLive if terms.get("linked") else Changed)(_QUEUED_HERE, doc)
         held = 0.0 if terms else self._hold_queued(doc, erase=erase)
         if held is None:
             return False
         try:
             done = self._request("POST", "/ext/fleet/memory-delete", body={"bank_id": self.bank, "id": memory_id, **terms},
-                                 missing_ok=True, busy_ok=True)
+                                 missing_ok=True, busy_ok=True, doc=doc)
         except Exception as e:
             self._end_hold_after(e, doc, held)
             raise
