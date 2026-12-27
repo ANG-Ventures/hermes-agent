@@ -1494,7 +1494,8 @@ def test_the_start_line_lets_default_host_loops_through_up_to_the_cap(root, load
         assert kanban_db_graph.running_host_loops(conn) == 2
         assert all(res.placement_waits[t].startswith("studio_load ") for t in (out, cards[2]))
         assert _held_dispatch(conn)[1] == []                    # counted from the board, not from the tick
-        kb.complete_task(conn, cards[0], summary="done")
+        # force: the made-up worker pid 4242 can be a live process of the test host, and then a plain close is refused.
+        kb.complete_task(conn, cards[0], summary="done", force=True)
         assert _held_dispatch(conn)[1] == [(cards[2], True)]    # an ended run gives its place back
         load1[0] = 10.0
         assert _held_dispatch(conn)[1] == [(out, False)]
