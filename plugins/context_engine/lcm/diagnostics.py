@@ -100,7 +100,7 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
     elif name in {"messages_fts_integrity", "nodes_fts_integrity", "fts_index_sync"}:
         if status == "warn" and isinstance(detail, dict) and detail.get("status") == "unchecked":
             action = DOCTOR_ACTION_INSPECT
-            command = "rerun `/lcm doctor` with read-write SQLite access if a deep FTS integrity result is needed"
+            command = "see the detail for why; `/lcm doctor repair` does the deep FTS check by hand and may block saves meanwhile"
             warning_only = True
             rationale = "the deep FTS check could not run, but this is not evidence that the index is corrupt"
         else:
