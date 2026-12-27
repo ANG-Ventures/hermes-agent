@@ -9,7 +9,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from gateway.config import PlatformConfig
+from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.delivery import DeliveryRouter, DeliveryTarget
 from gateway.platforms import base
 from plugins.platforms.discord.adapter import DiscordAdapter
 
@@ -39,17 +40,24 @@ class Channel:
         return [next(f"part-{n}" for n in (1, 2, 3) if f"part-{n}" in text) for text in self.shown]
 
 
-@pytest.fixture
-def send(monkeypatch):
-    async def no_wait(_delay):
+@pytest.fixture(autouse=True)
+def no_wait(monkeypatch):
+    async def sleep(_delay):
         return None
 
-    monkeypatch.setattr(base.asyncio, "sleep", no_wait)
+    monkeypatch.setattr(base.asyncio, "sleep", sleep)
 
+
+def _adapter(channel):
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
+    adapter._client = MagicMock(get_channel=lambda _id: channel, user=SimpleNamespace(id=1))
+    return adapter
+
+
+@pytest.fixture
+def send():
     def run(channel, reply=REPLY):
-        adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
-        adapter._client = MagicMock(get_channel=lambda _id: channel, user=SimpleNamespace(id=1))
-        return asyncio.run(adapter._send_with_retry("555", reply, reply_to="77", metadata={"notify": True}))
+        return asyncio.run(_adapter(channel)._send_with_retry("555", reply, reply_to="77", metadata={"notify": True}))
 
     return run
 
@@ -84,3 +92,16 @@ def test_a_part_with_no_answer_may_have_arrived_and_is_not_posted_again(send, re
     result = send(channel, reply)
     assert not result.success and base.BasePlatformAdapter._is_timeout_error(result.error)
     assert channel.parts() == shown
+
+
+def test_a_retry_that_gets_no_answer_is_not_followed_by_a_plain_text_copy(send):
+    channel = Channel({1: ConnectionResetError("connection reset"), 2: asyncio.TimeoutError()}, lands=(2,))
+    assert not send(channel).success and channel.parts() == ["part-1"]
+
+
+def test_a_cron_report_cut_after_its_first_part_ends_as_three_messages():
+    """The live cron send goes through the router, which has no retry of its own."""
+    channel = Channel({2: ConnectionResetError("connection reset")})
+    router = DeliveryRouter(GatewayConfig(), {Platform.DISCORD: _adapter(channel)})
+    result = asyncio.run(router._deliver_to_platform(DeliveryTarget.parse("discord:555"), REPLY, {"job_id": "report"}))
+    assert result.success and channel.parts() == ["part-1", "part-2", "part-3"]

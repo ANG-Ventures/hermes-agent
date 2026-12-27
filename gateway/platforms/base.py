@@ -4566,9 +4566,6 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             or result.retry_after is not None
             or self._is_retryable_error(error_str)
         )
-        # Timeouts: not safe to retry (may have delivered) and not a formatting error.
-        if not is_network and self._is_timeout_error(error_str):
-            return result
         if is_network:
             # A server-requested retry_after (Telegram FloodWait) overrides backoff, once per send.
             server_retry_after = result.retry_after
@@ -4648,6 +4645,8 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         if self._is_partial_delivery(result):
             # Part of a split payload is already on screen; a plain-text re-send of the whole would duplicate it.
             logger.warning("[%s] Send failed after partial delivery: %s — not re-sending as plain text", self.name, error_str)
+            return result
+        if self._is_timeout_error(error_str):  # first try or a retry: it may have arrived, so nothing is sent again
             return result
         logger.warning("[%s] Send failed: %s — trying plain-text fallback", self.name, error_str)
         fallback_result = await self._send_plain_fallback(chat_id, content, reply_to=reply_to, metadata=metadata)
