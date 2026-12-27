@@ -132,6 +132,33 @@ def test_update_prunes_only_its_own_snapshots(profiles, monkeypatch, capsys):
     assert (profiles["default"] / "state-snapshots" / new).is_dir()
 
 
+@pytest.mark.parametrize("damage", [b'{"label": "pre-upd', b"\xff\xfe\x80", b"[]", b"[" * 200_000, None],
+                         ids=["truncated", "not-utf8", "not-an-object", "nested-too-deep", "missing"])
+def test_damaged_old_manifest_is_named_and_does_not_stop_the_update_snapshot(profiles, monkeypatch, capsys, damage):
+    from hermes_cli.update_cmd import _run_pre_update_backup
+
+    monkeypatch.setenv("HERMES_HOME", str(profiles["default"]))
+    damaged, good = {}, {}
+    for home in profiles.values():
+        root = home / "state-snapshots"
+        old = [backup.create_quick_snapshot(label="pre-update", hermes_home=home, keep=9) for _ in range(3)]
+        damaged[root], good[root] = old[1], {old[0], old[2]}
+        manifest = root / old[1] / "manifest.json"
+        manifest.unlink()
+        if damage is not None:
+            manifest.write_bytes(damage)
+    capsys.readouterr()
+
+    new = _run_pre_update_backup(Namespace(no_backup=False, backup=False))
+
+    lines = capsys.readouterr().out.splitlines()
+    assert new and not any("FAILED" in ln for ln in lines)
+    for root, snap_id in damaged.items():
+        left = {p.name for p in root.iterdir()}
+        assert snap_id in left and not left & good[root] and len(left) == 2
+        assert [ln for ln in lines if ln.startswith(f"  Kept snapshot {snap_id} in {root}:")]
+
+
 class TestPerProfileCronRestore:
     def test_lost_jobs_restored_from_own_snapshot(self, profiles):
         snaps = backup.create_pre_update_snapshots_all_profiles(
