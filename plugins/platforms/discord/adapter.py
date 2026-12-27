@@ -415,6 +415,8 @@ try:
 except ImportError:
     from ffmpeg_utils import resolve_ffmpeg_executable
 
+from plugins.platforms.discord.restart_backfill_window import (
+    ConnectionOutageState, DiscordOutageMixin, anchor_epoch, read_missed_window, warn_uncovered_span)
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 
 from gateway.config import Platform, PlatformConfig, discord_channel_id_from_link
@@ -865,7 +867,7 @@ class _DiscordDeadChannelTracker:
             return str(channel_id or "").strip() in self._ids
 
 
-class _DiscordRestartRecoveryState:
+class _DiscordRestartRecoveryState(ConnectionOutageState):
     """Durable state for restart drain-window message recovery (SPEC D-4).
 
     Two artifacts, atomic-JSON persisted under the gateway state dir (mirrors
@@ -879,6 +881,8 @@ class _DiscordRestartRecoveryState:
        active channels.
     2. ``shutdown_ts``: float epoch written on graceful shutdown — the scan
        anchor for backfill-on-reconnect.
+    3. ``connection_lost_ts``: float epoch of the first loss of the current
+       outage; present only until a reconnect sweep completes.
 
     Persistence is COALESCED and OFF-LOOP: ``mark_channel_active`` only updates
     memory and wakes a ``CoalescingJsonWriter`` thread, which writes at most once
@@ -939,6 +943,7 @@ class _DiscordRestartRecoveryState:
                     self._active_channels[str(cid)] = float(ts)
                 except (TypeError, ValueError):
                     continue
+        self._load_outage(data.get("connection_lost_ts"))
         raw_shutdown = data.get("shutdown_ts")
         if raw_shutdown is not None:
             try:
@@ -963,6 +968,7 @@ class _DiscordRestartRecoveryState:
             return {
                 "active_channels": dict(self._active_channels),
                 "shutdown_ts": self._shutdown_ts,
+                **self._outage_snapshot(),
             }
 
     def mark_channel_active(self, channel_id: Any, *, now: Optional[float] = None) -> None:
@@ -1254,7 +1260,8 @@ def _unwrap_backticked_urls(content: str) -> str:
 
 
 class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThreadTitlesMixin, DiscordVoiceInfoMixin,
-                     DiscordSlashAuthMixin, DiscordReactionsMixin, DiscordVaultCodeMixin, DiscordOwnerIntakeMixin, BasePlatformAdapter):
+                     DiscordSlashAuthMixin, DiscordReactionsMixin, DiscordVaultCodeMixin, DiscordOwnerIntakeMixin, DiscordOutageMixin,
+                     BasePlatformAdapter):
     """Discord bot adapter: guild/DM messages, threads, slash commands, button approvals, reactions."""
 
     MAX_MESSAGE_LENGTH = 2000
@@ -2333,7 +2340,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             except Exception:
                 logger.debug("[%s] %s shutdown flush failed", self.name, label, exc_info=True)
 
-        await _flush("restart-recovery", "_restart_recovery", shutdown_ts=time.time())
+        stopped_at = time.time()
+        # A stop starts an outage too: failed connects after it re-stamp shutdown_ts, never the loss time.
+        self._note_connection_lost(stopped_at)
+        await _flush("restart-recovery", "_restart_recovery", shutdown_ts=stopped_at)
         await _flush("non-conversational ids", "_nonconversational_messages")
         await _flush("dead-channel ids", "_dead_channels")
         # Cancel the liveness probe first so it can't fire a spurious fatal
@@ -5977,44 +5987,19 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     # ── Restart drain-window recovery: the reconnect sweep (Phase 3) ─────────
 
     def _restart_backfill_anchor_snowflake(
-        self, now: float, lookback_s: float
+        self, now: float, lookback_s: float, *, outage: bool = True
     ) -> _Snowflake:
-        """Compute the ``after=`` anchor for the history scan (D-3).
-
-        ``ANCHOR = max(shutdown_ts - margin, now - lookback)`` as a Discord
-        snowflake. Two bounds, and the ``max`` picks the more-recent (tighter):
-
-        - ``shutdown_ts - margin`` — the "since we went down" anchor. The
-          graceful ``shutdown_ts`` is stamped in ``disconnect()`` at drain-END
-          (the adapter tears down *after* the up-to-180s agent drain), but the
-          lost messages arrived *during* that drain — i.e. up to a full
-          drain-duration BEFORE ``shutdown_ts``. So ``margin`` must exceed the
-          drain window (default 180s) + the reconnect gap to reach back before
-          the earliest lost message. ``_RESTART_BACKFILL_ANCHOR_MARGIN_S`` = 300
-          (180s drain + 120s headroom, matching the safe-restart budgets).
-        - ``now - lookback`` — the absolute floor (default 900s) that bounds a
-          multi-hour outage so we never scan hours of history (accepting that a
-          >lookback outage misses its oldest messages; documented R-5).
-
-        With ``margin`` (300s) < ``lookback`` (900s), a normal short restart
-        anchors at ``shutdown_ts - 300`` (a tight ~5-min scan that still reaches
-        before the drain), and only a long outage falls back to the floor. The
-        earlier bug used ``lookback`` as the margin, which made
-        ``shutdown_ts - lookback ≤ now - lookback = floor`` in every case — the
-        ``shutdown_ts`` branch was dead and every scan silently used the floor.
-        Over-broad is always safe — the transcript authority (INV-1) dedups
-        anything already processed; the anchor only bounds how far back to look,
-        never correctness.
-        """
-        floor = now - lookback_s
-        shutdown_ts = self._restart_recovery.shutdown_ts
-        if shutdown_ts is not None:
-            anchor_epoch = max(shutdown_ts - _RESTART_BACKFILL_ANCHOR_MARGIN_S, floor)
-        else:
-            anchor_epoch = floor
+        """The ``after=`` anchor for the history scan (D-3), as a Discord snowflake; see ``anchor_epoch``.
+        ``outage=False`` leaves the connection loss out: the anchor from the shutdown alone."""
+        lost_ts = self._restart_recovery.connection_lost_ts if outage else None
+        warn_uncovered_span(self.name, now=now, lookback_s=lookback_s, connection_lost_ts=lost_ts)
+        anchor = anchor_epoch(
+            now=now, lookback_s=lookback_s, margin_s=_RESTART_BACKFILL_ANCHOR_MARGIN_S,
+            shutdown_ts=self._restart_recovery.shutdown_ts, connection_lost_ts=lost_ts,
+        )
         # Discord snowflake: (ms_since_discord_epoch << 22). Discord epoch =
         # 2015-01-01T00:00:00Z = 1420070400000 ms.
-        anchor_ms = int(anchor_epoch * 1000) - 1420070400000
+        anchor_ms = int(anchor * 1000) - 1420070400000
         anchor_ms = max(anchor_ms, 0)
         return _Snowflake(anchor_ms << 22)
 
@@ -6140,7 +6125,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             per_channel_limit = self._discord_restart_backfill_limit()
             max_channels = self._discord_restart_backfill_max_channels()
 
+            losses = self._restart_recovery.connection_losses
             anchor = self._restart_backfill_anchor_snowflake(now, lookback_s)
+            restart_anchor = self._restart_backfill_anchor_snowflake(now, lookback_s, outage=False)
             channel_ids = self._restart_recovery.recent_channels(lookback_s, now=now)
             # Channels quiet for longer than the lookback can still have a message
             # sent DURING the restart. Add the known ones the client cache says
@@ -6149,6 +6136,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 anchor, exclude=set(channel_ids), now=now
             )
             if not channel_ids:
+                self._restart_recovery.mark_outage_swept(losses, floor=now - lookback_s)
                 return  # first boot / no recent activity (D-9)
             channel_ids = channel_ids[:max_channels]
 
@@ -6157,6 +6145,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             skipped_held = 0
             reinject_failed = 0
             unanswerable_channels = 0
+            unread_channels = 0
             scanned_channels = 0
 
             store = getattr(self, "_session_store", None)
@@ -6177,11 +6166,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
                     # Collect candidates oldest-first so re-injection order ==
                     # execution order (INV-5).
-                    candidates: list[Any] = []
-                    async for msg in channel.history(
-                        after=anchor, oldest_first=True, limit=per_channel_limit
-                    ):
-                        candidates.append(msg)
+                    candidates, read_ok = await read_missed_window(
+                        channel, anchor=anchor, restart_anchor=restart_anchor, limit=per_channel_limit)
+                    unread_channels += not read_ok
 
                     channel_unanswerable = False
                     for msg in candidates:
@@ -6248,6 +6235,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     if channel_unanswerable:
                         unanswerable_channels += 1
                 except Exception:
+                    unread_channels += 1
                     logger.debug(
                         "[%s] backfill: channel %s sweep failed (fail-open)",
                         self.name, channel_id, exc_info=True,
@@ -6270,6 +6258,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 self.name, scanned_channels, reinject_attempts, skipped_in_transcript,
                 skipped_held, reinject_failed, unanswerable_channels,
             )
+            self._restart_recovery.mark_outage_swept(
+                losses, floor=now - lookback_s,
+                recovered=not (reinject_failed or unanswerable_channels or unread_channels))
 
     def _history_message_is_conversational(
         self, msg: Any, *, include_other_bots: bool = False
