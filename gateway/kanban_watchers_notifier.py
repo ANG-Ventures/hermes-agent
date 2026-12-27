@@ -626,6 +626,17 @@ def board_facts(kb: Any, conn: Any, slug: str, sub: dict, events: list, task: An
             "ready_state": ready_state, "auto": auto}
 
 
+def _readable_payloads(events: list) -> list:
+    """The events, a payload that is JSON but no object dropped: everything after the claim reads payloads by key.
+    The event still posts, without its details."""
+    for ev in events:
+        if ev.payload is not None and not isinstance(ev.payload, dict):
+            logger.warning("kanban notifier: event %s (%s) of %s has a payload that is no object (%s); it is "
+                           "delivered without it", ev.id, ev.kind, ev.task_id, type(ev.payload).__name__)
+            ev.payload = None
+    return events
+
+
 def _no_facts() -> dict:
     return {**{key: {} for key in _EVENT_KEYED_FACTS}, "home_echo_ids": set(), "auto": {}}
 
@@ -727,7 +738,10 @@ class _Collector:
                 logger.debug("kanban notifier: skipping duplicate board slug %s for DB %s", slug, resolved_db_path)
                 continue
             seen_db_paths.add(resolved_db_path)
-            self.collect_board(slug)
+            try:
+                self.collect_board(slug)
+            except Exception as exc:  # health: allow BLE001 -- the claims of the boards before it are still delivered
+                logger.warning("kanban notifier: board %s skipped this tick: %s", slug, exc)
         return self.deliveries
 
     # -- the board on another computer --
@@ -749,7 +763,7 @@ class _Collector:
             return self.deliveries
         rows: list[dict[str, Any]] = [
             {"sub": wanted[got["i"]]["sub"], "old_cursor": got["old_cursor"], "cursor": got["cursor"],
-             "board": wanted[got["i"]]["board"], "events": [self.kb.Event(**ev) for ev in got["events"]],
+             "board": wanted[got["i"]]["board"], "events": _readable_payloads([self.kb.Event(**ev) for ev in got["events"]]),
              "task": self.kb.Task(**got["task"]) if got["task"] else None} for got in claimed]
         # Boomerang-wake keeps its retry counters in a file on THIS computer and its child works the card: off
         # while the board is away, so every wake surfaces (what its stop file does).
@@ -878,6 +892,7 @@ class _Collector:
     def _claim_for_sub(self, conn: Any, slug: str, sub: dict) -> Optional[dict]:
         """Claim one subscription's unseen events and read what the delivery decides with; None when skipped or
         nothing new."""
+        from hermes_cli.kanban_db_ioerr import note_board_ioerr
         if not self._routable(sub):
             return None
         old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
@@ -886,9 +901,25 @@ class _Collector:
         )
         if not events:
             return None
-        task = self.kb.get_task(conn, sub["task_id"])
-        extra, ask = self._local_inputs(slug, sub, events, task, auto=self.auto_on)
-        facts = board_facts(self.kb, conn, slug, sub, events, task, ask, self.tick)
+        # The cursor has moved: from here a failure puts it back or delivers with less.
+        events = _readable_payloads(events)
+        try:
+            task = self.kb.get_task(conn, sub["task_id"])
+            extra, ask = self._local_inputs(slug, sub, events, task, auto=self.auto_on)
+        except Exception:
+            try:
+                sub_op(slug, "rewind_notify_cursor", sub, claimed_cursor=cursor, old_cursor=old_cursor)
+            except Exception as put_exc:  # health: allow BLE001 -- the read's own error is raised below
+                logger.error("kanban notifier: claim for %s on board %s not put back, events %s may be lost: %s",
+                             sub["task_id"], slug, [ev.id for ev in events], put_exc)
+            raise
+        try:
+            facts = board_facts(self.kb, conn, slug, sub, events, task, ask, self.tick)
+        except Exception as exc:  # health: allow BLE001 -- a line or a wake too many, never one too few
+            logger.warning("kanban notifier: no board facts for %s on board %s (%s); delivering without the "
+                           "redundant-notification filters", sub["task_id"], slug, exc)
+            note_board_ioerr(exc, where="notifier:facts", board=slug, conn=conn)
+            facts = _no_facts()
         logger.debug("kanban notifier: claimed %d event(s) for %s on board %s cursor %s→%s",
                      len(events), sub["task_id"], slug, old_cursor, cursor)
         return self._delivery({"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events,

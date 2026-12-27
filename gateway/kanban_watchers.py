@@ -2195,6 +2195,7 @@ class GatewayKanbanWatchersMixin:
         self._kanban_lifecycle_digest = lifecycle_digest
         from gateway import kanban_home_route as _hr
         from gateway import kanban_notify_suppress as _ns
+        from gateway import kanban_notifier_settle as _settle
         from gateway import kanban_wake_defer as _defer
 
         home_cache: _hr.HomeCache = getattr(self, "_kanban_home_cache", None) or _hr.HomeCache()
@@ -2218,8 +2219,10 @@ class GatewayKanbanWatchersMixin:
         _GC_INTERVAL_SECONDS = 3600.0
         _gc_next_at = 0.0  # 0 → sweep on the first tick after startup
 
-        while self._running:
+        _waiting: list = []  # claimed, not begun when an earlier delivery of the tick raised
+        while self._running or _waiting:
             try:
+                deliveries, _waiting = _waiting, []
                 _gc_due = time.monotonic() >= _gc_next_at
                 _gc_retention_days = 30
                 if _gc_due:
@@ -2243,7 +2246,7 @@ class GatewayKanbanWatchersMixin:
                         gc_retention_days=_gc_retention_days, home_cache=home_cache,
                     )
 
-                deliveries = await asyncio.to_thread(_collect)
+                deliveries = deliveries or await asyncio.to_thread(_collect)
                 lifecycle_channel = _resolve_lifecycle_channel() if deliveries else None
                 # t_0b3f66c2: chats where a session's own send-back posts no line.
                 _own_echo_muted = (
@@ -2272,7 +2275,7 @@ class GatewayKanbanWatchersMixin:
 
                 lane_dedupe.solo = _li.foreign_card
                 lane_dedupe.plan(deliveries)
-                for d in deliveries:
+                for d in _settle.each_delivery(deliveries):
                     sub = d["sub"]
                     task = d["task"]
                     board_slug = d.get("board")
@@ -2282,9 +2285,7 @@ class GatewayKanbanWatchersMixin:
                     except ValueError:
                         # Unknown platform string; skip and advance cursor so
                         # we don't replay forever.
-                        await _to_thread_process_service(
-                            self._kanban_advance, sub, d["cursor"], board_slug,
-                        )
+                        await _settle.settle(self, d)
                         continue
                     sub_profile = sub.get("notifier_profile") or ""
                     # Route via the SAME chokepoint the authorization path uses
@@ -2442,7 +2443,13 @@ class GatewayKanbanWatchersMixin:
                     # Events whose passive line was confirmed delivered; only
                     # these may have their wake skipped as a self-echo.
                     _sent_event_ids: set[int] = set()
+                    d["posted"] = _sent_event_ids  # what a put-back must not post again
+                    _posted_before = int(sub.get("last_ping_event_id") or 0)
+                    _given_up = _settle.given_up(self)
                     for ev in d["events"]:
+                        d["at"] = ev.id
+                        if (board_slug, ev.id) in _given_up:
+                            continue
                         kind = ev.kind
                         lane_key = None
                         _fold = None  # t_dcc4ed08: operator-batch fold key for the digest
@@ -2722,6 +2729,9 @@ class GatewayKanbanWatchersMixin:
                             )
                         elif ev.id in _alerts_ids:
                             continue  # t_5763e008: the wake into the #alerts home is the delivery
+                        if ev.id <= _posted_before:
+                            _sent_event_ids.add(ev.id)  # posted by an earlier try that was put back
+                            continue
                         # Handoff artifacts upload only beside a line posted
                         # NOW to a conversation (subscriber chat or an
                         # immediate home line). A log-channel line or a held
@@ -2941,35 +2951,15 @@ class GatewayKanbanWatchersMixin:
                                 # Reset the failure counter on success.
                                 sub_fail_counts.pop(sub_key, None)
                         except Exception as exc:
-                            fails = sub_fail_counts.get(sub_key, 0) + 1
-                            sub_fail_counts[sub_key] = fails
-                            logger.warning(
-                                "kanban notifier: send failed for %s on %s "
-                                "(attempt %d/%d): %s",
-                                sub["task_id"], platform_str, fails,
-                                MAX_SEND_FAILURES, exc,
-                            )
-                            if fails >= MAX_SEND_FAILURES or _target_gone:
-                                logger.warning(
-                                    "kanban notifier: dropping subscription "
-                                    "%s on %s after %d consecutive send failures",
-                                    sub["task_id"], platform_str, fails,
-                                )
-                                await _to_thread_process_service(self._kanban_unsub, sub, board_slug)
-                                sub_fail_counts.pop(sub_key, None)
-                            else:
-                                await _to_thread_process_service(
-                                    self._kanban_rewind,
-                                    sub,
-                                    d["cursor"],
-                                    d.get("old_cursor", 0),
-                                    board_slug,
-                                )
-                            # Rewind the pre-send claim on transient failure so
-                            # a later tick can retry. After too many failures,
+                            # Put back so a later tick can retry. After too many failures,
                             # dropping the subscription is the terminal action.
+                            await _settle.delivery_failed(
+                                self, d, f"send failed for {sub['task_id']} on {platform_str}", exc,
+                                noun="send failures", gone=_target_gone,
+                            )
                             break
                     else:
+                        d["at"] = None
                         # All text pings delivered (or intentionally skipped
                         # for non-push adapters, whose delivery is the wake
                         # self-post below). Whether the cursor may advance now
@@ -3218,17 +3208,13 @@ class GatewayKanbanWatchersMixin:
                             except OSError as _persist_exc:
                                 # The deferred wake is not durable: do not
                                 # acknowledge the events. Rewind the claim so
-                                # the next tick retries; the passive line may
-                                # post again, which beats a lost wake.
+                                # the next tick retries.
                                 logger.warning(
                                     "kanban wake deferred for %s on %s/%s not persisted (%s); "
                                     "claim rewound for retry",
                                     sub["task_id"], platform_str, sub["chat_id"], _persist_exc,
                                 )
-                                await _to_thread_process_service(
-                                    self._kanban_rewind, sub, d["cursor"],
-                                    d.get("old_cursor", 0), board_slug,
-                                )
+                                await _settle.put_back(self, d)
                                 continue
                             _wake_kinds = set()
 
@@ -3259,33 +3245,11 @@ class GatewayKanbanWatchersMixin:
                                 )
                                 sub_fail_counts.pop(sub_key, None)
                             except Exception as _wk_err:
-                                fails = sub_fail_counts.get(sub_key, 0) + 1
-                                sub_fail_counts[sub_key] = fails
-                                logger.warning(
-                                    "kanban notifier: wake self-post failed "
-                                    "for %s (attempt %d/%d): %s",
-                                    sub["task_id"], fails,
-                                    MAX_SEND_FAILURES, _wk_err, exc_info=True,
+                                # Put back so the next tick retries it: the event is NOT lost.
+                                await _settle.delivery_failed(
+                                    self, d, f"wake self-post failed for {sub['task_id']}", _wk_err,
+                                    noun="wake failures", exc_info=True,
                                 )
-                                if fails >= MAX_SEND_FAILURES:
-                                    logger.warning(
-                                        "kanban notifier: dropping subscription "
-                                        "%s on %s after %d consecutive wake failures",
-                                        sub["task_id"], platform_str, fails,
-                                    )
-                                    await _to_thread_process_service(self._kanban_unsub, sub, board_slug)
-                                    sub_fail_counts.pop(sub_key, None)
-                                else:
-                                    # Rewind the pre-send claim so the next
-                                    # tick retries the self-post — the event
-                                    # is NOT lost.
-                                    await _to_thread_process_service(
-                                        self._kanban_rewind,
-                                        sub,
-                                        d["cursor"],
-                                        d.get("old_cursor", 0),
-                                        board_slug,
-                                    )
                                 continue
 
                         async def _push_wake() -> None:
@@ -3376,33 +3340,11 @@ class GatewayKanbanWatchersMixin:
                                 await _push_wake()
                                 sub_fail_counts.pop(sub_key, None)
                             except Exception as _wk_err:
-                                fails = sub_fail_counts.get(sub_key, 0) + 1
-                                sub_fail_counts[sub_key] = fails
-                                logger.warning(
-                                    "kanban notifier: wake-only delivery failed "
-                                    "for %s (attempt %d/%d): %s",
-                                    sub["task_id"], fails,
-                                    MAX_SEND_FAILURES, _wk_err, exc_info=True,
+                                # Put back so the next tick retries it: the event is NOT lost.
+                                await _settle.delivery_failed(
+                                    self, d, f"wake-only delivery failed for {sub['task_id']}", _wk_err,
+                                    noun="wake failures", exc_info=True,
                                 )
-                                if fails >= MAX_SEND_FAILURES:
-                                    logger.warning(
-                                        "kanban notifier: dropping subscription "
-                                        "%s on %s after %d consecutive wake failures",
-                                        sub["task_id"], platform_str, fails,
-                                    )
-                                    await _to_thread_process_service(self._kanban_unsub, sub, board_slug)
-                                    sub_fail_counts.pop(sub_key, None)
-                                else:
-                                    # Rewind the pre-send claim so the next
-                                    # tick retries the wake — the event is
-                                    # NOT lost.
-                                    await _to_thread_process_service(
-                                        self._kanban_rewind,
-                                        sub,
-                                        d["cursor"],
-                                        d.get("old_cursor", 0),
-                                        board_slug,
-                                    )
                                 continue
 
                         # Delivery complete (text ping for push adapters, wake
@@ -3410,9 +3352,7 @@ class GatewayKanbanWatchersMixin:
                         # push subs): advance cursor. The cursor is the dedup
                         # mechanism — it prevents re-delivery of the same
                         # event on subsequent ticks.
-                        await _to_thread_process_service(
-                            self._kanban_advance, sub, d["cursor"], board_slug,
-                        )
+                        await _settle.settle(self, d)
                         if not _is_push_adapter:
                             # Nothing left to deliver on this path (the wake,
                             # if any, already succeeded above).
@@ -3444,7 +3384,9 @@ class GatewayKanbanWatchersMixin:
                                 self._kanban_unsub, sub, board_slug,
                             )
             except Exception as exc:
-                logger.warning("kanban notifier tick failed: %s", exc)
+                _waiting = await _settle.after_exception(self, deliveries, exc)
+                if _waiting:
+                    continue
             if len(lifecycle_digest):
                 try:
                     await lifecycle_digest.flush(time.time())
