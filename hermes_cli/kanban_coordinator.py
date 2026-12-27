@@ -1000,6 +1000,8 @@ def at_home(reader: str, pointer: Optional[Pointer] = None, /, **kwargs: Any) ->
                      capture=True, timeout=NOTIFY_S if reader.startswith("notify-") else CALL_S)
     except subprocess.TimeoutExpired as exc:    # the home may have run it: for the caller, an answer that was lost
         raise KanbanBoardAway(f"{pointer.line()}; it did not answer {reader} within {exc.timeout:.0f} s") from None
+    except OSError as exc:                      # ssh did not start (no file handle, no process slot): not asked
+        raise KanbanBoardAway(f"{pointer.line()}; {reader} could not be sent: {exc}") from None
     if done.returncode or not done.stdout.strip():
         raise KanbanBoardAway(f"{pointer.line()}; it did not answer {reader} (rc {done.returncode}): "
                               f"{done.stderr.strip()[-300:]}")

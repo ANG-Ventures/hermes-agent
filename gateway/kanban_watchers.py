@@ -2729,7 +2729,7 @@ class GatewayKanbanWatchersMixin:
                         # 45 empty-content uploads/24 h in #logs).
                         _art_paths: list[str] = []
                         _art_upload = False
-                        if kind in ("completed", "review_requested"):
+                        if kind in ("completed", "review_requested") and not d.get("files_elsewhere"):
                             try:
                                 _art_paths = self._kanban_artifact_paths(
                                     send_adapter, getattr(ev, "payload", None), task,

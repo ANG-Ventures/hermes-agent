@@ -3,7 +3,8 @@
 Every call to the board's home can go unanswered after the home ran it. Two things must then not be forgotten, also
 over a gateway restart, so they are kept in ``<HERMES_HOME>/gateway/kanban_home_link.json``:
 
-* a claim whose answer never arrived: the home may have moved those cursors, so each is put back;
+* a claim: the home may move those cursors and its answer never arrive, so each put-back is written down before
+  the claim is asked and crossed out when it is answered;
 * a cursor write the delivery loop made after a send (advance, rewind, unsubscribe, ping mark).
 
 Both are ``owed``: subscription operations the home has not confirmed, in the order they were made. The collector
@@ -61,26 +62,30 @@ class HomeLink:
         atomic_json_write(self.path, {"owed": self.owed})
 
     def owe(self, items: list[dict]) -> None:
-        """Remember operations the home has not confirmed. A put-back is not added twice for one subscription."""
+        """Remember operations the home has not confirmed."""
         if not items:
             return
-        now = time.time()
         with self._lock:
-            for item in items:
-                if item["op"] == "unclaim_notify_cursor" and any(
-                        o["op"] == item["op"] and _same_sub(o, item) for o in self.owed):
-                    continue
-                self.owed.append({**item, "at": now})
+            self.owed.extend(dict(item) for item in items)
+            self._save()
+
+    def claim_answered(self, put_backs: list[dict]) -> None:
+        """The home answered a claim: the put-backs written down before it was asked are not owed."""
+        if not put_backs:
+            return
+        with self._lock:
+            self.owed = [o for o in self.owed if not (
+                o["op"] == "unclaim_notify_cursor" and any(_same_sub(o, item) for item in put_backs))]
             self._save()
 
     def settled(self, sent: list[dict], failed: list) -> None:
-        """The home answered for ``sent``: all but those at the ``failed`` places are done. One that fails for
-        :data:`OWED_MAX_AGE_S` is given up."""
+        """The home answered for ``sent``: all but those at the ``failed`` places are done. One its board has
+        refused for :data:`OWED_MAX_AGE_S`, counted from the first refusal, is given up."""
         now = time.time()
         keep = []
         for i in failed:
             item = sent[int(i)]
-            if now - float(item.get("at") or now) > OWED_MAX_AGE_S:
+            if now - float(item.setdefault("refused", now)) > OWED_MAX_AGE_S:
                 logger.error("kanban notifier: %s for %s on board %s was refused by the board's home for over %d "
                              "min and is given up", item["op"], item["sub"].get("task_id"), item["board"],
                              OWED_MAX_AGE_S // 60)

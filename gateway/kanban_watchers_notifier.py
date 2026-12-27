@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import re
 import sqlite3
 from functools import partial
@@ -455,15 +456,21 @@ def home_claim(items: list) -> list[dict]:
 
 def home_sub_ops(items: list) -> list[int]:
     """On the board's home: each ``{board, op, sub, extra}`` a gateway owes, in order (``kanban_db_notify.<op>``
-    for that subscription). The places in ``items`` of those that could not be done; the asker keeps them."""
+    for that subscription). The places in ``items`` of those that could not be done; the asker keeps them. After
+    one that could not be done, the later ones for that subscription are not tried: the asker sends them in order."""
     done: set[int] = set()
+    waits: set[str] = set()
     for i, item, conn in _each_on_its_board(items, "cursor write"):
+        whose = json.dumps([item["board"], item["sub"]], sort_keys=True)
+        if whose in waits:
+            continue
         try:
             if item["op"] not in SUB_OPS:
                 raise ValueError(f"{item['op']} is not a subscription operation")
             getattr(_kbn(), item["op"])(conn, **item["sub"], **item["extra"])
             done.add(i)
         except _ITEM_FAULTS as exc:
+            waits.add(whose)
             logger.warning("kanban notifier: %s skipped for %s on board %s: %s", item["op"],
                            item["sub"].get("task_id"), item["board"], exc)
     return [i for i in range(len(items)) if i not in done]
@@ -777,6 +784,7 @@ class _Collector:
         pointer = away()
         if pointer is not None:
             return self._collect_at_home(pointer)
+        self._settle_owed_here()
         # Enumerate every board on disk, but poll each resolved DB path once. Multiple slugs can point at the same
         # DB when HERMES_KANBAN_DB pins the board path; without this guard one gateway could collect the same
         # subscription/event more than once before advancing the cursor. The extent spans each loop BODY, not just
@@ -805,7 +813,6 @@ class _Collector:
         from gateway.kanban_home_link import home_link
         from hermes_cli.kanban_coordinator import KanbanBoardAway, at_home
         link = home_link(self.runner)
-        asked: list[dict] = []
         try:
             owed = list(link.owed)
             if owed:    # before any claim: a put-back or a rewind still owed decides what there is to claim
@@ -819,14 +826,17 @@ class _Collector:
                               gc_days=self.gc_retention_days if self.gc_due else 0)
             wanted = [item for item in pending
                       if self._routable(item["sub"]) and not link.owes(item["board"], _sub_key(item["sub"]))]
-            # From here an unanswered call may have moved these cursors on the home.
             asked = [{"board": item["board"], **_sub_key(item["sub"]),
                       "old_cursor": int(item["sub"].get("last_event_id") or 0)} for item in wanted]
+            # An unanswered claim may have moved these cursors on the home, and this gateway may be stopped
+            # before it knows: the put-backs are on disk before the claim is asked.
+            put_backs = [{"board": item["board"], "op": "unclaim_notify_cursor",
+                          "sub": {key: item[key] for key in _SUB_KEYS}, "extra": {"old_cursor": item["old_cursor"]}}
+                         for item in asked]
+            link.owe(put_backs)
             claimed = at_home("notify-claim", pointer, items=asked) if asked else []
+            link.claim_answered(put_backs)
         except KanbanBoardAway as exc:
-            link.owe([{"board": item["board"], "op": "unclaim_notify_cursor",
-                       "sub": {key: item[key] for key in _SUB_KEYS}, "extra": {"old_cursor": item["old_cursor"]}}
-                      for item in asked])
             link.missed(pointer, exc)
             return self.deliveries
         link.answered(pointer)
@@ -853,10 +863,28 @@ class _Collector:
                 logger.warning("kanban notifier: no board facts for %s from the board's home (%s); delivering "
                                "without the redundant-notification filters", row["sub"]["task_id"], answer["error"])
             facts = _no_facts() if "error" in answer else _facts_from_wire(answer)
-            self.deliveries.append(self._delivery(row, extra, facts))
+            # The owner-wake scan, which at home gives a chat its turn for the children its own close made ready,
+            # reads the copy here and never sees this close: that turn rides this wake, with the line.
+            for ev_id in facts["ready_state"]:
+                extra["self_event_ids"] = set(extra["self_event_ids"]) - {ev_id}
+                facts["suppressed"].pop(ev_id, None)
+                facts["wake_noise"].pop(ev_id, None)
+            # A path in a handoff names a file of the board's home; a file at that path here is another file.
+            self.deliveries.append({**self._delivery(row, extra, facts), "files_elsewhere": True})
         return self.deliveries
 
     # -- the board on this computer --
+
+    def _settle_owed_here(self) -> None:
+        """The board came back to this computer with cursor writes still owed to the home it left: made here."""
+        from gateway.kanban_home_link import home_link
+        link = home_link(self.runner)
+        owed = list(link.owed)
+        if owed:
+            refused = home_sub_ops([{key: item[key] for key in ("board", "op", "sub", "extra")} for item in owed])
+            link.settled(owed, refused)
+            logger.warning("kanban notifier: the board is on this computer again; %d cursor write(s) owed to the "
+                           "home it left were made here, %d refused and still owed", len(owed), len(refused))
 
     def _board_has_subs(self, slug: str) -> bool:
         """Zero-subscription early exit: a cheap read-only probe BEFORE the writable `connect()`. A board with no

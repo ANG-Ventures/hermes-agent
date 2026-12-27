@@ -788,13 +788,13 @@ class _Chat:
         event._gateway_accepted = True
 
 
-def _one_gateway_tick(monkeypatch, runner=None) -> _Chat:
+def _one_gateway_tick(monkeypatch, runner=None, chat=None) -> _Chat:
     """One tick of the gateway's own notifier loop on this computer; what its Discord adapter sent and woke. Pass the
     ``runner`` of an earlier tick (``chat.runner``) for the next tick of the same gateway."""
     import asyncio
     from gateway.config import Platform
     from gateway.run import GatewayRunner
-    chat = _Chat()
+    chat = chat or _Chat()
     if runner is None:
         runner = GatewayRunner.__new__(GatewayRunner)
         runner._kanban_dispatcher_lock_handle = object()
@@ -1080,6 +1080,170 @@ def test_a_home_that_hangs_is_reported_silent_and_paged_once(hosts, monkeypatch,
     assert [page[0] for page in pages] == ["b-host"]
     chat = _one_gateway_tick(monkeypatch, runner)
     assert _sent_to(chat) == ["c1"]
+
+
+@_TICKS
+def test_an_ssh_that_does_not_start_after_the_claim_loses_no_claimed_event(hosts, monkeypatch):
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    hosts("a")
+    send = kco._send
+
+    def no_handles(pointer, serve, payload, **kw):
+        if serve == "serve-reader" and payload["reader"] == "notify-facts":
+            raise OSError(24, "Too many open files")
+        return send(pointer, serve, payload, **kw)
+    with monkeypatch.context() as line:
+        line.setattr(kco, "_send", no_handles)
+        chat = _one_gateway_tick(line)
+    assert _sent_to(chat) == ["c1"] and task in chat.sent[0][1] and len(chat.woken) == 1
+
+
+class _Killed(BaseException):
+    """The gateway process ends here."""
+
+
+@_TICKS
+def test_a_gateway_stopped_while_its_claim_is_out_delivers_it_after_the_restart(hosts, monkeypatch):
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    hosts("a")
+    send = kco._send
+
+    def killed_waiting(pointer, serve, payload, **kw):
+        done = send(pointer, serve, payload, **kw)
+        if serve == "serve-reader" and payload["reader"] == "notify-claim":
+            raise _Killed()                             # the home ran the claim; nobody is left to read the answer
+        return done
+    with monkeypatch.context() as line, pytest.raises(_Killed):
+        line.setattr(kco, "_send", killed_waiting)
+        _one_gateway_tick(line)
+    restarted = _one_gateway_tick(monkeypatch)
+    assert _sent_to(restarted) == ["c1"] and task in restarted.sent[0][1] and len(restarted.woken) == 1
+    again = _one_gateway_tick(monkeypatch, restarted.runner)
+    assert (again.sent, again.woken) == ([], [])
+
+
+def test_after_a_cursor_write_that_fails_the_later_ones_for_that_subscription_wait(hosts, monkeypatch):
+    from gateway import kanban_watchers_notifier as kwn
+    from hermes_cli import kanban_db_notify as kbn
+    _board_on_b_stale_copy_on_a(hosts)
+    task, other = _review_handoff_on_b(hosts), _review_handoff_on_b(hosts, "another card")
+    subs = [{"task_id": card, "platform": "discord", "chat_id": "c1", "thread_id": ""} for card in (task, other)]
+    with kbc.connect_closing() as conn:
+        tails = [kbn.claim_unseen_events_for_sub(conn, **sub)[1] for sub in subs]
+    advance = kbn.advance_notify_cursor
+
+    def locked_once(conn, **kw):
+        monkeypatch.setattr(kbn, "advance_notify_cursor", advance)
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(kbn, "advance_notify_cursor", locked_once)
+    owed = [{"board": "default", "op": "advance_notify_cursor", "sub": subs[0], "extra": {"new_cursor": tails[0]}},
+            {"board": "default", "op": "unclaim_notify_cursor", "sub": subs[0], "extra": {"old_cursor": 0}},
+            {"board": "default", "op": "unclaim_notify_cursor", "sub": subs[1], "extra": {"old_cursor": 0}}]
+    assert kwn.home_sub_ops(owed) == [0, 1]             # the other subscription's write is made
+    assert kwn.home_sub_ops(owed[:2]) == []             # sent again in the order they were made
+    with kbc.connect_closing() as conn:                 # the put-back came last: both are to be claimed again
+        assert [kbn.list_notify_subs(conn, card)[0]["last_event_id"] for card in (task, other)] == [0, 0]
+
+
+def test_a_refused_cursor_write_is_given_up_an_hour_after_its_first_refusal_not_after_it_was_made(tmp_path, monkeypatch):
+    from gateway import kanban_home_link as khl
+    clock = [1_000_000.0]
+    monkeypatch.setattr(khl.time, "time", lambda: clock[0])
+    link = khl.HomeLink(tmp_path / "gateway" / khl.STATE_FILENAME)
+    link.owe([{"board": "default", "op": "unclaim_notify_cursor", "sub": {"task_id": "t_1"}, "extra": {"old_cursor": 0}}])
+    clock[0] += 2 * khl.OWED_MAX_AGE_S                  # the home was out of reach for two hours
+    link.settled(list(link.owed), [0])                  # its first answer: the board is locked
+    assert len(link.owed) == 1
+    clock[0] += khl.OWED_MAX_AGE_S / 2
+    link.settled(list(khl.HomeLink(link.path).owed), [0])   # the first refusal's time is on disk
+    assert len(link.owed) == 1
+    clock[0] += khl.OWED_MAX_AGE_S
+    link.settled(list(link.owed), [0])
+    assert link.owed == []
+
+
+def test_a_put_back_owed_to_the_home_the_board_left_is_made_here_when_the_board_is_back(hosts, monkeypatch):
+    from gateway import kanban_home_link as khl
+    from hermes_cli import kanban_db_notify as kbn
+    from hermes_constants import get_hermes_home
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    sub = {"task_id": task, "platform": "discord", "chat_id": "c1", "thread_id": ""}
+    with kbc.connect_closing() as conn:                 # the claim whose answer was lost, as the board carries it
+        assert kbn.claim_unseen_events_for_sub(conn, **sub)[2]
+    assert _notifier_deliveries(monkeypatch) == []
+    khl.HomeLink(get_hermes_home() / "gateway" / khl.STATE_FILENAME).owe(
+        [{"board": "default", "op": "unclaim_notify_cursor", "sub": sub, "extra": {"old_cursor": 0}}])
+    assert [(d[1], d[5][-1][1]) for d in _notifier_deliveries(monkeypatch)] == [(task, "review_requested")]
+    assert khl.HomeLink(get_hermes_home() / "gateway" / khl.STATE_FILENAME).owed == []
+
+
+def test_a_parked_wake_is_not_dropped_on_the_word_of_the_copy_the_board_left(hosts):
+    from gateway import kanban_wake_defer as kwd
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)                  # made after the board left a: a's copy has no such card
+    hosts("a")
+    assert kwd._read_drop_reason(kb, {"task_id": task, "board": None, "kinds": ["review_requested"]}) is None
+
+
+@_TICKS
+def test_a_close_by_the_cards_own_chat_on_the_boards_home_still_wakes_it_for_the_children_made_ready(hosts, monkeypatch):
+    from gateway import kanban_watchers as kw
+    task = _review_handoff_on_b(_board_on_b_stale_copy_on_a(hosts) and hosts)
+    with kbc.connect_closing() as conn:
+        child = kb.create_task(conn, title="waits for it", assignee="alpha", parents=[task])
+    hosts("a")
+    # this gateway's session store says: sess-home is the session of chat c1
+    monkeypatch.setattr(kw, "self_caused_event_ids", lambda _sub, events, origin_of=None: {
+        ev.id for ev in events if ev.actor_session_id == "sess-home"})
+    _one_gateway_tick(monkeypatch)                                      # the handoff: told and settled
+    hosts("b")
+    monkeypatch.setenv("HERMES_SESSION_ID", "sess-home")                # the card's own home session closes it
+    with kbc.connect_closing() as conn:
+        kb.complete_task(conn, task, summary="finished on b")
+    monkeypatch.delenv("HERMES_SESSION_ID")
+    hosts("a")
+    chat = _one_gateway_tick(monkeypatch)
+    assert len(chat.woken) == 1 and child in chat.woken[0], (chat.sent, chat.woken)
+
+
+class _ChatWithFiles(_Chat):
+    def __init__(self):
+        super().__init__()
+        self.files = []
+
+    @staticmethod
+    def extract_local_files(text):
+        from gateway.platforms.base import BasePlatformAdapter
+        return BasePlatformAdapter.extract_local_files(text)
+
+    async def send_document(self, chat_id, file_path, metadata=None):
+        self.files.append(Path(file_path).read_text())
+
+
+@_TICKS
+@pytest.mark.parametrize("board_on", ["b", "a"])
+def test_a_file_at_a_handoffs_path_on_this_computer_is_not_sent_for_the_file_on_the_boards_home(
+        hosts, tmp_path, monkeypatch, board_on):
+    from gateway.platforms import base
+    from hermes_cli import kanban_db_notify as kbn
+    report = tmp_path / "report.csv"                    # one path, as on two computers: here it holds a's file
+    report.write_text("a's own figures")
+    monkeypatch.setattr(base, "validate_media_delivery_path", lambda raw, **_kw: raw)
+    if board_on == "b":
+        _board_on_b_stale_copy_on_a(hosts)
+    hosts(board_on)
+    with kbc.connect_closing() as conn:
+        task = kb.create_task(conn, title="the report", assignee="alpha")
+        kbn.add_notify_sub(conn, task_id=task, platform="discord", chat_id="c1", chat_type="dm",
+                           notifier_profile="default", delivery_mode="notify")
+        kb.complete_task(conn, task, summary=f"b's figures are in {report}")
+    hosts("a")
+    chat = _one_gateway_tick(monkeypatch, chat=_ChatWithFiles())
+    assert _sent_to(chat) == ["c1"] and task in chat.sent[0][1]
+    assert chat.files == ([] if board_on == "b" else ["a's own figures"])   # at home the path is this computer's
 
 
 def _dashboard(plugin_file: Path) -> tuple:
