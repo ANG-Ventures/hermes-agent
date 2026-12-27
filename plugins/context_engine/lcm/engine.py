@@ -5707,7 +5707,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     ) -> list[dict[str, Any]]:
         """Copy of the ``cached`` rows for ``original_messages``. Their identity leaves out ``api_content``, which
         the host stamps after the turn, so a row whose sidecar changed since takes this pass's (redacted) one. A
-        row whose cached content is a stand-in for the original keeps no sidecar."""
+        row whose cached content is a stand-in for the original keeps no sidecar. In ``uid``, a cached row is not
+        reused for a message with other ids: it would be stored under the old ones."""
         reused = self._copy_active_replay_messages_preserving_generated_ids(cached)
         known = self._last_active_replay_source_sidecars
         for row, original, fresh, sidecar in zip(reused, original_messages, replay_messages, known):
@@ -5715,6 +5716,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 drop_stale_api_content(row)
                 if fresh.get("api_content"):
                     row["api_content"] = fresh["api_content"]
+        if self._config.replay_identity == "uid":
+            return [row if host_uid.same_ids(row, fresh) else fresh for row, fresh in zip(reused, replay_messages)]
         return reused
 
     def _is_replayed_context_scaffold_message(self, msg: Dict[str, Any]) -> bool:
@@ -6605,8 +6608,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     )
                 ):
                     store_msg = original_msg
-                elif known_uids is not None:
-                    store_msg = host_uid.with_ids_of(original_msg, replay_msg)
                 kept.append((absolute_idx, store_msg))
             messages_to_store_with_index = kept
 

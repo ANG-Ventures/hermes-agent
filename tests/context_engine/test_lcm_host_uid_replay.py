@@ -6,6 +6,7 @@ lets the ids decide. Each test drives the real engine through ``ingest``, with a
 import json
 import logging
 import sqlite3
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -218,22 +219,89 @@ def test_unreadable_merged_ids_change_nothing(rig, caplog, mode, value):
     assert len([m for m in caplog.messages if "host_absorbed_uids" in m]) == 1
 
 
-@pytest.mark.parametrize("error", [TypeError, RuntimeError, sqlite3.DatabaseError, MemoryError])
-@pytest.mark.parametrize("broken", ["known", "has_unbound_rows", "new_rows", "uids_of", "extend_chain"])
-def test_no_error_in_the_comparison_reaches_a_shadow_ingest(rig, monkeypatch, caplog, broken, error):
+ERRORS = [TypeError, AttributeError, KeyError, ValueError, OSError, sqlite3.Error]
+# What ``shadow`` calls and ``content`` does not. The store and identity helpers both use are covered by the sweep below.
+ADDED = [(reconcile.host_uid, name) for name in (
+    "uids_of", "known", "new_rows", "has_unbound_rows", "extend_chain", "first_time", "Seen", "_chain", "_connection",
+    "_merged", "_merged_ids", "_marks", "_batches")]
+ADDED += [(LCMEngine, name) for name in (
+    "_log_id_differences", "_rows_missed_by_text", "_is_left_out_of_the_store", "_is_ignored_row", "_count_changed_texts",
+    "_count_changed_text")]
+
+
+def history(r):
+    """Every branch of the comparison: repeats, a changed text, merged ids, unknown ids, a compaction, a restart."""
+    stored = [*turns(7), merged(row("m1", "one", "assistant"), row("m2", "two", "assistant")), *turns(12)[8:]]
+    r.start().send(stored)
+    r.start().send([row("x0", "text 0"), *stored[1:]])
+    child = rotated(r, stored)
+    r.start("child").send([child[0], {**child[1], "content": "[shortened]"}, *child[3:], row("c2", "again")])
+    r.start().send([*without(stored, 3), row("m2", "two", "assistant"), row("n1", "new")])
+    r.stop()
+    return r.rows(), r.rows("child")
+
+
+@pytest.fixture(scope="module")
+def todays_rows(tmp_path_factory):
+    return history(Rig(tmp_path_factory.mktemp("content"), "content"))
+
+
+@pytest.mark.parametrize("error", ERRORS)
+@pytest.mark.parametrize("owner, name", ADDED, ids=[name for _, name in ADDED])
+def test_no_error_in_shadow_changes_what_is_stored(rig, monkeypatch, caplog, todays_rows, owner, name, error):
+    calls = []
+
     def fail(*_, **__):
+        calls.append(1)
         raise error("private text")
 
-    kept = {}
-    for mode in ("content", "shadow"):
-        r = rig(mode, mode)
+    monkeypatch.setattr(owner, name, fail)
+    assert history(rig("shadow")) == todays_rows
+    assert calls and "private" not in "".join(m for m in caplog.messages if "sqlite" not in m and "Error private" not in m)
+    assert not [m for m in caplog.messages if "ingest failed" in m]
+
+
+@pytest.mark.parametrize("part", range(3))  # so that none comes near the per-test time limit
+def test_a_failure_at_any_call_inside_shadow_changes_nothing(tmp_path, monkeypatch, todays_rows, part):
+    """The sweep finds the calls itself, C calls included: a new call in the comparison is covered without a new case.
+    Each call made from the engine's own files fails once."""
+    package = str(Path(reconcile.__file__).parent)
+
+    def site(frame, event, arg):
+        name, caller = (frame.f_code.co_name, frame.f_back) if event == "call" else (getattr(arg, "__name__", ""), frame)
+        if event not in ("call", "c_call") or name in ("__exit__", "release", "setprofile"):  # not failure points
+            return None
+        return (caller.f_code.co_filename, caller.f_lineno, name) if caller.f_code.co_filename.startswith(package) else None
+
+    def run(name, hook):
+        def watched(real):
+            def call(*args):
+                old = sys.getprofile()
+                sys.setprofile(hook)
+                try:
+                    return real(*args)
+                finally:
+                    sys.setprofile(old)
+            return call
+
         with monkeypatch.context() as patched:
-            patched.setattr(reconcile.host_uid, broken, fail)
-            child = rotated(r, turns(12))
-            r.start("child").send([*without(child, 2), row("c2", "after a restart")]).send([row("c3", "x")])
-        kept[mode] = r.rows(), r.rows("child")
-    assert kept["shadow"] == kept["content"]
-    assert len([m for m in caplog.messages if "host id lookup failed" in m and "session=child" in m]) <= 1
+            patched.setattr(LCMEngine, "_log_id_differences", watched(LCMEngine._log_id_differences))
+            patched.setattr(reconcile.host_uid, "extend_chain", watched(reconcile.host_uid.extend_chain))
+            return history(Rig(tmp_path / name, "shadow"))
+
+    sites = {}
+    assert run("record", lambda *event: (at := site(*event)) and sites.setdefault(at)) == todays_rows
+    assert len(sites) > 60 and {"commit", "get_batch", "read_metadata_json"} <= {name for _, _, name in sites}
+    for number, target in list(enumerate(sites))[part::3]:
+        error, hit = ERRORS[number // 3 % len(ERRORS)], []
+
+        def inject(*event):
+            if not hit and site(*event) == target:
+                hit.append(1)
+                raise error("injected")
+
+        assert run(str(number), inject) == todays_rows, (target, error)
+        assert hit, target
 
 
 def test_a_shadow_turn_looks_up_only_its_new_row(rig, monkeypatch):
@@ -274,7 +342,7 @@ def test_a_failed_lookup_loses_nothing(rig, monkeypatch, caplog, mode):
     with caplog.at_level(logging.WARNING):
         r.send([*stored, new])
     assert [u for u, _ in r.rows()] == [m[MESSAGE_UID] for m in stored] + ["new"]
-    assert "host id lookup failed" in caplog.text and "private" not in caplog.text
+    assert "LCM host id" in caplog.text and "failed" in caplog.text and "private" not in caplog.text
     monkeypatch.undo()
     r.send([*stored, new, row("next", "later")])
     assert [u for u, _ in r.rows()][-2:] == ["new", "next"]
@@ -420,22 +488,19 @@ def test_new_rows_with_the_text_of_cached_ones_keep_their_own_ids(rig):
     assert [u for u, _ in r.rows()] == ["u1", "a1", "u2", "a2"]
 
 
-@pytest.mark.parametrize("mode", ["shadow", "uid"])
-def test_a_damaged_stored_row_does_not_stop_new_ones(rig, monkeypatch, mode):
-    """The host's kept tail is stored with the parent, and reading its text back fails in an unforeseen way."""
-    r = rig(mode)
-    child = rotated(r, turns(12))
-    r.start("child")
-    real = r.engine._message_replay_identity
-
-    def broken(msg, *, stored_row=False):
-        if stored_row and msg["content"] in {m["content"] for m in child[1:5]}:
-            raise AttributeError("'list' object has no attribute 'get'")
-        return real(msg, stored_row=stored_row)
-
-    monkeypatch.setattr(r.engine, "_message_replay_identity", broken)
-    r.engine._ingest_cursor_needs_reconcile, r.engine._ingest_cursor = False, 1
-    r.send([*child, row("n1", "new question")])
+@pytest.mark.parametrize("mode", ["content", "shadow", "uid"])
+def test_a_damaged_payload_file_does_not_stop_a_new_row(rig, mode):
+    """The parent's tool result was moved to a file that now holds a JSON array: reading its text back raises."""
+    moved = {"large_output_externalization_enabled": True}
+    call = [{"id": "c", "type": "function", "function": {"name": "t", "arguments": "{}"}}]
+    r = rig(mode).start(**moved).send([row("u1", "go"), row("a1", "", "assistant", tool_calls=call),
+                                       row("t1", "long output " * 4000, "tool", tool_call_id="c")])
+    r.engine.on_session_start("child", boundary_reason="compression", old_session_id=SID, platform="cli")
+    files = [f for f in r.home.rglob("*.json") if "long output" in f.read_text(encoding="utf-8")]
+    assert files
+    for file in files:
+        file.write_text("[]", encoding="utf-8")
+    r.start("child", **moved).send([row("t1", "shortened", "tool", tool_call_id="c"), row("n1", "new question")])
     assert r.rows("child")[-1] == ("n1", "new question")
 
 

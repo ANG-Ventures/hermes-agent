@@ -16,14 +16,14 @@ import sqlite3
 import threading
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeGuard
 
 from .config import REPLAY_IDENTITY_MODES as MODES
 from .sqlite_util import StoreClosed
 from .store import MessageStore
 
-__all__ = ["MODES", "Known", "Seen", "extend_chain", "first_time", "has_unbound_rows", "known", "new_rows", "uids_of",
-           "with_ids_of"]
+__all__ = ["MODES", "Known", "Seen", "extend_chain", "first_time", "has_unbound_rows", "known", "new_rows",
+           "same_ids", "uids_of"]
 
 logger = logging.getLogger(__name__)
 
@@ -66,13 +66,8 @@ def uids_of(msg: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(dict.fromkeys([own, *(uid for uid in others if isinstance(uid, str) and uid)]))
 
 
-def with_ids_of(incoming: Mapping[str, Any], row: dict[str, Any]) -> dict[str, Any]:
-    """*row* under the ids of *incoming*. The engine reuses a cached row for one with equal text, old ids included."""
-    keys = ("message_uid", "_absorbed_message_uids")
-    if all(row.get(key) == incoming.get(key) for key in keys):
-        return row
-    return {key: value for key, value in row.items() if key not in keys} | {
-        key: incoming[key] for key in keys if key in incoming}
+def same_ids(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
+    return all(one.get(key) == other.get(key) for key in ("message_uid", "_absorbed_message_uids"))
 
 
 def _connection(store: MessageStore) -> sqlite3.Connection:
@@ -96,7 +91,7 @@ def _warn_once(store: MessageStore, what: str, where: str) -> None:
         logger.warning("LCM %s is not a JSON list of ids and is not used: %s", what, where)
 
 
-def _is_ids(value: Any) -> bool:
+def _is_ids(value: Any) -> TypeGuard[list[str]]:
     return isinstance(value, list) and all(isinstance(item, str) and item for item in value)
 
 
@@ -197,21 +192,28 @@ def _chain(store: MessageStore, session_id: str, seen: Seen | None = None) -> li
         ancestors = store.read_metadata_json(key)
     except (ValueError, RecursionError):
         ancestors = False
-    if ancestors is None:
-        ancestors = []
-    elif not _is_ids(ancestors) or len(ancestors) > _MAX_ANCESTORS:
+    sessions = [session_id]
+    if _is_ids(ancestors) and len(ancestors) <= _MAX_ANCESTORS:
+        sessions += ancestors
+    elif ancestors is not None:
         _warn_once(store, "compaction chain", key)
-        ancestors = []
-    sessions = [session_id, *ancestors]
     if seen:
         seen.sessions = sessions
     return sessions
 
 
 def extend_chain(store: MessageStore, parent: str, child: str) -> None:
-    """Record that a compaction of *parent* opened *child*."""
+    """Record that a compaction of *parent* opened *child*. A write that fails halfway is rolled back: an open
+    transaction would keep the file locked for every other writer."""
     ancestors = [sid for sid in _chain(store, parent) if sid != child][:_MAX_ANCESTORS]
-    store.write_metadata_json([_chain_key(child)], json.dumps(ancestors), skip_unchanged=True)
+    conn = _connection(store)
+    with store._write_lock:  # so that the transaction rolled back is this one
+        within = conn.in_transaction
+        try:
+            store.write_metadata_json([_chain_key(child)], json.dumps(ancestors), skip_unchanged=True)
+        finally:
+            if conn.in_transaction and not within:
+                conn.rollback()
 
 
 def first_time(store: MessageStore, *key: str) -> bool:

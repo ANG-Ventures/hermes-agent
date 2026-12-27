@@ -22,7 +22,7 @@ import contextlib
 import json
 import re
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -1107,6 +1107,19 @@ class ReconcileMixin:
 
     # -- The host's message ids (fork-only; docs/ontology/a1-providers-messages-cron.md, section 5) ----------
 
+    @contextlib.contextmanager
+    def _comparison_guard(self: LCMEngine, what: str) -> Iterator[None]:
+        """Everything ``shadow`` does beyond ``content`` runs in here, so no error in it can change, lose or stop what
+        is stored. Logged once per session and error type; only SQLite's own text, as another error may quote a
+        message."""
+        try:
+            yield
+        except Exception as exc:  # health: allow BLE001 -- a diagnostic never fails an ingest; a traceback may quote a message
+            with contextlib.suppress(Exception):
+                if host_uid.first_time(self._store, "failed", what, self._session_id, type(exc).__name__):
+                    logger.warning("LCM host id %s failed, today's answer stands: session=%s error=%s %s", what,
+                                   self._session_id, type(exc).__name__, exc if isinstance(exc, sqlite3.Error) else "")
+
     def _known_host_uids(self: LCMEngine, messages: List[Dict[str, Any]]) -> Optional[dict[str, host_uid.Known]]:
         """In mode ``uid``, the stored row of each host id on ``messages``; ``None`` when text alone decides this
         call: another mode, no ids, a session with stored rows that have no id (a mixed history can store rows
@@ -1176,13 +1189,8 @@ class ReconcileMixin:
         if self._config.replay_identity == "shadow":
             if reconciled_this_call:
                 self._host_uid_seen = None
-            try:
+            with self._comparison_guard("comparison"):
                 self._log_id_differences(messages, replay_messages, start)
-            except Exception as exc:  # the comparison is only a log: nothing it reads may fail or change an ingest
-                if host_uid.first_time(self._store, "failed", self._session_id, type(exc).__name__):
-                    # Only SQLite's own text is safe to log; another error may quote a message.
-                    logger.warning("LCM host id lookup failed, nothing compared: session=%s error=%s %s",
-                                   self._session_id, type(exc).__name__, exc if isinstance(exc, sqlite3.Error) else "")
         if known is None:
             return todays
         with_id = self._rows_missed_by_text(messages, range(start), known)
@@ -1237,15 +1245,11 @@ class ReconcileMixin:
         hits = {idx: known.get(uids[0]) for idx in again if len(uids := host_uid.uids_of(replay_messages[idx])) == 1}
         if not hits:
             return
-        try:
+        with self._comparison_guard("text comparison"):  # only the count is lost, never a new row
             stored = self._store.get_batch([hit.store_id for hit in hits.values() if hit and hit.via == "uid"])
             with self._replay_identity_memo_scope():
                 for idx, hit in hits.items():
                     self._count_changed_text(replay_messages, idx, hit, stored)
-        except Exception as exc:  # a damaged row or payload file: only the count is lost, never the new rows
-            if host_uid.first_time(self._store, "uncounted", self._session_id, type(exc).__name__):
-                logger.warning("LCM could not compare texts of rows with a known id: session=%s error=%s",
-                               self._session_id, type(exc).__name__)
 
     def _count_changed_text(
         self: LCMEngine, replay_messages: List[Dict[str, Any]], idx: int, hit: Optional[host_uid.Known],
@@ -1272,10 +1276,8 @@ class ReconcileMixin:
         if self._config.replay_identity not in ("shadow", "uid"):
             return
         self._host_uid_seen = None
-        try:
+        with self._comparison_guard("compaction chain write"):
             host_uid.extend_chain(self._store, parent, child)
-        except Exception as exc:  # the boundary itself must go on
-            logger.warning("LCM could not record that %s continues %s: %s: %s", child, parent, type(exc).__name__, exc)
 
     def _tool_call_anchored_replay_cursor(
         self,
