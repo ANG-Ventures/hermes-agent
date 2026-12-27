@@ -9,7 +9,7 @@ not proven stays blank, with the reason. A seat is proven by
   the seat is that ledger row's. Joined by request id only, never by time.
 
 A switch is reported between answered main-line calls; each child session has its own line. Auxiliary calls and MoA
-members are listed and never count as a switch.
+advisors are listed and never count as a switch; the MoA aggregator writes the reply, so it does.
 """
 
 from __future__ import annotations
@@ -36,9 +36,12 @@ _UNLINKED = ("pending", "no_row")
 # Lanes whose recorded key is a constant, also on auxiliary rows, which do not carry ``attribution='pinned'``.
 _CONSTANT_KEY_PROVIDERS = ("gemini-bridge", "openrouter")
 
-_TURN_COLUMNS = "turn_id, is_subagent, ts_start, api_calls, interrupted, terminal_error"
+_TURN_COLUMNS = "turn_id, parent_turn_id, platform, chat_id, is_subagent, ts_end, api_calls, interrupted, terminal_error"
 # The parent row of a MoA call, which only sums its physical calls.
 _VIRTUAL = "(sub_harness IS NOT NULL AND parent_call_id IS NULL)"
+# The member of a MoA call the writer appends last: the aggregator, whose reply the call returned.
+_AGGREGATOR = ("(parent_call_id IS NOT NULL AND seq = (SELECT MAX(m.seq) FROM turn_api_calls m"
+               " WHERE m.turn_id = turn_api_calls.turn_id AND m.parent_call_id = turn_api_calls.parent_call_id))")
 
 
 @dataclass
@@ -52,7 +55,8 @@ class Call:
     answered: bool
     child: bool
     aux: str  # the auxiliary task, or ""
-    moa: bool
+    moa: str  # "MoA advisor", "MoA aggregator", or ""
+    deferred: bool  # the relay reports this call's usage on a later call of the turn; the row's zeros are not measured
     cache_read: int | None
     cache_write: int | None
     request_id: str | None  # CPA only
@@ -62,7 +66,7 @@ class Call:
 
     @property
     def main_line(self) -> bool:
-        return not self.aux and not self.moa
+        return not self.aux and self.moa != "MoA advisor"
 
 
 @dataclass
@@ -92,47 +96,43 @@ def _key_platform(session_key: str) -> str:
     return parts[2] if len(parts) > 2 and parts[0] == "agent" else ""
 
 
-def _conversation_turns(conn: sqlite3.Connection, platforms: tuple[str, ...], chat_id: str, session_key: str,
-                        limit: int) -> dict[str, sqlite3.Row]:
-    """The conversation's newest turns, enough to hold its newest *limit* + 1 calls, and every delegated turn below them.
+def _conversation_turns(conn: sqlite3.Connection, platforms: tuple[str, ...], chat_id: str,
+                        session_key: str) -> dict[str, sqlite3.Row]:
+    """Every turn of the conversation and every delegated turn below them.
 
+    Not cut by turn times: a turn that started or ended early or late can still hold one of the newest calls.
     A child turn names its parent's session key (then it also carries the parent's chat id) or, outside the gateway, its
     parent's session id, which is the parent's own turn-id prefix.
     """
-    where = f"platform IN ({','.join('?' * len(platforms))}) AND chat_id = ?"
-    has_calls = f"EXISTS (SELECT 1 FROM turn_api_calls c WHERE c.turn_id = turns.turn_id AND NOT {_VIRTUAL})"
-    rows = conn.execute(f"SELECT {_TURN_COLUMNS} FROM turns WHERE {where} AND {has_calls} ORDER BY ts_end DESC LIMIT ?",
-                        (*platforms, chat_id, limit + 1)).fetchall()
-    since = min(row["ts_start"] or 0.0 for row in rows) if len(rows) > limit else 0.0
-    rows += conn.execute(f"SELECT {_TURN_COLUMNS} FROM turns WHERE {where} AND ts_start >= ? AND NOT {has_calls}",
-                         (*platforms, chat_id, since)).fetchall()
-    keyed = conn.execute(f"SELECT {_TURN_COLUMNS}, parent_turn_id FROM turns WHERE platform = 'subagent'"
-                         " AND chat_id = ? AND ts_start >= ? AND parent_turn_id <> ''", (chat_id, since))
-    rows += [row for row in keyed
-             if row["parent_turn_id"] == session_key or _key_platform(row["parent_turn_id"]) in platforms]
-    turns = {row["turn_id"]: row for row in rows}
-    since = min((row["ts_start"] or 0.0 for row in rows), default=0.0)
-    seen: set[str] = set()
-    parents = {turn_id.split(":", 1)[0] for turn_id in turns}
+    turns = {row["turn_id"]: row for row in conn.execute(
+        f"SELECT {_TURN_COLUMNS} FROM turns WHERE platform IN ({','.join('?' * len(platforms))}) AND chat_id = ?",
+        (*platforms, chat_id))}
+    children: dict[str, list[sqlite3.Row]] = {}
+    for row in conn.execute(f"SELECT {_TURN_COLUMNS} FROM turns WHERE is_subagent = 1 AND parent_turn_id <> ''"):
+        parent = row["parent_turn_id"]
+        if row["platform"] == "subagent" and row["chat_id"] == chat_id \
+                and (parent == session_key or _key_platform(parent) in platforms):
+            turns[row["turn_id"]] = row
+        else:
+            children.setdefault(parent, []).append(row)
+    parents = [turn_id.split(":", 1)[0] for turn_id in turns]
     while parents:
-        seen |= parents
-        children = list(_chunked(
-            conn, f"SELECT {_TURN_COLUMNS} FROM turns WHERE ts_start >= ? AND is_subagent = 1"
-                  " AND parent_turn_id IN ({keys})", parents, before=(since,)))
-        turns.update((row["turn_id"], row) for row in children)
-        parents = {row["turn_id"].split(":", 1)[0] for row in children} - seen
+        for row in children.pop(parents.pop(), ()):
+            turns[row["turn_id"]] = row
+            parents.append(row["turn_id"].split(":", 1)[0])
     return turns
 
 
 def _call(row: sqlite3.Row, turn: sqlite3.Row) -> Call:
     attribution, provider, status = row["attribution"] or "", row["provider"] or "", row["http_status"]
+    moa = "" if row["parent_call_id"] is None else "MoA aggregator" if row["aggregator"] else "MoA advisor"
     call = Call(
         turn_id=row["turn_id"], seq=row["seq"], ts=row["ts"] or 0.0, provider=provider,
         lane=row["lane_family"] or "", http_status=status,
         answered=status == 200 or (status is None and bool(row["output_tokens"])),
         child=bool(turn["is_subagent"]),
         aux=attribution.partition(":")[2] or "task" if store.is_aux_attribution(attribution) else "",
-        moa=row["parent_call_id"] is not None,
+        moa=moa, deferred=bool(row["usage_deferred"]),
         cache_read=row["cache_read"], cache_write=row["cache_write"], request_id=row["cpa_request_id"])
     key = (row["sub_key"] or "").strip()
     if key and key not in ("none", provider) and attribution != "pinned" and provider not in _CONSTANT_KEY_PROVIDERS:
@@ -196,16 +196,20 @@ def seat_history(platforms: tuple[str, ...], chat_id: str, limit: int = DEFAULT_
     if not path.exists():
         return History([], False, 0)
     with closing(_open(path)) as conn:
-        turns = _conversation_turns(conn, platforms, chat_id, session_key, limit)
-        recorded = {r[0] for r in _chunked(
-            conn, "SELECT DISTINCT turn_id FROM turn_api_calls WHERE turn_id IN ({keys})", turns)}
+        turns = _conversation_turns(conn, platforms, chat_id, session_key)
         rows = list(_chunked(
             conn, "SELECT turn_id, seq, ts, provider, lane_family, sub_key, attribution, http_status, output_tokens,"
-                  " cache_read, cache_write, parent_call_id, cpa_request_id FROM turn_api_calls"
+                  f" cache_read, cache_write, usage_deferred, parent_call_id, {_AGGREGATOR} AS aggregator, cpa_request_id"
+                  " FROM turn_api_calls"
                   f" WHERE turn_id IN ({{keys}}) AND NOT {_VIRTUAL}"
-                  " ORDER BY ts DESC, turn_id DESC, seq DESC LIMIT ?", recorded, after=(limit + 1,)))
-    rows.sort(key=lambda r: (r["ts"] or 0.0, r["turn_id"], r["seq"]), reverse=True)
-    more, rows = len(rows) > limit, rows[:limit]
+                  " ORDER BY ts DESC, turn_id DESC, seq DESC LIMIT ?", turns, after=(limit + 1,)))
+        rows.sort(key=lambda r: (r["ts"] or 0.0, r["turn_id"], r["seq"]), reverse=True)
+        more, rows = len(rows) > limit, rows[:limit]
+        oldest = min((r["ts"] or 0.0 for r in rows), default=0.0) if more else 0.0
+        # A turn that ended before the oldest call shown is older than this list.
+        recent = {turn_id for turn_id, t in turns.items() if t["api_calls"] and (t["ts_end"] or 0.0) >= oldest}
+        unrecorded = recent - {r[0] for r in _chunked(
+            conn, "SELECT DISTINCT turn_id FROM turn_api_calls WHERE turn_id IN ({keys})", recent)}
     calls = [_call(row, turns[row["turn_id"]]) for row in rows]
     _link_cpa_seats(calls)
     for call in calls:
@@ -217,16 +221,12 @@ def seat_history(platforms: tuple[str, ...], chat_id: str, limit: int = DEFAULT_
     for call in reversed(calls):
         started.setdefault(call.turn_id, call.ts)
     calls.sort(key=lambda c: (started[c.turn_id], c.turn_id, c.seq))
-    # The newest answered call of a turn that ran to its end is the response the turn returned. In a MoA call that is
-    # the aggregator, which the writer appends after its advisors.
-    last = {c.turn_id: c for c in calls if c.answered and not c.aux}
+    # The newest answered main-line call of a turn that ran to its end is the response the turn returned.
+    last = {c.turn_id: c for c in calls if c.answered and c.main_line}
     for turn_id, call in last.items():
         turn = turns[turn_id]
         call.final = not turn["interrupted"] and not turn["terminal_error"]
-    oldest = min(started.values(), default=0.0) if more else 0.0
-    unrecorded = sum(bool(t["api_calls"]) and turn_id not in recorded and (t["ts_start"] or 0) >= oldest
-                     for turn_id, t in turns.items())
-    return History(calls, more, unrecorded)
+    return History(calls, more, len(unrecorded))
 
 
 @dataclass
@@ -236,14 +236,14 @@ class _Line:
     provider: str
     seat: str | None  # the last proven seat on ``provider``
     unknown: int  # answered calls without a seat since then
-    cache_read: int | None
+    cache_read: str
 
 
 def _switch(line: _Line | None, call: Call) -> str:
     """The switch note above *call*, or ""."""
     if line is None:
         return ""
-    cache = f"cache read {_tokens(line.cache_read)} → {_tokens(call.cache_read)}"
+    cache = f"cache read {line.cache_read} → {_cache(call, call.cache_read)}"
     if line.provider != call.provider:
         # Only a seat proven on the call just before the change is named as the one left.
         left = line.seat if line.seat and not line.unknown else "seat unknown"
@@ -267,16 +267,19 @@ def switches(calls: list[Call]) -> dict[tuple[str, int], str]:
         if note:
             notes[(call.turn_id, call.seq)] = note
         if line is None or line.provider != call.provider:
-            line = lines[key] = _Line(call.provider, None, 0, None)
+            line = lines[key] = _Line(call.provider, None, 0, "")
         if call.seat:
             line.seat, line.unknown = call.seat, 0
         else:
             line.unknown += 1
-        line.cache_read = call.cache_read
+        line.cache_read = _cache(call, call.cache_read)
     return notes
 
 
-def _tokens(value: int | None) -> str:
+def _cache(call: Call, value: int | None) -> str:
+    """A cache figure of *call*; one the relay reports on a later call is never shown as a measured zero."""
+    if call.deferred:
+        return "deferred"
     return "?" if value is None else card.humanize_tokens(value)
 
 
@@ -288,9 +291,11 @@ def _call_line(call: Call) -> str:
     lane = f" [{call.lane}]" if call.lane and call.lane not in (call.provider, "aux") else ""
     outcome = ("final response" if call.final else "answered") if call.answered \
         else f"attempt failed ({call.http_status or 'no status'})"
-    tags = "".join(f" · {tag}" for tag in (call.aux and f"aux {call.aux}", call.moa and "MoA member") if tag)
+    tags = "".join(f" · {tag}" for tag in (call.aux and f"aux {call.aux}", call.moa) if tag)
     return (f"  {call.seq}. {call.provider or '(no provider)'}{lane} · seat {call.seat or f'— ({call.source})'} · "
-            f"{outcome}{tags} · cache read {_tokens(call.cache_read)}, write {_tokens(call.cache_write)}")
+            f"{outcome}{tags} · "
+            + ("cache deferred to a later call" if call.deferred else
+               f"cache read {_cache(call, call.cache_read)}, write {_cache(call, call.cache_write)}"))
 
 
 def render(history: History) -> str:

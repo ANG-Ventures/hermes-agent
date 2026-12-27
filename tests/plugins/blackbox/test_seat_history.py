@@ -18,11 +18,11 @@ def home(tmp_path, monkeypatch):
     return tmp_path
 
 
-def _turn(turn_id, *, ts=1.0, platform="discord", chat_id="c1", parent=None, api_calls=1, interrupted=0):
+def _turn(turn_id, *, ts=1.0, end=None, platform="discord", chat_id="c1", parent=None, api_calls=1, interrupted=0):
     with store._connect() as conn:
         conn.execute("INSERT INTO turns (turn_id, platform, chat_id, is_subagent, parent_turn_id, ts_start, ts_end,"
                      " api_calls, interrupted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                     (turn_id, platform, chat_id, int(parent is not None), parent, ts, ts + 1, api_calls, interrupted))
+                     (turn_id, platform, chat_id, int(parent is not None), parent, ts, end or ts + 1, api_calls, interrupted))
 
 
 def _call(turn_id, seq, ts, *, read=0, write=0, out=1, **kw):
@@ -47,6 +47,14 @@ def _cpa_ledger(home, links, seats_by_id, began=0.0):
     conn.executemany("INSERT INTO external_calls VALUES (?, 'cliproxyapi', ?)", seats_by_id.items())
     conn.commit()
     conn.close()
+
+
+def _moa(turn_id, seq, ts, *members):
+    """One MoA call at *seq*: its virtual row, then its advisors and last the aggregator, each (provider, seat, status)."""
+    _call(turn_id, seq, ts, provider="moa")
+    store.insert_composite_calls(turn_id, seq, sub_harness="moa:x", calls=[
+        {"seq": seq + i, "ts": ts, "provider": provider, "model": "m", "usage": CanonicalUsage(10, 1, 0, 0, 0),
+         "sub_key": seat, "http_status": status} for i, (provider, seat, status) in enumerate(members, 1)])
 
 
 def _history(limit=50, **kw):
@@ -203,31 +211,67 @@ def test_overlapping_turns_switch_in_time_order(home):
     assert list(seats.switches(_history().calls)) == [("s1:t2", 1), ("s1:t1", 2)]
 
 
-def test_aux_and_moa_members_are_listed_but_never_switch(home):
+def test_aux_calls_and_moa_advisors_are_listed_but_never_switch(home):
     _turn("s1:t1")
     _call("s1:t1", 1, 1, sub_key="sub-vps-1")
     _call("s1:t1", 2, 2, sub_key="sub-vps-2", attribution="aux:compression")
-    with store._connect() as conn:
-        conn.executemany(
-            "INSERT INTO turn_api_calls (turn_id, seq, ts, provider, sub_key, sub_harness, parent_call_id, http_status)"
-            " VALUES ('s1:t1', ?, ?, ?, ?, 'moa:x', ?, 200)",
-            [(3, 3.0, "moa", None, None), (4, 3.1, "claude-apr", "sub-vps-4", 3)])
-    _call("s1:t1", 5, 5, sub_key="sub-vps-1")
+    _moa("s1:t1", 3, 3, ("claude-bpr", "sub-vps-4", 200), ("claude-apr", "sub-vps-1", 200))
+    _call("s1:t1", 6, 6, sub_key="sub-vps-1")
     history = _history()
-    assert [c.seq for c in history.calls] == [1, 2, 4, 5]
+    assert [c.seq for c in history.calls] == [1, 2, 4, 5, 6]
     assert seats.switches(history.calls) == {}
     text = seats.render(history)
-    assert "aux compression" in text and "MoA member" in text
+    assert "aux compression" in text and "MoA advisor" in text and "MoA aggregator" in text
 
 
-def test_the_moa_aggregator_is_the_final_response(home):
-    """The writer appends the aggregator, whose reply the turn returned, after its advisors."""
+def test_a_provider_change_to_and_from_a_moa_aggregator_is_a_switch(home):
+    _turn("s1:t1", ts=1)
+    _call("s1:t1", 1, 1, sub_key="sub-vps-1")
+    _turn("s1:t2", ts=2)
+    _moa("s1:t2", 1, 2, ("openai-codex", "codex:1", 200), ("claude-bpr", "sub-vps-2", 200))
+    _turn("s1:t3", ts=3)
+    _call("s1:t3", 1, 3, sub_key="sub-vps-1")
+    notes = seats.switches(_history().calls)
+    assert list(notes) == [("s1:t2", 3), ("s1:t3", 1)]
+    assert "claude-apr/sub-vps-1 → claude-bpr/sub-vps-2" in notes[("s1:t2", 3)]
+
+
+@pytest.mark.parametrize("status, final", [(200, [False, True]), (500, [False, False])])
+def test_only_the_moa_aggregator_can_be_the_final_response(home, status, final):
     _turn("s1:t1")
-    _call("s1:t1", 1, 1, provider="moa")
-    store.insert_composite_calls("s1:t1", 1, sub_harness="moa:x", calls=[
-        {"seq": seq, "ts": 2.0, "provider": "claude-apr", "model": "m", "usage": CanonicalUsage(10, 1, 0, 0, 0),
-         "sub_key": "sub-vps-1", "http_status": 200} for seq in (2, 3)])
-    assert [(c.seq, c.final) for c in _history().calls] == [(2, False), (3, True)]
+    _moa("s1:t1", 1, 1, ("claude-apr", "sub-vps-1", 200), ("claude-apr", "sub-vps-1", status))
+    assert [c.final for c in _history().calls] == final
+
+
+def test_deferred_usage_is_never_shown_as_a_measured_zero(home):
+    _turn("s1:t1")
+    _call("s1:t1", 1, 1, sub_key="sub-vps-1", read=90_000)
+    _call("s1:t1", 2, 2, sub_key="sub-vps-2", out=0, usage_deferred=True)
+    _call("s1:t1", 3, 3, sub_key="sub-vps-1", read=91_000)
+    text = commands.handle_cost("seats")
+    assert "sub-vps-1 → sub-vps-2 · cache read 90k → deferred" in text
+    assert "sub-vps-2 → sub-vps-1 · cache read deferred → 91k" in text
+    assert "cache deferred to a later call" in text and "cache read 0" not in text
+
+
+def test_the_newest_calls_are_chosen_by_call_time_not_by_turn_end(home):
+    """Two later-ending turns whose calls are older must not push out the turn with the newest call."""
+    _turn("s1:t1", ts=1, end=31)
+    _call("s1:t1", 1, 30, sub_key="sub-vps-1")
+    for n, end in ((2, 40), (3, 41)):
+        _turn(f"s1:t{n}", ts=n, end=end)
+        _call(f"s1:t{n}", 1, n + 1, sub_key="sub-vps-1")
+    assert [c.turn_id for c in _history(limit=1).calls] == ["s1:t1"]
+
+
+@pytest.mark.parametrize("chat_id, parent", [("c1", "agent:main:discord:group:c1:u1"), ("", "s1")])
+def test_a_child_that_started_before_the_listed_turns_is_found(home, chat_id, parent):
+    _turn("k1:sa", ts=1, end=31, platform="subagent", chat_id=chat_id, parent=parent)
+    _call("k1:sa", 1, 30, sub_key="sub-vps-2")
+    for n in (1, 2):
+        _turn(f"s1:t{n}", ts=n * 10)
+        _call(f"s1:t{n}", 1, n * 10, sub_key="sub-vps-1")
+    assert [(c.turn_id, c.child) for c in _history(limit=1).calls] == [("k1:sa", True)]
 
 
 def test_turns_without_call_rows_do_not_hide_older_calls(home):

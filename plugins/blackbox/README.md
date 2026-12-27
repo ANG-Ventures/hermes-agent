@@ -37,7 +37,8 @@ primary for that lane before treating it as a Blackbox bug.
 current channel and its delegated children, turn by turn: provider, lane,
 serving seat, failed attempt or response, cache read and write, and a line at
 each provider or seat switch. The header counts the calls with a proven seat and
-gives the reason for each blank one. A seat comes from the serving relay's
+gives the reason for each blank one. A call whose usage the relay reports on a later
+call shows its cache as deferred, never as zero. A seat comes from the serving relay's
 receipt or, for CLIProxyAPI, from the usage row that hermes-home's
 `subs-cpa-links.py` matched by request id. It is never inferred. See `seats.py`.
 
