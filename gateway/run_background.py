@@ -1,5 +1,6 @@
 """Finite background tasks launched by the gateway /bg command."""
 
+import asyncio
 from contextlib import ExitStack, suppress
 import logging
 import os
@@ -130,14 +131,15 @@ class GatewayBackgroundMixin:
                 response = t("gateway.shared.error_prefix", error=result["error"])
             # Fresh conversation, so history_offset=0: every message in the run belongs to this turn.
             if response:
-                response = repair_explicit_computer_use_media_paths(response, result.get("messages", []))
+                response = await asyncio.to_thread(
+                    repair_explicit_computer_use_media_paths, response, result.get("messages", []))
 
             preview = prompt[:60] + ("..." if len(prompt) > 60 else "")
             header = t("gateway.background.complete_header", preview=preview)
             images, media_files, text_content = [], [], ""
             if response:
-                media_files, response = adapter.extract_media(response)
-                media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
+                media_files, response = await asyncio.to_thread(adapter.extract_media, response)
+                media_files = await asyncio.to_thread(BasePlatformAdapter.filter_media_delivery_paths, media_files)
                 from gateway.platforms.docker_media_paths import stage_docker_media
                 media_files, _ = await stage_docker_media(media_files, [], cleanup)
                 images, text_content = adapter.extract_images(response)
