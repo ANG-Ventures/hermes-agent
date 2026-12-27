@@ -671,6 +671,11 @@ class GatewayGoalsMixin:
             followup = self._synthetic_prompt_event(source, prompt, internal=True, wake_kind="goal", wake_sub="continue")
             followup._goal_self_continuation = True  # provenance for the self-chain hold (t_1e82dd00)
             followup._goal_round = round_key
+            if getattr(self, "_draining", False) is True:
+                # No turn starts here any more. This turn finished, so no resume continues the goal: the
+                # continuation waits for the next boot (its replay re-checks the goal round).
+                await runner._preserve_followup_across_restart(_quick_key, followup, None)
+                return
             runner._enqueue_fifo(_quick_key, followup, adapter)
         except Exception as exc:  # health: allow BLE001 -- best-effort follow-up after reply delivery
             logger.debug("goal continuation: enqueue failed: %s", exc)
@@ -870,7 +875,11 @@ class GatewayGoalsMixin:
         completed = (explicit_completed is not False and not failed) or is_max_iteration_handoff(agent_result)
         unexecuted_wake = (getattr(event, "_goal_idle_wake", False) is True
                            and getattr(event, "_goal_execution_started", False) is not True)
-        if (not unexecuted_wake and not setup_ended and not interrupted
+        # The next boot resumes a turn the drain cut: judging it here would queue a continuation the
+        # draining gateway refuses, and count the cut against the goal.
+        cut_by_drain = (getattr(self, "_draining", False) is True
+                        and getattr(event, "_goal_turn_interrupted", False) is True)
+        if (not unexecuted_wake and not setup_ended and not interrupted and not cut_by_drain
                 and ((final_text.strip() and not failed) or explicit_completed is not None)):
             hooks.insert(0, ("goal continuation", functools.partial(
                 self._post_turn_goal_continuation, event=event, goal_pin=goal_pin, turn_completed=completed,

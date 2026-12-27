@@ -714,6 +714,19 @@ def goal_blocks_loop_tick(session_id: str) -> bool:
         return False
 
 
+def has_active_goal_or_loop(session_id: Optional[str]) -> bool:
+    """True when the session has an active /goal or /loop, i.e. work that goes on without its user."""
+    if not session_id:
+        return False
+    try:
+        from hermes_cli.goals import GoalManager
+
+        return GoalManager(session_id=session_id).is_active() or LoopManager(session_id).is_active()
+    except Exception:
+        logger.warning("goal/loop lookup for %s failed", session_id, exc_info=True)
+        return False
+
+
 LOOP_HELP = (
     "Usage: /loop [interval] <prompt> [--times N] [--forever] [--later] [--until <condition>]\n"
     "  /loop 5m check the deploy status      — first run now, then every 5m\n"

@@ -267,12 +267,14 @@ class HindsightClient(_DirectRestMem0Client):
     # ---- reads -------------------------------------------------------------
     def search(self, query=None, filters=None, rerank=None, top_k=None, keyword_search=None,
                reference_date=None, rerank_deadline_ms=None, no_recall_log=False, deadline=None,
-               temporal_window=None, rerank_off=False, keyword_off=False, **kwargs):
+               temporal_window=None, rerank_off=False, keyword_off=False, answer_by=None, **kwargs):
         """``POST /ext/fleet/recall``. ``rerank`` and ``keyword_search`` are mem0's flags and are not
         sent: the provider clears ``rerank`` for a literal query, which this route handles itself.
         ``rerank_off`` / ``keyword_off`` leave that leg out of this one search.
         ``filters``: agent_id and write_kind; any other key raises, a dropped filter would widen the answer.
-        ``rerank_deadline_ms`` bounds the whole exchange, since it cannot bound the rerank alone."""
+        ``rerank_deadline_ms`` bounds the whole exchange, since it cannot bound the rerank alone.
+        ``answer_by`` (time.monotonic()): when the caller stops waiting. The store is told, and may then answer
+        from keywords in time (its ``fleet_late_keywords_ms``); such an answer has ``late``."""
         body: Dict[str, Any] = {"bank_id": self.bank, "query": query or "",
                                 "types": ["world", "experience"], "budget": "mid",
                                 "max_tokens": _MAX_TOKENS, "include": {"entities": None}}
@@ -295,10 +297,13 @@ class HindsightClient(_DirectRestMem0Client):
         if rerank_deadline_ms:
             own = time.monotonic() + float(rerank_deadline_ms) / 1000.0
             deadline = own if deadline is None else min(deadline, own)
-        response = self._request("POST", "/ext/fleet/recall", body=body, deadline=deadline,
-                                 headers={"X-Mem0-No-Recall-Log": "1"} if no_recall_log else None)
+        headers = {"X-Mem0-No-Recall-Log": "1"} if no_recall_log else {}
+        if answer_by is not None:
+            headers["X-Fleet-Answer-Within-Ms"] = str(max(0, int((answer_by - time.monotonic()) * 1000)))
+        response = self._request("POST", "/ext/fleet/recall", body=body, deadline=deadline, headers=headers)
+        late = (response.get("fleet") or {}).get("late")
         return {"results": _fact_rows(response.get("results") or [], int(top_k or 0), _FACTS_PER_ROW,
-                                      named=self._curate)}
+                                      named=self._curate), **({"late": str(late)} if late else {})}
 
     def search_meta_filtered(self, query, meta_filters, top_k=5):
         """The two metadata lookups the plugin makes: one row per live fact, id = document id."""
