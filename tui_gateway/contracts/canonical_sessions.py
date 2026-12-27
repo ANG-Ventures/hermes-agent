@@ -203,6 +203,8 @@ class CanonicalSnapshotInfo(SessionInventoryFields):
     config_warning: str | None = None
     # fork: ``prompt.submit`` takes ``system_context``; the create's ``cache_scope`` was applied.
     turn_system_context: bool | None = None
+    # fork: ``prompt.submit`` takes ``client_turn_id``.
+    client_turn_id: bool | None = None
     declared_cache_scope: bool | None = None
 
 
@@ -345,6 +347,10 @@ class CanonicalSubmitParams(CanonicalSessionParams):
     observe_computer: bool = False
     # fork: trusted metadata for THIS turn's system prompt, never in the user text.
     system_context: str | None = None
+    # fork: the client's own name for THIS run, 32 lowercase hex. Comes back as ``tool.start.client_turn_id`` and
+    # as ``_meta["hermes/client_turn_id"]`` on MCP calls to servers with ``send_turn_id: true``. It grants no right
+    # and never reaches the model; a submit queued behind another turn drops it.
+    client_turn_id: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     # fork: the voice client's origin room, sent on every turn. Accepted and not read: the room reaches the
     # model through ``system_context`` or the text.
     room: str | None = None

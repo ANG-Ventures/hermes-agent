@@ -3,8 +3,9 @@
 The dispatcher starts this module where it starts ``hermes chat`` today, so its pid is the worker pid: claim, liveness,
 timeout and exit receipt are unchanged. It claims the owner grant, sends the loop a per-run home and environment over
 ONE ssh connection, then blocks on that pipe and answers the loop's requests (one JSON line each,
-``hermes_cli.kanban_loop_remote``) with the existing kanban handlers. The grant, the run id and ``auth.json`` never leave
-this host, and the board is opened only here. No timer thread: the loop's ``tick`` carries the heartbeat.
+``hermes_cli.kanban_loop_remote``) with the existing kanban handlers. The grant and ``auth.json`` never leave this
+host, the loop is not told its run id, and the board is opened only here. No timer thread: the loop's ``tick`` carries
+the heartbeat.
 
 This process lives as long as the run, so a deploy can replace the tree under it. Its imports are pinned to the commit
 it started from (``hermes_cli.pinned_imports``), which is also the commit the loop runs. Third-party imports stay in the
@@ -291,14 +292,19 @@ def host_ssh_argv(host: Any, remote: str) -> list[str]:
 
 
 def placed_ssh_argv(remote: str) -> list[str]:
-    """argv of one connection to this run's placed host that runs ``remote`` there."""
+    """argv of one connection to this run's placed host that runs ``remote`` there. The connection's systemd scope holds
+    the whole worker, so it is registered for the run first: the release records the run's memory from the registered
+    scopes (``kanban_headroom.measure_run_footprint``), and without this one it read only those of this side's own
+    file reads (an attach), about 0.01 GB (t_338ca78b). In bash by name: the host's login shell can be another."""
     from hermes_cli.kanban_worker_pool import PoolHost
+    from terminal_backends.ssh import _register_scope
     placed = json.loads(os.environ["KANBAN_WORKER_PLACEMENT"])
     env = placed["env"]
     host = PoolHost(name=placed["host"], ssh_host=env["TERMINAL_SSH_HOST"], ssh_user=env["TERMINAL_SSH_USER"],
                     ssh_port=int(env.get("TERMINAL_SSH_PORT") or 22), ssh_identity=env.get("TERMINAL_SSH_KEY"),
                     slots=None, capacity_pct=100.0, absence="", profiles=(), state="up", enabled=True, priority=0)
-    return host_ssh_argv(host, remote)
+    register = _register_scope(env.get("TERMINAL_SSH_CONTROL_SCOPE") or "")
+    return host_ssh_argv(host, (f"bash -c {shlex.quote(register)}; " if register else "") + remote)
 
 
 def boot_remote(commit: str, entry: str = "hermes_cli.kanban_loop_remote", before: str = "") -> str:

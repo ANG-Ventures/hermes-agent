@@ -109,6 +109,12 @@ def _tool_lifecycle_payload(call_id, tool_name, args) -> dict:
     return payload
 
 
+def _tool_start_payload(call_id, tool_name, args, client_turn_id=None) -> dict:
+    """``tool.start``: the lifecycle contract, plus the name the client gave this turn when it gave one."""
+    payload = _tool_lifecycle_payload(call_id, tool_name, args)
+    return {**payload, "client_turn_id": client_turn_id} if client_turn_id else payload
+
+
 def _tool_complete_payload(call_id, tool_name, args, result, *, is_error=None, verbose=False) -> dict:
     """``tool.complete`` as every viewer reads it: the start contract plus the executor's verdict and
     the result (ACP renders paths/output and failure from it), and ``result_text`` under /verbose."""
@@ -129,14 +135,18 @@ def publish_worker_tool_event(authority, session_id, generation, frame) -> bool:
     (the shared viewer stream and this admission's API observers). False for any other frame."""
     kind = frame.get("type")
     fields = {"type", "tool_call_id", "name", "args"} | ({"result", "is_error"} if kind == "tool.complete" else set())
+    from gateway.session_surface import is_client_turn_id
+    named = kind == "tool.start" and "client_turn_id" in frame
+    if named:
+        fields.add("client_turn_id")
     if (kind not in ("tool.start", "tool.complete") or set(frame) != fields
             or not isinstance(frame["tool_call_id"], str) or not isinstance(frame["name"], str)
-            or not isinstance(frame["args"], dict)
+            or not isinstance(frame["args"], dict) or (named and not is_client_turn_id(frame["client_turn_id"]))
             or (kind == "tool.complete" and (not isinstance(frame["result"], str) or type(frame["is_error"]) is not bool))):
         return False
     call_id, name, args, result = frame["tool_call_id"], frame["name"], frame["args"], frame.get("result")
     if kind == "tool.start":
-        payload = _tool_lifecycle_payload(call_id, name, args)
+        payload = _tool_start_payload(call_id, name, args, frame.get("client_turn_id"))
     else:
         verbose = getattr(authority.sessions[session_id], "tool_progress_mode", None) == "verbose"
         payload = _tool_complete_payload(call_id, name, args, result, is_error=frame["is_error"], verbose=verbose)
@@ -1300,7 +1310,8 @@ class GatewayTurnProgressMixin:
         if local_viewer_turn(self):
             from gateway import local_viewer_events
             local_viewer_events.note_tool_start(self, call_id, tool_name, args)
-        self._publish_execution("tool.start", _tool_lifecycle_payload(call_id, tool_name, args))
+        from gateway.session_surface import surface_client_turn_id
+        self._publish_execution("tool.start", _tool_start_payload(call_id, tool_name, args, surface_client_turn_id()))
         self._publish_api_tool("tool.start", call_id, tool_name, args)
         if self._ctx._voice_ack_guild[0] is not None:
             self.voice_ack_callback(call_id, tool_name, args)

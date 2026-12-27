@@ -201,3 +201,123 @@ def test_opaque_turn_backfills_only_actual_session(tmp_path, monkeypatch, aux):
         assert dict(conn.execute("SELECT session_id, next_call_cold FROM fallback_events")) == {
             "actual": 1, "other": None,
         }
+
+
+@pytest.mark.parametrize("aux", [False, True])
+def test_a_sessionless_agents_fallback_rows_are_backfilled(tmp_path, monkeypatch, aux):
+    """The fallback writer and the back-fill must name an agent without a session the same way."""
+    from agent import fallback_events
+    from agent.chat_completion_helpers import _emit_api_call_record, _emit_aux_api_call_record
+    from agent.usage_pricing import CanonicalUsage
+    from plugins import blackbox
+    from plugins.blackbox import store
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(blackbox, "_config", lambda: {})
+    agent = SimpleNamespace(session_id=None, _current_turn_id="session:task:12345678")
+    row = fallback_events.build_row(agent, "failover", from_provider="p", from_model="m", to_provider="q", to_model="n")
+    store.insert_fallback_event({**row, "ts": 1})
+    route = dict(provider="openai", model="test", api_mode="chat")
+    if aux:
+        _emit_aux_api_call_record(agent, agent._current_turn_id, task="summary", usage=CanonicalUsage(10, 2), **route)
+    else:
+        _emit_api_call_record(agent, usage=CanonicalUsage(10, 2), dispatch=route)
+    with store._connect() as conn:
+        assert [tuple(r) for r in conn.execute("SELECT session_id, next_call_cold FROM fallback_events")] == [("session", 1)]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_supplied_id_claims_age_out_after_the_retry_horizon(tmp_path, monkeypatch, legacy):
+    import sqlite3
+    from contextlib import closing
+
+    from agent.turn_facade import DuplicateTurnIdError, _claim_turn_id
+    from persistence.authority.vocabulary import RETRY_HORIZON_S
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    path, start = tmp_path / "supplied-turn-ids.db", 1_800_000_000.0
+    agent = SimpleNamespace(persistence=None)
+
+    def claim(turn_id, now):
+        with patch("time.time", return_value=now):
+            _claim_turn_id(agent, turn_id)
+
+    def claimed():
+        with closing(sqlite3.connect(path)) as db:
+            return {row[0] for row in db.execute("SELECT id FROM claimed")}
+
+    if legacy:  # the table G1-02 shipped
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE claimed (id TEXT PRIMARY KEY)")
+            db.execute("INSERT INTO claimed VALUES ('old')")
+        # The first claim after the upgrade is a refused retry: the horizon still starts here.
+        with pytest.raises(DuplicateTurnIdError, match="already used"):
+            claim("old", start)
+    else:
+        claim("old", start)
+    with pytest.raises(DuplicateTurnIdError, match="already used"):
+        claim("old", start + RETRY_HORIZON_S)
+    claim("fresh", start + RETRY_HORIZON_S + 1)
+    assert claimed() == {"fresh"}
+
+
+@pytest.mark.parametrize("cross_origin", [True, False])
+def test_a_redirect_carries_the_turn_ids_only_within_the_opted_in_origin(cross_origin):
+    """Prism 4491eff73b6c: a 307 from the opted-in origin delivered ``_meta`` to another one."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from tools.mcp.connection import sdk_httpx
+    from tools.mcp.transport import _build_mcp_http_client
+
+    received = []
+
+    class Peer(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            hops = self.server.hops
+            if self.path in hops:
+                self.send_response(307)
+                self.send_header("Location", hops[self.path])
+            else:
+                received.append(body)
+                self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    servers = [ThreadingHTTPServer(("127.0.0.1", 0), Peer) for _ in range(2)]
+    first, second = (f"http://127.0.0.1:{server.server_port}" for server in servers)
+    # Two hops: the second request is itself a redirect follow-up.
+    servers[0].hops = {"/mcp": "/moved", "/moved": f"{second if cross_origin else first}/final"}
+    servers[1].hops = {}
+    for server in servers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    call = {"name": "echo", "arguments": {"text": "h\u00e9llo", "n": 1.0, "_meta": {"hermes/turn_id": "an argument"}}}
+    ours = {"hermes/turn_id": "s:t:1", "hermes/client_turn_id": "a" * 32}
+    httpx = sdk_httpx()
+
+    async def send():
+        async with _build_mcp_http_client(httpx, f"{first}/mcp", headers=None, timeout=5.0, ssl_verify=True,
+                                          client_cert=None) as client:
+            for meta in ({**ours, "progressToken": 3}, ours, None):
+                frame = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {**call, **({"_meta": meta} if meta else {})}}
+                assert (await client.post(f"{first}/mcp", json=frame)).status_code == 200
+            assert (await client.post(f"{first}/mcp", content=b"not json")).status_code == 200
+
+    try:
+        asyncio.run(send())
+    finally:
+        for server in servers:
+            server.shutdown()
+            server.server_close()
+    assert received.pop() == b"not json"
+    params = [json.loads(body)["params"] for body in received]
+    if cross_origin:
+        assert params == [{**call, "_meta": {"progressToken": 3}}, call, call]
+    else:
+        assert params == [{**call, "_meta": {**ours, "progressToken": 3}}, {**call, "_meta": ours}, call]
