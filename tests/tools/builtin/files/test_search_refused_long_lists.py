@@ -112,7 +112,7 @@ def test_pages_of_file_names_hold_every_name_once(tmp_path, monkeypatch, ops, li
 
 @pytest.mark.parametrize("lane,roots", [
     ("native", ["work"]), ("shell", ["work"]), ("native", ["work/z", "work/a"]), ("shell", ["work/z", "work/a"]),
-    ("grep", ["work/z", "work/a"])], indirect=["lane"])
+    ("grep", ["work/z", "work/a"]), ("native", ["work/a", "work"]), ("grep", ["work/a", "work"])], indirect=["lane"])
 @pytest.mark.parametrize("sorted_here", [20_000, 5])
 def test_pages_of_matching_files_hold_every_file_once(tmp_path, monkeypatch, ops, roots, sorted_here):
     """A ``files_only`` page came in the order rg's threads printed, and one of several roots from each root's own page."""

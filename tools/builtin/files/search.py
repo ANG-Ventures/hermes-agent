@@ -1072,8 +1072,10 @@ class Searcher:
             probe = self._path_exists_probe(expanded)
             # With the session directory gone a part that needs it is not "missing": it was never looked up.
             (unresolved if probe.cwd_error else existing if "exists" in probe.stdout else missing).append(expanded)
-        if not existing:
+        if not existing and not refused:
             return None
+        if not existing:  # never a "not found" reply: its look at the names there would tell
+            return SearchResult(error=f"Nothing was searched in {path}: the read rules refuse {named_files(refused)}")
         if len(placed) < len(parts):
             return SearchResult(error=unknown_cwd_error(path))
         if target == "files":
@@ -1098,8 +1100,10 @@ class Searcher:
                 merged.truncated = merged.truncated or sub.truncated
                 merged.limit_reason = merged.limit_reason or sub.limit_reason
             merged.matches = merged.matches[:limit]
-            merged.truncated = merged.truncated or len(merged.files) > offset + limit
-            merged.files = merged.files[offset:offset + limit]
+            names = list(dict.fromkeys(merged.files))  # a root can lie in another one
+            merged.total_count -= len(merged.files) - len(names)
+            merged.truncated = merged.truncated or len(names) > offset + limit
+            merged.files = names[offset:offset + limit]
         note = f"path contained {len(parts)} entries; searched {len(existing)} that exist"
         if missing:
             note += "; skipped missing: " + ", ".join(missing[:3])

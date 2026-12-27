@@ -207,10 +207,10 @@ def test_a_refused_piece_of_a_search_path_reads_the_same_whether_or_not_it_exist
     for name in ("proj/m.txt", "home/r.txt"):
         (tmp_path / name).parent.mkdir()
         (tmp_path / name).write_text("needle\n", encoding="utf-8")
+    for name in (*(f"a{n:02}.txt" for n in range(19)), "autz.txt"):  # a "not found" reply looks at the first 20 names
+        (tmp_path / "home" / name).write_text("x\n", encoding="utf-8")
     (tmp_path / "link").symlink_to(tmp_path / "home" / "auth.json")
-    task = f"t-piece-{lane}"
-    _lane_ops(monkeypatch, lane, task)
-    searches = [dict(path=path, **args) for path in (f"proj/m.txt {piece}", f"{piece},proj", f"no.txt {piece}")
+    searches = [dict(path=path, **args) for path in (f"proj/m.txt {piece}", f"{piece},proj", f"no.txt {piece}", f"{piece} no.txt")
                 for args in (dict(pattern="needle"), dict(pattern="needle", output_mode="files_only"),
                              dict(pattern="*.txt", target="files"))]
     replies = []
@@ -218,6 +218,8 @@ def test_a_refused_piece_of_a_search_path_reads_the_same_whether_or_not_it_exist
         if there:
             _refused_tree(tmp_path / "home")
             (tmp_path / "proj" / ".env").write_text("needle\n", encoding="utf-8")
+        task = f"t-piece-{lane}-{there}"  # its own: a "not found" reply is cached
+        _lane_ops(monkeypatch, lane, task)
         replies.append([_j(search_tool(task_id=task, **args)) for args in searches])
     assert replies[0] == replies[1]
     for reply in replies[1][:6]:
