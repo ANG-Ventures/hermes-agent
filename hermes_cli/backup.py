@@ -2174,17 +2174,7 @@ def _create_quick_snapshot_locked(
     publish_private_tree(staging_dir, snap_dir)
 
     with contained(root):  # the snapshot is saved: nothing from here on may lose its id
-        # #68805 review: skip pruning when a present DB failed to capture OR was skipped for size — either way
-        # the snapshot is incomplete and the older snapshot may contain the only recoverable database.
-        if failed_dbs or oversized_skipped:
-            if oversized_skipped:
-                print("  ⚠ Skipping snapshot prune: DB file(s) skipped for size: " + ", ".join(oversized_skipped))
-            logger.warning("Skipping snapshot prune: DB(s) failed to capture: %s; oversized: %s — preserving older "
-                           "snapshots as recovery source", failed_dbs, oversized_skipped)
-        elif keep is None:
-            _prune_quick_snapshots(root)
-        else:  # an explicit ``keep`` is an automatic rotation: it must never delete a person's snapshot
-            prune_automatic_snapshots(root, snap_id, label, keep)
+        _rotate_quick_snapshots(root, snap_id, label, keep, failed_dbs, oversized_skipped)
         logger.info("quick snapshot phase=copy status=complete id=%s files=%d bytes=%d",
                     snap_id, len(manifest), sum(manifest.values()))
     return snap_id
@@ -2793,6 +2783,21 @@ def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP) -> list[
         except OSError as exc:
             logger.warning("Failed to prune snapshot %s: %s", d.name, exc)
     return deleted
+
+
+def _rotate_quick_snapshots(root: Path, new_id: str, label: Optional[str], keep: Optional[int],
+                            failed_dbs: list[str], oversized: list[str]) -> None:
+    """Prune after ``new_id`` was saved, unless it is incomplete: an older snapshot may then hold the only
+    recoverable database (#68805). An explicit ``keep`` is an automatic rotation, which spares a person's snapshots."""
+    if failed_dbs or oversized:
+        if oversized:
+            print("  ⚠ Skipping snapshot prune: DB file(s) skipped for size: " + ", ".join(oversized))
+        logger.warning("Skipping snapshot prune: DB(s) failed to capture: %s; oversized: %s — preserving older "
+                       "snapshots as recovery source", failed_dbs, oversized)
+    elif keep is None:
+        _prune_quick_snapshots(root)
+    else:
+        prune_automatic_snapshots(root, new_id, label, keep)
 
 
 def prune_quick_snapshots(keep: int = _QUICK_DEFAULT_KEEP, hermes_home: Optional[Path] = None) -> int:

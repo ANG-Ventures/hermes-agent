@@ -257,7 +257,7 @@ def test_no_prune_or_logging_failure_costs_the_update_its_snapshot(profiles, mon
             return super().write(text)
 
     def broken(*args, **kwargs):
-        raise RuntimeError(fault)
+        raise (PermissionError if fault == "delete" else RuntimeError)(fault)
 
     screen = Screen()
     monkeypatch.setattr("sys.stdout", screen)

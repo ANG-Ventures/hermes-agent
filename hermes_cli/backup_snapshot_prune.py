@@ -49,7 +49,7 @@ def contained(root: Path) -> Iterator[None]:
 def _say(line: str) -> None:
     try:
         print(line)
-    except Exception:
+    except (OSError, ValueError):  # a closed or broken screen, or a name it cannot encode
         with suppress(Exception):
             logger.warning("Could not print: %s", line.strip())
 
@@ -101,7 +101,7 @@ def prune_automatic_snapshots(root: Path, new_id: str, label: str | None, keep: 
         try:
             shutil.rmtree(snap)
             pruned.append(snap.name)
-        except Exception as exc:
+        except OSError as exc:
             kept.append(f"{snap.name} (could not delete it: {exc})")
     if kept:
         _say(f"  Kept snapshot(s) in {root}: {', '.join(kept)}")
