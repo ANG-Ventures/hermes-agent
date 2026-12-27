@@ -1288,6 +1288,7 @@ def test_switch_on_starts_the_stub_with_the_same_loop_arguments(card, monkeypatc
 def test_the_stub_is_never_deprioritised(card, monkeypatch, tmp_path):
     """t_ec935137: on a host that lowers its workers, the stub ran lowered too, and on the busy Studio its gate hook hit
     the 10 s limit on every handback and its board writes waited minutes. It runs no command of the agent's."""
+    _table(kb.kanban_home(), "pool-1")   # t_16247594: no host loop without a readiness table for this commit
     monkeypatch.setattr(kb, "worker_cpu_priority_config", lambda cfg=None: ("background", 19))
     monkeypatch.setattr(kb, "worker_darwin_qos_prefix", lambda mode: ["taskpolicy"] if mode == "background" else [])
 
