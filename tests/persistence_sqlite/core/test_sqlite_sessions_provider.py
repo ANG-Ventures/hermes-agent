@@ -222,6 +222,29 @@ def test_a_browse_of_a_previous_release_store_is_served_without_the_pieces(provi
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
+def test_every_read_the_dashboard_and_the_cli_make_is_served_from_a_previous_release_store(provider):
+    """List, browse, search and export of a store an older gateway still owns, through the read-only door the
+    dashboard uses. A column or table this release adds for itself must not be in any of these reads: the next one
+    that is fails here (Prism 2eb5b4cb6070, the class of 4314de36217e)."""
+    home = _previous_release_store(provider)
+    before = _facts(home)
+    window = SessionWindow(limit=10)
+    with persistence_assembly.open_persistence_reader(home, check_drift=True) as reader:
+        reader.ready()
+        sessions = reader.sessions
+        listed = [sessions.list_sessions(SessionQuery(), window, compact_rows=compact) for compact in (True, False)]
+        assert [len(rows) for rows in listed] == [1, 1] and sessions.count_sessions() == 1
+        assert sessions.list_row(SID) is not None and sessions.summary(SID, compact_rows=True) is not None
+        assert len(sessions.search_sessions(window=window)) == 1 and sessions.previews_for([SID])
+        assert sessions.get(SID) is not None and sessions.resolve_id(SID) == SID
+        assert _read(reader) == [message["content"] for message in TURN] + ["idle"]
+        assert len(sessions.search_by_id(SID)) == 1
+        assert reader.search.search_messages(TURN[0]["content"])
+        assert len(reader.maintenance.export_session(SID).messages) == len(TURN)
+    assert _facts(home) == before
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
 def test_a_writable_open_of_a_previous_release_store_adds_the_pieces_and_changes_no_row(provider):
     home = _previous_release_store(provider)
     before = _facts(home)

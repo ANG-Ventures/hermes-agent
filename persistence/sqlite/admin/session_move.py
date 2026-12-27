@@ -11,10 +11,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import sqlite3
 import time
-from contextlib import closing, suppress
+from contextlib import closing
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
@@ -74,30 +73,31 @@ def _copy(source: sqlite3.Connection, target: sqlite3.Connection, table: str, sq
 
 def _position(file: sqlite3.Connection, path: Path) -> tuple[int, int, int, Optional[int]]:
     """``(device, inode, version, mark)``: the file, and how far it has been written."""
-    found = os.stat(path)
+    found = session_file.look(path)
+    if found is None:
+        raise SessionFileRefused("changed", f"{path} is not there")
     version = file.execute("SELECT version FROM session_copy_clock").fetchone()[0]
     mark = file.execute("SELECT mark FROM session_copy_marks WHERE version = ?", (version,)).fetchone()
     return found.st_dev, found.st_ino, version, mark[0] if mark else None
 
 
-def _digest(conn: sqlite3.Connection, session_id: str, whole: bool) -> tuple[int, str]:
+def _digest(conn: sqlite3.Connection, session_id: str, names: list[str]) -> tuple[int, str]:
     count, digest = 0, hashlib.sha256()
-    names = ", ".join(sorted(_columns(conn, "messages"))) if whole else "id, message_uid, active, compacted"
-    for row in conn.execute(f"SELECT {names} FROM messages WHERE session_id = ? ORDER BY id", (session_id,)):
+    for row in conn.execute(f"SELECT {', '.join(names)} FROM messages WHERE session_id = ? ORDER BY id", (session_id,)):
         count += 1
         digest.update(repr(tuple(row)).encode())
     return count, digest.hexdigest()
 
 
 def differences(home: sqlite3.Connection, file: sqlite3.Connection, session_id: str, *,
-                columns: Iterable[str] = session_file.TURN_OWNED_COLUMNS, position: bool = True,
-                whole: bool = False) -> list[str]:
+                columns: Iterable[str] = session_file.TURN_OWNED_COLUMNS, position: bool = True) -> list[str]:
     """What the home file and the session's file do not hold alike, in the caller's snapshot of each: the message
-    rows (their count and a digest of every row's id, uid, ``active`` and ``compacted``; of every column with
-    ``whole``), ``columns`` of the session row, the tool attempts, the usage rows, and with ``position`` the version
-    the home file says it copied against the file's own."""
+    rows (their count and a digest of every column both files have, the display fields among them), ``columns`` of
+    the session row, the tool attempts, the usage rows, and with ``position`` the version the home file says it
+    copied against the file's own."""
     found = []
-    if _digest(home, session_id, whole) != _digest(file, session_id, whole):
+    shared = sorted(set(_columns(home, "messages")) & set(_columns(file, "messages")))
+    if _digest(home, session_id, shared) != _digest(file, session_id, shared):
         found.append("messages")
     names = sorted(set(columns) & set(_columns(home, "sessions")) & set(_columns(file, "sessions")))
     select = f"SELECT {', '.join(names)} FROM sessions WHERE id = ?"
@@ -131,33 +131,39 @@ def apply(home: sqlite3.Connection, file: sqlite3.Connection, session_id: str, p
     deleted where the file no longer has them. Then the tool attempts, the usage rows, the prompt texts, the
     turn-owned columns of the session row and the position row. A row of the home file that is already the file's
     is not written, so applying twice changes nothing."""
-    found = os.stat(path)
-    if home.execute("SELECT 1 FROM sessions s JOIN session_file_positions p ON p.session_id = s.id WHERE s.id = ? AND "
-                    "s.file_state = 'file' AND p.device = ? AND p.inode = ?",
-                    (session_id, found.st_dev, found.st_ino)).fetchone() is None:
+    found = session_file.look(path)
+    if found is None or home.execute(
+            "SELECT 1 FROM sessions s JOIN session_file_positions p ON p.session_id = s.id WHERE s.id = ? AND "
+            "s.file_state = 'file' AND p.device = ? AND p.inode = ?",
+            (session_id, found.st_dev, found.st_ino)).fetchone() is None:
         # Another fold finished, or another heat made another file, since the caller read the registry.
         raise SessionFileRefused("state", f"the registry no longer names {path} as the file of session {session_id!r}")
-    # The home file numbers its own rows above every block handed out, so a row of this session above the file's own
-    # block (the one its id counter is in) that the file does not have was written to the home file after the heat
-    # (no turn is routed to the file yet): it is not the file's to delete.
-    counter = file.execute("SELECT seq FROM sqlite_sequence WHERE name = 'messages'").fetchone()
-    block = None if counter is None else (counter[0] + 1) // SESSION_ID_BLOCK * SESSION_ID_BLOCK
+    # The home file numbers its own rows above every block handed out, so a row of this session above the block the
+    # file was given (its own record, not its id counter) that the file does not have was written to the home file
+    # after the heat (no turn is routed to the file yet): it is not the file's to delete.
+    above = session_file.block_of(file) + SESSION_ID_BLOCK
     names = [name for name in _columns(file, "messages") if name in _columns(home, "messages")]
     rest = [name for name in names if name != "id"]
     upsert = (f"INSERT INTO messages ({', '.join(names)}) VALUES ({', '.join('?' * len(names))}) "
               f"ON CONFLICT (id) DO UPDATE SET {', '.join(f'{name} = excluded.{name}' for name in rest)} "
               "WHERE messages.session_id = excluded.session_id AND ("
               f"{' OR '.join(f'messages.{name} IS NOT excluded.{name}' for name in rest)})")
-    kept, changed = set(), 0
+    shown, changed = {}, 0
     for row in file.execute(f"SELECT {', '.join(names)} FROM messages WHERE session_id = ? ORDER BY id", (session_id,)):
-        kept.add(row["id"])
+        shown[row["id"]] = (row["display_identity"], row["display_order"])
         changed += home.execute(upsert, tuple(row)).rowcount
     for (row_id,) in home.execute("SELECT id FROM messages WHERE session_id = ?", (session_id,)).fetchall():
-        if row_id not in kept:
-            if block is not None and row_id >= block + SESSION_ID_BLOCK:
+        if row_id not in shown:
+            if row_id >= above:
                 raise SessionFileRefused("home_written", f"state.db holds message {row_id} of session {session_id!r}, "
                                                          f"written after the session went to {path}")
             changed += home.execute("DELETE FROM messages WHERE id = ?", (row_id,)).rowcount
+    # After every insert, rewrite and delete: the home file's triggers clear or move a row's display slot (its own
+    # and its peers') when a row's content or visibility changes, and the file already holds what they settle on.
+    for row_id, *slot in home.execute("SELECT id, display_identity, display_order FROM messages WHERE session_id = ?",
+                                      (session_id,)).fetchall():
+        if tuple(slot) != shown[row_id]:
+            home.execute("UPDATE messages SET display_identity = ?, display_order = ? WHERE id = ?", (*shown[row_id], row_id))
     _sync_small(home, file, "tool_attempts", _ATTEMPTS, session_id)
     _sync_small(home, file, "session_model_usage", _USAGE, session_id)
     session = file.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
@@ -181,12 +187,13 @@ def heat(admin: AdminFile, session_id: str, *, source: Optional[str] = None,
     made there first. ``on_step`` is called after each numbered step: ``heat:1`` the file is made, ``heat:2`` it holds
     the session, ``heat:3`` the registry names it."""
     started = time.monotonic()
+    session_file.refuse_unsupported_system()
     path = session_file.path_for(admin.db_path.parent, session_id)
 
     def claim(conn: sqlite3.Connection) -> int:
         if (state := _state(conn, session_id)) is not None:
             raise SessionFileRefused("state", f"session {session_id!r} is already {state!r}")
-        if path.exists():  # what a heat that died, or a fold, left: no registry row names it
+        if session_file.look(path) is not None:  # what a heat that died, or a fold, left: no registry row names it
             session_file.to_trash(path)
         return session_blocks.take(conn, session_id)
 
@@ -212,7 +219,7 @@ def heat(admin: AdminFile, session_id: str, *, source: Optional[str] = None,
     def register(conn: sqlite3.Connection) -> None:
         if position[:2] != _position(reader, path)[:2]:
             raise SessionFileRefused("changed", f"{path} is not the file this heat made")
-        if found := differences(conn, reader, session_id, columns=_columns(conn, "sessions"), position=False, whole=True):
+        if found := differences(conn, reader, session_id, columns=_columns(conn, "sessions"), position=False):
             raise SessionFileRefused("changed", f"session {session_id!r} was written while it was copied "
                                                 f"({', '.join(found)}): heat it again")
         if conn.execute("UPDATE sessions SET file_state = 'file' WHERE id = ? AND file_state IS NULL",
@@ -246,10 +253,9 @@ def _put_aside(holder, session_id: str, path: Path, position: tuple) -> None:
     """Trash the file a refused heat made: only that file (another heat may have put its own at the path), and only
     while no registry row names the session's file, both read under the home file's write lock."""
     def unnamed(conn: sqlite3.Connection) -> None:
-        with suppress(FileNotFoundError):
-            found = os.stat(path)
-            if (found.st_dev, found.st_ino) == position[:2] and _state(conn, session_id) is None:
-                session_file.to_trash(path)
+        found = session_file.look(path)
+        if found is not None and (found.st_dev, found.st_ino) == position[:2] and _state(conn, session_id) is None:
+            session_file.to_trash(path)
 
     holder._execute_write(unnamed)
 
@@ -369,15 +375,20 @@ def sweep(admin: AdminFile, *, now: Optional[float] = None) -> dict[str, int]:
     now = time.time() if now is None else now
     sessions = admin.db_path.parent / "sessions"
     done = {"trashed": 0, "deleted": 0}
-    if not (sessions / ".trash").is_dir():
+    if session_file.look(sessions / ".trash") is None:
         return done
+
+    def age(path: Path) -> float:
+        """Seconds since ``path`` was written; below every grace for a file that is gone."""
+        found = session_file.look(path)
+        return -1.0 if found is None else now - found.st_mtime
 
     def unnamed(conn: sqlite3.Connection, path: Path) -> bool:
         row = conn.execute("SELECT file_state FROM sessions WHERE id = ?", (path.stem,)).fetchone()
-        if (row is not None and row[0] is not None) or not path.exists():
+        if (row is not None and row[0] is not None) or age(path) < 0:
             return False
         grace = session_file.TRASH_GRACE_S if session_file.retired(path, path.stem) else session_file.TRASH_KEEP_S
-        if now - path.stat().st_mtime <= grace:
+        if age(path) <= grace:
             return False
         session_file.to_trash(path)
         return True
@@ -385,12 +396,12 @@ def sweep(admin: AdminFile, *, now: Optional[float] = None) -> dict[str, int]:
     named = set(sessions_in_files(admin))
     with admin._writer("sweep_session_files") as holder:
         for path in sorted(sessions.glob("[0-9a-f][0-9a-f]/*.db")):
-            if path.stem not in named and now - path.stat().st_mtime > session_file.TRASH_GRACE_S:
+            if path.stem not in named and age(path) > session_file.TRASH_GRACE_S:
                 # Under the home file's write lock: no heat registers the file while it is looked at and moved.
                 done["trashed"] += holder._execute_write(lambda conn, path=path: unnamed(conn, path))
     for path in (sessions / ".trash").iterdir():
         if (".damaged" not in path.name and not path.name.endswith(("-wal", "-shm"))
-                and now - path.stat().st_mtime > session_file.TRASH_KEEP_S):
+                and age(path) > session_file.TRASH_KEEP_S):
             for side in ("", "-wal", "-shm"):
                 path.with_name(path.name + side).unlink(missing_ok=True)
             done["deleted"] += 1

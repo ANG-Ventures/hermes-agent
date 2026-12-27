@@ -895,6 +895,21 @@ def _verify_row_counts(
             )
 
 
+def _flag_sessions_in_files(conn: sqlite3.Connection, verification: dict[str, Any]) -> None:
+    """A session whose registry row says its turn data is in a file of its own (``sqlite-sessions``): recovery copies
+    ``state.db`` and not that file, so what the file was given after the heat is not in the output. Never complete."""
+    if "file_state" not in _table_columns(conn, "sessions"):
+        return
+    in_files = [row[0] for row in conn.execute("SELECT id FROM sessions WHERE file_state IS NOT NULL ORDER BY id")]
+    if in_files:
+        verification["sessions_in_files"] = in_files
+        verification["loss_detected"] = True
+        verification["warnings"].append(
+            f"{len(in_files)} session(s) keep their rows in a file of their own under sessions/, which was not "
+            f"copied: the output holds only what state.db had of them ({', '.join(in_files[:20])}"
+            f"{', ...' if len(in_files) > 20 else ''})")
+
+
 def _verify_recovered_database(
     output: Path, *, expected_counts: dict[str, Optional[int]],
     copy_report: dict[str, dict[str, Any]], allow_partial: bool = False, orphan_cleanup: Optional[dict[str, Any]] = None,
@@ -912,6 +927,7 @@ def _verify_recovered_database(
             orphan_cleanup=orphan_cleanup,
         )
         _verify_fts_indexes(conn, verification)
+        _flag_sessions_in_files(conn, verification)
     except sqlite3.DatabaseError as exc:
         verification["errors"].append(f"verification query failed: {exc}")
     finally:

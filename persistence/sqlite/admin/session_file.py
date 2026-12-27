@@ -20,13 +20,14 @@ import threading
 import time
 from collections import OrderedDict
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
 from hermes_cli.sqlite_safe_read import has_live_connection
 from hermes_constants import mkdir_under_hermes_home
+from persistence.core.admin import SESSION_ID_BLOCK
 from persistence.core.errors import SessionFileDamaged, SessionFileMissing, SessionFileRefused
 from sqlite_support import (
     _path_on_network_fs, apply_database_pragmas, apply_wal_with_fallback, is_sqlite_wal_reset_vulnerable,
@@ -58,6 +59,16 @@ _INDEXES = ("idx_messages_session_uid", "idx_messages_session_any_uid", "idx_mes
 # One row while the file is being checked back in (``session_move.fold``): a writer that still holds a handle reads
 # the registry again before its next write.
 _RETIRED_SQL = "CREATE TABLE session_file_retired (retired_at REAL NOT NULL)"
+# The message-id block the file was given when it was made: one row, written by ``create`` and never changed. It is
+# the record of which ids are the file's; nothing derives the block from the id counter. A row numbered outside it is
+# undone before its statement ends (``_BLOCK_TRIGGER_SQL``, made with the other triggers once the copied rows are in).
+_BLOCK_SQL = "CREATE TABLE session_file_block (first_id INTEGER NOT NULL)"
+_BLOCK_FULL = "session_file_block_full"
+_BLOCK_TRIGGER_SQL = (
+    "CREATE TRIGGER messages_id_block AFTER INSERT ON messages WHEN new.id NOT BETWEEN "
+    "(SELECT first_id FROM session_file_block) AND "
+    f"(SELECT first_id FROM session_file_block) + {SESSION_ID_BLOCK - 1} "
+    f"BEGIN SELECT RAISE(ABORT, '{_BLOCK_FULL}'); END")
 # _MIGRATIONS[n - 1] takes a file from version n to n + 1. A migration only adds.
 _MIGRATIONS: tuple[tuple[str, ...], ...] = ()
 FILE_VERSION = len(_MIGRATIONS) + 1
@@ -101,7 +112,8 @@ def path_for(home: Path, session_id: str) -> Path:
 @lru_cache(maxsize=1)
 def schema_statements() -> tuple[tuple[str, ...], tuple[str, ...]]:
     """``(tables and indexes, triggers on messages)`` of a session file, each as the home file's DDL declares it: no
-    index on ``sessions``, no full-text table or trigger, no list-revision trigger, no control table."""
+    index on ``sessions``, no full-text table or trigger, no list-revision trigger, no control table. The last trigger
+    is the file's own: it keeps the ids the file gives out inside its block."""
     reference = sqlite3.connect(":memory:")
     try:
         reference.executescript(SCHEMA_SQL)
@@ -113,18 +125,37 @@ def schema_statements() -> tuple[tuple[str, ...], tuple[str, ...]]:
         reference.close()
     declared = {name: sql for _, name, _, sql in rows}
     return (tuple(declared[name] for name in (*_TABLES, *_INDEXES)),
-            tuple(sql for kind, _, table, sql in rows if kind == "trigger" and table == "messages"))
+            (*(sql for kind, _, table, sql in rows if kind == "trigger" and table == "messages"), _BLOCK_TRIGGER_SQL))
+
+
+def look(path: Path) -> Optional[os.stat_result]:
+    """What is at ``path``; None ONLY when nothing is. A look that fails any other way (no search permission on the
+    directory, an I/O error) is not an answer: it is refused, so no caller clears a registry row, releases a session or
+    moves a file on it. Every "is the file there" of this module and ``session_move`` is this call."""
+    try:
+        return os.stat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise SessionFileRefused("unknown", f"cannot tell whether {path} is there ({exc}); nothing was changed") from exc
+
+
+def refuse_unsupported_system() -> None:
+    if sys.platform == "win32":
+        raise SessionFileRefused("host", "session files are not supported on Windows yet")
 
 
 def _connect(path: Path, session_id: str, *, write: bool, busy_s: float) -> sqlite3.Connection:
     _ensure_test_isolation(path)
     try:
-        if not path.is_file():
+        if look(path) is None:
             raise SessionFileMissing(session_id, path)
         conn = _connect_tracked_db(path.as_uri() + "?mode=rw" if write else read_only_db_uri(path), tracking_path=path,
                                    uri=True, check_same_thread=False, timeout=busy_s, isolation_level=None)
-    except sqlite3.OperationalError as exc:  # gone between the look and the open
-        raise SessionFileMissing(session_id, path) from exc
+    except sqlite3.OperationalError as exc:
+        if look(path) is None:  # gone between the look and the open
+            raise SessionFileMissing(session_id, path) from exc
+        raise SessionFileRefused("unknown", f"{path} is there and cannot be opened ({exc}); nothing was changed") from exc
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -192,8 +223,9 @@ def create(path: Path, session_id: str, first_message_id: int) -> sqlite3.Connec
         conn.execute("PRAGMA page_size=4096")
         _configure_writer(conn)
         conn.execute("BEGIN IMMEDIATE")
-        for statement in (*schema_statements()[0], _RETIRED_SQL):
+        for statement in (*schema_statements()[0], _RETIRED_SQL, _BLOCK_SQL):
             conn.execute(statement)
+        conn.execute("INSERT INTO session_file_block (first_id) VALUES (?)", (first_message_id,))
         conn.execute("INSERT INTO schema_version (version) VALUES (?)", (FILE_VERSION,))
         conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('messages', ?)", (first_message_id - 1,))
         conn.execute("COMMIT")
@@ -237,6 +269,11 @@ def open_reader(path: Path, session_id: str) -> sqlite3.Connection:
     this release's and never migrates: what a process that does not own the file opens."""
     conn = _connect(path, session_id, write=False, busy_s=0.0)
     return _set_up(conn, path, session_id, lambda: _check(conn, path, session_id))
+
+
+def block_of(conn: sqlite3.Connection) -> int:
+    """The first id of the block the file was given when it was made, read from its record."""
+    return conn.execute("SELECT first_id FROM session_file_block").fetchone()[0]
 
 
 def checkpoint(conn: sqlite3.Connection) -> None:
@@ -342,6 +379,7 @@ def _gives_wal(sessions: Path) -> bool:
 def prepare_home(home: Path) -> int:
     """Make ``sessions/``, its 256 directories and ``.trash/`` under ``home`` and sync each to disk; how many were
     made. Refused on a network file system, where SQLite is not given WAL, and with too few free descriptors."""
+    refuse_unsupported_system()
     if reason := network_file_system(home):
         raise SessionFileRefused("host", f"{home} is on {reason}: session files need a local file system")
     limit, used = descriptor_budget()
@@ -355,9 +393,11 @@ def prepare_home(home: Path) -> int:
     made = 0
     for name in (*(f"{byte:02x}" for byte in range(256)), ".trash"):
         directory = sessions / name
-        if not directory.is_dir():
+        try:
             os.mkdir(directory, 0o700)
             made += 1
+        except FileExistsError:
+            pass
         _fsync_dir(directory)
     _fsync_dir(sessions)
     _fsync_dir(Path(home))
@@ -367,7 +407,8 @@ def prepare_home(home: Path) -> int:
 @dataclass(slots=True)
 class _Open:
     conn: sqlite3.Connection
-    uses: int = 0  # under way now
+    uses: int = 0  # under way or waiting now
+    turn: threading.Lock = field(default_factory=threading.Lock)  # one write transaction on the connection at a time
 
 
 class SessionFilePool:
@@ -385,18 +426,41 @@ class SessionFilePool:
 
     @contextmanager
     def use(self, session_id: str) -> Iterator[sqlite3.Connection]:
-        """The session's writer, marked in use for the block."""
+        """The session's writer inside one write transaction, marked in use for the block: committed when the block
+        ends, rolled back when it raises. EVERY entry, one that finds the file already open included, reads the
+        registry under the file's write lock: a file a ``fold`` has checked in is refused and closed, and the mark of
+        a fold that has not settled is cleared (that fold then answers ``busy``). A row numbered outside the file's
+        block is refused (``block_full``) with nothing written."""
         with self._lock:
             entry = self._open.get(session_id)
             if entry is None:
                 entry = self._open[session_id] = _Open(self._opened(session_id))
             self._open.move_to_end(session_id)
             entry.uses += 1
+        gone = False
         try:
-            yield entry.conn
+            with entry.turn:
+                entry.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if gone := self._state_of(session_id) != "file":
+                        raise SessionFileRefused("state", f"session {session_id!r} is not in a file of its own")
+                    entry.conn.execute("DELETE FROM session_file_retired")
+                    yield entry.conn
+                    entry.conn.execute("COMMIT")
+                except BaseException as exc:
+                    if entry.conn.in_transaction:
+                        entry.conn.execute("ROLLBACK")
+                    if isinstance(exc, sqlite3.IntegrityError) and _BLOCK_FULL in str(exc):
+                        raise SessionFileRefused("block_full", (
+                            f"the file of session {session_id!r} has given out every id of its block; fold the session "
+                            "and heat it again: the heat takes the next block")) from exc
+                    raise
         finally:
             with self._lock:
                 entry.uses -= 1
+                if gone and not entry.uses and self._open.get(session_id) is entry:
+                    del self._open[session_id]
+                    entry.conn.close()
 
     def _opened(self, session_id: str) -> sqlite3.Connection:
         path = path_for(self._home, session_id)

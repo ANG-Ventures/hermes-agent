@@ -97,17 +97,18 @@ def test_a_session_file_holds_its_tables_five_message_indexes_and_no_full_text(b
         assert conn.execute("SELECT id, source FROM sessions").fetchall() == [("empty", "cli")]
     assert {name for kind, name, _ in found if kind == "table"} == {
         "schema_version", "system_prompts", "sessions", "messages", "tool_attempts", "session_model_usage",
-        "compression_locks", "session_turn_leases", "session_file_retired", "session_copy_format",
+        "compression_locks", "session_turn_leases", "session_file_retired", "session_file_block", "session_copy_format",
         "session_copy_clock", "session_copy_rows", "session_copy_sessions", "session_copy_marks"}
     assert {name for kind, name, table in found if kind == "index" and table in ("messages", "sessions")} == {
         "idx_messages_session_uid", "idx_messages_session_any_uid", "idx_messages_platform_msg_id",
         "idx_messages_display_identity", "idx_messages_display_page"}
     triggers = {name for kind, name, _ in found if kind == "trigger"}
     assert {"messages_transcript_revision_update", "messages_display_revision_update", "messages_message_uid_insert",
-            "messages_display_order_insert", "messages_display_identity_delete"} <= triggers
+            "messages_display_order_insert", "messages_display_identity_delete", "messages_id_block"} <= triggers
     assert not [name for name in triggers if "fts" in name or "list_revision" in name]
     assert not [name for _, name, _ in found if "fts" in name]
-    # The spec measured 135,168 bytes for this schema at the 4 KB page; the retired-mark table adds one page.
+    # The spec measured 135,168 bytes for this schema at the 4 KB page; the retired mark and the block record are a
+    # page each.
     assert abs(path.stat().st_size - 135_168) <= 13_516
 
 
@@ -143,7 +144,6 @@ def test_what_the_file_was_given_comes_home_by_id(backend, scope_a):
     admin.heat_session("one")
     pool = _pool(admin, scope_a)
     with pool.use("one") as conn:
-        conn.execute("BEGIN IMMEDIATE")
         new_id = conn.execute("INSERT INTO messages (session_id, role, content, timestamp, message_uid) "
                               "VALUES ('one', 'assistant', 'from the file', 9.0, 'uid-new')").lastrowid
         conn.execute("UPDATE messages SET content = 'rewritten' WHERE id = ?", (second,))
@@ -152,7 +152,6 @@ def test_what_the_file_was_given_comes_home_by_id(backend, scope_a):
         conn.execute("UPDATE sessions SET message_count = 3, input_tokens = 99, system_prompt_hash = ?, "
                      "title = 'a control column the file does not own'", ("f" * 64,))
         conn.execute("UPDATE session_model_usage SET input_tokens = 99")
-        conn.execute("COMMIT")
     pool.close()
     assert new_id == SESSION_ID_BLOCK and admin.session_for_message_id(new_id) == "one"
     assert admin.fold_session("one").rows == 3
@@ -258,6 +257,10 @@ def test_a_fold_refuses_to_delete_a_message_written_to_the_home_file_after_the_h
     admin.heat_session("one")
     seed_messages(backend.open(scope_a), "one", {"role": "user", "content": "written at home"})
     admin.take_session_id_block("one")  # a later block does not move the line: it is the file's own block
+    with closing(sqlite3.connect(session_file.path_for(_home(scope_a), "one"))) as conn:
+        # Nor does the file's id counter, here at the block's last id: the line is the block the file recorded.
+        conn.execute("UPDATE sqlite_sequence SET seq = ? WHERE name = 'messages'", (2 * SESSION_ID_BLOCK - 1,))
+        conn.commit()
     with caplog.at_level(logging.ERROR, logger="hermes_state"), pytest.raises(SessionFileRefused) as refused:
         admin.fold_session("one")
     assert refused.value.reason == "home_written"
@@ -286,6 +289,82 @@ def test_a_fold_overtaken_by_another_changes_nothing(backend, scope_a):
     assert refused.value.reason == "state"
     with closing(sqlite3.connect(store_for(scope_a))) as conn:
         assert conn.execute("SELECT content FROM messages WHERE id = 7").fetchone() == ("at home",)
+
+
+def test_a_fold_brings_home_the_display_slot_the_home_triggers_cleared(backend, scope_a):
+    """A row rewritten in the file and then given its display slot again (as transcript pruning does): the home
+    file's trigger clears the slot when the rewrite is applied, so the fold puts the file's back after every message
+    change and compares every column before it settles (Prism 7a69b9b1e555)."""
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    pool = _pool(admin, scope_a)
+    with pool.use("one") as conn:
+        row_id, identity, order = conn.execute(
+            "SELECT id, display_identity, display_order FROM messages ORDER BY id DESC LIMIT 1").fetchone()
+        assert identity is not None and order is not None
+        conn.execute("UPDATE messages SET content = 'rewritten' WHERE id = ?", (row_id,))
+        conn.execute("UPDATE messages SET display_identity = ?, display_order = ? WHERE id = ?", (identity, order, row_id))
+        expected = [tuple(row) for row in conn.execute("SELECT * FROM messages ORDER BY id")]
+    pool.close()
+    assert admin.fold_session("one").status == "folded"
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:
+        assert conn.execute("SELECT * FROM messages WHERE session_id = 'one' ORDER BY id").fetchall() == expected
+
+
+def test_a_file_refuses_an_id_outside_the_block_it_recorded(backend, scope_a):
+    """The file's block is the one it recorded when it was made. A row numbered past it is undone before it is
+    committed, with a typed error that says how the session gets a new block (Prism ddee6fe8be18)."""
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    insert = "INSERT INTO messages (session_id, role, content, timestamp, message_uid) VALUES ('one', 'user', ?, 9.0, ?)"
+    pool = _pool(admin, scope_a)
+    with pool.use("one") as conn:
+        assert session_file.block_of(conn) == SESSION_ID_BLOCK
+        conn.execute("UPDATE sqlite_sequence SET seq = ? WHERE name = 'messages'", (2 * SESSION_ID_BLOCK - 2,))
+        assert conn.execute(insert, ("the last of the block", "u1")).lastrowid == 2 * SESSION_ID_BLOCK - 1
+    with pytest.raises(SessionFileRefused, match="fold the session and heat it again") as refused, pool.use("one") as conn:
+        conn.execute(insert, ("one too many", "u2"))
+    assert refused.value.reason == "block_full"
+    with pool.use("one") as conn:
+        assert tuple(conn.execute("SELECT MAX(id), COUNT(*) FROM messages").fetchone()) == (2 * SESSION_ID_BLOCK - 1, 4)
+    pool.close()
+    assert admin.fold_session("one").status == "folded" and admin.heat_session("one").status == "heated"
+    with closing(sqlite3.connect(session_file.path_for(_home(scope_a), "one"))) as conn:
+        assert session_file.block_of(conn) == 2 * SESSION_ID_BLOCK  # the next heat took the next block
+
+
+def test_a_recovery_of_a_home_with_a_heated_session_is_not_complete_and_names_it(backend, scope_a, tmp_path):
+    """Recovery copies ``state.db`` and not the session's file: it says so instead of reporting a whole store
+    (Prism 3b8157a6aca3)."""
+    from persistence.sqlite.admin import SQLiteStoreAdmin
+
+    admin = _seeded(backend, scope_a, "one", "two")
+    admin.heat_session("one")
+    pool = _pool(admin, scope_a)
+    with pool.use("one") as conn:
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('one', 'user', 'in the file', 9.0)")
+    pool.close()
+    backend.close()
+    report = SQLiteStoreAdmin.recover_transcripts(store_for(scope_a), tmp_path / "recovered.db")
+    assert report["complete"] is False and report["verification"]["sessions_in_files"] == ["one"]
+    assert any("one" in warning and "not copied" in warning for warning in report["verification"]["warnings"])
+
+
+def test_a_writer_the_pool_kept_is_refused_once_the_session_is_folded(backend, scope_a):
+    """Every write entry reads the registry under the file's write lock, a file the pool already has open included:
+    after a fold the kept writer writes nothing and is closed (Prism f6c02108266e)."""
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    pool = _pool(admin, scope_a)
+    with pool.use("one"):
+        pass
+    assert admin.fold_session("one").status == "folded" and pool.open_ids() == ["one"]
+    with pytest.raises(SessionFileRefused) as refused, pool.use("one") as conn:
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('one', 'user', 'lost', 9.0)")
+    assert refused.value.reason == "state" and pool.open_ids() == []
+    with closing(sqlite3.connect(session_file.path_for(_home(scope_a), "one"))) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM messages WHERE content = 'lost'").fetchone()[0] == 0
+    pool.close()
 
 
 @pytest.mark.parametrize("change, named", [
@@ -400,6 +479,40 @@ def test_a_file_that_is_not_a_database_is_damaged(backend, scope_a):
 
 
 # ── versions ──
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads through a directory's missing search permission")
+def test_a_file_that_cannot_be_looked_at_is_not_taken_as_gone(backend, scope_a):
+    """Prism 820830c99c5a: without search permission on its directory the file is neither there nor gone. Nothing is
+    cleared or moved on that; with the permission back the session folds."""
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    shard, before = session_file.path_for(_home(scope_a), "one").parent, _registry(scope_a, "one")
+    os.chmod(shard, 0o600)
+    try:
+        with pytest.raises(SessionFileRefused) as refused:
+            admin.fold_session("one")
+        assert refused.value.reason == "unknown"
+        assert admin.sweep_session_files(now=time.time() + 10 ** 6) == {"trashed": 0, "deleted": 0}
+    finally:
+        os.chmod(shard, 0o700)
+    assert _registry(scope_a, "one") == before and _files(scope_a) == ["one.db"]
+    assert admin.fold_session("one").status == "folded"
+
+
+def test_no_file_is_taken_as_gone_without_a_stat():
+    """Operator ruling on Prism 820830c99c5a: in the two modules a file is absent only when ``stat`` raises
+    FileNotFoundError (``session_file.look``). ``exists()`` and its kin answer False for a file that cannot be
+    looked at, so none of them may be in either module."""
+    import inspect
+    import re
+
+    from persistence.sqlite.admin import session_move
+
+    for module in (session_file, session_move):
+        found = re.findall(r"\b(?:exists|lexists|is_file|is_dir|is_symlink|isfile|isdir|islink)\(", inspect.getsource(module))
+        assert not found, (module.__name__, found)
 
 
 @pytest.mark.parametrize("version", sorted(FIXTURES))

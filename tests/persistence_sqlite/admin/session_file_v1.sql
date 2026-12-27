@@ -72,6 +72,8 @@ CREATE TABLE session_copy_sessions (
     session_id TEXT PRIMARY KEY,
     version INTEGER NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE session_file_block (first_id INTEGER NOT NULL);
+INSERT INTO "session_file_block" VALUES(16777216);
 CREATE TABLE session_file_retired (retired_at REAL NOT NULL);
 CREATE TABLE session_model_usage (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -237,6 +239,7 @@ CREATE INDEX idx_messages_display_identity
 CREATE INDEX idx_messages_display_page
     ON messages(session_id, display_order, active DESC, id DESC)
     WHERE active = 1 OR compacted = 1;
+CREATE TRIGGER messages_id_block AFTER INSERT ON messages WHEN new.id NOT BETWEEN (SELECT first_id FROM session_file_block) AND (SELECT first_id FROM session_file_block) + 16777215 BEGIN SELECT RAISE(ABORT, 'session_file_block_full'); END;
 CREATE TRIGGER messages_transcript_revision_update
 AFTER UPDATE OF role, content, api_content, tool_calls, tool_call_id, tool_name, reasoning, reasoning_content,
     reasoning_details ON messages
