@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
@@ -30,6 +31,8 @@ _VERDICTS = {**dict.fromkeys(("approve", "approved"), "approve"),
                               "rejected"), CHANGES_REQUESTED)}
 _KINDS = {"derived": "derived", "owner": "owner", "auto_revert": "auto_revert", "verifier": "verifier",
           "scoped": "verifier"}   # ``scoped``: what a verifier's own stamps carry
+# Anywhere in a line, a negated one too ("No CHANGES REQUESTED here"): the landing gate of today (hermes-home
+# scripts/changes_hold.py, CR_RE) holds on the same words, and a row that says less would let a held PR through.
 _PROSE = re.compile(r"\b(?:CHANGES[-_ ]REQUESTED|REQUEST[-_ ]CHANGES)\b")
 _PROSE_LEADS = re.compile(r"[\s>*_#`~+\-]*(?:(?i:verdict)\s*[:=]\s*[*_`]*\s*)?" + _PROSE.pattern)
 _SHA = re.compile(r"[0-9a-fA-F]{40}")
@@ -96,9 +99,14 @@ def verdicts(repo: str, number: int, *, task_ids: Iterable[str] = ()) -> list[Ve
 
 # --- review_cycles: inside the caller's transaction, after its events ----------------------------
 
+# The card's own events, newest first. ``+kind``: by the index on kind SQLite reads every event of the board of that kind.
+_EVENTS = "FROM task_events WHERE task_id = ? AND kind != 'heartbeat' AND +kind IN "
+
+
 def _newest(conn: sqlite3.Connection, task_id: str, *kinds: str) -> Optional[int]:
-    return conn.execute(f"SELECT max(id) FROM task_events WHERE task_id = ? AND kind IN ({', '.join('?' * len(kinds))})",
-                        (task_id, *kinds)).fetchone()[0]
+    row = conn.execute(f"SELECT id {_EVENTS} ({', '.join('?' * len(kinds))}) ORDER BY id DESC LIMIT 1",
+                       (task_id, *kinds)).fetchone()
+    return row[0] if row else None
 
 
 def _close(conn: sqlite3.Connection, cycle_id: int, outcome: str, event_id: Optional[int]) -> None:
@@ -131,8 +139,8 @@ def _current(conn: sqlite3.Connection, task_id: str, event_id: Optional[int]) ->
     if row is None:
         return None
     end = conn.execute(
-        "SELECT id, kind = 'reopened' AND json_extract(payload, '$.to_status') = 'review' FROM task_events WHERE task_id = ? "
-        "AND id > ? AND id < ? AND kind IN ('changes_requested', 'sendback', 'completed', 'reopened') "
+        f"SELECT id, kind = 'reopened' AND json_extract(payload, '$.to_status') = 'review' {_EVENTS} "
+        "('changes_requested', 'sendback', 'completed', 'reopened') AND id > ? AND id < ? "
         "ORDER BY id DESC LIMIT 1", (task_id, row[1] or 0, event_id or 0)).fetchone()
     if end is None or end[1]:
         return row[0]
@@ -147,12 +155,23 @@ def _parked(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
     return row[0] if row and row[2] == WITHDRAWN and row[1] == _newest(conn, task_id, *BLOCKS) else None
 
 
-def _hand_over(conn: sqlite3.Connection, task_id: str, reviewer: Optional[str], event_id: Optional[int]) -> None:
+def _hand_over(conn: sqlite3.Connection, task_id: str, reviewer: Optional[str], event_id: Optional[int], *,
+               in_review: bool = True) -> None:
     cycle = _current(conn, task_id, event_id)
-    if cycle is None:   # it began before the switch was on: who built the card is not known here
-        _insert(conn, task_id, None, reviewer, event_id)
-    else:
+    if cycle is not None:
         conn.execute("UPDATE review_cycles SET reviewer = ? WHERE id = ?", (reviewer, cycle))
+    elif in_review:   # it began before the switch was on: who built the card is not known here
+        _insert(conn, task_id, None, reviewer, event_id)
+
+
+def record_entry(conn: sqlite3.Connection, task_id: str, event_id: int, reviewer: Optional[str], at: int) -> None:
+    """The card entered review with no hand-off (:func:`kanban_lifecycle_guards.install_session`): nobody is known to
+    have built it. Nothing while a board import copies old events, which it does with the board's triggers dropped."""
+    rec.write(conn, "reviews", lambda: conn.execute(
+        "INSERT INTO review_cycles (task_id, reviewer, opened_at, open_event) SELECT ?, ?, ?, ? "
+        "WHERE EXISTS (SELECT 1 FROM main.sqlite_master WHERE name = 'tasks_review_handoff') "
+        "AND NOT EXISTS (SELECT 1 FROM review_cycles WHERE task_id = ? AND closed_at IS NULL)",
+        (task_id, reviewer, at, event_id, task_id)), in_statement=True)
 
 
 def record_review(conn: sqlite3.Connection, task_id: str, implementer: Optional[str], reviewer: Optional[str], *,
@@ -184,10 +203,12 @@ def record_review(conn: sqlite3.Connection, task_id: str, implementer: Optional[
 
 
 def record_assigned(conn: sqlite3.Connection, task_id: str, reviewer: Optional[str], *, status: str) -> None:
-    """A card in review, or parked from it until a set time, was given to another reviewer."""
+    """A card in review, or one that waits outside it and comes back (todo, scheduled), was given to another reviewer.
+    A block closed the cycle: :func:`record_resume` names the reviewer of that time."""
     def rows() -> None:
-        if status == "review" or (status == "scheduled" and _open_row(conn, task_id)):
-            _hand_over(conn, task_id, reviewer, _newest(conn, task_id, "assigned", "review_requested"))
+        if status != "ready":
+            _hand_over(conn, task_id, reviewer, _newest(conn, task_id, "assigned", "review_requested"),
+                       in_review=status == "review")
     rec.write(conn, "reviews", rows)
 
 
@@ -202,12 +223,17 @@ def record_end(conn: sqlite3.Connection, task_id: str, outcome: str, *kinds: str
 
 
 def record_resume(conn: sqlite3.Connection, task_id: str) -> None:
-    """A block is lifted and the card goes back to review: the same cycle. Call it before the status write, so that the
-    entry finds the cycle open."""
+    """The card goes back to review from a block or a wait: the same cycle, with the card's assignee of now. Call it
+    before the status write, so that the entry finds the cycle open."""
     def rows() -> None:
-        parked = _parked(conn, task_id)
-        if parked is not None and _open_row(conn, task_id) is None:
-            _reopen(conn, parked)
+        cycle = _current(conn, task_id, sys.maxsize)
+        if cycle is None:
+            cycle = _parked(conn, task_id)
+            if cycle is None:
+                return
+            _reopen(conn, cycle)
+        conn.execute("UPDATE review_cycles SET reviewer = (SELECT assignee FROM tasks WHERE id = task_id) WHERE id = ?",
+                     (cycle,))
     rec.write(conn, "reviews", rows)
 
 
@@ -271,21 +297,42 @@ def _add(conn: sqlite3.Connection, task_id: str, record: dict, *, verdict: str, 
          run_id, int(time.time())))
 
 
-def record_comment(conn: sqlite3.Connection, task_id: str, author: str, body: str, *, comment_id: Optional[int],
-                   run_id: Optional[int], grant_id: Optional[str] = None) -> None:
-    """A stored comment. ``author`` is the signer, without a grant's marker."""
-    def rows() -> None:
+@dataclass(frozen=True)
+class Said:
+    """The verdicts in one comment, and who proved what about its writer."""
+    author: str
+    proof: str
+    lines: list[tuple[str, dict]]   # rec.coverage_lines
+    prose: list[str]                # lines that say CHANGES REQUESTED
+    run_id: Optional[int]
+    grant_id: Optional[str]
+
+
+def read_comment(author: str, body: str, *, run_id: Optional[int], grant_id: Optional[str] = None) -> Optional[Said]:
+    """What :func:`record_comment` will store, None for nothing. Call it before the write lock: the proof reads
+    ``task_runs`` of every board. ``author`` is the signer, without a grant's marker."""
+    def read() -> Optional[Said]:
         if "review_coverage:" not in body and not _PROSE.search(body):
-            return
-        lines, author_ = rec.coverage_lines(body), author.strip()
+            return None
+        lines, by = rec.coverage_lines(body), author.strip()
         prose = [ln for ln in rec.prose_lines(body)
                  if _PROSE.search(ln) and not ln.lstrip().startswith(("review_coverage:", "`review_coverage:"))]
         if not lines and not prose:
-            return
-        proof = rec.comment_proof(author_, run_id=run_id, grant_id=grant_id)
+            return None
+        return Said(by, rec.comment_proof(by, run_id=run_id, grant_id=grant_id), lines, prose, run_id, grant_id)
+    return rec.prepare("reviews", read)
+
+
+def record_comment(conn: sqlite3.Connection, task_id: str, comment: Optional[Said], comment_id: Optional[int]) -> None:
+    """The comment is stored."""
+    if comment is None:
+        return
+
+    def rows() -> None:
+        lines, prose, proof = comment.lines, comment.prose, comment.proof
         cycle = _open_row(conn, task_id)
-        common: dict[str, Any] = {"by": author_, "proof": proof, "cycle_id": cycle[0] if cycle else None, "comment_id": comment_id,
-                  "grant_id": grant_id, "run_id": run_id}
+        common: dict[str, Any] = {"by": comment.author, "proof": proof, "cycle_id": cycle[0] if cycle else None,
+                                  "comment_id": comment_id, "grant_id": comment.grant_id, "run_id": comment.run_id}
         said = [_VERDICTS.get(_text(record.get("verdict")), "no_verdict") for _posted, record in lines]
         if prose and proof in _OPERATOR_PROOFS:
             # An operator who sends back while quoting a machine's records means none of them. A prose send-back beside
@@ -303,10 +350,16 @@ def record_comment(conn: sqlite3.Connection, task_id: str, author: str, body: st
     rec.write(conn, "reviews", rows)
 
 
+def caller() -> Optional[tuple[str, str]]:
+    """``rec.caller_proof()`` for :func:`record_send_back`, before the write lock (:func:`read_comment`)."""
+    return rec.prepare("reviews", rec.caller_proof)
+
+
 def record_send_back(conn: sqlite3.Connection, task_id: str, *, run_id: Optional[int], routed: tuple, machine: bool,
-                     coverage: Optional[str], comment_id: Optional[int]) -> None:
+                     coverage: Optional[str], comment_id: Optional[int], caller: Optional[tuple[str, str]]) -> None:
     """``request_changes``: the cycle ends, and the PR has a ``changes_requested`` verdict. ``coverage`` is the record
-    the call posted itself, as comment ``comment_id``; ``routed`` the ``(head, pr)`` it read from GitHub."""
+    the call posted itself, as comment ``comment_id``; ``routed`` the ``(head, pr)`` it read from GitHub,
+    ``caller`` its :func:`caller`."""
     def rows() -> None:
         event = _newest(conn, task_id, "changes_requested")
         cycle = _current(conn, task_id, event)
@@ -321,7 +374,7 @@ def record_send_back(conn: sqlite3.Connection, task_id: str, *, run_id: Optional
         head = _sha(record.get("head_sha"))
         if head is None and pr in (_pr({"pr": routed[1]}), (None, None)):   # never another PR's head
             head = _sha(routed[0])
-        who, proof = rec.caller_proof()
+        who, proof = caller or rec.caller_proof()
         _add(conn, task_id, {**record, "operator_kind": "machine"} if machine else record, verdict=CHANGES_REQUESTED,
              head=head, by=who, proof=proof, posted=coverage or "{}", pr=pr, cycle_id=cycle, comment_id=comment_id,
              event_id=event, run_id=run_id)

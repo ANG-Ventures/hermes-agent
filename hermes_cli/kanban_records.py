@@ -14,7 +14,9 @@ import contextlib
 import contextvars
 import json
 import logging
+import os
 import re
+import shutil
 import sqlite3
 import sys
 from typing import Callable, Iterator, Optional, TypeVar
@@ -35,9 +37,33 @@ class RecordsAbsent(RecordsUnreadable):
 
 # --- write --------------------------------------------------------------------------------------
 
-def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object]) -> None:
+_SPARE_PAGES, _SPARE_BYTES = 4096, 64 << 20
+_DAMAGED: set[Optional[str]] = set()   # board files in which this process found a damaged page
+
+
+def _leave_room(conn: sqlite3.Connection, path: Optional[str]) -> None:
+    """Raise when the board file is near its page limit or its disk near full. SQLite answers a full file by dropping
+    the caller's whole transaction, and no savepoint survives that: a shadow row must not take the last pages."""
+    limit, used, free = (conn.execute(f"PRAGMA {p}").fetchone()[0]
+                         for p in ("max_page_count", "page_count", "freelist_count"))
+    if limit - used + free < _SPARE_PAGES or (
+            path and shutil.disk_usage(os.path.dirname(path)).free < _SPARE_BYTES):
+        raise sqlite3.OperationalError("the board file or its disk is almost full")
+
+
+def _failed(name: str, exc: Exception) -> None:
+    _log.warning("kanban records: %s failed in shadow, its rows are rolled back (%s: %s)", name, type(exc).__name__, exc)
+
+
+def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_statement: bool = False) -> None:
     """Run ``fn``, which writes rows of record ``name``, inside the caller's transaction. ``off``: nothing.
-    ``shadow``: a failure rolls ``fn`` back, logs one line, and the board write stands. ``on``: it fails the write."""
+    ``shadow``: a failure rolls ``fn`` back, logs one line, and the board write stands. ``on``: it fails the write.
+
+    A savepoint does not help against a damaged page: SQLite then refuses every later write of the transaction, the
+    board's too. That costs one board write; after it this process writes no shadow row to the file.
+
+    ``in_statement``: called by a trigger, while the board's own statement runs. SQLite takes no savepoint there, so
+    ``fn`` may write with one statement only, which undoes itself."""
     mode = record_switch.mode(name)
     if mode == "off":
         return
@@ -45,15 +71,36 @@ def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object]) -> None
         fn()
         return
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import _main_db_file
 
+    path = _main_db_file(conn)
+    if path in _DAMAGED:
+        return
     try:
-        with kb.write_txn(conn, allow_nested=True):
+        _leave_room(conn, path)
+        with contextlib.nullcontext() if in_statement else kb.write_txn(conn, allow_nested=True):
             fn()
     except Exception as exc:
-        if not conn.in_transaction:   # SQLite dropped the caller's transaction too: its write is gone, say so
+        if getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_CORRUPT:
+            _DAMAGED.add(path)
+        if not in_statement and not conn.in_transaction:
+            raise   # SQLite dropped the caller's transaction too (an I/O error): its write is gone, say so
+        _failed(name, exc)
+
+
+def prepare(name: str, fn: Callable[[], Optional[T]]) -> Optional[T]:
+    """``fn()``: what a later :func:`write` needs and is too slow to work out under the write lock. None when ``name``
+    is off, or when ``fn`` failed in shadow."""
+    mode = record_switch.mode(name)
+    if mode == "off":
+        return None
+    try:
+        return fn()
+    except Exception as exc:
+        if mode == "on":
             raise
-        _log.warning("kanban records: %s failed in shadow, its rows are rolled back (%s: %s)",
-                     name, type(exc).__name__, exc)
+        _failed(name, exc)
+        return None
 
 
 # The kanban journal is a file: a rollback does not take its lines back. In ``on`` a refused record rolls back a whole

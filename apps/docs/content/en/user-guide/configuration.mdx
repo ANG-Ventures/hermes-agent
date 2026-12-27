@@ -226,7 +226,7 @@ records:
 | `"shadow"` | Rows are written. A row that fails is logged and the board write still succeeds |
 | `"on"` | Rows are written. A row that fails also fails the board write |
 
-Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. With `records.prs` in `shadow` or `on`, `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
+Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart, except that a process with the board already open when `reviews` leaves `off` does not see a card moved into review by hand until it opens the board again. With `records.prs` in `shadow` or `on`, `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
 
 ## Environment Variable Substitution
 

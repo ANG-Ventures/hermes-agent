@@ -159,6 +159,50 @@ def test_a_block_of_a_working_run_does_not_bring_an_older_review_back(conn):
     assert _cycles(conn) == [("worker", "human:one", "withdrawn")]
 
 
+@pytest.mark.parametrize("where", ["blocked", "todo", "scheduled"])
+def test_a_reviewer_changed_outside_review_is_the_cycle_s_when_the_card_is_back(conn, where):
+    tid = _in_review(conn)
+    if where == "todo":
+        parent = kb.create_task(conn, title="p", assignee="worker")
+        kb.link_tasks(conn, parent, tid)
+        assert not kb.claim_review_task(conn, tid)
+    else:
+        until = {"until": int(kb.time.time()) + 3600} if where == "scheduled" else {}
+        assert kb.block_task(conn, tid, kind="deferred" if until else "needs_input", reason="wait", **until)
+    assert kb.get_task(conn, tid).status == where
+    assert kb.assign_task(conn, tid, "human:two")
+    if where != "blocked":   # the cycle is still open
+        assert _cycles(conn, tid) == [("worker", "human:two", None)]
+    if where == "todo":
+        assert kb.complete_task(conn, parent, summary="done")
+        kb.recompute_ready(conn)
+    else:
+        assert kb.unblock_task(conn, tid)
+    task = kb.get_task(conn, tid)
+    assert (task.status, task.assignee) == ("review", "human:two")
+    assert _cycles(conn, tid) == [("worker", "human:two", None)]
+    _send_back(conn, tid)
+    assert _cycles(conn, tid) == [("worker", "human:two", "changes_requested")]
+
+
+@pytest.mark.parametrize("where", ["scheduled", "todo"])
+@pytest.mark.parametrize("to", ["done", "archived"])
+def test_a_triage_decision_ends_the_review(conn, where, to):
+    from hermes_cli import kanban_status_move as move
+
+    tid = _in_review(conn)
+    if where == "todo":
+        kb.link_tasks(conn, kb.create_task(conn, title="p", assignee="worker"), tid)
+        assert not kb.claim_review_task(conn, tid)
+    else:
+        assert kb.block_task(conn, tid, kind="deferred", reason="wait", until=int(kb.time.time()) + 3600)
+    assert kb.get_task(conn, tid).status == where
+    assert move._set_status_direct(conn, tid, "triage")
+    ok, why = kb.triage_resolve_task(conn, tid, to=to, reason="ok", actor="worker")
+    assert ok, why
+    assert _cycles(conn, tid) == [("worker", "human:one", "withdrawn")]
+
+
 def test_only_an_approval_of_a_review_is_approved(conn):
     built, replaced = _card(conn), _in_review(conn)
     assert kb.complete_task(conn, built, summary="done", metadata={"x": 1}, force=True)
@@ -246,6 +290,116 @@ def test_off_writes_nothing(home, conn):
     rec.switch(home, reviews="off")
     assert _all_doors(conn)[0].status == "done"
     assert _cycles(conn) == [] and _verdicts(conn, "id") == []
+
+
+def test_off_adds_nothing_to_a_connection_or_the_file(home):
+    rec.switch(home, reviews="off", prs="off")
+    with kb.connect_closing() as conn:
+        assert [r[0] for r in conn.execute("SELECT name FROM sqlite_temp_master")] == ["kanban_status_audit_source"]
+        assert _all_doors(conn)[0].status == "done"
+        assert conn.execute("SELECT 1 FROM sqlite_sequence WHERE name IN ('review_cycles', 'pr_verdicts')").fetchone() is None
+        tid, ran = _card(conn), []
+        conn.set_trace_callback(ran.append)
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "review_requested", {"source": "lifecycle_entry_repair"})
+        conn.set_trace_callback(None)
+    assert len([sql for sql in ran if "INSERT" in sql]) == 1
+
+
+def _break(conn, how):
+    """Every write of a record row fails, as seen by the open connection ``conn``."""
+    if how == "no table":
+        other = sqlite3.connect(kb.kanban_db_path())
+        other.executescript("DROP TABLE review_cycles; DROP TABLE pr_verdicts")
+        other.close()
+    elif how == "refused":
+        for table in ("review_cycles", "pr_verdicts"):
+            for verb in ("INSERT", "UPDATE"):
+                conn.execute(f"CREATE TRIGGER no_{verb}_{table} BEFORE {verb} ON {table} BEGIN SELECT RAISE(ABORT, 'no'); END")
+
+
+@pytest.mark.parametrize("how", ["no table", "refused"])
+def test_a_record_the_board_cannot_store_changes_no_board_write(home, conn, caplog, how):
+    rec.switch(home, reviews="off")
+    task, events = _all_doors(conn)
+    rec.switch(home, reviews="shadow")
+    _break(conn, how)
+    task2, events2 = _all_doors(conn)
+    assert (task2.status, task2.assignee) == (task.status, task.assignee) == ("done", task.assignee)
+    assert [k for k, _p in events2] == [k for k, _p in events]
+    tid = _card(conn)
+    for write in (lambda: kb.add_comment(conn, tid, "worker", APPROVE), lambda: _raw(conn, tid, "review")):
+        caplog.clear()
+        write()
+        assert caplog.text.count("failed in shadow") == 1
+    assert kb.get_task(conn, tid).status == "review" and len(kb.list_comments(conn, tid)) == 1
+
+
+def test_an_unreadable_row_changes_no_board_write(conn, caplog):
+    tid = _in_review(conn)
+    conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'reopened', '{broken', 1)", (tid,))
+    assert kb.complete_task(conn, tid, summary="approved")
+    assert kb.get_task(conn, tid).status == "done" and caplog.text.count("failed in shadow") == 1
+
+
+def test_a_damaged_page_costs_one_board_write_and_no_more(conn, monkeypatch):
+    """SQLite refuses the rest of a transaction that met a damaged page. A new process does not open such a board."""
+    monkeypatch.setattr(kr, "_DAMAGED", set())
+    tid = _in_review(conn)
+    (page,), (size,) = (conn.execute(q).fetchone() for q in (
+        "SELECT rootpage FROM sqlite_master WHERE name = 'pr_verdicts'", "PRAGMA page_size"))
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    with open(kb.kanban_db_path(), "r+b") as f:
+        f.seek((page - 1) * size)
+        f.write(b"\xff" * size)
+    conn.execute("PRAGMA shrink_memory")
+    with pytest.raises(sqlite3.DatabaseError, match="malformed"):
+        kb.add_comment(conn, tid, "worker", APPROVE)
+    kb.add_comment(conn, tid, "worker", APPROVE)
+    assert kb.complete_task(conn, tid, summary="approved")
+    assert len(kb.list_comments(conn, tid)) == 1 and kb.get_task(conn, tid).status == "done"
+
+
+def test_a_record_never_takes_the_last_pages_from_the_board(home, conn, caplog):
+    """For every number of spare pages: what is stored with the switch off is stored in shadow."""
+    tid = _in_review(conn)
+    body = _coverage(verdict="APPROVE", head_sha=HEAD, pr=OWN, note="z" * 60000)
+    stored = {}
+    for mode in ("off", "shadow"):
+        rec.switch(home, reviews=mode)
+        for spare in range(0, 60, 4):
+            conn.execute("PRAGMA max_page_count = %d" % (conn.execute("PRAGMA page_count").fetchone()[0] + spare))
+            try:
+                kb.add_comment(conn, tid, "worker", body)
+                stored[mode, spare] = True
+            except sqlite3.OperationalError:
+                stored[mode, spare] = False
+            conn.execute("PRAGMA max_page_count = 1073741823")
+    assert [stored["off", n] for n in range(0, 60, 4)] == [stored["shadow", n] for n in range(0, 60, 4)]
+    assert not stored["off", 0] and stored["off", 56]
+    assert "almost full" in caplog.text and _verdicts(conn, "id") == []
+
+
+def test_a_record_costs_the_write_lock_no_scan_of_the_board(conn, monkeypatch):
+    """100,000 events of other cards add nothing to the SQL of a completion, and the search for the worker that wrote a
+    verdict, over the runs of every board, is done before the lock."""
+    tid = _in_review(conn)
+    with kb.write_txn(conn):
+        conn.execute("INSERT INTO task_events (task_id, kind, created_at) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL "
+                     "SELECT i + 1 FROM n WHERE i < 100000) SELECT 't_0000000b', CASE i % 2 WHEN 0 THEN 'completed' ELSE "
+                     "'changes_requested' END, i FROM n")
+    ticks, locked, real = [], [], ident._worker_rows
+    conn.set_progress_handler(lambda: ticks.append(1), 1000)
+    krv.record_end(conn, tid, krv.APPROVED, "completed", "changes_requested")
+    conn.set_progress_handler(None, 0)
+    assert len(ticks) < 5
+    monkeypatch.setattr(ident, "_worker_rows", lambda chain: locked.append(conn.in_transaction) or real(chain))
+    again = _in_review(conn)
+    locked.clear()
+    kb.add_comment(conn, again, "worker", APPROVE)
+    _send_back(conn, again)
+    assert locked and not any(locked)
+    assert _verdicts(conn, "verdict") == [("approve",), ("changes_requested",)]
 
 
 def test_a_failing_writer_never_fails_the_board_in_shadow(conn, monkeypatch, caplog):
@@ -349,7 +503,7 @@ def test_the_proof_is_the_writer_s_and_a_label_only_lowers_it(conn, monkeypatch,
 
 
 def test_a_granted_comment_names_its_signer_and_grant(conn):
-    krv.record_comment(conn, "t_0000000a", "default", APPROVE, comment_id=1, run_id=None, grant_id="g-1")
+    krv.record_comment(conn, "t_0000000a", krv.read_comment("default", APPROVE, run_id=None, grant_id="g-1"), 1)
     assert _verdicts(conn, "by_actor", "proof", "grant_id", "kind") == [("default", "grant", "g-1", "operator")]
 
 
@@ -368,6 +522,7 @@ MACHINE_NO = _coverage(verdict="CHANGES_REQUESTED", head_sha=HEAD, pr=OWN, opera
 @pytest.mark.parametrize("author, body, rows", [
     ("apollo", "CHANGES REQUESTED: the lock is wrong", [("changes_requested", None, None, "{}")]),
     ("apollo", "I read it. REQUEST CHANGES, see below", [("changes_requested", None, None, "{}")]),
+    ("apollo", "No CHANGES REQUESTED here, all good", [("changes_requested", None, None, "{}")]),   # as changes_hold.py
     ("worker", "CHANGES REQUESTED: the lock is wrong", []),
     ("human:ace", "CHANGES REQUESTED: the lock is wrong", []),
     ("apollo", "```\nCHANGES REQUESTED\n```", []),

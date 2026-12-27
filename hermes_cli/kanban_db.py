@@ -9160,6 +9160,8 @@ def _add_comment_txn(
 ) -> int:
     # ``allow_nested=True``: graph builders (kanban_swarm blackboard seeding)
     # compose comment writes under one outer commit.
+    signer = author.strip()
+    said = _krv.read_comment(signer, body, run_id=run_id, grant_id=grant_id)
     with write_txn(conn, allow_nested=True):
         if grant_id is not None:
             # A grant's expiry is judged when the write lock is held, not when the caller asked
@@ -9170,7 +9172,6 @@ def _add_comment_txn(
         ).fetchone()
         if not status_row:
             raise ValueError(f"unknown task {task_id}")
-        signer = author.strip()
         if grant_id is not None:
             from hermes_cli import kanban_sign_grants as ksg
 
@@ -9205,7 +9206,7 @@ def _add_comment_txn(
                 (task_id, author.strip(), body.strip(), run_id, session_ref, now),
             )
         _krp.record_comment(conn, task_id, body, run_id=run_id)  # may refuse: before the journal, which keeps its lines
-        _krv.record_comment(conn, task_id, signer, body, comment_id=cur.lastrowid, run_id=run_id, grant_id=grant_id)
+        _krv.record_comment(conn, task_id, said, cur.lastrowid)
         receipt = None
         if grant_id is None and not _is_delegated_child():
             receipt = _persist_cron_receipt(
@@ -9548,7 +9549,7 @@ def _insert_comment(
         "VALUES (?, ?, ?, ?, ?, ?)", (task_id, author, body, run_id, session_ref, created_at),
     )
     _krp.record_comment(conn, task_id, body, run_id=run_id)
-    _krv.record_comment(conn, task_id, author, body, comment_id=cur.lastrowid, run_id=run_id)
+    _krv.record_comment(conn, task_id, _krv.read_comment(author, body, run_id=run_id), cur.lastrowid)
 
 
 _NO_JOURNAL_BOARD = object()
@@ -16524,6 +16525,7 @@ def request_changes(
     # an unreadable head writes nothing and refuses nothing. A nested send-back is
     # inside the caller's write txn, so it skips the network read.
     routed_head, routed_pr = (None, None) if nested else _send_back_routed_head(conn, task_id)
+    caller = _krv.caller()
 
     opened: list[int] = []
     posted: list[tuple[int, int, int]] = []  # (comment_id, run_id, created_at)
@@ -16675,7 +16677,7 @@ def request_changes(
         )
         _krv.record_send_back(conn, task_id, run_id=run_id, routed=(routed_head, routed_pr),
                               machine=kind == OPERATOR_KIND_MACHINE, coverage=coverage_text or None,
-                              comment_id=posted[0][0] if posted else None)
+                              comment_id=posted[0][0] if posted else None, caller=caller)
         if operator_reason is not None:
             by_profile, _sid = _event_actor()
             bound = _EVENT_ACTOR.get()
@@ -17747,11 +17749,13 @@ def triage_resolve_task(
         close_on_error = _close_on_refusal(actor.strip(), f"TRIAGE-RESOLVE -> {to}: {reason}")
         if close_on_error:
             return False, close_on_error
+        _run_id, _sess_ref = _inline_comment_provenance(task_id)
+        said = _krv.read_comment(actor, reason, run_id=_run_id)
 
     from hermes_cli.kanban_ruling_citation import validate_fields
     validate_fields(conn, [("reason", reason)])
     now = int(time.time())
-    with write_txn(conn):
+    with _krec.journal_at_commit(conn), write_txn(conn):
         row = conn.execute(
             "SELECT status FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
@@ -17814,7 +17818,6 @@ def triage_resolve_task(
         if actor and actor.strip():
             # Inline INSERT: we're already inside this function's write_txn and
             # ``add_comment`` would open a nested BEGIN IMMEDIATE.
-            _run_id, _sess_ref = _inline_comment_provenance(task_id)
             cur = conn.execute(
                 "INSERT INTO task_comments "
                 "(task_id, author, body, run_id, session_ref, created_at) "
@@ -17825,12 +17828,14 @@ def triage_resolve_task(
                 ),
             )
             _krp.record_comment(conn, task_id, reason, run_id=_run_id)
-            _krv.record_comment(conn, task_id, actor, reason, comment_id=cur.lastrowid, run_id=_run_id)
+            _krv.record_comment(conn, task_id, said, cur.lastrowid)
         _append_event(
             conn, task_id, "triage_resolved",
             {"to": to, "reason": reason, "actor": actor},
             run_id=run_id,
         )
+        if to != "todo":
+            _krv.record_end(conn, task_id, _krv.WITHDRAWN, "triage_resolved")
     # Outside the txn (recompute_ready opens its own IMMEDIATE txn). Resolving
     # to ``todo`` promotes straight to ``ready`` when parents allow; resolving
     # to ``done``/``archived`` unblocks any children this card was stranding.
