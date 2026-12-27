@@ -1325,7 +1325,7 @@ def _doctor_text(engine) -> str:
         if store_fts == "fail":
             issues.append("messages_fts")
         elif store_fts == "unchecked":
-            recommended_actions.append("rerun `/lcm doctor` with read-write SQLite access if a deep messages FTS check is needed")
+            recommended_actions.append(f"deep messages FTS check not done: {store_fts_integrity['detail']}")
     except Exception as exc:  # pragma: no cover - defensive
         store_fts_count = f"error: {exc}"
         store_fts = f"error: {exc}"
@@ -1339,7 +1339,7 @@ def _doctor_text(engine) -> str:
         if node_fts == "fail":
             issues.append("nodes_fts")
         elif node_fts == "unchecked":
-            recommended_actions.append("rerun `/lcm doctor` with read-write SQLite access if a deep nodes FTS check is needed")
+            recommended_actions.append(f"deep nodes FTS check not done: {node_fts_integrity['detail']}")
     except Exception as exc:  # pragma: no cover - defensive
         node_fts_count = f"error: {exc}"
         node_fts = f"error: {exc}"

@@ -53,8 +53,20 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     stores or summarizes).
     Tests: tests/context_engine/test_lcm_api_content_sidecar.py, tests/agent/test_tool_row_sidecar_hygiene.py.
   - lcm.db write-lock hold ledger (t_1792b8ac, 2026-12-26): sqlite_util.py `_HoldLedger`, hooked into `GuardedConnection`;
-    db_bootstrap.py wraps its four background connections in `guard_connection` and opens the FTS integrity check with
-    BEGIN IMMEDIATE. Switch `lcm.lock_hold_ledger` (default on). Canary: tests/context_engine/test_lcm_lock_hold_ledger.py.
+    db_bootstrap.py wraps its background connections in `guard_connection`. Switch `lcm.lock_hold_ledger` (default on). Canary: tests/context_engine/test_lcm_lock_hold_ledger.py.
+  - FTS deep check on a private copy (t_18e89bb6, 2026-12-27): fts_integrity.py (fork-only) holds
+    `check_external_content_fts_integrity`; fts_index.py (fork-only) holds helpers moved out of db_bootstrap.py unchanged.
+    Upstream runs the check as an INSERT on the live, shared connection: it holds the write lock throughout and its
+    savepoint can undo another thread's ingest. db_bootstrap.py: the background scan records its result with short
+    writes and refreshes its started stamp; `_fts_needs_rebuild` writes its markers after the check. config.py:
+    `lcm.integrity_check_idle_minutes`. Canary: tests/context_engine/test_lcm_index_check_on_a_copy.py.
+  - A refused write leaves no transaction open (t_18e89bb6): sqlite_util.py `_no_half_open_transaction`, inside
+    `GuardedConnection`, so it covers every writer. Canary: tests/context_engine/test_lcm_refused_write_leaves_no_transaction.py.
+  - The session-end save that a held lock refuses is owed on disk (t_18e89bb6): session_end_save.py (fork-only, took
+    the flush block out of engine.py `on_session_end`), settled in `on_session_start`. Canary:
+    tests/context_engine/test_lcm_owed_final_save.py.
+  - Lone surrogates are stored as U+FFFD (t_18e89bb6): message_content.py `scrub_surrogates`, used by
+    `normalize_content_value`, ingest_protection.py and reconcile.py. Canary: tests/context_engine/test_lcm_surrogate_text.py.
   - MessageStore connection `PRAGMA temp_store = MEMORY` (store.py _init_db; t_ba5a93d0, 2026-11-17).
     Upstream main a13e709c25 sets no temp_store anywhere. Without it every ingest INSERT's statement
     journal (msg_fts_insert trigger inside the batch transaction) spills past 64 KiB to an etilqs_*

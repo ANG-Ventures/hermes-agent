@@ -264,7 +264,7 @@ def _load_hermes_config_yaml(text: str | None = None) -> dict[str, Any]:
     return root
 
 
-_SUPPORTED_LCM_CONFIG_YAML_KEYS = {"context_threshold", "fresh_tail_shrink_over_threshold", "lock_hold_ledger", "replay_identity"}
+_SUPPORTED_LCM_CONFIG_YAML_KEYS = {"context_threshold", "fresh_tail_shrink_over_threshold", "integrity_check_idle_minutes", "lock_hold_ledger", "replay_identity"}
 
 
 def _ignored_lcm_config_yaml_keys(cfg: dict[str, Any] | None = None) -> list[str]:
@@ -402,6 +402,12 @@ def _hermes_lcm_int(key: str, default: int) -> int:
         return parsed if parsed >= 0 else default
     except (TypeError, ValueError):
         return default
+
+
+def integrity_check_idle_minutes() -> int:
+    """``lcm.integrity_check_idle_minutes`` (default 30): how long a profile must be idle before the search index is
+    checked on the live lcm.db, which happens only where the file system cannot clone it."""
+    return _hermes_lcm_int("integrity_check_idle_minutes", 30)
 
 
 def grep_agent_window_chars_setting(default: int = 0) -> int:
