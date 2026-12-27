@@ -6258,7 +6258,7 @@ def _sweep_completed_oneshots(
 
 # --- Due scan ---
 
-def get_due_jobs(lane: str = "all", *, hold_recurring_agents: bool = False,
+def get_due_jobs(lane: str = "all", *, hold_recurring_agents: Optional[str] = None,
                  hold_exempt: Collection[str] = (), named_rows_only: bool = False,
                  skip_slots: Collection[str] = ()) -> list[dict[str, Any]]:
     """Return all jobs due now. A recurring job more than one period stale (gateway down, or a run
@@ -6272,7 +6272,7 @@ def get_due_jobs(lane: str = "all", *, hold_recurring_agents: bool = False,
     ``lane`` (``"all"`` | ``"agent"`` | ``"script"``, cron/lanes.py) limits the scan to one lane's
     jobs; records of the other lane are left untouched (no claim, no re-anchor, no requeue).
 
-    ``hold_recurring_agents`` (the Studio agent pause, t_e48a3549) leaves recurring agent jobs untouched the same way:
+    ``hold_recurring_agents`` (the reason of a hold, cron/agent_hold.py) leaves recurring agent jobs untouched the same way:
     each stays due and fires once after the resume. A one-shot agent job still runs: held past its grace it would be
     dropped, and it is usually a reminder somebody asked for. So does a job whose id or exact name is in ``hold_exempt``.
 
@@ -6888,10 +6888,11 @@ def _outage_oneshot_waits_in_other_lane(raw_jobs: list[dict[str, Any]], lane: st
     return False
 
 
-def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: bool = False,
+def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: Optional[str] = None,
                          hold_exempt: Collection[str] = (), named_rows_only: bool = False,
                          skip_slots: Collection[str] = ()) -> list[dict[str, Any]]:
     """Inner implementation of get_due_jobs(); must be called with _jobs_lock held."""
+    from cron.agent_hold import drop_held
     from cron.lanes import job_lane
     from cron.runs_on import rows_for_this_host
 
@@ -6913,10 +6914,9 @@ def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: bool = False,
     # claim, a requeue or a re-anchored next_run_at on them. Store-wide hygiene above runs in both.
     if lane != "all":
         jobs = [j for j in jobs if job_lane(j) == lane]
-    if hold_recurring_agents:
-        jobs = [j for j in jobs if job_lane(j) == "script" or (j.get("schedule") or {}).get("kind") == "once"
-                or j.get("id") in hold_exempt or j.get("name") in hold_exempt]
     jobs = rows_for_this_host(jobs, named_rows_only=named_rows_only)
+    if hold_recurring_agents:
+        jobs = drop_held(jobs, hold_recurring_agents, hold_exempt, scan.now)
 
     due = []
     requeue_fired: list[Any] = []

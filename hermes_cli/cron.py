@@ -154,6 +154,16 @@ def _effective_overdue_seconds(job: Optional[dict[str, Any]], next_run_at: Any) 
     return overdue_s - spread_offset_seconds(job, next_run_at)
 
 
+def _not_fired_cause(job: Optional[dict[str, Any]]) -> str:
+    """Why an overdue job has not fired: the hold this host has on it, else the question about the scheduler.
+    *job* is a stored record or a ``/cron`` list row, which carries ``job_id``."""
+    from cron.agent_hold import hold_reason
+
+    job_id = (job.get("id") or job.get("job_id")) if job else None
+    held = hold_reason(job_id) if job_id else None
+    return f"held on this host: {held}" if held else "is the scheduler running?"
+
+
 def _next_run_row(job: dict[str, Any]) -> tuple[str, str]:
     """``("Next run" | "Overdue", value)`` for one job.
 
@@ -166,7 +176,7 @@ def _next_run_row(job: dict[str, Any]) -> tuple[str, str]:
             or not job.get("enabled", True) or job.get("state") in {"paused", "completed"}):
         return ("Next run", stamp)
     return ("Overdue", color(f"{stamp}  ({_format_lateness(overdue_s)} ago — the job has not fired; "
-                                   "is the scheduler running?)", Colors.YELLOW))
+                                   f"{_not_fired_cause(job)})", Colors.YELLOW))
 
 
 def _dispatch_display(dispatch: dict) -> Optional[str]:
@@ -992,7 +1002,7 @@ def _print_active_jobs_summary(jobs) -> None:
             # cadence doesn't flash OVERDUE here while doctor still calls it healthy.
             print(color(f"  ⚠ Next run {earliest} is OVERDUE — passed "
                         f"{_format_lateness(overdue_by)} ago but the job has not fired "
-                        "(is the scheduler running?)", Colors.YELLOW))
+                        f"({_not_fired_cause(earliest_job)})", Colors.YELLOW))
         else:
             print(f"  Next run: {earliest}")
     # Post-downtime late fires show at status level, not just per-job in `cron list`.
@@ -1048,7 +1058,7 @@ def _next_run_overdue_issue(next_run: str, job: Optional[dict[str, Any]] = None)
     if overdue_s <= _OVERDUE_GRACE_SECONDS:
         return None
     amount = f"{overdue_s / 3600:.1f}h" if overdue_s >= 3600 else f"{overdue_s / 60:.0f}m"
-    return f"next_run_at is {amount} overdue — job is not firing (is the scheduler running?)"
+    return f"next_run_at is {amount} overdue — job is not firing ({_not_fired_cause(job)})"
 
 
 def _cron_doctor_issues_for_job(job: dict[str, Any]) -> list[str]:

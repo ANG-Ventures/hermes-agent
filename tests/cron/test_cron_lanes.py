@@ -352,6 +352,42 @@ def test_studio_agent_pause_leaves_recurring_agent_jobs_due(home, vclock):
     assert started() == ["a", "a-once", "s"]
 
 
+def test_a_held_job_that_is_due_says_so_in_the_log_and_in_cron_list(home, vclock, monkeypatch, caplog):
+    """t_12c62771: the Studio's start line was set to hold for good (this row). Due agent jobs waited for hours with no
+    log line, and the CLI blamed the scheduler."""
+    from cron.jobs import get_job
+    from cron.scheduler import tick
+    from hermes_cli.cron import _next_run_overdue_issue, _next_run_row
+    from hermes_cli.fleet_placement import admission
+
+    line = {"hold": 1, "release": 0.5, "start_cost": 3, "ramp_s": 180}
+    monkeypatch.setattr(admission, "_start_line", lambda root, hostname: line)
+    monkeypatch.setattr(admission.os, "getloadavg", lambda: (43.0, 0.0, 0.0))
+    clock, control = vclock
+    _script_job("s")
+    held = _agent_job("a")
+    _agent_job("later", schedule="every 5h")
+
+    def lines():
+        return [r.getMessage() for r in caplog.records if "not fired" in r.getMessage()]
+
+    tick(verbose=False, sync=True)
+    assert lines() == []  # held, and not due yet
+    clock.advance(1201)
+    tick(verbose=False, sync=True)
+    tick(verbose=False, sync=True)
+    logged, = lines()  # one line for the slot, not one per tick, and only for the job that is due
+    assert held["id"] in logged and held["next_run_at"] in logged and "studio_load (held since" in logged
+    job = get_job(held["id"])
+    row = {"job_id": held["id"], "schedule": "every 5m", "next_run_at": job["next_run_at"]}  # what /cron list renders
+    for text in (_next_run_row(job)[1], _next_run_row(row)[1], _next_run_overdue_issue(job["next_run_at"], job=job)):
+        assert "studio_load (held since" in text and "scheduler running" not in text
+    line.update(hold=200, release=125)
+    assert "is the scheduler running?" in _next_run_row(job)[1]  # no hold: the question stands
+    tick(verbose=False, sync=True)
+    assert "a" in [r["name"] for r in map(json.loads, control.runs.read_text(encoding="utf-8").splitlines())]
+
+
 def test_studio_agent_pause_exempt_cron_jobs_run(home, vclock):
     """t_85bc3b5c: jobs listed by id or by name run while paused, another is held; unpaused, it runs too."""
     from cron.scheduler import tick
