@@ -32,6 +32,10 @@ logger = logging.getLogger("gateway.stream_consumer")
 class StreamCeilingMixin:
     """Counts the messages one reply opens and hands an over-cap reply off as a file."""
 
+    # Supplied by GatewayStreamConsumer.
+    _settled_clean: Any
+    _settle_media: Any
+
     def _reset_ceiling(self) -> None:
         """Per-reply state; one reply is one stream segment."""
         self._ceiling_ids: set[str] = set()
@@ -156,7 +160,7 @@ class StreamCeilingMixin:
     def _reply_file_text(self, raw: str) -> str:
         """The reply ``raw`` as a file shows it: a stopped one with a CVC or expiry masked before a card number cut
         short, as its last message would be."""
-        return self._clean_for_display(mask_reply_text(raw, cut_short=True, stopped=True) if self._stopped else raw)
+        return self._settled_clean(mask_reply_text(raw, cut_short=True, stopped=True) if self._stopped else raw)
 
     async def _deliver_reply_file(self, text: str) -> bool:
         """Upload ``text`` whole; once it is confirmed, delete this reply's messages and record the
@@ -256,6 +260,7 @@ class StreamCeilingMixin:
             return False
         else:
             tick = self._drain_queue()  # a finish() queued before the cancel carries the final text
+            await self._settle_media(tick)
             if not (tick.got_done or self._handoff_due or self._handoff_final is not None):
                 # Only a partial is known: open nothing more. The gateway's own send delivers the
                 # complete reply (as a file, past the cap); the messages already shown stay.

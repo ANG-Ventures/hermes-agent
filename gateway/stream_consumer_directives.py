@@ -3,9 +3,12 @@ markdown/HTML image tags (the display cleaner hides each one only once it is com
 
 from __future__ import annotations
 
+import asyncio
 import re
+from typing import Any, Optional
 
-from gateway.platforms.base import HTML_IMAGE_TAG_PATTERN, MD_IMAGE_TAG_PATTERN, BasePlatformAdapter
+from gateway.platforms.base import (
+    HTML_IMAGE_TAG_PATTERN, MD_IMAGE_TAG_PATTERN, BasePlatformAdapter, _has_media_directives, ask_host)
 
 # A delivery directive still being typed on the open (last) line: "MEDIA:" the cleaner has not
 # stripped yet whose remainder can still become a path (MEDIA_TAG_CLEANUP_RE's openers: a quote,
@@ -29,6 +32,44 @@ _PENDING_IMAGE_RE = re.compile(
     r"""!\[[^\]]*(?:\](?:\([^)\s]*)?)?\Z|(?<![\w)\]"'”’!?.*_~`])!\Z"""
     r"""|<(?:i(?:m(?:g(?:\s+(?:s(?:r(?:c(?:=["']?[^\s"'<>]*["']?\s*/?)?)?)?)?)?)?)?)?\Z"""
     r"""|</(?:i(?:m(?:g)?)?)?\Z""")
+
+
+class SettledMediaPaths:
+    """What the filesystem said about the paths in a stream's ``MEDIA:`` tags.
+
+    The display hides a tag only when its file will be delivered (hiding any other would drop reply
+    text), and asking that can hold a thread for seconds. The run loop awaits :meth:`settle` on
+    everything a tick can show; the display helpers then only look answers up. A path nobody asked
+    about reads as undeliverable, so its tag stays visible.
+    """
+
+    def __init__(self) -> None:
+        self._answers: dict[tuple[str, str], Any] = {}
+        self._settled: frozenset[str] = frozenset()
+
+    def answer(self, question: str, path: str) -> Any:
+        return self._answers.get((question, path))
+
+    async def settle(self, *texts: Optional[str], refresh: bool = False) -> bool:
+        """Ask, on a worker thread, all that displaying ``texts`` needs. ``refresh`` asks again: a
+        file may have been written since. True when it awaited, so the caller re-checks its turn."""
+        wanted = frozenset(t for t in texts if t and _has_media_directives(t))
+        if not wanted or (wanted <= self._settled and not refresh):
+            return False
+        answers = {} if refresh else dict(self._answers)
+
+        def look() -> None:
+            def ask(question: str, path: str) -> Any:
+                if (question, path) not in answers:
+                    answers[question, path] = ask_host(question, path)
+                return answers[question, path]
+            for text in wanted:  # the display's own scan, so exactly what it looks up gets asked
+                BasePlatformAdapter.strip_media_directives_for_display(text, ask=ask)
+
+        await asyncio.to_thread(look)
+        self._answers = {**self._answers, **answers}
+        self._settled = wanted
+        return True
 
 
 def strip_image_tags_for_display(text: str) -> str:

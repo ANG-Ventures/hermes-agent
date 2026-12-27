@@ -211,6 +211,7 @@ from gateway.run_turn_prepare import GatewayTurnPrepareMixin, RouteOrigin  # Rou
 from gateway.run_background import GatewayBackgroundMixin
 from gateway.run_turn_hygiene import GatewayTurnHygieneMixin
 from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
+from gateway.run_turn_final_reconcile import settle_final_media
 
 
 class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, GatewayTurnPersistenceMixin):
@@ -2013,9 +2014,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # Delivery uses the finalized task result (empty/failure normalization), not raw ``result``.
         _delivery_result = response if isinstance(response, dict) else (result or {})
         first_response = _delivery_result.get("final_response", "")
+        await settle_final_media(_sc, first_response)
         _already_streamed = self._run_agent_stream_confirmed_final_delivery(
-            _sc, first_response, previewed=bool(_delivery_result.get("response_previewed")),
-        )
+            _sc, first_response, previewed=bool(_delivery_result.get("response_previewed")))
         _silent = False
         # Same placeholder rule as the normal path (_hmwa_shape_agent_response).
         if _is_model_authored_interrupt_placeholder(_delivery_result, first_response, session_key):
@@ -2386,8 +2387,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             return
         _final = response.get("final_response") or ""
         _is_empty_sentinel = not _final or _final == "(empty)"
-        # response_previewed: only suppress if that EXACT text was delivered, not unrelated commentary.
-        # Unrelated commentary/progress must not be mistaken for the final response (#14238).
+        await settle_final_media(_sc, _final)
+        # response_previewed: only suppress if that EXACT text was delivered, not unrelated commentary (#14238).
         _previewed = bool(response.get("response_previewed"))
         _content_delivered = bool(_sc and getattr(_sc, "final_content_delivered", False))
         # #71643: a *successful* finalize edit can still carry only the last preview snapshot — deltas
@@ -2404,8 +2405,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             if callable(_matcher):
                 with suppress(Exception):
                     _stale_finalized = _matcher(_final) is False
-            if _stale_finalized:
-                _content_delivered = False
+            _content_delivered = not _stale_finalized
         # Plugin hooks may append content after streaming finished — then send the final version.
         _transformed = bool(response.get("response_transformed"))
         # Suppress the normal send only when the actual final reply reached the user.
