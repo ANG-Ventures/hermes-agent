@@ -89,15 +89,17 @@ def worker_command(profile_home: Optional[str]) -> Any:
 
 def lane_on_pool(assignee: Optional[str]) -> bool:
     """Whether ``assignee`` is a native lane that works its card on the pool host it is placed on: here it then keeps
-    only this module, an ssh client and board calls, like a host loop's stub."""
+    only this module, an ssh client and board calls, like a host loop's stub. False while its config cannot be read: the
+    dispatcher asks this inside a tick, and ``ConfigBackendUnavailable`` is a ``SystemExit``."""
+    from hermes_cli.config_backend import ConfigBackendUnavailable
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
     if not assignee:
         return False
     try:
-        home = resolve_profile_env(normalize_profile_name(assignee))
-    except FileNotFoundError:
+        lane = _lane(resolve_profile_env(normalize_profile_name(assignee)))
+    except (FileNotFoundError, ConfigBackendUnavailable):
         return False
-    return worker_command(home) is not None and runs_on_pool(home)
+    return bool(lane.get("worker_command")) and lane.get("pool_host") is True
 
 
 def tests_command(body: str) -> tuple[Optional[str], str]:

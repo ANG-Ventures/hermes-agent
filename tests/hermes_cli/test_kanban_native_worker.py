@@ -407,3 +407,21 @@ def test_only_a_profile_with_the_switch_is_placeable(monkeypatch, tmp_path, extr
     from hermes_cli.kanban_db_dispatch import _native_command_profile
 
     assert _native_command_profile("lane-worker", {}) is not placeable
+
+
+def test_a_lane_whose_config_cannot_be_read_is_not_on_the_pool(monkeypatch, tmp_path):
+    """The dispatcher asks inside a tick: ``ConfigBackendUnavailable`` is a ``SystemExit`` and would end it."""
+    from hermes_cli import config
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from hermes_cli.kanban_native_worker import lane_on_pool
+
+    root = tmp_path / ".hermes"
+    _profile(root, "foreign_lane:\n  worker_command: [/bin/true]\n  pool_host: true\n")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    assert lane_on_pool("lane-worker") and not lane_on_pool("nobody") and not lane_on_pool(None)
+
+    def down(path=None):
+        raise ConfigBackendUnavailable("down")
+
+    monkeypatch.setattr(config, "read_user_config_raw", down)
+    assert not lane_on_pool("lane-worker")
