@@ -41,6 +41,7 @@ from tools.delegation_store.sidecars import (
     PLACEMENT_KEYS, fsync_directory, prepare_sidecar_dir, preview, preview_execution, preview_result, preview_source,
     read_offloaded_record, sidecar_body, sidecar_path, unlink_unreferenced, write_sidecar,
 )
+from tools.delegation_unit_store import import_pending
 from utils import atomic_json_write
 from utils.gil import copy_json_by_item, sha256_hex
 
@@ -1655,7 +1656,7 @@ def enqueue_record_outbox(
         if delegation_id in set(registry.get("_invalid_record_ids", [])):
             return queued
         record = registry["records"].get(delegation_id)
-        if not isinstance(record, dict):
+        if not isinstance(record, dict) or import_pending(registry_path(profile_home).parent.parent, record):
             return queued
         try:
             canonical_terminal(registry, delegation_id)
@@ -1671,6 +1672,7 @@ def enqueue_record_outbox(
             created_at = event.get("created_at")
             if isinstance(created_at, (int, float)) and now - created_at > MAX_COMPLETION_REPLAY_AGE_SECONDS:
                 event.update(state="dropped", drop_reason="stale_completion", delivered_at=now)
+                logger.warning("async_delegation_outbox_dropped event_id=%s reason=stale_completion", event.get("event_id"))
                 continue
             event["queued_boot_id"] = current_boot_id
             queued.append(copy.deepcopy(event.get("payload") or {}))
@@ -2536,8 +2538,8 @@ def enqueue_pending_outbox(
         for delegation_id, record in registry["records"].items():
             if str(delegation_id) in invalid_record_ids:
                 continue
-            if not isinstance(record, dict):
-                continue
+            if not isinstance(record, dict) or import_pending(registry_path(profile_home).parent.parent, record):
+                continue  # held back: the card-end drain imports the unit's own store, then queues it
             try:
                 canonical_terminal(registry, delegation_id)
             except Exception:
@@ -2556,10 +2558,8 @@ def enqueue_pending_outbox(
                     continue
                 if event.get("queued_boot_id") == current_boot_id:
                     continue
-                # JSON outbox events need not have a legacy SQLite row. Apply
-                # the replay horizon here, before any consumer can inject them.
-                # Age the event, not the dispatch: a long-running task may have
-                # completed just now. Missing timestamps are not proof of age.
+                # The replay horizon, before a consumer can inject them: JSON events need not have a legacy SQLite
+                # row. It ages the event, not a long-running dispatch; a missing timestamp is not proof of age.
                 created_at = event.get("created_at")
                 if isinstance(created_at, (int, float)) and now - created_at > MAX_COMPLETION_REPLAY_AGE_SECONDS:
                     event["state"] = "dropped"

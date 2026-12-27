@@ -134,6 +134,10 @@ MODEL_RATE_LIMITED_CODE = "model_rate_limited"
 CLI_LOGIN_REFUSAL_CODES = frozenset({"missing_external_process_cli", "pool_signed_out"})
 
 
+class AuthLockTimeout(TimeoutError):
+    """An auth-store file lock another process held past the caller's wait: contention, not a credential fault."""
+
+
 class AuthError(RuntimeError):
     """Structured auth error with UX mapping hints."""
 

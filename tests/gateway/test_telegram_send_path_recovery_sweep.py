@@ -157,7 +157,7 @@ async def test_stopping_a_profile_mid_recovery_leaves_no_reply_stranded(tmp_path
         return rows
     monkeypatch.setattr(ledger, "sweep_failed_for_runtime", _sweep)
 
-    async def _clear(_session_key):
+    async def _clear(_session_key, **_kw):
         if stop_during == "resume_clear" and not stopped.is_set():
             stop_point.set()
             await asyncio.Event().wait()

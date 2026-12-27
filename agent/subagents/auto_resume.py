@@ -35,6 +35,7 @@ from typing import Any, Callable, Optional
 
 from agent.kanban_turn_recovery import STORAGE_BUSY_REASON
 from agent.subagents.resumable import AUTO_AT, AUTO_ON_BOOT
+from tools.delegation_unit_store import STILL_MOVING
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
 
@@ -49,7 +50,7 @@ NO_COMPLETION_ROUTE = "no completion route"
 # A continue refused for one of these reasons ran nothing and can succeed on a later tick: the attempt is refunded.
 # A depth-limit refusal is not one: the child's depth does not change between ticks.
 _TRANSIENT_REFUSALS = ("still running", "being continued", "still stopping", "paused", "capacity", CANCELLED,
-                       STAND_IN_FAILED)
+                       STAND_IN_FAILED, STILL_MOVING)
 # A give-up's completion is built from its unit row and lands only while that row is unchanged; a row that moved is
 # read again.
 _ROUTE_TRIES = 8

@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import MutableMapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 # /fast stores "priority" or None (explicit normal), so key PRESENCE decides, not truthiness.
@@ -46,6 +47,10 @@ class TurnState:
     # Agents taken out of the cache while this turn still ran them (a one-turn ``model_override``
     # agent): ``_release_running_agent_state`` releases them once the slot clears.
     retired_agents: list[Any] = field(default_factory=list)
+
+    def started_at(self) -> Optional[datetime]:
+        """When the running turn started (an in-band follow-up re-stamps the clock); None when idle."""
+        return datetime.fromtimestamp(self.started_ts, UTC) if self.started_ts else None
 
     def running_event(self) -> Any:
         """The event whose input the worker is running now: a drained queued follow-up, else the

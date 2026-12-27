@@ -15,17 +15,22 @@ This module holds:
 """
 from __future__ import annotations
 
+import contextlib
 import contextvars
+import itertools
 import json
 import logging
 import os
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from tools import async_delegation_store as _store
-from tools.delegation_store.spill import prune_unclaimed, refusal, set_aside, spilled_results
+from tools.delegation_store.spill import prune_unclaimed, refusal, remove, set_aside, spilled_results
+from tools.delegation_unit_store import (
+    HOME_STORE_FAILURES, SET_ASIDE, attempt_of, card_of_store, delete_imported, import_begun, import_pending, import_unit_store,
+    imports_on, leave_unit_store, left_for_process, page_dropped_result, proves_owner, store_size, unit_store_dir)
 
 logger = logging.getLogger("agent.subagents.background")
 
@@ -617,12 +622,13 @@ def _records_of(profile_home: Path) -> Dict[str, Dict[str, Any]]:
 def _ended_cards(conn) -> List[Any]:
     # Filtered by the body's ``profile_home`` by the caller: the home, not a profile NAME (which
     # differs between launch spellings), is what the registry is keyed on.
+    # ``+e.kind`` keeps the probe on the per-card index: by kind, each card walks every drained event.
     marks = ",".join("?" for _ in ENDED_STATUSES)
     return conn.execute(
         f"SELECT id, status, body, created_at, "
         "(SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id = tasks.id) AS ended_at "
         f"FROM tasks WHERE status IN ({marks}) "
-        "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = tasks.id AND e.kind = ?)",
+        "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = tasks.id AND +e.kind = ?)",
         (*ENDED_STATUSES, DRAINED_EVENT),
     ).fetchall()
 
@@ -639,11 +645,235 @@ def _live_kanban_units(profile_home: Path) -> Dict[str, str]:
                 and str(Path(str(r.get("registry_profile_home") or "")).resolve()) == home}
 
 
+#: How long one pass may look for units' processes and import: the gateway's completion watcher waits for the pass.
+UNIT_IMPORT_BUDGET_SECONDS = 10.0
+#: How often a store left because its unit's process was not confirmed gone is looked at again.
+LEFT_UNIT_RETRY_SECONDS = 60.0
+_left_checked: Dict[str, float] = {}
+#: The profiles of whose stores this process has said that ``delegation.unit_store: home`` leaves them alone.
+_said_not_imported: set[str] = set()
+
+
+def _in_time(deadline: Optional[float]) -> bool:
+    return deadline is None or time.monotonic() < deadline
+
+
+def runner_gone(task_id: str, directory: Path, scan: Optional[Callable[[str], Optional[List[Any]]]] = None,
+                *, deadline: Optional[float] = None) -> bool:
+    """The process table proves that no process of the card's runner is left to write its own store in *directory*.
+    Unlike the lost-card check this counts every process that may be the runner, whoever runs it (``_may_be_runner``).
+    A store that another user's process made proves nothing here: this user cannot read that process. Nor does a scan
+    that *deadline* (monotonic) cut short."""
+    if not proves_owner(directory):
+        return False
+    hidden: List[Any] = []
+    procs = scan(task_id) if scan is not None else lineage_processes(task_id, hidden=hidden, deadline=deadline)
+    if procs is None or any(_is_runner(p, task_id) for p in procs):
+        return False
+    settle_by = time.monotonic() + 1.0
+    while hidden := [p for p in hidden if not _in_time(deadline) or _may_be_runner(p, task_id)]:
+        if not _in_time(settle_by) or not _in_time(deadline):
+            return False
+        time.sleep(0.05)  # one that is just starting or exiting reads as empty for a moment
+    return True
+
+
+def _may_be_runner(proc: Any, task_id: str) -> bool:
+    """Of a process whose environment does not say whose it is. By its command line when that can be read. When not:
+    yes for a process of this user, except a kernel thread. Another user's is not: the runner made the store as this
+    user (``proves_owner``), and macOS hides the command line of every process of another user, some 460 on a desktop."""
+    import psutil  # health: allow PLC0415 -- as in lineage_processes: only a scan of the process table needs it
+
+    try:
+        with contextlib.suppress(psutil.AccessDenied):
+            if proc.cmdline():
+                return _is_runner(proc, task_id)
+        return _same_user(proc) and not _kernel_thread(proc.pid)
+    except psutil.NoSuchProcess:  # or a zombie: it writes no more
+        return False
+    except psutil.Error:
+        return True
+
+
+def _same_user(proc: Any) -> bool:
+    """Real and effective uid ours: a setuid process (sudo, login) we can neither read nor signal is not ours."""
+    if not hasattr(os, "getuid"):
+        return True
+    uids = proc.uids()
+    return uids.real == uids.effective == os.getuid()  # windows-footgun: ok (guarded above)
+
+
+def _kernel_thread(pid: int) -> bool:
+    """Linux says so in the process's flags (PF_KTHREAD); a kernel thread has no command line and no environment."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        return bool(int(stat.rpartition(")")[2].split()[6]) & 0x00200000)
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def dropped_at(record: Any) -> Optional[float]:
+    """When the unit's result was dropped because it had waited too long (``MAX_COMPLETION_REPLAY_AGE_SECONDS``)."""
+    events = record.get("outbox") or [] if isinstance(record, dict) else []
+    return next((float(e.get("delivered_at") or 0.0) for e in events
+                 if isinstance(e, dict) and e.get("drop_reason") == "stale_completion"), None)
+
+
+def dropped_results(profile_home: Path) -> Dict[str, float]:
+    """Every such unit the registry still knows, and when."""
+    return {d: at for d, r in _records_of(profile_home).items() if (at := dropped_at(r)) is not None}
+
+
+def cards_of_unit(profile_home: Path, directory: Path) -> set[str]:
+    """The cards that ran the attempt whose store is *directory*: by the store itself, the registry and the note of a
+    left store. Empty: unknown."""
+    cards = {left_for_process(directory), card_of_store(directory)}
+    try:
+        cards |= {str((r.get("kanban") or {}).get("task_id") or "") for r in _records_of(profile_home).values()
+                  if unit_store_dir(profile_home, attempt_of(r)) == directory}
+    except Exception:  # health: allow BLE001 -- the store may still name it
+        logger.warning("async_delegation_kanban_registry_unreadable home=%s", profile_home, exc_info=True)
+    return cards - {""}
+
+
+class _UnitImports:
+    """One pass's imports of ended units' own stores (``delegation.unit_store: own``) into the profile's store."""
+
+    def __init__(self, profile_home: Path, scan: Optional[Callable[[str], Optional[List[Any]]]]) -> None:
+        self.home, self.scan = profile_home, scan
+        self.deadline: Optional[float] = None  # starts with the pass's first scan or import
+        self.imported = False
+        self.held: set[str] = set()  # the attempts whose results waited for their store until this pass
+
+    def _import(self, directory: Path) -> bool:
+        self._start_clock()
+        if self.imported and not _in_time(self.deadline):  # the first one gets something done in any case
+            return False
+        self.imported = True
+        try:
+            return import_unit_store(self.home, directory, deadline=self.deadline)
+        except (*HOME_STORE_FAILURES, OSError) as exc:
+            if isinstance(exc, HOME_STORE_FAILURES):
+                self.deadline = 0.0  # it would refuse the next unit too
+            logger.warning("async_delegation_unit_import_waiting unit=%s: %s", directory.name, exc)
+            return False
+
+    def _start_clock(self) -> bool:
+        """Whether this started it."""
+        if self.deadline is not None:
+            return False
+        self.deadline = time.monotonic() + UNIT_IMPORT_BUDGET_SECONDS
+        return True
+
+    def _writing(self, task_id: str, directory: Path) -> Optional[bool]:
+        """Whether a process may still write the store. None: the pass had no time to find out, the next one looks. A
+        first scan that alone takes the pass's whole time is an answer: the next one would take as long."""
+        if import_begun(directory):
+            return False  # one proof is enough: since then the store is under another name, where no process opens it
+        first = self._start_clock()
+        if not first and not _in_time(self.deadline):
+            return None
+        if runner_gone(task_id, directory, self.scan, deadline=self.deadline):
+            return False
+        return True if first or _in_time(self.deadline) else None
+
+    def report_drop(self, delegation_id: str, unit: Any) -> None:
+        """Page when the result of a unit whose store held it back until this pass had waited too long to be queued."""
+        if attempt_of(unit) in self.held and dropped_at(_records_of(self.home).get(delegation_id)):
+            page_dropped_result(unit_store_dir(self.home, attempt_of(unit)), delegation_id)
+
+    def settled(self, task_id: str, unit: Any) -> bool:
+        """The sessions of *unit* (what names its attempt) are in the profile's store, or its own store was left for
+        an operator, or it had none: its result may be queued. False: a later pass comes back."""
+        if not import_pending(self.home, unit):
+            return True
+        self.held.add(attempt_of(unit))
+        directory = unit_store_dir(self.home, attempt_of(unit))
+        if (writing := self._writing(task_id, directory)) is not False:
+            if writing is None or _inconclusive_expired(task_id) is None:
+                return False
+            try:
+                leave_unit_store(directory, "its process was not confirmed gone", task_id)
+            except OSError as exc:
+                logger.warning("async_delegation_unit_import_waiting unit=%s: %s", directory.name, exc)
+                return False
+        elif not self._import(directory):
+            return False
+        _inconclusive_since.pop(task_id, None)
+        return True
+
+    def _stray(self, directory: Path) -> bool:
+        if not import_pending(self.home, {"attempt_id": directory.name}):
+            return True  # left, which its note's turn decides, or imported meanwhile
+        cards = cards_of_unit(self.home, directory)
+        if not cards:
+            try:
+                leave_unit_store(directory, "neither the store nor the registry names its card")
+            except OSError as exc:
+                logger.warning("async_delegation_unit_import_waiting unit=%s: %s", directory.name, exc)
+            return True
+        return all(self._writing(card, directory) is False for card in cards) and self._import(directory)
+
+    @contextlib.contextmanager
+    def sweeping(self) -> Iterator[None]:
+        """Sweep after the block, also when it could not read the board."""
+        try:
+            yield
+        finally:
+            self.sweep()
+
+    def sweep(self) -> None:
+        """What needs no board: a finished unit whose card cannot be read or did not end (its result still waits for
+        the card, as every unit's does), a store that was left while its unit's process might still write it, a delete
+        that was cut short, and a store no pass will come to: a process that outlived the import opened it anew."""
+        root = self.home / "delegation-units"
+        paths = [p for p in root.iterdir() if p.suffix != SET_ASIDE] if root.is_dir() else []
+        if not paths:
+            return
+        if not imports_on():
+            count = len({p.name.partition(".")[0] for p in paths if p.suffix != ".done"})
+            if count and str(self.home) not in _said_not_imported:
+                _said_not_imported.add(str(self.home))
+                logger.warning(
+                    "async_delegation_unit_stores_not_imported home=%s count=%d: delegation.unit_store is home, so the gateway "
+                    "leaves them alone. `hermes sessions import-unit --list` names them, `hermes sessions import-unit "
+                    "<attempt>` imports one", self.home, count)
+            return
+        live = _live_kanban_units(self.home)
+        try:
+            records = _records_of(self.home)
+        except Exception:  # health: allow BLE001 -- unreadable now: these units wait, what follows does not need it
+            logger.debug("async_delegation_kanban_registry_unreadable home=%s", self.home, exc_info=True)
+            records = None
+        ended = [(task_id, record) for delegation_id, task_id in live.items() if task_id
+                 and (record := (records or {}).get(delegation_id)) is not None and record.get("state") != "running"]
+        for task_id, record in sorted(ended, key=lambda e: store_size(self.home, e[1])):
+            self.settled(task_id, record)
+        for path in paths:
+            directory, now = path.with_name(path.name.partition(".")[0]), time.monotonic()
+            if (now - _left_checked.get(str(path), float("-inf")) < LEFT_UNIT_RETRY_SECONDS
+                    and not import_begun(directory)):
+                continue
+            if self.deadline is not None and not _in_time(self.deadline):
+                return  # the next pass goes on here
+            _left_checked[str(path)] = now
+            if path.suffix == ".done":
+                settled = delete_imported(directory)
+            elif path.suffix != ".left":
+                settled = records is not None and self._stray(directory)
+            else:
+                task_id = left_for_process(directory)
+                settled = bool(task_id) and self._writing(task_id, directory) is False and self._import(directory)
+            if settled:
+                _left_checked.pop(str(path), None)
+
+
 def drain_profile(profile_home: Path, boot_id: str, *,
                   scan: Optional[Callable[[str], Optional[List[Any]]]] = None) -> Dict[str, int]:
     """One card-end-watcher pass for one served profile (§5.4). Call under that profile's scope.
 
-    For each ended, not yet drained card: (1) fail a record still running on the card's attempt
+    For each ended, not yet drained card: (0) import the unit's own store, if it has one,
+    (1) fail a record still running on the card's attempt
     (the runner died before its terminal write), (2) queue that ONE record's pending events,
     (3) settle the live record, (4) once the terminal event left ``pending``, mark the card
     drained and archive it. Then the lost-card check for live units whose card did not show.
@@ -657,15 +887,17 @@ def drain_profile(profile_home: Path, boot_id: str, *,
     live = _live_kanban_units(profile_home)
     if any(not task_id for task_id in live.values()):
         _refresh_cardless(profile_home, boot_id, live)
-    board = _board_state()
+    imports, board = _UnitImports(profile_home, scan), _board_state()
     if board is None:
+        imports.sweep()
         return out  # unknown is never absent: retried next tick
     if board is False:
         # No board, so no card of any live unit exists: each one is a lost card (the process table decides).
-        _drain_lost(profile_home, boot_id, [(d, t) for d, t in live.items() if t], out, scan=scan)
+        _drain_lost(profile_home, boot_id, [(d, t) for d, t in live.items() if t], out, imports)
+        imports.sweep()
         return out
     kb = _kb()
-    with kb.connect_closing(board=_board()) as conn:
+    with imports.sweeping(), kb.connect_closing(board=_board()) as conn:
         _replay_cancels(conn, live)
         ended = []
         for row in _ended_cards(conn):
@@ -690,11 +922,14 @@ def drain_profile(profile_home: Path, boot_id: str, *,
         except Exception:
             logger.debug("async_delegation_kanban_registry_unreadable home=%s", profile_home, exc_info=True)
             return out
-        for row, body in ended:
-            if _fenced_launch(row["id"]):
-                continue  # a failed launch is fencing it: its dispatch worker decides the outcome
+        # Units with their own store last and the largest of them at the end: an import can wait on a busy store or take
+        # several passes, and nothing else should wait with it.
+        for row, body in sorted(ended, key=lambda e: store_size(profile_home, e[1])):
             delegation_id, attempt_id = body["delegation_id"], body.get("attempt_id")
             record = records.get(delegation_id)
+            # A failed launch is fencing its card: its dispatch worker decides the outcome.
+            if _fenced_launch(row["id"]) or not imports.settled(row["id"], body):
+                continue
             if record is None:
                 out["drained"] += _mark_drained(conn, row["id"], delegation_id, row["status"])
                 continue
@@ -730,10 +965,11 @@ def drain_profile(profile_home: Path, boot_id: str, *,
             _put(queued, profile_home)
             out["queued"] += len(queued)
             fresh = _records_of(profile_home).get(delegation_id) or {}
+            imports.report_drop(delegation_id, body)
             settle(delegation_id, fresh.get("state"))
             if _terminal_settled(fresh):
                 out["drained"] += _mark_drained(conn, row["id"], delegation_id, row["status"])
-        _drain_lost(profile_home, boot_id, lost, out, scan=scan, records=records)
+        _drain_lost(profile_home, boot_id, lost, out, imports, records=records)
     return out
 
 
@@ -748,26 +984,28 @@ def _deliver_spilled(profile_home: Path, boot_id: str, out: dict[str, int]) -> N
         _store.shrink_registry(path)  # less to rewrite under the lock; the units that left these did not
     for spill, spilled in waiting:
         delegation_id = spilled["delegation_id"]
+        held = import_pending(profile_home, spilled)  # written now, queued when its card has ended
         try:
             payload = _store.append_terminal(
                 delegation_id, spilled["attempt_id"], spilled["result"], spilled["status"],
-                profile_home=profile_home, queued_boot_id=boot_id, budget_seconds=0, from_spill=True)
+                profile_home=profile_home, queued_boot_id=None if held else boot_id, budget_seconds=0, from_spill=True)
             if payload is None:
                 # Locked: what it reads (a sidecar, too) decides whether the only other copy is deleted.
                 with _store.locked_registry(profile_home, write=False) as registry:
                     why = refusal(registry, path, spilled)
                 if why is None:
-                    spill.unlink(missing_ok=True)
+                    remove(spill)
                 else:
                     set_aside(spill, why)
-        except OSError as exc:  # a lock timeout, a full disk: the file stays for the next tick
+        except (OSError, _store.RegistryError) as exc:  # a lock timeout, a full disk, an unreadable registry:
+            # nothing was refused, so the file stays for the next tick
             logger.warning("async_delegation_spill_pending delegation_id=%s: %s", delegation_id, exc)
             return
         except Exception as exc:
             logger.warning("async_delegation_spill_refused delegation_id=%s", delegation_id, exc_info=True)
             set_aside(spill, type(exc).__name__)
             continue
-        if payload is not None:
+        if payload is not None and not held:
             _put([payload], profile_home)
             out["queued"] += 1
 
@@ -801,8 +1039,8 @@ def _needs_enqueue(record: Dict[str, Any], boot_id: str) -> bool:
                for e in record.get("outbox") or [])
 
 
-def _drain_lost(profile_home: Path, boot_id: str, lost: List[Any], out: Dict[str, int], *,
-                scan=None, records: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
+def _drain_lost(profile_home: Path, boot_id: str, lost: List[Any], out: Dict[str, int],
+                imports: _UnitImports, *, records: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
     """Live units whose card is positively absent. A record the runner already finished is delivered
     (its pending events queued) before it is settled: no other path would find it again."""
     if not lost:
@@ -815,14 +1053,17 @@ def _drain_lost(profile_home: Path, boot_id: str, lost: List[Any], out: Dict[str
             return
     for delegation_id, task_id in lost:
         record = records.get(delegation_id)
+        if not imports.settled(task_id, record):
+            continue
         if record is None or record.get("state") != "running":
             if record is not None:
                 queued = _store.enqueue_record_outbox(delegation_id, boot_id, profile_home=profile_home)
                 _put(queued, profile_home)
                 out["queued"] += len(queued)
+                imports.report_drop(delegation_id, record)
             settle(delegation_id, (record or {}).get("state") or "failed")
             continue
-        if _lost_card(delegation_id, record, task_id, profile_home, boot_id, scan=scan):
+        if _lost_card(delegation_id, record, task_id, profile_home, boot_id, scan=imports.scan):
             out["lost"] += 1
 
 
@@ -903,20 +1144,26 @@ def _is_runner(proc, task_id: Optional[str] = None) -> bool:
     return False
 
 
-def lineage_processes(task_id: str) -> Optional[List[Any]]:
+def lineage_processes(task_id: str, *, hidden: Optional[List[Any]] = None,
+                      deadline: Optional[float] = None) -> Optional[List[Any]]:
     """Same-uid processes carrying this card's lineage tag (K6), as ``psutil.Process`` handles.
-    None (unknown) when the process table or any same-uid environment cannot be read."""
+    None (unknown) when the process table or any same-uid environment cannot be read, or *deadline* passed first.
+    *hidden* receives the processes that may carry it unseen: another user's, or the environment is denied or empty."""
     import psutil
     from hermes_cli.kanban_db import KANBAN_LINEAGE_ENV
 
     me, uid = os.getpid(), os.getuid() if hasattr(os, "getuid") else None
     found = []
     try:
-        procs = list(psutil.process_iter(["pid", "uids"]))
+        procs = list(itertools.takewhile(lambda _: _in_time(deadline), psutil.process_iter(["pid", "uids"])))
     except Exception:
+        return None
+    if not _in_time(deadline):
         return None
     prefix = f"{task_id}:"
     for proc in procs:
+        if not _in_time(deadline):
+            return None
         if proc.pid in (me, 0, 1):
             continue
         try:
@@ -924,6 +1171,8 @@ def lineage_processes(task_id: str) -> Optional[List[Any]]:
             # Same uid = real AND effective uid ours: a setuid process (sudo, login) we can neither
             # read nor signal is not ours, so its unreadable env does not make the scan unknown.
             if uid is not None and uids is not None and (uids.real != uid or uids.effective != uid):
+                if hidden is not None:
+                    hidden.append(proc)
                 continue
             if _titled_worker(proc, task_id):
                 found.append(proc)  # setproctitle overwrote argv and env: the title names the card
@@ -935,12 +1184,16 @@ def lineage_processes(task_id: str) -> Optional[List[Any]]:
             # Same uid but non-dumpable (Linux: systemd --user, sd-pam, ssh-agent, sshd-session): the
             # kernel hides its environ. Like the setuid skip above, it is not ours; counting it unknown
             # made every scan on a Linux host with a user session unknown, forever.
+            if hidden is not None:
+                hidden.append(proc)
             continue
         except Exception:
             return None
         tag = env.get(KANBAN_LINEAGE_ENV) or ""  # lineage-reader: ok — the lost-card reaper (spec §5.4)
         if tag.startswith(prefix):
             found.append(proc)
+        elif not env and hidden is not None:
+            hidden.append(proc)  # macOS answers so for a protected program
     return found
 
 
@@ -1023,8 +1276,9 @@ def observe_running(profile_home: Path, boot_id: str, *, cancelled_only: bool = 
             continue
         if cancelled_only and delegation_id not in cancelled:
             continue
-        if durable.get("state") != "running" and delegation_id not in cancelled:
-            continue
+        if (durable.get("state") != "running" and delegation_id not in cancelled
+                and not import_pending(profile_home, durable)):
+            continue  # an ended unit whose own store is not imported is observed: its card may be gone
         if durable.get("state") == "running" and _fail_never_started(delegation_id, durable, profile_home, boot_id):
             continue
         source = durable.get("source") or {}
@@ -1105,7 +1359,7 @@ def _archive_stale_cards(records: Dict[str, Dict[str, Any]], profile_home: Path)
                     continue
                 record = records.get(body.get("delegation_id") or "")
                 # A terminal record whose completion is still pending is left to drain_profile.
-                if record is None or _terminal_settled(record):
+                if (record is None or _terminal_settled(record)) and not import_pending(profile_home, body):
                     _mark_drained(conn, row["id"], str(body.get("delegation_id")), row["status"])
     except Exception:
         logger.warning("async_delegation_kanban_stale_archive_failed home=%s", profile_home, exc_info=True)

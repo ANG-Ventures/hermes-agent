@@ -1375,6 +1375,7 @@ platform:
         arg_name: "Çalıştırılacak skill"
         arg_args: "Skill için isteğe bağlı argümanlar"
         unknown: "Bilinmeyen skill: `{name}`. Otomatik tamamlama önerileri için yazmaya başlayın."
+        loading: "Skill listesi hâlâ yükleniyor. Birazdan `{name}` için yeniden deneyin."
       auto_args_description: "Argümanlar: {args_hint}"
       auto_description_fallback: "/{name} komutunu çalıştır"
     forum:

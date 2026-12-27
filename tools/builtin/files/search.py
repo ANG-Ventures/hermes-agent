@@ -842,6 +842,21 @@ class Searcher:
                 self.shell, _rows_command(f"{enter}{' '.join(words)} | {_head_records(fetch_limit, nul)}"), timeout)
         return _read_rows(result, tool="rg")
 
+    @staticmethod
+    def _names_by_path(rg_names: Callable[[str, int, float], _Rows], fetch: int, timeout: float,
+                       call: SearchCall) -> _Rows:
+        """The first ``fetch`` names of ``rg_names(sort, most, seconds)`` in path order. rg's threads print in
+        another order each time, and pages cut from that lose and repeat names. Its own sort walks with one
+        thread, slow where matches are rare: only for a list too long to sort here."""
+        most = max(fetch, _SORTED_HERE)
+        rows = rg_names("sort=none", most, timeout)
+        names = _split_names(rows.text)
+        if not rows.limit_reason and (len(names) >= most or rows.exit_code == 141):
+            if not call.too_late():
+                return rg_names("sort=path", fetch, engine_seconds(call.deadline, _SEARCH_SECONDS))
+            rows = rows._replace(exit_code=124, limit_reason="search_timeout")
+        return rows._replace(text="".join(f"{name}\0" for name in sorted(names, key=_path_order)[:fetch]))
+
     def _rg_hint_counts(self, words: list[str], limit: int, timeout: int,
                         call: Optional[SearchCall] = None) -> tuple[dict[str, int], int]:
         """``({path: count}, exit code)`` of an rg count run: the first ``limit`` files the read rules allow.
@@ -982,8 +997,7 @@ class Searcher:
             return self._search_files(pattern, path, limit, offset, order, call)
         return self._search_content(pattern, path, file_glob, limit, offset, output_mode, context, call)
 
-    def whole_names(self, folder: str, refused: Callable[[str], bool], first: Optional[int] = None,
-                    cwd: Optional[str] = None) -> list[str]:
+    def whole_names(self, folder: str, refused: Callable[[str], bool], cwd: Optional[str] = None) -> list[str]:
         """Names in ``folder`` for a "not found" hint: no dotfiles, and none holding a line break, which would
         read as several. The caller still has to ask ``refused`` (``read_check``) about each one it shows. A
         refused folder is not listed: a link in it may point at a file that can be read."""
@@ -995,15 +1009,14 @@ class Searcher:
             except OSError:
                 return []
             # Undecodable bytes become U+FFFD, as on the shell transport: such a name is refused.
-            names = [entry.decode("utf-8", "replace") for entry in entries if not entry.startswith(b".")][:first]
+            names = [entry.decode("utf-8", "replace") for entry in entries if not entry.startswith(b".")]
         else:
             root = self.shell.quote(find_operand(folder))
-            head = f" | head -n {first}" if first else ""
             # 127: this backend has no ``find``, so its shell lists the folder itself.
             listing = _read_rows(self.shell.run(_rows_command(
                 f"{{ find -H {root} -mindepth 1 -maxdepth 1 ! -name '.*' -print0; [ $? -ne 127 ] || "
                 f"for f in {root}/*; do if [ -e \"$f\" ] || [ -L \"$f\" ]; then printf '%s\\000' \"$f\"; fi; done; }}"
-                f" | {_SWAP_NUL_NEWLINE} | LC_ALL=C sort{head} | {_SWAP_NUL_NEWLINE}"), cwd=cwd))
+                f" | {_SWAP_NUL_NEWLINE} | LC_ALL=C sort | {_SWAP_NUL_NEWLINE}"), cwd=cwd))
             names = list(map(posixpath.basename, _split_names(listing.text)))
         return [name for name in names if name.splitlines() == [name] and not name.startswith(".")]  # dotglob
 
@@ -1017,10 +1030,11 @@ class Searcher:
         if "yes" in parent_check.stdout and basename_query:
             lq = basename_query.lower()
             refused = self.read_check()
+            # Refused names go before the cut: one that took a place in it would show by the name it pushed out.
+            allowed = (e for e in self.whole_names(parent, refused, cwd=lookup_cwd) if not refused(os.path.join(parent, e)))
             candidates = [
-                os.path.join(parent, e) for e in self.whole_names(parent, refused, first=20, cwd=lookup_cwd)
-                if (lq in e.lower() or e.lower() in lq or e.lower().startswith(lq[:3]))
-                and not refused(os.path.join(parent, e))]
+                os.path.join(parent, e) for e in itertools.islice(allowed, 20)
+                if lq in e.lower() or e.lower() in lq or e.lower().startswith(lq[:3])]
             if shown := self.first_allowed(candidates):
                 hint_parts.append("Similar paths: " + ", ".join(shown))
         return SearchResult(error=". ".join(hint_parts), total_count=0)
@@ -1051,11 +1065,16 @@ class Searcher:
             except ValueError:  # a home the backend does not know
                 missing.append(p)
                 continue
+            if self._refused_below(expanded, call) is None:  # also when it is not there: the note must not tell which
+                refused.append(p)
+                continue
             probe = self._path_exists_probe(expanded)
             # With the session directory gone a part that needs it is not "missing": it was never looked up.
             (unresolved if probe.cwd_error else existing if "exists" in probe.stdout else missing).append(expanded)
-        if not existing:
+        if not existing and not refused:
             return None
+        if not existing:  # never a "not found" reply: its look at the names there would tell
+            return SearchResult(error=f"Nothing was searched in {path}: the read rules refuse {named_files(refused)}")
         if len(placed) < len(parts):
             return SearchResult(error=unknown_cwd_error(path))
         if target == "files":
@@ -1065,8 +1084,10 @@ class Searcher:
             children = [merged]
         else:
             merged, children = SearchResult(), []
+            # A page of names is cut from the whole list, not from each root's own page.
+            skip, most = (0, offset + limit) if output_mode == "files_only" else (offset, limit)
             for root in existing:
-                sub = self._search_content(pattern, root, file_glob, limit, offset, output_mode, context, call)
+                sub = self._search_content(pattern, root, file_glob, most, skip, output_mode, context, call)
                 if sub.error:
                     return sub
                 self._add_hidden_note(sub, pattern, root, file_glob, call)
@@ -1078,7 +1099,10 @@ class Searcher:
                 merged.truncated = merged.truncated or sub.truncated
                 merged.limit_reason = merged.limit_reason or sub.limit_reason
             merged.matches = merged.matches[:limit]
-            merged.files = merged.files[:limit]
+            names = list(dict.fromkeys(merged.files))  # a root can lie in another one
+            merged.total_count -= len(merged.files) - len(names)
+            merged.truncated = merged.truncated or len(names) > offset + limit
+            merged.files = names[offset:offset + limit]
         note = f"path contained {len(parts)} entries; searched {len(existing)} that exist"
         if missing:
             note += "; skipped missing: " + ", ".join(missing[:3])
@@ -1612,16 +1636,7 @@ class Searcher:
 
             if order == "modified":
                 return rg_files("sortr=modified", fetch, timeout)
-            # rg's threads print in another order each time, and pages cut from that lose and repeat names. Its own
-            # sort walks with one thread, slow where matches are rare: only for a list too long to sort here.
-            most = max(fetch, _SORTED_HERE)
-            rows = rg_files("sort=none", most, timeout)
-            names = _split_names(rows.text)
-            if not rows.limit_reason and (len(names) >= most or rows.exit_code == 141):
-                if not call.too_late():
-                    return rg_files("sort=path", fetch, engine_seconds(call.deadline, _SEARCH_SECONDS))
-                rows = rows._replace(exit_code=124, limit_reason="search_timeout")
-            return rows._replace(text="".join(f"{name}\0" for name in sorted(names, key=_path_order)[:fetch]))
+            return self._names_by_path(rg_files, fetch, timeout, call)
 
         def split(text: str) -> tuple[list[tuple[str, str]], int]:
             names = _split_names(text)
@@ -1742,12 +1757,19 @@ class Searcher:
                 elif not nul:
                     pipeline += f" | LC_ALL=C cut -b1-{_PATH_BYTES + _LINE_BYTES}"
                 return self._folded_errors(_read_rows(run_command(self.shell, _rows_command(pipeline), timeout)), root)
-            rows = self._run_rg_rows(cmd_parts, fetch, timeout, nul=nul)
+
+            def rg_rows() -> _Rows:
+                if not nul:
+                    return self._run_rg_rows(cmd_parts, fetch, timeout)
+                return self._names_by_path(lambda sort, most, seconds: self._run_rg_rows(
+                    [cmd_parts[0], f"--{sort}", *cmd_parts[1:]], most, seconds, nul=True), fetch, timeout, call)
+
+            rows = rg_rows()
             # fork (#615): belt-and-braces — rg rejected PCRE2-only syntax the detector
             # does not know; retry once on the PCRE2 engine instead of surfacing a parse error.
             if "--pcre2" not in cmd_parts and _is_pcre2_only_syntax_error(rows.diagnostics):
                 cmd_parts = [cmd_parts[0], "--pcre2", *cmd_parts[1:]]
-                rows = self._run_rg_rows(cmd_parts, fetch, timeout, nul=nul)
+                rows = rg_rows()
             return rows
 
         def split(text: str) -> tuple[list[tuple[str, str]], int]:
