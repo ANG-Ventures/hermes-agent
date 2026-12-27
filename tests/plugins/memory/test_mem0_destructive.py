@@ -1,4 +1,4 @@
-"""Tests for the mem0 destructive tools — mem0_forget / mem0_delete.
+"""Tests for the mem0 destructive tools — memory_forget / memory_delete.
 
 Covers the spec invariants C1–C9:
   ~/.hermes/plans/2026-06-10_mem0-destructive-tools-spec.md
@@ -113,17 +113,17 @@ class TestGate:
     def test_gate_off_three_schemas(self, monkeypatch, tmp_path):
         p = _provider(monkeypatch, tmp_path, FakeClient(), enabled=False)
         names = [s["name"] for s in p.get_tool_schemas()]
-        assert names == ["mem0_profile", "mem0_search", "mem0_conclude"]
+        assert names == ["memory_profile", "memory_search", "memory_conclude"]
 
     def test_gate_on_five_schemas(self, monkeypatch, tmp_path):
         p = _provider(monkeypatch, tmp_path, FakeClient(), enabled=True)
         names = [s["name"] for s in p.get_tool_schemas()]
-        assert names == ["mem0_profile", "mem0_search", "mem0_conclude",
-                         "mem0_forget", "mem0_delete"]
+        assert names == ["memory_profile", "memory_search", "memory_conclude",
+                         "memory_forget", "memory_delete"]
 
     def test_gate_off_call_is_unknown_tool(self, monkeypatch, tmp_path):
         p = _provider(monkeypatch, tmp_path, FakeClient(), enabled=False)
-        out = p.handle_tool_call("mem0_delete", {"memory_id": "x"})
+        out = p.handle_tool_call("memory_delete", {"memory_id": "x"})
         assert "Unknown tool" in out
 
     def test_profile_config_without_flag_stays_recall_only(self, monkeypatch, tmp_path):
@@ -147,7 +147,7 @@ class TestByIdDelete:
         c = FakeClient()
         mid = c._seed("the sky is plaid")
         p = _provider(monkeypatch, tmp_path, c)
-        out = _call(p, "mem0_delete", {"memory_id": mid})
+        out = _call(p, "memory_delete", {"memory_id": mid})
         assert out["deleted"] == 1
         assert out["results"][0]["was"] == "the sky is plaid"
         assert mid not in c._store
@@ -155,7 +155,7 @@ class TestByIdDelete:
     def test_delete_bogus_id_not_found(self, monkeypatch, tmp_path):
         c = FakeClient()
         p = _provider(monkeypatch, tmp_path, c)
-        out = _call(p, "mem0_delete", {"memory_id": "nope"})
+        out = _call(p, "memory_delete", {"memory_id": "nope"})
         assert out["deleted"] == 0
         assert out["results"][0]["outcome"] == "not_found"
 
@@ -163,7 +163,7 @@ class TestByIdDelete:
         c = FakeClient()
         mid = c._seed("x")
         p = _provider(monkeypatch, tmp_path, c)
-        _call(p, "mem0_delete", {"memory_id": mid, "delete_linked": True})
+        _call(p, "memory_delete", {"memory_id": mid, "delete_linked": True})
         assert c.delete_calls == [(mid, True)]
 
 
@@ -176,7 +176,7 @@ class TestLedger:
         c = FakeClient()
         mid = c._seed("doomed")
         p = _provider(monkeypatch, tmp_path, c)
-        _call(p, "mem0_delete", {"memory_id": mid})
+        _call(p, "memory_delete", {"memory_id": mid})
         ledger = (tmp_path / "mem0-destructive-ledger.jsonl").read_text().strip().splitlines()
         recs = [json.loads(l) for l in ledger]
         outcomes = [r["outcome"] for r in recs]
@@ -191,7 +191,7 @@ class TestLedger:
         c = FakeClient()
         mid = c._seed("x")
         p = _provider(monkeypatch, tmp_path, c)
-        _call(p, "mem0_delete", {"memory_id": mid})
+        _call(p, "memory_delete", {"memory_id": mid})
         mode = stat.S_IMODE((tmp_path / "mem0-destructive-ledger.jsonl").stat().st_mode)
         assert mode == 0o600
 
@@ -199,9 +199,9 @@ class TestLedger:
         c = FakeClient()
         m1, m2 = c._seed("a"), c._seed("b")
         p = _provider(monkeypatch, tmp_path, c)
-        _call(p, "mem0_delete", {"memory_id": m1})
+        _call(p, "memory_delete", {"memory_id": m1})
         after_first = (tmp_path / "mem0-destructive-ledger.jsonl").read_text()
-        _call(p, "mem0_delete", {"memory_id": m2})
+        _call(p, "memory_delete", {"memory_id": m2})
         after_second = (tmp_path / "mem0-destructive-ledger.jsonl").read_text()
         # earlier bytes are a strict prefix of the later file (append-only)
         assert after_second.startswith(after_first)
@@ -216,7 +216,7 @@ class TestForgetRestore:
         c = FakeClient()
         mid = c._seed("old fact")
         p = _provider(monkeypatch, tmp_path, c)
-        out = _call(p, "mem0_forget", {"memory_id": mid, "reason": "superseded"})
+        out = _call(p, "memory_forget", {"memory_id": mid, "reason": "superseded"})
         assert out["forgotten"] == 1
         stored = c._store[mid]
         assert stored["memory"].startswith(_FORGOTTEN_PREFIX)
@@ -228,8 +228,8 @@ class TestForgetRestore:
         c = FakeClient()
         mid = c._seed("precious original")
         p = _provider(monkeypatch, tmp_path, c)
-        _call(p, "mem0_forget", {"memory_id": mid})
-        out = _call(p, "mem0_forget", {"memory_id": mid, "restore": True})
+        _call(p, "memory_forget", {"memory_id": mid})
+        out = _call(p, "memory_forget", {"memory_id": mid, "restore": True})
         assert out["result"] == "restored"
         assert c._store[mid]["memory"] == "precious original"
         assert c._store[mid]["metadata"]["forgotten"] is False
@@ -238,14 +238,14 @@ class TestForgetRestore:
         c = FakeClient()
         mid = c._seed("live memory")
         p = _provider(monkeypatch, tmp_path, c)
-        out = _call(p, "mem0_forget", {"memory_id": mid, "restore": True})
+        out = _call(p, "memory_forget", {"memory_id": mid, "restore": True})
         assert "no-op" in out["result"]
 
     def test_forget_reason_never_echoes_newlines(self, monkeypatch, tmp_path):
         c = FakeClient()
         mid = c._seed("x")
         p = _provider(monkeypatch, tmp_path, c)
-        _call(p, "mem0_forget", {"memory_id": mid, "reason": "line1\nline2"})
+        _call(p, "memory_forget", {"memory_id": mid, "reason": "line1\nline2"})
         assert "\n" not in c._store[mid]["memory"]
 
 
@@ -259,14 +259,14 @@ class TestRecallHide:
         keep = c._seed("keep me visible")
         gone = c._seed("forget me")
         p = _provider(monkeypatch, tmp_path, c)
-        _call(p, "mem0_forget", {"memory_id": gone})
+        _call(p, "memory_forget", {"memory_id": gone})
 
-        prof = _call(p, "mem0_profile", {})
+        prof = _call(p, "memory_profile", {})
         assert "keep me visible" in prof["result"]
         assert _FORGOTTEN_PREFIX not in prof["result"]
         assert "forget me" not in prof["result"]
 
-        srch = _call(p, "mem0_search", {"query": "me"})
+        srch = _call(p, "memory_search", {"query": "me"})
         memories = [r["memory"] for r in srch.get("results", [])]
         assert any("keep me visible" in m for m in memories)
         assert all(not m.startswith(_FORGOTTEN_PREFIX) for m in memories)
@@ -276,7 +276,7 @@ class TestRecallHide:
         c = FakeClient()
         gone = c._seed("forget me")
         p = _provider(monkeypatch, tmp_path, c)
-        _call(p, "mem0_forget", {"memory_id": gone})
+        _call(p, "memory_forget", {"memory_id": gone})
         raw = c.get_all(filters={"user_id": "ace"})["results"]
         assert any(m["id"] == gone for m in raw)
 
@@ -308,7 +308,7 @@ class TestBulkToken:
         self._seed_many(c, 5, "alpha")
         self._pad(c)
         p = _provider(monkeypatch, tmp_path, c)
-        out = _call(p, "mem0_delete", {"filter": "alpha"})
+        out = _call(p, "memory_delete", {"filter": "alpha"})
         assert out["dry_run"] is True
         assert out["count"] == 5
         assert out["confirm_token"]
@@ -320,8 +320,8 @@ class TestBulkToken:
         c._seed("unrelated gamma")
         self._pad(c)
         p = _provider(monkeypatch, tmp_path, c)
-        dry = _call(p, "mem0_delete", {"filter": "beta"})
-        out = _call(p, "mem0_delete", {"filter": "beta", "confirm_token": dry["confirm_token"]})
+        dry = _call(p, "memory_delete", {"filter": "beta"})
+        out = _call(p, "memory_delete", {"filter": "beta", "confirm_token": dry["confirm_token"]})
         assert out["deleted"] == 5
         assert not any("beta" in m["memory"] for m in c._store.values())
 
@@ -330,7 +330,7 @@ class TestBulkToken:
         self._seed_many(c, 3, "delta")
         self._pad(c)
         p = _provider(monkeypatch, tmp_path, c)
-        out = p.handle_tool_call("mem0_delete", {"filter": "delta", "confirm_token": "made-up-token"})
+        out = p.handle_tool_call("memory_delete", {"filter": "delta", "confirm_token": "made-up-token"})
         assert "no valid dry-run token" in out
         assert sum(1 for m in c._store.values() if "delta" in m["memory"]) == 3
 
@@ -339,11 +339,11 @@ class TestBulkToken:
         self._seed_many(c, 3, "epsilon")
         self._pad(c)
         p = _provider(monkeypatch, tmp_path, c)
-        dry = _call(p, "mem0_delete", {"filter": "epsilon"})
+        dry = _call(p, "memory_delete", {"filter": "epsilon"})
         tok = dry["confirm_token"]
-        _call(p, "mem0_delete", {"filter": "epsilon", "confirm_token": tok})
+        _call(p, "memory_delete", {"filter": "epsilon", "confirm_token": tok})
         # replay (store now empty for epsilon; set-hash differs AND consumed)
-        out2 = p.handle_tool_call("mem0_delete", {"filter": "epsilon", "confirm_token": tok})
+        out2 = p.handle_tool_call("memory_delete", {"filter": "epsilon", "confirm_token": tok})
         assert "token" in out2.lower()  # refused
 
     def test_expired_token_refused(self, monkeypatch, tmp_path):
@@ -351,9 +351,9 @@ class TestBulkToken:
         self._seed_many(c, 3, "zeta")
         self._pad(c)
         p = _provider(monkeypatch, tmp_path, c, cfg={"token_ttl_seconds": 1})
-        dry = _call(p, "mem0_delete", {"filter": "zeta"})
+        dry = _call(p, "memory_delete", {"filter": "zeta"})
         time.sleep(1.1)
-        out = p.handle_tool_call("mem0_delete", {"filter": "zeta", "confirm_token": dry["confirm_token"]})
+        out = p.handle_tool_call("memory_delete", {"filter": "zeta", "confirm_token": dry["confirm_token"]})
         assert "expired" in out.lower()
 
     def test_toctou_set_change_refused(self, monkeypatch, tmp_path):
@@ -362,10 +362,10 @@ class TestBulkToken:
         for i in range(50):
             c._seed(f"pad {i}")  # big denominator so 4/54 isn't a mass op
         p = _provider(monkeypatch, tmp_path, c)
-        dry = _call(p, "mem0_delete", {"filter": "eta"})
+        dry = _call(p, "memory_delete", {"filter": "eta"})
         # set changes between dry-run and execute (add another match)
         c._seed("eta extra")
-        out = p.handle_tool_call("mem0_delete", {"filter": "eta", "confirm_token": dry["confirm_token"]})
+        out = p.handle_tool_call("memory_delete", {"filter": "eta", "confirm_token": dry["confirm_token"]})
         assert "TOCTOU" in out or "set changed" in out
 
 
@@ -379,7 +379,7 @@ class TestCatastropheFloor:
         for i in range(10):
             c._seed(f"common term {i}")  # filter 'common' matches all 10/10 = 100%
         p = _provider(monkeypatch, tmp_path, c)
-        out = p.handle_tool_call("mem0_delete", {"filter": "common"})
+        out = p.handle_tool_call("memory_delete", {"filter": "common"})
         assert "mass" in out.lower() or "refused" in out.lower()
         assert "confirm_token" not in out  # no token offered
 
@@ -388,7 +388,7 @@ class TestCatastropheFloor:
         for i in range(10):
             c._seed(f"blanket {i}")
         p = _provider(monkeypatch, tmp_path, c)
-        out = p.handle_tool_call("mem0_forget", {"filter": "blanket"})
+        out = p.handle_tool_call("memory_forget", {"filter": "blanket"})
         assert "refused" in out.lower() or "mass" in out.lower()
 
     def test_empty_filter_is_mass(self, monkeypatch, tmp_path):
@@ -396,7 +396,7 @@ class TestCatastropheFloor:
         for i in range(10):
             c._seed(f"thing {i}")
         p = _provider(monkeypatch, tmp_path, c)
-        out = p.handle_tool_call("mem0_delete", {"filter": ""})
+        out = p.handle_tool_call("memory_delete", {"filter": ""})
         assert "refused" in out.lower() or "mass" in out.lower()
 
     def test_absolute_mass_floor(self, monkeypatch, tmp_path):
@@ -407,7 +407,7 @@ class TestCatastropheFloor:
         for i in range(240):
             c._seed(f"other {i}")
         p = _provider(monkeypatch, tmp_path, c, cfg={"absolute_mass_floor": 50})
-        out = p.handle_tool_call("mem0_delete", {"filter": "match"})
+        out = p.handle_tool_call("memory_delete", {"filter": "match"})
         assert "mass floor" in out.lower() or "refused" in out.lower()
 
     def test_hard_delete_ceiling_force_cannot_breach(self, monkeypatch, tmp_path):
@@ -419,8 +419,8 @@ class TestCatastropheFloor:
             c._seed(f"pad {i}")  # big denominator so 30/330 isn't a mass op
         p = _provider(monkeypatch, tmp_path, c,
                       cfg={"max_bulk": 5, "max_bulk_hard_force": 10, "absolute_mass_floor": 500})
-        dry = _call(p, "mem0_delete", {"filter": "target"})
-        out = p.handle_tool_call("mem0_delete",
+        dry = _call(p, "memory_delete", {"filter": "target"})
+        out = p.handle_tool_call("memory_delete",
                                  {"filter": "target", "confirm_token": dry["confirm_token"], "force": True})
         assert "ceiling" in out.lower()
 
@@ -432,9 +432,9 @@ class TestCatastropheFloor:
             c._seed(f"pad {i}")
         p = _provider(monkeypatch, tmp_path, c,
                       cfg={"max_bulk": 5, "max_bulk_hard_force": 100, "absolute_mass_floor": 500})
-        dry = _call(p, "mem0_delete", {"filter": "soft"})
+        dry = _call(p, "memory_delete", {"filter": "soft"})
         # without force → refused with soft-cap message
-        out = p.handle_tool_call("mem0_delete",
+        out = p.handle_tool_call("memory_delete",
                                  {"filter": "soft", "confirm_token": dry["confirm_token"]})
         assert "soft review cap" in out.lower()
 
@@ -445,8 +445,8 @@ class TestCatastropheFloor:
         for i in range(60):
             c._seed(f"pad {i}")  # keep the 3 matches a minority
         p = _provider(monkeypatch, tmp_path, c)
-        out = _call(p, "mem0_delete", {"filter": "hintcheck"})
-        assert "mem0_forget" in out["hint"]
+        out = _call(p, "memory_delete", {"filter": "hintcheck"})
+        assert "memory_forget" in out["hint"]
 
 
 class TestVelocity:
@@ -456,8 +456,8 @@ class TestVelocity:
         p = _provider(monkeypatch, tmp_path, c, cfg={"max_delete_per_hour": 3})
         # delete 3 individually (ok), 4th should refuse
         for mid in ids[:3]:
-            _call(p, "mem0_delete", {"memory_id": mid})
-        out = p.handle_tool_call("mem0_delete", {"memory_id": ids[3]})
+            _call(p, "memory_delete", {"memory_id": mid})
+        out = p.handle_tool_call("memory_delete", {"memory_id": ids[3]})
         assert "velocity" in out.lower()
 
     def test_velocity_from_durable_ledger_survives_new_instance(self, monkeypatch, tmp_path):
@@ -465,10 +465,10 @@ class TestVelocity:
         ids = [c._seed(f"w {i}") for i in range(5)]
         p1 = _provider(monkeypatch, tmp_path, c, cfg={"max_delete_per_hour": 3})
         for mid in ids[:3]:
-            _call(p1, "mem0_delete", {"memory_id": mid})
+            _call(p1, "memory_delete", {"memory_id": mid})
         # brand new provider instance (simulates gateway restart) — same HERMES_HOME
         p2 = _provider(monkeypatch, tmp_path, c, cfg={"max_delete_per_hour": 3})
-        out = p2.handle_tool_call("mem0_delete", {"memory_id": ids[3]})
+        out = p2.handle_tool_call("memory_delete", {"memory_id": ids[3]})
         assert "velocity" in out.lower()  # restart did NOT reset the guard
 
 
@@ -483,7 +483,7 @@ class TestScope:
         c._seed("theirs", user_id="someone-else")
         p = _provider(monkeypatch, tmp_path, c)
         # dry-run a filter that would match both texts; only in-scope (ace) seen
-        out = _call(p, "mem0_delete", {"filter": ""})  # would be 'all'
+        _call(p, "memory_delete", {"filter": ""})  # would be 'all'
         # 'all' in-scope = 1 (just 'mine'); 1/1 = mass → refused, but the point is
         # the foreign memory is never in scope. Verify via resolve directly:
         matches = p._resolve_filter(c, "")
@@ -502,8 +502,8 @@ class TestForgetVelocity:
         ids = [c._seed(f"fv {i}") for i in range(5)]
         p = _provider(monkeypatch, tmp_path, c, cfg={"max_forget_per_hour": 2})
         for mid in ids[:2]:
-            _call(p, "mem0_forget", {"memory_id": mid})
-        out = p.handle_tool_call("mem0_forget", {"memory_id": ids[2]})
+            _call(p, "memory_forget", {"memory_id": mid})
+        out = p.handle_tool_call("memory_forget", {"memory_id": ids[2]})
         assert "velocity" in out.lower()
 
 
@@ -594,7 +594,7 @@ class TestByFilterPagination:
 
         client = _LegacyClient(n=500)
         prov = _provider(monkeypatch, tmp_path, client)
-        for tool in ("mem0_forget", "mem0_delete"):
+        for tool in ("memory_forget", "memory_delete"):
             out = json.loads(prov.handle_tool_call(tool, {"filter": "needle-499"}))
             assert out["count"] == 0 and out["total_in_scope"] == 20
             assert "confirm_token" not in out

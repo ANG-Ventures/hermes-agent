@@ -24,7 +24,7 @@ FORK_MODULES = {
     "tools.browser_tool": {"browser_navigate", "browser_snapshot", "browser_click", "browser_type",
                            "browser_scroll", "browser_back", "browser_press", "browser_get_images",
                            "browser_vision", "browser_console"},
-    "tools.mem0_remember_tool": {"mem0_remember"},
+    "tools.mem0_remember_tool": {"memory_remember"},
     "tools.mixture_of_agents_tool": {"mixture_of_agents"},
     "tools.session_model_tool": {"session_model"},
     "tools.skill_search": {"skill_search"},

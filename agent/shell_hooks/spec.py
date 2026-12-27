@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from agent import shell_hooks_missing as _missing
+from session_rules.recovery import tool_name_spellings
 
 logger = logging.getLogger(__name__)
 
@@ -57,8 +58,8 @@ class _ToolMatcherMixin:
         if tool_name is None:
             return False
         if self.compiled_matcher is None:  # regex failed to compile: literal fallback
-            return tool_name == self.matcher
-        return self.compiled_matcher.fullmatch(tool_name) is not None
+            return self.matcher in tool_name_spellings(tool_name)
+        return any(self.compiled_matcher.fullmatch(name) for name in tool_name_spellings(tool_name))
 
 
 class EntryRefused(enum.Enum):

@@ -1,4 +1,4 @@
-"""Fork canary: mem0_remember's duplicate check embeds through the fleet embeddings door (t_aca4c736).
+"""Fork canary: memory_remember's duplicate check embeds through the fleet embeddings door (t_aca4c736).
 
 The door spends free grant credit first. A merge that restores the hard-coded api.openai.com URL turns no other
 test red and puts the spend back on the shared OPENAI_API_KEY. So does a "helpful" direct retry when the door
@@ -71,7 +71,7 @@ def _remember(fact):
 
     token = set_current_write_origin("background_review")
     try:
-        return json.loads(handle_function_call("mem0_remember", {"fact": fact}))
+        return json.loads(handle_function_call("memory_remember", {"fact": fact}))
     finally:
         reset_current_write_origin(token)
 

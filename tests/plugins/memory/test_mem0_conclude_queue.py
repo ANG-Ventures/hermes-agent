@@ -1,4 +1,4 @@
-"""Foreground ``mem0_conclude`` survives a store outage via the durable capture queue.
+"""Foreground ``memory_conclude`` survives a store outage via the durable capture queue.
 
 Before this, a refused/timed-out/5xx conclude returned an error and the fact was lost unless the
 agent re-issued it (4 facts lost 2026-10-09). Now a connection-level failure enqueues a
@@ -131,7 +131,7 @@ def _rows(qpath):
 
 
 def _conclude(provider, text):
-    return json.loads(provider.handle_tool_call("mem0_conclude", {"conclusion": text}))
+    return json.loads(provider.handle_tool_call("memory_conclude", {"conclusion": text}))
 
 
 def _drain(provider):

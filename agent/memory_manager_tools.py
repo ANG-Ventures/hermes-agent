@@ -4,9 +4,21 @@ tools are exposed on an agent's tool surface, and the injection of their schemas
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Any, Container, Optional
+
+from session_rules.recovery import RENAMED_MEMORY_TOOLS
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_memory_tool_alias(tool_name: str, live_names: Container[str]) -> Optional[str]:
+    """The live memory tool an old ``mem0_*`` name stands for, else None. Logs one line per call, so the log
+    shows when the last caller of an old name is gone and the aliases can go."""
+    renamed = RENAMED_MEMORY_TOOLS.get(tool_name)
+    if renamed is None or tool_name in live_names or renamed not in live_names:
+        return None
+    logger.info("memory tool alias called: %s -> %s", tool_name, renamed)
+    return renamed
 
 
 def normalize_tool_schema(schema: Any) -> Optional[dict[str, Any]]:

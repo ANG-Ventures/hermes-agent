@@ -10,7 +10,7 @@ from .temporal_parse import local_date
 
 
 def field(row: Any, config: Any, tz: str) -> dict:
-    """What a mem0_search result adds: {} when switched off, or when the store gave no date."""
+    """What a memory_search result adds: {} when switched off, or when the store gave no date."""
     day = local_date(row.get("created_at"), tz) if _truthy((config or {}).get("show_learned_date", False)) else ""
     return {"learned": day} if day else {}
 
