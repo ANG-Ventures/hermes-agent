@@ -14,9 +14,11 @@ Every place that starts an agent asks :func:`wait_reason` (or :func:`state`) fir
 ``scripts/check_studio_agent_pause_sites.py``, which fails CI on a new one. A start that waits is listed under
 ``state/studio-agent-waiting/`` (:func:`waiting`, :func:`sync_waiting`), which ``fleet-pause`` counts.
 
-Kanban dispatch and recurring agent cron jobs also ask :func:`load_hold` (t_5cacdb6f): the agent start line, which holds
-new starts by itself while this host's run queue is long. Only those two: their queue survives a gateway restart. A
-delegated child, a wake child or a review fork has no such queue, so the line never holds one. The rule, its numbers and its kill switch are ``fleet_placement/admission.py``
+Kanban dispatch also asks :func:`load_hold` (t_5cacdb6f): the agent start line, which holds new starts by itself while
+this host's run queue is long. Recurring agent cron jobs ask it only with config ``studio_agent_pause.hold_cron_jobs: true``
+(:func:`cron_wait`, t_78822fe4), because the line can be set to hold for good. A delegated child, a wake child or a review
+fork has no queue that survives a gateway restart, so the line never holds one. The rule, its numbers and its kill switch
+are ``fleet_placement/admission.py``
 ``admit_start`` and hermes-home ``fleet/allocation-policy.json`` ``agent_start_line``. Two differences from the pause:
 a pool host is no way around it, because the agent loop runs here wherever its commands run; and it ends by itself.
 
@@ -155,9 +157,22 @@ def load_hold(*, book: bool = False) -> Optional[str]:
     return admission.admit_start(_state_dir().parent, book=book)
 
 
-def start_wait() -> Optional[str]:
-    """Why a new agent may not start on this host now (the pause, else the start line), or None."""
-    return wait_reason() or load_hold()
+def cron_wait() -> Optional[str]:
+    """Why a recurring agent cron job may not start on this host now, or None. Never raises.
+
+    The pause file always holds it. The start line does so only with config ``studio_agent_pause.hold_cron_jobs`` on."""
+    return wait_reason() or (load_hold() if _start_line_holds_cron() else None)
+
+
+def _start_line_holds_cron() -> bool:
+    try:
+        from hermes_cli.config import load_config_readonly
+        from utils.env import is_truthy_value
+        section = load_config_readonly().get("studio_agent_pause")
+        return isinstance(section, dict) and is_truthy_value(section.get("hold_cron_jobs"))
+    except Exception:
+        logger.warning("studio_agent_pause.hold_cron_jobs not read, taken as false", exc_info=True)
+        return False
 
 
 def is_load_wait(reason) -> bool:

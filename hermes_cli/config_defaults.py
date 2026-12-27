@@ -2153,9 +2153,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "consumers": {"gateway": "", "serve": ""},
     },
 
-    # Studio agent pause (hermes_cli/studio_agent_pause.py): ids or exact names of recurring agent cron jobs that still
-    # run while the pause is on.
-    "studio_agent_pause": {"exempt_cron_jobs": []},
+    # hermes_cli/studio_agent_pause.py, for recurring agent cron jobs. exempt_cron_jobs: ids or exact names that run during
+    # a hold. hold_cron_jobs: the agent start line holds them too (the agent pause always does).
+    "studio_agent_pause": {"exempt_cron_jobs": [], "hold_cron_jobs": False},
 
     "cron": {
         "catch_up_missed": True,  # False skips recurring misses beyond the local grace window.
