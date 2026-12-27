@@ -327,6 +327,20 @@ identifiers and telling the model to call `lcm_grep` with them (`session_scope='
 text itself: `lcm_grep` searches the session store under the normal tool-result path and its masking. Off, or a query
 with no identifier: the reply is byte-identical to before. Keys: `enabled`, `max_terms` 6. Design: card t_1d8d5081.
 
+## Private gbrain pages (`mem0_gbrain.private_slug_prefixes`, default absent)
+
+The gbrain document block and the `docs` key of `mem0_search` list page slugs and titles from the whole brain, in
+every chat. `private_slug_prefixes` keeps the pages under a slug prefix out of both, except in the chats that own them:
+
+```json
+"mem0_gbrain": {"private_slug_prefixes": {"clients/acme/": ["1234567890"]}}
+```
+
+Each prefix maps to a list of chat or thread ids; an empty list hides the pages everywhere. A session with no chat id
+(CLI, cron, subagent) is on no list. The match ignores case. gbrain's own search tool is not filtered. A value of any
+other shape (`null` too) turns the whole document leg off and logs one error per session. Absent or `{}`: no filter.
+Read when the provider is built, so a change needs a gateway restart.
+
 ## OSS (Self-Hosted) Mode
 
 Run Mem0 locally with your own LLM, embedder, and vector store. This is the in-process SDK mode. To instead connect to a Mem0 server you run via Docker, see [Self-Hosted Dashboard (Server) Mode](#self-hosted-dashboard-server-mode) above.
