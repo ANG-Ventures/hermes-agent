@@ -43,9 +43,14 @@ that keeps answering through its holder keeps its chat. The clock counts the tim
 **Home.** With *home*, the computer of that name gets every chat no session holds, and may speak without a frame header
 in every chat another computer does not hold: a gateway that runs the bot's sessions itself, with no lease. Without
 it, a chat no session holds waits for a hold. ``DiscordHolder`` gives a home and no keys, so there no other computer
-can hold a chat. Before one process gets both, a restart must keep the home out of the chats that were held.
+can hold a chat.
 
-Who holds what is in memory. A holder that restarts hears each host's next hold; its own lease and its move are FAB-H4.
+Who holds what is kept in the buffer's file, so a holder that restarts still knows it: a chat that was held is not the
+home's, nor another computer's, while its own computer has yet to dial again. That computer counts as quiet from the
+holder's start. Kept with it, in the same write: which sessions had a chat and have it no more, and the epoch each
+released session let go at, so the next holder still refuses that session's frame and a grant below that epoch. With
+a buffer in memory a restart forgets, and the holder hears each host's next hold. The holder's own lease and its move
+are FAB-H4.
 """
 
 from __future__ import annotations
@@ -53,6 +58,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -121,6 +127,15 @@ class ChatOwnership:
         self._idle: set[str] = set()
         self._draining: dict[str, asyncio.Lock] = {}
         self._sent: OrderedDict[str, asyncio.Future[dict[str, Any]]] = OrderedDict()
+        for session_id, held_host, epoch, chat, lost_chat in self.buffer.held():  # what the holder before knew
+            if lost_chat:
+                self._lost.add(session_id)
+            if held_host is None:
+                self._floor[session_id] = epoch
+                continue
+            self._sessions[session_id] = _Held(held_host, epoch, chat)
+            if chat is not None:
+                self._owners[chat] = session_id
         server.outbound = self._outbound
         server.on_link_ready = self._on_link_ready
         server.handlers.update(inbound_ack=self._on_ack, going_idle=self._on_going_idle)
@@ -171,18 +186,29 @@ class ChatOwnership:
         except (AttributeError, KeyError):
             return "chat: must be {scope_id, chat_id} or null"
         held_by = self._owners.get(chat) if chat is not None else None
+        rows: list[tuple[str, Optional[str], int, Optional[Chat], bool]] = []
         if held_by not in (None, session_id):
-            other = self._sessions[held_by].host
-            if other != host and self.quiet_s(held_by, other) < STOP_AFTER_S:
-                return f"the chat is {other}'s"
+            taken = self._sessions[held_by]
+            if taken.host != host and self.quiet_s(held_by, taken.host) < STOP_AFTER_S:
+                return f"the chat is {taken.host}'s"
             # This computer's earlier session in the chat, or a silent computer's. A frame it sent before it
             # stopped can still arrive, under the grant it showed: it does not go out into this chat.
+            rows.append((held_by, taken.host, taken.epoch, None, True))
+        # The mark outlives a newer grant, a move and a release: only a chat of its own lifts it.
+        lost = chat is None and session_id in self._lost
+        if known != _Held(host, epoch, chat) or lost != (session_id in self._lost):  # mostly a hold says what is known
+            rows.append((session_id, host, epoch, chat, lost))
+        # The file first, and a takeover's two rows together: a holder that stops here, or a write that fails,
+        # leaves the chat with the session that had it, in the file and in memory alike.
+        if rows:
+            self.buffer.note_held(*rows)
+        if held_by not in (None, session_id):
             self._sessions[held_by].chat = None
             self._lost.add(held_by)
         if known is not None and known.chat not in (None, chat):
             del self._owners[known.chat]
         self._sessions[session_id] = _Held(host, epoch, chat)
-        if chat is not None:    # the mark outlives a newer grant, a move and a release: only a chat of its own lifts it
+        if chat is not None:
             self._owners[chat] = session_id
             self._lost.discard(session_id)
         self._heard[(session_id, host)] = self._clock()
@@ -192,6 +218,10 @@ class ChatOwnership:
         held = self._sessions.get(grant["session_id"]) if not wire.verify_grant(grant, self._keys) else None
         if held is None or (held.host, held.epoch) != (host, grant["epoch"]) or grant["host"] != host:
             return
+        # The file first: a write that fails leaves the session held. The epoch it lets go at and its mark are
+        # in the one row that takes the place of the hold.
+        self.buffer.note_held((grant["session_id"], None, held.epoch, None,
+                               held.chat is not None or grant["session_id"] in self._lost))
         del self._sessions[grant["session_id"]]
         self._floor[grant["session_id"]] = held.epoch
         self._heard.pop((grant["session_id"], host), None)
@@ -201,10 +231,21 @@ class ChatOwnership:
 
     async def _hold(self, link: Link, action: Mapping[str, Any], platform: str) -> dict[str, Any]:
         held: dict[str, str] = {}
+        # A write the file refuses is one hold's or one release's: the rest of the call is still heard. That hold
+        # gets no answer, so a turn that is starting fails on it and the host's next round shows it again.
         for grant in action.get("release") or ():
-            self._release(link.gateway_id, grant)
+            try:
+                self._release(link.gateway_id, grant)
+            except sqlite3.Error:
+                logger.error("connector: a release by %s was not written, its session stays held",
+                             link.gateway_id, exc_info=True)
         for hold in action.get("holds") or ():
-            refusal = self._claim(link.gateway_id, platform, hold)
+            try:
+                refusal = self._claim(link.gateway_id, platform, hold)
+            except sqlite3.Error:
+                logger.error("connector: a hold by %s was not written and gets no answer", link.gateway_id,
+                             exc_info=True)
+                continue
             grant = hold.get("grant") if isinstance(hold, dict) else None
             session_id = grant.get("session_id") if isinstance(grant, dict) else None
             if refusal:
