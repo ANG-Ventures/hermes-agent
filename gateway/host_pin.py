@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Optional
@@ -76,7 +77,12 @@ def note_mirrored(home: Path, session_id: str) -> None:
 
 
 def was_mirrored(home: Path, session_id: str) -> bool:
-    return _mirrored_file(home, session_id).is_file()
+    """Whether a message that is no turn's may be in the gateway's transcript of *session_id*: its marker is
+    there, or markers cannot be written here (``MIRRORED_DIR`` is no directory this process can write in), and a
+    message was then written without one."""
+    markers = home / MIRRORED_DIR
+    unusable = markers.exists() and not (markers.is_dir() and os.access(markers, os.W_OK | os.X_OK))
+    return unusable or _mirrored_file(home, session_id).is_file()
 
 
 class Pin(NamedTuple):

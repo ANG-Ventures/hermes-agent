@@ -348,6 +348,9 @@ class SessionHost:
         if copy is None and has_history and not self._history(session_id):
             raise RuntimeError("the gateway holds earlier messages of this conversation, and neither the central copy "
                                "nor this computer has them: it would start empty here")
+        if copy is not None:    # for the pull: what the receiver filed beside this conversation (``pull._beside``)
+            copy["filed"] = [[tail["epoch"], tail["rows"]] for tail in self._central("tails", session_id)
+                             if tail["session_id"] == session_id]
         return copy
 
     def _tell_replaced(self, session_id: str, count: int) -> None:
@@ -356,7 +359,7 @@ class SessionHost:
         that line from now on; without its word nothing is replaced, and the turn does not start."""
         logger.warning("fabric session %s: the pull replaces %d message(s) here that the conversation lacks",
                        session_id, count)
-        if not (self.link.request("replaced", session_id=session_id, count=count) or {}).get("noted"):
+        if not (self.link.request("replaced", session_id=session_id) or {}).get("noted"):
             raise RuntimeError("the gateway did not note that messages of this conversation on this computer are "
                                "replaced; nothing was replaced")
 

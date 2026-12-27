@@ -724,10 +724,12 @@ class SessionHosts:
                     f"{self._where[session_id][1]} showed that it holds this chat while this message was starting, "
                     "and one conversation never runs on two computers. Nothing ran. Send the message again: it "
                     "asks that computer to stop first.")
+            # Read before the place is written: an owed-lines file that cannot be read owes every chat the placed
+            # file still names on a pool computer, or as having left one, and "ran here" is neither.
+            owed = left_silent(home, session_id)
             # Also a session a pool computer was granted and never held: its process may still show a hold.
             if session_id in was_placed(home) or session_id in self._granted:
                 note_placed(home, session_id, RAN_HERE)
-            owed = left_silent(home, session_id)
             if owed:
                 # The chat is the gateway's from here on and is not placed again, so no reply of a pool computer
                 # will carry what is owed: this message is refused with it, and the next one runs here (model

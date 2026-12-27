@@ -167,15 +167,21 @@ def _unpushed(home: Path, admin: Any, session_id: str) -> bool:
     return delta is not None and delta.version > sent
 
 
-def _beside(admin: Any, copy: Mapping[str, Any]) -> int:
-    """How many messages of *copy*'s session the store here holds that *copy*'s conversation does not."""
+def _beside(home: Path, admin: Any, copy: Mapping[str, Any]) -> int:
+    """How many messages of *copy*'s session the store here holds that *copy*'s conversation does not. A message
+    both hold can be one of them: this computer wrote it again after the session had moved, and the receiver filed
+    that write. *copy* names what it filed (``filed``: ``[epoch, rows]`` per tail, from the session host), and the
+    rows filed under the epoch the session last ran under here are this computer's."""
+    session_id = copy["session"]["id"]
+    last = _read(home, ARRIVED_FILE).get(session_id)
+    filed = sum(rows for epoch, rows in copy.get("filed") or () if epoch == last)
     try:
         with admin.session_copy_reader(()) as reader:
-            delta = reader.session_delta(copy["session"]["id"], after=0)
+            delta = reader.session_delta(session_id, after=0)
     except PermanentStoreError:     # the store stamps no versions: no loop copied it, and nothing of it was filed
         return 0
     held = {row.get("message_uid") for row in copy["messages"]}
-    return sum(row.get("message_uid") not in held for _, _, row in delta.rows) if delta is not None else 0
+    return max(filed, sum(row.get("message_uid") not in held for _, _, row in delta.rows) if delta is not None else 0)
 
 
 def arrive(home: Path, session_id: str, epoch: int, read_copy: Callable[[str], Optional[Mapping[str, Any]]], *,
@@ -235,12 +241,12 @@ def pull_session(home: Path, copy: Mapping[str, Any], *, profile_name: str, epoc
                 _unpushed(home, admin, session_id) or acked_at_read not in (None, _acked(home, session_id))):
             raise UnpushedRows(f"{home} holds rows of {session_id} that its sync loop had not sent when the copy was read")
         if replaces is not None and session_id not in _read(home, PULLING_FILE):
-            beside = _beside(admin, copy)
+            beside = _beside(home, admin, copy)
             if beside:
                 replaces(beside)
         _note(home, session_id, True, PULLING_FILE)
         messages = [wire.row_from_wire(row) for row in copy["messages"]]
-        payload = {name: value for name, value in copy.items() if name not in ("position", "lcm")}
+        payload = {name: value for name, value in copy.items() if name not in ("position", "lcm", "filed")}
         payload.update(session=wire.row_from_wire(copy["session"]), messages=messages,
                        usage=[wire.row_from_wire(row) for row in copy.get("usage") or ()])
         if tree is not None or (home / "lcm.db").exists():

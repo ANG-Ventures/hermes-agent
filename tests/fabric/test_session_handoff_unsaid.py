@@ -319,3 +319,68 @@ def test_an_owed_lines_file_that_cannot_be_read_owes_the_placed_chats_a_line(tmp
         assert answered["final_response"] and "could not be read" in answered.get("owed_line", "")
         assert (await stack.say("host-b", "m5")).get("owed_line", "") == ""             # said once
     go(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_this_computer_wrote_again_after_the_chat_moved_is_said_too(tmp_path, monkeypatch):
+    """Prism f656d169f4f7; model `own-tail-unsaid`. host-a writes a message again that host-b already pulled, and
+    writes no new one. The receiver files that write beside the conversation; back on host-a the pull found
+    every message of host-a in the conversation by its name, replaced the later write, and no line was said."""
+    async def steps(stack):
+        a, b = Computer(stack, "host-a"), Computer(stack, "host-b")
+        await stack.say("host-a", "m1", has_history=False)
+        a.copy_now()
+        a.procs[-1].cut()
+        a.up = False
+        stack.now[0] += 100
+        b.process(connect=True)
+        await stack.say("host-b", "m3")
+        messages = a.store().messages
+        row_id = messages.active_user_row_by_message_uid(SID, messages.read_conversation(SID)[0].message_uid)[0]
+        assert messages.set_user_message_content(SID, row_id, "m1: the code word is BANANA")
+        a.up = True
+        a.copy_now()
+        b.copy_now()
+        assert [(tail["host"], tail["rows"]) for tail in stack.central.tails()] == [("host-a", 1)]
+        back = await stack.say("host-a", "what is the code word?")
+        assert "m1: the code word is BANANA" not in a.rows()                    # replaced, as the copy has it
+        assert back["final_response"] and "host-a held messages of this chat" in back.get("owed_line", "")
+        a.copy_now()
+        await stack.say("host-b", "m5")
+        b.copy_now()
+        assert (await stack.say("host-a", "m6")).get("owed_line", "") == ""      # the tail is said once
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_chat_that_left_its_computer_runs_here_with_the_line_of_a_lost_file(tmp_path, monkeypatch):
+    """Prism 0c95dbdff85e; model `owed-file-lost`. The chat left host-a, the computer it was pinned to never
+    started, and the owed-lines file cannot be read. The message that runs it here wrote "ran here" before it
+    read the file, so the file's loss owed this chat nothing and the message ran without the line."""
+    async def steps(stack):
+        a = Computer(stack, "host-a")
+        await stack.say("host-a", "m1", has_history=False)
+        a.copy_now()
+        with pytest.raises(stub.HostUnavailable):
+            await stack.say("host-b", "m2")                                     # no such computer
+        assert stub.was_placed(stack.home)[SID] == stub.LEFT
+        (stack.home / stub.SILENT_FILE).write_text("{cut sho")
+        with pytest.raises(stub.HostUnavailable, match="could not be read"):
+            await stack.say("", "m3")
+        assert await stack.say("", "m3 again") is None                          # said once: it runs here now
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_marker_that_cannot_be_written_keeps_no_delivery_out_of_the_transcript(tmp_path, monkeypatch):
+    """Prism b9bb2e85d206. Where the markers cannot be written, the delivery was dropped from the transcript.
+    It is written, and a chat noted as new is then history in that profile: it is not placed without it."""
+    async def steps(stack):
+        monkeypatch.setenv("HERMES_HOME", str(stack.home))
+        from persistence_assembly import open_persistence, profile_scope
+        store = open_persistence(profile_scope(home=stack.home))
+        seed_session(store, SID, "discord", system_prompt="sys")
+        assert stack.hosts.gateway_only(stack.home, SID, False) is False        # noted as new: a placed file
+        (stack.home / host_pin.MIRRORED_DIR).write_text("")                     # a file where the folder goes
+        assert mirror.mirror_to_session("discord", "123", "your flight is at 07:40", role="user", session_id=SID)
+        assert [row.as_openai_message()["content"] for row in store.messages.read_conversation(SID)] == [
+            "your flight is at 07:40"]
+        assert stack.hosts.gateway_only(stack.home, SID, True) is True
+    go(tmp_path, monkeypatch, steps)
