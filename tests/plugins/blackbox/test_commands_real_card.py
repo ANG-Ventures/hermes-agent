@@ -24,7 +24,7 @@ def real_env(tmp_path, monkeypatch):
     return store, commands
 
 
-def _seed(store, *, turn_id="turn_x", platform="discord", chat_id="C1", cost=1.26, age=0.0, is_subagent=False):
+def _seed(store, *, turn_id="turn_x", platform="discord", chat_id="C1", cost=1.26, age=0.0, parent_key=None):
     import time as _t
     from plugins.blackbox.record import TurnRecord
     _now = _t.time() - age
@@ -36,7 +36,7 @@ def _seed(store, *, turn_id="turn_x", platform="discord", chat_id="C1", cost=1.2
         cache_write_tokens=1000, reasoning_tokens=10, context_used=500_000,
         context_length=1_050_000, cost_usd=cost, cost_status="estimated",
         ts_start=_now - 23.0, ts_end=_now,
-        user_text="hi", final_text="done", is_subagent=is_subagent,
+        user_text="hi", final_text="done", is_subagent=parent_key is not None, parent_turn_id=parent_key,
     )
     store.insert_turn(rec)
     return rec
@@ -90,11 +90,11 @@ def test_cost_top_real(real_env, monkeypatch):
     assert "turn_b" in out  # priciest listed
 
 
-def _cost_on(commands, platform, chat_id, args):
+def _cost_on(commands, platform, chat_id, args, session_key=""):
     """/cost under the gateway's real session binding, no channel mock."""
     from gateway.session_context import restore_session_vars, set_session_vars
 
-    tokens = set_session_vars(platform=platform, chat_id=chat_id)
+    tokens = set_session_vars(platform=platform, chat_id=chat_id, session_key=session_key)
     try:
         return commands.handle_cost(args)
     finally:
@@ -121,16 +121,30 @@ def test_cost_keeps_a_local_chats_turns_when_it_changes_surface(real_env):
     that shares the id, though newer, is not part of it."""
     store, commands = real_env
     _seed(store, turn_id="old", platform="cli", chat_id="bot", cost=1.0, age=300)
-    _seed(store, turn_id="old-sub", platform="cli", chat_id="bot", cost=0.5, age=200,
-          is_subagent=True)
     _seed(store, turn_id="new", platform="desktop", chat_id="bot", cost=2.0, age=100)
     _seed(store, turn_id="tg", platform="telegram", chat_id="bot", cost=9.0)
 
     assert "Turn Cost: $2" in _cost_on(commands, "local", "bot", "")
     assert "Turn Cost: $1" in _cost_on(commands, "local", "bot", "old")
     session = _cost_on(commands, "local", "bot", "session")
-    assert "$3.5 over 3 turns" in session and "Subagents: $0.5 across 1 turn(s)" in session
+    assert "$3 over 2 turns" in session
     assert _cost_on(commands, "local", "bot", "tg") == commands._NOT_FOUND
+
+
+def test_cost_counts_a_local_chats_delegated_turns(real_env):
+    """A delegate_task child records platform "subagent" and its parent's session key; the
+    child of a messaging chat that shares the chat id is not this chat's spend."""
+    store, commands = real_env
+    key = "agent:main:local:dm:bot"
+    _seed(store, turn_id="mine", platform="cli", chat_id="bot", cost=1.0)
+    _seed(store, turn_id="kid", platform="subagent", chat_id="bot", cost=0.5, parent_key=key)
+    _seed(store, turn_id="tg-kid", platform="subagent", chat_id="bot", cost=9.0,
+          parent_key="agent:main:telegram:dm:bot")
+
+    session = _cost_on(commands, "local", "bot", "session", key)
+    assert "$1.5 over 2 turns" in session and "Subagents: $0.5 across 1 turn(s)" in session
+    assert "Turn Cost: $0.5" in _cost_on(commands, "local", "bot", "kid", key)
+    assert _cost_on(commands, "local", "bot", "tg-kid", key) == commands._NOT_FOUND
 
 
 def test_cost_messaging_route_is_matched_exactly(real_env):

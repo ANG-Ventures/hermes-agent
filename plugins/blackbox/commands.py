@@ -54,11 +54,24 @@ def _recorded_platforms(platform: str) -> tuple[str, ...]:
     return _LOCAL_ROUTE_SURFACES if platform == "local" else (platform,)
 
 
+def _rollup_reads(platform: str) -> list[tuple[str, dict[str, str]]]:
+    """``(platform, extra filter)`` of each store read that covers the chat's spend.
+
+    A delegated child records platform ``subagent`` and its parent's session key. On the
+    ``local`` route that key picks this chat's children: the chat id alone would also match
+    those of a messaging chat that shares it.
+    """
+    reads: list[tuple[str, dict[str, str]]] = [(p, {}) for p in _recorded_platforms(platform)]
+    if platform == "local" and (key := _session_value("HERMES_SESSION_KEY")):
+        reads.append(("subagent", {"parent_key": key}))
+    return reads
+
+
 def _session_rollup(platform: str, chat_id: str) -> dict:
-    """The chat's rollup over every surface it ran on (newest 50 turns of each)."""
+    """The chat's rollup over every surface it ran on and its delegated turns (newest 50 of each)."""
     # handle_cost refuses before any handler runs when the store is missing.
     rollup = store.session_rollup  # ty: ignore[missing-union-attribute]
-    parts = [rollup(p, chat_id, limit=50) or {} for p in _recorded_platforms(platform)]
+    parts = [rollup(p, chat_id, limit=50, **only) or {} for p, only in _rollup_reads(platform)]
     if len(parts) == 1:
         return parts[0]
     merged: dict[str, Any] = {
@@ -115,11 +128,15 @@ def _handle_latest() -> str:
 
 
 def _same_channel(record: dict, platform: str, chat_id: str) -> bool:
+    recorded = str(record.get("platform") or "")
     return (
         bool(platform)
         and bool(chat_id)
-        and str(record.get("platform") or "") in _recorded_platforms(platform)
         and str(record.get("chat_id") or "") == chat_id
+        and any(
+            recorded == p and only.get("parent_key") in (None, record.get("parent_turn_id"))
+            for p, only in _rollup_reads(platform)
+        )
     )
 
 
@@ -188,7 +205,7 @@ def _handle_session() -> str:
     sub_count = int(rollup.get("subagent_count") or 0)
     if sub_count:
         subagents = store.subagent_rollup  # ty: ignore[missing-union-attribute]
-        subs = [subagents(p, chat_id, limit=200) or {} for p in _recorded_platforms(platform)]
+        subs = [subagents(p, chat_id, limit=200, **only) or {} for p, only in _rollup_reads(platform)]
         sub_usd = _fmt_usd(rollup.get("subagent_usd"))
         unpriced = sum(int(sub.get("unpriced") or 0) for sub in subs)
         unpriced_note = f", +{unpriced} unpriced" if unpriced else ""
