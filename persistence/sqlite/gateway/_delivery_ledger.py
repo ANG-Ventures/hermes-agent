@@ -179,14 +179,15 @@ class DeliveryObligationVerbs:
         with translated():
             self._obligation_write(_do)
 
-    # Sets one row's state and error whatever its owner; the error keeps its first 500 characters.
+    # Sets one row's state and error whatever its owner; the error keeps its first 500 characters. An ``abandoned``
+    # row stays as it is: a send in flight when its profile was purged reports back later, and must not revive it.
     def _update_state(self, obligation_id: str, state: str, error: str = "",
                       error_kind: Optional[str] = None, retry_after: Optional[float] = None) -> None:
         def _do(conn):
             conn.execute(
                 """UPDATE delivery_obligations
                    SET state=?, updated_at=?, last_error=?, error_kind=?, retry_after=?
-                   WHERE obligation_id=?""",
+                   WHERE obligation_id=? AND state<>'abandoned'""",
                 (state, time.time(), error[:500] if error else None, error_kind, retry_after, obligation_id))
         with translated():
             self._obligation_write(_do)
