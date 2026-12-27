@@ -12,7 +12,8 @@ Design (spec D-5/D-8/D-10/D-13):
   inflight row to pending; it increments attempts ONLY if a model_verdict=fault was recorded
   (an environmental/no-verdict crash does NOT burn the retry budget — D-10).
 - A row that a delete holds is inflight too, with model_verdict = held_by_delete(...). Only that
-  delete gives it back; when its lease expires the reaper removes it and writes a ledger line.
+  delete gives it back; when its lease expires the reaper removes it and writes a ledger line. The secret scrub
+  of a turn is never removed (end_delete_hold).
 - Idempotency: enqueue of a duplicate idem_key is a no-op (INV-5); the WRITE path (the drain
   worker) is responsible for the exactly-once reconcile against the store by idem_key.
 - Durability: WAL mode + synchronous=NORMAL; a committed enqueue survives a process crash
@@ -110,10 +111,25 @@ def conclude_idem_key(user_id: str, agent_id: str, text: str, host: str = "") ->
 _DELETE = "delete:"  # how the model_verdict of a row that a delete holds starts
 
 
-def held_by_delete(ledger: Any, agent_id: str) -> str:
+def held_by_delete(ledger: Any, agent_id: str, *, atomic: bool = False) -> str:
     """The model_verdict of a row that a delete holds, with what the reaper needs if that process dies:
     the file is shared by every profile, so the reaper may be another one than the caller's."""
-    return _DELETE + json.dumps({"ledger": str(ledger), "agent_id": agent_id})
+    return _DELETE + json.dumps({"ledger": str(ledger), "agent_id": agent_id, **({"atomic": True} if atomic else {})})
+
+
+def end_delete_hold(conn: sqlite3.Connection, key: str, until: float, *, atomic: bool) -> bool:
+    """The memory may be gone, so the write that its delete held must not be sent any more; says whether that dropped a save.
+    A turn's secret scrub only erases, and the secret may still be stored: the row stays for that. ``atomic``: also the row of a
+    turn whose scrub has not begun (only workers with hindsight_atomic_delete finish a scrub-only row)."""
+    held = (key, until)
+    row = conn.execute("SELECT kind, json_extract(payload, '$.scrub_only') FROM capture_queue "
+                       "WHERE idem_key=? AND status='inflight' AND leased_until=?", held).fetchone()
+    if row and (row[1] or atomic and row[0] == KIND_TURN):
+        conn.execute("UPDATE capture_queue SET status='pending', leased_until=NULL, model_verdict=NULL, "
+                     "payload=json_set(payload, '$.scrub_only', 1) WHERE idem_key=? AND status='inflight' AND leased_until=?", held)
+        return not row[1]
+    conn.execute("DELETE FROM capture_queue WHERE idem_key=? AND status='inflight' AND leased_until=?", held)
+    return True
 
 
 def append_ledger(path: Any, record: Dict[str, Any]) -> None:
@@ -411,7 +427,7 @@ class CaptureQueue:
         try:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
-                "SELECT idem_key, attempts, model_verdict FROM capture_queue "
+                "SELECT idem_key, attempts, model_verdict, leased_until FROM capture_queue "
                 "WHERE status='inflight' AND leased_until IS NOT NULL AND leased_until<?",
                 (now,),
             ).fetchall()
@@ -419,8 +435,8 @@ class CaptureQueue:
                 if r["idem_key"] in exclude:
                     continue
                 if (r["model_verdict"] or "").startswith(_DELETE):
-                    self._drop_held(conn, r["idem_key"], r["model_verdict"], now)
-                    counts["dropped"] += 1
+                    dropped = self._drop_held(conn, r["idem_key"], r["model_verdict"], r["leased_until"], now)
+                    counts["dropped" if dropped else "requeued_env"] += 1
                 elif r["model_verdict"] == "fault":
                     attempts = r["attempts"] + 1
                     if attempts >= max_attempts:
@@ -457,17 +473,19 @@ class CaptureQueue:
             conn.close()
 
     @staticmethod
-    def _drop_held(conn: sqlite3.Connection, key: str, held: str, now: float) -> None:
-        """Ledger line first: a crash in between writes it twice, never not at all."""
+    def _drop_held(conn: sqlite3.Connection, key: str, held: str, until: float, now: float) -> bool:
+        """Ledger line before the caller commits: a crash in between writes it twice, never not at all."""
         by = json.loads(held[len(_DELETE):])
-        logger.error("a delete of %s died before its answer; the queued save of it is dropped", key)
+        dropped = end_delete_hold(conn, key, until, atomic=bool(by.get("atomic")))
+        logger.error("a delete of %s died before its answer; %s", key,
+                     "the queued save of it is dropped" if dropped else "its secret scrub goes on")
         try:
             append_ledger(by["ledger"], {"ts": now, "agent_id": by["agent_id"], "op": "delete", "mode": "id", "id": key,
-                                         "queued_save_dropped": True, "outcome": "unknown",
+                                         **({"queued_save_dropped": True} if dropped else {}), "outcome": "unknown",
                                          "error": "the process died before the store's answer"})
         except OSError as e:  # e.g. that profile is gone; the row must still never be sent
             logger.error("no ledger line for the dropped save of %s: %s", key, e)
-        conn.execute("DELETE FROM capture_queue WHERE idem_key=?", (key,))
+        return dropped
 
     @staticmethod
     def _scope_clause(kinds: Optional[tuple], target: Optional[str] = None):

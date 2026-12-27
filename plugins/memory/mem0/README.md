@@ -212,7 +212,8 @@ On `backend: hindsight` (`hindsight_backend.py`):
   and the reply and the ledger say so (`queued_save_dropped`). With or without the switch,
   only the delete itself puts the write back, on an answer that nothing was deleted. When the process dies before the answer,
   the queue drops the write after 5 minutes, because the store may have deleted the memory, and the ledger gets a row with
-  `queued_save_dropped` and outcome `unknown`. **Limit:** the same text saved again to the queue in those 5 minutes is that
+  `queued_save_dropped` and outcome `unknown`. The unfinished secret scrub of a turn is never dropped: a scrub-only row goes
+  back to the queue, and with `hindsight_atomic_delete` so does the row of any captured turn, as scrub-only. **Limit:** the same text saved again to the queue in those 5 minutes is that
   same row, and goes with it. Without the switch it fails at once, and the store's own refusal is an HTTP
   500. **Limit:** a turn that another machine is sending is not seen; when one fact of it was deleted, the store refuses what
   that machine sends.
@@ -237,7 +238,8 @@ On `backend: hindsight` (`hindsight_backend.py`):
   `/ext/fleet/memory-delete` transaction. Enable the server's `HINDSIGHT_API_FLEET_CURATE` first. This works without
   `hindsight_curate`: IDs still denote documents, not facts, and the `fact:` prefix is refused. The server deletes live
   and archived facts together. A missing route fails closed. A lost reply is unknown: check before retrying, since a
-  new save can reuse a deleted document's ID. Before a capture scrub deletes a turn, it marks the queued turn
+  new save can reuse a deleted document's ID. So is a delete that was acknowledged when the look at its archive fails. The
+  reply, the result of that ID and the ledger line then carry `delete_unknown`, whatever the other IDs did. Before a capture scrub deletes a turn, it marks the queued turn
   scrub-only. A retry checks the store instead of adding or routing the turn again. Enable this on all workers
   sharing the queue target: a worker with the setting off leaves an unfinished atomic scrub pending.
   With the setting off, document-only deletes and document scrubs use
@@ -613,7 +615,9 @@ Hourly caps, bulk caps and the secret check apply when a call is held, with the 
 `close` replays in the order the calls were made, each under the profile that made it, and keeps holding new writes until
 nothing is left, so none overtakes a held one. It stops at the first row the store does not take (exit 1, window still
 open, nothing passes that row). For an outage before sending, fix the store and retry. For **delete outcome unknown**,
-`replay` and `close` stop even after restart. Reconcile the first row of `hindsight-window-journal.jsonl.replaying`
+`replay` and `close` stop even after restart. With `hindsight_atomic_delete` a held delete is marked so on disk before it is
+sent, so a replay that dies during it stops there too, and one that is refused halfway keeps only the IDs that are left.
+Reconcile the first row of `hindsight-window-journal.jsonl.replaying`
 against the profile's destructive ledger and the store, including later saves and skipped IDs. With replay stopped,
 retain a private backup and remove only that row once every ID is resolved. Clear only its `delete_unknown` field
 instead if the entire batch is still safe to send. Keep mode 600. Check `--dry-run` before resuming.

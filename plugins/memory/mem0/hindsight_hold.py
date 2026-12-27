@@ -20,8 +20,9 @@ import os
 import re
 import time
 from collections import Counter
+from functools import partial
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from . import window
 
@@ -198,8 +199,10 @@ def _provider(entry: Dict[str, Any]):
     return p
 
 
-def _apply(entry: Dict[str, Any]) -> str:
-    """"", or why a stored correction left the old fact live for good. Raises when the row must stay or be set aside."""
+def _apply(entry: Dict[str, Any], save: Callable[[Dict[str, Any]], None]) -> str:
+    """"", or why a stored correction left the old fact live for good. Raises when the row must stay or be set aside.
+    ``save``: rewrites the row. An atomic delete counts as unknown on disk from before it is sent until its reply says
+    otherwise, so a process that dies in between leaves no row that the next close would send again."""
     from .capture_drain import _classify_add_error
     tool, args = entry["tool"], entry["args"]
     errors: List[Exception] = []
@@ -210,9 +213,15 @@ def _apply(entry: Dict[str, Any]) -> str:
                 if not p._queued_conclude_landed(args):
                     p._land_queued_conclude(args)
                 return ""
+            if once := tool == "mem0_delete" and p._deletes_atomically():
+                save({**entry, "delete_unknown": True})
             out = p.remember(**args) if tool == "mem0_remember" else json.loads(p.handle_tool_call(tool, args))
         if out.get("delete_unknown"):
             raise DeleteUnknown
+        if once and out.get("error"):   # the next run sends what is left only: a later save may have the id of one that is gone
+            left = [r["id"] for r in out["results"] if r["outcome"] in ("fail", "skipped")] if "results" in out else args["memory_ids"]
+            save({**entry, "args": {**args, "memory_ids": left, **(
+                {"versions": {k: v for k, v in args["versions"].items() if k in left}} if args.get("versions") else {})}})
         if (why := str(out.get("not_retired") or "")).startswith("hiding it failed"):
             raise StoreError(why)  # the correction is stored, the old fact still live: the next run hides it
         if out.get("error"):  # one per id when there are ids: a row is rejected only if every failed id was
@@ -244,6 +253,10 @@ def _why(e: Exception) -> str:
     return type(e).__name__
 
 
+def _save(rest: List[str], entry: Dict[str, Any]) -> None:
+    _rewrite(_replaying(), [json.dumps(entry, ensure_ascii=False), *rest])
+
+
 def replay() -> Tuple[int, int, int, str, Counter]:
     """(applied, rejected, still held, why it stopped or "", corrections that retired nothing by reason). Safe to run
     again, and while the window is open."""
@@ -263,12 +276,12 @@ def replay() -> Tuple[int, int, int, str, Counter]:
                     entry = _parse(line)
                     if entry.get("delete_unknown"):
                         return applied, rejected, len(held()), DELETE_UNKNOWN, kept
-                    if why := _apply(entry):
+                    if why := _apply(entry, partial(_save, rows[i + 1:])):
                         kept[why] += 1
                     applied += 1
                 except DeleteUnknown:
                     # Keep the whole batch and its successors behind the same barrier on the next close.
-                    _rewrite(_replaying(), [json.dumps({**entry, "delete_unknown": True}), *rows[i + 1:]])
+                    _save(rows[i + 1:], {**entry, "delete_unknown": True})
                     return applied, rejected, len(held()), DELETE_UNKNOWN, kept
                 except Rejected as e:
                     logger.error("hindsight window replay: a row was set aside in %s: %s", REJECTED_NAME, e)

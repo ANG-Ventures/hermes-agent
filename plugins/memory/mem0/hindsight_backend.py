@@ -12,6 +12,7 @@ document with several facts.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import logging
@@ -30,7 +31,7 @@ from tools.context import is_interrupted
 
 from . import _FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields, is_read_only
 from .capture_pipeline import default_queue_path
-from .capture_queue import KIND_CONCLUDE, conclude_idem_key, held_by_delete
+from .capture_queue import KIND_CONCLUDE, conclude_idem_key, end_delete_hold, held_by_delete
 
 logger = logging.getLogger(__name__)
 
@@ -135,7 +136,8 @@ class NotApplied(RuntimeError):
 
 
 class DeleteUnknown(RuntimeError):
-    """A delete may have committed. A blind retry could remove a later save."""
+    """A delete may have committed. A blind retry could remove a later save. Raised by ``_delete_failed`` alone; the queue's
+    hold, the tools' replies and the maintenance replay read ``delete_unknown``."""
 
     delete_unknown = True
 
@@ -207,7 +209,7 @@ class HindsightClient(_DirectRestMem0Client):
             answer = self._request_once(method, path, body=body, params=params, headers=headers,
                                         follow_redirects=False, **extra)
             # Validate before a JSON null or false can masquerade as our missing/busy sentinels.
-            if busy_ok and self._atomic_delete:
+            if body and busy_ok and self._atomic_delete:
                 expected = ("fact",) if body["id"].startswith(_FACT) else ("document", "queued")
                 if not isinstance(answer, dict) or answer.get("deleted") not in expected:
                     raise RuntimeError("missing delete acknowledgement")
@@ -579,14 +581,14 @@ class HindsightClient(_DirectRestMem0Client):
         except Exception as e:
             self._end_hold_after(e, memory_id, held)
             raise
-        self._end_hold(memory_id, held, keep=False)   # deleted, whatever the look at the archive says
+        dropped = self._end_hold(memory_id, held, keep=False)   # deleted, whatever the look at the archive says
         try:
             self._none_kept(memory_id)
         except Exception as e:
-            if held:
+            if dropped:
                 e.queued_save_dropped = True   # ty: ignore[unresolved-attribute]
             raise
-        return {"queued_save_dropped": True} if held else {}
+        return {"queued_save_dropped": True} if dropped else {}
 
     def _delete_now(self, memory_id: str, doc: str, *, erase: bool, terms: Dict[str, Any]) -> Any:
         """One try: the memory, and the writes of its document that are queued here; the store's answer. False: a write
@@ -610,25 +612,35 @@ class HindsightClient(_DirectRestMem0Client):
             # Its document was written anew since: the same words may be live under another id.
             self._end_hold(doc, held, keep=True)
             raise FactGone
-        self._end_hold(doc, held, keep=done is False)
-        return done if done is False else {**(done or {}), **({"queued_save_dropped": True} if held else {})}
+        dropped = self._end_hold(doc, held, keep=done is False)
+        return done if done is False else {**(done or {}), **({"queued_save_dropped": True} if dropped else {})}
 
     def _store_delete(self, memory_id: str, doc: str, terms: dict) -> Any:
-        """A reset or a proxy 503 can follow commit. Never let the add classifier turn either into a safe replay."""
         try:
             return self._request("POST", "/ext/fleet/memory-delete", body={"bank_id": self.bank, "id": memory_id, **terms},
                                  missing_ok=True, busy_ok=True, doc=doc)
         except Exception as e:
-            if not self._atomic_delete or getattr(e, "not_applied", False) or getattr(e, "rejected", False):
-                raise
-            # urllib wraps the connection error. Use its type/errno, not a localized message
-            # or the add classifier (which also treats a post-commit reset as not sent).
-            reason = getattr(e.__cause__, "reason", None)
-            if isinstance(reason, (ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError)) or (
-                isinstance(reason, OSError) and reason.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH)
-            ):
-                raise NotApplied("not applied: could not connect to Hindsight") from e
-            raise DeleteUnknown("delete outcome unknown: no definitive answer from Hindsight") from e
+            self._delete_failed(e, answered=False)
+            raise
+
+    def _delete_failed(self, e: Exception, *, answered: bool) -> None:
+        """The one place that decides whether the outcome of an atomic delete is known: raises DeleteUnknown when it is not, and
+        returns when the error stands as it is. ``answered``: the store had said that it was done, and what came after failed;
+        no error of that, a refusal neither, makes it safe to send the delete again."""
+        if not self._atomic_delete:
+            return
+        if answered:
+            raise DeleteUnknown("delete outcome unknown: it was acknowledged, but its archive could not be verified") from e
+        if getattr(e, "not_applied", False) or getattr(e, "rejected", False):
+            return
+        # A reset or a proxy 503 can follow commit. urllib wraps the connection error: use its type/errno, not a
+        # localized message or the add classifier (which also treats a post-commit reset as not sent).
+        reason = getattr(e.__cause__, "reason", None)
+        if isinstance(reason, (ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError)) or (
+            isinstance(reason, OSError) and reason.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH)
+        ):
+            raise NotApplied("not applied: could not connect to Hindsight") from e
+        raise DeleteUnknown("delete outcome unknown: no definitive answer from Hindsight") from e
 
     def _hold_queued(self, doc: str, *, erase: bool) -> Optional[float]:
         """Keep the queued write of ``doc`` (any with ``erase``, else a deliberate one) from the workers while the store is asked:
@@ -639,7 +651,7 @@ class HindsightClient(_DirectRestMem0Client):
         if not os.path.exists(path := default_queue_path()):
             return 0.0
         from hermes_constants import get_hermes_home
-        mark = held_by_delete(get_hermes_home() / "mem0-destructive-ledger.jsonl", self._agent_id)
+        mark = held_by_delete(get_hermes_home() / "mem0-destructive-ledger.jsonl", self._agent_id, atomic=self._atomic_delete)
         conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
         until = time.time() + _HOLD_S
         try:
@@ -654,17 +666,29 @@ class HindsightClient(_DirectRestMem0Client):
         finally:
             conn.close()
 
-    def _end_hold(self, doc: str, until: float, *, keep: bool) -> None:
-        if until:
-            self._on_queue(doc, ("UPDATE capture_queue SET status='pending', leased_until=NULL, model_verdict=NULL" if keep else "DELETE FROM capture_queue")
-                           + " WHERE idem_key=:doc AND status='inflight' AND leased_until=:until", until=until)
+    def _end_hold(self, doc: str, until: float, *, keep: bool) -> bool:
+        """Says whether it dropped a save."""
+        if not until:
+            return False
+        try:
+            if not keep:
+                with contextlib.closing(sqlite3.connect(default_queue_path(), timeout=30.0, isolation_level=None)) as conn:
+                    return end_delete_hold(conn, doc, until, atomic=self._atomic_delete)
+            self._on_queue(doc, "UPDATE capture_queue SET status='pending', leased_until=NULL, model_verdict=NULL"
+                                " WHERE idem_key=:doc AND status='inflight' AND leased_until=:until", until=until)
+        except sqlite3.Error as e:
+            if not self._atomic_delete:
+                raise
+            # The queue must not hide what the store answered. The reaper ends this hold.
+            logger.error("hindsight: the queued write that a delete held stays held until its lease ends: %s", e)
+        return not keep
 
     def _end_hold_after(self, e: Exception, doc: str, until: float) -> None:
         """The delete failed: the write goes back when nothing was deleted, and stays out when that is not known."""
         from .capture_drain import _classify_add_error
-        keep = getattr(e, "not_applied", False) or getattr(e, "rejected", False) or _classify_add_error(e) == "not_sent"
-        self._end_hold(doc, until, keep=keep)
-        if until and not keep:
+        keep = not getattr(e, "delete_unknown", False) if self._atomic_delete else (
+            getattr(e, "not_applied", False) or getattr(e, "rejected", False) or _classify_add_error(e) == "not_sent")
+        if self._end_hold(doc, until, keep=keep):
             e.queued_save_dropped = True   # for the reply and the ledger
             logger.error("hindsight: a delete may have been applied; the queued write of that memory stays dropped")
 
@@ -784,8 +808,12 @@ class HindsightClient(_DirectRestMem0Client):
         return len(done)
 
     def _none_kept(self, doc: str) -> None:
-        if self._facts(document_id=doc, state="invalidated")[0]:
-            raise RuntimeError("Hindsight kept archived facts of a deleted document")
+        try:
+            if self._facts(document_id=doc, state="invalidated")[0]:
+                raise RuntimeError("Hindsight kept archived facts of a deleted document")
+        except Exception as e:
+            self._delete_failed(e, answered=True)
+            raise
 
     def _delete_document(self, doc: str) -> None:
         if self._atomic_delete:
