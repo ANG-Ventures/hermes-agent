@@ -284,18 +284,36 @@ ontology D3, slices D3-19 to D3-21):
 
 - **The file is written first, in every mode**, and stays complete until D3-20, so `off` is always a safe way back
   and a script that reads the file sees every change.
-- The rows commit in one transaction with the hash of the file they equal. A different hash means the file is ahead
-  (a crash or a failed commit between the two writes, a process with the switch `off`): the next locked load copies the
-  difference (`delegation_units_repaired`), and a snapshot read answers from the file. The first load is the same step
-  (`delegation_units_imported`).
-- **With `on`, a lost file is rebuilt from the rows** (`delegation_units_file_rebuilt`). A missing file takes back every
-  unit. A file started anew by a process with the switch `off` takes back the unfinished ones, except where that process
-  may have dropped the unit itself: a row unchanged for 7 days, or a file within one record of the cap.
+- **Both stores carry one revision**, `rows_revision: {id, rev}` in the file and `delegation_units_meta` in the database.
+  It grows with every write that reaches the rows. A process with the switch `off`, and one older than this code, leaves
+  the file's value as it is. So the value says which rows the file was made from, and one profile may have processes with
+  different switches:
+  - Same `id`, `rev` not below the rows': the file includes the rows' last write. What differs is newer in the file (a
+    crash or a failed commit between the two writes, an `off` process), and a unit it lacks was pruned: it is not run or
+    delivered again.
+  - Anything else: an older copy, or a file started anew after the old one was lost. It replaces no row and removes none,
+    except that an end only the file has is taken. With `on`, what only the rows have goes back into the file
+    (`delegation_units_file_rebuilt`). With `shadow`, those rows stay beside the file (`in_file = 0`,
+    `delegation_unit_kept`) until a process with `on` takes them back.
+  - No value in the file, and the rows hold something it lacks: code from before the rows started the file anew, or the
+    file is a copy from before them. Nothing says what it dropped, so nothing is restored: `on` refuses with
+    `RegistryError`, `shadow` leaves both stores as they are and warns once. Set the switch to `off` to go on with the
+    file, or choose one store for good: move the JSON file away (the rows answer) or the database (the file answers).
+    Current code marks every file it starts beside a database, also with the switch `off`.
+
+  The next locked load brings the two together under a new revision (`delegation_units_repaired`, the first time
+  `delegation_units_imported`); a snapshot read only shows the result.
+- An unfinished unit that a lost file held and that has not changed for 7 days comes back in the state `set_aside`
+  (`delegation_unit_set_aside`, one line per unit): it is not run again, a late result is still delivered, and the 30-day
+  limit removes it. A younger one comes back as it was. Units that come back count towards the cap, so a new dispatch can
+  be refused with `registry_cap`.
 - **`shadow` never slows or fails an operation.** It waits 50 ms for a locked database, at most four times per state
-  change; a row write that gets no lock is skipped with one `delegation_units_skipped` line and the next write repairs
-  it. A wrong row is reported once per unit and process.
-- A damaged row (not JSON, wrong type, wrong checksum, missing) makes the database unreadable; it is never copied into
-  the file.
+  change; without the lock the rows are skipped with one `delegation_units_skipped` line and the next write repairs them.
+  A wrong row is reported once per unit and process. A damaged database is renamed to `delegation_units.db.unreadable`
+  and imported again.
+- With `on`, a damaged row (not the body that was written, missing) makes the database unreadable. No row that fails the
+  record checks is written to the file.
+- A database with a higher schema version than the code knows is left alone: `on` refuses it, `shadow` warns once.
 - `delegation_units.body` is the whole record; `state`, `attempt_id`, `generation`, `owner_boot_id`, `outbox_event_id`,
   `delivery_state` and `updated_at` are generated from it and cannot disagree with it. The full body of an offloaded
   record is also in `delegation_unit_bodies`, which answers when the side file is gone.

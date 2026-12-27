@@ -275,8 +275,10 @@ def _file(home):
     return json.loads(store.registry_path(home).read_text(encoding="utf-8"))["records"]
 
 
-def _dispatch(home, did):
-    record, why = store.persist_dispatch(delegation_id=did, durable_spec=_spec(home), boot_id="100:1.0",
+def _dispatch(home, did, **execution):
+    spec = _spec(home)
+    spec["execution"].update(execution)
+    record, why = store.persist_dispatch(delegation_id=did, durable_spec=spec, boot_id="100:1.0",
                                          dispatched_at=time.time())
     assert why is None
     return record["attempt"]["attempt_id"]
@@ -320,13 +322,15 @@ def _every_kind_of_record(home):
 
 def test_the_import_keeps_every_record_field_by_field(home, caplog):
     path = _every_kind_of_record(home)
+    def without_stamp(registry):
+        return {key: value for key, value in registry.items() if key not in (units.STAMP, "updated_at")}
     with store.locked_registry(home, write=False) as registry:
-        as_before = registry
+        as_before = without_stamp(registry)
     _switch(home, "on")
     with caplog.at_level("INFO"):
         for _ in range(2):
             with store.locked_registry(home, write=False) as registry:
-                assert registry == as_before
+                assert without_stamp(registry) == as_before
     assert caplog.text.count("delegation_units_imported") == 1 and "delegation_units_repaired" not in caplog.text
     rows, records = _bodies(home), _file(home)
     assert len(rows) == store.MAX_REGISTRY_RECORDS + 5 and list(rows) == list(records)
@@ -335,7 +339,7 @@ def test_the_import_keeps_every_record_field_by_field(home, caplog):
     assert set(registry["_invalid_record_ids"]) == {"damaged", "text"}
     units._CACHE.clear()  # another process: from the rows alone
     with store.locked_registry(home, write=False) as registry:
-        assert registry == as_before
+        assert without_stamp(registry) == as_before
     (stored,) = _sql(home, "SELECT delegation_id, body FROM delegation_unit_bodies")
     side_file = sidecars.sidecar_path(path, "stub")
     assert stored == ("stub", side_file.read_bytes())
@@ -401,12 +405,10 @@ def test_rows_follow_a_process_that_has_the_switch_off(home):
         del registry["records"]["b"]
     _dispatch(home, "c")
     assert list(_bodies(home)) == ["a", "b"], "off writes no row"
-    with closing(sqlite3.connect(home / "state" / "delegation_units.db")) as conn, conn:  # b's row, had it been written
-        conn.execute("UPDATE delegation_units SET body = json_set(body, '$.updated_at', 1.0) WHERE delegation_id = 'b'")
     _switch(home, "on")
-    assert list(store.read_registry()["records"]) == ["a", "c"]
-    with store.locked_registry(write=False) as registry:
-        assert registry["records"]["a"]["state"] == "done"
+    for locked in ({"snapshot": True}, {}):
+        with store.locked_registry(write=False, **locked) as registry:
+            assert {did: r["state"] for did, r in registry["records"].items()} == {"a": "done", "c": "running"}
     assert _bodies(home) == _file(home)
 
 
@@ -477,7 +479,9 @@ def test_shadow_reads_the_file_reports_a_wrong_row_and_never_fails(home, caplog)
     assert "record_mismatch name=delegation_units key=a" in caplog.text and "key=b" not in caplog.text
     assert _bodies(home) == _file(home)
     _damage(home)
-    assert store.mark_submitted("a", attempt) and "delegation_units_shadow_failed" in caplog.text
+    assert store.mark_submitted("a", attempt)
+    assert caplog.text.count("delegation_units_set_aside") == 1 and _bodies(home) == _file(home)
+    assert (home / "state" / "delegation_units.db.unreadable").read_bytes().startswith(b"this is not a database")
 
 
 def test_the_switch_is_the_profiles_own_and_off_opens_no_database(home, monkeypatch):
@@ -496,8 +500,8 @@ def test_the_switch_is_the_profiles_own_and_off_opens_no_database(home, monkeypa
 def _locked_database(home, how):
     with closing(sqlite3.connect(home / "state" / "delegation_units.db", isolation_level=None)) as conn:
         if how == "exclusive":
-            conn.execute("PRAGMA locking_mode = EXCLUSIVE")
-        conn.execute("BEGIN IMMEDIATE")
+            conn.execute("PRAGMA locking_mode = EXCLUSIVE")  # keeps readers out of a WAL database, BEGIN EXCLUSIVE of any other
+        conn.execute("BEGIN EXCLUSIVE" if how == "exclusive" else "BEGIN IMMEDIATE")
         conn.execute("UPDATE delegation_units_meta SET rev = rev")
         yield
         conn.execute("ROLLBACK")
@@ -550,8 +554,10 @@ _DAMAGE = {
     "delegation_units": {
         "body": ["{", "", "[1]", "null", "5", "{}", '"text"', b"\xff\x00", 5, "[" * 200_000,
                  '{"delegation_id": "a", "state": "running"}', '{"delegation_id": "a", "state": 5, "outbox": 5}'],
-        "delegation_id": ["zzz", b"\xff"], "rev": ["abc", -5, 1.5, b"\xff"],
-        None: ["DELETE FROM delegation_units WHERE delegation_id = 'a'"]},
+        "delegation_id": ["zzz", b"\xff"], "rev": ["abc", -5, 1.5, b"\xff"], "sha256": ["", b"\xff"], "in_file": [0, 7, "x"],
+        None: ["DELETE FROM delegation_units WHERE delegation_id = 'a'",
+               "UPDATE delegation_units SET body = json_set(body, '$.state', 'nonsense')",
+               "ALTER TABLE delegation_units RENAME COLUMN rev TO revision"]},
 }
 
 
@@ -585,6 +591,8 @@ def test_a_malformed_row_never_costs_a_result(home, completions, monkeypatch, mo
         (home / "state" / "delegation_units.db").unlink()
         akb._deliver_spilled(home, "200:2.0", {"queued": 0})
     assert _file(home)["a"]["state"] == "done"
+    if mode == "shadow":
+        assert _bodies(home) == _file(home), "repaired without help"
     akb._put(store.enqueue_pending_outbox(current_boot_id="200:2.0"), home)
     assert completions.get_nowait()["summary"] == "finished" and completions.empty()
 
@@ -621,13 +629,26 @@ def test_a_file_started_anew_takes_back_the_unfinished_units(home, caplog):
     assert [e["delegation_id"] for e in store.enqueue_pending_outbox(current_boot_id="200:2.0")] == ["undelivered"]
 
 
+def _finish(did, attempt):
+    return store.append_terminal(did, attempt, {"status": "completed", "summary": did}, "completed", queued_boot_id=None)
+
+
+def _claimed():
+    return [e["delegation_id"] for e in store.enqueue_pending_outbox(current_boot_id="200:2.0")]
+
+
+def _rerun():
+    claimed, _ = store.claim_recoveries(current_boot_id="200:2.0", resume_enabled=True, owner_alive=lambda _boot: False)
+    return [record["delegation_id"] for record in claimed]
+
+
 @pytest.mark.parametrize("why", ["retention", "cap"])
-def test_a_unit_that_finished_while_the_switch_was_off_does_not_run_again(home, monkeypatch, why):
-    """Its row still says ``running``; the file has dropped it since, finished and delivered."""
+def test_a_unit_that_finished_while_the_switch_was_off_does_not_run_again(home, monkeypatch, caplog, why):
+    """Its row still says ``running``; a later version of the file has dropped it, finished and delivered."""
     _switch(home, "on")
-    attempt = _dispatch(home, "a")
+    attempt = _dispatch(home, "a", runtime="in_process")
     _switch(home, "off")
-    store.append_terminal("a", attempt, {"status": "completed", "summary": "x"}, "completed")
+    assert _finish("a", attempt)
     store.acknowledge("a:terminal:g0", outcome="delivered")
     if why == "cap":
         monkeypatch.setattr(store, "MAX_REGISTRY_RECORDS", 2)
@@ -635,12 +656,248 @@ def test_a_unit_that_finished_while_the_switch_was_off_does_not_run_again(home, 
     else:
         later = time.time() + 8 * DAY
         monkeypatch.setattr(store.time, "time", lambda: later)
-    _dispatch(home, "c")
+    _dispatch(home, "c", runtime="in_process")
     assert "a" not in _file(home) and _bodies(home)["a"]["state"] == "running"
     _switch(home, "on")
+    assert _rerun() == ["c"] and _claimed() == ["c"]
+    assert "a" not in _file(home) and _bodies(home) == _file(home) and "delegation_unit_set_aside" not in caplog.text
+
+
+@pytest.mark.parametrize("through", [(), ("shadow",)], ids=["on", "shadow first"])
+def test_what_an_off_process_pruned_is_neither_run_nor_delivered_again(home, through):
+    _switch(home, "on")
+    attempts = {did: _dispatch(home, did, runtime="in_process") for did in ("ran", "pending", "other")}
+    assert _finish("pending", attempts["pending"])
+    _switch(home, "off")
+    assert _finish("ran", attempts["ran"])
+    for did in ("ran", "pending"):
+        store.acknowledge(f"{did}:terminal:g0", outcome="delivered")
+    assert store.admission_refusal(max_records=2) is None and list(_file(home)) == ["other"]
+    for mode in (*through, "on"):
+        _switch(home, mode)
+        with store.locked_registry(write=False):
+            pass
+    assert _claimed() == [] and _rerun() == ["other"]
+    assert list(_file(home)) == list(_bodies(home)) == ["other"]
+
+
+@pytest.mark.parametrize("before_on", [(), ("off",), ("shadow",), ("off", "shadow", "off", "off")], ids=lambda modes: "-".join(modes) or "on")
+def test_an_older_copy_of_the_file_replaces_no_newer_row(home, before_on):
+    _switch(home, "on")
+    attempts = {did: _dispatch(home, did, runtime="in_process") for did in ("pending", "delivered", "running")}
+    copy = store.registry_path(home).read_bytes()
+    attempts["later"] = _dispatch(home, "later", runtime="in_process")
+    for did in ("pending", "delivered", "later"):
+        assert _finish(did, attempts[did])
+    store.acknowledge("delivered:terminal:g0", outcome="delivered")
+    store.registry_path(home).write_bytes(copy)
+    for i, mode in enumerate(before_on):  # they write on from the older copy
+        _switch(home, mode)
+        attempts[f"new{i}"] = _dispatch(home, f"new{i}")
+        assert store.mark_submitted("running", attempts["running"])
+    if before_on:
+        assert _finish("running", attempts["running"]), "an end that only the file has counts"
+    _switch(home, "on")
+    with store.locked_registry(write=False, snapshot=True) as registry:
+        assert registry["records"]["pending"]["state"] == registry["records"]["later"]["state"] == "done"
+    assert sorted(_claimed()) == ["later", "pending", *(["running"] if before_on else [])]
+    assert _file(home)["delivered"]["outbox"][0]["state"] == "delivered" and _bodies(home) == _file(home)
+    assert _rerun() == ([] if before_on else ["running"]) and set(_file(home)) == set(attempts)
+
+
+@pytest.mark.parametrize("through", [(), ("shadow",)], ids=["on", "shadow first"])
+def test_a_file_that_older_code_started_anew_is_refused_and_nothing_is_lost(home, monkeypatch, through):
+    monkeypatch.setattr(spill, "TERMINAL_BUDGET_SECONDS", 0.3)
+    _switch(home, "on")
+    attempt = _dispatch(home, "a")
+    assert _finish("a", attempt)
+    running = _dispatch(home, "running")
+    store.registry_path(home).unlink()
+    _switch(home, "off")
+    with monkeypatch.context() as patch:
+        patch.setattr(units, "stamp_new_file", lambda path, registry: None)  # code from before the rows
+        _dispatch(home, "new")
+    before = _sql(home, "SELECT * FROM delegation_units ORDER BY seq")
+    for mode in through:
+        _switch(home, mode)
+        assert _claimed() == [] and units.STAMP not in json.loads(store.registry_path(home).read_text(encoding="utf-8"))
+    _switch(home, "on")
+    assert store.persist_dispatch(delegation_id="b", durable_spec=_spec(home), boot_id="100:1.0",
+                                  dispatched_at=time.time()) == (None, "registry_error")
+    with pytest.raises(spill.ResultSpilled):
+        _finish("running", running)
+    assert list(_file(home)) == ["new"] and _sql(home, "SELECT * FROM delegation_units ORDER BY seq") == before
+    store.registry_path(home).unlink()  # the operator's way to the rows; without the database, the file answers
+    assert _claimed() == ["a"]
+
+
+def test_every_write_that_reaches_the_rows_raises_the_revision_of_both_stores(home):
+    seen = []
+
+    def both(mode, change):
+        _switch(home, mode)
+        change()
+        stamp = json.loads(store.registry_path(home).read_text(encoding="utf-8"))[units.STAMP]
+        seen.append((stamp["id"], stamp["rev"], *_sql(home, "SELECT store_id, rev FROM delegation_units_meta")[0]))
+    both("shadow", lambda: _dispatch(home, "a"))
+    both("on", lambda: _dispatch(home, "b"))
+    both("off", lambda: _dispatch(home, "c"))
+    both("on", lambda: _dispatch(home, "d"))
+    (home / "state" / "delegation_units.db").unlink()
+    both("on", lambda: _dispatch(home, "e"))
+    assert all(row[:2] == row[2:] for row in seen) and len({row[0] for row in seen}) == 1
+    revs = [row[1] for row in seen]
+    assert revs[0] < revs[1] == revs[2] < revs[3] < revs[4], "off carries it unchanged"
+
+
+def test_an_unfinished_old_unit_is_set_aside_and_its_late_result_delivered(home, monkeypatch, completions):
+    monkeypatch.setattr(store, "LOCK_TIMEOUT_SECONDS", 0.2)
+    _switch(home, "on")
+    attempts = {did: _dispatch(home, did, runtime="in_process") for did in ("direct", "spilled", "never")}
+    never_lost._spill("spilled", attempts["spilled"], monkeypatch)
+    store.registry_path(home).unlink()
+    _switch(home, "off")
+    start = time.time()
+    now = [start + 8 * DAY]
+    monkeypatch.setattr(store.time, "time", lambda: now[0])
+    _dispatch(home, "new", runtime="in_process")
+    _switch(home, "on")
+    assert _rerun() == ["new"]
+    assert _finish("direct", attempts["direct"]) and "direct" in _claimed()
+    akb._deliver_spilled(home, "200:2.0", {"queued": 0})
+    assert completions.get_nowait()["delegation_id"] == "spilled" and never_lost._unclaimed() == []
+    assert _file(home)["never"]["state"] == store.SET_ASIDE
+    now[0] = start + 31 * DAY
+    _dispatch(home, "later")
+    assert "never" not in _file(home) and _bodies(home) == _file(home), "the 30-day limit still holds"
+
+
+def test_a_young_unit_comes_back_at_the_cap_and_the_next_dispatch_is_refused(home, monkeypatch):
+    monkeypatch.setattr(store, "MAX_REGISTRY_RECORDS", 3)
+    _switch(home, "on")
+    attempt = _dispatch(home, "a")
+    store.registry_path(home).unlink()
+    _switch(home, "off")
+    for did in ("b", "c", "d"):
+        _dispatch(home, did)
+    _switch(home, "on")
+    assert store.admission_refusal() == "registry_cap"
+    assert store.persist_dispatch(delegation_id="e", durable_spec=_spec(home), boot_id="100:1.0",
+                                  dispatched_at=time.time()) == (None, "registry_cap")
+    assert _file(home)["a"]["state"] == "running" and len(_file(home)) == 4
+    assert _finish("a", attempt) and _claimed() == ["a"]
+
+
+@pytest.mark.parametrize("order", [("off", "shadow"), ("shadow", "off"), ("shadow",), ("off", "shadow", "gone", "off", "shadow")],
+                         ids="-".join)
+def test_processes_with_different_switches_lose_no_unit_of_a_missing_file(home, order):
+    _switch(home, "on")
+    attempts = {did: _dispatch(home, did) for did in ("pending", "running", "settled")}
+    for did in ("pending", "settled"):
+        assert _finish(did, attempts[did])
+    store.acknowledge("settled:terminal:g0", outcome="delivered")
+    store.registry_path(home).unlink()
+    for i, step in enumerate(order):
+        if step == "gone":
+            store.registry_path(home).unlink()
+            continue
+        _switch(home, step)
+        if step == "shadow":  # its answers are the file's, as with the switch off
+            assert "pending" not in store.read_registry()["records"] and _claimed() == []
+        attempts[f"new{i}"] = _dispatch(home, f"new{i}")
+        assert store.mark_submitted(f"new{i}", attempts[f"new{i}"])
+    _switch(home, "on")
+    with store.locked_registry(write=False, snapshot=True) as registry:
+        assert {"pending", "running"} <= set(registry["records"])
+    assert _claimed() == ["pending"]
+    records = _file(home)
+    assert records["running"]["state"] == "running" and "settled" not in records and _bodies(home) == records
+    assert _sql(home, "SELECT COUNT(*) FROM delegation_units WHERE in_file = 0") == [(0,)]
+    assert _finish("running", attempts["running"]) and _claimed() == ["running"]
+
+
+def test_shadow_drops_the_row_of_a_unit_the_file_dropped(home):
+    _switch(home, "shadow")
+    for did in ("a", "b"):
+        _dispatch(home, did)
     with store.locked_registry() as registry:
-        assert "a" not in registry["records"]
-    assert "a" not in _bodies(home) and _bodies(home) == _file(home)
+        del registry["records"]["a"]
+    assert list(_bodies(home)) == ["b"]
+
+
+@pytest.mark.parametrize("imported", [False, True], ids=["damaged later", "imported damaged"])
+@pytest.mark.parametrize("anew", [False, True], ids=["file missing", "file started anew"])
+def test_a_damaged_row_of_a_missing_file_costs_no_result(home, completions, monkeypatch, anew, imported):
+    monkeypatch.setattr(spill, "TERMINAL_BUDGET_SECONDS", 0.3)
+    _switch(home, "on")
+    attempt = _dispatch(home, "a")
+    intact = _sql(home, "SELECT body, sha256 FROM delegation_units")[0]
+    damaged = json.dumps({**json.loads(intact[0]), "state": []})
+    store.registry_path(home).unlink()
+    if anew:
+        _switch(home, "off")
+        _dispatch(home, "new")
+        _switch(home, "on")
+    with closing(sqlite3.connect(home / "state" / "delegation_units.db")) as conn, conn:
+        conn.execute("UPDATE delegation_units SET body = ?, sha256 = ?",
+                     (damaged, units._sha256("a", damaged) if imported else intact[1]))
+    units._CACHE.clear()
+    assert store.persist_dispatch(delegation_id="b", durable_spec=_spec(home), boot_id="100:1.0",
+                                  dispatched_at=time.time()) == (None, "registry_error")
+    with pytest.raises(spill.ResultSpilled):
+        _finish("a", attempt)
+    for _ in range(2):
+        akb._deliver_spilled(home, "200:2.0", {"queued": 0})
+    assert len(never_lost._undelivered()) == 1 and never_lost._unclaimed() == []
+    path = store.registry_path(home)
+    assert not path.exists() or "a" not in _file(home), "the damaged row is not written to the file"
+    with closing(sqlite3.connect(home / "state" / "delegation_units.db")) as conn, conn:
+        conn.execute("UPDATE delegation_units SET body = ?, sha256 = ?", intact)
+    units._CACHE.clear()
+    akb._deliver_spilled(home, "200:2.0", {"queued": 0})
+    assert completions.get_nowait()["summary"] == "a" and never_lost._undelivered() == []
+
+
+@pytest.mark.parametrize("newer", ["PRAGMA user_version = 999",
+                                   "UPDATE delegation_units_meta SET head = json_set(head, '$.schema_version', 999)"])
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_a_database_of_newer_code_is_left_alone(home, monkeypatch, caplog, mode, newer):
+    monkeypatch.setattr(spill, "TERMINAL_BUDGET_SECONDS", 0.3)
+    _switch(home, mode)
+    attempt = _dispatch(home, "a")
+    with closing(sqlite3.connect(home / "state" / "delegation_units.db")) as conn, conn:
+        conn.execute(newer)
+    units._CACHE.clear()
+    before = _sql(home, "SELECT * FROM delegation_units"), _sql(home, "SELECT * FROM delegation_units_meta")
+    why = store.persist_dispatch(delegation_id="b", durable_spec=_spec(home), boot_id="100:1.0", dispatched_at=time.time())[1]
+    if mode == "on":
+        assert why == "registry_error"
+        with pytest.raises(spill.ResultSpilled):
+            _finish("a", attempt)
+    else:
+        assert why is None and _finish("a", attempt) and _claimed() == ["a"]
+        assert caplog.text.count("schema") and len(
+            [r for r in caplog.records if "delegation_units" in r.message and r.levelname == "WARNING"]) == 1
+    assert (_sql(home, "SELECT * FROM delegation_units"), _sql(home, "SELECT * FROM delegation_units_meta")) == before
+    assert not (home / "state" / "delegation_units.db.unreadable").exists()
+
+
+def test_shadow_does_not_rename_a_database_the_host_refuses(home, monkeypatch, caplog):
+    _switch(home, "shadow")
+    _dispatch(home, "a")
+    real = units.open_db
+
+    def full(*args, **kwargs):
+        conn = real(*args, **kwargs)
+        conn.execute(f"PRAGMA max_page_count = {conn.execute('PRAGMA page_count').fetchone()[0]}")
+        return conn
+    with monkeypatch.context() as patch:
+        patch.setattr(units, "open_db", full)
+        with store.locked_registry() as registry:
+            registry["records"]["a"]["note"] = "x" * 200_000
+    assert "database or disk is full" in caplog.text and "set_aside" not in caplog.text
+    _dispatch(home, "b")
+    assert _bodies(home) == _file(home)
 
 
 def test_a_row_that_cannot_be_corrected_is_reported_once(home, caplog):

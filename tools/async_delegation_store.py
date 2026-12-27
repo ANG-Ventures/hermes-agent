@@ -36,7 +36,7 @@ from agent.subagents.runner_output import (
 from hermes_constants import get_hermes_home
 from tools.delegation_store import spill, units
 from tools.delegation_store.caller_stack import capture_caller_stack
-from tools.delegation_store.records import RegistryError, has_usable_structure
+from tools.delegation_store.records import SCHEMA_VERSION, RegistryError, has_usable_structure
 from tools.delegation_store.sidecars import (
     PLACEMENT_KEYS, fsync_directory, prepare_sidecar_dir, preview, preview_execution, preview_result, preview_source,
     sidecar_body, sidecar_path, unlink_unreferenced, write_sidecar,
@@ -46,7 +46,6 @@ from utils.gil import copy_json_by_item, sha256_hex
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
 MAX_REDISPATCH_ATTEMPTS = 2
 MAX_COMPLETION_REPLAY_AGE_SECONDS = 48 * 3600.0
 MAX_REGISTRY_RECORDS = 256
@@ -200,24 +199,23 @@ def _load(
     private: bool = False,
     verify_content: bool = False,
     shared: bool = False,
-    locked: units.Mode | None = None,
+    turn: units.Turn | None = None,
 ) -> dict[str, Any]:
     """Load a registry; strict mode raises on the first invalid record, lenient quarantines.
 
     Every result is a private copy nobody else holds, except that ``shared`` without ``private`` returns the
     cached object itself. A later load replaces that object and never changes it, so a reader may keep it.
-    ``records.delegation_units: on`` answers from the rows. ``locked``: the caller holds the registry lock and
-    read the switch as this; only such a load may write to the rows (import, repair) or compare them.
+    ``records.delegation_units: on`` answers from the rows. ``turn``: the caller holds the registry lock; only
+    such a load may bring the file and the rows together.
     """
-    mode = units.mode(path) if locked is None else locked
+    mode = turn.mode if turn else units.mode(path)
+    file = units.JsonFile(lambda: _load_json(path, verify_content=True), lambda registry: _rewrite(path, registry))
     if mode == "on":
-        file = units.JsonFile(lambda: _load_json(path, verify_content=True),
-                              lambda registry: _write(path, _copy_registry(registry)), _lost_with_the_file)
-        registry, strict_error = units.load(path, file, _validate, locked=locked is not None)
+        registry, strict_error = units.load(path, file, _ROW_RULES, turn)
     else:
+        if turn and mode == "shadow":
+            units.compare(path, file, _ROW_RULES, turn)
         registry, strict_error = _load_json(path, verify_content=verify_content)
-        if locked == "shadow":
-            units.compare(path, (registry, strict_error), _validate)
     if strict_error is not None and not allow_invalid_records:
         raise RegistryError(strict_error)
     return registry if shared and not private else _copy_registry(registry)
@@ -366,7 +364,15 @@ def _write(path: Path, registry: dict[str, Any]) -> dict[str, tuple[str, bytes]]
     return written
 
 
-def _commit(path: Path, registry: dict[str, Any], rows: units.Mode) -> None:
+def _rewrite(path: Path, registry: dict[str, Any]) -> dict[str, Any]:
+    """Write ``registry``, all of it read from JSON, and return it as a reader of the file would get it."""
+    written = _copy_registry(registry)
+    _write(path, written)
+    invalid = registry.get("_invalid_record_ids")
+    return {**written, "_invalid_record_ids": invalid} if invalid else written
+
+
+def _commit(path: Path, registry: dict[str, Any], turn: units.Turn) -> None:
     """The end of a locked write: the file first, then the rows, then the side files nothing names any more.
 
     Without rows to read, the read cache is refreshed from the bytes actually on disk (never this
@@ -375,14 +381,17 @@ def _commit(path: Path, registry: dict[str, Any], rows: units.Mode) -> None:
     # Sidecars of records dropped in this transaction are unlinked only after the registry
     # that no longer references them is durably on disk (Prism de9f5c835503).
     unlinks = registry.pop(_SIDECAR_UNLINKS_KEY, [])
+    if turn.stamp is not None:
+        registry[units.STAMP] = turn.stamp.next()
+    else:
+        units.stamp_new_file(path, registry)
     written = _write(path, registry)
-    if rows != "on":
+    if turn.mode != "on":
         try:
             _load_json(path, trusted_records=written)
         except (OSError, RuntimeError, TypeError, ValueError):  # the write stands; the next read parses it
             _invalidate_cache(path)
-    if rows != "off":
-        units.save(path, registry, _validate, shadow=rows == "shadow")
+    units.save(path, registry, _ROW_RULES, turn)
     unlink_unreferenced(path, registry, unlinks)
 
 
@@ -468,7 +477,7 @@ def locked_registry(
     if snapshot and not write and os.name != "nt":
         yield _load(path, allow_invalid_records=True, shared=shared)
         return
-    rows = units.mode(path)  # once: the load and the write of one transaction never disagree
+    turn = units.Turn(units.mode(path), write)  # once: the load and the write of one transaction never disagree
     lpath = path.with_suffix(".lock")  # Same captured home, even if cwd/symlink changes.
     _prepare_directory(path)
     if timeout is None:
@@ -521,10 +530,10 @@ def locked_registry(
                 handle.flush()
         acquired_at = time.monotonic()
         registry = _load(path, allow_invalid_records=True, private=write, verify_content=write, shared=shared,
-                         locked=rows)
+                         turn=turn)
         yield registry
         if write:
-            _commit(path, registry, rows)
+            _commit(path, registry, turn)
     finally:
         _log_lock_timing(path, write, started, acquired_at, caller)
         if acquired:
@@ -618,6 +627,8 @@ def _expire_admitted_unserved(registry: dict[str, Any], path: Path, now: float) 
 
 
 _TERMINAL_STATES = frozenset({"done", "failed", "cancelled"})
+#: A unit the JSON file had lost for so long that it may have finished (``_choose``): not run again, takes a result.
+SET_ASIDE = "set_aside"
 # A settled terminal record's archived result keeps everything but the per-child tool traces
 # once it is this old (D5): nothing reads tool_trace back out of the registry or its mirror.
 COMPACT_TERMINAL_AFTER_SECONDS = 24 * 60 * 60
@@ -915,11 +926,12 @@ def _prune(registry: dict[str, Any], now: float, path: Path, *, limit: int | Non
         if not isinstance(record, dict):
             continue
         state = record.get("state")
-        if state not in {"done", "failed", "cancelled"}:
+        if state not in _TERMINAL_STATES and state != SET_ASIDE:
             continue
         updated = float(record.get("updated_at") or record.get("created_at") or 0.0)
         age = now - updated
-        if (not _terminal_pending(record) and age >= TERMINAL_RETENTION_SECONDS) or age >= ABSOLUTE_RETENTION_SECONDS:
+        settled = state != SET_ASIDE and not _terminal_pending(record)
+        if age >= (TERMINAL_RETENTION_SECONDS if settled else ABSOLUTE_RETENTION_SECONDS):
             removable.append((updated, delegation_id))
     for _, delegation_id in sorted(removable):
         _remove_sidecar(registry, path, records.pop(delegation_id, None))
@@ -939,15 +951,25 @@ def _prune(registry: dict[str, Any], now: float, path: Path, *, limit: int | Non
         _remove_sidecar(registry, path, records.pop(delegation_id, None))
 
 
-def _lost_with_the_file(record: dict[str, Any], records: dict[str, Any]) -> bool:
-    """A row that the JSON file's ``records`` lack is a unit lost with an older file, not one the file dropped.
+def _choose(row: dict[str, Any], in_file: Any) -> dict[str, Any] | None:
+    """The record to go on with when the JSON file, an older copy or one started anew, is not newer than the rows.
 
-    A process with the switch off drops only settled units (``_prune``): past their retention time, or at the cap.
-    Where either can be the reason, the row is only out of date, and bringing it back would run its unit again."""
-    settled = record.get("state") in _TERMINAL_STATES and not _terminal_pending(record)
-    changed = float(record.get("updated_at") or record.get("created_at") or 0.0)
-    return (not settled and len(records) < MAX_REGISTRY_RECORDS - 1
-            and time.time() - changed < TERMINAL_RETENTION_SECONDS)
+    The row's, unless only the file's copy has the unit's end. A unit the file lacks comes back unless it was settled;
+    one unchanged for the retention time may have finished since, and comes back as ``SET_ASIDE``."""
+    state, pending = row.get("state"), _terminal_pending(row)
+    if isinstance(in_file, dict):
+        return in_file if state not in _TERMINAL_STATES and in_file.get("state") in _TERMINAL_STATES else row
+    if state in _TERMINAL_STATES:
+        return row if pending else None
+    unchanged = time.time() - float(row.get("updated_at") or row.get("created_at") or 0.0)
+    if state == SET_ASIDE or unchanged < TERMINAL_RETENTION_SECONDS:
+        return row
+    row = {**copy.deepcopy(row), "state": SET_ASIDE}
+    append_lifecycle_event(row, SET_ASIDE, f"was={state} unchanged_days={unchanged / 86400:.1f}")
+    return row
+
+
+_ROW_RULES = units.Rules(_validate, _choose)
 
 
 def _attempt_id(delegation_id: str, generation: int) -> str:
@@ -1442,7 +1464,7 @@ def append_terminal(
         return _append_terminal_once(
             delegation_id, attempt_id, result, status, output, archived_result, redacted_archive,
             path=path, queued_boot_id=queued_boot_id, timeout=timeout,
-            open_states=("running", "recoverable") if from_spill else ("running",))
+            open_states=("running", SET_ASIDE, "recoverable") if from_spill else ("running", SET_ASIDE))
 
     kept = {"delegation_id": delegation_id, "attempt_id": attempt_id, "status": _envelope_safe(status),
             "result": redacted_archive if redacted_archive is not None else output}
@@ -2244,15 +2266,15 @@ def claim_detached_adoptions(
                 else:
                     record.pop("detached", None)
                 continue
-            if state not in {"running", "recoverable"}:
+            if state not in {"running", "recoverable", SET_ASIDE}:
                 continue
             if record.get("detached_fence") == attempt.get("attempt_id"):
                 continue  # its dispatcher stood this attempt down; claim_recoveries re-dispatches it
             owned_dirs.add(str(job_dir))
             owner = str(attempt.get("owner_boot_id") or "")
-            if state == "running" and (owner == current_boot_id or owner_alive(owner)):
+            if state != "recoverable" and (owner == current_boot_id or owner_alive(owner)):
                 continue
-            if now - float(record.get("created_at") or now) > ACTIVE_STALE_SECONDS:
+            if state != SET_ASIDE and now - float(record.get("created_at") or now) > ACTIVE_STALE_SECONDS:
                 killed_dirs.add(str(job_dir))
                 ident, known = _lookup_identity(identity, job_dir, block)
                 if ident:

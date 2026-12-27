@@ -10,6 +10,9 @@ from typing import Any
 _SQLITE_INT_MIN = -(2 ** 63)
 _SQLITE_INT_MAX = 2 ** 63 - 1
 
+#: Of the registry, in the JSON file and beside its rows.
+SCHEMA_VERSION = 1
+
 
 class RegistryError(RuntimeError):
     """Registry cannot be safely read or mutated."""
