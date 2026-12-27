@@ -315,6 +315,14 @@ def read_exit_class(path: Path) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def read_exit_process(path: Path) -> tuple[int, str] | None:
+    """``(pid, start fingerprint)`` of the process that signed the receipt; None for an unsigned one."""
+    signed = _read_receipt(path).get("process")
+    if isinstance(signed, dict) and type(signed.get("pid")) is int and isinstance(signed.get("started_at"), str):
+        return signed["pid"], signed["started_at"]
+    return None
+
+
 def read_model_turn_completed(path: Path) -> bool:
     """Whether this run produced a successful model response.
 
@@ -336,6 +344,9 @@ def write_exit_status(
     target = os.environ.get("HERMES_KANBAN_EXIT_FILE")
     if not target or not owns_kanban_worker_authority():
         return
+    from hermes_cli.kanban_run_workers import receipt_identity
+
+    signed = receipt_identity()
     temp = None
     try:
         path = Path(target)
@@ -348,6 +359,7 @@ def write_exit_status(
                 "exit_class": exit_class,
                 "model_turn_completed": model_turn_completed is True,
                 "ts": time.time(),
+                **signed,
             }, stream)
             stream.flush()
             os.fsync(stream.fileno())

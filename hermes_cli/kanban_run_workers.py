@@ -7,11 +7,16 @@ inside the transaction that writes today's event: :func:`started`, :func:`died`,
 
 * ``process_host`` is the machine the process runs on: ``studio`` (the dispatcher's own host, whatever its hostname)
   unless a worker registers itself from another machine. ``exec_host`` is ``task_runs.host``, where its tools run.
-* ``exit_code`` is what today's events carry: the exit status, or the signal number when ``exit_reason`` is
-  ``signalled``. NULL: nothing saw it.
+* ``exit_code`` is written only on evidence that names the process: the status its own ``Popen`` returned, or an exit
+  receipt it signed (:func:`receipt_identity`). A code the run left without an owner (an unsigned receipt, the log
+  trailer) stays on the run's events; the row is then ``lost`` with no code.
+* It is the exit status, or the signal number when ``exit_reason`` is ``signalled``, as in today's events. On a
+  ``reaped`` row, which says who ended the process and not how, a signal is negative (``-15``).
 * ``ended_at`` is when the dispatcher saw the process gone. A process can die without writing anything, so a ``live``
   row is no proof of life.
 * No row means "none recorded": a run from before the switch, or a board rebuilt from Linear.
+
+``off`` adds nothing to a board: the two indexes come with the first dispatcher tick that finds the switch set.
 """
 from __future__ import annotations
 
@@ -19,9 +24,11 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from hermes_cli import kanban_records as rec
@@ -30,11 +37,19 @@ from hermes_cli.kanban_continuation import STUDIO
 
 NAME = "run_workers"
 START_FACTS = ("start_token", "boot_id", "pgid", "sid")
-EVIDENCE = (*START_FACTS, "reservation_id", "reservation_via")
 # Exit kind of the crash sweep -> ``exit_reason``; every other kind is a nonzero exit.
 _REASONS = {"clean_exit": "clean", "rate_limited": "quota", "signaled": "signalled", "unknown": "lost"}
 
+INDEXES = {"idx_run_workers_task": "run_workers(task_id)",   # a card's hard delete
+           "idx_run_workers_live": "run_workers(run_id) WHERE state = 'live'"}   # the sweep
+_SPARE_PAGES, _SPARE_BYTES = 4096, 64 << 20
+_SWEEP_SAYS_EVERY = 3600   # seconds; the sweep runs each tick, and a broken table fails it each time
+
 _log = logging.getLogger(__name__)
+_LAUNCHED: dict[int, tuple[str, int]] = {}   # pid -> (task_id, row id) of the last process this process recorded there
+_OWED: dict[tuple[Optional[str], int], "RunWorker"] = {}   # (board file, row id): reaped before its status was seen
+_DAMAGED: set[Optional[str]] = set()         # board files in which this process found a damaged page
+_FAILED_AT: dict[Optional[str], float] = {}  # board file -> when a failure was last logged
 
 
 @dataclass(frozen=True)
@@ -68,7 +83,8 @@ def for_run(conn: sqlite3.Connection, run_id: int) -> list[RunWorker]:
     try:
         cur = conn.execute("SELECT * FROM run_workers WHERE run_id = ? ORDER BY id", (run_id,))
         names = [c[0] for c in cur.description]
-        return [RunWorker(**dict(zip(names, row))) for row in cur]
+        return [RunWorker(**{**dict(zip(names, row)), "fingerprint": str(row[names.index("fingerprint")])})
+                for row in cur]
     except sqlite3.Error as exc:
         raise rec.RecordsUnreadable(f"kanban records: run_workers of run {run_id}: {exc}") from exc
 
@@ -87,9 +103,6 @@ def record(conn: sqlite3.Connection, *, run_id: int, task_id: str, process_host:
     the second call only fills what it left empty."""
     from hermes_cli.kanban_db_dispatch import UNVERIFIED_WORKER_FINGERPRINT as unverified
 
-    unknown = set(evidence) - set(EVIDENCE)
-    if unknown:
-        raise TypeError(f"unknown worker evidence: {', '.join(sorted(unknown))}")
     fingerprint = str(fingerprint or unverified)
     for have in for_run(conn, run_id):
         # A live row of the same run and pid is this process when either side could not read a fingerprint.
@@ -97,7 +110,9 @@ def record(conn: sqlite3.Connection, *, run_id: int, task_id: str, process_host:
                                 or (have.state == "live" and unverified in (have.fingerprint, fingerprint))):
             fill = {"exec_host": exec_host, **evidence}
             conn.execute(f"UPDATE run_workers SET {', '.join(f'{c} = COALESCE({c}, ?)' for c in fill)}, "
-                         "claim_lost = MAX(claim_lost, ?) WHERE id = ?", (*fill.values(), int(claim_lost), have.id))
+                         "claim_lost = MAX(claim_lost, ?), fingerprint = ? WHERE id = ?",
+                         (*fill.values(), int(claim_lost),
+                          fingerprint if have.fingerprint == unverified else have.fingerprint, have.id))
             return have.id
     row = {"run_id": run_id, "task_id": task_id, "process_host": process_host, "exec_host": exec_host, "pid": pid,
            "fingerprint": fingerprint, "recorded_by": recorded_by, "claim_lost": int(claim_lost), "state": "live",
@@ -106,15 +121,71 @@ def record(conn: sqlite3.Connection, *, run_id: int, task_id: str, process_host:
                             tuple(row.values())).lastrowid or 0)
 
 
+def _live(conn: sqlite3.Connection, run_id: int, pid: int, fingerprint: Optional[str]) -> Optional[RunWorker]:
+    return next((w for w in for_run(conn, run_id) if w.pid == pid and w.state == "live"
+                 and _same_process(w.fingerprint, str(fingerprint))), None)
+
+
+def _close(conn: sqlite3.Connection, row_id: int, exit_reason: str, exit_code: Optional[int]) -> None:
+    conn.execute("UPDATE run_workers SET state = 'ended', exit_reason = ?, exit_code = ?, ended_at = ? WHERE id = ?",
+                 (exit_reason, exit_code, int(time.time()), row_id))
+
+
 def end(conn: sqlite3.Connection, *, run_id: int, pid: int, fingerprint: Optional[str], exit_reason: str,
         exit_code: Optional[int] = None) -> bool:
     """False: no live row for that process. The fingerprint must match: a run can meet one pid twice."""
-    for have in for_run(conn, run_id):
-        if have.pid == pid and have.state == "live" and _same_process(have.fingerprint, str(fingerprint)):
-            conn.execute("UPDATE run_workers SET state = 'ended', exit_reason = ?, exit_code = ?, ended_at = ? "
-                         "WHERE id = ?", (exit_reason, exit_code, int(time.time()), have.id))
-            return True
-    return False
+    have = _live(conn, run_id, pid, fingerprint)
+    if have is not None:
+        _close(conn, have.id, exit_reason, exit_code)
+    return have is not None
+
+
+def _leave_room(conn: sqlite3.Connection) -> None:
+    """Raise when the board file is near its page limit or its disk near full. SQLite answers a full file by dropping
+    the caller's whole transaction, and no savepoint survives that; nor may a row take the last pages the board's own
+    write needs."""
+    path = _file(conn)
+    limit, used, free = (conn.execute(f"PRAGMA {p}").fetchone()[0]
+                         for p in ("max_page_count", "page_count", "freelist_count"))
+    if limit - used + free < _SPARE_PAGES or (
+            path and shutil.disk_usage(os.path.dirname(path)).free < _SPARE_BYTES):
+        raise sqlite3.OperationalError("the board file or its disk is almost full")
+
+
+def _file(conn: sqlite3.Connection) -> Optional[str]:
+    from hermes_cli.kanban_db_connect import _main_db_file
+
+    return _main_db_file(conn)
+
+
+def _note_damage(path: Optional[str], exc: Exception) -> None:
+    if (getattr(exc, "sqlite_errorcode", None) or 0) & 0xFF == sqlite3.SQLITE_CORRUPT:
+        _DAMAGED.add(path)
+
+
+def _write(conn: sqlite3.Connection, rows: Callable[[], object]) -> bool:
+    """``kanban_records.write``, plus what its savepoint cannot give ``shadow``: the board's write commits as it would
+    without the record. A damaged page is the exception: SQLite refuses the rest of that transaction, the board's part
+    too. It costs one board write; this process then writes no more rows to that file. True: written."""
+    if record_switch.mode(NAME) != "shadow":
+        rec.write(conn, NAME, rows)
+        return True
+    path, done = _file(conn), []
+    if path in _DAMAGED:
+        return False
+
+    def guarded() -> None:
+        _leave_room(conn)
+        try:
+            rows()
+        except Exception as exc:
+            _note_damage(path, exc)
+            raise
+        done.append(True)
+    rec.write(conn, NAME, guarded)
+    if not done:
+        _FAILED_AT[path] = time.monotonic()
+    return bool(done)
 
 
 # --- what a start leaves --------------------------------------------------------------------------
@@ -170,6 +241,8 @@ def started(conn: sqlite3.Connection, task_id: str, run_id: Optional[int], facts
     """``facts``: :func:`start_facts`; a worker that records itself passes its pid and ``started_at``."""
     if run_id is None:
         return
+    pid = int(facts["pid"])
+    _LAUNCHED.pop(pid, None)   # whatever happens below, an exit seen at this pid is no longer the previous process's
 
     def rows() -> None:
         from hermes_cli import kanban_db as kb
@@ -180,77 +253,173 @@ def started(conn: sqlite3.Connection, task_id: str, run_id: Optional[int], facts
             seen = start_facts(facts["pid"], facts["started_at"])
             if lock and not lock.startswith(here):   # claimed by a dispatcher on another machine
                 process_host = here[:-1]
-        record(conn, run_id=int(run_id), task_id=task_id, process_host=process_host, exec_host=exec_host,
-               pid=seen["pid"], fingerprint=seen["started_at"], recorded_by=recorded_by, claim_lost=claim_lost,
-               **{k: seen.get(k) for k in START_FACTS}, **_reservation(conn, task_id, int(run_id)))
-    rec.write(conn, NAME, rows)
+        row_id = record(conn, run_id=int(run_id), task_id=task_id, process_host=process_host, exec_host=exec_host,
+                        pid=pid, fingerprint=seen["started_at"], recorded_by=recorded_by, claim_lost=claim_lost,
+                        **{k: seen.get(k) for k in START_FACTS}, **_reservation(conn, task_id, int(run_id)))
+        _LAUNCHED[pid] = (task_id, row_id)
+        if len(_LAUNCHED) > 4096:   # as many as the exits kept to match them with
+            del _LAUNCHED[next(iter(_LAUNCHED))]
+    _write(conn, rows)
 
 
 # --- what an end leaves ---------------------------------------------------------------------------
 
+def receipt_identity() -> dict[str, Any]:
+    """What this worker process signs its exit receipt with. ``{}``: switch off, or it cannot read its own identity.
+    Never raises: it runs while the worker exits."""
+    try:
+        if record_switch.mode(NAME) == "off":
+            return {}
+        from hermes_cli.kanban_db_dispatch import _process_fingerprint
+
+        started_at = _process_fingerprint(os.getpid())
+        return {"process": {"pid": os.getpid(), "started_at": started_at}} if started_at else {}
+    except Exception:  # health: allow BLE001 -- an unsigned receipt still says how the run ended
+        _log.warning("kanban records: exit receipt not signed", exc_info=True)
+        return {}
+
+
+def _launched(w: RunWorker) -> bool:
+    """``w`` is the last process this process recorded at its pid, so a status kept by that pid is its own."""
+    return _LAUNCHED.get(w.pid) == (w.task_id, w.id)
+
+
+def _exit_seen(conn: sqlite3.Connection, w: RunWorker) -> tuple[str, Optional[int]]:
+    """``(kind, code)`` of the gone process ``w``, from evidence that names it; else ``("unknown", None)``."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_dispatch import _classify_worker_exit
+    from hermes_cli.kanban_worker_exit import exit_file, read_exit_process
+
+    path = _file(conn)
+    signed = read_exit_process(exit_file(Path(path), w.task_id, w.run_id)) if path else None
+    if signed is not None and signed[0] == w.pid and _same_process(signed[1], w.fingerprint):
+        return kb._classify_run_exit(conn, w.task_id, w.run_id, 0)   # pid 0: the receipt only
+    if not _launched(w) or kb._pid_alive(w.pid):   # alive: somebody else holds the pid now
+        return "unknown", None
+    child = kb._worker_processes.get(w.pid)
+    code = child.poll() if child is not None else None
+    if code is not None:   # gone since the last ``reap_worker_zombies``, which still finds it there
+        kb._record_worker_returncode(w.pid, code)
+    return _classify_worker_exit(w.pid)
+
+
 def died(conn: sqlite3.Connection, run_id: Optional[int], pid: int, fingerprint, kind: str, code: Optional[int], *,
          protocol_violation: bool = False) -> None:
-    """The crash sweep classified a dead worker as ``kind`` / ``code``."""
-    if run_id is not None:
-        reason = "protocol_violation" if protocol_violation else _REASONS.get(kind, "nonzero")
-        rec.write(conn, NAME, lambda: end(conn, run_id=run_id, pid=pid, fingerprint=fingerprint, exit_reason=reason,
-                                          exit_code=code))
+    """The crash sweep classified a dead worker as ``kind`` / ``code``. It reads the run and the pid, so its verdict is
+    the row's only when :func:`_exit_seen` has the same code from the process itself."""
+    if run_id is None:
+        return
+
+    def rows() -> None:
+        w = _live(conn, run_id, pid, fingerprint)
+        if w is None:
+            return
+        seen, own = _exit_seen(conn, w)
+        same = own is not None and own == code
+        reason = "protocol_violation" if same and protocol_violation else _REASONS.get(kind if same else seen, "nonzero")
+        _close(conn, w.id, reason, own)
+    _write(conn, rows)
 
 
-def _exit_seen(conn: sqlite3.Connection, task_id: str, run_id: int, pid: int,
-               board: Optional[str]) -> tuple[str, Optional[int]]:
-    """``(kind, code)`` of a gone process of a closed run. The run's receipt speaks for a process only when the run
-    had one, and the card's log only when no later run wrote to it."""
+def _end_gone(conn: sqlite3.Connection, w: RunWorker, *, killed: bool = False) -> None:
+    kind, code = _exit_seen(conn, w)
+    if not killed:
+        _close(conn, w.id, _REASONS.get(kind, "nonzero"), code)
+        return
+    _close(conn, w.id, "reaped", _signed(kind, code))
+    if code is None and _launched(w):
+        _OWED[_file(conn), w.id] = w
+
+
+def _signed(kind: str, code: Optional[int]) -> Optional[int]:
+    return -code if kind == "signaled" and code is not None else code
+
+
+def _collect_owed(conn: sqlite3.Connection) -> None:
+    """Fill in the status of a reaped process that was not to be had when its row ended. Once: never over a code."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_dispatch as kbd
 
-    if len(for_run(conn, run_id)) != 1:
-        return kbd._classify_worker_exit(pid)
-    kind, code = kb._classify_run_exit(conn, task_id, run_id, pid)
-    if kind == "unknown" and conn.execute("SELECT 1 FROM task_runs WHERE task_id = ? AND id > ? "
-                                          "AND no_worker_class IS NULL", (task_id, run_id)).fetchone() is None:
-        logged = kbd._worker_log_exit_code(task_id, board=board)
-        if logged is not None:
-            return kbd._exit_code_kind(logged)
-    return kind, code
-
-
-def _end_gone(conn, task_id: str, run_id: int, pid: int, fingerprint, killed: bool, board: Optional[str]) -> None:
-    kind, code = _exit_seen(conn, task_id, run_id, pid, board)
-    end(conn, run_id=run_id, pid=pid, fingerprint=fingerprint, exit_code=code,
-        exit_reason="reaped" if killed else _REASONS.get(kind, "nonzero"))
+    path = _file(conn)
+    for key, w in [(k, w) for k, w in _OWED.items() if k[0] == path]:
+        kind, code = _exit_seen(conn, w)
+        if code is not None:
+            with kb.write_txn(conn):
+                _leave_room(conn)
+                conn.execute("UPDATE run_workers SET exit_code = ? WHERE id = ? AND exit_reason = 'reaped' "
+                             "AND exit_code IS NULL", (_signed(kind, code), w.id))
+        if code is not None or not _launched(w):
+            del _OWED[key]
 
 
-def reaped(conn: sqlite3.Connection, run, *, killed: Callable[[], bool], board: Optional[str]) -> None:
+def reaped(conn: sqlite3.Connection, run, *, killed: Callable[[], bool]) -> None:
     """The worker of closed ``run`` (a ``task_runs`` row) is gone. Call it before the run's pid is cleared: that is
     the last moment the old source and the row can be compared. ``killed``: by the reaper."""
-    if record_switch.mode(NAME) == "off":
+    mode = record_switch.mode(NAME)
+    if mode == "off":
         return
     task_id, run_id, pid, fingerprint = run["task_id"], run["id"], int(run["worker_pid"]), run["worker_started_at"]
-    rec.write(conn, NAME, lambda: _end_gone(conn, task_id, run_id, pid, fingerprint, killed(), board))
-    if record_switch.mode(NAME) == "shadow":
-        with _shadow_read(run_id):
+
+    def rows() -> None:
+        w = _live(conn, run_id, pid, fingerprint)
+        if w is not None:
+            _end_gone(conn, w, killed=killed())
+    if _write(conn, rows) and mode == "shadow":   # a failed write has said so
+        try:
             _compare_run(conn, task_id, run_id, pid, str(fingerprint))
+        except Exception as exc:  # health: allow BLE001 -- shadow only reports
+            _log.warning("kanban records: %s of run %s not compared (%s: %s)", NAME, run_id, type(exc).__name__, exc)
 
 
-def end_unstamped(conn: sqlite3.Connection, *, before: int, board: Optional[str]) -> None:
-    """End the live rows of closed runs that do not name the process: a late spawn, a worker that lost its run, a run
-    closed with its pid cleared. Nothing is signalled, and a process that still runs keeps its row."""
-    if record_switch.mode(NAME) == "off":
+def end_unstamped(conn: sqlite3.Connection, *, before: int) -> None:
+    """End the live rows of runs closed by ``before`` that :func:`reaped` does not reach: a late spawn, a worker that
+    lost its run, a run closed with its pid cleared or claimed on another machine. Nothing is signalled. A process
+    that still runs here keeps its row; one on another machine cannot be seen, so its row ends with its run. Never
+    raises: the next tick tries again."""
+    mode = record_switch.mode(NAME)
+    if mode == "off":
         return
+    path = _file(conn)
+    if mode == "shadow" and path in _DAMAGED:
+        return
+    try:
+        _sweep(conn, before)
+    except Exception as exc:  # health: allow BLE001 -- bookkeeping never costs the tick
+        _note_damage(path, exc)
+        now = time.monotonic()
+        if now - _FAILED_AT.get(path, float("-inf")) >= _SWEEP_SAYS_EVERY:
+            _FAILED_AT[path] = now
+            _log.warning("kanban records: %s of closed runs not ended (%s: %s)", NAME, type(exc).__name__, exc)
+
+
+def _sweep(conn: sqlite3.Connection, before: int) -> None:
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_dispatch import _worker_alive
 
-    here = kb._host_prefix()
+    have = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index' "
+                                             "AND tbl_name = 'run_workers'")}
+    if not have.issuperset(INDEXES):
+        with kb.write_txn(conn):
+            _leave_room(conn)
+            for name, on in INDEXES.items():
+                conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {on}")
+    _collect_owed(conn)
+    mine = kb._host_prefix()
     left = conn.execute(
-        "SELECT w.task_id, w.run_id, w.pid, w.fingerprint, r.claim_lock FROM run_workers w "
-        "JOIN task_runs r ON r.id = w.run_id WHERE w.state = 'live' AND w.process_host = ? AND r.ended_at <= ? "
-        "AND (r.worker_pid IS NOT w.pid OR r.worker_started_at IS NULL)", (STUDIO, before)).fetchall()
-    for task_id, run_id, pid, fingerprint, lock in left:
-        if (lock and not lock.startswith(here)) or _worker_alive(pid, fingerprint):
+        "SELECT w.id, w.run_id, w.process_host, COALESCE(r.claim_lock, ''), "
+        "r.worker_pid IS w.pid AND r.worker_started_at IS NOT NULL "
+        "FROM run_workers w LEFT JOIN task_runs r ON r.id = w.run_id "
+        "WHERE w.state = 'live' AND (r.id IS NULL OR r.ended_at <= ?)", (before,)).fetchall()
+    for row_id, run_id, process_host, lock, stamped in left:
+        ours = lock.startswith(mine)
+        if ours and stamped:
+            continue   # the reaper's
+        w = next(w for w in for_run(conn, run_id) if w.id == row_id)
+        here = process_host == mine[:-1] or (process_host == STUDIO and (ours or not lock))
+        if here and _worker_alive(w.pid, w.fingerprint):
             continue
         with kb.write_txn(conn):
-            rec.write(conn, NAME, lambda: _end_gone(conn, task_id, run_id, pid, fingerprint, False, board))
+            _leave_room(conn)
+            _end_gone(conn, w)
 
 
 # --- read -----------------------------------------------------------------------------------------
@@ -260,21 +429,16 @@ def _mismatch(run_id: int, pid: int, field: str, old: Any, new: Any) -> None:
         _log.warning("record_mismatch name=%s key=%s:%s field=%s old=%r new=%r", NAME, run_id, pid, field, old, new)
 
 
-@contextlib.contextmanager
-def _shadow_read(run_id: int):
-    """A comparison never costs the caller its work."""
-    try:
-        yield
-    except Exception as exc:  # health: allow BLE001 -- shadow only reports
-        _log.warning("kanban records: %s of run %s not compared (%s: %s)", NAME, run_id, type(exc).__name__, exc)
-
-
 def _compare_run(conn: sqlite3.Connection, task_id: str, run_id: int, pid: int, fingerprint: str) -> None:
     rows = for_run(conn, run_id)
     if not rows:
         return   # none recorded: the run started before the switch
     row = next((w for w in rows if w.pid == pid and _same_process(w.fingerprint, fingerprint)), None)
     if row is None:
+        from hermes_cli.kanban_db_dispatch import UNVERIFIED_WORKER_FINGERPRINT
+
+        if fingerprint == UNVERIFIED_WORKER_FINGERPRINT:   # the run's own reading failed: nothing to compare
+            return
         _mismatch(run_id, pid, "fingerprint", fingerprint, [w.fingerprint for w in rows if w.pid == pid])
         return
     _mismatch(run_id, pid, "exec_host", conn.execute("SELECT host FROM task_runs WHERE id = ?",
@@ -286,7 +450,7 @@ def _compare_run(conn: sqlite3.Connection, task_id: str, run_id: int, pid: int, 
                           "AND run_id = ? AND json_valid(payload) AND json_extract(payload, '$.pid') = ? "
                           "AND json_extract(payload, '$.claimer') IS NOT NULL ORDER BY id DESC LIMIT 1",
                           (task_id, run_id, pid)).fetchone()
-    if booked is not None:
+    if booked is not None and row.exit_code is not None:   # the event may carry a code without an owner
         _mismatch(run_id, pid, "exit_code", booked[0], row.exit_code)
 
 
@@ -305,6 +469,7 @@ def spawn_group(conn: sqlite3.Connection, task_id: str, run_id: Optional[int], p
     """The process group a run's worker started in, if recorded."""
     if run_id is None:
         return None
+    run_id, pid = int(run_id), int(pid)
     mode = record_switch.mode(NAME)
     if mode == "on":
         rows = [w for w in for_run(conn, run_id) if w.pid == pid]
@@ -312,7 +477,8 @@ def spawn_group(conn: sqlite3.Connection, task_id: str, run_id: Optional[int], p
             return rows[-1].pgid
     old = _spawned_group(conn, task_id, run_id, pid)
     if mode == "shadow":
-        with _shadow_read(run_id):
+        # An unreadable table is not logged here: the crash sweep's own row write, just after this, says it.
+        with contextlib.suppress(rec.RecordsUnreadable):
             for row in [w for w in for_run(conn, run_id) if w.pid == pid][-1:]:
                 _mismatch(run_id, pid, "pgid", old, row.pgid)
     return old

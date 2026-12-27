@@ -1267,7 +1267,7 @@ def _terminate_reclaimed_worker(
     return info
 
 
-def reap_terminal_workers(conn: sqlite3.Connection, *, signal_fn=None, board: Optional[str] = None) -> list[str]:
+def reap_terminal_workers(conn: sqlite3.Connection, *, signal_fn=None) -> list[str]:
     """End host-local workers that outlived their run (issue #111791) — a worker
     that called ``kanban_complete`` and then hung keeps its ``state.db`` sidecar
     fds open and no ``running``-only sweep can see it once ``tasks.worker_pid`` is
@@ -1289,21 +1289,17 @@ def reap_terminal_workers(conn: sqlite3.Connection, *, signal_fn=None, board: Op
     reaped: list[str] = []
     for row in rows:
         try:
-            _reap_terminal_worker_row(conn, row, host_prefix, signal_fn, reaped, board)
+            _reap_terminal_worker_row(conn, row, host_prefix, signal_fn, reaped)
         except Exception:
             _kb._log.debug(
                 "kanban dispatch: terminal worker reap failed for run %s (task %s)",
                 row["id"], row["task_id"], exc_info=True,
             )
-    try:
-        _krw.end_unstamped(conn, before=before, board=board)
-    except Exception:  # health: allow BLE001 -- bookkeeping, retried next tick; never costs the tick
-        _kb._log.warning("kanban dispatch: worker rows of closed runs not ended", exc_info=True)
+    _krw.end_unstamped(conn, before=before)
     return reaped
 
 
-def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: list[str],
-                              board: Optional[str] = None) -> None:
+def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: list[str]) -> None:
     pid, fingerprint = int(row["worker_pid"]), row["worker_started_at"]
     if pid == os.getpid() or not str(row["claim_lock"] or "").startswith(host_prefix):
         return
@@ -1330,7 +1326,7 @@ def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: li
                     _append_reap_event_once(conn, row, pid, fingerprint, termination)
             return  # still alive: try again next tick
     with _kb.write_txn(conn):
-        _krw.reaped(conn, row, killed=lambda: alive or _reap_event_recorded(conn, row, pid, fingerprint), board=board)
+        _krw.reaped(conn, row, killed=lambda: alive or _reap_event_recorded(conn, row, pid, fingerprint))
         cleared = conn.execute(
             "UPDATE task_runs SET worker_pid = NULL, worker_started_at = NULL "
             "WHERE id = ? AND worker_pid = ? AND worker_started_at = ?",
@@ -4750,7 +4746,7 @@ def _run_reclaim_phase(
 ) -> None:
     """Reclaim stale/orphaned/crashed/timed-out running tasks, then promote."""
     reap_worker_zombies()
-    result.reaped_terminal_workers = reap_terminal_workers(conn, board=board)
+    result.reaped_terminal_workers = reap_terminal_workers(conn)
     result.reclaimed = _kb.release_stale_claims(conn, failure_limit=failure_limit)
     if reconcile_orphans:
         result.reconciled_orphans = reconcile_orphaned_running(conn)
@@ -6878,7 +6874,7 @@ def _dispatch_once_locked(
     with _kts.step("reap/zombies"):
         exited_workers = reap_worker_zombies() if _sweeps else []
     with _kts.step("reap/terminal_workers"):
-        result_reaped_terminal = reap_terminal_workers(conn, board=board) if _sweeps else []
+        result_reaped_terminal = reap_terminal_workers(conn) if _sweeps else []
 
     result = DispatchResult()
     # Workers that outlived their closed run are terminated (upstream
