@@ -115,10 +115,33 @@ def test_a_web_address_in_a_secret_file_does_not_unmask_its_other_lines(wrap, co
     ("one two\tthree  \r", "***  \r"),
     ("'one two three four five'  # note", "'***'  # note"),
     ("null  # not set", "null  # not set"),
+    ("red\u00a0fox", "***"),
+    ("\u00a0red fox\u2003den", "***"),
 ])
 def test_a_passphrase_with_spaces_is_masked_to_its_end(command, url, value, shown):
     text = f"{url}db_password: {{}}\nmax_tokens: 100 # cap\nnext: plain words stay\n"
     assert redact_terminal_output(text.format(value), command, force=True) == text.format(shown)
+
+
+@pytest.mark.parametrize("key", ["db_password", "token"])
+@pytest.mark.parametrize("value", ["{} cedar ridge", "cedar {} ridge", "{}&cedar", "{}\u00a0cedar", '"{} cedar"'])
+def test_a_word_masked_earlier_does_not_leave_the_rest_of_the_passphrase(key, value):
+    text = f"{key}: {value.format('ghp_' + 'Ab3Cd4Ef5Gh6' * 3)}\n"
+    out = redact_sensitive_text(text, force=True, file_read=True, secret_file=True)
+    assert "cedar" not in out and "ridge" not in out and out.startswith(f"{key}: ")
+    assert redact_sensitive_text(out, force=True, file_read=True, secret_file=True) == out
+
+
+def test_a_vendor_token_alone_keeps_its_label():
+    text = f"token: {'ghp_' + 'Ab3Cd4Ef5Gh6' * 3}  # note\n"
+    out = redact_sensitive_text(text, force=True, file_read=True, secret_file=True)
+    assert out == "token: «redacted:ghp_…»  # note\n"
+
+
+@pytest.mark.parametrize("tail", ["", "&", "&x y"])
+def test_an_ampersand_after_a_token_does_not_unmask_it(tail):
+    text = f"token: ajtkmrpxhzucvesidwqb{tail}\n"
+    assert "ajtkmrpxhzucvesidwqb" not in redact_terminal_output(text, "cat ~/.hermes/config.yaml", force=True)
 
 
 def test_a_long_run_of_spaces_in_a_secret_file_is_read_in_linear_time():

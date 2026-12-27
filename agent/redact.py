@@ -1834,10 +1834,14 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False, secret_fil
             if (quote and not inner) or named and (_DSN_PW_PLACEHOLDER_RE.fullmatch(rest)
                                                    or rest[:2] == "{{" and rest[-2:] == "}}"):  # Helm/Jinja
                 return m.group(0)
-            first, *more = (inner.split(None, 1) if secret_file else ()) or (inner,)
-            if not any(_should_redact_assignment(key, v, check_keyword=True) for v in (inner, first)):
+            # Secret file: ``inner`` is the whole scalar. An earlier pass may have masked only one word of it.
+            partly = secret_file and _key_has_secret_keyword(key) and (
+                _REDACTION_MARKER_RE.search(inner) and not _REDACTION_MARKER_RE.fullmatch(inner))
+            token = re.split(r"[\s&]", inner, maxsplit=1)[0] if secret_file else inner  # as _YAML_ASSIGN_RE reads it
+            if not partly and not any(_should_redact_assignment(key, v, check_keyword=True) for v in (inner, token)):
                 return m.group(0)
-            return f"{key}{sep}{quote}{mask('' if more else inner)}{quote}"  # no head/tail of a passphrase
+            whole = partly or secret_file and len(inner.split()) > 1  # no head/tail of a passphrase
+            return f"{key}{sep}{quote}{mask('' if whole else inner)}{quote}"
         text = (_YAML_FILE_ASSIGN_RE if secret_file else _YAML_ASSIGN_RE).sub(_redact_yaml, text)
     return text
 

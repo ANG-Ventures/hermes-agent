@@ -28,9 +28,10 @@ _YAML_ASSIGN = (
     r"(\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'(?:''|[^'\r\n])*'|['\"][^\r\n]*|"
 )
 _YAML_ASSIGN_RE = re.compile(_YAML_ASSIGN + r"[^\s&]++)", re.IGNORECASE | re.MULTILINE)
-# In a secret file an unquoted value is the whole plain scalar: spaces belong to it, up to `` #`` or the line end.
+# In a secret file an unquoted value is the whole plain scalar: every space (a nonbreaking one too)
+# belongs to it, up to `` #`` or the line end.
 _YAML_FILE_ASSIGN_RE = re.compile(
-    _YAML_ASSIGN + r"\S(?:\S|[ \t]++(?![#\r\n]|\Z))*+)", re.IGNORECASE | re.MULTILINE)
+    _YAML_ASSIGN + r"[^ \t\r\n](?:[^ \t\r\n]|[ \t]++(?![#\r\n]|\Z))*+)", re.IGNORECASE | re.MULTILINE)
 
 _LABELLED_FIELD_RE = re.compile(
     rf"(^[ \t]{{0,64}}{_LINE_NUMBER_GUTTER}(?:db[ \t]{{1,8}})?field[ \t]{{1,8}}"
