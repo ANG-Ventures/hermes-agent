@@ -428,6 +428,7 @@ def test_the_chats_earlier_session_leaves_its_computer_before_a_new_session_is_p
 
         async def leave(session_id, _key=None):
             left.append(session_id)
+            return "left"
 
         def not_followed(*_a, **_k):                                # the turn is not followed further
             raise host_pin.PinnedHostUnavailable("host-b")
@@ -478,6 +479,159 @@ def test_a_leave_confirmed_at_new_is_kept_for_the_sessions_return(tmp_path, monk
             assert hosts.where(old, tmp_path) == "host-a"
             with pytest.raises(stub.HostUnavailable, match="host-a has not confirmed"):
                 await resumed()
+    asyncio.run(run())
+
+
+def test_a_leave_confirmed_in_a_move_is_kept_when_the_new_computer_never_starts(tmp_path, monkeypatch):
+    """b1f11d1aa0f6; model `move-forgets-leave`: host-a confirmed that the chat left it for host-b, host-b's grant
+    never came, and the gateway restarted. The placed file still named host-a, so a cleared chat was refused as on a
+    silent computer although host-a had given its word."""
+    from fabric.session import stub
+
+    async def run():
+        hosts = holder(tmp_path)
+        hosts._where[SID] = (str(tmp_path), "host-a")
+        stub.note_placed(tmp_path, SID, "host-a")
+
+        async def leave(_session_id, _key=None):
+            return "left"
+        monkeypatch.setattr(hosts, "_leave", leave)
+        move = pinned(tmp_path, monkeypatch, hosts, "host-b", Connection())
+
+        def no_grant(*_a, **_k):
+            raise host_pin.PinnedHostUnavailable("host-b")
+        monkeypatch.setattr(host_pin, "admit", no_grant)
+        with pytest.raises(host_pin.PinnedHostUnavailable):
+            await move()
+        assert hosts.where(SID, tmp_path) is None and stub.was_placed(tmp_path)[SID] == stub.LEFT
+        again = holder(tmp_path)                                    # the gateway restarts; `/host clear`; a message
+        assert await pinned(tmp_path, monkeypatch, again, "", Connection())() is None
+        assert stub.was_placed(tmp_path)[SID] == stub.RAN_HERE
+    asyncio.run(run())
+
+
+def test_a_session_that_did_not_leave_at_new_is_asked_again_when_it_is_resumed(tmp_path, monkeypatch):
+    """b5fca8a996e8; model `new-forgets-runner`: at /new the earlier session's computer answered that its rows were
+    not copied yet, and this gateway forgot the process. Resumed with no pin, the session was refused on every
+    message and host-a was never asked again, also after its rows were copied."""
+    async def run():
+        store = SessionStore(config=GatewayConfig(), sessions_dir=tmp_path)
+        store._db = None
+        key = store.get_or_create_session(ALICE).session_key
+        host_pin.set_session_pin(store, key, "host-b")
+        hosts, old, there = holder(tmp_path), "the-old-session", Connection()
+        hosts._in_chat[key], hosts._where[old] = old, (str(tmp_path), "host-a")
+        hosts._processes[str(tmp_path), "host-a"], hosts._ran[old] = there, ("host-a", "boot-1")
+
+        async def behind(_session_id, _key=None):
+            return "behind"
+
+        def not_followed(*_a, **_k):                                # the new session's turn is not followed further
+            raise host_pin.PinnedHostUnavailable("host-b")
+        monkeypatch.setattr(hosts, "_leave", behind)
+        monkeypatch.setattr(host_pin, "admit", not_followed)
+        config = {"placement": {"sessions": "fabric"}, "fabric": {"coordinator": {"url": "http://127.0.0.1:9"}}}
+        with pytest.raises(host_pin.PinnedHostUnavailable):         # /new, and a message
+            await hosts.run(config, store, key, home=tmp_path, profile="default", session_id=SID, message="hello",
+                            chat=CHAT)
+        monkeypatch.undo()                                          # from here the real `_leave`
+        resumed = asyncio.ensure_future(hosts.run(config, store, key, home=tmp_path, profile="default",
+                                                  session_id=old, message="hello", chat=CHAT, pin=""))
+        await async_wait_until(lambda: there.sent or resumed.done())
+        assert there.sent == [{"op": "end", "session_id": old}]     # the process that ran it is asked again
+        hosts._released("host-a", {"session_id": old, "released": True, "copied": True, "boot": "boot-1"})
+        assert await resumed is None                                # its rows are copied now: it runs here
+    asyncio.run(run())
+
+
+def test_the_computer_a_chat_returns_to_does_not_say_that_its_own_messages_may_be_missing(tmp_path, monkeypatch):
+    """e140527b8173; model `warning-names-itself`: host-a did not answer when the chat left it for host-b, host-b's
+    grant never came, and the chat was pinned back to host-a. Its reply said "host-a did not answer when this chat
+    left it: its last messages may be missing", of the computer that holds them all."""
+    from fabric.session import stub
+
+    async def run():
+        hosts, there = holder(tmp_path), Connection()
+        hosts._where[SID] = (str(tmp_path), "host-a")
+
+        async def silent(_session_id, _key=None):
+            return "silent"
+        monkeypatch.setattr(hosts, "_leave", silent)
+        move = pinned(tmp_path, monkeypatch, hosts, "host-b", Connection())
+
+        def no_grant(*_a, **_k):
+            raise host_pin.PinnedHostUnavailable("host-b")
+        monkeypatch.setattr(host_pin, "admit", no_grant)
+        with pytest.raises(host_pin.PinnedHostUnavailable):
+            await move()
+        assert stub.was_placed(tmp_path, stub.SILENT_FILE)[SID] == "host-a" and hosts.where(SID) == "host-a"
+        back = asyncio.ensure_future(pinned(tmp_path, monkeypatch, hosts, "host-a", there)())     # `/host host-a`
+        await async_wait_until(lambda: there.sent)
+        hosts._turns[there.sent[0]["turn"]]["reply"] = "from host-a"
+        hosts._done({"turn": there.sent[0]["turn"], "result": {}})
+        assert (await back)["left_silent"] == "" and SID not in stub.was_placed(tmp_path, stub.SILENT_FILE)
+    asyncio.run(run())
+
+
+def test_a_second_silent_leave_does_not_take_the_first_ones_line_away(tmp_path, monkeypatch):
+    """Model `warning-replaced` (card t_f608c341): host-a did not answer when the chat left it for host-b; the turn
+    on host-b got no answer; the chat was pinned back, host-b did not answer either, and the grant on host-a never
+    came. The one line owed then named host-b, so host-b's next reply said nothing of host-a's messages."""
+    from fabric.session import stub
+
+    async def run():
+        hosts, there = holder(tmp_path), Connection()
+        there.host = "host-b"
+        hosts._where[SID] = (str(tmp_path), "host-a")
+
+        async def silent(_session_id, _key=None):
+            return "silent"
+        monkeypatch.setattr(hosts, "_leave", silent)
+        first = asyncio.ensure_future(pinned(tmp_path, monkeypatch, hosts, "host-b", there)())
+        await async_wait_until(lambda: there.sent)
+        hosts._ended(there)                                         # no answer came of the turn on host-b
+        assert (await first)["failed"] is True and hosts.where(SID) == "host-b"
+        back = pinned(tmp_path, monkeypatch, hosts, "host-a", Connection())      # `/host host-a`
+
+        def no_grant(*_a, **_k):
+            raise host_pin.PinnedHostUnavailable("host-a")
+        monkeypatch.setattr(host_pin, "admit", no_grant)
+        with pytest.raises(host_pin.PinnedHostUnavailable):
+            await back()
+        assert stub.left_silent(tmp_path, SID) == ["host-a", "host-b"]
+        again = asyncio.ensure_future(pinned(tmp_path, monkeypatch, hosts, "host-b", there)())    # `/host host-b`
+        await async_wait_until(lambda: len(there.sent) == 2)
+        hosts._turns[there.sent[1]["turn"]]["reply"] = "from host-b"
+        hosts._done({"turn": there.sent[1]["turn"], "result": {}})
+        assert (await again)["left_silent"] == "host-a" and stub.left_silent(tmp_path, SID) == []
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("how", ["refused", "lost"])
+def test_a_computer_that_refused_the_first_turn_before_it_held_the_session_is_not_its_place(tmp_path, monkeypatch, how):
+    """a6de03011722, e9783212f2bf; model `refusal-recorded-placed`: host-a's process answered that the first turn of
+    a fresh chat did not start (its pull failed before it took the grant), and the placed file named host-a all the
+    same. Every message after `/host clear` was refused: host-a had not confirmed a stop of a session it never ran.
+    A turn whose connection ended with no answer is still placed there: nobody said that it did not run."""
+    from fabric.session import stub
+
+    async def run():
+        hosts, there = holder(tmp_path), Connection()
+        first = asyncio.ensure_future(pinned(tmp_path, monkeypatch, hosts, "host-a", there)())
+        await async_wait_until(lambda: there.sent)
+        if how == "refused":
+            hosts._done({"turn": there.sent[0]["turn"], "result": {"failed": True, "error": "OSError: no copy"}})
+        else:
+            hosts._ended(there)
+        assert (await first)["failed"] is True
+        local = pinned(tmp_path, monkeypatch, hosts, "", there)     # `/host clear`, and a message
+        if how == "refused":
+            assert hosts.where(SID, tmp_path) is None and SID not in stub.was_placed(tmp_path)
+            assert await local() is None
+        else:
+            assert hosts.where(SID, tmp_path) == "host-a" and stub.was_placed(tmp_path)[SID] == "host-a"
+            with pytest.raises(stub.HostUnavailable, match="host-a has not confirmed"):
+                await local()
     asyncio.run(run())
 
 
