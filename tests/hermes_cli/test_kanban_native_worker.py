@@ -411,7 +411,7 @@ def test_only_a_profile_with_the_switch_is_placeable(monkeypatch, tmp_path, extr
 
 def test_a_lane_whose_config_cannot_be_read_is_not_on_the_pool(monkeypatch, tmp_path):
     """The dispatcher asks inside a tick: ``ConfigBackendUnavailable`` is a ``SystemExit`` and would end it."""
-    from hermes_cli import config
+    from hermes_cli import config_backend
     from hermes_cli.config_backend import ConfigBackendUnavailable
     from hermes_cli.kanban_native_worker import lane_on_pool
 
@@ -423,5 +423,31 @@ def test_a_lane_whose_config_cannot_be_read_is_not_on_the_pool(monkeypatch, tmp_
     def down(path=None):
         raise ConfigBackendUnavailable("down")
 
-    monkeypatch.setattr(config, "read_user_config_raw", down)
+    monkeypatch.setattr(config_backend, "read_config_doc_readonly", down)
     assert not lane_on_pool("lane-worker")
+
+
+@pytest.mark.parametrize("assignee", ["orion cc", "a/b", "hermes", " "])
+def test_an_assignee_that_is_no_profile_name_is_not_on_the_pool(monkeypatch, tmp_path, assignee):
+    """The dispatcher asks inside a tick: the profile lookup's ``ValueError`` would end it."""
+    from hermes_cli.kanban_native_worker import lane_on_pool
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    assert lane_on_pool(assignee) is False
+
+
+def test_many_cards_of_one_profile_do_not_parse_its_config_each(monkeypatch, tmp_path):
+    """The dispatcher asks per ready card under the board lock, and a live profile's config takes ~40 ms to parse."""
+    import utils.files
+    from hermes_cli.kanban_native_worker import lane_on_pool
+
+    root = tmp_path / ".hermes"
+    config = _profile(root, "foreign_lane:\n  worker_command: [/bin/true]\n  pool_host: true\n") / "config.yaml"
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    parses, parse = [], utils.files.yaml.safe_load
+    monkeypatch.setattr(utils.files.yaml, "safe_load", lambda stream: parses.append(1) or parse(stream))
+    assert [lane_on_pool("lane-worker") for _ in range(50)] == [True] * 50
+    assert len(parses) <= 2     # one, and one more when the 2 s old file settles in between
+
+    config.write_text("foreign_lane:\n  worker_command: [/bin/true]\n", encoding="utf-8")
+    assert not lane_on_pool("lane-worker")      # an edit counts at the next question
