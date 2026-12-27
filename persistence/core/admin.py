@@ -353,6 +353,10 @@ class ProfileRepairAdmin(Protocol):
         """The session with its messages, for import into another profile's store; None when absent."""
         ...
 
+    def export_session_row(self, session_id: str) -> dict[str, Any] | None:
+        """The session's row alone, for ``import_moved_session`` into a store that lacks the session, so rows there can name it as their parent; a session the gateway's ledger references is served too. None when absent."""
+        ...
+
     def prepare_session_copy(self, *, remove: bool = False) -> bool:
         """Make the store stamp every message and session write with a version, or with ``remove`` stop it and drop the stamps; whether anything changed. No other verb does this and no open does: an operator asks for it."""
         ...
@@ -363,7 +367,7 @@ class ProfileRepairAdmin(Protocol):
 
     def import_moved_session(self, payload: Mapping[str, Any], *, profile_name: str,
                              replace: bool = False) -> Literal["present", "imported", "replaced"]:
-        """Import a moved session; ``present`` when it is already here, or with ``replace`` its row, messages and usage become the payload's (``replaced``)."""
+        """Import a moved session; ``present`` when it is already here, or with ``replace`` its row, messages and usage become the payload's (``replaced``); ``ValueError`` for ``replace`` with a payload that carries no ``messages``."""
         ...
 
     def delete_moved_session(self, session_id: str) -> bool:
