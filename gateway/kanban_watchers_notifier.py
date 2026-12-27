@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import re
+import sqlite3
 from functools import partial
 from pathlib import Path
 import weakref
@@ -380,25 +382,84 @@ def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> lis
     return out
 
 
-def home_claim(items: list) -> list[dict]:
-    """On the board's home: claim each ``{board, task_id, platform, chat_id, thread_id}``'s unseen events. One row
-    per item that had any, with ``i`` its place in ``items``."""
-    from dataclasses import asdict
-    from hermes_cli import kanban_db as kb
-    out: list[dict] = []
+# A board that will not open or a claim that will not commit, on the board's home: that one item is left
+# unclaimed (its events stay pending) and the items already claimed still go back to the asker.
+_ITEM_FAULTS = (sqlite3.Error, OSError, RuntimeError, ValueError)
+_SUB_KEYS = ("task_id", "platform", "chat_id", "thread_id")
+
+
+def _each_on_its_board(items: list, what: str):
+    """``(i, item, conn)`` per item, one connection a board. An item whose board will not open is skipped."""
     with _pin_first(), contextlib.ExitStack() as stack:
         conns: dict = {}
         for i, item in enumerate(items):
             board = item["board"]
-            if board not in conns:
-                conns[board] = stack.enter_context(contextlib.closing(_kbc().connect(board=board)))
-            key = {k: item[k] for k in ("task_id", "platform", "chat_id", "thread_id")}
-            old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(conns[board], **key, kinds=TERMINAL_KINDS)
-            if events:
-                task = kb.get_task(conns[board], item["task_id"])
-                out.append({"i": i, "old_cursor": old_cursor, "cursor": cursor, "events": [asdict(ev) for ev in events],
-                            "task": asdict(task) if task else None})
+            try:
+                if board not in conns:
+                    conns[board] = stack.enter_context(contextlib.closing(_kbc().connect(board=board)))
+            except _ITEM_FAULTS as exc:
+                logger.warning("kanban notifier: %s skipped for %s on board %s: %s", what, item.get("task_id"), board, exc)
+                continue
+            yield i, item, conns[board]
+
+
+def home_claim(items: list) -> list[dict]:
+    """On the board's home: claim each ``{board, task_id, platform, chat_id, thread_id}``'s unseen events. One row
+    per item that had any, with ``i`` its place in ``items``. The cursors move before the answer leaves, so one
+    item's failure must not cost the answer: it is skipped and stays pending."""
+    from dataclasses import asdict
+    from hermes_cli import kanban_db as kb
+    out: list[dict] = []
+    for i, item, conn in _each_on_its_board(items, "claim"):
+        try:
+            old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
+                conn, **{k: item[k] for k in _SUB_KEYS}, kinds=TERMINAL_KINDS)
+        except _ITEM_FAULTS as exc:
+            logger.warning("kanban notifier: claim skipped for %s on board %s: %s", item.get("task_id"), item["board"], exc)
+            continue
+        if not events:
+            continue
+        try:
+            task = kb.get_task(conn, item["task_id"])
+        except _ITEM_FAULTS as exc:     # claimed: the events go back without the card rather than not at all
+            logger.warning("kanban notifier: card %s unread after its claim: %s", item.get("task_id"), exc)
+            task = None
+        out.append({"i": i, "old_cursor": old_cursor, "cursor": cursor, "events": [asdict(ev) for ev in events],
+                    "task": asdict(task) if task else None})
     return out
+
+
+def home_unclaim(items: list) -> int:
+    """On the board's home: put back the cursor of each ``{board, task_id, platform, chat_id, thread_id,
+    old_cursor}`` a claim may have moved without its answer reaching the asker. How many moved back."""
+    moved = 0
+    for _i, item, conn in _each_on_its_board(items, "unclaim"):
+        try:
+            moved += bool(_kbn().unclaim_notify_cursor(conn, **{k: item[k] for k in _SUB_KEYS},
+                                                       old_cursor=int(item["old_cursor"])))
+        except _ITEM_FAULTS as exc:
+            logger.warning("kanban notifier: unclaim skipped for %s on board %s: %s", item.get("task_id"), item["board"], exc)
+    return moved
+
+
+# After this many ticks in a row without an answer from the board's home, the gap is logged as an error once
+# (and once more when the home answers again). One miss is a blip and stays at debug.
+HOME_MISSES_FAULT = 3
+
+
+@dataclasses.dataclass
+class _HomeLink:
+    """What a gateway remembers between ticks about a board on another computer."""
+    misses: int = 0
+    # Claims sent whose answer never arrived: the home may have moved these cursors. Put back before the next claim.
+    unsettled: list = dataclasses.field(default_factory=list)
+
+
+def _home_link(runner: Any) -> _HomeLink:
+    link = getattr(runner, "_kanban_home_link", None)
+    if link is None:
+        link = runner._kanban_home_link = _HomeLink()
+    return link
 
 
 # --- Collection (runs in a worker thread) ---
@@ -735,16 +796,36 @@ class _Collector:
     def _collect_at_home(self, pointer: Any) -> list[dict]:
         """The board is on another computer: its home lists and claims, this gateway routes and delivers."""
         from hermes_cli.kanban_coordinator import KanbanBoardAway, at_home
+        link = _home_link(self.runner)
+        asked: list[dict] = []
         try:
+            if link.unsettled:
+                put_back = at_home("notify-unclaim", pointer, items=link.unsettled)
+                logger.warning("kanban notifier: %d claim(s) went unanswered by the board's home; %d cursor(s) put "
+                               "back, their events are collected again", len(link.unsettled), put_back)
+                link.unsettled = []
             pending = at_home("notify-pending", pointer, profiles=list(self.notifier_profiles),
                               include_unowned=self.include_unowned,
                               gc_days=self.gc_retention_days if self.gc_due else 0)
             wanted = [item for item in pending if self._routable(item["sub"])]
-            claimed = at_home("notify-claim", pointer, items=[
-                {"board": item["board"], **_sub_key(item["sub"])} for item in wanted]) if wanted else []
+            # From here an unanswered call may have moved these cursors on the home.
+            asked = [{"board": item["board"], **_sub_key(item["sub"]),
+                      "old_cursor": int(item["sub"].get("last_event_id") or 0)} for item in wanted]
+            claimed = at_home("notify-claim", pointer, items=asked) if asked else []
         except KanbanBoardAway as exc:
-            logger.debug("kanban notifier: the board's home did not answer: %s", exc)
+            link.unsettled = link.unsettled or asked
+            link.misses += 1
+            if link.misses == HOME_MISSES_FAULT:
+                logger.error("kanban notifier: the board's home %s has not answered %d ticks in a row; notifications "
+                             "and wakes for cards on it are not delivered until it does: %s",
+                             pointer.home or "(unnamed)", link.misses, exc)
+            else:
+                logger.debug("kanban notifier: the board's home did not answer: %s", exc)
             return self.deliveries
+        if link.misses >= HOME_MISSES_FAULT:
+            logger.warning("kanban notifier: the board's home %s answers again after %d missed ticks",
+                         pointer.home or "(unnamed)", link.misses)
+        link.misses = 0
         if not claimed:
             return self.deliveries
         rows: list[dict[str, Any]] = [

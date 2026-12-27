@@ -1148,6 +1148,18 @@ def rewind_notify_cursor(
         cur = _cas_cursor(conn, _sub_key(task_id, platform, chat_id, thread_id), old_cursor, claimed_cursor)
     return cur.rowcount > 0
 
+def unclaim_notify_cursor(conn: sqlite3.Connection, *, task_id: str, platform: str, chat_id: str,
+                          thread_id: Optional[str] = None, old_cursor: int) -> bool:
+    """Put a cursor back to ``old_cursor`` when it is past it and the claimer never learned how far its claim
+    went (the answer was lost on the way). Whatever was claimed since is collected again: a notifier that did
+    deliver in between delivers twice, and nothing is lost."""
+    with _kb.write_txn(conn):
+        cur = conn.execute(
+            "UPDATE kanban_notify_subs SET last_event_id = ? " + _SUB_KEY_WHERE + " AND last_event_id > ?",
+            (int(old_cursor), *_sub_key(task_id, platform, chat_id, thread_id), int(old_cursor)))
+    return cur.rowcount > 0
+
+
 def rehome_card(
     conn: sqlite3.Connection, task_id: str, sid: str, row: Optional[Mapping[str, Any]],
     target: Any, *, notifier_profile: Callable[[], str], send: Any = None,

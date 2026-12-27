@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import shlex
 import shutil
@@ -771,6 +772,9 @@ def test_the_notifier_claims_and_settles_on_the_boards_home(hosts, monkeypatch):
         assert kbn.list_notify_subs(conn, task)[0]["last_event_id"] == away[0][4]
 
 
+_SLEEP = __import__("asyncio").sleep
+
+
 class _Chat:
     def __init__(self):
         self.sent, self.woken = [], []
@@ -783,25 +787,28 @@ class _Chat:
         event._gateway_accepted = True
 
 
-def _one_gateway_tick(monkeypatch) -> _Chat:
-    """One tick of the gateway's own notifier loop on this computer; what its Discord adapter sent and woke."""
+def _one_gateway_tick(monkeypatch, runner=None) -> _Chat:
+    """One tick of the gateway's own notifier loop on this computer; what its Discord adapter sent and woke. Pass the
+    ``runner`` of an earlier tick (``chat.runner``) for the next tick of the same gateway."""
     import asyncio
     from gateway.config import Platform
     from gateway.run import GatewayRunner
     chat = _Chat()
-    runner = GatewayRunner.__new__(GatewayRunner)
+    if runner is None:
+        runner = GatewayRunner.__new__(GatewayRunner)
+        runner._kanban_dispatcher_lock_handle = object()
+    chat.runner = runner
     runner._running = True
     runner.adapters = {Platform.DISCORD: chat}
-    runner._kanban_dispatcher_lock_handle = object()
-    real_sleep = asyncio.sleep
 
     async def sleep(delay):
         if delay != 5:                      # 5: the loop's wait for the adapters at start
             runner._running = False
-        await real_sleep(0)
+        await _SLEEP(0)
 
-    monkeypatch.setattr(asyncio, "sleep", sleep)
-    asyncio.run(runner._kanban_notifier_watcher(interval=1))
+    with monkeypatch.context() as tick:     # undone per tick: the next tick's stand-in must not call this one
+        tick.setattr(asyncio, "sleep", sleep)
+        asyncio.run(runner._kanban_notifier_watcher(interval=1))
     return chat
 
 
@@ -838,6 +845,96 @@ def test_the_running_gateway_tells_the_chat_about_a_card_worked_on_the_boards_ho
         receipts = [e.payload for e in kb.list_events(conn, task) if e.kind == "notify_suppressed"]
         assert [(r["kind"], r["reason"], r["path"]) for r in receipts] == [("completed", "own-session-echo", "notifier-wake")]
         assert kbn.list_notify_subs(conn, task) == []                   # a finished card's subscription ends there
+
+
+def _review_handoff_on_b(hosts, title: str = "made on b") -> str:
+    from hermes_cli import kanban_db_notify as kbn
+    hosts("b")
+    with kbc.connect_closing() as conn:
+        task = kb.create_task(conn, title=title, assignee="alpha", session_id="sess-home")
+        kbn.add_notify_sub(conn, task_id=task, platform="discord", chat_id="c1", chat_type="dm",
+                           notifier_profile="default", delivery_mode="notify+wake")
+        kb.claim_task(conn, task)
+        assert kb.request_review(conn, task, summary="PR ready on b", expected_run_id=kb.get_task(conn, task).current_run_id)
+    return task
+
+
+def _home_goes_quiet(monkeypatch, quiet) -> None:
+    """The line to the board's home drops the answer of every forwarded call ``quiet(reader)`` is true for. The
+    home still gets the call and runs it: what a broken connection after the request looks like from here."""
+    send = kco._send
+
+    def lossy(pointer, serve, payload, **kw):
+        done = send(pointer, serve, payload, **kw)
+        if serve == "serve-reader" and quiet(payload["reader"]):
+            return subprocess.CompletedProcess(done.args, 255, "", "connection closed")
+        return done
+    monkeypatch.setattr(kco, "_send", lossy)
+
+
+@pytest.mark.slow_test(180, reason="several ticks of the gateway loop, each a few calls answered by the other home in "
+                                   "a child process; 37 s measured on a pool host at load 240")
+def test_a_claim_whose_answer_is_lost_is_delivered_on_the_next_tick(hosts, monkeypatch):
+    from hermes_cli import kanban_db_notify as kbn
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    key = {"task_id": task, "platform": "discord", "chat_id": "c1"}
+    hosts("a")
+    with monkeypatch.context() as line:
+        _home_goes_quiet(line, lambda reader: reader == "notify-claim")
+        lost = _one_gateway_tick(line)
+    assert (lost.sent, lost.woken) == ([], [])
+    hosts("b")
+    with kbc.connect_closing() as conn:     # the home did claim: nothing is left to see for this chat
+        assert kbn.unseen_events_for_sub(conn, **key)[1] == []
+    hosts("a")
+    chat = _one_gateway_tick(monkeypatch, lost.runner)
+    assert [to for to, _text in chat.sent] == ["c1"] and task in chat.sent[0][1]
+    assert len(chat.woken) == 1 and "PR ready on b" in chat.woken[0]
+    again = _one_gateway_tick(monkeypatch, lost.runner)
+    assert (again.sent, again.woken) == ([], [])
+
+
+def test_one_board_that_will_not_open_does_not_cost_the_other_claims_their_answer(hosts, monkeypatch):
+    from gateway import kanban_watchers_notifier as kwn
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    key = {"task_id": task, "platform": "discord", "chat_id": "c1", "thread_id": None}
+    connect = kbc.connect
+
+    def broken_board(*args, board=None, **kw):
+        if board == "broken":
+            raise sqlite3.OperationalError("unable to open database file")
+        return connect(*args, board=board, **kw)
+    monkeypatch.setattr(kbc, "connect", broken_board)
+    got = kwn.home_claim([{"board": "default", **key}, {"board": "broken", **key}])
+    assert [(row["i"], [ev["kind"] for ev in row["events"]]) for row in got] == [(0, ["review_requested"])]
+
+
+@pytest.mark.slow_test(180, reason="several ticks of the gateway loop, each a few calls answered by the other home in "
+                                   "a child process; 42 s measured on a pool host at load 240")
+def test_a_home_that_stops_answering_is_reported_once_and_once_when_it_is_back(hosts, monkeypatch, caplog):
+    from gateway import kanban_watchers_notifier as kwn
+    _board_on_b_stale_copy_on_a(hosts)
+    _review_handoff_on_b(hosts)
+    hosts("a")
+    chat = _one_gateway_tick(monkeypatch)                               # delivered: the gateway of the ticks below
+    assert len(chat.sent) == 1
+
+    def said() -> list:
+        return [r.getMessage() for r in caplog.records
+                if "the board's home" in r.getMessage() and r.levelno >= logging.WARNING]
+    with monkeypatch.context() as line, caplog.at_level(logging.DEBUG, logger="gateway.run"):
+        _home_goes_quiet(line, lambda reader: True)
+        for _ in range(kwn.HOME_MISSES_FAULT - 1):
+            _one_gateway_tick(line, chat.runner)
+        assert said() == []                                             # a blip is not a fault
+        _one_gateway_tick(line, chat.runner)
+        _one_gateway_tick(line, chat.runner)
+        assert len(said()) == 1 and f"has not answered {kwn.HOME_MISSES_FAULT} ticks in a row" in said()[0]
+    with caplog.at_level(logging.DEBUG, logger="gateway.run"):
+        _one_gateway_tick(monkeypatch, chat.runner)
+    assert len(said()) == 2 and "answers again after 4 missed ticks" in said()[1], said()
 
 
 def _dashboard(plugin_file: Path) -> tuple:
