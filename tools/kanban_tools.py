@@ -23,6 +23,7 @@ from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
 from hermes_cli.kanban_identity import safe_comment_provenance
 from tools.kanban_attach_source import Unreadable, read_attach_path
+from tools.kanban_external_session import harness_of
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_create_warnings import brief_warnings
@@ -202,8 +203,12 @@ def _persisted_identity() -> str:
     home override under a multiplexed tick or turn, else the dispatcher's ``HERMES_PROFILE`` pin,
     else the process home; the generic ``"worker"`` only when nothing names a profile. Never taken
     from tool args: board records are injected into future workers' prompts, so a caller-supplied
-    identity could forge an authoritative-looking author (see #19713).
+    identity could forge an authoritative-looking author (see #19713). A session in another harness
+    is no profile: it signs with the harness its session id names (``kanban_external_session``).
     """
+    harness = harness_of(_current_session_id())
+    if harness:
+        return harness
     from hermes_cli.kanban_identity import verified_profile_author
     from hermes_cli.profiles import current_profile_name
 

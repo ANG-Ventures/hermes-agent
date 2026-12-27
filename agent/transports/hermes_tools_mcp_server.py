@@ -3,6 +3,9 @@
 Codex owns the loop and tool list there, so a curated subset of Hermes tools is
 exposed over stdio MCP; codex registers it via ``~/.codex/config.toml
 [mcp_servers.hermes-tools]``. Run: ``python -m agent.transports.hermes_tools_mcp_server``.
+
+``--kanban-only <harness>`` is the other use: the board, and nothing else, for a person's own session in Claude
+Code, Codex or another harness (``tools/kanban_external_session.py``).
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ if __name__ == "__main__":
     except ModuleNotFoundError:
         pass  # a partial ``hermes update`` can leave the bootstrap unregistered
 
+import argparse
 import inspect
 import json
 import logging
@@ -77,8 +81,18 @@ EXPOSED_TOOLS: tuple[str, ...] = (
 )
 
 
-def _build_server() -> Any:
-    """Create the MCP server with Hermes tools attached (lazy imports: importable without ``mcp``)."""
+_CODEX_INSTRUCTIONS = (
+    "Hermes Agent's tool surface, exposed for use inside a Codex "
+    "session. Use these for capabilities Codex's built-in toolset "
+    "doesn't cover: web search/extract, browser automation, "
+    "subagent delegation, vision, image generation, persistent "
+    "memory, skills, and cross-session search."
+)
+
+
+def _build_server(board_harness: Optional[str] = None) -> Any:
+    """Create the MCP server with Hermes tools attached (lazy imports: importable without ``mcp``).
+    ``board_harness`` names the harness of a ``--kanban-only`` server."""
     try:
         # mcp 2.0 renamed `mcp.server.fastmcp` to `mcp.server.MCPServer` (same surface).
         from mcp.server import MCPServer
@@ -88,18 +102,22 @@ def _build_server() -> Any:
     from agent.route_note_ingest import relabel_route_note_text
     from agent.skill_utils import parse_config_string_list
     from hermes_cli.config import load_config_readonly
+    from tools import kanban_external_session as external
     from tools.schemas import get_tool_definitions
     from tools.calls import handle_function_call
 
+    exposed, instructions = EXPOSED_TOOLS, _CODEX_INSTRUCTIONS
+    if board_harness:
+        worker = external.in_worker_session()
+        exposed, instructions = external.WORKER_TOOLS if worker else external.BOARD_TOOLS, external.INSTRUCTIONS
+        if not external.enabled():
+            exposed, instructions = (), external.OFF_MESSAGE
+        if not worker:  # a worker keeps the identity its dispatcher gave it
+            external.start(board_harness)
+
     mcp = MCPServer(
         HERMES_TOOLS_MCP_SERVER_NAME,
-        instructions=(
-            "Hermes Agent's tool surface, exposed for use inside a Codex "
-            "session. Use these for capabilities Codex's built-in toolset "
-            "doesn't cover: web search/extract, browser automation, "
-            "subagent delegation, vision, image generation, persistent "
-            "memory, skills, and cross-session search."
-        ),
+        instructions=instructions,
     )
 
     # Authoritative Hermes schemas so MCP clients see the same parameter docs the model does. A tool in
@@ -108,7 +126,10 @@ def _build_server() -> Any:
     disabled = parse_config_string_list(agent_cfg.get("disabled_toolsets")) or None
     all_defs = {
         td["function"]["name"]: td["function"]
-        for td in (get_tool_definitions(disabled_toolsets=disabled, quiet_mode=True) or [])
+        for td in (get_tool_definitions(
+            # Naming the toolset is the opt-in the kanban tools ask for; no tool_search bridge in front of them.
+            enabled_toolsets=["kanban"] if board_harness else None, disabled_toolsets=disabled, quiet_mode=True,
+            skip_tool_search_assembly=bool(board_harness)) or [])
         if isinstance(td, dict) and td.get("type") == "function"
     }
 
@@ -123,7 +144,12 @@ def _build_server() -> Any:
                 # t_110f649d (Prism 875afa3a8d9a): this result reaches Codex (and its projected transcript) without
                 # make_tool_result_message, so the card mask runs here; read_file/search_files stay exempt.
                 from agent.tool_dispatch_helpers import mask_cards_for_tool
-                result = handle_function_call(tool_name, {k: v for k, v in kwargs.items() if v is not None})
+                arguments = {k: v for k, v in kwargs.items() if v is not None}
+                if board_harness:
+                    if not external.enabled():
+                        return json.dumps({"error": external.OFF_MESSAGE, "tool": tool_name})
+                    arguments = external.with_home(tool_name, arguments)
+                result = handle_function_call(tool_name, arguments)
                 if isinstance(result, dict) and result.get("_multimodal"):
                     # Native vision envelope: its text part and summary echo the question, and meta carries
                     # page text (annotation labels) and the caller's image_url (Prism c5d4f1214b21).
@@ -152,7 +178,7 @@ def _build_server() -> Any:
         return _dispatch
 
     exposed_count = 0
-    for name in EXPOSED_TOOLS:
+    for name in exposed:
         spec = all_defs.get(name)
         if spec is None:
             logger.debug("skipping %s — not registered in this Hermes process", name)
@@ -166,24 +192,28 @@ def _build_server() -> Any:
             mcp.tool(name=name, description=description)(_make_handler(name, params_schema, description))
         exposed_count += 1
 
-    logger.info("hermes-tools MCP server registered %d/%d tools", exposed_count, len(EXPOSED_TOOLS))
+    logger.info("hermes-tools MCP server registered %d/%d tools", exposed_count, len(exposed))
     return mcp
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     """Entry point for `python -m agent.transports.hermes_tools_mcp_server`."""
-    argv = argv or sys.argv[1:]
-    verbose = "--verbose" in argv or "-v" in argv
+    from tools.kanban_external_session import HARNESSES
+    parser = argparse.ArgumentParser(prog="hermes_tools_mcp_server", allow_abbrev=False)
+    parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument("--kanban-only", metavar="HARNESS", choices=HARNESSES,
+                        help=f"serve the kanban board alone, to a session in: {', '.join(HARNESSES)}")
+    options, _ = parser.parse_known_args(argv or sys.argv[1:])
     from hermes_logging import DisplayNameFormatter
     stderr_handler = logging.StreamHandler(sys.stderr)  # MCP uses stdio for protocol — logs MUST go to stderr
     stderr_handler.setFormatter(DisplayNameFormatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
-    logging.basicConfig(level=logging.INFO if verbose else logging.WARNING, handlers=[stderr_handler])
+    logging.basicConfig(level=logging.INFO if options.verbose else logging.WARNING, handlers=[stderr_handler])
     # Keep Hermes' own banners off stdout (the MCP wire).
     os.environ.setdefault("HERMES_QUIET", "1")
     os.environ.setdefault("HERMES_REDACT_SECRETS", "true")
 
     try:
-        server = _build_server()
+        server = _build_server(options.kanban_only) if options.kanban_only else _build_server()
     except ImportError as exc:
         sys.stderr.write(f"hermes-tools MCP server cannot start: {exc}\n")
         return 2

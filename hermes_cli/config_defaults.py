@@ -2704,6 +2704,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # mutating a card homed in another session; "warn" lets it proceed
         # with one stderr line. Any other value means "refuse".
         "home_guard": "refuse",
+        # Sessions in other harnesses (Claude Code, Codex, ...) on the board through
+        # ``hermes_tools_mcp_server --kanban-only``. False stops them at their next call.
+        "external_sessions": True,
         # create / edit --body refuse a body whose Done/close line waits on a green main CI run or train
         # (hermes_cli/kanban_close_on_main.py, t_8236e5d7). "off" = the kill switch.
         "main_green_close": "refuse",
