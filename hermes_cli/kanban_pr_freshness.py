@@ -405,11 +405,15 @@ def _unread_refuses(ref, key: str, armable_keys) -> bool:
     return armable_keys is None or key.lower() in armable_keys
 
 
+def _hold_keys(hold_plan, drafts: list, held: dict) -> list:
+    return hold_plan(drafts, held) if hold_plan is not None and drafts else []
+
+
 def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
           behind_max: int = STALE_BEHIND_MAX,
           armable=None, draft_ok: bool = False, ready: Optional[ReadyFn] = None,
           flipped: Optional[dict] = None, evaluate: Optional[ArmFn] = None,
-          event_land: Optional[bool] = None, intent=None, proof=None) -> dict:
+          event_land: Optional[bool] = None, intent=None, proof=None, hold_plan=None) -> dict:
     """Apply (a)/(b)/(c) to OPEN PR ``refs``. Raises :class:`DraftPrError`.
 
     ``armable`` is the set of ``"o/r#n"`` keys this card actually handed off
@@ -439,6 +443,9 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
     ``proof`` (t_3e0a8bd2): ``(repo, number, head) -> status`` from :func:`kanban_pr_proof.applier`. Called for each
     OWN non-draft PR (handed off, or head branch names this card) after the ready flip and before (b), with the head
     read here; status in ``entry["proof"]``. It never raises or refuses.
+
+    ``hold_plan`` (t_c5548498): ``(drafts, held) -> keys`` from :func:`kanban_draft_merge_hold.plan`, asked under
+    ``draft_ok`` before the first write; it may raise :class:`DraftPrError`. Its keys land in ``report["hold_keys"]``.
     """
     report: dict = {"prs": {}, "checked_at": int(time.time())}
     # Never update-branch or arm a third-party PR (t_06dccfe3): the caller
@@ -520,6 +527,7 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
         foreign = [k for k in drafts if k not in own]
         if foreign or not own:
             raise DraftPrError(task_id, drafts)
+    report["hold_keys"] = _hold_keys(hold_plan, drafts if draft_ok else [], report.get("draft_held") or {})
     # Every refusal is above: a refused handoff writes no PR body. The flip is below, so the body is
     # written while the PR is still a draft and Prism never reviews it without the Intent block.
     for ref, entry in intent_targets:
