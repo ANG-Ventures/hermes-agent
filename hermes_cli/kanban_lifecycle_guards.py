@@ -31,31 +31,51 @@ def install(conn: sqlite3.Connection) -> None:
 
 
 def install_session(conn: sqlite3.Connection) -> None:
-    """Per connection, unless ``records.reviews`` is off as it opens: a hand-off that ``tasks_review_handoff*`` made up
-    opens the card's review cycle, with no implementer (ontology D1 A2). A TEMP trigger, because in the file it would
-    break every writer without the function. It names no record table and the function never raises in ``shadow``, so
-    a cycle that cannot be written does not fail the status write."""
+    """Per connection, unless ``records.reviews`` is off as it opens: the raw moves of a card into and out of review
+    reach its review cycle (ontology D1 A2). In: the hand-off that ``tasks_review_handoff*`` made up, with no
+    implementer. TEMP triggers, because in the file they would break every writer without the function. They name no
+    record table, and no exception leaves the function in ``shadow``, so a cycle that cannot be written does not fail
+    the status write."""
     from hermes_cli import record_switch
 
     if record_switch.mode("reviews") == "off":
         return
-    from hermes_cli.kanban_records_reviews import record_entry
+    from hermes_cli.kanban_records import failed
+    from hermes_cli.kanban_records_reviews import record_entry, record_exit
 
     own = weakref.ref(conn)   # the connection owns the function: no cycle that keeps it open
 
-    def entered(task_id: str, event_id: int, reviewer: Optional[str], at: int) -> None:
-        caller = own()
-        if caller is not None:
-            record_entry(caller, task_id, event_id, reviewer, at)
+    def moved(task_id: str, event_id: Optional[int], reviewer: Optional[str], at: Optional[int]) -> None:
+        mode = "shadow"
+        try:
+            mode, caller = record_switch.mode("reviews"), own()
+            if mode == "off" or caller is None:
+                return
+            if event_id is None or at is None:
+                record_exit(caller, task_id)
+            else:
+                record_entry(caller, task_id, event_id, reviewer, at)
+        except BaseException as exc:   # SQLite would fail the board's statement for any of them
+            if mode == "on":
+                raise
+            failed("reviews", exc)
 
-    conn.create_function("kanban_review_entry", 4, entered)
+    conn.create_function("kanban_review_moved", 4, moved)
     conn.execute("""
         CREATE TEMP TRIGGER IF NOT EXISTS kanban_review_cycle_entry
         AFTER INSERT ON main.task_events
         WHEN CASE WHEN NEW.kind = 'review_requested' AND json_valid(NEW.payload)
                   THEN json_extract(NEW.payload, '$.source') = 'lifecycle_entry_repair' ELSE 0 END
         BEGIN
-            SELECT kanban_review_entry(NEW.task_id, NEW.id, json_extract(NEW.payload, '$.reviewer'), NEW.created_at);
+            SELECT kanban_review_moved(NEW.task_id, NEW.id, json_extract(NEW.payload, '$.reviewer'), NEW.created_at);
+        END
+    """)
+    conn.execute("""
+        CREATE TEMP TRIGGER IF NOT EXISTS kanban_review_cycle_exit
+        AFTER UPDATE OF status ON main.tasks
+        WHEN OLD.status IS NOT NEW.status AND NEW.status IN ('done', 'archived', 'blocked', 'ready')
+        BEGIN
+            SELECT kanban_review_moved(NEW.id, NULL, NULL, NULL);
         END
     """)
 

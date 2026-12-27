@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import contextvars
+import dataclasses
 import json
 import logging
 import os
@@ -37,13 +38,13 @@ class RecordsAbsent(RecordsUnreadable):
 
 # --- write --------------------------------------------------------------------------------------
 
-_SPARE_PAGES, _SPARE_BYTES = 4096, 64 << 20
+_SPARE_PAGES, _SPARE_BYTES, _WAIT_MS = 4096, 64 << 20, 2000
 _DAMAGED: set[Optional[str]] = set()   # board files in which this process found a damaged page
 
 
 def _leave_room(conn: sqlite3.Connection, path: Optional[str]) -> None:
-    """Raise when the board file is near its page limit or its disk near full. SQLite answers a full file by dropping
-    the caller's whole transaction, and no savepoint survives that: a shadow row must not take the last pages."""
+    """Raise when the board file is near its page limit or its disk near full: a shadow row must not take the pages the
+    next board write needs."""
     limit, used, free = (conn.execute(f"PRAGMA {p}").fetchone()[0]
                          for p in ("max_page_count", "page_count", "freelist_count"))
     if limit - used + free < _SPARE_PAGES or (
@@ -51,46 +52,71 @@ def _leave_room(conn: sqlite3.Connection, path: Optional[str]) -> None:
         raise sqlite3.OperationalError("the board file or its disk is almost full")
 
 
-def _failed(name: str, exc: Exception) -> None:
+def failed(name: str, exc: BaseException) -> None:
     _log.warning("kanban records: %s failed in shadow, its rows are rolled back (%s: %s)", name, type(exc).__name__, exc)
 
 
-def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_statement: bool = False) -> None:
-    """Run ``fn``, which writes rows of record ``name``, inside the caller's transaction. ``off``: nothing.
-    ``shadow``: a failure rolls ``fn`` back, logs one line, and the board write stands. ``on``: it fails the write.
+def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable[[], object]) -> None:
+    wait = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    conn.execute(f"PRAGMA busy_timeout = {_WAIT_MS}")   # the board write is done: its caller does not wait long for us
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        fn()
+        _leave_room(conn, path)   # after the rows: they count, whatever their size
+        conn.execute("COMMIT")
+    finally:
+        with contextlib.suppress(sqlite3.Error):
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        conn.execute(f"PRAGMA busy_timeout = {wait}")
 
-    A savepoint does not help against a damaged page: SQLite then refuses every later write of the transaction, the
-    board's too. That costs one board write; after it this process writes no shadow row to the file.
 
-    ``in_statement``: called by a trigger, while the board's own statement runs. SQLite takes no savepoint there, so
-    ``fn`` may write with one statement only, which undoes itself."""
+def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_statement: bool = False,
+          when: Optional[Callable[[], object]] = None) -> None:
+    """Run ``fn``, which writes rows of record ``name``. ``off``: nothing. ``on``: in the caller's transaction, and a
+    failure fails the board write.
+
+    ``shadow``: after the caller's commit, in a transaction of its own. A full file, a damaged page or an I/O error
+    makes SQLite drop the whole transaction, and no savepoint survives that, so a shadow row never shares one with the
+    board write. A failure logs one line. Another process may write in between: ``fn`` must judge by what
+    :func:`prepare` read inside the board's transaction, not by what is newest when it runs. ``when``, asked before
+    that transaction opens: is there anything to write? Until then nothing may read a record table: a damaged page
+    fails a transaction that only reads it, too.
+
+    ``in_statement``: called by a trigger. A statement outside any transaction has no commit to wait for, so ``fn``
+    then runs inside it: small rows only, and each statement of ``fn`` right without the next."""
     mode = record_switch.mode(name)
     if mode == "off":
         return
     if mode == "on":
         fn()
         return
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import _main_db_file
+    from hermes_cli.kanban_db_connect import _main_db_file, on_commit
 
-    path = _main_db_file(conn)
-    if path in _DAMAGED:
-        return
-    try:
-        _leave_room(conn, path)
-        with contextlib.nullcontext() if in_statement else kb.write_txn(conn, allow_nested=True):
-            fn()
-    except Exception as exc:
-        if getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_CORRUPT:
-            _DAMAGED.add(path)
-        if not in_statement and not conn.in_transaction:
-            raise   # SQLite dropped the caller's transaction too (an I/O error): its write is gone, say so
-        _failed(name, exc)
+    def shadow() -> None:
+        path = _main_db_file(conn)
+        if path in _DAMAGED:
+            return
+        try:
+            if when is not None and not when():
+                return
+            if in_statement and not deferred:
+                _leave_room(conn, path)
+                fn()
+            else:
+                _own_transaction(conn, path, fn)
+        except Exception as exc:
+            if getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_CORRUPT:
+                _DAMAGED.add(path)
+            failed(name, exc)
+
+    deferred = conn.in_transaction
+    on_commit(conn, shadow)   # at once when no transaction is open
 
 
 def prepare(name: str, fn: Callable[[], Optional[T]]) -> Optional[T]:
-    """``fn()``: what a later :func:`write` needs and is too slow to work out under the write lock. None when ``name``
-    is off, or when ``fn`` failed in shadow."""
+    """``fn()``: what a later :func:`write` needs, read at the time of the board write, or before its lock when it is
+    slow. None when ``name`` is off, or when ``fn`` failed in shadow."""
     mode = record_switch.mode(name)
     if mode == "off":
         return None
@@ -99,24 +125,33 @@ def prepare(name: str, fn: Callable[[], Optional[T]]) -> Optional[T]:
     except Exception as exc:
         if mode == "on":
             raise
-        _failed(name, exc)
+        failed(name, exc)
         return None
 
 
 # The kanban journal is a file: a rollback does not take its lines back. In ``on`` a refused record rolls back a whole
 # board write, so a verb that journals before its record holds its lines until the commit.
 _AT_COMMIT: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_journal_at_commit", default=False)
+_IN_VERB: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_records_in_verb", default=False)
 
 
 @contextlib.contextmanager
 def journal_at_commit(conn: sqlite3.Connection) -> Iterator[None]:
-    """Put it around a verb's ``write_txn``. Changes nothing unless a record switch is ``on``. Inside a caller's
-    transaction it holds nothing: the caller's later lines would overtake the held ones."""
-    token = _AT_COMMIT.set(not conn.in_transaction and "on" in record_switch.modes().values())
+    """Put it around the ``write_txn`` of a verb that writes records. Holds journal lines only when a record switch is
+    ``on``. Inside a caller's transaction it does what the caller does: lines it held alone would be overtaken by the
+    caller's later ones, and lines it let through would outlive the caller's refusal."""
+    at_commit = _AT_COMMIT.set(_AT_COMMIT.get() if conn.in_transaction else "on" in record_switch.modes().values())
+    in_verb = _IN_VERB.set(True)
     try:
         yield
     finally:
-        _AT_COMMIT.reset(token)
+        _IN_VERB.reset(in_verb)
+        _AT_COMMIT.reset(at_commit)
+
+
+def in_verb() -> bool:
+    """A verb that records its own status moves is running; any other move is a raw one."""
+    return _IN_VERB.get()
 
 
 def journal(conn: sqlite3.Connection, line: Callable[[], object]) -> None:
@@ -129,50 +164,65 @@ def journal(conn: sqlite3.Connection, line: Callable[[], object]) -> None:
     on_commit(conn, line)
 
 
-_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
-_NESTED_FENCE = re.compile(r"[ \t>*+\-\d.)]*(?:`{3,}(?!.*`)|~{3,})")
+_FENCE = re.compile(r"(`{3,}|~{3,})(.*)$")
+_FENCE_ELSEWHERE = re.compile(r"[ \t>*+\-\d.)]*(?:`{3,}|~{3,})")
+_INDENTED_FENCE = re.compile(r" {1,3}(?:`{3,}|~{3,})")
 
 
-def prose_lines(body: str) -> Iterator[str]:
-    """The lines of a comment outside its code blocks. A fence inside a list item or a quote ends the read: where such
-    a block closes depends on its container, and a quoted record must never pass for the writer's own."""
+def _prose(lines: list[str]) -> set[int]:
+    """Which lines of a comment are outside its code blocks, as the landing gate reads it (hermes-home
+    scripts/review_of_record.py, ``prose_index``). Only a fence at column 0 is followed to its end. One inside a list
+    item or a quote ends the read: where it closes depends on its container, and a quoted approval must never pass for
+    the writer's own."""
+    out: set[int] = set()
     fence = ""
-    for line in body.splitlines():
+    for i, line in enumerate(lines):
         m = _FENCE.match(line)
         if fence:
             if m and m[1].startswith(fence) and not m[2].strip():
                 fence = ""
-            continue
-        if m and not (m[1][0] == "`" and "`" in m[2]):
+            elif _INDENTED_FENCE.match(line):
+                break
+        elif m and not (m[1][0] == "`" and "`" in m[2]):
             fence = m[1]
-            continue
-        if not m and _NESTED_FENCE.match(line):
-            return
-        if not line.expandtabs(4).startswith("    "):
-            yield line
-
-
-def coverage_lines(body: str) -> list[tuple[str, dict]]:
-    """``(JSON as posted, record)`` of each ``review_coverage:`` line of a comment: lines that start with it, outside a
-    code block. A quoted or fenced record is somebody else's words."""
-    from hermes_cli.kanban_db import _review_coverage_payload
-
-    out = []
-    for line in prose_lines(body):
-        payload = _review_coverage_payload(line)
-        if payload is None:
-            continue
-        try:
-            record = json.loads(payload)
-        except ValueError:
-            continue
-        if isinstance(record, dict):
-            out.append((payload, record))
+        elif _FENCE_ELSEWHERE.match(line):
+            break
+        elif not line.expandtabs(4).startswith("    "):
+            out.add(i)
     return out
 
 
+@dataclasses.dataclass(frozen=True)
+class Posted:
+    """A ``review_coverage:`` line of a comment."""
+    text: str      # the JSON as posted
+    record: dict
+    prose: bool    # outside a code block
+
+
+def coverage_lines(body: str) -> tuple[list[Posted], list[str]]:
+    """The records of a comment, and its other lines. A line in backticks is a quote, as for the landing gate, which
+    reads only a line that starts with ``review_coverage:``."""
+    from hermes_cli.kanban_db import _review_coverage_payload
+
+    lines = body.splitlines()
+    prose, posted, rest = _prose(lines), [], []
+    for i, line in enumerate(lines):
+        payload = _review_coverage_payload(line) if line.strip().startswith("review_coverage:") else None
+        try:
+            record = json.loads(payload) if payload is not None else None
+        except ValueError:
+            record = None
+        if isinstance(record, dict):
+            posted.append(Posted(str(payload), record, i in prose))
+        else:
+            rest.append(line)
+    return posted, rest
+
+
 def coverage_records(body: str) -> list[dict]:
-    return [record for _payload, record in coverage_lines(body)]
+    """The records the comment's writer states: not the quoted ones."""
+    return [p.record for p in coverage_lines(body)[0] if p.prose]
 
 
 def caller_proof() -> tuple[str, str]:
