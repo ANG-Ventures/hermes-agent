@@ -148,6 +148,7 @@ class TelegramInbound:
         self._adapter, self._share_file, self._ownership = adapter, share_file, ownership
         self.offsets = UpdateOffsets(self._batching)
         self._handed: dict[int, int] = {}  # by id() of a wire event, which the buffer keeps alive
+        self._read_again: dict[int, tuple[str, str]] = {}  # update id -> the live location share it moved
         self._turns: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()  # by session key
         self._buffer = ownership.buffer = _Buffer(lambda wire: self.offsets.acknowledged(self._handed.pop(id(wire))))
         self._senders = _Senders(adapter)
@@ -188,7 +189,7 @@ class TelegramInbound:
     def _follow_updates(self) -> None:
         """Follow each update through the application the adapter connects, where it wires its plugins' handlers."""
         wire = self._adapter._wire_plugin_handlers
-        offsets = self.offsets
+        offsets, note_as_old = self.offsets, self._note_as_old
 
         def wire_and_follow(app: Any = None) -> None:
             wire(app)
@@ -201,6 +202,7 @@ class TelegramInbound:
 
                 async def process_update(self, update: Any) -> None:
                     offsets.begin(update.update_id)
+                    note_as_old(update.update_id)
                     try:
                         await super().process_update(update)
                     except Exception:  # outside the adapter's claim on the update, whose release would call ``failed``
@@ -285,12 +287,19 @@ class TelegramInbound:
 
     def _forget_position(self, event: MessageEvent) -> None:
         """The adapter noted a live location's position before any host had it, and would drop the same edit when it is
-        read again as no news. Noted as infinitely old, the next edit passes. Without a note it would not: the adapter
-        takes the edit of a share it does not know for one that was passed on before a restart."""
-        shares = self._adapter.__dict__.get("_telegram_live_location_shares", {})
-        share = (event.source.chat_id, event.message_id)
-        if share in shares:
-            shares[share] = (-math.inf, *shares[share][1:])
+        read again as no news. Noted as infinitely old, the edit passes. Without a note it would not: the adapter
+        takes the edit of a share it does not know for one that was passed on before a restart. The note is made
+        when the update comes again, by its id: an edit that stops the share can be handled before, and drops what
+        is noted now (Prism 80a75ac89692)."""
+        share = (str(event.source.chat_id), str(event.message_id))
+        if share in self._adapter.__dict__.get("_telegram_live_location_shares", {}):
+            for update_id in _update_ids(event):
+                self._read_again[update_id] = share
+
+    def _note_as_old(self, update_id: int) -> None:
+        share = self._read_again.pop(update_id, None)
+        if share is not None:
+            self._adapter.__dict__["_telegram_live_location_shares"][share] = (-math.inf, 0.0, 0.0)
 
     def _has(self, wire: dict[str, Any]) -> bool:
         """Did the buffer get *wire*, which a host may have acknowledged since?"""

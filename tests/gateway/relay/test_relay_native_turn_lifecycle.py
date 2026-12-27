@@ -173,6 +173,38 @@ async def test_toolless_chat_message_shows_typing_and_reactions_around_its_reply
         await async_wait_until(lambda: not _typing_refreshes(), timeout=10, what='the typing refresh stopped')
 
 
+def _acked(outgoing):
+    return [frame['bufferId'] for frame in outgoing if frame.get('type') == 'inbound_ack']
+
+
+@pytest.mark.asyncio
+async def test_a_delivery_waits_for_its_adapter_to_be_registered_but_not_for_ever(tmp_path, monkeypatch):
+    """At boot a connector writes before the gateway registers its adapters. A boot that hangs there leaves the
+    frame unacknowledged, for the connector to give again, and no task that polls for as long as the process lives."""
+    from gateway.relay import inbound_admission
+    async with _gateway(tmp_path, 'relay-unregistered') as (runner, _authority, send, outgoing, adapter):
+        executed = _stub_model(runner, monkeypatch)
+        del runner.adapters[Platform.RELAY]
+        await send('1700000000.000700', 'D7', 'early')
+        await async_wait_until(lambda: adapter._admission_lanes, timeout=10, what='the delivery waits')
+        runner.adapters[Platform.RELAY] = adapter
+        await async_wait_until(lambda: _acked(outgoing) == ['buf-1700000000.000700'], timeout=20, what='its ACK')
+        await async_wait_until(lambda: executed == ['early'], timeout=20, what='its turn')
+
+        monkeypatch.setattr(inbound_admission, 'REGISTERED_WAIT_S', 0.2, raising=False)
+        del runner.adapters[Platform.RELAY]
+        await send('1700000000.000800', 'D8', 'never')
+        await async_wait_until(lambda: adapter._admission_lanes, timeout=10, what='the delivery waits')
+        waiting, = adapter._admission_lanes.values()
+        await asyncio.wait([waiting], timeout=10)
+        assert waiting.done() and isinstance(waiting.exception(), TimeoutError)
+        assert (adapter._admission_lanes, executed) == ({}, ['early'])
+        runner.adapters[Platform.RELAY] = adapter
+        await send('1700000000.000900', 'D8', 'later')
+        await async_wait_until(lambda: 'buf-1700000000.000900' in _acked(outgoing), timeout=20, what='the next ACK')
+        assert 'buf-1700000000.000800' not in _acked(outgoing)
+
+
 async def _raise(_event):
     raise RuntimeError('model exploded')
 
