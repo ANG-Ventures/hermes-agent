@@ -20,6 +20,7 @@ import sys
 from typing import Optional, Tuple
 
 from agent.i18n import t
+from gateway.drain_notice import drain_notice
 from gateway.platforms.event import MessageEvent
 from gateway.run_compression_hold import hold_for_inflight_compression
 from gateway.session import SessionSource, build_session_context
@@ -303,18 +304,25 @@ class GatewayInboundHooksMixin:
         """Drain gate, user-defined quick commands (exec/alias) and plugin slash commands →
         ``(handled, result, command)``; an alias quick command rewrites ``command``."""
         if self._draining and getattr(event, "_admitted_before_drain", False) is not True:
+            route = self._session_key_for_source(source)  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
             # An internal event (kanban / control-socket wake) reaching an IDLE
             # session mid-restart-drain: its producer has already advanced its
             # cursor, so refusing it here loses it (t_cff27691). Spool it for
-            # the next boot like a busy session's follow-up.
-            if getattr(event, "internal", False) and self._queue_during_drain_enabled(
-                self._effective_busy_input_mode(source)
+            # the next boot like a busy session's follow-up. A goal continuation is
+            # spooled on a plain stop too: nothing retries it, and its replay
+            # re-checks that its goal round is still the active one.
+            if getattr(event, "internal", False) and (
+                getattr(event, "_goal_round", None)
+                or self._queue_during_drain_enabled(self._effective_busy_input_mode(source))
             ):
-                await self._preserve_followup_across_restart(
-                    self._session_key_for_source(source), event, None
-                )
+                await self._preserve_followup_across_restart(route, event, None)
                 return True, None, command
-            return True, t("gateway.busy.drain_rejected_new_work", action=self._status_action_gerund()), command
+            notice = drain_notice(self, event, "drain_rejected_new_work")
+            if notice is None:
+                logger.warning(
+                    "PHASE=drain_internal_refused session=%s kind=%s: internal turn refused while draining",
+                    route, getattr(event, "wake_kind", None))
+            return True, notice, command
 
         # User-defined quick commands (bypass agent loop, no LLM call)
         command, qcmd = self._hm_quick_command(command)
