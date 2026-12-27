@@ -64,6 +64,20 @@ def report(*_a, **_k):
     os._exit(0)
 """
 _CLI = "import hermes_cli.main\nreport()"
+# The far half of the loop stub: it stamps its own pid, then runs the CLI. Only the link, the home and the commit are faked.
+_LOOP_REMOTE = """
+from pathlib import Path
+from types import SimpleNamespace
+from hermes_cli import kanban_loop_remote as m
+home = Path(os.environ["HERMES_HOME"], "runs", "r1", "profiles", "p")
+home.mkdir(parents=True)
+start = {"env": {"HERMES_KANBAN_TASK": "t_1", "HERMES_KANBAN_WORKSPACE": os.getcwd()}, "secret_names": [], "argv": []}
+m.Link = lambda *_: SimpleNamespace(read_start=lambda: start, watch=lambda: None, request=lambda *_a, **_k: None)
+m.check_ready, m.make_home, m.forward_board = (lambda _: None), (lambda *_: home), report
+out = os.dup(1)
+setsid, os.setsid = os.setsid, lambda: os.dup2(out, 1)  # main() has just sent stdout to stderr; the report needs it
+m.main()
+"""
 
 
 @pytest.mark.parametrize(("start", "kind"), [
@@ -75,6 +89,7 @@ _CLI = "import hermes_cli.main\nreport()"
                  "dispatched_worker", id="native"),
     pytest.param("import hermes_cli.main; from tools import delegation_unit_worker as m; m.read_unit = report; m.run()",
                  "delegation_unit", id="unit"),
+    pytest.param(_LOOP_REMOTE, "dispatched_worker", id="loop-remote"),
 ])
 def test_a_worker_process_owns_its_card_and_a_hermes_started_from_it_does_not(clean, start, kind):
     nested = f"NESTED = ''\n{_REPORT}\n{_CLI}"
@@ -84,6 +99,59 @@ def test_a_worker_process_owns_its_card_and_a_hermes_started_from_it_does_not(cl
         capture_output=True, text=True, encoding="utf-8", timeout=120, check=False)
     reports = [json.loads(line[7:]) for line in done.stdout.splitlines() if line.startswith("REPORT ")]
     assert reports == [[kind, True, "t_1"], ["nested", False, "t_1"]], done.stderr[-3000:]
+
+
+@pytest.mark.parametrize("source", ["kanban", "tui"])
+def test_a_gateway_managed_worker_keeps_the_card_it_is_given(clean, tmp_path, source):
+    """``bind_worker_context`` puts a card in a process that no dispatcher started: the turn it runs owns that card."""
+    from contextlib import closing
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+
+    clean.setenv("HERMES_KANBAN_HOME", str(tmp_path))
+    clean.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
+    kb.init_db()
+    with closing(connect()) as conn:
+        task = kb.claim_task(conn, kb.create_task(conn, title="x", assignee="default"))
+    context = {"task_id": task.id, "db": str(tmp_path / "kanban.db"), "run_id": task.current_run_id,
+               "claim_lock": task.claim_lock, "workspace": str(tmp_path), "workspaces_root": str(tmp_path),
+               "profile": "default", "branch": None, "tenant": None, "goal_mode": False, "max_runtime_seconds": None}
+    done = subprocess.run(
+        [sys.executable, "-c", _MANAGED, source, json.dumps(context if source == "kanban" else None)], cwd=_REPO_ROOT,
+        env={k: v for k, v in os.environ.items() if not k.startswith("HERMES_KANBAN_")}, capture_output=True, text=True,
+        encoding="utf-8", timeout=120, check=False)
+    reports = [json.loads(line[7:]) for line in done.stdout.splitlines() if line.startswith("REPORT ")]
+    owned = ["dispatched_worker", True, task.id, True, True, task.id]
+    assert reports == [owned if source == "kanban" else ["cli", False, None, False, False, ""]], done.stderr[-3000:]
+
+
+# The managed worker's own ``execute``, with ``records.executions: on`` in the config it was started with, stopped at the
+# first call after the card is bound. The owner's RPC is faked: no gateway runs here.
+_MANAGED = """
+import json, os, sys
+from agent import managed_worker as m
+def report():
+    from agent import delegation_context as dc
+    from agent.execution import current
+    now = current()
+    print("REPORT", json.dumps([now.kind, now.owns_card, now.task_id, dc.owns_kanban_worker_authority(),
+                                dc.is_dispatcher_owned_worker_context(), dc.owned_kanban_task()]), flush=True)
+    os._exit(0)
+bind = m.bind_worker_policy
+def bind_then_fake(frame):  # the policy refuses to bind once the modules faked here are loaded
+    bind(frame)
+    from agent import runtime_session_store as store
+    from terminal_backends.process_registry import process_registry
+    process_registry.recover_from_checkpoint = report
+    store.WorkerRPC = lambda home: lambda *a, **k: {"owner_epoch": 1}
+    store.RuntimeSessionStore = lambda *a: type("Store", (), {})()
+m.bind_worker_policy = bind_then_fake
+scope = {"session_id": "s", "execution_id": "e", "generation": 1, "epoch": 1}
+policy = {"source": sys.argv[1], "kanban_json": sys.argv[2], "config_json": '{"records": {"executions": "on"}}'}
+m.execute({"home": os.environ["HERMES_HOME"], "scope": scope, "policy": policy, "route": "r", "ignore_user_config": False,
+           "safe_mode": False}, None)
+"""
 
 
 def test_a_delegate_child_is_a_child_of_what_started_it(worker):

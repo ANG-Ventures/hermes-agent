@@ -227,6 +227,19 @@ records:
 
 Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. With `records.prs` in `shadow` or `on`, `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
 
+`records.executions` is separate: each profile's own `config.yaml` sets it. It chooses how Hermes decides whether the running code is a card's worker or something that worker started:
+
+```yaml
+records:
+  executions: "off"
+```
+
+| Value | Effect |
+|---|---|
+| `"off"` | Environment variables and context flags decide (default) |
+| `"shadow"` | The same, and `record_mismatch name=executions` is logged where the typed value would answer differently |
+| `"on"` | The typed value decides |
+
 ## Environment Variable Substitution
 
 You can reference environment variables in `config.yaml` using `${VAR_NAME}` syntax:
