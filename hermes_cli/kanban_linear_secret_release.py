@@ -255,7 +255,7 @@ def release(conn: sqlite3.Connection, card: str, field: str, *, reason: str, ope
 def triage(copy: sqlite3.Connection, *, keep_sent: bool = False) -> list[dict]:
     """Every text of the migration set that egress refuses, or would but for its release:
     ``{card, field, rules, known, length, state, releasable}``, never any part of the text. ``state``: released, refused, or
-    masked (:mod:`hermes_cli.kanban_linear_mask`: Linear gets it with marked lines). ``known``: the classes of
+    masked (:mod:`hermes_cli.kanban_linear_mask`: Linear gets it up to a mark). ``known``: the classes of
     the known secret values in it (``recorded``: refused for one that is gone from the stores). ``copy`` is a disposable
     clone of the board (``kanban_db_connect.linear_dry_run_copy``): a board not enrolled gets a fresh enrollment's cohort in it
     (``keep_sent``: of a ``reenrol_continues`` board)."""
