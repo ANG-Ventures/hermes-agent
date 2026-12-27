@@ -24,6 +24,10 @@ A host loop passes the agent start line (``studio_load``), which protects this h
 that exemption ends at ``kanban.worker_loop_max_stubs`` running stubs of the board: past it a start asks the line like
 any other. The stub is still what starts, never a full loop in its place. An operator's ``kanban admit`` is not counted
 against that number, and while the line holds it starts host loops only (:func:`held_reason`, t_80e24f69).
+
+A native lane with ``foreign_lane.pool_host: true`` (cc-worker, t_2bdd2c0b) has no agent loop here either: its lane
+runs on whatever pool host its card is placed on, from that host's skills mirror. So it is a host loop on every pool
+host, whatever the card's line, the switch and the readiness table say, and counts as one stub.
 """
 
 from __future__ import annotations
@@ -129,7 +133,8 @@ def loop_hosts(conn: sqlite3.Connection, row: Any, only: Any, plan: Any, assigne
     those that serve ``assignee``, can hold ``board``, are open to new work (a full one is; a drained, excluded,
     unreachable or fwa-held one is not) and have not refused it. Placement and the wake both ask here."""
     from hermes_cli import kanban_db as kb, kanban_pause_hold
-    left = fit_hosts(row["body"]) - refused_by(conn, row["id"])
+    from hermes_cli.kanban_native_worker import lane_on_pool
+    left = frozenset(plan.hosts) if lane_on_pool(assignee) else fit_hosts(row["body"]) - refused_by(conn, row["id"])
     names = {str(h).lower() for h in (plan.hosts if only is None else only)}
     board = kb._normalize_board_slug(board) or kb.get_current_board()
     return [n for n, host in plan.hosts.items() if n in left and n.lower() in names and assignee in host.profiles
@@ -156,12 +161,29 @@ def host_left(conn: sqlite3.Connection, board: Optional[str], rows: Any, plan: A
     return bool(loop_hosts(conn, row, only, plan, task.assignee, board, cache)), pin
 
 
+def _pool_name(host: Any) -> Optional[str]:
+    """The name of a pool host, or a card's route while no host is chosen yet; None for this host."""
+    from hermes_cli.kanban_worker_hosts import is_pool_host
+    name = getattr(host, "name", host)
+    return name if is_pool_host(name) and host != "local" else None
+
+
+def _lane_there(assignee: Optional[str], host: Any) -> bool:
+    """Whether ``assignee`` is a native lane that runs on ``host``, a pool host or a route to one. Not on this
+    computer's own pool entry when the board is here by a move: that lane would run on the board's home."""
+    from hermes_cli import kanban_coordinator as kco
+    from hermes_cli.kanban_native_worker import lane_on_pool
+    name = _pool_name(host)
+    if name is None or not lane_on_pool(assignee):
+        return False
+    return not (kco.guest_home() and str(name).lower() == kco.own_pool_host())
+
+
 def wanted(body: Optional[str], host: Any) -> bool:
     """Whether the card's line, or without one the switch, puts its loop on ``host``: the placed pool host, or the card's
     route (a string) while no host is chosen yet, which then stands for any green host."""
-    from hermes_cli.kanban_worker_hosts import is_pool_host
-    name = getattr(host, "name", host)
-    if not is_pool_host(name) or host == "local":
+    name = _pool_name(host)
+    if name is None:
         return False
     fit = fit_hosts(body)
     return bool(fit) if isinstance(host, str) else name in fit
@@ -186,9 +208,11 @@ def _door_hosts(url: Optional[str]) -> Optional[frozenset[str]]:
 def loops_on_host(conn: sqlite3.Connection, task: Any, host: Any) -> bool:
     """Whether ``task``, on the route it carries, runs its agent loop on ``host`` (see :func:`wanted`). A card that stays
     here imports no loop code. A host that refused it is out, and every host once it is :func:`overdue`. A delegation unit is a runner of its own, never this loop."""
+    from hermes_cli.kanban_delegations_board import conn_is_delegations
+    if _lane_there(task.assignee, host):
+        return not conn_is_delegations(conn)
     if not wanted(task.body, host):
         return False
-    from hermes_cli.kanban_delegations_board import conn_is_delegations
     from hermes_cli.kanban_loop_stub import login_url, opted_in
 
     def among(hosts: frozenset[str]) -> bool:
@@ -226,9 +250,7 @@ def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: O
     the stub cap out: only where the loop runs."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_graph import running_host_loops
-    if assignee and native_off_home(assignee, host):
-        return True
-    if not assignee or not wanted(row["body"], host):
+    if not assignee or not (wanted(row["body"], host) or _lane_there(assignee, host)):
         return False
     if capped and _default_is_host() and running_host_loops(conn) >= _max_stubs():
         return False
@@ -242,24 +264,6 @@ def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: O
     if fallback is not None:
         task.model_override, task.provider_override = fallback[0]
     return loops_on_host(conn, task, host)
-
-
-def native_off_home(assignee: str, host: Any) -> bool:
-    """On a home the board moved to: whether ``assignee``'s native lane runs on another computer when placed on
-    ``host`` (a pool host other than this computer, or a route while none is chosen). Such a lane
-    (``foreign_lane.pool_host: true``) runs over ssh on its host and has no agent loop, so nothing of it runs here."""
-    from hermes_cli import kanban_coordinator as kco
-    from hermes_cli.kanban_native_worker import runs_on_pool, worker_command
-    from hermes_cli.kanban_worker_hosts import is_pool_host
-    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
-    name = getattr(host, "name", host)
-    if not is_pool_host(name) or host == "local" or not kco.guest_home() or str(name).lower() == kco.own_pool_host():
-        return False
-    try:
-        home = resolve_profile_env(normalize_profile_name(assignee))
-    except FileNotFoundError:
-        return False
-    return worker_command(home) is not None and runs_on_pool(home)
 
 
 def requeue_refused(conn: sqlite3.Connection) -> None:

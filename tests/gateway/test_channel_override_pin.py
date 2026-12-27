@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import gateway.run as gateway_run
-from gateway.channel_pin import fallback_chain_for_source, pick_refusal
+from gateway.channel_pin import declares_fallback, fallback_chain_for_source, pick_refusal
 from gateway.config import ChannelOverride, Platform, load_gateway_config
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
@@ -120,6 +120,11 @@ def test_a_config_edit_reaches_the_next_turn_without_a_restart(make_runner, lane
 def test_a_chain_without_usable_rungs_never_becomes_the_root_chain(make_runner, declared):
     runner = make_runner(model="opus", provider="channel-lane", fallback_providers=declared)
     assert fallback_chain_for_source(runner, _post()) is None
+
+
+def test_a_mapping_typed_without_its_dash_means_no_fallback():
+    override = ChannelOverride.from_dict({"model": "opus", "fallback_providers": OWN_CHAIN[1]})
+    assert override.fallback_providers == [] and declares_fallback(override) is True
 
 
 @pytest.mark.parametrize("pin", [True, None])

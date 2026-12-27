@@ -10506,9 +10506,9 @@ def _default_spawn(
         env.pop(_kb.SHIM_MODEL_CAPPED_FROM_ENV, None)
     elif native_lane:
         cmd = _kb._native_worker_argv(task, env.get("HERMES_HOME"))
-        # Pin the runner to the tree THIS dispatcher imports, so the code that
-        # chose the native path is the code that runs it. The runner drops it
-        # again before it starts the lane.
+        _book_host_loop(task, board, placement)     # a lane on its pool host counts as a stub
+        # Pin the runner to the tree THIS dispatcher imports, so the code that chose the native path is the code that
+        # runs it. The runner drops it again before it starts the lane.
         env["PYTHONPATH"] = project_root_str()
     elif _klh.wanted(task.body, "portable") and _book_host_loop(task, board, placement):
         # The same worker command, run on the host behind a stub with this pid.

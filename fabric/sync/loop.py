@@ -352,7 +352,9 @@ class SyncLoop:
             if result in ("applied", "repeat"):
                 after.head, after.version, after.rows = position["head"], position["version"], position["row_count"]
             elif result == "tail" and not self._mine(position, lease):
+                # Filed as a tail, which keeps rows only: a tree this batch carried is in no copy, and stays owed.
                 after.tail = True
+                after.tree_due |= batch["session_export"].get("lcm", _NO_TREE) is not _NO_TREE
             elif result == "refused":
                 logger.error("push session=%s refused: %s", session_id, answer["reason"])
                 return False
@@ -393,7 +395,7 @@ class SyncLoop:
             return fresh
         if position["epoch"] >= epoch:
             found = same or fresh
-            found.sure, found.tail, found.tree_due = True, True, False
+            found.sure, found.tail = True, True     # a summary tree that was owed stays owed: ``_batch``
             return found
         base = source.pulled(session_id)
         if base is not None and base["epoch"] == position["epoch"]:
@@ -432,9 +434,16 @@ class SyncLoop:
         if compacted:
             self._tree = None       # a tree read before this compaction lacks its nodes
         old_tree, moved_tree = sent.old_tree, sent.moved_tree
-        tree, tree_due = sent.tree, not sent.tail and (sent.tree_due or compacted)
+        tree, tree_due = sent.tree, sent.tree_due or compacted
         more = not delta.complete
-        if tree_due and delta.complete:
+        if tree_due and delta.complete and sent.tail:
+            # A tail carries rows only. While this store has a tree the copy was never sent, the tree stays owed and
+            # the version is not acknowledged: a pull here would replace the only copy of it.
+            try:
+                tree_due = source.tree(session_id) is not None
+            except Exception as error:  # health: allow BLE001 -- a plugin's store; owed until it can be read
+                logger.error("push session=%s: its summary tree cannot be read yet: %s", session_id, error)
+        elif tree_due and delta.complete:
             try:
                 piece, tree, done = self._tree_piece(source, session_id, tree, old_tree and not moved_tree)
             except Exception as error:  # health: allow BLE001 -- a plugin's store; the rows go without the tree

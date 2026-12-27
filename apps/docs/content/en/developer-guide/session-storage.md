@@ -492,6 +492,8 @@ with open_persistence_reader("coder") as reader:
     count = reader.sessions.count_sessions()
 ```
 
+`persistence.provider` in a profile's `config.yaml` names the backend: `sqlite` (the default) or `sqlite-sessions`. An unknown name raises `ValueError` on the handle's first use. `sqlite-sessions` is being built: it will keep a session that is in use in a SQLite file of its own, for the session sources listed under `persistence.sessions.sources` (a list of names such as `telegram`, `cron`, `subagent`; anything else is refused by its key). Session files do not exist yet, so today it behaves exactly as `sqlite` whatever the list says, with the same `state.db` schema, and one INFO line says so when the list is not empty.
+
 Handles on one agent share one backend per process. Opening a handle touches no file: the store opens on the handle's first use, or at once with `open_persistence(scope, eager=True)`, so an unopenable store raises its typed error there.
 
 ### Create and Manage Sessions

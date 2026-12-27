@@ -703,6 +703,11 @@ def test_slash_typed_in_a_chat_is_answered_by_the_boards_home(hosts):
     hosts("a")
     assert {rest: kco.run_slash(rest) for rest in at_home} == at_home
     made = kco.run_slash("--board default create 'typed on a' --assignee alpha", session_id="sess-a")
+    # a caller that acts on the new card gets its id from the create on the home; a refusal that repeats the words has none
+    text, second = kco.run_slash_created("--board default create 'a card to act on' --assignee alpha", session_id="sess-a")
+    assert second and text.startswith(f"Created {second}")
+    refused, none = kco.run_slash_created(f"create Draft --assignee alpha --parent 'Created {task}'", session_id="sess-a")
+    assert none is None and f"Created {task}" in refused
     assert "is not sent there" in kco.run_slash("--board default gc")
     assert kco.run_slash("dispatch-pause --reason x", chat_admin=False) == kanban.chat_admin_refusal("dispatch-pause", "allow_admin_from")
     from hermes_cli import kanban_db_notify as kbn
