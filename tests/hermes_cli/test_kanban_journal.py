@@ -100,6 +100,19 @@ def test_reader_gives_the_commit_order_and_leaves_older_lines_in_place(journal_e
         "old1", "old2", "b", "c", "old3", "d", "e", "too late to sort", "f"]
 
 
+def test_reader_does_not_hold_the_lines_from_before_seq(journal_env):
+    """The default board has 2 GB of them."""
+    kanban_journal, jdir = journal_env
+    jdir.mkdir()
+    path = jdir / "b1.jsonl"
+    path.write_text(json.dumps({"ts": 1.0, "kind": "old"}) + "\n")
+    entries = kanban_journal.read_entries("b1")
+    with path.open("a") as handle:      # the reader has not come this far when it gives the first line
+        first = next(entries)
+        handle.write(json.dumps({"ts": 1.0, "kind": "added"}) + "\n")
+    assert [first["kind"], *(e["kind"] for e in entries)] == ["old", "added"]
+
+
 def test_append_is_concurrency_safe(journal_env):
     """O_APPEND: separate writers interleave whole lines, never shred each other."""
     import threading

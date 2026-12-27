@@ -1,7 +1,8 @@
-"""One log line for a board write that waited for the write lock, or held it, for 1 s or more (t_49f10888).
+"""One log line for a board write that waited for the write lock, held it, or wrote its journal lines, for 1 s or more
+(t_49f10888).
 
 Every worker writes through one lock per board, and nothing recorded who holds it for long. ``state.db`` has the same
-idea in ``persistence/sqlite/_state/lockowners.py``. A hold is a WARNING; a wait alone is INFO, because on a busy board
+idea in ``persistence/sqlite/_state/lockowners.py``. A hold is a WARNING; the others alone are INFO, because on a busy board
 most writes wait, and errors.log keeps only a few hours.
 
 The line also says which board, and where a hold went (t_0413fb9d): ``statements`` (inside ``execute``), ``journal``
@@ -85,7 +86,7 @@ class TxnClock:
         wait_s = (self._begun or now) - self._asked
         free = self._released or now
         hold_s = free - self._begun if self._begun else 0.0
-        if wait_s < SLOW_S and hold_s < SLOW_S:
+        if max(wait_s, hold_s, self._journal_after) < SLOW_S:
             return
         frame = sys._getframe(1)        # back to the function that holds the ``with write_txn(...)`` block
         while frame.f_back and (frame.f_code.co_filename in (__file__, contextlib.__file__)

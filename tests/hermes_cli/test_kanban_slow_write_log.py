@@ -121,13 +121,13 @@ def test_a_slow_journal_append_is_named(board, caplog, monkeypatch):
 @pytest.mark.requires_wal
 def test_a_slow_write_to_the_journal_file_is_not_part_of_the_hold(board, caplog, monkeypatch):
     conn, tid = board
-    monkeypatch.setattr(kanban_slow_write, "SLOW_S", 0.0)
     monkeypatch.setattr(kanban_journal.OpenJournal, "write_out", lambda _self: threading.Event().wait(1.1))  # health: allow HX013 -- the length of the write is the behaviour under test
     with kbc.write_txn(conn):
         kb._append_event(conn, tid, "edited", {})
     found = _detail(caplog)
     assert float(found["journal_after_s"]) >= 1.1 > float(found["checkpoint_s"])
-    assert float(found["hold_s"]) < 1.1
+    [(level, _wait, hold_s, _verb, _pid)] = _slow(caplog)
+    assert level == "INFO" and hold_s < 1
 
 
 @pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 51, 0), reason="wal_checkpoint(NOOP) is SQLite 3.51")

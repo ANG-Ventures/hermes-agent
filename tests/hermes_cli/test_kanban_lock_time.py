@@ -1,4 +1,5 @@
 """The board's one write lock is not held while the disk is slow (t_5f2a0f7b)."""
+import errno
 import json
 import os
 import signal
@@ -288,6 +289,51 @@ def test_a_rollback_leaves_no_line(board, journal_fds, nested):
         kb._journal_append(conn, tid, "kept", {})
     assert [name for name, _ in journal_fds] == ["open", "fsync", "close"]
     assert [e["kind"] for e in _entries(conn)][-1:] == ["kept"] and "undone" not in [e["kind"] for e in _entries(conn)]
+
+
+@pytest.mark.requires_wal
+def test_a_caught_savepoint_rollback_drops_its_lines_only(board, journal_fds):
+    conn, tid = board
+    before = len(_entries(conn))
+    with kb.write_txn(conn):
+        kb.add_comment(conn, tid, "ace", "kept 1")
+        with pytest.raises(KeyError):
+            with kb.write_txn(conn, allow_nested=True):
+                kb.add_comment(conn, tid, "ace", "undone")
+                raise KeyError(tid)
+        with kb.write_txn(conn, allow_nested=True):
+            kb.add_comment(conn, tid, "ace", "kept 2")
+    said = [e["payload"]["body"] for e in _entries(conn)[before:] if e["kind"] == "comment_body"]
+    assert said == ["kept 1", "kept 2"] == [r[0] for r in conn.execute("SELECT body FROM task_comments ORDER BY id")]
+    assert [name for name, _ in journal_fds] == ["open", "fsync", "close"]      # still one per transaction
+
+
+@pytest.mark.requires_wal
+@pytest.mark.parametrize("full", [False, True])
+def test_a_short_write_loses_no_line_or_says_how_many(board, monkeypatch, caplog, full):
+    """The disk takes the first line only; then the rest, or no more (a full disk)."""
+    conn, tid = board
+    path, calls, real = kanban_journal.journal_path(kb._journal_board_slug(conn)), [], os.write
+    before, health = len(_entries(conn)), kanban_journal.journal_health()
+
+    def write(fd, data):
+        if os.fstat(fd).st_ino != path.stat().st_ino:
+            return real(fd, data)
+        calls.append(data)
+        if len(calls) == 1:
+            return real(fd, data[:data.index(b"\n") + 1])
+        if full:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(fd, data)
+
+    monkeypatch.setattr(os, "write", write)
+    with kb.write_txn(conn):
+        for kind in ("one", "two", "three"):
+            kb._journal_append(conn, tid, kind, {})
+    now, lost = kanban_journal.journal_health(), 2 if full else 0
+    assert [e["kind"] for e in _entries(conn)[before:]] == ["one", "two", "three"][:3 - lost]
+    assert (now["written"] - health["written"], now["failed"] - health["failed"]) == (3 - lost, lost)
+    assert ("2 line(s) lost" in caplog.text) == full
 
 
 @pytest.mark.requires_wal

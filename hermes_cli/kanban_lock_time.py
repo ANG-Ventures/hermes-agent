@@ -14,14 +14,12 @@ from hermes_cli.kanban_slow_write import TimedConnection, TxnClock, journal_step
 
 
 def _open_journal(conn: sqlite3.Connection, board: Optional[str]) -> Optional[kanban_journal.OpenJournal]:
-    """The journal lines of the open ``write_txn``, queued for after COMMIT; a rollback drops them. None
-    when ``write_txn`` has none open on ``conn``: the caller syncs its line itself."""
+    """A place for one journal line of the open ``write_txn``, queued for after COMMIT. Each line has its own, so the
+    rollback of a savepoint drops exactly the lines taken inside it. None when ``write_txn`` has none open on ``conn``:
+    the caller syncs its line itself."""
     entry = kbc._POST_COMMIT.get(id(conn))
     if entry is None or entry[0] is not conn:
         return None
-    for fn in entry[1]:
-        if isinstance(fn, kanban_journal.OpenJournal) and fn.board == board:
-            return fn
     entry[1].append(kanban_journal.OpenJournal(board))
     return entry[1][-1]
 
@@ -41,15 +39,18 @@ def append_journal_line(conn: sqlite3.Connection, board: Optional[str], task_id,
 
 
 def _write_journal(conn: sqlite3.Connection, clock: TxnClock) -> None:
-    """The lines of the write that was just committed, before anything else that can take long: a process killed
-    between COMMIT and here leaves a committed write without its lines."""
+    """The lines of the write that was just committed, in one write per journal file, before anything else that can
+    take long: a process killed between COMMIT and here leaves a committed write without its lines."""
     entry = kbc._POST_COMMIT.get(id(conn))
     if entry is None or entry[0] is not conn:
         return
+    journals: dict = {}
+    for fn in entry[1]:
+        if isinstance(fn, kanban_journal.OpenJournal) and journals.setdefault(fn.board, fn) is not fn:
+            journals[fn.board].take_lines(fn)
     with clock.journal_after_lock():
-        for fn in entry[1]:
-            if isinstance(fn, kanban_journal.OpenJournal):
-                fn.write_out()
+        for journal in journals.values():
+            journal.write_out()
 
 
 def commit(conn: sqlite3.Connection, clock: TxnClock) -> None:
@@ -59,7 +60,7 @@ def commit(conn: sqlite3.Connection, clock: TxnClock) -> None:
     SQLite runs its automatic checkpoint after it has released the write lock but before COMMIT returns, so a slow one
     was counted as a hold (t_0413fb9d). This is the same checkpoint, at the same number of WAL frames and with the same
     ``synchronous``. Before SQLite 3.51 the number of frames cannot be asked for: COMMIT keeps its checkpoint there, as
-    it does on a connection that is not timed."""
+    it does on a connection that is not timed, and the journal lines wait for it."""
     split = isinstance(conn, TimedConnection) and sqlite3.sqlite_version_info >= (3, 51, 0)
     own = conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] if split else 0
     if own <= 0:

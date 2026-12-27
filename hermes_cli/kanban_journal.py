@@ -40,20 +40,25 @@ Format: one JSON object per line, newline-terminated, UTF-8::
      "payload": {"author": "apollo", "body": "...", "session_ref": "a14..."}}
 
 ``seq`` (epoch nanoseconds, taken under the board's write lock) gives the commit order, which is not always the
-order in the file: a board write puts its lines there once the lock is free. :func:`read_entries` sorts by it.
+order in the file: a board write puts its lines there once the lock is free. :func:`read_entries` sorts by it. It is
+the wall clock, as ``ts`` is: lines written while the clock is set back can come out in the wrong order.
 ``ts`` is the epoch the event row was stamped with; replay matches rows by it. ``kind`` mirrors the ``task_events`` vocabulary plus the content-bearing kinds this
 module adds (``comment_body``, ``task_body``, ``result``).
 """
 
 from __future__ import annotations
 
+import errno
 import heapq
 import json
+import logging
 import os
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "journal_dir",
@@ -129,51 +134,59 @@ class OpenJournal:
     def add(self, line: bytes) -> None:
         self._lines.append(line)
 
-    def _write(self) -> None:
+    def take_lines(self, other: OpenJournal) -> None:
+        self._lines += other._lines
+        other._lines = []
+
+    def write_out(self) -> bool:
+        """Put the lines in the file, without the fsync. Never raises; True when all of them are in it."""
         lines, self._lines = self._lines, []
         if not lines:
-            return
-        if self._fd is None:
-            path = journal_path(self.board)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            # O_APPEND: concurrent writers from separate processes interleave
-            # whole lines rather than overwriting each other. The kanban CLI,
-            # the gateway and the dispatcher are all separate processes.
-            self._fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        os.write(self._fd, b"".join(lines))
-        with _stats_lock:
-            _stats["written"] += len(lines)
-            _stats["last_write"] = time.time()
-
-    def write_out(self) -> None:
-        """Put the lines in the file, without the fsync. Never raises."""
+            return True
+        data, done, lost = b"".join(lines), 0, 0
         try:
-            self._write()
+            if self._fd is None:
+                path = journal_path(self.board)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                # O_APPEND: concurrent writers from separate processes interleave
+                # whole lines rather than overwriting each other. The kanban CLI,
+                # the gateway and the dispatcher are all separate processes.
+                self._fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            while done < len(data):     # a write may take only a part, on a nearly full disk for one
+                taken = os.write(self._fd, data[done:])
+                if not taken:
+                    raise OSError(errno.EIO, "the journal file takes no more bytes")
+                done += taken
         except (OSError, ValueError) as exc:
-            _note_failure(exc)
-
-    def sync_and_close(self) -> None:
-        # fsync, not just flush: the incident's failure mode was an
-        # abrupt loss of the whole directory tree, and a write sitting
-        # in the page cache is a write that did not happen.
-        try:
-            self._write()
-            if self._fd is not None:
-                os.fsync(self._fd)
-        finally:
-            self.close()
+            lost = data.count(b"\n", done)
+            _note_failure(exc, lost)
+        if lost < len(lines):
+            with _stats_lock:
+                _stats["written"] += len(lines) - lost
+                _stats["last_write"] = time.time()
+        return not lost
 
     def close(self) -> None:
         fd, self._fd = self._fd, None
         if fd is not None:
             os.close(fd)
 
-    def __call__(self) -> None:
-        """Write what :meth:`write_out` has not, then the fsync owed for the lines. Never raises."""
+    def __call__(self) -> bool:
+        """Write what :meth:`write_out` has not, then the fsync owed for the lines. Never raises; False when one failed."""
+        written = self.write_out()
+        # fsync, not just flush: the incident's failure mode was an
+        # abrupt loss of the whole directory tree, and a write sitting
+        # in the page cache is a write that did not happen.
         try:
-            self.sync_and_close()
-        except (OSError, ValueError) as exc:
+            try:
+                if self._fd is not None:
+                    os.fsync(self._fd)
+            finally:
+                self.close()
+        except OSError as exc:
             _note_failure(exc)
+            return False
+        return written
 
     __del__ = close
 
@@ -222,20 +235,17 @@ def append(
     if into is not None:        # the caller has the board's write lock: no file, and no wait for a thread that writes one
         into.add(data)
         return True
-    try:
-        with _write_lock:
-            journal = OpenJournal(board)
-            journal.add(data)
-            journal.sync_and_close()
-    except (OSError, ValueError) as exc:
-        _note_failure(exc)
-        return False
-    return True
+    with _write_lock:
+        journal = OpenJournal(board)
+        journal.add(data)
+        return journal()
 
 
-def _note_failure(exc: BaseException) -> None:
+def _note_failure(exc: BaseException, lost: int = 0) -> None:
+    """``lost``: how many lines did not get into the file."""
+    logger.warning("kanban journal: %d line(s) lost: %s", lost, exc)
     with _stats_lock:
-        _stats["failed"] += 1
+        _stats["failed"] += lost or 1
         _stats["last_error"] = exc.__class__.__name__ + ": " + str(exc)
 
 
@@ -252,6 +262,9 @@ def read_entries(board: Optional[str], *, since: float = 0.0) -> Iterator[dict]:
     newest = 0
     for n, record in enumerate(_file_entries(board, since)):
         seq = record.get("seq")
+        if not late and not isinstance(seq, int):       # the lines from before ``seq``, gigabytes of them: not held here
+            yield record
+            continue
         key = seq if isinstance(seq, int) else newest
         newest = max(newest, key)
         heapq.heappush(late, (key, n, record))
