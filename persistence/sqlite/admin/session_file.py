@@ -11,7 +11,6 @@ file is the home file's word (``sessions.file_state``), never the directory's. N
 from __future__ import annotations
 
 import ctypes
-import fcntl
 import hashlib
 import logging
 import os
@@ -251,6 +250,8 @@ def full_flush(path: Path) -> None:
     in this process: opening and closing a file cancels the POSIX locks of every connection the process has on it."""
     if sys.platform != "darwin":
         return
+    import fcntl  # not on Windows, and this module is loaded with the backend on every system
+
     descriptor = os.open(path, os.O_RDONLY)
     try:
         fcntl.fcntl(descriptor, fcntl.F_FULLFSYNC)

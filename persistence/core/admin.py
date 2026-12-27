@@ -405,7 +405,7 @@ class ProfileRepairAdmin(Protocol):
 
     def fold_session(self, session_id: str, *, offline: bool = False,
                      on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
-        """Check a session's file back into the store. ``busy`` when the file is being written. ``offline`` reads the file without marking it, for a home whose processes are stopped. ``SessionFileRefused``: ``state`` (it has no file), ``differs`` (the store and the file did not compare equal; the session stays in its file). ``SessionFileMissing``: the file is not there, and is not made again. ``SessionFileDamaged``: the file cannot be read; the session keeps what the store holds and the file is kept in the trash. ``on_step``: ``fold:1`` to ``fold:4``."""
+        """Check a session's file back into the store. ``busy`` when the file is being written. ``offline`` reads the file without marking it, for a home whose processes are stopped. ``SessionFileRefused``: ``state`` (the registry does not name this file as the session's), ``home_written`` (the store holds a message of the session written after the heat; nothing is deleted), ``differs`` (the store and the file did not compare equal); in each the session stays in its file. ``SessionFileMissing``: the file is not there, and is not made again. ``SessionFileDamaged``: the file cannot be read; the session keeps what the store holds and the file is kept in the trash. ``on_step``: ``fold:1`` to ``fold:4``."""
         ...
 
     def sweep_session_files(self, *, now: Optional[float] = None) -> dict[str, int]:

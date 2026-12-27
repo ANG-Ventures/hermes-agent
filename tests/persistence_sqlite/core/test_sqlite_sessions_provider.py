@@ -11,6 +11,7 @@ from contextlib import closing
 import pytest
 
 import persistence_assembly
+from persistence.conversation.sessions import SessionQuery, SessionWindow
 from persistence.conversation.usage import TokenCounts, UsageDelta
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.persistence_sqlite.conftest import profile_home
@@ -214,6 +215,8 @@ def test_a_browse_of_a_previous_release_store_is_served_without_the_pieces(provi
     with persistence_assembly.open_persistence_reader(home, check_drift=True) as reader:
         reader.ready()
         assert _read(reader) == [message["content"] for message in TURN] + ["idle"]
+        # The sidebar's listing: its column list comes from the schema too (Prism 2eb5b4cb6070).
+        assert len(reader.sessions.list_sessions(SessionQuery(), SessionWindow(limit=10), compact_rows=True)) == 1
     assert persistence_assembly.open_store_admin(home / "state.db").schema_drift_reason() is None
     assert _facts(home) == before
 

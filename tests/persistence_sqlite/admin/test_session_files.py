@@ -251,6 +251,90 @@ def test_a_fold_whose_two_sides_differ_stops_and_leaves_the_session_in_its_file(
         assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 4
 
 
+def test_a_fold_refuses_to_delete_a_message_written_to_the_home_file_after_the_heat(backend, scope_a, caplog):
+    """No turn is routed to a session file yet, so a turn on a heated session lands in ``state.db``: the fold stops
+    instead of deleting it (Prism f22488055840)."""
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+    seed_messages(backend.open(scope_a), "one", {"role": "user", "content": "written at home"})
+    with caplog.at_level(logging.ERROR, logger="hermes_state"), pytest.raises(SessionFileRefused) as refused:
+        admin.fold_session("one")
+    assert refused.value.reason == "home_written"
+    assert len([record for record in caplog.records if "fold of session one stopped" in record.getMessage()]) == 1
+    assert _registry(scope_a, "one")[0] == "file"
+    assert not session_file.retired(session_file.path_for(_home(scope_a), "one"), "one")
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:
+        assert conn.execute("SELECT content FROM messages WHERE session_id = 'one' ORDER BY id").fetchall()[-1] == ("written at home",)
+
+
+def test_a_fold_overtaken_by_another_changes_nothing(backend, scope_a):
+    """Between this fold's mark and its apply another fold gave the session back to the home file, which then took a
+    message: this fold must not apply the file over it (Prism 9b7970e0f7a6)."""
+    admin = _seeded(backend, scope_a, "one")
+    admin.heat_session("one")
+
+    def overtaken(step):
+        if step == "fold:1":
+            with closing(sqlite3.connect(store_for(scope_a))) as conn:
+                conn.execute("UPDATE sessions SET file_state = NULL WHERE id = 'one'")
+                conn.execute("INSERT INTO messages (id, session_id, role, content, timestamp) VALUES (7, 'one', 'user', 'at home', 9.0)")
+                conn.commit()
+
+    with pytest.raises(SessionFileRefused) as refused:
+        admin.fold_session("one", on_step=overtaken)
+    assert refused.value.reason == "state"
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:
+        assert conn.execute("SELECT content FROM messages WHERE id = 7").fetchone() == ("at home",)
+
+
+@pytest.mark.parametrize("change, named", [
+    ("UPDATE messages SET timestamp = timestamp + 1 WHERE session_id = 'one'", "messages"),
+    ("DELETE FROM tool_attempts", "tool attempts")])
+def test_a_heat_refuses_a_session_changed_while_it_was_copied(backend, scope_a, change, named):
+    """Every column of every message and the tool attempts are compared before the registry names the file (Prism
+    da7b67bb8856, 31296c247fdf)."""
+    admin = _seeded(backend, scope_a, "one")
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:
+        conn.execute("INSERT INTO tool_attempts SELECT MIN(id), 'call', 'attempt' FROM messages")
+        conn.commit()
+
+    def changed(step):
+        if step == "heat:2":
+            with closing(sqlite3.connect(store_for(scope_a))) as conn:
+                conn.execute(change)
+                conn.commit()
+
+    with pytest.raises(SessionFileRefused) as refused:
+        admin.heat_session("one", on_step=changed)
+    assert refused.value.reason == "changed" and named in str(refused.value)
+    assert _registry(scope_a, "one") == (None, None) and _files(scope_a) == []
+    assert admin.heat_session("one").status == "heated"
+
+
+def test_a_refused_heat_leaves_the_file_another_heat_registered(backend, scope_a):
+    """While this heat was between its copy and the registry, another heat put its own file at the path and
+    registered it: this one is refused and trashes nothing (Prism 07d70c181d83)."""
+    admin = _seeded(backend, scope_a, "one")
+    path = session_file.path_for(_home(scope_a), "one")
+
+    def other_heat(step):
+        if step == "heat:2":
+            theirs = path.with_suffix(".theirs")
+            theirs.write_bytes(path.read_bytes())
+            os.replace(theirs, path)  # another inode at the path
+            with closing(sqlite3.connect(store_for(scope_a))) as conn:
+                conn.execute("UPDATE sessions SET file_state = 'file' WHERE id = 'one'")
+                conn.execute("INSERT INTO session_file_positions VALUES ('one', ?, ?, 1, NULL)",
+                             (path.stat().st_dev, path.stat().st_ino))
+                conn.commit()
+
+    with pytest.raises(SessionFileRefused) as refused:
+        admin.heat_session("one", on_step=other_heat)
+    assert refused.value.reason == "changed" and _files(scope_a) == ["one.db"]
+    assert _registry(scope_a, "one") == ("file", (path.stat().st_dev, path.stat().st_ino))
+    assert admin.fold_session("one").status == "folded"
+
+
 def test_an_offline_fold_reads_the_file_and_does_not_mark_it(backend, scope_a):
     admin = _seeded(backend, scope_a, "one")
     before = _digests(scope_a)

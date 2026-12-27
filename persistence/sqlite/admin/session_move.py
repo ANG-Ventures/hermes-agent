@@ -14,11 +14,11 @@ import logging
 import os
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
-from persistence.core.admin import SessionFileMove
+from persistence.core.admin import SESSION_ID_BLOCK, SessionFileMove
 from persistence.core.errors import NotFound, SessionFileDamaged, SessionFileMissing, SessionFileRefused
 from storage_errors import is_sqlite_lock_error
 
@@ -80,31 +80,33 @@ def _position(file: sqlite3.Connection, path: Path) -> tuple[int, int, int, Opti
     return found.st_dev, found.st_ino, version, mark[0] if mark else None
 
 
-def _digest(conn: sqlite3.Connection, session_id: str) -> tuple[int, str]:
+def _digest(conn: sqlite3.Connection, session_id: str, whole: bool) -> tuple[int, str]:
     count, digest = 0, hashlib.sha256()
-    for row in conn.execute("SELECT id, message_uid, active, compacted FROM messages WHERE session_id = ? ORDER BY id",
-                            (session_id,)):
+    names = ", ".join(sorted(_columns(conn, "messages"))) if whole else "id, message_uid, active, compacted"
+    for row in conn.execute(f"SELECT {names} FROM messages WHERE session_id = ? ORDER BY id", (session_id,)):
         count += 1
         digest.update(repr(tuple(row)).encode())
     return count, digest.hexdigest()
 
 
 def differences(home: sqlite3.Connection, file: sqlite3.Connection, session_id: str, *,
-                columns: Iterable[str] = session_file.TURN_OWNED_COLUMNS, position: bool = True) -> list[str]:
+                columns: Iterable[str] = session_file.TURN_OWNED_COLUMNS, position: bool = True,
+                whole: bool = False) -> list[str]:
     """What the home file and the session's file do not hold alike, in the caller's snapshot of each: the message
-    rows (their count and a digest of every row's id, uid, ``active`` and ``compacted``), ``columns`` of the session
-    row, the usage rows, and with ``position`` the version the home file says it copied against the file's own."""
+    rows (their count and a digest of every row's id, uid, ``active`` and ``compacted``; of every column with
+    ``whole``), ``columns`` of the session row, the tool attempts, the usage rows, and with ``position`` the version
+    the home file says it copied against the file's own."""
     found = []
-    if _digest(home, session_id) != _digest(file, session_id):
+    if _digest(home, session_id, whole) != _digest(file, session_id, whole):
         found.append("messages")
     names = sorted(set(columns) & set(_columns(home, "sessions")) & set(_columns(file, "sessions")))
     select = f"SELECT {', '.join(names)} FROM sessions WHERE id = ?"
     rows = [conn.execute(select, (session_id,)).fetchone() for conn in (home, file)]
     if None in rows or tuple(rows[0]) != tuple(rows[1]):
         found.append("the session row")
-    if {tuple(row) for row in home.execute(_USAGE, (session_id,))} != {
-            tuple(row) for row in file.execute(_USAGE, (session_id,))}:
-        found.append("usage")
+    for name, sql in (("tool attempts", _ATTEMPTS), ("usage", _USAGE)):
+        if {tuple(row) for row in home.execute(sql, (session_id,))} != {tuple(row) for row in file.execute(sql, (session_id,))}:
+            found.append(name)
     if position:
         copied = home.execute("SELECT version FROM session_file_positions WHERE session_id = ?", (session_id,)).fetchone()
         if copied is None or copied[0] != file.execute("SELECT version FROM session_copy_clock").fetchone()[0]:
@@ -129,6 +131,16 @@ def apply(home: sqlite3.Connection, file: sqlite3.Connection, session_id: str, p
     deleted where the file no longer has them. Then the tool attempts, the usage rows, the prompt texts, the
     turn-owned columns of the session row and the position row. A row of the home file that is already the file's
     is not written, so applying twice changes nothing."""
+    found = os.stat(path)
+    if home.execute("SELECT 1 FROM sessions s JOIN session_file_positions p ON p.session_id = s.id WHERE s.id = ? AND "
+                    "s.file_state = 'file' AND p.device = ? AND p.inode = ?",
+                    (session_id, found.st_dev, found.st_ino)).fetchone() is None:
+        # Another fold finished, or another heat made another file, since the caller read the registry.
+        raise SessionFileRefused("state", f"the registry no longer names {path} as the file of session {session_id!r}")
+    # The home file numbers its own rows above every block, so a row of this session above its block that the file
+    # does not have was written to the home file after the heat (no turn is routed to the file yet): it is not the
+    # file's to delete.
+    block = home.execute("SELECT MAX(first_id) FROM session_id_blocks WHERE session_id = ?", (session_id,)).fetchone()[0]
     names = [name for name in _columns(file, "messages") if name in _columns(home, "messages")]
     rest = [name for name in names if name != "id"]
     upsert = (f"INSERT INTO messages ({', '.join(names)}) VALUES ({', '.join('?' * len(names))}) "
@@ -141,6 +153,9 @@ def apply(home: sqlite3.Connection, file: sqlite3.Connection, session_id: str, p
         changed += home.execute(upsert, tuple(row)).rowcount
     for (row_id,) in home.execute("SELECT id FROM messages WHERE session_id = ?", (session_id,)).fetchall():
         if row_id not in kept:
+            if block is not None and row_id >= block + SESSION_ID_BLOCK:
+                raise SessionFileRefused("home_written", f"state.db holds message {row_id} of session {session_id!r}, "
+                                                         f"written after the session went to {path}")
             changed += home.execute("DELETE FROM messages WHERE id = ?", (row_id,)).rowcount
     _sync_small(home, file, "tool_attempts", _ATTEMPTS, session_id)
     _sync_small(home, file, "session_model_usage", _USAGE, session_id)
@@ -196,7 +211,7 @@ def heat(admin: AdminFile, session_id: str, *, source: Optional[str] = None,
     def register(conn: sqlite3.Connection) -> None:
         if position[:2] != _position(reader, path)[:2]:
             raise SessionFileRefused("changed", f"{path} is not the file this heat made")
-        if found := differences(conn, reader, session_id, columns=_columns(conn, "sessions"), position=False):
+        if found := differences(conn, reader, session_id, columns=_columns(conn, "sessions"), position=False, whole=True):
             raise SessionFileRefused("changed", f"session {session_id!r} was written while it was copied "
                                                 f"({', '.join(found)}): heat it again")
         if conn.execute("UPDATE sessions SET file_state = 'file' WHERE id = ? AND file_state IS NULL",
@@ -220,10 +235,22 @@ def heat(admin: AdminFile, session_id: str, *, source: Optional[str] = None,
             with closing(session_file.open_reader(path, session_id)) as reader:
                 holder._execute_write(register)
         except SessionFileRefused:
-            session_file.to_trash(path)
+            _put_aside(holder, session_id, path, position)
             raise
         on_step("heat:3")
     return SessionFileMove(session_id, "heated", rows, time.monotonic() - started)
+
+
+def _put_aside(holder, session_id: str, path: Path, position: tuple) -> None:
+    """Trash the file a refused heat made: only that file (another heat may have put its own at the path), and only
+    while no registry row names the session's file, both read under the home file's write lock."""
+    def unnamed(conn: sqlite3.Connection) -> None:
+        with suppress(FileNotFoundError):
+            found = os.stat(path)
+            if (found.st_dev, found.st_ino) == position[:2] and _state(conn, session_id) is None:
+                session_file.to_trash(path)
+
+    holder._execute_write(unnamed)
 
 
 def _begin(file: sqlite3.Connection) -> bool:
@@ -278,7 +305,8 @@ def fold(admin: AdminFile, session_id: str, *, offline: bool = False,
         try:
             health = file.execute("PRAGMA quick_check").fetchone()[0]
         except sqlite3.DatabaseError as exc:
-            health = str(exc)
+            if (health := session_file.damage(exc)) is None:
+                raise  # a read that failed for another reason says nothing about the file: it stays the truth
         if health != "ok":
             file.close()
             _give_up(admin, session_id, path)
@@ -297,16 +325,22 @@ def _check_in(admin: AdminFile, session_id: str, path: Path, file: sqlite3.Conne
             conn.execute("DELETE FROM session_file_positions WHERE session_id = ?", (session_id,))
         return found
 
-    with admin._writer("fold_session") as holder:
-        rows = holder._execute_write(lambda conn: apply(conn, file, session_id, path))
-        on_step("fold:2")
-        found = holder._execute_write(settle)
-    if found:
+    def stop(why: str) -> None:
         if not offline:
             file.execute("DELETE FROM session_file_retired")
         file.execute("COMMIT")
-        logger.error("fold of session %s stopped: the home file and %s differ in %s; the session stays in its file",
-                     session_id, path, ", ".join(found))
+        logger.error("fold of session %s stopped: %s; the session stays in its file", session_id, why)
+
+    with admin._writer("fold_session") as holder:
+        try:
+            rows = holder._execute_write(lambda conn: apply(conn, file, session_id, path))
+        except SessionFileRefused as exc:
+            stop(str(exc))
+            raise
+        on_step("fold:2")
+        found = holder._execute_write(settle)
+    if found:
+        stop(f"the home file and {path} differ in {', '.join(found)}")
         raise SessionFileRefused("differs", f"the home file and {path} differ in {', '.join(found)}")
     on_step("fold:3")
     file.execute("COMMIT")
