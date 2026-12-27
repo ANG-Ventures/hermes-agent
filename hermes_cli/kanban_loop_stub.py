@@ -262,11 +262,15 @@ def _add_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
 
 def home_tar(home: Path) -> bytes:
     """The per-run home: derived config, soul, memory settings, and the provider and enabled plugins (the model lane is
-    one of them)."""
+    one of them). The profile's ``prompt-trim.off`` is not sent: the config that is sent says off instead."""
     import hermes_yaml as yaml
+    from agent.prompt_trim import OFF_FILE
     from hermes_cli.config import read_user_config_raw
     cfg = read_user_config_raw(home / "config.yaml")
-    text = yaml.safe_dump(derive_config(cfg), sort_keys=False).encode()
+    sent = derive_config(cfg)
+    if (home / OFF_FILE).exists():
+        sent["agent"] = {**(sent.get("agent") or {}), "prompt_trim": {"enabled": False}}
+    text = yaml.safe_dump(sent, sort_keys=False).encode()
     out = io.BytesIO()
     with _HomeTar.open(fileobj=out, mode="w:gz", dereference=True) as tar:
         _add_bytes(tar, "config.yaml", text)
