@@ -115,6 +115,12 @@ _noting = threading.RLock()     # two chats placed in one instant: each note rea
 SshArgv = Callable[[str, str], list[str]]
 
 
+#: The line of a pinned message that is refused because ``host_pin.was_mirrored`` could not tell.
+MIRRORED_UNKNOWN = ("The record of messages delivered into this chat outside a turn (`fabric-mirrored` in the profile "
+                    "home) cannot be read, so it cannot be told whether the chat has messages that are in no copy. "
+                    "Nothing ran. `/host clear` runs it here.")
+
+
 class HostUnavailable(RuntimeError):
     """The session process on the pinned computer did not start, or its connection ended. ``str()`` is the line."""
 
@@ -429,6 +435,15 @@ class SessionHosts:
             known = (str(home), noted) if noted not in (None, RAN_HERE, LEFT, FRESH) else None
         return known
 
+    @staticmethod
+    def _mirrored(home: Path, session_id: str) -> bool:
+        """``host_pin.was_mirrored``; a record that cannot be read holds the chat where it is, and says why."""
+        try:
+            return host_pin.was_mirrored(home, session_id)
+        except host_pin.MarkersUnreadable as unreadable:
+            logger.error("fabric: %s", unreadable)
+            raise HostUnavailable(MIRRORED_UNKNOWN) from unreadable
+
     def gateway_only(self, home: Path, session_id: str, has_history: bool) -> bool:
         """Whether the gateway holds messages of the session that no copy has, given that its transcript has
         some (*has_history*). A chat pinned before its first message is noted ``FRESH``; while it is, what the
@@ -438,7 +453,7 @@ class SessionHosts:
         if before is None and not has_history:
             note_placed(home, session_id, FRESH)
             return False
-        if before == FRESH and host_pin.was_mirrored(home, session_id):
+        if before == FRESH and self._mirrored(home, session_id):
             # Not only refused messages: a cron delivery, ``send_message`` or a webhook wrote into the transcript
             # since (``gateway.mirror``). That message is in no copy, so the chat was never placed and has
             # history: ``run`` refuses it (model ``new-hides-mirrored``).
@@ -448,14 +463,19 @@ class SessionHosts:
 
     def refused_next(self, session_id: str, home: Path, has_history: bool) -> str:
         """Why the next pinned message of the session will be refused, as ``run`` decides it: ``"since"`` (a turn
-        ran in the gateway since it was placed), ``"before"`` (it has messages and was never placed), or ""."""
+        ran in the gateway since it was placed), ``"before"`` (it has messages and was never placed),
+        ``"unknown"`` (whether it has such messages cannot be read: ``MIRRORED_UNKNOWN``), or ""."""
         before = was_placed(home).get(session_id)
         if session_id in self._where:
             return ""
         if before == RAN_HERE:
             return "since"
-        mirrored = before == FRESH and host_pin.was_mirrored(home, session_id)
-        return "before" if (before is None or mirrored) and has_history else ""
+        if before == FRESH and has_history:     # read only when it decides: `/host clear` asks with no history
+            try:
+                return "before" if host_pin.was_mirrored(home, session_id) else ""
+            except host_pin.MarkersUnreadable:
+                return "unknown"
+        return "before" if before is None and has_history else ""
 
     def sent_only(self, session_id: str) -> bool:
         """A turn of the session was sent to the computer ``where`` names, which has not confirmed it yet."""

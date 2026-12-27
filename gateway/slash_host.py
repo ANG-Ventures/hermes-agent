@@ -35,6 +35,8 @@ _RAN_HERE = ("The next message will be refused: this conversation ran in the gat
 _BEFORE = ("The next message will be refused: this conversation has messages that ran in the gateway before it was "
            "pinned, and they are not in the central copy. `/host clear` runs it here; `/new` starts a conversation "
            "that can be pinned.")
+_UNKNOWN = ("The next message will be refused: the record of messages delivered into this chat outside a turn "
+            "(`fabric-mirrored` in the profile home) cannot be read. `/host clear` runs it here.")
 _NOWHERE = ("On no computer: its pool computer confirmed that it stopped this conversation, and no turn of it ran "
             "since.")
 UNREADABLE = "The stored host pin for this conversation cannot be read. `/host clear` removes it."
@@ -61,7 +63,7 @@ def this_host(_session_key: str = "") -> str:
 
 class Outlook(NamedTuple):
     """What the hand-over will do with the conversation's next message, as far as it is decided already."""
-    refused: str = ""           # why a pinned message will be refused: "since", "before" (``refused_next``), or ""
+    refused: str = ""           # why a pinned message will be refused: ``refused_next``'s word, or ""
     wait_s: float = 0.0         # an unpinned message is refused for this long yet: the placed file was lost
     sent_only: bool = False     # a turn was sent to the computer it is on, which has not confirmed it yet
     far: Optional[str] = None   # the pool computer it is on: asked to stop before the conversation runs elsewhere
@@ -92,7 +94,8 @@ class _Call(NamedTuple):
         """The line that says a pinned next message will be refused, or "" when it will not be."""
         if host_pin.sessions_mode(self.config) != host_pin.FABRIC:
             return ""
-        return {"since": _RAN_HERE, "before": _BEFORE}.get(self.outlook(self.session_key).refused, "")
+        return {"since": _RAN_HERE, "before": _BEFORE, "unknown": _UNKNOWN}.get(
+            self.outlook(self.session_key).refused, "")
 
     def next(self) -> str:
         """What a new pin does at the next message: the move, or the refusal that is decided already."""

@@ -5,6 +5,7 @@ client, holder link, sync loop, pull and receiver (``handoff_rig``). The model i
 import asyncio
 import contextlib
 import errno
+import os
 import threading
 
 import pytest
@@ -426,6 +427,85 @@ def test_a_marker_whose_delivery_is_not_written_still_ends_the_new_chat(tmp_path
     go(tmp_path, monkeypatch, steps)
 
 
+def _a_file_for_the_folder(markers, _marker):
+    markers.write_text("")
+
+
+def _a_broken_link_for_the_folder(markers, _marker):
+    markers.symlink_to(markers.with_name("gone"))
+
+
+def _a_folder_that_cannot_be_listed(markers, _marker):
+    markers.mkdir(mode=0o300)
+
+
+def _a_folder_that_cannot_be_searched(markers, _marker):
+    markers.mkdir(mode=0o600)
+
+
+def _a_folder_for_the_marker(markers, marker):
+    marker.mkdir(parents=True)
+
+
+def _a_broken_link_for_the_marker(markers, marker):
+    markers.mkdir()
+    marker.symlink_to(markers / "gone")
+
+
+UNREADABLE = [_a_file_for_the_folder, _a_broken_link_for_the_folder, _a_folder_that_cannot_be_listed,
+              _a_folder_that_cannot_be_searched, _a_folder_for_the_marker, _a_broken_link_for_the_marker]
+
+
+@pytest.mark.parametrize("damage", UNREADABLE, ids=lambda damage: damage.__name__)
+def test_markers_that_cannot_be_read_hold_a_new_chat_and_say_why(tmp_path, monkeypatch, damage):
+    """Prism a293dea87058 at d6979b1d (operator ruling: only "the marker is not there" is not mirrored). The
+    record of deliveries cannot be read as one. That read as "no delivery": the chat pinned before its first
+    message was placed on host-a without what was written into it. Now the pinned message is refused with the
+    reason, nothing starts on host-a, `/host` says the same, and `/host clear` (which asks with no history) is
+    not kept from clearing."""
+    if not os.geteuid() and damage in (_a_folder_that_cannot_be_listed, _a_folder_that_cannot_be_searched):
+        pytest.skip("root reads every folder")
+
+    async def steps(stack):
+        a = Computer(stack, "host-a")
+        assert stack.hosts.gateway_only(stack.home, SID, False) is False        # noted as new
+        markers = stack.home / host_pin.MIRRORED_DIR
+        damage(markers, host_pin._mirrored_file(stack.home, SID))
+        try:
+            with pytest.raises(host_pin.MarkersUnreadable):
+                host_pin.was_mirrored(stack.home, SID)
+            with pytest.raises(stub.HostUnavailable, match="cannot be read"):
+                stack.hosts.gateway_only(stack.home, SID, True)
+            assert stub.was_placed(stack.home)[SID] == stub.FRESH               # held where it is
+            assert stack.hosts.refused_next(SID, stack.home, True) == "unknown"
+            assert stack.hosts.refused_next(SID, stack.home, False) == ""
+            assert a.procs == []
+        finally:
+            if markers.is_dir() and not markers.is_symlink():
+                markers.chmod(0o700)
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_new_chat_with_no_marker_is_still_placed(tmp_path, monkeypatch):
+    """The clean answers stay answers: no markers folder, and a folder with another session's marker only."""
+    async def steps(stack):
+        assert stack.hosts.gateway_only(stack.home, SID, False) is False
+        assert host_pin.was_mirrored(stack.home, SID) is False
+        host_pin.note_mirrored(stack.home, "another-session")
+        assert host_pin.was_mirrored(stack.home, SID) is False
+        assert host_pin.was_mirrored(stack.home, "another-session") is True
+        assert stack.hosts.gateway_only(stack.home, SID, True) is False
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_placed_file_that_is_no_file_still_gets_the_marker(tmp_path):
+    """The same rule on the writer's side: "this profile never placed a chat" is only read from two files that
+    are not there. Something else at the placed file's name skipped the marker."""
+    (tmp_path / host_pin.PLACED_FILE).mkdir()
+    host_pin.note_mirrored(tmp_path, SID)
+    assert host_pin.was_mirrored(tmp_path, SID) is True
+
+
 def test_a_delivery_is_in_the_transcript_whenever_its_marker_is(tmp_path, monkeypatch):
     """Prism b9bb2e85d206, as it stands after a293dea87058: where the markers' folder cannot be made, no marker
     is written and so no delivery is; the mirror answers False. With the folder back, both are written."""
@@ -434,8 +514,9 @@ def test_a_delivery_is_in_the_transcript_whenever_its_marker_is(tmp_path, monkey
         (stack.home / host_pin.MIRRORED_DIR).write_text("")                     # a file where the folder goes
         assert mirror.mirror_to_session(
             "discord", "123", "your flight is at 07:40", role="user", session_id=SID) is False
-        assert _transcript(store) == [] and host_pin.was_mirrored(stack.home, SID) is False
+        assert _transcript(store) == []
         (stack.home / host_pin.MIRRORED_DIR).unlink()
+        assert host_pin.was_mirrored(stack.home, SID) is False
         assert mirror.mirror_to_session("discord", "123", "your flight is at 07:40", role="user", session_id=SID)
         assert _transcript(store) == ["your flight is at 07:40"]
         assert stack.hosts.gateway_only(stack.home, SID, True) is True
