@@ -8,8 +8,13 @@ persisted user row stays the words the user typed and the frozen system prefix i
 ``client`` is the label the submitting connection announced (``client.capabilities``), stamped by
 the owner, never sent on ``prompt.submit``. It is attribution only: no note, route or permission
 reads it, so a client-only commit reaches the model exactly as no surface does.
+
+``client_turn_id`` is the client's own name for the turn, handed back on ``tool.start`` and on the MCP
+calls of that run. It is a name, never a right, and no note carries it to the model. The store drops it
+from an input admitted behind another one (``vocabulary.unnamed_input``).
 """
 import asyncio
+import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -19,7 +24,9 @@ from persistence.core.errors import AuthorityRefusal
 from session_rules.voice_transcripts import VOICE_CONTEXT_LIMIT as _VOICE_CONTEXT_LIMIT
 
 SURFACES = REPLY_SURFACES | {'hud', 'voice-live'}
-_SUBMIT_FIELDS = ('surface', 'voice_context', 'interrupted', 'voice_turn', 'voice_aside', 'system_context')
+_SUBMIT_FIELDS = ('surface', 'voice_context', 'interrupted', 'voice_turn', 'voice_aside', 'system_context',
+                  'client_turn_id')
+_CLIENT_TURN_ID = re.compile(r'[0-9a-f]{32}')
 _surface_turn = ContextVar('surface_turn', default=None)
 
 
@@ -28,11 +35,16 @@ def submit_surface_fields(params):
     return {key: params[key] for key in _SUBMIT_FIELDS if key in params}
 
 
+def is_client_turn_id(value):
+    return isinstance(value, str) and _CLIENT_TURN_ID.fullmatch(value) is not None
+
+
 def admit_surface(params):
     """Wire ``surface`` / ``voice_context`` / ``interrupted`` / ``voice_turn`` and the owner-stamped
     ``client`` -> committed ``surface_v1`` (``{}`` when absent). ``voice_turn`` marks a spoken voice-mode
     turn: it runs on ``auxiliary.voice_chat``."""
-    surface, context, interrupted, voice_turn, voice_aside, system_context = (params.get(key) for key in _SUBMIT_FIELDS)
+    surface, context, interrupted, voice_turn, voice_aside, system_context, client_turn_id = (
+        params.get(key) for key in _SUBMIT_FIELDS)
     client = params.get('client')
     if surface is not None and surface not in SURFACES:
         raise AuthorityRefusal('invalid_params')
@@ -43,6 +55,8 @@ def admit_surface(params):
     if any(flag is not None and type(flag) is not bool for flag in (interrupted, voice_turn)):
         raise AuthorityRefusal('invalid_params')
     if client is not None and client_problem(client) is not None:
+        raise AuthorityRefusal('invalid_params')
+    if client_turn_id is not None and not is_client_turn_id(client_turn_id):
         raise AuthorityRefusal('invalid_params')
     from agent.voice_turn_route import parse_voice_aside
     try:
@@ -64,6 +78,8 @@ def admit_surface(params):
     from tui_gateway.client_params import _turn_system_context
     if system_context := _turn_system_context(system_context).strip():
         committed['system_context'] = system_context
+    if client_turn_id is not None:
+        committed['client_turn_id'] = client_turn_id
     if client is not None:
         committed['client'] = normalized_client(client)
     return {'surface_v1': committed} if committed else {}
@@ -132,6 +148,11 @@ def surface_turn_scope(committed):
 def surface_voice_turn():
     """Whether the executing admission is a spoken voice turn (``auxiliary.voice_chat`` route)."""
     return bool((_surface_turn.get() or {}).get('voice_turn'))
+
+
+def surface_client_turn_id():
+    """The name the submitting client gave the executing run, or ``None``. A delegated child inherits it."""
+    return (_surface_turn.get() or {}).get('client_turn_id')
 
 
 def surface_turn_client():

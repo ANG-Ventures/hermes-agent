@@ -22,6 +22,7 @@ __all__ = [
     "OwnerRule",
     "admission_fingerprint",
     "retry_input",
+    "unnamed_input",
 ]
 
 #: Queued inputs one session holds; ``admit`` refuses the next with ``queue_full``.
@@ -78,11 +79,22 @@ REPLY_SURFACES = frozenset({"desktop", "cli", "tui"})
 def retry_input(payload: Any) -> Any:
     """An upgrade between send and retry can change both the owner's client stamp and the
     negotiated reply format. Keep the first admission's values but omit both from its digest.
+    So is the client's name for the turn: the store may have dropped it (``unnamed_input``).
     HUD and live voice carry distinct user intent and still participate in the comparison."""
     surface = payload.get("surface_v1") if isinstance(payload, dict) else None
     if not isinstance(surface, dict) or not surface:
         return payload
-    rest = {key: value for key, value in surface.items() if key != "client"}
+    rest = {key: value for key, value in surface.items() if key not in ("client", "client_turn_id")}
     if rest.get("surface") in REPLY_SURFACES:
         del rest["surface"]
+    return {key: value for key, value in payload.items() if key != "surface_v1"} | ({"surface_v1": rest} if rest else {})
+
+
+def unnamed_input(payload: Any) -> Any:
+    """``payload`` without the client's name for the turn (``surface_v1.client_turn_id``), which belongs only
+    to a run that starts from this input: one admitted behind other pending input is stored without it."""
+    surface = payload.get("surface_v1") if isinstance(payload, dict) else None
+    if not isinstance(surface, dict) or "client_turn_id" not in surface:
+        return payload
+    rest = {key: value for key, value in surface.items() if key != "client_turn_id"}
     return {key: value for key, value in payload.items() if key != "surface_v1"} | ({"surface_v1": rest} if rest else {})

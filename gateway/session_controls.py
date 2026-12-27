@@ -1192,7 +1192,7 @@ class AuthorityConnection:
                                    'hermes_launched', 'surface', 'voice_context', 'interrupted', 'voice_turn', 'voice_aside',
                                    'display_kind', 'title_preview', 'reply_to',
                                    'turn_author', 'api_text', 'goal_resume', 'model_override', 'clarify_batch', 'observe_computer',
-                                   'system_context'}
+                                   'system_context', 'client_turn_id'}
         if forbidden or (params.get('observe_computer') and not self.native_owner):
             raise AuthorityRefusal('invalid_params')
         request_id = params.get('submission_id') or params.get('input_id')

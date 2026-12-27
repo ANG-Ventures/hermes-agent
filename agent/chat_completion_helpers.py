@@ -528,8 +528,8 @@ def _serving_route(agent: Any, dispatch: Optional[dict] = None) -> dict[str, str
     return _live_route(agent)
 
 
-def _accounting_session_id(agent: Any) -> str:
-    return str(getattr(agent, "session_id", "") or "")
+def _accounting_session_id(agent: Any) -> Optional[str]:
+    return str(getattr(agent, "session_id", "") or "") or None  # None: keyed by turn-id prefix, as fallback_events does
 
 
 def _emit_api_call_record(
