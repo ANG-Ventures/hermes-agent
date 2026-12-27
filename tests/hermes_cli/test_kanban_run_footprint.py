@@ -243,6 +243,19 @@ def test_a_split_scope_is_registered_and_sampled_as_one(host):
     sampler_file(host, unit, lambda x: x[-1].startswith("e"))
 
 
+def test_gpu_memory_of_a_split_scope_counts_both_parts(host):
+    """t_541afab7: a command's pid is in <scope>/cmds; the scope's own cgroup.procs is empty."""
+    unit = "session-12.scope"
+    host.live(unit, 2 * GIB, 1_000_000)
+    d = host.tmp / "cg" / host.path(unit)[1:]
+    (d / "cgroup.procs").write_text("")
+    for part, pid in (("loop", 40), ("cmds", 41)):
+        (d / part).mkdir()
+        (d / part / "cgroup.procs").write_text(f"{pid}\n")
+    (host.tmp / "bin" / "nvidia-smi").write_text("#!/bin/sh\nprintf '41, 6000\\n99, 500\\n'\n")
+    assert measure(host)["gpu_mib"] == 6000.0
+
+
 def test_samplers_that_share_a_scope_do_not_keep_each_other_up(host):
     """t_5de799a4, gpu-box 2026-12-25: 22 samplers of different runs in one login session, each taking the others
     for work, none ever ending. Any other process still keeps them all, even a bash that looks almost like one."""

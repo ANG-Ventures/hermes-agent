@@ -1,4 +1,5 @@
 """What a pool-host loop starts dies of memory before the loop does (t_541afab7)."""
+import asyncio
 import json
 import os
 import subprocess
@@ -12,7 +13,7 @@ from terminal_backends import loop_oom_order
 ROOT = Path(__file__).resolve().parents[2]
 pytestmark = pytest.mark.platforms("linux")
 
-# A process that protects itself as the loop does, then starts one command by each of the three routes a model has.
+# A process that protects itself as the loop does, then starts one command by each route a model has.
 LOOP = """
 import json, pathlib, sys
 from terminal_backends import loop_oom_order as order
@@ -30,6 +31,9 @@ job = jobs.spawn_local(read, cwd="/tmp")
 seen["background"] = int(jobs.wait(job.id, timeout=30)["output"].split()[-1])
 cell = json.loads(execute_code("print(open('/proc/self/oom_score_adj').read())", task_id="oom-order"))
 seen["execute_code"] = int(cell["output"].split()[0])
+from browser import launcher
+launcher._spawn(["/bin/cat", "/proc/self/oom_score_adj"], {}, sys.argv[2]).wait(timeout=30)
+seen["browser_exec's Chromium"] = int(pathlib.Path(sys.argv[2], launcher._LAUNCH_LOG).read_text())
 print(json.dumps(seen))
 """
 
@@ -37,7 +41,7 @@ print(json.dumps(seen))
 def _run(role: str, tmp_path: Path, start: int) -> dict:
     script = f"echo {start} > /proc/self/oom_score_adj; exec \"$@\""
     env = {**os.environ, "HERMES_HOME": str(tmp_path), "PYTHONPATH": str(ROOT)}
-    done = subprocess.run(["/bin/sh", "-c", script, "sh", sys.executable, "-c", LOOP, role], env=env, cwd=ROOT,
+    done = subprocess.run(["/bin/sh", "-c", script, "sh", sys.executable, "-c", LOOP, role, str(tmp_path)], env=env, cwd=ROOT,
                           capture_output=True, text=True, timeout=120)
     assert done.returncode == 0, done.stderr
     return json.loads(done.stdout.splitlines()[-1])
@@ -79,6 +83,37 @@ def test_in_a_split_scope_a_command_also_moves_to_the_commands_part(tmp_path, mo
                           capture_output=True, text=True, timeout=30)
     assert (done.returncode, done.stdout, done.stderr) == (7, "a  b\n", "")
     assert procs.read_text() == "0\n"
+
+
+def test_the_prefix_hands_on_the_whole_environment(tmp_path, monkeypatch):
+    """dash as the wrapper dropped exported functions; one named like a builtin must not replace the wrapper's own."""
+    _split(tmp_path, monkeypatch)
+    env = {"PATH": os.environ["PATH"], "a.b": "1", "BASH_FUNC_greet%%": "() { printf function-ok; }",
+           "BASH_FUNC_exec%%": "() { return 0; }", "BASH_FUNC_echo%%": "() { return 0; }"}
+    argv = [*loop_oom_order.command_prefix(), "bash", "-c", "greet; env | grep -c '^a.b=1'"]
+    done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=30)
+    assert (done.returncode, done.stdout, done.stderr) == (0, "function-ok1\n", "")
+
+
+def test_a_language_server_is_looked_up_as_its_child_will_be(tmp_path, monkeypatch):
+    """Found only on the server's own PATH, or only below its cwd: started before, and unmarked."""
+    from agent.lsp.client import LSPClient
+    _, procs = _split(tmp_path, monkeypatch)
+    server = tmp_path / "bin" / "oom-order-server"
+    server.parent.mkdir()
+    server.write_text("#!/bin/sh\nexit 0\n")
+    server.chmod(0o755)
+
+    async def start(command, env):
+        client = LSPClient(server_id="x", workspace_root=str(tmp_path), command=[command], env=env)
+        await client._spawn()
+        await client._proc.wait()
+        await client._cleanup_process()
+
+    for command, env in ((server.name, {"PATH": f"{server.parent}:/usr/bin:/bin"}), (f"bin/{server.name}", None)):
+        procs.write_text("")
+        asyncio.run(start(command, env))
+        assert procs.read_text() == "0\n", command
 
 
 @pytest.mark.parametrize("own", ["/user.slice/user-1000.slice/session-4.scope", "/system.slice/x.service/loop"])

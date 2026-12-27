@@ -51,11 +51,12 @@ def protect_loop() -> None:
     except OSError:
         given = min(given + STEP, 1000)
     # Builtins only, then exec in place: pid, process group and descriptors stay the command's. A failed write leaves
-    # the command where it was; it never stops it.
+    # the command where it was; it never stops it. bash -p, not sh: dash drops what is no shell name from the
+    # environment (exported functions, `a.b`), and -p keeps an exported `exec` or `echo` from replacing the builtin.
     steps = [f"echo {given} >/proc/self/oom_score_adj"]
     if cmds is not None:
         steps.append(f"echo 0 >{shlex.quote(str(cmds))}")
-    _prefix = ["/bin/sh", "-c", f'{{ {"; ".join(steps)}; }} 2>/dev/null; exec "$@"', "sh"]
+    _prefix = ["/bin/bash", "-p", "-c", f'{{ {"; ".join(steps)}; }} 2>/dev/null; exec "$@"', "sh"]
 
 
 def command_prefix() -> list[str]:
