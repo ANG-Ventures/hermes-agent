@@ -318,6 +318,32 @@ def test_a_secret_never_leaves(tmp_path, monkeypatch, all_assignees_spawnable):
         "attributes": [{"name": "Card", "value": c}, {"name": "Status", "value": "done"}, {"name": "Closed", "value": DAY}]}
 
 
+@pytest.mark.parametrize("where", ["live", "finished"])
+def test_a_value_masked_on_either_card_is_in_no_title_or_result(tmp_path, monkeypatch, all_assignees_spawnable, where):
+    masks = KEY.format("withheld_texts", "true") + KEY.format("masked_texts", "true")
+    fake, conn = _setup(tmp_path, monkeypatch, ON + OUTCOME + masks)
+    value = "Zq8vTn3kLw5xRb7p"
+    with contextlib.closing(conn):
+        live, old = _pair(conn, title=f"Old {value}", result=f"it was {value}")
+        other, last = _pair(conn, title="Clean title", result=f"it was {value}")   # neither card hides it: as before
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (f"Fix it.\nDB_PASSWORD={value}", live if where == "live" else old))
+            if where == "finished":   # masked while it was open, before the board was enrolled again
+                conn.execute("UPDATE tasks SET status = 'todo', title = 'Fix it', result = NULL WHERE id = ?", (old,))
+    if where == "finished":
+        _sync()
+        assert cli("linear-unenrol")["exit"] == 0
+        with contextlib.closing(kb.connect()) as conn:
+            with kb.write_txn(conn):
+                conn.execute("UPDATE tasks SET title = ? WHERE id = ?", (f"Old {value}", old))
+            _close(conn, old, result=f"it was {value}")
+    cli("linear-sync")
+    (shown,), (clean,) = _history(fake, live), _history(fake, other)
+    assert shown["title"] == f"Came from: finished card {old}" and "messages" not in shown["metadata"]
+    assert value not in str(shown)
+    assert clean["title"] == "Came from: Clean title" and clean["metadata"]["messages"] == [{"body": f"it was {value}"}]
+
+
 def test_unreadable_secret_stores_rewrite_nothing(tmp_path, monkeypatch, all_assignees_spawnable):
     fake, conn = _setup(tmp_path, monkeypatch)
     with contextlib.closing(conn):
