@@ -1434,8 +1434,12 @@ def _apply_output_schema(
     first_text = result.get("final_response") or ""
     schema_valid, schema_errors = validate_output(first_text, output_schema)
     retries = 0
+    # A turn stopped because its rows could not be saved gets no correction: its text is the failure's explanation,
+    # and the correction would take those rows as history, which marks them saved without writing them.
+    unsaved = str(result.get("failure_reason") or "").startswith("session_persistence_failed")
     if (
         not schema_valid
+        and not unsaved
         and first_text.strip()
         and not result.get("interrupted", False)
     ):

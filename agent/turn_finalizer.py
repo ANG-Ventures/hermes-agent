@@ -781,12 +781,11 @@ def _settle_leftover_steer(agent, result) -> bool:
     route's open provider outage. Returns whether the user's Stop was pending, read in the same step that clears it.
 
     A stop the loop never saw (it landed during a blocked write or this cleanup) is kept as
-    ``result["late_interrupt"]``: its flags are gone when the caller decides whether to run the turn again."""
+    ``agent._late_interrupt``: its flags are gone when the caller decides whether to run the turn again."""
     from agent.turn_interrupt_exit import settle_turn_end
 
     leftover, user_stop, cleared = settle_turn_end(agent)
-    if cleared is not None and not result.get("interrupted"):
-        result["late_interrupt"] = cleared
+    agent._late_interrupt = None if result.get("interrupted") else cleared
     if leftover:
         result["pending_steer"] = leftover
         from agent.voice_turn_route import note_leftover_aside

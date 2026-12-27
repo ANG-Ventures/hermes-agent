@@ -1654,7 +1654,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # does, waits pool_wait_seconds, then fails. A finished child's workspace stays on its host workspace_retention_days (>= 1).
         "pool_placement": "off",
         "pool_wait_seconds": 600, "workspace_retention_days": 3,
-        "surface_child_process_notifications": False,
+        "surface_child_process_notifications": False, "storage_retry": False,
         "resumable_ttl_hours": 48, "max_resumable": 32, "auto_resume": False, "auto_resume_deadline_minutes": 360,
     },
     # Ephemeral prefill messages file — JSON list of {role, content} dicts injected at the start of

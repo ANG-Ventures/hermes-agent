@@ -23,12 +23,14 @@ from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import conversation
 from tests.tools.test_delegate_continue import _completion, _parent, _ScriptedModel
 from tests.tools.test_delegate_resumable import _db_rows
+from hermes_constants import get_hermes_home
 
 BUSY = kanban_turn_recovery.STORAGE_BUSY_REASON
 
 
 @pytest.fixture(autouse=True)
-def _no_backoff(monkeypatch):
+def _retry_on_without_backoff(monkeypatch):
+    (get_hermes_home() / "config.yaml").write_text("delegation:\n  storage_retry: on\n")
     monkeypatch.setattr(kanban_turn_recovery, "RECOVERY_DELAYS_SECONDS", (0.0, 0.0, 0.0))
 
 
@@ -369,8 +371,8 @@ def test_a_child_stopped_during_its_last_retry_is_not_left_resumable():
 
         def run_conversation(self, **_kw):
             self.calls += 1
-            stop = {"late_interrupt": {}} if self.calls == 4 else {}
-            return {"failed": True, "failure_reason": BUSY, "messages": [{"role": "user", "content": "x"}], **stop}
+            self._late_interrupt = {} if self.calls == 4 else None
+            return {"failed": True, "failure_reason": BUSY, "messages": [{"role": "user", "content": "x"}]}
 
     child = Child()
     assert storage_retry.run_child_turn(child, "x")["interrupted"] is True and child.calls == 4

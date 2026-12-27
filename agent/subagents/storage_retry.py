@@ -1,15 +1,19 @@
-"""Retry a delegated child's turn in place when it ended on a busy session database.
+"""Retry a delegated child's turn in place when it ended on a busy session database (``delegation.storage_retry``,
+off by default: a child's turn is then one plain ``run_conversation``).
 
 A kanban worker already does this (``agent/kanban_turn_recovery.py``) and shares its delays and its save step with
 this module. Its loop does not fit a child: it proves a board claim before each attempt, and a child has none.
 
 A turn is retried only when the retry loses nothing the failed turn left behind. What it can leave:
 
-- a stop: the turn's end clears its flags (``result["late_interrupt"]``). The child is not run again.
+- a stop: the turn's end clears its flags (``child._late_interrupt``). The child is not run again.
 - a steer: the turn's end drains it into ``result["pending_steer"]``. The retry's message carries it.
 - a transferred (ticketed) steer: it stays in the agent's buffer, and the retry's first tool result delivers it.
 - a correction (redirect): accepted only during a model request, it is a transcript row before any write can fail.
 - a tool call and its result, saved or not: rows of ``result["messages"]``, saved first and then the retry's history.
+
+Known to be lost, so the switch stays off: native images of the failed turn (history keeps only their text), and the
+stop record of a child whose store is still locked when it ends (its row stays ``running``).
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from agent.kanban_turn_recovery import (
     RECOVERY_DELAYS_SECONDS, is_storage_busy, persist_pending_transcript, recovery_delay_seconds,
 )
 from agent.prompt_builder import steer_user_row
+from agent.subagents.config import _get_storage_retry
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the caller
 
@@ -50,9 +55,15 @@ def _stopped(child: Any) -> bool:
     return getattr(child, "_interrupt_requested", False) is True
 
 
+def _late_stop(child: Any) -> Optional[dict[str, Any]]:
+    """The stop that landed during the turn that just ended, which its end cleared (``_settle_leftover_steer``)."""
+    late = getattr(child, "_late_interrupt", None)
+    return late if isinstance(late, dict) else None
+
+
 def _busy_but_stopped(child: Any, result: Any) -> bool:
-    """A busy turn whose child was stopped: since that turn ended, or during it (its end cleared the flag)."""
-    return is_storage_busy(result) and ("late_interrupt" in result or _stopped(child))
+    """A busy turn whose child was stopped: since that turn ended, or during it."""
+    return is_storage_busy(result) and (_late_stop(child) is not None or _stopped(child))
 
 
 def _wait(child: Any, delay: float) -> None:
@@ -71,7 +82,7 @@ def _interrupted(child: Any, result: dict[str, Any]) -> dict[str, Any]:
     """The child was stopped while its turn failed or before the retry: the run is interrupted, not failed, so
     nothing resumes it."""
     from agent.interrupt_control import interrupt_result_fields
-    late = result.get("late_interrupt")
+    late = _late_stop(child)
     return {**result, "interrupted": True, **(interrupt_result_fields(child) if late is None else late)}
 
 
@@ -89,7 +100,8 @@ def _joined(earlier: dict[str, Any], latest: Any) -> Any:
 
 
 def run_child_turn(child: Any, user_message: Any, *, conversation_history: Optional[list] = None, **turn: Any) -> Any:
-    """``child.run_conversation``, run again up to three times while it ends on a busy session database.
+    """``child.run_conversation``; with ``delegation.storage_retry`` on, run again up to three times while it ends on
+    a busy session database.
 
     Before each retry the failed turn's unsaved rows are written; when that write is refused too, the attempt is
     spent without a model call. The last failed result is returned as it is, and the child stays resumable. The
@@ -97,6 +109,8 @@ def run_child_turn(child: Any, user_message: Any, *, conversation_history: Optio
     """
     history = {} if conversation_history is None else {"conversation_history": conversation_history}
     result = child.run_conversation(user_message=user_message, **turn, **history)
+    if not _get_storage_retry():
+        return result
     for attempt in range(1, len(RECOVERY_DELAYS_SECONDS) + 1):
         if _busy_but_stopped(child, result):
             return _interrupted(child, result)

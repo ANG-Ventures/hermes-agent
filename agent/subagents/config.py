@@ -131,6 +131,11 @@ def _get_detached_background() -> bool:
     process and survives a gateway restart (docs/dev/delegate-detached-background.md). False = gateway threads."""
     return is_truthy_value(_load_config().get("detached_background", False))
 
+def _get_storage_retry() -> bool:
+    """delegation.storage_retry (``on`` / ``off``, default off): run a child's turn again in place when it ended on a
+    busy session database (agent/subagents/storage_retry.py). Off = the child ends on that failure."""
+    return is_truthy_value(_load_config().get("storage_retry"), default=False)
+
 def _get_background_runtime() -> str:
     """delegation.background_runtime: ``"kanban"`` runs an eligible restart-durable background unit as a
     card on the internal ``delegations`` board (docs/dev/delegate-background-on-kanban-runtime.md);
