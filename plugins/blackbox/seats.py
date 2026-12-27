@@ -37,6 +37,8 @@ _UNLINKED = ("pending", "no_row")
 _CONSTANT_KEY_PROVIDERS = ("gemini-bridge", "openrouter")
 
 _TURN_COLUMNS = "turn_id, is_subagent, ts_start, api_calls, interrupted, terminal_error"
+# The parent row of a MoA call, which only sums its physical calls.
+_VIRTUAL = "(sub_harness IS NOT NULL AND parent_call_id IS NULL)"
 
 
 @dataclass
@@ -84,22 +86,34 @@ def _chunked(conn: sqlite3.Connection, sql: str, keys: Iterable[str], before: tu
         yield from conn.execute(sql.format(keys=",".join("?" * len(part))), (*before, *part, *after)).fetchall()
 
 
+def _key_platform(session_key: str) -> str:
+    """The platform of ``agent:<profile>:<platform>:...``; chats of two platforms may share a chat id."""
+    parts = session_key.split(":")
+    return parts[2] if len(parts) > 2 and parts[0] == "agent" else ""
+
+
 def _conversation_turns(conn: sqlite3.Connection, platforms: tuple[str, ...], chat_id: str, session_key: str,
                         limit: int) -> dict[str, sqlite3.Row]:
-    """The conversation's newest *limit* turns and every delegated turn below them.
+    """The conversation's newest turns, enough to hold its newest *limit* + 1 calls, and every delegated turn below them.
 
-    A child turn names its parent's session id (or key), which is also the parent's own turn-id prefix.
+    A child turn names its parent's session key (then it also carries the parent's chat id) or, outside the gateway, its
+    parent's session id, which is the parent's own turn-id prefix.
     """
-    marks = ",".join("?" * len(platforms))
-    rows = conn.execute(
-        f"SELECT {_TURN_COLUMNS} FROM turns WHERE platform IN ({marks}) AND chat_id = ? ORDER BY ts_end DESC LIMIT ?",
-        (*platforms, chat_id, limit)).fetchall()
+    where = f"platform IN ({','.join('?' * len(platforms))}) AND chat_id = ?"
+    has_calls = f"EXISTS (SELECT 1 FROM turn_api_calls c WHERE c.turn_id = turns.turn_id AND NOT {_VIRTUAL})"
+    rows = conn.execute(f"SELECT {_TURN_COLUMNS} FROM turns WHERE {where} AND {has_calls} ORDER BY ts_end DESC LIMIT ?",
+                        (*platforms, chat_id, limit + 1)).fetchall()
+    since = min(row["ts_start"] or 0.0 for row in rows) if len(rows) > limit else 0.0
+    rows += conn.execute(f"SELECT {_TURN_COLUMNS} FROM turns WHERE {where} AND ts_start >= ? AND NOT {has_calls}",
+                         (*platforms, chat_id, since)).fetchall()
+    keyed = conn.execute(f"SELECT {_TURN_COLUMNS}, parent_turn_id FROM turns WHERE platform = 'subagent'"
+                         " AND chat_id = ? AND ts_start >= ? AND parent_turn_id <> ''", (chat_id, since))
+    rows += [row for row in keyed
+             if row["parent_turn_id"] == session_key or _key_platform(row["parent_turn_id"]) in platforms]
     turns = {row["turn_id"]: row for row in rows}
-    if not turns and not session_key:
-        return turns
-    since = min((row["ts_start"] or 0 for row in rows), default=0)
+    since = min((row["ts_start"] or 0.0 for row in rows), default=0.0)
     seen: set[str] = set()
-    parents = {turn_id.split(":", 1)[0] for turn_id in turns} | ({session_key} if session_key else set())
+    parents = {turn_id.split(":", 1)[0] for turn_id in turns}
     while parents:
         seen |= parents
         children = list(_chunked(
@@ -163,7 +177,7 @@ def _link_cpa_seats(calls: list[Call]) -> None:
             continue
         state = links.get((call.turn_id, call.seq, call.request_id))
         seat = seats.get(call.request_id) if state in _USABLE_LINKS else None
-        if seat and "@" not in seat:
+        if seat and seat != "none" and "@" not in seat:
             call.seat, call.source = seat, "CPA link"
         elif state is None or state in _UNLINKED:
             call.source = "no linked usage row yet"
@@ -188,7 +202,7 @@ def seat_history(platforms: tuple[str, ...], chat_id: str, limit: int = DEFAULT_
         rows = list(_chunked(
             conn, "SELECT turn_id, seq, ts, provider, lane_family, sub_key, attribution, http_status, output_tokens,"
                   " cache_read, cache_write, parent_call_id, cpa_request_id FROM turn_api_calls"
-                  " WHERE turn_id IN ({keys}) AND NOT (sub_harness IS NOT NULL AND parent_call_id IS NULL)"
+                  f" WHERE turn_id IN ({{keys}}) AND NOT {_VIRTUAL}"
                   " ORDER BY ts DESC, turn_id DESC, seq DESC LIMIT ?", recorded, after=(limit + 1,)))
     rows.sort(key=lambda r: (r["ts"] or 0.0, r["turn_id"], r["seq"]), reverse=True)
     more, rows = len(rows) > limit, rows[:limit]
@@ -203,7 +217,8 @@ def seat_history(platforms: tuple[str, ...], chat_id: str, limit: int = DEFAULT_
     for call in reversed(calls):
         started.setdefault(call.turn_id, call.ts)
     calls.sort(key=lambda c: (started[c.turn_id], c.turn_id, c.seq))
-    # The newest answered call of a turn that ran to its end is the response the turn returned.
+    # The newest answered call of a turn that ran to its end is the response the turn returned. In a MoA call that is
+    # the aggregator, which the writer appends after its advisors.
     last = {c.turn_id: c for c in calls if c.answered and not c.aux}
     for turn_id, call in last.items():
         turn = turns[turn_id]
@@ -243,7 +258,7 @@ def switches(calls: list[Call]) -> dict[tuple[str, int], str]:
     """{(turn_id, seq): note} for each answered main-line call whose provider or proven seat changed."""
     lines: dict[str, _Line] = {}
     notes = {}
-    for call in calls:
+    for call in sorted(calls, key=lambda c: (c.ts, c.turn_id, c.seq)):  # turns can overlap
         if not call.answered or not call.main_line:
             continue
         key = call.turn_id.split(":", 1)[0] if call.child else ""

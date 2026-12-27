@@ -138,6 +138,13 @@ def test_cpa_seat_comes_only_from_the_agreeing_link_by_request_id(home):
         (None, "no linked usage row yet"), (None, "no receipt"), (None, "before capture")]
 
 
+def test_a_linked_row_that_names_no_seat_stays_blank(home):
+    _turn("s1:t1")
+    _call("s1:t1", 1, 1, provider="cpa", cpa_request_id=ID_A)
+    _cpa_ledger(home, [("s1:t1", 1, ID_A, "linked")], {ID_A: "none"})
+    assert _seen(_history()) == [("s1:t1", 1, None, "no receipt")]
+
+
 def test_cpa_without_the_ledger_still_lists_the_calls(home):
     _turn("s1:t1")
     _call("s1:t1", 1, 1, provider="cpa", cpa_request_id=ID_A)
@@ -173,6 +180,29 @@ def test_children_are_marked_and_keep_their_own_line(home):
     assert "↳ Child turn k1:sa-0-x" in seats.render(history)
 
 
+def test_children_of_every_session_of_the_channel_are_listed(home):
+    """A gateway child names its parent's session key, which in a group differs per user."""
+    for user, ts in (("u1", 1), ("u2", 10)):
+        _turn(f"{user}:t1", ts=ts)
+        _call(f"{user}:t1", 1, ts, sub_key="sub-vps-1")
+        _turn(f"k-{user}:sa", ts=ts + 1, platform="subagent", parent=f"agent:main:discord:group:c1:{user}")
+        _call(f"k-{user}:sa", 1, ts + 1, sub_key="sub-vps-2")
+    _turn("k-tg:sa", ts=2, platform="subagent", parent="agent:main:telegram:dm:c1")  # another platform's chat c1
+    _call("k-tg:sa", 1, 2, sub_key="sub-vps-3")
+    history = _history(session_key="agent:main:discord:group:c1:u2")
+    assert [(c.turn_id, c.child) for c in history.calls] == [
+        ("u1:t1", False), ("k-u1:sa", True), ("u2:t1", False), ("k-u2:sa", True)]
+
+
+def test_overlapping_turns_switch_in_time_order(home):
+    _turn("s1:t1", ts=1)
+    _turn("s1:t2", ts=2)
+    _call("s1:t1", 1, 1, sub_key="sub-vps-1")
+    _call("s1:t2", 1, 2, sub_key="sub-vps-2")
+    _call("s1:t1", 2, 3, sub_key="sub-vps-1")
+    assert list(seats.switches(_history().calls)) == [("s1:t2", 1), ("s1:t1", 2)]
+
+
 def test_aux_and_moa_members_are_listed_but_never_switch(home):
     _turn("s1:t1")
     _call("s1:t1", 1, 1, sub_key="sub-vps-1")
@@ -188,6 +218,26 @@ def test_aux_and_moa_members_are_listed_but_never_switch(home):
     assert seats.switches(history.calls) == {}
     text = seats.render(history)
     assert "aux compression" in text and "MoA member" in text
+
+
+def test_the_moa_aggregator_is_the_final_response(home):
+    """The writer appends the aggregator, whose reply the turn returned, after its advisors."""
+    _turn("s1:t1")
+    _call("s1:t1", 1, 1, provider="moa")
+    store.insert_composite_calls("s1:t1", 1, sub_harness="moa:x", calls=[
+        {"seq": seq, "ts": 2.0, "provider": "claude-apr", "model": "m", "usage": CanonicalUsage(10, 1, 0, 0, 0),
+         "sub_key": "sub-vps-1", "http_status": 200} for seq in (2, 3)])
+    assert [(c.seq, c.final) for c in _history().calls] == [(2, False), (3, True)]
+
+
+def test_turns_without_call_rows_do_not_hide_older_calls(home):
+    _turn("s1:t1", ts=1)
+    _turn("s1:t2", ts=2)
+    _call("s1:t1", 1, 1, sub_key="sub-vps-1")
+    _call("s1:t2", 1, 2, sub_key="sub-vps-1")
+    _turn("s1:t3", ts=3, api_calls=7)
+    history = _history(limit=1)
+    assert ([c.turn_id for c in history.calls], history.more, history.unrecorded_turns) == (["s1:t2"], True, 1)
 
 
 def test_scope_limit_and_turns_without_call_rows(home):
