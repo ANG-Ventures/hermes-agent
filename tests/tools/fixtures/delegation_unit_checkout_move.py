@@ -20,7 +20,7 @@ os.environ["HERMES_HOME"] = home
 
 from tools import async_delegation_kanban as akb, async_delegation_store as store, delegate_detached as dd, delegation_unit_worker as duw
 from tools.delegate_tool_routing import persist_route
-from hermes_cli import kanban_db as kb
+from hermes_cli import env_loader, kanban_db as kb
 import run_agent  # noqa: F401 -- a unit holds these when it starts; conversation_loop is still lazy
 import agent.subagents.spawn  # noqa: F401
 
@@ -60,8 +60,10 @@ def spawn_card(record):
                                  board="delegations",
                                  body=akb.card_body("deleg_u1", record["attempt"]["attempt_id"], Path(home)))
         claimed = kb.claim_task(conn, task_id)
-    os.environ.update(HERMES_KANBAN_TASK=task_id, HERMES_KANBAN_RUN_ID=str(claimed.current_run_id),
-                      HERMES_KANBAN_CLAIM_LOCK=claimed.claim_lock or "")
+    card = {"HERMES_KANBAN_TASK": task_id, "HERMES_KANBAN_RUN_ID": str(claimed.current_run_id),
+            "HERMES_KANBAN_CLAIM_LOCK": claimed.claim_lock or ""}
+    os.environ.update(card)
+    env_loader._LAUNCH_ENVIRON.update(card)  # the dispatcher starts a unit with these already set
 
 
 def note(name, text):
