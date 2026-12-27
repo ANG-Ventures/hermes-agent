@@ -171,6 +171,13 @@ Changes take effect on the next Hermes start (a malformed managed file is logged
 loudly and ignored — it never blocks startup, but the admin should check
 `hermes doctor` to confirm the policy is being applied).
 
+The messaging gateway is the exception: it does not apply a user's `config.yaml` without
+the managed `config.yaml` that goes with it. If the managed file is there and cannot be read
+or parsed when the gateway starts, the gateway still starts, logs an error, and runs on `.env`
+and `gateway.json` values only: platforms and access grants that only `config.yaml` sets (for
+example `allow_all_users: true`) stay off until the file reads. A running gateway that cannot
+read it keeps the settings it last loaded and reads again on the next message.
+
 ## Security model and limitations (v1)
 
 - **Enforcement is filesystem permissions only.** If a user has write access to
