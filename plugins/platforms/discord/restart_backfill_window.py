@@ -63,26 +63,25 @@ async def read_missed_window(channel: Any, *, anchor: Any, restart_anchor: Any, 
     return sorted(earlier + recent, key=lambda msg: int(msg.id)), True
 
 
-def already_taken(store: Any, session_id: Optional[str], message_id: str, bot: Optional[str]) -> tuple[bool, bool]:
+def already_taken(store: Any, session_id: Optional[str], message_id: str, own: Any) -> tuple[bool, bool]:
     """``(answered, present)``: whether a gateway session holds this message, so it must not run again.
 
     The channel's own session is asked first, because it also knows the messages that came in by /steer. Then every
     session: a mention answered in a new thread is stored under that thread, not under the channel it was read from.
-    ``bot`` (``receiving_bot``) leaves out the sessions of this gateway's other bots.
+    ``own`` (``own_source``) leaves out the sessions of this gateway's other bots.
     """
     if session_id is not None:
         answered, present = store.has_platform_message_id_answerable(session_id, message_id)
         if not answered or present:
             return answered, present
-    return store.knows_platform_message_id_answerable(message_id, bot)
+    return store.knows_platform_message_id_answerable(message_id, own)
 
 
-def receiving_bot(adapter: Any) -> Optional[str]:
-    """The ``transport_profile`` the sessions of ``adapter``'s bot carry; ``None`` when the gateway has one bot."""
-    from gateway.session_identity import transport_profile_of
+def own_source(adapter: Any) -> Any:
+    """A source of no chat that names ``adapter``'s bot as the receiver."""
     source = adapter.build_source(chat_id="")
     adapter._canonicalize(source)
-    return transport_profile_of(source)
+    return source
 
 
 class ConnectionOutageState:

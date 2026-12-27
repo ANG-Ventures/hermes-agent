@@ -539,18 +539,27 @@ class SessionTranscriptMixin(SessionStoreHost):
             logger.debug("has_platform_message_id lookup failed", exc_info=True)
             return False
 
-    def knows_platform_message_id_answerable(self, platform_message_id: str, bot: Optional[str] = None) -> tuple[bool, bool]:
-        """``has_platform_message_id_answerable`` over every session of every profile this gateway routes to: a
+    def knows_platform_message_id_answerable(self, platform_message_id: str, source: Any = None) -> tuple[bool, bool]:
+        """``has_platform_message_id_answerable`` over every session of every profile the receiving bot can run in: a
         message can be answered in another session than its channel's (a new thread, the session before a reset).
-        Only for a platform whose message ids are unique across its chats. ``bot`` is the receiving bot's
-        ``transport_profile``: a message that names two bots of this gateway runs once for each, so a session of
-        another bot does not count, and neither does a profile this bot never routed to."""
+        Only for a platform whose message ids are unique across its chats. ``source`` is a canonicalized source of the
+        receiving bot: a message that names two bots of this gateway runs once for each, so a session of another bot
+        does not count, and neither does a profile this bot never routed to. Without one every profile is asked."""
         from gateway.auto_resume import UNANSWERED_VOICE_NOTE_KEY
+        from gateway.session import _session_key_namespace
+        from gateway.session_identity import transport_profile_of
+        bot = transport_profile_of(source)
         try:
+            # An archived session leaves the routing index but keeps its rows, so the bot's own profile and the
+            # targets of its routes are asked whether or not a live session names them.
+            served = [bot, *(route.profile for route in self.config.profile_routes
+                             if source is None or route.platform == source.platform.value
+                             and (bot is None or route.bot_profile in (None, bot)))]
+            routed = [key for key, entry in list(self._entries.items())
+                      if bot is None or getattr(entry, "transport_profile", None) in (None, bot)]
             # One routing key per profile names that profile's store; None is the launch profile's.
-            keys = {None: None, **{
-                self._named_profile_for_key(key): key for key, entry in list(self._entries.items())
-                if bot is None or getattr(entry, "transport_profile", None) in (None, bot)}}
+            keys = {None: None, **{self._named_profile_for_key(key): key for key in (
+                *(f"{_session_key_namespace(profile)}:" for profile in served), *routed)}}
             for profile, key in keys.items():
                 if profile is not None and self._profile_home_for_key(key) is None:
                     continue  # a deleted profile has no store left to ask
