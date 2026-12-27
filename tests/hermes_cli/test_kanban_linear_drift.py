@@ -317,7 +317,7 @@ def test_an_issue_found_gone_by_its_comment_alone_is_repaired_in_that_run(board,
     with board.open() as conn:
         key = next(k for k, in conn.execute("SELECT CAST(id AS TEXT) FROM task_comments WHERE task_id = ?", (last,)))
         asked = drift.Window({}, {key: board.comment(last)}, {"card": "", "comment": "", "held": ""})
-    monkeypatch.setattr(drift, "window", lambda conn: asked)
+    monkeypatch.setattr(drift, "window", lambda conn, parts: asked)
     board.fake.purge(board.issue(last)["id"])
     step = board.sync()
     assert _lines(step) == [f"pending {last}: {drift.DELETED}"] and board.issue(last)["creator"] == ME, step
