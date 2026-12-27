@@ -137,10 +137,11 @@ def apply(home: sqlite3.Connection, file: sqlite3.Connection, session_id: str, p
                     (session_id, found.st_dev, found.st_ino)).fetchone() is None:
         # Another fold finished, or another heat made another file, since the caller read the registry.
         raise SessionFileRefused("state", f"the registry no longer names {path} as the file of session {session_id!r}")
-    # The home file numbers its own rows above every block, so a row of this session above its block that the file
-    # does not have was written to the home file after the heat (no turn is routed to the file yet): it is not the
-    # file's to delete.
-    block = home.execute("SELECT MAX(first_id) FROM session_id_blocks WHERE session_id = ?", (session_id,)).fetchone()[0]
+    # The home file numbers its own rows above every block handed out, so a row of this session above the file's own
+    # block (the one its id counter is in) that the file does not have was written to the home file after the heat
+    # (no turn is routed to the file yet): it is not the file's to delete.
+    counter = file.execute("SELECT seq FROM sqlite_sequence WHERE name = 'messages'").fetchone()
+    block = None if counter is None else (counter[0] + 1) // SESSION_ID_BLOCK * SESSION_ID_BLOCK
     names = [name for name in _columns(file, "messages") if name in _columns(home, "messages")]
     rest = [name for name in names if name != "id"]
     upsert = (f"INSERT INTO messages ({', '.join(names)}) VALUES ({', '.join('?' * len(names))}) "

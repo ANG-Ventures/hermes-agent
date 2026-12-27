@@ -257,6 +257,7 @@ def test_a_fold_refuses_to_delete_a_message_written_to_the_home_file_after_the_h
     admin = _seeded(backend, scope_a, "one")
     admin.heat_session("one")
     seed_messages(backend.open(scope_a), "one", {"role": "user", "content": "written at home"})
+    admin.take_session_id_block("one")  # a later block does not move the line: it is the file's own block
     with caplog.at_level(logging.ERROR, logger="hermes_state"), pytest.raises(SessionFileRefused) as refused:
         admin.fold_session("one")
     assert refused.value.reason == "home_written"
