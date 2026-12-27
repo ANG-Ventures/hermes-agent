@@ -70,12 +70,20 @@ CLAIM_ORDER = """ORDER BY a.intent='redirect' DESC, COALESCE(f.author_kind, 'per
                  COALESCE(f.rank, a.seq), a.seq"""
 
 
-def hold_overtaking(conn, session_id):
-    """Hold the queued rows an admission or a move put ahead of a row a Stop holds (``overtakes_hold``)."""
+def _waiting(conn, session_id):
+    return [tuple(row) for row in conn.execute(
+        f"SELECT a.admission_id, a.request_id {QUEUED} AND a.intent!='redirect' {CLAIM_ORDER}", (session_id,))]
+
+
+def hold_overtaking(conn, session_id, admission_id, before=None):
+    """Hold what the admission or the move of *admission_id* put ahead of a row a Stop holds (``overtakes_hold``).
+    ``before`` is the queue before the move; an admitted row was in none."""
     held = held_requests(conn, session_id)
     if held:
-        rows = conn.execute(f"SELECT a.request_id, a.seq {QUEUED} AND a.intent!='redirect' {CLAIM_ORDER}", (session_id,))
-        add_held(conn, session_id, overtakes_hold([tuple(row) for row in rows], held))
+        after = _waiting(conn, session_id)
+        if before is None:
+            before = [row for row in after if row[0] != admission_id]
+        add_held(conn, session_id, overtakes_hold(before, after, held))
 
 
 def _move(conn, admission_id, before):
@@ -90,8 +98,9 @@ def _move(conn, admission_id, before):
     places = moved_places(queue, admission_id, before)
     if places is None:
         return False
+    before = _waiting(conn, row[0])
     conn.executemany('UPDATE admission_facts SET rank=? WHERE admission_id=?', [(rank, key) for key, rank in places.items()])
-    hold_overtaking(conn, row[0])
+    hold_overtaking(conn, row[0], admission_id, before)
     return True
 
 

@@ -264,6 +264,20 @@ def test_a_full_wake_side_refuses_wakes_and_nobody_else(queue):
     assert len(queue.pending()) == ADMISSION_QUEUE_MAX + ADMISSION_WAKE_MAX + 1
 
 
+def test_a_returned_claim_over_the_limit_does_not_refuse_a_replacement(queue):
+    for n in range(ADMISSION_WAKE_MAX):
+        queue.admit(f"w{n}", _card(f"card:{n}"))
+    running = queue.claim()
+    queue.admit("w0-again", _card("card:0"))
+    queue.store.admissions.return_claim(epoch=queue.epoch, admission_id=running.admission_id, generation=running.generation,
+                                        queued_owner_epoch=running.queued_owner_epoch)
+    assert len(queue.pending()) == ADMISSION_WAKE_MAX + 1
+    # CONTRACT: a wake that replaces a queued one adds no row, so it is never refused; a new one still is.
+    queue.admit("w3-again", _card("card:3"))
+    assert queue.refused("new", _card("card:new")) == "queue_full"
+    assert len(queue.pending()) == ADMISSION_WAKE_MAX + 1
+
+
 def test_a_digest_leaves_the_wake_places_free(queue):
     queue.admit("d", _card("digest:chat"))
     for n in range(ADMISSION_WAKE_MAX):
@@ -304,6 +318,45 @@ def test_a_row_that_sorts_ahead_of_a_held_one_is_held_too(queue):
     queue.admit("p2", PERSON, resumes_hold=True, hold_result=outcome)
     assert not outcome.held
     assert queue.drain() == ["p1", "p2", "w1"]
+
+
+def test_a_row_without_facts_that_sorts_ahead_of_a_held_wake_is_held_too(queue):
+    _stopped(queue, "w1")
+    outcome = AdmissionHold()
+    queue.admit("plain", hold_result=outcome)
+    assert outcome.held
+    _assert_held(queue)
+
+
+def test_rows_without_facts_wait_behind_a_held_one_unheld(queue):
+    queue.admit("a")
+    queue.store.admissions.hold_queue(epoch=queue.epoch, session_id=SESSION, request_ids=["a"])
+    outcome = AdmissionHold()
+    queue.admit("b", hold_result=outcome)
+    # CONTRACT: as today, the later row is not held; it waits behind the held one.
+    assert not outcome.held and queue.store.admissions.queue_hold(session_id=SESSION) == {"a"}
+    _assert_held(queue)
+
+
+@pytest.mark.parametrize("move_the_held_row", [False, True])
+def test_a_move_past_the_replacement_of_a_held_wake_is_held(queue, move_the_held_row):
+    queue.admit("a", _card("card:a"))
+    queue.store.admissions.hold_queue(epoch=queue.epoch, session_id=SESSION, request_ids=["a"])
+    waiting = queue.admit("b", WAKE)
+    # The replacement is admitted after b but stands in a's place, ahead of it.
+    replacement = queue.admit("a-new", _card("card:a"))
+    assert queue.move(replacement) if move_the_held_row else queue.move(waiting, before=replacement)
+    _assert_held(queue)
+
+
+def test_a_move_holds_only_what_it_puts_ahead_of_a_held_row(queue):
+    first, second, _held, later = (queue.admit(name, WAKE) for name in ("w1", "w2", "w3", "w4"))
+    queue.store.admissions.hold_queue(epoch=queue.epoch, session_id=SESSION, request_ids=["w3"])
+    # w1 and w2 stood ahead of the held row before each move and still do.
+    assert queue.move(second, before=first)
+    assert queue.store.admissions.queue_hold(session_id=SESSION) == {"w3"}
+    assert queue.move(later, before=first)
+    assert queue.store.admissions.queue_hold(session_id=SESSION) == {"w3", "w4"}
 
 
 def test_a_move_never_starts_a_stopped_queue(queue):

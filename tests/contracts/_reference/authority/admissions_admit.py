@@ -141,7 +141,7 @@ class AdmitMixin:
             if facts is not None:
                 turn_facts.store_facts(self._tables(), admission_id=admission_id, author_kind=facts.author_kind, wake_kind=facts.wake_kind,
                                        coalesce_key=facts.coalesce_key, rank=rank)
-                turn_facts.hold_overtaking(self._tables(), authority, session_id)
+            turn_facts.hold_overtaking(self._tables(), authority, session_id, admission_id)
             if hold_result is not None:
                 hold_result.held, hold_result.kept = request_id in rows.held_requests(authority, session_id), kept
                 hold_result.coalesced = tuple(replaced)

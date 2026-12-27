@@ -150,7 +150,7 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
         if facts is not None:
             note_admission(conn, admission_id=admission_id, author_kind=facts.author_kind, wake_kind=facts.wake_kind,
                            coalesce_key=facts.coalesce_key, rank=rank)
-            hold_overtaking(conn, session_id)
+        hold_overtaking(conn, session_id, admission_id)
         if hold_result is not None:  # ``kept`` is the fence's decision: an empty stored hold says nothing of it
             hold_result.held, hold_result.kept = request_id in held_requests(conn, session_id), kept
             hold_result.coalesced = replaced

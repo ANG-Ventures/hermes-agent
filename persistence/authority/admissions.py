@@ -307,13 +307,15 @@ def _is_wake(author_kind: str | None) -> bool:
 
 
 def budget_depth(queued: Iterable[tuple[str | None, str | None]], facts: AdmissionFacts | None) -> int:
-    """How many of a session's ``queued`` rows (each its ``author_kind`` and ``coalesce_key``) count against the limit a new row with ``facts`` draws on: wakes against wakes, the rest against the rest. A digest is not counted and counts nothing; neither is the row the new one replaces."""
+    """How many of a session's ``queued`` rows (each its ``author_kind`` and ``coalesce_key``) count against the limit a new row with ``facts`` draws on: wakes against wakes, the rest against the rest. A digest is not counted and counts nothing; nor does a row that replaces one of its own side, since it adds none."""
     wake = facts is not None and facts.is_wake
     key = facts.coalesce_key if facts is not None else None
     if wake and (key or "").startswith(DIGEST_KEY_PREFIX):
         return 0
-    return sum(1 for kind, other in queued if _is_wake(kind) == wake and not (
-        other is not None and (other == key or (wake and other.startswith(DIGEST_KEY_PREFIX)))))
+    side = [other for kind, other in queued if _is_wake(kind) == wake]
+    if key is not None and key in side:
+        return 0
+    return sum(1 for other in side if not (wake and (other or "").startswith(DIGEST_KEY_PREFIX)))
 
 
 def claim_order(*, intent: str | None, author_kind: str | None, rank: float | None, seq: int) -> tuple[bool, bool, float, int]:
@@ -336,15 +338,18 @@ def moved_places(queue: Sequence[tuple[str, tuple[bool, bool, float, int]]], adm
     return {key: place for key, place in zip(group, sorted(keys[key][2] for key in group)) if keys[key][2] != place}
 
 
-def overtakes_hold(ordered: Sequence[tuple[str, int]], held: frozenset[str]) -> frozenset[str]:
-    """The request ids that now sort ahead of a held row admitted before them. ``ordered`` is each queued row's request id and ``seq`` in claim order, redirects left out. A Stop holds the rows queued when it lands and a later row waits behind them; one that sorts ahead must be held too, or it would run in a stopped queue."""
-    overtaking, oldest = set(), None
-    for request_id, seq in reversed(ordered):
-        if request_id in held:
-            oldest = seq if oldest is None else min(oldest, seq)
-        elif oldest is not None and oldest < seq:
-            overtaking.add(request_id)
-    return frozenset(overtaking)
+def overtakes_hold(before: Sequence[tuple[str, str]], after: Sequence[tuple[str, str]], held: frozenset[str]) -> frozenset[str]:
+    """The request ids that an admission or a move put ahead of a held row. ``before`` and ``after`` are the queue in claim order (admission id, request id), redirects left out; a row missing from ``before`` waited behind all of it. A Stop holds the rows queued when it lands and a later row waits behind them; one put ahead must be held too, or it would run in a stopped queue. ``seq`` cannot tell: a row that took another's place is newer than the rows it stands ahead of."""
+    def held_behind(order):
+        behind, seen = {}, frozenset()
+        for admission_id, request_id in reversed(order):
+            behind[admission_id] = seen
+            if request_id in held:
+                seen |= {admission_id}
+        return behind
+    earlier, now = held_behind(before), held_behind(after)
+    return frozenset(request_id for admission_id, request_id in after
+                     if now[admission_id] - earlier.get(admission_id, frozenset())) - held
 
 
 @dataclass(slots=True)
@@ -434,7 +439,7 @@ class AdmissionRepository(Protocol):
 
         The session's queue hold (:meth:`hold_queue`) changes only in the write that creates the row: a ``replaces``, ``supersedes`` or ``fold`` of a held request holds this request too, as does ``inherits_hold_from`` (a session whose queue hold names this request id: a route wake moved here), and ``resumes_hold`` (a person's new input) releases the hold unless an ``unknown`` admission is pending on the session or an ``unknown`` worker on its runtime lineage. An exact replay changes neither. ``hold_result`` (:class:`AdmissionHold`) receives that write's hold outcome.
 
-        ``facts`` are stored in the same write. A queued row of this session with the same ``coalesce_key`` is cancelled, as ``supersedes`` cancels one, and the new row takes its place and its hold. So each sender keeps its own receipt and its exact retry: the second's shows a new queued row (``created`` True), the first's a cancelled one. A claim returned, or an unread steer, whose key was admitted again meanwhile goes back beside that row until the next admission with the key. A row that sorts ahead of a held row admitted before it is held too (:func:`overtakes_hold`).
+        ``facts`` are stored in the same write. A queued row of this session with the same ``coalesce_key`` is cancelled, as ``supersedes`` cancels one, and the new row takes its place and its hold. So each sender keeps its own receipt and its exact retry: the second's shows a new queued row (``created`` True), the first's a cancelled one. A claim returned, or an unread steer, whose key was admitted again meanwhile goes back beside that row until the next admission with the key. With or without facts, a new row that sorts ahead of a held row is held too (:func:`overtakes_hold`).
 
         The digest covers the target, the payload without the owner's ``surface_v1.client`` stamp (``vocabulary.retry_input``) and the intent; the stored payload keeps the stamp.
 
