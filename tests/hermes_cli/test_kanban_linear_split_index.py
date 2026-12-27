@@ -367,17 +367,16 @@ def test_past_cap_field_is_checked_and_bound(tmp_path, monkeypatch, all_assignee
 def test_admission_bounds(tmp_path, monkeypatch, all_assignees_spawnable):
     conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + SPLIT)
     with contextlib.closing(conn):
-        _seed(conn, [10_000] + [0] * (lo.SPLIT_MAX_CARDS - 1), authors=tuple(f"lane{i}" for i in range(200)))
+        _seed(conn, [10_000] + [0] * 3_999, authors=tuple(f"lane{i}" for i in range(200)))
         # Any number of labels, and of comments: what is past Linear's limit would fit no profile and stays local.
         assert lo._size_refusal(conn, large=True, split=True, attribution=True) is None
-        assert f"{lo.SPLIT_MAX_CARDS} active card(s) (cap 675)" in lo._size_refusal(conn, large=True, compact=True)
+        assert "4000 active card(s) (cap 675)" in lo._size_refusal(conn, large=True, compact=True)
         assert "(cap 1492)" in lo._size_refusal(conn, large=True)
         with kb.write_txn(conn):
             conn.execute("INSERT INTO tasks (id, title, status, created_at) VALUES ('t_ffffffff', 'x', 'ready', 0)")
     step = cli("linear-sync")
     assert step["exit"] == 2 and not fake.issues and "WriteBatch" not in fake.http, step
-    assert (f"refused (linear_enrol_too_large): {lo.SPLIT_MAX_CARDS + 1} active card(s) (cap {lo.SPLIT_MAX_CARDS})"
-            in step["stderr"]), step
+    assert "refused (linear_enrol_too_large): 4001 active card(s) (cap 4000)" in step["stderr"], step
 
 
 def test_the_checkpoint_of_a_full_board_fits_its_file(tmp_path):
