@@ -1262,8 +1262,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             _auto_continue_freshness_window, _build_resume_pending_message,
             _clear_resume_summary_only_for_human_turn, _describe_inflight_tool_calls,
             _is_fresh_gateway_interruption, _last_transcript_timestamp, _prepare_resume_pending_message,
-            _resume_reason_phrase, _uses_telegram_observed_group_context, build_resume_recovery_note,
-        )
+            _uses_telegram_observed_group_context, build_resume_recovery_note)
+        from gateway.auto_resume import _resume_reason_phrase, fallback_has_standing_work
         ctx = self._ctx
         persist_override: Optional[Any] = ctx.persist_user_message
         from gateway.session_cli_turn import cli_turn
@@ -1337,7 +1337,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     auto_fallback_reason=disposition.get("reason"),
                     resume_kind=getattr(entry, "resume_kind", None),
                     resume_handoff=getattr(entry, "resume_handoff", None),
-                    inflight_note=inflight_note,
+                    inflight_note=inflight_note, standing_work=fallback_has_standing_work(disposition, ctx.session_id),
                 )
                 # Persist the RAW user text, even when empty (the boot auto-resume turn). The note is
                 # API-only: persisted as a non-empty user row it became the next resume's turn
