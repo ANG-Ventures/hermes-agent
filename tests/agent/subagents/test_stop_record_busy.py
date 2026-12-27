@@ -4,6 +4,7 @@ queued in the process and written on the next pass, never a ``running`` row for 
 import json
 import sqlite3
 import threading
+import time
 
 import pytest
 
@@ -13,6 +14,7 @@ from agent.subagents.spawn import delegate_task
 from persistence.sqlite.authority import coordination
 from persistence_assembly import store_location
 from tests.fixtures.storage_holder import raw_holder
+from tests.tools.test_delegate_auto_resume import _enable
 from tests.tools.test_delegate_continue import _completion, _parent
 from tests.tools.test_delegate_resumable import _db_rows, _FailingModel, _forget_process_state
 
@@ -89,3 +91,20 @@ def test_a_queued_stop_never_ends_a_newer_run_of_the_same_child(monkeypatch):
                                    parent_agent=parent))
     _completion(out["delegation_id"])
     assert (seen, _db_rows(parent)[sid][0]) == (["running"], "completed")
+
+
+def test_a_late_stop_record_keeps_the_times_its_stop_promised(monkeypatch):
+    _enable(auto_resume_deadline_minutes=6)
+    monkeypatch.setattr(resumable, "_get_storage_retry", lambda: True)  # a busy stop resumes 5 minutes after it
+    entries, record_stop, now = [], resumable.record_stop, time.time
+    monkeypatch.setattr(resumable, "record_stop", lambda run, entry: (entries.append(entry), record_stop(run, entry)))
+    parent, sid, lock = _dies_under_a_lock(monkeypatch, patience_s=0.2)
+    lock.execute("ROLLBACK")
+    monkeypatch.setattr(time, "time", lambda: now() + 190)  # the queue is drained 190 s after the stop
+    auto_resume.tick(lambda *_a: None, capacity=0)
+    state, _pinned, record = _db_rows(parent)[sid]
+    promised, stopped = entries[0]["auto_resume"], record["stopped_at"]
+    expires, = lock.execute("SELECT expires_at FROM resumable_subagents WHERE subagent_id = ?", (sid,)).fetchone()
+    assert (state, promised["at"], promised["gives_up_at"]) == ("resumable", stopped + 300, stopped + 360)
+    assert (record["next_attempt_at"], record["auto_first_stopped_at"]) == (stopped + 300, stopped)
+    assert (stopped < now(), expires) == (True, stopped + resumable._settings()[0] * 3600)
