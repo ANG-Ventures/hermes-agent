@@ -105,7 +105,7 @@ def _pool_for_single_sub(
     profile = get_provider_profile(provider)
     canonical = profile.name if profile else provider
     pool = None if canonical != canonical.strip() else sub_pin_family_pool(canonical)
-    if pool is None:
+    if pool is None or model_names_claude_route(model):
         return None
     if model is not None:
         model_vendor = _vendor_of(model, _MODEL_VENDOR_PREFIXES)
@@ -227,7 +227,7 @@ from cron.inbox import script_job_error as _inbox_script_job_error
 from cron import scheduler_preflight, scheduler_provider
 from agent.subagents.config import _get_max_async_children
 from tools.registry import registry, tool_error
-from hermes_cli.model_policy import sub_pin_family_pool
+from hermes_cli.model_policy import model_names_claude_route, sub_pin_family_pool
 
 
 def _dumps(payload: dict[str, Any]) -> str:
@@ -1918,9 +1918,9 @@ def _resolve_model_override(model_obj: Optional[dict[str, Any]]) -> tuple:
             provider_name = None
     # "auto" is a sentinel meaning "pin to the creating agent's model" — do NOT
     # pin the config main provider to it here; _resolve_cron_llm_model (called
-    # in the create path) resolves it against the live agent. Pinning a provider
-    # now would leave a stale provider glued to an unresolved "auto".
-    if model_name and model_name.strip().lower() == "auto":
+    # in the create path) resolves it against the live agent. Nor beside a model
+    # that names its own lane: the store resolves that pair.
+    if model_name and (model_name.lower() == "auto" or model_names_claude_route(model_name)):
         return (provider_name, model_name)
     if model_name and not provider_name:
         live_provider, _ = get_current_agent_model()

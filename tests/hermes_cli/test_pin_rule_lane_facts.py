@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from agent import lane_facts
 from cron import jobs
 from tools import cronjob_tools as ct
 from hermes_cli import inventory
@@ -119,6 +120,18 @@ def test_burn_in_keeps_the_direct_family_off(registry, pin):
         assert error is None
 
 
+@pytest.mark.parametrize("table", [None, {}])
+def test_an_unreadable_lane_table_leaves_the_pins_guarded(monkeypatch, registry, table):
+    """A home whose ``providers:`` serve a seat with no lane-names.json, or a broken one."""
+    monkeypatch.setattr(lane_facts, "_lane_table", lambda: table)
+    for pin in ("claude-bpx-7", "claude-apx-7", "claude-alx-7"):
+        assert "--pin-sub" in mp.pinned_sub_provider_error(OPUS, pin)
+        assert mp.pinned_sub_provider_error(OPUS, pin, pin_sub_reason="why") is None
+    assert "sub-vps-9 is not in" in mp.pinned_sub_provider_error(OPUS, "claude-bpx-9", pin_sub_reason="why")
+    assert mp.pinned_sub_provider_error(OPUS, "claude-apr") is None
+    assert [mp.sub_pin_family_pool(p) for p in ("claude-bpx-7", "claude-apx-0")] == ["claude-bpr", "claude-apr"]
+
+
 def test_a_pin_of_no_pool_waits_when_asked_to_fall_back():
     assert "fallback=claude-alr;" in mp.sub_pin_comment("claude-alx-7", "r", fallback=True)
     assert "fallback=wait;" in mp.sub_pin_comment("claude-cpx-7", "r", fallback=True)
@@ -171,6 +184,19 @@ def test_moving_a_job_onto_a_pin_needs_a_reason(cron_store):
     assert "pin_sub_reason" in _tool(**move)["error"]
 
 
+def test_making_a_fallback_seat_the_primary_needs_a_reason(cron_store):
+    """A fallback seat is tried when the pool fails; a primary seat on every run."""
+    job = jobs.create_job(prompt="x", schedule="every 2h", model=OPUS, provider="claude-alr")
+    jobs.update_job(job["id"], {"fallback": [{"provider": "claude-alx-7", "model": OPUS}],
+                                "model_repin_reason": "spare seat"})
+    with pytest.raises(ValueError, match="claude-alx-7.*pin_sub_reason"):
+        jobs.update_job(job["id"], {"provider": "claude-alx-7"})
+    promoted = jobs.update_job(job["id"], {"provider": "claude-alx-7", "model_repin_reason": "seat 7 only"})
+    assert promoted["provider"] == "claude-alx-7"
+    # Back to a fallback it is used less, so nothing is asked.
+    assert jobs.update_job(job["id"], {"provider": "claude-alr"})["provider"] == "claude-alr"
+
+
 def test_a_stored_job_keeps_its_pin(cron_store):
     job = jobs.create_job(prompt="x", schedule="every 2h", model=OPUS, provider="claude-alr")
     (stored,) = jobs.load_jobs()
@@ -184,6 +210,33 @@ def test_a_script_job_runs_on_no_route(cron_store):
     job = {"no_agent": True, "provider": "claude-alx-7", "model": OPUS}
     assert mp.pinned_job_route_error(job, None) is None
     assert mp.pinned_job_route_error({**job, "no_agent": False}, None, job)
+
+
+@pytest.mark.parametrize("model, own", [
+    (f"claude-dtlx-7/{OPUS}", True), (f"claude-dtlx-7:{OPUS}", True), ("claude-sonnet-v1:0", False),
+    (OPUS, False), (f"anthropic/{OPUS}", False), (None, False)])
+def test_which_models_name_their_own_lane(model, own):
+    assert mp.model_names_claude_route(model) is own
+
+
+@pytest.mark.parametrize("live", ["claude-alx-7", None])
+def test_a_model_that_names_its_lane_keeps_it(cron_store, monkeypatch, live):
+    """Neither the chat's pool nor the main provider replaces the lane the caller wrote."""
+    from hermes_cli import config
+
+    monkeypatch.setattr(config, "load_config", lambda *a, **k: {"model": {"provider": "claude-alr"}})
+    monkeypatch.setattr(jobs, "_resolve_stored_model_pair",
+                        lambda m, p: (m.split("/")[-1], p or (m.split("/")[0] if "/" in m else None)))
+    ct.set_current_agent_model(live, OPUS)
+    spec = {"model": {"model": f"claude-dtlx-7/{OPUS}"}}
+    assert "claude-dtlx-7" in _tool(action="create", **spec)["error"]
+    assert _tool(action="create", model={"model": f"claude-btpr/{OPUS}"})["success"]
+    (job,) = jobs.load_jobs()
+    assert (job["provider"], job["model"]) == ("claude-btpr", OPUS)
+    move = {"action": "update", "job_id": job["id"], **spec}
+    assert "claude-dtlx-7" in _tool(**move)["error"]
+    assert _tool(**move, pin_sub_reason="seat 7 only")["success"]
+    assert jobs.get_job(job["id"])["provider"] == "claude-dtlx-7"
 
 
 def test_an_auto_job_made_on_a_pin_rides_its_pool(cron_store):

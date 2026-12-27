@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
-from agent.lane_facts import LaneFacts, lane_of
+from agent.lane_facts import lane_of
+from agent.relay_lanes import box_pin, is_relay_pinned
 
 
 # Mythos carries Fable's worker and cron restrictions (Ace M1 A, 2026-12-16, t_0b70dfb6).
@@ -578,10 +579,37 @@ def _route_provider_names(model: Optional[str], provider: Optional[str]) -> list
     return names
 
 
-def _seat_pin(name: Optional[str]) -> Optional[LaneFacts]:
-    """The lane record when ``name`` pins one seat, else None (a pool, or no lane)."""
+def model_names_claude_route(model: Optional[str]) -> bool:
+    """True for ``claude-dtlx-7/claude-opus-5-5`` (or ``:``): the caller named the lane, so no default
+    provider may be put beside it (an explicit provider beats the prefix when the pair is stored).
+    Claude names only: ``anthropic/...`` is a model id on an aggregator."""
+    name = str(model or "").strip().lower()
+    head, colon, _ = name.partition(":")
+    return name.startswith("claude") and ("/" in name or bool(colon and lane_of(head)))
+
+
+class _SeatPin(NamedTuple):
+    name: str
+    family: str
+    seat: str             # usage-registry key
+    pool: Optional[str]
+
+
+def _seat_pin(name: Optional[str]) -> Optional[_SeatPin]:
+    """What ``name`` pins when it names one seat, else None (a pool, or no lane).
+
+    The lane record answers. A home with no readable lane-names.json has none, and its
+    ``providers:`` can still serve a seat, so there the spelling keeps the guard closed.
+    """
     lane = lane_of(name)
-    return lane if lane is not None and lane.face == "pin" else None
+    if lane is not None:
+        return _SeatPin(lane.name, lane.family, lane.seat or "", lane.pool) if lane.face == "pin" else None
+    if not is_relay_pinned(name):
+        return None
+    text = str(name).strip().lower()
+    family, n = text[len("claude-")], int(text.rsplit("-", 1)[1])
+    return _SeatPin(text, family, f"sub-vps-{n}" if n else "local",
+                    f"claude-{family}pr" if family in "ab" and box_pin(text) else None)
 
 
 def pinned_sub_provider_error(
@@ -640,7 +668,8 @@ def pinned_job_route_error(
     """Why a scheduled job may not be stored on its routes (its own and its ``fallback`` chain).
 
     Only a route this write adds is judged, so a stored job keeps the one it has. A
-    script job runs on no route.
+    fallback seat made the job's own route is an added one: every run then tries it.
+    A script job runs on no route.
     """
     def routes(record: Mapping[str, Any]) -> list[tuple[Any, Any]]:
         if record.get("no_agent"):
@@ -649,9 +678,10 @@ def pinned_job_route_error(
         entries = [record, *(chain if isinstance(chain, list) else [chain])]
         return [(e.get("model"), e.get("provider")) for e in entries if isinstance(e, Mapping)]
 
-    held = {n for route in routes(before or {}) for n in _route_provider_names(*route)}
-    for model, provider in routes(job):
-        if held.issuperset(_route_provider_names(model, provider)):
+    stored = [_route_provider_names(*route) for route in routes(before or {})]
+    own, held = set(stored[0] if stored else ()), {n for names in stored for n in names}
+    for i, (model, provider) in enumerate(routes(job)):
+        if (held if i else own).issuperset(_route_provider_names(model, provider)):
             continue
         error = pinned_sub_provider_error(
             model, provider, pin_sub_reason=reason, reason_arg='pin_sub_reason="<why>" on the cronjob_manage call')
