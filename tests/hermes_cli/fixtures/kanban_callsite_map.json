@@ -99,6 +99,7 @@
    "hermes_cli.kanban_pause_hold.holds",
    "hermes_cli.kanban_pause_hold.record_refusal",
    "hermes_cli.kanban_records_schema.card_origin",
+   "hermes_cli.kanban_records_schema.card_origins",
    "hermes_cli.kanban_records_schema.edit_card_origin",
    "hermes_cli.kanban_requires_words.record_override",
    "hermes_cli.kanban_resources.kanban_run_resource",
@@ -379,6 +380,7 @@
   "hermes_cli.kanban_pr_owner.pr_card_map": "admin",
   "hermes_cli.kanban_priority.set_asap": "record",
   "hermes_cli.kanban_records_schema.card_origin": "local_only",
+  "hermes_cli.kanban_records_schema.card_origins": "local_only",
   "hermes_cli.kanban_records_schema.edit_card_origin": "local_only",
   "hermes_cli.kanban_requires_inherit.not_inherited_note": "local_policy",
   "hermes_cli.kanban_requires_words.record_override": "local_only",
@@ -1266,6 +1268,12 @@
     },
     {
      "callee": "hermes_cli.kanban_linear_holds.holds",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_records_schema.card_origins",
      "count": 1,
      "kind": "handle",
      "mode": "positional"

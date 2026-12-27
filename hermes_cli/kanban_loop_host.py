@@ -7,9 +7,11 @@ the last saved output of hermes-home ``scripts/loop-host-readiness.py``::
 
     python3 scripts/loop-host-readiness.py > <kanban home>/state/loop-host-readiness.txt
 
-The table counts only for the commit it was read for, its ``Dispatcher commit`` line: a runtime deploy moves this
-host's tree up to half an hour before the pool hosts have that generation (t_16247594), so until a table for the new
-commit is saved every loop runs here. No file, or a host it does not name as green, is a loop on this host too, and
+A runtime deploy moves this host's tree up to half an hour before the pool hosts have that generation (t_16247594), so
+a host counts with either of the last two commits deployed here, and its loop runs the newest of them it has
+(:func:`commit_on`, t_17bbd9ce): until a table for the new commit is saved, the one for the commit before it counts as it
+stands; after that its ``Green one deploy behind`` line names the hosts still on the older one. A table for any other
+commit, no file, or a host it does not name as green, is a loop on this host, and
 ``loop: host`` still needs a host that holds the generation. A host that refuses the start all the same costs one
 uncounted run: the card is ready again at once, and for this commit it goes to another such host. When every one of them
 has refused it, or none has taken it ``kanban.loop_host_fallback_minutes`` after a refusal (:func:`overdue`), the card is
@@ -56,6 +58,7 @@ FALLBACK_MINUTES_DEFAULT = 10
 _LOOP_LINE = re.compile(r"^loop: (host|studio)[ \t\r]*$", re.MULTILINE)
 _GREEN = re.compile(r"^Green in every column: (.*) \(\d+ of \d+\)$", re.MULTILINE)
 _HOLDS = re.compile(r"^\| ([^ |]+) \| ok\b", re.MULTILINE)      # the first column is the generation
+_BEHIND = re.compile(r"^Green one deploy behind, at ([0-9a-f]{40}): (.*)$", re.MULTILINE)
 _COMMIT = re.compile(r"^Dispatcher commit: ([0-9a-f]{40})$", re.MULTILINE)
 _DOOR = re.compile(r"^Relay door asked: (\d+)\b", re.MULTILINE)
 _ALSO = re.compile(r"^Also answers: (\d+) \([^)\n]*\) on (.*)$", re.MULTILINE)     # one line per further door
@@ -84,21 +87,47 @@ class HostLoopLost(RuntimeError):
 
 
 def _readiness() -> str:
-    """The saved readiness table; empty when it is absent, unreadable or about another commit than a stub would run."""
+    """The saved readiness table; empty when it is absent, unreadable or about neither of the last two commits deployed
+    here. One about the older of them comes without the hosts that were a deploy behind it: they are two behind now."""
     from hermes_cli.kanban_db import kanban_home
-    from hermes_cli.kanban_loop_stub import runtime_commit
+    from hermes_cli.kanban_loop_stub import previous_commit, runtime_commit
     try:
         text = (kanban_home() / "state" / READINESS_FILE).read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError):
         return ""
     read_for = _COMMIT.search(text)
-    return text if read_for and read_for[1] == runtime_commit() else ""
+    if read_for is None:
+        return ""
+    if read_for[1] == runtime_commit():
+        return text
+    return _BEHIND.sub("", text) if read_for[1] == previous_commit() else ""
+
+
+def _behind_hosts(table: str) -> frozenset[str]:
+    found = _BEHIND.search(table)
+    return frozenset(found[2].split(", ")) if found else frozenset()
+
+
+def commit_on(host: str) -> Optional[str]:
+    """The commit a loop on ``host`` runs, on both ends: the newest of the last two deployed here that the readiness table
+    says the host has. The runtime's own when the table does not say."""
+    from hermes_cli.kanban_loop_stub import runtime_commit
+    table = _readiness()
+    found = _BEHIND.search(table) if host in _behind_hosts(table) else _COMMIT.search(table)
+    return found[1] if found else runtime_commit()
+
+
+def stub_env(host: Any) -> dict[str, str]:
+    """What the stub of a loop on ``host`` is told beyond the worker's environment: the commit to run."""
+    from hermes_cli.kanban_loop_stub import COMMIT_ENV
+    return {COMMIT_ENV: commit_on(host.name) or ""}
 
 
 def green_hosts() -> frozenset[str]:
-    """Hosts green in every column of the saved readiness table."""
-    found = _GREEN.search(_readiness())
-    return frozenset(found[1].split(", ")) - {"none"} if found else frozenset()
+    """Hosts green in every column of the saved readiness table, with either commit."""
+    table = _readiness()
+    found = _GREEN.search(table)
+    return (frozenset(found[1].split(", ")) - {"none"} if found else frozenset()) | _behind_hosts(table)
 
 
 def fit_hosts(body: Optional[str]) -> frozenset[str]:
@@ -106,7 +135,7 @@ def fit_hosts(body: Optional[str]) -> frozenset[str]:
     lines = _LOOP_LINE.findall(body or "")
     if "studio" in lines or not (lines or _default_is_host()):
         return frozenset()
-    hosts = frozenset(_HOLDS.findall(_readiness())) if lines else green_hosts()
+    hosts = green_hosts().union(_HOLDS.findall(_readiness()) if lines else ())
     # A home the board moved to runs no agent loop, also not as a host of its own pool.
     from hermes_cli import kanban_coordinator as kco
     own = kco.own_pool_host() if hosts and kco.guest_home() else ""
@@ -119,15 +148,15 @@ def asked(body: Optional[str]) -> bool:
 
 
 def _refusals(conn: sqlite3.Connection, task_id: str) -> list:
-    """The card's refusal events for the commit a stub would run now, oldest first."""
+    """The card's refusal events for the commit a stub would run on that host now, oldest first."""
     from hermes_cli.kanban_db_graph import events_of_kind
-    from hermes_cli.kanban_loop_stub import REFUSED, runtime_commit
+    from hermes_cli.kanban_loop_stub import REFUSED
     said = [(e, e.payload or {}) for e in events_of_kind(conn, task_id, REFUSED)]
-    return [e for e, p in said if p.get("host") and p.get("commit") == runtime_commit()]
+    return [e for e, p in said if p.get("host") and p.get("commit") == commit_on(p["host"])]
 
 
 def refused_by(conn: sqlite3.Connection, task_id: str) -> frozenset[str]:
-    """Hosts that refused this card's loop for the commit a stub would run now."""
+    """Hosts that refused this card's loop for the commit a stub would run there now."""
     return frozenset(e.payload["host"] for e in _refusals(conn, task_id))
 
 
