@@ -990,7 +990,8 @@ def retry_owed_releases(conn, *, now: Optional[float] = None) -> int:
 # its own under user@<uid>.service/fleetwork.slice. t_af354475: a run has MANY such scopes (a master idle past
 # ControlPersist, or dropped by a stalled host, is replaced), and the one alive at release is often a fresh, empty one:
 # run 123649 peaked at 41.8 GB in a scope that had ended and was recorded as 0.007 GB. So each command registers its
-# scope (terminal_backends.ssh._register_scope) and the release reads every registered one: a live scope from its
+# scope (terminal_backends.ssh._register_scope), and so does the one connection of a worker that runs whole on its host
+# (kanban_loop_stub.placed_ssh_argv, t_90b2f139). The release reads every registered one: a live scope from its
 # cgroup (memory.peak, cpu.stat), an ended one from the resource record systemd journals when the scope stops.
 # A scope that can be read from neither makes the whole run unmeasured: a partial peak is never recorded.
 # t_51264630: those peaks count page and inode cache, which the kernel gives back. The need is what the scope's sampler

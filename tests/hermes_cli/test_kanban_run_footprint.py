@@ -460,3 +460,52 @@ def test_a_run_scoped_environment_registers_and_an_unscoped_one_does_not(monkeyp
     for scope in ("run7", ""):
         ssh_env.SSHEnvironment("ace-media", "ace", sync_files=False, control_scope=scope)._run_bash("true")
     assert "scopes/run7" in sent[0] and "/scopes/" not in sent[1]
+
+
+# -- t_90b2f139: a worker whose agent loop runs on the pool host ----------------------------------------------------
+
+LOOP, HANDBACK = "session-18424.scope", "session-18869.scope"
+
+
+def loop_remote(monkeypatch, tmp_path):
+    """The command the stub's one connection really runs, with a stand-in for the host's code generation."""
+    from hermes_cli import kanban_loop_stub as stub
+    commit, gate = "0123456789ab" + "0" * 28, tmp_path / "gate.py"
+    gate.touch()
+    monkeypatch.setattr(stub, "HOST_GATE", str(gate))
+    python = tmp_path / "home" / ".hermes-worker" / "hermes-cli" / f"gen-{commit[:12]}" / "venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text("#!/bin/sh\necho loop ran\n")
+    python.chmod(0o755)
+    host = SimpleNamespace(name="ace-media", ssh_host="ace-media", ssh_user="ace", ssh_port=22, ssh_identity=None)
+    from hermes_cli.kanban_worker_hosts import placement_env
+    monkeypatch.setenv("KANBAN_WORKER_PLACEMENT",
+                       json.dumps({"host": "ace-media", "env": placement_env(host, "/w", run_id=7)}))
+    return stub.ssh_argv(commit, "t_d13a3cd3")[-1]
+
+
+def test_a_host_loops_record_is_the_peak_of_its_own_scope_not_of_the_handback(host, monkeypatch, tmp_path):
+    """msa2-3 2026-12-27, run 139275: the loop and its commands lived in the stub's connection, which nothing noted.
+    The stub's handback opened a session of its own seconds before the release, and its 0.01 GB was the record."""
+    host.enter(LOOP)
+    host.usage(LOOP, 6 * GIB, [os.getpid()], anon=2 * GIB, inactive_file=4 * GIB)
+    (host.tmp / "cg" / host.path(LOOP)[1:] / "cpu.stat").write_text("usage_usec 90000000\n")
+    ran = host.sh(loop_remote(monkeypatch, tmp_path))
+    assert (ran.returncode, ran.stdout) == (0, "loop ran\n"), ran.stderr
+    host.live(HANDBACK, 10_874_880, 208_000)                          # what main recorded: 0.01 GB, 0.208 cpu s
+    if (host.register / f"{BOOT}_{LOOP}").exists():
+        sampler_file(host, LOOP, lambda x: x == ["s", str(2 * GIB)])
+    try:
+        got = measure(host)
+    finally:
+        host.usage(LOOP, 6 * GIB)                                     # the loop ended, so its sampler does
+    assert (got["ram_gb"], got["cpu_s"]) == (2.01, 90.208)
+    assert 6.0 <= got["ram_peak_gb"] <= 6.02
+    sampler_file(host, LOOP, lambda x: x[-1].startswith("e"))
+
+
+def test_a_connection_of_a_run_without_a_register_runs_only_its_command(monkeypatch):
+    from hermes_cli import kanban_loop_stub as stub
+    monkeypatch.setenv("KANBAN_WORKER_PLACEMENT", json.dumps(
+        {"host": "h", "env": {"TERMINAL_SSH_HOST": "h", "TERMINAL_SSH_USER": "ace"}}))
+    assert stub.placed_ssh_argv("true")[-1] == "true"
