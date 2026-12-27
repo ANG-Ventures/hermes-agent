@@ -125,6 +125,7 @@ class _Hindsight(_Fake):
         self.version = {}   # memory id -> its version there
         self.whole = set()   # documents that a search shows as their own text (fleet_saved_text)
         self.waiting = set()   # documents that are only in the store's own queue
+        self.open_saves = {}   # document -> the state of a save of it in the store's queue
         super().__init__()
 
     def retain(self, item):
@@ -145,6 +146,8 @@ class _Hindsight(_Fake):
         """hindsight/ext/fleet_curate.py: one fact, or the whole document. One that lost a fact stays, and takes no text."""
         fact = self.facts.get(mid[5:]) if mid.startswith("fact:") else None
         doc = fact["document_id"] if fact else mid
+        if doc in self.open_saves and (version or linked):
+            return 409, {"detail": "not applied", "reason": "live" if linked else "changed", "saves": self.open_saves[doc]}
         if doc in self.waiting:
             self.waiting.discard(doc)
             return 200, {"deleted": "queued", "facts_left": 0, "queued_dropped": 1}

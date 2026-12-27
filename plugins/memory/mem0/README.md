@@ -181,7 +181,9 @@ On `backend: hindsight` (`hindsight_backend.py`):
   delete's own transaction, the result says `kept_live` (counted in `linked_kept`, not against the cap), and the rest of the
   chain goes on. This does not hold for the ids that the caller named. A token is good for one operation, on the memories as they were shown: one that is written, hidden or
   restored in between is refused, also when the delete was held by a maintenance window (then none of it is deleted, and the
-  held row is set aside for the operator); the store checks the version again in the delete itself. A delete by id that a window
+  held row is set aside for the operator); the store checks the version again in the delete itself. A confirmed delete is also refused while a save of the memory is open, here or in the store, and the reply
+  names its state (`pending`, `processing`, or `failed` or `cancelled`, which can be run again); it never takes that save out of
+  a queue. A delete by id that a window
   holds is bound the same way to the memory as it was then, if the store answered and no change held before it names the same id. The chain counts against the soft and hourly caps; the reply has `linked`
   (found), `linked_deleted`, and a note about the links that were left alone. With the switch, `force=true` lifts the soft cap (25) of a
   delete by id up to the hard ceiling (100); the ledger row says `force`.

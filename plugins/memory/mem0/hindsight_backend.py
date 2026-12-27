@@ -86,17 +86,19 @@ class KeptLive(RuntimeError):
 
     kept = rejected = True
 
-    def __init__(self):
-        super().__init__("left alone: it is live, so nothing replaced it for good")
+    def __init__(self, saves: str = ""):
+        super().__init__(f"left alone: a save of it is {saves}" if saves else "left alone: it is live, so nothing replaced it for good")
 
 
 class Changed(RuntimeError):
-    """The store found another version of the memory than the one that was confirmed. The message is a 4xx: asking again is no use."""
+    """The store found another version of the memory than the one that was confirmed, or a save of it is open (``saves``: its
+    state). The message is a 4xx: asking again is no use."""
 
     rejected = True
 
-    def __init__(self):
-        super().__init__("refused (HTTP 409): this memory changed since the delete was confirmed, so it was not deleted")
+    def __init__(self, saves: str = ""):
+        super().__init__("refused (HTTP 409): " + (f"a save of this memory is {saves}" if saves else
+                         "this memory changed since the delete was confirmed") + ", so it was not deleted")
 
 
 class FactGone(RuntimeError):
@@ -183,7 +185,7 @@ class HindsightClient(_DirectRestMem0Client):
             if e.code == 404 and missing_ok and self._object_missing(e):
                 return None
             if e.code == 409 and (why := {"live": KeptLive, "changed": Changed}.get(self._answer(e).get("reason"))):
-                raise why from None
+                raise why(str(self._answer(e).get("saves") or "")) from None
             if e.code == 409 and busy_ok:   # /ext/fleet/memory-delete: a worker is writing it, nothing was changed
                 return False
             if e.code == 503 and busy_ok and self._detail(e).startswith("not applied"):   # its own word, not a proxy's
@@ -537,12 +539,12 @@ class HindsightClient(_DirectRestMem0Client):
         is on its way, here or in the store, and nothing was changed. The queued row is held while the store answers, so
         no worker sends it in between (_hold_queued). It goes back when nothing was deleted, and is dropped when that is not
         known: the store may have deleted it, and a queued write must not bring it back. The queue is never locked during the
-        request. ``terms``: what the store checks as it deletes. A write of a ``linked`` memory that is queued here says that
-        it is still wanted: it is not taken out, and the memory is left alone."""
+        request. ``terms``: what the store checks as it deletes. With them, a write that is queued here is not what was shown or
+        confirmed: it is not taken out, and the memory is left alone."""
         self._require_writable()
-        if terms.get("linked") and self.has_queued(doc):
-            raise KeptLive
-        held = 0.0 if terms.get("linked") else self._hold_queued(doc, erase=erase)
+        if terms and self.has_queued(doc):
+            raise (KeptLive if terms.get("linked") else Changed)("queued on this machine")
+        held = 0.0 if terms else self._hold_queued(doc, erase=erase)
         if held is None:
             return False
         try:
@@ -716,12 +718,16 @@ class HindsightClient(_DirectRestMem0Client):
     def _delete_document(self, doc: str) -> None:
         # Hindsight's document delete leaves forgotten and superseded facts in its archive table, and
         # no route deletes them there: move them back first, so they go with the document.
-        hidden = self._facts(document_id=doc, state="invalidated")[0]
+        hidden, asked = [], False
         try:
+            hidden = self._facts(document_id=doc, state="invalidated")[0]
             for f in hidden:
                 self._set_state(f, {"state": "valid"})
+            asked = True
             self._request("DELETE", self._doc_path(doc), missing_ok=True)
-        except Exception:
+        except Exception as failed:
+            if not asked:   # so a queued write of it goes back
+                failed.not_applied = True   # ty: ignore[unresolved-attribute]
             for f in hidden:  # the document stays: what was forgotten stays forgotten
                 try:
                     self._set_state(f, {"state": "invalidated", "reason": f.get("invalidation_reason")})

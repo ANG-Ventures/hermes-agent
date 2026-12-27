@@ -126,6 +126,37 @@ def test_a_delete_confirmed_in_one_version_leaves_a_save_that_waits_for_the_dele
     assert out["results"] == [{"id": "turn", "outcome": "not_found"}] and left() == 1 and hs.waiting == {"turn"}
 
 
+@pytest.mark.parametrize("state", ["pending", "processing", "failed", "cancelled", "queued on this machine"])
+@pytest.mark.parametrize("linked", [True, False])
+def test_a_delete_under_terms_leaves_an_open_save_and_says_in_which_state_it_is(stores, make, state, linked):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=True)
+    hs.retain({"document_id": "turn", "content": "one"})
+    if here := state.endswith("machine"):
+        left = _waiting(p._get_client()._target)
+    else:
+        hs.open_saves["turn"] = state
+    held = {"linked_to": {"turn": "x"}} if linked else {"versions": {"turn": "v"}}
+    row, = json.loads(p._delete_ids(p._get_client(), ["turn"], False, held=held))["results"]
+    assert row["outcome"] == ("kept_live" if linked else "fail") and f"a save of {'it' if linked else 'this memory'} is {state}" in str(row)
+    assert "queued_save_dropped" not in row and hs.live("turn") == ["one"] and (not here or left() == 1)
+
+
+@pytest.mark.parametrize("step", ["GET", "PATCH"])
+def test_a_delete_that_fails_before_the_store_was_asked_to_delete_keeps_the_waiting_save(stores, make, monkeypatch, step):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=False)
+    hs.retain({"document_id": "turn", "content": "one\ntwo"})
+    next(iter(hs.facts.values())).update(state="invalidated", invalidation_reason="[FORGOTTEN]")
+    left, real = _waiting(p._get_client()._target), hs.handle
+
+    def no_answer(method, path, body, params):
+        return (502, {}) if method == step and (method == "PATCH" or params.get("state") == "invalidated") else real(method, path, body, params)
+    monkeypatch.setattr(hs, "handle", no_answer)
+    row, = _call(p, "mem0_delete", memory_id="turn")["results"]
+    assert row["outcome"] == "fail" and "queued_save_dropped" not in row and left() == 1 and "turn" in hs.docs
+
+
 def test_a_stopped_delete_drops_no_waiting_save(stores, make, monkeypatch):
     _, hs, _ = stores
     p = make("hindsight", hindsight_curate=True)
