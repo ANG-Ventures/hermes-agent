@@ -33,6 +33,7 @@ import os
 import time
 from typing import Any, Callable, Optional
 
+from agent.kanban_turn_recovery import STORAGE_BUSY_REASON
 from agent.subagents.resumable import AUTO_AT, AUTO_ON_BOOT
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
@@ -283,6 +284,8 @@ def _blocked(record: dict[str, Any]) -> Optional[str]:
 # ── run ────────────────────────────────────────────────────────────────────
 def _cause(record: dict[str, Any]) -> str:
     if record.get("resume_mode") == AUTO_AT:
+        if record.get("failure_reason") == STORAGE_BUSY_REASON:
+            return "a busy session database"
         return f"a provider limit ({record.get('failure_reason') or 'rate_limit'})"
     if record.get("stop_cause") == "gateway_shutdown":
         return "a gateway restart"

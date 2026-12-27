@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import base64
 import contextlib
+import dataclasses
 import hashlib
 import inspect
 import json
@@ -318,16 +319,15 @@ def test_end_of_file_is_an_infrastructure_exit_until_the_fourth_loss(card, tmp_p
     assert len(_events(card, stub_mod.LOST)) == 4
 
 
-def test_a_refused_start_requeues_and_the_next_run_is_a_studio_loop(card, tmp_path, monkeypatch):
-    with kb.connect_closing() as conn:
-        task = kb.get_task(conn, card)
-        assert stub_mod.opted_in(conn, task)
+def test_a_refused_start_requeues_and_counts_against_the_host_for_that_commit(card, root, tmp_path, monkeypatch):
+    _table(root, "pool-1", "pool-2")
     assert _serve(tmp_path, "sys.exit(96)")[0] == stub_mod.INFRA_EXIT
     assert _events(card, stub_mod.LOST) == []
     with kb.connect_closing() as conn:
-        assert not stub_mod.opted_in(conn, task)
+        assert stub_mod.opted_in(kb.get_task(conn, card))
+        assert loop_host.refused_by(conn, card) == {"pool-1"}
         monkeypatch.setattr(stub_mod, "runtime_commit", lambda: "b" * 40)       # a deploy asks the host again
-        assert stub_mod.opted_in(conn, task)
+        assert loop_host.refused_by(conn, card) == frozenset()
 
 
 def test_the_host_refuses_another_commit():
@@ -1409,14 +1409,14 @@ def test_a_deploy_books_no_host_loop_until_a_table_for_its_commit_is_saved(card,
     assert _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, body))
 
 
-def _refuse(conn, tid, monkeypatch, tmp_path):
+def _refuse(conn, tid, monkeypatch, tmp_path, host="ace-ai"):
     """The host answers the real stub of ``tid``'s run with 96, and the stub's process is gone."""
     task = kb.get_task(conn, tid)
     with monkeypatch.context() as worker:
         for key, value in {"HERMES_KANBAN_TASK": tid, "HERMES_KANBAN_RUN_ID": str(task.current_run_id),
                            "HERMES_KANBAN_CLAIM_LOCK": task.claim_lock, "HERMES_KANBAN_OWNER_PID": str(os.getpid()),
                            "HERMES_KANBAN_DB": str(kb.kanban_db_path()), "HERMES_PROFILE": "alpha",
-                           "KANBAN_WORKER_PLACEMENT": json.dumps({"host": "ace-ai"})}.items():
+                           "KANBAN_WORKER_PLACEMENT": json.dumps({"host": host})}.items():
             worker.setenv(key, value)
         code = _serve(tmp_path, "sys.exit(96)")[0]
     monkeypatch.setattr(kb, "_recorded_worker_alive", lambda *a, **k: False)
@@ -1424,25 +1424,201 @@ def _refuse(conn, tid, monkeypatch, tmp_path):
     monkeypatch.setitem(kb._recent_worker_exits, 4242, (code, time.time()))
 
 
-def test_a_refused_start_is_a_studio_loop_on_the_same_tick(root, load1, monkeypatch, tmp_path):
-    """The host answers 96: no cooldown, no failure, no ``infra_unavailable``. The real stub, dispatcher and guard."""
+def _hosts(tid, kind=loop_host.BOOKED):
+    return [p["host"] for p in _events(tid, kind)]
+
+
+def test_a_refused_start_is_a_loop_on_another_host_on_the_same_tick(root, load1, monkeypatch, tmp_path):
+    """The host answers 96: no cooldown, no failure, no ``infra_unavailable``. The real stub, dispatcher and guard.
+    The start line holds every Studio loop (t_46ec20a5): the refused card waited for the next deploy."""
+    load1[0] = 90.0
     _switch(root, monkeypatch, "ci-box", "ace-ai")
     monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
         assert _held_dispatch(conn)[1] == [(tid, True)]
-        _refuse(conn, tid, monkeypatch, tmp_path)
+        first_host, = _hosts(tid)
+        _refuse(conn, tid, monkeypatch, tmp_path, first_host)
         res, spawned = _held_dispatch(conn)
-        assert spawned == [(tid, False)] and res.respawn_guarded == [] and res.infra_unavailable == []
+        assert set(_hosts(tid)) == {"ci-box", "ace-ai"} and _events(tid, loop_host.FALLBACK) == []
+        assert spawned == [(tid, True)] and res.respawn_guarded == [] and res.infra_unavailable == []
         task, kinds = kb.get_task(conn, tid), [e.kind for e in kb.list_events(conn, tid)]
         first = conn.execute("SELECT outcome, error FROM task_runs WHERE task_id = ? ORDER BY id", (tid,)).fetchone()
         assert (task.status, task.consecutive_failures) == ("running", 0)
-    assert first["outcome"] == "reclaimed" and "ace-ai refused the worker loop (rc 96)" in first["error"]
+    assert first["outcome"] == "reclaimed" and f"{first_host} refused the worker loop (rc 96)" in first["error"]
     assert stub_mod.REFUSED in kinds and not {"infra_unavailable", "crashed", "respawn_guarded"} & set(kinds)
 
 
+def test_a_card_every_green_host_refused_is_one_studio_loop_with_its_reason(root, load1, monkeypatch, tmp_path):
+    _switch(root, monkeypatch, "ci-box", "ace-ai")
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        for n in (1, 2):
+            assert _held_dispatch(conn)[1] == [(tid, True)] and len(_hosts(tid)) == n
+            _refuse(conn, tid, monkeypatch, tmp_path, _hosts(tid)[-1])
+        load1[0] = 90.0
+        res, spawned = _held_dispatch(conn)
+        assert spawned == [] and res.placement_waits[tid].startswith("studio_load ")
+        load1[0] = 10.0
+        assert _held_dispatch(conn)[1] == [(tid, False)]
+    assert _events(tid, loop_host.FALLBACK) == [{"reason": "every green host refused it: ace-ai, ci-box"}]
+
+
+def test_a_refused_card_waits_for_no_host_it_may_not_use(root, monkeypatch):
+    """Only eligible hosts count: a card for ace-ai alone, which refused it, is not sent to ci-box."""
+    _switch(root, monkeypatch, "ci-box", "ace-ai")
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        row, plan = {"id": tid, "body": "do it"}, _plan()
+
+        def asked(only, row=row, force_host=None):
+            return loop_host.candidate_hosts(only, plan, lambda *a: True, row, "alpha", None, route="portable", force_host=force_host,
+                                             studio_loop=False, cache={}, conn=conn, board="default")
+
+        assert asked(None) is None
+        kb._append_event(conn, tid, stub_mod.REFUSED, {"host": "ace-ai", "commit": COMMIT, "rc": 96})
+        assert asked(None) == ["ci-box"]
+        assert asked(["ACE-AI"]) == ["ACE-AI"]
+        assert asked(None, {**row, "body": "loop: studio"}) is None
+        serving = plan.hosts["ci-box"]
+        plan.slots["ci-box"] = 0                                    # full is still a host left, drained is not
+        assert asked(None) == ["ci-box"]
+        plan.hosts["ci-box"] = dataclasses.replace(serving, state="draining")
+        assert asked(None) is None
+        plan.hosts["ci-box"] = serving
+        with monkeypatch.context() as held:
+            held.setattr(kanban_pause_hold, "destination_wait", lambda host, cache: "pause_hold" if host == "ci-box" else None)
+            assert asked(None) is None
+        assert asked(None) == ["ci-box"]
+        plan.detail["ci-box"] = {"boards": ["other"]}               # it cannot hold this card's board
+        assert asked(None) is None
+        plan.hosts["ci-box"] = dataclasses.replace(plan.hosts["ci-box"], profiles=("beta",))
+        monkeypatch.setattr(loop_host, "start_hold", lambda *a, **k: "studio_load")
+        assert asked(["ci-box", "ace-ai"], force_host="any") == ["ace-ai"]      # admit --host any, during a hold
+
+
+def test_a_green_host_that_does_not_serve_the_assignee_is_no_host_left(root, load1, monkeypatch, tmp_path):
+    """Prism a5012ed93641 and 9a5864804a93: ace-ai refused, ci-box serves only beta. The card waited ``pool_full`` for
+    ever with the start line off, and with it on the wake named an admit that starts nothing."""
+    _switch(root, monkeypatch, "ci-box", "ace-ai")
+    monkeypatch.setattr(loop_host, "_fallback_minutes", lambda: 60)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+
+    def tick(conn):
+        plan = _plan()
+        plan.hosts["ci-box"] = dataclasses.replace(plan.hosts["ci-box"], profiles=("beta",))
+        return _held_dispatch(conn, plan, spawn_limit=0)            # no last-resort start in a local slot
+
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        assert tick(conn)[1] == [(tid, True)] and _hosts(tid) == ["ace-ai"]
+        _refuse(conn, tid, monkeypatch, tmp_path)
+        load1[0] = 90.0
+        assert tick(conn)[0].placement_waits[tid].startswith("studio_load ")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE task_events SET created_at = created_at - 2400 WHERE task_id = ?", (tid,))
+        tick(conn)
+        wake, = _events(tid, "mechanical_wake")
+        assert "--host" not in wake["text"] and "state/agent-start-line.off" in wake["text"]
+        load1[0] = 10.0
+        res, spawned = tick(conn)
+        assert spawned == [(tid, False)] and res.placed == [(tid, "ace-ai")]
+    assert _events(tid, loop_host.FALLBACK) == [
+        {"reason": "refused by ace-ai; no start on ci-box (full, or not a host this card can use)"}]
+
+
+def _age_events(conn, tid, seconds, kind="%"):
+    with kb.write_txn(conn):
+        conn.execute("UPDATE task_events SET created_at = created_at - ? WHERE task_id = ? AND kind LIKE ?", (seconds, tid, kind))
+
+
+def test_a_card_no_host_takes_after_a_refusal_is_a_studio_loop_after_the_set_time(root, load1, monkeypatch, tmp_path):
+    """The backstop for a wrong ``loop_hosts``: it names ci-box for ever, and ci-box never takes the card."""
+    _switch(root, monkeypatch, "ci-box", "ace-ai")
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    monkeypatch.setattr(loop_host, "loop_hosts", lambda *a: ["ci-box"])
+
+    def tick(conn):
+        plan = _plan()
+        plan.slots["ci-box"] = 0
+        return _held_dispatch(conn, plan, spawn_limit=0)            # no last-resort start in a local slot
+
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        assert tick(conn)[1] == [(tid, True)] and _hosts(tid) == ["ace-ai"]
+        _refuse(conn, tid, monkeypatch, tmp_path)
+        assert tick(conn)[0].placement_waits[tid].startswith("pool_")
+        _age_events(conn, tid, 590, stub_mod.REFUSED)
+        assert tick(conn)[1] == []
+        _age_events(conn, tid, 20, stub_mod.REFUSED)
+        load1[0] = 90.0                                             # the start line decides, as for any Studio loop
+        assert tick(conn)[0].placement_waits[tid].startswith("studio_load ")
+        _age_events(conn, tid, 2400)
+        tick(conn)
+        why = "no host took it within 10 min after a refusal by ace-ai"
+        wake, = _events(tid, "mechanical_wake")
+        assert why in wake["text"] and "--host" not in wake["text"]
+        load1[0] = 10.0
+        res, spawned = tick(conn)
+        assert spawned == [(tid, False)] and res.placed == [(tid, "ace-ai")]
+    assert _events(tid, loop_host.FALLBACK) == [{"reason": why}]
+
+
+def test_a_loop_a_host_started_since_the_refusal_ends_the_fallback_clock(root, monkeypatch):
+    _switch(root, monkeypatch, "ci-box", "ace-ai")
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        kb._append_event(conn, tid, stub_mod.REFUSED, {"host": "ace-ai", "commit": "b" * 40, "rc": 96})
+        _age_events(conn, tid, 2400)
+        assert loop_host.overdue(conn, tid) is None                 # another commit's refusal
+        kb._append_event(conn, tid, stub_mod.REFUSED, {"host": "ace-ai", "commit": COMMIT, "rc": 96})
+        assert loop_host.overdue(conn, tid) is None
+        _age_events(conn, tid, 2400)
+        assert loop_host.overdue(conn, tid)
+        kb._append_event(conn, tid, stub_mod.STARTED, {"host": "ci-box", "commit": COMMIT})
+        assert loop_host.overdue(conn, tid) is None
+        assert [e.payload["host"] for e in kanban_db_graph.events_of_kind(conn, tid, stub_mod.STARTED)] == ["ci-box"]
+
+
+@pytest.mark.parametrize("raw, minutes", [("3", 3), ("0", 0), ("-1", 10), ("true", 10), ("soon", 10)])
+def test_a_fallback_time_that_is_no_count_is_the_default(root, raw, minutes):
+    (root / "config.yaml").write_text(f"kanban:\n  loop_host_fallback_minutes: {raw}\n", encoding="utf-8")
+    assert loop_host._fallback_minutes() == minutes
+
+
+def test_the_wake_names_no_admit_for_a_card_routed_to_the_studio(root, load1, monkeypatch):
+    """Prism 7c8776a8af22: its wait names no host either, and the wake took that for a portable card."""
+    _switch(root, monkeypatch, "ci-box", "ace-ai")
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it\nhost: studio\n")
+        assert _held_dispatch(conn)[0].placement_waits[tid].startswith("studio_load ")
+        _age_events(conn, tid, 2400)
+        _held_dispatch(conn)
+    wake, = _events(tid, "mechanical_wake")
+    assert "--host" not in wake["text"]
+
+
+def test_the_wake_names_admit_while_a_host_the_card_can_use_is_left(root, load1, monkeypatch):
+    """Held by the stub cap alone: ace-ai refused it, ci-box can still run its loop."""
+    _switch(root, monkeypatch, "ci-box", "ace-ai", cap=0)
+    monkeypatch.setattr(loop_host, "_fallback_minutes", lambda: 60)
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, stub_mod.REFUSED, {"host": "ace-ai", "commit": COMMIT, "rc": 96})
+        _held_dispatch(conn)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE task_events SET created_at = created_at - 2400 WHERE task_id = ?", (tid,))
+        _held_dispatch(conn)
+    wake, = _events(tid, "mechanical_wake")
+    assert f"admit {tid} --host any" in wake["text"]
+
+
 def test_a_refused_start_keeps_the_requeue_that_let_it_past_its_open_pr(root, load1, monkeypatch, tmp_path):
-    """The requeue lifts the ``active_pr`` hold for one worker. A refused stub was none; the Studio loop after it is."""
+    """The requeue lifts the ``active_pr`` hold for one worker. A refused stub was none; the loop after it is."""
     _switch(root, monkeypatch, "ci-box", "ace-ai")
     monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
     monkeypatch.setattr(kb._PrStateResolver, "resolve", lambda *a, **k: "OPEN")
@@ -1452,8 +1628,8 @@ def test_a_refused_start_keeps_the_requeue_that_let_it_past_its_open_pr(root, lo
         assert kbd.check_respawn_guard(conn, tid) == "active_pr"
         assert kb.requeue_task(conn, tid, actor="apollo", reason="finish the PR")[0]
         assert _held_dispatch(conn)[1] == [(tid, True)]
-        _refuse(conn, tid, monkeypatch, tmp_path)
-        assert _held_dispatch(conn)[1] == [(tid, False)]
+        _refuse(conn, tid, monkeypatch, tmp_path, _hosts(tid)[0])
+        assert _held_dispatch(conn)[1] == [(tid, True)]
         assert kbd.check_respawn_guard(conn, tid) == "active_pr"
 
 
@@ -1468,7 +1644,7 @@ def test_a_delegation_unit_is_never_a_host_loop(root, monkeypatch):
         assert not loop_host.loops_on_host(conn, task, "portable")
 
 
-def _held_dispatch(conn, **kw):
+def _held_dispatch(conn, plan=None, **kw):
     """One tick; each start is booked the way ``_default_spawn`` books it."""
     spawned = []
 
@@ -1477,7 +1653,7 @@ def _held_dispatch(conn, **kw):
         spawned.append((task.id, stub))
         return 4242
 
-    plan = _plan()
+    plan = plan or _plan()
     plan.default_remote = True
     res = kbd.dispatch_once(conn, spawn_fn=spawn, max_spawn=64, spillover=plan, reconcile_orphans=False, **kw)
     return res, spawned
@@ -1641,6 +1817,7 @@ def test_the_switch_ships_off():
     from hermes_cli.config_defaults import DEFAULT_CONFIG
     assert DEFAULT_CONFIG["kanban"]["worker_loop_default"] == "studio"
     assert DEFAULT_CONFIG["kanban"]["worker_loop_max_stubs"] == loop_host.MAX_STUBS_DEFAULT == 40
+    assert DEFAULT_CONFIG["kanban"]["loop_host_fallback_minutes"] == loop_host.FALLBACK_MINUTES_DEFAULT == 10
 
 
 # -- group 5: only a loop that can log in there goes there ------------------------------------------------------------

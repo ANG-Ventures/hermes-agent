@@ -60,6 +60,7 @@ from hermes_cli import placement_ledger as _ledger
 from hermes_cli import allocation_policy as _policy
 from hermes_cli.config_backend import config_exists
 from hermes_cli.kanban_coordinator import key_here
+from hermes_cli.kanban_host_capabilities import read_ssh_skills, skill_host_bound
 
 logger = logging.getLogger(__name__)
 
@@ -105,9 +106,6 @@ def count_free(h: "PoolHost", running: int) -> int:
 # <alias> true`` from EVERY worker host, rc recorded), read here fail-closed.
 REACH_FILE = "kanban-reach-matrix.json"
 REACH_STALE_SECONDS = 36 * 3600
-# Skills whose card drives a fleet HOST over ssh: the card is host-bound.
-HOST_BOUND_SKILLS = ("fleet-host-diagnosis", "ssh-machines", "unifi", "local-dns",
-                     "media-homelab-servarr")
 DEFAULT_CAPACITY = 0.80
 PLACED_EVENT = _reasons.WORKER_PLACED_EVENT
 RUN_HOST_SQL = _reasons.RUN_HOST_SQL
@@ -283,6 +281,8 @@ class PoolConfig:
     # ``{host: {alias: user}}``: the login ``ssh -G <alias>`` resolves to for
     # the worker user on that host (:func:`read_reach_logins`, t_8c580b20).
     reach_logins: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    # Index skills that drive a fleet HOST over ssh (:func:`read_ssh_skills`). None = no verified index: any binds.
+    ssh_skills: Optional[frozenset] = None
 
 
 # -- registry ---------------------------------------------------------------
@@ -553,6 +553,7 @@ def read_pool(fleet_dir: Path, *, kanban_cfg: Optional[Mapping] = None) -> PoolC
         pin_aliases=pin_aliases(fleet_dir),
         caps=caps,
         reach_logins=reach_logins,
+        ssh_skills=read_ssh_skills(fleet_dir),
     )
 
 
@@ -982,8 +983,8 @@ def known_ssh_hosts(fleet_dir: Path, *, ssh_config: Optional[Path] = None) -> Op
 
 
 # A declared reach target (t_efd1497a): ``reach: dell-rugged`` / ``reach: ci-box, nas-fleet``. Only this line (or a
-# HOST_BOUND_SKILLS skill / a manifest target) binds host_reach in :func:`reach_allowed_hosts`. An ssh example in prose
-# (what :func:`host_bound_targets` reads) is reported by :func:`host_reach_prose` and does not pin (Apollo 2026-11-19:
+# skill the index marks fleet-ssh / a manifest target) binds host_reach in :func:`reach_allowed_hosts`. An ssh example
+# in prose (what :func:`host_bound_targets` reads) is reported by :func:`host_reach_prose` and does not pin (Apollo 2026-11-19:
 # t_a0f9580e, a design-only card, was held on host_reach for quoting ``ssh root@dell-rugged true``).
 REACH_LINE_RE = re.compile(r"^[ \t]*reach:[ \t]*(.*?)[ \t]*\r?$", re.IGNORECASE | re.MULTILINE)
 _REACH_NOTE_RE = re.compile(r"\s(?:\u2014|\u2013|--|#)|[(#]")
@@ -1016,18 +1017,17 @@ def host_reach_prose(body: Optional[str], aliases: Iterable[str], *, pin_hosts: 
 def host_bound_targets(body: Optional[str], skills: Iterable[str], aliases: Iterable[str],
                        *, pin_hosts: Iterable[str] = (),
                        ssh_hosts: Optional[Collection[str]] = None,
+                       ssh_skills: Optional[Collection[str]] = None,
                        ) -> Tuple[bool, Tuple[str, ...]]:
-    """``(host_bound, targets)``: is this card host-bound (a HOST_BOUND_SKILLS
-    skill, or a body line that addresses a probed ssh alias in an ssh shape),
-    and which aliases it names. A skill-bound card with no named alias has
-    targets ``()``: it needs a host that reaches EVERYTHING the matrix probed.
+    """``(host_bound, targets)``: is this card host-bound (:func:`skill_host_bound`, or
+    a body line that addresses a probed ssh alias in an ssh shape), and which aliases it names. A skill-bound card with
+    no named alias has targets ``()``: it needs a host that reaches EVERYTHING the matrix probed.
 
     Only ssh-shaped mentions count (``ssh [opts] [user@]ace-ai``,
     ``ace-ai:/path``, ``-H ace-ai``), never a bare word: "ci-box burst 2/6"
     or "the ci-box build sheet" is prose (t_696a9a06). Aliases compare whole,
     never as substrings. A ``host:<pin>`` line is not a target when it IS a
-    pin (``any``, ``studio`` or one of ``pin_hosts``). Skill ids compare on
-    their basename (``operations/ssh-machines``, Prism e5e1f41acb09).
+    pin (``any``, ``studio`` or one of ``pin_hosts``).
 
     Only the ssh TARGET position binds (t_f1b135a8): ``ssh in and check the
     ai lane`` names no target. A word-shaped alias (``ci``, ``ai``, ``media``)
@@ -1037,7 +1037,7 @@ def host_bound_targets(body: Optional[str], skills: Iterable[str], aliases: Iter
     (bound, stays local). A verbless ``word:path`` never binds a word alias
     (``ci:lint``, ``media: notes``).
     """
-    bound = any(s.rsplit("/", 1)[-1] in HOST_BOUND_SKILLS for s in (skills or ()))
+    bound = skill_host_bound(skills, ssh_skills)
     alias_set = {a for a in (aliases or ()) if a}
     pins = {PIN_ANY, PIN_STUDIO, *(h.lower() for h in (pin_hosts or ()))}
     found: List[str] = []
@@ -1686,9 +1686,9 @@ def reach_allowed_hosts(*, body: Optional[str], skills: Iterable[str], pool,
     aliases = tuple(dict.fromkeys([*(getattr(pool, "reach_aliases", ()) or ()),
                                    *(h.lower() for h in pool_hosts)]))
     # A declared ``reach:`` line binds (t_efd1497a); ssh-shaped prose alone is reported, never bound. A card a
-    # HOST_BOUND skill already binds still reads its ssh-shaped targets: without them an alias nobody reaches
+    # host-bound skill already binds still reads its ssh-shaped targets: without them an alias nobody reaches
     # would drop out of the fallback and the card would spill to a host with no route (Prism ac47bd4b21d9).
-    skill_bound = any(s.rsplit("/", 1)[-1] in HOST_BOUND_SKILLS for s in (skills or ()))
+    skill_bound = skill_host_bound(skills, getattr(pool, "ssh_skills", None))
     named = declared_reach(body, aliases)
     if skill_bound:
         # The ``reach:`` line (and its note) is a declaration, not ssh prose (Prism ac47bd4b21d9).
@@ -1724,7 +1724,7 @@ def prose_reach_preference(*, body: Optional[str], skills: Iterable[str], pool,
     """Soft narrowing for a card whose ssh-shaped PROSE names fleet aliases (Apollo 2026-11-20, t_efd1497a): the
     enabled pool hosts whose fresh row reaches every such alias, or None (place anywhere). Never a hold: None when
     no enabled host reaches them, and None whenever :func:`reach_allowed_hosts` already binds the card (a
-    ``reach:`` line, a HOST_BOUND skill or a manifest target decide then). Only ``_portable_only`` reads it, so
+    ``reach:`` line, a host-bound skill or a manifest target decide then). Only ``_portable_only`` reads it, so
     prose can never make :func:`portable` return HOST_REACH."""
     if reach_allowed_hosts(body=body, skills=skills, pool=pool, targets=targets) is not None:
         return None

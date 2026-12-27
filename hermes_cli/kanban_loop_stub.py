@@ -72,23 +72,17 @@ def runtime_commit() -> Optional[str]:
     return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
 
 
-def opted_in(conn, task: Any) -> bool:
-    """Whether a card that is to loop on a host runs its loop there now. No for a goal-loop card (its judge loop
-    reads the board in process), for a native-lane profile (it runs no agent loop) and for a card a host already
-    refused for this runtime commit: each runs the old way."""
-    from hermes_cli import kanban_db as kb
+def opted_in(task: Any) -> bool:
+    """Whether a card that is to loop on a host can. No for a goal-loop card (its judge loop reads the board in
+    process) and for a native-lane profile (it runs no agent loop): each runs the old way."""
     from hermes_cli.kanban_native_worker import worker_command
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
-    commit = runtime_commit()
-    if not (task.assignee and commit) or task.goal_mode:
+    if not (task.assignee and runtime_commit()) or task.goal_mode:
         return False
     try:
-        if worker_command(resolve_profile_env(normalize_profile_name(task.assignee))) is not None:
-            return False
+        return worker_command(resolve_profile_env(normalize_profile_name(task.assignee))) is None
     except FileNotFoundError:
         return False
-    return not any(
-        e.kind == REFUSED and (e.payload or {}).get("commit") == commit for e in kb.list_events(conn, task.id))
 
 
 def login_url(task: Any) -> Optional[str]:
@@ -447,7 +441,7 @@ class Stub:
         if task is None or str(task.current_run_id) != os.environ.get("HERMES_KANBAN_RUN_ID"):
             return 0                                                       # handed back before the connection ended
         if not self.started and 0 <= rc != 255:
-            _log(f"{self.host} refused the loop for {self.commit[:12]} (rc {rc}); the card's next run is a Studio loop")
+            _log(f"{self.host} refused the loop for {self.commit[:12]} (rc {rc}); the card's next run leaves this host out")
             self._event(REFUSED, rc=rc)
             return INFRA_EXIT
         losses = sum(e.kind == LOST for e in events)

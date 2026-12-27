@@ -23,6 +23,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
+from agent.kanban_turn_recovery import STORAGE_BUSY_REASON
+from agent.subagents.config import _get_storage_retry
 from utils.git import run_git
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
@@ -73,6 +75,8 @@ def classify(entry: dict[str, Any], stop_cause: Optional[str]) -> tuple[str, Opt
             "billing", "rate_limit", "upstream_rate_limit"):
         return "resumable", AUTO_AT, float(resets_at)
     mode, delay = _MODE_BY_REASON.get(reason, (ON_FIX, None))
+    if reason == STORAGE_BUSY_REASON and _get_storage_retry():
+        mode, delay = AUTO_AT, 5 * 60.0
     return "resumable", mode, (time.time() + delay if delay else None)
 
 
@@ -90,7 +94,7 @@ def _db_path_for(parent_agent: Any = None) -> Any:
     from persistence_assembly import Persistence, profile_scope
     db = getattr(parent_agent, "_session_db", None)
     if isinstance(db, Persistence):
-        return db.scope
+        return db.scope.home_scope  # boot recovery and the parent look there, not in a unit's own store
     path = getattr(db, "db_path", None)
     if isinstance(path, (str, Path)):
         return Path(path)

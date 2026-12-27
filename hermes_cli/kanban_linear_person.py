@@ -2,7 +2,8 @@
 ``kanban.linear.boards.<slug>.person_edits: true``; without the key only :func:`edits`, the collision check, runs.
 
 * **Merge by field.** A person changed one field and an agent another: both stand (:func:`merge`), and nothing is held.
-  Only a title or description both of them changed, to different text, is held.
+  Only a title or description both of them changed, to different text, is held, and a text of the person's that the board
+  cannot take (:data:`UNTAKEN`), until they correct it in Linear (:func:`take_corrected`).
 * **Priority.** The person's value wins; the event ``linear_priority_kept`` has both.
 * **A hold is said in Linear**, in one comment on the issue (:func:`announce`). Its id is stored before the send, so a
   lost reply is sent again under the same id and there is never a second one.
@@ -25,11 +26,17 @@ from hermes_cli.kanban_linear_unarchive import ISSUE_ID_OPS
 MOVED = "newer_write"                     # the card changed on the board while a person's edit was being taken
 DURING_SEND = "person_edit_during_send"   # the next flush merges it
 REFUSED = "linear_comment_put_back_refused"   # the event of :func:`give_up`
+UNTAKEN = "untaken"   # the last word of a hold's reason: only the person changed the text, and the board cannot take it
+RELEASE_REFUSED = "linear_release_strands"
+# The capture generation at which :func:`put_back` made a comment unsent. While that is its newest one, nothing else did.
+PUT_BACK = "kanban_linear_out_put_back"
+_PUT_BACK_SCHEMA = f"CREATE TABLE IF NOT EXISTS {PUT_BACK} (comment TEXT PRIMARY KEY, generation INTEGER NOT NULL)"
 _UNSAID = "unsaid:"                       # + the id of a hold's comment Linear has not confirmed (+ ":" + the digest of
                                           # the text it refused)
 _SHOWN = 6000                             # characters of a board text shown in a hold's comment
 _PLACES = ("query CommentPlaces($comments: [ID!], $n: Int!) { comments(first: $n, includeArchived: true, filter: { id: {"
            " in: $comments } }) { nodes { id archivedAt issue { id archivedAt } } } }")
+_NAMES = {"title": "title", "body": "description"}   # as Linear calls them
 _ACK = {"title": ("title_hash", 0), "body": ("body_hash", 1), "status": ("status", 2), "priority": ("priority", 3)}
 
 
@@ -177,10 +184,18 @@ def decide(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: O
     if getattr(transport, "person_edits", False):
         if rev.kind == "comment" and remote and "comment_edited" in remote:
             return rev, remote, None
-        if rev.kind == "comment" and remote is None and _confirmed_once(conn, rev.key) and transport.sent_as_it_is(rev):
-            lo._confirm(conn, rev)   # deleted in Linear before its text was put back: t_45676716 looks for those
-            return rev, remote, (lo.CONFIRMED, "")
+        if rev.kind == "comment" and remote is None and _confirmed_once(conn, rev.key):
+            if transport.sent_as_it_is(rev):
+                lo._confirm(conn, rev)   # deleted in Linear before its text was put back: t_45676716 looks for those
+                return rev, remote, (lo.CONFIRMED, "")
+            if _issue_gone(transport, rev):
+                return rev, remote, (lo.CONFLICT, f"comment {rev.key}: comment_issue_gone; it was changed on the board, and its "
+                                     "issue is no longer in Linear. To have the issue made again with all its comments: "
+                                     f"linear-unenrol --name {rev.payload['state']['task_id']}, then linear-sync")
         rev, remote, stop = merge(conn, transport, rev, remote)
+        if stop == (lo.CONFLICT, UNTAKEN):
+            lo._hold(conn, rev, remote, f"{lo._hold_reason(rev, remote, edits(conn, rev, remote))} {UNTAKEN}", comments)
+            stop = lo.CONFLICT, "person_edit"
         if stop is not None:
             return rev, remote, stop
     return rev, remote, lo._before_send(conn, rev, remote, comments)
@@ -190,7 +205,7 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
     """Before ``rev`` is judged against the pre-read ``remote``: ``(revision, pre-read, None)`` to go on with, or
     ``(rev, remote, (status, reason))`` to stop. What only a person changed is taken into the card, and so is their
     priority; what both sides now agree on becomes the confirmed baseline. A field both changed stays as it is on both
-    sides, for the caller to hold."""
+    sides, for the caller to hold; so does one the board cannot take, with ``(CONFLICT, UNTAKEN)``."""
     from hermes_cli.kanban_linear_transport import LinearError, TransportRefused
     same = rev, remote, None
     found, mine = lo._guarded(remote), lo._guarded(rev.payload)
@@ -210,19 +225,20 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
         return same
     clash = {f for f in lo.TEXT_FIELDS if f in person & agent and theirs[f] != ours[f]}
     take = {f: found[f] for f in lo.GUARDED if f in person - clash and theirs[f] != ours[f]}
+    untaken = same if clash or not named else (rev, remote, (lo.CONFLICT, UNTAKEN))   # a collision is held as one
     if take:
         take = km.imported(conn, rev.key, take, state["body"])
         if take is None:
-            return same   # a mark was changed: what it hid cannot be put back, so it is held
+            return untaken   # a mark was changed: what it hid cannot be put back, so it is held
         live = {**live, **lo._text_values({f: take.get(f, found[f]) for f in lo.GUARDED}, state["body"], remote=True)}
         try:
             if any(theirs[f] != ours[f] for f in lo.TEXT_FIELDS if f not in take) \
                     and transport.refused_texts("card", rev.key, {**state, **take}, True):
-                return same   # held: once taken, a text the send filter refuses keeps the agent's from ever leaving
+                return untaken   # once taken, a text the send filter refuses keeps the agent's from ever leaving
             if not _take(conn, rev.key, state, take, getattr(transport, "editors", {}).get(rev.remote_id, "unknown")):
                 return rev, remote, (lo.PENDING, MOVED)
         except (ValueError, TransportRefused):
-            return same   # the board may not hold this text: both stay where they are, held
+            return untaken   # the board may not hold this text: both stay where they are
     settled = {f: live[f] for f in lo.GUARDED if f not in clash and (f in person or f in lo.TEXT_FIELDS)}
     with kb.write_txn(conn):
         lo._set_texts(conn, rev.key, settled, "hash")
@@ -259,35 +275,106 @@ def edited_during_send(conn: sqlite3.Connection, rev: lo.Revision, remote: Optio
     return edited
 
 
-def release(conn: sqlite3.Connection, card: str, reason: str, found: dict, local: dict, baseline: dict,
+def _both_changed(conn: sqlite3.Connection, rev: lo.Revision, remote: dict) -> bool:
+    """A text of the card ``rev`` was changed on both sides, to different text."""
+    found, mine = lo._guarded(remote), lo._guarded(rev.payload)
+    if found is None or mine is None:
+        return False
+    theirs = _guards(conn, rev.key, lo._text_values(found, rev.payload["state"]["body"], remote=True))
+    ours = _guards(conn, rev.key, lo._text_values(mine))
+    person, agent = _sides(conn, rev.key, remote, theirs, ours)
+    return any(f in person & agent and theirs[f] != ours[f] for f in lo.TEXT_FIELDS)
+
+
+def take_corrected(conn: sqlite3.Connection, transport: Any) -> None:
+    """At the end of a poll: a hold that is :data:`UNTAKEN` ends once the person corrected the text in Linear. It is taken
+    into the card like any other edit of theirs, and the flush that follows sends the agent's. A text the board still cannot
+    take changes nothing. One the agent changed too by now is a collision: that flush holds it as one and says so. One read
+    for all such cards, none without one or below the caller's share of the quota. Caller holds the board sync lock."""
+    from hermes_cli.kanban_linear_transport import LinearError, TransportRefused
+    enr = cap.enrollment(conn) if getattr(transport, "person_edits", False) else None
+    if enr is None:
+        return
+    rows = conn.execute(
+        "SELECT c.key, s.remote_id FROM kanban_linear_out_conflict c JOIN kanban_linear_out_sent s ON s.kind = c.kind AND "
+        "s.key = c.key WHERE c.kind = 'card' AND c.reason LIKE ? ORDER BY c.key", (f"person_edit % {UNTAKEN}",)).fetchall()
+    size = transport.batch_size()
+    revs = [lo.Revision("card", card, snap[0], rid, snap[1]) for card, rid in rows
+            if (snap := lo._snapshot(conn, enr, "card", card)) is not None]
+    try:
+        for at in range(0, len(revs), size):
+            if transport.quota_hold():
+                return
+            transport.prefetch(revs[at:at + size])
+            for rev in revs[at:at + size]:
+                rev, remote, stop = merge(conn, transport, rev, transport.read("card", rev.remote_id))
+                if stop is None and remote and (not edits(conn, rev, remote) or _both_changed(conn, rev, remote)):
+                    with kb.write_txn(conn):
+                        conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (rev.key,))
+    except (LinearError, TransportRefused, OSError):
+        return   # still held: the next poll asks again
+    finally:
+        transport.end_batch()
+
+
+def _refuse_to_strand(transport: Any, card: str, local: dict, texts: dict) -> None:
+    """``linear-release --stands person`` would leave ``texts`` on the card, one of them unsent. Beside a text the send
+    filter refuses that one can never leave, and without a hold no later edit in Linear is read: refused, still held."""
+    from hermes_cli.kanban_linear_transport import TransportRefused
+    try:
+        refused = [f for f, *_ in transport.refused_texts("card", card, {**local, **texts}, True)]
+    except TransportRefused as exc:
+        raise lo.LinearOutRefused(RELEASE_REFUSED, f"refused: {card}'s texts cannot be judged ({exc.code}); nothing "
+                                  "changed") from None
+    if not refused:
+        return
+    mine = [_NAMES[f] for f in refused if texts[f] == local[f]]
+    if mine:
+        raise lo.LinearOutRefused(RELEASE_REFUSED, f"refused: the board's own {' and '.join(mine)} of {card} may not be "
+                                  "sent; change it with 'hermes kanban edit', then release again. Nothing changed")
+    names = " and ".join(_NAMES[f] for f in refused)
+    raise lo.LinearOutRefused(RELEASE_REFUSED, f"refused: this board may not send the {names} that {card} has in Linear, so "
+                              f"the agent's unsent text could not leave beside it. Correct the {names} in Linear; if the card is "
+                              "still held after the next linear-sync, release again. Or let the agent's text stand (--stands "
+                              "agent). Nothing changed")
+
+
+def release(conn: sqlite3.Connection, transport: Any, card: str, reason: str, found: dict, local: dict, baseline: dict,
             stands: str) -> tuple[dict, dict]:
     """``linear-release`` by field: ``(texts of the card, baseline)``. ``person`` takes Linear's text of a held field and
     of one a person changed; what only an agent changed stays. ``agent`` settles the held fields only, so what a person
-    changed besides them is merged by the next flush. A read-back mismatch names no field: all of it is decided."""
+    changed besides them is merged by the next flush. A read-back mismatch names no field: all of it is decided.
+    ``person`` is refused where it would strand the agent's text (:func:`_refuse_to_strand`)."""
     if reason == "readback_mismatch":
         return found, baseline
     held = set(reason.split()) & set(lo.GUARDED)
     if stands == "agent":
         return found, {f: v for f, v in baseline.items() if f in held} if held else baseline
     rows = lo._rows(conn, card)
-    return {f: found[f] if f in held or lo._guard(f, baseline[f]) not in rows.get(f, ()) else local[f]
-            for f in lo.TEXT_FIELDS}, baseline
+    texts = {f: found[f] if f in held or lo._guard(f, baseline[f]) not in rows.get(f, ()) else local[f]
+             for f in lo.TEXT_FIELDS}
+    if any(lo._guard(f, text) != lo._guard(f, baseline[f]) for f, text in lo._text_values(texts).items()):
+        _refuse_to_strand(transport, card, local, texts)
+    return texts, baseline
 
 
 # --- a hold is said in Linear -----------------------------------------------------------------------------------------
 
 def _hold_text(conn: sqlite3.Connection, transport: Any, card: str, rid: str, reason: str) -> str:
     fields = [f for f in lo.TEXT_FIELDS if f in reason.split()]
-    names = {"title": "title", "body": "description"}
-    if fields:
-        what = (f"The {' and the '.join(names[f] for f in fields)} here in Linear and on the kanban board are not the same, "
+    untaken = reason.endswith(f" {UNTAKEN}")
+    if untaken:
+        what = (f"The kanban board cannot take the {' and the '.join(_NAMES[f] for f in fields)} of this issue as written "
+                "here. Correct that here, and the hold ends at the board's next sync.")
+    elif fields:
+        what = (f"The {' and the '.join(_NAMES[f] for f in fields)} here in Linear and on the kanban board are not the same, "
                 "and both sides were edited since they last were.")
     else:
         what = "The text of this issue is not the text the kanban board sent."
     text = (f"On hold: {what} Nothing was overwritten: this issue keeps its text and the board keeps its own. Until the "
             f"hold is released, changes on the board to {card} do not reach this issue.\n\n"
             "To release it, run one of these on the board's host:\n\n"
-            f"- keep the text in this issue: `hermes kanban linear-release {card} --stands person`\n"
+            f"- keep the text in this issue{', once it is corrected' if untaken else ''}: `hermes kanban linear-release {card} --stands person`\n"
             f"- use the board's text: `hermes kanban linear-release {card} --stands agent`")
     state = cap._state(conn, "card", card)
     if not fields or state is None:
@@ -298,14 +385,15 @@ def _hold_text(conn: sqlite3.Connection, transport: Any, card: str, rid: str, re
     texts = lo._text_values(lo._texts(transport._wired(rev).payload) or {})
     for f in fields:
         value = texts[f] or "(empty)"
-        text += f"\n\nThe board's {names[f]}{'' if len(value) <= _SHOWN else f' (first {_SHOWN} characters)'}:\n\n{value[:_SHOWN]}"
+        text += f"\n\nThe board's {_NAMES[f]}{'' if len(value) <= _SHOWN else f' (first {_SHOWN} characters)'}:\n\n{value[:_SHOWN]}"
     return text
 
 
 def announce(conn: sqlite3.Connection, transport: Any) -> None:
     """At the end of a flush, on a ``person_edits`` board. Not by a caller without a share to leave (a claim's reserve
-    is 0): its requests are the quota kept for claims, and the hold comments wait for linear-sync."""
-    if getattr(transport, "person_edits", False) and transport.reserve:
+    is 0): its requests are the quota kept for claims, and the hold comments wait for linear-sync. A dry run has no share
+    either, but it sends nothing and counts what linear-sync would: outside a batch only its ``_collect`` is a list."""
+    if getattr(transport, "person_edits", False) and (transport.reserve or transport._collect is not None):
         with lo.board_sync_lock(conn):
             _say_holds(conn, transport)
 
@@ -406,7 +494,40 @@ def put_back(conn: sqlite3.Connection, card: str, ours: tuple) -> None:
             conn.execute("UPDATE kanban_capture_meta SET revision = revision + 1")
             conn.execute("INSERT INTO kanban_capture_dirty (kind, key, generation) SELECT 'comment', ?, revision "
                          "FROM kanban_capture_meta", (key,))
+            conn.execute(_PUT_BACK_SCHEMA)
+            conn.execute(f"INSERT OR REPLACE INTO {PUT_BACK} SELECT ?, revision FROM kanban_capture_meta", (key,))
             cp.forget(conn, "comment", [key])
+
+
+def _issue_gone(transport: Any, rev: lo.Revision, trash: bool = False) -> bool:
+    """The issue of comment ``rev``, or its card's own, is not in Linear (``trash``: or is in the trash). An issue that
+    left the team is there. Inside a batch this asks nothing: :meth:`prefetch` has read both."""
+    from hermes_cli.kanban_linear_transport import TransportRefused
+    card = rev.payload["state"]["task_id"]
+    try:
+        issues = [transport._issue(iid) for iid in {transport._card_iid(card), transport._comment_home(card, rev.key)[1]}]
+    except TransportRefused:
+        return False
+    return any(issue is None or (trash and issue.get("trashed")) for issue in issues)
+
+
+def still_due(conn: sqlite3.Connection, transport: Any, batch: list, tally: dict) -> list:
+    """``batch`` less our comments that only :func:`put_back` made unsent and whose issue is in the trash or gone: there is
+    nothing to put back there, and Linear had confirmed them, so they count as confirmed again. An issue that comes back
+    from the trash is read by the poll, which finds the person's text again. Their checkpoint receipts stay away, as in
+    :func:`give_up`."""
+    if not getattr(transport, "person_edits", False) or not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (PUT_BACK,)).fetchone():
+        return batch
+    due = []
+    for card, rev in batch:
+        if rev.kind == "comment" and conn.execute(f"SELECT 1 FROM {PUT_BACK} WHERE comment = ? AND generation = ?",
+                                                  (rev.key, rev.generation)).fetchone() and _issue_gone(transport, rev, True):
+            lo._confirm(conn, rev)
+            tally[card][1] += 1
+        else:
+            due.append((card, rev))
+    return due
 
 
 def keep_overwritten(conn: sqlite3.Connection, rev: lo.Revision, found: str) -> None:

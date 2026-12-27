@@ -251,7 +251,7 @@ async def btw(connection, ref, params):
         with _side_scope(authority, policy, task_id):
             model, runtime = _resolve_runtime(authority, policy)
             main_runtime = {'model': model, 'session_id': ref.session_id,
-                            **{key: runtime.get(key) for key in ('provider', 'base_url', 'api_key', 'api_mode')}}
+                            **{key: runtime.get(key) for key in ('provider', 'requested_provider', 'base_url', 'api_key', 'api_mode')}}
             # A fresh or evicted chat has no warm parent. Give its attachments a media-capable
             # fork on the session route instead of sending just their names to a text-only helper.
             cold = _side_agent(authority, policy, _live, task_id) if files and agent is None else None

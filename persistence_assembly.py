@@ -371,7 +371,7 @@ def open_profile_repair(scope: ProfileScope, *, read_only: bool) -> ProfileRepai
 def store_home_key(store: Any) -> Optional[str]:
     """Which profile's store *store* (a Persistence handle or SessionDB) writes, or None."""
     if isinstance(store, Persistence):
-        return store.scope.hermes_home_key
+        return store.scope.home_scope.hermes_home_key
     path = getattr(store, "db_path", None)
     if path is None:
         return None
@@ -383,14 +383,6 @@ def store_home_key(store: Any) -> Optional[str]:
 def store_location(scope: ProfileScope) -> Optional[Path]:
     """The file that holds ``scope``'s store under the configured provider, or ``None`` for a provider without one."""
     return _state_db(scope)
-
-
-def store_lock_holder(path: Path | str) -> Optional[str]:
-    """Who held the write lock when a write to the store at ``path`` last timed out (raw diagnostic: redact it
-    before showing it), or ``None``. Fork: the turn explainer names it (t_c54736c9)."""
-    from persistence.sqlite._state.lockowners import last_timeout_holder
-
-    return last_timeout_holder(path)
 
 
 def production_state_roots() -> list[Path]:

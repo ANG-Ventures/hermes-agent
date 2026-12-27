@@ -23,6 +23,8 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent.redact_home_files import home_file_values  # loaded at start: an import mid-turn registers its logger then
+
 REDACTED_SECRET_SOURCE_VALUE = "«redacted:secret-source»"
 
 # A bulk source also supplies ordinary config (``AWS_REGION=eu-central-1``, ``PROJECT_DIR=/srv/app``),
@@ -168,7 +170,14 @@ def _registered(key: tuple[str, str]) -> tuple[str, ...]:
 
 
 def secret_source_values(home: str) -> list[str]:
-    """Every exact value registered for the home key *home*, from every origin, longest first."""
+    """Every exact value registered for the home key *home*, from every origin, and the strong values of its
+    credential files (``agent.redact_home_files``), longest first."""
+    published = _published_values(home)
+    strong = home_file_values(home).strong
+    return sorted({*published, *strong}, key=len, reverse=True) if published else list(strong)
+
+
+def _published_values(home: str) -> list[str]:
     if not _VALUES_BY_HOME:
         return []
     with _LOCK:
@@ -180,12 +189,16 @@ def secret_source_values(home: str) -> list[str]:
 
 
 def redact_secret_source_values(text: str) -> str:
-    """Exact-substring scrub of the current profile's applied secret-source values."""
-    if not _VALUES_BY_HOME or not isinstance(text, str) or not text:
+    """Exact-substring scrub of the current profile's applied secret-source values and its credential files'. While
+    ``agent.redact.egress_rules`` judges a text the files are left out: its answer must not depend on the profile."""
+    if not isinstance(text, str) or not text:
         return text
+    from agent.redact_vault_values import _JUDGING
     from hermes_constants import hermes_home_key
 
-    for value in secret_source_values(hermes_home_key()):
+    home, judging = hermes_home_key(), _JUDGING.get()
+    for value in _published_values(home) if judging else secret_source_values(home):
         if value in text:
             text = text.replace(value, REDACTED_SECRET_SOURCE_VALUE)
-    return text
+    weak = None if judging else home_file_values(home).weak
+    return weak.sub(REDACTED_SECRET_SOURCE_VALUE, text) if weak else text

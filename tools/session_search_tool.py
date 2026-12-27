@@ -32,6 +32,7 @@ from persistence.conversation.search import SearchHit, SearchSort, SenderScope
 from persistence.conversation.sessions import BOUNDARY_END_REASONS, PREVIEW_MAX_CHARS, RecentBrowseQuery, SessionRecord
 from tools.central_search import CentralSearch, central_search, data_use, exact_query
 from tools.connectors.data_use import record_data_use
+from tools.unit_recall import OWN_LINEAGE_ONLY, REFUSAL, is_own_history
 from gateway.session_context import get_session_env
 from hermes_cli.config import cfg_get
 from hermes_cli.config_store import ConfigLayer, ConfigStore, OnReadError
@@ -1211,13 +1212,18 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
     try:
         # The sender scope is the caller's, judged in the caller's own store before any profile swap.
         config = _recall_config()
-        scope = None
-        if _sender_recall_enabled(config):
+        scope, own_only = None, OWN_LINEAGE_ONLY.get()
+        if own_only or _sender_recall_enabled(config):
             if persistence is None:
                 persistence = _quiet(_open_own, None, "session store unavailable for session_search")
                 if persistence is None:
                     return tool_error(format_session_db_unavailable(), success=False)
-            scope = _sender_recall_scope(config, persistence, current_session_id)
+            if own_only:
+                if not is_own_history(persistence, current_session_id, session_id, around_message_id, profile):
+                    return tool_error(REFUSAL, success=False)
+                profile = None  # it named this profile, whose store may not be the one this unit writes
+            else:
+                scope = _sender_recall_scope(config, persistence, current_session_id)
         if scope is not None and profile and str(profile).strip():
             return tool_error(f"profile '{profile}': not available from this chat", success=False)
         # Cross-profile: swap in the named profile's store (read-only) for every shape;

@@ -130,7 +130,7 @@ def aux_probe_mode():
 from agent.credential_pool import load_pool
 from agent.credential_pool_model_cooldowns import pool_failure_reason
 from agent.credential_pool_plugin import external_process_client_credentials, main_pool_row
-from agent.custom_entry_pool import builtin_pool_address, custom_header_name, entry_scoped_pool, pool_for_aux_provider, runtime_header_name
+from agent.custom_entry_pool import builtin_pool_address, custom_header_name, entry_scoped_pool, named_custom_runtime, pool_for_aux_provider, runtime_header_name
 from agent.message_metadata import data_use_requirement, without_data_use
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length
 from tools.connectors.data_use import bind_session_data_use, session_data_use
@@ -4726,7 +4726,8 @@ def _resolve_fallback_entry(entry: dict[str, Any]) -> tuple[Optional[Any], Optio
     client, resolved_model = resolve_provider_client(
         provider, model=model, explicit_base_url=str(entry.get("base_url") or "").strip() or None,
         explicit_api_key=_fallback_entry_api_key(entry),
-        api_mode=str(entry.get("api_mode") or entry.get("transport") or "").strip() or None,
+        api_mode=str(entry.get("api_mode") or entry.get("transport") or "").strip() or None, **named_custom_runtime(
+            provider, entry.get("requested_provider"), entry.get("base_url"), entry.get("api_key")),
     )
     if client is not None:
         with contextlib.suppress(Exception):
@@ -4791,12 +4792,9 @@ def resolve_auto_chain_entry(
     if not provider or not model or provider == AUTO_CHAIN_PROVIDER:
         return None
     resolved = {k: v for k, v in entry.items() if k not in _AUTO_CHAIN_ROUTE_KEYS}
-    # The session's endpoint and key come with its provider/model, through
-    # the same translation Step 1 uses, so ``auto`` reaches the session's
-    # main route rather than the provider's defaults.
-    route_provider, route_base_url, route_api_key = _main_runtime_route(
-        provider, base_url, api_key,
-    )
+    # The session's endpoint, key and entry name (whose headers it sends) come with its provider/model,
+    # through Step 1's translation, so ``auto`` reaches the session's main route, not provider defaults.
+    route_provider, route_base_url, route_api_key = _main_runtime_route(provider, base_url, api_key)
     resolved.update(provider=route_provider, model=model)
     if route_base_url:
         resolved["base_url"] = route_base_url
@@ -4804,6 +4802,8 @@ def resolve_auto_chain_entry(
         resolved["api_key"] = route_api_key
     if api_mode:
         resolved["api_mode"] = api_mode
+    if named_custom_runtime(route_provider, runtime.get("requested_provider"), route_base_url, route_api_key):
+        resolved["requested_provider"] = runtime["requested_provider"]
     return resolved
 
 
@@ -5034,15 +5034,13 @@ def _main_route_target(runtime: dict[str, Any], task: Optional[str]) -> tuple[st
 
 
 def _try_main_provider_route(
-    main_provider: str, main_model: str, runtime_base_url: str, runtime_api_key: Any, runtime_api_mode: str,
+    main_provider: str, main_model: str, runtime_base_url: str, runtime_api_key: Any, runtime_api_mode: str, requested_provider: str = "",
 ) -> Optional[tuple[Any, str, str]]:
-    """Step 1: route aux onto the main provider + main model; None if unusable."""
+    """Step 1: route aux onto the main provider + main model; None if unusable. *requested_provider*: the entry a ``custom`` runtime was selected as."""
     if not (main_provider and main_model and main_provider not in {"auto", ""}):
         return None
     health_base_url = _custom_health_base_url(main_provider, runtime_base_url or None)
-    resolved_provider, explicit_base_url, explicit_api_key = _main_runtime_route(
-        main_provider, runtime_base_url, runtime_api_key,
-    )
+    resolved_provider, explicit_base_url, explicit_api_key = _main_runtime_route(main_provider, runtime_base_url, runtime_api_key)
     # Skip if the main provider was recently 402'd (unhealthy TTL bounds the bypass).
     main_chain_label = _normalize_chain_label(resolved_provider)
     if main_chain_label and _is_provider_unhealthy(main_chain_label, health_base_url):
@@ -5051,6 +5049,7 @@ def _try_main_provider_route(
     client, resolved = resolve_provider_client(
         resolved_provider, main_model, explicit_base_url=explicit_base_url,
         explicit_api_key=explicit_api_key, api_mode=runtime_api_mode or None,
+        **named_custom_runtime(resolved_provider, requested_provider, explicit_base_url, explicit_api_key),
     )
     if client is None:
         return None
@@ -5108,7 +5107,7 @@ def _resolve_auto_route(
     runtime = _normalize_main_runtime(main_runtime)
     _warn_stale_openai_base_url(runtime.get("provider", ""))
     main_provider, main_model, base_url, api_key, api_mode = _main_route_target(runtime, task)
-    routed = _try_main_provider_route(main_provider, main_model, base_url, api_key, api_mode)
+    routed = _try_main_provider_route(main_provider, main_model, base_url, api_key, api_mode, str(runtime.get("requested_provider") or ""))
     if routed is not None:
         return routed
     if task:
@@ -5631,7 +5630,7 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
         logger.warning("resolve_provider_client: named custom provider %r has no base_url", provider)
         return None, None
     from hermes_cli.config import normalize_extra_headers
-    entry_headers = normalize_extra_headers(custom_entry.get("extra_headers"))
+    entry_headers, entry_name = normalize_extra_headers(custom_entry.get("extra_headers")), str(custom_entry.get("name") or provider)
     final_model = _normalize_resolved_model(
         req.model
         or custom_entry.get("model")
@@ -5672,7 +5671,7 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
     if entry_api_mode == "codex_responses":
         client = CodexAuxiliaryClient(client, final_model)
     else:
-        client = _wrap_transport(req, client, final_model, custom_base, custom_key)
+        client = _wrap_transport(req, client, final_model, custom_base, custom_key, entry_name)
     return _route_client(req, client, final_model)
 
 
@@ -6282,7 +6281,8 @@ def _client_cache_key(
     # Profile home leads the key: callers that omit api_key (pool / Nous auth.json paths) would
     # otherwise share one client across multiplex profiles holding different credentials.
     return (hermes_home_key(), provider, async_mode, base_url or "", api_key_key, api_mode or "", runtime_key, is_vision, task_key, pool_hint, model_key,
-            _borrowed_main_credential_key(provider, base_url, api_key, runtime))
+            _borrowed_main_credential_key(provider, base_url, api_key, runtime),  # then the named entry: a sibling's headers differ
+            runtime.get("requested_provider", "") if _normalize_aux_provider(provider) in {"auto", "custom"} else "")
 
 
 def _borrowed_main_credential_key(provider: str, base_url: Optional[str], api_key: Any, runtime: dict[str, Any]) -> tuple:

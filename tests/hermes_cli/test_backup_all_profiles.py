@@ -1,5 +1,6 @@
 """Tests for the #66140 fix: pre-update snapshots cover every profile."""
 
+import io
 import json
 import re
 from argparse import Namespace
@@ -130,6 +131,77 @@ def test_update_prunes_only_its_own_snapshots(profiles, monkeypatch, capsys):
         line = next(ln for ln in out.splitlines() if ln.endswith(f" in {root}"))
         assert all(snap_id in line for snap_id in pruned[home])
     assert (profiles["default"] / "state-snapshots" / new).is_dir()
+
+
+@pytest.mark.parametrize("damage", [b'{"label": "pre-upd', b"\xff\xfe\x80", b"[]", b"[" * 200_000, None],
+                         ids=["truncated", "not-utf8", "not-an-object", "nested-too-deep", "missing"])
+def test_damaged_old_manifest_is_named_and_does_not_stop_the_update_snapshot(profiles, monkeypatch, capsys, damage):
+    from hermes_cli.update_cmd import _run_pre_update_backup
+
+    monkeypatch.setenv("HERMES_HOME", str(profiles["default"]))
+    damaged, good = {}, {}
+    for home in profiles.values():
+        root = home / "state-snapshots"
+        old = [backup.create_quick_snapshot(label="pre-update", hermes_home=home, keep=9) for _ in range(3)]
+        damaged[root], good[root] = old[1], {old[0], old[2]}
+        manifest = root / old[1] / "manifest.json"
+        manifest.unlink()
+        if damage is not None:
+            manifest.write_bytes(damage)
+    capsys.readouterr()
+
+    new = _run_pre_update_backup(Namespace(no_backup=False, backup=False))
+
+    lines = capsys.readouterr().out.splitlines()
+    assert new and not any("FAILED" in ln for ln in lines)
+    for root, snap_id in damaged.items():
+        left = {p.name for p in root.iterdir()}
+        assert snap_id in left and not left & good[root] and len(left) == 2
+        assert [ln for ln in lines if ln.startswith(f"  Kept snapshot {snap_id} in {root}:")]
+
+
+@pytest.mark.parametrize("rotated", ["false", "no", 1, [False]])
+def test_unclear_rotation_flag_keeps_the_snapshot(profiles, monkeypatch, capsys, rotated):
+    """Only a real ``true`` marks a snapshot as the update's own; a person may have named this one."""
+    from hermes_cli.update_cmd import _run_pre_update_backup
+
+    home = profiles["default"]
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    named = backup.create_quick_snapshot(label="pre-update", hermes_home=home)
+    manifest = home / "state-snapshots" / named / "manifest.json"
+    meta = json.loads(manifest.read_text(encoding="utf-8"))
+    manifest.write_text(json.dumps({**meta, "rotated": rotated}), encoding="utf-8")
+    capsys.readouterr()
+
+    assert _run_pre_update_backup(Namespace(no_backup=False, backup=False))
+
+    assert manifest.is_file()
+    assert f"Kept snapshot {named} in " in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("lost_line", ["  Kept snapshot", "  Pruned older"])
+def test_a_prune_message_that_cannot_print_does_not_stop_the_update_snapshot(profiles, monkeypatch, lost_line):
+    from hermes_cli.update_cmd import _run_pre_update_backup
+
+    home = profiles["default"]
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    old = [backup.create_quick_snapshot(label="pre-update", hermes_home=home, keep=9) for _ in range(2)]
+    if lost_line == "  Kept snapshot":
+        (home / "state-snapshots" / old[0] / "manifest.json").unlink()
+
+    class Screen(io.StringIO):
+        def write(self, text):
+            if text.startswith(lost_line):
+                raise BrokenPipeError
+            return super().write(text)
+
+    screen = Screen()
+    monkeypatch.setattr("sys.stdout", screen)
+
+    new = _run_pre_update_backup(Namespace(no_backup=False, backup=False))
+
+    assert new and (home / "state-snapshots" / new / "manifest.json").is_file()
+    assert "FAILED" not in screen.getvalue()
 
 
 class TestPerProfileCronRestore:

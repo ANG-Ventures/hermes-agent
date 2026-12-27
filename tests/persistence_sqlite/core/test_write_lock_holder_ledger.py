@@ -33,12 +33,6 @@ from persistence.sqlite.conversation._store.sessions import (
 )
 
 
-@pytest.fixture(autouse=True)
-def _forget_timeouts(monkeypatch):
-    # The last deadline's holder is process memory the stop message reads; never leak it across tests.
-    monkeypatch.setattr(lockowners, "_last_timeout", {})
-
-
 @pytest.fixture
 def db(tmp_path):
     d = StoreHolder(tmp_path / "state.db")
@@ -179,30 +173,25 @@ def test_append_rides_out_a_hold_longer_than_the_old_budget_and_warns(db, monkey
     assert len(warns) == 1, caplog.text
 
 
-def test_locked_stop_message_names_the_holder(db, monkeypatch):
+def test_locked_stop_message_names_the_refused_write_and_its_holder():
+    from persistence.core.errors import LockWait
     from run_agent import AIAgent
 
-    monkeypatch.setattr(lockowners, "state_db_write_lock_holders",
-                        lambda _p: ["PID 4242 (hermes gateway run) holds WAL write lock on state.db-shm"])
-    lockowners.log_write_lock_holders(db.db_path, 180.0)
-    out = AIAgent._format_turn_completion_explanation("session_persistence_failed", "locked", db_path=db.db_path)
+    wait = LockWait("record_tool_attempt", 90.2, "PID 4242 (hermes gateway run) holds WAL write lock on state.db-shm")
+    out = AIAgent._format_turn_completion_explanation("session_persistence_failed", "locked", lock_wait=wait)
     assert "busy" in out.lower() and "PID 4242 (hermes gateway run)" in out, out
+    assert "record_tool_attempt after 90s" in out, out
 
 
 def test_stop_message_names_only_the_failing_stores_holder(tmp_path, monkeypatch):
-    """Two profiles' stores in one process: B's later timeout must not reach A's chat."""
+    """Two profiles' stores in one process: another store's timeout must not reach this one's chat."""
     from run_agent import AIAgent
 
-    a, b = tmp_path / "a" / "state.db", tmp_path / "b" / "state.db"
-    monkeypatch.setattr(lockowners, "state_db_write_lock_holders", lambda _p: ["PID 1111 (holder-of-A)"])
-    lockowners.log_write_lock_holders(a, 180.0)
     monkeypatch.setattr(lockowners, "state_db_write_lock_holders", lambda _p: ["PID 2222 (holder-of-B)"])
-    lockowners.log_write_lock_holders(b, 180.0)
-    out_a = AIAgent._format_turn_completion_explanation("session_persistence_failed", "locked", db_path=a)
-    assert "holder-of-A" in out_a and "holder-of-B" not in out_a, out_a
-    out_c = AIAgent._format_turn_completion_explanation(
-        "session_persistence_failed", "locked", db_path=tmp_path / "c" / "state.db")
-    assert "holder-of" not in out_c, out_c
+    lockowners.log_write_lock_holders(tmp_path / "b" / "state.db", 180.0)
+    out = AIAgent._format_turn_completion_explanation(
+        "session_persistence_failed", "locked", db_path=tmp_path / "a" / "state.db")
+    assert "holder-of" not in out, out
 
 
 class _InlineThread:

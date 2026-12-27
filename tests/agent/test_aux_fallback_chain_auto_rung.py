@@ -239,7 +239,8 @@ class TestPinnedRouteReadersKeepSessionRoute:
         comp.base_url, comp.api_key, comp.api_mode = (
             "http://10.0.0.5:8000/v1", "session-key", "chat_completions",
         )
-        assert comp._summary_main_runtime() == SESSION_ENDPOINT
+        comp.requested_provider = "my-lane"
+        assert comp._summary_main_runtime() == {**SESSION_ENDPOINT, "requested_provider": "my-lane"}
 
     def test_stall_route_carries_session_endpoint(self):
         from agent.conversation_compression import resolve_compression_fallback_route

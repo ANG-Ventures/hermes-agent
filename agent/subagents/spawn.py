@@ -42,10 +42,10 @@ from agent.subagents.child_run import (
     _Heartbeat, _validate_child_output_schema,
 )
 from agent.subagents.config import (
-    DEFAULT_MAX_ITERATIONS, _DEFAULT_MAX_CONCURRENT_CHILDREN, _get_max_async_children, _get_max_concurrent_children,
+    _RUNTIME_PROVIDER_CUSTOM, DEFAULT_MAX_ITERATIONS, _DEFAULT_MAX_CONCURRENT_CHILDREN, _get_max_async_children, _get_max_concurrent_children,
     _get_detached_background, _get_max_spawn_depth, _get_oneshot_max_children, _get_orchestrator_enabled,
     _get_max_iterations, _inherit_parent_capabilities, _merge_request_overrides, _resolve_child_credential_pool,
-    _resolve_child_runtime, _resolve_delegation_credentials,
+    _get_unit_store, _resolve_child_runtime, _resolve_delegation_credentials,
     _subagent_auto_approve, _subagent_auto_deny,
 )
 from agent.subagents import batch as _batch_mod
@@ -67,6 +67,7 @@ from tools.delegate_tool_tasks import (
     _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _normalize_task_images, _normalize_task_list,
 )
 from agent.subagents.resumable import refused_start
+from agent.subagents.storage_retry import run_child_turn
 from agent.subagents.tuning import pin_child_service_tier
 from agent.subagents.redaction import redact_child_result, redact_child_text, redact_summary
 from agent.subagents.toolsets import (
@@ -99,7 +100,6 @@ from typing import Callable, Tuple
 from agent.interrupt_compat import request_hard_interrupt
 from agent.session_activity import format_iteration_progress
 from tools.builtin.files import state as file_state
-from agent.subagents.config import _RUNTIME_PROVIDER_CUSTOM
 # Sibling-owned helpers the fork's inline _run_single_child / delegate_task still call directly.
 from agent.subagents.registry import _close_subagent_steering
 from agent.subagents.results import (
@@ -107,6 +107,7 @@ from agent.subagents.results import (
 )
 from tools.delegate_tool_tasks import _recover_tasks_from_json_string, _validate_batch_tasks
 from tools.registry import tool_error
+from tools.unit_recall import reading_own_lineage
 
 
 _ROLES = frozenset({"leaf", "orchestrator"})
@@ -1433,8 +1434,12 @@ def _apply_output_schema(
     first_text = result.get("final_response") or ""
     schema_valid, schema_errors = validate_output(first_text, output_schema)
     retries = 0
+    # A turn stopped because its rows could not be saved gets no correction: its text is the failure's explanation,
+    # and the correction would take those rows as history, which marks them saved without writing them.
+    unsaved = str(result.get("failure_reason") or "").startswith("session_persistence_failed")
     if (
         not schema_valid
+        and not unsaved
         and first_text.strip()
         and not result.get("interrupted", False)
     ):
@@ -1457,11 +1462,9 @@ def _apply_output_schema(
                 with _inline_turn(child), child_profile_scope(child), delegated_child_context(
                     str(getattr(child, "session_id", "") or ""), delegation_id=_kernel_owner_session_id(child),
                 ), bound(getattr(child, "_pool_lease", None)):
-                    retry_result = child.run_conversation(
-                        user_message=retry_prompt,
-                        task_id=child_task_id,
-                        stream_callback=stream_callback,
-                        conversation_history=history,
+                    retry_result = run_child_turn(
+                        child, retry_prompt, conversation_history=history,
+                        task_id=child_task_id, stream_callback=stream_callback,
                     )
         except _LateTurnStalled:
             raise
@@ -3068,12 +3071,9 @@ def _run_single_child(
                         delegated_child_context(str(getattr(child, "session_id", "") or ""),
                                                 delegation_id=_kernel_owner_session_id(child)), \
                         _dpp.bound(getattr(child, "_pool_lease", None)):
-                    return child.run_conversation(
-                        user_message=user_message,
-                        task_id=child_task_id,
-                        stream_callback=_relay_child_text,
-                        **({"conversation_history": conversation_history}
-                           if conversation_history is not None else {}),
+                    return run_child_turn(
+                        child, user_message, conversation_history=conversation_history,
+                        task_id=child_task_id, stream_callback=_relay_child_text,
                     )
             finally:
                 _clear_child_send_origin(_origin_tokens)
@@ -4275,7 +4275,7 @@ def build_recovered_delegation_runner(
             raise ValueError("recovered delegate_task returned a non-object payload")
         return parsed
 
-    return _runner
+    return reading_own_lineage(_runner) if _get_unit_store() == "own" else _runner
 
 
 def _credential_overrides(creds: dict[str, Any], routing_cfg: dict[str, Any]) -> dict[str, Any]:

@@ -1120,7 +1120,7 @@ def build_anthropic_kwargs(
     reasoning_config: Optional[dict[str, Any]], tool_choice: Optional[str] = None,
     is_oauth: bool = False, preserve_dots: bool = False, context_length: Optional[int] = None,
     base_url: str | None = None, fast_mode: bool = False, drop_context_1m_beta: bool = False,
-    preserve_thinking: bool = False, thinking_window: str = "latest",
+    preserve_thinking: bool = False, thinking_window: str = "latest", header_identity: tuple = (),
 ) -> dict[str, Any]:
     """Build kwargs for anthropic.messages.create(). ``max_tokens`` is the OUTPUT cap for one
     response; ``context_length`` is the TOTAL window (input + output). ``max_tokens=None`` uses the
@@ -1131,7 +1131,8 @@ def build_anthropic_kwargs(
     dots (DashScope: qwen3.5-plus); a third-party ``base_url`` strips thinking signatures unless
     ``preserve_thinking`` (``providers.<name>.preserve_thinking``) keeps them and adds the
     ``drop_block`` binding controls + beta; ``fast_mode`` adds ``extra_body.speed="fast"`` plus the
-    fast-mode beta on native Anthropic only."""
+    fast-mode beta on native Anthropic only. ``header_identity`` is the client's own
+    ``(provider, requested_provider, api_key)``, which names the entry whose betas are kept."""
     # tool_use/tool_result blocks without ``tools`` are a hard 400: a tools-free request sends that history as text.
     messages = tool_history_for_request(messages, tools, tool_choice)
     system, anthropic_messages = convert_messages_to_anthropic(
@@ -1208,7 +1209,7 @@ def build_anthropic_kwargs(
         betas = betas + (_OAUTH_ONLY_BETAS if is_oauth else []) + extra_betas
         # A per-request header REPLACES the client's anthropic-beta, which carried the route's
         # ``providers.<name>.extra_headers`` beta list (``_new_sdk_client``): keep those values too.
-        configured = _custom_provider_extra_headers(base_url).get("anthropic-beta")
+        configured = _custom_provider_extra_headers(base_url, *header_identity).get("anthropic-beta")
         if configured:
             betas += [b.strip() for b in str(configured).split(",") if b.strip() and b.strip() not in betas]
         kwargs["extra_headers"] = _beta_header(betas)

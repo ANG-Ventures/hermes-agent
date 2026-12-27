@@ -158,7 +158,9 @@ On `backend: hindsight` (`hindsight_backend.py`):
 - **One fact of a turn** (`hindsight_curate: true`, default off; needs an app with `HINDSIGHT_API_FLEET_CURATE: "on"`,
   so switch that on in mem0-selfhost-deploy first). A `mem0_search` result is then named by its best fact, `id: "fact:<uuid>"`, with the
   `document_id` beside it and the document's other matching facts under `same_document`; count, order and the automatic
-  recall do not change. Forget, restore and delete take either id. The ledger row of a fact has the `fact:` id and the
+  recall do not change. Forget, restore and delete take either id. A save that the store shows as its whole saved text
+  (`fleet_saved_text`; the result says `saved_text`) has its document's id as `id`, so forget, restore and delete by the shown
+  id take every fact of it. An app that does not say `saved_text` yet gives the id of one fact there. The ledger row of a fact has the `fact:` id and the
   `document_id`. Deleting a fact replaces the turn's raw text in the store by the remaining facts. **Limits:** a forgotten
   (not deleted) fact's words stay in that raw text, which the store still ranks the turn by and sends to its reranker; a
   fact's id changes when its document is written anew (an old one is then "not_found": search again); a remaining fact that
@@ -179,7 +181,9 @@ On `backend: hindsight` (`hindsight_backend.py`):
   delete's own transaction, the result says `kept_live` (counted in `linked_kept`, not against the cap), and the rest of the
   chain goes on. This does not hold for the ids that the caller named. A token is good for one operation, on the memories as they were shown: one that is written, hidden or
   restored in between is refused, also when the delete was held by a maintenance window (then none of it is deleted, and the
-  held row is set aside for the operator); the store checks the version again in the delete itself. A delete by id that a window
+  held row is set aside for the operator); the store checks the version again in the delete itself. A confirmed delete is also refused while a save of the memory is open, here or in the store, and the reply
+  names its state (`pending`, `processing`, or `failed` or `cancelled`, which can be run again); it never takes that save out of
+  a queue. A delete by id that a window
   holds is bound the same way to the memory as it was then, if the store answered and no change held before it names the same id. The chain counts against the soft and hourly caps; the reply has `linked`
   (found), `linked_deleted`, and a note about the links that were left alone. With the switch, `force=true` lifts the soft cap (25) of a
   delete by id up to the hard ceiling (100); the ledger row says `force`.
@@ -196,7 +200,11 @@ On `backend: hindsight` (`hindsight_backend.py`):
   all, for all its ids, starts no delete after 300 s, and stops when the turn is interrupted. If the write takes longer the
   reply is "not applied, retry", and nothing was changed: a queued write that the delete had taken out is back in the queue, as
   after every answer that refuses the delete. Only when it is not known whether the store applied it does the write stay out,
-  and the reply and the ledger say so (`queued_save_dropped`). Without the switch it fails at once, and the store's own refusal is an HTTP
+  and the reply and the ledger say so (`queued_save_dropped`). With or without the switch,
+  only the delete itself puts the write back, on an answer that nothing was deleted. When the process dies before the answer,
+  the queue drops the write after 5 minutes, because the store may have deleted the memory, and the ledger gets a row with
+  `queued_save_dropped` and outcome `unknown`. **Limit:** the same text saved again to the queue in those 5 minutes is that
+  same row, and goes with it. Without the switch it fails at once, and the store's own refusal is an HTTP
   500. **Limit:** a turn that another machine is sending is not seen; when one fact of it was deleted, the store refuses what
   that machine sends.
 - **Forget and delete** drop a write of that memory, for this bank on this host, that is still queued, so it cannot come
@@ -212,6 +220,10 @@ On `backend: hindsight` (`hindsight_backend.py`):
   A captured turn that waits and is
   not stored yet is "not_found" without `hindsight_curate`, "still being written" with it. They return ids and counts, never
   stored text (the by-filter preview too).
+  A delete by document id also takes a save that is not stored yet: from this machine's queue (`queued_save_dropped`), with
+  `hindsight_curate` also from the store's own (`queued_dropped`), where a save waits some seconds after it is acknowledged. In
+  an outage it drops a waiting save as a forget does, says that a stored copy was not deleted, and counts it; not for a
+  memory that `delete_linked` added or that was confirmed in one version. "not_found" means that it is in none of these places.
   A delete also takes the document's forgotten and superseded facts, which Hindsight's own document delete leaves
   in its archive.
 - **Credentials.** A turn whose extracted facts carry a secret has its document deleted. Hindsight also keeps the turn's

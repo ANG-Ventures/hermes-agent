@@ -1232,6 +1232,8 @@ def test_admin_api_key_is_scrubbed_from_tool_output_after_initialize(monkeypatch
     home_b.mkdir()
     cat_output = json.dumps({"host": "http://mem0.test", "admin_api_key": nonce}, indent=2)
     (home_a / "mem0.json").write_text(cat_output)
+    (home_a / "state").mkdir()
+    (home_a / "state" / "secret-guard-off").touch()  # the file mask (agent.redact_home_files) would hide it unregistered
     monkeypatch.delenv("MEM0_ADMIN_API_KEY", raising=False)
     try:
         monkeypatch.setenv("HERMES_HOME", str(home_a))

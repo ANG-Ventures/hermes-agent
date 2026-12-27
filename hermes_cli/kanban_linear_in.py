@@ -601,8 +601,11 @@ def poll(conn, enrollment: InEnrollment, transport: Transport) -> PollReport:
     """Under the board sync lock, read pages from the stored cursor; apply each issue; advance the cursor per page.
 
     Once a page had a pending card, the stored cursor stays before that page, so a later poll re-reads it."""
+    from hermes_cli import kanban_linear_person as person
     with board_sync_lock(board_path(conn)):
-        return _run(conn, enrollment, transport, rebuild=False)
+        report = _run(conn, enrollment, transport, rebuild=False)
+        person.take_corrected(conn, transport)
+        return report
 
 
 def rebuild(conn, enrollment: InEnrollment, transport: Transport) -> PollReport:
