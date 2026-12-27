@@ -1,0 +1,330 @@
+"""Which replayed rows are already stored, decided by the host's message id (t_9b324ade; ontology A1, slice U2).
+
+``lcm.replay_identity``: ``content`` compares text, ``shadow`` does the same and logs where the ids disagree, ``uid``
+lets the ids decide. Each test drives the real engine through ``ingest``, with a restart where a gateway has one.
+"""
+import json
+import logging
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from plugins.context_engine.lcm import reconcile
+from plugins.context_engine.lcm.config import LCMConfig
+from plugins.context_engine.lcm.engine import LCMEngine
+from session_rules.turns import ABSORBED_MESSAGE_UIDS, MESSAGE_UID, record_absorbed_message
+
+SID = "s"
+SUMMARY = "[Recent Summary (d0, node 1)] foo [Expand for details: bar]"
+
+
+def row(uid, content, role="user", **extra):
+    return {"role": role, "content": content, **({MESSAGE_UID: uid} if uid else {}), **extra}
+
+
+def turns(n):
+    return [row(f"u{i}", f"text {i}", "assistant" if i % 2 else "user") for i in range(n)]
+
+
+def merged(*rows):
+    first = dict(rows[0])
+    for other in rows[1:]:
+        record_absorbed_message(first, other)
+        first["content"] += "\n\n" + other["content"]
+    return first
+
+
+class Rig:
+    """One lcm.db and the engine bound to it."""
+
+    def __init__(self, home: Path, mode: str):
+        self.home, self.mode, self.engine = home, mode, None
+        home.mkdir(parents=True, exist_ok=True)
+
+    def start(self, session_id=SID, **kwargs):
+        """A new process: a fresh engine on the same file."""
+        self.stop()
+        self.engine = LCMEngine(config=LCMConfig(database_path=str(self.home / "lcm.db"), replay_identity=self.mode,
+                                                 **kwargs), hermes_home=str(self.home))
+        self.engine.update_model(model="m", context_length=200_000)
+        self.engine.on_session_start(session_id, platform="cli", context_length=200_000)
+        return self
+
+    def send(self, messages):
+        self.engine.ingest([dict(m) for m in messages])
+        return self
+
+    def stop(self):
+        if self.engine is not None:
+            self.engine.shutdown()
+            self.engine = None
+
+    def rows(self, session_id=SID):
+        with sqlite3.connect(self.home / "lcm.db") as conn:
+            return conn.execute("SELECT host_uid, content FROM messages WHERE session_id = ? ORDER BY store_id",
+                                (session_id,)).fetchall()
+
+
+@pytest.fixture
+def rig(tmp_path):
+    made = []
+
+    def make(mode="uid", name="home"):
+        made.append(Rig(tmp_path / name, mode))
+        return made[-1]
+
+    yield make
+    for one in made:
+        one.stop()
+
+
+def without(rows, *indexes):
+    return [r for i, r in enumerate(rows) if i not in indexes]
+
+
+REPLAYS = {
+    "unchanged": lambda s: s,
+    "a middle row is missing": lambda s: without(s, 7),
+    "the last row is missing": lambda s: s[:-1],
+    "one text was rewritten": lambda s: [*s[:7], {**s[7], "content": "[shortened]"}, *s[8:]],
+    "the middle was trimmed, one new row": lambda s: [*s[:3], *s[12:], row("new", "a new message")],
+}
+
+
+@pytest.mark.parametrize("replay", REPLAYS)
+def test_a_replay_stores_only_rows_with_an_unknown_id(rig, replay):
+    stored = turns(16)
+    after = REPLAYS[replay](stored)
+    r = rig().start().send(stored).start().send(after)
+    want = [(m[MESSAGE_UID], m["content"]) for m in stored]
+    assert r.rows() == want + [(m[MESSAGE_UID], m["content"]) for m in after if m[MESSAGE_UID] == "new"]
+    r.start().send(after)  # a second restart adds nothing
+    assert len(r.rows()) == len(want) + (after[-1][MESSAGE_UID] == "new")
+
+
+def test_a_repeated_yes_with_a_new_id_is_stored(rig):
+    """Only the new turn arrives after a restart. Its text equals the stored session's, so text calls it a replay."""
+    first = [row("u1", "yes"), row("u2", "ok", "assistant")]
+    again = [row("u3", "yes"), row("u4", "ok", "assistant")]
+    assert [u for u, _ in rig().start().send(first).start().send(again).rows()] == ["u1", "u2", "u3", "u4"]
+
+
+def test_rows_dropped_from_the_live_list_do_not_hide_a_new_one(rig):
+    """No restart: the host shortened its list, so the engine's cursor points past the new message."""
+    stored = turns(8)
+    r = rig().start().send(stored).send([*stored[:2], *stored[6:], row("new", "a new message")])
+    assert [u for u, _ in r.rows()] == [m[MESSAGE_UID] for m in stored] + ["new"]
+
+
+def test_a_partly_known_merged_row_is_stored_once(rig):
+    one, two, three = row("u1", "one"), row("u2", "two"), row("u3", "three")
+    answer = row("a1", "answer", "assistant")
+    r = rig().start().send([answer, one]).start()
+    for _ in range(2):
+        r.send([answer, merged(one, two, three)]).start()
+    assert r.rows() == [("a1", "answer"), ("u1", "one"), ("u1", "one\n\ntwo\n\nthree")]
+    r.send([answer, one, two, three])  # the host has them apart again
+    assert len(r.rows()) == 3
+
+
+def test_a_row_absorbed_by_one_the_host_dropped_is_known(rig):
+    both = merged(row("u1", "one"), row("u2", "two"))
+    r = rig().start().send([both, row("a1", "answer", "assistant")]).start()
+    r.send([row("u2", "two"), row("a1", "answer", "assistant"), row("u3", "three")])
+    assert [u for u, _ in r.rows()] == ["u1", "a1", "u3"]
+
+
+def test_a_row_without_an_id_takes_todays_path(rig):
+    stored = [row(None, f"text {i}", "assistant" if i % 2 else "user") for i in range(8)]
+    counts = {}
+    for mode in ("content", "uid"):
+        r = rig(mode, mode).start().send(stored).start().send([*without(stored, 3), row(None, "new")])
+        counts[mode] = r.rows()
+    assert counts["uid"] == counts["content"]
+
+
+def test_rows_stored_before_the_ids_are_matched_by_text(rig):
+    """The stored rows have no id yet (U3 binds them), the replayed ones do."""
+    stored = turns(8)
+    r = rig().start().send([{k: v for k, v in m.items() if k != MESSAGE_UID} for m in stored]).start().send(stored)
+    assert len(r.rows()) == 8
+
+
+@pytest.mark.parametrize("mode", ["shadow", "uid"])
+def test_a_failed_lookup_loses_nothing(rig, monkeypatch, caplog, mode):
+    stored, new = turns(6), row("new", "a private new message")
+    r = rig(mode).start().send(stored).start()
+
+    def broken(*_):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(reconcile.host_uid, "known", broken)
+    with caplog.at_level(logging.WARNING):
+        r.send([*stored, new])
+    assert [u for u, _ in r.rows()] == [m[MESSAGE_UID] for m in stored] + ["new"]
+    assert "host id lookup failed" in caplog.text and "private" not in caplog.text
+    monkeypatch.undo()
+    r.send([*stored, new, row("next", "later")])
+    assert [u for u, _ in r.rows()][-2:] == ["new", "next"]
+
+
+@pytest.mark.parametrize("mode, rows", [("shadow", 11), ("uid", 6)])
+def test_a_failed_text_comparison_loses_only_the_count(rig, monkeypatch, mode, rows):
+    stored = turns(6)
+    r = rig(mode).start().send(stored).start()
+
+    def broken(*_):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(r.engine._store, "get_batch", broken)
+    r.send(without(stored, 3))
+    assert len(r.rows()) == rows and r.engine._uid_text_changed_count == 0
+
+
+@pytest.mark.parametrize("replay", REPLAYS)
+def test_shadow_stores_what_content_stores_and_logs_each_difference_once(rig, caplog, replay):
+    stored = turns(16)
+    after = REPLAYS[replay](stored)
+    seen = {}
+    for mode in ("content", "shadow"):
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            r = rig(mode, mode).start().send(stored).start()
+            before = r.engine._store.get_session_count(SID)
+            returned = r.engine._ingest_messages([dict(m) for m in after])
+            seen[mode] = (r.rows(), returned, r.engine._ingest_cursor, r.engine._last_ingest_reconciliation)
+            lines = [m for m in caplog.messages if "record_mismatch" in m]
+            again = [u for u, _ in r.rows()[before:] if u != "new"]
+            assert len(lines) == (len(again) if mode == "shadow" else 0)
+            r.start().send(after)
+            assert [m for m in caplog.messages if "record_mismatch" in m] == lines or mode == "shadow"
+            keys = [m.split("key=")[1].split()[0] for m in caplog.messages if "record_mismatch" in m]
+            assert len(keys) == len(set(keys))
+            assert not [m for m in lines if "text" in m or "shortened" in m]
+    assert seen["shadow"] == seen["content"]
+
+
+def test_shadow_logs_a_message_text_would_lose(rig, caplog):
+    first = [row("u1", "yes"), row("u2", "ok", "assistant")]
+    with caplog.at_level(logging.INFO):
+        r = rig("shadow").start().send(first).start().send([row("u3", "yes"), row("u4", "ok", "assistant")])
+    assert len(r.rows()) == 2
+    lines = [m for m in caplog.messages if "record_mismatch" in m]
+    assert [("key=u3 " in m, "today=stored" in m, "by_id=new" in m) for m in lines[:1]] == [(True, True, True)]
+    assert len(lines) == 2
+
+
+def test_a_changed_text_keeps_the_first_and_is_counted_once(rig, caplog):
+    stored = turns(6)
+    changed = [*stored[:3], {**stored[3], "content": "[a shorter secret]"}, *stored[4:]]
+    with caplog.at_level(logging.INFO):
+        r = rig().start().send(stored).start().send(changed)
+        assert r.engine._uid_text_changed_count == 1
+        r.start().send(changed)
+    assert [c for _, c in r.rows()] == [m["content"] for m in stored]
+    lines = [m for m in caplog.messages if "uid_text_changed" in m]
+    assert len(lines) == 1 and "key=u3" in lines[0] and "secret" not in lines[0]
+
+
+def test_two_rows_with_one_id_in_one_batch(rig):
+    r = rig().start().send([row("u1", "first"), row("u1", "second"), row("u2", "x", "assistant")])
+    assert r.rows() == [("u1", "first"), ("u2", "x")]
+    assert r.engine._uid_text_changed_count == 1
+
+
+def rotated(r, stored):
+    """Compaction ended session ``s`` and opened ``child``: a summary, the kept tail, then a new turn."""
+    r.start().send(stored)
+    child = [row(None, SUMMARY), *stored[-4:]]
+    r.engine._ingest_cursor = len(child)  # what compress() leaves
+    r.engine.on_session_start("child", boundary_reason="compression", old_session_id=SID, platform="cli")
+    child = [{**child[0], MESSAGE_UID: "sum"}, *child[1:], row("c1", "asked in the child")]  # the host's commit
+    r.send(child)
+    return child
+
+
+def test_a_compaction_child_knows_its_parents_rows(rig):
+    """The boundary leaves raw rows with the parent session, so the child's kept tail is stored there."""
+    stored = turns(12)
+    r = rig()
+    child = rotated(r, stored)
+    assert r.rows("child") == [("c1", "asked in the child")]
+    r.start("child").send(child)
+    r.start("child").send([*without(child, 2), row("c2", "after a restart")])
+    assert [u for u, _ in r.rows("child")] == ["c1", "c2"]
+    assert len(r.rows()) == 12
+    # The next compaction: the grandchild follows both.
+    r.engine.on_session_start("grandchild", boundary_reason="compression", old_session_id="child", platform="cli")
+    r.start("grandchild").send([child[3], child[-1], row("g1", "in the grandchild")])
+    r.start("grandchild").send([child[3], child[-1], row("g1", "in the grandchild")])
+    assert [u for u, _ in r.rows("grandchild")] == ["g1"]
+
+
+def test_rows_reassigned_to_another_session_are_known_there(rig):
+    stored = turns(6)
+    r = rig().start().send(stored)
+    assert r.engine._store.reassign_session_messages(SID, "moved") == 6
+    r.start("moved").send([*without(stored, 2), row("new", "n")])
+    assert [u for u, _ in r.rows("moved")] == [m[MESSAGE_UID] for m in stored] + ["new"]
+
+
+def test_a_branch_keeps_its_own_copy(rig):
+    """A branch copies rows with their ids into another session of the same chat; it is not a compaction child."""
+    stored = turns(6)
+    r = rig().start()
+    r.engine.on_session_start(SID, platform="cli", conversation_id="chat")
+    r.send(stored)
+    r.engine.on_session_start("branch", platform="cli", conversation_id="chat")
+    r.send([*stored[:4], row("b1", "in the branch")])
+    assert [u for u, _ in r.rows("branch")] == ["u0", "u1", "u2", "u3", "b1"]
+
+
+def test_rows_the_engine_leaves_out_stay_out(rig):
+    """An ignored message and a summary have ids the store never gets; that must not make them new on each pass."""
+    r = rig().start()
+    # A compiled ignore_message_patterns entry; the real ones need the optional ``regex`` package.
+    r.engine._compiled_ignore_message_patterns = [
+        SimpleNamespace(pattern="^HEARTBEAT", search=lambda text, timeout: text.startswith("HEARTBEAT"))]
+    live = [row("sum", SUMMARY), row("h", "HEARTBEAT ok"), *turns(3)]
+    r.engine._ingest_cursor = 1  # the summary came out of compress()
+    r.send(live).send([*live, row("n1", "one more")]).send([*live, row("n1", "one more"), row("n2", "another")])
+    assert [u for u, _ in r.rows()] == ["u0", "u1", "u2", "n1", "n2"]
+    assert r.engine._ignored_message_count == 1
+
+
+def test_masking_and_moved_payloads_still_happen_first(rig):
+    secret = "sk-proj-" + "a1B2" * 12
+    big = "long output " * 4000
+    live = [row("u1", f"my key is {secret}"),
+            row("a1", "", "assistant", tool_calls=[{"id": "c", "type": "function",
+                                                    "function": {"name": "t", "arguments": "{}"}}]),
+            row("t1", big, "tool", tool_call_id="c")]
+    content = {}
+    for mode in ("content", "uid"):
+        masking = {"sensitive_patterns_enabled": True, "sensitive_patterns": ["all"]}
+        r = rig(mode, mode).start(**masking, large_output_externalization_enabled=True).send(live[:1])
+        r.start(**masking, large_output_externalization_enabled=True).send(live)
+        content[mode] = [c for _, c in r.rows()]
+        assert secret not in json.dumps(content[mode]) and big not in content[mode]
+    assert len(content["uid"]) == 3 and content["uid"][0] == content["content"][0]
+
+
+def test_the_default_is_shadow():
+    assert LCMConfig().replay_identity == "shadow"
+
+
+def test_the_pinned_interface():
+    host_uid = reconcile.host_uid
+    assert host_uid.MODES == ("content", "shadow", "uid")
+    assert host_uid.uids_of({MESSAGE_UID: "a", ABSORBED_MESSAGE_UIDS: ["b", "", 3, "a", "b", "c"]}) == ("a", "b", "c")
+    assert host_uid.uids_of({"role": "user"}) == host_uid.uids_of({ABSORBED_MESSAGE_UIDS: ["b"]}) == ()
+    stored = {"a": host_uid.Known(1, "uid"), "b": host_uid.Known(1, "absorbed")}
+    rows = [row("a", ""), row(None, ""), row("b", ""), {MESSAGE_UID: "a", ABSORBED_MESSAGE_UIDS: ["z"]}, row("z", "")]
+    assert host_uid.new_rows(rows, stored) == [3]
+
+
+def test_the_change_is_listed_as_fork_surface():
+    listed = (Path(reconcile.__file__).parent / "VENDORED_FROM.txt").read_text(encoding="utf-8")
+    assert "host_uid.py" in listed and Path(__file__).name in listed

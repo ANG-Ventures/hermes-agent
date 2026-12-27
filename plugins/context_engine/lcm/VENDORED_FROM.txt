@@ -73,6 +73,11 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     table emitted_rows), called from store.py `_init_db`, `append` and `_append_protected_batch`; config.py
     `replay_identity` (lcm.replay_identity / LCM_REPLAY_IDENTITY). Upstream has none of it. A refresh drops it
     with no error; canary tests/context_engine/test_lcm_host_uid_store.py fails.
+    Lookup (t_9b324ade, 2026-12-27): host_uid.py (fork-only module; also metadata keys `host_uid_chain:<session>`).
+    reconcile.py: `_known_host_uids` to `_record_compaction_child`, and `_skip_stored_replay_tail`, the overlap guard
+    moved out of engine.py `_ingest_messages_unlogged`, which now stores the rows `_rows_to_store` names.
+    engine.py `_continue_compression_boundary` calls `_record_compaction_child`. A refresh that drops it stores a
+    replayed transcript again; canary tests/context_engine/test_lcm_host_uid_replay.py fails.
 
 FORK CODE DROPPED AS SUPERSEDED BY UPSTREAM (verified, not guessed):
   - _compacted_replay_stored_tail_overlap: ReconcileMixin's _find_reconciled_cursor_for_store_tail
