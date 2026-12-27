@@ -863,8 +863,8 @@ class GatewayStartupMixin:
         pending_attempt, tail_override_reason)``. SELF is a fresh synthesized handoff and auto-resumes
         without consuming the SIBLING checkpoint credit; a SIBLING turn auto-continues only when its
         persisted tail was classified eligible (``always`` overrides a tail veto by operator policy) and
-        its stable assistant rowid has credit left (``turn_resume_limit``). ``pending_attempt()`` consumes
-        the credit; the caller calls it only AFTER scheduling succeeds."""
+        its stable assistant rowid has credit left (``turn_resume_limit``). The credit is
+        consumed by the caller only AFTER scheduling succeeds."""
         from gateway.auto_resume import turn_credit_spent_reason, turn_resume_limit
         from gateway.run import _RESUME_UNATTENDED_MODES
         mode, fallback, pending, tail_override = "prompt", None, None, None
@@ -885,7 +885,7 @@ class GatewayStartupMixin:
         credit = (entry.session_key, assessment.turn_rowid, turn_resume_limit(requested_mode))
         if attempts.has_attempt(*credit):
             return mode, turn_credit_spent_reason(credit[-1]), None, None
-        return "auto", None, partial(attempts.consume, *credit), tail_override
+        return "auto", None, (attempts, credit), tail_override
 
     def _get_startup_resume_pool(self):
         """Lazily built pool pacing boot resumes. Default UNBOUNDED (Ace ruling 2026-09-23): every
@@ -966,7 +966,7 @@ class GatewayStartupMixin:
             # Shutdown must tell a resume whose turn NEVER STARTED (cancel + re-mark) from one that is
             # running (drain normally): the create_task -> turn-body gap reached ~590s on 2026-09-20.
             self._register_pending_boot_resume(entry.session_key, resume_reason, task)
-            if pending_attempt is not None and not pending_attempt():
+            if pending_attempt is not None and not pending_attempt[0].consume(*pending_attempt[1]):
                 resume_mode, fallback_reason = "prompt", "the durable auto-resume attempt could not be recorded"
                 startup_modes[entry.session_key] = {"mode": resume_mode, "reason": fallback_reason}
             # Restart-continuity audit breadcrumb (WARNING so it survives a raised log threshold);
