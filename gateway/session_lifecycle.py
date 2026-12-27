@@ -112,6 +112,23 @@ def _reset_resume(entry: SessionEntry) -> None:
         setattr(entry, field, value)
 
 
+def stamp_cut_turn(entry: SessionEntry, turn_started_at: Optional[datetime] = None) -> None:
+    """Record on a resume mark when the turn it stands for started: the later of the caller's clock
+    and the turn marker's (an in-band follow-up runs on its opener's marker). With neither, a
+    re-mark keeps the start it had."""
+    known = [at for at in (turn_started_at, entry.active_turn_started_at) if at is not None]
+    if known:
+        entry.resume_turn_started_at = max(known, key=datetime.timestamp)
+
+
+def reply_answers_cut_turn(entry: SessionEntry, reply_created_at: float) -> bool:
+    """Whether a delivery-ledger reply created at *reply_created_at* (epoch) is the answer of the turn
+    the resume mark stands for. An earlier turn's reply predates that turn's start. Without a recorded
+    start only a reply newer than the mark counts, so an unmatched one leaves the turn to resume."""
+    start = entry.resume_turn_started_at or entry.last_resume_marked_at
+    return start is not None and reply_created_at >= start.timestamp()
+
+
 @dataclass(frozen=True)
 class StopDurableTarget:
     """Pre-await ownership snapshot for atomic user-stop durable marker cleanup."""
@@ -424,6 +441,7 @@ class SessionLifecycleMixin(SessionStoreHost):
                     entry.resume_reason = "restart_interrupted"
                     entry.last_resume_marked_at = now  # freshness starts at discovery
                     promoted += 1
+                stamp_cut_turn(entry)
             entry.active_turn_token = None
             entry.active_turn_started_at = None
             return True
@@ -444,7 +462,7 @@ class SessionLifecycleMixin(SessionStoreHost):
     def mark_resume_pending(
         self, session_key: str, reason: str = "restart_timeout", *,
         resume_kind: Optional[str] = None, resume_handoff: Optional[str] = None,
-        resume_request_id: Optional[str] = None,
+        resume_request_id: Optional[str] = None, turn_started_at: Optional[datetime] = None,
     ) -> bool:
         """Mark a session resumable after a restart interruption (keeps the session_id/transcript,
         unlike ``suspend_session``). True if marked. The in-memory mark lives in
@@ -454,7 +472,7 @@ class SessionLifecycleMixin(SessionStoreHost):
         with self._lock:
             if not self._mark_resume_pending_in_memory_locked(
                 session_key, reason, resume_kind=resume_kind, resume_handoff=resume_handoff,
-                resume_request_id=resume_request_id,
+                resume_request_id=resume_request_id, turn_started_at=turn_started_at,
             ):
                 return False
             if getattr(self, "_resume_mark_batch_depth", 0):
@@ -500,6 +518,9 @@ class SessionLifecycleMixin(SessionStoreHost):
         ``marked_at`` (optional): the ``last_resume_marked_at`` the caller's turn started from.
         When given, a mark written AFTER that snapshot (a concurrent shutdown drain) is left in
         place — it is not the mark this turn recovered from (FleetReview #1043).
+
+        ``reply_created_at`` (optional): the clear is for a recovered delivery-ledger reply of that
+        age. The mark stays when that reply is an earlier turn's (``reply_answers_cut_turn``).
         """
         def _ours(entry: SessionEntry) -> bool:
             if not entry.resume_pending:
@@ -508,6 +529,9 @@ class SessionLifecycleMixin(SessionStoreHost):
                 logger.info(
                     "Keeping resume mark for %s: re-marked during the turn (%s -> %s)",
                     session_key, kw["marked_at"], entry.last_resume_marked_at)
+                return False
+            if "reply_created_at" in kw and not reply_answers_cut_turn(entry, kw["reply_created_at"]):
+                logger.info("Keeping resume mark for %s: the recovered reply is an earlier turn's", session_key)
                 return False
             return True
 

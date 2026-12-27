@@ -63,7 +63,7 @@ def _claimed_row(row: dict[str, Any], profile: str, *, needs_marker: bool, runti
         obligation_id=row["obligation_id"], session_key=row["session_key"], platform=row["platform"], chat_id=row["chat_id"],
         thread_id=row["thread_id"], content=row["content"], profile=profile, attempts=row["attempts"] + 1,
         needs_marker=needs_marker, marker=marker if needs_marker and marker else None, runtime_recovery=runtime,
-        last_error=last_error or None)
+        last_error=last_error or None, created_at=row["created_at"])
 
 
 class ObligationLedger:
@@ -161,7 +161,7 @@ class ObligationLedger:
             row.update(owner_pid=owner.pid, owner_started_at=owner.started_at, adapter_profile=profile)
             return ClaimedObligation(
                 obligation_id=row["obligation_id"], session_key=row["session_key"], platform=row["platform"], chat_id=row["chat_id"],
-                thread_id=row["thread_id"], content=row["content"], profile=profile, attempts=row["attempts"], adopted=True,
+                thread_id=row["thread_id"], content=row["content"], profile=profile, attempts=row["attempts"], adopted=True, created_at=row["created_at"],
                 not_before=flood_not_before(row["updated_at"], row["last_error"], row.get("error_kind"), row.get("retry_after")))
         claimed = _claimed_row(row, profile, needs_marker=row["state"] != "pending" or row["attempts"] > 0, flood=flood_row,
                                last_error=row["last_error"])
@@ -225,6 +225,9 @@ class ObligationLedger:
                      for row in self._obligations().values()
                      if row["state"] == "failed" and row["platform"] == platform and row["adapter_profile"] == expected_profile and _stamped(row, owner))
 
-    def list_pending_obligation_sessions(self) -> frozenset[str]:
-        return frozenset(row["session_key"] for row in self._obligations().values()
-                         if row["state"] in ("pending", "attempting", "failed"))
+    def list_pending_obligation_sessions(self) -> dict[str, float]:
+        newest: dict[str, float] = {}
+        for row in self._obligations().values():
+            if row["state"] in ("pending", "attempting", "failed"):
+                newest[row["session_key"]] = max(row["created_at"], newest.get(row["session_key"], 0.0))
+        return newest
