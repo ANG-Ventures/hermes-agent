@@ -17,6 +17,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from collections.abc import Sequence
 from typing import Any, Optional, Union
 
 from agent.i18n import t
@@ -1828,11 +1829,11 @@ class GatewaySlashCommandsMixin(
         return "\n".join(lines + ["", t("gateway.bundles.invoke_hint")])
 
     def _blocking_approval_or_stale(self, event: MessageEvent, stale_key: str, none_key: str,
-                                    resolve_all: bool = False, choice: str = "once"):
+                                    resolve_all: bool = False, choice: str = "once", args: Sequence[str] = ()):
         """``(session_key, None, request_ids)`` when an agent thread is blocked on approval and the
         sender may answer the approvals this command selects (*choice* names its ``/approve`` or
         ``/deny`` for the chat's slash policy: the bare-word "always" lands here without dispatch's
-        gate), else ``(session_key, reply, [])``.
+        gate), else ``(session_key, reply, [])``. A pending restart *args* name is selected over the oldest.
         A pending-approvals entry with no blocked thread is a stale prompt: drop it and say so."""
         from approval.gate import has_blocking_approval
         session_key = self._session_key_for_source(event.source)
@@ -1842,6 +1843,7 @@ class GatewaySlashCommandsMixin(
             from gateway.slash_access import policy_for_runner_source
             ids, requester = answerable_request_ids(
                 session_key, event.sender_id(), resolve_all=resolve_all, choice=choice,
+                request_id=None if resolve_all else typed_restart_approval.named_restart(session_key, args),
                 admin_ids=policy_for_runner_source(self, event.source), admitted=answer_admitted(event))
             return (session_key, refusal_text(requester), []) if requester else (session_key, None, ids)
         _approval_state = self._peek_session_state(session_key)
@@ -1857,7 +1859,7 @@ class GatewaySlashCommandsMixin(
         # Args: "all", "all session", "all always", "session", "always" ("always" beats "session").
         args = event.get_command_args().strip().lower().split()
         session_key, stale, request_ids = self._blocking_approval_or_stale(
-            event, "gateway.approval_expired", "gateway.approve.no_pending", resolve_all="all" in args)
+            event, "gateway.approval_expired", "gateway.approve.no_pending", resolve_all="all" in args, args=args)
         if stale := stale or await typed_restart_approval.refusal(self, event, session_key, request_ids, args):
             return stale
         choices = {typed_restart_approval.APPROVE_CHOICE_BY_ARG.get(a, "once") for a in args}

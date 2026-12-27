@@ -11,11 +11,13 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Optional
 
 from agent.i18n import t
 from approval.gate import list_gateway_approval_authority
+from gateway.session_identity import identity_of
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -29,10 +31,10 @@ _LOCK = threading.Lock()
 
 
 def _read(path: Path) -> dict[str, dict[str, Any]]:
-    """The recorded uses. A read the disk refuses raises: an unread use must not pass for no use."""
+    """The recorded uses. An unreadable or damaged file raises: an unread use must not pass for no use."""
     try:
         return json.loads(path.read_text(encoding="utf-8-sig"))
-    except (FileNotFoundError, ValueError):
+    except FileNotFoundError:
         return {}
 
 
@@ -47,25 +49,41 @@ def _first_use(path: Path, message: str, answered: dict[str, Any]) -> Optional[d
         return None
 
 
+def _restart_ids(session_key: str) -> list[str]:
+    return [entry["request_id"] for entry in list_gateway_approval_authority(session_key) if entry.get("identified_only")]
+
+
+def named_restart(session_key: str, args: Sequence[str]) -> Optional[str]:
+    """The pending restart request *args* name, so ``/approve <its id>`` settles it and not an older command."""
+    return next((rid for rid in _restart_ids(session_key) if rid in args), None)
+
+
+def _message_key(event: Any) -> str:
+    """The message as the platform numbers it, per receiving bot and chat. Never the session: a redelivered message
+    can be routed to another one (a topic-mode DM goes to the newest topic)."""
+    source, identity = event.source, identity_of(event.source)
+    bot = identity.transport_profile if identity is not None else source.profile
+    return json.dumps([source.platform.value, bot, source.chat_id, event.message_id])
+
+
 async def refusal(runner: Any, event: Any, session_key: str, request_ids: list[str], args: list[str]) -> Optional[str]:
     """Why this ``/approve`` may not settle *request_ids*, or None once its message is recorded as used."""
     from gateway.run import _hermes_home  # health: allow PLC0415 -- gateway.run imports the slash handlers
 
-    restart = any(entry.get("identified_only") and entry["request_id"] in request_ids
-                  for entry in list_gateway_approval_authority(session_key))
-    if restart and any(arg != "all" and arg not in APPROVE_CHOICE_BY_ARG and arg not in request_ids for arg in args):
+    restart = [rid for rid in _restart_ids(session_key) if rid in request_ids]
+    if restart and any(arg != "all" and arg not in APPROVE_CHOICE_BY_ARG and arg not in restart for arg in args):
         return t("gateway.approve.restart_other_target")
     if not event.message_id:
         return None  # a native slash command: the platform gives it no message to deliver again
-    answered = {"requests": request_ids, "generation": runner._current_session_run_generation(session_key)}
+    answered = {"session": session_key, "requests": request_ids,
+                "generation": runner._current_session_run_generation(session_key)}
+    path = _hermes_home / "gateway" / "used_approvals.json"
     try:
-        earlier = await asyncio.to_thread(_first_use, _hermes_home / "gateway" / "used_approvals.json",
-                                          f"{session_key}#{event.message_id}", answered)
-    except OSError:
-        logger.warning("Could not record the use of an /approve message", exc_info=True)
+        earlier = await asyncio.to_thread(_first_use, path, _message_key(event), answered)
+    except (OSError, ValueError):
+        logger.warning("Could not record the use of an /approve message in %s", path, exc_info=True)
         return t("gateway.approve.restart_unrecorded") if restart else None
     if earlier is None or not restart:
         return None
-    logger.warning("PHASE=gateway_restart_replay_refused session=%s message=%s first=%s now=%s",
-                   session_key, event.message_id, earlier, answered)
+    logger.warning("PHASE=gateway_restart_replay_refused message=%s first=%s now=%s", event.message_id, earlier, answered)
     return t("gateway.approve.restart_already_used")
