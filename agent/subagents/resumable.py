@@ -301,7 +301,7 @@ def record_start(run: Any) -> None:
             "auto_first_stopped_at": earlier.get("auto_first_stopped_at")}
     durable: dict[str, Any] = {"db": path, "cwd": cwd, "start_main": start_trees[0] if start_trees else None,
                                "baselines": dict(earlier.get("repo_baselines") or {}), "lock": threading.RLock(),
-                               "auto": auto}
+                               "auto": auto, "run_started_at": time.time()}
     _note_repo(durable["baselines"], durable["start_main"], cwd)
 
     def _do(ledger):
@@ -323,7 +323,7 @@ def record_start(run: Any) -> None:
                       # Kept across continues: a tree the child made in an earlier run is still its own.
                       "worktrees_at_start": prev.get("worktrees_at_start") or start_trees,
                       # A promise belongs to one stop: this run's own stop (or boot recovery) makes it afresh.
-                      "run_origin": origin, "run_started_at": time.time(), "auto_promised": False, **auto}
+                      "run_origin": origin, "run_started_at": durable["run_started_at"], "auto_promised": False, **auto}
             record["repo_baselines"] = durable["baselines"]
             # A running record pins too (its paths are resolved at sweep time): a crash before boot recovery ran
             # must not hand its tree to the sweep. Bounded by the same TTL.
@@ -483,8 +483,9 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
     def _do(ledger, patient, queued):
         for _ in range(_CAS_TRIES):
             stored = ledger.get_subagent(subagent_id=sid)
-            if queued and (stored is None or (stored.state.value, stored.owner_pid) != ("running", os.getpid())):
-                return None  # the row moved on while this waited
+            if queued and (stored is None or (stored.state.value, stored.document.get("run_started_at"))
+                           != ("running", durable["run_started_at"])):
+                return None  # the row moved on, or a newer run of this child has it
             record = _as_record(stored) or {}
             if isinstance(session_id, str) and session_id:
                 record["session_id"] = session_id

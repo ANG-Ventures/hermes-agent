@@ -19,9 +19,9 @@ from tests.tools.test_delegate_resumable import _db_rows, _FailingModel, _forget
 HELD_S = 1.2
 
 
-def _dies_under_a_lock(monkeypatch, *, patience_s, release=None):
+def _dies_under_a_lock(monkeypatch, *, patience_s, release=None, second_run=None):
     """One child whose turn fails with the write lock already held by another connection. ``(parent, its id, lock)``
-    once its stop record was tried; *release* (seconds) frees the lock by itself."""
+    once its stop record was tried; *release* (seconds) frees the lock by itself. *second_run* runs inside turn 2."""
     parent, stopped, record_stop = _parent(), threading.Event(), resumable.record_stop
     lock = sqlite3.connect(store_location(parent.persistence.scope), isolation_level=None, check_same_thread=False)
     monkeypatch.setattr(raw_holder(parent.persistence), "_TRANSCRIPT_WRITE_PATIENCE_S", patience_s)
@@ -38,6 +38,8 @@ def _dies_under_a_lock(monkeypatch, *, patience_s, release=None):
                     lock.execute("BEGIN IMMEDIATE")
                     if release:
                         threading.Timer(release, lock.execute, ["ROLLBACK"]).start()
+                elif second_run:
+                    second_run()
                 return result
             child.run_conversation.side_effect = run_conversation
             return child
@@ -72,3 +74,18 @@ def test_a_stop_record_refused_to_the_end_lands_on_the_next_pass(monkeypatch, ne
         assert out.get("status") == "dispatched", out
         _completion(out["delegation_id"])
         assert _db_rows(parent)[sid][0] == "completed"
+
+
+def test_a_queued_stop_never_ends_a_newer_run_of_the_same_child(monkeypatch):
+    seen = []
+
+    def second_run():
+        resumable.retry_hand_backs()
+        seen.append(_db_rows(parent)[sid][0])
+    parent, sid, lock = _dies_under_a_lock(monkeypatch, patience_s=0.2, second_run=second_run)
+    lock.execute("ROLLBACK")
+    monkeypatch.setattr(resumable, "claim", lambda *_a: (None, None))  # what it answers when its write times out
+    out = json.loads(delegate_task(action="continue", subagent_id=sid, message="go on", background=True,
+                                   parent_agent=parent))
+    _completion(out["delegation_id"])
+    assert (seen, _db_rows(parent)[sid][0]) == (["running"], "completed")
