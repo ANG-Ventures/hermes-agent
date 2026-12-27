@@ -1769,13 +1769,14 @@ def load_jobs() -> list[dict[str, Any]]:
     # Stamp BEFORE reading (fail-safe, see _record_load_stamp): a racing write then forces the
     # merge.
     pre_read_stamp = _jobs_file_stamp(jobs_file)
-    if not jobs_file.exists():
+    missing = not jobs_file.exists()
+    if missing and not _effective_disk_jobs([]):
         _record_load_stamp(None)
         _record_load_baseline([])
         return []
 
     try:
-        data, _strict_retry = _parse_jobs_file(jobs_file)
+        data, _strict_retry = (dict[str, Any](jobs=[]), False) if missing else _parse_jobs_file(jobs_file)
     except OSError as e:
         logger.error("IOError reading jobs.json: %s", e)
         raise RuntimeError(f"Failed to read cron database: {e}") from e
@@ -1864,6 +1865,7 @@ def load_jobs() -> list[dict[str, Any]]:
         if (repair or _runtime_pending()) and not locked:
             with _jobs_lock():
                 return load_jobs()
+        jobs, pre_read_stamp, repair = _effective_view(jobs, pre_read_stamp, repair)
         rows = _read_runtime_rows(file_gen)
         adopt = [j for j in jobs if str(j.get("id") or "") and str(j.get("id")) not in rows
                  and _rs.has_runtime(j)]
@@ -2025,6 +2027,82 @@ def _mirror_runtime_by_id() -> dict[str, dict[str, Any]]:
 
 def _runtime_db_path() -> Path:
     return _rs.db_path(_current_cron_store().cron_dir)
+
+
+def _record_mode() -> str:
+    mode = _rs.overrides_mode()
+    if mode == "0" or not _split_store():
+        return "0"
+    if mode == "only" and not _rs.definitions_only():
+        raise RuntimeError("only mode requires HERMES_CRON_DEFINITIONS_ONLY=1")
+    return mode
+
+
+def _effective_disk_jobs(disk):
+    if disk is None or _record_mode() == "0":
+        return disk
+    with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
+        if conn is None:
+            return disk
+        conn.execute("BEGIN")
+        return _rs.effective_jobs(disk, _rs.read_records(conn, isolate=True))[0]
+
+
+def _effective_view(jobs, stamp, repair):
+    """load_jobs' *jobs*, stamp and repair with the records applied. A locked load that hides a file job gets no
+    stamp: a save then merges its definition back from disk. No repair is persisted (t_89c7c0b8)."""
+    if _record_mode() == "0":
+        return jobs, stamp, repair
+    if repair:
+        logger.warning("jobs.json %s; repaired in memory only while cron records are on", repair)
+    shown = _effective_disk_jobs(jobs)
+    hides = not {str(j.get("id")) for j in jobs} <= {str(j.get("id")) for j in shown}
+    return shown, None if hides and getattr(_jobs_lock_state, "depth", 0) else stamp, None
+
+
+def _refuse_export_of_records(conn) -> None:
+    if _rs.has_records(conn):
+        raise RuntimeRetireRefused("cannot export cron definition records")
+
+
+def _save_with_records(jobs: list[dict[str, Any]], mode: str, *, removed_ids: Optional[Collection[str]],
+                       finished: bool) -> None:
+    """``both``/``only`` save (caller holds ``_jobs_lock``): what changed since the load goes to the
+    records; jobs.json follows in ``both``, in ``only`` just for a definition field that has no record (a prompt).
+    Records commit first: a crash before the rename keeps the change, a save that fails puts them back."""
+    _refuse_write_if_degraded(_rs.DB_NAME)
+    _recover_pending_now()
+    jobs = [{k: v for k, v in j.items() if k != _rs.STALE_KEY} if isinstance(j, dict) else j for j in jobs]
+    disk = _peek_jobs_unlocked()
+    if disk is None:
+        raise RuntimeError(f"Cron database corrupted; refusing to overwrite {_current_cron_store().jobs_file}")
+    with _rs.connect(_current_cron_store().cron_dir) as conn:
+        records = _rs.read_records(conn, isolate=True)  # ty: ignore[invalid-argument-type]
+    baseline = getattr(_jobs_lock_state, "load_baseline", None)
+    plan = _rs.plan_records(
+        _strip_runtime_list(disk) if mode == "only"  # adopts the runtime of a job this read hides
+        else [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in disk], records,
+        [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in jobs],
+        None if baseline is None else {jid: _rs.strip_runtime(j) for jid, j in baseline.items()},
+        removed=removed_ids or (), finished=finished)
+    if plan.local and not _current_cron_store().jobs_file.exists():
+        plan.file_changed = True  # no jobs.json reads as "no store": a local job needs one, if empty
+    before, stamp = None, _jobs_file_stamp(_current_cron_store().jobs_file)
+    if plan.ids():
+        from cron.lifecycle_journal import _default_actor
+        if _destructive_ok():
+            with _runtime_txn(lands=False) as conn:
+                before = _rs.snapshot_records(conn, plan.ids())
+                _rs.write_records(conn, plan, _default_actor())
+        else:
+            raise RuntimeError("cron records require the jobs lock")
+    try:
+        _save_split_unlocked(jobs, removed_ids=removed_ids, file_plan=plan if mode == "only" else None)
+    except BaseException:  # once jobs.json is replaced the save has landed: its records stay
+        if before is not None and _jobs_file_stamp(_current_cron_store().jobs_file) == stamp and _destructive_ok():
+            with _runtime_txn(lands=False) as conn:
+                _rs.restore_records(conn, before)
+        raise
 
 
 def _split_store() -> bool:
@@ -2474,6 +2552,11 @@ def _flush_runtime_mirror_locked(store) -> bool:
             _rs.MIRROR_WRITES += 1
             if data is None or _rs.file_has_runtime(data) or (
                     isinstance(data, dict) and "runtime_gen" in data):
+                if _record_mode() == "only":
+                    raw = _peek_jobs_unlocked()
+                    if raw is None:
+                        return wrote  # never rewritten here; the mirror stays due
+                    jobs = raw  # let the overlay adopt quarantined rows before stripping
                 _save_jobs_unlocked(jobs, overlay=_strip_runtime_list, definitions_only=True)
             else:
                 # jobs.json is not a mirror any more: certify the definitions file the mirror was
@@ -2488,6 +2571,8 @@ def _flush_runtime_mirror_locked(store) -> bool:
                     return wrote
                 _jobs_lock_state.published_stamp = defs_stamp
         else:
+            if _record_mode() != "0":
+                jobs = [{k: v for k, v in job.items() if k != _rs.STALE_KEY} for job in jobs]
             current = data.get("jobs") if isinstance(data, dict) else None
             wrote = not (isinstance(current, list) and current == jobs
                          and "runtime_gen" not in data and _rs.file_has_runtime(data))
@@ -2510,6 +2595,11 @@ def _strip_runtime_list(payload: list[Any]) -> list[Any]:
     a row first, as ``load_jobs`` would, so stripping it from the file never loses it (I1)."""
     pulled = {str(j["id"]): _rs.split_job(j)[1] for j in payload
               if isinstance(j, dict) and j.get("id") and _rs.has_runtime(j)}
+    if pulled and _record_mode() == "only":
+        with _rs.connect(_current_cron_store().cron_dir) as conn:
+            for jid, in conn.execute(  # ty: ignore[missing-union-attribute]
+                    "SELECT job_id FROM job_retired WHERE cleared_at IS NULL"):
+                pulled.pop(jid, None)
     if pulled:
         with _runtime_txn() as conn:
             existing = _rs._rows_of(conn)
@@ -2525,7 +2615,9 @@ def _runtime_mirror_out_of_mode() -> bool:
     publish removes the mirror. A missing or unparsable jobs.json is never out of mode by shape."""
     merged = _jobs_file_carries_runtime()
     if _rs.definitions_only():
-        return merged is True or not _runtime_mirror_file().exists()
+        mirror = _runtime_mirror_file()
+        return merged is True or not mirror.exists() or (
+            _record_mode() != "0" and _rs.mirror_overrides_mode(mirror) != _record_mode())
     return merged is False or _runtime_mirror_file().exists()
 
 
@@ -2694,6 +2786,7 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
         # no record to fold into, and dropping the database would delete it unread.
         with _rs.connect(cron_dir) as conn:
             conn.execute("BEGIN")  # one snapshot: the parsed rows AND the texts retire compares
+            _refuse_export_of_records(conn)
             rows, unreadable = _rs._rows_and_unreadable(conn)
             texts = _rs.row_texts(conn)
             conn.execute("COMMIT")
@@ -2764,6 +2857,7 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
             # and, under R4, a contended one refuses before writing. The txn only gives the check
             # a consistent read.
             with _runtime_txn() as conn:
+                _refuse_export_of_records(conn)
                 left = [r[0] for r in conn.execute("SELECT job_id FROM job_runtime").fetchall()]
             if left:
                 msg = (f"{len(left)} runtime row(s) appeared while exporting "
@@ -2792,6 +2886,8 @@ def _cached_definition(job_id: Any) -> tuple[bool, Optional[dict[str, Any]], boo
     must not be used (file missing/unreadable/non-canonical, duplicate ids, pending generation):
     the caller then takes the full load_jobs() path, which repairs/recovers. A job whose
     ``file_has_runtime`` is True and that has NO row also needs that path (adoption)."""
+    if _record_mode() != "0":  # file cache cannot represent records
+        return False, None, False
     jobs_file = _current_cron_store().jobs_file
     stamp = _jobs_file_stamp(jobs_file)
     if stamp is None:
@@ -3377,6 +3473,8 @@ def _stage_jobs_payload(jobs_file: Path, jobs: list[dict[str, Any]],
     payload: dict[str, Any] = {}
     if mirror_mark is not None:
         payload[_rs.MIRROR_EPOCH_KEY], payload[_rs.MIRROR_SEQ_KEY] = mirror_mark
+    if jobs_file == _runtime_mirror_file() and _record_mode() != "0":
+        payload["_overrides"] = _record_mode()
     payload["jobs"] = jobs
     if not definitions_only:
         payload["updated_at"] = _hermes_now().isoformat()
@@ -3459,6 +3557,7 @@ def _save_jobs_unlocked(
 def _save_split_unlocked(
     jobs: list[dict[str, Any]], *, removed_ids: Optional[Collection[str]] = None,
     replace: bool = False, prune_runtime: bool = False,
+    file_plan=None,
 ) -> None:
     """sqlite-mode save (caller holds ``_jobs_lock``): runtime fields -> one row per CHANGED job;
     jobs.json -> rewritten only when a definition changed (or ids were added/removed/reordered),
@@ -3498,6 +3597,9 @@ def _save_split_unlocked(
         and [str(d.get("id")) for d in defs if isinstance(d, dict)] == list(base_defs)
         and all(base_defs.get(str(d.get("id"))) == d for d in defs if isinstance(d, dict))
     )
+    if file_plan is not None:
+        defs, defs_unchanged = file_plan.file_defs, not file_plan.file_changed
+        base_defs = None
     if replace:
         changed = dict(runtime_rows)  # wholesale: the supplied runtime is authoritative
     else:
@@ -3544,7 +3646,7 @@ def _save_split_unlocked(
     # saves an unchanged list for exactly that), so an empty save is not a no-op then.
     if defs_unchanged and (
             changed or store_health.degraded_record(_current_cron_store().cron_dir) is None):
-        if changed:
+        if changed or (file_plan is not None and removed_ids):
             with _runtime_txn() as conn:
                 rows, deletes, disk_rows = merged_changes(conn)
                 _rs.upsert_rows(conn, rows, delete_ids=deletes, current=disk_rows)
@@ -3552,6 +3654,8 @@ def _save_split_unlocked(
         return
 
     saved_baseline = baseline
+    if file_plan is not None:
+        _jobs_lock_state.load_baseline = None
     gen = uuid.uuid4().hex
     with _gen_owner_lock(gen):  # held until the generation is applied or discarded
         _save_split_two_phase(gen, defs, merged_changes, removed_ids=removed_ids,
@@ -3857,7 +3961,7 @@ def _journal_removed(removed_ids: Optional[Collection[str]],
 
 def save_jobs(
     jobs: list[dict[str, Any]], *, removed_ids: Optional[Collection[str]] = None,
-    replace: bool = False, prune_runtime: bool = False,
+    replace: bool = False, prune_runtime: bool = False, finished: bool = False,
 ):
     """Save all jobs to storage.
 
@@ -3881,10 +3985,15 @@ def save_jobs(
             scope.removed = set(scope.removed or ()) | {str(i) for i in removed_ids}
         return
     with _jobs_lock():
+        mode = _record_mode()
+        if replace and mode != "0":
+            raise RuntimeError("cannot replace the cron store while cron records are on (t_89c7c0b8)")
         if removed_ids:
             from cron.job_definition import retire_paused_drafts
-            retire_paused_drafts(_peek_jobs_unlocked(), removed_ids)
-        if _split_store():  # R3: json mode with the db present saves as sqlite mode
+            retire_paused_drafts(_effective_disk_jobs(_peek_jobs_unlocked()), removed_ids)
+        if mode != "0":
+            _save_with_records(jobs, mode, removed_ids=removed_ids, finished=finished)
+        elif _split_store():  # R3: json mode with the db present saves as sqlite mode
             _save_split_unlocked(jobs, removed_ids=removed_ids, replace=replace,
                                  prune_runtime=prune_runtime)
         else:
@@ -5594,7 +5703,7 @@ def claim_dispatch(job_id: str) -> bool:
             # it stops appearing due, leaving an operator-visible diagnostic.
             jobs.pop(i)
             # See #73973.
-            save_jobs(jobs, removed_ids={job_id})
+            save_jobs(jobs, removed_ids={job_id}, finished=True)
             from cron.jobs_oneshot_diagnostics import write_wedged
             write_wedged(job)
             logger.info(
@@ -6723,7 +6832,7 @@ def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: bool = False,
 
     if scan.needs_save:
         try:
-            save_jobs(raw_jobs, removed_ids=scan.removed or None)
+            save_jobs(raw_jobs, removed_ids=scan.removed or None, finished=True)
         except OSError as exc:  # repairs live in memory; the next tick retries the persist
             store_health.note_unwritable(exc, "due-scan repairs not persisted", "scan")
             return due
