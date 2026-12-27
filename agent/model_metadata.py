@@ -2843,9 +2843,9 @@ _LANE_WINDOW_PROVIDERS = frozenset({"openai-codex", "copilot", "copilot-acp", "g
 @records_context_defaults
 def get_model_context_length(
     model: str, base_url: str = "", api_key: str = "", config_context_length: int | None = None,
-    provider: str = "", custom_providers: list | None = None,
+    provider: str = "", custom_providers: list | None = None, requested_provider: str = "",
 ) -> int:
-    """Context length for a model. Resolution order: 0 config override / MoA aggregator / model_overrides /
+    """Context length for a model (*requested_provider*: :func:`probes_for_provider`). Resolution order: 0 config override / MoA aggregator / model_overrides /
     custom_providers / endpoint-scoped; 1 persistent cache (Nous, LM Studio, Codex OAuth bypass it) and Bedrock;
     2-3 custom endpoints (/models, local probe, Ollama); 4 Anthropic /v1/models (API keys only); 5 provider-aware
     (profile live catalog, Nous, Codex OAuth, GMI, Ollama, OpenRouter live, models.dev); 6 OpenRouter for

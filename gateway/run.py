@@ -2394,7 +2394,7 @@ def _resolve_gateway_model_context(
     from agent.context_pin import is_fallback_context_length
     from agent.model_metadata import get_model_context_length
     resolved_model = model or _resolve_gateway_model()
-    config_context_length = provider = base_url = api_key = custom_providers = None
+    config_context_length = provider = requested = base_url = api_key = custom_providers = None
     configured_model = configured_provider = configured_base_url = None
 
     def _read_config() -> None:
@@ -2419,17 +2419,17 @@ def _resolve_gateway_model_context(
             custom_providers = data.get("custom_providers")
 
     def _read_runtime() -> None:
-        nonlocal provider, base_url, api_key
+        nonlocal provider, requested, base_url, api_key
         if route and (route.get("base_url") or route.get("_runtime_resolved")):
             # A session route with its own endpoint (a /model switch), or provider-specific runtime
             # already resolved by the caller, replaces the default runtime read. A persisted route
             # without either still resolves default credentials so a custom endpoint and its pin survive.
-            provider = route.get("provider") or provider
+            provider, requested = route.get("provider") or provider, route.get("requested_provider")
             base_url = route.get("base_url") or ""
             api_key = route.get("api_key")
             return
         runtime = _resolve_runtime_agent_kwargs()
-        provider = runtime.get("provider") or provider
+        provider, requested = runtime.get("provider") or provider, runtime.get("requested_provider")
         base_url = runtime.get("base_url") or base_url
         api_key = runtime.get("api_key")
 
@@ -2454,7 +2454,7 @@ def _resolve_gateway_model_context(
     context_length = get_model_context_length(
         resolved_model, base_url=base_url or "", api_key=api_key or "",
         config_context_length=config_context_length, provider=provider or "",
-        custom_providers=custom_providers)
+        custom_providers=custom_providers, requested_provider=requested or "")
     fell_through = is_fallback_context_length(  # Bedrock's static 128K or the generic 256K, unknown model
         context_length, model=str(resolved_model), provider=provider or "", base_url=base_url or "")
     context_source = ("config" if config_context_length is not None

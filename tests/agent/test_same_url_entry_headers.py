@@ -297,6 +297,43 @@ def test_metadata_probes_of_a_session_use_its_own_lanes_entry(probed, lanes, lan
     assert probe_headers("", URL)["X-Lane"] == lane
 
 
+@pytest.mark.parametrize("surface", ["gateway reset notice", "tui references", "cli references", "deferred compressor"])
+@pytest.mark.parametrize("lane", LANES)
+def test_window_lookups_before_a_turn_probe_on_the_sessions_lane(probed, lanes, lane, surface, monkeypatch):
+    """No turn has bound the route yet, and the session's provider is the bare ``custom`` transport."""
+    from agent import context_references
+    from agent.context_compressor import ContextCompressor
+
+    lanes(main=next(other for other in LANES if other != lane))
+    rt = _runtime(lane)
+    route = {k: rt[k] for k in ("provider", "requested_provider", "base_url", "api_key")}
+    blocked = SimpleNamespace(blocked=True, warnings=["stop"], expanded=False, references=[], injected_tokens=0)
+    monkeypatch.setattr(context_references, "preprocess_context_references", lambda *_a, **_kw: blocked)
+    if surface == "gateway reset notice":
+        from gateway.run_turn import GatewayTurnMixin
+        runner = SimpleNamespace(_resolve_session_agent_runtime=lambda **_kw: ("m", rt))
+        with contextlib.suppress(AttributeError):  # the notice's later lines need a whole runner
+            GatewayTurnMixin._format_session_info(runner, session_key="s1")
+    elif surface == "tui references":
+        from tui_gateway import server
+        for name in ("_set_session_context", "_wire_callbacks", "_apply_pending_model_switch", "_sync_agent_model_with_config",
+                     "_sync_agent_compression_with_config", "_sync_agent_fallback_with_config", "_sync_bot_capabilities",
+                     "_adopt_out_of_band_turns", "_stage_first_contact_onboarding_note", "_stage_onboarding_turn_note", "_emit"):
+            monkeypatch.setattr(server, name, lambda *_a, **_kw: [])
+        session = {"session_key": "s1", "agent": SimpleNamespace(model="m", **route), "history": [], "history_lock": threading.Lock()}
+        turn = server._TurnRun(agent=None, one_turn_restore=None, terminal_callback=None, receipt_committed=False)
+        try:
+            assert server._prepare_turn_input("sid", session, turn, "see @file:x", []) is None
+        finally:
+            server._release_turn_scopes("sid", session, turn)
+    elif surface == "cli references":
+        from hermes_cli.cli_chat_turn_mixin import CLIChatTurnMixin
+        CLIChatTurnMixin._chat_expand_context_references(SimpleNamespace(model="m", agent=None, **route), "see @file:x")
+    else:
+        assert ContextCompressor("m", quiet_mode=True, **route).context_length == 200_000
+    assert probed and set(probed) == {lane}
+
+
 def test_a_keyless_probe_takes_key_and_headers_from_one_entry(lanes, first):
     from agent.model_metadata_auth import probe_headers, probe_route
 

@@ -504,7 +504,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             model, runtime = self._resolve_session_agent_runtime(
                 source=source, session_key=session_key, user_config=_load_gateway_config(),
             )
-            route, force_provider = {k: runtime.get(k) for k in ("provider", "base_url", "api_key")}, None
+            route, force_provider = {k: runtime.get(k) for k in ("provider", "requested_provider", "base_url", "api_key")}, None
         else:
             from gateway.session_info_route import channel_override_route
             model, route, force_provider = channel_override_route(source and self._serving_channel_config(source), source)

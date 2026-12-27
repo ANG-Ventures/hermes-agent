@@ -65,12 +65,14 @@ def probe_route(provider: object, requested_provider: object = "") -> Iterator[N
 
 
 def probes_for_provider(resolve: Callable[..., int]) -> Callable[..., int]:
-    """Run *resolve* under :func:`probe_route` of its own ``provider`` argument."""
+    """Run *resolve* under :func:`probe_route` of its own ``provider`` and ``requested_provider`` arguments:
+    a named entry's runtime is the bare ``custom`` transport, so only the second one names the entry."""
     signature = inspect.signature(resolve)
 
     @functools.wraps(resolve)
     def wrapper(*args, **kwargs):
-        with probe_route(signature.bind_partial(*args, **kwargs).arguments.get("provider")):
+        given = signature.bind_partial(*args, **kwargs).arguments
+        with probe_route(given.get("provider"), given.get("requested_provider")):
             return resolve(*args, **kwargs)
     return wrapper
 
