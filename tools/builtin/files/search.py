@@ -997,8 +997,7 @@ class Searcher:
             return self._search_files(pattern, path, limit, offset, order, call)
         return self._search_content(pattern, path, file_glob, limit, offset, output_mode, context, call)
 
-    def whole_names(self, folder: str, refused: Callable[[str], bool], first: Optional[int] = None,
-                    cwd: Optional[str] = None) -> list[str]:
+    def whole_names(self, folder: str, refused: Callable[[str], bool], cwd: Optional[str] = None) -> list[str]:
         """Names in ``folder`` for a "not found" hint: no dotfiles, and none holding a line break, which would
         read as several. The caller still has to ask ``refused`` (``read_check``) about each one it shows. A
         refused folder is not listed: a link in it may point at a file that can be read."""
@@ -1010,15 +1009,14 @@ class Searcher:
             except OSError:
                 return []
             # Undecodable bytes become U+FFFD, as on the shell transport: such a name is refused.
-            names = [entry.decode("utf-8", "replace") for entry in entries if not entry.startswith(b".")][:first]
+            names = [entry.decode("utf-8", "replace") for entry in entries if not entry.startswith(b".")]
         else:
             root = self.shell.quote(find_operand(folder))
-            head = f" | head -n {first}" if first else ""
             # 127: this backend has no ``find``, so its shell lists the folder itself.
             listing = _read_rows(self.shell.run(_rows_command(
                 f"{{ find -H {root} -mindepth 1 -maxdepth 1 ! -name '.*' -print0; [ $? -ne 127 ] || "
                 f"for f in {root}/*; do if [ -e \"$f\" ] || [ -L \"$f\" ]; then printf '%s\\000' \"$f\"; fi; done; }}"
-                f" | {_SWAP_NUL_NEWLINE} | LC_ALL=C sort{head} | {_SWAP_NUL_NEWLINE}"), cwd=cwd))
+                f" | {_SWAP_NUL_NEWLINE} | LC_ALL=C sort | {_SWAP_NUL_NEWLINE}"), cwd=cwd))
             names = list(map(posixpath.basename, _split_names(listing.text)))
         return [name for name in names if name.splitlines() == [name] and not name.startswith(".")]  # dotglob
 
@@ -1032,10 +1030,11 @@ class Searcher:
         if "yes" in parent_check.stdout and basename_query:
             lq = basename_query.lower()
             refused = self.read_check()
+            # Refused names go before the cut: one that took a place in it would show by the name it pushed out.
+            allowed = (e for e in self.whole_names(parent, refused, cwd=lookup_cwd) if not refused(os.path.join(parent, e)))
             candidates = [
-                os.path.join(parent, e) for e in self.whole_names(parent, refused, first=20, cwd=lookup_cwd)
-                if (lq in e.lower() or e.lower() in lq or e.lower().startswith(lq[:3]))
-                and not refused(os.path.join(parent, e))]
+                os.path.join(parent, e) for e in itertools.islice(allowed, 20)
+                if lq in e.lower() or e.lower() in lq or e.lower().startswith(lq[:3])]
             if shown := self.first_allowed(candidates):
                 hint_parts.append("Similar paths: " + ", ".join(shown))
         return SearchResult(error=". ".join(hint_parts), total_count=0)

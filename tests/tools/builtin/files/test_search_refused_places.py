@@ -226,3 +226,29 @@ def test_a_refused_piece_of_a_search_path_reads_the_same_whether_or_not_it_exist
         if "Access denied" in reply.get("error", ""):
             continue  # the string as a whole reads as a refused place, as in ``home/vault/deep/b.txt,proj``
         assert f"searched 1 that exist; not searched, the read rules refuse: {piece}" in reply["warning"], reply
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("path", ["home/auth.jso*,absent", "home/AUTH.JSON,absent", "home/authx absent", "home/auth.jso"])
+@pytest.mark.parametrize("lane", ["native", "shell"])
+def test_similar_paths_do_not_tell_whether_a_refused_file_exists(tmp_path, monkeypatch, lane, path):
+    """The refused file took a place among the 20 names looked at, and ``auth.txt`` was no longer suggested."""
+    _bind_local(monkeypatch, tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    search_tool(pattern="needle", path="none", task_id=f"t-similar-{lane}")  # a process's first search fills the home
+    (home / "auth.txt").write_text("x\n", encoding="utf-8")
+    before = sum(name < "auth.json" for name in os.listdir(home) if not name.startswith("."))
+    for n in range(19 - before):  # so ``auth.txt`` is the 20th name
+        (home / f"a{n:02}.txt").write_text("x\n", encoding="utf-8")
+    errors = []
+    for there in (False, True):
+        if there:
+            (home / "auth.json").write_text("needle\n", encoding="utf-8")
+        task = f"t-similar-{lane}-{there}"  # its own: a "not found" reply is cached
+        _lane_ops(monkeypatch, lane, task)
+        errors.append(_j(search_tool(pattern="needle", path=path, output_mode="files_only", task_id=task))["error"])
+    assert errors[0] == errors[1]
+    if "AUTH.JSON" not in path or sys.platform == "linux":  # elsewhere that is the refused file's own name
+        assert errors[1].endswith("Similar paths: home/auth.txt")
