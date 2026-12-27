@@ -1083,11 +1083,11 @@ def plan_records(file_jobs: List[Any], records: Records, defs: List[Any],
 
 
 def plan_replacement(conn: sqlite3.Connection, records: Records, defs: Dict[str, Dict[str, Any]],
-                     hidden: Collection[str], actor: str) -> Dict[str, Any]:
+                     gone: Dict[str, Optional[Dict[str, Any]]], actor: str) -> Dict[str, Any]:
     """What a wholesale replace of jobs.json by *defs* (definitions by id) does to the records. Never
     None, even with nothing to do: it is also what makes the rename the generation's only commit;
-    afterwards every job of *defs* shows as supplied, and no other job does. *hidden*: ids with an
-    unreadable record that *defs* lacks; everything stored for them stays."""
+    afterwards every job of *defs* shows as supplied. *gone*: the jobs it removes, each with its last
+    definition (None: unreadable everywhere). They are retired as ``write_records`` does; no record is deleted."""
     def differs(jid: str, group: str, rec: Dict[str, Any]) -> bool:
         shown = _apply_overrides(defs[jid], {group: rec})[0]
         shown.pop(STALE_KEY, None)
@@ -1096,9 +1096,7 @@ def plan_replacement(conn: sqlite3.Connection, records: Records, defs: Dict[str,
     stored = {r[0] for r in conn.execute("SELECT job_id FROM job_local")}
     return {
         "actor": actor,
-        # A removed job keeps its records: its retirement must outlive a file that brings it back.
-        "drop": sorted((records.unreadable | set(records.local) | set(records.overrides))
-                       - set(defs) - set(hidden) - records.standing),
+        "retire": gone,
         # Per group: an override the supplied definition agrees with is a standing choice and stays.
         "supersede": sorted({(jid, g) for jid, g in records.torn if jid in defs} | {
             (jid, g) for jid in defs for g, rec in records.overrides.get(jid, {}).items() if differs(jid, g, rec)}),
@@ -1109,9 +1107,11 @@ def plan_replacement(conn: sqlite3.Connection, records: Records, defs: Dict[str,
 
 def _apply_replacement(conn: sqlite3.Connection, plan: Dict[str, Any]) -> None:
     """Write ``plan_replacement`` (caller owns the transaction; the new jobs.json is in place)."""
-    for jid in plan["drop"]:
-        conn.execute("DELETE FROM job_override WHERE job_id=?", (jid,))
-        conn.execute("DELETE FROM job_local WHERE job_id=?", (jid,))
+    now = datetime.now(timezone.utc).isoformat()
+    keep_definitions(conn, {jid: d for jid, d in plan["retire"].items() if d}, plan["actor"])
+    for jid, definition in plan["retire"].items():
+        conn.execute("INSERT INTO job_retired(job_id, name, actor, at, reason) VALUES (?,?,?,?,'cron store replaced')",
+                     (jid, (definition or {}).get("name"), plan["actor"], now))
     for jid, group in plan["supersede"]:
         conn.execute('DELETE FROM job_override WHERE job_id=? AND "group"=?', (jid, group))
     for jid, definition in plan["local"].items():
@@ -1120,7 +1120,7 @@ def _apply_replacement(conn: sqlite3.Connection, plan: Dict[str, Any]) -> None:
     for jid in plan["clear"]:
         conn.execute("UPDATE job_retired SET cleared_at=?, cleared_by=?, cleared_why='cron store replaced'"
                      " WHERE job_id=? AND cleared_at IS NULL",
-                     (datetime.now(timezone.utc).isoformat(), plan["actor"], jid))
+                     (now, plan["actor"], jid))
     mark_due(conn)
 
 
