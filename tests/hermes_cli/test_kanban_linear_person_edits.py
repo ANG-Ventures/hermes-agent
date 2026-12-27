@@ -697,7 +697,7 @@ def test_a_changed_mask_is_held_and_a_masked_body_both_changed_is_said_masked(tm
     b = _masked(tmp_path, monkeypatch)
     b.edit("--title", AGENT)
     b.fake.person_edit(b.iid, description="bravo step")            # the mark is gone: what it hid cannot be put back
-    assert b.sync()["exit"] == 3 and b.held == ["person_edit body"]
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit body untaken"]
     assert b.local[:2] == (AGENT, SECRET_BODY) and b.issue[1] == "bravo step"
     (said,) = b.said()
     assert "withheld 1 of 1" in said and VALUE not in b.fake.sent_text()
@@ -705,6 +705,29 @@ def test_a_changed_mask_is_held_and_a_masked_body_both_changed_is_said_masked(tm
     assert step["exit"] != 0 and "mark" in step["stderr"] and b.local[1] == SECRET_BODY, step
     assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0 and b.sync()["exit"] == 0
     assert b.local[:2] == (AGENT, SECRET_BODY) and "withheld 1 of 1" in b.issue[1] and b.state == lo.CONFIRMED
+
+
+def test_a_collision_beside_a_changed_mask_is_held_as_a_collision(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Correcting the description alone would not end that hold, so its comment must not say so."""
+    b = _masked(tmp_path, monkeypatch)
+    b.edit("--title", AGENT)
+    b.fake.person_edit(b.iid, title=HUMAN, description="bravo step")
+    assert b.sync()["exit"] == 3
+    (reason,), (said,) = b.held, b.said()
+    assert reason.split()[:2] == ["person_edit", "title"] and "untaken" not in reason
+    assert "both sides were edited" in said and "Correct that here" not in said
+
+
+def test_a_mark_the_person_puts_back_ends_the_hold(tmp_path, monkeypatch, all_assignees_spawnable):
+    b = _masked(tmp_path, monkeypatch)
+    b.edit("--title", AGENT)
+    marked = b.issue[1]
+    b.fake.person_edit(b.iid, description="bravo step")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit body untaken"]
+    b.fake.person_edit(b.iid, description=marked.replace("Then restart it.", "Then call Dana."))
+    step = b.sync()
+    assert step["exit"] == 0 and b.held == [] and VALUE not in b.fake.sent_text(), step
+    assert b.local[:2] == (AGENT, SECRET_BODY.replace("Then restart it.", "Then call Dana.")) and b.issue[0] == AGENT
 
 
 def test_our_masked_comment_is_put_back_masked(tmp_path, monkeypatch, all_assignees_spawnable):
@@ -744,8 +767,9 @@ def test_a_text_the_board_refuses_is_held_not_dropped(b):
     def refuse(*a, **kw):
         raise ValueError("synthetic rule")
     b.monkeypatch.setattr(kb, "edit_task", refuse)
-    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
-    assert (b.local[0], b.issue[0]) == (OLD, HUMAN)
+    for _ in range(2):                                             # asked again by each sync, said once
+        assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"] and len(b.said()) == 1
+        assert (b.local[0], b.issue[0]) == (OLD, HUMAN)
 
 
 def test_a_persons_title_the_send_filter_refuses_is_held_and_its_correction_merges(b):
@@ -753,12 +777,164 @@ def test_a_persons_title_the_send_filter_refuses_is_held_and_its_correction_merg
     title = LINE if b.split else "Quarterly plan for Dana"
     b.edit("--body", "alpha step")
     b.fake.person_edit(b.iid, title=title)
-    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] and b.state == lo.CONFLICT
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"] and b.state == lo.CONFLICT
     assert (b.local[:2], b.issue[:2]) == ((OLD, "alpha step"), (title, "alpha note"))
     (said,) = b.said()
-    assert "linear-release" in said and title not in said
+    assert "linear-release" in said and title not in said and "Correct that here" in said
     b.fake.person_edit(b.iid, title=HUMAN)                          # the person takes the refused words out
     assert b.run("linear-release", b.card, "--stands", "person")["exit"] == 0 and b.sync()["exit"] == 0
+    assert b.local[:2] == b.issue[:2] == (HUMAN, "alpha step") and b.state == lo.CONFIRMED
+
+
+LONG = " ".join(["alpha"] * 101)                                   # 605 characters: the send filter refuses that title
+
+
+def test_a_person_release_that_would_strand_the_agents_text_is_refused(b):
+    """Released, the card would carry a title it may not send beside a description that is still to go: neither could leave
+    and no later edit in Linear would be read."""
+    b.edit("--body", "alpha step")
+    b.fake.person_edit(b.iid, title=LONG)
+    assert b.sync()["exit"] == 3
+    step = b.run("linear-release", b.card, "--stands", "person")
+    assert step["exit"] == 2 and "Correct the title in Linear" in step["stderr"] and "--stands agent" in step["stderr"], step
+    assert b.state == lo.CONFLICT and (b.local[:2], b.issue[:2]) == ((OLD, "alpha step"), (LONG, "alpha note"))
+    assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0 and b.sync()["exit"] == 0
+    assert b.local[:2] == b.issue[:2] == (OLD, "alpha step") and b.state == lo.CONFIRMED
+
+
+@pytest.mark.parametrize("released", [False, True])
+@pytest.mark.parametrize("title", [HUMAN, OLD])                    # another one, or the old one back
+def test_a_corrected_title_ends_the_hold_at_the_next_sync(b, title, released):
+    b.edit("--body", "alpha step")
+    b.fake.person_edit(b.iid, title=LONG)
+    assert b.sync()["exit"] == 3
+    if released:
+        assert b.run("linear-release", b.card, "--stands", "person")["exit"] == 2
+    b.fake.person_edit(b.iid, title=LONG + " bravo")                # still one the board may not send
+    n = len(b.fake.http)
+    assert b.sync()["exit"] == 3 and len(b.held) == len(b.said()) == 1
+    assert b.fake.http[n:] == ["Viewer", "Issues", "ReadBatch"]
+    b.fake.person_edit(b.iid, title=title)
+    step = b.sync()
+    assert step["exit"] == 0 and b.held == [] and len(b.said()) == 1, step
+    assert b.local[:2] == b.issue[:2] == (title, "alpha step") and b.state == lo.CONFIRMED
+    assert b.run("claim", b.card)["exit"] == 0
+
+
+def test_a_failed_look_at_a_corrected_title_leaves_the_hold(b):
+    b.edit("--body", "alpha step")
+    b.fake.person_edit(b.iid, title=LONG)
+    assert b.sync()["exit"] == 3
+    b.fake.person_edit(b.iid, title=HUMAN)
+    b.fake.lose.add("ReadBatch")
+    step = b.sync()
+    assert step["exit"] == 3 and "poll: pages=1" in step["stdout"], step   # the poll itself was good
+    assert b.held == ["person_edit title untaken"] and b.local[:2] == (OLD, "alpha step")
+    assert b.sync()["exit"] == 0 and b.local[:2] == b.issue[:2] == (HUMAN, "alpha step")
+
+
+def test_the_look_at_a_corrected_title_leaves_the_reserve_of_the_quota(b):
+    clock = Clock.install(b.monkeypatch)
+    b.edit("--body", "alpha step")
+    b.fake.person_edit(b.iid, title=LONG)
+    assert b.sync()["exit"] == 3
+    b.fake.person_edit(b.iid, title=HUMAN)
+    b.fake.drain(511)                                              # the poll may still go, the request after it not
+    n = len(b.fake.http)
+    assert b.sync()["exit"] == 3 and b.fake.http[n:] == ["Viewer", "Issues"] and len(b.held) == 1
+    clock.sleep(60)
+    assert b.sync()["exit"] == 0 and b.local[:2] == b.issue[:2] == (HUMAN, "alpha step")
+
+
+def test_a_dry_run_takes_a_corrected_title_as_the_real_sync_does(b):
+    b.edit("--body", "alpha step")
+    b.fake.person_edit(b.iid, title=LONG)
+    assert b.sync()["exit"] == 3
+    b.fake.person_edit(b.iid, title=HUMAN)
+    step = b.run("linear-sync", "--dry-run")
+    assert step["exit"] == 0 and "would send cards=1 comments=0" in step["stdout"], step
+    assert len(b.held) == 1 and (b.local[:2], b.issue[:2]) == ((OLD, "alpha step"), (HUMAN, "alpha note"))
+    assert b.sync()["exit"] == 0 and b.held == []
+
+
+def test_an_untaken_title_whose_issue_is_also_moved_is_still_taken_once_corrected(b):
+    """While the issue's status is off the card's, its texts are not merged: the hold keeps its reason and its one comment."""
+    b.edit("--body", "alpha step")
+    b.fake.person_edit(b.iid, title=LONG)
+    assert b.sync()["exit"] == 3
+    before = b.fake.issues[b.iid]["state"]
+    b.fake.person_edit(b.iid, state="state-done")
+    for _ in range(2):
+        assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"] and len(b.said()) == 1
+    b.fake.person_edit(b.iid, title=HUMAN, state=before)
+    step = b.sync()
+    assert step["exit"] == 0 and b.held == [] and b.local[:2] == b.issue[:2] == (HUMAN, "alpha step"), step
+
+
+def test_corrected_titles_of_more_than_one_batch_are_all_taken(b):
+    second = _id(b.run("create", "alpha card two", "--assignee", "lane-a", "--not-a-duplicate", "test", "--json"))
+    assert b.sync()["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        issues = b.iid, _rid(conn, "card", second)
+    for card, iid in zip((b.card, second), issues):
+        assert b.run("edit", card, "--body", "alpha step")["exit"] == 0
+        b.fake.person_edit(iid, title=LONG)
+    assert b.sync()["exit"] == 3 and len(b.held) == 2
+    for iid in issues:
+        b.fake.person_edit(iid, title=HUMAN)
+    b.monkeypatch.setattr(lt.LinearTransport, "batch_size", lambda self: 1)
+    step = b.run("linear-sync", "--dry-run")
+    assert step["exit"] == 0 and "would send cards=2 comments=0" in step["stdout"], step
+    assert b.sync()["exit"] == 0 and b.held == [] and [b.fake.issues[i]["title"] for i in issues] == [HUMAN, HUMAN]
+
+
+def test_a_true_collision_does_not_end_by_itself(b):
+    """Both changed the title, so a later edit of the person's settles nothing, also when the first one was too long."""
+    b.edit("--title", AGENT, "--body", "alpha step")
+    b.fake.person_edit(b.iid, title=LONG)
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
+    step = b.run("linear-release", b.card, "--stands", "person")
+    assert step["exit"] == 2 and "Correct the title in Linear" in step["stderr"], step
+    b.fake.person_edit(b.iid, title=HUMAN)
+    n = len(b.fake.http)
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] and b.fake.http[n:] == ["Viewer", "Issues"]
+    assert b.run("linear-release", b.card, "--stands", "person")["exit"] == 0
+    assert b.local[:2] == b.issue[:2] == (HUMAN, "alpha step") and b.state == lo.CONFIRMED
+
+
+def test_an_agent_who_edits_the_untaken_title_too_makes_it_a_collision(b):
+    b.edit("--body", "alpha step")
+    b.fake.person_edit(b.iid, title=LONG)
+    assert b.sync()["exit"] == 3
+    b.edit("--title", AGENT)
+    b.fake.person_edit(b.iid, title=HUMAN)
+    for _ in range(2):                                             # said anew, once: a correction no longer ends it
+        assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] and len(b.said()) == 2
+    assert sum("both sides were edited" in said for said in b.said()) == 1
+    assert (b.local[:2], b.issue[:2]) == ((AGENT, "alpha step"), (HUMAN, "alpha note"))
+    assert b.run("linear-release", b.card, "--stands", "person")["exit"] == 0
+    assert b.local[:2] == b.issue[:2] == (HUMAN, "alpha step") and b.state == lo.CONFIRMED
+
+
+def test_a_person_release_with_no_text_of_the_agents_left_takes_any_title(b):
+    b.edit("--title", AGENT)
+    b.fake.person_edit(b.iid, title=LONG)
+    assert b.sync()["exit"] == 3
+    b.run("linear-release", b.card, "--stands", "person")
+    assert b.held == [] and b.local[0] == b.issue[0] == LONG
+    b.fake.person_edit(b.iid, title=HUMAN)                          # and is not stuck with it
+    assert b.sync()["exit"] == 0 and b.local[0] == b.issue[0] == HUMAN and b.state == lo.CONFIRMED
+
+
+def test_a_person_release_beside_a_board_text_that_may_not_leave_names_that_text(b):
+    b.edit("--title", AGENT)
+    b.fake.person_edit(b.iid, title=HUMAN)
+    assert b.sync()["exit"] == 3
+    b.edit("--body", LINE if b.split else "Quarterly plan for Dana")
+    step = b.run("linear-release", b.card, "--stands", "person")
+    assert step["exit"] == 2 and "the board's own description" in step["stderr"] and len(b.held) == 1, step
+    b.edit("--body", "alpha step")
+    assert b.run("linear-release", b.card, "--stands", "person")["exit"] == 0
     assert b.local[:2] == b.issue[:2] == (HUMAN, "alpha step") and b.state == lo.CONFIRMED
 
 
@@ -1002,10 +1178,50 @@ def test_a_claim_sends_no_hold_comment(b, monkeypatch):
     said = []
     monkeypatch.setattr(person_mod, "_say_holds", lambda conn, transport: said.append(transport.reserve))
     with contextlib.closing(kb.connect()) as conn:
-        person_mod.announce(conn, types.SimpleNamespace(person_edits=True, reserve=0.0))
+        person_mod.announce(conn, types.SimpleNamespace(person_edits=True, reserve=0.0, _collect=None))
         assert said == []
         person_mod.announce(conn, types.SimpleNamespace(person_edits=True, reserve=0.1))
     assert said == [0.1]
+
+
+def test_a_claim_costs_the_same_with_hold_comments_unsaid(b):
+    """Of another card, the real claim beside two held cards whose comments never went out."""
+    ids = [_id(b.run("create", f"alpha card {n}", "--assignee", "lane-a", "--not-a-duplicate", "test", "--json"))
+           for n in ("two", "three", "four", "five")]
+    assert b.sync()["exit"] == 0
+
+    def claim(card):
+        assert b.run("edit", card, "--title", "alpha step")["exit"] == 0
+        n = len(b.fake.http)
+        assert b.run("claim", card)["exit"] == 0
+        return b.fake.http[n:]
+    spent = claim(ids[0])
+    for card in ids[1:3]:
+        with contextlib.closing(kb.connect()) as conn:
+            iid = _rid(conn, "card", card)
+        assert b.run("edit", card, "--title", "alpha note")["exit"] == 0
+        b.fake.person_edit(iid, title=HUMAN)
+    b.fake.lose |= {"Issue", "CommentCreate"}
+    real = b.fake._CommentCreate
+
+    def down(v):
+        raise OSError("synthetic outage")
+    b.monkeypatch.setattr(b.fake, "_CommentCreate", down)
+    assert b.sync()["exit"] == 3 and len(b.held) == 2 and b.said() == []
+    b.monkeypatch.setattr(b.fake, "_CommentCreate", real)
+    b.fake.lose.clear()
+    assert claim(ids[3]) == spent and b.said() == []
+    assert b.sync()["exit"] == 3 and len(b.said()) == 2
+
+
+def test_a_dry_run_counts_the_hold_comments_the_real_sync_sends(b):
+    b.edit("--title", AGENT)
+    b.fake.person_edit(b.iid, title=HUMAN)
+    step = b.run("linear-sync", "--dry-run")
+    assert step["exit"] == 3 and "(mutating requests=1)" in step["stdout"] and b.said() == [], step
+    assert b.sync()["exit"] == 3 and len(b.said()) == len(b.sent("CommentCreate")) == 1
+    step = b.run("linear-sync", "--dry-run")                        # said by now
+    assert step["exit"] == 3 and "(mutating requests=0)" in step["stdout"], step
 
 
 # --- 4. comments ------------------------------------------------------------------------------------------------------
@@ -1189,6 +1405,62 @@ def test_a_comment_deleted_before_it_was_put_back_does_not_hold_the_card(b):
     step = b.sync()
     assert step["exit"] == 0 and b.state == lo.CONFIRMED and cid not in b.fake.comments, step
     assert b.run("claim", b.card)["exit"] == 0
+
+
+def _trash(b, iid):
+    issue = b.fake.issues[iid]
+    b.fake._touch(iid, PERSON)
+    issue["archivedAt"], issue["trashed"] = issue["updatedAt"], True
+
+
+def _restore(b, iid):
+    b.fake.issues[iid]["archivedAt"] = b.fake.issues[iid]["trashed"] = None
+    b.fake._touch(iid, PERSON)
+
+
+def _put_back_fails(b, cid):
+    b.fake.person_comment_edit(cid, "their plan")
+    b.fake.fail_alias["CommentUpdate"] = "Rate limit exceeded"
+    assert b.sync()["exit"] == 3 and b.state == lo.PENDING and b.fake.comments[cid]["body"] == "their plan"
+
+
+@pytest.mark.parametrize("how", [_trash, lambda b, iid: b.fake.purge(iid)], ids=["trash", "purge"])
+def test_a_put_back_whose_issue_is_gone_does_not_hold_the_card(b, how):
+    """As without the key: nothing of the card is unsent, and a claim asks Linear and says what is wrong there."""
+    cid = _our_comment(b)
+    _put_back_fails(b, cid)
+    how(b, b.iid)
+    n = len(b.sent("CommentUpdate"))
+    for _ in range(2):
+        step = b.sync()
+        assert step["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED, step
+    step = b.run("claim", b.card)
+    assert "linear_native_unknown" in step["stderr"] and len(b.sent("CommentUpdate")) == n, step
+    assert b.iid not in b.fake.issues or b.fake.issues[b.iid]["trashed"]
+
+
+def test_a_put_back_goes_on_when_its_issue_is_back_from_the_trash(b):
+    cid = _our_comment(b)
+    _put_back_fails(b, cid)
+    _trash(b, b.iid)
+    assert b.sync()["exit"] == 0
+    _restore(b, b.iid)
+    assert b.sync()["exit"] == 0 and b.fake.comments[cid]["body"] == "alpha comment" and b.state == lo.CONFIRMED
+    assert b.run("claim", b.card)["exit"] == 0
+
+
+def test_a_comment_changed_on_the_board_is_not_taken_for_a_put_back(b):
+    """The board's own text changed after the put-back failed: that is unsent, whatever became of the issue."""
+    cid = _our_comment(b)
+    _put_back_fails(b, cid)
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE task_comments SET body = 'alpha comment two' WHERE body = 'alpha comment'")
+    b.fake.purge(b.iid)
+    step = b.sync()
+    assert step["exit"] == 3 and b.state == lo.PENDING, step
+    assert "comment_issue_gone" in step["stdout"] and "restore the original" not in step["stdout"], step
+    assert b.run("linear-unenrol", "--name", b.card)["exit"] == 0 and b.sync()["exit"] == 0   # the way out it names
+    assert b.iid in b.fake.issues and "alpha comment two" in [c["body"] for c in b.fake.comments.values()]
 
 
 def test_every_text_a_put_back_overwrites_is_kept(b):
