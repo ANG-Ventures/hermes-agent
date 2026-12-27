@@ -6,7 +6,9 @@ can never start held the tick's budget and ended the review loop), 45a2d09fc00d 
 """
 from __future__ import annotations
 
+import json
 import socket
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,7 +20,7 @@ from hermes_cli import kanban_loop_host as loop_host
 
 from tests.hermes_cli.test_agent_start_line import load  # noqa: F401  (fixture)
 from tests.hermes_cli.test_kanban_loop_host import _switch
-from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, _plan, _set, home  # noqa: F401  (fixtures)
+from tests.hermes_cli.test_kanban_pause_hold import _manifest, _no_real_spawn, _plan, _set, home  # noqa: F401  (fixtures)
 
 pytestmark = pytest.mark.platforms("linux", "macos")
 
@@ -127,6 +129,55 @@ def test_a_review_whose_loop_would_run_on_the_moved_home_holds_no_budget_for_its
         res, spawned = _tick(conn, max_spawn=1)
         assert [t for t, _host, _stub in spawned] == [hosted]
         assert res.placement_waits[review].startswith("board_home_not_studio (its agent loop would run here; ")
+
+
+@pytest.mark.parametrize("bound_by", ["origin", "resume pin"])
+def test_a_review_bound_to_a_host_that_cannot_run_its_loop_holds_no_budget(moved, monkeypatch, bound_by):
+    _switch(moved, monkeypatch, "ace-ai", default="studio")      # of the two pool hosts only ace-ai can run a loop
+    monkeypatch.setattr(kbd, "_root_kanban_cfg", lambda: {"placement": {"continuation": "enforce"}})
+    with kb.connect_closing() as conn:
+        review = kb.create_task(conn, title="r", assignee="alpha", body=HOSTED, priority=9)
+        _set(conn, review, status="review", origin_host="ci-box")
+        monkeypatch.setattr(kcont, "origin_route", lambda conn, row, pool, **kw: (
+            ("origin", "ci-box") if row["id"] == review else None))
+        if bound_by == "resume pin":
+            _manifest(moved, "resumed", [{"lane": "kanban", "id": review, "resume": {"new_run_id": None}}])
+        hosted = kb.create_task(conn, title="h", assignee="alpha", body=HOSTED)
+        res, spawned = _tick(conn, max_spawn=1)           # one start this tick, and the review outranks the card
+        assert spawned == [(hosted, "ace-ai", True)], res.placement_waits
+        assert res.placement_waits[review].startswith("board_home_not_studio (its agent loop would run here; ")
+
+
+def _this_computer_is_pool_host(root, host, key="") -> None:
+    """The fleet's files under ``root`` name one pool host, ``host``, and say it is this computer."""
+    (root / "fleet").mkdir(exist_ok=True)
+    (root / "fleet" / "fleet-roles.json").write_text(json.dumps(
+        {"schema": 1, "hosts": {host: {"roles": {"kanban-worker": {}}, "state": "active"}}}))
+    (root / "fleet" / "kanban-pool.json").write_text(json.dumps(
+        {"schema": 1, "ssh_user": "ace", "ssh_identity": key, "capacity_pct": 0.8, "priority": [host],
+         "profiles": ["alpha"], "hosts": {host: {"enabled": True, "absence": "optional"}}}))
+    (root / "fleet" / "ci-hosts.json").write_text(json.dumps({"hosts": {host: {"host_label": socket.gethostname()}}}))
+
+
+def test_a_moved_home_that_is_in_its_own_pool_runs_no_loop_through_that_entry(moved, monkeypatch):
+    _this_computer_is_pool_host(moved, "ci-box")            # the allocator's first pick is this computer
+    with kb.connect_closing() as conn:
+        hosted = kb.create_task(conn, title="h", assignee="alpha", body=HOSTED)
+        assert _tick(conn)[1] == [(hosted, "ace-ai", True)]
+        _switch(moved, monkeypatch, "ci-box", default="studio")     # and when no other host can run a loop
+        waits = kb.create_task(conn, title="w", assignee="alpha", body=HOSTED)
+        res, spawned = _tick(conn)
+        assert spawned == [] and res.placement_waits[waits].startswith("board_home_not_studio (")
+
+
+def test_the_move_does_not_count_the_new_home_itself_among_its_pool_hosts(tmp_path, monkeypatch):
+    key = tmp_path / "worker-key"
+    key.write_text("k")
+    monkeypatch.setattr(kco, "_run", lambda argv, **kw: SimpleNamespace(returncode=0))      # no ssh to a pool host
+    _this_computer_is_pool_host(tmp_path, "h1", str(key))
+    assert kco.fit(tmp_path)["pool_hosts"] == 0
+    (tmp_path / "fleet" / "ci-hosts.json").unlink()         # h1 is another computer
+    assert kco.fit(tmp_path)["pool_hosts"] == 1
 
 
 def test_at_the_stub_cap_a_moved_home_still_starts_a_loop_that_runs_on_its_pool_host(moved, monkeypatch):

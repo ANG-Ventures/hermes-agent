@@ -7507,8 +7507,8 @@ def _dispatch_once_locked(
         # route is decided in the loop (continuation origin vs local) keeps the in-loop check below.
         _kept_reviews = []
         for _rrow in review_rows:
-            if _rrow["id"] in _review_pause_pins:
-                _rwhy = _kph.destination_wait(_review_pause_pins[_rrow["id"]], _pause_cache)
+            if _pin := _review_pause_pins.get(_rrow["id"]):
+                _rwhy = _kph.destination_wait(_pin, _pause_cache) or _klh.off_origin_wait(_rrow, _pin)
             elif _rrow["origin_host"] and _kcont_lost.mode(_root_kanban_cfg()) == "enforce":
                 _rwhy = _kph.destination_wait(_rrow["origin_host"], _pause_cache)
                 _rwhy = _klh.origin_review_wait(_rwhy, _rrow, _pause_cache)

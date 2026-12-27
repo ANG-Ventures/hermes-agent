@@ -194,6 +194,16 @@ def guest_home(root: Optional[Path] = None) -> str:
     return f"the board's home is {socket.gethostname()}, not {pointer.origin}"
 
 
+def own_pool_host(root: Optional[Path] = None) -> str:
+    """The id of the pool host that is this computer, or "": this host name as the fleet's host registry knows it
+    (``kanban_worker_pool.pin_aliases``: pool ids, ssh aliases, host labels). On a home the board moved to that
+    entry is no destination for a loop, and no worker the move can count on: a loop placed on it runs here."""
+    from hermes_cli import kanban_worker_pool as kwp
+    fleet = (root if root is not None else _home()) / "fleet"
+    canon = kwp.pin_aliases(fleet).get(socket.gethostname().split(".", 1)[0].lower(), "")
+    return "" if canon == kwp.PIN_STUDIO else canon
+
+
 def refuse_if_away(db_path: Path) -> None:
     """Called by ``kanban_db_connect.connect`` before a writable open. The kanban home is read off the database's own
     path (``<root>/kanban.db``, ``<root>/kanban/boards/[_archived/]<slug>/kanban.db``), so a pinned or explicit path
@@ -268,7 +278,7 @@ def status(root: Path) -> dict:
 def fit(root: Path) -> dict:
     """What the board's home needs, as this computer has it. Both ends answer before a move stops the old home:
     a SQLite without the WAL-reset bug that opens a new board in WAL (the board's copy to the NAS reads the WAL),
-    the runtime commit, for a home with pool hosts each one's worker key and one host that answers it, and why its
+    the runtime commit, for a home with pool hosts other than itself each one's worker key and one that answers it, and why its
     dispatcher would place nothing on the pool (``pool_off``: the operator's switch, or a refused pool)."""
     from hermes_cli import kanban_db_connect as kbc
     from hermes_cli import kanban_worker_pool as kwp
@@ -294,14 +304,16 @@ def fit(root: Path) -> dict:
     pool = kwp.read_pool(root / "fleet", kanban_cfg=kanban_cfg)        # as the dispatcher's tick reads it
     pool_off = ("kanban.worker_pool.enabled is false" if cfg_get(kanban_cfg, "worker_pool", "enabled", default=True) is False
                 else "; ".join(pool.warnings) if pool.refused else "")
-    keyed = [h for h in pool.pool_hosts if h.ssh_identity and os.access(os.path.expanduser(h.ssh_identity), os.R_OK)]
+    own = own_pool_host(root)       # not a worker of this home's dispatcher (guest_home)
+    others = [h for h in pool.pool_hosts if h.name.lower() != own]
+    keyed = [h for h in others if h.ssh_identity and os.access(os.path.expanduser(h.ssh_identity), os.R_OK)]
     problems += [f"pool host {h.name}: its worker key {h.ssh_identity} is not readable here"
-                 for h in pool.pool_hosts if h not in keyed]
+                 for h in others if h not in keyed]
     answered = next((h.name for h in keyed if not _run(kwp._ssh_argv(h, "true"), timeout=60).returncode), "")
     if keyed and not answered:
         problems.append(f"no pool host answers the worker key from here (asked {', '.join(h.name for h in keyed)})")
     return {"host": socket.gethostname(), "python": sys.executable, "sqlite": sqlite3.sqlite_version, "journal_mode": mode,
-            "commit": runtime_commit(), "pool_hosts": len(pool.pool_hosts), "pool_host_that_answered": answered,
+            "commit": runtime_commit(), "pool_hosts": len(others), "pool_host_that_answered": answered,
             "pool_off": pool_off, "problems": problems}
 
 

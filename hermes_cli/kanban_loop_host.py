@@ -90,7 +90,11 @@ def fit_hosts(body: Optional[str]) -> frozenset[str]:
     lines = _LOOP_LINE.findall(body or "")
     if "studio" in lines or not (lines or _default_is_host()):
         return frozenset()
-    return frozenset(_HOLDS.findall(_readiness())) if lines else green_hosts()
+    hosts = frozenset(_HOLDS.findall(_readiness())) if lines else green_hosts()
+    # A home the board moved to runs no agent loop, also not as a host of its own pool.
+    from hermes_cli import kanban_coordinator as kco
+    own = kco.own_pool_host() if hosts and kco.guest_home() else ""
+    return frozenset(h for h in hosts if h.lower() != own)
 
 
 def _refusals(conn: sqlite3.Connection, task_id: str) -> list:
@@ -285,7 +289,16 @@ def origin_review_wait(closed: Optional[str], row: Any, cache: dict) -> Optional
     here (``loop: studio``, or no line and the switch off) starts nowhere: it waits like a review without an origin."""
     if closed is not None and local_wait(cache) is not None:
         return closed
-    return None if wanted(row["body"], row["origin_host"]) else guest_wait("its agent loop would run here")
+    return off_origin_wait(row, row["origin_host"])
+
+
+def off_origin_wait(row: Any, origin: str) -> Optional[str]:
+    """Why a review bound to ``origin`` (its origin host, or a resume pin) starts nowhere on a home the board moved
+    to, or None: its loop does not run on ``origin`` (the card's line, or that host cannot run a loop now), so it
+    would run here. Asked of the host itself: that some other host can run the loop starts nothing on this one."""
+    from hermes_cli.kanban_worker_hosts import is_pool_host
+    on_origin = is_pool_host(origin) and origin.lower() in {name.lower() for name in fit_hosts(row["body"])}
+    return None if on_origin else guest_wait("its agent loop would run here")
 
 
 def local_full(budget: Optional[int], spawned: int) -> bool:
