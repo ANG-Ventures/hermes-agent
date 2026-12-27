@@ -1,15 +1,18 @@
 """One value that says who is running this code (docs/ontology/d3-runs-homes-wakes-delegations.md, section 13).
 
-A process builds its value once at boot with ``from_process_env()`` and enters it; work started inside the
-process (a delegate child, a cron job, a gateway turn) enters its own. Readers ask ``current()``.
+A process builds its value once at boot with ``from_process_env()`` and enters it for its whole life with
+``enter_process()``; work started inside the process (a delegate child, a cron job, a gateway turn) enters its own on
+top. Readers ask ``current()``. The process's value is a plain global, because a new thread starts with an empty
+context: a worker's heartbeat thread is still that worker. What is entered on top travels as any ContextVar does
+(``copy_context``).
 """
 from __future__ import annotations
 
 import os
 import uuid
 from contextlib import contextmanager
-from contextvars import ContextVar
-from dataclasses import dataclass
+from contextvars import ContextVar, Token
+from dataclasses import dataclass, replace
 from typing import Iterator
 
 KINDS = ("dispatched_worker", "delegate_child", "delegation_unit", "cron_job",
@@ -31,22 +34,83 @@ class Execution:
 
 _UNKNOWN = Execution(execution_id="unknown", kind="unknown", parent_id=None, session_id="", root_session_id="",
                      task_id=None, run_id=None, board_id=None, owns_card=False)
-_CURRENT: ContextVar[Execution] = ContextVar("hermes_execution", default=_UNKNOWN)
+_PROCESS = _UNKNOWN
+_ENTERED: ContextVar[tuple[Execution, ...]] = ContextVar("hermes_execution", default=())  # outermost first
+_OWNER_PID: int | None = None  # the process that entered an owning value; a fork inherits the value, not this pid
+
+
+def _in_this_process(execution: Execution) -> Execution:
+    """*execution*, or what it is in a process forked from its owner: nested, and owning nothing. Checked at each read,
+    not in an at-fork hook, so that a context copied before the fork cannot bring the ownership back."""
+    if not execution.owns_card or _OWNER_PID == os.getpid():
+        return execution
+    return replace(execution, execution_id=f"{execution.execution_id}.{os.getpid()}", kind="nested",
+                   parent_id=execution.execution_id, owns_card=False)
+
+
+def _note_owner(execution: Execution) -> None:
+    global _OWNER_PID
+    if execution.owns_card:
+        _OWNER_PID = os.getpid()
 
 
 def current() -> Execution:
-    """The execution this code runs in. Outside any ``enter()`` its kind is ``unknown`` and it owns nothing."""
-    return _CURRENT.get()
+    """The execution this code runs in. In a process that entered none its kind is ``unknown`` and it owns nothing."""
+    entered = _ENTERED.get()
+    return _in_this_process(entered[-1] if entered else _PROCESS)
+
+
+def lineage() -> tuple[Execution, ...]:
+    """The process's own execution, then everything entered on top of it here, innermost (``current()``) last."""
+    return tuple(map(_in_this_process, (_PROCESS, *_ENTERED.get())))
+
+
+def enter_process(execution: Execution) -> None:
+    """Make *execution* what this process is, in every thread. Only a process's entry point calls this."""
+    global _PROCESS
+    _note_owner(execution)
+    _PROCESS = execution
+
+
+def push(execution: Execution) -> Token[tuple[Execution, ...]]:
+    """Token form of :func:`enter`, undone by :func:`pop`."""
+    _note_owner(execution)
+    return _ENTERED.set((*_ENTERED.get(), execution))
+
+
+def pop(token: Token[tuple[Execution, ...]]) -> None:
+    _ENTERED.reset(token)
 
 
 @contextmanager
 def enter(execution: Execution) -> Iterator[Execution]:
     """Make *execution* the current one for the block, then restore the previous one."""
-    token = _CURRENT.set(execution)
+    token = push(execution)
     try:
         yield execution
     finally:
-        _CURRENT.reset(token)
+        pop(token)
+
+
+def started_here(kind: str, *, session_id: str = "", root_session_id: str = "") -> Execution:
+    """A new execution of *kind* started by the current one. It runs under the same card and never owns it."""
+    parent = current()
+    return replace(parent, execution_id=f"exe_{uuid.uuid4().hex}", kind=kind, session_id=session_id,
+                   parent_id=None if parent.kind == "unknown" else parent.execution_id,
+                   root_session_id=root_session_id or session_id, owns_card=False)
+
+
+def push_turn(session_id: str) -> Token[tuple[Execution, ...]]:
+    """Enter a gateway turn. A turn replaces the one its task was copied from: they are peers, not parent and child."""
+    token = leave_turn()
+    push(started_here("gateway_turn", session_id=session_id))
+    return token
+
+
+def leave_turn() -> Token[tuple[Execution, ...]]:
+    """Drop the gateway turn this context is directly in, if any."""
+    entered = _ENTERED.get()
+    return _ENTERED.set(entered[:-1] if entered and entered[-1].kind == "gateway_turn" else entered)
 
 
 def _env(name: str) -> str:
@@ -55,7 +119,7 @@ def _env(name: str) -> str:
 
 def _owns_card(task_id: str, owner: str) -> bool:
     """The rule of ``delegation_context.owns_kanban_worker_authority``, which explains each case. Not a call to
-    it: slice D3-15 makes that predicate answer from ``current()``, which is not set yet at boot."""
+    it: that predicate can answer from ``lineage()``, which is not set yet at boot."""
     if not task_id:
         return False
     if not owner:

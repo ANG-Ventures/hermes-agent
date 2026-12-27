@@ -496,7 +496,9 @@ def main() -> int:
     except (OSError, subprocess.SubprocessError) as exc:
         _log(f"imports not pinned to {commit[:12]}, a deploy during this run can break board calls: {exc}")
     from agent.delegation_context import claim_kanban_worker_authority
+    from agent.execution import enter_process, from_process_env
     claim_kanban_worker_authority()
+    enter_process(from_process_env())
     home = Path(os.environ["HERMES_HOME"])
     from agent.redact_home_files import masks_for_loop
     from hermes_cli.config import load_config_readonly

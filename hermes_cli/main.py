@@ -516,8 +516,10 @@ os.environ.pop("HERMES_GH_LANE", None)
 # ---------------------------------------------------------------------------
 try:
     from agent.delegation_context import claim_kanban_worker_authority
+    from agent.execution import enter_process, from_process_env
 
     claim_kanban_worker_authority()
+    enter_process(from_process_env())
 except Exception:
     pass
 # ``-p``/active_profile re-homed the process: re-point temp vars at THIS home's scratch (a user TMPDIR stays).

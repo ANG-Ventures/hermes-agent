@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import traceback
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -371,9 +372,11 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
     """The runner body. ``runner_factory`` / ``parent_factory`` are test seams. ``code_moved``: the refusal
     ``delegation_code_pin.pin_code`` returned; the unit fails once with it and no parent or child is built."""
     from agent.delegation_context import claim_kanban_worker_authority
+    from agent.execution import enter_process, from_process_env
     from tools import async_delegation_store as store
 
     claim_kanban_worker_authority()
+    enter_process(replace(from_process_env(), kind="delegation_unit"))  # the CLI entered it as a plain worker
     task_id = os.environ.get("HERMES_KANBAN_TASK") or ""
     if not task_id:
         _log("HERMES_KANBAN_TASK is not set; this command is spawned by the kanban dispatcher only")
