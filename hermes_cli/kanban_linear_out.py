@@ -210,8 +210,10 @@ LARGE_MAX_CARDS, LARGE_MAX_COMMENTS = 336, 1492   # the plain index's bytes end 
 # t_eb9d3edf: a large enrollment whose comment index travels compact (kanban_linear_comment_index). Measured at
 # the maximum body: 2,154 attributed comments with mixed labels = 237,831 metadata bytes (cap 261,077).
 COMPACT_MAX_CARDS, COMPACT_MAX_COMMENTS = 675, MAX_ISSUE_COMMENTS
-# t_e4777f23: a large enrollment whose index may span attachments (kanban_linear_split_index).
-SPLIT_MAX_CARDS, SPLIT_MAX_COMMENTS = 1500, MAX_ISSUE_COMMENTS
+# t_e4777f23: a large enrollment whose index may span attachments (kanban_linear_split_index). The record of a card does
+# not grow with the board. The checkpoint does: it can name every card as changed and as unread, and is full at about 6,000.
+# A card stays in scope after it closes and no later sync asks for this cap, so the rest is room to grow (t_3ef6fab5).
+SPLIT_MAX_CARDS, SPLIT_MAX_COMMENTS = 4000, MAX_ISSUE_COMMENTS
 
 
 def comment_cap(conn: sqlite3.Connection) -> int:
