@@ -416,7 +416,7 @@ except ImportError:
     from ffmpeg_utils import resolve_ffmpeg_executable
 
 from plugins.platforms.discord.restart_backfill_window import (
-    ConnectionOutageState, DiscordOutageMixin, anchor_epoch, warn_uncovered_span)
+    ConnectionOutageState, DiscordOutageMixin, anchor_epoch, read_missed_window, warn_uncovered_span)
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 
 from gateway.config import Platform, PlatformConfig, discord_channel_id_from_link
@@ -5987,10 +5987,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     # ── Restart drain-window recovery: the reconnect sweep (Phase 3) ─────────
 
     def _restart_backfill_anchor_snowflake(
-        self, now: float, lookback_s: float
+        self, now: float, lookback_s: float, *, outage: bool = True
     ) -> _Snowflake:
-        """The ``after=`` anchor for the history scan (D-3), as a Discord snowflake; see ``anchor_epoch``."""
-        lost_ts = self._restart_recovery.connection_lost_ts
+        """The ``after=`` anchor for the history scan (D-3), as a Discord snowflake; see ``anchor_epoch``.
+        ``outage=False`` leaves the connection loss out: the anchor from the shutdown alone."""
+        lost_ts = self._restart_recovery.connection_lost_ts if outage else None
         warn_uncovered_span(self.name, now=now, lookback_s=lookback_s, connection_lost_ts=lost_ts)
         anchor = anchor_epoch(
             now=now, lookback_s=lookback_s, margin_s=_RESTART_BACKFILL_ANCHOR_MARGIN_S,
@@ -6126,6 +6127,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
             losses = self._restart_recovery.connection_losses
             anchor = self._restart_backfill_anchor_snowflake(now, lookback_s)
+            restart_anchor = self._restart_backfill_anchor_snowflake(now, lookback_s, outage=False)
             channel_ids = self._restart_recovery.recent_channels(lookback_s, now=now)
             # Channels quiet for longer than the lookback can still have a message
             # sent DURING the restart. Add the known ones the client cache says
@@ -6134,7 +6136,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 anchor, exclude=set(channel_ids), now=now
             )
             if not channel_ids:
-                self._restart_recovery.mark_outage_swept(losses)
+                self._restart_recovery.mark_outage_swept(losses, floor=now - lookback_s)
                 return  # first boot / no recent activity (D-9)
             channel_ids = channel_ids[:max_channels]
 
@@ -6143,6 +6145,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             skipped_held = 0
             reinject_failed = 0
             unanswerable_channels = 0
+            unread_channels = 0
             scanned_channels = 0
 
             store = getattr(self, "_session_store", None)
@@ -6163,11 +6166,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
                     # Collect candidates oldest-first so re-injection order ==
                     # execution order (INV-5).
-                    candidates: list[Any] = []
-                    async for msg in channel.history(
-                        after=anchor, oldest_first=True, limit=per_channel_limit
-                    ):
-                        candidates.append(msg)
+                    candidates, read_ok = await read_missed_window(
+                        channel, anchor=anchor, restart_anchor=restart_anchor, limit=per_channel_limit)
+                    unread_channels += not read_ok
 
                     channel_unanswerable = False
                     for msg in candidates:
@@ -6234,6 +6235,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     if channel_unanswerable:
                         unanswerable_channels += 1
                 except Exception:
+                    unread_channels += 1
                     logger.debug(
                         "[%s] backfill: channel %s sweep failed (fail-open)",
                         self.name, channel_id, exc_info=True,
@@ -6256,7 +6258,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 self.name, scanned_channels, reinject_attempts, skipped_in_transcript,
                 skipped_held, reinject_failed, unanswerable_channels,
             )
-            self._restart_recovery.mark_outage_swept(losses)
+            self._restart_recovery.mark_outage_swept(
+                losses, floor=now - lookback_s,
+                recovered=not (reinject_failed or unanswerable_channels or unread_channels))
 
     def _history_message_is_conversational(
         self, msg: Any, *, include_other_bots: bool = False

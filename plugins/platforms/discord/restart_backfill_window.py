@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from typing import Any, Optional
 
@@ -30,14 +31,36 @@ def anchor_epoch(
 
 
 def warn_uncovered_span(name: str, *, now: float, lookback_s: float, connection_lost_ts: Optional[float]) -> None:
-    """One content-free line when the outage began before the lookback floor."""
+    """One content-free line when the outage began before the lookback floor.
+
+    The outage may have ended long ago and stayed open because a re-inject failed.
+    """
     floor = now - lookback_s
     if connection_lost_ts is not None and connection_lost_ts < floor:
         logger.warning(
-            "[%s] PHASE=restart_backfill_uncovered uncovered_s=%d lost_ts=%d scan_from=%d: Discord was down longer "
-            "than the backfill lookback; messages sent in this span are not recovered",
+            "[%s] PHASE=restart_backfill_uncovered uncovered_s=%d lost_ts=%d scan_from=%d: the outage began "
+            "before the backfill lookback; messages still missing from this span are not recovered",
             name, floor - connection_lost_ts, connection_lost_ts, floor,
         )
+
+
+async def read_missed_window(channel: Any, *, anchor: Any, restart_anchor: Any, limit: int) -> tuple[list[Any], bool]:
+    """``channel``'s messages after ``anchor``, oldest first, and whether every read worked.
+
+    The span after ``restart_anchor`` (the window without the outage) is read on its own ``limit``, so
+    traffic from before it cannot use up the page. The older span the outage adds has a second ``limit``
+    and is read newest first: its early part is the margin before the loss, mostly answered already.
+    """
+    recent = [msg async for msg in channel.history(after=restart_anchor, oldest_first=True, limit=limit)]
+    if anchor.id >= restart_anchor.id:
+        return recent, True
+    try:
+        earlier = [msg async for msg in channel.history(
+            after=anchor, before=restart_anchor, oldest_first=False, limit=limit)]
+    except Exception:
+        logger.debug("backfill: reading the outage span failed", exc_info=True)
+        return recent, False
+    return sorted(earlier + recent, key=lambda msg: int(msg.id)), True
 
 
 class ConnectionOutageState:
@@ -54,9 +77,10 @@ class ConnectionOutageState:
 
     def _load_outage(self, raw: Any) -> None:
         try:
-            self._lost_ts = None if raw is None else float(raw)
-        except (TypeError, ValueError):
-            self._lost_ts = None
+            lost_ts = None if raw is None else float(raw)
+        except (TypeError, ValueError, OverflowError):
+            lost_ts = None
+        self._lost_ts = lost_ts if lost_ts is not None and math.isfinite(lost_ts) else None
 
     def _outage_snapshot(self) -> dict[str, float]:
         return {} if self._lost_ts is None else {"connection_lost_ts": self._lost_ts}
@@ -69,10 +93,16 @@ class ConnectionOutageState:
                 self._lost_ts = now
         self._writer.schedule()
 
-    def mark_outage_swept(self, losses: int) -> None:
-        """A sweep completed: close the outage unless Discord was lost again after ``losses`` was read."""
+    def mark_outage_swept(self, losses: int, *, floor: float, recovered: bool = True) -> None:
+        """A sweep ended: close the outage unless Discord was lost again after ``losses`` was read.
+
+        A sweep that left messages behind (``recovered`` False) keeps it open for the next one, until the
+        loss is older than ``floor``, the lookback bound no scan reaches past.
+        """
         with self._lock:
             if losses != self._losses:
+                return
+            if not recovered and self._lost_ts is not None and self._lost_ts >= floor:
                 return
             self._lost_ts = None
         self._writer.schedule()

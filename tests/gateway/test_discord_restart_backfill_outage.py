@@ -15,7 +15,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from plugins.platforms.discord import adapter as discord_adapter, restart_backfill_window
-from tests.discord.test_restart_backfill import _build_adapter_with_store, _FakeAuthor, _FakeChannel
+from tests.discord.test_restart_backfill import (
+    _build_adapter_with_store, _FakeAuthor, _FakeChannel, _make_msg, _seed_session_for_channel, append_row)
 
 LOST = 1_800_000_000.0
 MARGIN = 300.0
@@ -66,10 +67,53 @@ async def _failed_attempt(tmp_path, clock, at):
     await adapter.disconnect()
 
 
-async def _sweep(adapter, clock, at):
+def _snowflake_id(epoch):
+    return int(epoch * 1000 - 1420070400000) << 22
+
+
+class _Channel(_FakeChannel):
+    """Applies ``after`` / ``before`` / order and only then the limit, as Discord does."""
+
+    fail_before = False
+
+    def history(self, *, after, before=None, oldest_first, limit):
+        self.history_calls.append({"after": after, "before": before, "limit": limit})
+        hits = sorted((m for m in self._messages if m.id > after.id and (before is None or m.id < before.id)),
+                      key=lambda m: m.id, reverse=not oldest_first)[:limit]
+
+        async def _gen():
+            if before is not None and self.fail_before:
+                raise RuntimeError("discord 503")
+            for msg in hits:
+                yield msg
+        return _gen()
+
+
+def _busy_channel(tmp_path, *, answered, unanswered):
+    """A channel with one message per epoch; the ``answered`` ones are already in its transcript."""
+    adapter, store, db = _build_adapter_with_store(tmp_path)
+    author = _FakeAuthor(11111)
+    channel = _Channel(CHANNEL_ID, [])
+    channel._messages = [_make_msg(_snowflake_id(at), author, channel) for at in (*answered, *unanswered)]
+    session_id = _seed_session_for_channel(adapter, store, db, channel, author)
+    for at in answered:
+        append_row(db, session_id, role="user", content="hi", platform_message_id=str(_snowflake_id(at)))
+    adapter._restart_recovery.mark_channel_active(CHANNEL_ID, now=LOST - 5)
+    return adapter, channel
+
+
+def _restarted(tmp_path, old):
+    """A new adapter from disk that shares the old one's session store."""
+    adapter = _new_adapter(tmp_path)
+    adapter._session_store = old._session_store
+    return adapter
+
+
+async def _sweep(adapter, clock, at, channel=None):
     """Run the on_ready sweep at ``at``; return the scan anchor as an epoch."""
     clock.now = at
-    channel = _FakeChannel(CHANNEL_ID, [])
+    channel = channel or _Channel(CHANNEL_ID, [])
+    channel.history_calls.clear()
     adapter._client = SimpleNamespace(
         user=_FakeAuthor(99999, "bot", bot=True),
         get_channel=lambda _id: channel,
@@ -77,8 +121,8 @@ async def _sweep(adapter, clock, at):
     )
     adapter._disconnecting = False
     await adapter._backfill_missed_messages()
-    [call] = channel.history_calls
-    anchor = ((call["after"].id >> 22) + 1420070400000) / 1000.0
+    assert len(channel.history_calls) <= 2
+    anchor = (min(call["after"].id for call in channel.history_calls) >> 22) / 1000.0 + 1420070400
     print(f"anchor = LOST{anchor - LOST:+.0f}s")
     return anchor
 
@@ -211,13 +255,97 @@ async def test_outage_longer_than_the_lookback_warns_once_with_the_uncovered_spa
     assert str(CHANNEL_ID) not in line
 
 
-def test_a_malformed_loss_time_on_disk_is_ignored(clock, tmp_path):
+@pytest.mark.asyncio
+async def test_traffic_before_the_loss_does_not_crowd_out_the_shutdown_window(clock, tmp_path):
+    """50 answered messages before the loss fill one page; the one the shutdown window holds is still found."""
+    answered = [LOST - 299 + 298 * i / 49 for i in range(50)]
+    lost, channel = _busy_channel(tmp_path, answered=answered, unanswered=[LOST + 40, LOST + 220])
+    await _lose(lost, clock, LOST)
+    await _failed_attempt(tmp_path, clock, LOST + 480)
+    adapter = _restarted(tmp_path, lost)
+
+    await _sweep(adapter, clock, LOST + 505, channel)
+
+    assert [m.id for m in adapter._dispatched] == [_snowflake_id(LOST + 40), _snowflake_id(LOST + 220)]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_of_the_outage_span_keeps_the_shutdown_window_and_the_outage(clock, tmp_path):
+    lost, channel = _busy_channel(tmp_path, answered=[], unanswered=[LOST + 40, LOST + 220])
+    channel.fail_before = True
+    await _lose(lost, clock, LOST)
+    await _failed_attempt(tmp_path, clock, LOST + 480)
+    adapter = _restarted(tmp_path, lost)
+
+    await _sweep(adapter, clock, LOST + 505, channel)
+
+    assert [m.id for m in adapter._dispatched] == [_snowflake_id(LOST + 220)]
+    assert adapter._restart_recovery.connection_lost_ts == LOST
+
+
+@pytest.mark.asyncio
+async def test_equal_anchors_read_the_channel_once(clock, tmp_path):
+    adapter, channel = _busy_channel(tmp_path, answered=[], unanswered=[LOST - 1])
+    clock.now = LOST
+    await adapter.disconnect()
+
+    await _sweep(_restarted(tmp_path, adapter), clock, LOST + 25, channel)
+
+    [call] = channel.history_calls
+    assert call["before"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", ["reinject_failed", "unanswerable"])
+async def test_a_sweep_that_left_a_message_behind_keeps_the_outage_open(clock, tmp_path, monkeypatch, cause):
+    """Lost at T, message at T+40 s not recovered at T+350 s; the restart at T+480 s must scan it again."""
+    lost, channel = _busy_channel(tmp_path, answered=[], unanswered=[LOST + 40])
+    await _lose(lost, clock, LOST)
+    adapter = _restarted(tmp_path, lost)
+    with monkeypatch.context() as patched:
+        if cause == "reinject_failed":
+            patched.setattr(adapter, "_dispatch_incoming_message", AsyncMock(side_effect=RuntimeError("boom")))
+        else:
+            patched.setattr(adapter._session_store, "has_platform_message_id_answerable", lambda *_: (False, False))
+        await _sweep(adapter, clock, LOST + 350, channel)
+    clock.now = LOST + 480
+    await adapter.disconnect()
+    adapter = _restarted(tmp_path, lost)
+
+    anchor = await _sweep(adapter, clock, LOST + 505, channel)
+
+    assert anchor == pytest.approx(LOST - MARGIN, abs=1)
+    assert [m.id for m in adapter._dispatched] == [_snowflake_id(LOST + 40)]
+    assert adapter._restart_recovery.connection_lost_ts is None
+
+
+@pytest.mark.asyncio
+async def test_an_unrecovered_outage_closes_once_it_is_older_than_the_lookback(clock, tmp_path):
+    lost, channel = _busy_channel(tmp_path, answered=[], unanswered=[LOST + 940])
+    await _lose(lost, clock, LOST)
+    lost._restart_recovery.mark_channel_active(CHANNEL_ID, now=LOST + 940)
+    assert lost._restart_recovery._writer.wait_idle()
+    adapter = _restarted(tmp_path, lost)
+    adapter._dispatch_incoming_message = AsyncMock(side_effect=RuntimeError("boom"))
+
+    await _sweep(adapter, clock, LOST + LOOKBACK - 1, channel)
+    assert adapter._restart_recovery.connection_lost_ts == LOST
+    await _sweep(adapter, clock, LOST + LOOKBACK + 50, channel)
+
+    adapter._dispatch_incoming_message.assert_awaited()
+    assert adapter._restart_recovery.connection_lost_ts is None
+
+
+@pytest.mark.parametrize("raw", ["soon", float("nan"), float("inf"), float("-inf"), 10**400],
+                         ids=["text", "nan", "inf", "-inf", "huge-int"])
+def test_a_malformed_loss_time_on_disk_is_ignored(clock, tmp_path, raw):
     state = tmp_path / "gateway" / "discord_restart_recovery.json"
     state.parent.mkdir(parents=True, exist_ok=True)
-    state.write_text(json.dumps({"active_channels": {"1": 5.0}, "shutdown_ts": 6.0, "connection_lost_ts": "soon"}))
+    state.write_text(json.dumps({"active_channels": {"1": 5.0}, "shutdown_ts": 6.0, "connection_lost_ts": raw}))
 
     recovery = discord_adapter._DiscordRestartRecoveryState()
 
+    assert recovery.connection_lost_ts is None
     assert recovery.shutdown_ts == 6.0
     assert recovery.recent_channels(10, now=6.0) == ["1"]
 
