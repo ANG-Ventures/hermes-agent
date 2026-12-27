@@ -9,15 +9,16 @@ import hermes_yaml as yaml
 
 from cron.scheduler_delivery import _resolve_target_transport
 from fabric.connector.__main__ import hold
-from gateway import relay
+from gateway import config_loader, relay
 from gateway.authz_mixin import GatewayAuthorizationMixin
 from gateway.config import Platform, load_gateway_config
+from gateway.config_loader import read_yaml_layers
 from gateway.kanban_watchers import GatewayKanbanWatchersMixin
 from gateway.kanban_watchers_notifier import _adapter_for_subscription, live_platform_names
 from gateway.outbound import send
 from gateway.outbound.send import _resolve_platform_config
 from gateway.profile_routing import parse_profile_routes
-from gateway.relay.holder_switch import connects_elsewhere, send_only
+from gateway.relay.holder_switch import Holder, connects_elsewhere, discord_holder, send_only
 
 URL = "http://127.0.0.1:18840"
 HOLDER = {"url": URL, "bot_id": "999", "gateway_id": "aegis"}
@@ -79,6 +80,47 @@ def test_a_relay_named_in_the_platforms_block_stays_the_relay(load):
                   relay={"enabled": True, "extra": {"relay_url": "wss://connector.example"}})
     assert config.platforms[Platform.RELAY].extra["relay_url"] == "wss://connector.example"
     assert config.platforms[Platform.DISCORD].enabled
+
+
+def test_the_holder_is_read_once_and_again_when_what_it_was_read_from_changes(load, monkeypatch, tmp_path, caplog):
+    reads = []
+    monkeypatch.setattr(config_loader, "read_yaml_layers",
+                        lambda *args, **kwargs: reads.append(args) or read_yaml_layers(*args, **kwargs))
+
+    def asked():
+        """What four askers in a row are told, and whether any of them had config.yaml read."""
+        reads.clear()
+        told = {discord_holder() for _ in range(4)}
+        assert len(told) == 1
+        return told.pop(), bool(reads)
+
+    load({"connection": "holder", "holder": HOLDER})
+    assert asked() == (Holder(URL, "999", "aegis"), False)
+    load({"connection": "holder", "holder": {**HOLDER, "url": "http://127.0.0.1:18841"}})  # same size, same moment
+    assert asked() == (Holder("http://127.0.0.1:18841", "999", "aegis"), False)
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({"platforms": {"discord": {
+        "connection": "holder", "holder": {**HOLDER, "gateway_id": "${HOLDER_TEST_NAME}"}}}}))
+    monkeypatch.setenv("HOLDER_TEST_NAME", "apollo")
+    assert asked() == (Holder(URL, "999", "apollo"), True)
+    monkeypatch.setenv("HOLDER_TEST_NAME", "hermes")            # the file is as it was
+    assert asked() == (Holder(URL, "999", "hermes"), True)
+    monkeypatch.setenv("GATEWAY_RELAY_URL", "wss://connector.example")
+    assert asked() == (None, True)
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(other))
+    monkeypatch.delenv("GATEWAY_RELAY_URL")
+    assert asked()[0] is None                                    # another home has its own answer
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    assert asked()[0] == Holder(URL, "999", "hermes")
+
+    monkeypatch.delenv("GATEWAY_RELAY_SECRET")
+    caplog.clear()
+    for _ in range(3):
+        load_gateway_config()
+    assert [record.getMessage() for record in caplog.records if "has no effect" in record.getMessage()] == [
+        "platforms.discord.connection has no effect, this gateway connects to Discord itself: "
+        "GATEWAY_RELAY_SECRET is not set"]
 
 
 def test_a_switched_off_discord_stays_off(load):

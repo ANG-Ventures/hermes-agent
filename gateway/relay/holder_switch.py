@@ -30,6 +30,9 @@ logger = logging.getLogger("gateway.relay")
 
 #: Set by the loader in Discord's ``extra`` when a holder is in effect.
 THROUGH_HOLDER = "_through_holder"
+#: Per home: what :func:`discord_holder` answered, the reason it gave when the switch has no effect (``[]`` once
+#: logged), and what that was read from. One send asks several times, and an answer costs three reads of config.yaml.
+_answers: dict[str, tuple[Any, Optional["Holder"], list[str]]] = {}
 
 
 @dataclass(frozen=True)
@@ -75,13 +78,40 @@ def platform_blocks(home: Any, name: str) -> tuple[dict, dict]:
 
 def discord_holder(*, log: bool = False) -> Optional[Holder]:
     """The holder this gateway's Discord goes through, or None for a connection of its own. *log* says why a switch
-    that is on has no effect."""
-    from gateway.config import PlatformConfig
-    from gateway.config_loader import with_yaml_fallback
-    from gateway.relay import relay_explicitly_disabled
+    that is on has no effect, once for each state of the settings.
+
+    The answer is read again when what it is read from changes: the home, its config.yaml or the managed one, the
+    process environment (the relay variables, and any ``${VAR}`` the YAML names), or whether a routed profile asks."""
+    from agent.secret_scope import override_names_routed_home
     from hermes_constants import get_hermes_home
 
     home = get_hermes_home()
+    read_from = (_yaml_version(home), frozenset(os.environ.items()), override_names_routed_home())
+    known = _answers.get(str(home))
+    if known is None or known[0] != read_from:
+        known = _answers[str(home)] = (read_from, *_read_holder(home))
+    if log and known[2]:
+        logger.error("platforms.discord.connection has no effect, this gateway connects to Discord itself: %s",
+                     known[2].pop())
+    return known[1]
+
+
+def _yaml_version(home: Any) -> tuple:
+    """Change signature of the YAML ``read_yaml_layers(home)`` reads. ``gate_config_version`` is the same thing, in a
+    package that costs a script half a second to import."""
+    from hermes_cli.config_backend import config_cache_version_or_none, config_version_or_none, get_config_backend
+    from hermes_cli.managed_scope import get_managed_dir
+
+    managed = get_managed_dir() if get_config_backend().honors_managed_config() else None
+    return (config_cache_version_or_none(home / "config.yaml"),
+            config_version_or_none(managed / "config.yaml") if managed is not None else None)
+
+
+def _read_holder(home: Any) -> tuple[Optional[Holder], list[str]]:
+    """``(holder, why not)`` from *home*'s settings as they are now."""
+    from gateway.config import PlatformConfig
+    from gateway.config_loader import with_yaml_fallback
+    from gateway.relay import relay_explicitly_disabled
 
     def read() -> tuple[dict, PlatformConfig]:
         cfg, block = platform_blocks(home, "discord")
@@ -89,11 +119,11 @@ def discord_holder(*, log: bool = False) -> Optional[Holder]:
 
     cfg, config = with_yaml_fallback(home, read, lambda: ({}, PlatformConfig()))
     if "connection" not in config.extra or (config.extra.get("_enabled_explicit") and not config.enabled):
-        return None
+        return None, []
     try:
         holder = parse_holder(config.extra)
         if holder is None:
-            return None
+            return None, []
         gateway: Any = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
         relay = PlatformConfig.from_dict(platform_blocks(home, "relay")[1])
         if os.environ.get("GATEWAY_RELAY_URL", "").strip() or gateway.get("relay_url") or relay.extra.get("relay_url"):
@@ -105,11 +135,9 @@ def discord_holder(*, log: bool = False) -> Optional[Holder]:
         from agent.secret_scope import override_names_routed_home
         if override_names_routed_home():
             raise ValueError("only the profile the gateway was started for can use a holder")
-        return holder
+        return holder, []
     except ValueError as exc:
-        if log:
-            logger.error("platforms.discord.connection has no effect, this gateway connects to Discord itself: %s", exc)
-        return None
+        return None, [str(exc)]
 
 
 def connects_elsewhere(config: Any) -> bool:
