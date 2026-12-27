@@ -1723,6 +1723,56 @@ def test_admit_in_a_hold_refuses_a_loop_on_the_studio_and_says_where_it_could_ru
         assert _held_admit(conn, tid, host, studio_loop=True) == (None, [(tid, False)])
 
 
+def _lane_profile(root, pool_host):
+    _profile(root, config={"model": {"default": "y", "provider": "rig"},
+                           "foreign_lane": {"worker_command": ["/bin/true"], "pool_host": pool_host}})
+
+
+@pytest.mark.parametrize("body", ["do it", "do it\nloop: studio"])
+def test_a_native_lane_starts_on_a_pool_host_in_a_hold(root, load1, monkeypatch, body):
+    """t_2bdd2c0b: cc-worker cards waited on ``studio_load`` though their lane runs on the pool host they are placed on.
+    No host is green here: the lane needs no generation of this tree."""
+    _switch(root, monkeypatch, cap=1)
+    _lane_profile(root, True)
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        first, second = (kb.create_task(conn, title=t, assignee="alpha", body=f"{t}: {body}") for t in "ab")
+        res, spawned = _held_dispatch(conn)
+        assert spawned == [(first, True)] and _hosts(first)[0] in ("ci-box", "ace-ai")
+        assert res.placement_waits[second].startswith("studio_load ")       # counted against the stub cap
+        with kb.write_txn(conn):
+            conn.execute("UPDATE task_events SET created_at = created_at - 2400 WHERE task_id = ?", (second,))
+        _held_dispatch(conn)
+        assert f"admit {second} --host any" in _events(second, "mechanical_wake")[0]["text"]
+        wait, spawned = _held_admit(conn, second, "studio")
+        assert spawned == [] and "would run on the Studio" in wait
+        assert _held_admit(conn, second, "ace-ai") == (None, [(second, True)]) and _hosts(second) == ["ace-ai"]
+        third = kb.create_task(conn, title="c", assignee="alpha", body=body)
+        assert _held_admit(conn, third, "any") == (None, [(third, True)])
+    assert _starts(root) == 0
+
+
+def test_a_native_lane_that_runs_here_is_held(root, load1, monkeypatch):
+    _switch(root, monkeypatch, "ci-box", "ace-ai")
+    _lane_profile(root, False)
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        res, spawned = _held_dispatch(conn)
+        assert spawned == [] and res.placement_waits[tid].startswith("studio_load ")
+        wait, spawned = _held_admit(conn, tid, "ace-ai")
+        assert spawned == [] and kb.get_task(conn, tid).status == "ready", wait
+
+
+@pytest.mark.parametrize("placed", [True, False])
+def test_the_real_spawn_of_a_native_lane_books_the_host_it_runs_on(card, root, monkeypatch, tmp_path, placed):
+    _switch(root, monkeypatch)
+    _lane_profile(root, True)
+    got = _capture(_REAL_SPAWN, monkeypatch, tmp_path, "do it", placed=placed)
+    assert "hermes_cli.kanban_native_worker" in got["cmd"]
+    assert _events(card, loop_host.BOOKED) == ([{"host": "pool-1"}] if placed else [])
+
+
 def _pause_agents(root, monkeypatch, mode):
     (root / "state" / studio_agent_pause.MARKER_NAME).write_text(json.dumps(
         {"reason": "filming", "by": "ace", "at": time.time(), "until": None, "mode": mode}), encoding="utf-8")

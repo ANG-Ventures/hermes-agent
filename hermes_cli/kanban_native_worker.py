@@ -87,6 +87,19 @@ def worker_command(profile_home: Optional[str]) -> Any:
     return _lane(profile_home).get("worker_command") or None
 
 
+def lane_on_pool(assignee: Optional[str]) -> bool:
+    """Whether ``assignee`` is a native lane that works its card on the pool host it is placed on: here it then keeps
+    only this module, an ssh client and board calls, like a host loop's stub."""
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+    if not assignee:
+        return False
+    try:
+        home = resolve_profile_env(normalize_profile_name(assignee))
+    except FileNotFoundError:
+        return False
+    return worker_command(home) is not None and runs_on_pool(home)
+
+
 def tests_command(body: str) -> tuple[Optional[str], str]:
     """The card's one named test command, or (None, why)."""
     found = list(dict.fromkeys(m.strip() for m in _TEST_CMD_RE.findall(body or "")))
