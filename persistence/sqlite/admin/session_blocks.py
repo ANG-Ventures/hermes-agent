@@ -14,7 +14,8 @@ from persistence.core.admin import SESSION_ID_BLOCK
 
 def take(conn: sqlite3.Connection, session_id: str) -> int:
     """Hand the next block to ``session_id`` inside the caller's write transaction; its first id. The block lies above
-    every id this file's ``messages`` has given out, deleted rows included, and above every block taken before."""
+    every id this file's ``messages`` has given out, deleted rows included, and above every block taken before. The
+    file's own id counter moves to the block's last id, so the next row this file numbers lies above the block."""
     given = conn.execute(
         "SELECT MAX(COALESCE((SELECT MAX(id) FROM messages), 0), "
         "COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'messages'), 0))").fetchone()[0]
@@ -23,11 +24,18 @@ def take(conn: sqlite3.Connection, session_id: str) -> int:
     if last_block is not None:
         first_id = max(first_id, last_block + SESSION_ID_BLOCK)
     conn.execute("INSERT INTO session_id_blocks (first_id, session_id) VALUES (?, ?)", (first_id, session_id))
+    last_id = first_id + SESSION_ID_BLOCK - 1
+    # The counter has no row until the file numbers its first message.
+    if not conn.execute("UPDATE sqlite_sequence SET seq = ? WHERE name = 'messages'", (last_id,)).rowcount:
+        conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('messages', ?)", (last_id,))
     return first_id
 
 
 def session_for(conn: sqlite3.Connection, message_id: int) -> Optional[str]:
-    """The session whose block holds ``message_id``, or None."""
+    """The session whose block holds ``message_id``, or None. A store the release before the table wrote, opened
+    read-only, has no table and so no block."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_id_blocks'").fetchone() is None:
+        return None
     row = conn.execute(
         "SELECT first_id, session_id FROM session_id_blocks WHERE first_id <= ? ORDER BY first_id DESC LIMIT 1",
         (message_id,)).fetchone()

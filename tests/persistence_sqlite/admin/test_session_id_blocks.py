@@ -55,7 +55,34 @@ def test_an_id_the_store_gave_out_and_deleted_still_counts(backend, scope_a):
     admin = backend.open_profile_repair(scope_a, read_only=False)
     assert admin.take_session_id_block("a") == 2 * SESSION_ID_BLOCK
     (next_id,) = seed_messages(backend.open(scope_a), "s", {"role": "assistant", "content": "next"})
-    assert next_id == SESSION_ID_BLOCK + 6 and admin.session_for_message_id(next_id) is None
+    assert next_id == 3 * SESSION_ID_BLOCK and admin.session_for_message_id(next_id) is None
+
+
+@pytest.mark.parametrize("highest", [None, SESSION_ID_BLOCK - 1])
+def test_the_store_numbers_its_next_message_above_a_block_it_handed_out(backend, scope_a, highest):
+    """A store whose own next id is the block's first one (and a store that never numbered a message) must not give
+    that id to a row of its own: the session's file numbers a row with it too."""
+    store = backend.open(scope_a)
+    if highest is None:
+        seed_session(store, "s", "cli")
+    else:
+        _plant(backend, scope_a, highest)
+    admin = backend.open_profile_repair(scope_a, read_only=False)
+    assert admin.take_session_id_block("a") == SESSION_ID_BLOCK
+    (own,) = seed_messages(store, "s", {"role": "assistant", "content": "next"})
+    assert own == 2 * SESSION_ID_BLOCK and admin.session_for_message_id(own) is None
+    assert admin.take_session_id_block("b") == 3 * SESSION_ID_BLOCK
+    (own,) = seed_messages(store, "s", {"role": "assistant", "content": "after"})
+    assert own == 4 * SESSION_ID_BLOCK and admin.session_for_message_id(own) is None
+
+
+def test_a_read_only_handle_on_a_store_without_the_table_names_no_session(backend, scope_a):
+    """The release before the table left such a store, and a read-only open adds nothing to it."""
+    seed_session(backend.open(scope_a), "s", "cli")
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:
+        conn.execute("DROP TABLE session_id_blocks")
+        conn.commit()
+    assert backend.open_profile_repair(scope_a, read_only=True).session_for_message_id(SESSION_ID_BLOCK) is None
 
 
 def test_a_read_only_handle_on_a_profile_with_no_store_names_no_session(backend, scope_a):

@@ -369,7 +369,7 @@ class ProfileRepairAdmin(Protocol):
         ...
 
     def take_session_id_block(self, session_id: str) -> int:
-        """Hand ``session_id`` the next block of :data:`SESSION_ID_BLOCK` message ids, for a file of its own, and return the block's first id: a multiple of the block size above every message id the store has given out and above every block handed out before. One write transaction; nothing in the store's own ``messages`` changes."""
+        """Hand ``session_id`` the next block of :data:`SESSION_ID_BLOCK` message ids, for a file of its own, and return the block's first id: a multiple of the block size above every message id the store has given out and above every block handed out before. One write transaction; no row of the store's own ``messages`` changes, and the next row it numbers lies above the block."""
         ...
 
     def session_for_message_id(self, message_id: int) -> Optional[str]:
