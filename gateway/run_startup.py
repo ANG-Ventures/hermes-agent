@@ -345,10 +345,10 @@ class GatewayStartupMixin:
         """Kick off the boot turn-machinery warm-up so it overlaps the network-bound platform
         connects; ``_finish_startup_restore`` awaits it (bounded)."""
         from gateway.run import _startup_warmup_timeout_secs
-        if _startup_warmup_timeout_secs() <= 0:
-            self._startup_warmup_task = None
-            return
-        self._startup_warmup_task = asyncio.ensure_future(self._warm_turn_prerequisites())
+        from gateway.platforms.resolved_path_cache import warm_media_denylist
+        self._media_denylist_warmup_task = asyncio.ensure_future(warm_media_denylist())  # retained, never awaited
+        self._startup_warmup_task = (
+            asyncio.ensure_future(self._warm_turn_prerequisites()) if _startup_warmup_timeout_secs() > 0 else None)
 
     async def _run_boot_probe_in_launch_scope(self, fn):
         """Run a boot probe on the default executor, under the LAUNCH profile's scope when multiplexing (the
