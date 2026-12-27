@@ -4424,6 +4424,11 @@ def _release_finished_resources(conn: sqlite3.Connection, board: Optional[str]) 
     except Exception as exc:
         _kb._log.warning("kanban door lifecycle sweep failed: %s", exc)
     try:
+        from hermes_cli.kanban_headroom import retry_owed_releases
+        retry_owed_releases(conn)
+    except Exception as exc:
+        _kb._log.warning("kanban owed release sweep failed: %s", exc)
+    try:
         from hermes_cli import kanban_resources
 
         kanban_resources.release_finished(conn, board=board)

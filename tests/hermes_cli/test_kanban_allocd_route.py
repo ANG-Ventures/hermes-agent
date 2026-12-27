@@ -813,6 +813,37 @@ def test_run_end_release_carries_actual_source_and_host(home, allocd, monkeypatc
     assert row["host"] == host and row["ram_gb"] == 1.25
 
 
+@pytest.mark.parametrize("row_gone", [False, True])
+def test_a_release_allocd_missed_runs_again_next_tick(home, allocd, monkeypatch, caplog, row_gone):  # health: allow F811 -- pytest fixture
+    """Prism 12b1f9851818: allocd is down when the run ends. The row holds room only until a tick finds allocd up
+    again (or the row gone), not until its TTL; the run's measured use arrives with the late release."""
+    monkeypatch.setattr(kh, "measure_run_footprint",
+                        lambda fp: {"host": fp["host"], "cpus": 0.4, "ram_gb": 1.25, "gpu_mib": 0.0})
+    rows = home / placement.RESERVATIONS_REL
+
+    def tick():
+        with kb.connect_closing() as c:
+            kbd.dispatch_once(c, spawn_fn=lambda *a, **k: FAKE_PID, max_spawn=0, reconcile_orphans=False)
+
+    conn, tid, run_id, rid, host, _target = _dispatch_on(home)
+    with caplog.at_level("WARNING", logger=kh.__name__):
+        with monkeypatch.context() as down:
+            down.setenv("ALLOCD_URL", "http://127.0.0.1:9")       # connection refused
+            kb.complete_task(conn, tid, summary="done")
+            conn.close()                                          # the ending process may be gone by the next tick
+            tick()
+            tick()
+        assert placement.live_reservations(rows)
+        if row_gone:
+            placement.release(rid, path=rows)
+        tick()
+        assert not placement.live_reservations(rows)
+        tick()
+    assert len(_releases(allocd, rid)) == 1                       # settled: never asked again
+    assert len([m for m in caplog.messages if rid in m]) == 1     # logged once, not once a tick
+    assert [r["ram_gb"] for r in _usage_rows(home)] == ([] if row_gone else [1.25])
+
+
 def test_measurement_failure_still_releases_without_actual(home, allocd, monkeypatch, caplog):
     def measure(fp):
         raise RuntimeError("no live ssh master")

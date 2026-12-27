@@ -80,6 +80,9 @@ VIA_ALLOC_CLIENT = "alloc_client"
 # reservation id after the replacement lives here, read back by run_reservation /
 # running_reservations after a restart (Prism 43f676a1839e).
 RESERVATION_REPLACED_EVENT = "placement_reservation_replaced"
+# Run events of a run-end release allocd did not run (``{placement_reservation, actual}``) and of its later end.
+RELEASE_OWED_EVENT = "placement_release_owed"
+RELEASE_SETTLED_EVENT = "placement_release_settled"
 # Run event of a LOCAL (this host) start that booked its lease on the shared ledger (t_02aa6d86, doctrine rule 15):
 # ``{"host", placement_reservation}``. Deliberately not worker_placed: "no worker_placed" still means "ran here".
 LOCAL_ADMITTED_EVENT = "local_admitted"
@@ -719,20 +722,24 @@ def admission_key(job_id: Optional[str]) -> Optional[str]:
     return None if job_id is None else f"{job_id}#{uuid.uuid4().hex[:12]}"
 
 
-def release_alloc(rid: str, actual: Optional[Mapping] = None) -> bool:
-    """Release a reservation alloc_client booked (allocd, or its in-process fallback). ``actual``: the run's
-    measured use (:func:`measure_run_footprint`), sent as ``actual_source`` :data:`FOOTPRINT_SOURCE`."""
+def release_alloc(rid: str, actual: Optional[Mapping] = None, *, strict: bool = False) -> bool:
+    """Release a reservation alloc_client booked through allocd. ``actual``: the run's measured use
+    (:func:`measure_run_footprint`), sent as ``actual_source`` :data:`FOOTPRINT_SOURCE`. ``strict``: a release that
+    did not run raises, so False only means the row is gone."""
     from hermes_cli.fleet_placement import alloc_client
     try:
         if actual is None:
-            return alloc_client.release(rid, consumer=CONSUMER)
-        return alloc_client.release(rid, consumer=CONSUMER, actual=actual, actual_source=FOOTPRINT_SOURCE)
+            return alloc_client.release(rid, consumer=CONSUMER, strict=strict)
+        return alloc_client.release(rid, consumer=CONSUMER, actual=actual, actual_source=FOOTPRINT_SOURCE,
+                                    strict=strict)
     except Exception as exc:  # Refused / an unreadable ledger: the TTL bounds the row
         if (actual is not None and isinstance(exc, alloc_client.Refused)
                 and str(exc).startswith("actual refused after lease release")):
             # allocd ended the lease and refused only the measurement (e.g. host-bound mismatch)
             _log.warning("kanban pool: release of %s: actual not recorded: %s", rid, exc)
             return True
+        if strict:
+            raise
         _log.warning("kanban pool: alloc_client release of %s failed (TTL bounds it): %s", rid, exc)
         return False
 
@@ -912,9 +919,11 @@ def reservation_for_run(conn, task_id: str, run_id: Optional[int]) -> Optional[s
     return run_reservation(conn, task_id, run_id)[0]
 
 
-def release_run_reservation(rid: str, via: Optional[str], footprint: Optional[Mapping] = None) -> bool:
+def release_run_reservation(conn, task_id: str, run_id: int, rid: str, via: Optional[str],
+                            footprint: Optional[Mapping] = None) -> bool:
     """End a run's reservation through whoever booked it. ``footprint`` (:func:`run_footprint_target`, None for a
-    run on no pool host): the release carries the use measured on its host as ``actual`` (t_26acfaa2)."""
+    run on no pool host): the release carries the use measured on its host as ``actual`` (t_26acfaa2). A release
+    allocd did not run is recorded on the run, and :func:`retry_owed_releases` runs it again."""
     actual = None
     if footprint is not None:
         try:
@@ -924,7 +933,44 @@ def release_run_reservation(rid: str, via: Optional[str], footprint: Optional[Ma
                       rid, footprint.get("host"), footprint.get("run_id"), exc)
     if via != VIA_ALLOC_CLIENT:
         return release_reservation(rid, actual=actual)
-    return release_alloc(rid, actual=actual)
+    try:
+        return release_alloc(rid, actual=actual, strict=True)
+    except Exception as exc:
+        _log.warning("kanban pool: release of %s (%s run %s) did not run, retried each tick: %s",
+                     rid, task_id, run_id, exc)
+        _record_release(conn, task_id, run_id, RELEASE_OWED_EVENT, {RESERVATION_KEY: rid, "actual": actual})
+        return False
+
+
+def _record_release(conn, task_id: str, run_id: int, kind: str, payload: Dict[str, Any]) -> None:
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli import kanban_db_connect as _kbc
+    with _kbc.write_txn(conn):
+        _kb._append_event(conn, task_id, kind, payload, run_id=run_id)
+
+
+def retry_owed_releases(conn, *, now: Optional[float] = None) -> int:
+    """Run again, each dispatcher tick, the run-end releases allocd did not run (Prism 12b1f9851818), until allocd
+    ends the row or says it is gone. Older ones are dropped: the row has lapsed by then. Returns how many ended."""
+    from hermes_cli.fleet_placement import alloc_client
+    since = (time.time() if now is None else now) - RESERVE_TTL_S - RENEW_EVERY_S
+    ended = 0
+    for task_id, run_id, payload in conn.execute(
+            "SELECT e.task_id, e.run_id, e.payload FROM task_events e WHERE e.kind = ? AND e.created_at > ? "
+            "AND NOT EXISTS (SELECT 1 FROM task_events r WHERE r.run_id = e.run_id AND r.kind = ?) ORDER BY e.id",
+            (RELEASE_OWED_EVENT, since, RELEASE_SETTLED_EVENT)).fetchall():
+        doc = json.loads(payload)
+        rid = doc[RESERVATION_KEY]
+        try:
+            released = release_alloc(rid, actual=doc.get("actual"), strict=True)
+        except alloc_client.Unreachable:
+            break                          # allocd is still down: one bounded try per tick, not one per row
+        except Exception as exc:           # refused: this row's fault, the next one may still go
+            _log.debug("kanban pool: owed release of %s refused, retried next tick: %s", rid, exc)
+            continue
+        _record_release(conn, task_id, run_id, RELEASE_SETTLED_EVENT, {RESERVATION_KEY: rid, "released": released})
+        ended += 1
+    return ended
 
 
 # t_26acfaa2 (FWA footprints): on the pool host every command of a placed run ran inside a systemd scope: the logind
