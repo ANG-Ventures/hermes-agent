@@ -805,6 +805,8 @@ def _one_gateway_tick(monkeypatch) -> _Chat:
     return chat
 
 
+@pytest.mark.slow_test(180, reason="three ticks of the gateway loop, each several calls answered by the other home in "
+                                   "a child process; 59 to 63 s measured on a pool host at load 240")
 def test_the_running_gateway_tells_the_chat_about_a_card_worked_on_the_boards_home(hosts, monkeypatch):
     from hermes_cli import kanban_db_notify as kbn
     _board_on_b_stale_copy_on_a(hosts)
