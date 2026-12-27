@@ -11,6 +11,8 @@ Design (spec D-5/D-8/D-10/D-13):
 - status: pending -> inflight (leased) -> done | dead. A reaper returns an expired-lease
   inflight row to pending; it increments attempts ONLY if a model_verdict=fault was recorded
   (an environmental/no-verdict crash does NOT burn the retry budget — D-10).
+- A row that a delete holds is inflight too, with model_verdict = held_by_delete(...). Only that
+  delete gives it back; when its lease expires the reaper removes it and writes a ledger line.
 - Idempotency: enqueue of a duplicate idem_key is a no-op (INV-5); the WRITE path (the drain
   worker) is responsible for the exactly-once reconcile against the store by idem_key.
 - Durability: WAL mode + synchronous=NORMAL; a committed enqueue survives a process crash
@@ -26,11 +28,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
 import time
 from typing import Any, Collection, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS capture_queue (
@@ -100,6 +105,31 @@ def conclude_idem_key(user_id: str, agent_id: str, text: str, host: str = "") ->
     h.update(b"\x1f")
     h.update(" ".join((text or "").split()).encode("utf-8"))
     return h.hexdigest()
+
+
+_DELETE = "delete:"  # how the model_verdict of a row that a delete holds starts
+
+
+def held_by_delete(ledger: Any, agent_id: str) -> str:
+    """The model_verdict of a row that a delete holds, with what the reaper needs if that process dies:
+    the file is shared by every profile, so the reaper may be another one than the caller's."""
+    return _DELETE + json.dumps({"ledger": str(ledger), "agent_id": agent_id})
+
+
+def append_ledger(path: Any, record: Dict[str, Any]) -> None:
+    """Append one JSONL record to a destructive ledger (0o600) and fsync."""
+    newfile = not os.path.exists(path)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        if newfile:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        os.write(fd, (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 class CaptureQueue:
@@ -359,9 +389,11 @@ class CaptureQueue:
         was a real model fault -> treat as a retry (++attempts, may dead-letter). If NO verdict
         (or 'ok' with no mark_done -> shouldn't happen but treat safe), it's an environmental
         orphan (crash before/at the model call) -> back to pending WITHOUT ++attempts (no
-        poison-loop). exclude: keys a live worker of this process still holds. Returns counts."""
+        poison-loop). A row that a delete held is removed: its process died, the store may have
+        deleted the memory, and sending the row would bring it back. exclude: keys a live worker of
+        this process still holds. Returns counts."""
         now = time.time() if now is None else now
-        counts = {"requeued_env": 0, "requeued_fault": 0, "dead": 0}
+        counts = {"requeued_env": 0, "requeued_fault": 0, "dead": 0, "dropped": 0}
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -373,7 +405,10 @@ class CaptureQueue:
             for r in rows:
                 if r["idem_key"] in exclude:
                     continue
-                if r["model_verdict"] == "fault":
+                if (r["model_verdict"] or "").startswith(_DELETE):
+                    self._drop_held(conn, r["idem_key"], r["model_verdict"], now)
+                    counts["dropped"] += 1
+                elif r["model_verdict"] == "fault":
                     attempts = r["attempts"] + 1
                     if attempts >= max_attempts:
                         conn.execute(
@@ -407,6 +442,19 @@ class CaptureQueue:
             raise
         finally:
             conn.close()
+
+    @staticmethod
+    def _drop_held(conn: sqlite3.Connection, key: str, held: str, now: float) -> None:
+        """Ledger line first: a crash in between writes it twice, never not at all."""
+        by = json.loads(held[len(_DELETE):])
+        logger.error("a delete of %s died before its answer; the queued save of it is dropped", key)
+        try:
+            append_ledger(by["ledger"], {"ts": now, "agent_id": by["agent_id"], "op": "delete", "mode": "id", "id": key,
+                                         "queued_save_dropped": True, "outcome": "unknown",
+                                         "error": "the process died before the store's answer"})
+        except OSError as e:  # e.g. that profile is gone; the row must still never be sent
+            logger.error("no ledger line for the dropped save of %s: %s", key, e)
+        conn.execute("DELETE FROM capture_queue WHERE idem_key=?", (key,))
 
     @staticmethod
     def _scope_clause(kinds: Optional[tuple], target: Optional[str] = None):
