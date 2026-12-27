@@ -7,9 +7,10 @@ from typing import Any, Optional
 from agent.duet_receipt import has_derived
 
 try:
-    from plugins.blackbox import card, store
+    from plugins.blackbox import card, seats, store
 except Exception:  # pragma: no cover - other blackbox modules may load later.
     card = None  # type: ignore[assignment]
+    seats = None  # type: ignore[assignment]
     store = None  # type: ignore[assignment]
 
 
@@ -251,6 +252,16 @@ def _handle_session() -> str:
     return line
 
 
+def _handle_seats(parts: list[str]) -> str:
+    """Seat, attempt and cache figures of each recent call in this channel, switches marked."""
+    platform, chat_id = _current_channel()
+    if not platform or not chat_id:
+        return _NO_TURNS
+    view = seats.view  # ty: ignore[missing-union-attribute]
+    return view(_recorded_platforms(platform), chat_id, parts[1] if len(parts) > 1 else "",
+                _session_value("HERMES_SESSION_KEY"))
+
+
 def _parse_top_n(parts: list[str]) -> int:
     if len(parts) < 2:
         return 5
@@ -346,6 +357,8 @@ def handle_cost(raw_args: str) -> str:
         subcommand = parts[0].lower()
         if subcommand == "session":
             return _handle_session()
+        if subcommand == "seats":
+            return _handle_seats(parts)
         if subcommand == "top":
             return _handle_top(parts)
         if subcommand == "debug":
@@ -403,7 +416,7 @@ def register(ctx) -> None:
         "cost",
         handler=handle_cost,
         description="Show blackbox telemetry costs for this channel. "
-                    "Subcommands: <turn_id> | session | top [N] | debug | "
+                    "Subcommands: <turn_id> | session | seats [N] | top [N] | debug | "
                     "reprice [--apply] [--limit=N].",
-        args_hint="[id|session|top N|debug|reprice [--apply]]",
+        args_hint="[id|session|seats N|top N|debug|reprice [--apply]]",
     )
