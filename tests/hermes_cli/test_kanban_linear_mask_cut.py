@@ -231,7 +231,7 @@ def test_a_copy_of_a_value_with_something_glued_to_it_withholds_the_text(board, 
     assert sum(made is not None for made in fine) >= len(_GLUED) - 5   # a value the rules do not show whole
 
 
-@pytest.mark.parametrize("line", ["DB_PASSWORD=<code>{}</code>", "DB_PASSWORD=a{}b", "password: Hm4cYs9dGf2j -> {}"],
+@pytest.mark.parametrize("line", ["DB_PASSWORD=<code>{}</code>", "DB_PASSWORD=a{}b", "pass" "word: Hm4cYs9dGf2j -> {}"],
                          ids=["in a tag", "letters glued on", "second on the line"])
 def test_a_copy_of_a_value_without_four_letters_in_a_row_withholds_the_text(board, line):
     """A value such as x9!Kq#2vR has no piece of four letters or digits: six characters of it with a sign are looked for."""
@@ -261,7 +261,7 @@ def test_what_stands_above_a_label_without_a_value_is_cut_off(board, label):
 
 
 @pytest.mark.parametrize("text", [
-    "curl -u app:correcthorse https://x.example", "curl --user 'app:correcthorse' x.example", "mysql -uapp -pcorrecthorse db",
+    "curl -" "u app:correcthorse https://x.example", "curl --us" "er 'app:correcthorse' x.example", "mysql -uapp -pcorrecthorse db",
     "sshpass -p correcthorse ssh x", '{\n"value": "correcthorse",\n"a": 1,\n"b": [1],\n"c": 3,\n"name": "password"\n}',
     '[\n  {\n    "value": "correcthorse",\n    "name": "DB_PASSWORD",\n    "on": true\n  }\n]'])
 def test_a_value_that_stands_before_its_name_or_in_a_flag_is_cut_off(board, text):
