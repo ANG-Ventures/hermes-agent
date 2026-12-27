@@ -315,17 +315,17 @@ def _child_status(w: RunWorker) -> Optional[int]:
 
 def _exit_seen(conn: sqlite3.Connection, w: RunWorker) -> tuple[str, Optional[int]]:
     """``(kind, code)`` of the gone process ``w``, from evidence that names it; else ``("unknown", None)``."""
-    from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_dispatch import _exit_code_kind
-    from hermes_cli.kanban_worker_exit import exit_file, read_exit_process
+    from hermes_cli.kanban_worker_exit import exit_file, read_signed_exit
 
     status = _child_status(w)
     if status is not None and status < 0:   # a receipt is written before the exit: the signal came after it
         return "signaled", -status
     path = _file(conn)
-    signed = read_exit_process(exit_file(Path(path), w.task_id, w.run_id)) if path else None
+    signed = read_signed_exit(exit_file(Path(path), w.task_id, w.run_id)) if path else None
     if signed is not None and signed[0] == w.pid and _same_process(signed[1], w.fingerprint):
-        return kb._classify_run_exit(conn, w.task_id, w.run_id, 0)   # pid 0: the receipt only
+        code, by_signal = signed[2:]
+        return ("signaled", code - 128) if by_signal else _exit_code_kind(code)
     return ("unknown", None) if status is None else _exit_code_kind(status)
 
 

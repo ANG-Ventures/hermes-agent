@@ -302,11 +302,15 @@ def _read_receipt(path: Path) -> dict:
         return {}
 
 
-def read_exit_status(path: Path) -> int | None:
-    code = _read_receipt(path).get("exit_code")
+def _exit_status(receipt: dict) -> int | None:
+    code = receipt.get("exit_code")
     if type(code) is int and 0 <= code <= 255:
         return code
     return None
+
+
+def read_exit_status(path: Path) -> int | None:
+    return _exit_status(_read_receipt(path))
 
 
 def read_exit_class(path: Path) -> str | None:
@@ -315,11 +319,14 @@ def read_exit_class(path: Path) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def read_exit_process(path: Path) -> tuple[int, str] | None:
-    """``(pid, start fingerprint)`` of the process that signed the receipt; None for an unsigned one."""
-    signed = _read_receipt(path).get("process")
-    if isinstance(signed, dict) and type(signed.get("pid")) is int and isinstance(signed.get("started_at"), str):
-        return signed["pid"], signed["started_at"]
+def read_signed_exit(path: Path) -> tuple[int, str, int, bool] | None:
+    """``(pid, start fingerprint, exit code, ended by a signal)`` of the process that signed the receipt; None for an
+    unsigned one. One read: another worker of the run may replace the file at any time."""
+    receipt = _read_receipt(path)
+    signed, code = receipt.get("process"), _exit_status(receipt)
+    if (code is not None and isinstance(signed, dict) and type(signed.get("pid")) is int
+            and isinstance(signed.get("started_at"), str)):
+        return signed["pid"], signed["started_at"], code, code > 128 and receipt.get("exit_class") == "signaled"
     return None
 
 

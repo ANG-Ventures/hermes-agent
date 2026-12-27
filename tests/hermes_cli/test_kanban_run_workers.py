@@ -24,6 +24,7 @@ from hermes_cli import kanban_linear_intake as intake
 from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_records as kr
 from hermes_cli import kanban_run_workers as krw
+from hermes_cli import kanban_worker_exit as kwe
 from hermes_cli.kanban_db_connect import on_commit
 from hermes_cli.kanban_worker_exit import exit_file, write_exit_status
 
@@ -336,24 +337,41 @@ def test_what_a_run_with_two_processes_leaves_has_no_owner(conn, worker, caplog,
                                                 (run_id,)).fetchone()[0]
 
 
-def test_a_signed_receipt_goes_to_the_process_that_signed_it(home, conn, tmp_path):
-    """Nobody here is the parent of these two: the state after a gateway restart."""
+@pytest.mark.parametrize("race", [False, True])
+def test_a_signed_receipt_goes_to_the_process_that_signed_it(conn, monkeypatch, race):
+    """Nobody here retained these two: the state after a gateway restart. ``race``, Prism bdd21cc00c68: the other
+    worker replaces the shared receipt as soon as the first one's has been read."""
     tid, run_id = _claimed(conn)
     path = exit_file(kb.kanban_db_path(), tid, run_id)
     path.parent.mkdir(exist_ok=True)
     env = {**os.environ, "HERMES_KANBAN_EXIT_FILE": str(path), "HERMES_KANBAN_TASK": tid,
            "HERMES_KANBAN_RUN_ID": str(run_id), "PYTHONPATH": os.getcwd()}
     code = ("import sys; from hermes_cli import kanban_worker_exit as x; sys.stdin.read(); "
-            "x.write_exit_status(int(sys.argv[1]))")
+            "x.write_exit_status(int(sys.argv[1])); sys.exit(int(sys.argv[1]))")
     procs = [subprocess.Popen([sys.executable, "-c", code, str(n)], stdin=subprocess.PIPE, env=env) for n in (5, 6)]
-    for proc in procs:
+    five, six = procs
+
+    def leave(proc):
+        proc.stdin.close()
+        proc.wait()
+    for proc in (six, five):   # the run names the last one, which the reaper reads first
         assert kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
     _finish(conn, tid, run_id)
-    for proc in reversed(procs):   # the first one signs last
-        proc.stdin.close()
-        assert proc.wait() == 0
+    if not race:
+        leave(six)
+    leave(five)   # its receipt is the one on disk
+    read = kwe._read_receipt
+
+    def then_the_other_leaves(file):
+        receipt = read(file)
+        if six.returncode is None and receipt.get("exit_code") == 5:
+            leave(six)
+        return receipt
+    monkeypatch.setattr(kwe, "_read_receipt", then_the_other_leaves)
     kbd.reap_terminal_workers(conn)
-    assert _exits(conn, run_id) == [(procs[0].pid, "ended", "nonzero", 5), (procs[1].pid, "ended", "lost", None)]
+    assert (five.returncode, six.returncode) == (5, 6)
+    assert _exits(conn, run_id) == [(six.pid, "ended", *(("nonzero", 6) if race else ("lost", None))),
+                                    (five.pid, "ended", "nonzero", 5)]
 
 
 @pytest.mark.parametrize("stamped", [False, True])
