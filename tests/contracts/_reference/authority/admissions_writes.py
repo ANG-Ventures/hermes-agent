@@ -9,12 +9,12 @@ from typing import Any, Iterable, Literal, Mapping
 
 from persistence.authority.admissions import (
     ANY_HEAD, AdmissionRecord, AdmissionWait, CapturedResult, AdmissionGate, ClaimedAdmission, SteerTransfers,
-    TurnBoundary, check_batch, check_return_batch, merged_wait, raise_gate, steer_replayed, stopped_result, wait_values, wait_view)
+    TurnBoundary, batch_after, check_batch, check_return_batch, has_facts, merged_wait, raise_gate, steer_replayed, stopped_result, wait_values, wait_view)
 from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import AuthorityRefusal
 
 from .._authority import session_runtime
-from ..gateway.turn_facts import order_key
+from ..gateway.turn_facts import hold_overtaking, join_key, queued_rows
 from . import admissions_rows as rows
 from .admissions_results import close_discarded_turn, compact_result, encode_result
 
@@ -45,15 +45,15 @@ class AdmissionWritesMixin:
                 raise rows.unknown("worker_execution", session_id)
             if blocked or workers:
                 return None
-            queued = sorted((row for row in session_rows if row["status"] == "queued"), key=lambda row: order_key(staged.scope, row))
-            first = queued[0] if queued else None
+            queue = queued_rows(staged.scope, authority, session_id)
+            first = authority["admissions"][queue[0].admission_id] if queue else None
             if head is not ANY_HEAD and (first["admission_id"] if first is not None else None) != head:
                 return False
             if first is None:
                 return None
-            siblings = queued[1:1 + len(batch)]
-            if batch and (first["intent"] == "redirect" or tuple(row["admission_id"] for row in siblings) != batch):
+            if batch and batch_after(queue, len(batch)) != batch:
                 return False
+            siblings = [authority["admissions"][sibling] for sibling in batch]
             if rows.held_requests(authority, session_id) & {row["request_id"] for row in (first, *siblings)}:
                 raise AuthorityRefusal("queue_held")
             entry = session_runtime(authority, rows._bound_id(session_id))
@@ -244,10 +244,17 @@ class AdmissionWritesMixin:
             if any(row["status"] == "unknown" for row in old_rows):
                 return []
             moved = [row for row in old_rows if row["status"] == "queued" and row["principal_id"][:len(principal_prefix)] == principal_prefix]
+            ids = {row["admission_id"] for row in moved}
+            arrived = [row for row in queued_rows(staged.scope, authority, old_session_id) if row.admission_id in ids]
+            before = [*queued_rows(staged.scope, authority, new_session_id), *arrived]
             for row in moved:
                 row.update(target_session_id=new_session_id, lineage=[new_session_id], digest=rows.digest(new_session_id, row["payload"], row["intent"]))
             if moved:
                 rows.add_held(authority, new_session_id, rows.held_requests(authority, old_session_id) & {row["request_id"] for row in moved})
+                if has_facts(before):
+                    for key in dict.fromkeys(row.coalesce_key for row in arrived if row.coalesce_key is not None):
+                        before = join_key(staged.scope, authority, new_session_id, key, before)
+                    hold_overtaking(staged.scope, authority, new_session_id, before)
                 for sid in (old_session_id, new_session_id):
                     rows.bump_revision(authority, sid)
             return [row["admission_id"] for row in moved]

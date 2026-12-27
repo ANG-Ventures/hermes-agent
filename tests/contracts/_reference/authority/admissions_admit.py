@@ -21,9 +21,12 @@ from persistence.authority.admissions import (
     CarrierRewind,
     QueuedFold,
     QueuedReplacement,
+    QueuedRow,
     RetryRewriteRefused,
     TranscriptRewrite,
+    before_admission,
     budget_depth,
+    check_facts,
     raise_gate,
 )
 from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX, ADMISSION_WAKE_MAX, ADMITTED_REQUEST_CONFLICT, admission_fingerprint
@@ -82,6 +85,7 @@ class AdmitMixin:
               facts: AdmissionFacts | None = None) -> tuple[AdmissionRecord, bool]:
         if hold_result is not None:  # stamped only by the write that creates the row
             hold_result.held, hold_result.kept, hold_result.coalesced = False, False, ()
+        check_facts(facts)
         for value in (principal_id, session_id, request_id):
             rows.text(value)
         if intent not in ("queue", "steer", "redirect"):
@@ -105,25 +109,23 @@ class AdmitMixin:
                     if saved is None or json.loads(saved) != replaces.admission_id:
                         raise AuthorityRefusal("admission_conflict")
                 return rows.record(old), False
-            stored = self._tables().get("admission_facts", {})
-            queued = [stored.get(row["admission_id"], {}) for row in rows.session_rows(authority, session_id) if row["status"] == "queued"]
-            depth = budget_depth(((fact.get("author_kind"), fact.get("coalesce_key")) for fact in queued), facts)
+            queue = turn_facts.queued_rows(self._tables(), authority, session_id)
+            depth = budget_depth(((row.author_kind, row.coalesce_key) for row in queue), facts)
             if depth >= (ADMISSION_WAKE_MAX if facts is not None and facts.is_wake else ADMISSION_QUEUE_MAX):
                 raise AuthorityRefusal("queue_full")
             raise_gate(gate)
             self._run_extras(authority, principal_id, session_id, request_id, replaces, supersedes, api_target, rewrite, hosted, fold)
             authority = state.snapshot
             held = rows.held_requests(authority, session_id)
-            for previous in (replaces and replaces.admission_id, supersedes, fold and fold.admission_id):
-                if previous is not None and rows.admission(authority, previous)["request_id"] in held:
+            named = [previous for previous in (replaces and replaces.admission_id, supersedes, fold and fold.admission_id) if previous is not None]
+            same_key = [row for row in queue if facts is not None and row.coalesce_key == facts.coalesce_key is not None]
+            coalesced = tuple(row.admission_id for row in same_key if row.admission_id not in named)
+            for previous in (*named, *coalesced):
+                if rows.admission(authority, previous)["request_id"] in held:
                     rows.add_held(authority, session_id, (request_id,))
             if inherits_hold_from is not None and request_id in rows.held_requests(authority, inherits_hold_from):
                 rows.add_held(authority, session_id, (request_id,))
-            replaced = turn_facts.queued_ids(self._tables(), authority, session_id, facts.coalesce_key) if facts is not None and facts.coalesce_key else []
-            rank = turn_facts.order_key(self._tables(), authority["admissions"][replaced[0]])[2] if replaced else None
-            for previous in replaced:
-                if authority["admissions"][previous]["request_id"] in rows.held_requests(authority, session_id):
-                    rows.add_held(authority, session_id, (request_id,))
+            for previous in coalesced:
                 authority["admissions"][previous].update(status="terminal", outcome="cancelled")
             kept = resumes_hold
             if (resumes_hold and not any(row["status"] == "unknown" for row in rows.session_rows(authority, session_id))
@@ -140,11 +142,13 @@ class AdmitMixin:
             }
             if facts is not None:
                 turn_facts.store_facts(self._tables(), admission_id=admission_id, author_kind=facts.author_kind, wake_kind=facts.wake_kind,
-                                       coalesce_key=facts.coalesce_key, rank=rank)
-            turn_facts.hold_overtaking(self._tables(), authority, session_id, admission_id)
+                                       coalesce_key=facts.coalesce_key, rank=same_key[0].order[2] if same_key else None)
+            new = QueuedRow(admission_id, request_id, intent, 0, facts and facts.author_kind)
+            before = before_admission(queue, (*named, *coalesced), new, rows.held_requests(authority, session_id))
+            turn_facts.hold_overtaking(self._tables(), authority, session_id, before)
             if hold_result is not None:
                 hold_result.held, hold_result.kept = request_id in rows.held_requests(authority, session_id), kept
-                hold_result.coalesced = tuple(replaced)
+                hold_result.coalesced = coalesced
             return rows.record(row), True
 
     def _run_extras(self, authority: dict[str, Any], principal_id: str, session_id: str, request_id: str, replaces: QueuedReplacement | None, supersedes: str | None,

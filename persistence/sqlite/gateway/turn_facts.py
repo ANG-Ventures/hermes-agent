@@ -5,7 +5,7 @@ from __future__ import annotations
 import secrets
 import time
 
-from persistence.authority.admissions import claim_order, moved_places, overtakes_hold
+from persistence.authority.admissions import QueuedRow, moved_places, overtakes_hold
 from persistence.gateway.turn_facts import TurnFacts
 
 from .._backend import SQLiteStore, register_repository, translated
@@ -70,22 +70,22 @@ CLAIM_ORDER = """ORDER BY a.intent='redirect' DESC, COALESCE(f.author_kind, 'per
                  COALESCE(f.rank, a.seq), a.seq"""
 
 
-def _waiting(conn, session_id, *, redirects):
-    return [(row['admission_id'], row['request_id']) for row in conn.execute(
-        f"SELECT a.admission_id, a.request_id, a.intent {QUEUED} {CLAIM_ORDER}", (session_id,))
-            if redirects or row['intent'] != 'redirect']
+def queued_rows(conn, session_id):
+    """The session's queued rows in claim order."""
+    return [QueuedRow(*row) for row in conn.execute(
+        f"SELECT a.admission_id, a.request_id, a.intent, a.seq, f.author_kind, f.coalesce_key, f.rank {QUEUED} {CLAIM_ORDER}",
+        (session_id,))]
 
 
-def hold_overtaking(conn, session_id, admission_id, before=None):
-    """Hold what the admission or the move of *admission_id* put ahead of a row a Stop holds (``overtakes_hold``).
-    ``before`` is the queue before the move; an admitted row was in none. An admitted redirect runs past a Stop
-    on rows that are not redirects, so only a move compares redirects."""
+def set_places(conn, places):
+    conn.executemany('UPDATE admission_facts SET rank=? WHERE admission_id=?', [(rank, key) for key, rank in places.items()])
+
+
+def hold_overtaking(conn, session_id, before):
+    """Hold what a write put ahead of a row a Stop holds (``overtakes_hold``): *before* is the order it found."""
     held = held_requests(conn, session_id)
     if held:
-        after = _waiting(conn, session_id, redirects=before is not None)
-        if before is None:
-            before = [row for row in after if row[0] != admission_id]
-        add_held(conn, session_id, overtakes_hold(before, after, held))
+        add_held(conn, session_id, overtakes_hold(before, queued_rows(conn, session_id), held))
 
 
 def _move(conn, admission_id, before):
@@ -94,15 +94,12 @@ def _move(conn, admission_id, before):
     if row is None:
         return False
     # A row without facts has nowhere to store a place, so it neither moves nor serves as the target.
-    queue = [(r['admission_id'], claim_order(intent=r['intent'], author_kind=r['author_kind'], rank=r['rank'], seq=r['seq']))
-             for r in conn.execute(f"""SELECT a.admission_id, a.intent, a.seq, f.author_kind, f.rank {QUEUED}
-                                       AND f.admission_id IS NOT NULL {CLAIM_ORDER}""", (row[0],))]
-    places = moved_places(queue, admission_id, before)
+    queue = queued_rows(conn, row[0])
+    places = moved_places([(r.admission_id, r.order) for r in queue if r.author_kind is not None], admission_id, before)
     if places is None:
         return False
-    before = _waiting(conn, row[0], redirects=True)
-    conn.executemany('UPDATE admission_facts SET rank=? WHERE admission_id=?', [(rank, key) for key, rank in places.items()])
-    hold_overtaking(conn, row[0], admission_id, before)
+    set_places(conn, places)
+    hold_overtaking(conn, row[0], queue)
     return True
 
 

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from persistence import AuthorityRefusal
-from persistence.authority.admissions import AdmissionFacts, AdmissionHold, QueuedReplacement
+from persistence.authority.admissions import AdmissionFacts, AdmissionHold, QueuedFold, QueuedReplacement
 from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX, ADMISSION_WAKE_MAX
 from persistence.conversation.sessions import NewSession
 
@@ -145,10 +145,31 @@ def test_a_batch_is_the_rows_after_the_head_in_claim_order(queue):
     assert queue.drain() == ["p2", "p1", "w1"]
 
 
-def test_a_redirect_starts_alone(queue):
-    redirect, follower = queue.admit("r1", intent="redirect"), queue.admit("a")
+@pytest.mark.parametrize("facts", [(PERSON, PERSON), (None, PERSON), (PERSON, None)])
+def test_a_redirect_starts_alone(queue, facts):
+    redirect, follower = queue.admit("r1", facts[0], intent="redirect"), queue.admit("a", facts[1])
     assert queue.claim(head=redirect.admission_id, batch=(follower.admission_id,)) is False
     assert queue.claim(head=redirect.admission_id).batch == ()
+
+
+def test_without_facts_a_redirect_starts_with_the_rows_admitted_after_it(queue):
+    queue.admit("earlier")
+    redirect, a, r2 = queue.admit("r1", intent="redirect"), queue.admit("a"), queue.admit("r2", intent="redirect")
+    # CONTRACT: the rule from before facts: the followers are the later rows by admission, whatever their intent.
+    assert queue.claim(head=redirect.admission_id, batch=(r2.admission_id,)) is False
+    claimed = queue.claim(head=redirect.admission_id, batch=(a.admission_id, r2.admission_id))
+    assert [claimed.request_id, *(row.request_id for row in claimed.batch)] == ["r1", "a", "r2"]
+    assert [row.request_id for row in queue.pending() if row.status == "queued"] == ["earlier"]
+
+
+def test_the_claim_refuses_a_batch_that_joins_a_person_with_a_wake_they_overtook(queue):
+    w1, p1, w2 = queue.admit("w1", WAKE), queue.admit("p1", PERSON), queue.admit("w2", WAKE)
+    assert queue.claim(head=p1.admission_id, batch=(w1.admission_id,)) is False
+    assert queue.claim(head=p1.admission_id, batch=(w1.admission_id, w2.admission_id)) is False
+    assert [row.status for row in queue.pending()] == ["queued"] * 3
+    # A wake admitted after the person still starts with them.
+    queue.store.admissions.cancel(epoch=queue.epoch, admission_id=w1.admission_id)
+    assert [row.request_id for row in queue.claim(head=p1.admission_id, batch=(w2.admission_id,)).batch] == ["w2"]
 
 
 def _picked(queue, monkeypatch):
@@ -239,11 +260,21 @@ def test_a_key_joins_only_queued_rows_of_its_own_session(queue):
     assert len(queue.store.admissions.list(session_id="sess-other")) == 1
 
 
-@pytest.mark.parametrize("facts", [("nobody", None, None), ("person", None, "card:a"), ("wake", None, ""), ("wake", None, "k" * 1025)])
+@pytest.mark.parametrize("facts", [
+    ("nobody", None, None), (None, None, None), (7, None, None), (["wake"], None, None), ({}, None, None),
+    ("person", None, "card:a"), ("wake", None, ""), ("wake", None, "k" * 1025), ("wake", None, 7), ("wake", None, ["k"]),
+    ("wake", 7, None), ("wake", "", None), ("wake", "k" * 100_000, None), ("wake", ["kanban"], None),
+    ("wake", "\ud800", None), ("wake", None, "\ud800")])
 def test_facts_outside_the_vocabulary_are_invalid_params(facts):
     with pytest.raises(AuthorityRefusal) as refused:
         AdmissionFacts(*facts)
     assert refused.value.reason == "invalid_params"
+
+
+@pytest.mark.parametrize("facts", ["wake", 7, {"author_kind": "wake"}, ("wake", None, None), AdmissionFacts, False])
+def test_facts_of_another_type_are_invalid_params_and_queue_nothing(queue, facts):
+    assert queue.refused("w1", facts) == "invalid_params"
+    assert queue.pending() == []
 
 
 # ── limits ────────────────────────────────────────────────────────────────────
@@ -412,3 +443,151 @@ def test_replacing_a_held_row_holds_nothing_else(queue, way):
     assert first.request_id == "ahead"
     queue.store.admissions.settle(epoch=queue.epoch, admission_id=first.admission_id, generation=first.generation, outcome="completed")
     _assert_held(queue)
+
+
+def _extras(way, row):
+    return {"edited": {"replaces": QueuedReplacement(row.admission_id)}, "superseded": {"supersedes": row.admission_id},
+            "folded": {"fold": QueuedFold(row.admission_id, frozenset())}}.get(way, {})
+
+
+@pytest.mark.parametrize("way", ["same key", "edited", "superseded"])
+def test_a_replacement_that_also_names_the_held_wake_takes_its_place(queue, way):
+    held = queue.admit("w1", _card("card:a"))
+    queue.store.admissions.hold_queue(epoch=queue.epoch, session_id=SESSION, request_ids=["w1"])
+    queue.admit("later", WAKE)
+    outcome = AdmissionHold()
+    queue.admit("w1-new", _card("card:a"), hold_result=outcome, **_extras(way, held))
+    # CONTRACT: ``coalesced`` leaves out the row the caller named: it already knows that one is gone.
+    assert outcome.held and outcome.coalesced == ((held.admission_id,) if way == "same key" else ())
+    _assert_held(queue)
+    queue.store.admissions.release_queue_hold(epoch=queue.epoch, session_id=SESSION)
+    assert queue.drain() == ["w1-new", "later"]
+
+
+@pytest.mark.parametrize("new", [None, PERSON, WAKE, _card("card:b"), AdmissionFacts("goal")])
+@pytest.mark.parametrize("old", [PERSON, WAKE, _card("card:a")])
+@pytest.mark.parametrize("way", ["edited", "superseded"])
+def test_a_stopped_place_stays_stopped_whatever_replaces_the_row_in_it(queue, way, old, new):
+    held = queue.admit("held", old)
+    queue.store.admissions.hold_queue(epoch=queue.epoch, session_id=SESSION, request_ids=["held"])
+    queue.admit("later", PERSON if old is PERSON else WAKE)
+    queue.admit("card-b", _card("card:b"))
+    queue.admit("held-new", new, **_extras(way, held))
+    _assert_held(queue)
+
+
+def test_the_first_row_with_facts_keeps_the_place_it_replaces_stopped(queue):
+    held = queue.admit("held")
+    queue.store.admissions.hold_queue(epoch=queue.epoch, session_id=SESSION, request_ids=["held"])
+    queue.admit("later")
+    queue.admit("held-new", PERSON, **_extras("edited", held))
+    _assert_held(queue)
+
+
+def test_a_stopped_redirects_place_stays_stopped(queue):
+    held = queue.admit("r1", PERSON, intent="redirect")
+    queue.store.admissions.hold_queue(epoch=queue.epoch, session_id=SESSION, request_ids=["r1"])
+    queue.admit("r2", PERSON, intent="redirect")
+    queue.admit("r1-new", PERSON, supersedes=held.admission_id)
+    _assert_held(queue)
+
+
+def test_a_fold_of_a_held_wake_keeps_its_place_stopped(queue):
+    payload = {"text": "done", "local_automation_v1": {"owner": SESSION, "identities": [["completion", "done"]]}}
+    held = queue.store.admissions.admit(epoch=queue.epoch, principal_id=PRINCIPAL, session_id=SESSION, request_id="done",
+                                        payload=payload, facts=_card("card:a"))[0]
+    queue.store.admissions.hold_queue(epoch=queue.epoch, session_id=SESSION, request_ids=["done"])
+    queue.admit("batch", _card("card:a"), **_extras("folded", held))
+    _assert_held(queue)
+
+
+@pytest.mark.parametrize("extras", [{}, {"intent": "redirect"}])
+def test_without_facts_an_edit_of_a_held_row_leaves_the_later_rows_as_they_were(queue, extras):
+    held = queue.admit("held", **extras)
+    queue.store.admissions.hold_queue(epoch=queue.epoch, session_id=SESSION, request_ids=["held"])
+    queue.admit("later", **extras)
+    queue.admit("held-new", **extras, **_extras("edited", held))
+    # CONTRACT: as before facts, the edited row goes to the back and the row that waited behind it runs.
+    assert queue.store.admissions.queue_hold(session_id=SESSION) == {"held", "held-new"}
+    assert queue.claim().request_id == "later"
+
+
+# ── a move into another session ───────────────────────────────────────────────
+
+
+NEXT = "sess-next"
+
+
+@pytest.fixture
+def moving(queue):
+    """``queue`` with a second session: ``moving(name, facts)`` admits there, ``moving()`` moves SESSION's rows there."""
+    queue.store.sessions.create(NewSession(session_id=NEXT, source="contract"))
+
+    def act(name=None, facts=None, **extras):
+        if name is None:
+            return queue.store.admissions.rehome_queued(epoch=queue.epoch, old_session_id=SESSION, new_session_id=NEXT, principal_prefix=PRINCIPAL)
+        return queue.store.admissions.admit(epoch=queue.epoch, principal_id=PRINCIPAL, session_id=NEXT, request_id=name,
+                                            payload={"text": name}, facts=facts, **extras)[0]
+    return act
+
+
+def _stop_next(queue, *names):
+    queue.store.admissions.hold_queue(epoch=queue.epoch, session_id=NEXT, request_ids=names)
+
+
+def _next_held(queue):
+    with pytest.raises(AuthorityRefusal) as refused:
+        queue.claim(NEXT)
+    return refused.value.reason == "queue_held"
+
+
+@pytest.mark.parametrize("facts,extras", [(PERSON, {}), (None, {}), (WAKE, {}), (PERSON, {"intent": "redirect"})])
+def test_a_row_moved_into_a_stopped_session_is_held_there(queue, moving, facts, extras):
+    queue.admit("moved", facts, **extras)  # older than the held row, so it sorts ahead of it even as a wake
+    moving("w1", WAKE)
+    _stop_next(queue, "w1")
+    assert len(moving()) == 1
+    assert queue.store.admissions.queue_hold(session_id=NEXT) == {"w1", "moved"}
+    assert _next_held(queue)
+
+
+def test_a_held_row_moved_in_holds_no_row_that_waits_there(queue, moving):
+    moving("p1", PERSON)
+    queue.admit("w1", WAKE)
+    queue.store.admissions.hold_queue(epoch=queue.epoch, session_id=SESSION, request_ids=["w1"])
+    moving()
+    assert queue.store.admissions.queue_hold(session_id=NEXT) == {"w1"}
+    assert queue.claim(NEXT).request_id == "p1"
+
+
+@pytest.mark.parametrize("moved_is_newer", [False, True])
+@pytest.mark.parametrize("stopped", [None, "here", "there"])
+def test_a_move_leaves_one_row_per_key_the_newest_in_the_first_place(queue, moving, moved_is_newer, stopped):
+    steps = [lambda: queue.admit("moved", _card("card:a")), lambda: moving("waiting", _card("card:a"))]
+    steps[moved_is_newer]()
+    moving("later", WAKE)
+    steps[not moved_is_newer]()
+    if stopped == "there":
+        _stop_next(queue, "waiting")
+    elif stopped == "here":
+        queue.store.admissions.hold_queue(epoch=queue.epoch, session_id=SESSION, request_ids=["moved"])
+    ids = moving()
+    kept, gone = ("moved", "waiting") if moved_is_newer else ("waiting", "moved")
+    assert [row.request_id for row in queue.pending(NEXT)] == (["later", kept])
+    # CONTRACT: the moved ids include one another row replaced there; its receipt shows a cancelled row.
+    replaced = queue.store.admissions.find(principal_id=PRINCIPAL, session_id=NEXT, request_id=gone)
+    assert (replaced.status, replaced.outcome) == ("terminal", "cancelled") and len(ids) == 1
+    if stopped:
+        assert _next_held(queue)
+        queue.store.admissions.release_queue_hold(epoch=queue.epoch, session_id=NEXT)
+    assert queue.drain(NEXT) == [kept, "later"]
+
+
+def test_without_facts_a_move_into_a_stopped_session_keeps_the_admission_order(queue, moving):
+    queue.admit("moved")
+    moving("waiting")
+    _stop_next(queue, "waiting")
+    moving()
+    # CONTRACT: as before facts, the older moved row runs and the held one stays.
+    assert queue.store.admissions.queue_hold(session_id=NEXT) == {"waiting"}
+    assert queue.claim(NEXT).request_id == "moved"

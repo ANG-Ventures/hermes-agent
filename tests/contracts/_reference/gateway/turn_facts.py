@@ -6,7 +6,7 @@ import secrets
 import time
 from dataclasses import replace
 
-from persistence.authority.admissions import claim_order, moved_places, overtakes_hold
+from persistence.authority.admissions import QueuedRow, moved_places, overtakes_hold, stand_in
 from persistence.core.errors import PermanentStoreError
 from persistence.gateway.turn_facts import TurnFacts
 
@@ -27,33 +27,31 @@ def store_facts(tables, *, admission_id, author_kind, wake_kind=None, coalesce_k
         'created_at': time.time()})
 
 
-def order_key(tables, row):
-    fact = tables.get('admission_facts', {}).get(row['admission_id'], {})
-    return claim_order(intent=row['intent'], author_kind=fact.get('author_kind'), rank=fact.get('rank'), seq=row['seq'])
-
-
-def _queued(tables, authority, session_id):
+def queued_rows(tables, authority, session_id):
     """The session's queued rows in claim order."""
-    return sorted((row for row in authority['admissions'].values() if row['status'] == 'queued'
-                   and row['target_session_id'] == session_id), key=lambda row: order_key(tables, row))
-
-
-def queued_ids(tables, authority, session_id, coalesce_key):
     facts = tables.get('admission_facts', {})
-    return [row['admission_id'] for row in _queued(tables, authority, session_id)
-            if facts.get(row['admission_id'], {}).get('coalesce_key') == coalesce_key]
+    return sorted((QueuedRow(row['admission_id'], row['request_id'], row['intent'], row['seq'],
+                             *(facts.get(row['admission_id'], {}).get(name) for name in ('author_kind', 'coalesce_key', 'rank')))
+                   for row in authority['admissions'].values()
+                   if row['status'] == 'queued' and row['target_session_id'] == session_id), key=lambda row: row.order)
 
 
-def _waiting(tables, authority, session_id, *, redirects):
-    return [(row['admission_id'], row['request_id']) for row in _queued(tables, authority, session_id)
-            if redirects or row['intent'] != 'redirect']
+def hold_overtaking(tables, authority, session_id, before):
+    held = admission_rows.held_requests(authority, session_id)
+    admission_rows.add_held(authority, session_id, overtakes_hold(before, queued_rows(tables, authority, session_id), held))
 
 
-def hold_overtaking(tables, authority, session_id, admission_id, before=None):
-    after = _waiting(tables, authority, session_id, redirects=before is not None)
-    if before is None:
-        before = [row for row in after if row[0] != admission_id]
-    admission_rows.add_held(authority, session_id, overtakes_hold(before, after, admission_rows.held_requests(authority, session_id)))
+def join_key(tables, authority, session_id, key, before):
+    """Leave the newest queued row under *key*, in the first one's place and hold."""
+    rows = [row for row in queued_rows(tables, authority, session_id) if row.coalesce_key == key]
+    newest = max(rows, key=lambda row: row.seq)
+    gone = [row for row in rows if row is not newest]
+    if admission_rows.held_requests(authority, session_id) & {row.request_id for row in gone}:
+        admission_rows.add_held(authority, session_id, (newest.request_id,))
+    for row in gone:
+        authority['admissions'][row.admission_id].update(status='terminal', outcome='cancelled')
+    tables['admission_facts'][newest.admission_id]['rank'] = rows[0].order[2]
+    return stand_in(before, [row.admission_id for row in gone], newest, admission_rows.held_requests(authority, session_id))
 
 
 def begin(tx, *, session_id, head_admission_id, owner_epoch, generation, cause, resume_of=None):
@@ -91,18 +89,16 @@ class InMemoryTurnFacts:
             row = authority['admissions'].get(admission_id)
             if row is None or row['status'] != 'queued':
                 return False
-            queue = [(other['admission_id'], order_key(staged.scope, other))
-                     for other in _queued(staged.scope, authority, row['target_session_id']) if other['admission_id'] in facts]
-            places = moved_places(queue, admission_id, before)
-            waiting = _waiting(staged.scope, authority, row['target_session_id'], redirects=True)
+            queue = queued_rows(staged.scope, authority, row['target_session_id'])
+            places = moved_places([(r.admission_id, r.order) for r in queue if r.author_kind is not None], admission_id, before)
             for key, rank in (places or {}).items():
                 facts[key]['rank'] = rank
-            hold_overtaking(staged.scope, authority, row['target_session_id'], admission_id, waiting)
+            hold_overtaking(staged.scope, authority, row['target_session_id'], queue)
             return places is not None
 
     def queued_with_key(self, *, session_id, coalesce_key):
         authority = authority_state(self._store, self._store.scope).snapshot
-        return next(iter(queued_ids(self._tables(), authority, session_id, coalesce_key)), None)
+        return next((row.admission_id for row in queued_rows(self._tables(), authority, session_id) if row.coalesce_key == coalesce_key), None)
 
     def stop(self, *, turn_id, cause, restart_id=None):
         row = self.get(turn_id)

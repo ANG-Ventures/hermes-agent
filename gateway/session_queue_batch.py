@@ -11,7 +11,7 @@ from gateway import session_queue_hold
 from gateway.config import Platform
 from gateway.session_completion_notes import _NOTED_PRODUCERS, _producer
 from gateway.session_operator import check_local_input, is_viewer_input
-from persistence.authority.admissions import claim_order
+from persistence.authority.admissions import claim_order, overtaken
 from persistence.core.errors import AuthorityRefusal
 from session_rules.automation import automation_descriptor
 
@@ -76,14 +76,6 @@ async def _validate(authority, ref, live, row):
         check_local_input(authority, ref, row)
 
 
-def _overtaken(row, batch):
-    """Whether *row* is a wake that a person's message in *batch*, admitted after it, runs ahead of. Joined, it
-    would ride in the turn that overtook it, so it keeps its own."""
-    people = (None, 'person')
-    return row.get('author_kind') not in people and any(
-        member.get('author_kind') in people and member['seq'] > row['seq'] for member in batch)
-
-
 async def ready_batch(authority, ref, live, pending):
     """Preflight every follower. A refusal is the follower's, never the head's."""
     queued = sorted((r for r in pending if r['status'] == 'queued'), key=session_queue_hold.queue_order)
@@ -98,7 +90,7 @@ async def ready_batch(authority, ref, live, pending):
         kind = _kind(live, row)
         if not kind or session_queue_hold.is_held(live, row['request_id']):
             break
-        if _overtaken(row, batch):
+        if overtaken(row.get('author_kind'), row.get('seq', 0), [(r.get('author_kind'), r.get('seq', 0)) for r in batch]):
             break
         name, key = kind
         if name not in keys and keys:

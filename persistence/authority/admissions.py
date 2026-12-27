@@ -8,10 +8,10 @@ Owner-memory checks arrive as data: ``gate`` is the ``GateRefusal`` the caller d
 from __future__ import annotations
 
 import builtins
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
-from typing import TYPE_CHECKING, Any, Literal, NewType, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NewType, Protocol, runtime_checkable
 
 from ..core.errors import AuthorityRefusal, Conflict
 from .vocabulary import AUTHOR_KINDS, DIGEST_KEY_PREFIX, STEERING
@@ -42,18 +42,25 @@ __all__ = [
     "GateRefusal",
     "QueuedFold",
     "QueuedReplacement",
+    "QueuedRow",
     "RetryRewriteRefused",
     "SteerEvidence",
     "SteerTransfers",
     "TranscriptRewrite",
     "TurnBoundary",
     "UnheldMedia",
+    "batch_after",
+    "before_admission",
     "budget_depth",
+    "check_facts",
     "claim_order",
+    "has_facts",
     "merged_wait",
     "moved_places",
+    "overtaken",
     "overtakes_hold",
     "raise_gate",
+    "stand_in",
     "steer_replayed",
     "stopped_result",
     "wait_values",
@@ -290,15 +297,23 @@ class AdmissionFacts:
     coalesce_key: str | None = None
 
     def __post_init__(self) -> None:
-        key = self.coalesce_key
-        if self.author_kind not in AUTHOR_KINDS or (key is not None and (
-                self.author_kind == "person" or not isinstance(key, str) or not 0 < len(key) <= 1024)):
+        words = [word for word in (self.wake_kind, self.coalesce_key) if word is not None]
+        if (not isinstance(self.author_kind, str) or self.author_kind not in AUTHOR_KINDS
+                or (self.author_kind == "person" and self.coalesce_key is not None)
+                or any(not isinstance(word, str) or not 0 < len(word) <= 1024 or word.encode(errors="ignore").decode() != word
+                       for word in words)):
             raise AuthorityRefusal("invalid_params", field="facts")
 
     @property
     def is_wake(self) -> bool:
         """Whether the row counts against ``ADMISSION_WAKE_MAX``, not ``ADMISSION_QUEUE_MAX``."""
         return _is_wake(self.author_kind)
+
+
+def check_facts(facts: AdmissionFacts | None) -> None:
+    """``admit``'s ``facts`` must be :class:`AdmissionFacts` or ``None``, else ``invalid_params``."""
+    if facts is not None and not isinstance(facts, AdmissionFacts):
+        raise AuthorityRefusal("invalid_params", field="facts")
 
 
 def _is_wake(author_kind: str | None) -> bool:
@@ -338,19 +353,76 @@ def moved_places(queue: Sequence[tuple[str, tuple[bool, bool, float, int]]], adm
     return {key: place for key, place in zip(group, sorted(keys[key][2] for key in group)) if keys[key][2] != place}
 
 
-def overtakes_hold(before: Sequence[tuple[str, str]], after: Sequence[tuple[str, str]], held: frozenset[str]) -> frozenset[str]:
-    """The request ids that an admission or a move put ahead of a held row. ``before`` and ``after`` are the queue in claim order (admission id, request id), without redirects for an admission, which never holds one; a row missing from ``before`` waited behind all of it, so an admission holds at most its own row. A Stop holds the rows queued when it lands and a later row waits behind them; one put ahead must be held too, or it would run in a stopped queue. ``seq`` cannot tell: a row that took another's place is newer than the rows it stands ahead of."""
+class QueuedRow(NamedTuple):
+    """One queued row as the order, the batch check and the hold rules read it. A row without facts has no ``author_kind``."""
+
+    admission_id: str
+    request_id: str
+    intent: str
+    seq: int
+    author_kind: str | None = None
+    coalesce_key: str | None = None
+    rank: float | None = None
+
+    @property
+    def order(self) -> tuple[bool, bool, float, int]:
+        """The row's :func:`claim_order`; its third part is the row's place."""
+        return claim_order(intent=self.intent, author_kind=self.author_kind, rank=self.rank, seq=self.seq)
+
+
+def has_facts(queue: Iterable[QueuedRow]) -> bool:
+    """Whether any row was admitted with facts. A queue of rows without any keeps the rules from before facts were stored."""
+    return any(row.author_kind is not None for row in queue)
+
+
+def overtaken(author_kind: str | None, seq: int, ahead: Iterable[tuple[str | None, int]]) -> bool:
+    """Whether this row is a wake that a person's row in ``ahead`` (each its ``author_kind`` and ``seq``), admitted after it, runs ahead of. Joined, it would ride in the turn that overtook it, so it keeps its own."""
+    people = (None, "person")
+    return author_kind not in people and any(kind in people and other > seq for kind, other in ahead)
+
+
+def batch_after(queue: Sequence[QueuedRow], size: int) -> tuple[str, ...]:
+    """The ``size`` rows (fewer when the queue is short) one execution may start with the head of ``queue`` (in claim order), empty when they may not start together: a redirect starts alone, and a wake never joins the person who overtook it. Without any facts a redirect still takes the rows admitted after it."""
+    head, *rest = queue
+    if head.intent == "redirect":
+        if has_facts(queue):
+            return ()
+        rest = sorted((row for row in rest if row.seq > head.seq), key=lambda row: row.seq)
+    rest = rest[:size]
+    ahead = [(row.author_kind, row.seq) for row in (head, *rest)]
+    return () if any(overtaken(kind, seq, ahead) for kind, seq in ahead) else tuple(row.admission_id for row in rest)
+
+
+def stand_in(queue: Sequence[QueuedRow], gone: Collection[str], row: QueuedRow, held: frozenset[str]) -> list[QueuedRow]:
+    """``queue`` without the rows ``gone`` that ``row`` replaces, and with ``row`` where the first held one stood: that place stays stopped. When none was held, ``row`` stays where ``queue`` has it, if it does."""
+    stopped = next((old.admission_id for old in queue if old.admission_id in gone and old.request_id in held), None)
+    if stopped is None:
+        return [old for old in queue if old.admission_id not in gone]
+    return [row if old.admission_id == stopped else old for old in queue
+            if old.admission_id == stopped or (old.admission_id not in gone and old.admission_id != row.admission_id)]
+
+
+def before_admission(queue: Sequence[QueuedRow], gone: Collection[str], row: QueuedRow, held: frozenset[str]) -> list[QueuedRow]:
+    """The queue an admission of ``row`` starts from, for :func:`overtakes_hold`: ``row`` stands in for the held row it replaces (:func:`stand_in`; not in a queue without any facts), else it waited behind every row, or behind the redirects when it is one, since a correction runs past a Stop on other rows."""
+    rest = [old for old in queue if old.admission_id not in gone]
+    if has_facts((*queue, row)):
+        rest = stand_in(queue, gone, row, held)
+    if row not in rest:
+        rest.insert(sum(old.intent == "redirect" for old in rest) if row.intent == "redirect" else len(rest), row)
+    return rest
+
+
+def overtakes_hold(before: Sequence[QueuedRow], after: Sequence[QueuedRow], held: frozenset[str]) -> frozenset[str]:
+    """The request ids a write put ahead of a held row they waited behind. ``before`` and ``after`` hold the same rows, in the order they waited and in claim order. A Stop holds the rows queued when it lands and a later row waits behind them; one put ahead must be held too, or it would run in a stopped queue. ``seq`` cannot tell: a row that took another's place is newer than the rows it stands ahead of."""
     def held_behind(order):
         behind, seen = {}, frozenset()
-        for admission_id, request_id in reversed(order):
-            behind[admission_id] = seen
-            if request_id in held:
-                seen |= {admission_id}
+        for row in reversed(order):
+            behind[row.admission_id] = seen
+            if row.request_id in held:
+                seen |= {row.admission_id}
         return behind
-    known = frozenset(before)
-    earlier, now = held_behind([*before, *(row for row in after if row not in known)]), held_behind(after)
-    return frozenset(request_id for admission_id, request_id in after
-                     if now[admission_id] - earlier[admission_id]) - held
+    earlier, now = held_behind(before), held_behind(after)
+    return frozenset(row.request_id for row in after if now[row.admission_id] - earlier[row.admission_id]) - held
 
 
 @dataclass(slots=True)
@@ -440,19 +512,19 @@ class AdmissionRepository(Protocol):
 
         The session's queue hold (:meth:`hold_queue`) changes only in the write that creates the row: a ``replaces``, ``supersedes`` or ``fold`` of a held request holds this request too, as does ``inherits_hold_from`` (a session whose queue hold names this request id: a route wake moved here), and ``resumes_hold`` (a person's new input) releases the hold unless an ``unknown`` admission is pending on the session or an ``unknown`` worker on its runtime lineage. An exact replay changes neither. ``hold_result`` (:class:`AdmissionHold`) receives that write's hold outcome.
 
-        ``facts`` are stored in the same write. A queued row of this session with the same ``coalesce_key`` is cancelled, as ``supersedes`` cancels one, and the new row takes its place and its hold. So each sender keeps its own receipt and its exact retry: the second's shows a new queued row (``created`` True), the first's a cancelled one. A claim returned, or an unread steer, whose key was admitted again meanwhile goes back beside that row until the next admission with the key. With or without facts, a new row that sorts ahead of a held row is held too (:func:`overtakes_hold`).
+        ``facts`` are stored in the same write. A queued row of this session with the same ``coalesce_key`` is cancelled, as ``supersedes`` cancels one, and the new row takes its place and its hold. So each sender keeps its own receipt and its exact retry: the second's shows a new queued row (``created`` True), the first's a cancelled one. A claim returned, or an unread steer, whose key was admitted again meanwhile goes back beside that row until the next admission with the key. A new row that sorts ahead of a held row is held too, and where any row has facts, a held row's place stays stopped whatever replaces the row in it: a row that waited behind it and would now run first is held (:func:`overtakes_hold`).
 
         The digest covers the target, the payload without the owner's ``surface_v1.client`` stamp and the client's ``client_turn_id`` (``vocabulary.retry_input``) and the intent; the stored payload keeps the stamp, and keeps ``client_turn_id`` only when no other input is pending on the target at the insert.
 
-        Order: identity texts, intent and payload encoding (``invalid_params``); the tombstone read on a retired target (epoch fence; an exact retry replays its tombstone with ``created`` False, an unseen identity is ``not_found``, another digest ``admission_conflict`` with :data:`ADMITTED_REQUEST_CONFLICT`); then one write: epoch, session (``not_found``), the (principal, target, request) row (another digest ``admission_conflict`` with :data:`ADMITTED_REQUEST_CONFLICT`; an exact live replay runs only the ``replaces`` check and returns ``created`` False), the queue cap (``queue_full`` at :data:`ADMISSION_QUEUE_MAX` queued rows, or :data:`ADMISSION_WAKE_MAX` for a wake, each counted by :func:`budget_depth`), ``gate`` (its refusal is raised when given; a callable is answered here, on every attempt), then the typed extras: ``replaces`` (the replaced row must still be queued, else ``admission_started``; it is cancelled and bound to this identity), ``supersedes`` (that queued row on this target is cancelled, else ``stale_generation``), ``api_target`` (another target holds this API request id, live or, for a client key, tombstoned: ``admission_conflict``; the settings are stored), ``rewrite`` (the ``/retry`` rewrite; a failure other than a refusal is ``RetryRewriteRefused``), ``hosted`` (the hosted member check, ``permission_denied``), ``fold`` (the folded row must still be queued on this target with no later queued row outside ``skip_ids``, else ``stale_generation``; it is cancelled and its payload becomes ``session_rules.automation.folded_payload`` of it); then the queued insert.
+        Order: ``facts``, identity texts, intent and payload encoding (``invalid_params``); the tombstone read on a retired target (epoch fence; an exact retry replays its tombstone with ``created`` False, an unseen identity is ``not_found``, another digest ``admission_conflict`` with :data:`ADMITTED_REQUEST_CONFLICT`); then one write: epoch, session (``not_found``), the (principal, target, request) row (another digest ``admission_conflict`` with :data:`ADMITTED_REQUEST_CONFLICT`; an exact live replay runs only the ``replaces`` check and returns ``created`` False), the queue cap (``queue_full`` at :data:`ADMISSION_QUEUE_MAX` queued rows, or :data:`ADMISSION_WAKE_MAX` for a wake, each counted by :func:`budget_depth`), ``gate`` (its refusal is raised when given; a callable is answered here, on every attempt), then the typed extras: ``replaces`` (the replaced row must still be queued, else ``admission_started``; it is cancelled and bound to this identity), ``supersedes`` (that queued row on this target is cancelled, else ``stale_generation``), ``api_target`` (another target holds this API request id, live or, for a client key, tombstoned: ``admission_conflict``; the settings are stored), ``rewrite`` (the ``/retry`` rewrite; a failure other than a refusal is ``RetryRewriteRefused``), ``hosted`` (the hosted member check, ``permission_denied``), ``fold`` (the folded row must still be queued on this target with no later queued row outside ``skip_ids``, else ``stale_generation``; it is cancelled and its payload becomes ``session_rules.automation.folded_payload`` of it); then the queued insert.
         """
         ...
 
     def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: str | None | AnyHead = ANY_HEAD, batch: tuple[str, ...] = ()) -> ClaimedAdmission | Literal[False] | None:
-        """Start the first queued row in :func:`claim_order` with its ``batch`` siblings; a redirect starts alone.
+        """Start the first queued row in :func:`claim_order` with its ``batch`` siblings (:func:`batch_after`): a redirect starts alone, but in a queue without any facts takes the rows admitted after it.
 
         ``batch`` is the exact ordered ids of the queued admissions right after ``head`` that this execution takes too; a non-empty ``batch`` needs ``head`` to name an admission, distinct ids and no ``head`` among them, else ``invalid_params`` (checked before the epoch).
-        Order: epoch, ``gate`` (its refusal is raised when given; a callable is answered here, on every attempt), session (``not_found``); an ``unknown`` admission or worker on the session is ``unknown_execution``; a started admission or a live worker is ``None``; ``head`` other than :data:`ANY_HEAD` must name the current head (``None``: none queued) else ``False``; the queued rows after it must begin with exactly ``batch`` in order (a cancelled, steered, moved or missing sibling, or a redirect as head) else ``False``, claiming nothing; an empty queue is ``None``; a head or sibling whose request id the session's queue hold names refuses ``queue_held``, claiming nothing. The claim bumps ``runtime_generation`` once and starts the head and every sibling under ``epoch`` at that generation.
+        Order: epoch, ``gate`` (its refusal is raised when given; a callable is answered here, on every attempt), session (``not_found``); an ``unknown`` admission or worker on the session is ``unknown_execution``; a started admission or a live worker is ``None``; ``head`` other than :data:`ANY_HEAD` must name the current head (``None``: none queued) else ``False``; the queued rows after it must begin with exactly ``batch`` in order (a cancelled, steered, moved or missing sibling, or one :func:`batch_after` does not let start with the head) else ``False``, claiming nothing; an empty queue is ``None``; a head or sibling whose request id the session's queue hold names refuses ``queue_held``, claiming nothing. The claim bumps ``runtime_generation`` once and starts the head and every sibling under ``epoch`` at that generation.
         """
         ...
 
@@ -495,7 +567,7 @@ class AdmissionRepository(Protocol):
         ...
 
     def rehome_queued(self, *, epoch: int, old_session_id: str, new_session_id: str, principal_prefix: str) -> builtins.list[str]:
-        """Move the old owner's queued ``principal_prefix*`` admissions to ``new_session_id``, keeping ids, request ids and ``seq``, re-keying their digests; a moved row in the old session's queue hold (:meth:`queue_hold`) joins the new session's hold in the same write; nothing moves behind an ``unknown`` row; both revisions bump when any moved. Returns the moved ids in FIFO order."""
+        """Move the old owner's queued ``principal_prefix*`` admissions to ``new_session_id``, keeping ids, request ids and ``seq``, re-keying their digests; a moved row in the old session's queue hold (:meth:`queue_hold`) joins the new session's hold in the same write; where any row has facts, the new session's Stop holds a moved row that sorts ahead of a row it holds, and a moved ``coalesce_key`` leaves one queued row there, the newest, in the first one's place and hold (the others are cancelled); nothing moves behind an ``unknown`` row; both revisions bump when any moved. Returns the moved ids in FIFO order."""
         ...
 
     def retarget_local_automation(self, *, epoch: int, session_id: str, principal_id: str, old_targets: Iterable[str], new_target: str) -> builtins.list[str]:

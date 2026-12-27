@@ -19,12 +19,12 @@ from persistence.authority.vocabulary import (
     ADMISSION_QUEUE_MAX, ADMISSION_WAKE_MAX, ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint, retry_input,
     unnamed_input)
 from persistence.authority.admissions import (
-    SteerEvidence, SteerTransfers, budget_depth, check_batch, check_return_batch, merged_wait, raise_gate, stopped_result,
-    wait_values, wait_view)
+    QueuedRow, SteerEvidence, SteerTransfers, batch_after, before_admission, budget_depth, check_batch, check_facts,
+    check_return_batch, has_facts, merged_wait, raise_gate, stand_in, stopped_result, wait_values, wait_view)
 from persistence.core.errors import AuthorityRefusal
 
 from .._schema import _delete_meta, _meta_row
-from ..gateway.turn_facts import CLAIM_ORDER, QUEUED, hold_overtaking, note_admission
+from ..gateway.turn_facts import CLAIM_ORDER, QUEUED, hold_overtaking, note_admission, queued_rows, set_places
 from ._admission_owner import authorize_admission, close_discarded_turn
 from ._queue_hold import add_held, held_requests, inherit_hold, release_hold, resume_hold
 from ._runtime import (
@@ -95,6 +95,7 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
     write creating the row touches the queue hold: a held request this one replaces (``replaces``, ``supersedes``,
     ``fold``, the row ``facts`` coalesces) or moves from (``inherits_hold_from``) holds this one, ``resumes_hold``
     releases it; ``hold_result`` receives that outcome from the same transaction."""
+    check_facts(facts)
     for value in (principal_id, session_id, request_id):
         _text(value)
     if intent not in ('queue', 'steer', 'redirect'):
@@ -121,7 +122,8 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
                 check_replaced_input(conn, replaces.admission_id,
                                      replacement_binding(principal_id, session_id, request_id))
             return _row(old), False
-        queued = budget_depth(conn.execute('SELECT f.author_kind, f.coalesce_key ' + QUEUED, (session_id,)), facts)
+        queue = queued_rows(conn, session_id)
+        queued = budget_depth(((row.author_kind, row.coalesce_key) for row in queue), facts)
         cap = ADMISSION_WAKE_MAX if facts is not None and facts.is_wake else ADMISSION_QUEUE_MAX
         # Main's cap holds in both states: a FIFO paused behind an unknown turn runs every accepted
         # input after Discard, so it must not grow without bound while nobody resolves it.
@@ -136,12 +138,16 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
                             request_id=request_id, replaces=replaces, supersedes=supersedes,
                             api_target=api_target, rewrite=rewrite, hosted=hosted, fold=fold)
         # Every way of replacing a held row holds its replacement: the replacement carries its input.
-        for previous in (replaces and replaces.admission_id, supersedes, fold and fold.admission_id):
-            if previous is not None:
-                inherit_hold(conn, session_id, previous, request_id)
+        named = [previous for previous in (replaces and replaces.admission_id, supersedes, fold and fold.admission_id)
+                 if previous is not None]
+        # Read before the extras cancelled any: a row this one names may be the one whose key and place it takes.
+        same_key = [row for row in queue if facts is not None and row.coalesce_key == facts.coalesce_key is not None]
+        coalesced = tuple(row.admission_id for row in same_key if row.admission_id not in named)
+        for previous in (*named, *coalesced):
+            inherit_hold(conn, session_id, previous, request_id)
+        conn.executemany(_CANCEL_QUEUED, [(previous,) for previous in coalesced])
         if inherits_hold_from is not None and request_id in held_requests(conn, inherits_hold_from):
             add_held(conn, session_id, (request_id,))
-        replaced, rank = _coalesce(conn, session_id, facts, request_id)
         kept = resumes_hold and resume_hold(conn, session_id)
         admission_id = uuid.uuid4().hex
         # Decided here, not by the caller: another producer can queue its input until this write holds the store.
@@ -154,26 +160,14 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
             (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), kept_payload, digest, intent, epoch))
         if facts is not None:
             note_admission(conn, admission_id=admission_id, author_kind=facts.author_kind, wake_kind=facts.wake_kind,
-                           coalesce_key=facts.coalesce_key, rank=rank)
-        hold_overtaking(conn, session_id, admission_id)
+                           coalesce_key=facts.coalesce_key, rank=same_key[0].order[2] if same_key else None)
+        new = QueuedRow(admission_id, request_id, intent, 0, facts and facts.author_kind)
+        hold_overtaking(conn, session_id, before_admission(queue, (*named, *coalesced), new, held_requests(conn, session_id)))
         if hold_result is not None:  # ``kept`` is the fence's decision: an empty stored hold says nothing of it
             hold_result.held, hold_result.kept = request_id in held_requests(conn, session_id), kept
-            hold_result.coalesced = replaced
+            hold_result.coalesced = coalesced
         return _row(_admission(conn, admission_id)), True
     return holder._execute_write(write)
-
-
-def _coalesce(conn, session_id, facts, request_id) -> tuple[tuple[str, ...], float | None]:
-    """Cancel the session's queued rows under ``facts.coalesce_key``: their ids, and the first one's place for the new
-    row. Usually one row or none; a returned claim can leave a second (``AdmissionRepository.admit``)."""
-    if facts is None or facts.coalesce_key is None:
-        return (), None
-    rows = conn.execute(f'SELECT a.admission_id, COALESCE(f.rank, a.seq) {QUEUED} AND f.coalesce_key=? {CLAIM_ORDER}',
-                        (session_id, facts.coalesce_key)).fetchall()
-    for admission_id, _place in rows:
-        inherit_hold(conn, session_id, admission_id, request_id)
-        conn.execute(_CANCEL_QUEUED, (admission_id,))
-    return tuple(row[0] for row in rows), rows[0][1] if rows else None
 
 
 def get_session_admission(holder, *, admission_id: str) -> dict | None:
@@ -251,14 +245,14 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
             raise AuthorityRefusal('unknown_execution')
         if blocked or workers:
             return None
-        row, *siblings = conn.execute(f'SELECT a.* {QUEUED} {CLAIM_ORDER} LIMIT ?',
-                                      (session_id, 1 + len(batch))).fetchall() or (None,)
+        row = conn.execute(f'SELECT a.* {QUEUED} {CLAIM_ORDER} LIMIT 1', (session_id,)).fetchone()
         if head is not _ANY_HEAD and (row['admission_id'] if row is not None else None) != head:
             return False
         if row is None:
             return None
-        if batch and (row['intent'] == 'redirect' or tuple(sibling['admission_id'] for sibling in siblings) != batch):
+        if batch and batch_after(queued_rows(conn, session_id), len(batch)) != batch:
             return False
+        siblings = [_admission(conn, sibling) for sibling in batch]
         # A person's Stop holds these rows until they resume the queue (``hold_session_queue``), across restarts.
         if held_requests(conn, session_id) & {member['request_id'] for member in (row, *siblings)}:
             raise AuthorityRefusal('queue_held')
@@ -540,12 +534,26 @@ def revert_steer_input(holder, *, epoch: int, admission_id: str, generation: int
     return holder._execute_write(write)
 
 
+def _join_key(conn, session_id, key, before):
+    """Leave one of the session's queued rows under *key*, the newest, in the first one's place and hold: *before*
+    (the order the write found) with it standing in for the rows cancelled."""
+    rows = [row for row in queued_rows(conn, session_id) if row.coalesce_key == key]
+    newest = max(rows, key=lambda row: row.seq)
+    gone = [row.admission_id for row in rows if row is not newest]
+    for previous in gone:
+        inherit_hold(conn, session_id, previous, newest.request_id)
+    conn.executemany(_CANCEL_QUEUED, [(previous,) for previous in gone])
+    set_places(conn, {newest.admission_id: rows[0].order[2]})
+    return stand_in(before, gone, newest, held_requests(conn, session_id))
+
+
 def rehome_queued_inputs(holder, *, epoch: int, old_session_id: str, new_session_id: str,
                          principal_prefix: str) -> list[str]:
     """Re-target the old owner's still-queued ``principal_prefix*`` admissions onto
     ``new_session_id`` in one transaction (the compression-exhaustion auto-reset). Each row keeps
     its admission id, request id and seq, so FIFO order and retry dedupe survive; the digest is
-    re-keyed to the new target, and a moved row a person's Stop held stays held on the new session.
+    re-keyed to the new target, and a moved row a person's Stop held stays held on the new session. Where any row has
+    facts, the new session's own Stop holds what sorts ahead of its held rows, and a moved key leaves one row there.
     Nothing moves while the old FIFO holds an ``unknown`` row (the operator's to resume). Returns the
     moved admission ids in FIFO order."""
     for value in (old_session_id, new_session_id, principal_prefix):
@@ -559,6 +567,9 @@ def rehome_queued_inputs(holder, *, epoch: int, old_session_id: str, new_session
         rows = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' "
                             "AND substr(principal_id,1,?)=? ORDER BY seq",
                             (old_session_id, len(principal_prefix), principal_prefix)).fetchall()
+        ids = {row['admission_id'] for row in rows}
+        arrived = [row for row in queued_rows(conn, old_session_id) if row.admission_id in ids]
+        before = [*queued_rows(conn, new_session_id), *arrived]  # what moves here waits behind what is here
         for row in rows:
             digest = admission_fingerprint(canonical_target=new_session_id, payload={
                 'input': retry_input(json.loads(row['payload_json'])), 'intent': row['intent']})
@@ -568,6 +579,10 @@ def rehome_queued_inputs(holder, *, epoch: int, old_session_id: str, new_session
         if rows:
             # A held row stays held where it moved: only a Resume or a person's new input releases it.
             add_held(conn, new_session_id, held_requests(conn, old_session_id) & {row['request_id'] for row in rows})
+            if has_facts(before):
+                for key in dict.fromkeys(row.coalesce_key for row in arrived if row.coalesce_key is not None):
+                    before = _join_key(conn, new_session_id, key, before)
+                hold_overtaking(conn, new_session_id, before)
             for sid in (old_session_id, new_session_id):
                 conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (sid,))
         return [row['admission_id'] for row in rows]
