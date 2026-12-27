@@ -10,6 +10,7 @@ import sqlite3
 from typing import Optional
 
 from hermes_cli import kanban_db_connect as kbc, kanban_journal
+from hermes_cli.kanban_slow_write import TxnClock, journal_step
 
 
 def _open_journal(conn: sqlite3.Connection, board: Optional[str]) -> Optional[kanban_journal.OpenJournal]:
@@ -34,7 +35,30 @@ def append_journal_line(conn: sqlite3.Connection, board: Optional[str], task_id,
     transaction, runs once the lock is free and before the board call returns. A rollback-journal board syncs the line
     before COMMIT: there a power loss just after COMMIT can still undo the commit, and the line is what is left."""
     into = _open_journal(conn, board) if _is_wal(conn) else None
-    kanban_journal.append(board, task_id, kind, payload, into=into, **kw)
+    with journal_step(conn):
+        kanban_journal.append(board, task_id, kind, payload, into=into, **kw)
+
+
+def commit(conn: sqlite3.Connection, clock: TxnClock) -> None:
+    """COMMIT, tell ``clock`` that the lock is free, then the checkpoint that SQLite would have run inside COMMIT.
+
+    SQLite runs its automatic checkpoint after it has released the write lock but before COMMIT returns, so a slow one
+    was counted as a hold (t_0413fb9d). This is the same checkpoint, at the same number of WAL frames and with the same
+    ``synchronous``. Before SQLite 3.51 the number of frames cannot be asked for: COMMIT keeps its checkpoint there."""
+    own = conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] if sqlite3.sqlite_version_info >= (3, 51, 0) else 0
+    if own <= 0:
+        kbc._execute_boundary_with_retry(conn, "COMMIT")
+        clock.released()
+        return
+    conn.execute("PRAGMA wal_autocheckpoint=0")
+    try:
+        kbc._execute_boundary_with_retry(conn, "COMMIT")
+        clock.released()
+    finally:
+        conn.execute(f"PRAGMA wal_autocheckpoint={own}")
+    with contextlib.suppress(sqlite3.Error):        # as SQLite does: the commit stands, the next writer checkpoints
+        if conn.execute("PRAGMA wal_checkpoint(NOOP)").fetchone()[1] >= own:
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
 
 
 @contextlib.contextmanager

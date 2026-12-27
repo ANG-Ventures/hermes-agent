@@ -9,7 +9,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_slow_write
+from hermes_cli import kanban_journal, kanban_slow_write
 
 HELD = 1.5
 
@@ -93,3 +93,56 @@ def test_a_fast_write_logs_nothing(board, caplog):
     conn, tid = board
     kb.heartbeat_claim(conn, tid)
     assert _slow(caplog) == []
+
+
+def _detail(caplog):
+    [message] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("kanban.db slow write")]
+    return dict(re.findall(r"(\w+)=('[^']*'|\S+)", message))
+
+
+def test_a_hold_says_which_board_and_where_the_time_went(board, caplog):
+    conn, _ = board
+    with kbc.write_txn(conn):
+        conn.execute("UPDATE tasks SET priority = 1")
+        threading.Event().wait(1.1)     # health: allow HX013 -- how long the lock is held is the behaviour under test
+    found = _detail(caplog)
+    assert found["board"] == "default" and float(found["code_s"]) >= 1.1 > float(found["statements_s"])
+    assert found["after"] == "'UPDATE tasks SET priority = 1'" and float(found["longest_pause_s"]) >= 1.1
+
+
+def test_a_slow_journal_append_is_named(board, caplog, monkeypatch):
+    conn, tid = board
+    monkeypatch.setattr(kanban_journal, "append", lambda *_a, **_kw: threading.Event().wait(1.1))  # health: allow HX013 -- the length of the append is the behaviour under test
+    with kbc.write_txn(conn):
+        kb._append_event(conn, tid, "edited", {})
+    assert float(_detail(caplog)["journal_s"]) >= 1.1
+
+
+@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 51, 0), reason="wal_checkpoint(NOOP) is SQLite 3.51")
+def test_the_checkpoint_runs_after_the_hold_and_still_runs(board, caplog, monkeypatch):
+    """Another writer gets the lock while this one checkpoints; the hold does not count that time."""
+    conn, _ = board
+    conn.execute("PRAGMA wal_autocheckpoint=1")
+    other = sqlite3.connect(kb.kanban_db_path(), isolation_level=None, timeout=0)
+    real, seen = kanban_slow_write.TimedConnection.execute, []
+
+    def execute(self, sql, *args):
+        if sql == "PRAGMA wal_checkpoint(PASSIVE)":
+            other.execute("BEGIN IMMEDIATE")        # raises "database is locked" if the lock is still held
+            other.execute("ROLLBACK")
+            threading.Event().wait(1.2)     # health: allow HX013 -- the length of the checkpoint is the behaviour under test
+            cur = real(self, sql, *args)
+            seen.append(tuple(cur.fetchone()))
+            return real(self, sql, *args)
+        return real(self, sql, *args)
+
+    monkeypatch.setattr(kanban_slow_write.TimedConnection, "execute", execute)
+    with kbc.write_txn(conn):
+        conn.execute("UPDATE tasks SET priority = 2")
+        threading.Event().wait(1.1)     # health: allow HX013 -- how long the lock is held is the behaviour under test
+    other.close()
+    [(busy, log, done)] = seen
+    assert busy == 0 and log == done > 0
+    found = _detail(caplog)
+    assert float(found["checkpoint_s"]) >= 1.2 and 1.1 <= float(found["hold_s"]) < 2.2
+    assert conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 1
