@@ -1293,6 +1293,52 @@ that has already failed once. Turns for different sessions are never combined.
 Off switch: create `<HERMES_HOME>/state/boomerang-coalesce.disabled` and every
 completion gets its own immediate turn again.
 
+#### Board-wake children
+
+At most `delegation.boomerang.wake_child.max_concurrent` (default `10`) of these
+children run at once in one gateway. Further wakes wait and start in arrival
+order. A waiting wake is a persisted claim: a gateway restart puts it back in its
+place without spending the wake's one restart retry, before any new wake gets a
+slot, and its 45-minute limit starts when its child starts.
+
+When a waiting wake's turn comes, the emergency stop
+(`<HERMES_HOME>/state/boomerang-wake.disabled`), the card and its home session are
+read again. With the stop present, or when a child may no longer handle the card
+(for example it gained a `spend` tag), no child runs and the original wake goes to
+the session that is the card's home now. A wake whose card was closed or deleted
+meanwhile, or whose review was answered, ends with outcome `dropped` and leaves one
+comment on the card that says why. A job's report (`mechanical_wake`) is not dropped
+then: it goes to the home session. A comment, an edit or a new home does not void the
+child's verdict; a new run, send-back or status change does.
+
+Every child asks the emergency stop once more right before it starts, also a wake
+that did not wait, a second child after an interrupt or a model fallback, and a
+rerun after a restart. A child stopped there does not run, and the wake goes to the
+card's home.
+
+A delivery to a chat that does not answer within 300 seconds gives up the wake's
+slot, stays owed and is retried.
+
+The waiting wakes are in `<HERMES_HOME>/gateway/kanban_boomerang_wake.json`. When that
+file is damaged, the gateway keeps it beside the original as
+`kanban_boomerang_wake.damaged-<date>.json`, logs an error, pages once and goes on
+with an empty queue. The wakes in the kept file are not run.
+
+A waiting wake is merged into a newer wake for the same card and the same live
+home session when both ask for the same kind of read, or when the card has changed status
+since the older one arrived. The newer wake takes the older one's place in line
+and carries its text; the older claim closes with outcome `merged` and names the
+newer one in `merged_into`. Wakes a job reports (`mechanical_wake`) are never
+merged, and a wake whose child has started is never merged.
+
+`hermes gateway status` shows how many children run, how many wakes wait and how
+long the oldest has waited. The gateway log has one `queued` line per wake that
+waits and one `starts after N s in the queue` line when it starts.
+
+Off switch: `max_concurrent: 0` starts every wake at once. The setting is read at
+every wake, with no restart. Questions between sessions
+(`delegation.boomerang.ask_session`) do not count towards the cap.
+
 | Key | Default | Description |
 | --- | --- | --- |
 | `wake_defer_ceiling_s` | `1200` | A wake the contention gate (`wake_load_gate`) downgrades for a HUMAN-owned card (a `human:*` assignee or reviewer; kinds `review_requested`, `blocked`, `block_loop_detected`) is DEFERRED, never dropped: the passive line posts as usual and a pending-wake row (`<HERMES_HOME>/gateway/kanban_pending_wakes.json`, survives restart) is re-evaluated every notifier poll. The wake fires with its original handoff text plus `(deferred Nm under <reason>)` when the gate clears or after this many seconds, whichever comes first; a row whose owner acted on the card meanwhile, or whose card went done/archived, is dropped with a `kanban wake deferred dropped` log line. For a human-owned wake the HOST half of the gate is the dispatcher LoadGate's `proc_paused` state, not load1 alone; the lane-headroom probe still applies. |
