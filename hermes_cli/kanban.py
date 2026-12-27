@@ -56,6 +56,7 @@ from hermes_cli.kanban_parser import (
 )
 from hermes_cli.kanban_pr_freshness import DraftPrError
 from hermes_cli.kanban_branch_base import StaleBaseError
+from hermes_cli.kanban_close_receipts import CloseReceiptsError
 from hermes_cli.kanban_open_pr import ClosedUnmergedPrError, RoutedPrOpenError
 from hermes_cli.kanban_supersede_content import SupersededContentError
 from hermes_cli.kanban_receipt import EXIT_NO_RECEIPT, ReceiptRequiredError
@@ -3723,8 +3724,7 @@ def _last_event_id(conn, task_id: str) -> int:
 
 #: Events ``complete_task`` records when it does NOT close the card. It
 #: returns a bare bool, so the CLI reads the reason back off the card rather
-#: than printing a generic line (or nothing) while the card stays put
-#: (t_1e080b8d: an operator saw rc=0 and no reason, card still in review).
+#: than printing nothing (t_1e080b8d: an operator saw rc=0 and no reason, card still in review).
 _COMPLETION_OUTCOME_EVENTS = {
     "completion_route_refused": "open-PR review route refused",
     "completion_routed_to_review": "handoff names still-OPEN PR(s)",
@@ -3871,7 +3871,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                 print(f"cannot complete {tid}: {supersede_err}.", file=sys.stderr)
                 continue
             except (DraftPrError, StaleBaseError, ClosedUnmergedPrError, RoutedPrOpenError,
-                    StaleHandbackHeadError, SupersededContentError, kb.NotLandableError) as draft_err:
+                    StaleHandbackHeadError, SupersededContentError, kb.NotLandableError, CloseReceiptsError) as draft_err:
                 failed.append(tid)
                 print(f"cannot complete {tid}: {draft_err}", file=sys.stderr)
                 continue

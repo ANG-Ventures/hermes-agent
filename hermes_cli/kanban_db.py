@@ -12577,10 +12577,9 @@ def complete_task(
         and candidate.current_run_id is not None
         and _retry_status_for_run(conn, task_id, candidate.current_run_id) == "review"
     )
-    # Receipt gate (t_e21aa11c): a dispatcher-owned worker handoff
-    # (``expected_run_id`` set) that closes ``done`` with prose only -- no PR,
-    # survivor, attachment or structured metadata -- is refused before any
-    # mutation. Operator closes are not gated. Knob ``kanban.receipt_gate``.
+    # Receipt gate (t_e21aa11c): a dispatcher-owned worker handoff (``expected_run_id`` set) that closes ``done`` with
+    # prose only -- no PR, survivor, attachment or structured metadata -- is refused before any mutation. Operator
+    # closes are not gated. Knob ``kanban.receipt_gate``.
     if (
         expected_run_id is not None
         and candidate.status == 'running' and not review_claimed
@@ -12602,15 +12601,15 @@ def complete_task(
                      if isinstance(metadata, dict) else []},
                 )
             raise _receipt.ReceiptRequiredError(task_id)
+    from hermes_cli import kanban_close_receipts
     if (
         expected_run_id is not None
         and candidate.status == 'running' and not review_claimed
         and not approve_head_sha and not superseded_by and not external
     ):
         _enforce_handback_head(
-            conn, task_id, summary=summary, result=result, metadata=metadata,
-            survivor_pr=survivor_pr,
-        )
+            conn, task_id, summary=summary, result=result, metadata=metadata, survivor_pr=survivor_pr)
+        kanban_close_receipts.handback(conn, task_id, summary, result)   # also when an open PR routes it to review
     from hermes_cli import kanban_open_pr as _open_pr
     _pr_query = None
     worker_drafts: list = []   # t_3846fcfa: a worker's own drafts kept on the open-PR route
@@ -12926,6 +12925,7 @@ def complete_task(
                 # and the PR refs the review-card closer resolves on merged=true.
                 add_comment(conn, task_id, "kanban", _open_pr.route_comment(still_open))
             return bool(ok)
+    kanban_close_receipts.close(conn, task_id, skip=expected_run_id or superseded_by or external)
     # Closed-unmerged done gate (t_a1550189): the card's own PR was closed
     # without merge (e.g. auto-closed when its stacked base was deleted), so
     # the work is not on default. Refuse done unless the handoff carries a
