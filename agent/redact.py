@@ -400,7 +400,7 @@ _CFG_ANCHORED_RE = re.compile(
 )
 
 _YAML_CFG_WORD_RE = re.compile(_YAML_CFG_NAMES, re.IGNORECASE)
-_URL_VALUE_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://\S*")
+_URL_VALUE_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s\\]*")  # a backslash may escape whitespace
 
 # Word-boundary validation for the key patterns above: their classes allow
 # arbitrary affixes (``client_secret``, ``s3.secret-key``), which also matched

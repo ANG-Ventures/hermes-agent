@@ -31,7 +31,8 @@ _YAML_ASSIGN_RE = re.compile(_YAML_ASSIGN + r"[^\s&]++)", re.IGNORECASE | re.MUL
 # In a secret file an unquoted value is the whole plain scalar: every space (a nonbreaking one too)
 # belongs to it, up to `` #`` or the line end. A comment after an unset key is no value.
 _YAML_FILE_ASSIGN_RE = re.compile(
-    _YAML_ASSIGN + r"(?!#(?:[ \t\r\n]|\Z))[^ \t\r\n](?:[^ \t\r\n]|[ \t]++(?![#\r\n]|\Z))*+)", re.IGNORECASE | re.MULTILINE)
+    _YAML_ASSIGN + r"(?!(?<=[ \t])#(?:[ \t\r\n]|\Z))[^ \t\r\n](?:[^ \t\r\n]|[ \t]++(?![#\r\n]|\Z))*+)",
+    re.IGNORECASE | re.MULTILINE)
 
 _LABELLED_FIELD_RE = re.compile(
     rf"(^[ \t]{{0,64}}{_LINE_NUMBER_GUTTER}(?:db[ \t]{{1,8}})?field[ \t]{{1,8}}"

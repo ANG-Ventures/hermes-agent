@@ -166,10 +166,14 @@ def test_ordinary_output_with_a_web_address_is_unchanged():
 @pytest.mark.parametrize("url", ["", "base_url: https://api.example.com/v1\n"])
 @pytest.mark.parametrize("tail", ["", " note: x", ":"])
 def test_a_long_line_of_key_names_is_read_in_linear_time(url, tail):
-    text = f"port: 8080\n{url}{'token_' * 20_000}{tail}\n"
-    start = time.perf_counter()
-    assert redact_sensitive_text(text, force=True, file_read=True, secret_file=True) == text
-    assert time.perf_counter() - start < 0.5
+    def cost(n):
+        text, spent = f"port: 8080\n{url}{'token_' * n}{tail}\n", []
+        for _ in range(3):
+            start = time.process_time()
+            assert redact_sensitive_text(text, force=True, file_read=True, secret_file=True) == text
+            spent.append(time.process_time() - start)
+        return min(spent)
+    assert cost(10_000) < 8 * cost(2_500)  # linear is 4 times, quadratic 16
 
 
 @pytest.mark.parametrize(("value", "shown"), [
@@ -177,6 +181,8 @@ def test_a_long_line_of_key_names_is_read_in_linear_time(url, tail):
     ("https://example.com cedar ridge  # note", "«redacted-secret»  # note"),
     ('"https://example.com/a?b=c"', '"https://example.com/a?b=c"'),
     ("https://example.com/a  # note", "https://example.com/a  # note"),
+    (r'"https://example.com\tcedar"', '"«redacted-secret»"'),  # an escape may spell whitespace
+    (r'"https://example.com\x20cedar"', '"«redacted-secret»"'),
 ])
 def test_only_a_value_that_is_one_address_is_left_whole(value, shown):
     out = redact_sensitive_text(f"db_password: {value}\n", force=True, file_read=True, secret_file=True)
@@ -188,6 +194,8 @@ def test_only_a_value_that_is_one_address_is_left_whole(value, shown):
     ("db_password:  #", "db_password:  #"),
     ("db_password: '# cedar ridge'", "db_password: '«redacted-secret»'"),  # quoted: a value
     ("db_password: #cedar", "db_password: «redacted-secret»"),  # no space after the marker: may be a value
+    ("db_password:# cedar ridge", "db_password:«redacted-secret»"),  # nor before it: not a comment
+    ("db_password:\t# a note", "db_password:\t# a note"),
 ])
 def test_a_comment_after_an_unset_key_stays(line, shown):
     assert redact_sensitive_text(f"{line}\n", force=True, file_read=True, secret_file=True) == f"{shown}\n"
