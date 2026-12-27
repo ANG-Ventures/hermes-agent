@@ -60,16 +60,16 @@
    {"old": "claude-apx-{n}-cli", "new": "claude-alx-{n}", "min_n": 1}
   ],
   "pools": [
-   {"name": "claude-apr", "relay": "http://127.0.0.1:18810", "path": "/anthropic"},
-   {"name": "claude-alr", "relay": "http://127.0.0.1:18818", "path": "/anthropic"},
-   {"name": "claude-alrf", "relay": "http://127.0.0.1:18818", "path": "/face/claude-alrf/anthropic"},
-   {"name": "claude-bpr", "relay": "http://127.0.0.1:18811", "path": "/v1"},
-   {"name": "claude-btpr", "relay": "http://127.0.0.1:18811", "path": "/v1"},
-   {"name": "claude-btprf", "relay": "http://127.0.0.1:18811", "path": "/face/claude-btprf/v1"},
-   {"name": "claude-dtlr", "relay": "http://127.0.0.1:18816", "path": "/v1"},
-   {"name": "claude-dtlrf", "relay": "http://127.0.0.1:18816", "path": "/face/claude-dtlrf/v1"},
-   {"name": "claude-elr", "relay": "http://127.0.0.1:18821", "path": "/face/claude-elr/anthropic"},
-   {"name": "claude-epr", "relay": "http://127.0.0.1:18821", "path": "/face/claude-epr/anthropic"}
+   {"name": "claude-apr", "relay": "http://127.0.0.1:18810", "path": "/anthropic", "capabilities": ["session_affinity", "lane_header", "error_class_v2", "seat_attribution", "eligibility", "anthropic_body_cap"]},
+   {"name": "claude-alr", "relay": "http://127.0.0.1:18818", "path": "/anthropic", "capabilities": ["session_affinity", "lane_header", "error_class_v2", "seat_attribution", "eligibility"]},
+   {"name": "claude-alrf", "relay": "http://127.0.0.1:18818", "path": "/face/claude-alrf/anthropic", "capabilities": ["session_affinity", "lane_header", "error_class_v2", "seat_attribution", "eligibility"]},
+   {"name": "claude-bpr", "relay": "http://127.0.0.1:18811", "path": "/v1", "capabilities": ["error_class_v2", "seat_attribution", "eligibility", "conversation_envelope"]},
+   {"name": "claude-btpr", "relay": "http://127.0.0.1:18811", "path": "/v1", "capabilities": ["lane_header", "error_class_v2", "conversation_envelope"]},
+   {"name": "claude-btprf", "relay": "http://127.0.0.1:18811", "path": "/face/claude-btprf/v1", "capabilities": ["lane_header", "error_class_v2", "conversation_envelope"]},
+   {"name": "claude-dtlr", "relay": "http://127.0.0.1:18816", "path": "/v1", "capabilities": ["lane_header", "error_class_v2", "conversation_envelope"]},
+   {"name": "claude-dtlrf", "relay": "http://127.0.0.1:18816", "path": "/face/claude-dtlrf/v1", "capabilities": ["lane_header", "error_class_v2"]},
+   {"name": "claude-elr", "relay": "http://127.0.0.1:18821", "path": "/face/claude-elr/anthropic", "capabilities": []},
+   {"name": "claude-epr", "relay": "http://127.0.0.1:18821", "path": "/face/claude-epr/anthropic", "capabilities": []}
   ]
  },
  "facts": {
@@ -290,7 +290,7 @@
    "claude-elx-7": false,
    "claude-epx-7": false
   },
-  "fallback_policy.RELAY_PROVIDERS": {
+  "fallback_policy.pool_can_seat_attribution": {
    "claude-apr": true,
    "claude-alr": true,
    "claude-alrf": true,
@@ -365,23 +365,23 @@
    "claude-epr": null,
    "claude-apx-0": "local",
    "claude-apx-7": "sub-vps-7",
-   "claude-alx-7": null,
-   "claude-alx-26": null,
-   "claude-alx-s": null,
-   "claude-alxf-7": null,
+   "claude-alx-7": "sub-vps-7",
+   "claude-alx-26": "sub-vps-26",
+   "claude-alx-s": "sub-vps-26",
+   "claude-alxf-7": "sub-vps-7",
    "claude-bpx-0": "local",
    "claude-bpx-7": "sub-vps-7",
-   "claude-btpx-7": null,
+   "claude-btpx-7": "sub-vps-7",
    "claude-cpx-7": "sub-vps-7",
-   "claude-clx-7": null,
-   "claude-clxf-7": null,
-   "claude-dpx-7": null,
-   "claude-dtlx-7": null,
-   "claude-dslx-7": null,
-   "claude-dtlxf-7": null,
-   "claude-elx-0": null,
-   "claude-elx-7": null,
-   "claude-epx-7": null
+   "claude-clx-7": "sub-vps-7",
+   "claude-clxf-7": "sub-vps-7",
+   "claude-dpx-7": "sub-vps-7",
+   "claude-dtlx-7": "sub-vps-7",
+   "claude-dslx-7": "sub-vps-7",
+   "claude-dtlxf-7": "sub-vps-7",
+   "claude-elx-0": "local",
+   "claude-elx-7": "sub-vps-7",
+   "claude-epx-7": "sub-vps-7"
   },
   "fallback_policy.pin_hop": {
    "claude-apr": null,

@@ -38,6 +38,7 @@ from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Seq
 
 from agent import fallback_sticky_store as _store_mod
 from agent.fallback_sticky_store import StickyKey, StickyState, StickyStore, StoreUnreadable
+from agent.lane_facts import lane_of
 from agent.relay_lanes import box_pin, is_relay_pinned
 
 logger = logging.getLogger(__name__)
@@ -147,14 +148,21 @@ def is_direct_pin(provider: Optional[str]) -> bool:
     return direct_pin(provider) is not None
 
 
-RELAY_PROVIDERS = frozenset(("claude-apr", "claude-alr", "claude-alrs", "claude-alrf", "claude-dalrs", "claude-dalrf", "claude-bpr"))
+def pool_can(provider: Optional[str], capability: str) -> bool:
+    """Whether ``provider`` is a pool whose row in the lane table lists ``capability``.
+
+    A seat pin is always False. Its record repeats its pool's list, but a pin dials one seat, so the
+    pool's answers do not apply to it; a pin the record knows too little about (``claude-dslx-N`` when
+    its publish failed) is therefore never read as lacking something. A capability edited in the table
+    reaches a lane that is already minted at the next gateway restart."""
+    facts = lane_of(provider)
+    return facts is not None and facts.face == "pool" and capability in facts.capabilities
 
 
 def has_seat_signal(provider: Optional[str]) -> bool:
     """Whether ``warm_seat`` can ever be evaluated for this primary: a relay
     lane (``/eligibility``) or a direct pin (seat == provider)."""
-    p = str(provider or "").strip().lower()
-    return p in RELAY_PROVIDERS or is_direct_pin(p)
+    return is_direct_pin(provider) or pool_can(provider, "eligibility")
 
 
 def capacity_pin_on_relay(provider: Optional[str], endpoint: Optional[str]) -> bool:
@@ -174,79 +182,12 @@ def capacity_pin_on_relay(provider: Optional[str], endpoint: Optional[str]) -> b
 # client never got a response (connect / timeout).
 
 _PIN_ROLE = {"a": "proxy", "b": "bridge", "c": "cli"}
-_PIN_SERVICE_RE = re.compile(r"claude-([ab])px-(\d+)(?:\.service)?$")
-_SUB_KEY_RE = re.compile(r"local|sub-vps-\d+")
-_HOSTS_REL = ("fleet", "hosts.json")
-_hosts_cache: Dict[str, Any] = {"key": None, "map": {}}
 
 
-def _hosts_json_path() -> Optional[str]:
-    """Nearest HERMES_HOME ancestor holding ``fleet/hosts.json`` (a profile
-    home sits under the fleet root)."""
-    import os
-    from pathlib import Path
-
-    try:
-        from hermes_constants import get_hermes_home
-
-        home = Path(get_hermes_home())
-    except Exception:  # noqa: BLE001
-        return None
-    for cand in (home, *home.parents):
-        f = cand.joinpath(*_HOSTS_REL)
-        if f.is_file():
-            return os.fspath(f)
-    return None
-
-
-def _pin_seat_map(path: Optional[str] = None) -> Dict[Tuple[str, int], str]:
-    """``{('b', 21): 'sub-vps-21', ('a', 0): 'local', ...}`` from the deploy
-    registry's service units. Aliases normalise ``claude-sub-N`` -> ``sub-vps-N``
-    (the registry's own boundary rule). Cached on (path, mtime); {} on error."""
-    import os
-
-    path = path or _hosts_json_path()
-    if not path:
-        return {}
-    try:
-        key = (path, os.stat(path).st_mtime_ns)
-        if _hosts_cache["key"] == key:
-            return _hosts_cache["map"]
-        with open(path, encoding="utf-8-sig") as fh:
-            hosts = json.load(fh).get("hosts") or []
-        out: Dict[Tuple[str, int], str] = {}
-        for h in hosts:
-            alias = str((h or {}).get("alias") or "").strip()
-            if not alias:
-                continue
-            alias = re.sub(r"^claude-sub-(\d+)$", r"sub-vps-\1", alias)
-            # Only subscription identities (``local`` = Sub #0, ``sub-vps-N``):
-            # a deploy-only host (ace-ai-lan) also runs *-0 units but serves
-            # no subscription.
-            if not _SUB_KEY_RE.fullmatch(alias):
-                continue
-            for unit in ((h.get("services") or {}).values()):
-                m = _PIN_SERVICE_RE.search(str(unit or "").split(":")[-1])
-                if m:
-                    out[(m.group(1), int(m.group(2)))] = alias
-        _hosts_cache.update(key=key, map=out)
-        return out
-    except Exception:  # noqa: BLE001
-        logger.debug("hosts.json seat map unreadable", exc_info=True)
-        return {}
-
-
-def pin_seat(provider: Optional[str], *, hosts_path: Optional[str] = None) -> Optional[str]:
-    """Seat (sub name) a direct pin serves from: hosts.json mapping of the
-    pin's service unit; ``sub-vps-N`` only when the registry has no entry.
-    cpx-N runs the CLI on box N, so it shares the bpx-N box."""
-    pin = direct_pin(provider)
-    if pin is None:
-        return None
-    lane, n = pin
-    seats = _pin_seat_map(hosts_path)
-    seat = seats.get(("b" if lane == "c" else lane, n)) or seats.get(("b", n))
-    return seat or f"sub-vps-{n}"
+def pin_seat(provider: Optional[str]) -> Optional[str]:
+    """Seat (usage-registry key) a pin serves from; None for a pool or a name that is no lane."""
+    facts = lane_of(provider)
+    return facts.seat if facts else None
 
 
 _CONN_EXC = frozenset((
@@ -273,8 +214,7 @@ def pin_hop(provider: Optional[str], *, http_status: Any = None,
     return None
 
 
-def fill_pin_evidence(row: Mapping[str, Any], *, exc_name: Optional[str] = None,
-                      hosts_path: Optional[str] = None) -> Dict[str, Any]:
+def fill_pin_evidence(row: Mapping[str, Any], *, exc_name: Optional[str] = None) -> Dict[str, Any]:
     """Copy of ``row`` with ``seat`` / ``hop`` filled for a direct-pin
     ``from_provider`` when they are missing. Pooled rows pass through."""
     out = dict(row)
@@ -282,7 +222,7 @@ def fill_pin_evidence(row: Mapping[str, Any], *, exc_name: Optional[str] = None,
     if not is_direct_pin(prov):
         return out
     if not out.get("seat") or out.get("seat") == "unknown":
-        out["seat"] = pin_seat(prov, hosts_path=hosts_path)
+        out["seat"] = pin_seat(prov)
     if not normalize_hop(out.get("hop")):
         hop = pin_hop(prov, http_status=out.get("http_status"),
                       trigger_class=out.get("trigger_class"), exc_name=exc_name)
@@ -1524,7 +1464,7 @@ def _invalid_response_body(row: Mapping[str, Any], seat_names: bool) -> str:
     prov = str(row.get("from_provider") or "").strip().lower()
     if prov.startswith("custom:"):
         prov = prov[len("custom:"):]
-    relayed = prov in RELAY_PROVIDERS or bool(fl.get("served_by") or fl.get("route_id"))
+    relayed = pool_can(prov, "seat_attribution") or bool(fl.get("served_by") or fl.get("route_id"))
     hop = "relay-200" if relayed else "200"
     seat = row.get("seat") or fl.get("served_by")
     sub = (str(seat) if seat_names else "a sub") if seat and seat != "unknown" else "unknown"
@@ -1550,7 +1490,7 @@ def _refusal_body(row: Mapping[str, Any], seat_names: bool) -> str:
     prov = str(row.get("from_provider") or "").strip().lower()
     if prov.startswith("custom:"):
         prov = prov[len("custom:"):]
-    relayed = prov in RELAY_PROVIDERS or bool(fl.get("served_by") or fl.get("route_id"))
+    relayed = pool_can(prov, "seat_attribution") or bool(fl.get("served_by") or fl.get("route_id"))
     hop = "relay-200" if relayed else "200"
     seat = row.get("seat") or fl.get("served_by")
     sub = (str(seat) if seat_names else "a sub") if seat and seat != "unknown" else "unknown"

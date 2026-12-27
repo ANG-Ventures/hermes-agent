@@ -834,9 +834,6 @@ def thinking_only_tool_use(response: Any) -> bool:
         return False
 
 
-RELAY_PROVIDERS = frozenset(("claude-apr", "claude-alr", "claude-alrs", "claude-alrf", "claude-dalrs", "claude-dalrf", "claude-bpr"))
-
-
 def relay_gave_up_empty(response: Any) -> bool:
     """True when the pooled relay already retried this empty-content 200 and
     gave up (``x-pool-empty-content-retried: gave_up``, claude-pool #193): it
@@ -911,8 +908,10 @@ def quota_seat_on_relay(agent: Any) -> bool:
     harness neither benches the model (``_rate_limited_until``) nor runs
     ``apply_quota_gate`` for it (spec §4.1 / Phase 1b). Direct pins
     (claude-bpx-N / claude-apx-N) are excluded: there the seat IS the provider."""
-    provider = (getattr(agent, "provider", "") or "").strip().lower()
-    return provider in RELAY_PROVIDERS and pending_trigger_class(agent) == "quota_seat"
+    from agent.fallback_policy import pool_can
+
+    return (pool_can(getattr(agent, "provider", None), "seat_attribution")
+            and pending_trigger_class(agent) == "quota_seat")
 
 
 def pending_floor_repeat(agent: Any) -> bool:
