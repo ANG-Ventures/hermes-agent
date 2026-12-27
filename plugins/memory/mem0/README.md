@@ -237,7 +237,10 @@ On `backend: hindsight` (`hindsight_backend.py`):
   `/ext/fleet/memory-delete` transaction. Enable the server's `HINDSIGHT_API_FLEET_CURATE` first. This works without
   `hindsight_curate`: IDs still denote documents, not facts, and the `fact:` prefix is refused. The server deletes live
   and archived facts together. A missing route fails closed. A lost reply is unknown: check before retrying, since a
-  new save can reuse a deleted document's ID. With the setting off, document-only deletes and document scrubs use
+  new save can reuse a deleted document's ID. Before a capture scrub deletes a turn, it marks the queued turn
+  scrub-only. A retry checks the store instead of adding or routing the turn again. Enable this on all workers
+  sharing the queue target: a worker with the setting off leaves an unfinished atomic scrub pending.
+  With the setting off, document-only deletes and document scrubs use
   the legacy restore-before-delete sequence; interruption can leave forgotten facts live.
 - **Credentials.** A turn whose extracted facts carry a secret has its document deleted. Hindsight also keeps the turn's
   text, which this plugin does not scan: the store's own credential scan (mem0-selfhost-deploy) must cover it first.

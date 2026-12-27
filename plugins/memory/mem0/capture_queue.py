@@ -290,6 +290,19 @@ class CaptureQueue:
         finally:
             conn.close()
 
+    def mark_scrub_only(self, key: str, leased_until: float) -> bool:
+        """Before erasing a turn, make its next lease a scrub, never another add."""
+        conn = self._connect()
+        try:
+            changed = conn.execute(
+                "UPDATE capture_queue SET payload=json_set(payload, '$.scrub_only', 1) "
+                "WHERE idem_key=? AND kind='turn' AND status='inflight' AND leased_until=?",
+                (key, leased_until),
+            )
+            return bool(changed.rowcount)
+        finally:
+            conn.close()
+
     def mark_done(self, key: str, *, now: Optional[float] = None) -> None:
         now = time.time() if now is None else now
         conn = self._connect()

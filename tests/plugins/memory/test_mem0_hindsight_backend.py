@@ -4,6 +4,7 @@ Each store is a real local HTTP server, so an outage is a genuine ECONNREFUSED a
 about "no calls" counts requests that reached a socket. Drains are driven by hand.
 """
 
+import errno
 import http.server
 import json
 import logging
@@ -1545,6 +1546,27 @@ def test_a_queued_write_is_back_when_the_store_says_that_nothing_was_deleted(sto
     assert {out["results"][0].get("queued_save_dropped"), _ledger(stores[2])[-1].get("queued_save_dropped")} == said
 
 
+@pytest.mark.parametrize("failure", [OSError(errno.EHOSTUNREACH, "No route to host"),
+                                     OSError(errno.ENETUNREACH, "Network is unreachable"),
+                                     socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")])
+def test_atomic_delete_cannot_connect_keeps_the_only_copy(stores, make, monkeypatch, failure):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_atomic_delete=True)
+    pipe = p._get_capture_pipeline()
+    assert pipe.enqueue_conclude("d", {"text": "pending"})
+    connect = socket.create_connection
+
+    def unreachable(*args, **kwargs):
+        if pipe._queue.counts()["inflight"]:
+            raise failure
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(socket, "create_connection", unreachable)
+    out = _call(p, "mem0_delete", memory_id="d")
+    assert not hs.docs and pipe._queue.counts()["pending"] == 1
+    assert "was NOT applied" in out["error"] and "queued_save_dropped" not in out["results"][0]
+
+
 def test_a_read_only_client_takes_no_queued_write_out(stores, make):
     _, hs, _ = stores
     hs.retain({"document_id": "d", "content": "text"})
@@ -1587,6 +1609,7 @@ def test_a_delete_without_an_answer_does_not_leave_a_write_that_revives_it(store
     monkeypatch.setattr(hs, "handle", lost_reply)
     out = _call(p, "mem0_delete", memory_id=doc)
     assert "may NOT have been applied" in out["error"]
+    assert "check" in out["error"].lower() and "Re-issue" not in out["error"]
     assert out["results"][0]["queued_save_dropped"] and not hs.docs
     assert "unknown" in _ledger(stores[2])[-1]["error"]
     monkeypatch.setattr(hs, "handle", real)
@@ -1804,6 +1827,47 @@ def test_a_secret_in_an_extracted_fact_erases_the_document(stores, make, monkeyp
     monkeypatch.setattr(hs, "handle", real)
     _drain(p._get_capture_pipeline())
     assert hs.docs == {} and hs.facts == {} and p._get_capture_pipeline()._queue.counts()["done"] == 1
+
+
+@pytest.mark.parametrize("fault", ["reset", "crash", "readback"])
+def test_atomic_scrub_retry_never_readds_the_turn(stores, make, monkeypatch, fault):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_atomic_delete=True)
+    p.sync_turn(f"the token is {SECRET}", "noted", session_id="s")
+    pipe = p._get_capture_pipeline()
+    real = hs.handle
+
+    def lost(method, path, body, params):
+        result = real(method, path, body, params)
+        if fault == "reset" and path == "/ext/fleet/memory-delete":
+            return None, {}
+        if fault == "readback" and params.get("state") == "invalidated":
+            return 502, {}
+        return result
+
+    with monkeypatch.context() as m:
+        m.setattr(hs, "handle", lost)
+        if fault == "crash":
+            m.setattr(pipe._queue, "mark_done", lambda key: sys.exit())
+            with pytest.raises(SystemExit):
+                pipe._worker.drain_once()
+            assert pipe._queue.reap(now=time.time() + 600)["requeued_env"] == 1
+        else:
+            pipe._worker.drain_once()
+    assert not hs.docs and pipe._queue.counts()["pending"] == 1
+    # Re-open the durable queue: no in-memory indication that a scrub happened survives.
+    if fault == "reset":
+        _drain(make("hindsight")._get_capture_pipeline())
+        assert pipe._queue.counts()["pending"] == 1 and not hs.docs
+    retry = make("hindsight", hindsight_atomic_delete=True)._get_capture_pipeline()
+    if fault == "readback":
+        with monkeypatch.context() as m:
+            m.setattr(hs, "handle", lost)
+            _drain(retry)
+            assert pipe._queue.counts()["pending"] == 1
+    _drain(retry)
+    assert pipe._queue.counts()["done"] == 1 and not hs.docs
+    assert sum(method == "POST" and path.endswith("/memories") for method, path, *_ in hs.calls) == 1
 
 
 def test_a_forget_that_fails_says_so(stores, make):

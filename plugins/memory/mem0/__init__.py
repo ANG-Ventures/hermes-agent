@@ -482,6 +482,8 @@ def _write_failure_text(exc: Exception) -> str:
     from .capture_drain import _classify_add_error, _status_from_msg
     if (getattr(exc, "facts", None) or {}).get("changed"):   # Hindsight: some facts of one memory
         return "The change was applied to a PART of the memory. Re-issue it to finish, or do the opposite (forget, restore) to undo it."
+    if getattr(exc, "delete_unknown", False):
+        return "The delete may NOT have been applied. Check what is stored before retrying: a new save can reuse the same ID."
     if getattr(exc, "not_applied", False):
         return "The change was NOT applied. Re-issue it in a few minutes."
     if getattr(exc, "which_facts", {}).get("facts_unknown"):   # a restore that names them; a status guessed from the text may be wrong
@@ -2697,7 +2699,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 rows = self._unwrap_results(resp)
                 return len(rows)
 
-            def _get_written(key: str):
+            def _get_written(key: str, *, scrub_only: bool = False):
                 # Must RAISE on transient failure: the drainer's post-write scrub fails CLOSED
                 # (requeues) if it cannot read the rows it just wrote, so a secret is never left
                 # recallable behind a completed queue row (Greptile P1). Fetch a HIGH ceiling of
@@ -2715,7 +2717,16 @@ class Mem0MemoryProvider(MemoryProvider):
                     raise RuntimeError(
                         f"capture scrub read hit the {_CAPTURE_SCRUB_MAX_ROWS}-row cap for "
                         f"capture_idem={key!r}; cannot prove the page is complete — failing closed")
-                return [{"id": r.get("id", ""), "memory": r.get("memory", "")}
+                erase_turn = self._backend == "hindsight" and self._truthy(self._config.get("hindsight_atomic_delete", False))
+                if scrub_only:
+                    if not erase_turn:
+                        raise RuntimeError("unfinished atomic scrub: enable hindsight_atomic_delete on this worker")
+                    if not rows:
+                        # A lost reply needs the same archive check as an acknowledged delete.
+                        self._get_client()._none_kept(key)
+                        if self._get_client().document_exists(key):
+                            raise RuntimeError("unfinished atomic scrub: the original document may remain")
+                return [{"id": r.get("id", ""), "memory": r.get("memory", ""), "erase_turn": erase_turn}
                         for r in rows]
 
             def _forget(mid: str):

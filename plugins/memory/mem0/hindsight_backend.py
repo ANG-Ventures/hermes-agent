@@ -12,12 +12,14 @@ document with several facts.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
 import re
 import socket
 import sqlite3
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -130,6 +132,12 @@ class NotApplied(RuntimeError):
     """A delete that changed nothing; the message says why."""
 
     not_applied = True   # for _write_failure_text
+
+
+class DeleteUnknown(RuntimeError):
+    """A delete may have committed. A blind retry could remove a later save."""
+
+    delete_unknown = True
 
 
 class RecallBreaker:
@@ -600,10 +608,16 @@ class HindsightClient(_DirectRestMem0Client):
             return self._request("POST", "/ext/fleet/memory-delete", body={"bank_id": self.bank, "id": memory_id, **terms},
                                  missing_ok=True, busy_ok=True, doc=doc)
         except Exception as e:
-            if (not self._atomic_delete or getattr(e, "not_applied", False) or getattr(e, "rejected", False)
-                    or isinstance(getattr(e.__cause__, "reason", None), (ConnectionRefusedError, socket.gaierror))):
+            if not self._atomic_delete or getattr(e, "not_applied", False) or getattr(e, "rejected", False):
                 raise
-            raise RuntimeError("delete outcome unknown: no definitive answer from Hindsight") from e
+            # urllib wraps the connection error. Use its type/errno, not a localized message
+            # or the add classifier (which also treats a post-commit reset as not sent).
+            reason = getattr(e.__cause__, "reason", None)
+            if isinstance(reason, (ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError)) or (
+                isinstance(reason, OSError) and reason.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH)
+            ):
+                raise NotApplied("not applied: could not connect to Hindsight") from e
+            raise DeleteUnknown("delete outcome unknown: no definitive answer from Hindsight") from e
 
     def _hold_queued(self, doc: str, *, erase: bool) -> Optional[float]:
         """Keep the queued write of ``doc`` (any with ``erase``, else a deliberate one) from the workers while the store is asked:

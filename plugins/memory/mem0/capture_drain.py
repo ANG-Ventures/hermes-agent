@@ -158,7 +158,7 @@ class CaptureDrainWorker:
         recall_idem_fn: Callable[[str], int],    # -> count of existing rows with this capture_idem
         scrub_fn: Callable[[List[str]], "tuple[List[str], List[dict]]"],
         forget_fn: Optional[Callable[[str], None]] = None,   # forget a secret-bearing memory by id
-        get_written_fn: Optional[Callable[[str], List[Dict[str, Any]]]] = None,  # rows for a capture_idem
+        get_written_fn: Optional[Callable[..., List[Dict[str, Any]]]] = None,  # rows for a capture_idem
         gate: str = "",
         write_filters: Optional[Dict[str, Any]] = None,
         poll_interval_s: float = 2.0,
@@ -436,9 +436,10 @@ class CaptureDrainWorker:
         # cannot tell "new" from "already-written". Re-adding on an unknown = duplicate rows the
         # SQLite queue can't prevent. So on an idem-check error, REQUEUE (bounded) instead of adding.
         try:
-            if self._recall_idem(key) > 0:
-                # rows already exist. Still run the scrub before completing — a prior lease may have
-                # added but crashed/failed BEFORE the scrub ran, so the shortcut must not skip it.
+            # An erased turn has no live facts to find. After a lost reply or crash,
+            # re-read and scrub what remains; never send the original turn again.
+            if payload.get("scrub_only") or self._recall_idem(key) > 0:
+                # A prior lease may have stopped anywhere in the scrub.
                 if self._scrub_written_or_requeue(key, row):
                     return True
                 # A crash after the add but before routing lands here on the next lease;
@@ -625,7 +626,7 @@ class CaptureDrainWorker:
         """Invoke the Arm-B router for this turn if one is wired (flag ON). Fully fail-soft: any
         error is swallowed (the mem0 write path is already complete and durable). No-op when the
         router is None -> byte-identical to today."""
-        if self._router is None:
+        if self._router is None or payload.get("scrub_only"):
             return
         try:
             session = payload.get("session_id") or "default"
@@ -692,12 +693,12 @@ class CaptureDrainWorker:
         and leaving a just-written secret unscanned (Greptile P1). On the exactly-once shortcut path
         (require_rows=False) an empty read is fine — the row genuinely extracted nothing.
 
-        Returns True if the row was requeued/dead-lettered (caller must stop); False if clean.
+        Returns True if requeued or the lease was lost (caller must stop); False if clean.
         """
         if not (self._get_written and self._forget):
             return False
         try:
-            written = self._get_written(key)   # [{id, memory}] — may raise on transient search fault
+            written = self._get_written(key, scrub_only=True) if row["payload"].get("scrub_only") else self._get_written(key)
             if require_rows and not written:
                 raise RuntimeError(
                     "post-add scrub read returned 0 rows for a just-written add (metadata search "
@@ -706,10 +707,18 @@ class CaptureDrainWorker:
                 txt = r.get("memory", "") or ""
                 _, dropped = self._scrub([txt])
                 if dropped:
+                    if r.get("erase_turn"):
+                        if r["id"] != key:
+                            raise RuntimeError("capture scrub returned another document")
+                        if not self._q.mark_scrub_only(key, row["leased_until"]):
+                            return True  # a different lease owns the row now
+                        row["payload"]["scrub_only"] = True
                     self._forget(r.get("id", ""))   # may raise; requeue below if so
                     self.stats["scrubbed"] += 1
                     logger.warning("capture scrubbed a secret-bearing memory (reason=%s)",
                                    dropped[0].get("reason"))
+                    if r.get("erase_turn"):  # every fact in the snapshot belonged to that document
+                        break
             return False
         except Exception as e:
             # A scrub that can't be PROVEN clean must NOT be abandoned: a dead-letter here would
