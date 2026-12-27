@@ -978,7 +978,8 @@ class Mem0MemoryProvider(MemoryProvider):
                 return self._client
             if self._backend == "hindsight":
                 from .hindsight_backend import HindsightClient
-                self._client = HindsightClient(self._config, user_id=self._user_id, agent_id=self._agent_id)
+                self._client = HindsightClient(self._config, user_id=self._user_id, agent_id=self._agent_id,
+                                               key_file=self._admin_key_path)
                 return self._client
             if self._host:
                 self._client = _DirectRestMem0Client(
@@ -1555,7 +1556,7 @@ class Mem0MemoryProvider(MemoryProvider):
             else:
                 self._recall_client = hindsight_backend.RecallClient(
                     self._config, user_id=self._user_id, agent_id=self._agent_id,
-                    mem0_client=self._get_client, turn_wait_s=self._prefetch_wait_s)
+                    mem0_client=self._get_client, turn_wait_s=self._prefetch_wait_s, key_file=self._admin_key_path)
                 self._recall_breaker = hindsight_backend.RecallBreaker()
         # G9: only the two shipped arms survive config loading. Legacy booleans and
         # retired external-provider enums become OFF before lazy client construction.

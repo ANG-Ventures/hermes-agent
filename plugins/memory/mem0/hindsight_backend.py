@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import uuid
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from tools.context import is_interrupted
@@ -178,7 +179,8 @@ def _is_joined(text: str, facts: List[dict]) -> bool:
 class HindsightClient(_DirectRestMem0Client):
     _LABEL = "Hindsight"
 
-    def __init__(self, config: Dict[str, Any], *, user_id: str, agent_id: str):
+    def __init__(self, config: Dict[str, Any], *, user_id: str, agent_id: str, key_file: Optional[Path] = None):
+        """``key_file``: the profile's mem0.json, read again on a 401 while ``hindsight_key_refresh`` is on."""
         super().__init__(str(config.get("hindsight_host") or ""), "", agent_id, user_id,
                          ca_bundle=str(config.get("ca_bundle") or ""))
         self.read_only = is_read_only(config)
@@ -187,16 +189,41 @@ class HindsightClient(_DirectRestMem0Client):
         self._target = target(config, user_id)
         self._bank_path = f"/v1/default/banks/{urllib.parse.quote(self.bank, safe='')}"
         self._curate = curates(config)
+        self._key_file = key_file if Mem0MemoryProvider._truthy(config.get("hindsight_key_refresh", False)) else None
+
+    def _rotated_key(self, sent: str) -> str:
+        """The key mem0.json has now, "" when it is the one just refused, or belongs to another host or bank than this
+        client's: a key never goes to an address it was not written for."""
+        try:
+            now = json.loads(self._key_file.read_text(encoding="utf-8-sig"))
+            key = str(now.get("hindsight_api_key") or "").strip()
+            if not key or key == sent or target(now, self._user_id) != self._target:
+                return ""
+        except Exception:   # not there, or half written: the 401 stands, and the next one reads again
+            return ""
+        from agent.redact import register_credential_redaction_value
+        register_credential_redaction_value("mem0.hindsight_api_key", key)
+        return key
 
     # ---- transport ---------------------------------------------------------
     def _request(self, method, path, *, body=None, params=None, headers=None, missing_ok=False, busy_ok=False,
                  doc="", **extra):
         headers = {"X-Fleet-Caller": self._agent_id, **(headers or {})}
-        if self._key:
-            headers["Authorization"] = f"Bearer {self._key}"
+
+        def send(key):
+            return self._request_once(method, path, body=body, params=params, follow_redirects=False,
+                                      headers={**headers, **({"Authorization": f"Bearer {key}"} if key else {})}, **extra)
         try:
-            return self._request_once(method, path, body=body, params=params, headers=headers,
-                                      follow_redirects=False, **extra)
+            sent = self._key
+            try:
+                return send(sent)
+            except urllib.error.HTTPError as e:
+                # Refused before anything was done, so sending it again saves nothing twice. Once: a second 401 is the answer.
+                if e.code != 401 or self._key_file is None or not (key := self._rotated_key(sent)):
+                    raise
+                logger.warning("hindsight: HTTP 401 and mem0.json has another key; retrying once with it")
+                self._key = key
+            return send(key)
         except urllib.error.HTTPError as e:
             if e.code == 404 and missing_ok and self._object_missing(e):
                 return None
@@ -774,9 +801,9 @@ class RecallClient(_DirectRestMem0Client):
     _ONLY = "hindsight:"
 
     def __init__(self, config: Dict[str, Any], *, user_id: str, agent_id: str,
-                 mem0_client: Callable[[], Any], turn_wait_s: float):
+                 mem0_client: Callable[[], Any], turn_wait_s: float, key_file: Optional[Path] = None):
         # its ids are mem0's, so it never names single facts
-        self.hindsight = HindsightClient({**config, "hindsight_curate": False}, user_id=user_id, agent_id=agent_id)
+        self.hindsight = HindsightClient({**config, "hindsight_curate": False}, user_id=user_id, agent_id=agent_id, key_file=key_file)
         self._mem0_client = mem0_client
         self._turn_try_s = min(_RECALL_TRY_S, 0.6 * turn_wait_s)
         self._breaker = RecallBreaker()
