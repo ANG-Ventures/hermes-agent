@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import os
+import posixpath
 import re
 import shlex
 import threading
@@ -21,7 +22,7 @@ from urllib.parse import unquote_plus
 # drift: a blocked file_tools read that falls back to ``cat`` is still caught.
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
 from agent.redact_approval_display import sanitize_command_for_display  # re-exported: callers import it from agent.redact
-from agent.redact_command_segments import _command_segments
+from agent.redact_command_segments import _command_segments, ssh_remote_command
 from agent.redact_connstr import _CONNSTR_GATE, _CONNSTR_SECRET_KEY_RE, _KV_CONNSTR_GATE_RE, _KV_SEMICOLON_FIELD_RE, _redact_kv_connection_strings
 from agent.redact_control_split import mask_control_split_tokens, mask_prefix_matches
 from agent.redact_db_url import _DSN_PW_PLACEHOLDER_RE, _is_userinfo_placeholder, redact_db_url_query_passwords
@@ -42,7 +43,7 @@ from agent.redact_partial_keys import (
     _PGP_PRIVATE_KEY_BEGIN_RE, _PGP_PRIVATE_KEY_END_RE, _PRIVATE_KEY_BEGIN_RE, _PRIVATE_KEY_CUT_RE,
     _PRIVATE_KEY_END_RE, _redact_partial_private_keys, _sub_armor_blocks,
 )
-from agent.redact_hermes_home import _is_under_hermes_home
+from agent.redact_hermes_home import _is_under_hermes_home, is_hermes_secret_name
 from agent.redact_pattern_shape import _pattern_structure
 from agent.redact_secret_lists import (
     is_credential_list_key, is_everyday_list_key, is_plain_words, redact_secret_lists,
@@ -2535,9 +2536,7 @@ def redact_derived_text(text: object) -> str:
 
 # Commands whose stdout is an env-var dump: terminal redaction runs the
 # ENV-assignment pass (code_file=False) for these so opaque tokens with no vendor
-# prefix are masked; everything else uses code_file=True (``MAX_TOKENS=100``).
-# Commands whose stdout is an environment-variable dump (KEY=value lines), NOT source code.
-# ``MY_SERVICE_TOKEN=abc123randomstring``) are still masked. For all other commands, code_file=True is used
+# prefix are masked; everything else uses code_file=True
 # to avoid mangling legitimate source/config dumps (``MAX_TOKENS=100``, ``"apiKey": "x"`` fixtures,
 # ``postgresql://{user}`` f-string templates). See issue #43025.
 _ENV_DUMP_COMMANDS = frozenset({"env", "printenv", "set", "export", "declare"})
@@ -2570,8 +2569,8 @@ _HOME_PREFIXES = ("$HOME/", "${HOME}/")
 def _is_secret_file_arg(arg: str) -> bool:
     """``.env``-style, shell rc or credential-store basename (``.netrc``, ``.pgpass``, ...)
     anywhere; ``credentials`` / ``config`` only under ``.aws`` (the bare names are too generic), and
-    ``config.yaml`` only under a ``.hermes`` directory, ``$HERMES_HOME``, or the resolved
-    Hermes home (never arbitrary YAML). The resolved-home arm is what covers native Windows,
+    ``config.yaml`` / ``mem0.json`` / ``auth.json`` only under a ``.hermes`` directory, ``$HERMES_HOME``,
+    or the resolved Hermes home (never arbitrary YAML or JSON). The resolved-home arm is what covers native Windows,
     where the home directory is ``%LOCALAPPDATA%\\hermes`` and carries no ``.hermes`` segment."""
     path = arg.strip("\"'").replace("\\", "/")
     hermes_home = False
@@ -2586,27 +2585,28 @@ def _is_secret_file_arg(arg: str) -> bool:
             break
     if "$" in path:
         return False
-    parts = [part.lower() for part in path.split("/") if part]
+    # Normalised: ``~/.hermes/../project/auth.json`` is not under ``.hermes``.
+    parts = [part.lower() for part in posixpath.normpath(path).split("/") if part]
     if not parts:
         return False
     if parts[-1] in _ENV_FILE_BASENAMES or parts[-1] in _SHELL_RC_BASENAMES:
         return True
     if parts[-1] in HOME_CREDENTIAL_FILES or parts[-2:] in ([".aws", "credentials"], [".aws", "config"]):
         return True
-    # ``config.yaml`` plus the ``config.yaml.good.<stamp>`` / ``.corrupt.<stamp>`` copies Hermes
-    # writes under ``backups/config/`` — same contents, same secrets.
-    if parts[-1] != "config.yaml" and not parts[-1].startswith(("config.yaml.good.", "config.yaml.corrupt.")):
+    if not is_hermes_secret_name(parts[-1]):
         return False
     return hermes_home or ".hermes" in parts[:-1] or _is_under_hermes_home(path)
 
 
 def _command_reads_secret_file(command: str | None) -> bool:
     """True if ``command`` reads a secret-bearing file (see ``_is_secret_file_arg``) to
-    stdout. Defense-in-depth, not a boundary: indirect reads (``sudo cat .env``, ``$(cat
-    .env)``, unresolved variable paths) are not detected, matching ``is_env_dump_command``."""
+    stdout, locally or over one ``ssh``. Defense-in-depth, not a boundary: indirect reads (``sudo cat
+    .env``, ``$(cat .env)``, a relative path after ``cd``, unresolved variable paths) are not detected, matching ``is_env_dump_command``."""
     if not command or not isinstance(command, str):
         return False
-    for seg in _command_segments(command):
+    segments = _command_segments(command)
+    segments += [remote for seg in segments for remote in _command_segments(ssh_remote_command(seg))]
+    for seg in segments:
         tokens = seg.split()  # not shlex: it mangles Windows paths (``C:\Users\...\.env``)
         if not tokens:
             continue
