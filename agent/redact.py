@@ -400,7 +400,7 @@ _CFG_ANCHORED_RE = re.compile(
 )
 
 _YAML_CFG_WORD_RE = re.compile(_YAML_CFG_NAMES, re.IGNORECASE)
-_URL_VALUE_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://")
+_URL_VALUE_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://\S*")
 
 # Word-boundary validation for the key patterns above: their classes allow
 # arbitrary affixes (``client_secret``, ``s3.secret-key``), which also matched
@@ -1822,7 +1822,7 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False, secret_fil
             key, sep, value = m.groups()
             quote = value[0] if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0] else ""
             inner = value[1:-1] if quote else value
-            if _URL_VALUE_RE.match(inner):  # ``token_url: https://...``; its credentials are the URL passes' work
+            if _URL_VALUE_RE.fullmatch(inner):  # ``token_url: https://...``; its credentials are the URL passes' work
                 return m.group(0)
             # An empty or docs-placeholder scalar (``""``, ``"<your key>"``, ``"${API_KEY}"``) is not
             # a credential; masking it hides what the config expects, as _redact_db already rules.
@@ -1837,7 +1837,7 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False, secret_fil
             # Secret file: ``inner`` is the whole scalar. An earlier pass may have masked only one word of it.
             partly = secret_file and _key_has_secret_keyword(key) and (
                 _REDACTION_MARKER_RE.search(inner) and not _REDACTION_MARKER_RE.fullmatch(inner))
-            token = re.split(r"[\s&]", inner, maxsplit=1)[0] if secret_file else inner  # as _YAML_ASSIGN_RE reads it
+            token = re.split(r"[\s&]", inner.lstrip(), maxsplit=1)[0] if secret_file else inner
             if not partly and not any(_should_redact_assignment(key, v, check_keyword=True) for v in (inner, token)):
                 return m.group(0)
             whole = partly or secret_file and len(inner.split()) > 1  # no head/tail of a passphrase

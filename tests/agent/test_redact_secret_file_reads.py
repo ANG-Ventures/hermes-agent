@@ -161,3 +161,42 @@ def test_an_address_keeps_its_query_and_an_address_under_a_secret_name_stays():
 def test_ordinary_output_with_a_web_address_is_unchanged():
     text = f"base_url: https://api.example.com/v1\napi_key: {SERVICE}\n"
     assert redact_terminal_output(text, "cat docs/example.yaml", force=True) == text
+
+
+@pytest.mark.parametrize("url", ["", "base_url: https://api.example.com/v1\n"])
+@pytest.mark.parametrize("tail", ["", " note: x", ":"])
+def test_a_long_line_of_key_names_is_read_in_linear_time(url, tail):
+    text = f"port: 8080\n{url}{'token_' * 20_000}{tail}\n"
+    start = time.perf_counter()
+    assert redact_sensitive_text(text, force=True, file_read=True, secret_file=True) == text
+    assert time.perf_counter() - start < 0.5
+
+
+@pytest.mark.parametrize(("value", "shown"), [
+    ('"https://example.com cedar ridge"', '"«redacted-secret»"'),
+    ("https://example.com cedar ridge  # note", "«redacted-secret»  # note"),
+    ('"https://example.com/a?b=c"', '"https://example.com/a?b=c"'),
+    ("https://example.com/a  # note", "https://example.com/a  # note"),
+])
+def test_only_a_value_that_is_one_address_is_left_whole(value, shown):
+    out = redact_sensitive_text(f"db_password: {value}\n", force=True, file_read=True, secret_file=True)
+    assert out == f"db_password: {shown}\n"
+
+
+@pytest.mark.parametrize(("line", "shown"), [
+    ("db_password: # the old one was removed", "db_password: # the old one was removed"),
+    ("db_password:  #", "db_password:  #"),
+    ("db_password: '# cedar ridge'", "db_password: '«redacted-secret»'"),  # quoted: a value
+    ("db_password: #cedar", "db_password: «redacted-secret»"),  # no space after the marker: may be a value
+])
+def test_a_comment_after_an_unset_key_stays(line, shown):
+    assert redact_sensitive_text(f"{line}\n", force=True, file_read=True, secret_file=True) == f"{shown}\n"
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+@pytest.mark.parametrize("space", ["  ", "\t"])
+@pytest.mark.parametrize("tail", ["", " cedar"])
+def test_leading_whitespace_does_not_unmask_a_quoted_token(quote, space, tail):
+    text = f"token: {quote}{space}ajtkmrpxhzucvesidwqb{tail}{quote}\n"
+    out = redact_sensitive_text(text, force=True, file_read=True, secret_file=True)
+    assert out == f"token: {quote}«redacted-secret»{quote}\n"

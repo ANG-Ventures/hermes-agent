@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import logging
 import sys
 from pathlib import Path
 
@@ -71,3 +73,20 @@ def test_a_chat_on_a_pool_host_masks_the_roots_credentials_and_never_receives_th
     assert (root_key in seen["out"]) is switched_off
     if not switched_off:
         assert own_key not in seen["out"]
+
+
+@pytest.mark.parametrize("starts", [False, True])
+def test_the_digest_count_is_logged_only_for_a_start_message_that_was_sent(tmp_path, monkeypatch, caplog, starts):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_USAGE_REGISTRY", str(tmp_path / "no-registry.json"))
+    monkeypatch.setattr(redact_home_files, "_DUE", {})
+    config = {"fabric": {"coordinator": {"url": "http://127.0.0.1:9"}}}
+    argv = [sys.executable, "-c", "import sys; sys.stdin.read()"] if starts else [str(tmp_path / "no-such-program")]
+
+    async def run():
+        hosts = SessionHosts(asyncio.get_running_loop(), ssh_argv=lambda _host, _commit: argv)
+        with contextlib.nullcontext() if starts else pytest.raises(HostUnavailable):
+            hosts._start(tmp_path, "alpha", "host-a", config, "").close()
+    with caplog.at_level(logging.INFO, logger="fabric.session.stub"):
+        asyncio.run(run())
+    assert ("credential digests sent" in caplog.text) is starts
