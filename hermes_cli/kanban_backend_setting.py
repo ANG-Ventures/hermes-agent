@@ -232,6 +232,18 @@ def person_edits(entry: Any) -> bool:
     return _switch(entry, PERSON_EDITS_KEY)
 
 
+PARTS_KEY = "comment_parts"
+
+
+def comment_parts(entry: Any) -> bool:
+    """t_aa79af1e: a card with more comments than its Linear issue takes gets a sub-issue for the next ones, and so on
+    (kanban_linear_parts). Only the split index can say which. The switch is about new parts: those that exist are read
+    and written all the same. Turn it on only when every process that writes the board runs code that knows them."""
+    if _switch(entry, PARTS_KEY) and entry.get(ENROLLMENT_PROFILE_KEY) != SPLIT_ENROLLMENT:
+        raise ValueError(f"{PARTS_KEY} requires {ENROLLMENT_PROFILE_KEY}: {SPLIT_ENROLLMENT}")
+    return _switch(entry, PARTS_KEY)
+
+
 REENROL_KEY = "reenrol_continues"
 
 
@@ -290,7 +302,7 @@ def compact_enrollment(entry: Any) -> bool:
 def check_switches(entry: Any) -> None:
     """ValueError for a malformed switch of a board's entry, before ``linear-sync`` opens the board."""
     for check in (large_enrollment, recovery_checkpoint, withheld_texts, checkpoint_as_of, reenrol_continues,
-                  drift_check, masked_texts, person_edits):
+                  drift_check, masked_texts, comment_parts, person_edits):
         check(entry)
 
 
@@ -318,19 +330,32 @@ def person_moves(entry: Any) -> Optional[tuple]:
     """t_4ddd96ba: ``kanban.linear.boards.<slug>.person_moves``, the Linear user ids whose status moves in Linear
     ``linear-sync`` applies through the dashboard's rules, as a sorted tuple. Present (possibly empty): every other move
     is answered with a comment and undone in Linear. Absent: None, a move is held as before. Malformed: None too, and
-    ``linear-sync`` refuses to run (:func:`person_moves_refusal`)."""
+    ``linear-sync`` refuses to run (:func:`person_lists_refusal`)."""
     return _linear_users(entry, PERSON_MOVES_KEY)
 
 
-def person_moves_refusal(board: str) -> str:
-    """Why ``person_moves`` in the board owner's config for ``board`` cannot be used; '' = absent or usable."""
+PERSON_RELATIONS_KEY = "person_relations"
+
+
+def person_relations(entry: Any) -> Optional[tuple]:
+    """t_51c4e13b: ``kanban.linear.boards.<slug>.person_relations``, the Linear user ids whose 'blocked by' relations
+    ``linear-sync`` takes over as kanban links, as a sorted tuple. Present (possibly empty): every other such relation
+    is answered with a comment and removed in Linear. Absent: None, relations are only read before a claim. Malformed:
+    None too, and ``linear-sync`` refuses to run (:func:`person_lists_refusal`)."""
+    return _linear_users(entry, PERSON_RELATIONS_KEY)
+
+
+def person_lists_refusal(board: str) -> str:
+    """Why ``person_moves`` or ``person_relations`` in the board owner's config for ``board`` cannot be used, led by the
+    key; '' = absent or usable."""
     entry = linear_board_entry(_board_owner_kanban_section(), board)
-    if not isinstance(entry, dict) or PERSON_MOVES_KEY not in entry:
-        return ""
-    if person_moves(entry) is None:
-        return "must be a list of Linear user ids"
-    # the send filter of a synthetic-text board keeps every answer local: the move would be undone without a word
-    return "" if real_text_approved(entry) else "requires an approved real_text"
+    for key in (PERSON_MOVES_KEY, PERSON_RELATIONS_KEY) if isinstance(entry, dict) else ():
+        if key in entry and _linear_users(entry, key) is None:
+            return f"{key} must be a list of Linear user ids"
+        # the send filter of a synthetic-text board keeps every answer local: the person would never be told why
+        if key in entry and not real_text_approved(entry):
+            return f"{key} requires an approved real_text"
+    return ""
 
 
 def intake_creators(entry: Any) -> Optional[tuple]:
@@ -396,13 +421,14 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
         drift = drift_check(entry)
         masked = masked_texts(entry)
         merges = person_edits(entry)
+        parts = comment_parts(entry)
     except ValueError:
         if strict:
             raise
         return None
     if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) and entry[k] for k in LINEAR_KEYS):
         return None
-    creators, movers = intake_creators(entry), person_moves(entry)
+    creators, movers, relators = intake_creators(entry), person_moves(entry), person_relations(entry)
     pinned = moratorium_intake_creator(board, entry, section) if creators is not None else None
     if (MORATORIUM_INTAKE_KEY in entry and pinned is None
             and moratorium_intake_creator(board, entry, {}) is not None):
@@ -420,6 +446,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({CHECKPOINT_KEY: True} if checkpoint else {})
             | ({WITHHELD_TEXTS_KEY: True} if texts else {})
             | ({AS_OF_KEY: True} if as_of else {})
+            | ({PARTS_KEY: True} if parts else {})
             | ({REENROL_KEY: True} if continues else {})
             | ({DRIFT_CHECK_KEY: True} if drift else {})
             | ({MASKED_TEXTS_KEY: True} if masked else {})
@@ -428,6 +455,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({ENROLLMENT_PROFILE_KEY: entry[ENROLLMENT_PROFILE_KEY]} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
             | ({PERSON_MOVES_KEY: movers} if movers is not None else {})
+            | ({PERSON_RELATIONS_KEY: relators} if relators is not None else {})
             | ({MORATORIUM_INTAKE_KEY: pinned} if MORATORIUM_INTAKE_KEY in entry else {})
             | ({INTAKE_SCOPE_KEY: DEDICATED_TEAM} if entry.get(INTAKE_SCOPE_KEY) == DEDICATED_TEAM else {}))
 

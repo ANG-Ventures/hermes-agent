@@ -1034,14 +1034,31 @@ def _confirm_startup_expensive_model_override(args) -> None:
     if not model:
         return
     provider = (explicit_provider or model_cfg.get("provider") or "").strip()
+    from hermes_cli.model_switch import resolve_startup_model_route
+    # session_local_route.resolve_launch_route treats explicit endpoints as literal.
+    literal = getattr(args, "output_format", None) == "stream-json" and any(
+        getattr(args, key, None) is not None for key in ("base_url", "api_key"))
+    route = None if literal else resolve_startup_model_route(
+        model, explicit_provider=explicit_provider, current_provider=provider,
+        user_providers=config.get("providers"), custom_providers=config.get("custom_providers"),
+        alias_config=config,
+    )
+    # Never pair an alias endpoint with credentials from the default route.
+    if route:
+        model, provider = route.model, route.provider or provider
+        base_url, api_key = route.base_url, route.api_key
+    elif literal:
+        base_url, api_key = getattr(args, "base_url", None), getattr(args, "api_key", None)
+    else:
+        base_url, api_key = model_cfg.get("base_url"), model_cfg.get("api_key")
     try:
         # Unified registry: cost guard + id-keyed guards (e.g. the
         # data-training-tier warning) all fire at startup too.
         warnings = selection_warnings(
             model,
             provider=provider,
-            base_url=(model_cfg.get("base_url") or ""),
-            api_key=(model_cfg.get("api_key") or ""),
+            base_url=base_url or "",
+            api_key=api_key or "",
         )
     except Exception as exc:
         logger.warning("startup model cost guard failed for %s/%s: %s", provider, model, exc)

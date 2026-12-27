@@ -60,6 +60,7 @@ _DDL = (
     "CREATE TRIGGER IF NOT EXISTS linear_in_comments_gc AFTER DELETE ON tasks BEGIN"
     " DELETE FROM linear_in_comments WHERE task_id = OLD.id; END",
 )
+RELATIONS = "relations"   # a field of linear_in_watermarks: the revision kanban_linear_relations read an issue's relations at
 _ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 
@@ -123,6 +124,7 @@ class RemoteIssue:
     observed_status: Optional[str] = None
     # t_5ec46d74, only on a ``person_edits`` board (None: any other): kanban_linear_person.CommentChanges of this read.
     comment_changes: Any = None
+    comments_only: bool = False     # a further part of the card's comments (t_aa79af1e): it has no field of the card
 
 
 @dataclass(frozen=True)
@@ -130,6 +132,7 @@ class Page:
     issues: tuple
     next_cursor: Optional[str]
     has_more: bool = False
+    seen: tuple = ()   # (issue id, updatedAt) of every issue on the page, one not in ``issues`` included
 
 
 class Transport(Protocol):
@@ -486,6 +489,18 @@ def _apply_seen(conn, it: RemoteIssue, task) -> None:
         person.put_back(conn, task.id, it.comment_changes.ours)
 
 
+def _apply_card(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report: PollReport) -> None:
+    """The delivered fields and comments of a bound card. :class:`_Pending` when a local edit is still on its way out;
+    an issue that only carries comments has nothing that edit could lose."""
+    if not it.comments_only:
+        if _pending(conn, task.id):
+            raise _Pending()
+        from hermes_cli.kanban_linear_out import included
+        if included(conn, task.id):   # P2: an excluded card's fields are the local ones (its edits never go out)
+            _apply_text(conn, enr, it, iid, task, report)
+    _apply_comments(conn, enr, it, task.id, report)   # a person's comment is imported on any card
+
+
 def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -> bool:
     """Handle one delivered issue. True = skipped because its card is pending (retry on a later poll)."""
     if it.workspace_id != enr.intake.workspace_id or it.team_id != enr.intake.team_id:
@@ -539,12 +554,7 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
         return False
     _apply_seen(conn, it, task)
     try:
-        if _pending(conn, task.id):
-            raise _Pending()
-        from hermes_cli.kanban_linear_out import included
-        if included(conn, task.id):   # P2: an excluded card's fields are the local ones (its edits never go out)
-            _apply_text(conn, enr, it, iid, task, report)
-        _apply_comments(conn, enr, it, task.id, report)   # a person's comment is imported on any card
+        _apply_card(conn, enr, it, iid, task, report)
     except _Pending:
         if task.id not in report.skipped_pending:
             report.skipped_pending.append(task.id)
@@ -574,11 +584,14 @@ def _run(conn, enrollment: InEnrollment, transport: Transport, rebuild: bool) ->
                 held = True
         report.pages += 1
         cursor = page.next_cursor
-        if not held:
-            with kb.write_txn(conn):
+        with kb.write_txn(conn):
+            # t_51c4e13b: with the cursor step, or a later page that fails would lose that relations are to be read
+            conn.executemany("DELETE FROM linear_in_watermarks WHERE issue_id = ? AND updated_at < ? AND field = ?",
+                             [(iid, at, RELATIONS) for iid, at in page.seen])
+            if not held:
                 conn.execute("UPDATE linear_in_state SET cursor = ? WHERE singleton = 1 AND cursor IS NOT ?",
                              (cursor, cursor))
-            report.cursor = cursor
+                report.cursor = cursor
         if not page.has_more:
             break
     return report

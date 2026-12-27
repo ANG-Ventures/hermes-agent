@@ -125,9 +125,17 @@ def refuse_unresolved_model(task, workspace: str, board: str | None) -> None:
         return  # no profile dir: the worker client resolves it (and refuses) itself
     try:
         with dispatch._worker_profile_scope(home):  # the spawn binds it too: an outage defers even a pinned card
-            if task.model_override:  # a pinned card runs its own model: no config read
+            if not task.provider_override:
+                from hermes_cli.model_policy import validate_profile_alias_pin
+                try:
+                    validate_profile_alias_pin(home, task.model_override)
+                except ValueError as exc:
+                    raise dispatch._AliasPinRefused(str(exc)) from exc
+            if task.model_override:
                 return
             _, unresolved = task_model(task, load_user_config_effective(Path(home) / 'config.yaml', fail_closed=True))
+    except dispatch._AliasPinRefused:
+        raise
     except ConfigBackendUnavailable as exc:
         raise ProfileConfigUnavailable(f"config backend unavailable for profile {profile}: {exc}") from exc
     except Exception:  # health: allow BLE001 -- unreadable config included: the owner decides; logged

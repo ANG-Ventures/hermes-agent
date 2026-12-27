@@ -6,6 +6,7 @@ protocol are exercised; only ssh and the agent are missing.
 from __future__ import annotations
 
 import ast
+import base64
 import contextlib
 import hashlib
 import inspect
@@ -26,6 +27,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_loop_host as loop_host
+from hermes_cli import kanban_loop_remote as loop_remote
 from hermes_cli import kanban_loop_stub as stub_mod
 from hermes_cli.kanban_worker_pool import PoolHost
 
@@ -221,6 +223,36 @@ def test_a_late_tick_does_not_hold_the_turn_and_its_note_is_delivered_later(card
     """, stub)
     assert seen["notes"] == ["late note"] and stub.ticks == 1
     assert seen["longest"] < 4.5
+
+
+def test_a_tick_skipped_behind_a_late_one_stays_due(card, tmp_path):
+    """Prism 36fe7cca96ce: the skipped tick counted as made, so an operator's note waited one more interval."""
+    _, seen = _serve(tmp_path, """
+        import threading, time, types
+        r.forward_board(link)
+        clock, asked, answer, send = [100.0], [], threading.Event(), link.request
+        def late(op, **kw):
+            asked.append(clock[0])
+            answer.wait(30)
+            return []
+        link.request = late
+        r.time = types.SimpleNamespace(monotonic=lambda: clock[0])
+        class Agent:
+            def steer(self, text): return True
+        kt.inject_new_comments_from_env(Agent())
+        clock[0] += r.TICK_SECONDS
+        kt.inject_new_comments_from_env(Agent())            # due, but the first is still being asked
+        answer.set()
+        end = time.monotonic() + 20
+        while len(asked) < 2 and time.monotonic() < end:
+            kt.inject_new_comments_from_env(Agent())        # the clock stands still: only a tick left due is asked
+            threading.Event().wait(0.02)
+        r.time, link.request = time, send
+        seen["waited"] = [t - 100.0 for t in asked]
+        seen["interval"] = r.TICK_SECONDS
+        save()
+    """)
+    assert seen["waited"] == [0.0, seen["interval"]]
 
 
 def test_an_exit_receipt_the_stub_did_not_answer_is_reported_again(card, tmp_path, monkeypatch):
@@ -948,6 +980,64 @@ def _sent(profile):
         return {m.name: tar.extractfile(m).read() for m in tar if m.isfile()}
 
 
+_MEMORY = {"backend": "hindsight", "recall_backend": "hindsight", "hindsight_host": "https://store.test",
+           "hindsight_api_key": "hs-key", "host": "https://old.test", "admin_api_key": "old-key", "pin_user_id": True}
+
+
+def test_a_host_loop_can_read_the_memory_store_and_only_read(card, home, tmp_path, monkeypatch):
+    """The profile's store settings reach the host's home, read-only whatever the profile says and with no path of the
+    Studio's; the key of the store that answers recall goes with the secrets, in no file."""
+    from plugins.memory.mem0 import _load_config, is_read_only
+    from plugins.memory.mem0.hindsight_backend import HindsightClient
+    profile = home / "profiles" / "alpha"
+    (profile / "mem0.json").write_text(json.dumps({**_MEMORY, "ca_bundle": "/srv/studio/ca.crt"}), encoding="utf-8")
+    env, secrets = stub_mod.loop_env(profile)
+    assert env["MEM0_HINDSIGHT_API_KEY"] == "hs-key" and "MEM0_HINDSIGHT_API_KEY" in secrets
+    assert "old-key" not in env.values()
+    packed = stub_mod.home_tar(profile)
+    assert not any(b"hs-key" in v or b"old-key" in v for v in _sent(profile).values())
+    at = loop_remote.make_home({"task": card, "profile": "alpha", "slots": {}, "registry": "",
+                                "home": base64.b64encode(packed).decode()}, tmp_path / "runs")
+    monkeypatch.setenv("HERMES_HOME", str(at))
+    monkeypatch.setenv("MEM0_HINDSIGHT_API_KEY", env["MEM0_HINDSIGHT_API_KEY"])
+    cfg = _load_config()
+    assert not cfg["ca_bundle"] and is_read_only(cfg)
+    client = HindsightClient(cfg, user_id="u", agent_id="a")
+    assert client._key == "hs-key" and client.read_only
+
+
+def test_no_other_secret_of_the_memory_settings_reaches_the_host(card, home):
+    """Not a key of another service, not the login file under this name, and not the store's key in a child's
+    environment; settings that are empty are still read-only there."""
+    from terminal_backends.local import hermes_subprocess_env
+    profile = home / "profiles" / "alpha"
+    settings = profile / "mem0.json"
+    settings.write_text(json.dumps({**_MEMORY, "backend": " Hindsight", "recall_backend": None, "openai_api_key": "sk-other"}), encoding="utf-8")
+    assert not any(b"sk-other" in v for v in _sent(profile).values())
+    env = stub_mod.loop_env(profile)[0]
+    assert env["MEM0_HINDSIGHT_API_KEY"] == "hs-key"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("MEM0_HINDSIGHT_API_KEY", "hs-key")
+        for inherit in (False, True):
+            assert "hs-key" not in hermes_subprocess_env(inherit_credentials=inherit).values()
+    settings.write_text("{}", encoding="utf-8")
+    assert json.loads(_sent(profile)["mem0.json"]) == {"read_only": True}
+    settings.unlink()
+    (profile / "auth.json").write_text(json.dumps({"providers": {"x": "login-secret"}}), encoding="utf-8")
+    settings.symlink_to(profile / "auth.json")
+    assert "mem0.json" not in _sent(profile)
+
+
+@pytest.mark.parametrize("text", [None, "{not json", "[]"])
+def test_a_profile_with_no_usable_memory_settings_still_loops(card, home, capsys, text):
+    profile = home / "profiles" / "alpha"
+    if text is not None:
+        (profile / "mem0.json").write_text(text, encoding="utf-8")
+    assert "mem0.json" not in _sent(profile)
+    assert "MEM0_HINDSIGHT_API_KEY" not in stub_mod.loop_env(profile)[0]
+    assert ("not sent: mem0.json" in capsys.readouterr().out) is (text is not None)
+
+
 def test_a_dangling_link_is_skipped_and_named(card, home, tmp_path, capsys):
     profile = home / "profiles" / "alpha"
     lane = profile / "plugins" / "model-providers"
@@ -1131,10 +1221,10 @@ def test_one_connection_names_the_commit(monkeypatch, tmp_path):
 
 # -- group 3: the switch --------------------------------------------------------------------------------------------
 
-# sha256 of _default_spawn at main fdfcb1146ce8, before this feature:
+# sha256 of _default_spawn at main fdfcb1146ce8, before this feature (re-pinned t_ec935137: the stub is not lowered):
 #   git show <main>:hermes_cli/kanban_db_dispatch.py, ast.get_source_segment of _default_spawn, sha256.
 # It makes "main's function" below provably main's and not a copy. A deliberate change of the spawn path re-pins it.
-MAIN_SPAWN_SHA256 = "da9ec03dbdece0d3e0eb93b6b378002be25374e9755e99406d5ac15200e7ed0a"
+MAIN_SPAWN_SHA256 = "a7f62526b4212d816829f4c0d7dbf6bc32a10f58d2eaa78fd21a76a0ece2049c"
 
 
 def _mains_default_spawn():
@@ -1185,6 +1275,7 @@ def test_switch_off_is_mains_argv_and_environment(card, monkeypatch, tmp_path, b
 
 
 def test_switch_on_starts_the_stub_with_the_same_loop_arguments(card, monkeypatch, tmp_path):
+    _table(kb.kanban_home(), "pool-1")
     body = "do it\nloop: host\n"
     off = _capture(_mains_default_spawn(), monkeypatch, tmp_path, body)["cmd"]
     on = _capture(_REAL_SPAWN, monkeypatch, tmp_path, body)["cmd"]
@@ -1194,9 +1285,25 @@ def test_switch_on_starts_the_stub_with_the_same_loop_arguments(card, monkeypatc
     assert "hermes_cli.kanban_loop_stub" not in _capture(_REAL_SPAWN, monkeypatch, tmp_path, body, placed=False)["cmd"]
 
 
+def test_the_stub_is_never_deprioritised(card, monkeypatch, tmp_path):
+    """t_ec935137: on a host that lowers its workers, the stub ran lowered too, and on the busy Studio its gate hook hit
+    the 10 s limit on every handback and its board writes waited minutes. It runs no command of the agent's."""
+    monkeypatch.setattr(kb, "worker_cpu_priority_config", lambda cfg=None: ("background", 19))
+    monkeypatch.setattr(kb, "worker_darwin_qos_prefix", lambda mode: ["taskpolicy"] if mode == "background" else [])
+
+    def lowered(body, placed=True):
+        cmd = _capture(_REAL_SPAWN, monkeypatch, tmp_path, body, placed)["cmd"]
+        return "19" in cmd[:cmd.index("--")] if "--" in cmd else False, "taskpolicy" in cmd
+
+    assert lowered("do it\nloop: host\n") == (False, False)
+    assert lowered("do it") == (True, True)                                     # the agent itself stays lowered
+    assert lowered("do it\nloop: host\n", placed=False) == (True, True)
+
+
 def test_the_start_line_holds_every_card_but_a_host_loop(home, load, monkeypatch):  # noqa: F811
     monkeypatch.setattr(stub_mod, "runtime_commit", lambda: COMMIT)
     _profile(home)
+    _table(home, "ci-box", "ace-ai")
     load[0] = 90.0
     spawned = []
 
@@ -1228,17 +1335,23 @@ def load1(request):
     return request.getfixturevalue("load")
 
 
-def _switch(root, monkeypatch, *green, default="host", cap=None):
+def _table(root, *green, holding=(), commit=COMMIT):
+    """Save a readiness table for ``commit``: ``green`` hosts, and ``holding`` ones that have only the generation."""
+    (root / "state").mkdir(exist_ok=True)
+    rows = "".join(f"| {h} | ok | ok |\n" for h in (*green, *holding))
+    (root / "state" / loop_host.READINESS_FILE).write_text(
+        f"Dispatcher commit: {commit}\nRelay door asked: 7001 (daedalus)\n\n"
+        f"| host | generation | gate |\n|---|---|---|\n{rows}| red-1 | missing | ok |\n\n"
+        f"Green in every column: {', '.join(green) or 'none'} ({len(green)} of 3)\n", encoding="utf-8")
+
+
+def _switch(root, monkeypatch, *green, default="host", cap=None, **table):
     """Set the switch, and save a readiness table that names ``green``."""
     monkeypatch.setattr(stub_mod, "runtime_commit", lambda: COMMIT)
     _profile(root)
     lines = [f"  worker_loop_default: {default}"] + ([] if cap is None else [f"  worker_loop_max_stubs: {cap}"])
     (root / "config.yaml").write_text("\n".join(["kanban:", *lines, ""]), encoding="utf-8")
-    (root / "state").mkdir(exist_ok=True)
-    (root / "state" / loop_host.READINESS_FILE).write_text(
-        "Relay door asked: 7001 (daedalus)\n\n"
-        "| host | generation |\n|---|---|\n| red-1 | missing |\n\n"
-        f"Green in every column: {', '.join(green) or 'none'} ({len(green)} of 3)\n", encoding="utf-8")
+    _table(root, *green, **table)
 
 
 def _is_stub(got):
@@ -1252,7 +1365,7 @@ def _is_stub(got):
     ("host", ["pool-1"], "do it\r\nloop: studio\r\n", False),
     ("host", ["ace-ai", "pool-10"], "do it", False),             # this host is not green
     ("host", [], "do it", False),
-    ("host", [], "do it\nloop: host\n", True),                  # an explicit line asks no table, as before
+    ("host", [], "do it\nloop: host\n", False),                 # an explicit line asks for the generation
     ("studio", ["pool-1"], "do it", False),
     ("studio", ["pool-1"], "do it\nloop: host\n", True),
     ("Pool", ["pool-1"], "do it", False),                        # an unknown value is the default
@@ -1264,10 +1377,78 @@ def test_the_switch_the_table_and_the_cards_line_decide(card, root, monkeypatch,
     assert not _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, body, placed=False))
 
 
-def test_no_readiness_table_is_a_loop_on_this_host(card, root, monkeypatch, tmp_path):
+def test_an_explicit_line_asks_only_for_the_generation(card, root, monkeypatch, tmp_path):
+    _switch(root, monkeypatch, holding=["pool-1"])
+    assert _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, "do it\nloop: host\n"))
+    assert not _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, "do it"))
+
+
+@pytest.mark.parametrize("body", ["do it", "do it\nloop: host\n"])
+def test_no_readiness_table_is_a_loop_on_this_host(card, root, monkeypatch, tmp_path, body):
     _switch(root, monkeypatch, "pool-1")
     (root / "state" / loop_host.READINESS_FILE).unlink()
-    assert not _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, "do it"))
+    assert not _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, body))
+
+
+@pytest.mark.parametrize("body", ["do it", "do it\nloop: host\n"])
+def test_a_deploy_books_no_host_loop_until_a_table_for_its_commit_is_saved(card, root, monkeypatch, tmp_path, body):
+    """2026-12-26 08:26 (t_16247594): the tree moved, the hosts got its generation 27 minutes later, and 14 starts were
+    refused on hosts the table still called green."""
+    _switch(root, monkeypatch, "pool-1")
+    assert _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, body))
+    monkeypatch.setattr(stub_mod, "runtime_commit", lambda: "b" * 40)
+    assert not _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, body))
+    assert len(_events(card, loop_host.BOOKED)) == 1
+    _table(root, "pool-1", commit="b" * 40)
+    assert _is_stub(_capture(_REAL_SPAWN, monkeypatch, tmp_path, body))
+
+
+def _refuse(conn, tid, monkeypatch, tmp_path):
+    """The host answers the real stub of ``tid``'s run with 96, and the stub's process is gone."""
+    task = kb.get_task(conn, tid)
+    with monkeypatch.context() as worker:
+        for key, value in {"HERMES_KANBAN_TASK": tid, "HERMES_KANBAN_RUN_ID": str(task.current_run_id),
+                           "HERMES_KANBAN_CLAIM_LOCK": task.claim_lock, "HERMES_KANBAN_OWNER_PID": str(os.getpid()),
+                           "HERMES_KANBAN_DB": str(kb.kanban_db_path()), "HERMES_PROFILE": "alpha",
+                           "KANBAN_WORKER_PLACEMENT": json.dumps({"host": "ace-ai"})}.items():
+            worker.setenv(key, value)
+        code = _serve(tmp_path, "sys.exit(96)")[0]
+    monkeypatch.setattr(kb, "_recorded_worker_alive", lambda *a, **k: False)
+    monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
+    monkeypatch.setitem(kb._recent_worker_exits, 4242, (code, time.time()))
+
+
+def test_a_refused_start_is_a_studio_loop_on_the_same_tick(root, load1, monkeypatch, tmp_path):
+    """The host answers 96: no cooldown, no failure, no ``infra_unavailable``. The real stub, dispatcher and guard."""
+    _switch(root, monkeypatch, "ci-box", "ace-ai")
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        assert _held_dispatch(conn)[1] == [(tid, True)]
+        _refuse(conn, tid, monkeypatch, tmp_path)
+        res, spawned = _held_dispatch(conn)
+        assert spawned == [(tid, False)] and res.respawn_guarded == [] and res.infra_unavailable == []
+        task, kinds = kb.get_task(conn, tid), [e.kind for e in kb.list_events(conn, tid)]
+        first = conn.execute("SELECT outcome, error FROM task_runs WHERE task_id = ? ORDER BY id", (tid,)).fetchone()
+        assert (task.status, task.consecutive_failures) == ("running", 0)
+    assert first["outcome"] == "reclaimed" and "ace-ai refused the worker loop (rc 96)" in first["error"]
+    assert stub_mod.REFUSED in kinds and not {"infra_unavailable", "crashed", "respawn_guarded"} & set(kinds)
+
+
+def test_a_refused_start_keeps_the_requeue_that_let_it_past_its_open_pr(root, load1, monkeypatch, tmp_path):
+    """The requeue lifts the ``active_pr`` hold for one worker. A refused stub was none; the Studio loop after it is."""
+    _switch(root, monkeypatch, "ci-box", "ace-ai")
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    monkeypatch.setattr(kb._PrStateResolver, "resolve", lambda *a, **k: "OPEN")
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        kb.add_comment(conn, tid, "alpha", "https://github.com/o/r/pull/7")
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+        assert kb.requeue_task(conn, tid, actor="apollo", reason="finish the PR")[0]
+        assert _held_dispatch(conn)[1] == [(tid, True)]
+        _refuse(conn, tid, monkeypatch, tmp_path)
+        assert _held_dispatch(conn)[1] == [(tid, False)]
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
 
 
 def test_a_delegation_unit_is_never_a_host_loop(root, monkeypatch):

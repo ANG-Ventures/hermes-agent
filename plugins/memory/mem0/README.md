@@ -83,7 +83,7 @@ The fleet's profiles are on the last row, `backend: hindsight`, since 2026-12-24
 |---|---|---|
 | `backend`, `recall_backend` | `mem0`; the same as `backend` | an unusable value (unknown, `hindsight_host` not an http(s) URL, `recall_backend: mem0` with `backend: hindsight`) logs an ERROR and stays on mem0 for both |
 | `hindsight_host` | | base URL; `ca_bundle` applies to it too |
-| `hindsight_api_key` | | sent as a bearer token |
+| `hindsight_api_key` | | sent as a bearer token; without it, the secret `MEM0_HINDSIGHT_API_KEY` is used (how a kanban loop on a pool host gets it) |
 | `capture_drain_workers` | `1` | how many queued rows one process sends at once, a whole number from 1 to 8 (anything else logs a warning and runs 1); ignored on `backend: mem0` |
 | `supersedes_retires` | `false` | a correction forgets the fact it replaces ("Corrections" below); ignored on `backend: mem0` |
 | `hindsight_curate` | off | forget and delete through the routes of our Hindsight fork: a single fact, `delete_linked`, by filter at any size, a wait for a running write (the four bullets from "One fact of a turn" below) |
@@ -205,7 +205,11 @@ On `backend: hindsight` (`hindsight_backend.py`):
   waiting save. By document id it drops the save before it asks the store: in an outage the reply is a failure that says the
   save is dropped and the stored copy is not forgotten, and it counts against the hourly cap. When only some facts of a
   document could be hidden, the outcome is `partial`, and `facts_hidden`, `facts_not_hidden` and `facts_unknown` name them;
-  the same call again finishes it, `restore: true` undoes it, and it counts once. A captured turn that waits and is
+  the same call again finishes it, `restore: true` undoes it, and it counts once. With `hindsight_curate` the restore of a
+  whole document names every fact it brought back (`facts_restored`), because one that was forgotten on its own before comes
+  back too: forget that one again by its id. A restore that stops halfway names them as well, with `facts_not_restored` and
+  `facts_unknown` (no proof either way, a reset connection too; one that the next restore does not name was back already).
+  A captured turn that waits and is
   not stored yet is "not_found" without `hindsight_curate`, "still being written" with it. They return ids and counts, never
   stored text (the by-filter preview too).
   A delete also takes the document's forgotten and superseded facts, which Hindsight's own document delete leaves

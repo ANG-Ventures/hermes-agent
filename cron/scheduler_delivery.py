@@ -193,7 +193,7 @@ def _inchannel_seed_allowed(*, is_dm: bool, user_id: Optional[str]) -> bool:
     return bool(is_dm or user_id)
 
 
-def _redact_cron_payload(text: str, what: str) -> str:
+def _redact_cron_payload(text: str, what: str, *, url_credentials: bool = False) -> str:
     """Fail-closed secret redaction for anything a cron job emits outward.
 
     Every outward lane — chat message, session mirror, bot-chat turn — must apply the same policy,
@@ -202,12 +202,13 @@ def _redact_cron_payload(text: str, what: str) -> str:
     user's own logs and must not be able to turn scrubbing off on the way out to a chat (same
     reasoning as ``agent/subagents/live_log.py``). Empty input is returned as-is; any failure
     inside the redactor replaces the payload entirely rather than letting an unscanned value out.
+    ``url_credentials`` also masks ``?token=`` and the like, which a delivered output keeps so its links work.
     """
     if not text:
         return text
     try:
         from agent.redact import redact_sensitive_text
-        return redact_sensitive_text(text, force=True)
+        return redact_sensitive_text(text, force=True, redact_url_credentials=url_credentials)
     except Exception as e:
         logger.warning("Failed to redact secrets from cron %s: %s", what, e)
         return "[REDACTED - redaction failed]"
@@ -786,20 +787,19 @@ def _get_standalone_send_timeout() -> int:
 
 
 def bot_chat_message(job: dict, content: str) -> str:
-    """The inbound Bot Chat turn text for one cron output.
+    """The inbound Bot Chat turn text for one cron output, after the prompt of the job that made it.
 
-    Outward lane: this text becomes an inbound turn in another profile's Bot Chat through the
-    live owner's durable admission record, so it gets the same fail-closed scrub as the chat
-    message and the session mirror; the admitted record carries the scrubbed copy, never the raw
-    output.
+    The turn is told to act, so it needs the limits the job ran under. Outward lane (the live owner's
+    durable admission record): every part gets the chat message's fail-closed scrub, never the raw text.
     """
+    from cron.bot_chat_legacy import bot_chat_instructions
     content = _redact_cron_payload(content, "bot-chat payload")
     job_name = _redact_cron_payload(job.get("name", job.get("id", "?")), "job name")
-    return (
-        f'[Cronjob "{job_name}" output — '
-        f"scheduled job, not the user. Review it, act on anything that needs action, and "
-        f"summarize for the chat.]\n\n{content}"
-    )
+    prompt = bot_chat_instructions(job)
+    rules = ("" if not prompt else " The job's own instructions come first, then its output. The job already ran: do "
+             f"not run it again, but every limit in its instructions applies to you too.]\n\n## Job instructions\n{prompt}\n\n## Job output")
+    return (f'[Cronjob "{job_name}" output — scheduled job, not the user. Review it, act on anything that needs '
+            f'action, and summarize for the chat.{rules or "]"}\n\n{content}')
 
 
 def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
