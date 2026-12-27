@@ -177,6 +177,23 @@ def test_recoverable_sweep_abandons_spent_budgets(backend, scope_a, clock):
     assert coord.list_obligation_owners() == frozenset()
 
 
+def test_abandoned_is_final_for_late_callbacks(backend, scope_a, clock):
+    # CONTRACT: no send callback changes an abandoned row; recording the reply again starts it over.
+    coord = backend.open(scope_a).coordination
+    record(coord, "o-gone", owner=ME)
+    clock[0] += 24 * 3600 + 1
+    assert coord.sweep_recoverable_obligations(owner=OLD, dead_owners=frozenset({RecordedOwner(22, 222)})) == ()
+    coord.mark_obligation_failed(obligation_id="o-gone", error="late")
+    assert coord.list_owned_failed_obligations(owner=ME) == ()
+    coord.mark_obligation_attempting(obligation_id="o-gone")
+    assert coord.list_obligation_owners() == frozenset()
+    coord.mark_obligation_delivered(obligation_id="o-gone")
+    assert [chat.count for chat in coord.list_undelivered_chats(since=NOW)] == [1]
+    record(coord, "o-gone", owner=ME)
+    coord.mark_obligation_failed(obligation_id="o-gone", error="new")
+    assert [row.last_error for row in coord.list_owned_failed_obligations(owner=ME)] == ["new"]
+
+
 def test_recoverable_sweep_adopts_a_flood_row_inside_its_wait(backend, scope_a, clock):
     # CONTRACT: a flood-refused row inside its wait is adopted (owner re-stamped, no attempt spent) and returned with its deadline; past the wait it is claimed with the flood marker and its error cleared.
     coord = backend.open(scope_a).coordination

@@ -99,6 +99,7 @@
     "plugins/context_engine/lcm/host_evidence.py agent.auxiliary_client.call_llm": 1,
     "plugins/context_engine/lcm/ingest_protection.py agent.redact._PRIVATE_KEY_CUT_RE": 1,
     "plugins/context_engine/lcm/ingest_protection.py agent.turn_context.drop_stale_api_content": 1,
+    "plugins/context_engine/lcm/message_content.py agent.message_sanitization._sanitize_surrogates": 1,
     "plugins/context_engine/lcm/model_routing.py hermes_cli.auth.PROVIDER_REGISTRY": 1,
     "plugins/context_engine/lcm/model_routing.py hermes_cli.runtime_provider._get_named_custom_provider": 1,
     "plugins/context_engine/lcm/parallel_summary.py agent.auxiliary_client.AuxiliaryExplicitCancellation": 1,

@@ -1524,7 +1524,7 @@ def test_a_green_host_that_does_not_serve_the_assignee_is_no_host_left(root, loa
         assert tick(conn)[1] == [(tid, True)] and _hosts(tid) == ["ace-ai"]
         _refuse(conn, tid, monkeypatch, tmp_path)
         load1[0] = 90.0
-        assert tick(conn)[0].placement_waits[tid].startswith("studio_load ")
+        assert tick(conn)[0].placement_waits[tid] == "no_loop_host (ace-ai: refused its loop; ci-box: does not serve alpha)"
         with kb.write_txn(conn):
             conn.execute("UPDATE task_events SET created_at = created_at - 2400 WHERE task_id = ?", (tid,))
         tick(conn)
@@ -1845,14 +1845,14 @@ def test_the_start_line_holds_a_card_that_would_loop_here(root, load1, monkeypat
     assert spawned == [] and res.placement_waits[tid].startswith("studio_load ")
 
 
-def test_a_card_placed_on_a_host_that_is_not_green_is_held_at_the_claim(root, load1, monkeypatch):
+def test_a_card_whose_green_host_is_no_host_of_the_board_is_not_placed_on_another(root, load1, monkeypatch):
     _switch(root, monkeypatch, "some-other-host")
     load1[0] = 90.0
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
         res, spawned = _held_dispatch(conn)
         assert kb.get_task(conn, tid).status == "ready"
-    assert spawned == [] and res.placement_waits[tid].startswith("studio_load ")
+    assert spawned == [] and res.placement_waits[tid].startswith("no_loop_host (")
 
 
 @pytest.mark.parametrize("raw, cap", [("7", 7), ("0", 0), ("-1", 40), ("true", 40), ("lots", 40)])

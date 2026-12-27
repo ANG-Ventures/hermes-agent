@@ -8470,8 +8470,7 @@ def _dispatch_once_locked(
             # whatever the card's origin. A pin to it waits; a portable pick skips it.
             _held_dest = _kph.held_destinations(list(spillover.hosts), _pause_cache)
             _pin_dest = force_host if _forced_remote else (route_arg if route in ("pin", "origin") else None)
-            _pin_held = next((w for h, w in _held_dest.items() if _pin_dest and h.lower() == str(_pin_dest).lower()),
-                             None)
+            _pin_held = _klh.closed_wait(_only, _held_dest, _pin_dest)      # no ask, so nothing is booked
             if _pin_held is not None:
                 result.placement_waits[row["id"]] = _pin_held
                 continue
@@ -8601,7 +8600,8 @@ def _dispatch_once_locked(
             if placed_host is not None:
                 spillover.release(placed_host, _rid)
             result.placement_waits[row["id"]] = _klh.held_reason(
-                _start_held, _host_loop, spillover, row, row_assignee, fallback_selection, force_host=force_host, cache=_pause_cache)
+                _start_held, _host_loop, spillover, row, row_assignee, fallback_selection, force_host=force_host, cache=_pause_cache,
+                pool=(route, placed_host, _take_refusal))
             continue
         try:
             # reassigned since the gates: the claim's CAS loses (#147534)
