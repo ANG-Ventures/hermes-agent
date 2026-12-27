@@ -57,7 +57,7 @@ class _Call(NamedTuple):
     host_id: Callable[[str], tuple[bool, Optional[str]]]
     running_on: Callable[[str], str]
     force: Callable[[str], Optional[str]]
-    unforce: Callable[[str], None]
+    unforce: Callable[[str], Optional[str]]
 
     def note(self) -> str:
         if host_pin.sessions_mode(self.config) == host_pin.FABRIC:
@@ -68,6 +68,9 @@ class _Call(NamedTuple):
 def _show(call: _Call) -> str:
     pin = host_pin.resolve(call.store, call.session_key, call.config)
     on = f"Running on {call.running_on(call.session_key)}."
+    was_forced = call.unforce(call.session_key)     # any later /host command ends a force, this one too
+    if was_forced:
+        on += f" The force for {was_forced} is withdrawn; `/host clear --force` gives it again."
     if pin.host and pin.level:
         return f"Pinned to {pin.host} (set for {_WHERE[pin.level]}). {on}{call.note()}"
     if pin.cleared:
@@ -119,11 +122,12 @@ def run(args: str, *, store, session_key: str, config: Optional[Mapping[str, Any
         host_id: Optional[Callable[[str], tuple[bool, Optional[str]]]] = None,
         running_on: Optional[Callable[[str], str]] = None,
         force: Callable[[str], Optional[str]] = lambda _session_key: None,
-        unforce: Callable[[str], None] = lambda _session_key: None) -> str:
+        unforce: Callable[[str], Optional[str]] = lambda _session_key: None) -> str:
     """Run ``/host <args>`` for *session_key* and return the reply. Blocking (two small store writes at most).
     ``host_id`` and ``running_on`` default to :func:`fleet_host_id` and :func:`this_host`. ``force`` lets the
     conversation run here without its pool computer's word, and answers that computer's name (None: it is on none);
-    ``unforce`` withdraws that, and every other command that changes the pin calls it."""
+    ``unforce`` withdraws that and answers the computer it was for (None: there was none); every other ``/host``
+    command calls it, the bare one too."""
     tokens = (args or "").split()
     flags = {t.lower() for t in tokens if t.startswith("--")}
     words = [t for t in tokens if not t.startswith("--")]
@@ -174,16 +178,16 @@ class GatewayHostCommandMixin:
 
         def running_on(session_key: str) -> str:
             entry = store.entry_for(session_key)
-            return (hosts.where(entry.session_id) if hosts is not None and entry is not None else None) or this_host()
+            on = hosts.where(entry.session_id, home) if hosts is not None and entry is not None else None
+            return on or this_host()
 
         def force(session_key: str) -> Optional[str]:
             entry = store.entry_for(session_key)
             return hosts.force_local(entry.session_id, home) if hosts is not None and entry is not None else None
 
-        def unforce(session_key: str) -> None:
+        def unforce(session_key: str) -> Optional[str]:
             entry = store.entry_for(session_key)
-            if hosts is not None and entry is not None:
-                hosts.unforce(entry.session_id)
+            return hosts.unforce(entry.session_id) if hosts is not None and entry is not None else None
         return await asyncio.to_thread(
             run, args, store=store, session_key=self._session_key_for_source(source), config=_load_gateway_config(),
             running_on=running_on, force=force, unforce=unforce)

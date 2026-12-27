@@ -652,12 +652,15 @@ def test_a_gateway_that_restarted_runs_a_placed_chat_here_only_by_force_and_45_s
         with pytest.raises(stub.HostUnavailable, match="host-a has not confirmed that it stopped"):
             await local()
         assert stub.was_placed(tmp_path)[SID] == "host-a"
+        # bd64609c0f16: `/host` names the computer the hand-over refuses for, not this gateway's
+        assert hosts.where(SID) is None and hosts.where(SID, tmp_path) == "host-a"
         assert hosts.force_local(SID, tmp_path) == "host-a"
         now[0] += STOP_AFTER_S - 1
         with pytest.raises(stub.HostUnavailable, match="again in 1 s"):
             await local()
         now[0] += 1
         assert await local() is None and stub.was_placed(tmp_path)[SID] == stub.RAN_HERE
+        assert hosts.where(SID, tmp_path) is None
     asyncio.run(run())
 
 
@@ -703,6 +706,36 @@ def test_a_force_is_for_the_computer_and_the_handoff_it_was_given_for(tmp_path, 
         with pytest.raises(stub.HostUnavailable, match="host-b has not confirmed"):
             await pinned(tmp_path, monkeypatch, hosts, "", there)()
         assert hosts.where(SID) == "host-b" and stub.was_placed(tmp_path)[SID] == "host-b"
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("later", ["clear", ""])
+def test_a_plain_host_command_after_a_forced_clear_withdraws_the_force(tmp_path, monkeypatch, later):
+    """e120a2d43a7e, 4186b24ddc35; model `force-names-nothing` through `PinClear` with no pin: host-a holds rows that
+    are not copied and is silent; `/host clear --force`, then a plain `/host clear` (or a bare `/host`). The
+    message sent once host-a was quiet for 45 s is refused: the force is gone."""
+    from fabric.session import stub
+    from gateway import slash_host
+
+    async def run():
+        hosts = holder(tmp_path)
+        monkeypatch.setattr(hosts, "quiet_s", lambda _session_id, _host: STOP_AFTER_S + 60)
+        store = SessionStore(config=GatewayConfig(), sessions_dir=tmp_path)
+        store._db = None
+        key = store.get_or_create_session(ALICE).session_key
+        command = lambda args: slash_host.run(
+            args, store=store, session_key=key, host_id=lambda name: (True, name),
+            force=lambda _key: hosts.force_local(SID, tmp_path), unforce=lambda _key: hosts.unforce(SID))
+        hosts._where[SID] = (str(tmp_path), "host-a")               # it ran on host-a, whose connection is gone
+        stub.note_placed(tmp_path, SID, "host-a")
+
+        assert "Forced" in command("clear --force") and hosts._forced == {SID: "host-a"}
+        said = command(later)
+        assert hosts._forced == {} and ("withdrawn" in said or later == "clear")
+        with pytest.raises(stub.HostUnavailable, match="host-a has not confirmed"):
+            await pinned(tmp_path, monkeypatch, hosts, "", Connection())()
+        assert hosts.where(SID) == "host-a" and stub.was_placed(tmp_path)[SID] == "host-a"
+        assert "withdrawn" not in command("")                       # said once
     asyncio.run(run())
 
 

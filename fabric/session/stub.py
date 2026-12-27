@@ -235,9 +235,10 @@ class SessionHosts:
         link: Any = SimpleNamespace(gateway_id=host, fronts={platform: ""})
         return asyncio.ensure_future(self._ownership._outbound(link, {"action": dict(action), "platform": platform}))
 
-    def where(self, session_id: str) -> Optional[str]:
-        """The computer *session_id* last ran a turn on through this gateway."""
-        found = self._where.get(session_id)
+    def where(self, session_id: str, home: Optional[Path] = None) -> Optional[str]:
+        """The computer *session_id* last ran a turn on through this gateway; with *home*, as the hand-over sees it:
+        a gateway that restarted reads it from the placed file."""
+        found = self._where.get(session_id) if home is None else self._place(home, session_id)
         return found[1] if found else None
 
     def quiet_s(self, session_id: str, host: str) -> float:
@@ -266,9 +267,10 @@ class SessionHosts:
         self._forced[session_id] = place[1]
         return place[1]
 
-    def unforce(self, session_id: str) -> None:
-        """Any other ``/host`` command: a force given before it is for a handoff that is no longer asked for."""
-        self._forced.pop(session_id, None)
+    def unforce(self, session_id: str) -> Optional[str]:
+        """Any other ``/host`` command: a force given before it is for a handoff that is no longer asked for. The
+        computer it was for, or None."""
+        return self._forced.pop(session_id, None)
 
     # ---- the connection's asks -----------------------------------------------------------------------------------
 
