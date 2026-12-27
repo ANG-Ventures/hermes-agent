@@ -104,10 +104,10 @@ def test_a_worker_process_owns_its_card_and_a_hermes_started_from_it_does_not(cl
 def _state(start: str, **card: str) -> str:
     """The report of a process that runs *start*, given *card*'s variables and nothing else of a card."""
     done = subprocess.run([sys.executable, "-c", f"{_REPORT}\nsys.argv = ['x', 'nested']\n{start}"], cwd=_REPO_ROOT,
-                          env={**os.environ, **card}, capture_output=True, text=True, encoding="utf-8", timeout=120,
-                          check=False)
+                          env={**os.environ, **card}, stdout=subprocess.PIPE, text=True, encoding="utf-8", timeout=120,
+                          stderr=subprocess.STDOUT, check=False)  # loading tui_gateway sends print() to stderr
     found = [line for line in done.stdout.splitlines() if line.startswith("REPORT ")]
-    return found[0] if found else done.stdout + done.stderr[-3000:]
+    return found[0] if found else done.stdout[-3000:]
 
 
 @pytest.mark.parametrize("start", [
