@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import base64
 import contextlib
+import dataclasses
 import hashlib
 import inspect
 import json
@@ -1469,12 +1470,68 @@ def test_a_refused_card_waits_for_no_host_it_may_not_use(root, monkeypatch):
     _switch(root, monkeypatch, "ci-box", "ace-ai")
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
-        row, pool = {"id": tid, "body": "do it"}, ["ci-box", "ace-ai", "not-green"]
-        assert loop_host.past_refusals(conn, row, None, pool) is None
+        row, plan = {"id": tid, "body": "do it"}, _plan()
+
+        def asked(only, row=row, force_host=None):
+            return loop_host.candidate_hosts(only, plan, lambda *a: True, row, "alpha", None, route="portable", force_host=force_host,
+                                             studio_loop=False, cache={}, conn=conn, board="default")
+
+        assert asked(None) is None
         kb._append_event(conn, tid, stub_mod.REFUSED, {"host": "ace-ai", "commit": COMMIT, "rc": 96})
-        assert loop_host.past_refusals(conn, row, None, pool) == ["ci-box"]
-        assert loop_host.past_refusals(conn, row, ["ACE-AI"], pool) == ["ACE-AI"]
-        assert loop_host.past_refusals(conn, {**row, "body": "loop: studio"}, None, pool) is None
+        assert asked(None) == ["ci-box"]
+        assert asked(["ACE-AI"]) == ["ACE-AI"]
+        assert asked(None, {**row, "body": "loop: studio"}) is None
+        plan.detail["ci-box"] = {"boards": ["other"]}               # it cannot hold this card's board
+        assert asked(None) is None
+        plan.hosts["ci-box"] = dataclasses.replace(plan.hosts["ci-box"], profiles=("beta",))
+        monkeypatch.setattr(loop_host, "start_hold", lambda *a, **k: "studio_load")
+        assert asked(["ci-box", "ace-ai"], force_host="any") == ["ace-ai"]      # admit --host any, during a hold
+
+
+def test_a_green_host_that_does_not_serve_the_assignee_is_no_host_left(root, load1, monkeypatch, tmp_path):
+    """Prism a5012ed93641 and 9a5864804a93: ace-ai refused, ci-box serves only beta. The card waited ``pool_full`` for
+    ever with the start line off, and with it on the wake named an admit that starts nothing."""
+    _switch(root, monkeypatch, "ci-box", "ace-ai")
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+
+    def tick(conn):
+        plan = _plan()
+        plan.hosts["ci-box"] = dataclasses.replace(plan.hosts["ci-box"], profiles=("beta",))
+        plan.studio_capability_only = True                          # no last-resort start in a local slot
+        return _held_dispatch(conn, plan)
+
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        assert tick(conn)[1] == [(tid, True)] and _hosts(tid) == ["ace-ai"]
+        _refuse(conn, tid, monkeypatch, tmp_path)
+        load1[0] = 90.0
+        assert tick(conn)[0].placement_waits[tid].startswith("studio_load ")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE task_events SET created_at = created_at - 2400 WHERE task_id = ?", (tid,))
+        tick(conn)
+        wake, = _events(tid, "mechanical_wake")
+        assert "--host" not in wake["text"] and "state/agent-start-line.off" in wake["text"]
+        load1[0] = 10.0
+        res, spawned = tick(conn)
+        assert spawned == [(tid, False)] and res.placed == [(tid, "ace-ai")]
+    assert _events(tid, loop_host.FALLBACK) == [
+        {"reason": "refused by ace-ai; no start on ci-box (full, or not a host this card can use)"}]
+
+
+def test_the_wake_names_admit_while_a_host_the_card_can_use_is_left(root, load1, monkeypatch):
+    """Held by the stub cap alone: ace-ai refused it, ci-box can still run its loop."""
+    _switch(root, monkeypatch, "ci-box", "ace-ai", cap=0)
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, stub_mod.REFUSED, {"host": "ace-ai", "commit": COMMIT, "rc": 96})
+        _held_dispatch(conn)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE task_events SET created_at = created_at - 2400 WHERE task_id = ?", (tid,))
+        _held_dispatch(conn)
+    wake, = _events(tid, "mechanical_wake")
+    assert f"admit {tid} --host any" in wake["text"]
 
 
 def test_a_refused_start_keeps_the_requeue_that_let_it_past_its_open_pr(root, load1, monkeypatch, tmp_path):
@@ -1504,7 +1561,7 @@ def test_a_delegation_unit_is_never_a_host_loop(root, monkeypatch):
         assert not loop_host.loops_on_host(conn, task, "portable")
 
 
-def _held_dispatch(conn, **kw):
+def _held_dispatch(conn, plan=None, **kw):
     """One tick; each start is booked the way ``_default_spawn`` books it."""
     spawned = []
 
@@ -1513,7 +1570,7 @@ def _held_dispatch(conn, **kw):
         spawned.append((task.id, stub))
         return 4242
 
-    plan = _plan()
+    plan = plan or _plan()
     plan.default_remote = True
     res = kbd.dispatch_once(conn, spawn_fn=spawn, max_spawn=64, spillover=plan, reconcile_orphans=False, **kw)
     return res, spawned

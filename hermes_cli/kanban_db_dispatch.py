@@ -8504,8 +8504,8 @@ def _dispatch_once_locked(
             if isinstance(_only, _ProsePreferred):
                 _only, _prefer = _only.fallback, tuple(_only)
             _pref_kw = {"prefer": _prefer} if _prefer and not _any_host else {}
-            _only = _klh.candidate_hosts(_only, spillover, _host_loop, row, row_assignee, fallback_selection,
-                                     route=route, force_host=force_host, studio_loop=studio_loop, cache=_pause_cache, conn=conn)
+            _only = _klh.candidate_hosts(_only, spillover, _host_loop, row, row_assignee, fallback_selection, conn=conn,
+                                         route=route, force_host=force_host, studio_loop=studio_loop, cache=_pause_cache, board=board)
             # FWA destination fence (Prism 71b4b90b5c73): a live fwa hold on lane kanban closes a host to NEW work
             # whatever the card's origin. A pin to it waits; a portable pick skips it.
             _held_dest = _kph.held_destinations(list(spillover.hosts), _pause_cache)
@@ -9512,7 +9512,7 @@ def _dispatch_once_locked(
         if result.placement_waits:
             try:
                 from hermes_cli.kanban_studio_load_wake import notify_waits
-                notify_waits(conn, result.placement_waits, kcfg=_root_kanban_cfg(), board=board)
+                notify_waits(conn, result.placement_waits, board, ready_rows, spillover, _caps, _caps_out, _worktree_ports)
             except Exception as exc:  # never break a dispatcher tick
                 _kb._log.warning("kanban studio default-deny notify failed: %s", exc)
         if result.respawn_guard_details:
@@ -10069,8 +10069,6 @@ def _defer_on_capacity(conn, result, task_id: str, payload: dict, book: bool, dr
 
 def _book_host_loop(task, board: Optional[str], host) -> bool:
     """Whether this claimed card starts as a stub (kanban_loop_host). Its run says so, or why not after a refusal."""
-    if not _klh.wanted(task.body, "portable"):     # on no host at all
-        return False
     with _kb.connect_closing(board=board) as conn:
         kind, said = _klh.start_note(conn, task, host)
         if kind:
@@ -10519,7 +10517,7 @@ def _default_spawn(
         # chose the native path is the code that runs it. The runner drops it
         # again before it starts the lane.
         env["PYTHONPATH"] = project_root_str()
-    elif _book_host_loop(task, board, placement):
+    elif _klh.wanted(task.body, "portable") and _book_host_loop(task, board, placement):
         # The same worker command, run on the host behind a stub with this pid.
         from hermes_cli.kanban_loop_stub import stub_argv
         cmd = stub_argv(cmd[len(_resolve_hermes_argv()):])

@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
 from hermes_cli.kanban_dispatch_defaults import ADMIT_ANY
@@ -89,15 +89,33 @@ def refused_by(conn: sqlite3.Connection, task_id: str) -> frozenset[str]:
     return frozenset(p["host"] for p in said if p.get("host") and p.get("commit") == runtime_commit())
 
 
-def past_refusals(conn: sqlite3.Connection, row: Any, only: Any, pool: Iterable[str]) -> Any:
-    """The hosts a portable card is placed on: its eligible ones ``only`` (None = all of ``pool``), and once a host has
-    refused its loop, those of them that can still run it. With none left, ``only`` as it was: a loop on this host."""
-    fit = fit_hosts(row["body"])
-    refused = refused_by(conn, row["id"]) if fit else None
-    if not refused:
-        return only
-    names = {str(h).lower() for h in (pool if only is None else only)}
-    return [h for h in pool if h in fit - refused and h.lower() in names] or only
+def loop_hosts(conn: sqlite3.Connection, row: Any, only: Any, plan: Any, assignee: Optional[str],
+               board: Optional[str]) -> list[str]:
+    """The hosts this card can use that can still run its loop: of its routed ones ``only`` (None = every pool host),
+    those that serve ``assignee``, can hold ``board`` and have not refused it. Placement and the wake both ask here."""
+    from hermes_cli import kanban_db as kb
+    left = fit_hosts(row["body"]) - refused_by(conn, row["id"])
+    names = {str(h).lower() for h in (plan.hosts if only is None else only)}
+    board = kb._normalize_board_slug(board) or kb.get_current_board()
+    return [n for n, host in plan.hosts.items() if n in left and n.lower() in names and assignee in host.profiles
+            and plan.board_refusal(n, board) is None]
+
+
+def host_left(conn: sqlite3.Connection, board: Optional[str], rows: Any, plan: Any, caps: Any, caps_out: dict,
+              ports: dict, task: Any, pin: Optional[str]) -> bool:
+    """For the wake: whether a host ``task`` is routed to (``pin``, or as this tick would) is one of its loop hosts."""
+    from hermes_cli import kanban_capability_exclude
+    from hermes_cli.kanban_db_dispatch import _portable_only, _root_kanban_cfg
+    row = next((r for r in rows if r["id"] == task.id), None)
+    if row is None or plan is None:
+        return False
+    only: Any = (pin,)
+    if not pin:
+        only = _portable_only(conn, row, task.assignee, plan, caps, caps_out.get("only", {}).get(task.id), ports.get(task.id))[0]
+        if kanban_capability_exclude.enabled(_root_kanban_cfg()):
+            only = kanban_capability_exclude.exclude(conn, row, only, None, list(plan.hosts))[0]
+        only = getattr(only, "fallback", only)      # a prose preference is soft: its hard set decides
+    return bool(loop_hosts(conn, row, only, plan, task.assignee, board))
 
 
 def wanted(body: Optional[str], host: Any) -> bool:
@@ -141,7 +159,8 @@ def start_note(conn: sqlite3.Connection, task: Any, host: Any) -> tuple[Optional
     if not refused:
         return None, {}
     by, left = ", ".join(sorted(refused)), ", ".join(sorted(fit_hosts(task.body) - refused))
-    return FALLBACK, {"reason": f"refused by {by}; not started on {left}" if left else f"every green host refused it: {by}"}
+    return FALLBACK, {"reason": f"refused by {by}; no start on {left} (full, or not a host this card can use)" if left
+                      else f"every green host refused it: {by}"}
 
 
 def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: Optional[str], fallback: Any = None, *,
@@ -215,17 +234,21 @@ def start_hold(manual: bool, studio_loop: bool, cache: dict, *, book: bool = Fal
 
 
 def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: Any, *how: Any, route: str,
-                    force_host: Optional[str], studio_loop: bool, cache: dict, conn: sqlite3.Connection) -> Any:
-    """The hosts the allocator is asked for: :func:`past_refusals`, but for a card pinned or admitted to one host. For
-    ``kanban admit --host any``, while :func:`start_hold` holds: those of the card's eligible hosts ``only`` (None = every
-    pool host) that can run its loop, so that a pick is a start. With none of them, ``only`` as it was: the pick is then
-    refused with :func:`held_reason`. ``how`` is the assignee and the fallback."""
-    if route == "portable" and force_host in (None, ADMIT_ANY):
-        only = past_refusals(conn, row, only, plan.hosts)
-    if force_host != ADMIT_ANY or route != "portable" or start_hold(True, studio_loop, cache) is None:
+                    force_host: Optional[str], studio_loop: bool, cache: dict, conn: sqlite3.Connection,
+                    board: Optional[str]) -> Any:
+    """The hosts the allocator is asked for: the card's routed hosts ``only`` (None = every pool host), and once one has
+    refused its loop, the :func:`loop_hosts` of them. For ``kanban admit --host any``, while :func:`start_hold` holds:
+    those that ``host_loop`` passes, so that a pick is a start. With none, ``only`` as it was: a loop on this host, which
+    a hold refuses with :func:`held_reason`. A pin or an admit to one host is left alone. ``how``: assignee, fallback."""
+    if route != "portable" or force_host not in (None, ADMIT_ANY):
+        return only
+    if fit_hosts(row["body"]) and refused_by(conn, row["id"]):
+        only = loop_hosts(conn, row, only, plan, how[0], board) or only
+    if force_host is None or start_hold(True, studio_loop, cache) is None:
         return only
     names = {str(h).lower() for h in (plan.hosts if only is None else only)}
-    return [n for n, host in plan.hosts.items() if n.lower() in names and host_loop(row, host, *how)] or only
+    return [n for n, host in plan.hosts.items()
+            if n.lower() in names and how[0] in host.profiles and host_loop(row, host, *how)] or only
 
 
 def held_reason(held: str, host_loop: Callable[..., bool], plan: Any, row: Any, *how: Any,

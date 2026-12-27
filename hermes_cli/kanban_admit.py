@@ -393,7 +393,8 @@ def admit(task_id: str, host_word: str, reason: str, *, kanban_cfg: Optional[dic
                                f"{kb.format_dispatch_lock_skip(res.lock_holder)}")
         spawned = [x for x in res.spawned if x[0] == task_id]
         after = kb.get_task(conn, task_id)
-        loop_on_host = bool(after and kb._latest_event(conn, task_id, BOOKED, after.current_run_id))
+        loop_on_host = bool(after) and any(
+            e.kind == BOOKED and e.run_id == after.current_run_id for e in kb.list_events(conn, task_id))
         if not spawned:
             released = _release_failed_launch_claim(conn, task_id, "admit: not spawned")
             why = any_refusal(res, plan, after, board) if any_host else refusal_from(res, task_id)

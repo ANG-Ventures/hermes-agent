@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import math
 import time
+from functools import partial
 from types import SimpleNamespace
-from typing import Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 WAKE_SOURCE = "studio-load-hold"
 WAKE_EVENT = "mechanical_wake"
@@ -85,7 +86,7 @@ def wake_text(task_id: str, reason: str, minutes: int, host: Optional[str], boar
         return (f"{task_id} is ready and the Studio start line has refused it for {minutes} min: {reason}. Its agent loop "
                 f"would run on the Studio, so `kanban admit` does not help. What moves it: "
                 f"{'another host than ' + host if host else 'a pool host'} that can run its loop (green in "
-                "state/loop-host-readiness.txt for the running commit, has not refused this card, serves its provider "
+                "state/loop-host-readiness.txt for the running commit, has not refused this card, serves its assignee and its provider "
                 f"login; no `loop: studio` line), or the line's kill switch, the file {START_OFF_REL}: only the operator "
                 "creates it, on the owner's word, because it lets every held loop start on the Studio.")
     admit = _kb.render_operator_command(board or _kb.get_current_board(), "admit", task_id,
@@ -96,8 +97,9 @@ def wake_text(task_id: str, reason: str, minutes: int, host: Optional[str], boar
 
 
 def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, board: Optional[str] = None,
-           now: Optional[int] = None) -> list:
-    """Write the wakes due this tick for ``waits`` (``{task id: wait reason}``). Returns the ids woken."""
+           now: Optional[int] = None, loop_host_left: Callable[[Any, Optional[str]], bool] = lambda task, host: True) -> list:
+    """Write the wakes due this tick for ``waits`` (``{task id: wait reason}``). Returns the ids woken. The dispatcher's
+    ``loop_host_left`` says whether a host the card is routed to can still run its loop (``kanban_loop_host.loop_hosts``)."""
     from hermes_cli import kanban_db as _kb
     from hermes_cli.studio_agent_pause import is_load_wait
     after = after_seconds(kcfg)
@@ -120,7 +122,8 @@ def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, bo
             # Only wakes after the hold's first event count, by order: an earlier hold's wake can share its second.
             if now - since < after or now - _last_wake(events[first:]) < REPEAT_S:
                 continue
-            text = wake_text(tid, reason, (now - since) // 60, host, board, _loops_on_host(conn, task, host, now))
+            on_host = _loops_on_host(conn, task, host, now) and loop_host_left(task, host)
+            text = wake_text(tid, reason, (now - since) // 60, host, board, on_host)
             with _kb.write_txn(conn):
                 _kb._append_event(conn, tid, WAKE_EVENT, {"source": WAKE_SOURCE, "held_since": since, "text": text})
             woke.append(tid)
@@ -129,8 +132,11 @@ def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, bo
     return woke
 
 
-def notify_waits(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping], board: Optional[str]) -> None:
-    """The dispatcher's one call per tick: this wake, then the Studio default-deny wake and page."""
+def notify_waits(conn, waits: Mapping[str, str], board: Optional[str], *routing: Any) -> None:
+    """The dispatcher's one call per tick: this wake, then the Studio default-deny wake and page. ``routing`` is what
+    the tick routed its cards by (``kanban_loop_host.host_left``)."""
+    from hermes_cli.kanban_db_dispatch import _root_kanban_cfg
+    from hermes_cli.kanban_loop_host import host_left
     from hermes_cli.kanban_studio_allowlist import notify_holds
-    notify(conn, waits, kcfg=kcfg, board=board)
+    notify(conn, waits, kcfg=_root_kanban_cfg(), board=board, loop_host_left=partial(host_left, conn, board, *routing))
     notify_holds(conn, waits)
