@@ -14,6 +14,20 @@ _REGISTERED_POLL_S = 0.05
 #: the same chat's deliveries behind it from the same link: their frames stay unacknowledged, the transport drops
 #: the link, and the connector gives the buffered ones again, in order, on the next. One with no ``bufferId`` is lost.
 REGISTERED_WAIT_CONNECTS = 20
+#: How many times in a row a delivery's admission may fail before it is set aside. A failure is an error that is
+#: not a refusal: a refusal for good is acknowledged, and one for now (``runtime_draining``, ``queue_full``) leaves
+#: the frame unacknowledged at once, as ever. A delivery set aside is logged at ERROR with its chat and message
+#: id and counted (``AdmissionLanes.set_aside``); its frame stays unacknowledged, so a connector gives it
+#: again on its next link, and the chat's later deliveries go on. A failed admission never drops the link, which
+#: every chat shares.
+ADMISSION_TRIES = 3
+_RETRY_S = 1.0
+
+
+class AdmissionLanes(dict):
+    """``(platform, chat id)`` -> the chat's latest admission task: what admission keeps on its adapter."""
+
+    set_aside = 0  #: deliveries whose admission failed ``ADMISSION_TRIES`` times in a row
 
 
 async def admit_relay_delivery(adapter, runner, event):
@@ -55,7 +69,21 @@ async def _admit_after(previous, adapter, runner, event, registered_by):
             raise RedeliveryNeeded(f"the {adapter.platform.value} adapter was not registered "
                                    f"{REGISTERED_WAIT_CONNECTS} connect timeouts after a delivery came", link)
         await asyncio.sleep(_REGISTERED_POLL_S)
-    await _admit(adapter, runner, event)
+    for tries_left in reversed(range(ADMISSION_TRIES)):
+        try:
+            return await _admit(adapter, runner, event)
+        except AuthorityRefusal:
+            raise
+        except Exception:
+            if tries_left:
+                await asyncio.sleep(_RETRY_S)
+                continue
+            adapter._admission_lanes.set_aside += 1
+            logger.error("relay inbound set aside: admission failed %d times in a row for %s chat=%s message=%s "
+                         "(%d set aside since this adapter started); its frame stays unacknowledged",
+                         ADMISSION_TRIES, event.source.platform.value, event.source.chat_id, event.message_id,
+                         adapter._admission_lanes.set_aside)
+            raise
 
 
 async def _admit(adapter, runner, event):

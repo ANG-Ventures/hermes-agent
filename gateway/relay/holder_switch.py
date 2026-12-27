@@ -64,17 +64,21 @@ def parse_holder(discord: Mapping[str, Any]) -> Optional[Holder]:
 def platform_blocks(home: Any, name: str) -> tuple[dict, dict]:
     """``(config, block)``: *home*'s YAML (user or managed) and the merged settings of platform *name* in it, by the
     gateway loader's own steps minus its env and plugin side effects."""
-    from gateway.config import Platform
-    from gateway.config_loader import bridge_platform_shared_keys, merge_platform_sections, read_yaml_layers
+    from gateway.config_loader import read_yaml_layers
 
     cfg = read_yaml_layers(home)
-    if not isinstance(cfg, dict):
-        return {}, {}
+    return (cfg, _block(cfg, name)) if isinstance(cfg, dict) else ({}, {})
+
+
+def _block(cfg: dict, name: str) -> dict:
+    from gateway.config import Platform
+    from gateway.config_loader import bridge_platform_shared_keys, merge_platform_sections
+
     gateway: Any = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
     platforms = merge_platform_sections(cfg, gateway, {})
     bridge_platform_shared_keys(cfg, gateway.get("platforms"), {}, platforms, [Platform(name)])
     block = platforms.get(name)
-    return cfg, block if isinstance(block, dict) else {}
+    return block if isinstance(block, dict) else {}
 
 
 def discord_holder(*, log: bool = False) -> Optional[Holder]:
@@ -136,7 +140,6 @@ def _read_holder(home: Any) -> tuple[Optional[Holder], list[str], bool]:
     config.yaml could not be read or processed, and the answer is then the one for no config.yaml."""
     from gateway.config import PlatformConfig
     from gateway.config_loader import with_yaml_fallback
-    from gateway.relay import relay_explicitly_disabled
 
     def read() -> tuple[dict, Optional[PlatformConfig]]:
         cfg, block = platform_blocks(home, "discord")
@@ -155,10 +158,12 @@ def _read_holder(home: Any) -> tuple[Optional[Holder], list[str], bool]:
         if holder is None:
             return None, [], True
         gateway: Any = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
-        relay = PlatformConfig.from_dict(platform_blocks(home, "relay")[1])
+        # The relay's settings from the same read as Discord's: a second read that fails (too many open files)
+        # reads as "no relay settings", and the holder a ``platforms.relay.enabled: false`` forbids would be kept.
+        relay = PlatformConfig.from_dict(_block(cfg, "relay"))
         if os.environ.get("GATEWAY_RELAY_URL", "").strip() or gateway.get("relay_url") or relay.extra.get("relay_url"):
             raise ValueError("a relay URL is set, and a gateway has one relay link")
-        if relay_explicitly_disabled():
+        if relay.extra.get("_enabled_explicit") and not relay.enabled:
             raise ValueError("platforms.relay.enabled is false")
         if not (os.environ.get("GATEWAY_RELAY_SECRET", "").strip() or gateway.get("relay_secret")):
             raise ValueError("GATEWAY_RELAY_SECRET is not set")
