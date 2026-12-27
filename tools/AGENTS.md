@@ -82,8 +82,8 @@ one core browser tool (beside `browser_cdp` / `browser_dialog` / `browser_vault`
 ## Browser runtime
 
 `browser_exec` (`browser_use_cli.py`) drives a browser over CDP through browser-harness. Where that
-CDP endpoint comes from is `browser.session.get_session_info(cache_key)`: operator `BU_CDP_*` env (in
-browser_exec) > `browser/named.py` > CDP override (`/browser connect` > `BROWSER_CDP_URL` > `browser.cdp_url`) >
+CDP endpoint comes from is `browser.session.get_session_info(cache_key)`: `browser/named.py` > operator
+`BU_CDP_*` env (in browser_exec) > CDP override (`/browser connect` > `BROWSER_CDP_URL` > `browser.cdp_url`) >
 hybrid `::local` sidecar > cloud provider (failure → local session marked `fallback_from_cloud`) >
 local. The local branch is not a further fallback chain: it tries the consented real profile when
 `browser.use_real_profile` is on, and otherwise (consent off, the profile can't load, or a

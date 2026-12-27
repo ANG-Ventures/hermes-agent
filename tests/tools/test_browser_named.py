@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent import inline_tool_executors
 from agent.delegation_context import delegated_child_context
 from browser import named
 from browser.supervisor import SUPERVISOR_REGISTRY
@@ -236,12 +237,20 @@ def test_a_choice_outlives_its_name_in_the_config(rig):
 
 
 def test_identity_lease_outranks_the_choice(rig, monkeypatch):
+    """The lease is granted by the very navigate that then creates the session."""
     _call("A", "browser_navigate", url=PAGE, browser="work")
     rig.commands.clear()
-    monkeypatch.setattr(browser_lease, "selected", lambda: ("id", "read"))
-    monkeypatch.setattr(browser_lease, "override_url", lambda: rig.shop.url)
-    monkeypatch.setattr(browser_lease, "unavailable_error", lambda: None)
-    assert "browser" not in _call("A", "browser_navigate", url=PAGE)
+
+    def open_lease(*_a, **_k):
+        lease = SimpleNamespace(url=rig.shop.url, identity="id", klass="read", alive=lambda: True)
+        monkeypatch.setattr(browser_lease, "_selected", ("id", "read"))
+        monkeypatch.setattr(browser_lease, "_active", lease)
+        return lease, None
+    monkeypatch.setattr(rail_preflight, "_owned_task", lambda: "t_1")
+    monkeypatch.setattr(browser_lease, "open_lease", open_lease)
+    monkeypatch.setattr(browser_lease, "lease_info", lambda: None)
+    out = _call("A", "browser_navigate", url=PAGE, lease_identity="id")
+    assert out["success"] and "browser" not in out
     assert [c for c in rig.commands if c[1] == "open"] == [("sid-A", "open", rig.shop.ws)]
 
 
@@ -273,6 +282,38 @@ def test_supervisor_of_the_previous_browser_is_never_used(rig, monkeypatch, tool
     out = _call("A", tool, **args)
     assert ("No CDP supervisor" if shop_open else "'work' is closed") in out["error"]
     assert used == []
+
+
+class _OldSupervisor:
+    """Still attached to ``cdp_url``; ``used`` names everything a tool asks of it."""
+
+    def __init__(self, cdp_url: str):
+        self.cdp_url, self.used = cdp_url, []
+
+    def stop(self) -> None:
+        pass
+
+    def __getattr__(self, name):
+        self.used.append(name)
+        raise RuntimeError(name)
+
+
+@pytest.mark.parametrize("has_session", [True, False])
+@pytest.mark.parametrize("tool,args", [
+    ("browser_dialog", {"action": "accept"}), ("browser_cdp", {"method": "Runtime.evaluate", "frame_id": "f"}),
+    ("browser_snapshot", {}), ("browser_console", {"expression": "1"}), ("browser_vault_fill", {"handle": "h"}),
+    ("browser_vault_save_login", {"label": "l"}), ("browser_vault_enter_code", {}),
+])
+def test_after_a_switch_no_tool_reaches_the_previous_supervisor(rig, monkeypatch, tool, args, has_session):
+    monkeypatch.setattr(browser_cdp_tool, "_browser_cdp_private_guard", lambda **_k: None)
+    _call("A", "browser_navigate", url=PAGE if has_session else "http://127.0.0.1:8000/", browser="work")
+    old = _OldSupervisor(rig.work.ws)
+    monkeypatch.setitem(SUPERVISOR_REGISTRY._by_task, "sid-A", old)
+    rig.commands.clear()
+    contextvars.Context().run(lambda: (set_session_vars(session_key="A"), named.choose("shop")))
+    _call("A", tool, **args)
+    assert old.used == [] and SUPERVISOR_REGISTRY.get("sid-A") is not old
+    assert {cdp for _task, command, cdp in rig.commands if command != "close"} <= {rig.shop.ws}
 
 
 @pytest.mark.parametrize("leave,kept", [("default", False), ("refused lease", False), ("lease", False), ("same address", True)])
@@ -311,6 +352,48 @@ def test_vault_refuses_a_browser_exec_page_in_another_browser(rig, monkeypatch):
     assert "not in browser 'work'" in fill(rig.shop.ws)["error"] and asked == []
     fill(rig.work.ws)
     assert asked == [rig.work.ws]  # the chat's own browser gets past the check
+
+
+def test_operator_cdp_env_does_not_move_browser_exec_off_the_choice(rig):
+    def route() -> tuple:
+        set_session_vars(session_key="A", session_id="sid-A")
+        env = {"BU_CDP_URL": rig.shop.url}
+        return browser_use_cli._resolve_backend_cdp(env, "sid-A"), env
+    assert contextvars.Context().run(route) == (None, {"BU_CDP_URL": rig.shop.url})  # none chosen: as before
+    _call("A", "browser_navigate", url=PAGE, browser="work")
+    assert contextvars.Context().run(route) == (None, {"BU_CDP_WS": rig.work.ws})
+    rig.work.close()
+    assert "'work' is closed" in contextvars.Context().run(route)[0]
+
+
+def test_vault_refuses_a_plugin_or_preview_page_while_a_name_is_chosen(rig, monkeypatch):
+    asked: list = []
+    page = SimpleNamespace(name="camofox", evaluate=lambda *_a, **_k: asked.append("page"))
+    _call("A", "browser_navigate", url=PAGE, browser="work")
+    monkeypatch.setattr(browser_vault_tool, "_page_backend", lambda _task: page)
+    assert "camofox page is another browser" in _call("A", "browser_vault_fill", handle="h")["error"]
+    assert asked == []
+
+
+def test_vault_does_not_default_to_the_preview_while_a_name_is_chosen(rig):
+    agent = SimpleNamespace(valid_tool_names={"drive_preview"})
+
+    def is_default() -> bool:
+        set_session_vars(session_key="A", session_id="sid-A")
+        return inline_tool_executors._preview_is_default_vault_target(agent, "sid-A")
+    assert contextvars.Context().run(is_default) is True
+    _call("A", "browser_navigate", url="http://127.0.0.1:8000/", browser="work")  # chosen; no page is open
+    assert contextvars.Context().run(is_default) is False
+
+
+def test_another_loopback_address_is_usable(rig):
+    _configure({"named_browsers": {"clickup": "http://127.0.0.2:19221"}})
+
+    def override() -> str:
+        set_session_vars(session_key="A")
+        assert named.choose("clickup") is None
+        return named.override_url()
+    assert contextvars.Context().run(override) == "http://127.0.0.2:19221"
 
 
 def test_empty_map_changes_nothing(rig):

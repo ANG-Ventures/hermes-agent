@@ -1760,7 +1760,12 @@ def _fenced_page_op(task_id: Optional[str], fn) -> str:
     from tools.browser_use_target import begin, browser_use_owns, end, route_for_task
 
     tid = task_id or "default"
-    owned = _page_backend(tid) is None and browser_use_owns(tid)  # a plugin page has no Browser Use target to pin
+    page_backend = _page_backend(tid)
+    if choice.name and page_backend is not None:
+        return json.dumps({"success": False, "error_type": "browser_unavailable", "error": (
+            f"This chat is on browser {choice.name!r}, and the {page_backend.name} page is another browser. "
+            "Nothing was written.")})
+    owned = page_backend is None and browser_use_owns(tid)  # a plugin page has no Browser Use target to pin
     route = route_for_task(tid) if owned else None
     if choice.name and route is not None and route.cdp_url != choice.ws_url:
         return json.dumps({"success": False, "error_type": "browser_unavailable", "error": (

@@ -476,7 +476,8 @@ def _resolve_backend_cdp(env: dict, task_id: Optional[str], session_name: str = 
                          force_local_sidecar: bool = False) -> Optional[str]:
     """Point the harness at the configured backend's CDP endpoint; error string on failure.
 
-    Precedence: (1) ``BU_CDP_WS``/``BU_CDP_URL`` already in env (operator override); (2) ``BROWSER_CDP_URL``
+    Precedence: the chat's named browser, which nothing here may replace (``browser/named.py``); then
+    (1) ``BU_CDP_WS``/``BU_CDP_URL`` already in env (operator override); (2) ``BROWSER_CDP_URL``
     env / ``browser.cdp_url`` (``/browser connect``); (3) a cloud provider via ``browser_session.get_session_info``
     (per-key cache, expiry, reaper, atexit; a provider failure falls back to a local browser);
     (4) the local engine — ``browser.engine: lightpanda`` or Hermes' packaged Chromium via the launcher
@@ -489,13 +490,18 @@ def _resolve_backend_cdp(env: dict, task_id: Optional[str], session_name: str = 
     ``force_local_sidecar`` skips step (3): the call runs on the local engine under the ``::local`` cache
     key (hybrid routing; see ``browser_url_policy.hybrid_routes_locally``). It sits BELOW the two operator overrides, and the
     sidecar verdict never fires while a CDP override is set."""
+    choice = named.current()
+    if choice.error:
+        return choice.error
+    if choice.name:
+        env.pop("BU_CDP_URL", None)
+        env["BU_CDP_WS"] = choice.ws_url
+        return None
     if _has_cdp_env(env):
         return None
     from browser.session import get_session_info
     from browser.session_cdp import get_cdp_override
     from browser.session_cloud import get_cloud_provider
-    if closed := named.unavailable_error():
-        return closed
     override = _quiet(get_cdp_override, "")
     if override:
         _set_cdp_env(env, override)

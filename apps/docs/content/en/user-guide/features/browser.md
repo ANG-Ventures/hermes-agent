@@ -542,7 +542,7 @@ browser:
 - Addresses must be a loopback host and port. Leave out the `/devtools/browser/<id>` part, which changes at every start.
 - Hermes attaches to these browsers but does not start or stop them. Two chats on the same name share that browser and its tab.
 - As with any attached browser, private and LAN pages are refused unless `security.allow_private_urls` is on.
-- The argument belongs to the built-in browser tools; with `browser.backend: browser-use` there is no way to pick a name.
+- The argument belongs to the built-in browser tools; with `browser.backend: browser-use` there is no way to pick a name or `default`. A choice the chat already made still holds there: `browser_exec` and `browser_vault` use that browser or return the error, even when `BU_CDP_URL` or `BU_CDP_WS` is set.
 
 Address changes apply to the next call. The `browser` argument itself appears in new sessions.
 
