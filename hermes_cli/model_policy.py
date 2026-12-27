@@ -12,8 +12,8 @@ import re
 from collections.abc import Mapping
 from typing import Any, NamedTuple, Optional
 
-from agent.lane_facts import lane_of
-from agent.relay_lanes import box_pin, is_relay_pinned
+from agent.lane_facts import _current_seats, lane_of
+from agent.relay_lanes import box_pin
 
 
 # Mythos carries Fable's worker and cron restrictions (Ace M1 A, 2026-12-16, t_0b70dfb6).
@@ -572,7 +572,8 @@ PRE_RENAME_PROVIDER_ALIAS_RE = re.compile(
 
 def _route_provider_names(model: Optional[str], provider: Optional[str]) -> list[str]:
     names = []
-    for value in (provider, (model or "").split("/", 1)[0] if "/" in (model or "") else None):
+    head, *rest = re.split("[/:]", model or "", maxsplit=1)
+    for value in (provider, head if rest else None):
         name = str(value or "").strip().casefold()
         if name:
             names.append(name)
@@ -584,32 +585,51 @@ def model_names_claude_route(model: Optional[str]) -> bool:
     provider may be put beside it (an explicit provider beats the prefix when the pair is stored).
     Claude names only: ``anthropic/...`` is a model id on an aggregator."""
     name = str(model or "").strip().lower()
+    if not name.startswith("claude") or "/" in name:
+        return name.startswith("claude")
     head, colon, _ = name.partition(":")
-    return name.startswith("claude") and ("/" in name or bool(colon and lane_of(head)))
+    if not colon:
+        return False
+    if lane_of(head):
+        return True
+    from hermes_cli.model_switch import resolve_startup_model_arg
+
+    return bool(resolve_startup_model_arg(name, "")[0])  # what the store will make of it
+
+
+# A one-seat lane by its spelling: a seat number, or the letter name of a usage-registry row.
+_SEAT_SPELLING_RE = re.compile(r"(claude-([a-e])[thsa]?[pl]x[fs]?)-(?:(\d+)|[a-z]+)")
 
 
 class _SeatPin(NamedTuple):
     name: str
     family: str
-    seat: str             # usage-registry key
+    seat: str             # usage-registry key; "" when no row has the letter name
     pool: Optional[str]
 
 
 def _seat_pin(name: Optional[str]) -> Optional[_SeatPin]:
     """What ``name`` pins when it names one seat, else None (a pool, or no lane).
 
-    The lane record answers. A home with no readable lane-names.json has none, and its
-    ``providers:`` can still serve a seat, so there the spelling keeps the guard closed.
+    The lane record answers. It has none for a home with no readable lane-names.json, whose
+    ``providers:`` can still serve a seat, nor for a letter name the registry does not hold.
+    There the spelling keeps the guard closed.
     """
     lane = lane_of(name)
     if lane is not None:
         return _SeatPin(lane.name, lane.family, lane.seat or "", lane.pool) if lane.face == "pin" else None
-    if not is_relay_pinned(name):
+    text = str(name or "").strip().lower()
+    m = _SEAT_SPELLING_RE.fullmatch(text)
+    if m is None:
         return None
-    text = str(name).strip().lower()
-    family, n = text[len("claude-")], int(text.rsplit("-", 1)[1])
-    return _SeatPin(text, family, f"sub-vps-{n}" if n else "local",
-                    f"claude-{family}pr" if family in "ab" and box_pin(text) else None)
+    stem, family, n = m.groups()
+    if n:
+        seat = f"sub-vps-{int(n)}" if int(n) else "local"
+    else:
+        seat = _current_seats().get(text.rsplit("-", 1)[1], "")
+    if seat:
+        text = f"{stem}-{0 if seat == 'local' else seat.removeprefix('sub-vps-')}"
+    return _SeatPin(text, family, seat, f"claude-{family}pr" if family in "ab" and box_pin(text) else None)
 
 
 def pinned_sub_provider_error(
@@ -753,7 +773,7 @@ def sub_pin_admission_error(provider: str) -> Optional[str]:
             f"cannot pin {name}: cannot read the usage registry to check the sub is "
             "admitted for worker traffic; refusing (fail closed)."
         )
-    key = lane.seat
+    key = lane.seat or f"seat name '{name.rsplit('-', 1)[1]}'"
     row = next((r for r in subs if isinstance(r, dict) and r.get("key") == key), None)
     if row is None:
         return (

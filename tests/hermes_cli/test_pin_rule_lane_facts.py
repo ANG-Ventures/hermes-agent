@@ -132,6 +132,18 @@ def test_an_unreadable_lane_table_leaves_the_pins_guarded(monkeypatch, registry,
     assert [mp.sub_pin_family_pool(p) for p in ("claude-bpx-7", "claude-apx-0")] == ["claude-bpr", "claude-apr"]
 
 
+def test_a_letter_seat_is_guarded_without_a_lane_table(monkeypatch, registry):
+    monkeypatch.setattr(lane_facts, "_lane_table", lambda: None)
+    for route in ((OPUS, "claude-alx-s"), (f"claude-alx-s/{OPUS}", None), (f"claude-alx-s:{OPUS}", None)):
+        assert "--pin-sub" in mp.pinned_sub_provider_error(*route)
+        assert mp.pinned_sub_provider_error(*route, pin_sub_reason="why") is None
+    # A letter name no registry row holds cannot be checked, so a reason does not admit it.
+    assert "seat name 'q' is not in" in mp.pinned_sub_provider_error(OPUS, "claude-alx-q", pin_sub_reason="why")
+    registry.path.write_text(json.dumps({"subs": [
+        {"key": "sub-vps-26", "enabled": True, "seat_name": "s", "burn_in_until": SOON}]}), encoding="utf-8")
+    assert "claude-bpx-26" in mp.pinned_sub_provider_error(OPUS, "claude-alx-s", pin_sub_reason="why")
+
+
 def test_a_pin_of_no_pool_waits_when_asked_to_fall_back():
     assert "fallback=claude-alr;" in mp.sub_pin_comment("claude-alx-7", "r", fallback=True)
     assert "fallback=wait;" in mp.sub_pin_comment("claude-cpx-7", "r", fallback=True)
@@ -237,6 +249,28 @@ def test_a_model_that_names_its_lane_keeps_it(cron_store, monkeypatch, live):
     assert "claude-dtlx-7" in _tool(**move)["error"]
     assert _tool(**move, pin_sub_reason="seat 7 only")["success"]
     assert jobs.get_job(job["id"])["provider"] == "claude-dtlx-7"
+
+
+def test_a_colon_route_keeps_its_lane_without_a_lane_table(tmp_path, monkeypatch, registry):
+    """The store's own parser knows a registered lane when lane-names.json does not."""
+    import providers
+    from hermes_cli import config
+
+    known = providers.get_provider_profile
+    lanes = {n: providers.ProviderProfile(name=n, base_url="http://127.0.0.1:9/v1")
+             for n in ("claude-dtlx-7", "claude-btpr")}
+    monkeypatch.setattr(providers, "get_provider_profile", lambda n: lanes.get(n) or known(n))
+    monkeypatch.setattr(lane_facts, "_lane_table", lambda: None)
+    monkeypatch.setattr(jobs, "_require_known_job_route", lambda *a, **k: None)
+    monkeypatch.setattr(config, "load_config", lambda *a, **k: {"model": {"provider": "claude-alr"}})
+    ct.set_current_agent_model(None, None)
+    pin = {"action": "create", "model": {"model": f"claude-dtlx-7:{OPUS}"}}
+    with jobs.use_cron_store(tmp_path / "cron"):
+        assert "claude-dtlx-7" in _tool(**pin)["error"]
+        assert _tool(**pin, pin_sub_reason="seat 7 only")["success"]
+        assert _tool(action="create", model={"model": f"claude-btpr:{OPUS}"})["success"]
+        assert [(j["provider"], j["model"]) for j in jobs.load_jobs()] == [
+            ("claude-dtlx-7", OPUS), ("claude-btpr", OPUS)]
 
 
 def test_an_auto_job_made_on_a_pin_rides_its_pool(cron_store):
