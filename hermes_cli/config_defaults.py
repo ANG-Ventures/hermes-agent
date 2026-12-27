@@ -1643,7 +1643,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # A kanban-eligible unit whose card cannot spawn: "detached" runs it as a detached child process
         # (survives a restart; never a gateway thread). "in_process" is the kill switch (t_49e02567).
         "background_kanban_fallback": "detached",
-        "unit_store": "home",  # a kanban unit's session store; "own" = a file per unit, which nothing imports back yet
+        "unit_store": "home",  # a kanban unit's session store; "own" = a file per unit, which the gateway imports when it ends
         # Where a delegate_task child's terminal/file/execute_code commands run (tools/delegate_pool_placement.py):
         #   "off"     - on this host; a task's placement="pool" is not honoured (kill switch).
         #   "opt_in"  - on this host, unless the task says placement="pool": a fleet pool host leased from the
@@ -2288,10 +2288,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # <kanban.workspaces_root>/.templates; refresh keeps a template in every root.
         "templates_roots": [],
     },
-    # Typed records (hermes_cli/record_switch.py), one switch each: off | shadow | on. prs: the board owner's (root)
-    # config.yaml; on: a failed row fails the board write. delegation_units: each profile's own config.yaml, and its JSON
-    # file is written in every mode (tools/delegation_store/units.py). Quote 'on': YAML reads a bare on as true: off.
-    "records": {"prs": "off", "delegation_units": "off"},
+    # Typed records (hermes_cli/record_switch.py), one switch each: off | shadow | on. prs, run_workers: the board owner's
+    # (root) config.yaml; off writes nothing; on: a failed row fails the board write. delegation_units: each profile's own
+    # config.yaml, and its JSON file is written in every mode (tools/delegation_store/units.py). Quote 'on': YAML reads a
+    # bare on as true, which is off here.
+    "records": {"prs": "off", "run_workers": "off", "delegation_units": "off"},
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
     # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.

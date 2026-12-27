@@ -727,16 +727,22 @@ def test_slash_typed_in_a_chat_is_answered_by_the_boards_home(hosts):
     assert "not forwarded again" in kco.run_slash("--board default list")
 
 
+# What the delivery loop decides with and only the board can say (gateway.kanban_watchers_notifier.board_facts).
+_BOARD_FACTS = ("suppressed", "home_echo_ids", "close_gates", "wake_noise", "red_state", "red_keys", "ready_state")
+
+
 def _notifier_deliveries(monkeypatch) -> list:
     from types import SimpleNamespace
     from gateway.config import Platform
+    from gateway import kanban_watchers  # noqa: F401 -- the loop's module takes the adapter lookup by name: before the patch
     from gateway import kanban_watchers_notifier as kwn
     monkeypatch.setattr(kwn, "_adapter_for_subscription", lambda *a, **k: object())
     runner = SimpleNamespace(adapters={Platform.DISCORD: object()}, _profile_adapters={}, config=None,
                              _owns_kanban_dispatcher_lock=lambda: True)
     got = kwn._notifier_collect(runner, kb, notifier_profile="default", gc_due=True, gc_retention_days=30)
     return [(d["board"], d["sub"]["task_id"], d["sub"]["chat_id"], d["old_cursor"], d["cursor"],
-             [(e.id, e.kind, e.payload) for e in d["events"]], d["task"]) for d in got]
+             [(e.id, e.kind, e.payload) for e in d["events"]], d["task"],
+             {key: d[key] for key in ("home", "self_event_ids", *_BOARD_FACTS)}) for d in got]
 
 
 def test_the_notifier_claims_and_settles_on_the_boards_home(hosts, monkeypatch):
@@ -746,12 +752,15 @@ def test_the_notifier_claims_and_settles_on_the_boards_home(hosts, monkeypatch):
     with kbc.connect_closing() as conn:
         kbn.add_notify_sub(conn, task_id=task, platform="discord", chat_id="c1", notifier_profile="default",
                            delivery_mode="notify+wake")
+        waiting = kb.create_task(conn, title="waits for it", assignee="alpha", parents=[task])
         kb.complete_task(conn, task, summary="finished on b")
     sub = {"task_id": task, "platform": "discord", "chat_id": "c1", "thread_id": ""}
 
     hosts("a")
     away = _notifier_deliveries(monkeypatch)
     assert len(away) == 1 and away[0][5][-1][1] == "completed" and away[0][6].title == "lives on b"
+    # read from the board on its home, not from the copy here: the card the close made ready rides the wake
+    assert [kid["id"] for kid in away[0][7]["ready_state"][away[0][5][-1][0]]] == [waiting]
     assert _notifier_deliveries(monkeypatch) == []                      # claimed on the home: not claimed twice
     kwn.sub_op("default", "rewind_notify_cursor", sub, claimed_cursor=away[0][4], old_cursor=away[0][3])
     hosts("b")
@@ -765,6 +774,75 @@ def test_the_notifier_claims_and_settles_on_the_boards_home(hosts, monkeypatch):
     hosts("b")
     with kbc.connect_closing() as conn:
         assert kbn.list_notify_subs(conn, task)[0]["last_event_id"] == away[0][4]
+
+
+class _Chat:
+    def __init__(self):
+        self.sent, self.woken = [], []
+
+    async def send(self, chat_id, text, metadata=None):
+        self.sent.append((chat_id, text))
+
+    async def handle_message(self, event):
+        self.woken.append(event.text)
+        event._gateway_accepted = True
+
+
+def _one_gateway_tick(monkeypatch) -> _Chat:
+    """One tick of the gateway's own notifier loop on this computer; what its Discord adapter sent and woke."""
+    import asyncio
+    from gateway.config import Platform
+    from gateway.run import GatewayRunner
+    chat = _Chat()
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner._running = True
+    runner.adapters = {Platform.DISCORD: chat}
+    runner._kanban_dispatcher_lock_handle = object()
+    real_sleep = asyncio.sleep
+
+    async def sleep(delay):
+        if delay != 5:                      # 5: the loop's wait for the adapters at start
+            runner._running = False
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    asyncio.run(runner._kanban_notifier_watcher(interval=1))
+    return chat
+
+
+@pytest.mark.slow_test(180, reason="three ticks of the gateway loop, each several calls answered by the other home in "
+                                   "a child process; 59 to 63 s measured on a pool host at load 240")
+def test_the_running_gateway_tells_the_chat_about_a_card_worked_on_the_boards_home(hosts, monkeypatch):
+    from hermes_cli import kanban_db_notify as kbn
+    _board_on_b_stale_copy_on_a(hosts)
+    with kbc.connect_closing() as conn:     # made on b after the board left a: a's copy has no such card
+        task = kb.create_task(conn, title="made on b", assignee="alpha", session_id="sess-home")
+        kbn.add_notify_sub(conn, task_id=task, platform="discord", chat_id="c1", chat_type="dm",
+                           notifier_profile="default", delivery_mode="notify+wake")
+        kb.claim_task(conn, task)
+        assert kb.request_review(conn, task, summary="PR ready on b", expected_run_id=kb.get_task(conn, task).current_run_id)
+
+    hosts("a")                              # the chat's adapter stayed on the computer the board left
+    chat = _one_gateway_tick(monkeypatch)
+    assert [to for to, _text in chat.sent] == ["c1"] and task in chat.sent[0][1]
+    assert len(chat.woken) == 1 and task in chat.woken[0] and "PR ready on b" in chat.woken[0]
+    again = _one_gateway_tick(monkeypatch)                              # settled on the home: not told twice
+    assert (again.sent, again.woken) == ([], [])
+
+    hosts("b")
+    monkeypatch.setenv("HERMES_SESSION_ID", "sess-home")                # the card's own home session closes it
+    with kbc.connect_closing() as conn:
+        kb.complete_task(conn, task, summary="finished on b")
+    monkeypatch.delenv("HERMES_SESSION_ID")
+    hosts("a")
+    chat = _one_gateway_tick(monkeypatch)
+    # the line posts; the wake is the home session's own echo, which only the board can say, and is withheld
+    assert len(chat.sent) == 1 and "finished on b" in chat.sent[0][1] and chat.woken == []
+    hosts("b")
+    with kbc.connect_closing() as conn:
+        receipts = [e.payload for e in kb.list_events(conn, task) if e.kind == "notify_suppressed"]
+        assert [(r["kind"], r["reason"], r["path"]) for r in receipts] == [("completed", "own-session-echo", "notifier-wake")]
+        assert kbn.list_notify_subs(conn, task) == []                   # a finished card's subscription ends there
 
 
 def _dashboard(plugin_file: Path) -> tuple:

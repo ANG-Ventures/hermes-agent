@@ -44,6 +44,7 @@ from storage_user_copy import error_type_name
 from tools import async_delegation_store as _store
 from tools.delegation_store import spill
 from tools.delegation_store.held import registry_refusal
+from tools.delegation_unit_store import import_pending
 from tools.context import propagate_context_to_thread
 from agent.subagents.auto_resume import waiting_on_resume
 from agent.subagents.live_log import show_transcript_paths
@@ -628,9 +629,8 @@ def _offer_pending(completions, target_queue, *, startup: bool = False) -> int:
     for completion in completions:
         delegation_id = completion.delegation_id
         with _orphan_lock:
-            if (home, delegation_id) in _offered:
-                # The owner's explicit startup replay and the first-consume replay
-                # (process_registry.restore_completions) may both run: offer once.
+            if (home, delegation_id) in _offered or import_pending(producer_home, completion.event):
+                # Offered by the other replay (startup, first consume), or its unit's store is not imported yet.
                 continue
         evt = completion.event
         if isinstance(evt, dict):

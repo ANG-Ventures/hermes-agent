@@ -25,10 +25,11 @@ from typing import Any, Callable, Literal, Mapping
 Mode = Literal["off", "shadow", "on"]
 MODES: tuple[Mode, ...] = ("off", "shadow", "on")
 
-# The D1 and D2 records. Only ``prs`` has a writer yet: the slice that writes a record reads its switch at the write,
+# Only ``prs`` and ``run_workers`` have a writer yet: the slice that writes a record reads its switch at the write,
 # and adds the default row in config_defaults.py. A slice with a new record adds its name here.
 NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   # D1
-         "waits", "attrs", "actors", "landing")                                 # D2
+         "waits", "attrs", "actors", "landing",                                 # D2
+         "run_workers")                                                         # D3
 PROFILE_NAMES = ("delegation_units",)                                           # D3, tools/delegation_store/units.py
 
 _log = logging.getLogger(__name__)

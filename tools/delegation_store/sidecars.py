@@ -84,9 +84,15 @@ def read_offloaded_record(path: Path, record: dict[str, Any]) -> dict[str, Any] 
     return parse_sidecar(read_sidecar(path, record))
 
 
+_PREVIEW_END = re.compile(r"\.\.\. \[(\d{1,12}) chars offloaded\]\Z")
+
+
 def preview(value: Any) -> Any:
+    """``value`` cut to ``OFFLOAD_PREVIEW_CHARS``; a preview cut again still counts from the original text."""
     if isinstance(value, str) and len(value) > OFFLOAD_PREVIEW_CHARS:
-        return value[:OFFLOAD_PREVIEW_CHARS] + f"... [{len(value) - OFFLOAD_PREVIEW_CHARS} chars offloaded]"
+        cut = _PREVIEW_END.search(value)
+        length = cut.start() + int(cut[1]) if cut else len(value)
+        return value[:OFFLOAD_PREVIEW_CHARS] + f"... [{length - OFFLOAD_PREVIEW_CHARS} chars offloaded]"
     return value
 
 

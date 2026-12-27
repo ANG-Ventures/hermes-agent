@@ -193,3 +193,62 @@ def test_grouped_text_is_not_used_for_a_path_that_reads_like_a_row(tmp_path, mon
     ops.shell.run(f"cd {ops.shell.quote(str(tmp_path))}")
     reply = _j(search_tool(pattern="needle", path="  5: d", task_id="t-rowlike"))
     assert "matches_text" not in reply and [m["path"] for m in reply["matches"]] == ["  5: d/a.txt"] * 5
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("piece", [
+    "home/auth.json", "{}/home/auth.json", "home/vault", "home/vault/deep/b.txt", "proj/.env", "proj/../home/auth.json", "link"])
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_a_refused_piece_of_a_search_path_reads_the_same_whether_or_not_it_exists(tmp_path, monkeypatch, lane, piece):
+    """The note said "searched 2 that exist" for one that is there, and "skipped missing" for one that is not."""
+    _bind_local(monkeypatch, tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    piece = piece.format(tmp_path)
+    for name in ("proj/m.txt", "home/r.txt"):
+        (tmp_path / name).parent.mkdir()
+        (tmp_path / name).write_text("needle\n", encoding="utf-8")
+    for name in (*(f"a{n:02}.txt" for n in range(19)), "autz.txt"):  # a "not found" reply looks at the first 20 names
+        (tmp_path / "home" / name).write_text("x\n", encoding="utf-8")
+    (tmp_path / "link").symlink_to(tmp_path / "home" / "auth.json")
+    searches = [dict(path=path, **args) for path in (f"proj/m.txt {piece}", f"{piece},proj", f"no.txt {piece}", f"{piece} no.txt")
+                for args in (dict(pattern="needle"), dict(pattern="needle", output_mode="files_only"),
+                             dict(pattern="*.txt", target="files"))]
+    replies = []
+    for there in (False, True):
+        if there:
+            _refused_tree(tmp_path / "home")
+            (tmp_path / "proj" / ".env").write_text("needle\n", encoding="utf-8")
+        task = f"t-piece-{lane}-{there}"  # its own: a "not found" reply is cached
+        _lane_ops(monkeypatch, lane, task)
+        replies.append([_j(search_tool(task_id=task, **args)) for args in searches])
+    assert replies[0] == replies[1]
+    for reply in replies[1][:6]:
+        if "Access denied" in reply.get("error", ""):
+            continue  # the string as a whole reads as a refused place, as in ``home/vault/deep/b.txt,proj``
+        assert f"searched 1 that exist; not searched, the read rules refuse: {piece}" in reply["warning"], reply
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("path", ["home/auth.jso*,absent", "home/AUTH.JSON,absent", "home/authx absent", "home/auth.jso"])
+@pytest.mark.parametrize("lane", ["native", "shell"])
+def test_similar_paths_do_not_tell_whether_a_refused_file_exists(tmp_path, monkeypatch, lane, path):
+    """The refused file took a place among the 20 names looked at, and ``auth.txt`` was no longer suggested."""
+    _bind_local(monkeypatch, tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    search_tool(pattern="needle", path="none", task_id=f"t-similar-{lane}")  # a process's first search fills the home
+    (home / "auth.txt").write_text("x\n", encoding="utf-8")
+    before = sum(name < "auth.json" for name in os.listdir(home) if not name.startswith("."))
+    for n in range(19 - before):  # so ``auth.txt`` is the 20th name
+        (home / f"a{n:02}.txt").write_text("x\n", encoding="utf-8")
+    errors = []
+    for there in (False, True):
+        if there:
+            (home / "auth.json").write_text("needle\n", encoding="utf-8")
+        task = f"t-similar-{lane}-{there}"  # its own: a "not found" reply is cached
+        _lane_ops(monkeypatch, lane, task)
+        errors.append(_j(search_tool(pattern="needle", path=path, output_mode="files_only", task_id=task))["error"])
+    assert errors[0] == errors[1]
+    if "AUTH.JSON" not in path or sys.platform == "linux":  # elsewhere that is the refused file's own name
+        assert errors[1].endswith("Similar paths: home/auth.txt")

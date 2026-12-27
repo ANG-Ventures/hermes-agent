@@ -8,6 +8,7 @@ adapter is the thing under test. Every timing rule runs on an injected clock.
 import asyncio
 import json
 import logging
+import sqlite3
 from types import SimpleNamespace
 
 import aiohttp
@@ -48,13 +49,13 @@ FABRIC_ON = {"placement": {"sessions": "fabric"}}
 class Rig:
     """A holder on loopback: its platform, its coordinator and its clocks are the test's."""
 
-    def __init__(self, home=""):
+    def __init__(self, home="", buffer=None):
         self.clock, self.wall_ms, self.coordinator = 1000.0, NOW_MS, True
         self.sent, self.said, self.platform_result = [], [], {"success": True}
         self.server = ConnectorServer(lambda host: [SECRET] if host in (A, B) else [])
         self.server.front("999", discord_descriptor(2000, ["send", "edit", "typing"]))
         self.own = ChatOwnership(self.server, KEYS, self._send, say=self._say, coordinator_up=self._coordinator_up,
-                                 home=home, clock=lambda: self.clock, wall_ms=lambda: self.wall_ms)
+                                 home=home, buffer=buffer, clock=lambda: self.clock, wall_ms=lambda: self.wall_ms)
 
     async def _send(self, _link, frame):
         self.sent.append(frame["action"])
@@ -326,6 +327,36 @@ async def test_a_newer_grant_that_names_no_chat_does_not_let_the_computer_that_l
     assert (await a.say("s1", 4, row="again"))["success"]
 
 
+@pytest.mark.asyncio
+async def test_a_session_whose_chat_went_to_another_on_the_same_computer_cannot_speak_into_it(rig, dial):
+    """28589b4cb4f5; model `same-computer-taker-unmarked` (card t_f608c341): only a taker on another computer
+    marked the session that lost the chat, so after /new on one computer the earlier session's late frame went out,
+    also once the newer session had released."""
+    a = await dial(A)
+    assert await a.hold(rig.grant("s1", A, 1)) == {"s1": ""}
+    assert await a.hold(rig.grant("s1", A, 1), rig.grant("s2", A, 1)) == {"s1": "", "s2": ""}   # s2 takes the chat
+    late = await a.say("s1", 1, row="late")
+    assert not late["success"] and late["code"] == "fenced" and rig.sent == []
+    assert await a.hold(rig.grant("s1", A, 1), chat=None, release=[rig.grant("s2", A, 1)]) == {"s1": ""}
+    assert not (await a.say("s1", 1, row="late"))["success"] and rig.sent == []     # the chat is nobody's now
+
+
+@pytest.mark.asyncio
+async def test_a_release_does_not_let_the_session_speak_again_or_an_older_grant_return(rig, dial):
+    """6a6c92e24d35; models `release-clears-fence` and `release-forgets-epoch`: a release dropped the session's
+    record, and with it the mark and the epoch, so a hold that named no chat let it speak and a grant below the
+    one it released was taken."""
+    a, b = await dial(A), await dial(B)
+    assert await a.hold(rig.grant("s1", A, 2)) == {"s1": ""}
+    assert await a.hold(release=[rig.grant("s1", A, 2)]) == {}
+    assert await a.hold(rig.grant("s1", A, 2), chat=None) == {"s1": ""}             # held again, in no chat
+    assert not (await a.say("s1", 2, row="late"))["success"] and rig.sent == []
+    assert await a.hold(release=[rig.grant("s1", A, 2)]) == {}
+    assert "moved" in (await b.hold(rig.grant("s1", B, 1)))["s1"]                   # below what it released at
+    assert await b.hold(rig.grant("s1", B, 3)) == {"s1": ""}                        # it gets the chat: it may speak
+    assert (await b.say("s1", 3))["success"]
+
+
 # ---- the buffer and its acknowledgements ----------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -442,6 +473,122 @@ async def test_a_chat_that_goes_to_another_computer_during_a_write_takes_the_res
     await async_wait_until(lambda: b.messages() == ["1", "2"], what="the chat's new computer has both")
     await home.call(op="get_chat_info", chat_id="13")
     assert (home.messages(), [message for host, message in written if host == A]) == (["1"], ["1"])
+
+
+@pytest.mark.asyncio
+async def test_a_holder_that_restarts_keeps_a_held_chat_for_the_computer_that_held_it(tmp_path):
+    """Prism ea12c2c5de1b: the home is back before the chat's computer, and the chat is not the home's."""
+    async def started():
+        rig = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"))
+        await rig.server.start("127.0.0.1", 0)
+        return rig
+    rig = await started()
+    b = await Host.dial(rig, B)
+    assert await b.hold(rig.grant("s1", B, 1)) == {"s1": ""}
+    assert await b.hold(rig.grant("s2", B, 1), chat={"scope_id": "1", "chat_id": "14"}) == {"s2": ""}
+    assert await b.hold(chat=None, release=[rig.grant("s2", B, 1)]) == {}
+    await b.close()
+    await rig.server.stop()
+
+    rig = await started()
+    home = await Host.dial(rig, A)
+    assert (await home.call(op="send", chat_id="13", content="no header"))["code"] == FENCED
+    assert (await home.call(op="send", chat_id="14", content="released before the restart"))["success"]
+    await rig.message(1)
+    b = await Host.dial(rig, B)
+    await async_wait_until(lambda: b.messages() == ["1"], what="the chat's computer has its message")
+    assert (await b.say("s1", 1))["success"]            # under the grant it showed the holder before this one
+    assert "the chat is msa2-4's" in (await home.hold(rig.grant("s9", A, 1)))["s9"]
+    assert (home.messages(), [sent["content"] for sent in rig.sent]) == (
+        [], ["released before the restart", "the reply"])
+    for host in (home, b):
+        await host.close()
+    await rig.server.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_takeover_the_file_did_not_take_whole_leaves_the_chat_with_the_session_that_had_it(tmp_path):
+    """Prism 9c80768e23af and 90d2c22a0ec9: the file gets a takeover's two rows together or neither, and a
+    write that fails changes nothing in memory, so the chat is never left with no session over a restart."""
+    path = tmp_path / "holder.db"
+
+    async def started():
+        rig = Rig(home=A, buffer=Buffer(path=path))
+        await rig.server.start("127.0.0.1", 0)
+        return rig
+    rig = await started()
+    b = await Host.dial(rig, B)
+    assert await b.hold(rig.grant("s1", B, 1)) == {"s1": ""}
+    file = sqlite3.connect(path)
+    with file:  # the file takes the first row of what comes next and fails on the second
+        file.execute("CREATE TRIGGER full BEFORE INSERT ON held WHEN NEW.session_id = 's3' "
+                     "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+        file.execute("CREATE TRIGGER stuck BEFORE INSERT ON held WHEN NEW.host IS NULL "
+                     "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+    takeover = {"op": "fabric_hold", "holds": [{"grant": rig.grant("s3", B, 1), "chat": CHAT}]}
+    # The reader's F2: the hold the file refused gets no answer, and the one after it in the same call is heard.
+    takeover["holds"].append({"grant": rig.grant("s2", B, 1), "chat": {"scope_id": "1", "chat_id": "14"}})
+    assert (await b.call(**takeover))["held"] == {"s2": ""}
+    assert rig.own.owner(("discord", "1", "13")) == B and (await b.say("s1", 1))["success"]
+    assert rig.own.owner(("discord", "1", "14")) == B
+    released = await b.call(op="fabric_hold", release=[rig.grant("s1", B, 1)],
+                            holds=[{"grant": rig.grant("s2", B, 1), "chat": None}])
+    assert released["held"] == {"s2": ""}
+    assert rig.own.owner(("discord", "1", "13")) == B
+    await b.close()
+    await rig.server.stop()
+
+    rig = await started()
+    home = await Host.dial(rig, A)
+    assert (await home.call(op="send", chat_id="13", content="no header"))["code"] == FENCED
+    await rig.message(1)
+    with file:
+        file.execute("DROP TRIGGER full")
+    file.close()
+    b = await Host.dial(rig, B)
+    assert await b.hold(rig.grant("s3", B, 1)) == {"s3": ""}  # the same hold again is written this time
+    await async_wait_until(lambda: b.messages() == ["1"], what="the chat's computer has its message")
+    assert home.messages() == [] and sorted(row[0] for row in rig.own.buffer.held() if row[3]) == ["s2", "s3"]
+    for host in (home, b):
+        await host.close()
+    await rig.server.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_holder_that_restarts_still_refuses_a_session_that_lost_its_chat_and_a_grant_below_a_release(
+        tmp_path):
+    """The checked model's two marks (FAST-1d, skill verify-session-placement) are in the holder's file: a
+    restart between the loss of a chat and the session's next frame, or between a release at an epoch and a hold
+    below it, must not reopen what they close."""
+    async def stopped(rig, *hosts):
+        for host in hosts:
+            await host.close()
+        await rig.server.stop()
+
+    async def restarted(*before):
+        if before:
+            await stopped(*before)
+        rig = Rig(buffer=Buffer(path=tmp_path / "holder.db"))
+        await rig.server.start("127.0.0.1", 0)
+        return rig, await Host.dial(rig, A), await Host.dial(rig, B)
+    rig, a, b = await restarted()
+    assert await a.hold(rig.grant("s1", A, 1)) == {"s1": ""}
+    assert await a.hold(rig.grant("s1", A, 1), rig.grant("s2", A, 1)) == {"s1": "", "s2": ""}   # s2 takes the chat
+    assert await b.hold(rig.grant("s3", B, 2), chat={"scope_id": "1", "chat_id": "14"}) == {"s3": ""}
+    assert await b.hold(release=[rig.grant("s3", B, 2)]) == {}
+
+    rig, a, b = await restarted(rig, a, b)
+    late = await a.say("s1", 1, row="late")             # still held at its epoch, and still without its chat
+    assert not late["success"] and late["code"] == FENCED and rig.sent == []
+    assert "moved" in (await a.hold(rig.grant("s3", A, 1), chat=None))["s3"]        # below what it released at
+    assert await b.hold(rig.grant("s3", B, 2), chat=None) == {"s3": ""}             # held again, in no chat
+    assert not (await b.say("s3", 2, row="late"))["success"] and rig.sent == []
+
+    rig, a, b = await restarted(rig, a, b)                    # the mark of a session held again is in the file too
+    assert not (await b.say("s3", 2, row="late"))["success"] and rig.sent == []
+    assert await b.hold(rig.grant("s3", B, 2), chat={"scope_id": "1", "chat_id": "14"}) == {"s3": ""}
+    assert (await b.say("s3", 2))["success"]            # only a chat of its own lifts it
+    await stopped(rig, a, b)
 
 
 @pytest.mark.asyncio

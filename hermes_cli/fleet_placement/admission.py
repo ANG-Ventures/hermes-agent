@@ -917,8 +917,14 @@ def start_step(load1: float, now: float, state: Mapping, line: Mapping) -> dict:
 
 
 def _start_reason(held: Mapping, line: Mapping) -> str:
-    """Constant for the length of one hold, so a queue that records its wait reason records it once."""
-    return (f"{START_CODE} (held since {time.strftime('%H:%M', time.localtime(held['since']))}: load {held['load1']:.0f} "
+    """Constant for the length of one hold, so a queue that records its wait reason records it once. A ``hold`` of 1 or
+    less is a closed host, not a load line: it names the row's ``closed_by`` and what starts a card, and no load."""
+    since = f"{START_CODE} (held since {time.strftime('%H:%M', time.localtime(held['since']))}: "
+    if line["hold"] <= 1:
+        by = f" ({line['closed_by']})" if line.get("closed_by") else ""
+        return (f"{since}no agent loop starts on this host{by}; a card starts on a pool host that is green in "
+                "state/loop-host-readiness.txt and has its provider's door)")
+    return (f"{since}load {held['load1']:.0f} "
             f"tasks / {os.cpu_count() or '?'}t "
             f"and {held['recent']} starts in the last {line['ramp_s'] / 60:.0f} min reached {line['hold']:.0f}; "
             f"starts again under {line['release']:.0f})")

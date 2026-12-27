@@ -145,7 +145,7 @@ def test_the_mode_moves_the_child_rows_and_nothing_else(home, unit, unit_store):
     own = unit_store_dir(home, unit.attempt) / "state.db"
     strays = {p.name for p in own.parent.rglob("*") if not p.name.startswith("state.db")}
     assert own.exists() is (unit_store == "own")
-    assert strays <= {"cache", "schema_columns.json"}, "only the backend's own schema cache sits beside the store"
+    assert strays <= {"cache", "schema_columns.json", "unit.json"}, "the schema cache and what names the unit, no other home file"
     assert list((home / "cache" / "delegation" / "live").rglob("*.log"))
     rows = [("user",), ("assistant",)]
     assert _children(home / "state.db") == ([] if unit_store == "own" else rows)

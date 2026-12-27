@@ -30,13 +30,13 @@ import os
 import socket
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlencode, urlparse
 
 try:
-    from .config_schema import MissingConfigKey, gbrain_block, require  # noqa: F401  (re-exported)
+    from .config_schema import MissingConfigKey, gbrain_block, private_slug_prefixes, require  # noqa: F401  (re-exported)
 except ImportError:  # loaded as a top-level module (tests)
-    from config_schema import MissingConfigKey, gbrain_block, require  # type: ignore  # noqa: F401
+    from config_schema import MissingConfigKey, gbrain_block, private_slug_prefixes, require  # type: ignore  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +103,37 @@ def endpoint(cfg: Dict[str, Any], block: str = "mem0_gbrain") -> Tuple[str, str]
 
 
 _ENDPOINT_KEYS = ("url", "creds_path")
+
+# Rows asked for on top of the caller's limit when prefixes are hidden, so a private page takes no slot.
+HIDDEN_EXTRA_ROWS = 20
+
+
+def hidden_prefixes(raw: Any, *chat_ids: Any) -> Tuple[str, ...]:
+    """The configured private prefixes an agent in this chat/thread must not see. No id is on no list.
+    ValueError on a malformed `private_slug_prefixes`."""
+    here = {str(i) for i in chat_ids if i}
+    return tuple(p.lower() for p, ids in private_slug_prefixes(raw).items() if here.isdisjoint(ids))
+
+
+def leg_state(block: str, raw: Any, cfg: Dict[str, Any], truthy: Callable[[Any], bool],
+              *chat_ids: Any) -> Tuple[bool, bool, bool, Tuple[str, ...]]:
+    """(enabled, prefetch on, search on, prefixes hidden from this chat) for a loaded config. A privacy
+    filter that cannot be read turns the leg off, with one logged error."""
+    enabled = truthy(cfg.get("enabled", False))
+    hidden: Tuple[str, ...] = ()
+    try:
+        hidden = hidden_prefixes(raw, *chat_ids)
+    except ValueError as e:
+        if enabled:
+            logger.error("gbrain document leg off: %s.%s", block, e)
+        enabled = False
+    return (enabled, enabled and truthy(cfg.get("prefetch_enabled", True)),
+            enabled and truthy(cfg.get("search_enabled", True)), hidden)
+
+
+def visible(rows: List[Dict[str, Any]], hidden: Tuple[str, ...], limit: int) -> List[Dict[str, Any]]:
+    """The first `limit` rows whose slug is under no hidden prefix."""
+    return [r for r in rows if not r["file"].lower().startswith(hidden)][:limit]
 
 
 def _read_client_creds(creds_path: str) -> Optional[Dict[str, str]]:

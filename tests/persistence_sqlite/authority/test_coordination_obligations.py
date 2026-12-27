@@ -173,7 +173,7 @@ def test_pending_obligation_sessions_probe_creates_no_table_and_keeps_handle_wai
     seed_rows(store_for(scope_a), [], table=False)
     coord = backend.open(scope_a).coordination
     writes, reads = _record_patience(monkeypatch)
-    assert coord.list_pending_obligation_sessions() == frozenset()
+    assert coord.list_pending_obligation_sessions() == {}
     assert (writes, reads) == ([], [])
     assert "delivery_obligations" not in dump(store_for(scope_a), TABLES)
 

@@ -308,8 +308,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             # Capture [[as_document]] before extract_media strips it: images then go via send_document.
             force_document_attachments = "[[as_document]]" in response
             from gateway.platforms.base import BasePlatformAdapter, should_send_media_as_audio
-            media_files, cleaned = adapter.extract_media(response)
-            media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
+            media_files, cleaned = await asyncio.to_thread(adapter.extract_media, response)
+            media_files = await asyncio.to_thread(BasePlatformAdapter.filter_media_delivery_paths, media_files)
             from gateway.platforms.docker_media_paths import stage_docker_media
             media_files, _ = await stage_docker_media(media_files, [], cleanup)
             # Strip image URLs (parity with the non-streaming chain); no extract_local_files here.
@@ -392,7 +392,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 self._queued_ledger_event(source, inbound_message_id, session_key),
                 session_key, response, adapter)
         if not text_already_delivered:
-            text_content = _strip_response_attachments_for_direct_send(response, adapter)
+            text_content = await asyncio.to_thread(_strip_response_attachments_for_direct_send, response, adapter)
             from gateway.run import _gateway_surface_passes_raw_text
             if text_content and not _gateway_surface_passes_raw_text(getattr(source, "platform", None)):
                 # Same defensive strip as the completed-turn path: a reply delivered under the
