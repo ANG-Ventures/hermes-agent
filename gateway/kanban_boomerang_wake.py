@@ -1516,9 +1516,8 @@ def _moved_noise_filter_on() -> bool:
         return False
 
 
-# t_d712444b round 2: session-less kernel bookkeeping that changes nothing a verdict reads (a reaped worker pid, the
-# dispatcher's peer collision warning, a released placement door or lease). A worker start, a completion, a send-back, an
-# assignment and a review request are NOT here: they still refuse.
+# t_d712444b round 2: session-less kernel bookkeeping no verdict reads (a reaped worker pid, a peer collision warning, a
+# released door or lease). A worker start, a completion, a send-back, an assignment and a review request still refuse.
 _KERNEL_NOISE_KINDS = frozenset({"terminal_worker_reaped", "dispatch_collision_peer_warning", "door_released",
                                  "placement_release_owed", "placement_release_settled"})
 

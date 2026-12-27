@@ -933,9 +933,10 @@ def release_run_reservation(conn, task_id: str, run_id: int, rid: str, via: Opti
                       rid, footprint.get("host"), footprint.get("run_id"), exc)
     if via != VIA_ALLOC_CLIENT:
         return release_reservation(rid, actual=actual)
+    from hermes_cli.fleet_placement import alloc_client
     try:
         return release_alloc(rid, actual=actual, strict=True)
-    except Exception as exc:
+    except (alloc_client.Unreachable, alloc_client.Refused, placement.PlacementError) as exc:
         _log.warning("kanban pool: release of %s (%s run %s) did not run, retried each tick: %s",
                      rid, task_id, run_id, exc)
         _record_release(conn, task_id, run_id, RELEASE_OWED_EVENT, {RESERVATION_KEY: rid, "actual": actual})
@@ -965,7 +966,7 @@ def retry_owed_releases(conn, *, now: Optional[float] = None) -> int:
             released = release_alloc(rid, actual=doc.get("actual"), strict=True)
         except alloc_client.Unreachable:
             break                          # allocd is still down: one bounded try per tick, not one per row
-        except Exception as exc:           # refused: this row's fault, the next one may still go
+        except (alloc_client.Refused, placement.PlacementError) as exc:    # this row's fault, the next one may still go
             _log.debug("kanban pool: owed release of %s refused, retried next tick: %s", rid, exc)
             continue
         _record_release(conn, task_id, run_id, RELEASE_SETTLED_EVENT, {RESERVATION_KEY: rid, "released": released})

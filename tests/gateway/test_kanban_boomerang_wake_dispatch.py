@@ -4179,9 +4179,7 @@ def test_desk_control_kanban_dispatcher_comment_alone_is_noise(env):
 _KERNEL_NOISE = {
     "terminal_worker_reaped": {"pid": 17622, "prev_pid": 17622, "host_local": True, "terminated": True},
     "dispatch_collision_peer_warning": {"task_id": "t_69e2adef", "paths": [".github/ci/suites.json"]},
-    "door_released": {"reservation_id": "e5214b0c8e2a", "consumer": "kanban@ci-box", "host": "ci-box"},
-    "placement_release_owed": {"placement_reservation": "e5214b0c8e2a", "actual": None},
-    "placement_release_settled": {"placement_reservation": "e5214b0c8e2a", "released": True},
+    **dict.fromkeys(("door_released", "placement_release_owed", "placement_release_settled"), {"host": "ci-box"}),
 }
 
 
