@@ -96,7 +96,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
     store = getattr(runner, "session_store", None)
     on = host_pin.sessions_mode(config) == host_pin.FABRIC
     # Off, a profile that placed a chat once still tells ``run`` of the turn: it runs here, in no copy.
-    if not session_key or store is None or not (on or (home / host_pin.PLACED_FILE).is_file()):
+    if not session_key or store is None or not (on or host_pin.placed_once(home)):
         return None
     from agent.secret_scope import get_secret_str
     from fabric.session.stub import HostUnavailable

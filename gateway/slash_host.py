@@ -5,7 +5,8 @@
     /host <name> --chat   pin the whole chat
     /host clear           no pin: this chat runs on any host
     /host clear --force   the same, and the conversation runs here although its pool computer did not say it stopped;
-                          for this handoff only: any later /host command, or a turn on a pool computer, ends it
+                          for this handoff only: any later /host command in the chat (a refused one too), a turn on
+                          a pool computer, or a turn of another conversation of the chat ends it
 
 Allowed to whoever may use ``/model`` in the chat. No tool reaches this module: an agent cannot pin itself.
 The whole command lives here; a new verb (card FAB-L2: ``hold``, ``move``) is one more row of ``_VERBS``.
@@ -28,6 +29,11 @@ USAGE = ("Usage: `/host` shows the pin, `/host <name>` pins this conversation (`
          "`/host clear` removes it (`--force`: run here although its pool computer did not confirm it stopped).")
 _WHERE = {host_pin.SESSION: "this conversation", host_pin.CHAT: "this chat", host_pin.PROFILE: "the profile"}
 _NEXT = "It applies from the next message; a running turn is not moved."
+_RAN_HERE = ("The next message will be refused: this conversation ran in the gateway since it last ran on a pool "
+             "computer, and those messages are not in the central copy. `/host clear` runs it here; `/new` starts "
+             "a conversation that can be pinned.")
+_NOWHERE = ("On no computer: its pool computer confirmed that it stopped this conversation, and no turn of it ran "
+            "since.")
 UNREADABLE = "The stored host pin for this conversation cannot be read. `/host clear` removes it."
 
 
@@ -57,7 +63,12 @@ class _Call(NamedTuple):
     host_id: Callable[[str], tuple[bool, Optional[str]]]
     running_on: Callable[[str], str]
     force: Callable[[str], Optional[str]]
-    unforce: Callable[[str], Optional[str]]
+    ran_here: Callable[[str], bool]
+
+    def next(self) -> str:
+        """What a new pin does at the next message: the move, or the refusal the placed file already decides."""
+        placed = host_pin.sessions_mode(self.config) == host_pin.FABRIC
+        return _RAN_HERE if placed and self.ran_here(self.session_key) else _NEXT
 
     def note(self) -> str:
         if host_pin.sessions_mode(self.config) == host_pin.FABRIC:
@@ -67,10 +78,8 @@ class _Call(NamedTuple):
 
 def _show(call: _Call) -> str:
     pin = host_pin.resolve(call.store, call.session_key, call.config)
-    on = f"Running on {call.running_on(call.session_key)}."
-    was_forced = call.unforce(call.session_key)     # any later /host command ends a force, this one too
-    if was_forced:
-        on += f" The force for {was_forced} is withdrawn; `/host clear --force` gives it again."
+    where = call.running_on(call.session_key)
+    on = _NOWHERE if where == host_pin.LEFT else f"Running on {where}."
     if pin.host and pin.level:
         return f"Pinned to {pin.host} (set for {_WHERE[pin.level]}). {on}{call.note()}"
     if pin.cleared:
@@ -84,7 +93,6 @@ def _clear(call: _Call, words: list[str], flags: set[str]) -> str:
     host_pin.clear(call.store, call.session_key)
     cleared = "Host pin cleared. This chat runs on any host. " + _NEXT
     if "--force" not in flags:
-        call.unforce(call.session_key)
         return cleared
     far = call.force(call.session_key)
     if not far:
@@ -100,18 +108,17 @@ def _set(call: _Call, name: str, chat: bool) -> str:
     if readable and not host:
         return f"{name} is not a fleet host. Pin not set."
     host = host or name.lower()
-    call.unforce(call.session_key)     # a force was for the handoff asked before this command
     unchecked = "" if readable else " The fleet host list is not readable here, so the name was not checked."
     if not chat:
         if not host_pin.set_session_pin(call.store, call.session_key, host):
             return "This conversation has no session yet. Send a message, then pin it. Pin not set."
-        return f"Pinned this conversation to {host}. {_NEXT}{unchecked}{call.note()}"
+        return f"Pinned this conversation to {host}. {call.next()}{unchecked}{call.note()}"
     if not host_pin.set_chat_pin(call.store, call.session_key, host):
         return "This conversation has no chat to pin. `/host <name>` pins the conversation. Pin not set."
     own = host_pin.resolve(call.store, call.session_key, call.config)
     kept = (f" This conversation keeps its own pin, {own.host}."
             if own.level == host_pin.SESSION and own.host and own.host != host else "")
-    return f"Pinned this chat to {host}. {_NEXT}{kept}{unchecked}{call.note()}"
+    return f"Pinned this chat to {host}. {_NEXT if kept else call.next()}{kept}{unchecked}{call.note()}"
 
 
 #: verb -> handler(call, the words after the verb, the flags). A word that is not a verb is a host name.
@@ -122,16 +129,32 @@ def run(args: str, *, store, session_key: str, config: Optional[Mapping[str, Any
         host_id: Optional[Callable[[str], tuple[bool, Optional[str]]]] = None,
         running_on: Optional[Callable[[str], str]] = None,
         force: Callable[[str], Optional[str]] = lambda _session_key: None,
-        unforce: Callable[[str], Optional[str]] = lambda _session_key: None) -> str:
+        unforce: Callable[[str], Optional[str]] = lambda _session_key: None,
+        ran_here: Callable[[str], bool] = lambda _session_key: False) -> str:
     """Run ``/host <args>`` for *session_key* and return the reply. Blocking (two small store writes at most).
-    ``host_id`` and ``running_on`` default to :func:`fleet_host_id` and :func:`this_host`. ``force`` lets the
-    conversation run here without its pool computer's word, and answers that computer's name (None: it is on none);
-    ``unforce`` withdraws that and answers the computer it was for (None: there was none); every other ``/host``
-    command calls it, the bare one too."""
-    tokens = (args or "").split()
+    ``host_id`` and ``running_on`` default to :func:`fleet_host_id` and :func:`this_host`; ``running_on`` answers
+    ``host_pin.LEFT`` for a conversation on no computer. ``force`` lets the conversation run here without its pool
+    computer's word, and answers that computer's name (None: it is on none); ``unforce`` withdraws that and answers
+    the computer it was for (None: there was none). ``ran_here``: the next pinned message will be refused."""
+    tokens = str(args or "").split()
     flags = {t.lower() for t in tokens if t.startswith("--")}
     words = [t for t in tokens if not t.startswith("--")]
-    call = _Call(store, session_key, config, host_id or fleet_host_id, running_on or this_host, force, unforce)
+    # Every /host command ends a force given before it, whatever it then does: the bare one, one that is refused
+    # (a name that is no host, a word too many), and a new `clear --force`, which gives its own.
+    withdrawn, given = unforce(session_key), []
+
+    def forcing(key: str) -> Optional[str]:
+        given.append(force(key))
+        return given[-1]
+
+    reply = _reply(_Call(store, session_key, config, host_id or fleet_host_id, running_on or this_host, forcing,
+                         ran_here), tokens, words, flags)
+    if withdrawn and not any(given):
+        reply += f" The force for {withdrawn} is withdrawn; `/host clear --force` gives it again."
+    return reply
+
+
+def _reply(call: _Call, tokens: list[str], words: list[str], flags: set[str]) -> str:
     try:
         if not tokens:
             return _show(call)
@@ -174,7 +197,7 @@ class GatewayHostCommandMixin:
         from hermes_constants import get_hermes_home
         home = get_hermes_home()
         # A gateway that restarted has made none yet, and a chat the placed file names can still be forced.
-        hosts = session_hosts(self) if (home / host_pin.PLACED_FILE).is_file() else None
+        hosts = session_hosts(self) if host_pin.placed_once(home) else None
 
         def running_on(session_key: str) -> str:
             entry = store.entry_for(session_key)
@@ -183,11 +206,16 @@ class GatewayHostCommandMixin:
 
         def force(session_key: str) -> Optional[str]:
             entry = store.entry_for(session_key)
-            return hosts.force_local(entry.session_id, home) if hosts is not None and entry is not None else None
+            if hosts is None or entry is None:
+                return None
+            return hosts.force_local(session_key, entry.session_id, home)
 
-        def unforce(session_key: str) -> Optional[str]:
+        def unforce(session_key: str) -> Optional[str]:     # the chat's force, whichever of its sessions it names
+            return hosts.unforce(session_key) if hosts is not None else None
+
+        def ran_here(session_key: str) -> bool:
             entry = store.entry_for(session_key)
-            return hosts.unforce(entry.session_id) if hosts is not None and entry is not None else None
+            return hosts is not None and entry is not None and hosts.ran_here(entry.session_id, home)
         return await asyncio.to_thread(
             run, args, store=store, session_key=self._session_key_for_source(source), config=_load_gateway_config(),
-            running_on=running_on, force=force, unforce=unforce)
+            running_on=running_on, force=force, unforce=unforce, ran_here=ran_here)

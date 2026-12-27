@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import time
+from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Optional
 
 from gateway.chat_host_pins import ChatHostPins, clean_host
@@ -38,6 +39,17 @@ _RETRY_FIRST_S, _RETRY_MAX_S = 2.0, 15.0
 #: In the profile home: session id -> the computer it was placed on, or "" once a turn of it ran in the gateway
 #: after that (``fabric.session.stub``). Not capped: one short entry per session that was ever placed.
 PLACED_FILE = "fabric-placed.json"
+#: In ``PLACED_FILE``, and what ``SessionHosts.where`` answers: placed once, left its computer, on none since.
+LEFT = "(left)"
+
+
+#: ``PLACED_FILE`` as it was found when it could not be read: moved aside, and the placed file starts empty.
+PLACED_DAMAGED = PLACED_FILE + ".damaged"
+
+
+def placed_once(home: Path) -> bool:
+    """Whether this profile ever placed a chat: its placed file, or that file moved aside as unreadable."""
+    return (home / PLACED_FILE).is_file() or (home / PLACED_DAMAGED).is_file()
 
 
 class Pin(NamedTuple):
