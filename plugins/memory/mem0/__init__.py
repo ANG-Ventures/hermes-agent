@@ -1821,7 +1821,8 @@ class Mem0MemoryProvider(MemoryProvider):
         """``(text, cosine)`` of the closest stored fact search returns, or ``(None, 0.0)``. Falls
         back to normalized-text equality when embeddings are unavailable."""
         rows = self._drop_forgotten(self._unwrap_results(
-            client.search(query=fact, filters=self._read_filters(), top_k=self._dedup_candidate_k())))
+            client.search(query=fact, filters=self._read_filters(), top_k=self._dedup_candidate_k(),
+                          **({"shown": 0} if self._recall_backend == "hindsight" else {}))))
         texts = [r.get("memory") for r in rows if isinstance(r, dict) and r.get("memory")]
         if not texts:
             return None, 0.0
