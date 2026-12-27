@@ -429,7 +429,10 @@ class HindsightClient(_DirectRestMem0Client):
         meta = metadata or {}
         if meta.get("capture_scrubbed"):
             # Invalidating would keep the secret in the archive and in the document's own text.
-            return self.delete(memory_id) if self._is_fact(memory_id) else self._delete_document(memory_id)
+            if self._is_fact(memory_id):
+                return self.delete(memory_id)
+            self._delete_document(memory_id)
+            return self._none_kept(memory_id)
         # A fact id: that fact alone, and only from the state a document's facts are read in below.
         one = self._fact(memory_id) if self._is_fact(memory_id) else None
         if one is None and self._is_fact(memory_id):
@@ -510,6 +513,8 @@ class HindsightClient(_DirectRestMem0Client):
                     raise NotApplied("not applied, retry: this memory is still being written")
                 time.sleep(_DELETE_POLL_S)
                 limits["wait"] -= time.monotonic() - began
+        if is_interrupted():
+            raise NotApplied("not applied: the call was stopped")
         held = self._hold_queued(memory_id, erase=True)
         if held is None:
             raise RuntimeError("this memory is still being written: try again in a few minutes")
@@ -518,7 +523,13 @@ class HindsightClient(_DirectRestMem0Client):
         except Exception as e:
             self._end_hold_after(e, memory_id, held)
             raise
-        self._end_hold(memory_id, held, keep=False)
+        self._end_hold(memory_id, held, keep=False)   # deleted, whatever the look at the archive says
+        try:
+            self._none_kept(memory_id)
+        except Exception as e:
+            if held:
+                e.queued_save_dropped = True   # ty: ignore[unresolved-attribute]
+            raise
         return {"queued_save_dropped": True} if held else {}
 
     def _delete_now(self, memory_id: str, doc: str, *, erase: bool, terms: Dict[str, Any]) -> Any:
@@ -698,6 +709,10 @@ class HindsightClient(_DirectRestMem0Client):
             raise
         return len(done)
 
+    def _none_kept(self, doc: str) -> None:
+        if self._facts(document_id=doc, state="invalidated")[0]:
+            raise RuntimeError("Hindsight kept archived facts of a deleted document")
+
     def _delete_document(self, doc: str) -> None:
         # Hindsight's document delete leaves forgotten and superseded facts in its archive table, and
         # no route deletes them there: move them back first, so they go with the document.
@@ -713,8 +728,6 @@ class HindsightClient(_DirectRestMem0Client):
                 except Exception as e:
                     logger.error("hindsight: a fact of %s is live again after a failed delete: %s", doc, e)
             raise
-        if self._facts(document_id=doc, state="invalidated")[0]:
-            raise RuntimeError("Hindsight kept archived facts of a deleted document")
 
 
 class RecallClient(_DirectRestMem0Client):

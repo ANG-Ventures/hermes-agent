@@ -3628,6 +3628,8 @@ class Mem0MemoryProvider(MemoryProvider):
                 failure = e
                 # abort-on-first-error for irreversible delete (ladder the rest)
                 lost, why = {"queued_save_dropped": True} if getattr(e, "queued_save_dropped", False) else {}, str(e)[:120]
+                if lost:   # a change, so it counts against the hourly cap
+                    self._ledger_append({"op": "delete", "mode": "id", "id": mid, **lost, "rows": 1, "outcome": "ok"})
                 # not for a linked or a confirmed one: the save that waits may not be what was shown
                 if stored is None and mid not in linked_to and not confirmed.get(mid) and self._drop_unread(client, mid):
                     lost = {"queued_save_dropped": True}

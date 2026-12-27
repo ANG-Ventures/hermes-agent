@@ -176,3 +176,37 @@ def test_a_process_that_dies_during_a_delete_loses_no_queued_write(stores, make,
     assert sum(pipe._queue.reap().values()) == 0   # the lease has not ended
     assert pipe._queue.reap(now=time.time() + hindsight_backend._HOLD_S + 1)["requeued_env"] == 1
     assert pipe._queue.counts()["pending"] == 1 and hs.live("turn") == ["one"]
+
+
+def test_a_failed_look_at_the_archive_after_a_delete_does_not_bring_the_memory_back(stores, make, monkeypatch):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=False)
+    hs.retain({"document_id": "turn", "content": "one"})
+    left, real = _waiting(p._get_client()._target), hs.handle
+
+    def refused_once_deleted(method, path, *a):
+        return (403, {}) if method == "GET" and "turn" not in hs.docs else real(method, path, *a)
+    monkeypatch.setattr(hs, "handle", refused_once_deleted)
+    row, = _call(p, "mem0_delete", memory_id="turn")["results"]
+    assert row["outcome"] == "fail" and row["queued_save_dropped"] is True and left() == 0
+    monkeypatch.setattr(hs, "handle", real)
+    _drain(p._get_capture_pipeline())
+    assert hs.docs == {}
+
+
+@pytest.mark.parametrize("curate", [True, False])
+def test_a_delete_stopped_during_the_look_up_leaves_the_waiting_save(stores, make, monkeypatch, curate):
+    p = make("hindsight", hindsight_curate=curate)
+    left = _waiting(p._get_client()._target)
+    monkeypatch.setattr(hindsight_backend, "is_interrupted", lambda: True)
+    row, = _call(p, "mem0_delete", memory_id="turn")["results"]
+    assert row["outcome"] == "fail" and "stopped" in row["error"] and left() == 1
+
+
+def test_a_save_dropped_by_a_delete_without_a_clear_answer_uses_the_hourly_cap(stores, make, monkeypatch):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=True)
+    left, real = _waiting(p._get_client()._target), hs.handle
+    monkeypatch.setattr(hs, "handle", lambda m, path, *a: (503, {}) if path == "/ext/fleet/memory-delete" else real(m, path, *a))
+    row, = _call(p, "mem0_delete", memory_id="turn")["results"]
+    assert (row["outcome"], row["queued_save_dropped"], left(), p._velocity_count("delete")) == ("fail", True, 0, 1)
