@@ -38,7 +38,7 @@ from ..conversation._store.core import _delete_unreferenced_system_prompts
 from ..conversation._store.local import API_BINDING_PREFIX, POLICY_PREFIX
 from ..gateway._local_lineage import _receipt
 from .._backend import translated
-from . import session_copy
+from . import session_blocks, session_copy
 from ._base import AdminFile
 
 __all__ = ["SQLiteProfileRepairAdmin"]
@@ -406,6 +406,16 @@ class SQLiteProfileRepairAdmin(AdminFile):
             yield reader
         finally:
             holder.close()
+
+    def take_session_id_block(self, session_id: str) -> int:
+        with self._writer("take_session_id_block") as holder:
+            return holder._execute_write(lambda conn: session_blocks.take(conn, session_id))
+
+    def session_for_message_id(self, message_id: int) -> Optional[str]:
+        if self._absent():
+            return None
+        with self._reader() as holder:
+            return holder._read_retrying_ioerr(lambda conn: session_blocks.session_for(conn, message_id))
 
     def import_moved_session(
         self, payload: Mapping[str, Any], *, profile_name: str, replace: bool = False,

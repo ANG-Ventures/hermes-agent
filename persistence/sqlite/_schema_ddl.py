@@ -290,6 +290,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     transcript_revision INTEGER NOT NULL DEFAULT 0,
     prompt_cache_clock TEXT,
     project_id TEXT,
+    -- Where the session's turn-owned data lives (the sqlite-sessions provider). NULL: in this file. 'file': the
+    -- session's own file is the truth for it. 'folding': that file is being checked back in. No release writes it yet.
+    file_state TEXT,
     FOREIGN KEY (parent_session_id) REFERENCES sessions(id),
     FOREIGN KEY (system_prompt_hash) REFERENCES system_prompts(hash)
 );
@@ -364,6 +367,23 @@ CREATE TABLE IF NOT EXISTS session_model_usage (
     cache_write_tokens_unknown INTEGER NOT NULL DEFAULT 0,
     usage_unknown INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session_id, model, billing_provider, billing_base_url, billing_mode, task)
+);
+
+-- What this file holds of a session's own file: the file (device, inode) and how far it was copied (the session-copy
+-- version, and the mark of that version). The filler writes a row in the transaction of the rows it copies.
+CREATE TABLE IF NOT EXISTS session_file_positions (
+    session_id TEXT PRIMARY KEY,
+    device INTEGER NOT NULL,
+    inode INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    mark INTEGER
+);
+
+-- The message ids handed to session files: a block is the SESSION_ID_BLOCK ids from first_id on, so a message id
+-- names one row in the whole home and its block names the session.
+CREATE TABLE IF NOT EXISTS session_id_blocks (
+    first_id INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS runtime_epoch (

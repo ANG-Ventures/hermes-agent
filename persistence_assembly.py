@@ -49,7 +49,12 @@ __all__ = [
     "transcript_write_patience_s",
 ]
 
-_KNOWN_PROVIDERS = ("sqlite",)
+# ``sqlite-sessions`` will keep a session in use in a file of its own, for the session sources listed under
+# ``persistence.sessions.sources``. Session files are not built yet: under every list it is ``sqlite``.
+_SQLITE_PROVIDERS = ("sqlite", "sqlite-sessions")
+_KNOWN_PROVIDERS = _SQLITE_PROVIDERS
+_SESSION_SOURCES_KEY = "persistence.sessions.sources"
+_session_sources_noticed: set[str] = set()
 
 
 def store_schema_version() -> int | None:
@@ -170,6 +175,18 @@ def store_owner_name(profile_dir: Path) -> Optional[str]:
     return None
 
 
+def _session_sources(section: Any, home: Path) -> tuple[str, ...]:
+    """The session sources ``persistence.sessions.sources`` lists for ``home``; none when the key is absent. Anything
+    but a list of non-empty strings raises ``ValueError`` naming the key."""
+    sessions = section.get("sessions") if isinstance(section, dict) else None
+    sources = sessions.get("sources") if isinstance(sessions, dict) else None
+    if sources is None:
+        return ()
+    if not isinstance(sources, list) or not all(isinstance(source, str) and source for source in sources):
+        raise ValueError(f"{_SESSION_SOURCES_KEY} for {home} must be a list of session source names, got {sources!r}")
+    return tuple(sources)
+
+
 def _provider_for_home(home: Path) -> str:
     """The configured ``persistence.provider`` for ``home``: the process config for the current home, the target's own
     ``config.yaml`` for another one. An absent section or file means ``sqlite``."""
@@ -201,6 +218,13 @@ def _provider_for_home(home: Path) -> str:
         raise ValueError(
             f"unknown persistence provider {provider!r} for {home} (known: {', '.join(_KNOWN_PROVIDERS)})"
         )
+    if provider == "sqlite-sessions" and _session_sources(section, home):
+        key = str(home)
+        if key not in _session_sources_noticed:  # no lock: a caller may hold _cache_lock, and a second line is harmless
+            _session_sources_noticed.add(key)
+            logging.getLogger("hermes_state").info(
+                "%s for %s is set, but session files are not built yet: every session stays in state.db",
+                _SESSION_SOURCES_KEY, home)
     return provider
 
 
@@ -208,7 +232,7 @@ def _assemble(provider: str, stores: Mapping[str, Path], *, read_only: bool = Fa
               read_patience_s: Optional[float] = None, check_drift: bool = False,
               record_init_error: bool = True) -> Any:
     """The one provider branch."""
-    if provider == "sqlite":
+    if provider in _SQLITE_PROVIDERS:
         from persistence.sqlite import SQLiteBackend
 
         return SQLiteBackend(stores, read_only=read_only, read_patience_s=read_patience_s, check_drift=check_drift,
@@ -319,7 +343,7 @@ def open_long_read(db: Any, *, patience_s: Optional[float] = None) -> Iterator[A
     except (OSError, ValueError):
         yield db
         return
-    if provider != "sqlite":
+    if provider not in _SQLITE_PROVIDERS:
         yield db
         return
     from persistence.sqlite.long_read import side_reader
