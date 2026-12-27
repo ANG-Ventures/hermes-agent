@@ -244,16 +244,14 @@ def _cross_process_init_lock(path: Path):
 
 
 @contextlib.contextmanager
-def _dispatch_tick_lock(db_path: Path):
-    """Non-blocking single-writer guard around one dispatcher tick; yields
-    ``True`` if this process holds the board's ``.dispatch.lock``, else
-    ``False`` (caller skips the tick).
+def _dispatch_tick_lock(db_path: Path, who: str = ""):
+    """One non-blocking try at the board's ``.dispatch.lock``, the single-writer
+    guard around a dispatcher tick; yields ``True`` if this process holds it.
+    ``who`` names a holder other than a tick in the stamp. A caller that waits
+    polls this (``kanban_dispatch_turn.tick_lock`` for the tick).
 
-    Two dispatchers (e.g. an orphan gateway escaping its service cgroup) both
-    pass ``busy_timeout`` and race on WAL frames — the root cause of
-    multi-writer corruption; this is defense-in-depth behind
-    ``_guard_supervised_gateway_conflict``. Non-blocking on purpose: the
-    gateway's async watcher must never stall; the loser retries next interval.
+    Two dispatchers both pass ``busy_timeout`` and race on WAL frames — the
+    root cause of multi-writer corruption.
     Without ``fcntl``/``msvcrt`` it degrades to a no-op (yields ``True``).
 
     Motivation (issue #35240): a ``hermes gateway run --replace`` / ``gateway restart`` invoked from a shell
@@ -281,8 +279,8 @@ def _dispatch_tick_lock(db_path: Path):
     state = None
     try:
         if acquired and handle is not None:
-            _stamp_tick_lock(handle)
-            state = _HeldTickLock(handle)
+            _stamp_tick_lock(handle, who)
+            state = _HeldTickLock(handle, who)
             _HELD_TICK_LOCKS[str(lock_path)] = state
         yield acquired
     finally:
@@ -309,14 +307,14 @@ def _tick_lock_path(db_path: Path) -> Path:
     return db_path.with_name(db_path.name + ".dispatch.lock")
 
 
-def _stamp_tick_lock(handle) -> None:
+def _stamp_tick_lock(handle, who: str = "") -> None:
     try:
         # Keep byte zero for msvcrt; never replace/unlink a lock inode.
         handle.truncate(1)
         handle.write(_kb.json.dumps({
             "pid": _kb.os.getpid(),
             "monotonic": time.monotonic(),
-            "acquire_site": "hermes_cli.kanban_db:_dispatch_tick_lock",
+            "acquire_site": "hermes_cli.kanban_db:_dispatch_tick_lock" + (f" ({who})" if who else ""),
         }).encode("utf-8"))
         handle.flush()
     except OSError:
@@ -327,8 +325,8 @@ class _HeldTickLock:
     """The open lock file of a tick lock THIS process acquired; ``held`` is False while a
     :class:`TickLockWindow` has handed it back."""
 
-    def __init__(self, handle):
-        self.handle = handle
+    def __init__(self, handle, who: str = ""):
+        self.handle, self.who = handle, who
         self.held = True
 
 
@@ -398,7 +396,7 @@ class TickLockWindow:
     def hold(self) -> bool:
         """Take the lock back, waiting as long as it takes: every holder now keeps it only for decisions.
         True when it was handed back, i.e. the board may have moved since this tick last read it."""
-        if not self.released:
+        if self._state is None or not self.released:
             return False
         start = self._clock()
         warn_at = start + self.WARN_EVERY_S
@@ -415,7 +413,7 @@ class TickLockWindow:
                 warn_at = now + self.WARN_EVERY_S
             time.sleep(self.POLL_S)
         self._state.held = True
-        _stamp_tick_lock(self._state.handle)
+        _stamp_tick_lock(self._state.handle, self._state.who)
         now = self._clock()
         self._unlocked_s += now - self._released_since
         self._held_since, self._released_since = now, None
