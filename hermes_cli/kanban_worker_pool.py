@@ -2807,7 +2807,7 @@ class SpilloverPlan:
         if not cands:
             self.refusal = "pool_full"
             return None
-        self._note_dropped([f"{n}: no pool slot" for n in names if n not in cands], job_id)
+        self._note_dropped([f"{n}: pool cap reached" for n in names if n not in cands], job_id)
         try:
             r = _kh.allocd_admit(self, cands, job, job_id)
         except Exception as exc:  # alloc_client.Refused, or the fallback's PlacementError: fail closed
