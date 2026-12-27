@@ -26,9 +26,12 @@ for the door in ``Relay door asked``, the named ones for a door with an ``Also a
 and in its wake (:func:`no_door`).
 
 A host loop passes the agent start line (``studio_load``), which protects this host from full loops. With the switch on,
-that exemption ends at ``kanban.worker_loop_max_stubs`` running stubs of the board: past it a start asks the line like
-any other. The stub is still what starts, never a full loop in its place. An operator's ``kanban admit`` is not counted
-against that number, and while the line holds it starts host loops only (:func:`held_reason`, t_80e24f69). The line
+no count ends that exemption (owner order 2026-12-27, t_e25aa78b): the pool host's own free CPU and RAM decide there. What
+a host loop costs here is its stub, so the exemption ends when this host's free memory has no room for one more
+(:func:`_stub_fits`), and a start then asks the line like any other. The stub is still what starts, never a full loop in
+its place. The file ``state/worker-loop-resources.off`` brings back the old count, :data:`OLD_MAX_STUBS` of the board. An
+operator's ``kanban admit`` asks neither, and while the line holds it starts host loops only (:func:`held_reason`,
+t_80e24f69). The line
 holds only a start whose loop would run on this host: while it holds, the tick asks the allocator for a host loop on the
 hosts that run it and on no other (:func:`candidate_hosts`), and with none open the card waits :data:`NO_LOOP_HOST`.
 
@@ -55,7 +58,9 @@ BOOKED = "loop_host_booked"         # on the run, written right before its stub 
 FALLBACK = "loop_host_fallback"     # on the run instead: a loop on this host after a refusal, with the reason
 STAYED = "loop_stayed"              # on every run :func:`asked` for a pool host whose loop is here: reason, detail, hosts
 NO_LOOP_HOST = "no_loop_host"       # placement_waits code: the line holds, and no host that runs this card's loop is open
-MAX_STUBS_DEFAULT = 40
+RESOURCES_OFF_FILE = "worker-loop-resources.off"  # in the same state dir; hermes-home's allocator reads it too
+OLD_MAX_STUBS = 70                  # the count that file brings back
+STUB_GIB = 0.25                     # one stub here: 63 live ones measured 2026-12-27, 0.15 median, 0.22 max
 FALLBACK_MINUTES_DEFAULT = 10
 _LOOP_LINE = re.compile(r"^loop: (host|studio)[ \t\r]*$", re.MULTILINE)
 _GREEN = re.compile(r"^Green in every column: (.*) \(\d+ of \d+\)$", re.MULTILINE)
@@ -71,10 +76,26 @@ def _default_is_host() -> bool:
     return _root_kanban_cfg().get("worker_loop_default") == "host"
 
 
-def _max_stubs() -> int:
-    from hermes_cli.kanban_db_dispatch import _root_kanban_cfg
-    value = _root_kanban_cfg().get("worker_loop_max_stubs")
-    return value if type(value) is int and value >= 0 else MAX_STUBS_DEFAULT
+def _free_memory() -> Optional[tuple[int, int]]:
+    """This host's ``(available, total)`` memory in KiB; None when it cannot be read."""
+    try:
+        import psutil
+        memory = psutil.virtual_memory()
+    except Exception:  # health: allow BLE001 -- psutil raises OS-specific errors; an unread host holds no start
+        return None
+    return memory.available // 1024, memory.total // 1024
+
+
+def _stub_fits(conn: sqlite3.Connection) -> bool:
+    """Whether this host has room for one more stub: with it, free memory is still above the ``critical`` line of
+    ``gateway.memory_status`` (5 % of the total). Memory that cannot be read holds nothing back."""
+    from gateway.memory_status import PRESSURE_CRITICAL, classify_pressure
+    from hermes_cli.kanban_db import kanban_home
+    from hermes_cli.kanban_db_graph import running_host_loops
+    if (kanban_home() / "state" / RESOURCES_OFF_FILE).exists():
+        return running_host_loops(conn) < OLD_MAX_STUBS
+    free = _free_memory()
+    return free is None or classify_pressure(max(0, free[0] - int(STUB_GIB * 2 ** 20)), free[1]) != PRESSURE_CRITICAL
 
 
 def _fallback_minutes() -> int:
@@ -187,13 +208,15 @@ def loop_hosts(conn: sqlite3.Connection, row: Any, only: Any, plan: Any, assigne
 
 def host_left(conn: sqlite3.Connection, board: Optional[str], rows: Any, plan: Any, caps: Any, caps_out: dict,
               ports: dict, routes: dict, cache: dict, task: Any) -> tuple[bool, Optional[str]]:
-    """For the wake: whether a host this tick's final route gives ``task`` is one of its loop hosts, and its pin."""
+    """For the wake: whether a host this tick's final route gives ``task`` is one of its loop hosts, and its pin: a pool
+    host, or ``studio`` for a card this tick routed here."""
     from hermes_cli import kanban_capability_exclude
     from hermes_cli.kanban_db_dispatch import _portable_only, _root_kanban_cfg
+    from hermes_cli.kanban_placement_reasons import PIN_STUDIO
     row = next((r for r in rows if r["id"] == task.id), None)
     route, pin = routes.get(task.id, ("local", None))
     if row is None or plan is None or route not in ("pin", "origin", "portable"):
-        return False, None
+        return False, PIN_STUDIO if row is not None and plan is not None and route == "local" else None
     only: Any = (pin,)
     if route == "portable":
         pin = None
@@ -324,7 +347,24 @@ def no_door(task: Any, lane: Any) -> Optional[str]:
     served = _door_hosts(url)
     if served is None or hosts & served:
         return None
-    return f"its provider {effective_provider(task)} has no {'door on' if url else 'login that can be sent to'} any pool host"
+    name = effective_provider(task)
+    if not url:
+        return f"its provider {name} has no login that can be sent to any pool host"
+    return f"its provider {name} has no door on any pool host: port {urlsplit(url).port} answers on none of {', '.join(sorted(hosts))}"
+
+
+def door_wait(conn: sqlite3.Connection, held: str, row: Any, route: Any, assignee: Optional[str],
+              lane_of: Callable[[Optional[str]], Any]) -> str:
+    """What a card the start line holds (``held``) is told: :data:`NO_LOOP_HOST` with the missing door when its loop is for
+    a pool host and none serves its provider, because then this host's load is not what it waits for. Else ``held``."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.studio_agent_pause import is_load_wait
+    task = kb.get_task(conn, row["id"]) if assignee and is_load_wait(held) and _pool_name(route) is not None else None
+    if task is None:
+        return held
+    task.assignee = assignee
+    door = no_door(task, lane_of(assignee))
+    return f"{NO_LOOP_HOST} ({door})" if door else held
 
 
 def start_note(conn: sqlite3.Connection, task: Any, host: Any) -> tuple[Optional[str], dict]:
@@ -363,16 +403,15 @@ def book_start(conn: sqlite3.Connection, task: Any, host: Any, exempt: bool = Fa
 def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: Optional[str], fallback: Any = None, *,
                       ask: Optional[Callable[[str, str], tuple[bool, Any]]] = None,
                       lane_of: Callable[[Optional[str]], Any], now: int, capped: bool = True) -> bool:
-    """Whether this card's start skips the agent start line: a host loop, up to the stub cap once the switch is on. It
+    """Whether this card's start skips the agent start line: a host loop, while its stub fits here (the switch on). It
     is judged as it will spawn: for ``assignee``, on its lane's route or the tick's ``fallback`` from a capped pool.
     Before the tick has looked for one, ``ask`` does (``(deferred, fallback)``; it probes, so only for a card that gets
     this far). A deferred card is judged on its own route: its turn says why it waits. ``capped=False`` (admit) leaves
-    the stub cap out: only where the loop runs."""
+    the stub's room out: only where the loop runs."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_graph import running_host_loops
     if not assignee or not (wanted(row["body"], host) or _lane_there(assignee, host)):
         return False
-    if capped and _default_is_host() and running_host_loops(conn) >= _max_stubs():
+    if capped and _default_is_host() and not _stub_fits(conn):
         return False
     task = kb.get_task(conn, row["id"])
     if task is None:

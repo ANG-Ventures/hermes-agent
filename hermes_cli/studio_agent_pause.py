@@ -161,9 +161,16 @@ def start_wait() -> Optional[str]:
 
 
 def is_load_wait(reason) -> bool:
-    """Is ``reason`` a string :func:`load_hold` made?"""
+    """Is ``reason`` a wait the start line caused: a string :func:`load_hold` made, or ``no_loop_host`` for a card whose
+    loop belongs on a pool host while the line holds here?"""
+    return str(reason or "").startswith(tuple(f"{code} " for code in load_wait_codes()))
+
+
+def load_wait_codes() -> Tuple[str, ...]:
+    """The code of every wait reason :func:`is_load_wait` accepts."""
     from hermes_cli.fleet_placement import admission
-    return str(reason or "").startswith(admission.START_CODE + " ")
+    from hermes_cli.kanban_loop_host import NO_LOOP_HOST
+    return admission.START_CODE, NO_LOOP_HOST
 
 
 def exempt_cron_jobs() -> Tuple[str, ...]:

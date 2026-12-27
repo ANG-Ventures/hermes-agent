@@ -47,8 +47,7 @@ def _hold_start(events) -> Optional[int]:
     row that names the start line belongs to it: the recorder writes that one row for A, B, A and no plain row until
     its window passes."""
     from hermes_cli import kanban_placement_reasons as _pr
-    from hermes_cli.fleet_placement.admission import START_CODE
-    from hermes_cli.kanban_loop_host import NO_LOOP_HOST
+    from hermes_cli.studio_agent_pause import load_wait_codes
     waits = _pr.kind_names(_pr.PLACEMENT_WAIT_EVENT)
     first = None
     for i in range(len(events) - 1, -1, -1):
@@ -59,7 +58,7 @@ def _hold_start(events) -> Optional[int]:
             continue
         p = e.payload or {}
         code, detail = _pr.split_reason(p.get("reason"))
-        if not {START_CODE, NO_LOOP_HOST}.intersection(detail.split("|") if code == _pr.FLAPPING and detail else (code,)):
+        if not set(load_wait_codes()).intersection(detail.split("|") if code == _pr.FLAPPING and detail else (code,)):
             break
         first = i
     return first
@@ -82,7 +81,10 @@ def wake_text(task_id: str, reason: str, minutes: int, host: Optional[str], boar
               loop_on_host: bool, late: Optional[str] = None, doorless: Optional[str] = None) -> str:
     from hermes_cli import kanban_db as _kb
     from hermes_cli.fleet_placement.admission import START_OFF_REL
+    from hermes_cli.kanban_placement_reasons import PIN_STUDIO
     if not loop_on_host:
+        if host == PIN_STUDIO:      # Prism 2cdb7360bbb1: a door or another model on the pool moves nothing here
+            late, doorless = "the card is bound to the Studio", None
         why = late or doorless
         return (f"{task_id} is ready and the Studio start line has refused it for {minutes} min: {reason}. Its agent loop "
                 f"would run on the Studio{f' ({why})' if why else ''}, so `kanban admit` does not help. What moves it: " + (
@@ -104,7 +106,7 @@ def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, bo
     """Write the wakes due this tick for ``waits`` (``{task id: wait reason}``). Returns the ids woken. The dispatcher's
     ``routed`` says whether a host the card is routed to can still run its loop, and its pin (``kanban_loop_host``)."""
     from hermes_cli import kanban_db as _kb
-    from hermes_cli.kanban_loop_host import NO_LOOP_HOST, no_door, overdue
+    from hermes_cli.kanban_loop_host import no_door, overdue
     from hermes_cli.studio_agent_pause import is_load_wait
     after = after_seconds(kcfg)
     if after is None:
@@ -112,7 +114,7 @@ def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, bo
     now = int(time.time()) if now is None else int(now)
     woke = []
     for tid, reason in (waits or {}).items():
-        if not (is_load_wait(reason) or str(reason).startswith(NO_LOOP_HOST + " ")):    # the line holds for both
+        if not is_load_wait(reason):
             continue
         try:
             task = _kb.get_task(conn, tid)
