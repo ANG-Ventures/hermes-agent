@@ -158,8 +158,8 @@ def _sync_small(home: sqlite3.Connection, file: sqlite3.Connection, table: str, 
         home.execute(f"INSERT OR REPLACE INTO {table} ({', '.join(names)}) VALUES ({', '.join('?' * len(names))})", row)
 
 
-def _chunks(rows: list, size: int = FOLD_BATCH_ROWS) -> Iterable[list]:
-    return (rows[start:start + size] for start in range(0, len(rows), size))
+def _chunks(rows: list) -> Iterable[list]:
+    return (rows[start:start + FOLD_BATCH_ROWS] for start in range(0, len(rows), FOLD_BATCH_ROWS))
 
 
 class _Fold:
@@ -308,7 +308,7 @@ def heat(admin: AdminFile, session_id: str, *, source: Optional[str] = None,
             "SELECT s.id FROM sessions s LEFT JOIN session_file_positions p ON p.session_id = s.id WHERE s.id <> ? "
             "AND s.file_state IS NOT NULL AND (lower(s.id) = lower(?) OR (p.device = ? AND p.inode = ?))",
             (session_id, session_id, *((found.st_dev, found.st_ino) if found else (None, None)))).fetchone()
-        if other is not None:
+        if other is not None and session_file.path_for(admin.db_path.parent, other[0]).parent == path.parent:
             raise SessionFileRefused("name", f"{path} is the file of session {other[0]!r}: fold that session first")
         if found is not None:  # what a heat that died, or a fold, left: no registry row names it
             session_file.to_trash(path)
@@ -345,7 +345,8 @@ def heat(admin: AdminFile, session_id: str, *, source: Optional[str] = None,
         conn.execute(_PUT_POSITION, (session_id, *position))
 
     with admin._writer("heat_session") as holder:
-        holder._read_retrying_ioerr(session_blocks.require_home)  # before a session row is made for it
+        # Before a session row is made for it; with the guards, or the home file would take the session's rows.
+        holder._read_retrying_ioerr(lambda conn: session_blocks.require_home(conn, guards=True))
         if source is not None:
             _insert_session_row(holder, session_id, source)
         file = session_file.create(path, session_id, holder._execute_write(claim))

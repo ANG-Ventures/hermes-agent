@@ -763,14 +763,21 @@ def has_session_file_guards(conn: sqlite3.Connection) -> bool:
     return found == session_file_guards()
 
 
-def has_session_file_home(conn: sqlite3.Connection) -> bool:
-    """Whether the store has every home-file piece of ``sqlite-sessions``, the guard triggers among them. A read."""
+def has_session_file_tables(conn: sqlite3.Connection) -> bool:
+    """Whether the store has the tables and columns of ``sqlite-sessions``: what reading the registry and checking a
+    session back in need. A read."""
     tables = {row[0] for row in conn.execute(
         f"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ({', '.join('?' * len(SESSION_FILE_HOME_TABLES))})",
         SESSION_FILE_HOME_TABLES)}
     return len(tables) == len(SESSION_FILE_HOME_TABLES) and all(
         column in {row[1] for row in conn.execute(f"PRAGMA table_info('{table}')")}
-        for table, columns in SESSION_FILE_HOME_COLUMNS.items() for column in columns) and has_session_file_guards(conn)
+        for table, columns in SESSION_FILE_HOME_COLUMNS.items() for column in columns)
+
+
+def has_session_file_home(conn: sqlite3.Connection) -> bool:
+    """Whether the store has every home-file piece of ``sqlite-sessions``, the guard triggers among them: what a heat
+    needs. A read."""
+    return has_session_file_tables(conn) and has_session_file_guards(conn)
 
 
 def add_session_file_home(conn: sqlite3.Connection) -> None:

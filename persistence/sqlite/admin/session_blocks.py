@@ -12,14 +12,17 @@ from typing import Optional
 from persistence.core.admin import SESSION_ID_BLOCK
 from persistence.core.errors import SessionFileRefused
 
-from .._schema_ddl import has_session_file_home
+from .._schema_ddl import has_session_file_home, has_session_file_tables
 
 
-def require_home(conn: sqlite3.Connection) -> None:
+def require_home(conn: sqlite3.Connection, *, guards: bool = False) -> None:
     """Refuse a store without the home-file pieces of session files: only ``hermes sessions prepare`` and the open
-    of a ``sqlite-sessions`` profile add them, and no other call does it for them."""
-    if not has_session_file_home(conn):
-        raise SessionFileRefused("unprepared", "this store has no session-file tables: run `hermes sessions prepare`")
+    of a ``sqlite-sessions`` profile add them, and no other call does it for them. With ``guards`` (a heat) the
+    triggers that keep a heated session's rows out of the store are among them."""
+    if not (has_session_file_home(conn) if guards else has_session_file_tables(conn)):
+        raise SessionFileRefused("unprepared", "this store has no session-file tables: run `hermes sessions prepare`"
+                                 if not guards else "this store lacks a session-file table or guard trigger: run "
+                                                    "`hermes sessions prepare`")
 
 
 def take(conn: sqlite3.Connection, session_id: str) -> int:
