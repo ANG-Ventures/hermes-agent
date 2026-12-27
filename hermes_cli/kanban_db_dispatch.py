@@ -7521,7 +7521,8 @@ def _dispatch_once_locked(
                     _rwhy = _studio_deny_unrouted(conn, _rrow, _deny_ctx, "review", default_assignee)
                     if _rwhy is not None:
                         _review_deny_waits[_rrow["id"]] = _rwhy
-            _rwhy = _rwhy or _klh.review_start_wait(_rrow, _review_pause_pins.get(_rrow["id"]), _host_loop, _pause_cache)
+            _rwhy = _rwhy or _klh.review_start_wait(conn, _rrow, _review_pause_pins.get(_rrow["id"]), spillover, _host_loop,
+                                                    _pause_cache)
             if _rwhy is not None:
                 result.placement_waits[_rrow["id"]] = _rwhy
                 continue
@@ -9149,8 +9150,7 @@ def _dispatch_once_locked(
             # A resumed paused card's first review run goes back to its origin (fleet pause resume fence).
             _pin_host = _review_pause_pins[row['id']]
             # case-insensitive, the same match origin_hard_refusal admitted the pin with (Prism f4198478cbb2)
-            _review_origin_host = next((h for h in spillover.config.pool_hosts
-                                        if h.name.lower() == _pin_host.lower()), None)
+            _review_origin_host = _klh.pool_host(spillover, _pin_host)
             _refusal = spillover.pin_host_refusal(_review_origin_host.name if _review_origin_host else _pin_host)
             if _review_origin_host is None or _refusal:
                 result.placement_waits[row['id']] = _refusal or 'origin_host_absent'

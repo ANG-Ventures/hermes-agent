@@ -45,9 +45,9 @@ def _one_start(conn, review, card):
                      for tid, why in res.placement_waits.items()}
 
 
-def _review_and_card(conn, monkeypatch, root, bound, body=HOSTED):
+def _review_and_card(conn, monkeypatch, root, bound, body=HOSTED, origin="ci-box"):
     review = kb.create_task(conn, title="r", assignee="alpha", body=body, priority=9)       # it outranks the card
-    _set(conn, review, status="review", **({"origin_host": "ci-box"} if bound else {}))
+    _set(conn, review, status="review", **({"origin_host": origin} if bound else {}))
     monkeypatch.setattr(kcont, "origin_route", lambda conn, row, pool, **kw: (
         ("origin", "ci-box") if bound and row["id"] == review else None))
     if bound == "resume pin":
@@ -86,6 +86,35 @@ def test_with_the_line_open_the_review_starts_first_as_before(board, monkeypatch
 def test_a_review_whose_loop_runs_on_its_host_keeps_its_start_while_the_line_holds(board, monkeypatch):
     root, load1 = board
     _switch(root, monkeypatch, "ci-box", "ace-ai", default="studio")
+    with kb.connect_closing() as conn:
+        review, card = _review_and_card(conn, monkeypatch, root, "origin")
+        load1[0] = 90.0
+        spawned, waits = _one_start(conn, review, card)
+        assert spawned == [("review", "ci-box", True)] and waits["card"] == "total:max_spawn", waits
+
+
+def test_a_resume_pin_written_in_another_case_is_asked_of_the_registered_host(board, monkeypatch):
+    """Prism 12d2c552e23b: the launch admits the pin without case; asked of ``CI-BOX``, no host ran the loop."""
+    root, load1 = board
+    _switch(root, monkeypatch, "ci-box", "ace-ai", default="studio")
+    with kb.connect_closing() as conn:
+        review, card = _review_and_card(conn, monkeypatch, root, "resume pin", origin="CI-BOX")
+        load1[0] = 90.0
+        spawned, waits = _one_start(conn, review, card)
+        assert spawned == [("review", "ci-box", True)] and waits["card"] == "total:max_spawn", waits
+
+
+def test_a_review_whose_fallback_route_loops_on_its_host_is_left_to_the_launch(board, monkeypatch):
+    """Prism 7a205ef5dd6e: its own provider is capped and has no door on the host; the rung the launch gives it has."""
+    from hermes_cli import kanban_provider_health as health
+    root, load1 = board
+    _switch(root, monkeypatch, "ci-box", "ace-ai", default="studio")
+    _profile(root, config={
+        "model": {"default": "y", "provider": "rig"}, "fallback_providers": [{"provider": "spare", "model": "z"}],
+        "providers": {"rig": {"key_env": "RIG_KEY", "base_url": "http://127.0.0.1:7002/v1"},
+                      "spare": {"key_env": "RIG_KEY", "base_url": "http://127.0.0.1:7001/v1"}}})
+    monkeypatch.setattr(health, "configured_probes", lambda: {"rig": "http://probe.test/health"})
+    monkeypatch.setattr(health, "_fetch", lambda url, cache, provider: {"eligible_count": 0} if "probe.test" in url else None)
     with kb.connect_closing() as conn:
         review, card = _review_and_card(conn, monkeypatch, root, "origin")
         load1[0] = 90.0
