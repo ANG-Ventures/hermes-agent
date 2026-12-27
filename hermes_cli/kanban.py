@@ -6045,7 +6045,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                                                   if kbs.MORATORIUM_INTAKE_KEY in enr else None))
     held, paced, polled = 0, None, int(time.time())   # before the first read: this poll may miss a later change in Linear
     tr.reserve = 0.0 if dry_run else lq.SYNC_RESERVE   # a dry run counts the whole board, or says that it did not
-    found, tr.drift = drift.Found(), drift.window(conn) if enr.get(kbs.DRIFT_CHECK_KEY) else None
+    found, tr.drift = drift.Found(), drift.window(conn, tr.comment_parts) if enr.get(kbs.DRIFT_CHECK_KEY) else None
     try:
         rep = li.poll(conn, inbound, tr)
         found = drift.check(conn, tr)
@@ -6088,7 +6088,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     if tr.reserve and lo.enrolling(conn, todo):
         tr.reserve = lq.ENROL_RESERVE
     outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
-    tr.send_pointers()   # the run's last write to the issues, so before the read that lets the checkpoint go on
+    tr.send_pointers()   # before the read that lets the checkpoint go on; history links and the live panel write later
     polled = polled if drift.settle(conn, tr) else None
     lines, failed, unsent = say.flush_report(outs, todo)
     held += failed
