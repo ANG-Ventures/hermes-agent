@@ -6537,7 +6537,7 @@ def _i0_counts(reason) -> bool:
     return not (code in _I0_EXEMPT or code.startswith("requires:"))
 
 
-_I0_EXEMPT = frozenset({"unassigned", "per_profile_cap", "studio_load"})
+_I0_EXEMPT = frozenset({"unassigned", "per_profile_cap", "studio_load", "no_loop_host"})
 
 
 def _portable_goes_remote(local_free: bool, cap_only, plan, browser_joined: bool = False,
@@ -8285,9 +8285,9 @@ def _dispatch_once_locked(
         # one on its pool host (kanban_loop_host). The claim asks again for the host it got; `kanban admit` asks there only.
         if wait is None and force_host is None:
             _start_held = _start_held or _sap.load_hold()
-            wait = None if _start_held and _host_loop(
-                row, route, row["assignee"] or (_default_assignee if _default_assignee_resolved else None),
-                ask=functools.partial(provider_admission, book=False)) else _start_held
+            wait = _start_held and _klh.line_wait(
+                conn, _start_held, row, route, row["assignee"] or (_default_assignee if _default_assignee_resolved else None),
+                _host_loop, lane_of=_lane_override_for, ask=functools.partial(provider_admission, book=False))
         if wait is not None:
             result.placement_waits[row["id"]] = wait
             continue

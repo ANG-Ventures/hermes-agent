@@ -2397,8 +2397,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "worker_cpu_priority": "normal",
         # Loop of a card with no `loop:` line: "studio" = this host, "host" = its pool host if green (kanban_loop_host.py).
         "worker_loop_default": "studio",
-        # With "host": host loops (a stub here each) that may skip `studio_load`; minutes from a refusal to a loop here.
-        "worker_loop_max_stubs": 40, "loop_host_fallback_minutes": 10,
+        # With "host": minutes from a host's refusal of a card's loop to a loop here.
+        "loop_host_fallback_minutes": 10,
         # Process bounds for worker trees (t_368e9873). A scratch bench that re-spawned itself 18,818 times on
         # 2026-10-01 filled the uid's process table (10,340 / 10,666) and every fork on the host failed.
         # worker_nproc_limit: RLIMIT_NPROC for the worker tree. It counts the whole uid, so "auto" (75% of the inherited
