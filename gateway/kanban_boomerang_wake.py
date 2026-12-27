@@ -3390,13 +3390,13 @@ def _db_parent(runner: Any, home: Any) -> Any:
     model, runtime = runner._resolve_session_agent_runtime(
         source=home.origin, session_key=home.session_key, background=True,
     )
-    home_provider, refusal, chain = runtime.get("provider"), None, fallback_chain_for_source(runner, home.origin)
+    home_provider, refusal = runtime.get("provider"), None
+    chain = fallback_chain_for_source(runner, home.origin, home.session_key)
     try:
         model, runtime, chain = cold_route(model, runtime, chain, getattr(runner, "_provider_routing", None))
     except NoColdLane as exc:
         refusal = str(exc)
-    kw = dict(runtime)
-    kw.pop("_fallback_notice", None)
+    kw = {k: v for k, v in runtime.items() if k != "_fallback_notice"}
     # The runtime kwargs carry no model unless a fallback route chose one; without it the child's
     # every turn sent model="" (400, puppet lane 2026-10-24). Same precedence as a gateway turn.
     kw.update(model=model, fallback_model=chain)

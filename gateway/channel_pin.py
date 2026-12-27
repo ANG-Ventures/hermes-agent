@@ -16,15 +16,29 @@ def channel_fallback_chain(channel: Any) -> Any:
     return scoped_fallback_chain(None, channel.fallback_providers, pinned=True, owner="channel_overrides")
 
 
-def fallback_chain_for_source(runner: Any, source: Any) -> Any:
-    """The fallback chain of *source*'s turn: its channel's own when declared, else the root chain."""
+def fallback_chain_for_source(runner: Any, source: Any, session_key: Optional[str] = None) -> Any:
+    """The fallback chain of *source*'s turn: its channel's own when declared, else the root chain. A managed
+    OAuth session route outranks the channel entirely, so it never looks the channel up. Call it after the
+    turn's route was resolved, which loads the session's pick."""
     lookup = getattr(runner, "_channel_override_for", None)
-    channel = lookup(source) if lookup is not None else None
+    channel = lookup(source) if lookup is not None and not _on_managed_route(runner, source, session_key) else None
     return channel_fallback_chain(channel) if declares_fallback(channel) else runner._refresh_fallback_model()
+
+
+def _on_managed_route(runner: Any, source: Any, session_key: Optional[str]) -> bool:
+    from gateway.run_turn_prepare import is_managed_pick
+    key = runner._resolve_session_key_or_none(source, session_key)
+    return bool(key) and is_managed_pick(runner._session_model_override(key))
 
 
 def is_pinned(channel: Any) -> bool:
     return getattr(channel, "pin", None) is True
+
+
+def pin_drops(channel: Any, pick: Any) -> bool:
+    """Whether the channel's pin makes a turn ignore this saved *pick* (a managed OAuth one still runs)."""
+    from gateway.run_turn_prepare import is_managed_pick
+    return is_pinned(channel) and not is_managed_pick(pick)
 
 
 def pick_refusal(runner: Any, source: Any) -> Optional[str]:
@@ -37,6 +51,14 @@ def pick_refusal(runner: Any, source: Any) -> Optional[str]:
         return None
     route = "/".join(p for p in (channel.provider, channel.model) if p) or "the configured default"
     return f"❌ This channel's model is fixed to `{route}` (`channel_overrides` pin); it was not switched."
+
+
+def ignores_pick(runner: Any, source: Any, session_key: str) -> bool:
+    """Whether the session's next turn ignores its saved pick, loaded or not, for the channel's pin."""
+    if pick_refusal(runner, source) is None:
+        return False
+    pick = runner._session_model_override(session_key) or runner._persisted_session_route_identity(session_key).identity
+    return pin_drops(runner._channel_override_for(source), pick)
 
 
 def command_refusal(runner: Any, event: Any) -> Optional[str]:

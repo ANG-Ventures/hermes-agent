@@ -206,6 +206,16 @@ def _session_override_uses_managed_oauth(override: Optional[dict]) -> bool:
     return base_url in managed_hosts
 
 
+def is_managed_pick(pick: Optional[dict]) -> bool:
+    """:func:`_session_override_uses_managed_oauth`, also for a persisted identity: that has no ``base_url`` and
+    is re-resolved on its provider's own host, so the provider decides."""
+    if not pick or pick.get("base_url") or pick.get("owns_credentials"):
+        return _session_override_uses_managed_oauth(pick)
+    provider = str(pick.get("provider") or "").strip().lower()
+    row = _oauth_registry_row(provider)
+    return provider == "anthropic" or (row is not None and row.auth_type in _MANAGED_OAUTH_AUTH_TYPES)
+
+
 def resolve_override_runtime_kwargs(provider: str, model: Optional[str], base_url: Optional[str]) -> dict:
     """Credentials for a saved /model override: the provider's ordinary route (its api_mode and key
     order) when it serves the saved endpoint; a bare ``custom`` override at another endpoint (a model
@@ -298,14 +308,21 @@ def _resolve_channel_runtime(runner, source, model, runtime_kwargs, keep_model=F
     return model, runtime_kwargs
 
 
-def _session_tier_key(runner, source, session_key) -> Optional[str]:
-    """The session key whose ``/model`` this turn reads; None in a pinned channel. A stored pick is kept there
-    and never read, and one already in memory is dropped so nothing later compares the turn with it."""
+def _session_tier(runner, source, session_key, route_lookup) -> tuple:
+    """``(session key whose /model this turn reads, its persisted lookup when read)``; no key in a pinned
+    channel. A stored pick is kept there and never read, and one already in memory is dropped so nothing later
+    compares the turn with it. A managed OAuth route bypasses the channel lookup, so it bypasses the pin."""
     skey = runner._resolve_session_key_or_none(source, session_key)
-    if not skey or source is None or not is_pinned(_channel_override(runner, source)):
-        return skey
+    if not skey or source is None:
+        return skey, route_lookup
+    pick = runner._session_model_override(skey)
+    if pick is None:
+        route_lookup = route_lookup or runner._persisted_session_route_identity(skey)
+        pick = route_lookup.identity
+    if is_managed_pick(pick) or not is_pinned(_channel_override(runner, source)):
+        return skey, route_lookup
     runner._session_model_overrides.pop(skey, None)
-    return None
+    return None, None
 
 
 def _resolve_default_route(runner, source, override, model) -> tuple:
@@ -394,7 +411,7 @@ class GatewayTurnPrepareMixin:
                 return model, runtime_kwargs, RouteOrigin(
                     fallback=notice is not None, pre_agent_rung=notice is not None)
             return model, runtime_kwargs
-        skey = _session_tier_key(self, source, session_key)
+        skey, persisted_route_lookup = _session_tier(self, source, session_key, persisted_route_lookup)
 
         persisted_identity = None
         route_lookup = None

@@ -136,6 +136,25 @@ def test_pin_ignores_a_stored_pick_and_keeps_it(make_runner, lanes, monkeypatch,
     assert runner.session_store.get_model_override(key)["model"] == "flagship"
 
 
+def test_a_managed_oauth_route_never_looks_the_channel_up(make_runner, monkeypatch):
+    """Loaded or read back after a restart, it outranks the channel: no pin, no channel chain, no lookup."""
+    host = "https://chatgpt.com/backend-api/codex"
+    login = {"provider": "openai-codex", "api_key": "fresh-login", "base_url": host, "api_mode": "codex_responses",
+             "credential_pool": None}
+    runner = make_runner(model="opus", provider="channel-lane", pin=True, fallback_providers=OWN_CHAIN)
+    monkeypatch.setattr(runner, "_reresolve_model_override_credentials", lambda identity: {**login, **identity}, raising=False)
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs_for_provider", lambda *_a, **_k: dict(login))
+    key = runner.session_store.get_or_create_session(_post()).session_key
+    runner.session_store.set_model_override(key, {"model": "picked", "provider": "openai-codex"})
+    # The configured-route reader names the route the turn runs.
+    assert runner._resolve_configured_session_route_identity(source=_post())[:2] == ("picked", "openai-codex")
+    monkeypatch.setattr(gateway_run, "_get_channel_override", lambda *_a, **_k: pytest.fail("the channel was looked up"))
+    for _ in range(2):  # cold, then loaded
+        model, runtime = runner._resolve_session_agent_runtime(source=_post(), session_key=key)
+        assert (model, runtime["provider"]) == ("picked", "openai-codex")
+        assert fallback_chain_for_source(runner, _post(), key) == ROOT_CHAIN
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text", ["/model flagship", "/model flagship --once", "/model flagship --global", "/model"])
 async def test_model_pick_in_a_pinned_channel_is_refused(make_runner, monkeypatch, text):

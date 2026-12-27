@@ -13,7 +13,7 @@ route, so it applies to the compression tip the next turn writes.
 """
 import asyncio
 
-from gateway.channel_pin import is_pinned, pick_refusal
+from gateway.channel_pin import pick_refusal, pin_drops
 from persistence.core.errors import AuthorityRefusal
 
 CHAT_PICKS = frozenset({'model', 'reasoning'})
@@ -147,8 +147,9 @@ def _messaging_route(runner, live):
     channel = runner._channel_override_for(live.source)
     if channel is not None:
         model, provider = channel.model or model, channel.provider or provider
-    override = {} if is_pinned(channel) else (
-        runner._session_model_override(live.route) or runner.session_store.get_model_override(live.route) or {})
+    override = runner._session_model_override(live.route) or runner.session_store.get_model_override(live.route) or {}
+    if pin_drops(channel, override):
+        override = {}
     model = override.get('model') or model
     provider = override.get('provider') or provider
     # A channel or session provider without an explicit endpoint uses its own default.

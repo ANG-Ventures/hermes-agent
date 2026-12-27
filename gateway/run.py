@@ -6873,6 +6873,8 @@ class GatewayRunner(
 
         model, provider, api_mode = self._configured_route_identity(user_config)
 
+        from gateway.channel_pin import is_pinned, pin_drops
+        ch = None
         cfg = self._channel_overrides_config(source) if source is not None else None
         if cfg and source is not None:
             ch = _get_channel_override(
@@ -6885,24 +6887,21 @@ class GatewayRunner(
                 if ch.provider:
                     provider = str(ch.provider).strip().lower()
                     _, _, api_mode = self._configured_route_identity({"model": {"provider": provider}})
-                if ch.pin:
-                    return model, provider, api_mode
 
         lookup = persisted_route_lookup or (
             self._persisted_session_route_identity(resolved_key)
             if resolved_key
             else PersistedSessionRouteLookup("absent")
         )
-        if lookup.state == "unavailable":
+        if lookup.state == "unavailable" and not is_pinned(ch):
             raise SessionRouteUnavailableError(
-                "The persisted session model preference could not be read or validated."
-            )
+                "The persisted session model preference could not be read or validated.")
         identity = lookup.identity
         if identity is None and resolved_key:
             cached = getattr(self, "_session_model_overrides", {}).get(resolved_key)
             if isinstance(cached, dict) and cached.get("model") and cached.get("provider"):
                 identity = cached
-        if identity:
+        if identity and not pin_drops(ch, identity):
             model = str(identity.get("model") or model)
             provider = str(identity.get("provider") or provider).strip().lower()
             api_mode = str(identity.get("api_mode") or "").strip().lower()

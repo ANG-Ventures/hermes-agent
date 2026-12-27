@@ -18,7 +18,7 @@ from typing import Any, Optional
 
 from agent.i18n import t
 from gateway import model_cmd_timing as _mct
-from gateway.channel_pin import command_refusal, is_pinned, pick_refusal
+from gateway.channel_pin import command_refusal, pick_refusal, pin_drops
 from gateway.platforms.event import MessageEvent
 from hermes_cli.config import atomic_config_write
 from hermes_cli.runtime_provider_missing_key import switch_probe_key
@@ -1276,7 +1276,7 @@ class GatewayModelCommandsMixin:
         channel = None
         with contextlib.suppress(Exception):
             channel = self._channel_override_for(self._agent_route_source(session_key))
-        if override and not is_pinned(channel):
+        if override and not pin_drops(channel, override):
             model = {"model": override.get("model"), "provider": override.get("provider"),
                      "source": "session override (/model)"}
         elif channel is not None and (channel.model or channel.provider):

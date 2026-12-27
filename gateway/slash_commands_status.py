@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from agent.account_usage import fetch_account_usage, render_account_usage_lines
 from agent.i18n import t
-from gateway.channel_pin import pick_refusal
+from gateway.channel_pin import ignores_pick
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
 from gateway.slash_access import is_private_chat, policy_for_runner_source
@@ -349,7 +349,7 @@ class GatewayStatusCommandsMixin:
         # to an active /model override, then SessionDB metadata + last_prompt_tokens so /status
         # stays useful between turns. Rehydrate first so this precedence survives gateway restarts.
         status_agent = agent if is_running else self._cached_agent_for(session_key)
-        pinned = pick_refusal(self, source) is not None  # the channel's route: a stored pick is not read
+        pinned = await asyncio.to_thread(ignores_pick, self, source, session_key)  # the channel's route runs
         if not pinned:
             self._rehydrate_session_model_override(session_key)
         active_override = {} if pinned else self._session_model_override(session_key) or {}
