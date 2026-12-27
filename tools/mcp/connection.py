@@ -13,7 +13,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 
 import psutil
 
@@ -66,7 +66,6 @@ from tools.mcp.models import (
     mcp_field,
     mcp_server_enabled,
 )
-from tools.mcp.schema import _UTILITY_CAPABILITY_ATTRS, mcp_prefixed_tool_name
 from tools.mcp.transport import (
     _MCP_CONTENT_TYPES,
     _StderrTee,
@@ -131,8 +130,8 @@ class MCPServerTask:
         self._reconnect_event = asyncio.Event()
         self._tools: list = []
         self._registered_tool_names: list[str] = []
-        self._parked_tool_names: set[str] = set()
-        self._adopter_tool_names: dict[str, dict[str, str]] = {}  # scope -> registry name -> origin
+        self._parked_tool_names: dict[str, str] = {}  # the owner's, registry name -> origin
+        self._borrowers: dict[str, _registration.Borrower] = {}  # by scope
         self._in_connect_attempt: bool = False
         self._connect_failure_seq: int = 0
         self._config: dict = {}
@@ -275,39 +274,6 @@ class MCPServerTask:
 
         return _handler
 
-    def _deregister_owned(self, tool_names: Iterable[str]) -> None:
-        from tools.registry import registry  # health: allow PLC0415 -- avoid registry<->mcp import cycle
-        for tool_name in tool_names:
-            if registry.get_toolset_for_tool(tool_name) == f"mcp-{self.name}":
-                _registration._deregister_mcp_tool_all_scopes(self, tool_name)
-
-    def _offered(self, mcp_tools: list) -> dict[str, str]:
-        """What this server can back now, origin -> registry name: its listed tools and advertised utilities."""
-        caps = getattr(self.initialize_result, "capabilities", None)
-        utilities = {key for key, family in _UTILITY_CAPABILITY_ATTRS.items()
-                     if caps is None or family == "events" or getattr(caps, family, None) is not None}
-        origins = {_registration._tool_origin(tool.name): tool.name for tool in mcp_tools}
-        origins.update({_registration._utility_origin(key): key for key in utilities})
-        return {origin: mcp_prefixed_tool_name(self.name, name) for origin, name in origins.items()}
-
-    def _withdraw_from_borrowers(self, offered: Iterable[str]) -> set[str]:
-        """Take every registration whose origin is not in *offered* out of each borrowing profile's view;
-        returns the names those profiles still hold. By origin: a handler calls the exact MCP name it was
-        built for, so ``read_file`` replacing ``read-file`` under one registry name does not keep it alive."""
-        from tools.registry import registry  # health: allow PLC0415 -- avoid registry<->mcp import cycle
-        with _store.lock:
-            views = dict(self._adopter_tool_names)
-            kept = {scope: {name: origin for name, origin in view.items() if origin in offered}
-                    for scope, view in views.items()}
-            self._adopter_tool_names.update(kept)
-        held = set().union(*kept.values())
-        for scope, view in views.items():
-            for tool_name in view.keys() - kept[scope].keys():
-                registry.deregister(tool_name, scope=scope)
-                if tool_name not in held:
-                    _registration._forget_mcp_tool_server(tool_name)
-        return held
-
     async def _refresh_tools(self):
         if getattr(self, "_editor_frozen_manifest", None) is not None:
             return
@@ -327,19 +293,11 @@ class MCPServerTask:
             self._publish_tool_list(new_mcp_tools)
 
     def _publish_tool_list(self, new_mcp_tools: list) -> None:
-        """Make the registry match the server's current list. No await: one step on the MCP loop.
-
-        What the server stopped offering leaves every profile. A profile sharing this connection keeps the
-        rest of its view: it has its own filter and utility switches."""
+        """Make every profile's registry match the server's current list. No await: one step on the MCP loop."""
         old_tool_names = set(self._registered_tool_names)
-        offered = self._offered(new_mcp_tools)
-        borrowed = self._withdraw_from_borrowers(offered)
-        self._deregister_owned(old_tool_names - set(offered.values()))
         self._tools = new_mcp_tools
-        registered_names = _registration._register_server_tools(self.name, self, self._config)
-        self._deregister_owned(old_tool_names - set(registered_names) - borrowed)
-        new_tool_names = set(registered_names) | borrowed
-        self._registered_tool_names = sorted(new_tool_names)
+        _registration.sync_connection_tools(self, self._config)
+        new_tool_names = set(self._registered_tool_names)
         changes = [
             f"{label}: {', '.join(sorted(names))}"
             for label, names in (
@@ -653,9 +611,7 @@ class MCPServerTask:
         self.session = None
         if self._error is None:
             self._ready.clear()
-        if self._registered_tool_names:
-            self._parked_tool_names.update(self._registered_tool_names)
-        self._deregister_tools()
+        self._withdraw_for_park()
         self._reconnect_event.clear()
         paused = False
         while True:
@@ -1101,10 +1057,19 @@ class MCPServerTask:
             await asyncio.gather(*self._pending_refresh_tasks, return_exceptions=True)
             self._pending_refresh_tasks.clear()
         self._parked_tool_names.clear()
-        self._adopter_tool_names.clear()
+        self._borrowers.clear()
         self._deregister_tools()
         self.session = None
         self._ready.clear()
+
+    def _withdraw_for_park(self) -> None:
+        """Unregister every profile's tools until the server is back, remembering which exact tools they were."""
+        if self._registered_tool_names:
+            self._parked_tool_names = _registration.owner_tool_origins(self)
+        with _store.lock:
+            for borrower in self._borrowers.values():
+                borrower.registered = False
+        self._deregister_tools()
 
     def _deregister_tools(self) -> None:
         for tool_name in list(getattr(self, "_registered_tool_names", [])):
@@ -1457,7 +1422,7 @@ class MCPServerTask:
             return
         if not owned and not self._ready.is_set():
             return
-        self._registered_tool_names = _registration._register_server_tools(self.name, self, self._config)
+        _registration.sync_connection_tools(self, self._config)
         self._parked_tool_names.clear()
         with _store.lock:
             for key in owned:

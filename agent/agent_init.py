@@ -1099,8 +1099,8 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
     # Capture the registry generation FIRST so a concurrent refresh can detect staleness, and the delegation
     # backend this delegate_task is built from: the session routes on it (agent/delegation_backends.py).
     from agent.delegation_backends import saved_backend
-    from tools.registry import registry as _snapshot_registry
-    agent._tool_snapshot_generation, agent._delegation_backend = _snapshot_registry._generation, saved_backend()
+    from agent.tool_snapshot import begin_tool_snapshot
+    (agent._tool_snapshot_generation, agent._tool_origins), agent._delegation_backend = begin_tool_snapshot(), saved_backend()
     from agent.oneshot_footprint import agent_is_oneshot
     from tools.toolsets import agent_tool_surface, session_disabled_toolsets, tool_selection_key
     agent._configured_disabled_toolsets, disabled_toolsets = disabled_toolsets, session_disabled_toolsets(

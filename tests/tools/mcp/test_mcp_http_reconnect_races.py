@@ -277,7 +277,7 @@ def test_try_revive_parked_tool_rechecks_park_and_session_state_on_mcp_loop() ->
             fn()
 
     srv = MCPServerTask("revive_race")
-    srv._parked_tool_names = {"mcp__revive_race__read_item"}
+    srv._parked_tool_names = {"mcp__revive_race__read_item": "tool 'read_item'"}
     srv._park_reason = "from parked state"
     with store.lock:
         store.servers["revive_race"] = srv

@@ -399,11 +399,35 @@ def call_nested_tool(name: str, args: dict[str, object], scope: str) -> object:
     return result
 
 
+def _note_described_tools(args: dict[str, Any], tool_origins: Optional[dict[str, str]],
+                          enabled_tools: Optional[list[str]]) -> None:
+    """The model now has the current schema of the deferred tools it asked tool_describe for."""
+    names = args.get("names")
+    for name in [names] if isinstance(names, str) else names if isinstance(names, list) else ():
+        entry = registry.get_entry(name) if isinstance(name, str) else None
+        if tool_origins is not None and entry is not None and entry.origin and name not in (enabled_tools or ()):
+            tool_origins[name] = entry.origin
+
+
+def _replaced_tool_refusal(name: str, tool_origins: Optional[dict[str, str]],
+                           enabled_tools: Optional[list[str]]) -> Optional[str]:
+    """Refuse a call written for one MCP tool when its name now calls another one (``read-file`` replaced by
+    ``read_file``), however that happened: a list change mid-turn, a reconnect, or this call waking the server."""
+    entry = registry.get_entry(name)
+    seen = (tool_origins or {}).get(name)
+    if not seen or entry is None or not entry.origin or entry.origin == seen:
+        return None
+    next_step = ("Do NOT retry it now; its new schema is in your tool list from the next turn." if name in (enabled_tools or ())
+                 else "Call tool_describe for its current schema before you use it.")
+    return tool_error(f"'{name}' was not run: its MCP server replaced that tool with a different one of the same name. {next_step}")
+
+
 def _execute_tool(function_name: str, function_args: dict[str, Any], original_args: dict[str, Any], ids: CallIds,
                   *, user_task: Optional[str], enabled_tools: Optional[list[str]], skip_tool_execution_middleware: bool,
                   enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None,
                   validate_deferred_after_revival: bool = False, tool_policy_checked: bool = False,
-                  policy_blocks: Optional[list[str]] = None, approved: Optional[ApprovalSnapshot] = None) -> Any:
+                  policy_blocks: Optional[list[str]] = None, approved: Optional[ApprovalSnapshot] = None,
+                  tool_origins: Optional[dict[str, str]] = None) -> Any:
     """Run the registry handler (through tool-execution middleware unless skipped)
     with the approval observability context bound for the duration.
 
@@ -469,6 +493,8 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
                     return tool_error(f"'{function_name}' is not available in this session.")
                 if (refusal := _policy_refusal(next_args := coerce_tool_args(function_name, next_args))) is not None:
                     return refusal
+        if refusal := _replaced_tool_refusal(function_name, tool_origins, enabled_tools):
+            return refusal
         if validate_deferred_after_revival:
             from tools import deferral as ts  # health: allow PLC0415 -- keep deferral lazy on direct calls
             if probe_err := ts.validate_deferred_call_args(function_name, next_args):
@@ -534,6 +560,7 @@ def _handle_function_call(
     skip_tool_execution_middleware: bool = False, tool_request_middleware_trace: Optional[list[dict[str, Any]]] = None,
     enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None,
     conversation_id: Optional[str] = None, tool_policy_checked: bool = False,
+    tool_origins: Optional[dict[str, str]] = None,
 ) -> str:
     """Route a tool call through hooks/middleware to the registry; returns a JSON string.
 
@@ -543,6 +570,7 @@ def _handle_function_call(
     it (single-fire contract). enabled/disabled_toolsets scope the Tool Search
     bridge catalog to this session's grant (None = unrestricted). tool_policy_checked: the agent
     loop already enforced ``approvals.tools`` on the final args (never forwarded to a bridged tool).
+    tool_origins: which MCP tool the calling conversation knows under each name (agent/tool_snapshot.py).
     """
     received_args = copy.deepcopy(function_args)
     function_args = coerce_tool_args(function_name, function_args)
@@ -575,6 +603,8 @@ def _handle_function_call(
     if bridged is not None:
         result, underlying = bridged
         if underlying is None:
+            if function_name == "tool_describe":
+                _note_described_tools(function_args, tool_origins, enabled_tools)
             return _emit(result, duration_ms=_elapsed_ms(start))
         from tools.connectors import CONNECTOR_BATCH_SENTINEL, dispatch_connector_batch
         if underlying[0] == CONNECTOR_BATCH_SENTINEL:
@@ -594,7 +624,7 @@ def _handle_function_call(
                 underlying_name, underlying_args, **asdict(ids), user_task=user_task, enabled_tools=enabled_tools,
                 skip_pre_tool_call_hook=False, skip_tool_request_middleware=False,
                 skip_tool_execution_middleware=False, tool_request_middleware_trace=list(trace),
-                enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
+                enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets, tool_origins=tool_origins,
             )
         finally:
             _validate_deferred_after_revival.reset(validate_token)
@@ -649,7 +679,7 @@ def _handle_function_call(
                                enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
                                validate_deferred_after_revival=_validate_deferred_after_revival.get(),
                                tool_policy_checked=tool_policy_checked, policy_blocks=policy_blocks,
-                               approved=approved)
+                               approved=approved, tool_origins=tool_origins)
         duration_ms = _elapsed_ms(start)
         if policy_blocks:
             return _emit(result, duration_ms=duration_ms, status="blocked", error_type="tool_policy_block",

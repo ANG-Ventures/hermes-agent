@@ -528,10 +528,18 @@ class TestConcurrentToolExecution:
                 tool_policy_checked=False,
                 enabled_toolsets=agent.enabled_toolsets,
                 disabled_toolsets=agent.disabled_toolsets,
+                tool_origins=agent._tool_origins,
                 tool_request_middleware_trace=[],
                 skip_tool_execution_middleware=True,
             )
             assert result == "result"
+
+    def test_sequential_call_says_which_tools_the_conversation_knows(self, agent):
+        mock_msg = _mock_assistant_msg(content="", tool_calls=[
+            _mock_tool_call(name="web_search", arguments='{"query":"hello"}', call_id="c1")])
+        with patch("tools.calls.handle_function_call", return_value="ok") as mock_hfc:
+            agent._execute_tool_calls_sequential(mock_msg, [], "task-1")
+        assert mock_hfc.call_args.kwargs["tool_origins"] is agent._tool_origins
 
     def test_sequential_tool_callbacks_fire_in_order(self, agent):
         tool_call = _mock_tool_call(name="web_search", arguments='{"query":"hello"}', call_id="c1")

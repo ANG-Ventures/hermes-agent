@@ -355,8 +355,7 @@ def test_running_conversation_drops_the_last_removed_mcp_tool(hermes_home) -> No
         assert "mcp__house__read_item" in agent.valid_tool_names
 
         # An outage is not a removal: the parked tool keeps its slot, so the cached prefix survives.
-        task._parked_tool_names.update(task._registered_tool_names)
-        task._deregister_tools()
+        task._withdraw_for_park()
         _refresh_mcp_tools_between_turns(agent)
         assert "mcp__house__read_item" in agent.valid_tool_names
         _reconnect_and_wait(srv, "house", task)
@@ -387,8 +386,7 @@ def test_dropping_a_withdrawn_tool_keeps_another_servers_parked_tools(hermes_hom
         _refresh_mcp_tools_between_turns(agent)
         assert {"mcp__house__read_item", "mcp__garage__read_item"} <= agent.valid_tool_names
 
-        tasks["garage"]._parked_tool_names.update(tasks["garage"]._registered_tool_names)
-        tasks["garage"]._deregister_tools()
+        tasks["garage"]._withdraw_for_park()
         house._mcp._tool_manager._tools.pop("read_item")
         _reconnect_and_wait(house, "house", tasks["house"])
         _refresh_mcp_tools_between_turns(agent)

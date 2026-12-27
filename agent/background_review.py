@@ -23,6 +23,7 @@ from agent.persistent_reasoning import strip_for_child as _strip_persistent
 from agent.prompt_cache_scope import conversation_id, resolve_prompt_cache_scope_safe
 from agent.skill_utils import LARGE_SKILL_MD_BYTES
 from agent.thread_scoped_output import thread_scoped_silence
+from agent.tool_snapshot import inherit_tool_origins
 
 logger = logging.getLogger(__name__)
 
@@ -1257,6 +1258,7 @@ def _inherit_parent_tool_surface(review_agent: Any, agent: Any) -> None:
     # getattr: /btw and review callers build bare object.__new__ agents in tests without ``tools``.
     review_agent.tools = copy.deepcopy(getattr(agent, "tools", None) or [])
     review_agent.valid_tool_names = {tool["function"]["name"] for tool in review_agent.tools}
+    inherit_tool_origins(review_agent, agent)
     review_agent._tool_snapshot_generation = _FROZEN_TOOL_SNAPSHOT_GENERATION
 
 

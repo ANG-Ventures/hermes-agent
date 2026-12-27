@@ -2388,7 +2388,7 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
                 enabled_tools=dispatch_enabled_tools(agent),   # t_91e37407: fork grant stays explicit
                 skip_pre_tool_call_hook=True, skip_tool_request_middleware=True, tool_policy_checked=bool(pre_tool_block_checked),
                 enabled_toolsets=getattr(agent, "enabled_toolsets", None),
-                disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+                disabled_toolsets=getattr(agent, "disabled_toolsets", None), tool_origins=getattr(agent, "_tool_origins", None),
                 tool_request_middleware_trace=list(_tool_middleware_trace),
             )
             # This path is already inside the execution wrapper or its caller explicitly skipped it.

@@ -5,6 +5,7 @@ import json
 import threading
 
 import pytest
+import yaml
 
 from tests.tools.mcp.fixtures import (
     RunningFakeHttpMcpServer,
@@ -155,9 +156,10 @@ def test_adopter_revival_preserves_adopter_utilities_and_guards_grant_and_repark
         with store.lock:
             store.tool_scopes.setdefault(shared_key, set()).add(adopter_scope)
             store.adopted_identities.setdefault(shared_key, {})[adopter_scope] = orig_digest
-            task_obj._adopter_tool_names[adopter_scope] = {
-                "mcp__shared__read_item": "tool 'read_item'",
-                "mcp__shared__list_resources": "generated utility 'list_resources'"}
+            task_obj._borrowers[adopter_scope] = mcp_handlers.Borrower(
+                yaml.safe_load(adopter_yaml)["mcp_servers"]["shared"],
+                {"mcp__shared__read_item": "tool 'read_item'",
+                 "mcp__shared__list_resources": "generated utility 'list_resources'"}, registered=False)
 
         real_wake = mcp_runtime._wake_if_disconnected_and_wait
 

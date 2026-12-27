@@ -719,34 +719,24 @@ def _kill_orphaned_mcp_children(include_active: bool = False, server_name: Optio
 
 def _commit_view_policy_update(name: str, key: Any, srv: Any, new_cfg: dict[str, Any], scope: Any) -> bool:
     from tools.mcp import handlers as _registration  # health: allow PLC0415 -- avoid registration<->runtime cycle
-    from tools.registry import registry  # health: allow PLC0415 -- avoid registry<->mcp import cycle
 
     if getattr(srv, "_tools", None) is None or getattr(srv, "session", None) is None:
         return False
-    old_registered = set(getattr(srv, "_registered_tool_names", ()))
     old_timeout = getattr(srv, "tool_timeout", None)
     srv.tool_timeout = _resolve_tool_timeout(new_cfg)
     try:
-        new_registered = _registration._register_server_tools(name, srv, new_cfg)
+        _registration.sync_connection_tools(srv, new_cfg)
     except Exception:
         if old_timeout is not None:
             srv.tool_timeout = old_timeout
         raise
-    dropped = old_registered - set(new_registered)
     own_key = _server_key(name, scope, current=False)
     parallel_safe = _parse_boolish(new_cfg.get("supports_parallel_tool_calls", False), default=False)
     with _store.lock:
-        shared_scopes = set(_store.tool_scopes.get(key, ()))
         if parallel_safe:
             _store.parallel_safe.add(own_key)
         else:
             _store.parallel_safe.discard(own_key)
-    shared_elsewhere = bool(shared_scopes - {scope})
-    for stale_tool in dropped:
-        registry.deregister(stale_tool, scope=scope)
-        if not shared_elsewhere:
-            _registration._forget_mcp_tool_server(stale_tool)
-    srv._registered_tool_names = sorted(old_registered | set(new_registered)) if shared_elsewhere else new_registered
     srv._config = new_cfg
     logger.info("MCP server '%s': hot-applied updated tool/policy config without reconnecting", name)
     return True

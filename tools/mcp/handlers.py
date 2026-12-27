@@ -1229,9 +1229,8 @@ def _remove_server_scope(key, scope: Optional[str]) -> None:
         _store.cost_policies.pop(_server_key(server_name, scope, current=False), None)
         srv = _store.servers.get(key)
         getattr(srv, "_turn_id_scopes", set()).discard(scope)
-        adopter_tools = getattr(srv, "_adopter_tool_names", None)
-        if isinstance(adopter_tools, dict) and scope is not None:
-            adopter_tools.pop(scope, None)
+        if scope is not None:
+            _borrowers_of(srv).pop(scope, None)
     _restore_server_toolset_alias(key)
 
 
@@ -1410,26 +1409,67 @@ def _resolve_name_collisions(name: str, candidates: list[_Candidate]) -> list[_C
     return [c for c in unique if c.registry_name not in ambiguous and (c.registry_name, c.origin) not in shadowed]
 
 
-def _origins_of(candidates: list[_Candidate], names: Iterable[str]) -> dict[str, str]:
-    """Registry name -> origin of the candidates that landed as *names*."""
-    landed = set(names)
-    return {c.registry_name: c.origin for c in candidates if c.registry_name in landed}
+@dataclass
+class Borrower:
+    """A profile using another profile's connection. ``tools`` (registry name -> origin) is what it holds; a park
+    unregisters it, and then it is what the profile gets back once its next call re-checks the grant."""
+
+    config: dict
+    tools: dict[str, str]
+    registered: bool = True
+
+
+def _borrowers_of(server: Any) -> dict[str, Borrower]:
+    borrowers = getattr(server, "_borrowers", None)
+    return borrowers if isinstance(borrowers, dict) else {}
+
+
+def _record_borrower(server: Any, scope: str, config: dict, candidates: list[_Candidate], names: list[str]) -> None:
+    with _store.lock:
+        _borrowers_of(server)[scope] = Borrower(
+            config, {c.registry_name: c.origin for c in candidates if c.registry_name in names})
+        server._registered_tool_names = sorted({*(getattr(server, "_registered_tool_names", None) or ()), *names})
+
+
+def _borrower_candidates(name: str, server: "MCPServerTask", config: dict) -> list[_Candidate]:
+    """What a profile with *config* gets from another profile's connection: its own filter and utility switches."""
+    candidates = _tool_candidates(name, server._tools, _make_tool_filter(name, config), server.tool_timeout)
+    candidates += _utility_candidates(name, _select_utility_schemas(name, server, config), server.tool_timeout)
+    return _resolve_name_collisions(name, candidates)
+
+
+def _tools_in_scope(name: str, scope: Optional[str]) -> dict[str, str]:
+    """Registry name -> origin of what MCP server *name* has registered in exactly *scope*."""
+    return {e.name: e.origin for e in registry.get_all_entries(scope=scope)
+            if e.toolset == f"mcp-{name}" and registry.snapshot_registration(e.name, scope=scope) is e}
+
+
+def _drop_unoffered(name: str, candidates: list[_Candidate], scope: Optional[str]) -> None:
+    """THE rule for a server's list: a registry name belongs to one origin, the exact MCP tool. A registration whose
+    origin is not offered under its name goes, also when another tool takes the name over."""
+    offered = {c.registry_name: c.origin for c in candidates}
+    for tool_name, origin in _tools_in_scope(name, scope).items():
+        if offered.get(tool_name) != origin:
+            registry.deregister(tool_name, scope=scope)
 
 
 def _register_candidates(name: str, candidates: list[_Candidate], *, check_fn: Callable,
                          scope: Callable[[], Optional[str]], lazy: bool, key=None, execution_timeout=None) -> list[str]:
-    """Register candidates under toolset ``mcp-{name}``; returns the names that landed. The
-    ownership pre-check is advisory (servers connect in parallel): ``registry.register()`` is
-    the atomic gate and its verdict is re-read after every call. *key* is the connection whose
+    """Make *candidates* everything toolset ``mcp-{name}`` holds in this scope (``_drop_unoffered`` first);
+    returns the names that landed. The ownership pre-check is advisory (servers connect in parallel):
+    ``registry.register()`` is the atomic gate and its verdict is re-read after every call. *key* is the connection whose
     ``_server_tool_scopes`` records the registering scope (default: this scope's own)."""
-    from tools.registry import registry
     toolset_name = f"mcp-{name}"
     registered: list[str] = []
     scope_value = scope()
+    # Explicit, because the MCP loop registers for profiles whose context it does not run in.
+    lookup_scope = None if _models._is_session_tool_scope(scope_value) else scope_value
+    _drop_unoffered(name, candidates, scope_value)
     if key is None:
         key = _server_key(name, scope_value, current=False)
     for c in candidates:
-        existing_toolset = registry.get_toolset_for_tool(c.registry_name)
+        existing = registry.get_entry(c.registry_name, scope=lookup_scope)
+        existing_toolset = existing.toolset if existing else None
         if existing_toolset and existing_toolset != toolset_name:
             if lazy:
                 if not c.is_utility:
@@ -1445,8 +1485,9 @@ def _register_candidates(name: str, candidates: list[_Candidate], *, check_fn: C
         registry.register(
             name=c.registry_name, toolset=toolset_name, schema=c.schema, handler=c.handler, check_fn=check_fn,
             is_async=False, description=c.schema.get("description") or "", scope=scope_value,
-            execution_timeout=execution_timeout)
-        if registry.get_toolset_for_tool(c.registry_name) == toolset_name:
+            execution_timeout=execution_timeout, origin=c.origin)
+        landed = registry.get_entry(c.registry_name, scope=lookup_scope)
+        if landed is not None and landed.toolset == toolset_name:
             _track_mcp_tool_server(c.registry_name, name)
             if scope_value is not None:
                 with _store.lock:
@@ -1513,6 +1554,41 @@ def _register_server_tools(name: str, server: "MCPServerTask", config: dict) -> 
     if registered and not (_models._server_registry_scope(key) or '').startswith('editor-session:'):
         _write_schema_cache(name, server, config, should_register)
     return registered
+
+
+def owner_tool_origins(server: "MCPServerTask") -> dict[str, str]:
+    """Registry name -> origin of what the profile that opened this connection has registered from it."""
+    return _tools_in_scope(server.name, _models._server_registry_scope(_server_key_for_task(server)))
+
+
+def sync_connection_tools(server: "MCPServerTask", config: dict) -> list[str]:
+    """Bring every profile on *server*'s connection to its own filter applied to the server's current list
+    (*config*: the owner's; returns the owner's names). What was dropped or replaced leaves all of them before
+    anything new is registered. A borrower a park unregistered stays so, with only its record brought up to date."""
+    name, key = server.name, _server_key_for_task(server)
+    with _store.lock:
+        borrowers = dict(_borrowers_of(server))
+    offers = {scope: _borrower_candidates(name, server, b.config) for scope, b in borrowers.items()}
+    for scope, candidates in offers.items():
+        _drop_unoffered(name, candidates, scope)
+    owned = _register_server_tools(name, server, config)
+    held = set(owned)
+    for scope, borrower in borrowers.items():
+        if _borrowers_of(server).get(scope) is not borrower:
+            continue  # detached meanwhile
+        landed = {c.registry_name for c in offers[scope]}
+        if borrower.registered:
+            landed = set(_register_candidates(
+                name, offers[scope], check_fn=_make_check_fn(name), scope=lambda scope=scope: scope, lazy=False, key=key,
+                execution_timeout=borrower.config.get("timeout")))
+            held |= landed
+        borrower.tools = {c.registry_name: c.origin for c in offers[scope] if c.registry_name in landed}
+    gone = set(getattr(server, "_registered_tool_names", None) or ()) - held
+    server._registered_tool_names = sorted(held)
+    for tool_name in gone:
+        _forget_mcp_tool_server(tool_name)
+    _restore_server_toolset_alias(key)
+    return owned
 
 
 def _connection_identity(config: dict) -> tuple:
@@ -1715,10 +1791,7 @@ def restore_adopter_overlay_for_server(
             ):
                 _remove_adopter_scope_if_owned_free(key, name, scope)
             return False
-        candidates = _tool_candidates(name, server._tools, _make_tool_filter(name, config), server.tool_timeout)
-        candidates += _utility_candidates(
-            name, _select_utility_schemas(name, server, config), server.tool_timeout)
-        resolved_candidates = _resolve_name_collisions(name, candidates)
+        resolved_candidates = _borrower_candidates(name, server, config)
         loop = _store.loop
         if loop is None or not loop.is_running():
             return False
@@ -1744,21 +1817,11 @@ def restore_adopter_overlay_for_server(
                     name, resolved_candidates,
                     check_fn=_make_check_fn(name), scope=lambda: scope, lazy=False, key=key,
                     execution_timeout=config.get("timeout"))
-                if replace_view:
-                    previous = server._adopter_tool_names.get(scope, {})
-                    for stale in previous.keys() - set(names):
-                        if registry.get_toolset_for_tool(stale) == f"mcp-{name}":
-                            registry.deregister(stale, scope=scope)
-                    _restore_server_toolset_alias(key)
                 with _store.lock:
                     _record_turn_id_consent(server, scope, config)
                     _store.adopted_identities.setdefault(key, {})[scope] = resolved_id
-                    adopter_tools = getattr(server, "_adopter_tool_names", None)
-                    if (names or replace_view) and isinstance(adopter_tools, dict):
-                        adopter_tools[scope] = _origins_of(resolved_candidates, names)
-                    if names:
-                        server._registered_tool_names = sorted(
-                            set(getattr(server, "_registered_tool_names", []) or ()) | set(names))
+                _record_borrower(server, scope, config, resolved_candidates, names)
+                _restore_server_toolset_alias(key)
                 return bool(names)
 
             return caller_ctx.run(_do_publish)
@@ -1852,22 +1915,13 @@ def _register_connected_into_current_scope(servers: dict) -> int:
         _record_scope_trust(name, config, scope)
         if registry.get_tool_names_for_toolset(f"mcp-{name}"):
             continue
-        candidates = _tool_candidates(name, server._tools, _make_tool_filter(name, config), server.tool_timeout)
-        candidates += _utility_candidates(
-            name, _select_utility_schemas(name, server, config), server.tool_timeout)
-        resolved_candidates = _resolve_name_collisions(name, candidates)
+        resolved_candidates = _borrower_candidates(name, server, config)
         names = _register_candidates(
             name, resolved_candidates,
             check_fn=_make_check_fn(name), scope=lambda: scope, lazy=False, key=key,
             execution_timeout=config.get("timeout"))
-        if names:
-            registered_servers += 1
-            with _store.lock:
-                adopter_tools = getattr(server, "_adopter_tool_names", None)
-                if isinstance(adopter_tools, dict):
-                    adopter_tools[scope] = _origins_of(resolved_candidates, names)
-                server._registered_tool_names = sorted(
-                    set(getattr(server, "_registered_tool_names", []) or ()) | set(names))
+        registered_servers += bool(names)
+        _record_borrower(server, scope, config, resolved_candidates, names)
     return registered_servers
 
 

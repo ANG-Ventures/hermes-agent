@@ -15,7 +15,7 @@ import logging
 import time
 import weakref
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from tools.delegate_pool_placement import attach_placement as _attach_placement, settle_tasks
 from tools.terminal_tool import set_approval_callback as _set_subagent_approval_cb
@@ -94,10 +94,10 @@ from concurrent.futures import (
     TimeoutError as FuturesTimeoutError,
     wait as futures_wait,
 )
-from typing import Callable, Tuple
 
 from agent.interrupt_compat import request_hard_interrupt
 from agent.session_activity import format_iteration_progress
+from agent.tool_snapshot import inherit_tool_origins
 from tools.builtin.files import state as file_state
 from agent.subagents.config import _RUNTIME_PROVIDER_CUSTOM
 # Sibling-owned helpers the fork's inline _run_single_child / delegate_task still call directly.
@@ -2340,8 +2340,8 @@ def _build_child_agent(
         rt.get("model"), len(rt.get("fallback_model") or []), not bool(rt.get("fallback_model")),
     )
     if mode == "fork":
-        # _apply_child_cache_ttl and _regate_inherited_child_tier are SKIPPED: both rewrite request bytes.
-        _fork.install_fork(child, parent_agent)
+        _fork.install_fork(child, parent_agent)  # no _apply_child_cache_ttl/_regate_inherited_child_tier: they rewrite request bytes
+        inherit_tool_origins(child, parent_agent)
         _parent_fp = _fork.request_fingerprint(parent_agent)
         _diff = [k for k, v in _fork.request_fingerprint(child).items() if v != _parent_fp[k]]
         _no_key = getattr(child, "_bridge_fork_key_missing", False) is True   # t_39f96e9c
