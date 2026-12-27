@@ -1178,8 +1178,9 @@ class ReconcileMixin:
                 self._log_id_differences(messages, replay_messages, start)
             except Exception as exc:  # the comparison is only a log: nothing it reads may fail or change an ingest
                 if host_uid.first_time(self._store, "failed", self._session_id, type(exc).__name__):
-                    logger.warning("LCM host id lookup failed, nothing compared: session=%s error=%s: %s",
-                                   self._session_id, type(exc).__name__, exc)
+                    # Only SQLite's own text is safe to log; another error may quote a message.
+                    logger.warning("LCM host id lookup failed, nothing compared: session=%s error=%s %s",
+                                   self._session_id, type(exc).__name__, exc if isinstance(exc, sqlite3.Error) else "")
         if known is None:
             return todays
         with_id = self._rows_missed_by_text(messages, range(start), known)

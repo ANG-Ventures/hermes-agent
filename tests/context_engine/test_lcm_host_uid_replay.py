@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from persistence_assembly import open_persistence, profile_scope
-from plugins.context_engine.lcm import reconcile
+from plugins.context_engine.lcm import engine as lcm_engine, reconcile
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.engine import LCMEngine
 from session_rules.turns import ABSORBED_MESSAGE_UIDS, MESSAGE_UID, record_absorbed_message
@@ -181,8 +181,9 @@ def put(r, sql, *args):
 
 
 @pytest.mark.parametrize("value", NOT_IDS, ids=lambda v: v[:12])
-def test_an_unreadable_chain_changes_nothing_in_shadow(rig, caplog, value):
+def test_an_unreadable_chain_changes_nothing_in_shadow(rig, caplog, monkeypatch, value):
     """Ingest, compaction, boundary and the child's first ingest, with a value extend_chain never writes."""
+    monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda *a, **k: ("summary of older turns", 1))
     stored = [{**m, "content": m["content"] + " blah" * 160} for m in turns(20)]
     seen = {}
     for mode in ("content", "shadow"):
