@@ -82,13 +82,20 @@ class Closed(RuntimeError):
     """The store refused a retain: a fact of its document was deleted, and that document takes no text any more."""
 
 
+def _way_out(saves: str) -> str:
+    """What the agent that reads a refusal can do about the open save behind it. ``saves``: its state, or several."""
+    if "failed" in saves or "cancelled" in saves:
+        return "that save does not end by itself: mem0_delete by this id alone (no delete_linked, no confirm_token) deletes this memory and drops that save"
+    return "that save ends by itself: ask again later"
+
+
 class KeptLive(RuntimeError):
     """A memory that ``delete_linked`` added is live, or a save of it is on its way: it is left alone."""
 
     kept = rejected = True
 
     def __init__(self, saves: str = ""):
-        super().__init__(f"left alone: a save of it is {saves}" if saves else "left alone: it is live, so nothing replaced it for good")
+        super().__init__(f"left alone: a save of it is {saves}; {_way_out(saves)}" if saves else "left alone: it is live, so nothing replaced it for good")
 
 
 class Changed(RuntimeError):
@@ -96,10 +103,12 @@ class Changed(RuntimeError):
     state). The message is a 4xx: asking again is no use."""
 
     rejected = True
+    shown = 300   # how much of the message a reply shows: the way out comes last
 
     def __init__(self, saves: str = ""):
         super().__init__("refused (HTTP 409): " + (f"a save of this memory is {saves}" if saves else
-                         "this memory changed since the delete was confirmed") + ", so it was not deleted")
+                         "this memory changed since the delete was confirmed") + ", so it was not deleted"
+                         + (f"; {_way_out(saves)}" if saves else ""))
 
 
 class FactGone(RuntimeError):

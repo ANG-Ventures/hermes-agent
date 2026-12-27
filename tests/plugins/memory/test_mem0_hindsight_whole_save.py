@@ -126,9 +126,12 @@ def test_a_delete_confirmed_in_one_version_leaves_a_save_that_waits_for_the_dele
     assert out["results"] == [{"id": "turn", "outcome": "not_found"}] and left() == 1 and hs.waiting == {"turn"}
 
 
-@pytest.mark.parametrize("state", ["pending", "processing", "failed", "cancelled", "queued on this machine"])
-@pytest.mark.parametrize("linked", [True, False])
-def test_a_delete_under_terms_leaves_an_open_save_and_says_in_which_state_it_is(stores, make, state, linked):
+@pytest.mark.parametrize("state, way_out", [
+    *((s, "ends by itself: ask again later") for s in ("pending", "processing", "queued on this machine")),
+    *((s, "(no delete_linked, no confirm_token) deletes this memory and drops that save")
+      for s in ("failed", "cancelled", "cancelled, failed, pending, processing"))])
+@pytest.mark.parametrize("how", ["linked", "confirmed", "filter"])
+def test_a_delete_under_terms_leaves_an_open_save_and_says_its_state_and_the_way_out(stores, make, state, way_out, how):
     _, hs, _ = stores
     p = make("hindsight", hindsight_curate=True)
     hs.retain({"document_id": "turn", "content": "one"})
@@ -136,9 +139,12 @@ def test_a_delete_under_terms_leaves_an_open_save_and_says_in_which_state_it_is(
         left = _waiting(p._get_client()._target)
     else:
         hs.open_saves["turn"] = state
+    linked, client = how == "linked", p._get_client()
     held = {"linked_to": {"turn": "x"}} if linked else {"versions": {"turn": "v"}}
-    row, = json.loads(p._delete_ids(p._get_client(), ["turn"], False, held=held))["results"]
+    row, = json.loads(p._delete_ids_bulk(client, ["turn"], {"turn": "v"}, {}) if how == "filter" else
+                      p._delete_ids(client, ["turn"], False, held=held))["results"]
     assert row["outcome"] == ("kept_live" if linked else "fail") and f"a save of {'it' if linked else 'this memory'} is {state}" in str(row)
+    assert (row["note"] if linked else row["error"]).endswith(way_out)
     assert "queued_save_dropped" not in row and hs.live("turn") == ["one"] and (not here or left() == 1)
 
 
