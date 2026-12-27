@@ -318,7 +318,8 @@ def request_elicitation_consent(message: str, description: str, *,
     ``approvals.mode: off`` asks nobody (``approval.gate.unasked_answer``). *always_ask* is for a caller whose
     question that mode does not answer: a form's own question, ``vault.payment_fill_confirm``, a connection change.
 
-    *only_approvers*: in a chat only these ids and its listed admins may accept, whatever ``approvals.approvers`` says."""
+    *only_approvers*: only these ids and the chat's listed admins may accept, whatever ``approvals.approvers`` says, and
+    only from their chat account: an attached app or API client, which answers as the host, may only deny."""
     from approval import gate as _a
     try:
         session_key = _ctx.get_current_session_key()
@@ -359,7 +360,8 @@ def request_elicitation_consent(message: str, description: str, *,
                                          "pattern_keys": ["mcp_elicitation"],
                                          "allow_session": scoped, "allow_permanent": scoped}, surface=surface,
                 authority=None if only_approvers is None else {
-                    **_ctx.prompt_authority(), "approvers": only_approvers, "approvers_only": True})
+                    **_ctx.prompt_authority(), "approvers": only_approvers, "approvers_only": True,
+                    "identified_only": True})
         except Exception as exc:
             logger.error("Elicitation gateway dispatch failed: %s", exc, exc_info=True)
             return "decline"

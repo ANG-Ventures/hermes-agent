@@ -21,6 +21,7 @@ import ast
 import asyncio
 import json
 import os
+import re
 import threading
 from collections import Counter
 from pathlib import Path
@@ -445,7 +446,7 @@ _NOT_PRODUCT = frozenset({"tests", "tests-js", "evals", "scripts", "docs", "plan
 NOT_A_PROMPT = "NOT_A_PROMPT"  # asks for information, only looks a channel up, or is a person's own command
 # Connection changes and plugin/skill installs keep their prompt under off: the operator cut them, 2026-12-24
 # (card t_7d8b5fe0, Prism 3c82566842fc); test_connectors_mcp_wave3_e2e.py pins it under off. Closed list: a new
-# site never joins it without a ruling of its own.
+# site never joins it without a ruling of its own, added to ``MAY_STILL_ASK``.
 STILL_ASKS = "STILL_ASKS"
 _CORE = "command"  # the shared engine: reached only after the entry gates above said to ask
 
@@ -499,9 +500,6 @@ CALL_SITES = {
     ("tools/connectors/run.py", "open_and_drive"): STILL_ASKS,
     ("tools/connectors/run.py", "run_operation"): STILL_ASKS,
     ("tools/context.py", "prompt_callback_accessors"): NOT_A_PROMPT,  # carries the channel to a worker thread
-    # Its own ruling: restarting an agent's own gateway outside the automatic idle window needs the owner's yes for that
-    # instance (Discord 1586629784438440007, confirmed 2026-12-26, Discord 1586453263870591117). The tool exists by his
-    # option A: keep the guard, add a request call (Discord 1586254259731697754; card t_ac0f52a9).
     ("tools/gateway_restart_tool.py", "_nobody_to_ask"): NOT_A_PROMPT,  # channel lookup
     ("tools/gateway_restart_tool.py", "gateway_restart_tool"): STILL_ASKS,
     ("tools/mcp/elicitation.py", "ElicitationHandler._ask"): "mcp_approval",
@@ -509,6 +507,33 @@ CALL_SITES = {
     ("tools/mcp/events.py", "_consent_error"): "mcp_event",
     ("tools/mcp/policy.py", "_ask_for_call"): "mcp_spend_limit",
     ("tools/terminal_tool.py", "_check_all_guards"): "command",
+}
+# The rule is no approval prompts, with exactly one exception: ``gateway_restart``. A new entry needs the owner's own
+# ruling, cited here by its Discord message id.
+MAY_STILL_ASK = {
+    # Restarting an agent's own gateway outside the automatic idle window needs the owner's yes for that instance
+    # (first id; confirmed 2026-12-26, second id). The tool exists by his option A: keep the guard, add a request call
+    # (third id; card t_ac0f52a9).
+    ("tools/gateway_restart_tool.py", "gateway_restart_tool"):
+        "Discord 1586629784438440007, 1586453263870591117, 1586254259731697754",
+}
+# Not agent actions waiting for a yes but one older, different kind: the card on which a person connects an account or
+# adds an MCP server, plugin or skill. Kept by the operator's cut above (card t_7d8b5fe0). Closed: it only shrinks.
+CONNECTION_CARDS = frozenset({
+    ("tools/connectors/catalog_tool.py", "install"),  # install a plugin or skill from the catalog
+    ("tools/connectors/mcp.py", "run_mcp_operation"),  # add, change or remove an MCP server
+    ("tools/connectors/mcp_ops.py", "request_interactive_mcp_approval"),  # the yes/no for that change, off the card
+    ("tools/connectors/run.py", "open_and_drive"),  # shared: opens the card and waits on it
+    ("tools/connectors/run.py", "run_operation"),  # shared: builds the operation the card shows
+})
+# Every place that passes ``always_ask``, the switch that makes a prompt ignore ``approvals.mode: off``.
+ALWAYS_ASK = {
+    ("tools/gateway_restart_tool.py", "gateway_restart_tool"),
+    ("tools/connectors/mcp_ops.py", "request_interactive_mcp_approval"),
+    ("tools/browser_vault_tool.py", "_confirm_payment_fill"),  # its own key decides (ruling 2026-10-14)
+    ("tools/mcp/elicitation.py", "ElicitationHandler._ask"),  # a form's question for information, never a bare yes
+    ("hermes_cli/gateway_chat_confirm.py", "confirm_undo"),  # a person's own typed /undo
+    ("hermes_cli/cli_modal_mixin.py", "CLIModalMixin._confirm_destructive_slash"),  # hands /undo's value on
 }
 # More than one use of a gate in a function that had one is a new prompt too.
 USES = {
@@ -547,15 +572,19 @@ def scan_source(rel: str, text: str) -> Counter:
     return found
 
 
-def scan_tree(root: Path) -> Counter:
-    found: Counter = Counter()
+def product_sources(root: Path):
     for top in sorted(root.iterdir()):
         if top.name in _NOT_PRODUCT or top.name.startswith("."):
             continue
         for path in [top] if top.suffix == ".py" else sorted(top.rglob("*.py")) if top.is_dir() else []:
-            text = path.read_text(encoding="utf-8")
-            if any(gate in text for gate in GATES):
-                found += scan_source(path.relative_to(root).as_posix(), text)
+            yield path.relative_to(root).as_posix(), path.read_text(encoding="utf-8")
+
+
+def scan_tree(root: Path) -> Counter:
+    found: Counter = Counter()
+    for rel, text in product_sources(root):
+        if any(gate in text for gate in GATES):
+            found += scan_source(rel, text)
     return found
 
 
@@ -568,6 +597,30 @@ def test_every_gate_call_site_is_accounted_for():
     assert not gone, f"listed site(s) no longer in the tree, move or drop the row: {gone}"
     drivers = {driver for driver in CALL_SITES.values() if driver not in (NOT_A_PROMPT, STILL_ASKS)}
     assert drivers <= set(DRIVERS)
+
+
+def scan_always_ask(rel: str, text: str) -> set:
+    found = set()
+
+    def visit(node, where):
+        for child in ast.iter_child_nodes(node):
+            named = isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            if isinstance(child, ast.keyword) and child.arg == "always_ask":
+                found.add((rel, where or "<module>"))
+            visit(child, f"{where}.{child.name}".lstrip(".") if named else where)
+
+    visit(ast.parse(text), "")
+    return found
+
+
+def test_exactly_these_sites_may_still_ask_under_off():
+    """RED when a second tool is exempted, however its ``CALL_SITES`` row is labelled."""
+    still = {site for site, how in CALL_SITES.items() if how == STILL_ASKS}
+    assert still == set(MAY_STILL_ASK) | CONNECTION_CARDS, "a site that still asks needs the owner's ruling, cited here"
+    assert set(MAY_STILL_ASK) == {("tools/gateway_restart_tool.py", "gateway_restart_tool")}
+    assert all(re.search(r"Discord \d{17,20}", ruling) for ruling in MAY_STILL_ASK.values())
+    found = {site for rel, text in product_sources(ROOT) if "always_ask" in text for site in scan_always_ask(rel, text)}
+    assert found == ALWAYS_ASK
 
 
 @pytest.mark.parametrize("source", [
