@@ -325,3 +325,27 @@ def test_cli_surfaces_collision_and_incomplete_coverage(
     assert "collision scope unknown" in output
     assert "collision check partial" in output
     assert "collision check failed open" in output
+
+
+def test_partial_scope_is_recorded_once_while_the_active_set_changes(conn):
+    """A waiting card is re-checked every tick against a different set of active cards (t_8c209c9d)."""
+    new = _ready_task(conn, "Change `scripts/worker.py`.")
+    active = [f"t_{i:08x}" for i in range(60)]
+    for tick in range(5):
+        result = kb.DispatchResult()
+        unreported = active[tick:]
+        kb._check_dispatch_file_collisions(
+            conn,
+            result,
+            task_id=new,
+            body="Change `scripts/worker.py`.",
+            reported_scopes={other: set() for other in unreported},
+            dry_run=False,
+        )
+        assert result.collision_scope_unreported == [(new, unreported)]
+
+    events = [e for e in kb.list_events(conn, new) if e.kind == "dispatch_scope_partial"]
+    assert len(events) == 1
+    assert events[0].payload["unchecked_count"] == 60
+    assert set(events[0].payload["unchecked_task_ids"]) < set(active)
+    assert len(json.dumps(events[0].payload)) < 500

@@ -3291,7 +3291,7 @@ def _host_fault(exc: BaseException) -> Optional[dict]:
     from hermes_cli.kanban_worker_preflight import ProfileConfigUnavailable
 
     # ProfileConfigUnavailable: the assignee's config backend could not serve it (upstream 88a1c1f4b19).
-    if isinstance(exc, (RestartSafeScopeUnavailable, ProfileConfigUnavailable, LocalLedgerUnavailable)):
+    if isinstance(exc, (RestartSafeScopeUnavailable, ProfileConfigUnavailable, LocalLedgerUnavailable, _klh.HostLoopLost)):
         return {}
     if isinstance(exc, _kb._kwh.RemoteWorkspaceUnavailable):
         _kb._kwh.note_board_fault(exc.host, exc.board, str(exc), exc.workspace)
@@ -8628,8 +8628,8 @@ def _dispatch_once_locked(
                     _per_profile_running.get(row_assignee, 0) + 1
                 )
             continue
-        _start_held = (None if _host_loop(row, placed_host, row_assignee, fallback_selection)  # no start here
-                       else _klh.start_hold(force_host is not None, studio_loop, _pause_cache, book=True))
+        _exempt = _host_loop(row, placed_host, row_assignee, fallback_selection)     # no start here
+        _start_held = (None if _exempt else _klh.start_hold(force_host is not None, studio_loop, _pause_cache, book=True))
         if _start_held is not None:
             if placed_host is not None:
                 spillover.release(placed_host, _rid)
@@ -8884,7 +8884,7 @@ def _dispatch_once_locked(
             # (task, workspace). Test stubs in the suite rely on that.
             # Introspect the callable and pass `board` only when supported.
             import inspect
-            spawn_kwargs: dict = {}
+            spawn_kwargs: dict = {"host_loop": True} if _exempt and _accepts_kw(_spawn, "host_loop") else {}
             try:
                 sig = inspect.signature(_spawn)
                 if "board" in sig.parameters:
@@ -9234,8 +9234,8 @@ def _dispatch_once_locked(
             if _review_origin_host is None:
                 result.placement_waits[row['id']] = spillover.refusal
                 continue
-        _start_held = None if _host_loop(row, _review_origin_host, row["assignee"], fallback_selection) else (
-            _start_held or _sap.load_hold(book=not dry_run))
+        _exempt = _host_loop(row, _review_origin_host, row["assignee"], fallback_selection)
+        _start_held = None if _exempt else (_start_held or _sap.load_hold(book=not dry_run))
         if _start_held is not None:
             if _review_origin_host is not None:
                 spillover.release(_review_origin_host, _review_rid)
@@ -9386,8 +9386,9 @@ def _dispatch_once_locked(
                 _review_rid = _book_local_start(conn, claimed)
             import inspect
 
-            def _review_spawn(task, path):
+            def _review_spawn(task, path, exempt=_exempt):
                 kwargs = {'placement': _review_origin_host} if _review_origin_host else {}
+                kwargs.update({"host_loop": True} if exempt and _accepts_kw(_spawn, "host_loop") else {})
                 try:
                     sig = inspect.signature(_spawn)
                 except (TypeError, ValueError):
@@ -10060,14 +10061,10 @@ def _defer_on_capacity(conn, result, task_id: str, payload: dict, book: bool, dr
     return True, None
 
 
-def _book_host_loop(task, board: Optional[str], host) -> bool:
-    """Whether this claimed card starts as a stub (kanban_loop_host). Its run says so, or why not after a refusal."""
+def _book_host_loop(task, board: Optional[str], host, exempt: bool = False) -> bool:
+    """Whether this claimed card starts as a stub: ``kanban_loop_host.book_start`` on the card's board."""
     with _kb.connect_closing(board=board) as conn:
-        kind, said = _klh.start_note(conn, task, host)
-        if kind:
-            with _kbc.write_txn(conn):
-                _kb._append_event(conn, task.id, kind, said, run_id=task.current_run_id)
-    return kind == _klh.BOOKED
+        return _klh.book_start(conn, task, host, exempt)
 
 
 def task_and_events(task_id: str) -> tuple:
@@ -10087,12 +10084,12 @@ def _default_spawn(
     board: Optional[str] = None,
     placement=None,
     browser_env: Optional[Mapping[str, str]] = None,
-    on_popen: Optional[Callable[[subprocess.Popen], None]] = None,
+    on_popen: Optional[Callable[[subprocess.Popen], None]] = None, host_loop: bool = False,
 ) -> Optional[int]:
     """Fire-and-forget ``hermes -p <profile> chat -q ...`` subprocess.
 
     ``on_popen`` receives this call's Popen handle as soon as it exists
-    (:func:`spawn_now` keeps it to stop its own worker on a failure).
+    (:func:`spawn_now` keeps it to stop its own worker on a failure). ``host_loop``: ``book_start``'s ``exempt``.
 
     Returns the spawned child's PID so the dispatcher can detect crashes
     before the claim TTL expires. The child's completion is still observed
@@ -10506,15 +10503,15 @@ def _default_spawn(
         env.pop(_kb.SHIM_MODEL_CAPPED_FROM_ENV, None)
     elif native_lane:
         cmd = _kb._native_worker_argv(task, env.get("HERMES_HOME"))
-        # Pin the runner to the tree THIS dispatcher imports, so the code that
-        # chose the native path is the code that runs it. The runner drops it
-        # again before it starts the lane.
+        _book_host_loop(task, board, placement)     # a lane on its pool host counts as a stub
+        # Pin the runner to the tree THIS dispatcher imports, so the code that chose the native path is the code that
+        # runs it. The runner drops it again before it starts the lane.
         env["PYTHONPATH"] = project_root_str()
-    elif _klh.wanted(task.body, "portable") and _book_host_loop(task, board, placement):
+    elif (host_loop or _klh.asked(task.body)) and _book_host_loop(task, board, placement, host_loop):
         # The same worker command, run on the host behind a stub with this pid.
         from hermes_cli.kanban_loop_stub import stub_argv
         cmd = stub_argv(cmd[len(_resolve_hermes_argv()):])
-        env["PYTHONPATH"] = project_root_str()
+        env.update(_klh.stub_env(placement), PYTHONPATH=project_root_str())
     log_path = _kb.worker_log_path(task.id, board=board)
     # Rotates, then opens for append (a re-run on unblock never overwrites) with a private mode.
     log_f = _open_worker_log(task, board)
