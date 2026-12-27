@@ -133,8 +133,23 @@ def _format(route: str, arg, rule: Optional[str], body: str, studio: Optional[di
     return f"will wait ({arg}), decided by: rule {rule or arg}"
 
 
+def _door_note(conn, task_id: str) -> str:
+    """What the line adds for a card whose provider no pool host serves: it would wait on the Studio's agent start line
+    for want of a door, however free the pool is (t_35983b11). Empty for every other card."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_loop_host import no_door
+    try:
+        task = kb.get_task(conn, task_id)
+        why = no_door(task, kb.get_lane_model_override(conn, assignee=task.assignee)) if task and task.assignee else None
+    except Exception:  # health: allow BLE001 -- the card exists already; an unreadable profile must not fail its create
+        _log.warning("kanban create: provider door not checked for %s", task_id, exc_info=True)
+        return ""
+    return (f". WARNING: {why}, so its agent loop would run on {STUDIO} and waits while the start line there holds. Pin "
+            "another model, or give a pool host that door (state/loop-host-readiness.txt lists them)") if why else ""
+
+
 def preview_line(conn, task_id: str) -> Optional[str]:
-    """``will run on <where>, decided by <line or rule>`` for one card, or None."""
+    """``will run on <where>, decided by <line or rule>`` for one card, or None. Ends with :func:`_door_note`."""
     try:
         from hermes_cli import kanban_db as kb
         from hermes_cli import kanban_db_dispatch as kbd
@@ -143,20 +158,21 @@ def preview_line(conn, task_id: str) -> Optional[str]:
         if row is None:
             return None
         body = row["body"] or ""
+        door = _door_note(conn, task_id)
         # Fleet pause hold first, as the dispatcher does (t_133d6efd), plan or no plan: a held card is never handed
         # to a route entry, and the line says it is held instead of naming a host it will not run on.
         pause_cache: dict = {}
         held = kph.held_routes([row], pause_cache, conn)
         if task_id in held:
-            return f"will wait ({held[task_id][1]}), decided by: fleet pause hold"
+            return f"will wait ({held[task_id][1]}), decided by: fleet pause hold{door}"
         cfg = _pool_config()
         if cfg is None or not tuple(getattr(cfg, "hosts", ()) or ()):
             # No plan: the dispatcher's no-plan branch, never a bare "Studio" (Prism 99e5feafc2ff).
             route, arg, rule = _unplanned_route(conn, row, cfg, held, pause_cache)
             if route == "local" and rule and not rule.startswith(("continuation", "worktree")):
                 # Local only while the pool is unplanned: say so, never a definite Studio (Apollo F2).
-                return f"will run on {STUDIO} while there is no pool plan ({rule}), decided by: no pool plan"
-            return _format(route, arg, rule, body, None, False)
+                return f"will run on {STUDIO} while there is no pool plan ({rule}), decided by: no pool plan{door}"
+            return _format(route, arg, rule, body, None, False) + door
         plan = SimpleNamespace(config=cfg, continuation_states={}, continuation_dry_run=True)
         caps = kbd._capability_tick(cfg)
         last_resort = kbd._studio_last_resort(kb.kanban_home() / "fleet")
@@ -175,7 +191,7 @@ def preview_line(conn, task_id: str) -> Optional[str]:
         # last_resort alone (Prism ce9e08fd61ec).
         return _format(route, arg, rules.get(task_id), body, studio.get(task_id), studio_on,
                        tuple((caps_out.get("only") or {}).get(task_id) or ()),
-                       (caps_out.get("wt_pin") or {}).get(task_id))
+                       (caps_out.get("wt_pin") or {}).get(task_id)) + door
     except Exception:  # noqa: BLE001 - a preview must never fail a create
         _log.debug("kanban create: placement preview for %s failed", task_id, exc_info=True)
         return None
