@@ -846,10 +846,6 @@ def overrides_mode() -> str:
     return "0"  # inert until the switch-on slice
 
 
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 @lru_cache(maxsize=512)
 def _report_bad_record(table, jid, text):
     logging.getLogger(__name__).error("Unreadable %s for cron job %s; skipping record", table, jid)
@@ -1009,7 +1005,6 @@ def plan_records(file_jobs: List[Any], records: Records, defs: List[Any],
     current = {str(j["id"]): j for j in effective_jobs(file_jobs, records)[0]
                if isinstance(j, dict) and j.get("id")}
     base = current if base is None else base
-    now = utc_now()
     edited_file: Dict[str, Dict[str, Any]] = {}
     added: List[Any] = []  # not a job with an id: nothing can hold it but the file
     for new in defs:
@@ -1038,8 +1033,7 @@ def plan_records(file_jobs: List[Any], records: Records, defs: List[Any],
                     value[key] = new.get(key)
             why = next((new[k] for k in ("paused_reason", *LIVE_REASONS)
                         if (k in LIVE_GROUPS[group] or group in LIVE_REASONS.get(k, ())) and new.get(k)), None)
-            plan.overrides[(jid, group)] = {"value": value, "reason": why, "at": now,
-                                            "base_digest": group_digest(definition, group)}
+            plan.overrides[(jid, group)] = {"value": value, "reason": why, "base_digest": group_digest(definition, group)}
         for source, target in ((file_by_id, edited_file), (records.local, plan.local)):
             if jid in source:
                 edit = _edited(source[jid], old, new)
@@ -1081,25 +1075,19 @@ def restore_records(conn: sqlite3.Connection, snap: Dict[str, Dict[str, List[tup
             conn.execute(f"DELETE FROM {table} WHERE job_id=?", (jid,))
             for row in rows:
                 conn.execute(f"INSERT INTO {table} VALUES ({','.join('?' * len(row))})", row)
-    mark_records_changed(conn)
-
-
-def mark_records_changed(conn: sqlite3.Connection) -> None:
-    conn.execute("INSERT OR REPLACE INTO mirror_state(k, v) VALUES ('overrides_live', 1)")
     mark_due(conn)
 
 
 def write_records(conn: sqlite3.Connection, plan: RecordPlan, actor: str) -> None:
     """Write *plan* (caller owns the transaction and holds the jobs lock)."""
-    now = utc_now()
+    now = datetime.now(timezone.utc).isoformat()
     for jid in plan.forget:
         conn.execute("DELETE FROM job_override WHERE job_id=?", (jid,))
         conn.execute("DELETE FROM job_local WHERE job_id=?", (jid,))
     for (jid, group), rec in plan.overrides.items():
         conn.execute('INSERT OR REPLACE INTO job_override(job_id, "group", value_json, actor, reason, at,'
                      " base_digest) VALUES (?,?,?,?,?,?,?)",
-                     (jid, group, _canonical(rec["value"]), actor, rec["reason"], rec["at"],
-                      rec["base_digest"]))
+                     (jid, group, _canonical(rec["value"]), actor, rec["reason"], now, rec["base_digest"]))
     for jid, definition in plan.local.items():  # what a standing retirement keeps is never overwritten
         conn.execute("INSERT INTO job_local(job_id, definition_json, actor, at) VALUES (?,?,?,?)"
                      " ON CONFLICT(job_id) DO UPDATE SET definition_json=excluded.definition_json"
@@ -1108,7 +1096,8 @@ def write_records(conn: sqlite3.Connection, plan: RecordPlan, actor: str) -> Non
     for jid, name in plan.retire.items():
         conn.execute("INSERT INTO job_retired(job_id, name, actor, at, reason) VALUES (?,?,?,?,?)",
                      (jid, name, actor, now, "finished" if jid in plan.forget else None))
-    mark_records_changed(conn)
+    conn.execute("INSERT OR REPLACE INTO mirror_state(k, v) VALUES ('overrides_live', 1)")
+    mark_due(conn)
 
 
 def has_records(conn):

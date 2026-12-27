@@ -158,15 +158,22 @@ def test_json_store_neither_reads_nor_writes_records(live, monkeypatch):
     assert not rs.db_path(live.parent).exists()
 
 
-def test_failed_save_undo(live, monkeypatch):
+@pytest.mark.parametrize("published", [False, True])
+def test_failed_save_undo(live, monkeypatch, published):
+    monkeypatch.setattr(rs, "overrides_mode", lambda: "both" if published else "only")
+    save = cj._save_split_unlocked
     def fail(*args, **kwargs):
+        if published:
+            save(*args, **kwargs)
         with rs.connect(live.parent) as conn:
-            assert J in rs.read_records(conn).overrides
+            assert J in rs.read_records(conn).retired
         raise OSError("failed save")
     monkeypatch.setattr(cj, "_save_split_unlocked", fail)
     with pytest.raises(OSError, match="failed save"):
-        cj.pause_job(J)
-    assert cj.get_job(J)["enabled"]
+        cj.remove_job(J)
+    assert bool(cj.get_job(J)) != published
+    with rs.connect(live.parent) as conn:
+        assert bool(conn.execute("SELECT * FROM job_local").fetchall()) == published
 
 
 def test_kill_after_commit(live):
@@ -206,18 +213,19 @@ def test_repair_and_replace_leave_file_and_records_alone(live, raw):
 
 
 @pytest.mark.parametrize("definitions_only", ["0", "1"])
-def test_both_keeps_the_file_definition_of_a_quarantined_job(live, monkeypatch, definitions_only):
+@pytest.mark.parametrize("edit", [{"prompt": "changed"}, {"last_run_at": "2026-02-01T00:00:00Z"}])
+def test_both_keeps_the_file_definition_of_a_quarantined_job(live, monkeypatch, definitions_only, edit):
     monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
     monkeypatch.setattr(rs, "overrides_mode", lambda: "both")
     cj.save_jobs([_definition(J), _definition(K)])
     with rs.transaction(live.parent) as conn:
         conn.execute('INSERT INTO job_override(job_id, "group", value_json, at, base_digest) '
                      "VALUES (?, 'pause', 'torn', '1', 'old')", (J,))
-    cj.update_job(K, {"prompt": "changed"})
+    cj.update_job(K, edit)
     cj.maybe_flush_runtime_mirror(force=True)
     with rs.transaction(live.parent) as conn:
         conn.execute("DELETE FROM job_override")
-    assert {j["id"]: j["prompt"] for j in cj.load_jobs()} == {J: "do it", K: "changed"}
+    assert cj.get_job(J)["prompt"] == "do it" and edit.items() <= cj.get_job(K).items()
 
 
 def test_default_layout(live, monkeypatch):
@@ -290,7 +298,8 @@ def test_local_prevents_database_retirement(live, staged):
     assert rs.db_path(live.parent).exists()
 
 
-def test_bad_local_and_unreadable_pause_isolate_once(live, caplog):
+@pytest.mark.parametrize("edit", [False, True])
+def test_bad_local_and_unreadable_pause_isolate_once(live, caplog, edit):
     with rs.transaction(live.parent) as conn:
         conn.execute("INSERT INTO job_local(job_id, definition_json, at) VALUES (?, ?, '1')",
                      (K, json.dumps(_definition(J))))
@@ -299,7 +308,9 @@ def test_bad_local_and_unreadable_pause_isolate_once(live, caplog):
     live.write_text(json.dumps({"jobs": [_definition(J, last_run_at="2026-01-01T00:00:00Z"), _definition("healthy")]}))
     for _ in range(2):
         assert [j["id"] for j in cj.load_jobs()] == ["healthy"]
-    assert caplog.text.count("job_local") == caplog.text.count("job_override") == 1
+    assert edit or caplog.text.count("job_local") == caplog.text.count("job_override") == 1
+    if edit:
+        cj.update_job("healthy", {"prompt": "changed"})
     cj.maybe_flush_runtime_mirror(force=True)
     with rs.transaction(live.parent) as conn:
         conn.execute("DELETE FROM job_override")

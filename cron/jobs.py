@@ -2072,8 +2072,7 @@ def _save_with_records(jobs: list[dict[str, Any]], mode: str, *, removed_ids: Op
     Records commit first: a crash before the rename keeps the change, a save that fails puts them back."""
     _refuse_write_if_degraded(_rs.DB_NAME)
     _recover_pending_now()
-    jobs = [{k: v for k, v in j.items() if k != _rs.STALE_KEY}
-            if isinstance(j, dict) else j for j in jobs]
+    jobs = [{k: v for k, v in j.items() if k != _rs.STALE_KEY} if isinstance(j, dict) else j for j in jobs]
     disk = _peek_jobs_unlocked()
     if disk is None:
         raise RuntimeError(f"Cron database corrupted; refusing to overwrite {_current_cron_store().jobs_file}")
@@ -2081,13 +2080,14 @@ def _save_with_records(jobs: list[dict[str, Any]], mode: str, *, removed_ids: Op
         records = _rs.read_records(conn, isolate=True)  # ty: ignore[invalid-argument-type]
     baseline = getattr(_jobs_lock_state, "load_baseline", None)
     plan = _rs.plan_records(
-        [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in disk], records,
+        _strip_runtime_list(disk) if mode == "only"  # adopts the runtime of a job this read hides
+        else [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in disk], records,
         [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in jobs],
         None if baseline is None else {jid: _rs.strip_runtime(j) for jid, j in baseline.items()},
         removed=removed_ids or (), finished=finished)
     if plan.local and not _current_cron_store().jobs_file.exists():
         plan.file_changed = True  # no jobs.json reads as "no store": a local job needs one, if empty
-    before = None
+    before, stamp = None, _jobs_file_stamp(_current_cron_store().jobs_file)
     if plan.ids():
         from cron.lifecycle_journal import _default_actor
         if _destructive_ok():
@@ -2098,8 +2098,8 @@ def _save_with_records(jobs: list[dict[str, Any]], mode: str, *, removed_ids: Op
             raise RuntimeError("cron records require the jobs lock")
     try:
         _save_split_unlocked(jobs, removed_ids=removed_ids, file_plan=plan if mode == "only" else None)
-    except BaseException:
-        if before is not None and _destructive_ok():
+    except BaseException:  # once jobs.json is replaced the save has landed: its records stay
+        if before is not None and _jobs_file_stamp(_current_cron_store().jobs_file) == stamp and _destructive_ok():
             with _runtime_txn(lands=False) as conn:
                 _rs.restore_records(conn, before)
         raise
