@@ -18,6 +18,8 @@ import threading
 import time
 from typing import Iterable, Sequence
 
+from .sqlite_util import guard_connection
+
 logger = logging.getLogger(__name__)
 
 
@@ -2803,6 +2805,12 @@ def _clear_scan_started(
         )
 
 
+def _open_background_connection(db_path: str) -> sqlite3.Connection:
+    conn = guard_connection(sqlite3.connect(db_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0, check_same_thread=False))
+    conn.execute("PRAGMA checkpoint_fullfsync=ON")
+    return conn  # ty: ignore[invalid-return-type]
+
+
 def _run_background_integrity_scan(
     db_path: str,
     spec: ExternalContentFtsSpec,
@@ -2818,12 +2826,9 @@ def _run_background_integrity_scan(
     connection to stamp the result. On corruption it flags rather than rebuilds.
     """
     key = (db_path, spec.table_name)
-    timeout = SQLITE_BUSY_TIMEOUT_MS / 1000.0
     try:
-        scan_conn = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
+        scan_conn = _open_background_connection(db_path)
         try:
-            scan_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
-            scan_conn.execute("PRAGMA checkpoint_fullfsync=ON")
             # Persist the scan-started stamp on this DB so a crash mid-scan is
             # detectable cross-process via the staleness window above.
             _record_scan_started(scan_conn, spec, now=started_at)
@@ -2846,10 +2851,8 @@ def _run_background_integrity_scan(
         finally:
             scan_conn.close()
 
-        meta_conn = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
+        meta_conn = _open_background_connection(db_path)
         try:
-            meta_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
-            meta_conn.execute("PRAGMA checkpoint_fullfsync=ON")
             status = result.get("status")
             if parity and status in ("pass", "parity_pass", "fail"):
                 _record_parity_checked(meta_conn, spec, now=started_at)
@@ -2886,9 +2889,8 @@ def _run_background_integrity_scan(
             "Background FTS integrity-check for '%s' failed", spec.table_name
         )
         try:
-            cleanup = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
+            cleanup = _open_background_connection(db_path)
             try:
-                cleanup.execute("PRAGMA checkpoint_fullfsync=ON")
                 _clear_scan_started(cleanup, spec, expected=started_at)
                 cleanup.commit()
             finally:
@@ -3076,21 +3078,22 @@ def check_external_content_fts_integrity(
     roll it back so diagnostics can verify the index without leaving any state
     behind on the shared connection.
     """
-
     if _fts_needs_rebuild_structural(conn, spec) or _fts_count_parity_mismatch(conn, spec):
         return {"status": "fail", "detail": "structural repair needed"}
 
-    savepoint = f"lcm_fts_integrity_{spec.table_name}"
-    savepoint_sql = quote_sql_identifier(savepoint)
+    # The INSERT holds the write lock throughout. BEGIN IMMEDIATE lets the hold ledger tell the wait from the hold.
+    begin, undo = "SAVEPOINT lcm_fts_integrity", ("ROLLBACK TO lcm_fts_integrity", "RELEASE lcm_fts_integrity")
+    if not conn.in_transaction:
+        begin, undo = "BEGIN IMMEDIATE", ("ROLLBACK",)
     try:
-        conn.execute(f"SAVEPOINT {savepoint_sql}")
+        conn.execute(begin)
         conn.execute(
             f"INSERT INTO {quote_sql_identifier(spec.table_name)}({quote_sql_identifier(spec.table_name)}, rank) VALUES('integrity-check', 1)"
         )
     except sqlite3.DatabaseError as exc:
         try:
-            conn.execute(f"ROLLBACK TO {savepoint_sql}")
-            conn.execute(f"RELEASE {savepoint_sql}")
+            for sql in undo:
+                conn.execute(sql)
         except sqlite3.DatabaseError:
             pass
         detail = str(exc)
@@ -3106,8 +3109,8 @@ def check_external_content_fts_integrity(
         return {"status": "unchecked", "detail": detail}
 
     try:
-        conn.execute(f"ROLLBACK TO {savepoint_sql}")
-        conn.execute(f"RELEASE {savepoint_sql}")
+        for sql in undo:
+            conn.execute(sql)
     except sqlite3.DatabaseError as exc:
         return {"status": "fail", "detail": str(exc)}
 
@@ -3499,14 +3502,11 @@ def _run_background_fts_rebuild(
 ) -> None:
     """Daemon-thread body: the atomic structural rebuild on a private connection."""
     key = _rebuild_thread_key(db_path, spec)
-    timeout = SQLITE_BUSY_TIMEOUT_MS / 1000.0
     began = time.monotonic()
     try:
-        rebuild_conn = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
+        rebuild_conn = _open_background_connection(db_path)
         try:
-            rebuild_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
             rebuild_conn.execute("PRAGMA synchronous=FULL")
-            rebuild_conn.execute("PRAGMA checkpoint_fullfsync=ON")
             rebuild_conn.execute("BEGIN IMMEDIATE")
             try:
                 # Re-check under the write lock: another process may have

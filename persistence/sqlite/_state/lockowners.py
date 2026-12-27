@@ -13,6 +13,8 @@ at the moment the deadline passes.
 
 from __future__ import annotations
 
+import atexit
+import collections
 import contextlib
 import json
 import logging
@@ -168,6 +170,10 @@ _holds_lock = threading.Lock()
 _publish_lock = threading.Lock()
 _active_holds: dict[int, dict] = {}
 _hold_seq = 0
+# Ended holds of ``defer=True`` writers (lcm.db): the watchdog writes them, so the writer's thread pays no file I/O.
+# Appended under _holds_lock with _wake set, so a parked watchdog always sees them; drained at exit too.
+_deferred: collections.deque[tuple[dict, dict]] = collections.deque()
+_exit_drain_registered = False
 # Highest hold seq published per ledger dir by THIS process (its own <pid>.json). A descheduled older
 # writer's hold_ended() must not replace a newer writer's record (Prism "reordered publication").
 _published_seq: dict[str, int] = {}
@@ -197,6 +203,7 @@ def _reset_after_fork() -> None:
     watchdog thread: start from scratch (Prism c0c7a990a4d6)."""
     global _holds_lock, _publish_lock, _active_holds, _published_seq, _watchdog_running, _watchdog_pid
     global _wake, _watchdog_start_lock
+    _deferred.clear()  # the parent's records: the parent writes them
     _holds_lock, _publish_lock = threading.Lock(), threading.Lock()
     _wake, _watchdog_start_lock = threading.Event(), threading.Lock()
     _active_holds, _published_seq = {}, {}
@@ -277,7 +284,7 @@ def _write_record(hold: dict, **fields) -> None:
 
 def _record(hold: dict, fields: dict) -> dict:
     return {"pid": hold["pid"], "seq": hold["seq"], "who": hold["who"], "op": hold["op"], "since": hold["since"],
-            **fields}
+            **hold.get("extra", {}), **fields}
 
 
 def _write_json(target: str, hold: dict, fields: dict) -> None:
@@ -342,6 +349,7 @@ def _watchdog_loop() -> None:
         try:
             for hold in _select_due_holds() or ():
                 _publish_holding(hold)
+            _publish_deferred()
         except Exception:  # the one watchdog of this process must outlive a bad tick
             _safe_debug("state.db lock-holder watchdog tick failed", exc_info=True)
 
@@ -365,10 +373,11 @@ def ensure_watchdog() -> None:
         _safe_debug("state.db lock-holder watchdog did not start", exc_info=True)
 
 
-def hold_started(db_path, op: str) -> Optional[int]:
+def hold_started(db_path, op: str, *, defer: bool = False, record: bool = False, **extra) -> Optional[int]:
     """Register a write-lock hold that just began (BEGIN IMMEDIATE succeeded); returns its token.
     Never starts a thread: the caller ran ensure_watchdog() before it took the lock. Never raises:
-    a failure here must not break the write."""
+    a failure here must not break the write. *defer*: the watchdog writes the finished record, not the
+    caller of hold_ended(). *record*: write it however short it is. *extra* fields go into the record."""
     global _hold_seq
     try:
         with _holds_lock:
@@ -377,7 +386,8 @@ def hold_started(db_path, op: str) -> Optional[int]:
             _active_holds[token] = {"db_path": db_path, "op": op, "t0": time.monotonic(), "since": time.time(),
                                     "marked": False, "ended": False, "pid": os.getpid(), "who": None,
                                     "ledger": None, "seq": token, "commit_t0": None,
-                                    "tid": threading.get_ident(), "cpu0": _thread_cpu(), "callback_cpu_s": None}
+                                    "tid": threading.get_ident(), "cpu0": _thread_cpu(), "callback_cpu_s": None,
+                                    "defer": defer, "record": record, "extra": extra}
             _wake.set()
         return token
     except Exception:
@@ -466,16 +476,42 @@ def _hold_ended(token: Optional[int]) -> None:
         return
     now = time.monotonic()
     held = now - hold["t0"]
-    if held >= _HOLD_RECORD_MIN_S or hold["marked"]:
+    if held >= _HOLD_RECORD_MIN_S or hold["marked"] or hold.get("record"):
         fields = _phase_fields(hold, now)
         if hold.get("commit_t0") is None:  # rolled back / raised before commit(): all of it was callback
             fields.update(callback_s=round(held, 1), callback_cpu_s=_callback_cpu(hold))
         if hold.get("stack"):  # sampled while held; published only now, with the transaction closed
             fields.update(stack=hold["stack"], stack_at_s=hold.get("stack_at_s"))
-        with _publish_lock:
-            _write_record(hold, state="released", held_s=round(held, 1), released_at=time.time(), **fields)
-            _append_history(hold, dict(fields, state="released", held_s=round(held, 1),
-                                       released_at=time.time()))
+        fields.update(state="released", held_s=round(held, 1), released_at=time.time())
+        if hold.get("defer"):
+            _defer_release(hold, fields)
+        else:
+            _publish_release(hold, fields)
+
+
+def _publish_release(hold: dict, fields: dict) -> None:
+    with _publish_lock:
+        _write_record(hold, **fields)
+        _append_history(hold, fields)
+
+
+def _defer_release(hold: dict, fields: dict) -> None:
+    global _exit_drain_registered
+    with _holds_lock:
+        _deferred.append((hold, fields))
+        _wake.set()
+        register, _exit_drain_registered = not _exit_drain_registered, True
+    if register:
+        atexit.register(_publish_deferred)  # a short-lived worker may exit before the next tick
+
+
+def _publish_deferred() -> None:
+    while _deferred:
+        try:
+            hold, fields = _deferred.popleft()
+        except IndexError:  # the exit drain and the watchdog raced for the last one
+            return
+        _publish_release(hold, fields)
 
 
 def _try_lock_fd(lock_fd: int) -> bool:

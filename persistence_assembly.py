@@ -20,6 +20,7 @@ import re
 import threading
 from contextlib import contextmanager
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Callable, Iterator, Mapping, Optional
 
 from persistence import ProfileScope, StorageHealth
@@ -47,6 +48,7 @@ __all__ = [
     "store_owner_name",
     "store_schema_version",
     "transcript_write_patience_s",
+    "write_lock_ledger",
 ]
 
 _KNOWN_PROVIDERS = ("sqlite",)
@@ -413,6 +415,14 @@ def describe_store_lock_holders(scope: ProfileScope, window_s: float) -> str:
     from persistence.sqlite._state.lockowners import describe_write_lock_holders
 
     return describe_write_lock_holders(_state_db(scope), window_s)
+
+
+def write_lock_ledger() -> ModuleType:
+    """The recorder of long write-lock holds, for a plugin's own SQLite file (LCM's ``lcm.db``): ``ensure_watchdog``,
+    ``hold_started``, ``hold_committing`` and ``hold_ended``."""
+    from persistence.sqlite._state import lockowners
+
+    return lockowners
 
 
 def store_exists(scope: ProfileScope) -> bool:
