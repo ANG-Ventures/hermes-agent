@@ -417,7 +417,6 @@ except ImportError:
 
 from plugins.platforms.discord.restart_backfill_window import (
     ConnectionOutageState, DiscordOutageMixin, anchor_epoch, read_missed_window, warn_uncovered_span)
-from plugins.platforms.discord.split_send import DiscordSplitSendMixin
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 
 from gateway.config import Platform, PlatformConfig, discord_channel_id_from_link
@@ -1200,6 +1199,7 @@ from plugins.platforms.discord.adapter_voice_info import DiscordVoiceInfoMixin
 from plugins.platforms.discord.voice.grok_voice import DiscordVoiceCallTransport
 from plugins.platforms.discord.adapter_owner_intake import DiscordOwnerIntakeMixin
 from plugins.platforms.discord.adapter_reactions import DiscordReactionsMixin
+from plugins.platforms.discord.split_send import DiscordSplitSendMixin
 from plugins.platforms.discord.adapter_vault_code import DiscordVaultCodeMixin, build_vault_code_view
 
 
