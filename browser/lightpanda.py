@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
+from terminal_backends.loop_oom_order import command_prefix
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -217,7 +218,7 @@ def launch_lightpanda(session_name: str, *, block_private_networks: bool = False
     log_path = str(_state_dir() / f"{session_name}.log")
     try:
         with open(log_path, "wb") as log_file:
-            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            proc = subprocess.Popen([*command_prefix(), *argv], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                     # detached-spawn: ok — a crashed owner's server is reaped from its state record by the next Hermes (reap_orphaned_lightpanda); owning it is a follow-up with the launcher's Chromium
                                     stderr=log_file, env=_browser_env(), start_new_session=True)
     except (OSError, subprocess.SubprocessError) as e:
