@@ -1897,8 +1897,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "dm_role_auth_guild": "",
         # discord / discord_admin tools: allowed actions (comma string or YAML list; empty = all,
         # subject to bot intents; unknown names dropped with a warning): list_guilds, server_info,
-        # list_channels, channel_info, list_roles, member_info, search_members, fetch_messages,
-        # list_pins, pin_message, unpin_message, create_thread, add_role, remove_role.
+        # list_channels, channel_info, list_roles, member_info, search_members, fetch_messages, list_pins,
+        # pin_message, unpin_message, create_thread, archive_thread, add_role, remove_role.
         "server_actions": "",
         # DEPRECATED no-op (uploads are always cached; messaging auth is the gate). Kept so existing
         # configs don't error. Env: DISCORD_ALLOW_ANY_ATTACHMENT.
@@ -2153,9 +2153,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "consumers": {"gateway": "", "serve": ""},
     },
 
-    # Studio agent pause (hermes_cli/studio_agent_pause.py): ids or exact names of recurring agent cron jobs that still
-    # run while the pause is on.
-    "studio_agent_pause": {"exempt_cron_jobs": []},
+    # hermes_cli/studio_agent_pause.py, for recurring agent cron jobs. exempt_cron_jobs: ids or exact names that run during
+    # a hold. hold_cron_jobs: the agent start line holds them too (the agent pause always does).
+    "studio_agent_pause": {"exempt_cron_jobs": [], "hold_cron_jobs": False},
 
     "cron": {
         "catch_up_missed": True,  # False skips recurring misses beyond the local grace window.
@@ -2288,10 +2288,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # <kanban.workspaces_root>/.templates; refresh keeps a template in every root.
         "templates_roots": [],
     },
-    # Typed records (hermes_cli/record_switch.py), one switch each: off | shadow | on. prs, run_workers: the board
-    # owner's (root) config.yaml; on: a failed row fails the board write. delegation_units: each profile's own config.yaml;
-    # its JSON file is written in every mode (tools/delegation_store/units.py). Quote 'on': YAML reads a bare on as true: off.
-    "records": {"prs": "off", "run_workers": "off", "delegation_units": "off"},
+    # Typed card records (hermes_cli/record_switch.py), one switch per record: off | shadow | on, read from the board
+    # owner's (root) config.yaml. off writes nothing. shadow writes rows and a failed row never fails the board write.
+    # on: a failed row fails the board write. Quote 'on': YAML reads a bare on as true, which is off here.
+    "records": {"prs": "off", "reviews": "off", "run_workers": "off", "delegation_units": "off"},  # delegation_units: the profile's own
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
     # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.
@@ -2397,8 +2397,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "worker_cpu_priority": "normal",
         # Loop of a card with no `loop:` line: "studio" = this host, "host" = its pool host if green (kanban_loop_host.py).
         "worker_loop_default": "studio",
-        # With "host": host loops (a stub here each) that may skip `studio_load`; minutes from a refusal to a loop here.
-        "worker_loop_max_stubs": 40, "loop_host_fallback_minutes": 10,
+        # With "host": minutes from a host's refusal of a card's loop to a loop here.
+        "loop_host_fallback_minutes": 10,
         # Process bounds for worker trees (t_368e9873). A scratch bench that re-spawned itself 18,818 times on
         # 2026-10-01 filled the uid's process table (10,340 / 10,666) and every fork on the host failed.
         # worker_nproc_limit: RLIMIT_NPROC for the worker tree. It counts the whole uid, so "auto" (75% of the inherited
@@ -2635,10 +2635,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
             # `kanban show` under "Withheld notifications".
             "actionable_only": True,
         },
-        # True: a completion whose handoff says it did not land ("NOT
-        # DEPLOYED", "STOP finding", outcome=partial, ...) goes to review
-        # (human:apollo) instead of done. See kanban_negative_handoff.py.
-        "negative_handoff_review": False,
         # True: a worker's completion of a running card with no receipt (no
         # PR, survivor, attachment or structured metadata beyond bookkeeping)
         # is refused with reason code no_receipt (t_e21aa11c). Lint the board:

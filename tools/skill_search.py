@@ -125,9 +125,15 @@ def search_enabled() -> bool:
     return _section_enabled("search")
 
 
+def _in_kanban_worker() -> bool:
+    """This process runs one kanban card, delegate children included. The index is about 245 MB of such a process and
+    few runs search, so a worker holds none until its first ``skill_search`` (t_445a5b79)."""
+    return os.environ.get("HERMES_KANBAN_TASK", "") != ""
+
+
 def suggestions_enabled() -> bool:
-    """``skills.suggestions.enabled`` is literally true in the active profile's config.yaml."""
-    return _section_enabled("suggestions")
+    """``skills.suggestions.enabled`` is literally true in the active profile's config.yaml; never in a kanban worker."""
+    return not _in_kanban_worker() and _section_enabled("suggestions")
 
 
 def _raw_tokens(text: str) -> List[str]:
@@ -510,7 +516,10 @@ def _index_key() -> tuple:
 def _get_index(*, kept: bool = False) -> _Index | None:
     """The index for this session's skills, current as of now. ``kept=True`` (hints, prewarm): the
     one the background refresh keeps, or None when it is not ready yet; never walks the skill
-    folders, never waits."""
+    folders, never waits. A kanban worker's index is not handed to that refresh: each skills sync
+    would rebuild it; the next search does that when it needs to."""
+    if _in_kanban_worker() and not kept:
+        return _current_index()
     key = _index_key()
 
     def current() -> _Index | None:

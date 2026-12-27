@@ -1,7 +1,8 @@
 # Design note: mask home-tree secrets by value (t_0058e65e)
 
 Status: approved 2026-12-26 with option A (digests). Built: steps 1 and 2 of the build plan
-(`agent/redact_home_files.py`), steps 3 and 4 (`agent/redact_digests.py`, both halves of the kanban loop).
+(`agent/redact_home_files.py`), steps 3 and 4 (`agent/redact_digests.py`, both halves of the kanban loop and
+of a chat's session process, `fabric/session/`).
 Read at `7ce1a1c594a`.
 
 On 12-26 a pool-host worker read the Studio's `mem0.json` over ssh and two keys were printed into its transcript
@@ -103,7 +104,7 @@ refuse a `«redacted` marker as a credential.
 - Encoded values (base64, URL-encoded, reversed) and parts of a value (`cut -c1-20`).
 - On a pool host: a value glued to a letter or digit, a weak value the host does not hold, and a value split where long
   output is cut (a digest cannot recognise half a value).
-- On a pool host: a value rotated on the Studio after the run started.
+- On a pool host: a value rotated on the Studio after the run, or the chat's session process, started.
 - Credentials in any other file: `mcp-tokens/`, `secrets/`, `.bak` copies with older values, other hosts' files, and
   other profiles' own values.
 - Workers that do not run our agent loop (native Claude Code or Codex lanes).

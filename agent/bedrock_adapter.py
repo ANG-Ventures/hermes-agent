@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 import httpx
 
 from agent.errors import EmptyStreamError
+from agent.only_model_endpoint import admit_model_client
 from agent.tool_history_as_text import tool_history_for_request
 
 # sidecar-exempt-module: wire conversion of request copies, the sidecar was substituted before
@@ -153,7 +154,7 @@ def _new_client(factory: Any, service: str, region: str, read_timeout: Optional[
         config = config.merge(Config(read_timeout=read_timeout, connect_timeout=_BOTO_CONNECT_TIMEOUT_SECONDS))
     if signature_version is not None:
         config = config.merge(Config(signature_version=signature_version))
-    return factory.client(service, region_name=region, config=config)
+    return admit_model_client(factory.client(service, region_name=region, config=config))
 
 
 def _cached_client(cache: dict[tuple[str, Optional[float]], Any], service: str, region: str, *,

@@ -56,7 +56,7 @@ _SPAWN_NAMES = (
     "KANBAN_PLACEMENT_CAPS", "KANBAN_DEADLINE_EPOCH", "KANBAN_MAX_RUNTIME_S", "TERMINAL_TIMEOUT",
     "TERMINAL_MAX_FOREGROUND_TIMEOUT", "HERMES_PROFILE", "HERMES_SESSION_SOURCE", "HERMES_TENANT", "GH_CALLER",
     "HERMES_GATEWAY_INSTALL_DISABLED", "BROWSER_LEASE_URL", "BROWSER_LEASE_TOKEN", "BROWSER_LEASE_CLASS",
-    "BROWSER_LEASE_EXPIRES_AT", "BROWSER_RUN_TOKEN")
+    "BROWSER_LEASE_EXPIRES_AT", "BROWSER_RUN_TOKEN", "HERMES_ONLY_MODEL_ENDPOINT", "HERMES_MODEL_TEST_RIG")
 # Never taken from the profile's .env, like every HERMES_KANBAN_* name: board authority, and what is the host's own.
 _NEVER_SENT = frozenset({
     "KANBAN_OPERATOR_TOKEN", "KANBAN_WORKER_PLACEMENT", "HERMES_HOME", "HOME", "PATH", "PYTHONPATH", "TMPDIR",
@@ -558,6 +558,13 @@ def main() -> int:
     env, secret_names = loop_env(home)  # before this process loads the profile's .env for its own handlers
     load_hermes_dotenv(hermes_home=home)
     apply_process_env_files(load_config_readonly())
+    from agent.only_model_endpoint import real_start_refusal
+    if refusal := real_start_refusal("kanban worker"):
+        from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+        from hermes_cli.kanban_worker_exit import write_exit_status
+        _log(refusal)
+        write_exit_status(KANBAN_TERMINAL_PROVIDER_EXIT_CODE)
+        return KANBAN_TERMINAL_PROVIDER_EXIT_CODE
     stub = Stub(commit)
     if not stub.kt.register_current_worker_from_env():
         return 0                        # the run was already reclaimed

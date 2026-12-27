@@ -1572,10 +1572,6 @@ MEDIA_TAG_CLEANUP_RE = re.compile(
     r'''(?:\\[nrt])+(?=[\s`"'*_,;:)\]}\[''' + _MEDIA_CJK_TERMINATORS + r''']|MEDIA:|$))''',
     re.IGNORECASE)
 
-# Extension-less (Caddyfile) / unknown-ext (.py, .log) tags deliver only after
-# ``validate_media_delivery_path`` accepts them, so injected paths that don't validate stay visible.
-# The bare path class is whitespace-bounded (a tag glued to the next ``MEDIA:`` or prose must not
-# absorb it); spaced paths are recovered by ``_match_extensionless_path`` with on-disk validation.
 # Paths NOT covered by MEDIA_TAG_CLEANUP_RE's extension alternation — both extension-less files (Caddyfile,
 # Dockerfile, Makefile) and files with an unknown extension (.py, .log, .weirdext, ...) — are validated and
 # delivered via MEDIA_EXTENSIONLESS_TAG_RE. Every ``MEDIA:`` path is therefore deliverable regardless of
@@ -1602,19 +1598,21 @@ MEDIA_EXTENSIONLESS_TAG_RE = re.compile(
     re.IGNORECASE)
 
 
-def _match_extensionless_path(scan_text: str, match: re.Match) -> Optional[tuple[str, int]]:
+def ask_host(question: str, path: str) -> Any:
+    """What the MEDIA tag scan asks about a path, answered from the filesystem now. A caller on the event
+    loop passes an ``ask`` that only looks answers up (``SettledMediaPaths``)."""
+    return validate_media_delivery_path(path) if question == "deliverable" else _existing_regular_file(path)
+
+
+def _match_extensionless_path(scan_text: str, match: re.Match, ask=ask_host) -> Optional[tuple[str, int]]:
     """Extensionless MEDIA tag match -> validated on-disk ``(safe_path, end_offset)`` or None: the
     captured path first, then extended across single spaces (max 8 tokens, never past a newline
-    or the next ``MEDIA:``).
-
-    Unknown-extension paths containing spaces deliver (#24032). Returns ``(safe_path, end_offset)`` where
-    ``end_offset`` is the index in ``scan_text`` just past the matched path, or ``None`` when nothing
-    validates.
-    """
+    or the next ``MEDIA:``), so unknown-extension paths containing spaces deliver (#24032).
+    ``end_offset`` is the index in ``scan_text`` just past the matched path."""
     path = _normalize_media_tag_path(match.group("path"))
     if not path:
         return None
-    safe = validate_media_delivery_path(path)
+    safe = ask("deliverable", path)
     if safe:
         return safe, match.end("path")
     start = match.start("path")
@@ -1628,7 +1626,7 @@ def _match_extensionless_path(scan_text: str, match: re.Match) -> Optional[tuple
         if not token:
             break
         tok_end = pos + token.end()
-        safe = validate_media_delivery_path(_normalize_media_tag_path(segment[:tok_end]))
+        safe = ask("deliverable", _normalize_media_tag_path(segment[:tok_end]))
         if safe:
             return safe, start + tok_end
         pos = tok_end
@@ -1675,22 +1673,22 @@ def _terminal_sentinel_start(text: str) -> int:
     return start if start < end else -1
 
 
-def _mask_media_scan_text(text: str) -> str:
+def _mask_media_scan_text(text: str, ask=ask_host) -> str:
     """Offset-preserving mask of protected spans (code, quotes, JSON string values) and of a
     terminal ``<|eos|>`` sentinel, so a tag glued to it ends on whitespace like any other.
     BasePlatformAdapter is defined later in this module; resolved at call time."""
     A = BasePlatformAdapter
-    masked = A._mask_json_string_media(A._mask_protected_spans(text))
+    masked = A._mask_json_string_media(A._mask_protected_spans(text, ask))
     start = _terminal_sentinel_start(text)
     if start >= 0:
         masked = _blank_spans(masked, [(start, len(text.rstrip()))])
     return masked
 
 
-def _deliverable_tag_spans(text: str) -> list:
+def _deliverable_tag_spans(text: str, ask=ask_host) -> list:
     """Spans to delete from ``text``: its deliverable MEDIA tags (located on the masked copy)
     plus a terminal ``<|eos|>`` sentinel, which is a control token and never user content."""
-    spans = _real_media_tag_spans(_mask_media_scan_text(text))
+    spans = _real_media_tag_spans(_mask_media_scan_text(text, ask), ask)
     start = _terminal_sentinel_start(text)
     if spans and start >= 0:
         spans.append((start, len(text.rstrip())))
@@ -1700,36 +1698,36 @@ def _deliverable_tag_spans(text: str) -> list:
 _BACKUP_END = re.compile(r"\.(?:" + _MEDIA_EXT_ALTERNATION + r")_\S+(?=\s)", re.IGNORECASE)
 
 
-def _media_tag_matches(masked: str):
+def _media_tag_matches(masked: str, ask=ask_host):
     # A spaced match can run into prose ending in a known extension. Keep a real full
     # filename first; otherwise stop at a real backup, before the first-space fallback.
     for match in MEDIA_TAG_CLEANUP_RE.finditer(masked):
         raw = match.group("path")
-        if (end := _BACKUP_END.search(raw)) and not _existing_regular_file(_normalize_media_tag_path(raw)):
+        if (end := _BACKUP_END.search(raw)) and not ask("exists", _normalize_media_tag_path(raw)):
             shorter = MEDIA_TAG_CLEANUP_RE.match(masked, match.start(), match.start("path") + end.end())
-            if shorter and _existing_regular_file(_normalize_media_tag_path(shorter.group("path"))):
+            if shorter and ask("exists", _normalize_media_tag_path(shorter.group("path"))):
                 match = shorter
         yield match
 
 
-def _extensionless_media_matches(masked: str):
+def _extensionless_media_matches(masked: str, ask=ask_host):
     """Yield ``(match, safe_path, end_offset)`` for every extension-less / unknown-extension MEDIA tag in
     ``masked`` that validates, skipping one inside a REAL known-extension file's tag (spaced path, #78383)."""
-    known = [m.span() for m in _media_tag_matches(masked) if "MEDIA:" not in m.group("path")
-             and _existing_regular_file(_normalize_media_tag_path(m.group("path")))]
+    known = [m.span() for m in _media_tag_matches(masked, ask) if "MEDIA:" not in m.group("path")
+             and ask("exists", _normalize_media_tag_path(m.group("path")))]
     for match in MEDIA_EXTENSIONLESS_TAG_RE.finditer(masked):
         path = _normalize_media_tag_path(match.group("path"))
         if path and _path_lacks_deliverable_extension(path) and not any(s <= match.start() < e for s, e in known):
-            resolved = _match_extensionless_path(masked, match)
+            resolved = _match_extensionless_path(masked, match, ask)
             if resolved is not None:
                 yield match, resolved[0], resolved[1]
 
 
-def _real_media_tag_spans(masked: str) -> list:
+def _real_media_tag_spans(masked: str, ask=ask_host) -> list:
     """(start, end) spans of deliverable MEDIA tags on a masked copy: known-extension tags
     unconditionally, extension-less / unknown ones only if validate_media_delivery_path accepts."""
-    spans: list = [m.span() for m in _media_tag_matches(masked)]
-    spans.extend((match.start(), end) for match, _, end in _extensionless_media_matches(masked))
+    spans: list = [m.span() for m in _media_tag_matches(masked, ask)]
+    spans.extend((match.start(), end) for match, _, end in _extensionless_media_matches(masked, ask))
     return spans
 
 
@@ -1767,7 +1765,7 @@ def _delete_spans(text: str, spans: list) -> str:
     return "".join(chars)
 
 
-def _strip_media_tag_directives(text: str) -> str:
+def _strip_media_tag_directives(text: str, ask=ask_host) -> str:
     """Remove MEDIA: tags and [[audio_as_voice]] / [[as_document]] markers so they never render
     as text (backstop after ``extract_media``). Protected spans are mask-located only — tags
     inside them are neither stripped nor mangled, matching ``extract_media`` so display and
@@ -1778,7 +1776,7 @@ def _strip_media_tag_directives(text: str) -> str:
     if not text or not _has_media_directives(text):
         return text
     cleaned = text.replace("[[audio_as_voice]]", "").replace("[[as_document]]", "")
-    return _delete_spans(cleaned, _deliverable_tag_spans(cleaned))
+    return _delete_spans(cleaned, _deliverable_tag_spans(cleaned, ask))
 
 
 def cache_document_from_bytes(data: bytes, filename: str) -> str:
@@ -3861,7 +3859,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         return [p for p in safe_paths if p]
 
     @staticmethod
-    def _mask_protected_spans(content: str) -> str:
+    def _mask_protected_spans(content: str, ask=ask_host) -> str:
         """Blank fenced code, inline code and blockquotes (length-preserving so regex offsets stay
         valid) against MEDIA: false positives; backtick-quoted paths inside MEDIA: tags stay
         scannable."""
@@ -3876,7 +3874,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             inner = m.group(0)[1:-1].strip()
             if inner.upper().startswith("MEDIA:"):
                 candidate = _normalize_media_tag_path(inner[6:])
-                if candidate and validate_media_delivery_path(candidate):
+                if candidate and ask("deliverable", candidate):
                     continue  # Real deliverable tag in inline code — keep it scannable
             spans.append((start, m.end()))
         spans.extend(m.span() for m in re.finditer(r'^>.*$', content, re.MULTILINE))
@@ -3945,13 +3943,13 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         return media, cleaned
 
     @staticmethod
-    def strip_media_directives_for_display(text: str) -> str:
+    def strip_media_directives_for_display(text: str, ask=ask_host) -> str:
         """Strip MEDIA: directives from streamed/display text. Known-extension tags are
         removed unconditionally (as ``MEDIA_TAG_CLEANUP_RE``); extension-less tags only when
         ``validate_media_delivery_path`` accepts the path, so undeliverable paths stay visible."""
         if not _has_media_directives(text):
             return text
-        return re.sub(r'\n{3,}', '\n\n', _strip_media_tag_directives(text)).rstrip()
+        return re.sub(r'\n{3,}', '\n\n', _strip_media_tag_directives(text, ask)).rstrip()
 
     @staticmethod
     def extract_local_files(content: str) -> tuple[list[str], str]:

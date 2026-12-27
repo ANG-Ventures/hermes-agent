@@ -71,6 +71,11 @@ just test tests/agent/test_foo.py -k test_x             # same runner; refuses t
   model catalog), or `public_dns` for SSRF-guard lookups. Only secrets-gated canaries
   (`@pytest.mark.live`) and PM toolchain/wheel downloads (`@pytest.mark.allow_network`) open it.
   Child processes a test spawns are outside the fence: give them a seeded home.
+- **A rig outside pytest that runs the agent against a fake model** sets
+  `HERMES_ONLY_MODEL_ENDPOINT=127.0.0.1:<port>` before it builds an agent or spawns a child: any client for
+  another address is refused (`agent/only_model_endpoint.py`). A wrong `base_url` alone falls through to the
+  profile's paid fallbacks. A rig that starts a gateway (`hermes chat` does) or a Kanban worker also sets
+  `HERMES_MODEL_TEST_RIG=1`.
 
 ## Property-based and stateful tests (Hypothesis)
 

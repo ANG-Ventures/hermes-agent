@@ -18,6 +18,7 @@ from typing import Any, Optional
 
 from hermes_bootstrap import _happy_eyeballs_create_connection
 from utils import base_url_hostname, normalize_proxy_url
+from agent.only_model_endpoint import admit_model_client
 from agent.proxy_bypass import first_proxy_env_value, should_bypass_proxy
 from agent.thread_scoped_output import _ThreadRoutingStream, iter_wrapped_streams
 
@@ -153,7 +154,7 @@ class _OpenAIProxy:
     __slots__ = ()
 
     def __call__(self, *args, **kwargs):
-        return _load_openai_cls()(*args, **kwargs)
+        return admit_model_client(_load_openai_cls()(*args, **kwargs))
 
     def __instancecheck__(self, obj):
         return isinstance(obj, _load_openai_cls())

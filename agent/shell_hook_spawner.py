@@ -81,6 +81,14 @@ def claim():
         _sock = sock
 
 
+def keep_for_exec(env):
+    """Hand the claimed socket to the program THIS process is about to become with ``env`` (``os.execve``)."""
+    with _lock:
+        if _sock is not None:
+            _sock.set_inheritable(True)
+            env[ENV] = f"{os.getpid()}:{_sock.fileno()}"
+
+
 class SpawnedProcess:
     """The part of ``subprocess.Popen`` the callers here use, for a process the spawner owns. The spawner
     reports the exit status; whether the process still runs is read from the kernel, so a dead or

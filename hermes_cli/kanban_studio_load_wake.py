@@ -5,7 +5,8 @@ queue, and the board only records ``allocation_wait`` rows. ``priority_starved``
 line after 2 h, only for a card that lower-priority work overtook, and the owner-wake does not read that event. On
 2026-12-24 t_12d5e882 waited 02:21 to 05:15 and its home session got no turn.
 
-Rule: a READY, assigned card held by the start line without a break for the configured minutes gets one
+Rule: a READY, assigned card held by the start line (``studio_load``, or ``no_loop_host``: the line holds and no host
+that runs its loop is open) without a break for the configured minutes gets one
 ``mechanical_wake`` event (source :data:`WAKE_SOURCE`), and another at most every :data:`REPEAT_S` while it is still held. The gateway
 owner-wake makes that a turn in the home session (all cards due for one session in a tick share a turn), never a
 boomerang child per card: a child is one more agent on the host that is refusing starts.
@@ -46,7 +47,7 @@ def _hold_start(events) -> Optional[int]:
     row that names the start line belongs to it: the recorder writes that one row for A, B, A and no plain row until
     its window passes."""
     from hermes_cli import kanban_placement_reasons as _pr
-    from hermes_cli.fleet_placement.admission import START_CODE
+    from hermes_cli.studio_agent_pause import load_wait_codes
     waits = _pr.kind_names(_pr.PLACEMENT_WAIT_EVENT)
     first = None
     for i in range(len(events) - 1, -1, -1):
@@ -57,7 +58,7 @@ def _hold_start(events) -> Optional[int]:
             continue
         p = e.payload or {}
         code, detail = _pr.split_reason(p.get("reason"))
-        if START_CODE not in (detail.split("|") if code == _pr.FLAPPING and detail else (code,)):
+        if not set(load_wait_codes()).intersection(detail.split("|") if code == _pr.FLAPPING and detail else (code,)):
             break
         first = i
     return first
@@ -80,7 +81,10 @@ def wake_text(task_id: str, reason: str, minutes: int, host: Optional[str], boar
               loop_on_host: bool, late: Optional[str] = None, doorless: Optional[str] = None) -> str:
     from hermes_cli import kanban_db as _kb
     from hermes_cli.fleet_placement.admission import START_OFF_REL
+    from hermes_cli.kanban_placement_reasons import PIN_STUDIO
     if not loop_on_host:
+        if host == PIN_STUDIO:      # Prism 2cdb7360bbb1: a door or another model on the pool moves nothing here
+            late, doorless = "the card is bound to the Studio", None
         why = late or doorless
         return (f"{task_id} is ready and the Studio start line has refused it for {minutes} min: {reason}. Its agent loop "
                 f"would run on the Studio{f' ({why})' if why else ''}, so `kanban admit` does not help. What moves it: " + (

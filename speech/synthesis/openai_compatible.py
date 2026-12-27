@@ -14,6 +14,7 @@ import uuid
 from typing import Any, Dict, Optional
 from urllib.parse import urljoin, urlparse
 
+from agent.only_model_endpoint import admit_model_client
 from tools.managed_tool_gateway import resolve_managed_tool_gateway
 from tools.tool_backend_helpers import (
     NOUS_MANAGED_PROVIDER, managed_nous_tools_enabled, nous_tool_gateway_unavailable_message,
@@ -213,7 +214,7 @@ def _generate_openai_tts(
         create_kwargs["instructions"] = instructions
     if extra_body := _openai_extra_body(oai_config):
         create_kwargs["extra_body"] = extra_body
-    client = _origin()._import_openai_client()(api_key=api_key, base_url=base_url)
+    client = admit_model_client(_origin()._import_openai_client()(api_key=api_key, base_url=base_url))
     try:
         _openai_speech_create_with_format_fallback(client, create_kwargs).stream_to_file(output_path)
         return output_path

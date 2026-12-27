@@ -207,6 +207,9 @@ skills:
 - Hints use the same ranker on each new user message and attach at most three clear matches
   to that message's API copy. Nothing is loaded, the saved message is unchanged, a skill is
   hinted at most once per session, and hints only appear when `skill_view` is available.
+- A kanban worker gets no hints, whatever the switch says, and builds no index at start: the
+  index is about 245 MB of memory and few workers search. A worker's first `skill_search` builds
+  the index and waits for it; that worker then keeps it, and only a later search rebuilds it.
 - Freshness: a search sees added, edited, removed and disabled skills at once. Hints read an
   index that a background thread checks every 30 seconds, so they follow an added or edited
   `SKILL.md` within about a minute; a removed or disabled skill is not hinted. An edit that

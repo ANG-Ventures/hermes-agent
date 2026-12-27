@@ -6537,7 +6537,7 @@ def _i0_counts(reason) -> bool:
     return not (code in _I0_EXEMPT or code.startswith("requires:"))
 
 
-_I0_EXEMPT = frozenset({"unassigned", "per_profile_cap", "studio_load"})
+_I0_EXEMPT = frozenset({"unassigned", "per_profile_cap", "studio_load", "no_loop_host"})
 
 
 def _portable_goes_remote(local_free: bool, cap_only, plan, browser_joined: bool = False,
@@ -8285,9 +8285,9 @@ def _dispatch_once_locked(
         # one on its pool host (kanban_loop_host). The claim asks again for the host it got; `kanban admit` asks there only.
         if wait is None and force_host is None:
             _start_held = _start_held or _sap.load_hold()
-            wait = None if _start_held and _host_loop(
-                row, route, row["assignee"] or (_default_assignee if _default_assignee_resolved else None),
-                ask=functools.partial(provider_admission, book=False)) else _start_held
+            wait = _start_held and _klh.line_wait(
+                conn, _start_held, row, route, row["assignee"] or (_default_assignee if _default_assignee_resolved else None),
+                _host_loop, lane_of=_lane_override_for, ask=functools.partial(provider_admission, book=False))
         if wait is not None:
             result.placement_waits[row["id"]] = wait
             continue
@@ -8470,8 +8470,7 @@ def _dispatch_once_locked(
             # whatever the card's origin. A pin to it waits; a portable pick skips it.
             _held_dest = _kph.held_destinations(list(spillover.hosts), _pause_cache)
             _pin_dest = force_host if _forced_remote else (route_arg if route in ("pin", "origin") else None)
-            _pin_held = next((w for h, w in _held_dest.items() if _pin_dest and h.lower() == str(_pin_dest).lower()),
-                             None)
+            _pin_held = _klh.closed_wait(_only, _held_dest, _pin_dest)      # no ask, so nothing is booked
             if _pin_held is not None:
                 result.placement_waits[row["id"]] = _pin_held
                 continue
@@ -8601,7 +8600,8 @@ def _dispatch_once_locked(
             if placed_host is not None:
                 spillover.release(placed_host, _rid)
             result.placement_waits[row["id"]] = _klh.held_reason(
-                _start_held, _host_loop, spillover, row, row_assignee, fallback_selection, force_host=force_host, cache=_pause_cache)
+                _start_held, _host_loop, spillover, row, row_assignee, fallback_selection, force_host=force_host, cache=_pause_cache,
+                pool=(route, placed_host, _take_refusal))
             continue
         try:
             # reassigned since the gates: the claim's CAS loses (#147534)

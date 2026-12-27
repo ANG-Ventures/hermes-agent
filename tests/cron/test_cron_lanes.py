@@ -365,6 +365,8 @@ def test_a_held_job_that_is_due_says_so_in_the_log_and_in_cron_list(home, vclock
     line = {"hold": 1, "release": 0.5, "start_cost": 3, "ramp_s": 180}
     monkeypatch.setattr(admission, "_start_line", lambda root, hostname: line)
     monkeypatch.setattr(admission.os, "getloadavg", lambda: (43.0, 0.0, 0.0))
+    with (home / "config.yaml").open("a", encoding="utf-8") as fh:
+        fh.write("studio_agent_pause:\n  hold_cron_jobs: true\n")
     clock, control = vclock
     _script_job("s")
     held = _agent_job("a")
@@ -389,6 +391,40 @@ def test_a_held_job_that_is_due_says_so_in_the_log_and_in_cron_list(home, vclock
     assert "is the scheduler running?" in _next_run_row(job)[1]  # no hold: the question stands
     tick(verbose=False, sync=True)
     assert "a" in [r["name"] for r in map(json.loads, control.runs.read_text(encoding="utf-8").splitlines())]
+
+
+def test_the_start_line_holds_no_cron_job_by_default_and_the_operator_pause_does(home, vclock, monkeypatch, caplog):
+    """t_78822fe4: the line was set to hold for good, and every recurring agent job without an exemption stopped."""
+    from cron.agent_hold import hold_reason
+    from cron.scheduler import tick
+    from hermes_cli import studio_agent_pause as sap
+    from hermes_cli.fleet_placement import admission
+
+    line = {"hold": 1, "release": 0.5, "start_cost": 3, "ramp_s": 180}
+    monkeypatch.setattr(admission, "_start_line", lambda root, hostname: line)
+    monkeypatch.setattr(admission.os, "getloadavg", lambda: (43.0, 0.0, 0.0))
+    clock, control = vclock
+    job_id = _agent_job("new")["id"]
+
+    def runs():
+        text = control.runs.read_text(encoding="utf-8") if control.runs.exists() else ""
+        return [r["name"] for r in map(json.loads, text.splitlines()) if r["event"] == "start"]
+
+    clock.advance(301)
+    assert sap.is_load_wait(sap.load_hold())  # the line does hold, for the kanban
+    tick(verbose=False, sync=True)
+    assert runs() == ["new"] and hold_reason(job_id) is None
+
+    _pause_agents()  # what `fleet-pause kind pause mac-studio --work agents` writes
+    clock.advance(301)
+    tick(verbose=False, sync=True)
+    why = "studio_agent_pause (by ace: hot)"
+    assert runs() == ["new"] and hold_reason(job_id) == why
+    logged, = [m for m in caplog.messages if "not fired" in m]
+    assert job_id in logged and why in logged
+    sap.marker_path().unlink()
+    tick(verbose=False, sync=True)
+    assert runs() == ["new", "new"]  # the line still holds: only the pause held the job
 
 
 def _pause_agents():
