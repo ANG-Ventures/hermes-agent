@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Optional
@@ -67,7 +66,8 @@ def _mirrored_file(home: Path, session_id: str) -> Path:
 
 
 def note_mirrored(home: Path, session_id: str) -> None:
-    """Before a message that is no turn's is written into the gateway's transcript of *session_id*. Nothing for a
+    """Before a message that is no turn's is written into the gateway's transcript of *session_id*; raises
+    ``OSError`` when the marker cannot be written, and the caller then does not write the message. Nothing for a
     profile that never placed a chat. A file of its own per session: the writer may be another process than the
     gateway (cron, the CLI), and the placed file has one writer."""
     if placed_once(home):
@@ -78,11 +78,8 @@ def note_mirrored(home: Path, session_id: str) -> None:
 
 def was_mirrored(home: Path, session_id: str) -> bool:
     """Whether a message that is no turn's may be in the gateway's transcript of *session_id*: its marker is
-    there, or markers cannot be written here (``MIRRORED_DIR`` is no directory this process can write in), and a
-    message was then written without one."""
-    markers = home / MIRRORED_DIR
-    unusable = markers.exists() and not (markers.is_dir() and os.access(markers, os.W_OK | os.X_OK))
-    return unusable or _mirrored_file(home, session_id).is_file()
+    there. The marker is written first, and a message is not written without it (``gateway.mirror``)."""
+    return _mirrored_file(home, session_id).is_file()
 
 
 class Pin(NamedTuple):

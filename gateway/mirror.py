@@ -63,12 +63,14 @@ def mirror_to_session(
             )
             return False
         # Before the write: a chat pinned before its first message must not be placed without this message. A
-        # marker that cannot be written does not keep the message out of the transcript: ``was_mirrored`` then
-        # answers for every chat of the profile.
+        # marker with no message errs safe (the chat is not placed); a message with no marker is the fault, so a
+        # marker that cannot be written fails the mirror (the warning below, and False to the sender).
         try:
             host_pin.note_mirrored(get_hermes_home(), session_id)
         except OSError as error:
-            logger.warning("Mirror: the fabric marker for session %s was not written: %s", session_id, error)
+            logger.warning("Mirror: not written into session %s: its fabric marker could not be written: %s",
+                           session_id, error)
+            return False
         _append_to_sqlite(session_id, {
             "role": role, "content": message_text, "timestamp": datetime.now().isoformat(),
             "mirror": True, "mirror_source": source_label,

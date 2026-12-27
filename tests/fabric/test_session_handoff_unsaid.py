@@ -4,6 +4,7 @@ client, holder link, sync loop, pull and receiver (``handoff_rig``). The model i
 ``verify-session-placement``; a test names its configuration."""
 import asyncio
 import contextlib
+import errno
 import threading
 
 import pytest
@@ -11,6 +12,7 @@ import pytest
 from fabric.session import host as session_host
 from fabric.session import stub
 from gateway import host_pin, mirror
+from gateway.outbound import send
 from persistence.conversation.messages import NewMessage
 from tests.fabric.handoff_rig import Computer, Stack
 from tests.fabric.test_session_host import SID
@@ -369,18 +371,72 @@ def test_a_chat_that_left_its_computer_runs_here_with_the_line_of_a_lost_file(tm
     go(tmp_path, monkeypatch, steps)
 
 
-def test_a_marker_that_cannot_be_written_keeps_no_delivery_out_of_the_transcript(tmp_path, monkeypatch):
-    """Prism b9bb2e85d206. Where the markers cannot be written, the delivery was dropped from the transcript.
-    It is written, and a chat noted as new is then history in that profile: it is not placed without it."""
+def _new_chat_with_a_placed_file(stack, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(stack.home))
+    from persistence_assembly import open_persistence, profile_scope
+    store = open_persistence(profile_scope(home=stack.home))
+    seed_session(store, SID, "discord", system_prompt="sys")
+    assert stack.hosts.gateway_only(stack.home, SID, False) is False            # noted as new: a placed file
+    return store
+
+
+def _transcript(store):
+    return [row.as_openai_message()["content"] for row in store.messages.read_conversation(SID)]
+
+
+def test_a_delivery_whose_marker_cannot_be_written_is_not_mirrored_and_says_so(tmp_path, monkeypatch, caplog):
+    """Prism a293dea87058 (operator ruling: the marker first, fail visibly). The marker's write fails though its
+    folder can be written. The delivery was written without it, and the chat was placed as new without the
+    message. Now nothing is written, the mirror answers False and warns, and the send path does not say
+    "mirrored"."""
     async def steps(stack):
-        monkeypatch.setenv("HERMES_HOME", str(stack.home))
-        from persistence_assembly import open_persistence, profile_scope
-        store = open_persistence(profile_scope(home=stack.home))
-        seed_session(store, SID, "discord", system_prompt="sys")
-        assert stack.hosts.gateway_only(stack.home, SID, False) is False        # noted as new: a placed file
+        store = _new_chat_with_a_placed_file(stack, monkeypatch)
+        (stack.home / host_pin.MIRRORED_DIR).mkdir(mode=0o700)
+
+        def full(self, *args, **kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        with monkeypatch.context() as patched:
+            patched.setattr(type(stack.home), "touch", full)
+            with caplog.at_level("WARNING", logger="gateway.mirror"):
+                assert mirror.mirror_to_session(
+                    "discord", "123", "your flight is at 07:40", role="user", session_id=SID) is False
+            patched.setattr(mirror, "_find_session_id", lambda *found, **more: SID)
+            assert send._mirror_sent_message("discord", "123", "your flight is at 07:40", None) is False
+        assert "marker could not be written" in caplog.text
+        assert host_pin.was_mirrored(stack.home, SID) is False
+        assert _transcript(store) == []
+        assert stack.hosts.gateway_only(stack.home, SID, False) is False        # still new: nothing is in it
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_marker_whose_delivery_is_not_written_still_ends_the_new_chat(tmp_path, monkeypatch):
+    """The other order of the same two writes: the marker is there and the append fails. The chat is treated as
+    having history, and is not placed."""
+    async def steps(stack):
+        store = _new_chat_with_a_placed_file(stack, monkeypatch)
+
+        def broken(*found):
+            raise RuntimeError("database is locked")
+        monkeypatch.setattr(mirror, "_append_to_sqlite", broken)
+        assert mirror.mirror_to_session(
+            "discord", "123", "your flight is at 07:40", role="user", session_id=SID) is False
+        assert host_pin.was_mirrored(stack.home, SID) is True
+        assert _transcript(store) == []
+        assert stack.hosts.gateway_only(stack.home, SID, False) is True
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_delivery_is_in_the_transcript_whenever_its_marker_is(tmp_path, monkeypatch):
+    """Prism b9bb2e85d206, as it stands after a293dea87058: where the markers' folder cannot be made, no marker
+    is written and so no delivery is; the mirror answers False. With the folder back, both are written."""
+    async def steps(stack):
+        store = _new_chat_with_a_placed_file(stack, monkeypatch)
         (stack.home / host_pin.MIRRORED_DIR).write_text("")                     # a file where the folder goes
+        assert mirror.mirror_to_session(
+            "discord", "123", "your flight is at 07:40", role="user", session_id=SID) is False
+        assert _transcript(store) == [] and host_pin.was_mirrored(stack.home, SID) is False
+        (stack.home / host_pin.MIRRORED_DIR).unlink()
         assert mirror.mirror_to_session("discord", "123", "your flight is at 07:40", role="user", session_id=SID)
-        assert [row.as_openai_message()["content"] for row in store.messages.read_conversation(SID)] == [
-            "your flight is at 07:40"]
+        assert _transcript(store) == ["your flight is at 07:40"]
         assert stack.hosts.gateway_only(stack.home, SID, True) is True
     go(tmp_path, monkeypatch, steps)
