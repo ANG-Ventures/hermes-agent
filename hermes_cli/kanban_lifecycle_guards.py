@@ -4,7 +4,6 @@ from __future__ import annotations
 import re
 import sqlite3
 import weakref
-from typing import Optional
 
 
 def has_event_gate(body: str | None) -> bool:
@@ -31,32 +30,35 @@ def install(conn: sqlite3.Connection) -> None:
 
 
 def install_session(conn: sqlite3.Connection) -> None:
-    """Per connection, unless ``records.reviews`` is off as it opens: a hand-off that ``tasks_review_handoff*`` made up
-    opens the card's review cycle, with no implementer (ontology D1 A2). A TEMP trigger, because in the file it would
-    break every writer without the function. It names no record table and the function never raises in ``shadow``, so
-    a cycle that cannot be written does not fail the status write."""
+    """Per connection, unless ``records.reviews`` is off as it opens: a status written without an event, and a hand-off
+    that ``tasks_review_handoff*`` made up, bring the card's review rows up to date (ontology D1 A2). TEMP triggers,
+    because in the file they would break every writer without the function. They name no record table and the function
+    raises nothing, so a row that cannot be written does not fail the status write."""
     from hermes_cli import record_switch
 
     if record_switch.mode("reviews") == "off":
         return
-    from hermes_cli.kanban_records_reviews import record_entry
+    from hermes_cli.kanban_records_reviews import raw_move
 
     own = weakref.ref(conn)   # the connection owns the function: no cycle that keeps it open
 
-    def entered(task_id: str, event_id: int, reviewer: Optional[str], at: int) -> None:
+    def seen(task_id: str) -> None:
         caller = own()
         if caller is not None:
-            record_entry(caller, task_id, event_id, reviewer, at)
+            raw_move(caller, task_id)
 
-    conn.create_function("kanban_review_entry", 4, entered)
+    conn.create_function("kanban_review_moved", 1, seen)
     conn.execute("""
-        CREATE TEMP TRIGGER IF NOT EXISTS kanban_review_cycle_entry
+        CREATE TEMP TRIGGER IF NOT EXISTS kanban_review_left
+        AFTER UPDATE OF status ON main.tasks WHEN OLD.status IS NOT NEW.status AND NEW.status != 'review'
+        BEGIN SELECT kanban_review_moved(NEW.id); END
+    """)
+    conn.execute("""
+        CREATE TEMP TRIGGER IF NOT EXISTS kanban_review_entered
         AFTER INSERT ON main.task_events
         WHEN CASE WHEN NEW.kind = 'review_requested' AND json_valid(NEW.payload)
                   THEN json_extract(NEW.payload, '$.source') = 'lifecycle_entry_repair' ELSE 0 END
-        BEGIN
-            SELECT kanban_review_entry(NEW.task_id, NEW.id, json_extract(NEW.payload, '$.reviewer'), NEW.created_at);
-        END
+        BEGIN SELECT kanban_review_moved(NEW.task_id); END
     """)
 
 

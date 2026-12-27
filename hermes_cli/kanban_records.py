@@ -2,7 +2,7 @@
 
 * :func:`write`: the one way a kernel write adds its record rows, under ``records.<name>``
   (:mod:`hermes_cli.record_switch`).
-* :func:`journal_at_commit`: what a refused record must not leave in the recovery journal.
+* :func:`journal`: what a refused record must not leave in the recovery journal.
 * :func:`read_everywhere` and the two errors: a read is complete or it raises, never an empty answer for a board that
   could not be read.
 * ``hermes kanban records ...``: each record module adds its verbs in :func:`setup_parser`.
@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import contextvars
 import json
 import logging
 import os
@@ -41,9 +40,9 @@ _SPARE_PAGES, _SPARE_BYTES = 4096, 64 << 20
 _DAMAGED: set[Optional[str]] = set()   # board files in which this process found a damaged page
 
 
-def _leave_room(conn: sqlite3.Connection, path: Optional[str]) -> None:
-    """Raise when the board file is near its page limit or its disk near full. SQLite answers a full file by dropping
-    the caller's whole transaction, and no savepoint survives that: a shadow row must not take the last pages."""
+def leave_room(conn: sqlite3.Connection, path: Optional[str]) -> None:
+    """Raise when the board file is near its page limit or its disk near full. Called with the record written and not
+    yet committed: its rows, however large, never take the last pages from a later board write."""
     limit, used, free = (conn.execute(f"PRAGMA {p}").fetchone()[0]
                          for p in ("max_page_count", "page_count", "freelist_count"))
     if limit - used + free < _SPARE_PAGES or (
@@ -51,41 +50,53 @@ def _leave_room(conn: sqlite3.Connection, path: Optional[str]) -> None:
         raise sqlite3.OperationalError("the board file or its disk is almost full")
 
 
-def _failed(name: str, exc: Exception) -> None:
+def failed(name: str, exc: BaseException) -> None:
     _log.warning("kanban records: %s failed in shadow, its rows are rolled back (%s: %s)", name, type(exc).__name__, exc)
 
 
-def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_statement: bool = False) -> None:
-    """Run ``fn``, which writes rows of record ``name``, inside the caller's transaction. ``off``: nothing.
-    ``shadow``: a failure rolls ``fn`` back, logs one line, and the board write stands. ``on``: it fails the write.
-
-    A savepoint does not help against a damaged page: SQLite then refuses every later write of the transaction, the
-    board's too. That costs one board write; after it this process writes no shadow row to the file.
-
-    ``in_statement``: called by a trigger, while the board's own statement runs. SQLite takes no savepoint there, so
-    ``fn`` may write with one statement only, which undoes itself."""
-    mode = record_switch.mode(name)
-    if mode == "off":
-        return
-    if mode == "on":
-        fn()
-        return
-    from hermes_cli import kanban_db as kb
+def attempt(conn: sqlite3.Connection, name: str, fn: Callable[[Optional[str]], object],
+            catch: type[BaseException] = Exception) -> None:
+    """``fn(the board's file)``; whatever it raises is one log line. After a damaged page this process writes no more
+    rows of any record to that file."""
     from hermes_cli.kanban_db_connect import _main_db_file
 
     path = _main_db_file(conn)
     if path in _DAMAGED:
         return
     try:
-        _leave_room(conn, path)
-        with contextlib.nullcontext() if in_statement else kb.write_txn(conn, allow_nested=True):
-            fn()
-    except Exception as exc:
+        fn(path)
+    except catch as exc:
         if getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_CORRUPT:
             _DAMAGED.add(path)
-        if not in_statement and not conn.in_transaction:
-            raise   # SQLite dropped the caller's transaction too (an I/O error): its write is gone, say so
-        _failed(name, exc)
+        failed(name, exc)
+
+
+def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object],
+          needed: Optional[Callable[[], bool]] = None) -> None:
+    """Run ``fn``, which writes rows of record ``name``. ``off``: nothing. ``on``: now, in the caller's transaction, and
+    a failure fails the board write. ``shadow``: :func:`write_after`."""
+    mode = record_switch.mode(name)
+    if mode == "on":
+        fn()
+    elif mode == "shadow":
+        write_after(conn, name, fn, needed)
+
+
+def write_after(conn: sqlite3.Connection, name: str, fn: Callable[[], object],
+                needed: Optional[Callable[[], bool]] = None) -> None:
+    """Run ``fn`` in a transaction of its own once the caller's has committed, so that nothing it meets (a full file, a
+    damaged page, an I/O error, its own bug) can take the board write with it: a failure rolls ``fn`` back and logs one
+    line. A process that dies between the two commits leaves no row. ``needed``, called before the lock: is there
+    anything to write."""
+    from hermes_cli.kanban_db_connect import on_commit
+    from hermes_cli.sqlite_util import write_txn
+
+    def rows(path: Optional[str]) -> None:
+        if needed is None or needed():
+            with write_txn(conn):
+                fn()
+                leave_room(conn, path)
+    on_commit(conn, lambda: attempt(conn, name, rows))
 
 
 def prepare(name: str, fn: Callable[[], Optional[T]]) -> Optional[T]:
@@ -99,44 +110,31 @@ def prepare(name: str, fn: Callable[[], Optional[T]]) -> Optional[T]:
     except Exception as exc:
         if mode == "on":
             raise
-        _failed(name, exc)
+        failed(name, exc)
         return None
 
 
-# The kanban journal is a file: a rollback does not take its lines back. In ``on`` a refused record rolls back a whole
-# board write, so a verb that journals before its record holds its lines until the commit.
-_AT_COMMIT: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_journal_at_commit", default=False)
-
-
-@contextlib.contextmanager
-def journal_at_commit(conn: sqlite3.Connection) -> Iterator[None]:
-    """Put it around a verb's ``write_txn``. Changes nothing unless a record switch is ``on``. Inside a caller's
-    transaction it holds nothing: the caller's later lines would overtake the held ones."""
-    token = _AT_COMMIT.set(not conn.in_transaction and "on" in record_switch.modes().values())
-    try:
-        yield
-    finally:
-        _AT_COMMIT.reset(token)
-
-
 def journal(conn: sqlite3.Connection, line: Callable[[], object]) -> None:
-    """Write a journal line now, or once the transaction commits (:func:`journal_at_commit`), in the same order."""
-    if not _AT_COMMIT.get():
-        line()
-        return
-    from hermes_cli.kanban_db_connect import on_commit
+    """Write a journal line now. The kanban journal is a file: a rollback does not take its lines back, and with a
+    record switch ``on`` a refused record rolls a whole board write back. So then every line of a transaction, a nested
+    verb's too, waits for the commit, in order; a rollback drops them."""
+    from hermes_cli.kanban_db_connect import _POST_COMMIT, on_commit
 
-    on_commit(conn, line)
+    if id(conn) in _POST_COMMIT and "on" in record_switch.modes().values():
+        on_commit(conn, line)
+    else:
+        line()
 
 
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
-_NESTED_FENCE = re.compile(r"[ \t>*+\-\d.)]*(?:`{3,}(?!.*`)|~{3,})")
 
 
-def prose_lines(body: str) -> Iterator[str]:
-    """The lines of a comment outside its code blocks. A fence inside a list item or a quote ends the read: where such
-    a block closes depends on its container, and a quoted record must never pass for the writer's own."""
-    fence = ""
+def coverage_records(body: str) -> list[dict]:
+    """The ``review_coverage:`` records of a comment: lines that start with it, outside a code block. A quoted or
+    fenced record is somebody else's words."""
+    from hermes_cli.kanban_db import _review_coverage_payload
+
+    out, fence = [], ""
     for line in body.splitlines():
         m = _FENCE.match(line)
         if fence:
@@ -146,20 +144,7 @@ def prose_lines(body: str) -> Iterator[str]:
         if m and not (m[1][0] == "`" and "`" in m[2]):
             fence = m[1]
             continue
-        if not m and _NESTED_FENCE.match(line):
-            return
-        if not line.expandtabs(4).startswith("    "):
-            yield line
-
-
-def coverage_lines(body: str) -> list[tuple[str, dict]]:
-    """``(JSON as posted, record)`` of each ``review_coverage:`` line of a comment: lines that start with it, outside a
-    code block. A quoted or fenced record is somebody else's words."""
-    from hermes_cli.kanban_db import _review_coverage_payload
-
-    out = []
-    for line in prose_lines(body):
-        payload = _review_coverage_payload(line)
+        payload = None if line.startswith(("    ", "\t")) else _review_coverage_payload(line)
         if payload is None:
             continue
         try:
@@ -167,12 +152,8 @@ def coverage_lines(body: str) -> list[tuple[str, dict]]:
         except ValueError:
             continue
         if isinstance(record, dict):
-            out.append((payload, record))
+            out.append(record)
     return out
-
-
-def coverage_records(body: str) -> list[dict]:
-    return [record for _payload, record in coverage_lines(body)]
 
 
 def caller_proof() -> tuple[str, str]:

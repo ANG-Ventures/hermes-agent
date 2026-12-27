@@ -7945,7 +7945,7 @@ def assign_task(
                 f"(changes_requested, status ready) or land/close the PR first."
             )
     implementer = None
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with write_txn(conn):
         # Judge before any write, under the writer lock: the route the card
         # ends on is ``profile``'s (a send-back only moves the assignee), and
         # a pin cleared since the preflight is seen here (Prism 5df499a16242,
@@ -8009,8 +8009,6 @@ def assign_task(
                 "implementer": _review_handoff_implementer(conn, task_id),
                 "reviewer": profile, "handed_from": row["assignee"],
             }, run_id=replaced["run_id"] if replaced else None)
-        if not restored:
-            _krv.record_assigned(conn, task_id, profile, status=row["status"])
     # Observer fires AFTER commit so subscribers see durable state.
     notify_task_updated(conn, task_id, ("assignee", "status") if sends_back else ("assignee",))
     return True
@@ -9631,16 +9629,18 @@ def _append_event(
                 "UPDATE task_events SET run_id=?,payload=?,actor_profile=?,actor_session_id=? WHERE id=?",
                 (run_id, _json_or_null(payload), actor_profile, actor_session_id, provisional[0]),
             )
+            _krv.moved(conn, task_id, kind, provisional[0])
             _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=min(time.time(), provisional[2] + 0.999))
             return
     now = time.time()
-    conn.execute(
+    cur = conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at, "
         "actor_profile, actor_session_id, boottime, boot_id) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (task_id, run_id, kind, _json_or_null(payload), int(now), actor_profile, actor_session_id,
          boot[0] if boot else None, boot[1] if boot else None),
     )
+    _krv.moved(conn, task_id, kind, cur.lastrowid)
     # Append-only mutation journal (card t_357330bf), stamped with the row's second. This is the single choke
     # point every lifecycle mutation already flows through, so journaling here
     # covers every event kind -- including ones added later -- without touching
@@ -10094,7 +10094,7 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     from hermes_cli import kanban_after_merge as _am
     _am.release_prless_closed_parents(conn)
     promoted = 0
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with write_txn(conn):
         todo_rows = conn.execute(
             "SELECT id, status, assignee, consecutive_failures, max_retries "
             "FROM tasks WHERE status IN ('todo', 'blocked')"
@@ -10126,8 +10126,6 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
                 resume_status = _resume_status_from_events(conn, task_id)
                 if resume_status == "ready" and is_human_reviewer(row["assignee"]):
                     continue
-                if resume_status == "review":
-                    _krv.record_resume(conn, task_id)
                 if cur_status == "blocked":
                     # At the breaker limit, no auto-recovery (else block ->
                     # recover -> respawn -> exhaust -> block forever). The
@@ -13155,7 +13153,7 @@ def complete_task(
                                     routed=routed_own, abandoned=bind_abandoned, query_fn=_closed_query)
     if acceptance is False:
         return False
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with write_txn(conn):
         # Parent completion is a hard invariant even for direct human review
         # approval. A parent may have been reopened after this task entered
         # ``review`` or ``running``.
@@ -13310,8 +13308,6 @@ def complete_task(
         from hermes_cli import kanban_artifact_pointer as _kap
         _kap.stamp(conn, task_id)
         _append_event(conn, task_id, "completed", completed_payload, run_id=run_id)
-        approved = (prior_status == "review" or review_claimed) and not superseded_by and not external
-        _krv.record_end(conn, task_id, _krv.APPROVED if approved else _krv.WITHDRAWN, "completed")
     # Prose-scan the summary + result for t_<hex> references that do
     # not resolve. Advisory — does not block the completion. Runs in
     # its own txn so the completion itself is already durable by the
@@ -14890,7 +14886,7 @@ def block_task(
         except ValueError as exc:
             raise BlockRefused(str(exc)) from None
     recurrences = 0
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with write_txn(conn):
         cur_row = conn.execute(
             "SELECT status, block_kind, block_recurrences, claim_lock, current_run_id FROM tasks WHERE id = ?",
             (task_id,),
@@ -15155,7 +15151,6 @@ def block_task(
                 },
                 run_id=run_id,
             )
-        _krv.record_end(conn, task_id, _krv.WITHDRAWN, *_krv.BLOCKS)
         _blocked_task = get_task(conn, task_id)
     _fire_kanban_lifecycle_hook(
         "kanban_task_blocked",
@@ -15936,7 +15931,7 @@ def _request_review_txn(
     inside the txn; the caller discards staged copies on rollback).
     ``negative_result`` ({policy, match}) is recorded in the same txn so a
     failed audit write rolls the transition back instead of orphaning it."""
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with write_txn(conn):
         if not _parents_satisfied(conn, task_id):
             return _ret(False, "parent dependencies are not satisfied")
         trow = conn.execute(
@@ -16069,7 +16064,6 @@ def _request_review_txn(
                 if not _neg.draft_note_fits(cmds):
                     _insert_comment(conn, task_id, "kanban", _neg.draft_note_comment(cmds), int(time.time()))
         _append_event(conn, task_id, "review_requested", payload, run_id=run_id)
-        _krv.record_review(conn, task_id, implementer, reviewer, status=trow["status"], run_id=trow["current_run_id"])
         if negative_result is not None:
             _append_event(
                 conn, task_id, "review_negative_result",
@@ -16525,7 +16519,7 @@ def request_changes(
     # an unreadable head writes nothing and refuses nothing. A nested send-back is
     # inside the caller's write txn, so it skips the network read.
     routed_head, routed_pr = (None, None) if nested else _send_back_routed_head(conn, task_id)
-    caller = _krv.caller()
+    _krv.route(conn, task_id, routed_head, routed_pr)
 
     opened: list[int] = []
     posted: list[tuple[int, int, int]] = []  # (comment_id, run_id, created_at)
@@ -16675,9 +16669,6 @@ def request_changes(
             },
             run_id=run_id,
         )
-        _krv.record_send_back(conn, task_id, run_id=run_id, routed=(routed_head, routed_pr),
-                              machine=kind == OPERATOR_KIND_MACHINE, coverage=coverage_text or None,
-                              comment_id=posted[0][0] if posted else None, caller=caller)
         if operator_reason is not None:
             by_profile, _sid = _event_actor()
             bound = _EVENT_ACTOR.get()
@@ -16701,7 +16692,7 @@ def request_changes(
         return True, implementer
 
     try:
-        with _krec.journal_at_commit(conn), write_txn(conn, allow_nested=nested):
+        with write_txn(conn, allow_nested=nested):
             ok, detail = _in_txn()
             # A refusal rolls back everything this call wrote: the opened
             # claim AND a posted coverage comment the gate just rejected
@@ -16830,7 +16821,7 @@ def request_sendback(
     for key in ("implementer", "reviewer", *RESUME_PHASE_KEYS):
         record.pop(key, None)
 
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with write_txn(conn):
         row = conn.execute(
             "SELECT status, assignee, current_run_id FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
@@ -16879,7 +16870,6 @@ def request_sendback(
                 {**record, "delivery": "requeued", "status": status,
                  "resume_status": status, **extra},
             )
-            _krv.record_end(conn, task_id, _krv.CHANGES_REQUESTED, SENDBACK_EVENT_KIND)
             return True, "requeued"
         if status == "review":
             implementer = _review_handoff_implementer(conn, task_id)
@@ -16900,7 +16890,6 @@ def request_sendback(
                 {**record, "delivery": "requeued", "status": new_status,
                  "resume_status": new_status, "implementer": implementer},
             )
-            _krv.record_end(conn, task_id, _krv.CHANGES_REQUESTED, SENDBACK_EVENT_KIND)
             return True, "requeued"
         return False, f"task is {status!r}; a sendback needs running/ready/todo/review"
 
@@ -17084,7 +17073,7 @@ def reopen_task(
     # OPEN goes back to the review lane -- owned by kanban.review_assignee --
     # where the review-card closer completes it on REST merged=true.
     review_assignee = configured_review_assignee() if to_status == "review" else None
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with write_txn(conn):
         if _task_status(conn, task_id) != "done":
             return False, f"task {task_id} changed state concurrently; retry"
         candidate_run = conn.execute(
@@ -17141,7 +17130,6 @@ def reopen_task(
                 **({"assignee": review_assignee} if review_assignee else {}),
             },
         )
-        _krv.record_reopened(conn, task_id, to_status, review_assignee)
 
         # This task is no longer ``done``, so any child promoted on that
         # premise now violates the invariant the dispatcher trusts: a ``ready``
@@ -17388,7 +17376,7 @@ def unblock_task(
     state) holds for the rest of this function's lifetime.
     """
     now = int(time.time())
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with write_txn(conn):
         if expect_card_text is not None:
             row = conn.execute("SELECT title, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None or tuple(row) != expect_card_text:
@@ -17417,8 +17405,6 @@ def unblock_task(
             if landing_status == "ready" and resume_status == "review"
             else landing_status
         )
-        if new_status == "review":
-            _krv.record_resume(conn, task_id)
         # ``block_kind``/``block_recurrences`` deliberately survive the unblock:
         # resetting them is the amnesia that let cron-unblock <-> re-block loop
         # unbounded; only complete_task clears them. ``consecutive_failures``
@@ -17755,7 +17741,7 @@ def triage_resolve_task(
     from hermes_cli.kanban_ruling_citation import validate_fields
     validate_fields(conn, [("reason", reason)])
     now = int(time.time())
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with write_txn(conn):
         row = conn.execute(
             "SELECT status FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
@@ -17834,8 +17820,6 @@ def triage_resolve_task(
             {"to": to, "reason": reason, "actor": actor},
             run_id=run_id,
         )
-        if to != "todo":
-            _krv.record_end(conn, task_id, _krv.WITHDRAWN, "triage_resolved")
     # Outside the txn (recompute_ready opens its own IMMEDIATE txn). Resolving
     # to ``todo`` promotes straight to ``ready`` when parents allow; resolving
     # to ``done``/``archived`` unblocks any children this card was stranding.
@@ -18005,7 +17989,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
     # it was never signalled, and its workspace was reaped. Inside the txn a
     # later stamp is fenced by _set_worker_pid's run check (the run is ended
     # below) and the spawner terminates that orphan.
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with write_txn(conn):
         if reparent:
             _reparent_children(conn, task_id, reparent)
         elif not release_children:
@@ -18037,7 +18021,6 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
         from hermes_cli import kanban_artifact_pointer as _kap
         _kap.stamp(conn, task_id)   # t_328f78fc: survives retention of the rows it reads
         _append_event(conn, task_id, "archived", None, run_id=run_id)
-        _krv.record_end(conn, task_id, _krv.WITHDRAWN, "archived")
     # Stop the worker before its workspace is reaped below. Same identity-checked
     # host-local termination the reclaim paths use. Reap ONLY on proven death:
     # a host-local termination that reports ``terminated``. Anything else keeps
