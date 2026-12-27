@@ -113,10 +113,11 @@ def _reset_resume(entry: SessionEntry) -> None:
 
 
 def stamp_cut_turn(entry: SessionEntry, turn_started_at: Optional[datetime] = None) -> None:
-    """Record on a resume mark when the turn it stands for started: the later of the caller's clock
-    and the turn marker's (an in-band follow-up runs on its opener's marker). With neither, a
-    re-mark keeps the start it had."""
-    known = [at for at in (turn_started_at, entry.active_turn_started_at) if at is not None]
+    """Record on a resume mark when the turn it stands for started: the latest of the caller's
+    clock, the turn marker's (an in-band follow-up runs on its opener's marker) and the start already
+    recorded (a re-mark never moves it back; ``RESUME_RESET`` clears it with the mark)."""
+    known = [at for at in (turn_started_at, entry.active_turn_started_at, entry.resume_turn_started_at)
+             if at is not None]
     if known:
         entry.resume_turn_started_at = max(known, key=datetime.timestamp)
 

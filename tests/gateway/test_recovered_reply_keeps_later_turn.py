@@ -112,8 +112,10 @@ async def test_earlier_reply_still_waiting_does_not_hold_the_resume(cut, tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_in_band_follow_up_is_judged_by_its_own_start(cut, tmp_path, monkeypatch):
-    """A queued follow-up runs on its opener's turn marker, so the marker's start predates the opener's reply."""
+@pytest.mark.parametrize("unclean", [False, True])
+async def test_in_band_follow_up_is_judged_by_its_own_start(cut, tmp_path, monkeypatch, unclean):
+    """A queued follow-up runs on its opener's turn marker, so the marker's start predates the opener's reply.
+    *unclean*: the process died after the drain mark with that marker still set."""
     runner, entry = cut
     runner.session_store.mark_turn_active(entry.session_key)
     entry.active_turn_started_at = entry.active_turn_started_at.fromtimestamp(
@@ -121,6 +123,9 @@ async def test_in_band_follow_up_is_judged_by_its_own_start(cut, tmp_path, monke
     _owe(entry, "earlier answer", age=600)
     _running(runner, entry, age=27)
     assert runner._mark_resume_pending_for_shutdown(entry.session_key, interrupted=True)[0]
+    if unclean:
+        assert entry.active_turn_token
+        assert await runner._recover_unclean_sessions() == (0, 0)
     assert await _boot(tmp_path, monkeypatch) == (1, ["earlier answer"])
 
 
