@@ -693,14 +693,15 @@ def reach(tmp_path, monkeypatch):
     return reach
 
 
-async def _posted(adapter, *questions):
+async def _posted(adapter, *questions, blocking=None):
     """``questions`` as a turn that a wake started asks them in a thread: its source names no guild."""
     from gateway.run_turn_runner_clarify_delivery import ask_poster
     source = _source(chat_name="Daemonarchy / #apollo / Fleet")
     assert source.guild_id is None
     ctx = SimpleNamespace(_status_chat_id=str(THREAD), source=source, session_key="s", _status_thread_metadata=None)
     runner = SimpleNamespace(_ctx=ctx, _status_adapter_now=lambda: adapter)
-    await ask_poster(runner, None, [{**q, "blocking": True} for q in questions])()
+    await ask_poster(runner, None, [
+        {**q, "blocking": b} for q, b in zip(questions, blocking or [True] * len(questions))])()
 
 
 @pytest.mark.asyncio
@@ -712,6 +713,26 @@ async def test_a_question_of_a_woken_turn_in_a_thread_is_texted_with_the_link_to
     assert [(q.link, q.where) for q in reach.questions.values()] == [
         ("https://discord.com/channels/9/555/9001", "Discord, Daemonarchy / #apollo / Fleet"),
         ("https://discord.com/channels/9/555", "Chat Daemonarchy / #apollo / Fleet on Discord")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card_fails,blocking,link", [
+    (True, (True, False), "https://discord.com/channels/9/555"),  # typed after the second card, whose id comes back
+    (False, (True, False), "https://discord.com/channels/9/555/9001"),
+    (False, (False, True), "https://discord.com/channels/9/555"),
+    (False, (True, True), "https://discord.com/channels/9/555")])
+async def test_the_link_is_a_message_only_when_that_message_holds_every_blocking_question(
+        reach, monkeypatch, card_fails, blocking, link):
+    adapter = _adapter()
+    adapter.channel.id, adapter.channel.guild = THREAD, SimpleNamespace(id=9)
+    send = ask_buttons.send
+
+    async def first_card_fails(adapter, chat_id, question, **kw):
+        return None if card_fails and question["question"] == "Ship?" else await send(adapter, chat_id, question, **kw)
+
+    monkeypatch.setattr(ask_buttons, "send", first_card_fails)
+    await _posted(adapter, _question("Ship?"), _question("Pay?"), blocking=blocking)
+    assert [q.link for q in reach.questions.values()] == [link]
 
 
 @pytest.mark.asyncio

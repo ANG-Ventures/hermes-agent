@@ -6993,7 +6993,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     ) -> SendResult:
         """``clarify(wait=false)``: one message per question, with buttons that never expire
         (``ask_buttons.py``). Irreversible questions, and every question whose buttons cannot be used,
-        share one typed message. Returns the first failure, else the first message."""
+        share one typed message. Returns the first failure, else the first message, whose ``raw_response["questions"]``
+        are the questions it holds."""
         typed, results = [], []
         for question in questions:
             sent = None if question["irreversible"] else await ask_buttons.send(
@@ -7001,11 +7002,14 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             if sent is None:
                 typed.append(question)
             else:
-                results.append(sent)
+                results.append((sent, [question]))
         if typed:
-            results.append(await super().send_ask(
-                chat_id, typed, source=source, session_key=session_key, metadata=metadata))
-        return next((r for r in results if not r.success), results[0])
+            results.append((await super().send_ask(
+                chat_id, typed, source=source, session_key=session_key, metadata=metadata), typed))
+        result, held = next((r for r in results if not r[0].success), results[0])
+        raw = result.raw_response if isinstance(result.raw_response, dict) else {}
+        result.raw_response = {**raw, "questions": held}
+        return result
 
     async def chat_link(self, chat_id: str) -> str:
         channel = await self._resolve_channel(chat_id)

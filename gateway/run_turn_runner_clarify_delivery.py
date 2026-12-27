@@ -260,11 +260,10 @@ def ask_poster(runner, adapter, questions) -> Callable[[], Any]:
             metadata=ctx._status_thread_metadata)
         if not result.success:
             logger.warning("Question could not be posted (session=%s): %s", ctx.session_key, result.error)
-        # Discord gives each question with buttons its own message and names the first one only. Irreversible ones
-        # share one message.
-        blocking = [q.get("blocking") for q in questions]
-        await asked.posted(ctx.source, result, adapter=poster, exact=all(q.get("irreversible") for q in questions) or (
-            not any(q.get("irreversible") for q in questions) and bool(blocking[0]) and not any(blocking[1:])))
+        # An adapter that posts several messages names one of them, and the questions that one holds.
+        held = result.raw_response.get("questions", questions) if isinstance(result.raw_response, dict) else questions
+        await asked.posted(ctx.source, result, adapter=poster,
+                           exact=all(any(q is h for h in held) for q in questions if q.get("blocking")))
     return post
 
 

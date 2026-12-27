@@ -716,23 +716,22 @@ async def test_the_link_is_the_chat_when_the_message_may_not_hold_the_question(f
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kinds,blocking,exact", [
-    ((True, False), (True, True), False), ((True, True), (True, True), True),
-    ((False, False), (True, True), False),  # one message each: he may still need the second
-    ((False, False), (True, False), True), ((False, False), (False, True), False)])
-async def test_only_a_message_with_every_blocking_question_is_exact(monkeypatch, kinds, blocking, exact):
+@pytest.mark.parametrize("held,blocking,exact", [
+    (None, (True, True), True),  # the adapter posts one message
+    ((0,), (True, True), False), ((0,), (True, False), True), ((1,), (True, False), False), ((0, 1), (True, True), True)])
+async def test_only_a_message_with_every_blocking_question_is_exact(monkeypatch, held, blocking, exact):
     from gateway import run_turn_runner_clarify_delivery as delivery
     got = []
 
     async def posted(self, source, result, *, exact=True, adapter=None):
         got.append(exact)
 
-    async def send_ask(*args, **kwargs):
-        return SendResult(success=True, message_id="2")
+    async def send_ask(_chat_id, questions, **kwargs):
+        raw = None if held is None else {"questions": [questions[i] for i in held]}
+        return SendResult(success=True, message_id="1", raw_response=raw)
 
     monkeypatch.setattr(delivery.Asked, "posted", posted)
     ctx = SimpleNamespace(_status_chat_id="7", source=SOURCE, session_key="s", _status_thread_metadata=None)
     runner = SimpleNamespace(_ctx=ctx, _status_adapter_now=lambda: SimpleNamespace(send_ask=send_ask))
-    await delivery.ask_poster(runner, None, [
-        {"question": "Q?", "irreversible": k, "blocking": b} for k, b in zip(kinds, blocking)])()
+    await delivery.ask_poster(runner, None, [{"question": "Q?", "irreversible": False, "blocking": b} for b in blocking])()
     assert got == [exact]
