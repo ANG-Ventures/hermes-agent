@@ -13,8 +13,9 @@ import pytest
 from hermes_cli import kanban_db as kb, kanban_linear_mask as km, kanban_linear_out as lo
 from hermes_cli import kanban_linear_secret_release as sr
 from tests.hermes_cli import test_kanban_linear_masked_texts as masked_tests
+from tests.hermes_cli.test_kanban_linear_checkpoint import matched
 from tests.hermes_cli.test_kanban_linear_checkpoint_bootstrap import _iid
-from tests.hermes_cli.test_kanban_linear_checkpoint_withheld_texts import SECRET, _witness
+from tests.hermes_cli.test_kanban_linear_checkpoint_withheld_texts import SECRET, _cold, _show, _witness
 from tests.hermes_cli.test_kanban_linear_masked_texts import (
     BODY, LINE, OTHER, SENT, VALUE, _body, _config, _cut, _gate, _no_secret, _priority, _sync, _texts)
 from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE
@@ -273,6 +274,21 @@ def test_1b70c2eb0f57_a_value_is_taken_as_it_stands_in_the_text(fake):
     assert "https://ab" in km._matches('"password": "https://ab"')[1]
 
 
+@pytest.mark.parametrize("line", ['"password": "{}"', "password: {}", "client_secret={}"])
+@pytest.mark.parametrize("value", ["ab:__c", "ab://c"])
+def test_1b70c2eb0f57_so_is_one_beside_an_address_elsewhere_in_the_text(fake, line, value):
+    """The rules are asked a second time with every ``://`` replaced; that is undone where it was done, nowhere else."""
+    text = f"one\nsee https://x.example/a\n{line.format(value)}\nDB_PASSWORD={VALUE}"
+    assert km._matches(text)[1] == {value, VALUE}
+    _, values, rests = km._matches(same := f"{line.format(value)} at https://y.example/b")
+    assert value in values and all(rest in same for rest in rests)
+    card = _card("job", text)
+    _sync()
+    _edit(card, body=f"one\ntwo\nUse {value} now")   # a short value, found again as it stands only
+    _sync()
+    assert fake.issues[_iid(fake, card)]["description"] == _cut("one\ntwo") and value not in fake.sent_text()
+
+
 def _imported(card, body):
     """What the card would get for ``body`` in Linear, read as the transport reads it."""
     with contextlib.closing(kb.connect()) as conn:
@@ -297,17 +313,47 @@ def test_dc7601df44d3_an_edit_that_was_not_taken_in_leaves_nothing_that_undoes_a
     assert _imported(card, theirs) == (BODY + "\nBehind it.").replace("Fix", "Check")
 
 
-def test_e3d1add01d2b_a_mark_that_may_stand_for_two_texts_is_refused_though_one_is_the_cards_own(fake):
+@pytest.mark.parametrize("theirs", [f"{SENT}\nOne.", SENT.replace("Fix", "Check")], ids=["below the mark", "above it"])
+def test_e3d1add01d2b_a_mark_that_may_stand_for_two_texts_is_refused_though_one_is_the_cards_own(fake, theirs):
     card = _card("job", BODY)
     _sync()
     later = "More.\n" + BODY.replace(VALUE, OTHER) + "\nLast."
     _edit(card, body=later)
     fake.fail_alias["IssueUpdate"] = "synthetic failure"
     assert cli("linear-sync")["exit"] == 3
-    fake.person_edit(_iid(fake, card), description=f"{SENT}\nOne.")
+    fake.person_edit(_iid(fake, card), description=theirs)
     _sync(code=3, clean=False)
     step = cli("linear-release", card, "--stands", "person")
     assert step["exit"] == 2 and lo.REFUSE_MARK in step["stderr"] and _body(card) == later, step
+
+
+def test_an_edit_behind_the_mark_too_long_to_be_masked_is_not_lost_when_the_persons_text_stands(fake):
+    card = _card("job", BODY)
+    _sync()
+    fake.person_edit(_iid(fake, card), description=SENT.replace("Fix", "Check"))
+    _priority(card, 90)
+    _edit(card, body=BODY + "\nBehind it.")
+    _sync(code=3, clean=False)
+    later = f"{BODY}\nAPI_TOKEN={'ab' * km.LONG}"
+    _edit(card, body=later)
+    assert km.mask(later) is None and cli("linear-release", card, "--stands", "person")["exit"] == 0
+    assert _body(card) == later.replace("Fix", "Check")
+    cli("linear-sync")
+    _no_secret(fake)
+    assert "abababab" not in fake.sent_text()
+
+
+def test_fcf8ecd4cacb_a_value_too_long_to_be_masked_stays_hidden_in_a_later_text(fake):
+    value = "ab" * (km.LONG // 2 + 10)
+    card = _card("job", f"Look here.\nDB_PASSWORD={value}")
+    _sync(code=3)
+    _edit(card, body=f"Look here.\nIt used {value}")
+    _comment(card, f"and\n{value} again")
+    _sync(code=3)
+    assert value[:40] not in fake.sent_text() and _gate(card) == lo.REFUSE_PENDING
+    _edit(card, body="Look here.")
+    cli("linear-sync")
+    assert fake.issues[_iid(fake, card)]["description"] == "Look here." and value[:40] not in fake.sent_text()
 
 
 def test_ba22c755b71e_a_text_without_a_mark_that_was_let_stand_is_no_masked_one_later(fake):
@@ -319,6 +365,26 @@ def test_ba22c755b71e_a_text_without_a_mark_that_was_let_stand_is_no_masked_one_
     _edit(card, body="Plain body.")
     _sync()
     assert _state(card) == lo.CONFIRMED and "masked_texts" not in _witness()
+
+
+def test_ba22c755b71e_nor_is_one_with_a_mark_once_it_is_the_cards_own(fake, tmp_path, monkeypatch):
+    """The row that says what the mark stood for is for the conflict: the card's own text hides nothing any more."""
+    card, theirs = _card("job", BODY), f"{SENT}\nOne."
+    _sync()
+    iid = _iid(fake, card)
+    fake.person_edit(iid, description=theirs)
+    _priority(card, 90)
+    _sync(code=3, clean=False)
+    assert cli("linear-release", card, "--stands", "agent")["exit"] == 0
+    _edit(card, body=theirs)
+    _sync()
+    assert _state(card) == lo.CONFIRMED and "masked_texts" not in _witness()
+    fake.person_edit(iid, description=f"{theirs}\nTwo.")
+    _sync()
+    assert _body(card) == f"{theirs}\nTwo." and _state(card) == lo.CONFIRMED   # and nothing old comes back behind it
+    with _cold(tmp_path, monkeypatch):
+        matched()
+        assert _show(card)["task"]["body"] == f"{theirs}\nTwo."
 
 
 # --- the switch ---------------------------------------------------------------------------------------------------

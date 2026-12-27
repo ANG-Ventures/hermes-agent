@@ -77,6 +77,27 @@ def test_no_part_of_a_value_of_the_two_reads_leaves(fake, place, marked, part):
     assert _nothing_leaves(fake, cases * 2, len(cases)) >= marked
 
 
+@pytest.mark.parametrize("glued", ["{}**", "**{}**", "{}|", "_{}_", "{}\u201d", "$({}$"])
+@pytest.mark.parametrize("copy", ["plain", "hex", "base64", "base32"])
+@pytest.mark.parametrize("value", ["WeS#kRD6V!JnLD2d", "K7mN:Q5rP", "K7m=N,Q5|rP"])   # ef31a0e6d300: a sign words are split at
+def test_an_encoded_copy_of_a_value_with_signs_on_a_line_after_the_match_withholds_the_text(board, value, copy, glued):
+    """No rule names this one, so all that is known of it is the word it is part of."""
+    raw = value.encode()
+    seen = {"plain": value, "hex": raw.hex(), "base64": base64.b64encode(raw).decode(), "base32": base64.b32encode(raw).decode()}
+    text = f"Look here.\nit was {{}} before\nDB_PASSWORD={A}\nand {glued.format(value)} too"
+    assert km.mask(text.format("x"))[0] == _cut("Look here.\nit was x before")
+    assert km.mask(text.format(seen[copy])) is None
+
+
+@pytest.mark.parametrize("value,most", [("ab", 2000), (f"{A}{B}\nmore\nDB_PASSWORD=", 160)], ids=["one", "many"])
+def test_more_behind_the_keys_than_can_be_looked_for_withholds_the_text(board, value, most):
+    """A long value costs seconds of work for each text it is looked for in."""
+    rng, text = random.Random(1), "Look here.\nDB_PASSWORD="
+    assert km.mask(text + value * (most // 2))[0] == _cut("Look here.")
+    long = text + "".join(value if value == "ab" else _like(value[:24], rng) + value[24:] for _ in range(most + 20))
+    assert egress_rules(long) and km.mask(long) is None
+
+
 # --- random texts -------------------------------------------------------------------------------------------------
 
 _LETTERS = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
