@@ -3596,6 +3596,7 @@ delegation:
   max_resumable: 32                         # Per profile, how many such children keep their worktree pinned; the oldest beyond it loses its pin (the record stays).
   auto_resume: false                        # Opt-in: the gateway resumes children stopped by a limit (at its reset) or a restart/crash, at most twice each, silently (no completion while it waits; see delegate_task list), until you stop it, /stop or /new. Spends tokens unattended. Off = you continue them.
   auto_resume_deadline_minutes: 360         # With auto_resume: give up this long after a child's first stop and send the parent one failure.
+  storage_retry: off                        # on = a child whose turn ended because the session database was busy runs that turn again in place (after 15, 45 and 90 s), and stays resumable (AUTO_AT) if every retry fails. Off: the child ends on that failure. Known gap: the retried turn sees images only as text.
   gateway_mode: background                  # Gateway sessions: background | auto | inline. auto = join children inside the turn (one answer) on a messaging chat whose display.interim_assistant_messages is off. See Subagent Delegation → Messaging chats without interim messages.
 ```
 

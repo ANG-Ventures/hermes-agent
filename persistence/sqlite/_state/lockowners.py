@@ -18,12 +18,15 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import stat
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Optional
+
+from persistence.core.errors import LockWait
 
 logger = logging.getLogger("hermes_state_lockowners")
 
@@ -144,7 +147,6 @@ _STACK_SAMPLE_MIN_S = 5.0
 _STACK_MAX_FRAMES = 40
 _LEDGER_SUFFIX = ".lockholders"
 _LEDGER_MAX_AGE_S = 86400.0
-_TIMEOUT_MEMORY_S = 600.0
 _WATCHDOG_TICK_S = 0.5
 # Every recorded hold (>= _HOLD_RECORD_MIN_S) is also appended to <ledger>/history.jsonl so a past
 # stall window can be rebuilt after the per-pid file was overwritten (t_7fe48f0b). Bounded: rotated to
@@ -164,11 +166,11 @@ _holds_lock = threading.Lock()
 # Serializes ledger publication with hold completion: a watchdog "holding" write that lost the race
 # to hold_ended() must not overwrite the "released" record (Prism 147f02dd5e23).
 _publish_lock = threading.Lock()
-_active_holds: Dict[int, dict] = {}
+_active_holds: dict[int, dict] = {}
 _hold_seq = 0
 # Highest hold seq published per ledger dir by THIS process (its own <pid>.json). A descheduled older
 # writer's hold_ended() must not replace a newer writer's record (Prism "reordered publication").
-_published_seq: Dict[str, int] = {}
+_published_seq: dict[str, int] = {}
 # Only names this module writes are ever pruned: <pid>.json and its <pid>.json.<tid>.tmp.
 _LEDGER_NAME_RE = re.compile(r"^\d+\.json(\.\d+\.tmp)?$")
 _DIR_FD_OK = (all(f in os.supports_dir_fd for f in (os.open, os.unlink, os.stat, os.rename))  # os.replace shares rename's renameat
@@ -182,7 +184,6 @@ _watchdog_pid = 0
 # IMMEDIATE by every write that found the watchdog gone (t_6e1c17e7).
 _wake = threading.Event()
 _watchdog_start_lock = threading.Lock()
-_last_timeout: Dict[str, Tuple[float, str]] = {}
 # Bound at import: the watchdog is internal plumbing. Tests (and libraries) that replace
 # ``threading.Thread`` with an inline starter would otherwise run the watchdog loop inside
 # hold_started() while it holds _holds_lock, deadlocking the writer (the 4 tui_gateway reds on #2072).
@@ -286,7 +287,7 @@ def _write_json(target: str, hold: dict, fields: dict) -> None:
     os.replace(tmp, target)
 
 
-def _select_due_holds() -> Optional[List[dict]]:
+def _select_due_holds() -> Optional[list[dict]]:
     """Mark and return holds open >= _HOLD_RECORD_MIN_S; None when no hold is active (watchdog parks)."""
     now = time.monotonic()
     with _holds_lock:
@@ -575,10 +576,10 @@ def _append_history(hold: dict, fields: dict) -> None:
             _safe_debug("state.db lock-holder history append failed", exc_info=True)
 
 
-def ledger_history(db_path, start: float, end: float) -> List[dict]:
+def ledger_history(db_path, start: float, end: float) -> list[dict]:
     """Recorded holds (any pid) that overlapped the wall-clock window [start, end], oldest first.
     Reads history.jsonl.1 then history.jsonl; malformed lines are skipped. Never raises."""
-    out: List[dict] = []
+    out: list[dict] = []
     try:
         ledger = _ledger_dir(db_path)
     except Exception:
@@ -612,7 +613,7 @@ def _pid_alive(pid: int) -> bool:
     return pid_exists_stdlib(pid)
 
 
-def recent_ledger_holders(db_path, window_s: float, *, exclude_pid: Optional[int] = None) -> List[str]:
+def recent_ledger_holders(db_path, window_s: float, *, exclude_pid: Optional[int] = None) -> list[str]:
     """Ledger lines for holds that are still open (live pid) or ended within the last *window_s*."""
     ledger = _ledger_dir(db_path)
     if os.path.islink(ledger):
@@ -622,7 +623,7 @@ def recent_ledger_holders(db_path, window_s: float, *, exclude_pid: Optional[int
     except OSError:
         return []
     now = time.time()
-    found: List[Tuple[float, str]] = []
+    found: list[tuple[float, str]] = []
     for name in names:
         if not name.endswith(".json"):
             continue
@@ -649,28 +650,24 @@ def recent_ledger_holders(db_path, window_s: float, *, exclude_pid: Optional[int
     return [line for _, line in sorted(found, reverse=True)]
 
 
-def last_timeout_holder(db_path) -> Optional[str]:
-    """Holder named by this process's most recent write-lock deadline (last 10 min) on *db_path* only:
-    a multiplexed process serves several profiles' stores, and another store's holder must never
-    reach this one's chat (Prism eb32d69446e1)."""
-    entry = _last_timeout.get(os.path.realpath(os.fspath(db_path)))
-    if entry is None or time.time() - entry[0] > _TIMEOUT_MEMORY_S:
-        return None
-    return entry[1]
-
-
-def describe_write_lock_holders(db_path, window_s: float) -> str:
-    """Current /proc/locks holders (Linux) plus the holder-side ledger, one line; never raises."""
+def write_lock_holder_lines(db_path, window_s: float) -> list[str]:
+    """Current /proc/locks holders (Linux) plus the holder-side ledger; empty when none is known. Never raises."""
     try:
         lines = state_db_write_lock_holders(db_path)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- naming a holder must never replace the write's own error
         lines = []
     try:
         # Own pid included: another SessionDB instance in this process (a multiplexed profile, a
         # housekeeping thread's handle) holds the lock as surely as another process does.
         lines += [line for line in recent_ledger_holders(db_path, window_s) if line not in lines]
-    except Exception:
+    except Exception:  # health: allow BLE001 -- as above
         _safe_debug("state.db lock-holder ledger read failed", exc_info=True)
+    return lines
+
+
+def describe_write_lock_holders(db_path, window_s: float) -> str:
+    """``write_lock_holder_lines`` as one line that says so when no holder is known; never raises."""
+    lines = write_lock_holder_lines(db_path, window_s)
     if lines:
         return " | ".join(lines)
     if not sys.platform.startswith("linux"):
@@ -678,6 +675,46 @@ def describe_write_lock_holders(db_path, window_s: float) -> str:
                 f"{_HOLD_RECORD_MIN_S:.0f}s+ in the last {window_s:.0f}s (/proc/locks is Linux-only)")
     return ("holder unknown: no write-class lock held at the deadline and no Hermes process recorded a "
             f"write-lock hold of {_HOLD_RECORD_MIN_S:.0f}s+ in the last {window_s:.0f}s")
+
+
+_WRITE_PLUMBING_FRAMES = frozenset({
+    "_execute_write", "_execute_transcript_write", "_write_sql", "_write_rowcount", "_attempt", "_do", "wrapped",
+})
+
+
+def write_caller_name() -> str:
+    """Name of the store function that opened this write transaction (for the lock-holder ledger).
+    Diagnostic only: an audit hook that denies frame access (test_handle_diagnostics_unavailable_does_not_block_database)
+    must never block the write, so any failure here is "write"."""
+    frame = None
+    try:
+        frame = sys._getframe(2)
+        for _ in range(6):
+            if frame is None:
+                break
+            if frame.f_code.co_name not in _WRITE_PLUMBING_FRAMES:
+                return frame.f_code.co_name
+            frame = frame.f_back
+        return "write"
+    except Exception:  # health: allow BLE001 -- ledger attribution must not prevent the write
+        return "write"
+    finally:
+        del frame
+
+
+def mutex_holder_detail(db_path, owner: str, patience_s: float) -> str:
+    """*owner*, the in-process holder of the writer mutex, plus who holds the database lock that owner may itself be
+    waiting for. The ledger is read only for a write whose refusal can end a turn: an activity stamp gives up after
+    0.5 s and must stay cheap."""
+    if patience_s < WAITER_ATTRIBUTION_S:
+        return owner
+    return " | ".join([owner, *write_lock_holder_lines(db_path, patience_s + 5.0)])
+
+
+def note_refused_write(exc: sqlite3.OperationalError, write: str, started: float, holder: str) -> sqlite3.OperationalError:
+    """Put the refused write and its holder on *exc*; ``_store_error`` carries them to ``StoreContention.lock_wait``."""
+    exc.lock_wait = LockWait(write, time.monotonic() - started, holder)  # ty: ignore[unresolved-attribute]
+    return exc
 
 
 def log_write_lock_waiter(db_path, waited_s: float, *, lock: str) -> str:
@@ -697,7 +734,6 @@ def log_write_lock_waiter(db_path, waited_s: float, *, lock: str) -> str:
 def log_write_lock_holders(db_path, patience_s: float) -> str:
     """One WARNING naming the write-lock holders at the moment a writer gave up waiting; returns the detail."""
     detail = describe_write_lock_holders(db_path, patience_s + 5.0)
-    _last_timeout[os.path.realpath(os.fspath(db_path))] = (time.time(), detail)
     with contextlib.suppress(Exception):
         logger.warning(
             "state.db write lock unavailable for %.0fs (%s): %s", patience_s, Path(db_path).name, detail

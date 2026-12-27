@@ -631,7 +631,7 @@ Control actions run synchronously in-turn (never backgrounded), are scoped to th
 
 | `resume_mode` | Typical cause | What continuing needs |
 |---|---|---|
-| `AUTO_AT` | usage/rate limit with a reset time, transient provider errors | wait until `failure_resets_at` |
+| `AUTO_AT` | usage/rate limit with a reset time, transient provider errors; with `delegation.storage_retry: on`, a session database still busy after three retries in place | wait until `failure_resets_at`, or a few minutes when there is none |
 | `AUTO_ON_BOOT` | gateway shutdown, crash or hard kill | nothing; check git state and the last tool before re-running side effects |
 | `ON_FIX` | credits, auth, model access, account policy, request-shape errors | you fix the cause first |
 | `REPAIR_THEN_CONTINUE` | the conversation no longer fits, or an image/reasoning part is rejected | the transcript needs repairing first |
@@ -900,6 +900,7 @@ delegation:
   # resumable_ttl_hours: 48                 # How long a stopped child stays continuable after a restart, worktree kept
   # max_resumable: 32                       # Resumable children per profile whose worktree is kept (oldest unpinned first)
   # auto_resume: false                      # Opt-in: the gateway resumes limit/restart-stopped children itself (spends tokens unattended)
+  # storage_retry: off                      # on = run a child's turn again in place when the session database was busy
   # auto_resume_deadline_minutes: 360       # Give up (one failure to the parent) this long after a child's first stop
   model: "google/gemini-3-flash-preview"             # Optional provider/model override
   provider: "openrouter"                             # Optional built-in provider
