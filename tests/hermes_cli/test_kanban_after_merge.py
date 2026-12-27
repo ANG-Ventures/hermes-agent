@@ -21,6 +21,7 @@ import pytest
 
 from hermes_cli import kanban_after_merge as am
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_superseded_open as so
 
 PR = "https://github.com/ANG-Ventures/hermes-agent/pull/4242"
 
@@ -34,6 +35,7 @@ def kanban_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("HERMES_KANBAN_SANDBOX", "1")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     am._CACHE.clear()
+    am._SUCCESSORS.clear()
     am._LAST_CHECKED.clear()
     kb.init_db()
     return home
@@ -120,6 +122,125 @@ def test_closed_unmerged_pr_escalates_once_without_releasing_edge(kanban_home):
         am.release_merged_edges(conn, query_fn=q)
         assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? "
                             "AND kind='after_merge_prerequisite_closed'", (child,)).fetchone()[0] == 1
+
+
+REPO = "ANG-Ventures/hermes-agent"
+
+
+def _states(**by_number):
+    return lambda repo, n: {"state": by_number.get(f"n{n}")}
+
+
+def _after_merge_pair(conn, pr: str = PR) -> tuple[str, str]:
+    parent = _parent_with_pr(conn, pr)
+    child = kb.create_task(conn, title="drill", assignee="daedalus")
+    kb.link_tasks(conn, parent, child, kind="after-merge")
+    return parent, child
+
+
+def _payloads(conn, child: str, kind: str) -> list[dict]:
+    return [e.payload for e in kb.list_events(conn, child) if e.kind == kind]
+
+
+def _close_line(monkeypatch, body: str, login: str = "ang-fleet-interactive[bot]") -> None:
+    # A review bot's later comment must not hide the close line.
+    thread = {"body": "", "comments": [{"body": body, "login": login, "assoc": "NONE"},
+                                       {"body": "## PRism", "login": "ang-prism[bot]", "assoc": "NONE"}]}
+    fn = lambda repo, n: thread  # noqa: E731
+    monkeypatch.setattr(so, "_default_thread", lambda: fn)
+
+
+# t_8fdda50c: hermes-home#20773 closed "CLOSED: SUPERSEDED-BY #20782 -- ..." with #20782 merged still sent
+# t_bba49cad to triage.
+@pytest.mark.parametrize("line", [
+    "CLOSED: SUPERSEDED-BY #4300 -- landed via #4300",
+    "CLOSED: RE-CARRIED-AS #4300",
+    f"CLOSED: SUPERSEDED-BY https://github.com/{REPO}/pull/4300",
+])
+def test_closed_pr_superseded_by_merged_pr_releases_and_says_so(kanban_home, monkeypatch, line):
+    _close_line(monkeypatch, line)
+    with kb.connect() as conn:
+        parent, child = _after_merge_pair(conn)
+        q = _states(n4242="CLOSED", n4300="MERGED")
+        assert am.release_merged_edges(conn, query_fn=q) == [(parent, child)]
+        kb.recompute_ready(conn)
+        assert kb.get_task(conn, child).status == "ready"
+        assert _payloads(conn, child, "after_merge_prerequisite_closed") == []
+        (released,) = _payloads(conn, child, "after_merge_released")
+        assert released["superseded"] == {f"{REPO}#4242": f"{REPO}#4300"}
+        assert "SUPERSEDED-BY merged" in released["reason"]
+
+
+@pytest.mark.parametrize("line, login, successor_state", [
+    ("CLOSED: SUPERSEDED-BY #4300", "ang-fleet-interactive[bot]", "OPEN"),
+    ("CLOSED: SUPERSEDED-BY #4300", "ang-fleet-interactive[bot]", "CLOSED"),
+    ("CLOSED: SUPERSEDED-BY ANG-Ventures/other#4300", "ang-fleet-interactive[bot]", "MERGED"),
+    ("CLOSED: ABANDONED -- see #4300", "ang-fleet-interactive[bot]", "MERGED"),
+    ("CLOSED: SUPERSEDED-BY #4300", "drive-by", "MERGED"),
+])
+def test_closed_pr_without_a_merged_trusted_successor_still_escalates(
+        kanban_home, monkeypatch, line, login, successor_state):
+    _close_line(monkeypatch, line, login)
+    with kb.connect() as conn:
+        _, child = _after_merge_pair(conn)
+        q = _states(n4242="CLOSED", n4300=successor_state)
+        assert am.release_merged_edges(conn, query_fn=q) == []
+        assert kb.get_task(conn, child).status == "triage"
+
+
+def test_unreadable_close_thread_waits_instead_of_escalating(kanban_home, monkeypatch):
+    monkeypatch.setattr(so, "_default_thread", lambda: lambda repo, n: None)
+    with kb.connect() as conn:
+        parent, child = _after_merge_pair(conn)
+        assert am.release_merged_edges(conn, query_fn=_oracle("CLOSED")) == []
+        assert kb.get_task(conn, child).status == "todo"
+        assert kb.parent_links(conn, child) == [(parent, kb.LINK_KIND_AFTER_MERGE)]
+
+
+def test_triage_resolve_waives_the_closed_pr_for_good(kanban_home):
+    """t_bba49cad: resolved 18:07, re-triaged 18:10 for the same PR."""
+    with kb.connect() as conn:
+        parent, child = _after_merge_pair(conn)
+        q = _oracle("CLOSED")
+        am.release_merged_edges(conn, query_fn=q)
+        assert kb.triage_resolve_task(conn, child, to="todo", reason="waived", actor="operator")[0]
+        assert am.release_merged_edges(conn, query_fn=q) == [(parent, child)]
+        kb.recompute_ready(conn)
+        assert kb.get_task(conn, child).status == "ready"
+        assert len(_payloads(conn, child, "after_merge_prerequisite_closed")) == 1
+        (released,) = _payloads(conn, child, "after_merge_released")
+        assert released["waived"] == [f"{REPO}#4242"]
+
+
+def test_waiver_covers_only_the_resolved_pr(kanban_home):
+    """The parent's other PR keeps gating while open, and escalates by itself when it closes too."""
+    with kb.connect() as conn:
+        parent, child = _after_merge_pair(conn, pr=f"{PR} {REPO}#4243")
+        am.release_merged_edges(conn, query_fn=_states(n4242="CLOSED", n4243="OPEN"))
+        assert kb.triage_resolve_task(conn, child, to="todo", reason="waived", actor="operator")[0]
+        assert am.release_merged_edges(conn, query_fn=_states(n4242="CLOSED", n4243="OPEN")) == []
+        kb.recompute_ready(conn)
+        assert kb.get_task(conn, child).status == "todo"
+        assert am.release_merged_edges(conn, query_fn=_states(n4242="CLOSED", n4243="CLOSED")) == []
+        assert kb.get_task(conn, child).status == "triage"
+        assert [p["prs"] for p in _payloads(conn, child, "after_merge_prerequisite_closed")] == [
+            [f"{REPO}#4242"], [f"{REPO}#4243"]]
+
+
+def test_resolve_of_an_unrelated_triage_is_not_a_waiver(kanban_home):
+    """The card left the escalation another way; a later triage-resolve answers a different question."""
+    with kb.connect() as conn:
+        _, child = _after_merge_pair(conn)
+        q = _oracle("CLOSED")
+        am.release_merged_edges(conn, query_fn=q)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (child,))
+            kb._append_event(conn, child, "specified", {})
+            conn.execute("UPDATE tasks SET status = 'triage' WHERE id = ?", (child,))
+            kb._append_event(conn, child, "block_loop_detected", {})
+        assert kb.triage_resolve_task(conn, child, to="todo", reason="loop fixed", actor="operator")[0]
+        assert am.release_merged_edges(conn, query_fn=q) == []
+        assert kb.get_task(conn, child).status == "triage"
 
 
 def test_lookup_budget_rotates_across_parents(kanban_home):
