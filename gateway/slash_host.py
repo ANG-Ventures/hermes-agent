@@ -127,8 +127,8 @@ def _show(call: _Call) -> str:
 def _clear(call: _Call, words: list[str], flags: set[str]) -> str:
     if words or flags - {"--chat", "--force"}:
         return USAGE
+    look = call.outlook(call.session_key)    # read first: a command that fails on it has stored nothing
     host_pin.clear(call.store, call.session_key)
-    look = call.outlook(call.session_key)
     if look.far:
         cleared = (f"Host pin cleared. The next message asks {look.far} to stop this conversation and runs here once "
                    f"{look.far} confirmed that; until then it is refused.")
@@ -240,20 +240,33 @@ class GatewayHostCommandMixin:
         from gateway.fabric_turn import session_hosts
         from gateway.run import _load_gateway_config
         from hermes_constants import get_hermes_home
-        home = get_hermes_home()
+        home, config = get_hermes_home(), _load_gateway_config()
+        switched_on = host_pin.sessions_mode(config) == host_pin.FABRIC
         # A gateway that restarted has made none yet, and a chat the placed file names can still be forced.
         hosts = session_hosts(self) if host_pin.placed_once(home) else None
 
+        def placed(read: Callable[[], Any], unknown: Any = None) -> Any:
+            """What *read* finds in the placed file. Switched off, one that cannot be opened answers *unknown*,
+            as before the hand-over read it: the command stores a pin that does nothing yet, and must answer."""
+            try:
+                return read()
+            except OSError:
+                if switched_on:
+                    raise
+                logger.warning("/host: the placed file of %s cannot be opened; answered without it", home)
+                return unknown
+
         def running_on(session_key: str) -> str:
             entry = store.entry_for(session_key)
-            on = hosts.where(entry.session_id, home) if hosts is not None and entry is not None else None
-            return on or this_host()
+            if hosts is None or entry is None:
+                return this_host()
+            return placed(lambda: hosts.where(entry.session_id, home)) or this_host()
 
         def force(session_key: str) -> Optional[str]:
             entry = store.entry_for(session_key)
             if hosts is None or entry is None:
                 return None
-            return hosts.force_local(session_key, entry.session_id, home)
+            return placed(lambda: hosts.force_local(session_key, entry.session_id, home))
 
         def unforce(session_key: str) -> Optional[str]:     # the chat's force, whichever of its sessions it names
             return hosts.unforce(session_key) if hosts is not None else None
@@ -263,7 +276,9 @@ class GatewayHostCommandMixin:
             entry = store.entry_for(session_key)
             if entry is None:
                 return Outlook()
-            return outlook_of(hosts, entry.session_id, home, spoken(store.load_transcript(entry.session_id)))
+            # Only a profile switched on refuses a pinned message for the transcript's sake: off, it is not read.
+            return placed(lambda: outlook_of(hosts, entry.session_id, home, switched_on and spoken(
+                store.load_transcript(entry.session_id))), Outlook())
         return await asyncio.to_thread(
-            run, args, store=store, session_key=self._session_key_for_source(source), config=_load_gateway_config(),
+            run, args, store=store, session_key=self._session_key_for_source(source), config=config,
             running_on=running_on, force=force, unforce=unforce, outlook=outlook)

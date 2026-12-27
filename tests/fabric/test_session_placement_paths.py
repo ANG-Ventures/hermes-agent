@@ -347,6 +347,76 @@ def test_host_says_that_the_next_message_waits_after_a_placed_file_was_lost(tmp_
     asyncio.run(run())
 
 
+# ---- switched off, `/host` answers whatever the hand-over's own state is (the sixth read's finding 7)
+
+LOCAL_NOTE = " `placement.sessions` is `local` for this profile, so a pin does nothing yet."
+
+
+def _unreadable_transcript(store, _home):
+    def load(_session_id):
+        raise OSError("the transcript cannot be read")
+    store.load_transcript = load
+
+
+def _unopenable_placed_file(_store, home):
+    placed = home / stub.PLACED_FILE
+    placed.write_text("{}", encoding="utf-8")
+    placed.chmod(0)
+    try:
+        placed.read_text(encoding="utf-8")
+    except PermissionError:
+        return
+    pytest.skip("this user opens a file of mode 0")
+
+
+def _host_gateway(tmp_path, monkeypatch, config):
+    import gateway.run
+    monkeypatch.setattr(gateway.run, "_load_gateway_config", lambda: config)
+    monkeypatch.setattr(slash_host, "fleet_host_id", lambda name: (True, name))
+    monkeypatch.setattr(slash_host, "this_host", lambda _key="": "the-gateway")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    store.get_or_create_session(ALICE)
+    return store, Gateway(store), lambda args: SimpleNamespace(source=ALICE, get_command_args=lambda: args)
+
+
+@pytest.mark.parametrize("config", [{}, {"placement": {"sessions": "local"}}])
+@pytest.mark.parametrize("broken", [_unreadable_transcript, _unopenable_placed_file])
+def test_switched_off_host_and_host_clear_answer_when_the_hand_overs_state_cannot_be_read(
+        tmp_path, monkeypatch, broken, config):
+    """Switched off, `/host`, `/host clear` and `/host clear --force` raised when the transcript could not be read
+    or the placed file could not be opened: both were read for the reply's outlook, which only a profile switched
+    on has. Before the hand-over they answered."""
+    async def run():
+        store, gateway_, command = _host_gateway(tmp_path, monkeypatch, config)
+        broken(store, tmp_path)
+        assert await gateway_._handle_host_command(command("")) == "No host pin. Running on the-gateway." + LOCAL_NOTE
+        cleared = "Host pin cleared. This chat runs on any host. It applies from the next message; a running turn " \
+                  "is not moved."
+        assert await gateway_._handle_host_command(command("clear")) == cleared
+        assert await gateway_._handle_host_command(command("clear --force")) == (
+            cleared + " This conversation is on no pool computer of this gateway, so there is nothing to force.")
+        assert await gateway_._handle_host_command(command("")) == (
+            "No host pin: cleared for this chat. Running on the-gateway." + LOCAL_NOTE)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("broken", [_unreadable_transcript, _unopenable_placed_file])
+def test_a_host_clear_that_fails_has_not_stored_the_clear(tmp_path, monkeypatch, broken):
+    """`/host clear` stored the clear and then read the outlook for its reply: when that read failed, the owner saw
+    an error for a command that had worked."""
+    async def run():
+        config = {"placement": {"sessions": "fabric"}, "fabric": {"coordinator": {"url": "http://127.0.0.1:9"}}}
+        store, gateway_, command = _host_gateway(tmp_path, monkeypatch, config)
+        assert "Pinned this conversation to host-b" in await gateway_._handle_host_command(command("host-b"))
+        broken(store, tmp_path)
+        with pytest.raises(OSError):
+            await gateway_._handle_host_command(command("clear"))
+        key = gateway_._session_key_for_source(ALICE)
+        assert host_pin.resolve(store, key, config) == host_pin.Pin("host-b", host_pin.SESSION)
+    asyncio.run(run())
+
+
 # ---- the stop, the force and the damaged file
 
 
