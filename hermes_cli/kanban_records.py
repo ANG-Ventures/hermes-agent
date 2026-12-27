@@ -143,8 +143,8 @@ _AT_COMMIT: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_journa
 @contextlib.contextmanager
 def journal_at_commit(conn: sqlite3.Connection) -> Iterator[None]:
     """Put it around a verb's ``write_txn``. Changes nothing unless a record switch is ``on``. Inside a caller's
-    transaction it holds nothing: the caller's later lines would overtake the held ones."""
-    token = _AT_COMMIT.set(not conn.in_transaction and "on" in record_switch.modes().values())
+    transaction it does as the caller does: a held line would be overtaken by the caller's later ones."""
+    token = _AT_COMMIT.set(_AT_COMMIT.get() or not conn.in_transaction and "on" in record_switch.modes().values())
     try:
         yield
     finally:

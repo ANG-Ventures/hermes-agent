@@ -254,7 +254,7 @@ def test_a_cycle_that_ended_while_the_switch_was_off_lends_no_name(home, conn):
     _review(conn, tid)
     rec.switch(home, reviews="shadow")
     assert kb.assign_task(conn, tid, "human:two")
-    assert _cycles(conn) == [("worker", "human:one", "withdrawn"), (None, "human:two", None)]
+    assert _cycles(conn) == [("worker", "human:one", "changes_requested"), (None, "human:two", None)]
 
 
 def test_an_import_copies_the_cycles_and_opens_none(conn, tmp_path):
@@ -342,8 +342,8 @@ def test_an_unreadable_row_changes_no_board_write(conn, caplog):
     assert kb.get_task(conn, tid).status == "done" and caplog.text.count("failed in shadow") == 1
 
 
-def test_a_damaged_page_costs_one_board_write_and_no_more(conn, monkeypatch):
-    """SQLite refuses the rest of a transaction that met a damaged page. A new process does not open such a board."""
+def test_a_damaged_page_of_a_record_table_costs_no_board_write(conn, monkeypatch, caplog):
+    """A new process does not open such a board; one that has it open goes on as with the switch off."""
     monkeypatch.setattr(kr, "_DAMAGED", set())
     tid = _in_review(conn)
     (page,), (size,) = (conn.execute(q).fetchone() for q in (
@@ -353,11 +353,154 @@ def test_a_damaged_page_costs_one_board_write_and_no_more(conn, monkeypatch):
         f.seek((page - 1) * size)
         f.write(b"\xff" * size)
     conn.execute("PRAGMA shrink_memory")
-    with pytest.raises(sqlite3.DatabaseError, match="malformed"):
-        kb.add_comment(conn, tid, "worker", APPROVE)
+    kb.add_comment(conn, tid, "worker", APPROVE)
     kb.add_comment(conn, tid, "worker", APPROVE)
     assert kb.complete_task(conn, tid, summary="approved")
-    assert len(kb.list_comments(conn, tid)) == 1 and kb.get_task(conn, tid).status == "done"
+    assert len(kb.list_comments(conn, tid)) == 2 and kb.get_task(conn, tid).status == "done"
+    assert caplog.text.count("failed in shadow") == 1   # after it, no shadow row to this file
+
+
+@pytest.mark.parametrize("error", [RuntimeError, sqlite3.OperationalError, KeyboardInterrupt])
+def test_nothing_leaves_the_function_a_trigger_calls(conn, monkeypatch, caplog, error):
+    def boom(*a, **kw):
+        raise error("boom")
+    parked, tid, raw = _in_review(conn), _card(conn), _card(conn)
+    assert kb.block_task(conn, parked, kind="needs_input", reason="wait")
+    for name in ("record_entry", "record_exit"):
+        monkeypatch.setattr(krv, name, boom)
+    with kb.connect_closing() as c:   # it takes the two as it opens
+        _review(c, tid)
+        assert kb.unblock_task(c, parked)
+        _raw(c, raw, "review")
+        c.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (raw,))
+        assert [kb.get_task(c, t).status for t in (tid, parked, raw)] == ["review", "review", "done"]
+    assert "is not recorded" in caplog.text
+
+
+@pytest.mark.parametrize("spare", [9100, 12000, 16000])
+def test_a_large_comment_that_off_stores_is_stored_in_shadow(home, conn, spare):
+    body = _coverage(verdict="APPROVE", head_sha=HEAD, pr=OWN, note="z" * (18 << 20))
+    tid = _in_review(conn)
+    conn.execute("PRAGMA max_page_count = %d" % (conn.execute("PRAGMA page_count").fetchone()[0] + spare))
+    limit = conn.execute("PRAGMA max_page_count").fetchone()[0]
+    kb.add_comment(conn, tid, "worker", body)
+    kb.add_comment(conn, tid, "worker", "small")
+    assert [len(c.body) for c in kb.list_comments(conn, tid)] == [len(body), 5]
+    assert len(_verdicts(conn, "id")) == (spare == 16000)   # the row only when 4,096 pages are left after it
+    assert limit - conn.execute("PRAGMA page_count").fetchone()[0] >= 4096
+
+
+def test_a_record_waits_two_seconds_for_the_lock_and_gives_the_timeout_back(conn, monkeypatch, caplog):
+    """Another process takes the lock between the board's commit and the row's transaction."""
+    monkeypatch.setattr(kr, "_SHADOW_WAIT_MS", 50)
+    tid, timeout = _in_review(conn), conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    other, real = sqlite3.connect(kb.kanban_db_path(), isolation_level=None), kr._shadow
+
+    def late(*a):
+        other.execute("BEGIN IMMEDIATE")
+        real(*a)
+        other.execute("ROLLBACK")
+    monkeypatch.setattr(kr, "_shadow", late)
+    kb.add_comment(conn, tid, "worker", APPROVE)
+    other.close()
+    assert len(kb.list_comments(conn, tid)) == 1 and _verdicts(conn, "id") == [] and "locked" in caplog.text
+    assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == timeout > 50 and not conn.in_transaction
+
+
+# --- two writers: a process with the switch off, or a connection older than the switch -------------
+
+def _links(conn):
+    return [r[0] for r in _verdicts(conn, "cycle_id")]
+
+
+def _claimed_again(conn, tid):
+    conn.execute("UPDATE tasks SET assignee = 'second' WHERE id = ?", (tid,))
+    assert kb.claim_task(conn, tid)
+
+
+def test_a_verdict_in_a_review_that_only_an_off_process_saw_has_no_cycle(home, conn):
+    tid = _in_review(conn)
+    rec.switch(home, reviews="off")
+    with kb.connect_closing() as off:
+        _send_back(off, tid)
+        _claimed_again(off, tid)
+        _review(off, tid, reviewer="human:two")
+    rec.switch(home, reviews="shadow")
+    kb.add_comment(conn, tid, "worker", APPROVE)
+    assert _links(conn) == [None]
+    assert _cycles(conn) == [("worker", "human:one", "changes_requested")]
+    assert kb.complete_task(conn, tid, summary="approved")
+    assert _cycles(conn) == [("worker", "human:one", "changes_requested")]
+
+
+@pytest.mark.parametrize("how", ["raw round trip", "raw exit", "ready and handed over"])
+def test_a_raw_move_that_no_trigger_saw_links_no_verdict(home, conn, how):
+    tid = _in_review(conn)
+    rec.switch(home, reviews="off")
+    with kb.connect_closing() as old:   # opened before the switch: no TEMP trigger
+        rec.switch(home, reviews="shadow")
+        _raw(old, tid, "ready" if how != "raw exit" else "done")
+        if how == "raw round trip":
+            _raw(old, tid, "review")
+        elif how != "raw exit":
+            rec.switch(home, reviews="off")
+            conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (tid,))
+            _review(old, tid, reviewer="human:two")
+            rec.switch(home, reviews="shadow")
+        kb.add_comment(old, tid, "worker", APPROVE)
+    kb.add_comment(conn, tid, "worker", APPROVE)
+    assert _links(conn) == [None, None]
+
+
+def test_a_hand_over_by_an_off_process_stays_in_the_cycle_and_names_its_reviewer(home, conn):
+    tid = _in_review(conn)
+    rec.switch(home, reviews="off")
+    assert kb.assign_task(conn, tid, "human:two")
+    assert kb.claim_review_task(conn, tid)
+    _review(conn, tid, reviewer="human:three")
+    assert kb.block_task(conn, tid, kind="needs_input", reason="wait") and kb.unblock_task(conn, tid)
+    rec.switch(home, reviews="shadow")
+    kb.add_comment(conn, tid, "worker", APPROVE)
+    assert _links(conn) == [1] and _cycles(conn) == [("worker", "human:three", None)]
+
+
+def test_a_row_is_not_written_once_another_process_moved_the_card(conn, monkeypatch):
+    """The other process commits between the board's commit and the row's transaction."""
+    tid, real = _card(conn), kr._shadow
+    with kb.connect_closing() as other:
+        def late(c, *a):
+            monkeypatch.setattr(kr, "_shadow", real)
+            _send_back(other, tid)
+            real(c, *a)
+        monkeypatch.setattr(kr, "_shadow", late)
+        _review(conn, tid)
+    assert [c[2] for c in _cycles(conn)] in ([], ["changes_requested"])
+    _claimed_again(conn, tid)
+    _review(conn, tid)
+    assert _cycles(conn)[-1] == ("second", "human:one", None)
+
+
+@pytest.mark.parametrize("to", ["done", "archived", "blocked", "ready"])
+@pytest.mark.parametrize("txn", [True, False])
+def test_a_raw_move_out_of_review_ends_the_cycle(conn, to, txn):
+    tid = _in_review(conn)
+    conn.execute("UPDATE tasks SET assignee = 'worker' WHERE id = ?", (tid,))
+    if txn:
+        _raw(conn, tid, to)
+    else:
+        conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (to, tid))
+    assert _cycles(conn) == [("worker", "human:one", "withdrawn")]
+    kb.add_comment(conn, tid, "worker", APPROVE)
+    assert _links(conn) == [None]
+
+
+def test_a_review_stopped_by_the_failure_breaker_is_withdrawn_until_it_is_back(conn):
+    tid = _in_review(conn)
+    assert kb.claim_review_task(conn, tid)
+    kb._record_task_failure(conn, tid, "cannot start", outcome="spawn_failed", failure_limit=1, release_claim=True, end_run=True)
+    assert kb.get_task(conn, tid).status == "blocked" and krv.open_cycle(tid) is None
+    assert kb.unblock_task(conn, tid) and kb.get_task(conn, tid).status == "review"
+    assert _cycles(conn) == [("worker", "human:one", None)]
 
 
 def test_a_record_never_takes_the_last_pages_from_the_board(home, conn, caplog):
@@ -525,7 +668,7 @@ MACHINE_NO = _coverage(verdict="CHANGES_REQUESTED", head_sha=HEAD, pr=OWN, opera
     ("apollo", "No CHANGES REQUESTED here, all good", [("changes_requested", None, None, "{}")]),   # as changes_hold.py
     ("worker", "CHANGES REQUESTED: the lock is wrong", []),
     ("human:ace", "CHANGES REQUESTED: the lock is wrong", []),
-    ("apollo", "```\nCHANGES REQUESTED\n```", []),
+    ("apollo", "```\nCHANGES REQUESTED\n```", [("changes_requested", None, None, "{}")]),
     ("apollo", "changes requested (human review lane): x", []),
     ("apollo", f"CHANGES REQUESTED of 10:20 are answered\n{APPROVE}", [("approve", 11, HEAD, None)]),
     ("apollo", f"CHANGES REQUESTED, it said:\n{MACHINE_NO}\n{APPROVE}", [("changes_requested", None, None, "{}")]),
@@ -534,6 +677,29 @@ def test_an_operator_s_prose_send_back_holds_and_names_no_head(conn, operator, a
     kb.add_comment(conn, _in_review(conn), author, body)
     got = _verdicts(conn, "verdict", "number", "head_sha", "record")
     assert [(*r[:3], r[3] if r[3] == "{}" else None) for r in got] == rows
+
+
+FENCED = "```\n{}\n```"
+REJECT = _coverage(verdict="REJECT", head_sha=HEAD, pr=OWN)
+HOLD, PERMIT = ("changes_requested", None, None), ("approve", 11, HEAD)
+
+
+@pytest.mark.parametrize("body, rows", [
+    (APPROVE, [PERMIT]),
+    (f"`{APPROVE}`", []),
+    (f"middle CHANGES REQUESTED here\n`{APPROVE}`", [HOLD]),
+    (f"middle CHANGES REQUESTED here\n{APPROVE}", [PERMIT]),      # the gate reads the operator's own approval
+    ("middle CHANGES REQUESTED here\n" + FENCED.format(APPROVE), [HOLD]),
+    (FENCED.format(REJECT) + "\n" + APPROVE, [HOLD]),
+    (f"{REJECT}\n{APPROVE}", [("changes_requested", 11, HEAD)]),
+    (" ```\nx\n ```\n" + APPROVE, []),
+    (f"> CHANGES REQUESTED\n`{REJECT}`", [HOLD, ("changes_requested", 11, HEAD)]),
+])
+def test_a_row_permits_no_more_than_the_landing_gate_does(conn, operator, monkeypatch, body, rows):
+    """``rows`` was read off hermes-home's own gate (changes_hold.verdict, review_of_record.parse and judge)."""
+    monkeypatch.setenv("OPERATOR_APPROVE_WRITER", "1")
+    kb.add_comment(conn, _in_review(conn), "apollo", body)
+    assert _verdicts(conn, "verdict", "number", "head_sha") == rows
 
 
 # --- pr_verdicts: send-backs ----------------------------------------------------------------------
@@ -545,6 +711,7 @@ def test_an_operator_s_prose_send_back_holds_and_names_no_head(conn, operator, a
     ([OWN], {"pr": OTHER}, None, (12, HEAD)),
     ([OWN], {"head_sha": "n/a: the card has no PR"}, (BASE, OWN), (11, BASE)),
     ([OWN], {"pr": OTHER, "head_sha": HEAD[:9]}, (BASE, OWN), (12, None)),
+    ([], {"head_sha": "n/a: the card has no PR"}, (BASE, OWN), (11, BASE)),
 ])
 def test_a_send_back_names_the_card_s_one_pr(conn, monkeypatch, prs, extra, routed, want):
     monkeypatch.setattr(kb, "_send_back_routed_head", lambda conn, tid: routed or (None, None))
@@ -565,6 +732,30 @@ def test_an_operator_s_send_back_without_a_record(conn, monkeypatch, operator, k
                                  operator_kind=kind)
     assert ok, why
     assert _verdicts(conn, "verdict", "kind", "proof", "record") == [("changes_requested", *want, "{}")]
+
+
+def test_a_send_back_names_what_the_run_s_own_record_covered(conn):
+    tid = _in_review(conn)
+    assert kb.claim_review_task(conn, tid)
+    run = kb.get_task(conn, tid).current_run_id
+    cid = kb.add_comment(conn, tid, "reviewer", _coverage(**LENSES, pr=OWN), run_id=run)
+    ok, why = kb.request_changes(conn, tid, reason="rework", expected_run_id=run)
+    assert ok, why
+    assert _verdicts(conn, "verdict", "number", "head_sha", "comment_id")[-1] == ("changes_requested", 11, HEAD, cid)
+
+
+def test_on_a_refused_send_back_inside_an_assignment_reaches_no_journal(home, conn, monkeypatch, operator):
+    monkeypatch.setattr(kb, "_operator_send_back_refusal", lambda *a: None)
+    tid = _in_review(conn)
+    rec.switch(home, reviews="on")
+    lines = len(list(journal.read_entries(None)))
+
+    def boom(*a, **kw):
+        raise sqlite3.OperationalError("boom")
+    monkeypatch.setattr(krv, "_add", boom)
+    with pytest.raises(sqlite3.OperationalError):
+        kb.assign_task(conn, tid, "builder", operator="apollo: x", request_changes_reason="fix tests")
+    assert kb.get_task(conn, tid).status == "review" and len(list(journal.read_entries(None))) == lines
 
 
 # --- reads ----------------------------------------------------------------------------------------
