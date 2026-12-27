@@ -266,13 +266,16 @@ def _recently_injected(history: Any) -> bool:
 
 def _state_db_path() -> Path:
     try:
-        from hermes_state import _default_db_path
+        from persistence_assembly import profile_scope, store_location
 
-        return Path(_default_db_path())
+        location = store_location(profile_scope())
     except Exception:
+        location = None
+    if location is None:
         from hermes_constants import get_hermes_home
 
-        return get_hermes_home() / "state.db"
+        location = get_hermes_home() / "state.db"
+    return location
 
 
 _DEDUPE_SQL = """

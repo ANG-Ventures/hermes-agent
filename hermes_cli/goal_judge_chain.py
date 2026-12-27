@@ -15,11 +15,11 @@ import sys
 import tempfile
 import threading
 import time
-from pathlib import Path
 
 # Not inside run_attempt: a long-lived worker whose checkout moved under it would pair this module with a
 # spawner loaded from the older tree (AttributeError: no ``popen``, three cards on 2026-12-23, t_ea52c190).
 from agent import shell_hook_spawner
+from hermes_cli._startup_fast import project_root_str
 
 logger = logging.getLogger(__name__)
 _LABEL = re.compile(r'[^a-zA-Z0-9_.:/-]')
@@ -160,7 +160,7 @@ def run_attempt(route, messages, max_tokens, deadline, cancel_check=None, *,
         err = tempfile.TemporaryFile()
         # A deprioritised kanban worker's judge starts at normal priority (t_c8c14453).
         proc = shell_hook_spawner.popen([sys.executable, '-m', 'hermes_cli.goal_judge_chain'], err, env,
-                                        str(Path(__file__).resolve().parent.parent),
+                                        project_root_str(),
                                         timeout=deadline - time.monotonic())
     except subprocess.TimeoutExpired:
         err.close()

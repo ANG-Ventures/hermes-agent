@@ -73,7 +73,6 @@ READ_BASELINE = {
     # via one-hop sync helpers (breadcrumb / resume-pending / stuck-loop state files)
     "gateway/run_turn.py _handle_message_with_agent_admitted -> read:.read_text": 1,
     "gateway/run_startup.py _start_recover_previous_run -> read:.read_text": 1,
-    "gateway/slash_commands.py _reset_session_command -> read:.read_text": 1,
     # direct
     "gateway/run_notifications_update.py _watch_update_progress -> read:.read_text": 3,
     "gateway/run_notifications_update.py _send_update_notification -> read:.read_text": 2,

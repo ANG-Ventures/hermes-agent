@@ -10,8 +10,9 @@ This process lives as long as the run, so a deploy can replace the tree under it
 it started from (``hermes_cli.pinned_imports``), which is also the commit the loop runs. Third-party imports stay in the
 venv it started in (:func:`stub_argv`).
 
-Every import beyond the standard library is inside a function: the dispatcher imports this module only for an opted-in
-card, and then only for :func:`opted_in`, :func:`login_url` and :func:`stub_argv`.
+Every import beyond the standard library and the stdlib-only ``_startup_fast`` is inside a function: the dispatcher
+imports this module only for an opted-in card, and then only for :func:`opted_in`, :func:`login_url` and
+:func:`stub_argv`.
 """
 from __future__ import annotations
 
@@ -32,8 +33,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
 
+from hermes_cli._startup_fast import project_root_str
+
 logger = logging.getLogger(__name__)
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(project_root_str())
 HOST_GATE = "/opt/hermes-gate/hooks/gate_portable.py"
 INFRA_EXIT = 126           # in kanban_db.KANBAN_INFRA_EXIT_CODES: requeue, no failure counted
 FREE_LOSSES = 3            # connection losses per card before a loss exits 1 and the normal counter applies

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import os
 import re
 import threading
 from contextlib import contextmanager
@@ -36,7 +37,9 @@ __all__ = [
     "open_persistence_reader",
     "open_profile_repair",
     "open_store_admin",
+    "production_state_roots",
     "profile_scope",
+    "state_guard_bypass",
     "storage_health",
     "store_exists",
     "store_home_key",
@@ -388,6 +391,22 @@ def store_lock_holder(path: Path | str) -> Optional[str]:
     from persistence.sqlite._state.lockowners import last_timeout_holder
 
     return last_timeout_holder(path)
+
+
+def production_state_roots() -> list[Path]:
+    """Fork: every root whose live stores a test process must never open; the one deny-list the state.db, kanban.db
+    and Blackbox guards share."""
+    from persistence.sqlite._holder import _production_state_roots
+
+    return _production_state_roots()
+
+
+def state_guard_bypass() -> tuple[str, bool]:
+    """Fork: the env name that lifts that guard in a child process, and whether it is lifted here."""
+    from persistence.sqlite import _holder
+
+    name = _holder._STATE_DB_GUARD_BYPASS_ENV
+    return name, bool(_holder._STATE_DB_GUARD_BYPASS or os.environ.get(name))
 
 
 def storage_health(scope: ProfileScope) -> StorageHealth:

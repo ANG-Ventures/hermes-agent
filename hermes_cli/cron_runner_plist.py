@@ -21,7 +21,9 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+from hermes_cli._startup_fast import project_root_str
+
+PROJECT_ROOT = Path(project_root_str())
 
 LABEL = "ai.hermes.cron-script-runner"
 GATEWAY_LABEL = "ai.hermes.gateway"
