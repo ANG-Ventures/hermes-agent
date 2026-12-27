@@ -379,7 +379,9 @@ class AIAgent(
         from agent.agent_init import init_agent
         from hermes_cli.profiles_run_elsewhere import require_home_runs_here
         require_home_runs_here()  # no agent on this host for a profile a plugin runs elsewhere
-        init_agent(self, **init_kwargs)
+        from agent.model_metadata_auth import probe_route
+        with probe_route(provider, requested_provider):  # no turn has bound this agent's route yet
+            init_agent(self, **init_kwargs)
 
     def _get_session_db_for_recall(self):
         """The agent's store for recall, opening the current home's store when no ``session_db`` was passed so the

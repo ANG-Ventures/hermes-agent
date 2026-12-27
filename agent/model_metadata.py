@@ -29,7 +29,7 @@ from agent.context_default_record import mark_context_defaulted, mark_context_un
 from agent.model_metadata_llamacpp import _apply_llamacpp_props, llamacpp_context
 from agent.model_metadata_memo_bounds import MEMO_LOCK, bound_codex_caches, remember_endpoint_models as _remember_endpoint_models
 from agent.process_transport import is_local_server as _is_local_server
-from agent.model_metadata_auth import probe_api_key, probe_headers, probe_memo_key
+from agent.model_metadata_auth import probe_api_key, probe_headers, probe_memo_key, probes_for_provider
 from agent.model_metadata_memo_keys import endpoint_disk_slot as _endpoint_disk_slot
 
 from utils import atomic_json_write, base_url_host_matches, base_url_hostname
@@ -2839,16 +2839,16 @@ def _resolve_provider_aware_context_length(model: str, base_url: str, api_key: s
 _LANE_WINDOW_PROVIDERS = frozenset({"openai-codex", "copilot", "copilot-acp", "github-copilot"})
 
 
+@probes_for_provider
 @records_context_defaults
 def get_model_context_length(
     model: str, base_url: str = "", api_key: str = "", config_context_length: int | None = None,
     provider: str = "", custom_providers: list | None = None,
 ) -> int:
-    """Context length for a model. Resolution order: 0 config override / MoA aggregator /
-    model_overrides / custom_providers / endpoint-scoped; 1 persistent cache (Nous, LM
-    Studio, Codex OAuth bypass it) and Bedrock; 2-3 custom endpoints (/models, local
-    probe, Ollama); 4 Anthropic /v1/models (API keys only); 5 provider-aware (profile live
-    catalog, Nous, Codex OAuth, GMI, Ollama, OpenRouter live, models.dev); 6 OpenRouter for
+    """Context length for a model. Resolution order: 0 config override / MoA aggregator / model_overrides /
+    custom_providers / endpoint-scoped; 1 persistent cache (Nous, LM Studio, Codex OAuth bypass it) and Bedrock;
+    2-3 custom endpoints (/models, local probe, Ollama); 4 Anthropic /v1/models (API keys only); 5 provider-aware
+    (profile live catalog, Nous, Codex OAuth, GMI, Ollama, OpenRouter live, models.dev); 6 OpenRouter for
     unknown providers; 7 local server; 8 hardcoded defaults; 9 256K fallback."""
     # 0. Explicit config override — user knows best
     if isinstance(config_context_length, int) and config_context_length > 0:

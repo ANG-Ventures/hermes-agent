@@ -51,6 +51,7 @@ def compress_preview_fields(messages, request) -> dict:
 async def prepare_compress(authority, live, payload, prepared):
     from gateway.session_persistence import authority_persistence
     from gateway.session_policy import restore_policy, policy_scope
+    from agent.auxiliary_client import scoped_runtime_main
     from agent.context_compressor import ContextCompressor
     from agent.agent_init import _parse_config_int
     from agent.model_metadata import estimate_request_tokens_rough
@@ -90,7 +91,8 @@ async def prepare_compress(authority, live, payload, prepared):
     owner = SimpleNamespace(context_compressor=None, platform=_platform(live.source), _gateway_session_key=live.route)
 
     def summarize():
-        with policy_scope(policy, authority=authority):
+        # No turn bound this session's route here, and a plugin engine's summary call names none.
+        with policy_scope(policy, authority=authority), scoped_runtime_main({**runtime, 'model': model}):
             from agent.conversation_compression import _pre_compress_memory_context
             memory_context = _pre_compress_memory_context(resident, head, False) if resident is not None else ''
             engine = _plugin_engine(authority, policy, config, model, runtime, resident, snapshot['target'], owner)

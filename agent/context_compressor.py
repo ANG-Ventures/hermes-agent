@@ -61,6 +61,7 @@ from agent.model_metadata import (
 )
 from agent.replayed_reasoning import codex_reasoning_replay_tokens, strip_opaque_replay_items
 from agent.context_default_record import last_defaulted_context_length
+from agent.custom_entry_pool import live_entry_name
 from agent.redact import redact_derived_text, redact_sensitive_text, redact_signing_material
 from session_rules import turns as _turns, voice_transcripts as _voice_transcripts
 from session_rules.checkpoints import newest_checkpoint_carrier, without_checkpoints
@@ -3678,9 +3679,8 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         agent = owner() if callable(owner) else None
         on_owner_route = agent is not None and (agent.provider, agent.base_url) == (self.provider, self.base_url)
         return {
-            "model": self.model, "provider": self.provider, "base_url": self.base_url,
-            "api_key": self.api_key, "api_mode": self.api_mode,
-            "requested_provider": getattr(agent if on_owner_route else self, "requested_provider", ""),
+            "model": self.model, "provider": self.provider, "base_url": self.base_url, "api_key": self.api_key, "api_mode": self.api_mode,
+            "requested_provider": getattr(agent if on_owner_route else self, "requested_provider", "") or live_entry_name(self),
         }
 
     def _summary_refusal_call_route(self, route: dict[str, Any]) -> dict[str, Any]:
