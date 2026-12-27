@@ -82,8 +82,10 @@ def _claim_turn_id(agent, turn_id: str) -> None:
             db.execute("ALTER TABLE claimed ADD COLUMN claimed_at REAL")
             db.execute("UPDATE claimed SET claimed_at = ?", (now,))
         db.execute("DELETE FROM claimed WHERE claimed_at < ?", (now - RETRY_HORIZON_S,))
-        if not db.execute("INSERT OR IGNORE INTO claimed VALUES (?, ?)", (turn_id, now)).rowcount:
-            raise DuplicateTurnIdError("turn_id already used")
+        claimed = db.execute("INSERT OR IGNORE INTO claimed VALUES (?, ?)", (turn_id, now)).rowcount
+    # Outside the transaction: a refusal must not roll back the migration or the expiry above.
+    if not claimed:
+        raise DuplicateTurnIdError("turn_id already used")
     # Commit first: even a legacy lease or ledger refusal consumes the id.
     holders = _active_turn_holders(agent, home)
     if any(f":turn={turn_id}:platform=" in holder for holder in holders or ()):

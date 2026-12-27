@@ -161,9 +161,6 @@ def test_the_name_comes_back_from_a_real_gateway(tmp_path, managed):
     assert {start['args']['turn']: start.get('client_turn_id') for start in starts} == names
     assert all('client_turn_id' not in event['payload'] for event in events if event['type'] == 'tool.complete')
     assert not any(name in json.dumps(peer.requests) for name in (A, B, C)), 'the name never reaches the model'
-    print(json.dumps({'managed_worker': managed, 'mcp_meta_opted_in': opted, 'mcp_meta_not_opted_in': plain,
-                      'tool_start': [[s['name'], s['args']['turn'], s.get('client_turn_id')] for s in starts],
-                      'advertised': [created['info']['client_turn_id'], resumed['info']['client_turn_id']]}, indent=1))
 
 
 @pytest.mark.asyncio

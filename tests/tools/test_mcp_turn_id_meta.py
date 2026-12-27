@@ -250,7 +250,9 @@ def test_supplied_id_claims_age_out_after_the_retry_horizon(tmp_path, monkeypatc
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("CREATE TABLE claimed (id TEXT PRIMARY KEY)")
             db.execute("INSERT INTO claimed VALUES ('old')")
-        claim("newer", start)
+        # The first claim after the upgrade is a refused retry: the horizon still starts here.
+        with pytest.raises(DuplicateTurnIdError, match="already used"):
+            claim("old", start)
     else:
         claim("old", start)
     with pytest.raises(DuplicateTurnIdError, match="already used"):
