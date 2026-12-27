@@ -1876,6 +1876,45 @@ def test_the_route_the_card_will_run_on_decides(root, load1, monkeypatch):
     assert all(res.placement_waits[t].startswith("studio_load ") for t in (pinned, lane))
 
 
+def _astra(root, monkeypatch, *green, on):
+    """The switch on, and card profile ``alpha`` behind relay door 7002, which answers on the hosts ``on``."""
+    _switch(root, monkeypatch, *green, also=f"Also answers: 7002 (cpa) on {on}\n")
+    _profile(root, config=_provider(key_env="RIG_KEY", base_url="http://127.0.0.1:7002/v1"))
+
+
+def _ranked(*names):
+    """The plan with a scorer that prefers ``names`` in that order."""
+    plan = _plan()
+    plan.hosts = {n: plan.hosts[n] for n in names}
+    return plan
+
+
+@pytest.mark.parametrize("first, has_it", [("ci-box", "ace-ai"), ("ace-ai", "ci-box")])
+def test_a_host_that_is_not_green_does_not_win_over_one_with_the_door(root, load1, monkeypatch, first, has_it):
+    """Prism 88a9d7dd0845: the first pick is not green, so the loop came back here and the held card waited each tick."""
+    _astra(root, monkeypatch, has_it, on=has_it)
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        res, spawned = _held_dispatch(conn, _ranked(first, has_it))
+    assert res.placement_waits.get(tid) is None and spawned == [(tid, True)] and _hosts(tid) == [has_it]
+
+
+@pytest.mark.parametrize("why", ["profile", "board"])
+def test_a_door_on_a_host_the_card_cannot_use_leaves_the_other_hosts(root, load1, monkeypatch, why):
+    """Prism e055e1067b4d: only ace-ai has the door and it cannot take the card, which waited though ci-box was free."""
+    _astra(root, monkeypatch, "ci-box", "ace-ai", on="ace-ai")
+    plan = _plan()
+    if why == "board":
+        plan.detail["ace-ai"] = {"boards": ["other"]}
+    else:
+        plan.hosts["ace-ai"] = dataclasses.replace(plan.hosts["ace-ai"], profiles=("beta",))
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        res, spawned = _held_dispatch(conn, plan, spawn_limit=0)            # no last-resort start in a local slot
+    assert res.placement_waits.get(tid) is None and spawned == [(tid, False)] and res.placed == [(tid, "ci-box")]
+
+
 def test_an_unassigned_card_is_judged_as_the_default_assignee(root, load1, monkeypatch):
     _switch(root, monkeypatch, "ci-box", "ace-ai")
     load1[0] = 90.0
