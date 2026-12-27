@@ -1110,8 +1110,9 @@ def _apply_replacement(conn: sqlite3.Connection, plan: Dict[str, Any]) -> None:
     now = datetime.now(timezone.utc).isoformat()
     keep_definitions(conn, {jid: d for jid, d in plan["retire"].items() if d}, plan["actor"])
     for jid, definition in plan["retire"].items():
+        name = (definition or {}).get("name")  # any JSON: one SQLite cannot bind would fail every replay
         conn.execute("INSERT INTO job_retired(job_id, name, actor, at, reason) VALUES (?,?,?,?,'cron store replaced')",
-                     (jid, (definition or {}).get("name"), plan["actor"], now))
+                     (jid, name if isinstance(name, str) else None, plan["actor"], now))
     for jid, group in plan["supersede"]:
         conn.execute('DELETE FROM job_override WHERE job_id=? AND "group"=?', (jid, group))
     for jid, definition in plan["local"].items():
@@ -1173,10 +1174,12 @@ def write_records(conn: sqlite3.Connection, plan: RecordPlan, actor: str) -> Non
 
 
 def file_job_ids(conn: sqlite3.Connection, mirrored: Collection[str]) -> set:
-    """Ids only jobs.json can define: known to the database or in *mirrored*, neither local nor removed."""
-    known = {r[0] for r in conn.execute("SELECT job_id FROM job_runtime UNION SELECT job_id FROM job_override")}
-    return (known | set(mirrored)) - {r[0] for r in conn.execute(
-        f"SELECT job_id FROM job_local UNION SELECT job_id FROM {STANDING}")}
+    """Ids only jobs.json can define: known to the database or in *mirrored*, neither removed nor with a local
+    definition that can be read."""
+    known = {r[0] for r in conn.execute("SELECT job_id FROM job_runtime UNION SELECT job_id FROM job_override"
+                                        " UNION SELECT job_id FROM job_local")}
+    records = read_records(conn, isolate=True)
+    return (known | set(mirrored)) - set(records.local) - records.standing
 
 
 def retired_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
@@ -1282,6 +1285,9 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
             # named by the file, it is committed. Resolve it the way load_jobs' recovery
             # (apply_pending, same order) will, without writing.
             resolve_committed_in_memory(conn, rows, file_gen)
+            if complete and isinstance(file_gen, str) and file_gen and conn.execute(
+                    "SELECT 1 FROM pending_runtime WHERE gen=? AND job_id=?", (file_gen, _RECORDS_ENTRY)).fetchone():
+                raise ValueError("cannot retire cron definition records not applied yet")
             conn.execute("COMMIT")
         finally:
             conn.close()

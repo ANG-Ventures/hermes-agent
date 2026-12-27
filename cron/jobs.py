@@ -2071,10 +2071,9 @@ def _effective_view(jobs, stamp, repair, data):
     jobs, copies = _one_per_id(jobs)
     if nameless or copies:
         repair = repair or "blank or duplicate entries dropped"
-    if not locked and (repair or not jobs and _unlisted_job_ids()):
+    if not locked and (repair or _lost_job_ids(data, jobs)):
         return jobs, stamp, repair, True
-    if repair or not jobs:
-        _refuse_lossy_repair(listed, jobs)
+    _refuse_lossy_repair(data, jobs)
     if copies:
         logger.warning("jobs.json lists job(s) %s more than once; kept the first entry of each, the one a lookup by "
                        "id finds", copies)
@@ -2101,13 +2100,23 @@ def _new_retirements(records: Optional[_rs.Records]) -> list[dict[str, Any]]:
             if records is None or (e["id"], e["retired_at"]) not in records.retirements]
 
 
-def _refuse_lossy_repair(listed, jobs: list[dict[str, Any]]) -> None:
-    """Raise, naming the jobs, when jobs.json has lost some: an id-keyed entry of *listed* (its ``jobs`` field)
-    that is blank or not an object, or no job left at all (*jobs*) while the database or jobs.runtime.json knows
-    one only the file can define. A new store has no such id; a ``jobs`` field of another type is never one."""
-    lost = _blank_entries(listed) if isinstance(listed, dict) else set()
-    if not jobs:
-        lost |= _unlisted_job_ids()
+def _lost_job_ids(data, jobs: list[dict[str, Any]]) -> set[str]:
+    """The jobs the database or jobs.runtime.json knows, only the file can define, and *jobs* (what is usable of
+    *data*, the parsed file) lacks. Asked only of a file that is damaged: not ``{"jobs": [...]}``, empty, or with
+    an entry that is not one more job (blank, no object, no id, a duplicate) and may have been the missing one.
+    A new store has no such id; a whole file that merely lists fewer jobs was edited on purpose."""
+    ids = {str(j["id"]) for j in jobs if j.get("id")}
+    listed = data.get("jobs") if isinstance(data, dict) else None
+    if ids and isinstance(listed, list) and len(ids) == len(listed):
+        return set()
+    return _unlisted_job_ids() - ids
+
+
+def _refuse_lossy_repair(data, jobs: list[dict[str, Any]]) -> None:
+    """Raise, naming the jobs, when jobs.json has lost some: ``_lost_job_ids``, or an id-keyed entry that is
+    blank or not an object. A ``jobs`` field that is neither list nor map is never a new store."""
+    listed = data.get("jobs", []) if isinstance(data, dict) else data
+    lost = _lost_job_ids(data, jobs) | (_blank_entries(listed) if isinstance(listed, dict) else set())
     if lost or not isinstance(listed, (dict, list)):
         raise RuntimeError(
             f"Cron database corrupted: {_current_cron_store().jobs_file} no longer defines job(s) "
@@ -2134,9 +2143,11 @@ def _one_per_id(jobs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[
 
 
 def _mirror_job_ids() -> Optional[set[str]]:
-    """The jobs jobs.runtime.json lists; None when it is missing or cannot be read."""
+    """The jobs jobs.runtime.json lists; None when it is missing or no job list."""
     try:
         listed = _parse_jobs_file(_runtime_mirror_file())[0]["jobs"]
+        if not isinstance(listed, list):
+            return None
         return {str(j["id"]) for j in listed if isinstance(j, dict) and j.get("id")}
     except (OSError, ValueError, KeyError, TypeError):
         return None
@@ -2144,9 +2155,16 @@ def _mirror_job_ids() -> Optional[set[str]]:
 
 def _unlisted_job_ids() -> set[str]:
     """The jobs only jobs.json can define, as the database and the runtime mirror know them: not local, not
-    retired. The mirror trails the store, so a job only it knows does not count once its removal is journaled."""
+    retired. The mirror trails the store, so a job only it knows does not count once its removal is journaled.
+    Raises when the mirror is there but unreadable: it may hold the last definition of a job nothing else names."""
     from cron.lifecycle_journal import last_removed
-    mirrored = _mirror_job_ids() or set()
+    mirrored = _mirror_job_ids()
+    if mirrored is None:
+        if _runtime_mirror_file().exists():
+            raise RuntimeError(f"Cron database corrupted: neither {_current_cron_store().jobs_file} nor "
+                               f"{_rs.RUNTIME_MIRROR_NAME} says which jobs there are; nothing was written. "
+                               "Repair one of them first")
+        mirrored = set()
     with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
         stored = set() if conn is None else _rs.file_job_ids(conn, ())
         known = mirrored if conn is None else _rs.file_job_ids(conn, mirrored)
@@ -2190,6 +2208,9 @@ def _replace_with_records(jobs: list[dict[str, Any]], *, removed_ids: Optional[C
         raise RuntimeError("cron records require the jobs lock")
     _recover_pending_now()
     jobs = [{k: v for k, v in j.items() if k != _rs.STALE_KEY} if isinstance(j, dict) else j for j in jobs]
+    if copies := _one_per_id([j for j in jobs if isinstance(j, dict)])[1]:
+        raise RuntimeError(f"cannot replace the cron store: job(s) {', '.join(copies)} are supplied more than once; "
+                           "nothing was written")
     defs = {str(j["id"]): _rs.strip_runtime(j) for j in jobs if isinstance(j, dict) and j.get("id")}
     removed = {str(i) for i in removed_ids or () if i}
     known_records = _stored_records(_record_mode()) or _rs.Records()
@@ -2218,17 +2239,17 @@ def _replace_with_records(jobs: list[dict[str, Any]], *, removed_ids: Optional[C
 def _existing_jobs(records: _rs.Records) -> tuple[dict[str, dict[str, Any]], set[str]]:
     """``(definitions jobs.json still holds, ids of every job that is not retired)``. A damaged or empty file
     does not name them all: then the database and the runtime mirror do too. Raises when the file cannot be read
-    and there is no mirror: the database alone does not know a job that never ran."""
+    and there is no readable mirror: the database alone does not know a job that never ran."""
     try:
         data = _parse_jobs_file(_current_cron_store().jobs_file)[0]
-        listed = data.get("jobs", []) if isinstance(data, dict) else data
     except FileNotFoundError:
-        listed = []
+        data = []
     except ValueError:
-        listed = None
+        data = None
+    listed = data.get("jobs", []) if isinstance(data, dict) else data
     if not isinstance(listed, (dict, list)) and _mirror_job_ids() is None:
         raise RuntimeError(
-            f"cannot replace the cron store: {_current_cron_store().jobs_file} cannot be read and there is no "
+            f"cannot replace the cron store: {_current_cron_store().jobs_file} cannot be read and there is no readable "
             f"{_rs.RUNTIME_MIRROR_NAME} to say which jobs it defined; nothing was written. Repair it first, or move "
             "it away: then only the jobs the database knows have to be supplied or removed")
     ids: set[str] = set()
@@ -2240,9 +2261,7 @@ def _existing_jobs(records: _rs.Records) -> tuple[dict[str, dict[str, Any]], set
     with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
         if conn is not None:
             ids |= {r[0] for r in conn.execute("SELECT job_id FROM job_local")}
-    ids |= set(in_file)
-    if not usable or len(usable) != len(listed or ()):
-        ids |= _unlisted_job_ids()
+    ids |= set(in_file) | _lost_job_ids(data, list(in_file.values()))
     return in_file, ids - records.standing - {e["id"] for e in _new_retirements(records)}
 
 

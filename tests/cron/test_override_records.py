@@ -330,6 +330,131 @@ def test_duplicate_ids_keep_the_first_entry(live, monkeypatch, caplog, mode, wra
 
 
 @pytest.mark.parametrize("mode,definitions_only", [("only", "1"), ("both", "1"), ("both", "0")])
+@pytest.mark.parametrize("raw", [*(shape for second in (_definition(J), {}, "junk", {"prompt": "no id"})
+                                   for shape in ([_definition(J), second], {"jobs": [_definition(J), second]})),
+                                 {"jobs": {"x": _definition(J), "y": _definition(J)}},
+                                 {"jobs": {J: _definition(J), K: {}}}])
+def test_entry_that_names_no_other_job_hides_no_lost_one(live, monkeypatch, mode, definitions_only, raw):
+    """The mirror knows J and K; the file is damaged to J and an entry that is not K."""
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    _mode(monkeypatch, mode)
+    _write(live, _definition(J), _definition(K))
+    cj._runtime_mirror_file().write_bytes(live.read_bytes())
+    good = live.read_bytes()
+    live.write_text(json.dumps(raw))
+    before = _snapshot(live)
+    with pytest.raises(RuntimeError, match=rf"no longer defines job\(s\) {K};"):
+        cj.load_jobs()
+    with pytest.raises(RuntimeError, match=rf"job\(s\) {K} exist and are neither"):
+        cj.save_jobs([_definition(J)], replace=True)
+    assert _snapshot(live) == before
+    cj.save_jobs([_definition(J)], replace=True, removed_ids=[K])
+    assert [j["id"] for j in cj.load_jobs()] == [J]
+    assert cj.clear_retired_job(K, by="ace", why="w")
+    if definitions_only == "1":
+        assert cj.get_job(K) == _definition(K)
+    live.write_bytes(good)
+    assert [j["id"] for j in cj.load_jobs()] == [J, K]
+
+
+@pytest.mark.parametrize("wrap", [lambda jobs: jobs, lambda jobs: {"jobs": {j["id"]: j for j in jobs}}])
+@pytest.mark.parametrize("definitions_only", ["1", "0"])
+def test_repair_of_a_file_without_a_known_job_stops(live, monkeypatch, definitions_only, wrap):
+    """14136affd0a5: the merged layout unlinks the mirror with the repair, and K's last definition with it."""
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    _mode(monkeypatch, "both")
+    _write(live, _definition(J), _definition(K))
+    cj._runtime_mirror_file().write_bytes(live.read_bytes())
+    live.write_text(json.dumps(wrap([_definition(J)])))
+    before = _snapshot(live)
+    with pytest.raises(RuntimeError, match=rf"no longer defines job\(s\) {K};"):
+        cj.load_jobs()
+    with pytest.raises(RuntimeError, match=rf"job\(s\) {K} exist and are neither"):
+        cj.save_jobs([_definition(J)], replace=True)
+    assert _snapshot(live) == before
+    _write(live, _definition(J))  # a whole file that lists fewer jobs was edited on purpose
+    assert [j["id"] for j in cj.load_jobs()] == [J]
+
+
+@pytest.mark.parametrize("raw", ["{", "[]"])
+@pytest.mark.parametrize("mirror", ["{", {"jobs": {K: _definition(K)}}, {"jobs": "bad"}])
+def test_unreadable_mirror_is_not_an_empty_one(live, raw, mirror):
+    """4887c76c6c9a"""
+    live.write_text(raw)
+    cj._runtime_mirror_file().write_text(mirror if isinstance(mirror, str) else json.dumps(mirror))
+    before = _snapshot(live)
+    with pytest.raises(RuntimeError, match="[Rr]epair (it|one of them) first"):
+        cj.save_jobs([_definition(J)], replace=True)
+    with pytest.raises(RuntimeError):
+        cj.load_jobs()
+    assert _snapshot(live) == before
+
+
+def test_unreadable_local_definition_does_not_stand_for_the_file(live):
+    """79ce054f6f12"""
+    cj._runtime_mirror_file().write_bytes(live.read_bytes())
+    with rs.transaction(live.parent) as conn:
+        conn.execute("INSERT INTO job_local(job_id, definition_json, at) VALUES (?, 'torn', '1')", (J,))
+    good = live.read_bytes()
+    live.write_text("[]")
+    before = _snapshot(live)
+    with pytest.raises(RuntimeError, match=J):
+        cj.load_jobs()
+    assert _snapshot(live) == before
+    live.write_bytes(good)
+    assert [j["id"] for j in cj.load_jobs()] == [J]
+
+
+def test_replace_refuses_an_id_supplied_twice(live):
+    """bd1fb2ac8a8a: the file keeps the first entry, the runtime rows the last."""
+    before = _snapshot(live)
+    with pytest.raises(RuntimeError, match=f"{J} are supplied more than once"):
+        cj.save_jobs([_definition(J), _definition(J, prompt="second")], replace=True)
+    assert _snapshot(live) == before
+
+
+@pytest.mark.parametrize("name", [[], {"a": 1}, 5, None])
+def test_replace_can_remove_a_job_whose_name_is_no_text(live, name):
+    """75fb9b50bef8: the retirement is written after the rename, so it must not be able to fail."""
+    _write(live, _definition(J, name=name), _definition(K))
+    cj.save_jobs([_definition(K)], replace=True, removed_ids=[J])
+    assert [j["id"] for j in cj.load_jobs()] == [K]
+    assert cj.clear_retired_job(J, by="ace", why="w") and cj.get_job(J)["prompt"] == "do it"
+
+
+def test_replace_refuses_before_the_rename_what_the_database_cannot_hold(live):
+    _write(live, _definition(J, prompt="\ud800"), _definition(K))
+    before = _snapshot(live)
+    with pytest.raises(ValueError):
+        cj.save_jobs([_definition(K)], replace=True, removed_ids=[J])
+    assert _snapshot(live) == before
+
+
+def test_fold_refuses_a_replacement_whose_records_are_not_applied(live, monkeypatch):
+    """de1f0d715a69"""
+    with monkeypatch.context() as m:
+        def die(*args, **kwargs):
+            raise KeyboardInterrupt
+        m.setattr(rs, "apply_pending", die)
+        with pytest.raises(KeyboardInterrupt):
+            cj.save_jobs([_definition(K)], replace=True, removed_ids=[J])
+    assert list(_file(live)) == [K] and not _table(live, "job_retired")
+    before = live.read_bytes()
+    assert not rs.fold_staged_copy(live.parent)
+    assert live.read_bytes() == before and rs.db_path(live.parent).exists()
+    assert [j["id"] for j in cj.load_jobs()] == [K] and _table(live, "job_retired")
+
+
+def test_replace_names_a_lost_job_beside_a_blank_map_entry(live):
+    """Accounting for the blank entry does not account for the job the file no longer lists at all."""
+    _write(live, _definition(J), _definition(K))
+    cj._runtime_mirror_file().write_bytes(live.read_bytes())
+    live.write_text(json.dumps({"jobs": {J: _definition(J), "x": {}}}))
+    with pytest.raises(RuntimeError, match=K):
+        cj.save_jobs([_definition(J)], replace=True, removed_ids=["x"])
+
+
+@pytest.mark.parametrize("mode,definitions_only", [("only", "1"), ("both", "1"), ("both", "0")])
 def test_list_with_junk_gives_a_removed_job_no_runtime_back(live, monkeypatch, mode, definitions_only):
     monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
     _mode(monkeypatch, mode)
