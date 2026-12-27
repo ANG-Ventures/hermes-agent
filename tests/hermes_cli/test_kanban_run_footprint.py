@@ -225,6 +225,24 @@ def test_a_command_starts_one_sampler_that_keeps_the_non_reclaimable_peak(host):
     assert lines == ["s", str(GIB), str(3 * GIB), f"e {9 * GIB}"]
 
 
+def test_a_split_scope_is_registered_and_sampled_as_one(host):
+    """t_541afab7: a loop's connection is split into <scope>/loop and <scope>/cmds; the run's memory is the scope's."""
+    unit = "session-12.scope"
+    host.usage(unit, 2 * GIB, [], anon=2 * GIB)
+    for part, procs in (("loop", ""), ("cmds", f"{os.getpid()}\n")):
+        d = host.tmp / "cg" / host.path(unit)[1:] / part
+        d.mkdir()
+        (d / "cgroup.procs").write_text(procs)
+    (host.tmp / "self").write_text(f"0::{host.path(unit)}/loop\n")
+    host.sh(ssh_env._register_scope("run7"))
+    assert (host.register / f"{BOOT}_{unit}").read_text() == host.path(unit) + "\n"
+    sampler_file(host, unit, lambda x: x == ["s", str(2 * GIB)])
+    host.usage(unit, 3 * GIB, [], anon=3 * GIB)
+    sampler_file(host, unit, lambda x: x == ["s", str(2 * GIB), str(3 * GIB)])    # a command still runs, so it still looks
+    (host.tmp / "cg" / host.path(unit)[1:] / "cmds/cgroup.procs").write_text("")
+    sampler_file(host, unit, lambda x: x[-1].startswith("e"))
+
+
 def test_samplers_that_share_a_scope_do_not_keep_each_other_up(host):
     """t_5de799a4, gpu-box 2026-12-25: 22 samplers of different runs in one login session, each taking the others
     for work, none ever ending. Any other process still keeps them all, even a bash that looks almost like one."""

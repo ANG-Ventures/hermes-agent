@@ -13,12 +13,14 @@ import asyncio
 import contextlib
 import logging
 import os
+import shutil
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 from urllib.parse import quote, unquote
 
+from terminal_backends.loop_oom_order import command_prefix
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.process_identity import own_process_groups, register_child, release_process_group_once_empty
 
@@ -275,6 +277,8 @@ class LSPClient:
         cmd = self._command
         if sys.platform == "win32" and cmd[0].lower().endswith((".cmd", ".bat")):
             cmd = ["cmd.exe", "/c", *cmd]  # CreateProcess can't run .cmd/.bat shims directly
+        if shutil.which(cmd[0]):  # a missing binary keeps raising FileNotFoundError below
+            cmd = [*command_prefix(), *cmd]
         try:
             # start_new_session=True gives the server its own process group; otherwise it inherits
             # the gateway's pgid and tools.mcp's orphan sweeper can killpg() the TUI parent with it.
