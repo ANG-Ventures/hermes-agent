@@ -1571,7 +1571,7 @@ def test_a_delete_waits_for_the_turn_this_machine_is_sending(stores, make, quick
     done.join()
 
 
-@pytest.mark.parametrize("curate,answer", [(True, 502), (True, None), (False, None), (False, 503)])
+@pytest.mark.parametrize("curate,answer", [(True, 502), (True, None), (False, None), (False, 503), (False, 200)])
 def test_a_delete_without_an_answer_does_not_leave_a_write_that_revives_it(stores, make, monkeypatch, curate, answer):
     _, hs, _ = stores
     p = make("hindsight", hindsight_curate=curate, hindsight_atomic_delete=True)
@@ -1583,7 +1583,7 @@ def test_a_delete_without_an_answer_does_not_leave_a_write_that_revives_it(store
 
     def lost_reply(method, path, *a):
         result = real(method, path, *a)
-        return (answer, {}) if path == "/ext/fleet/memory-delete" else result
+        return (answer, None if answer == 200 else {}) if path == "/ext/fleet/memory-delete" else result
     monkeypatch.setattr(hs, "handle", lost_reply)
     out = _call(p, "mem0_delete", memory_id=doc)
     assert "may NOT have been applied" in out["error"]
@@ -1787,14 +1787,21 @@ def test_forget_and_delete_refuse_while_the_write_is_being_sent(stores, make):
     assert queue.counts()["pending"] == 0
 
 
-def test_a_secret_in_an_extracted_fact_erases_the_document(stores, make):
+@pytest.mark.parametrize("atomic", [False, True])
+def test_a_secret_in_an_extracted_fact_erases_the_document(stores, make, monkeypatch, atomic):
     _, hs, _ = stores
-    p = make("hindsight")
-    hs.no_route = "DELETE"  # an unknown route is not "already deleted"
+    p = make("hindsight", hindsight_atomic_delete=atomic)
+    real = hs.handle
+    if atomic:
+        monkeypatch.setattr(hs, "handle", lambda method, path, *a: (409, {"detail": "busy"})
+                            if path == "/ext/fleet/memory-delete" else real(method, path, *a))
+    else:
+        hs.no_route = "DELETE"  # an unknown route is not "already deleted"
     p.sync_turn(f"the token is {SECRET}", "noted", session_id="s")
     _drain(p._get_capture_pipeline())
     assert p._get_capture_pipeline()._queue.counts()["pending"] == 1 and hs.docs
     hs.no_route = None
+    monkeypatch.setattr(hs, "handle", real)
     _drain(p._get_capture_pipeline())
     assert hs.docs == {} and hs.facts == {} and p._get_capture_pipeline()._queue.counts()["done"] == 1
 

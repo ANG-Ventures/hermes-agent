@@ -196,8 +196,14 @@ class HindsightClient(_DirectRestMem0Client):
         if self._key:
             headers["Authorization"] = f"Bearer {self._key}"
         try:
-            return self._request_once(method, path, body=body, params=params, headers=headers,
-                                      follow_redirects=False, **extra)
+            answer = self._request_once(method, path, body=body, params=params, headers=headers,
+                                        follow_redirects=False, **extra)
+            # Validate before a JSON null or false can masquerade as our missing/busy sentinels.
+            if busy_ok and self._atomic_delete:
+                expected = ("fact",) if body["id"].startswith(_FACT) else ("document", "queued")
+                if not isinstance(answer, dict) or answer.get("deleted") not in expected:
+                    raise RuntimeError("missing delete acknowledgement")
+            return answer
         except urllib.error.HTTPError as e:
             if e.code == 404 and missing_ok and self._object_missing(e):
                 return None
@@ -523,9 +529,7 @@ class HindsightClient(_DirectRestMem0Client):
                version: str = "", linked: bool = False):
         """``version``: the one that was confirmed; the store refuses another (Changed). ``linked``: nobody named this memory, it
         was found as a replaced one; the store refuses it when it is live (KeptLive)."""
-        if self._atomic_delete and not self._curate and str(memory_id).startswith(_FACT):
-            raise NotApplied("not applied: a fact id requires hindsight_curate")
-        if self._curate or self._atomic_delete:
+        if self._curate:
             fact = self._fact(memory_id) if self._is_fact(memory_id) else None
             if self._is_fact(memory_id) and not fact:
                 raise FactGone
@@ -760,7 +764,7 @@ class HindsightClient(_DirectRestMem0Client):
 
     def _delete_document(self, doc: str) -> None:
         if self._atomic_delete:
-            # The scrub worker owns the in-flight queue row: taking a delete lease would wait on itself.
+            # The caller already holds the write: a delete lease or the scrub worker's own in-flight row.
             if str(doc).startswith(_FACT):
                 raise NotApplied("not applied: a document id cannot use the fact prefix")
             if self._store_delete(doc, doc, {}) is False:
