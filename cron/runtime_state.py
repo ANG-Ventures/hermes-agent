@@ -872,11 +872,13 @@ class Records:
     def __init__(self) -> None:
         self.overrides: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self.local: Dict[str, Dict[str, Any]] = {}  # without the retired ones
+        self.local_at: Dict[str, str] = {}  # when each of those was last written
         self.standing: set = set()  # ids with a retirement that is not cleared
         self.retired: set = set()  # those, and the ids a read hides because their override is unreadable
         self.unreadable: set = set()  # not retired, but a record of theirs cannot be read
         self.torn: set = set()  # every (job_id, group) whose override cannot be read, retired or not
         self.retirements: set = set()  # every (job_id, at), cleared or not
+        self.cleared: Dict[str, str] = {}  # job_id -> its last clear
         self.live = False
 
 
@@ -933,6 +935,8 @@ def read_records(conn: sqlite3.Connection, *, isolate=False) -> Records:
         if cleared is None:
             out.standing.add(jid)
             out.retired.add(jid)
+        else:
+            out.cleared[jid] = max(cleared, out.cleared.get(jid, ""))
     for jid, group, value, reason, at, digest in conn.execute(
             'SELECT job_id, "group", value_json, reason, at, base_digest FROM job_override'):
         try:
@@ -953,8 +957,8 @@ def read_records(conn: sqlite3.Connection, *, isolate=False) -> Records:
         out.overrides.setdefault(jid, {})[group] = {
             "value": parsed,
             "reason": reason, "at": at, "base_digest": digest}
-    for jid, text in conn.execute(
-            "SELECT job_id, definition_json FROM job_local WHERE job_id NOT IN"
+    for jid, text, at in conn.execute(
+            "SELECT job_id, definition_json, at FROM job_local WHERE job_id NOT IN"
             f" {STANDING} ORDER BY rowid"):
         try:
             definition = _json_object(text, f"job_local {jid!r}")
@@ -966,7 +970,7 @@ def read_records(conn: sqlite3.Connection, *, isolate=False) -> Records:
             _report_bad_record("job_local", jid, text)
             out.unreadable.add(jid)
             continue
-        out.local[jid] = definition
+        out.local[jid], out.local_at[jid] = definition, at
     return out
 
 
@@ -1000,7 +1004,8 @@ def _apply_overrides(job: Dict[str, Any], groups: Dict[str, Dict[str, Any]]) -> 
 
 def effective_jobs(file_jobs: Optional[List[Any]], records: Records) -> tuple:
     """``(jobs, unshown)``: the definitions of *file_jobs* with the records applied (retired jobs out,
-    overrides on, local jobs the file lacks at the end). ``unshown``: the file differs from that."""
+    overrides on, local jobs the file lacks at the end). ``unshown``: the file differs from that (a job
+    hidden by an unreadable override does not count: nothing may be written for it)."""
     # None means missing, not a valid empty file. Only local definitions can stand alone.
     if file_jobs is None:
         if not records.local:
@@ -1012,7 +1017,7 @@ def effective_jobs(file_jobs: Optional[List[Any]], records: Records) -> tuple:
     for job in file_jobs:
         jid = str(job.get("id") or "") if isinstance(job, dict) else ""
         if jid in records.retired:
-            unshown = True
+            unshown = unshown or jid in records.standing
             continue
         seen.add(jid)
         if jid in records.overrides:
@@ -1110,12 +1115,14 @@ def plan_records(file_jobs: List[Any], records: Records, defs: List[Any],
             plan.overrides[(jid, group)] = {"value": value, "reason": why, "base_digest": group_digest(definition, group)}
         for source, target in ((file_by_id, edited_file), (records.local, plan.local)):
             if jid in source:
-                edit = _edited(source[jid], old, new)
+                # jobs.json wins over a local copy, so that copy takes the edit on the file's definition.
+                base_def = file_by_id.get(jid) or source[jid]
+                edit = _edited(base_def, old, new)
                 # Only a re-arm turns a completed job on: lift the terminal fence in the definition too.
-                if (source[jid].get("state") == "completed" and old.get("enabled") is False
+                if (base_def.get("state") == "completed" and old.get("enabled") is False
                         and new.get("enabled") is True):
                     edit.update(group_value(new, "pause"))
-                if edit != source[jid]:
+                if edit != base_def:
                     target[jid] = edit
     for jid in (str(i) for i in removed if i):
         last = file_by_id.get(jid) or records.local.get(jid) or base.get(jid)
@@ -1165,8 +1172,8 @@ def _apply_replacement(conn: sqlite3.Connection, plan: Dict[str, Any]) -> None:
     for jid, group in plan["supersede"]:
         conn.execute('DELETE FROM job_override WHERE job_id=? AND "group"=?', (jid, group))
     for jid, definition in plan["local"].items():
-        conn.execute("UPDATE job_local SET definition_json=? WHERE job_id=?",
-                     (json.dumps(definition, ensure_ascii=False), jid))
+        conn.execute("UPDATE job_local SET definition_json=?, at=? WHERE job_id=?",
+                     (json.dumps(definition), now, jid))
     for jid in plan["clear"]:
         conn.execute("UPDATE job_retired SET cleared_at=?, cleared_by=?, cleared_why='cron store replaced'"
                      " WHERE job_id=? AND cleared_at IS NULL",
@@ -1204,9 +1211,9 @@ def keep_definitions(conn: sqlite3.Connection, definitions: Dict[str, Dict[str, 
     for jid, definition in definitions.items():
         conn.execute("INSERT INTO job_local(job_id, definition_json, actor, at) SELECT ?,?,?,? WHERE NOT EXISTS"
                      " (SELECT 1 FROM job_retired WHERE job_id=? AND cleared_at IS NULL AND reason='finished')"
-                     " ON CONFLICT(job_id) DO UPDATE SET definition_json=excluded.definition_json"
+                     " ON CONFLICT(job_id) DO UPDATE SET definition_json=excluded.definition_json, at=excluded.at"
                      f" WHERE job_id NOT IN {STANDING}",
-                     (jid, json.dumps(definition, ensure_ascii=False), actor, now, jid))
+                     (jid, json.dumps(definition), actor, now, jid))  # ASCII: SQLite cannot hold a lone surrogate
 
 
 def write_records(conn: sqlite3.Connection, plan: RecordPlan, actor: str) -> None:
@@ -1279,6 +1286,28 @@ def clear_retirements(conn: sqlite3.Connection, job_id: str, by: str, why: str) 
                  (datetime.now(timezone.utc).isoformat(), by, why, job_id))
     mark_due(conn)
     return ats
+
+
+def unsettled(conn: sqlite3.Connection, job_id: Optional[str] = None) -> bool:
+    """Whether mode ``0`` has records to apply (to *job_id*, or to any job): a standing retirement, or an
+    override or local job that is not folded back yet."""
+    return any(conn.execute(f"SELECT 1 FROM {table} AND (? IS NULL OR job_id=?) LIMIT 1", (job_id, job_id)).fetchone()
+               for table in ("job_retired WHERE cleared_at IS NULL", "job_override WHERE 1", "job_local WHERE 1"))
+
+
+def foldable(records: Records, jobs: Iterable[Any]) -> set:
+    """The ids of *jobs* with an override or a local definition. An override whose job has no definition
+    is in no such list: it waits."""
+    return {str(j["id"]) for j in jobs if isinstance(j, dict) and j.get("id")} & (
+        records.overrides.keys() | records.local.keys())
+
+
+def fold_records(conn: sqlite3.Connection, ids: Iterable[str]) -> None:
+    """jobs.json now shows *ids* (``foldable``, read under the same jobs lock): drop their overrides and local
+    definitions. Retirements stay, with what a clear needs to bring the job back."""
+    for jid in ids:
+        conn.execute("DELETE FROM job_override WHERE job_id=?", (jid,))
+        conn.execute("DELETE FROM job_local WHERE job_id=?", (jid,))
 
 
 def has_records(conn):
