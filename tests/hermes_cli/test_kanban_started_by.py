@@ -50,6 +50,17 @@ def test_both_facts_given_are_stored_and_nothing_is_asked(board):
         f"--board default show {tid}")
 
 
+def test_list_json_says_what_started_each_card_that_has_it_recorded(board):
+    asked, _ = _create("'x'", f"--started-by owner-ask:{MESSAGE}")
+    noticed, _ = _create("'y'", "--owner-notices 'the page loads faster'")
+    plain, _ = _create("'z'")
+    rows = {row["id"]: row for row in json.loads(kc.run_slash("--board default list --json"))}
+    assert rows[asked]["card_origin"] == _facts(asked)
+    assert rows[asked]["card_origin"]["message_id"] == MESSAGE
+    assert rows[noticed]["card_origin"] == _facts(noticed)
+    assert "card_origin" not in rows[plain]
+
+
 @pytest.mark.parametrize("extra", ["", "--started-by because", "--started-by ''", "--owner-notices ''"])
 def test_a_create_without_them_succeeds_and_prints_one_line(board, extra):
     tid, out = _create("'fix the parser'", extra)

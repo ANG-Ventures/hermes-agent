@@ -80,6 +80,13 @@ def _refusal(config: Any) -> str:
     return ""
 
 
+def _refused(runner: Any, line: str) -> dict[str, Any]:
+    """A turn refused before anything ran: the chat gets *line*, and the admission is recorded as failed, not as a
+    completed turn whose output is the refusal."""
+    from gateway.session_results import record_unexecuted_failure
+    return runner._proxy_error_result(record_unexecuted_failure(line))
+
+
 async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, channel_prompt: Optional[str], source: Any,
                           session_id: str, session_key: Optional[str], run_generation: Optional[int],
                           has_history: bool) -> Optional[dict[str, Any]]:
@@ -89,7 +96,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
     store = getattr(runner, "session_store", None)
     on = host_pin.sessions_mode(config) == host_pin.FABRIC
     # Off, a profile that placed a chat once still tells ``run`` of the turn: it runs here, in no copy.
-    if not session_key or store is None or not (on or (home / host_pin.PLACED_FILE).is_file()):
+    if not session_key or store is None or not (on or host_pin.placed_once(home)):
         return None
     from agent.secret_scope import get_secret_str
     from fabric.session.stub import HostUnavailable
@@ -101,11 +108,13 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
     still_current = runner._run_still_current_fn(session_key, run_generation)
     try:
         pinned = on and await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host)
+        if pinned:      # before any refusal: a message that is refused before it ran is not history
+            has_history = await asyncio.to_thread(session_hosts(runner).gateway_only, home, session_id, has_history)
         if pinned and _refusal(config):
-            return runner._proxy_error_result(_refusal(config))
+            return _refused(runner, _refusal(config))
         if pinned and _has_model_choice(runner, session_key, source):
-            return runner._proxy_error_result(
-                "This chat has a model of its own (a `/model` choice or its channel's override), and a chat on a pool "
+            return _refused(
+                runner, "This chat has a model of its own (a `/model` choice or its channel's override), and a chat on a pool "
                 "computer runs the profile's model. Nothing ran. Clear the model choice, or `/host clear` to run here.")
         result = await session_hosts(runner).run(
             config, store, session_key, home=home, profile=profile_name_for_home(home) or "default",
@@ -115,7 +124,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             token=get_secret_str(TOKEN_NAME), cancelled=lambda: not still_current(), has_history=has_history,
             pin=pinned or "")     # the pin the checks above saw: one set since then waits for the next turn
     except (host_pin.PinnedHostUnavailable, HostUnavailable) as unavailable:
-        return runner._proxy_error_result(str(unavailable))
+        return _refused(runner, str(unavailable))
     except host_pin.PinWaitCancelled:
         return {"final_response": "", "messages": [], "api_calls": 0, "tools": [], "interrupted": True}
     if result is None:
@@ -150,11 +159,15 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             **{name: result[name] for name in ("failed", "completed", "error", "failure_reason") if result.get(name) is not None}}
 
 
+def spoken(history: Any) -> bool:
+    """Whether the gateway's transcript of a chat holds a message of the user or the model."""
+    return any(row.get("role") in ("user", "assistant") for row in history or ())
+
+
 async def run_off_host(runner: Any, *, history: list, event_message_id: Optional[str], scheduled_heartbeat: bool,
                        channel_prompt: Optional[str] = None, **turn: Any) -> Optional[dict[str, Any]]:
     """The turn's result when it ran on the pinned pool host or through the proxy; None when it runs here."""
-    spoken = any(row.get("role") in ("user", "assistant") for row in history or ())
-    placed = await _on_pinned_host(runner, has_history=spoken, channel_prompt=channel_prompt, **turn)
+    placed = await _on_pinned_host(runner, has_history=spoken(history), channel_prompt=channel_prompt, **turn)
     if placed is not None or not runner._get_proxy_url():
         return placed
     return await runner._run_agent_via_proxy(history=history, event_message_id=event_message_id,

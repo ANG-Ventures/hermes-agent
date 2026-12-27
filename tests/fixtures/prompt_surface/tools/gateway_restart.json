@@ -1,0 +1,16 @@
+{
+  "description": "Request a restart of the gateway process this chat runs in. Asks an admin to approve, then restarts after your current turn ends; this session resumes afterwards. The only way to restart it from here: shell restart commands are refused.",
+  "name": "gateway_restart",
+  "parameters": {
+    "properties": {
+      "reason": {
+        "description": "Why the restart is needed. Shown to the user and to you after the restart.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "reason"
+    ],
+    "type": "object"
+  }
+}

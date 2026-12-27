@@ -102,11 +102,11 @@ async def test_auto_resume_runs_again_once_the_saved_reply_is_delivered():
 
 
 def test_owed_reply_probe_creates_nothing():
-    assert ledger.pending_resume_sessions() == set()
+    assert ledger.pending_resume_sessions() == {}
     assert not store_exists(ledger._scope())
 
     save_reply()
-    assert ledger.pending_resume_sessions() == {SESSION_KEY}
+    assert ledger.pending_resume_sessions() == {SESSION_KEY: read()["created_at"]}
 
 
 @pytest.mark.asyncio

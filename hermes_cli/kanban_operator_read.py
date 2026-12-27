@@ -7,7 +7,7 @@ them.
 
 :func:`refusal` refuses a create body that carries neither (or both) of
 
-    operator-read: required
+    operator-read: required            (with or without `` -- <why>``; FORMS says what each holds)
     operator-read: not-needed -- <reason>
 
 when the caller holds the operator token, names no minter (``--created-by`` left at ``user``), is not a worker or
@@ -35,7 +35,10 @@ NOT_NEEDED_RE = re.compile(
 _REASON_CHAR_RE = re.compile(r"[^\W_]")
 # The refusal message's own placeholder, pasted as is, is not a reason either.
 PLACEHOLDER = "<reason>"
-FORMS = "'operator-read: required' or 'operator-read: not-needed -- <reason>'"
+# What each form does is hermes-home's landing rule (scripts/lib/merge_policy.py operator_needed); this text only names it.
+FORMS = ("'operator-read: required -- <why>' (holds any PR of the card), "
+         "'operator-read: required' (holds only a PR that changes a kept path, every PR while auto-approve is paused) or "
+         "'operator-read: not-needed -- <reason>' (adds no hold; a kept path still waits for the operator)")
 
 
 def _is_reason(text: str) -> bool:

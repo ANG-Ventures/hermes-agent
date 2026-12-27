@@ -56,7 +56,7 @@ def test_owners_and_failed_rows_are_read_by_exact_stamp(backend, scope_a, clock)
     coord.mark_obligation_delivered(obligation_id="o-done")
     # CONTRACT: owners of pending, attempting and failed rows, NULLs kept; delivered rows do not count.
     assert coord.list_obligation_owners() == frozenset({RecordedOwner(11, 111), RecordedOwner(22, 222)})
-    assert coord.list_pending_obligation_sessions() == frozenset({"sk-o-pending", "sk-o-mine"})
+    assert coord.list_pending_obligation_sessions() == {"sk-o-pending": NOW, "sk-o-mine": NOW}
     # CONTRACT: this owner's failed rows; an unknown start time reads nothing; the error is cut to 500 characters; the profile is stripped.
     assert coord.list_owned_failed_obligations(owner=ME) == (FailedObligationRow(platform="telegram", adapter_profile="bot", updated_at=NOW, last_error="x" * 500, attempts=0, created_at=NOW),)
     assert coord.list_owned_failed_obligations(owner=OwnerStamp(pid=22, started_at=None)) == ()
@@ -141,6 +141,7 @@ def test_recoverable_sweep_claims_dead_owners_rows(backend, scope_a, clock):
     record(coord, "o-live", owner=ME)
     claimed = {c.obligation_id: c for c in coord.sweep_recoverable_obligations(owner=ME, dead_owners=DEAD)}
     assert set(claimed) == {"o-plain", "o-failed"}
+    assert {c.created_at for c in claimed.values()} == {NOW}
     assert claimed["o-plain"] == ClaimedObligation(obligation_id="o-plain", session_key="sk-o-plain", platform="telegram", chat_id="42", thread_id=None,
                                                    content="reply", profile="default", attempts=1, needs_marker=False)
     assert (claimed["o-failed"].needs_marker, claimed["o-failed"].marker, claimed["o-failed"].attempts, claimed["o-failed"].last_error) == (True, None, 1, "boom")

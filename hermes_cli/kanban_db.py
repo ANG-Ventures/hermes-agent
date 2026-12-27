@@ -6219,8 +6219,10 @@ def find_near_duplicates(
     rows = conn.execute(
         # Only the head of a body is compared; don't page whole bodies in.
         "SELECT id, title, substr(body, 1, 2000) AS body, created_at, status FROM tasks "
-        "WHERE created_at >= ? AND status != 'archived' AND tenant IS ?",
-        (since, tenant),
+        # By the created event: ``tasks`` has no index on created_at, and this runs under the write lock (t_0413fb9d).
+        "WHERE id IN (SELECT task_id FROM task_events WHERE kind = 'created' AND created_at >= ?) "
+        "AND created_at >= ? AND status != 'archived' AND +tenant IS ?",
+        (since, since, tenant),
     ).fetchall()
     hits: list[dict] = []
     for row in rows:
@@ -6854,6 +6856,12 @@ def create_task(
 
     card_origin = _krs.origin.facts({'title': title, 'body': body, 'created_by': created_by, 'signature': signature,
                                      'idempotency_key': idempotency_key}, started_by, owner_notices)  # before the lock
+    # Profile, config and plugin reads, no board row: made here so that no other writer waits for them (t_0413fb9d).
+    # A refusal is raised where it always was, under the lock, after the checks that come before it.
+    from hermes_cli.kanban_create_route import CreateRouteCheck
+    route_check = CreateRouteCheck(model_override, provider_override, bool(no_worker), flagship_override_reason,
+                                   _raw_flagship_reason)
+    route_check.ahead(assignee)
     # Retry once on the extremely unlikely id collision.
     for attempt in range(2):
         task_id = _new_task_id() if _fixed_id is None else _fixed_id.task_id
@@ -6982,26 +6990,11 @@ def create_task(
                 )
                 if assignee_err:
                     raise ValueError(assignee_err)
-                assignee = dispatchable_assignee(assignee, no_worker=bool(no_worker))
+                assignee, flagship_override_reason = route_check(assignee)
                 # Research / measure / review cards: no outside publish (t_20466ca9). Judged on the FINAL
                 # (post-remap) assignee and the final body (Prism a7ab844551c2).
                 from hermes_cli.kanban_publish_line import add_no_publish_line
                 body = add_no_publish_line(body, assignee)
-                if not no_worker:
-                    from hermes_cli.model_policy import validate_worker_alias_pin
-                    validate_worker_alias_pin(assignee, model_override, provider_override)
-                if not flagship_override_reason and not no_worker:
-                    # The assignee is a route choice too (t_9e7ba884): an
-                    # unpinned card on a flagship-default profile needs the same
-                    # --allow-flagship reason. Judged on the FINAL (post-remap)
-                    # assignee (Prism 311c94f92990); a refusal rolls back the txn.
-                    from hermes_cli.model_policy import validate_assignee_route
-
-                    flagship_override_reason = validate_assignee_route(
-                        assignee,
-                        model_override=model_override,
-                        allow_flagship_reason=_raw_flagship_reason,
-                    )
                 # The override comment is written after the card's first
                 # journaled event; judge it before the INSERT (Prism 8b7984d6e364 r14).
                 flagship_override_comment(flagship_override_author, flagship_override_reason, conn=conn,
@@ -22737,15 +22730,17 @@ def _extract_reported_changed_files(text: Optional[str]) -> set[str]:
 def _load_dispatch_collision_scopes(
     conn: sqlite3.Connection,
 ) -> dict[str, set[str]]:
-    """Load reported file scopes for active/recently-blocked cards in 3 reads."""
+    """Load reported file scopes for active/recently-blocked cards in 3 reads.
+
+    ``IN``, not a correlated ``EXISTS``: that one walked every recent ``blocked`` event once per blocked card, seconds
+    on a board with hundreds of them, with the dispatcher's tick lock held (t_0413fb9d)."""
     cutoff = int(time.time()) - DISPATCH_COLLISION_RECENT_BLOCKED_SECONDS
     rows = conn.execute(
         "SELECT t.id FROM tasks t "
         "WHERE t.status IN ('running', 'review') "
-        "OR (t.status = 'blocked' AND EXISTS ("
-        "    SELECT 1 FROM task_events e "
-        "    WHERE e.task_id = t.id AND e.kind = 'blocked' "
-        "      AND e.created_at >= ?"
+        "OR (t.status = 'blocked' AND t.id IN ("
+        "    SELECT task_id FROM task_events "
+        "    WHERE kind = 'blocked' AND created_at >= ?"
         "))",
         (cutoff,),
     ).fetchall()
@@ -22757,10 +22752,9 @@ def _load_dispatch_collision_scopes(
         "JOIN tasks t ON t.id = r.task_id "
         "WHERE r.metadata IS NOT NULL AND ("
         "    t.status IN ('running', 'review') "
-        "    OR (t.status = 'blocked' AND EXISTS ("
-        "        SELECT 1 FROM task_events e "
-        "        WHERE e.task_id = t.id AND e.kind = 'blocked' "
-        "          AND e.created_at >= ?"
+        "    OR (t.status = 'blocked' AND t.id IN ("
+        "        SELECT task_id FROM task_events "
+        "        WHERE kind = 'blocked' AND created_at >= ?"
         "    ))"
         ")",
         (cutoff,),
@@ -22780,10 +22774,9 @@ def _load_dispatch_collision_scopes(
         "SELECT c.task_id, c.body FROM task_comments c "
         "JOIN tasks t ON t.id = c.task_id "
         "WHERE t.status IN ('running', 'review') "
-        "OR (t.status = 'blocked' AND EXISTS ("
-        "    SELECT 1 FROM task_events e "
-        "    WHERE e.task_id = t.id AND e.kind = 'blocked' "
-        "      AND e.created_at >= ?"
+        "OR (t.status = 'blocked' AND t.id IN ("
+        "    SELECT task_id FROM task_events "
+        "    WHERE kind = 'blocked' AND created_at >= ?"
         "))",
         (cutoff,),
     ):
@@ -22907,14 +22900,12 @@ def _record_dispatch_collision_warning(
             )
 
 
-def _record_dispatch_scope_event(
-    conn: sqlite3.Connection,
-    task_id: str,
-    kind: str,
-    payload: dict,
-) -> None:
+def _record_dispatch_scope_event(conn: sqlite3.Connection, task_id: str, kind: str, payload: dict) -> None:
+    """At most one ``kind`` row per card. A waiting card is checked every tick and the board's active set
+    differs each time, so comparing payloads stored the list again on every tick."""
     with write_txn(conn):
-        if not _dispatch_event_payload_seen(conn, task_id, kind, payload):
+        seen = conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND kind = ? LIMIT 1", (task_id, kind))
+        if seen.fetchone() is None:
             _append_event(conn, task_id, kind, payload)
 
 
@@ -22966,7 +22957,8 @@ def _check_dispatch_file_collisions(
                 conn,
                 task_id,
                 "dispatch_scope_partial",
-                {"unchecked_task_ids": unreported},
+                # a sample: the log line above and the DispatchResult carry every id
+                {"unchecked_count": len(unreported), "unchecked_task_ids": unreported[:20]},
             )
 
     collisions: list[tuple[str, list[str]]] = []

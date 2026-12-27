@@ -14,7 +14,7 @@ under test.
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 
@@ -110,4 +110,4 @@ async def test_boot_sweep_redelivers_a_reply_recorded_under_a_served_profile_sco
     runner = _runner(adapter)
     assert await runner._redeliver_pending_obligations() == 1
     assert adapter.sent == [dl.RECOVERED_MARKER + ANSWER]
-    runner._async_session_store.clear_resume_pending.assert_awaited_once_with(SESSION_KEY)
+    runner._async_session_store.clear_resume_pending.assert_awaited_once_with(SESSION_KEY, reply_created_at=ANY)

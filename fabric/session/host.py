@@ -6,9 +6,10 @@ its environment, as a worker loop gets them. After it both sides write lines:
 
 * the gateway sends ``{"op": "turn", ...}``, ``{"op": "stop", "session_id", "turn"}`` (the user stopped the turn) and
   ``{"op": "end", "session_id"}`` (the session is leaving);
-* this process asks, and the gateway answers each ask: ``hello``, ``hold`` (the grants of the sessions that may
-  work, every ``HOLD_EVERY_S``), ``frame`` (one outbound action with its frame header), ``done`` (a turn's end) and
-  ``released`` (the answer to ``end``).
+* this process asks, and the gateway answers each ask: ``hello`` (with ``boot``, this process's own name: the
+  gateway takes "the session left" only from the process whose hold it accepted), ``hold`` (the grants of the
+  sessions that may work, every ``HOLD_EVERY_S``), ``frame`` (one outbound action with its frame header), ``done``
+  (a turn's end) and ``released`` (the answer to ``end``).
 
 The fleet's files on a session host are under ``ROOT`` (``~/.hermes-worker/fabric``): ``sync.json`` is the sync
 loop's config, and this process reads its ``host``, ``receiver``, ``keys`` and ``grants`` from it, so both agree. ``grants`` is a directory: this
@@ -34,7 +35,9 @@ The lease (``fabric.lease.LeaseClient``, with the loop's ``grants`` file):
   gate, which a worker loop forwards them to and a session process does not);
 * ``on_stop`` interrupts the agent: the turn ends;
 * a session the holder link reads as LOST is stopped, and released once its turn has ended;
-* a session that leaves gives its lease back only once the central copy holds its rows (``leave``).
+* a session that leaves gives its lease back only once the central copy holds its rows (``leave``);
+* one process at a time is in a turn of a session on this home (``_turn_lock``): a process started after a dropped
+  connection neither runs the session nor says it left while the earlier one is still in its turn.
 
 A turn begins with ``fabric.sync.arrive``, before the grant is adopted: a lease epoch this home has not run the
 session under pulls the conversation from the central copy before any agent is built for it. A conversation the
@@ -47,12 +50,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Optional
@@ -61,9 +66,14 @@ from fabric.lease import LeaseClient, http_post
 from fabric.receiver.service import call
 from fabric.sync import arrive, home_lock
 from fabric.sync.__main__ import _admin
-from fabric.sync.pull import _acked
+from fabric.sync.pull import _acked, _unpushed
 from gateway.relay.holder_link import HolderLink, framed
 from hermes_cli.kanban_loop_remote import Link, LinkClosed, check_ready
+
+try:
+    import fcntl
+except ImportError:     # not POSIX: no session process runs here
+    fcntl = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -170,7 +180,7 @@ class Fence:
 
 class SessionHost:
     def __init__(self, link: SessionLink, start: dict, root: Path):
-        self.link, self.profile, self.root = link, start["profile"], root
+        self.link, self.profile, self.root, self.boot = link, start["profile"], root, start.get("boot") or ""
         self.home = root / "homes" / self.profile
         sync = json.loads((root / "sync.json").read_text(encoding="utf-8"))
         homes = {str(Path(home).expanduser().resolve()) for home in sync.get("homes") or ()}
@@ -251,6 +261,18 @@ class SessionHost:
                      for sid in self.lease.sessions() if self.lease.may_work(sid)]
             return asyncio.run(self.holder.hold(holds))
 
+    def _turn_lock(self, session_id: str) -> Optional[Any]:
+        """The session's turn on this home, taken: the open file to close when the turn is over. None while another
+        process is in a turn of it (one whose connection dropped works on until it notices, 30 s at most)."""
+        held = open(self.home / f"fabric-turn-{hashlib.sha256(session_id.encode()).hexdigest()[:24]}.lock", "ab")
+        try:
+            if fcntl is not None:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            held.close()
+            return None
+        return held
+
     # ---- a session leaves --------------------------------------------------------------------------------------
 
     def _copied(self, session_id: str) -> bool:
@@ -284,6 +306,10 @@ class SessionHost:
             with self._lock:
                 self._close_agent(session_id)       # its last writes are rows too, and go out under the grant
             self.lease.ended(session_id)
+            free = self._turn_lock(session_id)
+            if free is None:    # an earlier process here is still in a turn of it: this one cannot speak for it
+                return {"session_id": session_id, "released": False, "copied": False, "boot": self.boot}
+            free.close()
             grant, deadline, copied = self.lease.grant(session_id), time.monotonic() + wait_s, False
             while grant is not None:
                 with contextlib.suppress(OSError, ValueError):
@@ -297,8 +323,10 @@ class SessionHost:
                     released = self.lease.release(session_id)
             if released and grant is not None:
                 asyncio.run(self.holder.hold([], release=[grant]))
-            # No grant: nothing was written here under one, so nothing of this stay is missing from the copy.
-            return {"session_id": session_id, "released": released, "copied": copied or grant is None}
+            if grant is None:   # nothing was written under a grant of this process; an earlier one's rows count too
+                with contextlib.suppress(OSError, ValueError):
+                    copied = not _unpushed(self.home, _admin(self.home, read_only=True), session_id)
+            return {"session_id": session_id, "released": released, "copied": copied, "boot": self.boot}
         finally:
             self.leaving.discard(session_id)
 
@@ -377,7 +405,12 @@ class SessionHost:
 
     def turn(self, message: dict) -> None:
         session_id, grant, result = message["session_id"], message["grant"], {"failed": True}
+        mine = None
         try:
+            mine = self._turn_lock(session_id)
+            if mine is None:
+                raise RuntimeError("an earlier session process on this computer is still in a turn of this "
+                                   "conversation; it stops within 30 s of losing its gateway. Send the message again")
             self.chats[session_id] = message.get("chat")
             sent_at = self.lease.now() - float(message.get("grant_age_s") or 0.0)
             # Before the grant is adopted: until then the grants file names the grant this computer held the session
@@ -423,6 +456,8 @@ class SessionHost:
             logger.exception("fabric session %s: the turn failed", session_id)
             result = {"failed": True, "error": f"{type(error).__name__}: {error}"}
         finally:
+            if mine is not None:
+                mine.close()
             self.turns.pop(session_id, None)
             self.stops.discard(message["turn"])
         with contextlib.suppress(LinkClosed):
@@ -472,6 +507,7 @@ def main() -> None:
         os.setsid()  # windows-footgun: ok -- session hosts are POSIX
     start = link.read_start()
     check_ready(start)
+    start["boot"] = uuid.uuid4().hex
     root = Path(start.get("root") or ROOT).expanduser()
     home = root / "homes" / start["profile"]
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -496,7 +532,7 @@ def main() -> None:
         link.request("hello", error=str(refusal))
         raise
     host[0].fence.install()
-    link.request("hello", home=str(home), host=host[0].name)
+    link.request("hello", home=str(home), host=host[0].name, boot=start["boot"])
     # health: allow HX012 -- this process serves one profile home for its whole life
     threading.Thread(target=host[0].lease_loop, name="fabric-lease", daemon=True).start()
     host[0].serve()

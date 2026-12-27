@@ -4,7 +4,8 @@
   ``task_attachments`` row; a declared file OUTSIDE the workspace must be reported (attached or the
   completion refused), never silently dropped while the card reads as delivered (#120647).
 * ``loadout: closed`` in a card's body: the first request holds the short handback contract, SOUL.md, the task protocol
-  and the board tools, and neither the skills index nor the web and skills tools; ``kanban.closed_loadout: false`` undoes it.
+  and the board tools, and neither the skills index, MEMORY.md, USER.md nor the web and skills tools; a card's own skill
+  is there even when the profile auto-loads it. ``kanban.closed_loadout: false`` undoes it.
 * ``--skill`` pins: a pin that resolves reaches the model on the worker's first request; a pin that
   no longer resolves must not kill the dispatcher-owned worker before its session starts (#119619).
 
@@ -209,13 +210,16 @@ def test_worker_with_unresolvable_pinned_skill_still_starts_its_session(tmp_path
 @pytest.mark.parametrize("switch", ["true", "false"])
 def test_a_closed_card_starts_cut_down_and_keeps_its_contract(tmp_path, switch: str) -> None:
     with FakeLLMServer(_completing_responder) as srv:
-        config = KANBAN_FAST_CONFIG + f"  closed_loadout: {switch}\n"
+        config = KANBAN_FAST_CONFIG + f"  closed_loadout: {switch}\nskills:\n  auto_load: [e2e-pinned]\n"
         board = Board(tmp_path, srv.base_url, extra_config=config)
         try:
-            for name in ("kanban-worker", "kanban-worker-closed", "e2e-listed"):
+            for name in ("kanban-worker", "kanban-worker-closed", "e2e-listed", "e2e-pinned"):
                 _seed_skill(board, name)
+            (board.hermes_home / "memories").mkdir(exist_ok=True)
+            for name in ("MEMORY", "USER"):
+                (board.hermes_home / "memories" / f"{name}.md").write_text(f"E2E_{name}_5d1e\n", encoding="utf-8")
             (board.hermes_home / "SOUL.md").write_text("E2E_SOUL_91c2\n", encoding="utf-8")
-            tid = board.create("closed card", "--body", "Fix it.\nloadout: closed\n")
+            tid = board.create("closed card", "--body", "Fix it.\nloadout: closed\n", "--skill", "e2e-pinned")
             _run_one_card(board, tid)
             assert board.task(tid)["status"] == "done", board.diag(tid)
             first = srv.main_requests()[0]
@@ -223,6 +227,8 @@ def test_a_closed_card_starts_cut_down_and_keeps_its_contract(tmp_path, switch: 
             cut = switch == "true"
             assert ("# kanban-worker-closed\\n" in text, "# kanban-worker\\n" in text) == (cut, not cut)
             assert ("e2e-listed" in text, "skill_view" in tools) == (not cut, not cut)
+            assert ("E2E_MEMORY_5d1e" in text, "E2E_USER_5d1e" in text) == (not cut, not cut)
+            assert text.count("# e2e-pinned\\n") == 1
             assert "E2E_SOUL_91c2" in text and "Kanban task execution protocol" in text
             assert {"terminal", "read_file", "patch", "kanban_complete", "kanban_block"} <= tools
         finally:

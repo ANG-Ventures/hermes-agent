@@ -104,7 +104,8 @@ def _prune_unlocked(conn, now: float) -> None:
 
 def _claimed_row(oid, session_key, platform, chat_id, thread_id, content, attempts, profile, *,
                  needs_marker: bool, runtime: bool = False, flood: bool = False,
-                 last_error: Optional[str] = None, routing_metadata: Optional[str] = None) -> ClaimedObligation:
+                 last_error: Optional[str] = None, routing_metadata: Optional[str] = None,
+                 created_at: float = 0.0) -> ClaimedObligation:
     """A claimed row for redelivery. A marked row names its own cause: ``flood`` gets the flood marker at boot or at
     runtime, a ``runtime`` reconnect replay the reconnect marker, and a boot-recovered crash the caller's restart
     marker default (``marker`` None). ``last_error`` is the row's pre-claim error."""
@@ -113,7 +114,7 @@ def _claimed_row(oid, session_key, platform, chat_id, thread_id, content, attemp
         obligation_id=oid, session_key=session_key, platform=platform, chat_id=chat_id, thread_id=thread_id,
         content=content, needs_marker=needs_marker, marker=marker if needs_marker and marker else None,
         profile=profile, runtime_recovery=runtime, last_error=last_error or None, attempts=attempts + 1,
-        routing_metadata=routing_metadata)
+        routing_metadata=routing_metadata, created_at=created_at)
 
 
 def _expected_profile(profile: Optional[str]) -> str:
@@ -267,7 +268,7 @@ class DeliveryObligationVerbs:
                         claimed.append(ClaimedObligation(
                             obligation_id=oid, session_key=session_key, platform=platform, chat_id=chat_id,
                             thread_id=thread_id, content=content, profile=adapter_profile or "default",
-                            attempts=attempts, adopted=True, not_before=flood_not_before(updated_at, last_error, error_kind, retry_after)))
+                            attempts=attempts, created_at=created_at, adopted=True, not_before=flood_not_before(updated_at, last_error, error_kind, retry_after)))
                     continue
                 # Every claim starts a send, so the row leaves 'pending'/'failed' for 'attempting' in the same CAS; a
                 # claimed flood row also drops its stale refusal.
@@ -283,7 +284,7 @@ class DeliveryObligationVerbs:
                     claimed.append(_claimed_row(oid, session_key, platform, chat_id, thread_id, content, attempts,
                                                 adapter_profile or "default",
                                                 needs_marker=state != "pending" or attempts > 0, flood=flood_row,
-                                                last_error=last_error,
+                                                last_error=last_error, created_at=created_at,
                                                 routing_metadata=routing_metadata))
             return tuple(claimed)
         with translated():
@@ -343,7 +344,7 @@ class DeliveryObligationVerbs:
                     claimed.append(_claimed_row(oid, session_key, row_platform, chat_id, thread_id, content,
                                                 attempts, adapter_profile, needs_marker=True, runtime=True,
                                                 flood=is_flood_error(last_error, error_kind, retry_after), last_error=last_error,
-                                                routing_metadata=routing_metadata))
+                                                routing_metadata=routing_metadata, created_at=created_at))
             return tuple(claimed)
         with translated():
             return self._obligation_write(_do)
@@ -410,16 +411,17 @@ class DeliveryObligationVerbs:
                           owner_pid, owner_started_at, last_error, adapter_profile, updated_at, error_kind, retry_after) in rows
                      if adapter_profile == expected_profile and owner_pid == pid and owner_started_at == started)
 
-    # Non-creating probe read: sessions with an undelivered obligation, keeping the handle's own lock wait.
-    def list_pending_obligation_sessions(self) -> frozenset[str]:
+    # Non-creating probe read: sessions with an undelivered obligation and the newest one's ``created_at``, keeping
+    # the handle's own lock wait.
+    def list_pending_obligation_sessions(self) -> dict[str, float]:
         def _read(conn):
             if not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_obligations'"
             ).fetchone():
                 return ()
             return conn.execute(
-                """SELECT DISTINCT session_key FROM delivery_obligations
-                   WHERE state IN ('pending', 'attempting', 'failed')""").fetchall()
+                """SELECT session_key, MAX(created_at) FROM delivery_obligations
+                   WHERE state IN ('pending', 'attempting', 'failed') GROUP BY session_key""").fetchall()
         with translated():
             rows = self._ledger_probe_read(_read)
-        return frozenset(key for (key,) in rows)
+        return dict(rows)

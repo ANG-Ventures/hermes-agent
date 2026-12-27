@@ -5679,6 +5679,11 @@ class GatewayRunner(
         loop is running, the arm is therefore driven on a worker thread and the
         post-arm scheduling is resumed back on the loop.
         """
+        # A turn's slot is released twice. The first release owns the barrier until the restart: a second
+        # arm would find no request left and cancel that barrier, losing the delivery ack.
+        arm, arms = (session_key, generation), self.__dict__.setdefault("_deferred_restart_arms", set())
+        if arm in arms:
+            return
         coordinator = self._get_deferred_restart_coordinator()
         entry = self.session_store._entries.get(session_key)
         source = getattr(entry, "origin", None)
@@ -5720,13 +5725,9 @@ class GatewayRunner(
             _after_arm(_arm(), register_barrier=True)
             return
 
-        # The delivery barrier must be registered BEFORE this method returns.
-        # The caller's final send can be acknowledged immediately afterwards,
-        # and ``acknowledge_response_delivery`` is a one-shot lookup: if the
-        # callback is not in place by then the ack is lost and the armed task
-        # sits on its 30s barrier for a delivery that already happened.
-        # Registering here keeps that ordering identical to the inline path
-        # while only the durable arm moves to the worker thread.
+        # The delivery barrier must be registered BEFORE this method returns: the caller's final send can
+        # be acknowledged right after, and ``acknowledge_response_delivery`` is a one-shot lookup. Without
+        # the callback the ack is lost and the armed task sits out its 30s cap for a delivered reply.
         registered = self._register_deferred_restart_delivery_barrier(
             session_key,
             delivered=delivered,
@@ -5774,10 +5775,9 @@ class GatewayRunner(
             await asyncio.shield(armed_task)
 
         task = loop.create_task(_arm_off_loop())
-        background = getattr(self, "_background_tasks", None)
-        if background is None:
-            background = set()
-            self._background_tasks = background
+        arms.add(arm)
+        task.add_done_callback(lambda _task: arms.discard(arm))
+        background = self.__dict__.setdefault("_background_tasks", set())
         background.add(task)
         task.add_done_callback(background.discard)
 
@@ -8059,18 +8059,17 @@ class GatewayRunner(
                 marked_this_stop.add(session_key)
             except Exception:
                 pass
-        marked = self.session_store.mark_resume_pending(session_key, reason)
+        state = self._peek_session_state(session_key)
+        marked = self.session_store.mark_resume_pending(
+            session_key, reason, turn_started_at=state.turn.started_at() if state is not None else None)
         # PHASE observability (spec 2026-07-01 restart-reboot-continuity, INV-6):
         # make the per-session mark DECISION visible — the reason chosen, whether
         # this pass counted as an interrupted-turn mark, and whether a replay-mark
         # was recorded. Session key + flags only, NO transcript content (INV-6).
         # FAIL-OPEN (INV-3): a broken/blocking-then-raising log sink must NEVER
         # abort the resume-mark (losing the mark = losing the interrupted work).
-        # Single line, no fan-out — same shape as the sibling "Shutdown phase:"
-        # logs already in stop(). LEVEL: an INTERRUPTED mark (or a replay-marked
-        # one) is the diagnostic case an operator greps when a restart goes wrong,
-        # so it logs at WARNING (survives a raised gateway.run threshold, matching
-        # the sibling drain-timeout warning); a routine clean mark stays INFO.
+        # LEVEL: an INTERRUPTED (or replay-marked) mark is what an operator greps when a
+        # restart goes wrong, so it logs at WARNING; a routine clean mark stays INFO.
         try:
             _lvl = logging.WARNING if (interrupted or alert) else logging.INFO
             logger.log(

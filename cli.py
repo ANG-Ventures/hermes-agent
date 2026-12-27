@@ -1870,9 +1870,12 @@ def _build_cli_from_args(model, toolsets, provider, reasoning, api_key, base_url
 
     # skills.auto_load rides the same background preload as -s; --ignore-rules skips it with
     # the rest of the auto-injected context. Resolved here (not lazily in the agent) so the
-    # session id is real for ${HERMES_SESSION_ID} and -s can dedupe against it.
+    # session id is real for ${HERMES_SESSION_ID} and -s can dedupe against it. A closed worker gets
+    # no auto-load blocks, so a card skill that is also auto-loaded must render as the card's own.
+    from agent.delegation_context import closed_worker
     from agent.skill_commands import build_auto_load_prompt, resolve_auto_load_skills
-    auto_load_names = [] if getattr(cli, "ignore_rules", ignore_rules) else resolve_auto_load_skills(CLI_CONFIG)
+    auto_load_names = ([] if getattr(cli, "ignore_rules", ignore_rules) or closed_worker()
+                       else resolve_auto_load_skills(CLI_CONFIG))
     if not auto_load_names:
         cli._auto_load_skills_result = ("", [], [])
     if parsed_skills or auto_load_names:
