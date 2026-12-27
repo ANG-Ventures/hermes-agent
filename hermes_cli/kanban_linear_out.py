@@ -144,7 +144,7 @@ OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_l
               "kanban_linear_out_text", "kanban_linear_out_meta", "kanban_linear_out_excluded",
               "kanban_linear_out_stored", "kanban_linear_out_agent_release", "kanban_linear_out_secret",
               "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind", "kanban_linear_out_format",
-              "kanban_linear_out_move", "kanban_linear_out_history", cap.LINEAR_PANEL_TABLE,
+              "kanban_linear_out_move", "kanban_linear_out_history", cap.LINEAR_PANEL_TABLE, "kanban_linear_out_put_back",
               "kanban_linear_out_drift", "kanban_linear_out_drift_at",   # by the first finding (kanban_linear_drift)
               sr.TABLE, sr.KNOWN_TABLE, km.TABLE)   # created by the first release / known value / masked text
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
@@ -1451,7 +1451,7 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
                 tally[card][3].add(rev.key)
             return bool(hold or dest_hold)
 
-        for card, rev in batch:
+        for card, rev in person.still_due(conn, transport, batch, tally):
             if card in held or blocked(card, rev):
                 continue
             try:
@@ -1592,7 +1592,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
                 baseline.pop("priority", None)
             if getattr(transport, "person_edits", False):
                 from hermes_cli import kanban_linear_person as person
-                found, baseline = person.release(conn, card, reason, found, state, baseline, stands)
+                found, baseline = person.release(conn, transport, card, reason, found, state, baseline, stands)
                 if first.get("ack_issue"):
                     person.settle_ack(conn, first, {"status", *baseline})
             elif first.get("ack_issue"):

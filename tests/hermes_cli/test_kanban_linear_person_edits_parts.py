@@ -9,7 +9,7 @@ import pytest
 from hermes_cli import kanban_linear_out as lo, kanban_linear_person as person
 from tests.hermes_cli.linear_fake import ME, PERSON, Clock
 from tests.hermes_cli.test_kanban_linear_parts import PARTS, _ours, _parts, _switch
-from tests.hermes_cli.test_kanban_linear_person_edits import AGENT, CID, HOLD, HUMAN, Board
+from tests.hermes_cli.test_kanban_linear_person_edits import AGENT, CID, HOLD, HUMAN, Board, _put_back_fails, _trash
 from tests.hermes_cli.test_kanban_linear_split_index import _cold
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
@@ -92,6 +92,21 @@ def test_a_put_back_on_a_part_linear_refuses_does_not_hold_the_card(b):
         b.sync()
         assert b.state == lo.CONFIRMED and b.fake.comments[cid]["body"] == "their plan"
     assert len(b.sent("CommentUpdate")) == 1 and [e["found"] for e, _ in b.events(person.REFUSED)] == ["their plan"]
+
+
+@pytest.mark.parametrize("which", ["part", "card"])
+@pytest.mark.parametrize("how", [_trash, lambda b, iid: b.fake.purge(iid)], ids=["trash", "purge"])
+def test_a_put_back_on_a_part_that_is_gone_does_not_hold_the_card(b, how, which):
+    cid = _our_comment(b)
+    _put_back_fails(b, cid)
+    how(b, b.part["id"] if which == "part" else b.iid)
+    issues = set(b.fake.issues)
+    for _ in range(2):
+        step = b.sync()
+        assert step["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED, step
+    assert set(b.fake.issues) == issues                              # and nothing is made there again
+    if which == "part":
+        assert b.run("claim", b.card)["exit"] == 0
 
 
 def test_a_dry_run_counts_a_put_back_on_a_part(b):
