@@ -18,7 +18,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Collection, Dict, Iterator, List, Optional
 
 from cron import executions as _executions
 from hermes_constants import get_hermes_home
@@ -27,8 +27,8 @@ from hermes_time import now as _hermes_now
 # Optional test override (mirrors ``cron.executions.EXECUTIONS_FILE``).
 EXECUTIONS_FILE: Optional[Path] = None
 
-# ``resolved``: the job ran OK after the failure (auto); ``closed``: the operator acked the signature
-# and wants it silent. Only ``closed`` is terminal; a repeat of a resolved error re-opens it.
+# ``resolved``: the job ran OK after the failure, or was removed (auto); ``closed``: the operator acked the
+# signature and wants it silent. Only ``closed`` is terminal; a repeat of a resolved error re-opens it.
 INCIDENT_STATES = ("detected", "alerted", "resolved", "closed")
 _FAILURE_TYPE_ORDER = (
     ("rate_limit", (r"\b429\b", "rate limit", "usage limit", "quota")),
@@ -213,7 +213,8 @@ def set_incident_state(incident_id: str, state: str) -> bool:
     """Transition an incident's lifecycle state; return whether it changed. ``closed`` is terminal
     for that signature (re-open happens by a changed error minting a NEW incident). Unknown states
     are rejected (no-op, ``False``). ``alerted`` also stamps ``alerted_at`` — every time, so the
-    cooldown reminder (see ``cron.scheduler._upsert_incident_for_failure``) restarts its window."""
+    cooldown reminder (see ``cron.scheduler._upsert_incident_for_failure``) restarts its window. A notice that lands
+    after its incident was resolved (job removed or recovered while it was queued) stamps the time and leaves it resolved."""
     if state not in INCIDENT_STATES:
         return False
     now = _hermes_now().isoformat()
@@ -225,10 +226,11 @@ def set_incident_state(incident_id: str, state: str) -> bool:
             return False
         if state == "alerted":
             conn.execute(
-                "UPDATE cron_incidents SET state='alerted', alerted_at=? WHERE id=?",
+                "UPDATE cron_incidents SET alerted_at=?, state=CASE WHEN state='resolved' THEN state ELSE 'alerted' END"
+                " WHERE id=?",
                 (now, incident_id),
             )
-            return True
+            return row["state"] != "resolved"
         if row["state"] == state:
             return False
         if state == "closed":
@@ -273,6 +275,19 @@ def resolve_delivery_incidents(job_id: str) -> int:
     every other incident before its own send is known, so it must not touch these: otherwise a
     lane that refuses every run would re-open (and re-notify) on every tick."""
     return _resolve_open(job_id, "failure_type = ?")
+
+
+def resolve_incidents_of_removed_jobs(job_ids: Collection[str]) -> int:
+    """Mark every open incident of these removed jobs ``resolved``; returns how many. Nothing else can end them: a
+    removed job never runs or sends again. The rows stay as history and ``acked_at`` stays empty, because nobody
+    acknowledged them; a job created later under the same id alerts again. A store without a ledger gets none."""
+    if not job_ids or not _db_path().exists():
+        return 0
+    now = _hermes_now().isoformat()
+    with _transaction() as conn:
+        return sum(conn.execute(
+            "UPDATE cron_incidents SET state='resolved', closed_at=? WHERE job_id=? AND state IN ('detected', 'alerted')",
+            (now, str(job_id))).rowcount for job_id in job_ids)
 
 
 def _resolve_open(job_id: str, type_clause: str) -> int:

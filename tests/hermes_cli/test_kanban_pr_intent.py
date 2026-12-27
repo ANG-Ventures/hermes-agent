@@ -255,6 +255,74 @@ def test_complete_task_hands_check_an_intent_built_from_the_board(tmp_path, monk
     assert "ruling: keep Prism unchanged" in g.body and "Did it." in g.body and "live-evidence: no" in g.body
 
 
+class TwoPrs:
+    """PRs 5 and 6 on o/r, both on branches of one card; bodies written through the ``gh api`` seam."""
+
+    def __init__(self, task_id):
+        self.branch, self.bodies, self.heads = f"daedalus/{task_id}-x", {5: "five", 6: "six"}, {5: "a" * 40, 6: "b" * 40}
+
+    def api(self, *args):
+        number = int(next(a for a in args if a.startswith("repos/")).rsplit("/", 1)[1])
+        if args[0] == "-X":
+            self.bodies[number] = next(a[len("body="):] for a in args if a.startswith("body="))
+            return subprocess.CompletedProcess(args, 0, "{}", "")
+        return subprocess.CompletedProcess(args, 0, json.dumps({"body": self.bodies[number]}), "")
+
+    def fresh(self, *args):
+        path = args[-1]
+        if "/pulls/" in path:
+            number = int(path.rsplit("/", 1)[1])
+            return {"draft": False, "head": {"sha": self.heads[number], "ref": self.branch}, "base": {"ref": "main"},
+                    "mergeable_state": "clean"}
+        return {"behind_by": 0} if "/compare/" in path else None
+
+
+def test_a_handback_writes_its_results_only_into_the_pr_they_are_about(tmp_path, monkeypatch):
+    """hermes-home#20673 carried the test results of #20739: the card's later handbacks named both."""
+    from pathlib import Path
+    from hermes_cli import kanban_db as kb
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    merged: set = set()
+    monkeypatch.setattr(op, "_default_query", lambda: (
+        lambda repo, number: {"state": "MERGED" if number in merged else "OPEN"}))
+    monkeypatch.setenv("KANBAN_PRE_PR_SCRIPT", str(tmp_path / "absent.py"))
+    monkeypatch.setattr("hermes_cli.kanban_survivor.preserve", lambda *a, **k: None)
+    kb.init_db()
+    five, six = "https://github.com/o/r/pull/5", "https://github.com/o/r/pull/6"
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="impl", assignee="daedalus", body=CARD_BODY)
+        prs = TwoPrs(tid)
+        real_applier = pi.applier
+        monkeypatch.setattr(pi, "applier", lambda card, ver, gh=None: real_applier(card, ver, gh=prs.api))
+        monkeypatch.setattr(fr, "_default_gh", lambda: prs.fresh)
+
+        def handback(summary, pr_url):
+            conn.execute("UPDATE tasks SET status = 'ready', claim_lock = NULL, current_run_id = NULL WHERE id = ?", (tid,))
+            conn.commit()
+            assert kb.claim_task(conn, tid)
+            assert kb.complete_task(conn, tid, summary=summary, metadata={"pr_url": pr_url})
+
+        handback("results of five", five)
+        handback("results of six", [six, five])            # both declared, only six is new
+        assert "results of five" in prs.bodies[5] and "results of six" in prs.bodies[6]
+        handback(f"second results of six; {five} was not touched", six)
+        assert "results of five" in prs.bodies[5] and "second results of six" in prs.bodies[6]
+        merged.add(6)
+        handback(f"tests passed on {six}; {five} was not touched", None)      # declares none: six may be the one meant
+        assert "results of five" in prs.bodies[5]
+        merged.clear()
+        prs.heads[5] = "d" * 40                            # moved (a base update), but the handback declares six only
+        handback(f"third results of six; {five} was not touched", six)
+        assert "results of five" in prs.bodies[5] and "third results of six" in prs.bodies[6]
+        prs.heads[5] = "c" * 40                            # five moved: the next handback's results are its own
+        handback("both moved on", [six, five])
+        assert "both moved on" in prs.bodies[5] and "third results of six" in prs.bodies[6]
+        handback("five measured again", five)              # the only PR of the handback, same head
+        assert "five measured again" in prs.bodies[5]
+
+
 @pytest.mark.parametrize("heading", ["Rulings", "Ruling", "Rulings:"])
 def test_heading_only_rulings_survive_long_ask(heading):
     body = "## Ask\n" + "x" * 4000 + f"\n\n## {heading}\n\nKeep v1 support.\n\nNever delete rows."

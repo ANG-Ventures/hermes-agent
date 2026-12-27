@@ -4335,6 +4335,19 @@ def _journal_removed(removed_ids: Optional[Collection[str]],
         logger.debug("cron lifecycle journal (remove) unavailable", exc_info=True)
 
 
+def _resolve_removed_incidents(removed_ids: Optional[Collection[str]]) -> None:
+    """End the open incidents of jobs this save removed (best effort, like the journal). Called from ``save_jobs`` for the
+    same reason: every intentional delete passes ``removed_ids`` through it."""
+    if not removed_ids:
+        return
+    try:
+        from cron.incidents import resolve_incidents_of_removed_jobs
+
+        resolve_incidents_of_removed_jobs({str(i) for i in removed_ids if i})
+    except Exception:
+        logger.warning("Open incidents of removed jobs %s not resolved", sorted(map(str, removed_ids)), exc_info=True)
+
+
 def save_jobs(
     jobs: list[dict[str, Any]], *, removed_ids: Optional[Collection[str]] = None,
     replace: bool = False, prune_runtime: bool = False, finished: bool = False,
@@ -4388,6 +4401,7 @@ def save_jobs(
         # create AFTER our removal, and the guard would then report an
         # intentionally-removed job as vanished.
         _journal_removed(removed_ids)
+        _resolve_removed_incidents(removed_ids)
 
 
 _JSON_MODE_DB_WARNED: set[str] = set()

@@ -710,6 +710,7 @@ be read, the ping is delivered rather than swallowed.
 hermes cron incidents                 # list incidents (newest activity first)
 hermes cron incidents --state alerted # filter: detected | alerted | resolved | closed
 hermes cron incidents ack <id>        # acknowledge — silence this signature for good
+hermes cron incidents close-removed   # dry run: open incidents of jobs that no longer exist (--apply resolves them)
 ```
 
 Acknowledging an incident silences the failure ping for that exact signature
@@ -723,10 +724,11 @@ list reflects current health rather than every failure the job ever had. If
 the job later fails with the *same* error, the resolved incident re-opens as
 `detected` and you are alerted again. Acknowledged (`closed`) incidents are
 the exception: a success leaves them alone, and a repeat stays silent.
+Removing a job also marks its open incidents `resolved`.
 
 Incident lifecycle: `detected` (failure recorded) → `alerted` (at least one
 failure ping reached delivery; `alerted_at` is the latest one and starts the
-reminder cooldown) → `resolved` (the job ran OK afterwards; re-opens on a
+reminder cooldown) → `resolved` (the job ran OK afterwards or was removed; re-opens on a
 repeat) or `closed` (acknowledged; terminal for that signature). Stored error
 text is secret-redacted and truncated before it is written.
 

@@ -8,7 +8,8 @@ Prism starts on already carries the ask, acceptance, rulings and the handback's 
 
 Worker PRs are opened by the hermes-home gh shim (as drafts), not by hermes-agent, so the first agent-side moment
 a PR is known is the handback that names it; that write lands before the ready flip, i.e. before Prism ever reads
-the body. Every later handback re-applies the block with its own verification, replacing it in place.
+the body. A later handback re-applies the block with its own verification, replacing it in place, only on the PRs
+its results are about (:func:`due_prs`): the others keep the results that are theirs.
 
 * Renderer: ``<hermes root>/scripts/lib/pr_intent.py render`` when the fleet root has it, else :func:`build_section`
   here, a port with the SAME markers, cap and cut order, so the two can never disagree on what to replace.
@@ -335,6 +336,34 @@ def applier(card: Optional[dict], verification: list, *, gh: Optional[GhFn] = No
             _log.warning("pr intent: %s#%s %s (handback continues)", repo, number, status)
         return "%s (%s, %d chars)" % (status, rendered.get("renderer", "?"), len(rendered.get("section", "")))
     return _apply
+
+
+def due_prs(conn, task_id: str, about: set) -> Callable[[str, str], bool]:
+    """``due(key, head)``: whether a handback about the PRs ``about`` (``"o/r#n"``) writes its results into this one.
+    Never into a PR it is not about. Into a single one always. Of several, into those whose head moved since a handback
+    last wrote their block: the evidence belongs to them (hermes-home#20673 got the results of #20739, both declared)."""
+    about = {key.lower() for key in about}
+    written: dict = {}      # the head at which each block was last written
+    for (text,) in conn.execute(
+            "SELECT metadata FROM task_runs WHERE task_id = ? AND metadata LIKE '%handoff_freshness%' ORDER BY id",
+            (task_id,)).fetchall():
+        try:
+            prs = json.loads(text)["handoff_freshness"]["prs"].items()
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        written.update({key.lower(): entry["head"] for key, entry in prs if isinstance(entry, dict) and entry.get("head")
+                        and str(entry.get("intent")).startswith(("written", "unchanged"))})
+    return lambda key, head: key.lower() in about and (
+        len(about) == 1 or not head or written.get(key.lower()) != head)
+
+
+def for_handback(conn, task_id: str, summary: Optional[str], metadata: Optional[dict], declared: set,
+                 result: Optional[str]) -> tuple:
+    """``(applier, due)`` for ``kanban_pr_freshness.check``. A handback that declares no PR is about every PR its text
+    names, the merged ones included: the results may be theirs."""
+    from hermes_cli.kanban_open_pr import extract_pr_refs
+    about = declared or {f"{r.repo}#{r.number}" for r in extract_pr_refs(result, summary)}
+    return applier_for_task(conn, task_id, summary, metadata), due_prs(conn, task_id, about)
 
 
 def applier_for_task(conn, task_id: str, summary: Optional[str], metadata: Optional[dict]) -> Optional[IntentFn]:
