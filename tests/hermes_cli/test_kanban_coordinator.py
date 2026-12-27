@@ -772,12 +772,14 @@ def test_a_chat_cannot_pass_operator_flags_through_the_boards_home(hosts, monkey
     # a terminal on a: the operator's flags are the operator's
     assert "operator CLI flag" not in kco.run_slash("--board default create 'terminal' --assignee alpha --retired-repo-ok why")
 
-    monkeypatch.setattr(kb, "_process_is_gateway", lambda: True)        # a is the running gateway; b's process is not
-    for flag in OPERATOR_FLAGS:
-        for verb, rest in (("create", typed[flag]), ("edit", edits[flag])):
-            assert f"kanban {verb}: {flag} is an operator CLI flag" in kco.run_slash(rest, chat_admin=False), rest
-    made = kco.run_slash("--board default create 'from the chat' --assignee alpha", session_id="sess-a", chat_admin=False)
-    monkeypatch.undo()
+    with monkeypatch.context() as gateway:      # its own context: undoing the fixture's would end the two hosts
+        gateway.setattr(kb, "_process_is_gateway", lambda: True)        # a is the running gateway; b's process is not
+        for flag in OPERATOR_FLAGS:
+            for verb, rest in (("create", typed[flag]), ("edit", edits[flag])):
+                assert f"kanban {verb}: {flag} is an operator CLI flag" in kco.run_slash(rest, chat_admin=False), rest
+        made = kco.run_slash("--board default create 'from the chat' --assignee alpha", session_id="sess-a",
+                             chat_admin=False)
+    assert kco.away() is not None                                       # still a, with the board on b
 
     token = kanban.WEB_CHAT_SURFACE.set(True)                           # the browser web chat on a
     try:
