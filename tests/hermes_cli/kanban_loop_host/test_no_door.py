@@ -1,0 +1,62 @@
+"""A card whose provider no pool host serves says so when it is made and in its wake (t_35983b11)."""
+from __future__ import annotations
+
+import json
+import time
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_loop_host as loop_host
+
+from tests.hermes_cli.test_agent_start_line import load  # noqa: F401  (fixture)
+from tests.hermes_cli.test_kanban_loop_host import _profile, _provider, _switch, _table
+from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, home  # noqa: F401  (fixtures)
+
+pytestmark = pytest.mark.platforms("linux", "macos")
+
+
+@pytest.fixture
+def root(request):
+    """``home`` under a name this module does not import, as in ``test_kanban_loop_host``."""
+    return request.getfixturevalue("home")
+
+
+@pytest.fixture
+def load1(request):
+    return request.getfixturevalue("load")
+
+
+def test_a_card_no_pool_host_can_serve_says_so_when_made_and_when_woken(root, load1, monkeypatch):
+    """t_35983b11: ten Astra cards waited 30 to 60 minutes each on a hold that read as a load problem."""
+    from hermes_cli import kanban as kanban_cli
+    from hermes_cli import kanban_studio_load_wake as slw
+    door = "its provider rig has no door on any pool host"
+    _switch(root, monkeypatch, "ci-box", also="Also answers: 7002 (cpa) on none\n")
+    _profile(root, config=_provider(key_env="RIG_KEY", base_url="http://127.0.0.1:7002/v1"))
+
+    def made(body="do it"):
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(conn, title=body, assignee="alpha", body=body)
+            return loop_host.no_door(kb.get_task(conn, tid), kb.get_lane_model_override(conn, assignee="alpha"))
+
+    assert door in kanban_cli.run_slash("--board default create first --assignee alpha --body 'do it'")
+    from tools import kanban_tools
+    told = json.loads(kanban_tools._handle_create({"title": "t", "assignee": "alpha", "body": "do", "board": "default", "unhomed": True}))
+    assert door in told["placement"]
+    with kb.connect_closing() as conn:
+        held = kb.create_task(conn, title="h", assignee="alpha", body="do")
+        kb._append_event(conn, held, "allocation_wait", {"code": "studio_load", "reason": "studio_load (x)"})
+        assert slw.notify(conn, {held: "studio_load (x)"}, now=int(time.time()) + 1900) == [held]
+        text = [e.payload["text"] for e in kb.list_events(conn, held) if e.kind == slw.WAKE_EVENT][0]
+    assert f"would run on the Studio ({door})" in text and "another model for the card" in text
+    assert made("x\nloop: studio") is None
+    _table(root, "ci-box", also="Also answers: 7002 (cpa) on ci-box\n")
+    assert made("do a third") is None
+    (root / "state" / loop_host.DOORS_OFF_FILE).touch()
+    assert made("do a fourth") == door
+    _table(root, also="Also answers: 7002 (cpa) on none\n")
+    assert made("do a fifth") is None                    # no green host: the table says nothing about doors
+    _table(root, "ci-box")
+    _profile(root, config=_provider(key_env="RIG_KEY", base_url="http://127.0.0.1:7002/v1"), env="")
+    assert "no login that can be sent to any pool host" in made("do a sixth")

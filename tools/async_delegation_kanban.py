@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from tools import async_delegation_store as _store
-from tools.delegation_store.spill import prune_unclaimed, refusal, set_aside, spilled_results
+from tools.delegation_store.spill import prune_unclaimed, refusal, remove, set_aside, spilled_results
 
 logger = logging.getLogger("agent.subagents.background")
 
@@ -617,12 +617,13 @@ def _records_of(profile_home: Path) -> Dict[str, Dict[str, Any]]:
 def _ended_cards(conn) -> List[Any]:
     # Filtered by the body's ``profile_home`` by the caller: the home, not a profile NAME (which
     # differs between launch spellings), is what the registry is keyed on.
+    # ``+e.kind`` keeps the probe on the per-card index: by kind, each card walks every drained event.
     marks = ",".join("?" for _ in ENDED_STATUSES)
     return conn.execute(
         f"SELECT id, status, body, created_at, "
         "(SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id = tasks.id) AS ended_at "
         f"FROM tasks WHERE status IN ({marks}) "
-        "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = tasks.id AND e.kind = ?)",
+        "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = tasks.id AND +e.kind = ?)",
         (*ENDED_STATUSES, DRAINED_EVENT),
     ).fetchall()
 
@@ -757,10 +758,11 @@ def _deliver_spilled(profile_home: Path, boot_id: str, out: dict[str, int]) -> N
                 with _store.locked_registry(profile_home, write=False) as registry:
                     why = refusal(registry, path, spilled)
                 if why is None:
-                    spill.unlink(missing_ok=True)
+                    remove(spill)
                 else:
                     set_aside(spill, why)
-        except OSError as exc:  # a lock timeout, a full disk: the file stays for the next tick
+        except (OSError, _store.RegistryError) as exc:  # a lock timeout, a full disk, an unreadable registry:
+            # nothing was refused, so the file stays for the next tick
             logger.warning("async_delegation_spill_pending delegation_id=%s: %s", delegation_id, exc)
             return
         except Exception as exc:
