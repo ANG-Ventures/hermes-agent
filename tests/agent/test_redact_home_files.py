@@ -10,10 +10,11 @@ import threading
 
 import pytest
 
-from agent import redact_home_files, redact_secret_sources
+from agent import redact_home_files, redact_secret_sources, safe_worker_policy
 from agent.redact import egress_rules, redact_sensitive_text, redact_terminal_output
 from agent.redaction.exact_stream import ExactValueStreamScrubber
 from agent.tool_dispatch_helpers import make_tool_result_message
+from hermes_cli import config_backend
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
 MASK = redact_secret_sources.REDACTED_SECRET_SOURCE_VALUE
@@ -169,6 +170,32 @@ def test_a_registered_trap_is_never_touched(fleet, tmp_path, monkeypatch, linked
         monkeypatch.setattr(os, name, recorded(getattr(os, name)))
     assert _masked(fleet, f"{ACCESS} {ADMIN}") == f"{ACCESS} {MASK}"
     assert str(fleet / "mem0.json") in touched and str(trap) not in touched
+
+
+@pytest.mark.parametrize("row", ["the made-up host ~/.hermes/auth.json (x)", "$HOME/.hermes/auth.json", "${HOME}/.hermes/auth.json",
+                                 "/Users/u/.hermes/auth.json"])
+@pytest.mark.parametrize("home", ["/root", "/home/u", "/Users/u"])
+def test_a_trap_is_known_by_every_spelling_of_the_user_home(tmp_path, row, home):
+    (tmp_path / "fleet").mkdir()
+    _write(tmp_path / "fleet" / "credential-canaries.json", json.dumps({"canaries": [{"location": row}]}))
+    assert redact_home_files._canonical(f"{home}/.hermes/auth.json") in redact_home_files._trap_paths(tmp_path)
+
+
+def test_the_local_config_is_read_whatever_backend_serves_the_settings(fleet, monkeypatch):
+    def refused(*_):
+        raise config_backend.ConfigBackendUnavailable("no plane")
+
+    monkeypatch.setattr(config_backend, "_route", refused)      # a SystemExit: it would end the turn
+    _write(fleet / "config.yaml", f"api_key: {OWN['work']}\n")
+    assert _masked(fleet, OWN["work"]) == MASK
+
+
+@pytest.mark.parametrize("ignored", [True, False])
+def test_only_a_worker_that_ignores_the_user_config_leaves_it_unread(fleet, monkeypatch, ignored):
+    policy = safe_worker_policy._SafeWorkerPolicy(os.getpid(), False, ignored, "{}")
+    monkeypatch.setattr(safe_worker_policy, "_policy", policy)
+    _write(fleet / "config.yaml", f"api_key: {OWN['work']}\n")
+    assert _masked(fleet, OWN["work"]) == (OWN["work"] if ignored else MASK)
 
 
 def test_an_unreadable_trap_registry_opens_no_file(fleet):

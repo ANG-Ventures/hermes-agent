@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from agent.safe_worker_policy import worker_config_snapshot
+from agent.safe_worker_policy import _current_policy
 from agent.secret_served import _AFTER, _BEFORE, _BOUNDED_UNDER
 
 logger = logging.getLogger(__name__)
@@ -43,8 +43,8 @@ _REFERENCE_RE = re.compile(
     r"|/(?:Users|home|root|etc|opt|srv|var|usr|run|tmp|mnt|media|data|app|private|Volumes)/")
 
 _TRAP_REGISTRY = ("fleet", "credential-canaries.json")
-_USER_HOME_RE = re.compile(r"^(?:~[\w.-]*|\$HOME|\$\{HOME\}|/home/[^/]+|/Users/[^/]+|/srv/ci/home/[^/]+)(?=/|$)")
-_PATH_WORD_RE = re.compile(r"(?:~[\w.-]*|/)[^\s'\"`;|&<>(),]*")
+_USER_HOME_RE = re.compile(r"^(?:~[\w.-]*|\$HOME|\$\{HOME\}|/root|/home/[^/]+|/Users/[^/]+|/srv/ci/home/[^/]+)(?=/|$)")
+_PATH_WORD_RE = re.compile(r"(?:~[\w.-]*|\$HOME|\$\{HOME\}|/)[^\s'\"`;|&<>(),]*")
 
 
 @dataclass
@@ -75,7 +75,7 @@ _LOCAL = threading.local()                    # busy: this thread is loading, a 
 def home_file_values(home: str) -> HomeValues:
     """The values to mask for the home key *home*; looks at the files at most once a second. Never raises."""
     root = _ROOTS.get(home) or _ROOTS.setdefault(home, _fleet_root(home))
-    if (root / "state" / "secret-guard-off").exists():
+    if os.path.exists(root / "state" / "secret-guard-off"):  # not Path.exists: it can raise before Python 3.14
         return _NONE
     if time.monotonic() >= _DUE.get(home, 0.0) and not getattr(_LOCAL, "busy", False):
         _refresh(home, str(root))
@@ -122,9 +122,9 @@ def _refresh(home: str, root: str) -> None:
 
 def _read_directory(directory: str, held: _Held, traps: frozenset[str]) -> list[str]:
     """Add what *directory*'s changed files hold to *held*; the names that could not be read."""
-    failed = []
+    failed, policy = [], _current_policy()
     for name in FILES:
-        if name == "config.yaml" and worker_config_snapshot() is not None:  # a safe worker reads no user config
+        if name == "config.yaml" and policy is not None and policy.ignore_user_config:
             continue
         path = os.path.join(directory, name)
         try:
@@ -159,13 +159,14 @@ def _hold(held: _Held, items: list[tuple[str, str]]) -> None:
 def _credentials(name: str, path: Path) -> list[tuple[str, str]]:
     """(variable name, value) of every credential in a file. A JSON or YAML value has passed the key rule already and
     gets a plain secret name, so only the value's own floor (length, a single word, a host) is left to judge."""
-    from hermes_cli.config import _is_secret_config_key, read_user_config_raw
+    from hermes_cli.config import _is_secret_config_key
+    from hermes_cli.config_backend import FileBackend  # this file, whatever backend serves the settings
     from hermes_cli.dotenv_parser import decode_dotenv_bytes, parse_dotenv_text
 
     if name == ".env":
         items = parse_dotenv_text(decode_dotenv_bytes(path.read_bytes()))
     else:
-        document = read_user_config_raw(path) if name == "config.yaml" else json.loads(path.read_text(encoding="utf-8-sig"))
+        document = FileBackend.read_path(path) if name == "config.yaml" else json.loads(path.read_text(encoding="utf-8-sig"))
         items = [("API_TOKEN", value) for key, value in _leaves(document) if _is_secret_config_key(key)]
     return [(key, value) for key, value in items if value and not _REFERENCE_RE.match(value)]
 
