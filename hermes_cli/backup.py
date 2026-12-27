@@ -2171,11 +2171,9 @@ def _create_quick_snapshot_locked(
     # a published snapshot, so its files must not read back as zeros after a crash).
     publish_private_tree(staging_dir, snap_dir)
 
-    # #68805 review: skip pruning when a present DB failed to capture OR was
-    # skipped for size — either way the snapshot is incomplete and the older
-    # snapshot may contain the only recoverable database.
-    incomplete = failed_dbs or oversized_skipped
-    if not incomplete:
+    # #68805 review: skip pruning when a present DB failed to capture OR was skipped for size — either way
+    # the snapshot is incomplete and the older snapshot may contain the only recoverable database.
+    if not (failed_dbs or oversized_skipped):
         _rotate_quick_snapshots(root, label, keep)
     else:
         if oversized_skipped:
@@ -2797,18 +2795,17 @@ def _sweep_stale_partials(root: Path, max_age_s: float = _QUICK_PARTIAL_MAX_AGE_
 def _in_rotation(snap_dir: Path, label: str) -> bool:
     """Whether an automatic rotation took ``snap_dir`` under ``label``. Manifests from before ``rotated``
     existed are judged by label alone; a missing or damaged one is not ours to delete, so it is kept and named."""
-    try:
+    with suppress(OSError, ValueError, AttributeError, RecursionError):  # RecursionError: nested too deep to parse
         meta = json.loads((snap_dir / "manifest.json").read_text(encoding="utf-8-sig"))
-        return meta.get("label") == label and meta.get("rotated", True)
-    except (OSError, ValueError, AttributeError, RecursionError):  # RecursionError: nested too deep to parse
-        print(f"  Kept snapshot {snap_dir.name} in {snap_dir.parent}: its manifest.json is missing or damaged")
-        return False
+        if isinstance(rotated := meta.get("rotated", True), bool):  # the text "false" is damage, not a yes
+            return rotated and meta.get("label") == label
+    print(f"  Kept snapshot {snap_dir.name} in {snap_dir.parent}: its manifest.json is missing or damaged")
+    return False
 
 
 def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP, own_label: Optional[str] = None) -> list[str]:
-    """Remove the oldest quick snapshots beyond ``keep``, counting only ``own_label``'s rotation when given.
-    Returns the ids deleted. Stale ``.partial`` staging dirs from killed runs are swept first (not listed)."""
-    _sweep_stale_partials(root)
+    """Remove the oldest quick snapshots beyond ``keep`` (only ``own_label``'s rotation when given); return their ids."""
+    _sweep_stale_partials(root)  # staging dirs from killed runs, not in the returned ids
     dirs = _newest_first(root, lambda d: d.is_dir() and not d.name.startswith(".") and not d.name.endswith(".partial")
                          and (own_label is None or _in_rotation(d, own_label)))
     deleted = []
@@ -2822,12 +2819,15 @@ def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP, own_labe
 
 
 def _rotate_quick_snapshots(root: Path, label: Optional[str], keep: Optional[int]) -> None:
-    """Prune after a snapshot. An explicit ``keep`` counts and deletes only the caller's own snapshots, and
-    says which (``hermes update`` must never delete one a person took); the default covers the directory."""
-    if keep is None:
-        _prune_quick_snapshots(root)
-    elif pruned := _prune_quick_snapshots(root, keep=keep, own_label=label):
-        print(f"  Pruned older {label} snapshot(s): {', '.join(pruned)} in {root}")
+    """Prune after a snapshot; never raises, so the caller always gets the new one's id. An explicit ``keep`` covers only
+    the caller's own and says which (``hermes update`` must never delete a person's); the default, the directory."""
+    try:
+        if keep is None:
+            _prune_quick_snapshots(root)
+        elif pruned := _prune_quick_snapshots(root, keep=keep, own_label=label):
+            print(f"  Pruned older {label} snapshot(s): {', '.join(pruned)} in {root}")
+    except Exception:
+        logger.warning("Snapshot prune stopped in %s", root, exc_info=True)
 
 
 def prune_quick_snapshots(keep: int = _QUICK_DEFAULT_KEEP, hermes_home: Optional[Path] = None) -> int:
