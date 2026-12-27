@@ -433,6 +433,40 @@ def test_C2_pinned_box_held_on_its_own_exhaustion_while_relay_healthy(home, apr,
     assert (tid, "provider_capped") in res.respawn_guarded
 
 
+def _lane_table(home: Path) -> None:
+    """lane-names.json where hermes-home puts it, so ``lane_of`` reads it as in production."""
+    answers = Path(__file__).parents[1] / "agent" / "fixtures" / "lane_answers.json"
+    path = home / "plugins" / "model-providers" / "lane-names.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(json.loads(answers.read_text(encoding="utf-8"))["table"]))
+
+
+@pytest.mark.parametrize("table", [True, False])
+def test_every_subscription_pin_is_held_like_bpx_when_its_seat_is_out_of_quota(home, apr, bpr, table):
+    """The lane record says which lanes serve one seat; with no record, apx and bpx still do."""
+    if table:
+        _lane_table(home)
+    apr.exhausted = bpr.exhausted = ["sub-vps-3"]
+    _config(home, pool_health_urls=_urls(apr.url, bpr.url))
+    old = ["claude-bpx-3", "claude-apx-3"]
+    new = ["claude-alx-3", "claude-alxf-3", "claude-btpx-3", "claude-dtlx-3", "claude-clx-3"]
+    # Another seat, a pool whose relay has room, and API credit (no subscription quota) are not held.
+    free = ["claude-alx-4", "claude-alr", "claude-dtlr", "claude-elx-3"]
+    with kb.connect_closing() as conn:
+        cards = {}
+        for lane in old + new + free:
+            _profile(home, lane, lane)
+            cards[lane] = kb.create_task(conn, title=lane, assignee=lane)
+        seen: list = []
+        res = kbd.dispatch_once(conn, spawn_fn=_spawner(seen), max_spawn=100, max_in_progress=100)
+        held = [lane for lane, tid in cards.items() if (tid, "provider_capped") in res.respawn_guarded]
+        assert held == (old + new if table else old)
+        assert set(seen) == {tid for lane, tid in cards.items() if lane not in held}
+        for lane in held:
+            assert _events(conn, cards[lane], "deferred")[-1] == {
+                **_events(conn, cards["claude-bpx-3"], "deferred")[-1], "provider": lane}
+
+
 def test_fallback_rung_judged_on_its_own_pool(home, apr, bpr):
     """CLASS-SWEEP: available_profile_fallback must consult each rung's own
     pool, so a capped bpr card falls back to a healthy apr rung but never onto

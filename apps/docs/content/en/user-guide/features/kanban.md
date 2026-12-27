@@ -999,7 +999,7 @@ hermes kanban set-model <card> --model M --provider P --effort L \
 | `--model M` (or last positional) | Model the worker spawns with (`-m M`). `none` clears the model + provider override. |
 | `--provider P` | Provider the model belongs to (`--provider P`). Requires a model; cleared with it. |
 | `--effort L` / `--clear-effort` | Reasoning effort (`--reasoning L`): `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`. Independent of the model (see [per-task reasoning effort](#per-task-reasoning-effort)). |
-| `--pin-sub "<reason>"` | Required when `P` is a single sub (`claude-bpx-N` / `claude-apx-N`). Records a `sub pin:` comment and a `[PIN P: reason]` badge. Without it a single-sub route is refused. |
+| `--pin-sub "<reason>"` | Required when `P` is a single sub: every lane the lane record (`lane-names.json`) gives one seat, i.e. a name with an `x` face and a seat, such as `claude-bpx-N`, `claude-apx-N`, `claude-alx-N`, `claude-btpx-N`, `claude-dtlx-N`, `claude-clx-N` or `claude-elx-N`. Pools (`claude-alr`, `claude-bpr`, ...) do not take it. Records a `sub pin:` comment and a `[PIN P: reason]` badge. Without it a single-sub route is refused. |
 | `--pin-sub-fallback` | With `--pin-sub`: when the pinned sub is capped/cooling, ride its family pool (`bpx-N` → `claude-bpr`, `apx-N` → `claude-apr`) instead of waiting. |
 | `--allow-flagship "<reason>"` | Required for flagship models (Fable/Astra, `kanban.banned_worker_model_substrings`). Recorded as a `flagship override:` comment. Alias `--firepower`. |
 | `--reclaim` | Also abort a RUNNING worker so the next dispatch respawns it on the new route. Without it, a running worker keeps its old route until it finishes; the pin applies to the next run. |
