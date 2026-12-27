@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
+from agent.only_model_endpoint import require_model_endpoint
 from speech.elevenlabs_error import elevenlabs_api_failure
 from speech.synthesis.delivery import _origin, _section, _wrap_pcm_as_wav, _write_wav_bytes_as
 from hermes_cli.version_info import hermes_user_agent
@@ -152,6 +153,7 @@ def _write_bytes(output_path: str, audio_bytes: bytes) -> str:
 
 def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str], **extra: Any):
     """Streaming ``requests.post`` with the shared 60s timeout (body read via the bounded readers)."""
+    require_model_endpoint(url, "speech call")
     import requests
     return requests.post(url, headers=headers, json=payload, timeout=60, stream=True, **extra)
 

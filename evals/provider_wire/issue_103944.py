@@ -71,6 +71,7 @@ assert Path(os.environ["HERMES_HOME"]).is_relative_to(Path(os.environ["HOME"]))
 assert not any(k for k in os.environ if "API_KEY" in k or "TOKEN" in k or "SECRET" in k)
 
 base_url = f"http://127.0.0.1:{server.server_port}/v1"
+os.environ["HERMES_ONLY_MODEL_ENDPOINT"] = f"127.0.0.1:{server.server_port}"
 models = {
     "my-vllm-model": {"context_length": 204800, "reasoning_format": "vllm"},
     "glm-5.3": {"context_length": 180000, "reasoning_format": "zai"},

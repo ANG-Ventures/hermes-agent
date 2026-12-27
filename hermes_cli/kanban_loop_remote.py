@@ -25,6 +25,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from terminal_backends.loop_oom_order import protect_loop
+
 TICK_SECONDS = 20.0         # one request for the operator's new comments and the heartbeat
 END_GRACE_SECONDS = 30.0    # after the input closes: SIGTERM, this long to finish, SIGKILL
 REGISTRY = "usage-registry.json"
@@ -267,6 +269,7 @@ def main() -> None:
         os.setsid()  # windows-footgun: ok — pool hosts are POSIX
     start = link.read_start()
     check_ready(start)
+    protect_loop()      # before this process starts anything
     home = make_home(start, Path.home() / ".hermes-worker" / "runs")
     os.environ.update(start["env"])
     # Set here, not sent: the marker only tells this process apart from its children. The grant is the stub's.

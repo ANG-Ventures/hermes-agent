@@ -140,7 +140,8 @@ memory:
     env = hermes_child_env(('PATH',), HOME=str(home / 'user'), LANG='C.UTF-8')
     (home / 'user').mkdir()
     env.update(HERMES_HOME=str(home), HERMES_DASHBOARD_SESSION_TOKEN='lease-probe',
-               PYTHONPATH=str(repo), OPENAI_API_KEY='probe-key')
+               PYTHONPATH=str(repo), OPENAI_API_KEY='probe-key',
+               HERMES_ONLY_MODEL_ENDPOINT='127.0.0.1:18042', HERMES_MODEL_TEST_RIG='1')
     processes = []
     logs = []
     service = fixture(18042)

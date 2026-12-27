@@ -160,6 +160,7 @@ class Peer(BaseHTTPRequestHandler):
 
 server = ThreadingHTTPServer(("127.0.0.1", 0), Peer)
 threading.Thread(target=server.serve_forever, daemon=True).start()
+os.environ["HERMES_ONLY_MODEL_ENDPOINT"] = f"127.0.0.1:{server.server_port}"
 from run_agent import AIAgent
 from persistence.conversation.messages import TranscriptRead, TranscriptView
 from gateway.session import SessionStore, AsyncSessionStore, SessionSource

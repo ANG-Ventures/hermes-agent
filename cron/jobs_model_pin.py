@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import contextlib
-from typing import Optional
+from typing import Any, Optional
 
+from cron.jobs_normalize import _normalize_job_optional_text
 from hermes_constants import get_hermes_home
 
 
@@ -16,7 +17,6 @@ def _main_model_pin() -> tuple[Optional[str], Optional[str]]:
     ``ValueError`` when the config backend cannot serve the profile (``ConfigBackendUnavailable``):
     answering "nothing configured" would silently drop the lock the caller asked for, so the
     create/update is refused like any other invalid input, and the caller's process lives on."""
-    from cron.jobs import _normalize_job_optional_text  # late: the facade imports this module
     from hermes_cli.config_backend import ConfigBackendUnavailable, config_exists
     from hermes_cli.config_effective import load_user_config_effective
     cfg_path = get_hermes_home() / "config.yaml"
@@ -55,3 +55,32 @@ def _main_model_pin() -> tuple[Optional[str], Optional[str]]:
                         requested=str(requested or ""),
                     ) or provider
     return (provider.lower() if provider else None), model
+
+
+def _apply_pin_update(job: dict[str, Any], updates: dict[str, Any]) -> None:
+    """``pinned`` is not stored; it rewrites the per-job pin. ``True`` with no explicit model locks
+    the main agent's current provider+model onto the job, ``False`` releases both so the job follows
+    the main model again (an explicit ``model`` in the same update wins over either)."""
+    if "pinned" not in updates:
+        return
+    pinned = bool(updates.pop("pinned"))
+    if "model" in updates:
+        return
+    if pinned:
+        if not _normalize_job_optional_text(job.get("model")):
+            updates["provider"], updates["model"] = _main_model_pin()
+    else:
+        updates["provider"], updates["model"] = None, None
+
+
+def job_as_stored(job: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
+    """*job* as the store will save it with *updates*, for a check made before the write."""
+    from cron.jobs import _resolve_stored_model_pair  # cron.jobs imports this module
+    updates = dict(updates)
+    _apply_pin_update(job, updates)
+    if "model" in updates or not job.get("id"):  # an alias is resolved when a model is written, not on other edits
+        written = updates if "model" in updates else job
+        model, provider = _resolve_stored_model_pair(written.get("model"), written.get("provider"))
+        if model != written.get("model"):  # a plain model id is still checked against the job's own provider
+            updates["model"], updates["provider"] = model, provider
+    return {**job, **updates}

@@ -1897,8 +1897,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "dm_role_auth_guild": "",
         # discord / discord_admin tools: allowed actions (comma string or YAML list; empty = all,
         # subject to bot intents; unknown names dropped with a warning): list_guilds, server_info,
-        # list_channels, channel_info, list_roles, member_info, search_members, fetch_messages,
-        # list_pins, pin_message, unpin_message, create_thread, add_role, remove_role.
+        # list_channels, channel_info, list_roles, member_info, search_members, fetch_messages, list_pins,
+        # pin_message, unpin_message, create_thread, archive_thread, add_role, remove_role.
         "server_actions": "",
         # DEPRECATED no-op (uploads are always cached; messaging auth is the gate). Kept so existing
         # configs don't error. Env: DISCORD_ALLOW_ANY_ATTACHMENT.
@@ -2153,9 +2153,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "consumers": {"gateway": "", "serve": ""},
     },
 
-    # Studio agent pause (hermes_cli/studio_agent_pause.py): ids or exact names of recurring agent cron jobs that still
-    # run while the pause is on.
-    "studio_agent_pause": {"exempt_cron_jobs": []},
+    # hermes_cli/studio_agent_pause.py, for recurring agent cron jobs. exempt_cron_jobs: ids or exact names that run during
+    # a hold. hold_cron_jobs: the agent start line holds them too (the agent pause always does).
+    "studio_agent_pause": {"exempt_cron_jobs": [], "hold_cron_jobs": False},
 
     "cron": {
         "catch_up_missed": True,  # False skips recurring misses beyond the local grace window.
@@ -2635,10 +2635,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
             # `kanban show` under "Withheld notifications".
             "actionable_only": True,
         },
-        # True: a completion whose handoff says it did not land ("NOT
-        # DEPLOYED", "STOP finding", outcome=partial, ...) goes to review
-        # (human:apollo) instead of done. See kanban_negative_handoff.py.
-        "negative_handoff_review": False,
         # True: a worker's completion of a running card with no receipt (no
         # PR, survivor, attachment or structured metadata beyond bookkeeping)
         # is refused with reason code no_receipt (t_e21aa11c). Lint the board:

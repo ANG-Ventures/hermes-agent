@@ -674,7 +674,7 @@ def test_spawned_worker_is_marked_to_boot_pm_dependencies(_isolated, tmp_path, m
     booted: list = []
     import pm.environments
     monkeypatch.setattr(pm.environments, "activate_dependencies", booted.append)
-    monkeypatch.setattr("tools.delegation_code_pin.pin_code", lambda: "moved")
+    monkeypatch.setattr("tools.delegation_code_pin.pin_code", lambda **_kw: "moved")
     monkeypatch.setattr(dd, "_child_main",
                         lambda job_dir, code_moved: booted.append(("child_main", job_dir, code_moved)) or 0)
     monkeypatch.setenv(dd.WORKER_BOOT_MARKER, "1")
