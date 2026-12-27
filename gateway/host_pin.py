@@ -19,6 +19,7 @@ Nothing in the turn path calls this module yet; the session placement cards do.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 from pathlib import Path
@@ -45,6 +46,12 @@ LEFT = "(left)"
 FRESH = "(new)"
 
 
+#: In the profile home: an empty file per session (named by the id's SHA-256) into whose gateway transcript
+#: something other than a turn wrote a message (``gateway.mirror``: a cron delivery, ``send_message``, a webhook).
+#: Such a message is history that no pool computer and no copy has: the chat is not ``FRESH`` any more.
+MIRRORED_DIR = "fabric-mirrored"
+
+
 #: ``PLACED_FILE`` as it was found when it could not be read: moved aside, and the placed file starts empty.
 PLACED_DAMAGED = PLACED_FILE + ".damaged"
 
@@ -52,6 +59,24 @@ PLACED_DAMAGED = PLACED_FILE + ".damaged"
 def placed_once(home: Path) -> bool:
     """Whether this profile ever placed a chat: its placed file, or that file moved aside as unreadable."""
     return (home / PLACED_FILE).is_file() or (home / PLACED_DAMAGED).is_file()
+
+
+def _mirrored_file(home: Path, session_id: str) -> Path:
+    return home / MIRRORED_DIR / hashlib.sha256(session_id.encode()).hexdigest()
+
+
+def note_mirrored(home: Path, session_id: str) -> None:
+    """Before a message that is no turn's is written into the gateway's transcript of *session_id*. Nothing for a
+    profile that never placed a chat. A file of its own per session: the writer may be another process than the
+    gateway (cron, the CLI), and the placed file has one writer."""
+    if placed_once(home):
+        marker = _mirrored_file(home, session_id)
+        marker.parent.mkdir(mode=0o700, exist_ok=True)
+        marker.touch()
+
+
+def was_mirrored(home: Path, session_id: str) -> bool:
+    return _mirrored_file(home, session_id).is_file()
 
 
 class Pin(NamedTuple):

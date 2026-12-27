@@ -1,0 +1,321 @@
+"""Nothing the owner was owed is dropped unsaid: the six paths the sixth independent read of hermes-agent#1772
+found by running the hand-over (card t_985ae043), each replayed on the real gateway stub, session host, lease
+client, holder link, sync loop, pull and receiver (``handoff_rig``). The model is skill
+``verify-session-placement``; a test names its configuration."""
+import asyncio
+import contextlib
+import threading
+
+import pytest
+
+from fabric.session import host as session_host
+from fabric.session import stub
+from gateway import host_pin, mirror
+from persistence.conversation.messages import NewMessage
+from tests.fabric.handoff_rig import Computer, Stack
+from tests.fabric.test_session_host import SID
+from tests.fixtures.storage_seed import seed_session
+from tests.waiting import async_wait_until
+
+
+def go(tmp_path, monkeypatch, steps):
+    """Run *steps*(stack) on a fresh stack."""
+    monkeypatch.setattr(session_host, "COPIED_WAIT_S", 0.0)
+
+    async def run():
+        stack = Stack(tmp_path, monkeypatch)
+        try:
+            await steps(stack)
+        finally:
+            stack.close()
+    asyncio.run(run())
+
+
+async def moved_without_the_last_messages(stack, b_replies=True):
+    """The chat ran on host-a, whose last two messages were not copied when its network stopped; 100 s later a
+    message is pinned to host-b, which pulls without them. host-a's network is still down."""
+    a, b = Computer(stack, "host-a"), Computer(stack, "host-b")
+    await stack.say("host-a", "m1", has_history=False)
+    a.copy_now()
+    await stack.say("host-a", "the code word is BANANA")
+    a.procs[-1].cut()
+    a.up = False
+    stack.now[0] += 100
+    b.process(connect=True).silent = not b_replies
+    there = await stack.say("host-b", "m3")
+    return a, b, there
+
+
+@pytest.mark.parametrize("b_replies", [True, False])
+def test_a_computer_the_chat_returns_to_says_which_of_its_own_messages_the_conversation_lacks(
+        tmp_path, monkeypatch, b_replies):
+    """Finding 1; model `own-tail-unsaid`. host-a's late rows are filed beside the conversation, and no pull
+    returns a tail: back on host-a the pull replaced them, host-a answered without them, and no line was said."""
+    async def steps(stack):
+        a, b, there = await moved_without_the_last_messages(stack, b_replies)
+        assert there["left_silent"] == "host-a"
+        b.copy_now()
+        a.up = True
+        a.copy_now()
+        assert [(tail["host"], tail["rows"]) for tail in stack.central.tails()] == [("host-a", 2)]
+        back = await stack.say("host-a", "what is the code word?")
+        assert "the code word is BANANA" not in a.procs[-1].reads[-1]           # replaced, as the copy has it
+        assert back["final_response"] and "host-a held messages of this chat" in back.get("owed_line", "")
+        assert "the code word is BANANA" not in a.rows()
+        again = await stack.say("host-a", "and now?")
+        assert again.get("owed_line", "") == "" and stub.left_silent(stack.home, SID) == []     # said once
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_pull_that_cannot_tell_the_gateway_replaces_nothing(tmp_path, monkeypatch):
+    """The line is owed before the rows are replaced: a gateway that does not note it gets no turn."""
+    async def steps(stack):
+        a, b, _there = await moved_without_the_last_messages(stack)
+        b.copy_now()
+        a.up = True
+        a.copy_now()
+        monkeypatch.setattr(stack.hosts, "_replaced", lambda *_a: {"noted": False})
+        back = await stack.say("host-a", "what is the code word?")
+        assert back["failed"] and "nothing was replaced" in back["error"]
+        assert "the code word is BANANA" in a.rows()
+    go(tmp_path, monkeypatch, steps)
+
+
+def _compact(computer, text):
+    """A compaction on *computer*: a summary row and a summary tree."""
+    from plugins.context_engine.lcm.session_move import import_session_tree, make_store
+    if not (computer.home / "lcm.db").exists():
+        make_store(computer.home)
+    import_session_tree(computer.home / "lcm.db", computer.home / "lcm-large-outputs", {
+        "session_id": SID, "files": {}, "lifecycle": None, "messages": [],
+        "nodes": [{"node_id": 5, "session_id": SID, "depth": 0, "summary": text, "source_ids": "[]",
+                   "source_type": "messages", "token_count": 5, "source_token_count": 5, "created_at": 1.0}]})
+    computer.store().messages.compact(
+        SID, [NewMessage.from_live({"role": "user", "content": "[CONTEXT COMPACTION] " + text})], carried_tail_count=0)
+
+
+def test_a_summary_tree_pushed_after_the_chat_moved_is_filed_not_destroyed(tmp_path, monkeypatch):
+    """Finding 2; model `late-tree-acked-then-replaced`. host-a compacts and is cut off; host-b pulls; host-a's
+    loop pushes the tree and is told `applied`; host-b compacts and pushes. host-a's summary was then in no store,
+    and back on host-a no line was said."""
+    async def steps(stack):
+        a, b = Computer(stack, "host-a"), Computer(stack, "host-b")
+        in_copy = lambda: [node["summary"] for node in
+                           (stack.central.export_session(SID).get("lcm") or {"nodes": []})["nodes"]]
+        await stack.say("host-a", "m1", has_history=False)
+        a.copy_now()
+        a.procs[-1].cut()
+        a.up = False
+        stack.now[0] += 100
+        _compact(a, "A: BANANA is the code word")
+        b.process(connect=True)
+        await stack.say("host-b", "m3")
+        a.up = True
+        a.copy_now()
+        assert in_copy() == ["A: BANANA is the code word"]                      # taken, and acknowledged to host-a
+        _compact(b, "B's own summary")
+        b.copy_now()
+        a.copy_now()
+        assert in_copy() == ["B's own summary"]
+        tail_tree = getattr(stack.central, "tail_tree", lambda _tail_id: None)
+        filed = [tail_tree(tail["tail_id"]) for tail in stack.central.tails() if tail["host"] == "host-a"]
+        assert [node["summary"] for tree in filed if tree for node in tree["nodes"]] == ["A: BANANA is the code word"]
+        back = await stack.say("host-a", "m4")
+        assert back["final_response"] and "host-a held messages of this chat" in back.get("owed_line", "")
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_the_message_that_takes_the_chat_to_the_gateway_carries_an_owed_line(tmp_path, monkeypatch):
+    """Finding 3; model `gateway-reply-drops-warning`. host-a is owed its line, host-b's turn was stopped before
+    it replied, then `/host clear` and a message: the chat ran here and the line was deleted unsaid."""
+    async def steps(stack):
+        _a, b, _there = await moved_without_the_last_messages(stack, b_replies=False)
+        b.copy_now()
+        assert stub.left_silent(stack.home, SID) == ["host-a"]
+        with pytest.raises(stub.HostUnavailable, match="host-a did not answer when this chat left it"):
+            await stack.say("", "m4")
+        assert stub.left_silent(stack.home, SID) == [] and stub.was_placed(stack.home)[SID] == stub.RAN_HERE
+        assert await stack.say("", "m4 again") is None                          # said once: it runs here now
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_delivery_into_a_chat_that_was_pinned_before_its_first_message_is_history(tmp_path, monkeypatch):
+    """Finding 4; model `new-hides-mirrored`. The first pinned message is refused, so the chat is noted as new;
+    a cron delivery then writes into the gateway's transcript. The next message was placed, and host-a answered
+    without the delivery, unsaid."""
+    async def steps(stack):
+        a = Computer(stack, "host-a")
+        a.up = False
+        monkeypatch.setenv("HERMES_HOME", str(stack.home))
+        from persistence_assembly import open_persistence, profile_scope
+        seed_session(open_persistence(profile_scope(home=stack.home)), SID, "discord", system_prompt="sys")
+        assert stack.hosts.gateway_only(stack.home, SID, False) is False
+        with pytest.raises(stub.HostUnavailable):
+            await stack.say("host-a", "first", has_history=False)
+        assert stack.hosts.gateway_only(stack.home, SID, True) is False         # a refused message is not history
+        assert mirror.mirror_to_session("discord", "123", "your flight is at 07:40", role="user", session_id=SID)
+        a.up = True
+        assert stack.hosts.refused_next(SID, stack.home, True) == "before"      # what `/host host-a` will say
+        assert stack.hosts.gateway_only(stack.home, SID, True) is True
+        with pytest.raises(stub.HostUnavailable, match="not in the central copy"):
+            await stack.say("host-a", "when is my flight?", has_history=True)
+        assert a.procs == []
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_delivery_in_a_profile_that_never_placed_a_chat_writes_no_marker(tmp_path, monkeypatch):
+    """Switched off (no placed file), a mirrored message leaves nothing in the profile home."""
+    host_pin.note_mirrored(tmp_path, SID)
+    assert not (tmp_path / host_pin.MIRRORED_DIR).exists()
+
+
+async def _kept_the_lease_of_a_refused_turn(stack):
+    """host-a took the grant of a first turn, answered that it did not start, and keeps the lease: it has shown no
+    hold since."""
+    a = Computer(stack, "host-a")
+    start = stack.hosts._process
+
+    async def slow(*found):
+        process = await start(*found)
+        stack.now[0] += 50
+        return process
+    stack.hosts._process = slow
+    first = await stack.say("host-a", "m1", has_history=False)
+    stack.hosts._process = start
+    assert first["failed"] and stub.was_placed(stack.home).get(SID) in (None, stub.FRESH)
+    return a.procs[0]
+
+
+def _one_place(stack, process, ran_here):
+    """The message ran here exactly when no pool computer is the chat's place."""
+    place = stack.hosts.where(SID, stack.home)
+    if ran_here:
+        assert place is None and stub.was_placed(stack.home)[SID] == stub.RAN_HERE
+    else:
+        assert place == "host-a" and stub.was_placed(stack.home)[SID] == "host-a"
+        assert not any(message["op"] == "end" for message in process.sent)
+
+
+def test_a_hold_that_lands_after_the_gateway_read_the_place_stops_its_own_turn(tmp_path, monkeypatch):
+    """Finding 5; model `hold-races-here`. The hold lands between the gateway's read of the place and its note
+    that the chat ran here: the gateway ran the message, and host-a was the place and answered without it."""
+    async def steps(stack):
+        process = await _kept_the_lease_of_a_refused_turn(stack)
+        wait_s = stack.hosts.damaged_wait_s
+
+        def between(session_id, home):      # on `_here`'s worker thread, after the place was read
+            process.far.lease_tick()
+            stack.now[0] += 16
+            process.far.lease_tick()
+            process.far.show_holds()
+            return wait_s(session_id, home)
+        monkeypatch.setattr(stack.hosts, "damaged_wait_s", between)
+        with pytest.raises(stub.HostUnavailable, match="host-a showed that it holds this chat"):
+            await stack.say("", "m2 in the gateway")
+        _one_place(stack, process, ran_here=False)
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_the_gateways_note_does_not_land_inside_a_holds_read_then_write(tmp_path, monkeypatch):
+    """Finding 5, the other order: the hold's thread has read that the chat did not run here and is about to
+    write host-a down as its place when the gateway's own turn starts. The file said host-a, or "ran here" with
+    host-a remembered, and the gateway had run the message."""
+    async def steps(stack):
+        process = await _kept_the_lease_of_a_refused_turn(stack)
+        stack.now[0] += 16
+        await asyncio.to_thread(process.far.lease_tick)
+        reading, go_on = threading.Event(), threading.Event()
+
+        class Remembered(dict):
+            def __setitem__(self, key, value):
+                reading.set()
+                assert go_on.wait(20)
+                super().__setitem__(key, value)
+        stack.hosts._where = Remembered(stack.hosts._where)
+        hold = asyncio.ensure_future(asyncio.to_thread(process.far.show_holds))
+        assert await asyncio.to_thread(reading.wait, 20)
+        threading.Timer(1.0, go_on.set).start()     # the gateway's message is under way by then, or waits
+        try:
+            ran_here = await stack.say("", "m2 in the gateway") is None
+        except stub.HostUnavailable:
+            ran_here = False
+        await hold
+        _one_place(stack, process, ran_here)
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_stop_before_the_turn_is_sent_leaves_no_computer_named_that_was_sent_nothing(tmp_path, monkeypatch):
+    """Finding 6, first window; model `stop-leaves-place`. The owner's stop lands after the place was written and
+    before a thread took the send: the file named host-a, host-a was sent nothing, and `/host clear` plus a
+    message was refused for good."""
+    async def steps(stack):
+        a = Computer(stack, "host-a")
+        a.process(connect=True)
+        stack.now[0] += 1000
+        note, written, held = stub.note_placed, [], asyncio.Event()
+
+        def noted(home, session_id, host, name=stub.PLACED_FILE):
+            written.append(host)
+            return note(home, session_id, host, name)
+        monkeypatch.setattr(stub, "note_placed", noted)
+        to_thread = asyncio.to_thread
+
+        async def no_thread_for_the_send(call, *args):      # every worker thread is busy when the send is due
+            if "host-a" in written and args and isinstance(args[0], dict) and args[0].get("op") == "turn":
+                held.set()
+                await asyncio.Event().wait()
+            return await to_thread(call, *args)
+        monkeypatch.setattr(asyncio, "to_thread", no_thread_for_the_send)
+        turn = asyncio.ensure_future(stack.say("host-a", "m1", has_history=False))
+        await held.wait()
+        assert stub.was_placed(stack.home).get(SID) == "host-a"
+        turn.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await turn
+        monkeypatch.setattr(asyncio, "to_thread", to_thread)
+        assert a.procs[-1].sent == [] and not stack.hosts._turns
+        assert stub.was_placed(stack.home).get(SID) != "host-a" and stack.hosts.where(SID, stack.home) is None
+        assert await stack.say("", "m2") is None                               # nothing to ask: it runs here
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_a_reply_the_gateway_discards_does_not_use_up_the_line(tmp_path, monkeypatch):
+    """Finding 6, second window; model `discarded-reply-takes-line`. The owner's stop lands after host-b's reply
+    frame passed: the gateway discards that reply, and the line it carried was owed no more."""
+    async def steps(stack):
+        a, b = Computer(stack, "host-a"), Computer(stack, "host-b")
+        await stack.say("host-a", "m1", has_history=False)
+        a.copy_now()
+        await stack.say("host-a", "BANANA")
+        a.procs[-1].cut()
+        a.up = False
+        stack.now[0] += 100
+        b.process(connect=True)
+        stopped, done = [], stack.hosts._done
+
+        def done_then_stopped(message):     # the stop lands after the frame passed, before the turn's end is read
+            stopped.append(1)
+            done(message)
+        stack.hosts._done = done_then_stopped
+        discarded = await stack.say("host-b", "m3", cancelled=lambda: bool(stopped))
+        assert discarded["final_response"] and discarded["left_silent"] == "host-a"
+        assert stub.left_silent(stack.home, SID) == ["host-a"]
+        stack.hosts._done = done
+        assert (await stack.say("host-b", "m4"))["left_silent"] == "host-a"
+        assert stub.left_silent(stack.home, SID) == []
+    go(tmp_path, monkeypatch, steps)
+
+
+def test_an_owed_lines_file_that_cannot_be_read_owes_the_placed_chats_a_line(tmp_path, monkeypatch):
+    """Finding 6, third window; model `owed-file-lost`. The file was moved aside and read as empty: the owed
+    line was lost with a log entry."""
+    async def steps(stack):
+        _a, b, _there = await moved_without_the_last_messages(stack, b_replies=False)
+        assert stub.left_silent(stack.home, SID) == ["host-a"]
+        b.procs[-1].silent = False
+        (stack.home / stub.SILENT_FILE).write_text("{cut sho")
+        answered = await stack.say("host-b", "m4")
+        assert (stack.home / (stub.SILENT_FILE + stub.DAMAGED)).is_file()
+        assert answered["final_response"] and "could not be read" in answered.get("owed_line", "")
+        assert (await stack.say("host-b", "m5")).get("owed_line", "") == ""             # said once
+    go(tmp_path, monkeypatch, steps)

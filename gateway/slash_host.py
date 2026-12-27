@@ -86,6 +86,7 @@ class _Call(NamedTuple):
     running_on: Callable[[str], str]
     force: Callable[[str], Optional[str]]
     outlook: Callable[[str], Outlook]
+    place: Callable[[str], Outlook]     # ``outlook`` without ``refused``, which alone reads the transcript
 
     def refusal(self) -> str:
         """The line that says a pinned next message will be refused, or "" when it will not be."""
@@ -127,7 +128,7 @@ def _show(call: _Call) -> str:
 def _clear(call: _Call, words: list[str], flags: set[str]) -> str:
     if words or flags - {"--chat", "--force"}:
         return USAGE
-    look = call.outlook(call.session_key)    # read first: a command that fails on it has stored nothing
+    look = call.place(call.session_key)      # read first: a command that fails on it has stored nothing
     host_pin.clear(call.store, call.session_key)
     if look.far:
         cleared = (f"Host pin cleared. The next message asks {look.far} to stop this conversation and runs here once "
@@ -175,12 +176,14 @@ def run(args: str, *, store, session_key: str, config: Optional[Mapping[str, Any
         running_on: Optional[Callable[[str], str]] = None,
         force: Callable[[str], Optional[str]] = lambda _session_key: None,
         unforce: Callable[[str], Optional[str]] = lambda _session_key: None,
-        outlook: Callable[[str], Outlook] = lambda _session_key: Outlook()) -> str:
+        outlook: Callable[[str], Outlook] = lambda _session_key: Outlook(),
+        place: Optional[Callable[[str], Outlook]] = None) -> str:
     """Run ``/host <args>`` for *session_key* and return the reply. Blocking (two small store writes at most).
     ``host_id`` and ``running_on`` default to :func:`fleet_host_id` and :func:`this_host`; ``running_on`` answers
     ``host_pin.LEFT`` for a conversation on no computer. ``force`` lets the conversation run here without its pool
     computer's word, and answers that computer's name (None: it is on none); ``unforce`` withdraws that and answers
-    the computer it was for (None: there was none). ``outlook``: what the next message will do, so the reply says it."""
+    the computer it was for (None: there was none). ``outlook``: what the next message will do, so the reply says it;
+    ``place``: the same without ``refused``, for a command that does not say it (default: ``outlook``)."""
     tokens = str(args or "").split()
     flags = {t.lower() for t in tokens if t.startswith("--")}
     words = [t for t in tokens if not t.startswith("--")]
@@ -193,7 +196,7 @@ def run(args: str, *, store, session_key: str, config: Optional[Mapping[str, Any
         return given[-1]
 
     reply = _reply(_Call(store, session_key, config, host_id or fleet_host_id, running_on or this_host, forcing,
-                         outlook), tokens, words, flags)
+                         outlook, place or outlook), tokens, words, flags)
     if withdrawn and not any(given):
         reply += f" The force for {withdrawn} is withdrawn; `/host clear --force` gives it again."
     return reply
@@ -271,14 +274,17 @@ class GatewayHostCommandMixin:
         def unforce(session_key: str) -> Optional[str]:     # the chat's force, whichever of its sessions it names
             return hosts.unforce(session_key) if hosts is not None else None
 
-        def outlook(session_key: str) -> Outlook:
+        def outlook(session_key: str, transcript: bool = True) -> Outlook:
             from gateway.fabric_turn import spoken
             entry = store.entry_for(session_key)
             if entry is None:
                 return Outlook()
             # Only a profile switched on refuses a pinned message for the transcript's sake: off, it is not read.
-            return placed(lambda: outlook_of(hosts, entry.session_id, home, switched_on and spoken(
+            # Nor for `/host clear`, whose reply does not say it: a transcript that cannot be read must not
+            # keep the owner from clearing a pin.
+            return placed(lambda: outlook_of(hosts, entry.session_id, home, transcript and switched_on and spoken(
                 store.load_transcript(entry.session_id))), Outlook())
         return await asyncio.to_thread(
             run, args, store=store, session_key=self._session_key_for_source(source), config=config,
-            running_on=running_on, force=force, unforce=unforce, outlook=outlook)
+            running_on=running_on, force=force, unforce=unforce, outlook=outlook,
+            place=lambda session_key: outlook(session_key, transcript=False))

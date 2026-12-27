@@ -27,6 +27,11 @@ held last, under which the receiver would take the half-pulled rows. The epoch w
 not recorded as arrived, so no engine is bound to the session here until the next ``arrive`` has pulled again; that
 pull finds the session in ``PULLING_FILE``, knows the rows past the acknowledged version are the dead pull's own, and
 replaces rows and tree together.
+
+**A pull says what it replaces that the conversation does not hold.** Acknowledged is not merged: rows this
+computer pushed after the session had moved are filed beside the conversation (a tail), and no pull returns a tail.
+Before such rows are replaced, ``replaces`` is called with how many there are: the session host tells the chat's
+holder, so that the next reply says so (model ``own-tail-unsaid``). When it raises, nothing is replaced.
 """
 from __future__ import annotations
 
@@ -162,15 +167,27 @@ def _unpushed(home: Path, admin: Any, session_id: str) -> bool:
     return delta is not None and delta.version > sent
 
 
+def _beside(admin: Any, copy: Mapping[str, Any]) -> int:
+    """How many messages of *copy*'s session the store here holds that *copy*'s conversation does not."""
+    try:
+        with admin.session_copy_reader(()) as reader:
+            delta = reader.session_delta(copy["session"]["id"], after=0)
+    except PermanentStoreError:     # the store stamps no versions: no loop copied it, and nothing of it was filed
+        return 0
+    held = {row.get("message_uid") for row in copy["messages"]}
+    return sum(row.get("message_uid") not in held for _, _, row in delta.rows) if delta is not None else 0
+
+
 def arrive(home: Path, session_id: str, epoch: int, read_copy: Callable[[str], Optional[Mapping[str, Any]]], *,
-           profile_name: str, wait_s: float = UNPUSHED_WAIT_S) -> bool:
+           profile_name: str, wait_s: float = UNPUSHED_WAIT_S,
+           replaces: Optional[Callable[[int], None]] = None) -> bool:
     """Make *home* ready to run *session_id* under lease epoch *epoch*; whether its conversation was pulled.
 
     The same epoch as last time: nothing, the store here is the conversation (the coordinator raises the epoch only
     when the computer changes). Another epoch: the session ran elsewhere since, or never ran here, so the copy
     (``read_copy(session_id)``, None when the central store has none) replaces what is here. The epoch is recorded
     only after the pull returned. Rows here that the loop has not sent are waited for *wait_s*, then ``UnpushedRows``
-    is raised and nothing is replaced."""
+    is raised and nothing is replaced. *replaces*: ``pull_session``'s."""
     if _read(home, ARRIVED_FILE).get(session_id) == epoch:
         if not pulling(home, session_id):
             return False
@@ -184,7 +201,8 @@ def arrive(home: Path, session_id: str, epoch: int, read_copy: Callable[[str], O
         copy = read_copy(session_id)
         try:
             if copy is not None:
-                pull_session(home, copy, profile_name=profile_name, epoch=epoch, acked_at_read=sent)
+                pull_session(home, copy, profile_name=profile_name, epoch=epoch, acked_at_read=sent,
+                             replaces=replaces)
             else:
                 _note(home, session_id, epoch, ARRIVED_FILE)
             break
@@ -196,7 +214,8 @@ def arrive(home: Path, session_id: str, epoch: int, read_copy: Callable[[str], O
 
 
 def pull_session(home: Path, copy: Mapping[str, Any], *, profile_name: str, epoch: Optional[int] = None,
-                 acked_at_read: Optional[int] = None) -> Mapping[str, Any]:
+                 acked_at_read: Optional[int] = None,
+                 replaces: Optional[Callable[[int], None]] = None) -> Mapping[str, Any]:
     """Import *copy* (the receiver's answer to ``session``, ``CentralReads.pull``'s value) into *home*; the position
     it was read at. The rows and usage an earlier stay of the session left in *home* are replaced: the copy is the
     conversation. ``UnpushedRows`` when some of them were never sent. The session row itself stays, with what hangs
@@ -204,7 +223,9 @@ def pull_session(home: Path, copy: Mapping[str, Any], *, profile_name: str, epoc
     none. *epoch* (``arrive``'s) is recorded as arrived before the mark that the pull began is cleared: a pull whose
     epoch could not be recorded is still known as this pull's own, and the next one replaces its rows.
     *acked_at_read* (``arrive``'s) is the version acknowledged when *copy* was read: another one now means the loop
-    sent rows since, which *copy* may lack, and is ``UnpushedRows`` too."""
+    sent rows since, which *copy* may lack, and is ``UnpushedRows`` too. *replaces* is called, before anything is
+    replaced, with the number of messages here that *copy*'s conversation does not hold; not for a pull that
+    finishes a dead one, whose rows past the acknowledged version are that pull's own."""
     session_id, position, tree = copy["session"]["id"], copy["position"], copy.get("lcm")
     admin = open_profile_repair(profile_scope(home=home), read_only=False)
     if isinstance(admin, AdminUnsupported):
@@ -213,6 +234,10 @@ def pull_session(home: Path, copy: Mapping[str, Any], *, profile_name: str, epoc
         if session_id not in _read(home, PULLING_FILE) and (
                 _unpushed(home, admin, session_id) or acked_at_read not in (None, _acked(home, session_id))):
             raise UnpushedRows(f"{home} holds rows of {session_id} that its sync loop had not sent when the copy was read")
+        if replaces is not None and session_id not in _read(home, PULLING_FILE):
+            beside = _beside(admin, copy)
+            if beside:
+                replaces(beside)
         _note(home, session_id, True, PULLING_FILE)
         messages = [wire.row_from_wire(row) for row in copy["messages"]]
         payload = {name: value for name, value in copy.items() if name not in ("position", "lcm")}

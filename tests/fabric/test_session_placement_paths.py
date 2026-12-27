@@ -401,19 +401,37 @@ def test_switched_off_host_and_host_clear_answer_when_the_hand_overs_state_canno
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("broken", [_unreadable_transcript, _unopenable_placed_file])
-def test_a_host_clear_that_fails_has_not_stored_the_clear(tmp_path, monkeypatch, broken):
+ON = {"placement": {"sessions": "fabric"}, "fabric": {"coordinator": {"url": "http://127.0.0.1:9"}}}
+
+
+def test_a_host_clear_that_fails_has_not_stored_the_clear(tmp_path, monkeypatch):
     """`/host clear` stored the clear and then read the outlook for its reply: when that read failed, the owner saw
     an error for a command that had worked."""
     async def run():
-        config = {"placement": {"sessions": "fabric"}, "fabric": {"coordinator": {"url": "http://127.0.0.1:9"}}}
-        store, gateway_, command = _host_gateway(tmp_path, monkeypatch, config)
+        store, gateway_, command = _host_gateway(tmp_path, monkeypatch, ON)
         assert "Pinned this conversation to host-b" in await gateway_._handle_host_command(command("host-b"))
-        broken(store, tmp_path)
+        _unopenable_placed_file(store, tmp_path)
         with pytest.raises(OSError):
             await gateway_._handle_host_command(command("clear"))
         key = gateway_._session_key_for_source(ALICE)
-        assert host_pin.resolve(store, key, config) == host_pin.Pin("host-b", host_pin.SESSION)
+        assert host_pin.resolve(store, key, ON) == host_pin.Pin("host-b", host_pin.SESSION)
+    asyncio.run(run())
+
+
+def test_host_clear_does_not_read_the_transcript(tmp_path, monkeypatch):
+    """Switched on, a transcript that could not be read made `/host clear` raise, though its reply says nothing
+    the transcript decides: the owner could not clear the pin of exactly the chat that was in trouble. The bare
+    `/host` of a pinned chat does say it, and still fails."""
+    async def run():
+        store, gateway_, command = _host_gateway(tmp_path, monkeypatch, ON)
+        assert "Pinned this conversation to host-b" in await gateway_._handle_host_command(command("host-b"))
+        (tmp_path / stub.PLACED_FILE).write_text("{}", encoding="utf-8")       # the profile placed a chat once
+        _unreadable_transcript(store, tmp_path)
+        with pytest.raises(OSError):
+            await gateway_._handle_host_command(command(""))
+        assert (await gateway_._handle_host_command(command("clear"))).startswith("Host pin cleared.")
+        key = gateway_._session_key_for_source(ALICE)
+        assert host_pin.resolve(store, key, ON).cleared
     asyncio.run(run())
 
 

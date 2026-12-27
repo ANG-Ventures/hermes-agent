@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from gateway import host_pin
 from hermes_cli.config import get_hermes_home
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,8 @@ def mirror_to_session(
                 platform, chat_id, thread_id, user_id,
             )
             return False
+        # Before the write: a chat pinned before its first message must not be placed without this message.
+        host_pin.note_mirrored(get_hermes_home(), session_id)
         _append_to_sqlite(session_id, {
             "role": role, "content": message_text, "timestamp": datetime.now().isoformat(),
             "mirror": True, "mirror_source": source_label,
