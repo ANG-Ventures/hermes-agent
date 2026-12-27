@@ -40,7 +40,7 @@ _NOT_READ_CONNECTIONS = {
     ("db_bootstrap.py", "_dispatch_background_integrity_scan"): (1, "claim row writer"),
     ("fts_integrity.py", "_private_copy"): (1, "in-memory copy the index check writes to"),
     ("fts_integrity.py", "_open_clone"): (1, "clone the index check writes to; sets temp_store=MEMORY itself"),
-    ("fts_integrity.py", "_check_live"): (1, "index check on the live file where nothing can be cloned"),
+    ("fts_integrity.py", "check_for_repair"): (1, "`/lcm doctor repair` on the live file where nothing can be cloned"),
     ("lifecycle_state.py", "_init_db"): (1, "lifecycle writer connection"),
     ("maintenance.py", "backup_database"): (1, "backup destination"),
     ("maintenance.py", "rotate_backup_database"): (1, "backup destination"),

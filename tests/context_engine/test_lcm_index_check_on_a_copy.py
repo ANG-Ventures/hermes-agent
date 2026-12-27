@@ -3,7 +3,10 @@
 t_18e89bb6. The clone tests need a file system that can clone (XFS, Btrfs, APFS) and are skipped elsewhere.
 """
 
+import errno
+import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -13,7 +16,10 @@ import time
 import pytest
 
 from plugins.context_engine.lcm import db_bootstrap, fts_integrity
-from plugins.context_engine.lcm.db_bootstrap import repair_external_content_fts
+from plugins.context_engine.lcm import tools as lcm_tools
+from plugins.context_engine.lcm.command import handle_lcm_command
+from plugins.context_engine.lcm.config import LCMConfig
+from plugins.context_engine.lcm.engine import LCMEngine
 from plugins.context_engine.lcm.fts_integrity import NoSnapshot, check_external_content_fts_integrity
 from plugins.context_engine.lcm.sqlite_util import GuardedConnection
 from plugins.context_engine.lcm.store import MessageStore, build_message_fts_spec
@@ -43,7 +49,7 @@ def clones(tmp_path, monkeypatch):
 @pytest.fixture
 def no_clones(monkeypatch):
     def refuse(_source, _target):
-        raise NoSnapshot("this file system cannot clone files")
+        raise fts_integrity._clone_refused("Operation not supported")
 
     monkeypatch.setattr(fts_integrity, "COPY_IN_MEMORY_MAX_BYTES", 0)
     monkeypatch.setattr(fts_integrity, "_clone_file", refuse)
@@ -215,76 +221,118 @@ def test_a_clone_taken_while_another_process_writes_and_checkpoints_is_consisten
         writer.wait()
 
 
-def test_a_large_database_that_cannot_be_cloned_is_left_alone(db, no_clones, tmp_path):
-    store = _store(db)
-    result = check_external_content_fts_integrity(store._conn, SPEC)
-    assert result["status"] == "unchecked" and "cannot clone" in result["detail"]
-    assert not list(tmp_path.glob("lcm.db.check-*"))
+def _engine(db):
+    engine = LCMEngine(config=LCMConfig(database_path=str(db)), hermes_home=str(db.parent))
+    engine._store.append_batch("s", [{"role": "user", "content": f"word{n} common"} for n in range(20)])
+    return engine
 
 
-def test_repair_rebuilds_there_when_the_idle_check_flagged_the_index(db, no_clones):
-    store = _store(db)
-    _drift(store)
-    assert not repair_external_content_fts(store._conn, SPEC)["rebuilt"]
-    db_bootstrap._record_integrity_failed(store._conn, SPEC, detail="checksum mismatch")
-    store._conn.commit()
-    assert repair_external_content_fts(store._conn, SPEC)["rebuilt"]
-    assert db_bootstrap.load_integrity_failed(store._conn, SPEC) is None
+def _live_lock_takers(monkeypatch):
+    """The operations that ran the check on a guarded (live) connection; the private copies are not guarded."""
+    seen, real_call = [], GuardedConnection._call
+
+    def call(conn, name, *args, **kwargs):
+        if args and "'integrity-check'" in str(args[0]):
+            seen.append(str(args[0]))
+        return real_call(conn, name, *args, **kwargs)
+
+    monkeypatch.setattr(GuardedConnection, "_call", call)
+    return seen
 
 
-def _scan(db, **kwargs):
-    thread = threading.Thread(target=db_bootstrap._run_background_integrity_scan, args=(str(db), SPEC, time.time()),
-                              kwargs=kwargs, daemon=True)
-    thread.start()
-    return thread
+def test_a_large_database_that_cannot_be_cloned_is_not_checked_and_the_doctors_say_so(db, no_clones, monkeypatch):
+    engine = _engine(db)
+    on_live = _live_lock_takers(monkeypatch)
+    text = handle_lcm_command("doctor", engine)
+    assert "messages_fts: unchecked: this file system cannot snapshot" in text
+    assert "nodes_fts: unchecked: this file system cannot snapshot" in text
+    checks = {c["check"]: c for c in json.loads(lcm_tools.lcm_doctor({}, engine=engine))["checks"]}
+    assert checks["messages_fts_integrity"]["status"] == "warn"
+    assert "cannot snapshot" in checks["messages_fts_integrity"]["detail"]["detail"]
+
+    engine._store._conn.execute("DELETE FROM metadata WHERE key LIKE 'fts_integrity%'")
+    engine._store._conn.commit()
+    db_bootstrap._run_background_integrity_scan(str(db), SPEC, time.time())
+    assert db_bootstrap._load_integrity_checked_at(engine._store._conn, SPEC) is None
+    assert db_bootstrap.load_integrity_failed(engine._store._conn, SPEC) is None
+    assert on_live == [] and not list(db.parent.glob("lcm.db.check-*"))
+    engine.shutdown()
 
 
-def _forget_checks(store):
-    store._conn.execute("DELETE FROM metadata WHERE key LIKE 'fts_integrity%'")
-    store._conn.commit()
+def test_repair_by_hand_checks_the_live_file_where_nothing_can_be_cloned(db, no_clones):
+    engine = _engine(db)
+    assert "status: ok" in handle_lcm_command("doctor repair", engine)
+    _drift(engine._store)
+    assert "messages_fts: repair-needed" in handle_lcm_command("doctor repair", engine)
+    assert "messages_fts_rebuilt: yes" in handle_lcm_command("doctor repair apply", engine)
+    assert "status: ok" in handle_lcm_command("doctor repair", engine)
+    engine.shutdown()
+
+
+def _full(*_args, **_kwargs):
+    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+
+def _refuse_for_space(_source, _target):
+    raise fts_integrity._clone_refused("cp: error writing: No space left on device")
+
+
+def _sqlite_full(*_args):
+    raise sqlite3.OperationalError("database or disk is full")
+
+
+@pytest.mark.parametrize("where, broken", [
+    ("tempfile.mkdtemp", _full),
+    ("_clone_file", _refuse_for_space),
+    ("_run_check", _sqlite_full),
+    ("shutil.disk_usage", lambda _path: shutil._ntuple_diskusage(1, 1, 0)),
+])
+def test_a_full_disk_is_unchecked_and_never_repair_needed(db, monkeypatch, where, broken):
+    engine = _engine(db)
+    monkeypatch.setattr(fts_integrity, "COPY_IN_MEMORY_MAX_BYTES", 0 if where != "_run_check" else 1 << 40)
+    on_live = _live_lock_takers(monkeypatch)
+    module, _, name = where.rpartition(".")
+    monkeypatch.setattr(getattr(fts_integrity, module) if module else fts_integrity, name, broken)
+    assert "messages_fts: unchecked: no space" in handle_lcm_command("doctor", engine)
+    text = handle_lcm_command("doctor repair", engine)
+    assert "status: unchecked" in text and "messages_fts: unchecked: no space" in text
+    assert "repair-needed" not in text and on_live == []
+    assert not list(db.parent.glob("lcm.db.check-*"))
+    engine.shutdown()
+
+
+def test_an_engine_start_removes_the_clones_of_a_dead_process(db):
+    old, fresh = db.parent / "lcm.db.check-old", db.parent / "lcm.db.check-fresh"
+    for directory in (old, fresh):
+        directory.mkdir()
+        (directory / "lcm.db").write_bytes(b"x")
+    os.utime(old, (1, 1))
+    engine = _engine(db)
+    for thread in threading.enumerate():
+        if thread.name == "lcm-fts-check-leftovers":
+            thread.join(10)
+    assert not old.exists() and fresh.exists()
+    engine.shutdown()
+
+
+@pytest.mark.parametrize("seconds, level", [(0.0, "INFO"), (6.0, "WARNING")])
+def test_the_time_of_a_clone_is_logged_and_a_slow_one_warns(db, clones, monkeypatch, caplog, seconds, level):
+    store, real, ahead = _store(db), time.monotonic, [0.0]
+    clone = fts_integrity._clone_file
+
+    def slow(source, target):
+        clone(source, target)
+        ahead[0] = seconds
+
+    monkeypatch.setattr(fts_integrity, "_clone_file", slow)
+    monkeypatch.setattr(fts_integrity.time, "monotonic", lambda: real() + ahead[0])
+    with caplog.at_level("INFO", logger=fts_integrity.__name__):
+        assert check_external_content_fts_integrity(store._conn, SPEC)["status"] == "pass"
+    assert [r.levelname for r in caplog.records if "cloning" in r.message] == [level]
 
 
 def _checked_at(store):
     return db_bootstrap._load_integrity_checked_at(store._conn, SPEC)
-
-
-def test_without_clones_the_live_check_waits_for_the_turn_and_the_idle_time(db, no_clones, monkeypatch):
-    from persistence_assembly import open_persistence, profile_scope
-
-    monkeypatch.setattr(fts_integrity, "_IDLE_POLL_S", 0.02)
-    store = _store(db)
-    _forget_checks(store)
-    with open_persistence(profile_scope(home=db.parent)) as state:
-        assert state.coordination.try_acquire_turn_lease(session_id="s", holder=f"pid={os.getpid()}", ttl_seconds=60)
-        thread = _scan(db, idle_minutes=0)
-        thread.join(1)
-        assert thread.is_alive() and _checked_at(store) is None  # a turn is in flight
-        state.coordination.release_turn_lease(session_id="s", holder=f"pid={os.getpid()}")
-        thread.join(20)
-        assert not thread.is_alive() and _checked_at(store) is not None
-
-        # Checked less than a week ago: not again, whatever the daily interval says.
-        again = _scan(db, idle_minutes=0)
-        again.join(20)
-        assert not again.is_alive()
-
-        _forget_checks(store)
-        recent = _scan(db, idle_minutes=30)
-        recent.join(1)
-        assert recent.is_alive() and _checked_at(store) is None  # the last write is seconds old
-        db_bootstrap._record_integrity_checked(store._conn, SPEC)
-        store._conn.commit()
-        recent.join(20)
-        assert not recent.is_alive()
-
-
-def test_a_turn_that_starts_interrupts_the_live_check(db, monkeypatch):
-    store = _store(db, rows=60_000)
-    monkeypatch.setattr(fts_integrity, "_TURN_POLL_S", 0.01)
-    result = fts_integrity._check_live(str(db), SPEC, lambda: True)
-    assert result == {"status": "unchecked", "detail": "interrupted"}
-    store.append("s", {"role": "user", "content": "the turn's save"})
-    assert fts_integrity._check_live(str(db), SPEC, lambda: False)["status"] == "pass"
 
 
 def test_a_long_scan_keeps_its_claim_fresh(db, monkeypatch):

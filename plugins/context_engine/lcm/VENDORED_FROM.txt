@@ -58,13 +58,11 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     `check_external_content_fts_integrity`; fts_index.py (fork-only) holds helpers moved out of db_bootstrap.py unchanged.
     Upstream runs the check as an INSERT on the live, shared connection: it holds the write lock throughout and its
     savepoint can undo another thread's ingest. db_bootstrap.py: the background scan records its result with short
-    writes and refreshes its started stamp; `_fts_needs_rebuild` writes its markers after the check. config.py:
-    `lcm.integrity_check_idle_minutes`. Canary: tests/context_engine/test_lcm_index_check_on_a_copy.py.
+    writes and refreshes its started stamp; `_fts_needs_rebuild` writes its markers after the check. Where no copy can
+    be made the check answers `unchecked`; only `/lcm doctor repair` then checks the live file (`check_for_repair`).
+    command.py and diagnostics.py say so. Canary: tests/context_engine/test_lcm_index_check_on_a_copy.py.
   - A refused write leaves no transaction open (t_18e89bb6): sqlite_util.py `_no_half_open_transaction`, inside
     `GuardedConnection`, so it covers every writer. Canary: tests/context_engine/test_lcm_refused_write_leaves_no_transaction.py.
-  - The session-end save that a held lock refuses is owed on disk (t_18e89bb6): session_end_save.py (fork-only, took
-    the flush block out of engine.py `on_session_end`), settled in `on_session_start`. Canary:
-    tests/context_engine/test_lcm_owed_final_save.py.
   - Lone surrogates are stored as U+FFFD (t_18e89bb6): message_content.py `scrub_surrogates`, used by
     `normalize_content_value`, ingest_protection.py and reconcile.py. Canary: tests/context_engine/test_lcm_surrogate_text.py.
   - MessageStore connection `PRAGMA temp_store = MEMORY` (store.py _init_db; t_ba5a93d0, 2026-11-17).

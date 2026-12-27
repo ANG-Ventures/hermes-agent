@@ -474,7 +474,7 @@ _FUNCTION_LOCAL_CONNECTIONS = {
     ("engine.py", "_session_has_foreground_branch_marker"): "read-only state.db probe, closed in finally",
     ("fts_integrity.py", "_private_copy"): "copy for one index check, closed by its context manager",
     ("fts_integrity.py", "_open_clone"): "the reader closes before return; the clone belongs to one index check",
-    ("fts_integrity.py", "_check_live"): "one index check; guarded, the raw handle only takes interrupt()",
+    ("fts_integrity.py", "check_for_repair"): "one index check, closed before return",
     ("lifecycle_state.py", "get_fragmentation_stats"): "read-only state.db probe, closed in finally",
     ("maintenance.py", "backup_database"): "backup destination, closed before return",
     ("maintenance.py", "rotate_backup_database"): "backup destination, closed before return",

@@ -143,8 +143,11 @@ from .message_content import (
     stored_text_content_for_pattern_matching,
     text_content_for_pattern_matching,
 )
-from .session_end_save import append_rows, save_at_session_end, settle_owed_saves
-from .sqlite_util import connect_read
+from .sqlite_util import (
+    _is_sqlite_locked_error,
+    _temporary_sqlite_busy_timeout,
+    connect_read,
+)
 from .store import MessageStore
 from .storage_security import plaintext_path_policy, retention_status
 from .tokens import (
@@ -160,6 +163,7 @@ logger = logging.getLogger(__name__)
 
 _PLUGIN_ROOT = Path(__file__).resolve().parent
 _PLUGIN_METADATA: dict[str, str] | None = None
+_SESSION_END_BUSY_TIMEOUT_MS = 50
 _FAIL_OPEN_RATE_WINDOW_SECONDS = 300.0
 # Hard floor for a fresh tail shrunk below fresh_tail_count because the floored
 # tail alone was over threshold: the newest messages, extended back to the
@@ -411,6 +415,7 @@ class _RollupMaintenanceScheduler:
 
 _ROLLUP_MAINTENANCE_SCHEDULER = _RollupMaintenanceScheduler()
 
+_SESSION_END_BUSY_TIMEOUT_MS = 50
 _CODEX_GPT55_COMPACTION_THRESHOLD = 0.85
 
 # Auto-focus topic derivation: infer a compact focus hint from the most recent
@@ -904,7 +909,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # it in a debug log so get_status()/doctor can escalate. Store-scoped,
         # not session-scoped, so it is not cleared on session reset.
         self._ingest_failure_count = 0
-        self._unsaved_batch: Dict[str, Any] | None = None  # the rows of a save in progress (session_end_save)
         self._consecutive_ingest_failures = 0
         # Proactive-recall injection telemetry (SPEC F). Store-scoped counters so
         # a session reset does not zero the operator's running totals; surfaced
@@ -3948,7 +3952,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     def on_session_start(self, session_id: str, **kwargs) -> None:
         if "hermes_home" in kwargs:
             self._rebind_storage_for_home(str(kwargs.get("hermes_home") or ""))
-        settle_owed_saves(self._store)
 
         boundary_reason = str(kwargs.get("boundary_reason") or "")
         old_session_id = str(kwargs.get("old_session_id") or "")
@@ -4828,7 +4831,67 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 current_session_bypasses=current_session_bypasses,
             )
             return
-        save_at_session_end(self, session_id, messages)
+        try:
+            with _temporary_sqlite_busy_timeout(
+                [
+                    getattr(self._store, "_conn", None),
+                    getattr(self._lifecycle, "_conn", None),
+                ],
+                _SESSION_END_BUSY_TIMEOUT_MS,
+            ):
+                try:
+                    # Best-effort final flush. Keep this path bounded because
+                    # host gateways call session-end hooks from lifecycle paths
+                    # that must not wait through SQLite's normal busy timeout.
+                    self._ingest_messages(messages)
+                except KeyboardInterrupt:
+                    logger.warning(
+                        "LCM session-end raw-message ingest interrupted; "
+                        "final messages may be absent from the plugin-local store"
+                    )
+                    return
+                except Exception as exc:
+                    if _is_sqlite_locked_error(exc):
+                        logger.warning(
+                            "LCM session-end raw-message ingest skipped due to SQLite lock after short wait; "
+                            "final messages may be absent from the plugin-local store: %s",
+                            exc,
+                        )
+                        return
+                    raise
+
+                try:
+                    self._lifecycle.finalize_session(
+                        self._conversation_id,
+                        session_id,
+                        frontier_store_id=self._last_compacted_store_id,
+                    )
+                except KeyboardInterrupt:
+                    logger.warning(
+                        "LCM session-end lifecycle finalization interrupted; "
+                        "raw messages may be ingested but lifecycle state may be finalized later"
+                    )
+                    return
+                except Exception as exc:
+                    if _is_sqlite_locked_error(exc):
+                        logger.warning(
+                            "LCM session-end lifecycle finalization skipped due to SQLite lock after short wait; "
+                            "raw messages were ingested but lifecycle state may be finalized later: %s",
+                            exc,
+                        )
+                        return
+                    raise
+        except KeyboardInterrupt:
+            logger.warning("LCM session-end ingest/finalize interrupted before bounded flush completed")
+            return
+        except Exception as exc:
+            if _is_sqlite_locked_error(exc):
+                logger.warning(
+                    "LCM session-end ingest/finalize skipped due to SQLite lock before bounded flush: %s",
+                    exc,
+                )
+                return
+            raise
 
     def on_session_reset(self) -> None:
         if self._host_fallback_compressor is not None:
@@ -6633,7 +6696,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 active_replay_messages[absolute_idx] = stubbed_message
 
         estimates = [count_stored_message_tokens(m) for m in protected_messages]
-        append_rows(self, protected_messages, estimates)
+        self._store._append_protected_batch(
+            self._session_id,
+            protected_messages,
+            estimates,
+            source=self._session_platform,
+            conversation_id=self._conversation_id,
+        )
         # Rollup staleness is driven by summary-node PUBLICATION
         # (_invalidate_rollups_for_published_node at every add_node site), not by
         # raw ingest: marking a period stale before its covering summary exists

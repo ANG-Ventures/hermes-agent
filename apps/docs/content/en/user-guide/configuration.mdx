@@ -1582,12 +1582,7 @@ lcm:
   lock_hold_ledger: false   # default true; read when a connection opens
 ```
 
-Once a day LCM checks its search index for damage. It checks a private copy, so nobody waits for the database: in memory up to 64 MB, above that a file-system clone (APFS, XFS, Btrfs), which shares its data with the original. Where the file system cannot clone (ext4), a larger database is checked in place instead, which blocks writes to it meanwhile. That happens at most once a week, only while no turn runs and nothing was written to the database for a while, and stops when a turn starts:
-
-```yaml
-lcm:
-  integrity_check_idle_minutes: 30   # default; only used where the file system cannot clone
-```
+Once a day LCM checks its search index for damage. It checks a private copy, so nobody waits for the database: in memory up to 64 MB, above that a file-system clone (APFS, XFS, Btrfs), which shares its data with the original. Where the file system cannot clone (ext4), or less than a tenth of the database's size is free, a larger database is not checked: `/lcm doctor` then says `unchecked` and why. Without clones, `/lcm doctor repair` still checks it by hand, in place, which blocks writes to it meanwhile.
 
 Plugin engines are **never auto-activated** — you must explicitly set `context.engine` to the plugin name. Available engines can be browsed and selected via `hermes plugins` → Provider Plugins → Context Engine.
 

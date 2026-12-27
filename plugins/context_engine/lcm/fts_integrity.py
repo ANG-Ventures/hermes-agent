@@ -6,8 +6,8 @@ back erased another thread's half-done ingest. Here the live file is only ever r
 
 * up to 64 MiB: SQLite's backup API copies the database into memory;
 * larger: the file system clones it (APFS ``clonefile``, Linux ``FICLONE`` on XFS and Btrfs), which copies no data;
-* no clones there (ext4): no copy. The check reports ``unchecked`` with ``no_snapshot``, and the background scan runs
-  it on the live file at most weekly, while the profile is idle (:func:`check_live_when_idle`).
+* no clones there (ext4), or too little free space: not checked, and the result says why. Only ``/lcm doctor repair``,
+  which a person runs by hand, then checks the live file (:func:`check_for_repair`).
 
 Why a clone taken while others write is consistent. An open read transaction is held around both clones. It keeps
 SQLite from restarting the WAL (or, when the WAL was already fully checkpointed, from changing the main file at all).
@@ -19,6 +19,8 @@ replays the WAL up to its last whole commit.
 from __future__ import annotations
 
 import ctypes
+import errno
+import glob
 import logging
 import os
 import shutil
@@ -47,8 +49,7 @@ COPY_IN_MEMORY_MAX_BYTES = 64 * 1024 * 1024
 _CLONE_TIMEOUT_S = 600.0
 _LEFTOVER_CLONE_AGE_S = 3600.0
 _BUSY_TIMEOUT_S = 30.0
-_IDLE_POLL_S = 60.0
-_TURN_POLL_S = 2.0
+_SLOW_CLONE_S = 5.0
 
 # SQLite/FTS5 error substrings that denote genuine corruption or index drift
 # (SQLITE_CORRUPT / SQLITE_NOTADB, and the FTS5 integrity-check's own
@@ -74,21 +75,77 @@ class NoSnapshot(Exception):
     """No cheap private copy of the database can be made here."""
 
 
+class NoSpace(NoSnapshot):
+    """The disk is too full for a private copy."""
+
+    def __init__(self, detail: object) -> None:
+        super().__init__(f"no space: {detail}")
+
+
 def check_external_content_fts_integrity(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> dict[str, str]:
     """Deep-check one index on a private copy of *conn*'s database: ``{"status": pass|fail|unchecked, "detail"}``.
 
     *conn* itself is read at most, never written, and its write lock is never taken. Rows of a transaction that is
-    still open are not part of the copy. The only way this check runs, for ``lcm_doctor`` and ``/lcm doctor`` too.
+    still open are not part of the copy. ``unchecked`` when no copy can be made: never a verdict on the index.
     """
     try:
-        with _private_copy(conn) as copy:
-            return _run_check(copy, spec)
+        return _check_a_copy(conn, spec)
     except NoSnapshot as exc:
-        return {"status": "unchecked", "detail": str(exc), "no_snapshot": "yes"}
+        return {"status": "unchecked", "detail": str(exc)}
+
+
+def check_for_repair(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> dict[str, str]:
+    """The check for ``/lcm doctor repair``: where the file system cannot snapshot, on the live file, lock held.
+
+    On a connection of its own, because the rollback on a shared one erased another thread's half-done ingest.
+    """
+    try:
+        return _check_a_copy(conn, spec)
+    except NoSnapshot as exc:
+        path = _database_path_for_connection(conn)
+        if isinstance(exc, NoSpace) or not path:
+            return {"status": "unchecked", "detail": str(exc)}
+    raw = sqlite3.connect(f"{Path(path).as_uri()}?mode=rw", uri=True, timeout=_BUSY_TIMEOUT_S,
+                          check_same_thread=False, isolation_level=None)
+    with closing(guard_connection(raw)) as live:
+        return _run_check(live, spec)  # ty: ignore[invalid-argument-type]
+
+
+def _check_a_copy(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> dict[str, str]:
+    try:
+        with _private_copy(conn) as copy:
+            result = _run_check(copy, spec)
+    except OSError as exc:
+        if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+            raise NoSpace(exc) from exc
+        raise NoSnapshot(f"no private copy: {exc}") from exc
+    except sqlite3.OperationalError as exc:
+        if _is_disk_full(str(exc)):
+            raise NoSpace(exc) from exc
+        raise
+    if result["status"] == "unchecked" and _is_disk_full(result["detail"]):
+        raise NoSpace(result["detail"])
+    return result
+
+
+def _is_disk_full(detail: str) -> bool:
+    return "disk is full" in detail or os.strerror(errno.ENOSPC) in detail
+
+
+def unchecked_reason(result: dict[str, str]) -> str:
+    """What a doctor prints after the status: why the index was not checked."""
+    return f": {result['detail']}" if result["status"] == "unchecked" else ""
+
+
+def repair_state(item: dict[str, Any]) -> str:
+    """One index in ``/lcm doctor repair``; an index that could not be checked is never called ok."""
+    if item["needs_repair"]:
+        return "repair-needed"
+    return f"unchecked: {item['integrity_detail']}" if item["integrity_status"] == "unchecked" else "ok"
 
 
 def _run_check(private: sqlite3.Connection, spec: ExternalContentFtsSpec) -> dict[str, str]:
-    """The check itself. Takes the write lock of *private*'s file, which no other thread may be using."""
+    """The check itself. Takes the write lock of *private*'s file; no other thread may be using that connection."""
     if _fts_needs_rebuild_structural(private, spec) or _fts_count_parity_mismatch(private, spec):
         return {"status": "fail", "detail": "structural repair needed"}
     table = quote_sql_identifier(spec.table_name)
@@ -135,19 +192,24 @@ def _open_clone(path: str) -> sqlite3.Connection:
     Unlinking them at once means the space comes back even when this process is killed during the check. What the
     clone costs while it lives is a second copy of each page that a checkpoint rewrites in the live file.
     """
-    _remove_leftover_clones(path)
+    for leftover in _leftover_clones(path):
+        _remove(leftover)
     size, free = _size_with_wal(path), shutil.disk_usage(os.path.dirname(path)).free
     if free < size // 10:
-        raise NoSnapshot(f"only {free >> 20} MiB free next to a {size >> 20} MiB database")
+        raise NoSpace(f"{free >> 20} MiB free next to a {size >> 20} MiB database")
     directory = tempfile.mkdtemp(prefix=f"{os.path.basename(path)}.check-", dir=os.path.dirname(path))
     try:
         clone = os.path.join(directory, "lcm.db")
         with closing(connect_read(path, timeout=_BUSY_TIMEOUT_S, isolation_level=None)) as live:
             live.execute("BEGIN")
             live.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()  # the read transaction starts here
-            _clone_file(path, clone)
-            if os.path.exists(path + "-wal"):
-                _clone_file(path + "-wal", clone + "-wal")
+            started = time.monotonic()
+            try:
+                _clone_file(path, clone)
+                if os.path.exists(path + "-wal"):
+                    _clone_file(path + "-wal", clone + "-wal")
+            finally:
+                _log_clone_time(path, size, time.monotonic() - started)
             live.execute("ROLLBACK")
         copy = sqlite3.connect(clone, check_same_thread=False, isolation_level=None)
         try:
@@ -163,14 +225,38 @@ def _open_clone(path: str) -> sqlite3.Connection:
         shutil.rmtree(directory, ignore_errors=True)
 
 
-def _remove_leftover_clones(path: str) -> None:
+def _log_clone_time(path: str, size: int, seconds: float) -> None:
+    """Some file systems hold back every write to a file while they clone it (XFS: 55 s for a very fragmented 5.9 GB)."""
+    level = logging.WARNING if seconds > _SLOW_CLONE_S else logging.INFO
+    logger.log(level, "LCM index check: cloning %s (%d MiB) took %.2f s; saves may have waited that long",
+               path, size >> 20, seconds)
+
+
+def remove_leftover_clones_in_background(db_path: str) -> None:
+    """For the engine start: lists one directory; unlinking a large clone is slow, so a thread does that."""
+    leftovers = _leftover_clones(os.path.realpath(db_path))
+    if leftovers:
+        threading.Thread(target=lambda: [_remove(path) for path in leftovers],
+                         name="lcm-fts-check-leftovers", daemon=True).start()
+
+
+def _leftover_clones(path: str) -> list[Path]:
     """Clones of a process that died between cloning and unlinking."""
-    for directory in Path(path).parent.glob(f"{os.path.basename(path)}.check-*"):
+    def is_old(directory: Path) -> bool:
         try:
-            if time.time() - directory.stat().st_mtime > _LEFTOVER_CLONE_AGE_S:
-                shutil.rmtree(directory)
-        except OSError:
-            logger.debug("LCM could not remove the leftover clone %s", directory, exc_info=True)
+            return time.time() - directory.stat().st_mtime > _LEFTOVER_CLONE_AGE_S
+        except OSError:  # its own process removed it just now
+            return False
+
+    pattern = f"{glob.escape(os.path.basename(path))}.check-*"
+    return [directory for directory in Path(path).parent.glob(pattern) if is_old(directory)]
+
+
+def _remove(directory: Path) -> None:
+    try:
+        shutil.rmtree(directory)
+    except OSError:
+        logger.debug("LCM could not remove the leftover clone %s", directory, exc_info=True)
 
 
 def _clone_file(source: str, target: str) -> None:
@@ -183,18 +269,22 @@ def _clone_file(source: str, target: str) -> None:
     if sys.platform == "darwin":
         libc = ctypes.CDLL(None, use_errno=True)
         if libc.clonefile(os.fsencode(source), os.fsencode(target), 0) != 0:
-            raise NoSnapshot(f"this file system cannot clone files: {os.strerror(ctypes.get_errno())}")
+            raise _clone_refused(os.strerror(ctypes.get_errno()))
         return
     if not sys.platform.startswith("linux"):
-        raise NoSnapshot(f"no file clones on {sys.platform}")
+        raise _clone_refused(f"no file clones on {sys.platform}")
     try:
         done = subprocess.run(["cp", "--reflink=always", "--", source, target], stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              timeout=_CLONE_TIMEOUT_S)
+                              timeout=_CLONE_TIMEOUT_S, env={**os.environ, "LC_ALL": "C"})
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise NoSnapshot(f"cloning failed: {exc}") from exc
     if done.returncode != 0:
-        raise NoSnapshot(f"this file system cannot clone files: {done.stderr.strip()[-200:]}")
+        raise _clone_refused(done.stderr.strip()[-200:])
+
+
+def _clone_refused(reason: str) -> NoSnapshot:
+    return NoSpace(reason) if _is_disk_full(reason) else NoSnapshot(f"this file system cannot snapshot ({reason})")
 
 
 def run_at_low_priority(work: Callable[[], Any], still_running: Callable[[], None], every_s: float) -> Any:
@@ -232,61 +322,3 @@ def _lower_this_threads_priority() -> None:
             os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 19)
     except OSError:
         logger.debug("LCM could not lower the priority of the index check", exc_info=True)
-
-
-def check_live_when_idle(
-    db_path: str, spec: ExternalContentFtsSpec, *, idle_minutes: int, still_due: Callable[[], bool]
-) -> dict[str, str]:
-    """Where no clone can be made: wait until the profile is idle, then check the live file, lock held.
-
-    Idle means nothing written to the database for *idle_minutes* and no turn lease in the profile's session store. A turn that
-    starts meanwhile interrupts the check, which then waits for the next idle stretch. Blocks its daemon thread for
-    as long as that takes; returns ``unchecked`` once *still_due* says that another process has done it.
-    """
-    home, pause = Path(db_path).parent, threading.Event()
-    while still_due():
-        if _idle_for(db_path) >= idle_minutes * 60 and not _turn_in_flight(home):
-            result = _check_live(db_path, spec, lambda: _turn_in_flight(home))
-            if result["status"] != "unchecked":
-                return result
-            logger.info("LCM index check of '%s' put off: %s", spec.table_name, result["detail"])
-        pause.wait(_IDLE_POLL_S)
-    return {"status": "unchecked", "detail": "done by another process"}
-
-
-def _check_live(db_path: str, spec: ExternalContentFtsSpec, must_stop: Callable[[], bool]) -> dict[str, str]:
-    raw = sqlite3.connect(db_path, timeout=_BUSY_TIMEOUT_S, check_same_thread=False, isolation_level=None)
-    with closing(guard_connection(raw)) as conn:
-        done = threading.Event()
-
-        def stop_for_a_turn() -> None:
-            while not done.wait(_TURN_POLL_S):
-                if must_stop():
-                    raw.interrupt()
-
-        watcher = threading.Thread(target=stop_for_a_turn, name="lcm-fts-check-stop", daemon=True)
-        watcher.start()
-        try:
-            return _run_check(conn, spec)  # ty: ignore[invalid-argument-type]
-        finally:
-            done.set()
-            watcher.join()
-
-
-def _idle_for(db_path: str) -> float:
-    """Seconds since anything was written to the database."""
-    written = [os.path.getmtime(path) for path in (db_path, db_path + "-wal") if os.path.exists(path)]
-    return time.time() - max(written, default=0.0)
-
-
-def _turn_in_flight(home: Path) -> bool:
-    """Whether any process runs a turn on this profile. True when the session store cannot say."""
-    try:
-        from persistence_assembly import open_persistence_reader
-
-        with open_persistence_reader(home, patience_s=1.0, record_init_error=False) as reader:
-            holders = reader.coordination.list_unexpired_turn_lease_holders(now=time.time())
-    except Exception:  # health: allow BLE001 -- not knowing must read as busy, whatever the store backend raised
-        logger.debug("LCM could not read the turn leases of %s", home, exc_info=True)
-        return True
-    return holders is None or bool(holders)

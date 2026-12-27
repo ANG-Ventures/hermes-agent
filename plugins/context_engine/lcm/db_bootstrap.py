@@ -19,7 +19,6 @@ import threading
 import time
 from typing import Iterable, Sequence
 
-from .config import integrity_check_idle_minutes
 from .fts_index import (
     ExternalContentFtsSpec,
     _database_path_for_connection,
@@ -33,7 +32,8 @@ from .fts_index import (
 )
 from .fts_integrity import (
     check_external_content_fts_integrity,
-    check_live_when_idle,
+    check_for_repair,
+    remove_leftover_clones_in_background,
     run_at_low_priority,
 )
 from .sqlite_util import guard_connection
@@ -2668,13 +2668,11 @@ def _run_background_integrity_scan(
     started_at: float,
     deep: bool = True,
     parity: bool = True,
-    idle_minutes: int | None = None,
 ) -> None:
     """Daemon-thread body: parity on a private read, the deep check on a private copy; on corruption flag, not rebuild.
 
     The live file gets only short writes here: the started stamp (refreshed while the check runs, so a scan longer
     than INTEGRITY_SCAN_STALE_SECONDS is not taken for dead and started twice) and the result.
-    ``idle_minutes`` set: where no copy can be made, stay and check the live file once the profile is idle.
     """
     key = (db_path, spec.table_name)
     stamp = started_at
@@ -2713,11 +2711,6 @@ def _run_background_integrity_scan(
             else:
                 result = {"status": "parity_pass", "detail": ""}
             _record_scan_result(conn, spec, result, started_at=started_at, stamp=stamp, parity=parity)
-        if result.get("no_snapshot") and idle_minutes is not None:
-            result = check_live_when_idle(
-                db_path, spec, idle_minutes=idle_minutes, still_due=lambda: _live_check_due(db_path, spec))
-            with closing(_open_background_connection(db_path)) as conn:
-                _record_scan_result(conn, spec, result, started_at=time.time(), stamp=stamp, parity=False)
     except Exception:  # pragma: no cover - defensive
         logger.exception(
             "Background FTS integrity-check for '%s' failed", spec.table_name
@@ -2761,21 +2754,11 @@ def _record_scan_result(
             spec.table_name,
             result.get("detail", ""),
         )
-    # 'unchecked': leave the integrity marker unset so the next bind retries; do not flag.
+    else:
+        # 'unchecked': leave the integrity marker unset so the next bind retries; do not flag.
+        logger.info("LCM index check of '%s' not done: %s", spec.table_name, result.get("detail", ""))
     _clear_scan_started(conn, spec, expected=stamp)
     conn.commit()
-
-
-# Where the file system cannot clone, the check holds the write lock of the live file, so it runs
-# at most this often however short LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS is.
-LIVE_CHECK_MIN_INTERVAL_HOURS = 7 * 24.0
-
-
-def _live_check_due(db_path: str, spec: ExternalContentFtsSpec) -> bool:
-    with closing(_open_background_connection(db_path)) as conn:
-        last = _load_integrity_checked_at(conn, spec)
-    hours = max(LIVE_CHECK_MIN_INTERVAL_HOURS, _integrity_check_interval_hours())
-    return last is None or time.time() - last >= hours * 3600.0
 
 
 # The cross-process claim stamp below is best-effort. It is written from the
@@ -2840,7 +2823,7 @@ def _dispatch_background_integrity_scan(
 
         thread = threading.Thread(
             target=_run_background_integrity_scan,
-            args=(db_path, spec, current, deep, parity, integrity_check_idle_minutes()),
+            args=(db_path, spec, current, deep, parity),
             name=f"lcm-fts-integrity-{spec.table_name}",
             daemon=True,
         )
@@ -2889,13 +2872,10 @@ def _fts_needs_rebuild(
             return True
         # The check first, then both markers: a marker opens a write transaction on
         # ``conn``, which would hold the lock for as long as the check takes.
-        result = check_external_content_fts_integrity(conn, spec)
+        result = check_for_repair(conn, spec)
         _record_parity_checked(conn, spec, now=now)
         if result["status"] == "pass":
             _record_integrity_checked(conn, spec, now=now)
-        elif result["status"] == "unchecked":
-            # No copy of a large store can be made here: go by what the idle check found.
-            return load_integrity_failed(conn, spec) is not None
         return result["status"] == "fail"
 
     # Startup path (every engine load, under plugins.context_engine._LOAD_LOCK).
@@ -3397,6 +3377,9 @@ def ensure_external_content_fts(
 ) -> None:
     # Startup path: throttle the deep integrity-check. Explicit repair callers
     # use ``repair_external_content_fts(..., throttle=False)`` for a forced check.
+    db_path = _database_path_for_connection(conn)
+    if db_path:
+        remove_leftover_clones_in_background(db_path)
     repair_external_content_fts(conn, spec, now=now, throttle=True)
 
 

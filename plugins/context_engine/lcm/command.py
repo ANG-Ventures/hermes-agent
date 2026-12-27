@@ -17,7 +17,6 @@ from typing import Any
 import uuid
 
 from .db_bootstrap import (
-    check_external_content_fts_integrity,
     external_content_fts_needs_repair,
     inspect_lcm_schema_health,
     join_background_integrity_scans,
@@ -48,6 +47,7 @@ from .presets import (
     suggest_preset_for_engine,
     unsupported_runtime_fields_text,
 )
+from .fts_integrity import check_external_content_fts_integrity, check_for_repair, repair_state, unchecked_reason
 from .maintenance import backup_database, rotate_backup_database
 from .assertion_rebuild import rebuild_assertions
 from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
@@ -925,7 +925,7 @@ def _scan_fts_repair(engine) -> dict[str, Any]:
     for label, spec in specs.items():
         try:
             structural_needs_repair = external_content_fts_needs_repair(conn, spec)
-            integrity_check = check_external_content_fts_integrity(conn, spec)
+            integrity_check = check_for_repair(conn, spec)
             integrity_status = str(integrity_check.get("status") or "fail")
             needs_repair = structural_needs_repair or integrity_status == "fail"
             content_count = int(conn.execute(
@@ -962,13 +962,13 @@ def _scan_fts_repair(engine) -> dict[str, Any]:
 
 def _doctor_repair_text(engine) -> str:
     scan = _scan_fts_repair(engine)
+    unchecked = any(item["integrity_status"] == "unchecked" for item in scan["checks"].values())
     lines = [
         "LCM doctor repair",
-        f"status: {'repair-needed' if scan['needs_repair'] else 'ok'}",
+        f"status: {'repair-needed' if scan['needs_repair'] else 'unchecked' if unchecked else 'ok'}",
     ]
     for label, item in scan["checks"].items():
-        state = "repair-needed" if item["needs_repair"] else "ok"
-        lines.append(f"{label}: {state}")
+        lines.append(f"{label}: {repair_state(item)}")
         if item["error"]:
             lines.append(f"{label}_error: {item['error']}")
         else:
@@ -1325,7 +1325,7 @@ def _doctor_text(engine) -> str:
         if store_fts == "fail":
             issues.append("messages_fts")
         elif store_fts == "unchecked":
-            recommended_actions.append(f"deep messages FTS check not done: {store_fts_integrity['detail']}")
+            recommended_actions.append("deep messages FTS check not done; `/lcm doctor repair` does it by hand and may block saves meanwhile")
     except Exception as exc:  # pragma: no cover - defensive
         store_fts_count = f"error: {exc}"
         store_fts = f"error: {exc}"
@@ -1339,7 +1339,7 @@ def _doctor_text(engine) -> str:
         if node_fts == "fail":
             issues.append("nodes_fts")
         elif node_fts == "unchecked":
-            recommended_actions.append(f"deep nodes FTS check not done: {node_fts_integrity['detail']}")
+            recommended_actions.append("deep nodes FTS check not done; `/lcm doctor repair` does it by hand and may block saves meanwhile")
     except Exception as exc:  # pragma: no cover - defensive
         node_fts_count = f"error: {exc}"
         node_fts = f"error: {exc}"
@@ -1709,9 +1709,9 @@ def _doctor_text(engine) -> str:
         f"message_sessions_total: {total_message_sessions}",
         f"summary_nodes_total: {total_nodes}",
         f"summary_node_sessions_total: {total_node_sessions}",
-        f"messages_fts: {store_fts}",
+        f"messages_fts: {store_fts}{unchecked_reason(store_fts_integrity)}",
         f"messages_fts_rows: {store_fts_count}",
-        f"nodes_fts: {node_fts}",
+        f"nodes_fts: {node_fts}{unchecked_reason(node_fts_integrity)}",
         f"nodes_fts_rows: {node_fts_count}",
         f"largest_content_rows: {payload_risks['largest_content_rows']}",
         f"largest_tool_calls_rows: {payload_risks['largest_tool_calls_rows']}",

@@ -4,6 +4,7 @@ import pytest
 
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.engine import LCMEngine
+from plugins.context_engine.lcm.message_content import scrub_surrogates
 
 _LONE = "\ud83d"  # half an emoji: tool output decoded with surrogateescape, a provider's split delta
 _BATCH = [
@@ -37,3 +38,13 @@ def test_a_batch_with_lone_surrogates_is_saved_once(tmp_path, monkeypatch, exter
     again._ingest_messages([*_BATCH, {"role": "user", "content": "next"}])
     assert [r["content"] for r in again._store.get_range("s")][4:] == ["next"]
     again.shutdown()
+
+
+def test_a_surrogate_in_a_key_is_scrubbed_whatever_its_value(tmp_path, monkeypatch):
+    """Prism 089b2a3c790b: a None value under such a key looked unchanged, so the batch failed as before."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    assert scrub_surrogates({_LONE: None}) == {"\ufffd": None}
+    engine = _engine(tmp_path)
+    engine._ingest_messages([{"role": "user", "content": [{"type": "text", "text": "kept", _LONE: None}]}])
+    assert "kept" in engine._store.get_range("s")[0]["content"]
+    engine.shutdown()

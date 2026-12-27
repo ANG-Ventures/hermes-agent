@@ -60,7 +60,7 @@ def scrub_surrogates(value: Any) -> Any:
         return _sanitize_surrogates(value)
     if isinstance(value, dict):
         clean = {scrub_surrogates(key): scrub_surrogates(item) for key, item in value.items()}
-        return value if all(clean.get(key) is item for key, item in value.items()) else clean
+        return value if all(key in clean and clean[key] is item for key, item in value.items()) else clean
     if isinstance(value, list):
         clean = [scrub_surrogates(item) for item in value]
         return value if all(new is old for new, old in zip(clean, value)) else clean
