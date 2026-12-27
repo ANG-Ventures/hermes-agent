@@ -41,15 +41,14 @@ def after_seconds(kcfg: Optional[Mapping]) -> Optional[float]:
     return minutes * 60 if minutes > 0 else None
 
 
-def _hold_start(events) -> tuple[Optional[int], Optional[str]]:
-    """``(index of its first event, host)`` of the unbroken run of start-line waits that is the card's newest wait,
-    else ``(None, None)``. A lifecycle event, a cleared wait or a wait for another reason ends the run. A ``flapping``
+def _hold_start(events) -> Optional[int]:
+    """The index of the first event of the unbroken run of start-line waits that is the card's newest wait, else None. A lifecycle event, a cleared wait or a wait for another reason ends the run. A ``flapping``
     row that names the start line belongs to it: the recorder writes that one row for A, B, A and no plain row until
     its window passes."""
     from hermes_cli import kanban_placement_reasons as _pr
     from hermes_cli.fleet_placement.admission import START_CODE
     waits = _pr.kind_names(_pr.PLACEMENT_WAIT_EVENT)
-    first = host = None
+    first = None
     for i in range(len(events) - 1, -1, -1):
         e = events[i]
         if e.kind in _pr.PLACEMENT_WAIT_EPISODE_END_KINDS:
@@ -60,9 +59,8 @@ def _hold_start(events) -> tuple[Optional[int], Optional[str]]:
         code, detail = _pr.split_reason(p.get("reason"))
         if START_CODE not in (detail.split("|") if code == _pr.FLAPPING and detail else (code,)):
             break
-        host = host or p.get("host")
         first = i
-    return first, host
+    return first
 
 
 def _last_wake(events) -> int:
@@ -79,16 +77,18 @@ def _loops_on_host(conn, task, host: Optional[str], now: int) -> bool:
 
 
 def wake_text(task_id: str, reason: str, minutes: int, host: Optional[str], board: Optional[str],
-              loop_on_host: bool) -> str:
+              loop_on_host: bool, late: Optional[str] = None) -> str:
     from hermes_cli import kanban_db as _kb
     from hermes_cli.fleet_placement.admission import START_OFF_REL
     if not loop_on_host:
         return (f"{task_id} is ready and the Studio start line has refused it for {minutes} min: {reason}. Its agent loop "
-                f"would run on the Studio, so `kanban admit` does not help. What moves it: "
+                f"would run on the Studio{f' ({late})' if late else ''}, so `kanban admit` does not help. What moves it: " + (
+                "the line clearing" if late else
                 f"{'another host than ' + host if host else 'a pool host'} that can run its loop (green in "
                 "state/loop-host-readiness.txt for the running commit, has not refused this card, serves its assignee and its provider "
-                f"login; no `loop: studio` line), or the line's kill switch, the file {START_OFF_REL}: only the operator "
-                "creates it, on the owner's word, because it lets every held loop start on the Studio.")
+                "login; no `loop: studio` line)") +
+                f", or the line's kill switch, the file {START_OFF_REL}: only the operator session that owns the trial "
+                "(card t_33d52b15) creates it, because it lets every held loop start on the Studio.")
     admit = _kb.render_operator_command(board or _kb.get_current_board(), "admit", task_id,
                                         "--host", host or "any", "--reason", "<why>")
     return (f"{task_id} is ready and the Studio start line has refused it for {minutes} min: {reason}. "
@@ -97,10 +97,11 @@ def wake_text(task_id: str, reason: str, minutes: int, host: Optional[str], boar
 
 
 def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, board: Optional[str] = None,
-           now: Optional[int] = None, loop_host_left: Callable[[Any, Optional[str]], bool] = lambda task, host: True) -> list:
+           now: Optional[int] = None, routed: Callable[[Any], tuple[bool, Optional[str]]] = lambda task: (True, None)) -> list:
     """Write the wakes due this tick for ``waits`` (``{task id: wait reason}``). Returns the ids woken. The dispatcher's
-    ``loop_host_left`` says whether a host the card is routed to can still run its loop (``kanban_loop_host.loop_hosts``)."""
+    ``routed`` says whether a host the card is routed to can still run its loop, and its pin (``kanban_loop_host``)."""
     from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_loop_host import overdue
     from hermes_cli.studio_agent_pause import is_load_wait
     after = after_seconds(kcfg)
     if after is None:
@@ -115,15 +116,16 @@ def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, bo
             if task is None or task.status != "ready" or not task.assignee:
                 continue
             events = _kb.list_events(conn, tid)
-            first, host = _hold_start(events)
+            first = _hold_start(events)
             if first is None:
                 continue
             since = events[first].created_at
             # Only wakes after the hold's first event count, by order: an earlier hold's wake can share its second.
             if now - since < after or now - _last_wake(events[first:]) < REPEAT_S:
                 continue
-            on_host = _loops_on_host(conn, task, host, now) and loop_host_left(task, host)
-            text = wake_text(tid, reason, (now - since) // 60, host, board, on_host)
+            left, host = routed(task)
+            on_host = _loops_on_host(conn, task, host, now) and left
+            text = wake_text(tid, reason, (now - since) // 60, host, board, on_host, overdue(conn, tid))
             with _kb.write_txn(conn):
                 _kb._append_event(conn, tid, WAKE_EVENT, {"source": WAKE_SOURCE, "held_since": since, "text": text})
             woke.append(tid)
@@ -138,5 +140,5 @@ def notify_waits(conn, waits: Mapping[str, str], board: Optional[str], *routing:
     from hermes_cli.kanban_db_dispatch import _root_kanban_cfg
     from hermes_cli.kanban_loop_host import host_left
     from hermes_cli.kanban_studio_allowlist import notify_holds
-    notify(conn, waits, kcfg=_root_kanban_cfg(), board=board, loop_host_left=partial(host_left, conn, board, *routing))
+    notify(conn, waits, kcfg=_root_kanban_cfg(), board=board, routed=partial(host_left, conn, board, *routing))
     notify_holds(conn, waits)

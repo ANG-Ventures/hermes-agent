@@ -198,7 +198,7 @@ def test_a_pinned_card_names_its_host_in_the_command():
     with kb.connect_closing() as conn:
         tid, = _cards(conn, 1)
         _row(conn, tid, 40, reason=WHY, code="studio_load", host="ci-box")
-        assert slw.notify(conn, {tid: WHY}, board="ops") == [tid]
+        assert slw.notify(conn, {tid: WHY}, board="ops", routed=lambda task: (True, "ci-box")) == [tid]
         assert f"hermes kanban --board ops admit {tid} --host ci-box --reason" in _wakes(conn, tid)[0]["text"]
 
 
