@@ -308,6 +308,14 @@ def lane_cards(board: str, assignee: str) -> list[dict[str, Any]]:
             for card in cards if _kb._parents_satisfied(conn, card["id"])]
 
 
+def events_of_kind(conn: sqlite3.Connection, task_id: str, kind: str, since: int = 0) -> "list[_kb.Event]":
+    """The card's events of one ``kind`` from ``since`` on, oldest first. A tick may ask it per card under the dispatch
+    lock: it reads the ``(kind, created_at)`` index, so give ``since`` for a kind every run writes."""
+    return [_kb.Event.from_row(r) for r in conn.execute(
+        "SELECT * FROM task_events WHERE task_id = ? AND kind = ? AND created_at >= ? ORDER BY id",
+        (task_id, kind, since))]
+
+
 def running_host_loops(conn: sqlite3.Connection) -> int:
     """Runs of this board whose loop is on a pool host now. ``loop_host_started`` counts a stub from before BOOKED."""
     return conn.execute(

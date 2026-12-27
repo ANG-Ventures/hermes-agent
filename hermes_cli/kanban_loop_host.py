@@ -11,7 +11,9 @@ The table counts only for the commit it was read for, its ``Dispatcher commit`` 
 host's tree up to half an hour before the pool hosts have that generation (t_16247594), so until a table for the new
 commit is saved every loop runs here. No file, or a host it does not name as green, is a loop on this host too, and
 ``loop: host`` still needs a host that holds the generation. A host that refuses the start all the same costs one
-uncounted run: the card is ready again at once, and its next run is a loop on this host.
+uncounted run: the card is ready again at once, and for this commit it goes to another such host. When every one of them
+has refused it, or none has taken it ``kanban.loop_host_fallback_minutes`` after a refusal (:func:`overdue`), the card is
+a loop on this host, and its run says why (:data:`FALLBACK`).
 
 Whatever asked for it, a loop goes to a host only if it can log in to its provider there
 (:func:`hermes_cli.kanban_loop_stub.login_url`): after the loop has said hello nothing brings the card back here.
@@ -26,6 +28,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import time
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
@@ -34,7 +37,9 @@ from hermes_cli.kanban_dispatch_defaults import ADMIT_ANY
 READINESS_FILE = "loop-host-readiness.txt"
 ADMIT_FULL_LOOP = "admit_full_loop"  # placement_waits prefix: `kanban admit` of a loop that would run here, during a hold
 BOOKED = "loop_host_booked"         # on the run, written right before its stub starts
+FALLBACK = "loop_host_fallback"     # on the run instead: a loop on this host after a refusal, with the reason
 MAX_STUBS_DEFAULT = 40
+FALLBACK_MINUTES_DEFAULT = 10
 _LOOP_LINE = re.compile(r"^loop: (host|studio)[ \t\r]*$", re.MULTILINE)
 _GREEN = re.compile(r"^Green in every column: (.*) \(\d+ of \d+\)$", re.MULTILINE)
 _HOLDS = re.compile(r"^\| ([^ |]+) \| ok\b", re.MULTILINE)      # the first column is the generation
@@ -51,6 +56,12 @@ def _max_stubs() -> int:
     from hermes_cli.kanban_db_dispatch import _root_kanban_cfg
     value = _root_kanban_cfg().get("worker_loop_max_stubs")
     return value if type(value) is int and value >= 0 else MAX_STUBS_DEFAULT
+
+
+def _fallback_minutes() -> int:
+    from hermes_cli.kanban_db_dispatch import _root_kanban_cfg
+    value = _root_kanban_cfg().get("loop_host_fallback_minutes")
+    return value if type(value) is int and value >= 0 else FALLBACK_MINUTES_DEFAULT
 
 
 def _readiness() -> str:
@@ -71,6 +82,72 @@ def green_hosts() -> frozenset[str]:
     return frozenset(found[1].split(", ")) - {"none"} if found else frozenset()
 
 
+def fit_hosts(body: Optional[str]) -> frozenset[str]:
+    """Hosts the card's line, or without one the switch, lets its loop run on. Empty is a loop on this host."""
+    lines = _LOOP_LINE.findall(body or "")
+    if "studio" in lines or not (lines or _default_is_host()):
+        return frozenset()
+    return frozenset(_HOLDS.findall(_readiness())) if lines else green_hosts()
+
+
+def _refusals(conn: sqlite3.Connection, task_id: str) -> list:
+    """The card's refusal events for the commit a stub would run now, oldest first."""
+    from hermes_cli.kanban_db_graph import events_of_kind
+    from hermes_cli.kanban_loop_stub import REFUSED, runtime_commit
+    said = [(e, e.payload or {}) for e in events_of_kind(conn, task_id, REFUSED)]
+    return [e for e, p in said if p.get("host") and p.get("commit") == runtime_commit()]
+
+
+def refused_by(conn: sqlite3.Connection, task_id: str) -> frozenset[str]:
+    """Hosts that refused this card's loop for the commit a stub would run now."""
+    return frozenset(e.payload["host"] for e in _refusals(conn, task_id))
+
+
+def overdue(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """Why the card is a loop on this host whatever :func:`loop_hosts` says, or None: ``loop_host_fallback_minutes`` have
+    passed since its last refusal and no host has started its loop since. So a wrong :func:`loop_hosts` costs minutes."""
+    from hermes_cli.kanban_db_graph import events_of_kind
+    from hermes_cli.kanban_loop_stub import STARTED
+    said, minutes = _refusals(conn, task_id), _fallback_minutes()
+    if not said or time.time() - said[-1].created_at < minutes * 60 or any(
+            e.id > said[-1].id for e in events_of_kind(conn, task_id, STARTED, said[-1].created_at)):
+        return None
+    return f"no host took it within {minutes} min after a refusal by {', '.join(sorted({e.payload['host'] for e in said}))}"
+
+
+def loop_hosts(conn: sqlite3.Connection, row: Any, only: Any, plan: Any, assignee: Optional[str],
+               board: Optional[str], cache: dict) -> list[str]:
+    """The hosts this card can use that can still run its loop: of its routed ones ``only`` (None = every pool host),
+    those that serve ``assignee``, can hold ``board``, are open to new work (a full one is; a drained, excluded,
+    unreachable or fwa-held one is not) and have not refused it. Placement and the wake both ask here."""
+    from hermes_cli import kanban_db as kb, kanban_pause_hold
+    left = fit_hosts(row["body"]) - refused_by(conn, row["id"])
+    names = {str(h).lower() for h in (plan.hosts if only is None else only)}
+    board = kb._normalize_board_slug(board) or kb.get_current_board()
+    return [n for n, host in plan.hosts.items() if n in left and n.lower() in names and assignee in host.profiles
+            and plan.board_refusal(n, board) is None and plan.pin_host_refusal(n, skip_admission=True) is None
+            and kanban_pause_hold.destination_wait(n, cache) is None]
+
+
+def host_left(conn: sqlite3.Connection, board: Optional[str], rows: Any, plan: Any, caps: Any, caps_out: dict,
+              ports: dict, routes: dict, cache: dict, task: Any) -> tuple[bool, Optional[str]]:
+    """For the wake: whether a host this tick's final route gives ``task`` is one of its loop hosts, and its pin."""
+    from hermes_cli import kanban_capability_exclude
+    from hermes_cli.kanban_db_dispatch import _portable_only, _root_kanban_cfg
+    row = next((r for r in rows if r["id"] == task.id), None)
+    route, pin = routes.get(task.id, ("local", None))
+    if row is None or plan is None or route not in ("pin", "origin", "portable"):
+        return False, None
+    only: Any = (pin,)
+    if route == "portable":
+        pin = None
+        only = _portable_only(conn, row, task.assignee, plan, caps, caps_out.get("only", {}).get(task.id), ports.get(task.id))[0]
+        if kanban_capability_exclude.enabled(_root_kanban_cfg()):
+            only = kanban_capability_exclude.exclude(conn, row, only, None, list(plan.hosts))[0]
+        only = getattr(only, "fallback", only)      # a prose preference is soft: its hard set decides
+    return bool(loop_hosts(conn, row, only, plan, task.assignee, board, cache)), pin
+
+
 def wanted(body: Optional[str], host: Any) -> bool:
     """Whether the card's line, or without one the switch, puts its loop on ``host``: the placed pool host, or the card's
     route (a string) while no host is chosen yet, which then stands for any green host."""
@@ -78,10 +155,7 @@ def wanted(body: Optional[str], host: Any) -> bool:
     name = getattr(host, "name", host)
     if not is_pool_host(name) or host == "local":
         return False
-    lines = _LOOP_LINE.findall(body or "")
-    if "studio" in lines or not (lines or _default_is_host()):
-        return False
-    fit = frozenset(_HOLDS.findall(_readiness())) if lines else green_hosts()
+    fit = fit_hosts(body)
     return bool(fit) if isinstance(host, str) else name in fit
 
 
@@ -96,12 +170,29 @@ def _served_there(url: Optional[str]) -> bool:
 
 def loops_on_host(conn: sqlite3.Connection, task: Any, host: Any) -> bool:
     """Whether ``task``, on the route it carries, runs its agent loop on ``host`` (see :func:`wanted`). A card that stays
-    here imports no loop code. A delegation unit is a runner of its own, never this loop."""
+    here imports no loop code. A host that refused it is out, and every host once it is :func:`overdue`. A delegation unit is a runner of its own, never this loop."""
     if not wanted(task.body, host):
         return False
     from hermes_cli.kanban_delegations_board import conn_is_delegations
     from hermes_cli.kanban_loop_stub import login_url, opted_in
-    return not conn_is_delegations(conn) and opted_in(conn, task) and _served_there(login_url(task))
+    left = fit_hosts(task.body) - refused_by(conn, task.id)
+    return (bool(left) if isinstance(host, str) else host.name in left) and (
+        overdue(conn, task.id) is None and not conn_is_delegations(conn) and opted_in(task) and _served_there(login_url(task)))
+
+
+def start_note(conn: sqlite3.Connection, task: Any, host: Any) -> tuple[Optional[str], dict]:
+    """The event a start on ``host`` (None: unplaced) writes on its run: BOOKED for a host loop, FALLBACK with the reason
+    for a loop on this host after a refusal, else no event."""
+    if loops_on_host(conn, task, host):
+        return BOOKED, {"host": host.name}
+    refused = refused_by(conn, task.id)
+    if not refused:
+        return None, {}
+    by, left = ", ".join(sorted(refused)), ", ".join(sorted(fit_hosts(task.body) - refused))
+    if not left:
+        return FALLBACK, {"reason": f"every green host refused it: {by}"}
+    return FALLBACK, {"reason": overdue(conn, task.id)
+                      or f"refused by {by}; no start on {left} (full, or not a host this card can use)"}
 
 
 def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: Optional[str], fallback: Any = None, *,
@@ -131,8 +222,8 @@ def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: O
 
 
 def requeue_refused(conn: sqlite3.Connection) -> None:
-    """Make every card ready again whose stub ended because the host refused the loop. No agent ran and the next run is a
-    loop on this host, so nothing is waited for: no failure, no cooldown. Runs before the crash sweep, which would book
+    """Make every card ready again whose stub ended because the host refused the loop. No agent ran and the next run goes
+    to another host, so nothing is waited for: no failure, no cooldown. Runs before the crash sweep, which would book
     the stub's exit code as ``infra_unavailable``."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_dispatch import _record_task_failure
@@ -146,8 +237,8 @@ def requeue_refused(conn: sqlite3.Connection) -> None:
             continue
         said = kb._json_dict(refused["payload"])
         _record_task_failure(
-            conn, task.id, f"{said.get('host')} refused the worker loop (rc {said.get('rc')}); the next run is a loop on "
-            "this host. No failure counted.", outcome="reclaimed", infrastructure=True, release_claim=True, end_run=True,
+            conn, task.id, f"{said.get('host')} refused the worker loop (rc {said.get('rc')}); the next run "
+            "leaves that host out. No failure counted.", outcome="reclaimed", infrastructure=True, release_claim=True, end_run=True,
             expected_run_id=run_id)
 
 
@@ -174,15 +265,22 @@ def start_hold(manual: bool, studio_loop: bool, cache: dict, *, book: bool = Fal
     return None if studio_loop and studio_agent_pause.is_load_wait(held) else held
 
 
-def admit_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: Any, *how: Any, route: str,
-                force_host: Optional[str], studio_loop: bool, cache: dict) -> Any:
-    """The hosts ``kanban admit --host any`` asks the allocator for: while :func:`start_hold` holds, those of the card's
-    eligible hosts ``only`` (None = every pool host) that can run its loop, so that a pick is a start. With none of them,
-    ``only`` as it was: the pick is then refused with :func:`held_reason`. ``how`` is the assignee and the fallback."""
-    if force_host != ADMIT_ANY or route != "portable" or start_hold(True, studio_loop, cache) is None:
+def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: Any, *how: Any, route: str,
+                    force_host: Optional[str], studio_loop: bool, cache: dict, conn: sqlite3.Connection,
+                    board: Optional[str]) -> Any:
+    """The hosts the allocator is asked for: the card's routed hosts ``only`` (None = every pool host), and once one has
+    refused its loop, the :func:`loop_hosts` of them until it is :func:`overdue`. For ``kanban admit --host any``, while :func:`start_hold` holds:
+    those that ``host_loop`` passes, so that a pick is a start. With none, ``only`` as it was: a loop on this host, which
+    a hold refuses with :func:`held_reason`. A pin or an admit to one host is left alone. ``how``: assignee, fallback."""
+    if route != "portable" or force_host not in (None, ADMIT_ANY):
+        return only
+    if fit_hosts(row["body"]) and refused_by(conn, row["id"]) and overdue(conn, row["id"]) is None:
+        only = loop_hosts(conn, row, only, plan, how[0], board, cache) or only
+    if force_host is None or start_hold(True, studio_loop, cache) is None:
         return only
     names = {str(h).lower() for h in (plan.hosts if only is None else only)}
-    return [n for n, host in plan.hosts.items() if n.lower() in names and host_loop(row, host, *how)] or only
+    return [n for n, host in plan.hosts.items()
+            if n.lower() in names and how[0] in host.profiles and host_loop(row, host, *how)] or only
 
 
 def held_reason(held: str, host_loop: Callable[..., bool], plan: Any, row: Any, *how: Any,

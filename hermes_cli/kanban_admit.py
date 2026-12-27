@@ -72,7 +72,7 @@ from hermes_cli.kanban_lazy import Module
 kbd = Module("hermes_cli.kanban_db_dispatch")
 
 from hermes_cli.kanban_dispatch_defaults import ADMISSION_EVENT as EVENT, ADMIT_ANY
-from hermes_cli.kanban_loop_host import ADMIT_FULL_LOOP
+from hermes_cli.kanban_loop_host import ADMIT_FULL_LOOP, BOOKED
 CONSUMER = "kanban"        # the placement consumer whose estimate prices one card (kanban_headroom.CONSUMER)
 LOCAL = "studio"           # the canonical name of the dispatcher's own host (kwp.PIN_STUDIO)
 # A tick now holds the board lock only while it decides (kanban.dispatch.narrow_lock, t_f60f502f), so
@@ -393,6 +393,8 @@ def admit(task_id: str, host_word: str, reason: str, *, kanban_cfg: Optional[dic
                                f"{kb.format_dispatch_lock_skip(res.lock_holder)}")
         spawned = [x for x in res.spawned if x[0] == task_id]
         after = kb.get_task(conn, task_id)
+        loop_on_host = bool(after) and any(
+            e.kind == BOOKED and e.run_id == after.current_run_id for e in kb.list_events(conn, task_id))
         if not spawned:
             released = _release_failed_launch_claim(conn, task_id, "admit: not spawned")
             why = any_refusal(res, plan, after, board) if any_host else refusal_from(res, task_id)
@@ -400,7 +402,7 @@ def admit(task_id: str, host_word: str, reason: str, *, kanban_cfg: Optional[dic
     if any_host:
         host = payload["host"] = dict(res.placed)[task_id]
     out = {"task_id": task_id, "host": host, "pid": getattr(after, "worker_pid", None),
-           "workspace": spawned[0][2], "payload": payload}
+           "workspace": spawned[0][2], "payload": payload, "loop_on_host": loop_on_host}
     if out["pid"] is None:
         # Reported spawned, no pid recorded yet. A missing pid is not proof that no
         # worker launched (Prism 3515cb6bd1ed), so the claim stays; the dead-claimer
@@ -604,6 +606,10 @@ def cmd_admit(args) -> int:
            f"FWA binding={p.get('fwa_binding')} cpu_busy={p.get('cpu_busy')}, mem {p.get('mem_available_gb')} GB "
            f"/ reserve {p.get('mem_reserve_gb')} GB")
     print(f"kanban admit: {res['task_id']} spawned on {res['host']} pid={res['pid']} ({how}) event={EVENT}")
+    if res["host"] != LOCAL:
+        print(f"kanban admit: {res['task_id']}: " + (
+            f"its agent loop runs on {res['host']}" if res["loop_on_host"] else
+            f"its agent loop runs on the Studio, only its commands run on {res['host']}"))
     if res.get("note"):
         print(f"kanban admit: {res['task_id']}: {res['note']}")
     return 0
