@@ -218,17 +218,17 @@ class SubagentLedgerVerbs:
 
     _store: Any
 
-    def _ledger_write(self, fn: Callable[[Any], T]) -> T:
+    def _ledger_write(self, fn: Callable[[Any], T], *, patient: bool = False) -> T:
         raise NotImplementedError
 
     def _ledger_read(self, read: Callable[[Any], T]) -> T:
         raise NotImplementedError
 
-    def _subagent_write(self, fn: Callable[[Any], T], gone: Any = None) -> T:
+    def _subagent_write(self, fn: Callable[[Any], T], gone: Any = None, *, patient: bool = False) -> T:
         """``fn(conn)`` in one ledger write; ``gone`` when the profile's store was removed (nothing is created)."""
         try:
             with translated():
-                return self._ledger_write(fn)
+                return self._ledger_write(fn, patient=patient)
         except FileNotFoundError:
             logger.debug("resumable subagent record skipped: %s is gone", self._store.store_path.parent)
             return gone
@@ -319,7 +319,8 @@ class SubagentLedgerVerbs:
     # ── run records ──────────────────────────────────────────────────────
 
     def put_subagent(self, *, subagent_id: str, write: SubagentWrite, expected: Optional[SubagentRecord],
-                     limits: Optional[SubagentLimits] = None, now: Optional[float] = None) -> bool:
+                     limits: Optional[SubagentLimits] = None, now: Optional[float] = None,
+                     patient: bool = False) -> bool:
         at = _at(now)
         def _do(conn):
             if (row := _row(conn, subagent_id)) != expected:
@@ -328,7 +329,7 @@ class SubagentLedgerVerbs:
             if limits is not None:
                 _apply_limits(conn, limits, at)
             return True
-        return bool(self._subagent_write(_do, False))
+        return bool(self._subagent_write(_do, False, patient=patient))
 
     def start_auto_resumed_run(self, *, subagent_id: str, write: SubagentWrite, expected: SubagentRecord,
                                owner_pid: int, now: Optional[float] = None) -> AutoStart:

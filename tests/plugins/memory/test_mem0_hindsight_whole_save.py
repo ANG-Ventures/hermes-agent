@@ -126,9 +126,17 @@ def test_a_delete_confirmed_in_one_version_leaves_a_save_that_waits_for_the_dele
     assert out["results"] == [{"id": "turn", "outcome": "not_found"}] and left() == 1 and hs.waiting == {"turn"}
 
 
-@pytest.mark.parametrize("state", ["pending", "processing", "failed", "cancelled", "queued on this machine"])
-@pytest.mark.parametrize("linked", [True, False])
-def test_a_delete_under_terms_leaves_an_open_save_and_says_in_which_state_it_is(stores, make, state, linked):
+WAY_OUT = ("mem0_delete by id {} alone (no delete_linked, no confirm_token) drops it and deletes the WHOLE saved turn, every fact in it, "
+           "not only the one asked for; use it only if all of it should go, otherwise leave it")
+
+
+@pytest.mark.parametrize("state, way_out", [
+    *((s, "ends by itself: ask again later") for s in ("pending", "processing")),
+    ("queued on this machine", WAY_OUT.format("turn") + " and ask again later"),
+    *((s, "that save does not end by itself: " + WAY_OUT.format("turn"))
+      for s in ("failed", "cancelled", "cancelled, failed, pending, processing"))])
+@pytest.mark.parametrize("how", ["linked", "confirmed", "filter"])
+def test_a_delete_under_terms_leaves_an_open_save_and_says_its_state_and_the_way_out(stores, make, state, way_out, how):
     _, hs, _ = stores
     p = make("hindsight", hindsight_curate=True)
     hs.retain({"document_id": "turn", "content": "one"})
@@ -136,10 +144,41 @@ def test_a_delete_under_terms_leaves_an_open_save_and_says_in_which_state_it_is(
         left = _waiting(p._get_client()._target)
     else:
         hs.open_saves["turn"] = state
+    linked, client = how == "linked", p._get_client()
     held = {"linked_to": {"turn": "x"}} if linked else {"versions": {"turn": "v"}}
-    row, = json.loads(p._delete_ids(p._get_client(), ["turn"], False, held=held))["results"]
+    row, = json.loads(p._delete_ids_bulk(client, ["turn"], {"turn": "v"}, {}) if how == "filter" else
+                      p._delete_ids(client, ["turn"], False, held=held))["results"]
     assert row["outcome"] == ("kept_live" if linked else "fail") and f"a save of {'it' if linked else 'this memory'} is {state}" in str(row)
+    assert (row["note"] if linked else row["error"]).endswith(way_out)
     assert "queued_save_dropped" not in row and hs.live("turn") == ["one"] and (not here or left() == 1)
+
+
+def test_the_way_out_of_one_refused_fact_names_its_document(stores, make):
+    _, hs, _ = stores
+    p, doc = make("hindsight", hindsight_curate=True), "d" * 64
+    hs.retain({"document_id": doc, "content": "the door code is 1\nanother fact"})
+    hs.open_saves[doc] = "cancelled, failed, pending, processing"   # the longest: the reply cuts an error
+    asked = {"filter": "door code"}
+    row, = _call(p, "mem0_delete", **asked, confirm_token=_call(p, "mem0_delete", **asked)["confirm_token"])["results"]
+    assert row["id"].startswith("fact:") and row["error"].endswith(WAY_OUT.format(doc)) and len(hs.live(doc)) == 2
+
+
+def test_the_way_out_works_for_a_turn_that_waits_here_while_capture_is_off(stores, make):
+    _, hs, _ = stores
+    p, doc = make("hindsight", hindsight_curate=True, capture="off"), "d" * 64   # as long as a real one: the reply cuts an error
+    hs.retain({"document_id": doc, "content": "the door code is 1\nanother fact"})
+    queue = CaptureQueue(cp.default_queue_path())
+    assert queue.enqueue(doc, {"text": "text"}, kind="turn", target=p._get_client()._target)
+    asked = {"filter": "door code"}
+    token = _call(p, "mem0_delete", **asked)["confirm_token"]
+    row, = _call(p, "mem0_delete", **asked, confirm_token=token)["results"]
+    assert row["id"].startswith("fact:") and row["outcome"] == "fail" and "ends by itself" not in row["error"]
+    assert row["error"].endswith(WAY_OUT.format(doc) + " and ask again later")
+    _drain(p._get_capture_pipeline())
+    assert queue.counts()["pending"] == 1 and len(hs.live(doc)) == 2   # waiting did not end it
+    out = _call(p, "mem0_delete", memory_id=doc)
+    assert out["deleted"] == 1 and out["results"][0]["queued_save_dropped"] is True
+    assert queue.counts().get("pending", 0) == 0 and doc not in hs.docs
 
 
 @pytest.mark.parametrize("step", ["GET", "PATCH"])

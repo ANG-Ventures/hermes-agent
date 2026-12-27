@@ -3715,6 +3715,8 @@ def _set_worker_pid(
             )
         _kb._append_event(conn, task_id, "spawned", spawn_payload, run_id=run_id)
         _write_placement(conn, task_id, run_id, placement)
+    from hermes_cli.kanban_headroom import report_started
+    report_started(conn, task_id, run_id, json.loads(authorization[0]) if authorization is not None else None)
     return True
 
 
@@ -4418,17 +4420,14 @@ def _note_tick_lock(result: DispatchResult, window, *, board: Optional[str], ent
 
 def _release_finished_resources(conn: sqlite3.Connection, board: Optional[str]) -> None:
     """Best-effort: a failing sweep is logged and retried next tick, never breaks dispatch."""
-    try:
-        from hermes_cli.kanban_priority_door import maintain
-        maintain(conn)
-    except Exception as exc:
-        _kb._log.warning("kanban door lifecycle sweep failed: %s", exc)
-    try:
-        from hermes_cli import kanban_resources
-
-        kanban_resources.release_finished(conn, board=board)
-    except Exception as exc:
-        _kb._log.warning("kanban resource release failed (%s: %s)", type(exc).__name__, exc)
+    from hermes_cli import kanban_headroom, kanban_priority_door, kanban_resources
+    for what, sweep in (("door lifecycle", lambda: kanban_priority_door.maintain(conn)),
+                        ("owed release", lambda: kanban_headroom.retry_owed_releases(conn)),
+                        ("resource release", lambda: kanban_resources.release_finished(conn, board=board))):
+        try:
+            sweep()
+        except Exception as exc:
+            _kb._log.warning("kanban %s sweep failed (%s: %s)", what, type(exc).__name__, exc)
 
 
 _LAUNCH_OK = "launched"
@@ -4473,14 +4472,8 @@ def _book_local_start(conn: sqlite3.Connection, claimed: Task) -> Optional[str]:
         raise door.DoorHeld("run already authorized; reconcile original start")
     from hermes_cli import kanban_headroom as _kh
     from hermes_cli.fleet_placement import placement as _placement
-    # Prism b9b45a76cc17: a kanban kind pause on this host (or scope all) refuses a local start like a pool take,
-    # whatever the LoadGate or KANBAN_LOCAL_LEDGER said; an unreadable kinds.json refuses too (fail closed)
-    try:
-        paused = _kh.local_kind_pause()
-    except _placement.PlacementError as exc:
-        raise LocalLedgerUnavailable(f"local start refused: kind pause unreadable: {exc}") from exc
     from hermes_cli import studio_agent_pause as _sap
-    paused = paused or _sap.wait_reason()       # it began between the tick's fence and this start
+    paused = _sap.wait_reason()       # it began between the tick's fence and this start
     if paused:
         raise LocalLedgerUnavailable(f"local start refused: {paused}")
     if not local_ledger_enabled():
@@ -5478,25 +5471,14 @@ def _served_ssh_root(caps) -> frozenset:
     return _khc.served_ssh_root(caps)
 
 
-def _route_row(conn, row, plan, default_assignee: Optional[str] = None,
-               native_cache: Optional[dict] = None,
-               linked_ids: Optional[dict] = None,
-               lineage_mode: Optional[str] = None,
-               affinity_out: Optional[dict] = None,
-               unknown_out: Optional[dict] = None,
-               caps=None, caps_out: Optional[dict] = None,
-               rules_out: Optional[dict] = None,
-               access_out: Optional[dict] = None,
-               binds: Optional[dict] = None,
-               held: Optional[dict] = None,
-               worktree_out: Optional[dict] = None,
-               board: Optional[str] = None,
-               carry_out: Optional[dict] = None,
-               pause_cache: Optional[dict] = None,
-               carry_budget=None,
-               studio_on: Optional[bool] = None,
-               studio_out: Optional[dict] = None,
-               advisory_out: Optional[dict] = None) -> tuple[str, Optional[str]]:
+def _route_row(conn, row, plan, default_assignee: Optional[str] = None, native_cache: Optional[dict] = None,
+               linked_ids: Optional[dict] = None, lineage_mode: Optional[str] = None,
+               affinity_out: Optional[dict] = None, unknown_out: Optional[dict] = None,
+               caps=None, caps_out: Optional[dict] = None, rules_out: Optional[dict] = None,
+               access_out: Optional[dict] = None, binds: Optional[dict] = None, held: Optional[dict] = None,
+               worktree_out: Optional[dict] = None, board: Optional[str] = None, carry_out: Optional[dict] = None,
+               pause_cache: Optional[dict] = None, carry_budget=None, studio_on: Optional[bool] = None,
+               studio_out: Optional[dict] = None, advisory_out: Optional[dict] = None) -> tuple[str, Optional[str]]:
     """:func:`_route_row_base`, then t_9965b8d5: a ``local`` route stands only with a named Studio-only
     capability or structural fact (``studio_out[id]`` records it for the placement event); else it WAITS,
     ``studio_capability_only:<rule> (...)``. ``studio_on`` None = read the knob here (tests, one-off callers)."""
@@ -5513,6 +5495,11 @@ def _route_row(conn, row, plan, default_assignee: Optional[str] = None,
                             carry_budget=carry_budget, studio_on=studio_on, wt_hold_out=wt_hold,
                             advisory_out=advisory_out)
     route = _pinned_route(row, route, _wt_pin_hosts(row, board), wt_out.get(row["id"]), caps_out)
+    if route[0] == "local":
+        from hermes_cli.kanban_coordinator import guest_home
+        guest = guest_home()        # a board moved off the Studio: its new home starts no card on itself
+        if guest:
+            return "wait", f"board_home_not_studio ({route[1] or 'local'}; {guest})"
     if not studio_on or route[0] != "local":
         return route
     tid = row["id"]
@@ -6549,6 +6536,13 @@ def _manifest_targets(skills, assignee) -> dict:
     return manifest_targets_safe(skills, assignee)
 
 
+def _local_budget(spawn_limit) -> Optional[int]:
+    """New workers this tick may start on the dispatcher's own computer: the load gate's allowance (None = gate off),
+    and none at all on a home the board moved to (``kanban_coordinator.guest_home``): pool hosts only."""
+    from hermes_cli.kanban_coordinator import guest_home
+    return 0 if guest_home() else None if spawn_limit is None else max(0, int(spawn_limit))
+
+
 def _route_wait(route: str, arg: Optional[str], local_free: bool, plan) -> Optional[str]:
     """Why this row cannot spawn anywhere this tick, or None to proceed.
 
@@ -7188,7 +7182,7 @@ def _dispatch_once_locked(
         spawn_paused, spawn_limit, max_in_progress = None, None, None
     if spillover is None and spillover_fn is not None:
         spillover = spillover_fn(conn)
-    local_budget: Optional[int] = None if spawn_limit is None else max(0, int(spawn_limit))
+    local_budget: Optional[int] = _local_budget(spawn_limit)
     if spillover is not None:
         result.spillover = spillover.summary()
     if spawn_paused:
@@ -7248,9 +7242,8 @@ def _dispatch_once_locked(
     # the per-tick number of NEW LOCAL workers this host can absorb. It caps
     # ``local_budget`` only, never the total (a paused tick may still place).
     if local_budget == 0 and not spawn_paused:
-        result.spawn_capped = (
-            "load gate: this tick's spawn allowance for this board is 0"
-        )
+        from hermes_cli.kanban_coordinator import guest_home
+        result.spawn_capped = guest_home() or "load gate: this tick's spawn allowance for this board is 0"
 
     # Memory-pressure guard (OOF-30/OOF-77): even a well-chosen static cap
     # can't see the host's actual memory state (other tenants, bloated

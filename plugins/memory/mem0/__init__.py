@@ -42,7 +42,7 @@ from .temporal_parse import created_at_in_window, parse_temporal_window
 from . import conclude_gate
 from . import gbrain_recall
 from . import history_hint
-from . import owner_rule
+from . import learned_date, owner_rule
 from . import save_text
 from .rerank_guard import (
     RERANK_BUILTIN,
@@ -2416,7 +2416,7 @@ class Mem0MemoryProvider(MemoryProvider):
         # EXPLICIT like Gate A does — never rely on _prefetch_result being pre-cleared
         # by a preceding prefetch() (a double queue_prefetch could otherwise leave a
         # prior query's stale block; Greptile #212 P2).
-        lines = [owner_rule.line(r, self._config) for r in results if r.get("memory")] if results else []
+        lines = learned_date.lines(results, self._config, self._temporal_tz)
         text = "\n".join(f"- {l}" for l in lines)
         _injected = len(lines)
         # Final "what recall actually injected this turn" line — fires on EVERY
@@ -3072,7 +3072,7 @@ class Mem0MemoryProvider(MemoryProvider):
         shown = r.get("facts") or [{"id": self._mem_id(r), "memory": r.get("memory", "")}]
         best, *others = (owner_rule.noted(f, r.get("metadata"), self._config) for f in shown)
         return {**best, "score": r.get("score", 0), **({"document_id": self._mem_id(r)} if r.get("facts") else {}),
-                **({"same_document": others} if others else {})}
+                **learned_date.field(r, self._config, self._temporal_tz), **({"same_document": others} if others else {})}
 
     @staticmethod
     def _part_of(m: dict) -> dict:
@@ -3635,7 +3635,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     continue
                 failure = e
                 # abort-on-first-error for irreversible delete (ladder the rest)
-                lost, why = {"queued_save_dropped": True} if getattr(e, "queued_save_dropped", False) else {}, str(e)[:120]
+                lost, why = {"queued_save_dropped": True} if getattr(e, "queued_save_dropped", False) else {}, str(e)[:getattr(e, "shown", 120)]
                 if lost:   # a change, so it counts against the hourly cap
                     self._ledger_append({"op": "delete", "mode": "id", "id": mid, **lost, "rows": 1, "outcome": "ok"})
                 # not for a linked or a confirmed one: the save that waits may not be what was shown
@@ -3859,8 +3859,8 @@ class Mem0MemoryProvider(MemoryProvider):
                 failure = e
                 lost = {"queued_save_dropped": True} if getattr(e, "queued_save_dropped", False) else {}
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid, **lost,
-                                     "outcome": "fail", "error": str(e)[:120]})
-                results.append({"id": mid, "outcome": "fail", "error": str(e)[:120], **lost})
+                                     "outcome": "fail", "error": str(e)[:getattr(e, "shown", 120)]})
+                results.append({"id": mid, "outcome": "fail", "error": str(e)[:getattr(e, "shown", 120)], **lost})
                 for r in ids[ids.index(mid) + 1:]:
                     results.append({"id": r, "outcome": "skipped"})
                 break

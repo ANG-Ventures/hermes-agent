@@ -196,6 +196,7 @@ LIVE_REASONS: Dict[str, tuple] = {
     "allow_flagship_reason": ("route",),
     "disabled_reason": ("pause",),
 }
+RETIRED_NAME = "retired.json"  # the removals by PR, beside jobs.json
 _LIVE_KEYS = frozenset(k for keys in LIVE_GROUPS.values() for k in keys) | frozenset(LIVE_REASONS)
 # In-memory mark for overrides made against a different definition value.
 STALE_KEY = "override_stale"
@@ -819,7 +820,8 @@ class Records:
     def __init__(self) -> None:
         self.overrides: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self.local: Dict[str, Dict[str, Any]] = {}  # without the retired ones
-        self.retired: set = set()  # ids with a retirement that is not cleared
+        self.standing: set = set()  # ids with a retirement that is not cleared
+        self.retired: set = set()  # those, and the ids a read hides because their override is unreadable
         self.unreadable: set = set()  # not retired, but a record of theirs cannot be read
         self.torn: set = set()  # every (job_id, group) whose override cannot be read, retired or not
         self.retirements: set = set()  # every (job_id, at), cleared or not
@@ -877,6 +879,7 @@ def read_records(conn: sqlite3.Connection, *, isolate=False) -> Records:
     for jid, at, cleared in conn.execute("SELECT job_id, at, cleared_at FROM job_retired"):
         out.retirements.add((jid, at))
         if cleared is None:
+            out.standing.add(jid)
             out.retired.add(jid)
     for jid, group, value, reason, at, digest in conn.execute(
             'SELECT job_id, "group", value_json, reason, at, base_digest FROM job_override'):
@@ -891,7 +894,7 @@ def read_records(conn: sqlite3.Connection, *, isolate=False) -> Records:
                 raise
             _report_bad_record("job_override", jid, value)
             out.torn.add((jid, group))
-            if jid not in out.retired:
+            if jid not in out.standing:
                 out.unreadable.add(jid)
             out.retired.add(jid)  # quarantine for this read only, never run through a bad pause
             continue
@@ -1091,17 +1094,16 @@ def plan_replacement(conn: sqlite3.Connection, records: Records, defs: Dict[str,
         return shown != defs[jid]
 
     stored = {r[0] for r in conn.execute("SELECT job_id FROM job_local")}
-    standing = records.retired - records.unreadable
     return {
         "actor": actor,
         # A removed job keeps its records: its retirement must outlive a file that brings it back.
         "drop": sorted((records.unreadable | set(records.local) | set(records.overrides))
-                       - set(defs) - set(hidden) - standing),
+                       - set(defs) - set(hidden) - records.standing),
         # Per group: an override the supplied definition agrees with is a standing choice and stays.
         "supersede": sorted({(jid, g) for jid, g in records.torn if jid in defs} | {
             (jid, g) for jid in defs for g, rec in records.overrides.get(jid, {}).items() if differs(jid, g, rec)}),
         "local": {jid: defs[jid] for jid in defs if jid in stored},
-        "clear": sorted(standing & set(defs)),
+        "clear": sorted(records.standing & set(defs)),
     }
 
 
@@ -1140,6 +1142,18 @@ def restore_records(conn: sqlite3.Connection, snap: Dict[str, Dict[str, List[tup
     mark_due(conn)
 
 
+def keep_definitions(conn: sqlite3.Connection, definitions: Dict[str, Dict[str, Any]], actor: str) -> None:
+    """Store *definitions*. What a standing retirement keeps is never overwritten: a definition of that
+    job can only come from an older file. A one-shot the scheduler finished keeps none."""
+    now = datetime.now(timezone.utc).isoformat()
+    for jid, definition in definitions.items():
+        conn.execute("INSERT INTO job_local(job_id, definition_json, actor, at) SELECT ?,?,?,? WHERE NOT EXISTS"
+                     " (SELECT 1 FROM job_retired WHERE job_id=? AND cleared_at IS NULL AND reason='finished')"
+                     " ON CONFLICT(job_id) DO UPDATE SET definition_json=excluded.definition_json"
+                     f" WHERE job_id NOT IN {STANDING}",
+                     (jid, json.dumps(definition, ensure_ascii=False), actor, now, jid))
+
+
 def write_records(conn: sqlite3.Connection, plan: RecordPlan, actor: str) -> None:
     """Write *plan* (caller owns the transaction and holds the jobs lock)."""
     now = datetime.now(timezone.utc).isoformat()
@@ -1150,11 +1164,7 @@ def write_records(conn: sqlite3.Connection, plan: RecordPlan, actor: str) -> Non
         conn.execute('INSERT OR REPLACE INTO job_override(job_id, "group", value_json, actor, reason, at,'
                      " base_digest) VALUES (?,?,?,?,?,?,?)",
                      (jid, group, _canonical(rec["value"]), actor, rec["reason"], now, rec["base_digest"]))
-    for jid, definition in plan.local.items():  # what a standing retirement keeps is never overwritten
-        conn.execute("INSERT INTO job_local(job_id, definition_json, actor, at) VALUES (?,?,?,?)"
-                     " ON CONFLICT(job_id) DO UPDATE SET definition_json=excluded.definition_json"
-                     f" WHERE job_id NOT IN {STANDING}",
-                     (jid, json.dumps(definition, ensure_ascii=False), actor, now))
+    keep_definitions(conn, plan.local, actor)
     for jid, name in plan.retire.items():
         conn.execute("INSERT INTO job_retired(job_id, name, actor, at, reason) VALUES (?,?,?,?,?)",
                      (jid, name, actor, now, "finished" if jid in plan.forget else None))
@@ -1167,6 +1177,53 @@ def file_job_ids(conn: sqlite3.Connection, mirrored: Collection[str]) -> set:
     known = {r[0] for r in conn.execute("SELECT job_id FROM job_runtime UNION SELECT job_id FROM job_override")}
     return (known | set(mirrored)) - {r[0] for r in conn.execute(
         f"SELECT job_id FROM job_local UNION SELECT job_id FROM {STANDING}")}
+
+
+def retired_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """One retired.json entry, its text fields as text and ``retired_at`` in one spelling per instant (UTC).
+    Raises KeyError, TypeError, ValueError or OverflowError when it cannot be used."""
+    if not isinstance(entry["id"], str) or not entry["id"]:
+        raise ValueError("no id")
+    out: Dict[str, Any] = {"id": entry["id"]}
+    for key in ("name", "by", "reason", "card"):
+        value = entry.get(key)
+        if isinstance(value, (list, dict)):
+            raise TypeError(f"{key} is not text")
+        out[key] = None if value is None else str(value)
+    at = datetime.fromisoformat(entry["retired_at"])
+    at = at.replace(tzinfo=timezone.utc) if at.tzinfo is None else at.astimezone(timezone.utc)
+    out["retired_at"] = at.isoformat()
+    out["reason"] = " ".join([f"{RETIRED_NAME}:", *(out[k] for k in ("reason", "card") if out[k])])
+    json.dumps(out, ensure_ascii=False).encode("utf-8")  # SQLite cannot hold a lone surrogate
+    return out
+
+
+def import_retirements(conn: sqlite3.Connection, entries: Iterable[Dict[str, Any]],
+                       last_defs: Dict[str, Dict[str, Any]]) -> None:
+    """Record the *entries* (``retired_entry``) that have no record yet, keep the definition each job has in
+    *last_defs* and delete its runtime row, as a removal does. ``(id, retired_at)`` names a retirement: one
+    that is recorded, cleared or not, changes nothing."""
+    for entry in entries:
+        jid = entry["id"]
+        if conn.execute("SELECT 1 FROM job_retired WHERE job_id=? AND at=?", (jid, entry["retired_at"])).fetchone():
+            continue
+        if jid in last_defs:
+            keep_definitions(conn, {jid: last_defs[jid]}, RETIRED_NAME)  # before this retirement stands
+        conn.execute("INSERT INTO job_retired(job_id, name, actor, reason, at) VALUES (?,?,?,?,?)",
+                     (jid, entry["name"], entry["by"] or RETIRED_NAME, entry["reason"], entry["retired_at"]))
+        conn.execute("DELETE FROM job_runtime WHERE job_id=?", (jid,))
+    mark_due(conn)
+
+
+def clear_retirements(conn: sqlite3.Connection, job_id: str, by: str, why: str) -> List[str]:
+    """Fill the three ``cleared_*`` columns of every standing retirement of *job_id*; its ``at`` values."""
+    ats = [r[0] for r in conn.execute(
+        "SELECT at FROM job_retired WHERE job_id=? AND cleared_at IS NULL ORDER BY at", (job_id,))]
+    conn.execute("UPDATE job_retired SET cleared_at=?, cleared_by=?, cleared_why=?"
+                 " WHERE job_id=? AND cleared_at IS NULL",
+                 (datetime.now(timezone.utc).isoformat(), by, why, job_id))
+    mark_due(conn)
+    return ats
 
 
 def has_records(conn):

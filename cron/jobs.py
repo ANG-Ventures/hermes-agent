@@ -1770,7 +1770,7 @@ def load_jobs() -> list[dict[str, Any]]:
     # merge.
     pre_read_stamp = _jobs_file_stamp(jobs_file)
     missing = not jobs_file.exists()
-    if missing and not _effective_disk_jobs([]):
+    if missing and not _effective_disk_jobs([]) and (_record_mode() == "0" or not _retired_entries()):
         _record_load_stamp(None)
         _record_load_baseline([])
         return []
@@ -1866,7 +1866,7 @@ def load_jobs() -> list[dict[str, Any]]:
         if (repair or _runtime_pending()) and not locked:
             with _jobs_lock():
                 return load_jobs()
-        jobs, pre_read_stamp, repair = _effective_view(jobs, pre_read_stamp, repair, data)
+        jobs, pre_read_stamp, repair, new = _effective_view(jobs, pre_read_stamp, repair, data)
         rows = _read_runtime_rows(file_gen)
         adopt = [j for j in jobs if str(j.get("id") or "") and str(j.get("id")) not in rows
                  and _rs.has_runtime(j)]
@@ -1879,7 +1879,7 @@ def load_jobs() -> list[dict[str, Any]]:
         # mirror, so it must be adopted here first. A merged jobs.json leaves no candidates
         # (runtime-carrying jobs adopt from the file above), and a missing mirror adopts nothing.
         adopt += _runtime_from_mirror(jobs, rows)
-        if adopt and not locked:
+        if (adopt or new) and not locked:
             with _jobs_lock():
                 return load_jobs()
         if adopt and not _write_refused_by_r4():
@@ -2038,23 +2038,30 @@ def _record_mode() -> str:
     return mode
 
 
-def _effective_disk_jobs(disk):
-    if disk is None or _record_mode() == "0":
-        return disk
+def _stored_records(mode: str) -> Optional[_rs.Records]:
+    """The records to apply. None: no database, or mode ``0``."""
+    if mode == "0":
+        return None
     with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
         if conn is None:
-            return disk
+            return None
         conn.execute("BEGIN")
-        return _rs.effective_jobs(disk, _rs.read_records(conn, isolate=True))[0]
+        return _rs.read_records(conn, isolate=True)
+
+
+def _effective_disk_jobs(disk):
+    records = None if disk is None else _stored_records(_record_mode())
+    return disk if records is None else _rs.effective_jobs(disk, records)[0]
 
 
 def _effective_view(jobs, stamp, repair, data):
-    """load_jobs' *jobs*, stamp and repair with the records applied. A locked load that hides a file job gets no
-    stamp: a save then merges its definition back from disk. *repair* comes back None when it must stay in
-    memory; one that would lose a job raises (*data*: the parsed file)."""
-    if _record_mode() == "0":
-        return jobs, stamp, repair
-    locked = getattr(_jobs_lock_state, "depth", 0)
+    """load_jobs' *jobs*, stamp and repair with the records applied, then whether an unlocked load must take the
+    lock to record a new retirement. A locked load that hides a file job gets no stamp: a save then merges its
+    definition back from disk. *repair* comes back None when it must stay in memory; one that would lose a job
+    raises (*data*: the parsed file)."""
+    mode, locked = _record_mode(), bool(getattr(_jobs_lock_state, "depth", 0))
+    if mode == "0":
+        return jobs, stamp, repair, False
     if locked:
         _recover_pending_now()  # a replacement jobs.json already names finishes its records first
     if repair:
@@ -2065,9 +2072,23 @@ def _effective_view(jobs, stamp, repair, data):
             # A list entry that is not an object names no job: the file, which still holds it, is left alone.
             logger.warning("jobs.json %s; repaired in memory only", repair)
             repair = None
-    shown = _effective_disk_jobs(jobs)
+    records = _stored_records(mode)
+    new = _new_retirements(records)
+    if new and not locked:
+        return jobs, stamp, repair, True
+    if new:
+        records = _import_retirements(new, jobs, records or _rs.Records())
+    if records is None:
+        return jobs, stamp, repair, False
+    shown = _rs.effective_jobs(jobs, records)[0]
     hides = not {str(j.get("id")) for j in jobs} <= {str(j.get("id")) for j in shown}
-    return shown, None if hides and locked else stamp, repair
+    return shown, None if hides and locked else stamp, repair, False
+
+
+def _new_retirements(records: Optional[_rs.Records]) -> list[dict[str, Any]]:
+    """The ``retired.json`` entries with no record yet."""
+    return [e for e in _retired_entries()
+            if records is None or (e["id"], e["retired_at"]) not in records.retirements]
 
 
 def _refuse_lossy_repair(listed) -> None:
@@ -2103,8 +2124,11 @@ def _persist_repair(jobs, file_jobs, read_stamp, repair: str, *, replace: bool) 
         return  # rewritten since the read: the next load judges the new file
     else:
         rows = _rs.read_all(_current_cron_store().cron_dir)
+        # A removed job's runtime went with it: neither its file entry nor the mirror may bring the row back.
+        standing = getattr(_stored_records(_record_mode()), "standing", ())
+        file_jobs = [_rs.strip_runtime(j) if str(j.get("id")) in standing else j for j in file_jobs]
         # Hidden jobs too: load_jobs adopted for the visible ones, and the mirror goes with this write.
-        if adopt := _runtime_from_mirror(file_jobs, rows):
+        if adopt := _runtime_from_mirror([j for j in file_jobs if str(j.get("id")) not in standing], rows):
             rows = _adopt_file_runtime(adopt, rows)
         _save_jobs_unlocked(
             file_jobs, replace=True, definitions_only=_rs.definitions_only(),
@@ -2128,6 +2152,9 @@ def _replace_with_records(jobs: list[dict[str, Any]], *, removed_ids: Optional[C
     jobs = [{k: v for k, v in j.items() if k != _rs.STALE_KEY} if isinstance(j, dict) else j for j in jobs]
     defs = {str(j["id"]): _rs.strip_runtime(j) for j in jobs if isinstance(j, dict) and j.get("id")}
     in_file = {str(j.get("id")): j for j in _readable_file_jobs()}
+    known_records = _stored_records(_record_mode())
+    if new := _new_retirements(known_records):  # as a load would: *jobs* clears them, omitted ones keep a definition
+        _import_retirements(new, list(in_file.values()), known_records or _rs.Records())
     with _rs.connect(_current_cron_store().cron_dir) as conn:
         records = _rs.read_records(conn, isolate=True)  # ty: ignore[invalid-argument-type]
         rows = _rs._rows_of(conn)  # ty: ignore[invalid-argument-type]
@@ -2165,6 +2192,118 @@ def _readable_file_jobs() -> list[dict[str, Any]]:
     if isinstance(listed, dict):
         listed = [{**v, "id": v.get("id") or k} for k, v in listed.items() if isinstance(v, dict)]
     return [j for j in listed if isinstance(j, dict)] if isinstance(listed, list) else []
+
+
+_RETIRED_FILE_CACHE: dict[str, tuple[Any, list[dict[str, Any]]]] = {}
+
+
+def _retired_entries() -> list[dict[str, Any]]:
+    """The removals by PR: ``retired.json``, a list of ``{id, name, retired_at, by, reason, card}``. No file =
+    none. A file or an entry that cannot be used is logged once per version and changes nothing."""
+    path = _current_cron_store().cron_dir / _rs.RETIRED_NAME
+    stamp = _jobs_file_stamp(path)
+    if stamp is None:
+        return []
+    cached = _RETIRED_FILE_CACHE.get(str(path))
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    entries: list[dict[str, Any]] = []
+    try:
+        data, _ = _parse_jobs_file(path)
+        if not isinstance(data, list):
+            raise ValueError(f"expected a list, got {type(data).__name__}")
+    except (OSError, ValueError) as exc:
+        logger.error("cron: %s cannot be read (%s); no retirement taken from it", path, exc)
+        if isinstance(exc, OSError):
+            return []  # not a property of this version of the file: read it again next time
+        data = []
+    for i, entry in enumerate(data):
+        try:
+            entries.append(_rs.retired_entry(entry))
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            logger.error("cron: skipped entry %d of %s: %r", i, path, exc)
+    _RETIRED_FILE_CACHE[str(path)] = (stamp, entries)
+    return entries
+
+
+def _import_retirements(entries: list[dict[str, Any]], file_jobs: list[dict[str, Any]],
+                        records: _rs.Records) -> _rs.Records:
+    """Record new ``retired.json`` *entries* (caller holds ``_jobs_lock``); the records after that. A section
+    that may not write records nothing, but the jobs do not run in it either."""
+    # The PR that retires a job also takes it out of jobs.json: the runtime mirror still has its definition, and a
+    # newer one than job_local when jobs.json listed the job (the file wins; its edits never reach job_local).
+    present = {**records.local, **_mirror_definitions({e["id"] for e in entries}),
+               **{str(j["id"]): _rs.strip_runtime(j) for j in file_jobs if j.get("id")}}
+    if _destructive_ok() and _runtime_write_allowed():
+        try:
+            _recover_pending_now()  # or a later roll-forward writes a retired job's row back
+            with _runtime_txn() as conn:
+                _rs.import_retirements(conn, entries, present)
+                after = _rs.read_records(conn, isolate=True)
+        except OSError as exc:
+            store_health.note_unwritable(exc, f"{_rs.RETIRED_NAME} applied but not recorded", "load")
+        else:
+            for e in {e["id"]: e for e in entries}.values():
+                if e["id"] in present and e["id"] not in records.standing:
+                    _journal_removed({e["id"]}, reason=e["reason"], actor=e["by"])
+            return after
+    records.retired |= {e["id"] for e in entries}
+    return records
+
+
+def _mirror_definitions(ids: Collection[str]) -> dict[str, dict[str, Any]]:
+    try:
+        data, _ = _parse_jobs_file(_runtime_mirror_file())
+    except (OSError, ValueError):
+        return {}
+    listed = data.get("jobs") if isinstance(data, dict) else None
+    return {str(j["id"]): {k: v for k, v in _rs.strip_runtime(j).items() if k != _rs.STALE_KEY}
+            for j in (listed if isinstance(listed, list) else ()) if isinstance(j, dict) and str(j.get("id")) in ids}
+
+
+def _write_shown_file(payload: list[dict[str, Any]]) -> None:
+    """*payload* as jobs.json."""
+    _jobs_lock_state.load_baseline = None  # nothing to reconcile: planned from the file under this lock
+    _record_load_stamp(None)
+    defs_only = _rs.definitions_only()
+    _save_jobs_unlocked(payload, definitions_only=defs_only, overlay=_strip_runtime_list if defs_only else None)
+
+
+def clear_retired_job(job_id: str, *, by: str, why: str) -> list[str]:
+    """Let a retired job run again, with its last definition: mark every standing retirement of *job_id* as
+    cleared by *by*, because *why*. Returns their ``at`` values ([] = none stood). The records stay, so the
+    same ``retired.json`` entry coming back retires nothing, while a later ``retired_at`` counts."""
+    job_id, by, why = str(job_id), (by or "").strip(), (why or "").strip()
+    if not by or not why:
+        raise ValueError("Clearing a retirement needs who (by) and why.")
+    with _jobs_lock():
+        if _record_mode() == "0":
+            raise RuntimeError("clearing a retirement needs cron records on; nothing written")
+        if not _destructive_ok():
+            raise CronLockDegraded("clearing a retirement needs the cross-process cron jobs lock; nothing written")
+        load_jobs()  # takes new retired.json entries in first, so what is listed now is cleared too
+        with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
+            if conn is None or job_id not in _rs.read_records(conn, isolate=True).standing:
+                return []
+            row = conn.execute("SELECT definition_json FROM job_local WHERE job_id=?", (job_id,)).fetchone()
+        disk = _peek_jobs_unlocked()
+        if disk is None:
+            raise RuntimeError("clearing a retirement needs a readable jobs.json; nothing written")
+        # An older jobs.json may list the job: the kept definition replaces that one while it is still hidden.
+        kept = _rs._json_object(row[0], f"job_local {job_id!r}") if row else None
+        if kept is not None and kept.get("id") != job_id:
+            raise ValueError(f"job_local {job_id!r} does not match its definition id; nothing written")
+        listed = [j for j in disk if isinstance(j, dict) and str(j.get("id")) == job_id]
+        if kept is not None and any(_rs.strip_runtime(j) != kept for j in listed):
+            _write_shown_file([kept if isinstance(j, dict) and str(j.get("id")) == job_id else j for j in disk])
+        with _runtime_txn() as conn:
+            if kept is not None or listed:  # an empty row: no load adopts the old runtime of a file or the mirror
+                _rs.upsert_rows(conn, {job_id: {}})
+            cleared = _rs.clear_retirements(conn, job_id, by, why)
+        from cron.lifecycle_journal import record_retirement_cleared
+        job = next((j for j in load_jobs() if j.get("id") == job_id), None)
+        record_retirement_cleared(job_id, cleared, job, by=by, why=why)
+        return cleared
 
 
 def _refuse_export_of_records(conn) -> None:
@@ -4045,7 +4184,7 @@ def _journal_updated(before: dict[str, Any], after: dict[str, Any]) -> None:
 
 
 def _journal_removed(removed_ids: Optional[Collection[str]],
-                     reason: Optional[str] = None) -> None:
+                     reason: Optional[str] = None, actor: Optional[str] = None) -> None:
     """Journal intentional removals. Never raises into the caller.
 
     Called from ``save_jobs`` rather than from each deletion site, because
@@ -4061,7 +4200,7 @@ def _journal_removed(removed_ids: Optional[Collection[str]],
 
         for jid in removed_ids:
             if jid:
-                record_removed(str(jid), reason=reason)
+                record_removed(str(jid), reason=reason, actor=actor)
     except Exception:
         logger.debug("cron lifecycle journal (remove) unavailable", exc_info=True)
 

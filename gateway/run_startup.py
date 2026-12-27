@@ -861,7 +861,7 @@ class GatewayStartupMixin:
     def _boot_resume_disposition(self, entry, requested_mode: str) -> tuple:
         """Schedule-time disposition of one synthetic resume: ``(mode, fallback_reason,
         pending_attempt, tail_override_reason)``. SELF is a fresh synthesized handoff and auto-resumes
-        without consuming the SIBLING once-ever credit; a SIBLING turn auto-continues only when its
+        without consuming the SIBLING checkpoint credit; a SIBLING turn auto-continues only when its
         persisted tail was classified eligible (``always`` overrides a tail veto by operator policy) and
         its stable assistant rowid has not been continued before. The credit is consumed by the caller
         only AFTER scheduling succeeds."""

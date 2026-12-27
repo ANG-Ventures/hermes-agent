@@ -855,10 +855,17 @@ class CLIModelSwitchMixin:
                     return
             except Exception:
                 logger.debug("CLI one-turn model restore via primary runtime failed", exc_info=True)
+        if not isinstance(agent, GatewayAgent):
+            # A kanban worker's in-process AIAgent has no ``once`` / ``restore``, and a pick made before the
+            # first message left a snapshot whose key and URL were never resolved. The CLI's route is back:
+            # the next turn resolves it like any other turn (fallback chain and pins included) and
+            # rebuilds the agent on the result.
+            self._active_agent_route_signature = None
+            return
         if hasattr(agent, "switch_model"):
             try:
-                # The classic CLI only builds a GatewayAgent (``_init_agent``): its ``once`` / ``restore`` are
-                # named, so a rename fails loudly instead of turning the restore into a session mutate.
+                # ``once`` / ``restore`` are named, so a rename fails loudly instead of turning the restore
+                # into a session mutate.
                 restored = agent.switch_model(
                     new_model=snapshot.get("model", ""), new_provider=snapshot.get("provider", ""),
                     api_key=snapshot.get("api_key", ""), base_url=snapshot.get("base_url", ""),

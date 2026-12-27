@@ -3,7 +3,8 @@
 
 * **Merge by field.** A person changed one field and an agent another: both stand (:func:`merge`), and nothing is held.
   Only a title or description both of them changed, to different text, is held, and a text of the person's that the board
-  cannot take (:data:`UNTAKEN`), until they correct it in Linear (:func:`take_corrected`).
+  cannot take, or took and may not send beside an agent's (:data:`UNTAKEN`), until they correct it in Linear
+  (:func:`take_corrected`).
 * **Priority.** The person's value wins; the event ``linear_priority_kept`` has both.
 * **A hold is said in Linear**, in one comment on the issue (:func:`announce`). Its id is stored before the send, so a
   lost reply is sent again under the same id and there is never a second one.
@@ -26,7 +27,8 @@ from hermes_cli.kanban_linear_unarchive import ISSUE_ID_OPS
 MOVED = "newer_write"                     # the card changed on the board while a person's edit was being taken
 DURING_SEND = "person_edit_during_send"   # the next flush merges it
 REFUSED = "linear_comment_put_back_refused"   # the event of :func:`give_up`
-UNTAKEN = "untaken"   # the last word of a hold's reason: only the person changed the text, and the board cannot take it
+# The last word of a hold's reason: only the person changed the text, and the board cannot take it (or send it: _stuck).
+UNTAKEN = "untaken"
 RELEASE_REFUSED = "linear_release_strands"
 # The capture generation at which :func:`put_back` made a comment unsent. While that is its newest one, nothing else did.
 PUT_BACK = "kanban_linear_out_put_back"
@@ -196,9 +198,48 @@ def decide(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: O
         if stop == (lo.CONFLICT, UNTAKEN):
             lo._hold(conn, rev, remote, f"{lo._hold_reason(rev, remote, edits(conn, rev, remote))} {UNTAKEN}", comments)
             stop = lo.CONFLICT, "person_edit"
+        why, stuck = _stuck(conn, transport, rev) if stop is None and rev.kind == "card" else ("", [])
+        if why and (remote is None or not stuck):
+            stop = lo.PENDING, why
         if stop is not None:
             return rev, remote, stop
+        return rev, remote, lo._before_send(conn, rev, remote, comments, [*stuck, UNTAKEN] if stuck else ())
     return rev, remote, lo._before_send(conn, rev, remote, comments)
+
+
+def _refused(conn: sqlite3.Connection, transport: Any, card: str, state: dict) -> dict:
+    """``{field: (why, whether Linear holds exactly this text)}`` of the texts in ``state`` a send of ``card`` refuses, as
+    they are masked by now. Read only."""
+    rows = lo._rows(conn, card)
+    return {f: (f"card {card}: {code}:{f}", rows.get(f, (None,))[0] == digest)
+            for f, code, digest in transport.refused_texts("card", card, state, True)}
+
+
+def _stuck(conn: sqlite3.Connection, transport: Any, rev: lo.Revision) -> tuple[str, list]:
+    """``(why the send filter refuses the card, its texts at fault)``, ``("", [])`` when it does not. The texts are named
+    only when Linear holds every one of them as it is here: a person's that was taken into the card before the agent
+    changed another. Correcting it in Linear is then enough. Else ``why`` is of a text that has to change on the board."""
+    from hermes_cli.kanban_linear_transport import TransportRefused
+    why = lo._refusal(conn, transport, rev)
+    try:
+        found = _refused(conn, transport, rev.key, rev.payload["state"]) if why else {}
+    except TransportRefused:
+        return why, []
+    if why not in [text for text, _ in found.values()]:   # not refused for a text
+        return why, []
+    own = [text for text, there in found.values() if not there]
+    return (why if why in own or not own else own[0]), [] if own else list(found)
+
+
+def refused_card(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, why: str) -> tuple[str, Any]:
+    """The answer of ``lo._next`` for a card the send filter refuses: it stops there, with nothing read. On a
+    ``person_edits`` board one that is :func:`_stuck` on a text in Linear is read: :func:`decide` takes what the person
+    corrected since, or holds the card, and never lets it be sent as it is."""
+    if getattr(transport, "person_edits", False):
+        why, stuck = _stuck(conn, transport, rev)
+        if stuck:
+            return "send", rev
+    return "stop", (lo.PENDING, why)
 
 
 def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Optional[dict]) -> tuple:
@@ -229,11 +270,11 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
     if take:
         take = km.imported(conn, rev.key, take, state["body"])
         if take is None:
-            return untaken   # a mark was changed: which hidden line ends the person's text keeps is not known
+            return untaken   # a mark was changed: what it hid cannot be put back, so it is held
         live = {**live, **lo._text_values({f: take.get(f, found[f]) for f in lo.GUARDED}, state["body"], remote=True)}
         try:
             if any(theirs[f] != ours[f] for f in lo.TEXT_FIELDS if f not in take) \
-                    and transport.refused_texts("card", rev.key, {**state, **take}, True):
+                    and not take.keys().isdisjoint(_refused(conn, transport, rev.key, {**state, **take})):
                 return untaken   # once taken, a text the send filter refuses keeps the agent's from ever leaving
             if not _take(conn, rev.key, state, take, getattr(transport, "editors", {}).get(rev.remote_id, "unknown")):
                 return rev, remote, (lo.PENDING, MOVED)
@@ -252,8 +293,8 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
     if snap is None:
         return rev, remote, (lo.PENDING, MOVED)
     rev = lo.Revision(rev.kind, rev.key, snap[0], rev.remote_id, snap[1])
-    refused = lo._refusal(conn, transport, rev)   # a person's text goes into our record: judged like any other
-    if refused:
+    refused, stuck = _stuck(conn, transport, rev)   # a person's text goes into our record: judged like any other
+    if refused and not stuck:
         return rev, remote, (lo.PENDING, refused)
     try:
         return rev, transport.read(rev.kind, rev.remote_id), None   # the same reply, against the card as it is now
@@ -287,10 +328,11 @@ def _both_changed(conn: sqlite3.Connection, rev: lo.Revision, remote: dict) -> b
 
 
 def take_corrected(conn: sqlite3.Connection, transport: Any) -> None:
-    """At the end of a poll: a hold that is :data:`UNTAKEN` ends once the person corrected the text in Linear. It is taken
-    into the card like any other edit of theirs, and the flush that follows sends the agent's. A text the board still cannot
-    take changes nothing. One the agent changed too by now is a collision: that flush holds it as one and says so. One read
-    for all such cards, none without one or below the caller's share of the quota. Caller holds the board sync lock."""
+    """At the end of a poll: a hold that is :data:`UNTAKEN` ends once the person corrected the text in Linear, or wrote there
+    what the board has. It is taken into the card like any other edit of theirs, and the flush that follows sends the
+    agent's. A text the board still cannot take or send changes nothing. One the agent changed too by now is a collision:
+    that flush holds it as one and says so. One read for all such cards, none without one or below the caller's share of
+    the quota. Caller holds the board sync lock."""
     from hermes_cli.kanban_linear_transport import LinearError, TransportRefused
     enr = cap.enrollment(conn) if getattr(transport, "person_edits", False) else None
     if enr is None:
@@ -308,7 +350,10 @@ def take_corrected(conn: sqlite3.Connection, transport: Any) -> None:
             transport.prefetch(revs[at:at + size])
             for rev in revs[at:at + size]:
                 rev, remote, stop = merge(conn, transport, rev, transport.read("card", rev.remote_id))
-                if stop is None and remote and (not edits(conn, rev, remote) or _both_changed(conn, rev, remote)):
+                if stop is None and remote and (
+                        lo._matches(remote, rev.payload) or _both_changed(conn, rev, remote)
+                        or not (edits(conn, rev, remote) or _stuck(conn, transport, rev)[1])):
+                    _refused(conn, transport, rev.key, rev.payload["state"])   # raises while the secret stores cannot be read
                     with kb.write_txn(conn):
                         conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (rev.key,))
     except (LinearError, TransportRefused, OSError):
@@ -317,18 +362,35 @@ def take_corrected(conn: sqlite3.Connection, transport: Any) -> None:
         transport.end_batch()
 
 
-def _refuse_to_strand(transport: Any, card: str, local: dict, texts: dict) -> None:
-    """``linear-release --stands person`` would leave ``texts`` on the card, one of them unsent. Beside a text the send
-    filter refuses that one can never leave, and without a hold no later edit in Linear is read: refused, still held."""
+def before_release(conn: sqlite3.Connection, transport: Any, card: str) -> dict:
+    """The card before the transaction of a release, with the masks a send of it would make by now:
+    :func:`_refuse_to_strand` judges the agent's text in the form it leaves in. Only the card's own texts get one: Linear
+    holds the person's in full."""
+    state = cap._state(conn, "card", card)
+    if state is not None and getattr(transport, "person_edits", False):
+        transport.refusal(lo.Revision("card", card, 0, "", lo._payload("card", card, state)))
+    return state or {}
+
+
+def _refuse_to_strand(conn: sqlite3.Connection, transport: Any, card: str, local: dict, texts: dict) -> None:
+    """``linear-release`` would leave ``texts`` on the card, one of them unsent. Beside a text the send filter refuses that
+    one can never leave, and without a hold no later edit in Linear is read: refused, still held. ``texts`` is ``local``
+    itself for ``--stands agent``: refused only for a text that Linear has too."""
     from hermes_cli.kanban_linear_transport import TransportRefused
     try:
-        refused = [f for f, *_ in transport.refused_texts("card", card, {**local, **texts}, True)]
+        refused = _refused(conn, transport, card, {**local, **texts})
     except TransportRefused as exc:
         raise lo.LinearOutRefused(RELEASE_REFUSED, f"refused: {card}'s texts cannot be judged ({exc.code}); nothing "
                                   "changed") from None
-    if not refused:
+    if not refused or (texts is local and not any(there for _, there in refused.values())):
         return
-    mine = [_NAMES[f] for f in refused if texts[f] == local[f]]
+    mine = [_NAMES[f] for f, (_, there) in refused.items() if texts[f] == local[f] and not there]
+    both = " and ".join(_NAMES[f] for f in refused if texts[f] == local[f])
+    if both and not mine:
+        raise lo.LinearOutRefused(RELEASE_REFUSED, f"refused: this board may not send the {both} of {card}, the same here and "
+                                  "in Linear, so the agent's unsent text could not leave beside it. Correct it in Linear, or "
+                                  "change it here with 'hermes kanban edit': the next linear-sync then ends the hold. Nothing "
+                                  "changed")
     if mine:
         raise lo.LinearOutRefused(RELEASE_REFUSED, f"refused: the board's own {' and '.join(mine)} of {card} may not be "
                                   "sent; change it with 'hermes kanban edit', then release again. Nothing changed")
@@ -344,17 +406,20 @@ def release(conn: sqlite3.Connection, transport: Any, card: str, reason: str, fo
     """``linear-release`` by field: ``(texts of the card, baseline)``. ``person`` takes Linear's text of a held field and
     of one a person changed; what only an agent changed stays. ``agent`` settles the held fields only, so what a person
     changed besides them is merged by the next flush. A read-back mismatch names no field: all of it is decided.
-    ``person`` is refused where it would strand the agent's text (:func:`_refuse_to_strand`)."""
+    Refused where it would strand the agent's text (:func:`_refuse_to_strand`): ``agent`` only where the card has the
+    person's text already, so that nothing would be released."""
     if reason == "readback_mismatch":
         return found, baseline
     held = set(reason.split()) & set(lo.GUARDED)
     if stands == "agent":
+        if reason.endswith(f" {UNTAKEN}"):
+            _refuse_to_strand(conn, transport, card, local, local)
         return found, {f: v for f, v in baseline.items() if f in held} if held else baseline
     rows = lo._rows(conn, card)
     texts = {f: found[f] if f in held or lo._guard(f, baseline[f]) not in rows.get(f, ()) else local[f]
              for f in lo.TEXT_FIELDS}
     if any(lo._guard(f, text) != lo._guard(f, baseline[f]) for f, text in lo._text_values(texts).items()):
-        _refuse_to_strand(transport, card, local, texts)
+        _refuse_to_strand(conn, transport, card, local, texts)
     return texts, baseline
 
 
@@ -371,16 +436,22 @@ def _hold_text(conn: sqlite3.Connection, transport: Any, card: str, rid: str, re
                 "and both sides were edited since they last were.")
     else:
         what = "The text of this issue is not the text the kanban board sent."
+    state = cap._state(conn, "card", card)
+    rev = lo.Revision("card", card, 0, rid, lo._payload("card", card, state))
+    refused, stuck = _stuck(conn, transport, rev) if fields and state is not None else ("", [])
+    if untaken and stuck:   # the board has that text too: there is no other to let stand
+        other = "".join(f" --{f} ..." for f in stuck)
+        ours = f"- write another one on the board, for its next sync to send: `hermes kanban edit {card}{other}`"
+    else:
+        ours = f"- use the board's text: `hermes kanban linear-release {card} --stands agent`"
     text = (f"On hold: {what} Nothing was overwritten: this issue keeps its text and the board keeps its own. Until the "
             f"hold is released, changes on the board to {card} do not reach this issue.\n\n"
             "To release it, run one of these on the board's host:\n\n"
             f"- keep the text in this issue{', once it is corrected' if untaken else ''}: `hermes kanban linear-release {card} --stands person`\n"
-            f"- use the board's text: `hermes kanban linear-release {card} --stands agent`")
-    state = cap._state(conn, "card", card)
+            f"{ours}")
     if not fields or state is None:
         return text
-    rev = lo.Revision("card", card, 0, rid, lo._payload("card", card, state))
-    if lo._refusal(conn, transport, rev) or transport.refusal(rev):   # the second judges a confirmed text as well
+    if refused or transport.refusal(rev):   # the second judges a confirmed text as well
         return text   # the board's text may not leave the board
     texts = lo._text_values(lo._texts(transport._wired(rev).payload) or {})
     for f in fields:

@@ -458,6 +458,14 @@ def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], 
     return tot
 
 
+def group_charge(n: int, mean_gb: float, sd_gb: float, today_gb: float, k: float) -> float:
+    """t_41191d93: the RAM ``n`` unsettled leases of one class need together: n average runs plus ``k`` standard
+    deviations of their sum (independent runs: sd * sqrt(n)), never more than ``today_gb``, their live_leases() sum.
+    A p90 per lease is right for one job; summed over 10 to 30 it assumes nearly all of them are large. No verdict
+    reads this: allocd records it beside a memory refusal (shadow)."""
+    return min(float(today_gb), n * float(mean_gb) + float(k) * float(sd_gb) * math.sqrt(n))
+
+
 def ceilings(sample: Mapping, limits: Limits = Limits()) -> dict:
     """The most admit() can EVER accept for one job on this host: the host fully idle (mem_available <= mem_total,
     cpu_busy 0, nothing held). A need above it on an axis is static impossibility (unschedulable:resource-fit), not a

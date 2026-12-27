@@ -243,14 +243,10 @@ def requeue_refused(conn: sqlite3.Connection) -> None:
 
 
 def other_hold(cache: dict) -> Optional[str]:
-    """What besides the agent start line closes this host to a new agent loop: an fwa hold, the agent pause (a recording
-    is one) or a kanban kind pause. ``cache`` is the tick's fwa cache. An unreadable kind pause holds."""
-    from hermes_cli import kanban_headroom, kanban_pause_hold
-    from hermes_cli.fleet_placement.placement import PlacementError
-    try:
-        return kanban_pause_hold.local_destination_wait(cache) or kanban_headroom.local_kind_pause()
-    except PlacementError as exc:
-        return f"kind pause unreadable: {exc}"
+    """What besides the agent start line closes this host to a new agent loop: an fwa hold or the agent pause (a recording
+    is one). ``cache`` is the tick's fwa cache."""
+    from hermes_cli import kanban_pause_hold
+    return kanban_pause_hold.local_destination_wait(cache)
 
 
 def start_hold(manual: bool, studio_loop: bool, cache: dict, *, book: bool = False) -> Optional[str]:

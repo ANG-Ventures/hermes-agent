@@ -119,6 +119,9 @@ def test_compress_context_preserves_ambient_context(monkeypatch):
             # A rotated segment id must never win over the ambient root.
             return "segment-after-compaction"
 
+        def _current_main_runtime(self):
+            return {}
+
     token = set_conversation_context("outer-root")
     try:
         AIAgent._compress_context(_Agent(), [], "sys")

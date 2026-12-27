@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from agent import redact_digests
 from agent.safe_worker_policy import _current_policy
 from agent.secret_served import _AFTER, _BEFORE, _BOUNDED_UNDER
 
@@ -71,6 +72,7 @@ _HELD: dict[str, _Held] = {}                  # directory -> its values
 _VIEWS: dict[str, HomeValues] = {}            # home key -> what is masked for it
 _DUE: dict[str, float] = {}                   # home key -> monotonic time of the next look at its files
 _ROOTS: dict[str, Path] = {}                  # home key -> its fleet root
+_GIVEN: dict[str, dict[str, str]] = {}        # home key -> credentials its process was started with, not yet judged
 _NAMED: dict[str, str] = {}                   # a home or fleet root as this process names it -> its real path
 _FAILED: set[str] = set()                     # names already reported as not read
 _LOAD = threading.Lock()
@@ -85,6 +87,22 @@ def home_file_values(home: str) -> HomeValues:
     if time.monotonic() >= _DUE.get(home, 0.0) and not getattr(_LOCAL, "busy", False):
         _refresh(home, str(root))
     return _VIEWS.get(home, _NONE)
+
+
+def masks_for_loop(home: str) -> dict | None:
+    """What a loop on another host needs to mask the values of *home*: their digests, also of a value the loop gets as a
+    variable, whose name there need not say it is a credential. None when the mask is off here (the switch file), and
+    then it is off there."""
+    view = home_file_values(home)
+    return redact_digests.make_digests(view.strong) if view.sizes else None
+
+
+def take_masks(home: str, digests: dict | None, given: dict[str, str]) -> None:
+    """The loop's side of ``masks_for_loop``: mask those values, and the credentials among the variables *given* to it.
+    They are judged at the first masking call: ``agent.redact`` must not be imported before the loop's setup."""
+    if digests is not None:
+        redact_digests.hold_digests(home, digests)
+        _GIVEN[home] = given
 
 
 def _fleet_root(home: str) -> Path:
@@ -118,6 +136,9 @@ def _refresh(home: str, root: str) -> None:
         for directory in dict.fromkeys((home, root)):
             failed += _read_directory(directory, _HELD.setdefault(directory, _Held()), traps)
         own, shared = _HELD[home], _HELD[root]
+        if home in _GIVEN:
+            _hold(own, list(_GIVEN[home].items()))
+            del _GIVEN[home]
         sizes = (len(own.strong), len(own.weak), len(shared.strong))
         if _VIEWS.get(home, _NONE).sizes != sizes:
             weak = "|".join(map(re.escape, sorted(own.weak, key=len, reverse=True)))

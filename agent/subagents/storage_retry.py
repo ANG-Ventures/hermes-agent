@@ -12,8 +12,7 @@ A turn is retried only when the retry loses nothing the failed turn left behind.
 - a correction (redirect): accepted only during a model request, it is a transcript row before any write can fail.
 - a tool call and its result, saved or not: rows of ``result["messages"]``, saved first and then the retry's history.
 
-Known to be lost, so the switch stays off: native images of the failed turn (history keeps only their text), and the
-stop record of a child whose store is still locked when it ends (its row stays ``running``).
+Known to be lost, so the switch stays off: native images of the failed turn (history keeps only their text).
 """
 
 from __future__ import annotations

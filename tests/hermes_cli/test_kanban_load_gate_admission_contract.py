@@ -131,7 +131,7 @@ def test_local_gate_reads_fleet_cap_measurements(
 ):
     from types import SimpleNamespace
     import psutil
-    from hermes_cli import kanban_db, kanban_headroom
+    from hermes_cli import kanban_db
 
     path = placement_home / "config" / "fleet-hosts.json"
     table = json.loads(path.read_text(encoding="utf-8"))
@@ -153,7 +153,6 @@ def test_local_gate_reads_fleet_cap_measurements(
     monkeypatch.setattr(klg, "sample_psi", lambda: {
         "psi_cpu_some10": 0.0, "psi_mem_some10": 0.0, "psi_io_some10": 0.0,
     } if os_name == "linux" else {})
-    monkeypatch.setattr(kanban_headroom, "local_kind_pause", lambda: None)
     monkeypatch.setattr(admission, "read_slice_memory", lambda **_: None)
     monkeypatch.setattr(klg, "unified_inputs", lambda *_: ([], admission.Priority()))
     monkeypatch.setenv("KANBAN_UNIFIED_ADMIT", "1")
@@ -169,7 +168,7 @@ def test_local_gate_reads_fleet_cap_measurements(
 
 def test_local_gate_ages_shared_lease_against_each_sample(tmp_path, monkeypatch):
     from types import SimpleNamespace
-    from hermes_cli import allocation_policy, kanban_headroom
+    from hermes_cli import allocation_policy
 
     pressure = tmp_path / "host-pressure.json"
     pressure.write_text(json.dumps({"at": 1890, "fleet": {"cpus": 2}}), encoding="utf-8")
@@ -179,7 +178,6 @@ def test_local_gate_ages_shared_lease_against_each_sample(tmp_path, monkeypatch)
     monkeypatch.setattr(klg.time, "time", lambda: 2000.0)
     monkeypatch.setattr(klg, "_os_name", lambda: "darwin")
     monkeypatch.setattr(klg, "sample_psi", lambda: {})
-    monkeypatch.setattr(kanban_headroom, "local_kind_pause", lambda: None)
     monkeypatch.setattr(admission, "read_slice_memory", lambda **_: None)
     monkeypatch.setattr(klg, "unified_inputs", lambda _: ([], admission.Priority(line=0.8)))
     monkeypatch.setenv("KANBAN_UNIFIED_ADMIT", "1")
@@ -221,12 +219,9 @@ def test_local_gate_re_dates_resident_and_growth_times_with_the_lease(lease, cha
     Lease.at was re-dated onto it. A commitment's resident readings and a growth row's a_lo/a_hi stayed on wall
     time, read as newer than the sample, and the gate charged the commitment in full again and the growth row at
     total + credited: local starts refused on a host with room."""
-    from hermes_cli import kanban_headroom
-
     monkeypatch.setattr(klg.time, "time", lambda: WALL)
     monkeypatch.setattr(klg, "_os_name", lambda: "darwin")
     monkeypatch.setattr(klg, "sample_psi", lambda: {})
-    monkeypatch.setattr(kanban_headroom, "local_kind_pause", lambda: None)
     monkeypatch.setattr(admission, "read_slice_memory", lambda **_: None)
     monkeypatch.setattr(klg, "unified_inputs", lambda _: ([], admission.Priority()))
     monkeypatch.setenv("KANBAN_UNIFIED_ADMIT", "1")
@@ -245,13 +240,11 @@ def test_local_gate_re_dates_the_cpu_a_video_edit_hold_already_uses(cpu_busy, al
     """Prism 6c2cdfbdaa05: a hold's cpu_seen readings stayed on wall time, read as newer than the monotonic sample, and
     the gate charged the hold's 8 CPUs in full on top of a cpu_busy that already shows 6 of them. 2 are left to charge:
     of 32 CPUs, 2 + 1 fit under the 0.90 line at 70% busy (8 + 1 do not) and not at 82%."""
-    from hermes_cli import kanban_headroom
     from hermes_cli.fleet_placement import placement
 
     monkeypatch.setattr(klg.time, "time", lambda: WALL)
     monkeypatch.setattr(klg, "_os_name", lambda: "darwin")
     monkeypatch.setattr(klg, "sample_psi", lambda: {})
-    monkeypatch.setattr(kanban_headroom, "local_kind_pause", lambda: None)
     monkeypatch.setattr(admission, "read_slice_memory", lambda **_: None)
     monkeypatch.setattr(klg, "unified_inputs", lambda _: ([], admission.Priority(line=0.9)))
     monkeypatch.setenv("KANBAN_UNIFIED_ADMIT", "1")
@@ -271,8 +264,6 @@ def test_local_gate_credits_no_resident_reading_newer_than_its_ram_read(monkeypa
     was captured after it. A resident reading landing in between was credited against RAM measured before it: 14 GiB
     available, then a VM reports 6 GiB resident against a 16 GiB commitment, then wall. The gate charged 10 and
     admitted a 3 GiB worker; the RAM read predates the reading, so the full 16 is charged and the worker refused."""
-    from hermes_cli import kanban_headroom
-
     clock = [2000.0]
     lease = admission.Lease("studio", "vm-commit", admission.Estimate(ram_gb=16.0), at=1700.0, commit_gb=16.0,
                             resident=((2000.5, 6.0),))
@@ -287,7 +278,6 @@ def test_local_gate_credits_no_resident_reading_newer_than_its_ram_read(monkeypa
     monkeypatch.setattr(klg.time, "time", lambda: clock[0])
     monkeypatch.setattr(klg, "_os_name", lambda: "darwin")
     monkeypatch.setattr(klg, "sample_psi", lambda: {})
-    monkeypatch.setattr(kanban_headroom, "local_kind_pause", lambda: None)
     monkeypatch.setattr(admission, "read_slice_memory", lambda **_: None)
     monkeypatch.setattr(klg, "unified_inputs", lambda _: ([], admission.Priority()))
     monkeypatch.setenv("KANBAN_UNIFIED_ADMIT", "1")

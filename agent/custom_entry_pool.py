@@ -440,6 +440,18 @@ def runtime_header_name(runtime: Optional[dict], base_url: Optional[str], api_ke
     return custom_header_name(runtime.get("provider"), runtime.get("requested_provider"), base_url, api_key)
 
 
+def live_entry_name(route: Any) -> str:
+    """The entry name the context's live main runtime carries for *route* (``provider``, ``base_url``, ``api_key``)
+    when both are the same endpoint and account, else "". A compressor a context-engine plugin builds from what
+    ``update_model`` gave it has no name of its own."""
+    from agent.auxiliary_client import _normalize_main_runtime
+    from agent.credential_pool import _norm_url
+    live = _normalize_main_runtime(None)
+    same = (live.get("provider") == str(route.provider or "").strip().lower() and live.get("api_key") == route.api_key
+            and _norm_url(live.get("base_url")) == _norm_url(route.base_url))
+    return live.get("requested_provider", "") if same else ""
+
+
 def named_custom_runtime(provider: Any, requested_provider: Any, base_url: Any, api_key: Any) -> dict[str, Any]:
     """The ``main_runtime`` kwarg of a client on the live runtime's own endpoint and key when a resolved named
     entry reports itself as bare ``custom``: its name binds the entry's headers (:func:`runtime_header_name`).

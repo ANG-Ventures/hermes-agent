@@ -316,6 +316,14 @@ def events_of_kind(conn: sqlite3.Connection, task_id: str, kind: str, since: int
         (task_id, kind, since))]
 
 
+def unsettled_run_events(conn: sqlite3.Connection, kind: str, settled_by: str, since: float) -> "list[_kb.Event]":
+    """This board's events of one ``kind`` after ``since``, oldest first, whose run has no ``settled_by`` event."""
+    return [_kb.Event.from_row(r) for r in conn.execute(
+        "SELECT * FROM task_events e WHERE e.kind = ? AND e.created_at > ? AND NOT EXISTS "
+        "(SELECT 1 FROM task_events s WHERE s.run_id = e.run_id AND s.kind = ?) ORDER BY e.id",
+        (kind, since, settled_by))]
+
+
 def running_host_loops(conn: sqlite3.Connection) -> int:
     """Runs of this board whose loop is on a pool host now. ``loop_host_started`` counts a stub from before BOOKED."""
     return conn.execute(

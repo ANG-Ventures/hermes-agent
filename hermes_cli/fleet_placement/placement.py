@@ -2941,7 +2941,8 @@ def edit_hold(host: str, holder: str, *, for_s: float, now: Optional[float] = No
         if have is None:
             _reserve_unlocked(p, hid, EDIT_CLASS, Footprint(ram_gb=share.ram_gb, threads=share.cpus),
                               ttl_s=min(EDIT_TTL_S, for_s), job_id=holder, now=now, admissions_path=None, decision=None,
-                              job_class=EDIT_CLASS, root=root, extra={"limit": now + float(for_s), "used": []})
+                              job_class=EDIT_CLASS, root=root, extra={**row_fields("edit-hold", EDIT_CLASS, now=now),
+                                                                      "limit": now + float(for_s), "used": []})
             return mine(), "taken"
         if have["holder"] != holder:
             return None, f"held:{have['holder']} holds {hid}"
@@ -3107,7 +3108,8 @@ def commit_claim(host: str, consumer: str, job_id: str, commit_gb: float, *, ttl
         rid = _reserve_unlocked(p, hid, consumer, Footprint(ram_gb=float(commit_gb), threads=0.0), ttl_s=ttl_s,
                                 job_id=job_id, now=now, admissions_path=None, decision=None,
                                 job_class=COMMIT_CLASS, root=root,
-                                extra={"commit_gb": float(commit_gb), "resident": [],
+                                extra={**row_fields("vm-commit", consumer, now=now),
+                                       "commit_gb": float(commit_gb), "resident": [],
                                        "commit_until": now + float(ttl_s)})
         return rid, f"ok (binding {v.binding}, free mem_gb {v.free.get('mem_gb', float('nan')):+.2f})"
 
@@ -3325,6 +3327,10 @@ def ci_growth_publish(host: str, owner: str, report: Mapping, *, recv_at: float,
             row = {"id": uuid.uuid4().hex[:12], "host": hid, "consumer": owner,
                    "job_id": json.dumps(["growth", owner], separators=(",", ":")), "job_class": GROWTH_CLASS}
             live.append(row)
+        # a row booked before t_bc0b70f2 is replaced in place and never lapses, so it gets the fields it LACKS here;
+        # a start that started() already recorded on it stays
+        for k, v in row_fields("ci-growth", owner, now=now).items():
+            row.setdefault(k, v)
         row.update(fields)
         bad = _ledger_row_error(row)
         if bad:
@@ -3368,6 +3374,46 @@ class OwnerMismatch(PlacementError):
 
 class LockTimeout(PlacementError):
     """The ledger flock was not acquired within ``lock_timeout_s`` (a wedged holder; Router Core t_552773f1)."""
+
+
+class StartRefConflict(PlacementError):
+    """started() with another ``start_ref`` than the one the row was already reported started under."""
+
+
+# ── what a row is, and how far its job got (t_bc0b70f2, ontology D6-15) ───────────────────────────────────────────
+# Every new row carries kind, unit_id, ordered, work_kind, phase, phase_at and start_ref (row_fields). They are written
+# beside the old text (job_id, job_class); no decision reads them yet. A row without them (written before this, or by an
+# older copy of this module) is read by the old rule: row_kind() and phase "booked".
+# ADDING A KIND OR A PHASE: a value a reader does not know is a LedgerError, and ONE such row stops the whole ledger
+# (every admit, renew and release). So a new value may be WRITTEN only after EVERY reader runs a module that knows it:
+# allocd, hermes-agent's vendored copy and the installed fleet_admission package.
+ROW_KINDS = ("capacity", "start", "vm-commit", "ci-growth", "edit-hold")
+ROW_PHASES = ("booked", "authorized", "started")   # room held | the start door let this unit start | started() was told
+
+
+def row_fields(kind: str, consumer: str, *, now: float, unit_id: Optional[str] = None, ordered: bool = False,
+               phase: str = "booked") -> dict:
+    """The typed fields of a NEW row. ``consumer`` may be a door identity (``<workload>@<host>``)."""
+    base = consumer.split("@", 1)[0]
+    return {"kind": kind, "unit_id": unit_id, "ordered": ordered, "work_kind": CONSUMER_KIND.get(base, base),
+            "phase": phase, "phase_at": now, "start_ref": None}
+
+
+def row_kind(row: Mapping) -> str:
+    """The row's kind; for a row without one, the rule its text was told apart by before."""
+    if "kind" in row:
+        return row["kind"]
+    if row.get("job_class") == COMMIT_CLASS:
+        return "vm-commit"
+    if row.get("job_class") == GROWTH_CLASS:
+        return "ci-growth"
+    if _is_edit_row(row):
+        return "edit-hold"
+    return "start" if str(row.get("job_id") or "").startswith('["door",') else "capacity"
+
+
+def row_phase(row: Mapping) -> str:
+    return row.get("phase", "booked")
 
 
 _LEDGER_DIRS = contextvars.ContextVar("placement_ledger_directories", default={})
@@ -3478,6 +3524,9 @@ def _ledger_row_error(row) -> str:
         return f"released must be a bool, not {row['released']!r}"
     if "release_line" in row and not _valid_release_line(row):
         return "invalid release journal entry for reservation"
+    for k, known in (("kind", ROW_KINDS), ("phase", ROW_PHASES)):
+        if k in row and row[k] not in known:
+            return f"{k} must be one of {', '.join(known)}, not {row[k]!r}"
     if row.get("job_class") == GROWTH_CLASS:
         return _growth_error(row)       # t_ffdc1bd8: a growth row is charged from its reports, so they must parse
     return ""
@@ -3711,7 +3760,7 @@ def _prune(rows: List[dict], now: float, ap: Optional[Path] = None, *, root=None
         elif not r.get("released") and r.get("released_at") is None:
             lapsed = _commit_until(r) if r.get("job_class") == COMMIT_CLASS else float(r["until"])
             gone.append(_ledger_line(at=now, host=r["host"], consumer=r["consumer"], job_id=r.get("job_id"),
-                                     fp=_row_footprint(r), decision="expired", reservation=r["id"],
+                                     fp=_row_footprint(r), decision="expired", reservation=r["id"], phase=row_phase(r),
                                      reason=f"ttl lapsed at {lapsed:.0f} without renew/release"))
     if tails and not _append_admissions(ap, [dict(r["release_line"]) for r in tails], root=root):
         live.extend(tails)
@@ -3781,11 +3830,12 @@ def _reserve_unlocked(p: Path, host: str, consumer: str, fp: Footprint, *, ttl_s
     doc = _read_ledger(p)
     rows, expired = _prune(doc["rows"], now, admissions_path_for(p, admissions_path), root=root)
     row = {"id": rid, "host": host, "consumer": consumer, "job_id": job_id, "ram_gb": fp.ram_gb,
-           "threads": fp.threads, "scratch_gb": fp.scratch_gb, "gpu_mb": fp.gpu_mb, "at": now, "until": now + float(ttl_s)}
+           "threads": fp.threads, "scratch_gb": fp.scratch_gb, "gpu_mb": fp.gpu_mb, "at": now, "until": now + float(ttl_s),
+           **row_fields("capacity", consumer, now=now)}
     if job_class:
         row["job_class"] = job_class
     if extra:
-        row.update(extra)           # commit_claim's commit_gb / resident (t_1e926b86)
+        row.update(extra)           # commit_claim's commit_gb / resident (t_1e926b86); another kind's row_fields
     bad = _ledger_row_error(row)
     if bad:
         # never write a row the reader would reject: that would wedge every later admit/renew/release (Prism 0824b4b2)
@@ -3985,6 +4035,66 @@ def _renew_row(r: dict, now: float, ttl_s: float) -> bool:
     return True
 
 
+@contextlib.contextmanager
+def _ci_start_record(reservation_id: str, p: Path, root: Optional[Path]):
+    """The durable record a CI start is restored from (/demand/recover-existing), held under the demand writer lock,
+    which comes before the ledger lock. Yields (accounting row, save), or (None, None) for another consumer's row,
+    which takes no writer lock. An absent row takes it: a recovery may be restoring it now."""
+    if p.resolve() != reservations_path(root=root).resolve() or any(
+            r["id"] == reservation_id and str(r["consumer"]).split("@", 1)[0] != "ci" for r in _read_ledger(p)["rows"]):
+        yield None, None
+        return
+    try:
+        from . import admission_demand as dm
+    except ImportError:
+        import admission_demand as dm
+    base = fleet_root(root=root)
+    if not (base / dm.DEMAND_REL / "ci.json").exists():
+        yield None, None
+        return
+    with dm._writer(base) as directory:
+        stored = dm._existing(directory / "ci.json", "ci", base)
+        records = dm.consumed_units(stored)
+        kept = next((v["accounting"] for v in records.values() if v.get("reservation_id") == reservation_id
+                     and isinstance(v.get("accounting"), dict)), None)
+
+        def save():
+            stored["consumed"] = records
+            dm._replace(directory / "ci.json", stored)
+        yield kept, save
+
+
+def started(reservation_id: str, start_ref: str, *, owner: Optional[str] = None, now: Optional[float] = None,
+            path=None, root: Optional[Path] = None) -> Optional[dict]:
+    """The holder says its job runs, as ``start_ref`` (container id, unit name or run id). -> {phase, phase_at}, or None
+    when the row is gone (renew()'s rule). Said again it changes nothing; another ref is StartRefConflict. It moves no
+    deadline and no charge. A CI start is written to its durable record first and judged by it, so a lapsed row that is
+    restored still says it started, and a half-written start is finished as first told (Prism 9afa4528623e,
+    dccb20d2db1a)."""
+    p = reservations_path(path, root=root)
+    with _ci_start_record(reservation_id, p, root) as (kept, save), _locked(p, root=root):
+        now = _now(now)
+        doc = _read_ledger(p)
+        _check_owner(doc["rows"], reservation_id, owner)
+        row = next((r for r in doc["rows"] if r["id"] == reservation_id and _row_live(r, now)), None)
+        if row is None or (row.get("job_class") == COMMIT_CLASS and not _commit_open(row, now)):
+            return None
+        # the durable record goes first: when the ledger write after it failed, only the record knows the start
+        known = kept if kept is not None and row_phase(kept) == "started" else row
+        if row_phase(known) != "started":
+            known = {"phase": "started", "phase_at": now, "start_ref": start_ref}
+            if kept is not None:
+                kept.update(known)
+                save()
+        elif known.get("start_ref") != start_ref:
+            raise StartRefConflict(f"{reservation_id}: already started as {known.get('start_ref')!r}, not {start_ref!r}")
+        told = {k: known[k] for k in ("phase", "phase_at", "start_ref")}
+        if any(row.get(k) != v for k, v in told.items()):
+            row.update(told)
+            _write_ledger(p, {"schema": doc.get("schema", SCHEMA), "rows": doc["rows"]}, root=root)
+        return {"phase": row["phase"], "phase_at": row["phase_at"]}
+
+
 def renew_many(items: List[tuple], *, path=None, now: Optional[float] = None, admissions_path=None,
                root: Optional[Path] = None) -> list:
     """t_2b90a362: renew() for a BATCH of ``(reservation_id, ttl_s, owner)`` under ONE ledger flock: one read, one
@@ -4148,7 +4258,7 @@ def _release_ledger(reservation_id: str, *, path=None, now: Optional[float] = No
                 tail = _commit_tail_end(r)
                 tail = tail if tail is not None and tail > now else None
             lines.append(_ledger_line(at=now, host=r["host"], consumer=r["consumer"], job_id=r.get("job_id"),
-                                      fp=_row_footprint(r), decision="released", reservation=r["id"],
+                                      fp=_row_footprint(r), decision="released", reservation=r["id"], phase=row_phase(r),
                                       reason=f"held {now - float(r.get('at') or now):.0f}s"))
             done.append(r)
             ok = True

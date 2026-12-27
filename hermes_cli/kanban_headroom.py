@@ -41,10 +41,12 @@ decide. A dry run never consults allocd.
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import json
 import logging
 import math
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -80,6 +82,9 @@ VIA_ALLOC_CLIENT = "alloc_client"
 # reservation id after the replacement lives here, read back by run_reservation /
 # running_reservations after a restart (Prism 43f676a1839e).
 RESERVATION_REPLACED_EVENT = "placement_reservation_replaced"
+# Run events of a run-end release allocd did not run (``{placement_reservation, actual}``) and of its later end.
+RELEASE_OWED_EVENT = "placement_release_owed"
+RELEASE_SETTLED_EVENT = "placement_release_settled"
 # Run event of a LOCAL (this host) start that booked its lease on the shared ledger (t_02aa6d86, doctrine rule 15):
 # ``{"host", placement_reservation}``. Deliberately not worker_placed: "no worker_placed" still means "ran here".
 LOCAL_ADMITTED_EVENT = "local_admitted"
@@ -422,20 +427,6 @@ def ledger_root() -> Path:
     return placement.fleet_root()
 
 
-def local_kind_pause(root: Optional[Path] = None, now: Optional[float] = None) -> Optional[str]:
-    """Prism b9b45a76cc17: the ``kind_paused:kanban@<scope> <id>`` reason when a live state/fleet-pause/kinds.json row
-    pauses kanban work on THIS host (scope = this host or ``all``), else None. The pool path closes the same hosts in
-    placement.choose(); a LOCAL start (LoadGate, then book_local) must refuse too. No table / no ``local`` host = None
-    (nothing to resolve the scope against). An unreadable or malformed kinds.json raises ExclusionsError: fail closed."""
-    root = Path(root) if root is not None else ledger_root()
-    table = load_table(root)
-    hid = table.resolve(LOCAL_HOST_ALIAS) if table is not None else None
-    if hid is None:
-        return None
-    return placement.kind_exclusions(table, CONSUMER, root / placement.KINDS_REL,
-                                     now=time.time() if now is None else float(now), root=root).get(hid)
-
-
 def book_local(job_id: Optional[str], job: Optional[placement.Job] = None, *, root: Optional[Path] = None,
                now: Optional[float] = None) -> Optional[str]:
     """Book a LOCAL start (this host, the ``local`` alias of the table) on the shared ledger BEFORE launch (t_02aa6d86,
@@ -682,7 +673,8 @@ def allocd_admit(plan, names, job: Optional[placement.Job], job_id: Optional[str
     r = alloc_client.admit(CONSUMER, job_id=key, ttl_s=RESERVE_TTL_S,
                            unified=unified, stale_after_s=float(plan.signal.policy.stale_after_s) if unified else None,
                            **allocd_request(plan, names, job))
-    if job_id is not None and getattr(r, "source", None) == "deferred" and getattr(r, "job_id", None):
+    unanswered = getattr(r, "source", None) == "deferred" or getattr(r, "reason", None) == "allocd_unreachable_remote"
+    if job_id is not None and unanswered and getattr(r, "job_id", None):
         _DEFERRED[job_id] = (r.job_id, time.time())
     elif job_id is not None and getattr(r, "reservation_id", None):
         _DEFERRED.pop(job_id, None)            # granted under the key: the only terminal end of a deferral
@@ -694,6 +686,8 @@ def allocd_admit(plan, names, job: Optional[placement.Job], job_id: Optional[str
 # (admission key, when deferred)}; an entry older than the reservation TTL is dropped (its row has expired).
 # The key is kept across non-grant answers (409, fallback refusal, allocd_wedged_lock, a raise): none proves allocd
 # did not commit the deferred request late, so only a grant under the key clears it (Prism pr325-direct P2).
+# An ask with no answer (allocd_unreachable_remote) keeps its key too: allocd may have booked it before the reply
+# was lost (Prism 987baa50e8d8).
 _DEFERRED: Dict[str, Tuple[str, float]] = {}
 
 
@@ -716,20 +710,24 @@ def admission_key(job_id: Optional[str]) -> Optional[str]:
     return None if job_id is None else f"{job_id}#{uuid.uuid4().hex[:12]}"
 
 
-def release_alloc(rid: str, actual: Optional[Mapping] = None) -> bool:
-    """Release a reservation alloc_client booked (allocd, or its in-process fallback). ``actual``: the run's
-    measured use (:func:`measure_run_footprint`), sent as ``actual_source`` :data:`FOOTPRINT_SOURCE`."""
+def release_alloc(rid: str, actual: Optional[Mapping] = None, *, strict: bool = False) -> bool:
+    """Release a reservation alloc_client booked through allocd. ``actual``: the run's measured use
+    (:func:`measure_run_footprint`), sent as ``actual_source`` :data:`FOOTPRINT_SOURCE`. ``strict``: a release that
+    did not run raises, so False only means the row is gone."""
     from hermes_cli.fleet_placement import alloc_client
     try:
         if actual is None:
-            return alloc_client.release(rid, consumer=CONSUMER)
-        return alloc_client.release(rid, consumer=CONSUMER, actual=actual, actual_source=FOOTPRINT_SOURCE)
+            return alloc_client.release(rid, consumer=CONSUMER, strict=strict)
+        return alloc_client.release(rid, consumer=CONSUMER, actual=actual, actual_source=FOOTPRINT_SOURCE,
+                                    strict=strict)
     except Exception as exc:  # Refused / an unreadable ledger: the TTL bounds the row
         if (actual is not None and isinstance(exc, alloc_client.Refused)
                 and str(exc).startswith("actual refused after lease release")):
             # allocd ended the lease and refused only the measurement (e.g. host-bound mismatch)
             _log.warning("kanban pool: release of %s: actual not recorded: %s", rid, exc)
             return True
+        if strict:
+            raise
         _log.warning("kanban pool: alloc_client release of %s failed (TTL bounds it): %s", rid, exc)
         return False
 
@@ -909,9 +907,36 @@ def reservation_for_run(conn, task_id: str, run_id: Optional[int]) -> Optional[s
     return run_reservation(conn, task_id, run_id)[0]
 
 
-def release_run_reservation(rid: str, via: Optional[str], footprint: Optional[Mapping] = None) -> bool:
+def report_started(conn, task_id: str, run_id: Optional[int], door: Optional[Mapping] = None) -> None:
+    """Tell allocd the run's worker has a pid (D6-18): its row then reads ``started`` with ``<task>:<run>``. Call it
+    outside the board's write transaction. The request runs on its own thread, so a dead allocator never holds the
+    tick; that thread is not a daemon, so a one-shot ``kanban`` command still sends it (the client's 1 s limit bounds
+    the exit). ``door`` = the run's door receipt, if it has one: that row belongs to kanban@<host>, and
+    :func:`run_reservation` leaves it to the door. Never raises: a failure is one debug line, the worker runs."""
+    from hermes_cli.fleet_placement import alloc_client
+    ref = f"{task_id}:{run_id}"
+    try:
+        if door is not None:
+            rid, owner = door["reservation_id"], door["consumer"]
+        else:
+            rid, owner = run_reservation(conn, task_id, run_id)[0], CONSUMER
+        if rid is None:
+            return
+
+        def tell() -> None:
+            if not alloc_client.started(rid, ref, consumer=owner):
+                _log.debug("kanban: allocd did not record %s as started (reservation %s)", ref, rid)
+
+        threading.Thread(target=contextvars.copy_context().run, args=(tell,), name=f"alloc-started-{ref}").start()
+    except Exception:  # health: allow BLE001 -- a report must never fail the start it reports
+        _log.debug("kanban: start of %s not reported to allocd", ref, exc_info=True)
+
+
+def release_run_reservation(conn, task_id: str, run_id: int, rid: str, via: Optional[str],
+                            footprint: Optional[Mapping] = None) -> bool:
     """End a run's reservation through whoever booked it. ``footprint`` (:func:`run_footprint_target`, None for a
-    run on no pool host): the release carries the use measured on its host as ``actual`` (t_26acfaa2)."""
+    run on no pool host): the release carries the use measured on its host as ``actual`` (t_26acfaa2). A release
+    allocd did not run is recorded on the run, and :func:`retry_owed_releases` runs it again."""
     actual = None
     if footprint is not None:
         try:
@@ -921,7 +946,43 @@ def release_run_reservation(rid: str, via: Optional[str], footprint: Optional[Ma
                       rid, footprint.get("host"), footprint.get("run_id"), exc)
     if via != VIA_ALLOC_CLIENT:
         return release_reservation(rid, actual=actual)
-    return release_alloc(rid, actual=actual)
+    from hermes_cli.fleet_placement import alloc_client
+    try:
+        return release_alloc(rid, actual=actual, strict=True)
+    except (alloc_client.Unreachable, alloc_client.Refused, placement.PlacementError) as exc:
+        _log.warning("kanban pool: release of %s (%s run %s) did not run, retried each tick: %s",
+                     rid, task_id, run_id, exc)
+        _record_release(conn, task_id, run_id, RELEASE_OWED_EVENT, {RESERVATION_KEY: rid, "actual": actual})
+        return False
+
+
+def _record_release(conn, task_id: str, run_id: int, kind: str, payload: Dict[str, Any]) -> None:
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli import kanban_db_connect as _kbc
+    with _kbc.write_txn(conn):
+        _kb._append_event(conn, task_id, kind, payload, run_id=run_id)
+
+
+def retry_owed_releases(conn, *, now: Optional[float] = None) -> int:
+    """Run again, each dispatcher tick, the run-end releases allocd did not run (Prism 12b1f9851818), until allocd
+    ends the row or says it is gone. Older ones are dropped: the row has lapsed by then. Returns how many ended."""
+    from hermes_cli.fleet_placement import alloc_client
+    from hermes_cli.kanban_db_graph import unsettled_run_events
+    since = (time.time() if now is None else now) - RESERVE_TTL_S - RENEW_EVERY_S
+    ended = 0
+    for owed in unsettled_run_events(conn, RELEASE_OWED_EVENT, RELEASE_SETTLED_EVENT, since):
+        rid = owed.payload[RESERVATION_KEY]
+        try:
+            released = release_alloc(rid, actual=owed.payload.get("actual"), strict=True)
+        except alloc_client.Unreachable:
+            break                          # allocd is still down: one bounded try per tick, not one per row
+        except (alloc_client.Refused, placement.PlacementError) as exc:    # this row's fault, the next one may still go
+            _log.debug("kanban pool: owed release of %s refused, retried next tick: %s", rid, exc)
+            continue
+        _record_release(conn, owed.task_id, owed.run_id, RELEASE_SETTLED_EVENT,
+                        {RESERVATION_KEY: rid, "released": released})
+        ended += 1
+    return ended
 
 
 # t_26acfaa2 (FWA footprints): on the pool host every command of a placed run ran inside a systemd scope: the logind
