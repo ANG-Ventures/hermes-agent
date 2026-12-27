@@ -1,0 +1,133 @@
+"""One reply as several Discord messages: what landed is remembered, so a retry goes on from the next one."""
+from __future__ import annotations
+
+import logging
+from typing import Any, Optional
+
+from gateway.platforms.base import SendResult
+
+logger = logging.getLogger(__name__)
+
+# discord.py's request timeout has no text. ``_is_timeout_error`` and the stream consumer look for these words.
+_TIMED_OUT = "Discord request timed out"
+
+
+class DiscordSplitSendMixin:
+    """The chunk loop of ``send()`` and its resume, under the ``partial_overflow`` contract of ``_send_with_retry``."""
+
+    name: str
+    _client: Any
+    _reply_to_mode: str
+    _last_self_message_id: dict
+    _nonconversational_messages: Any
+    _restart_recovery: Any
+    _resolve_channel: Any
+    _reply_reference_for_send: Any
+    _is_reply_reference_rejected: Any
+    _mark_channel_dead: Any
+    _record_response_async: Any
+
+    async def _send_chunks(self, channel: Any, target: str, chunks: list[str], delivered: list[str], *,
+                           reply_to: Optional[str], metadata: Optional[dict[str, Any]], content: str) -> SendResult:
+        """Send ``chunks`` in order after the messages already ``delivered``. A failure names what is still owed."""
+        prior = len(delivered)
+        reference = self._reply_reference_for_send(reply_to, channel)
+        failure = None
+        for chunk in chunks:
+            chunk_reference = reference if self._reply_to_mode == "all" or not delivered else None
+            try:
+                try:
+                    msg = await channel.send(content=chunk, reference=chunk_reference)
+                except Exception as e:
+                    if chunk_reference is None or not self._is_reply_reference_rejected(e):
+                        raise
+                    logger.warning(
+                        "[%s] Reply target %s rejected the reply reference; retrying send without reply reference",
+                        self.name, reply_to)
+                    reference = None
+                    msg = await channel.send(content=chunk, reference=None)
+            except Exception as e:  # health: allow BLE001 -- every send failure becomes a typed result
+                failure = await self._failed_send(e, target)
+                self._name_owed_chunks(failure, chunks[len(delivered) - prior:], delivered,
+                                       unknown=isinstance(e, TimeoutError))
+                break
+            delivered.append(str(msg.id))
+        self._note_sent(target, delivered, prior, content, metadata)
+        return failure or SendResult(
+            success=True, message_id=delivered[0] if delivered else None, raw_response={"message_ids": list(delivered)})
+
+    async def _failed_send(self, exc: Exception, target: str) -> SendResult:
+        from plugins.platforms.discord.adapter import _is_discord_transport_error, _is_unknown_channel_error
+
+        if _is_unknown_channel_error(exc):
+            await self._mark_channel_dead(target, exc)
+            return SendResult(success=False, error=str(exc), error_kind="not_found")
+        logger.error("[%s] Failed to send Discord message: %s", self.name, exc or type(exc).__name__, exc_info=exc)
+        if _is_discord_transport_error(exc):
+            # Connection-shaped failure: runtime-retryable marker so the reconnect sweep can replay it.
+            return SendResult(success=False, error="send_path_degraded", retryable=True)
+        return SendResult(success=False, error=str(exc))
+
+    @staticmethod
+    def _name_owed_chunks(result: SendResult, owed: list[str], delivered: list[str], *, unknown: bool) -> None:
+        """``undelivered_chunks`` certainly did not arrive. After a timeout the chunk in flight may have, so only the
+        ones behind it are named, as ``unattempted_chunks``, and nothing sends the reply again by itself."""
+        raw: dict[str, Any] = {}
+        if unknown:
+            result.error = _TIMED_OUT
+            if owed[1:]:
+                raw["unattempted_chunks"] = tuple(owed[1:])
+        if delivered:
+            raw.update(partial_overflow=True, delivered_chunks=len(delivered), total_chunks=len(delivered) + len(owed),
+                       last_message_id=delivered[-1], delivered_message_ids=tuple(delivered))
+            if not unknown:
+                raw["undelivered_chunks"] = tuple(owed)
+        result.raw_response = raw or None
+
+    def _note_sent(self, target: str, delivered: list[str], prior: int, content: str,
+                   metadata: Optional[dict[str, Any]]) -> None:
+        """Track what landed for the history backfill (skips the full history scan) and the restart backfill."""
+        from plugins.platforms.discord.adapter import (
+            _looks_like_nonconversational_history_message, _metadata_marks_nonconversational)
+
+        sent = delivered[prior:]
+        if not sent:
+            return
+        if _metadata_marks_nonconversational(metadata):
+            self._nonconversational_messages.mark_many(sent)
+            return
+        if _looks_like_nonconversational_history_message(content):
+            return
+        self._last_self_message_id[target] = sent[-1]
+        # Drain-window recovery (D-4): a conversational outbound send marks this channel active, so
+        # bot-post-only surfaces like #logs/#alerts are covered by the reconnect backfill even when the
+        # user's reply arrives after the websocket has closed. Keyed by the effective channel (D-6).
+        try:
+            self._restart_recovery.mark_channel_active(target)
+        except Exception:
+            logger.debug("[%s] restart-recovery outbound mark failed", self.name, exc_info=True)
+
+    async def _resume_partial_send(self, chat_id: str, result: SendResult, *, reply_to: Optional[str],
+                                   metadata: Optional[dict[str, Any]]) -> Optional[SendResult]:
+        """Send only the chunks still owed; ``None`` when none is known to be missing."""
+        raw = result.raw_response if isinstance(result.raw_response, dict) else {}
+        owed: list[str] = list(raw.get("undelivered_chunks") or raw.get("unattempted_chunks") or ())
+        if not owed:
+            return None
+        delivered: list[str] = list(raw.get("delivered_message_ids") or ())
+        target = str((metadata or {}).get("thread_id") or chat_id)
+        channel = None
+        failure = SendResult(success=False, error="send_path_degraded", retryable=True)
+        if self._client:
+            try:
+                channel = await self._resolve_channel(target)
+                failure = SendResult(success=False, error=f"Channel {target} not found")
+            except Exception as e:  # health: allow BLE001 -- the lookup failed, so nothing more was sent
+                failure = await self._failed_send(e, target)
+        if channel is None:
+            self._name_owed_chunks(failure, owed, delivered, unknown=False)
+            return failure
+        resumed = await self._send_chunks(
+            channel, target, owed, delivered, reply_to=reply_to, metadata=metadata, content=owed[0])
+        return await self._record_response_async(
+            reply_to, resumed, "", bool(metadata and metadata.get("notify")), metadata)
