@@ -17,6 +17,7 @@ from agent.stream_diag import turn_trace_await
 from contextlib import nullcontext, suppress
 from contextvars import copy_context
 from gateway import owner_inbox_note
+from gateway.channel_pin import declares_fallback, is_pinned
 from gateway.config import Platform
 from gateway.run_topics import telegram_dm_io
 from gateway.turn_setup_io import run_store_setup
@@ -205,6 +206,16 @@ def _session_override_uses_managed_oauth(override: Optional[dict]) -> bool:
     return base_url in managed_hosts
 
 
+def is_managed_pick(pick: Optional[dict]) -> bool:
+    """:func:`_session_override_uses_managed_oauth`, also for a persisted identity: that has no ``base_url`` and
+    is re-resolved on its provider's own host, so the provider decides."""
+    if not pick or pick.get("base_url") or pick.get("owns_credentials"):
+        return _session_override_uses_managed_oauth(pick)
+    provider = str(pick.get("provider") or "").strip().lower()
+    row = _oauth_registry_row(provider)
+    return provider == "anthropic" or (row is not None and row.auth_type in _MANAGED_OAUTH_AUTH_TYPES)
+
+
 def resolve_override_runtime_kwargs(provider: str, model: Optional[str], base_url: Optional[str]) -> dict:
     """Credentials for a saved /model override: the provider's ordinary route (its api_mode and key
     order) when it serves the saved endpoint; a bare ``custom`` override at another endpoint (a model
@@ -297,6 +308,47 @@ def _resolve_channel_runtime(runner, source, model, runtime_kwargs, keep_model=F
     return model, runtime_kwargs
 
 
+def _session_tier(runner, source, session_key, route_lookup) -> tuple:
+    """``(session key whose /model this turn reads, its persisted lookup when read)``; no key in a pinned
+    channel. A stored pick is kept there and never read, and one already in memory is dropped so nothing later
+    compares the turn with it. A managed OAuth route bypasses the channel lookup, so it bypasses the pin."""
+    skey = runner._resolve_session_key_or_none(source, session_key)
+    if not skey or source is None:
+        return skey, route_lookup
+    pick = runner._session_model_override(skey)
+    if pick is None:
+        route_lookup = route_lookup or runner._persisted_session_route_identity(skey)
+        pick = route_lookup.identity
+    if is_managed_pick(pick) or not is_pinned(_channel_override(runner, source)):
+        return skey, route_lookup
+    runner._session_model_overrides.pop(skey, None)
+    return None, None
+
+
+def _resolve_default_route(runner, source, override, model) -> tuple:
+    """``(runtime, model, primary provider, channel)`` with no session provider: the default provider serves a
+    provider-less ``/model`` or channel model (and falls back for it). A channel with its own chain is
+    resolved on its own provider and that chain, so the root chain is never walked for it."""
+    from gateway.run import _resolve_runtime_agent_kwargs
+    from hermes_cli.runtime_provider import _get_model_config
+    ch = _channel_override(runner, source)
+    own_chain = declares_fallback(ch)
+    target = (override or {}).get("model") or (ch.model if ch and (own_chain or not ch.provider) else None)
+    if own_chain:
+        runtime = _resolve_runtime_agent_kwargs(target, ch)
+    else:
+        runtime = _resolve_runtime_agent_kwargs(target) if target else _resolve_runtime_agent_kwargs()
+    return runtime, target or model, (own_chain and ch.provider) or _get_model_config().get("provider"), ch
+
+
+def _apply_channel_route(runner, source, ch, model, runtime_kwargs, fell_back) -> tuple:
+    """``(model, runtime, replaced)``; *replaced*: the channel's own provider selected the route."""
+    if fell_back and declares_fallback(ch):
+        return model, runtime_kwargs, False  # the channel's provider already failed: its rung is the route
+    model, runtime_kwargs = _resolve_channel_runtime(runner, source, model, runtime_kwargs, keep_model=fell_back)
+    return model, runtime_kwargs, bool(ch and ch.provider)
+
+
 class GatewayTurnPrepareMixin:
     def _run_still_current_fn(self, session_key: Optional[str], run_generation: Optional[int]) -> Callable[[], bool]:
         """Predicate: does this run's generation still own ``session_key``? (always True when untracked)."""
@@ -316,7 +368,7 @@ class GatewayTurnPrepareMixin:
         ``(model, runtime_kwargs, RouteOrigin)``. ``refuse_fallback`` raises
         ``SessionRouteUnavailableError`` instead of returning any route with ``RouteOrigin.fallback``.
 
-        Priority (highest first): session ``/model`` → ``channel_overrides`` → global config/env
+        Priority (highest first): session ``/model`` (not under a channel ``pin``) → ``channel_overrides`` → global config/env
         (``_resolve_gateway_model(user_config)`` and default provider resolution). ``fallback=False``
         keeps a launch-policy session on its own route (see ``_resolve_policy_agent_runtime``).
 
@@ -332,9 +384,7 @@ class GatewayTurnPrepareMixin:
         identity is discarded so rehydration rebuilds it from the entry."""
         from gateway.run import (
             SessionRouteUnavailableError, _credential_pool_for_provider, _resolve_gateway_model,
-            _resolve_runtime_agent_kwargs,
         )
-        from hermes_cli.runtime_provider import _get_model_config
         from gateway.session_policy import policy_for_source
         # Every exit path starts clean: a stale notice must never attach to another session's next
         # turn (#74349). Set again below only when THIS resolution fell back.
@@ -361,7 +411,7 @@ class GatewayTurnPrepareMixin:
                 return model, runtime_kwargs, RouteOrigin(
                     fallback=notice is not None, pre_agent_rung=notice is not None)
             return model, runtime_kwargs
-        skey = self._resolve_session_key_or_none(source, session_key)
+        skey, persisted_route_lookup = _session_tier(self, source, session_key, persisted_route_lookup)
 
         persisted_identity = None
         route_lookup = None
@@ -458,11 +508,8 @@ class GatewayTurnPrepareMixin:
                     model = _recover_or_remember_model(self, skey, override_model)
                     return (model, override_runtime, RouteOrigin()) if with_origin else (model, override_runtime)
         if runtime_kwargs is None:
-            # The default provider serves a provider-less /model or channel model: resolve (and fall back) for it.
-            ch = _channel_override(self, source)
-            target = (override or {}).get("model") or (ch.model if ch and not ch.provider else None)
-            runtime_kwargs, model = _resolve_runtime_agent_kwargs(target) if target else _resolve_runtime_agent_kwargs(), target or model
-            primary_route = unavailable_override or {"provider": _get_model_config().get("provider"), "model": model}
+            runtime_kwargs, model, primary_provider, ch = _resolve_default_route(self, source, override, model)
+            primary_route = unavailable_override or {"provider": primary_provider, "model": model}
         # Private notice metadata must never reach an ``AIAgent(**runtime_kwargs)`` spread; the turn
         # runner surfaces it through the agent's one-shot fallback notice (#74349).
         notice = runtime_kwargs.pop("_fallback_notice", None)
@@ -484,8 +531,7 @@ class GatewayTurnPrepareMixin:
             from hermes_cli.fallback_config import pre_agent_fallback_notice
             notice = pre_agent_fallback_notice(
                 unavailable_override["provider"], unavailable_override.get("model"), runtime_kwargs.get("provider"), model)
-        replaced = bool(ch and ch.provider)  # the channel's own provider selected the route, whatever it resolved to
-        model, runtime_kwargs = _resolve_channel_runtime(self, source, model, runtime_kwargs, keep_model=fell_back)
+        model, runtime_kwargs, replaced = _apply_channel_route(self, source, ch, model, runtime_kwargs, fell_back)
         if override and skey and not (fell_back and not replaced):
             model, runtime_kwargs = self._apply_session_model_override(skey, model, runtime_kwargs)
         if replaced:

@@ -27,6 +27,7 @@ from gateway.inbound_reply_context import reply_pointer
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
+from gateway.drain_notice import drain_notice
 from gateway.run_busy import chat_queue_in_process
 from gateway import inbound_record
 from gateway import inbox_log, owner_inbox_note
@@ -1042,11 +1043,8 @@ class GatewayInboundMixin(
                 self._queue_or_replace_pending_event(_quick_key, event)
             else:
                 inbox_log.log_disposition("refused", _quick_key, event, path="drain")
-            return (
-                t("gateway.busy.drain_queued", action=self._status_action_gerund())
-                if queue_during_drain
-                else t("gateway.busy.drain_rejected", action=self._status_action_gerund())
-            )
+            return drain_notice(
+                self, event, "drain_queued" if queue_during_drain else "drain_rejected")
         if effective_busy_input_mode == "queue":
             logger.debug("PRIORITY queue follow-up for session %s", _quick_key)
             self._queue_or_replace_pending_event(_quick_key, event)

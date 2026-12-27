@@ -9,7 +9,7 @@ tail-classification veto and keeps every structural guard:
 
 * messaging surfaces only,
 * a stable assistant rowid (structural transcript integrity),
-* the once-ever-per-interrupted-turn credit (loop bound),
+* the bounded per-interrupted-turn credit (loop bound),
 * the finished-work skip (no bystander resumes).
 
 Reuses the t7 fixture from ``test_auto_continue_interrupted_turns`` so the
@@ -110,7 +110,8 @@ async def test_auto_still_prompts_on_the_same_tail(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_always_is_still_once_ever_per_interrupted_turn(tmp_path, monkeypatch):
     """The loop bound survives ``always``: a second boot on the SAME interrupted turn
-    falls back to prompt with the once-ever reason."""
+    falls back to prompt with the once-ever reason when the per-turn bound is 1."""
+    (tmp_path / "config.yaml").write_text("agent:\n  auto_resume_max_attempts_per_turn: 1\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_RESUME_INTERRUPTED_TURNS", "always")
     first, _adapter, first_db = _runner(tmp_path, monkeypatch)
     entry = _entry(first)

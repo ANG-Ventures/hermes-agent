@@ -20,7 +20,7 @@ from hermes_constants import hermes_home_key
 logger = logging.getLogger(__name__)
 
 CAPABILITIES = ("session_affinity", "lane_header", "error_class_v2", "seat_attribution",
-                "eligibility", "anthropic_body_cap")
+                "eligibility", "anthropic_body_cap", "conversation_envelope")
 
 Host = Literal["box", "local"]
 
@@ -84,7 +84,7 @@ class _Grammar:
 _HOSTS: dict[str, Host] = {"p": "box", "l": "local"}
 # A seat number, or the letter name a usage-registry row gives its seat (claude-alx-s).
 _TAIL = r"(?:-(?:(?P<n>0|[1-9][0-9]*)|(?P<word>[a-z]+)))?"
-_MALFORMED = (AttributeError, KeyError, TypeError, ValueError, re.error)
+_MALFORMED = (AttributeError, KeyError, OverflowError, TypeError, ValueError, re.error)
 
 
 @dataclass

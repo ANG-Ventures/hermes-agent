@@ -80,22 +80,32 @@ def test_a_refusal_counts_for_the_commit_that_host_would_run(card, root, monkeyp
         assert loop_host.refused_by(conn, card) == frozenset()
 
 
-def test_the_previous_commit_is_the_one_the_tree_was_at_before_its_last_move(tmp_path, monkeypatch):
-    def head():
+def test_the_previous_commit_is_the_one_deployed_before_and_never_one_that_was_rolled_back(tmp_path, monkeypatch):
+    def deploy(name):
+        _git(tmp_path, "commit", "-q", "--allow-empty", "-m", name)
         return subprocess.run(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], check=True, capture_output=True,
                               text=True, timeout=60).stdout.strip()
+
+    def now():
+        return stub_mod.runtime_commit(), stub_mod.previous_commit()
 
     monkeypatch.setattr(stub_mod, "ROOT", tmp_path)
     assert stub_mod.previous_commit() is None
     _git(tmp_path, "init", "-q")
-    _git(tmp_path, "commit", "-q", "--allow-empty", "-m", "X")
-    first = head()
-    _git(tmp_path, "commit", "-q", "--allow-empty", "-m", "Y")
-    second = head()
+    first = deploy("W")
+    assert now() == (first, None)
+    good, bad = deploy("X"), deploy("Y")
     _git(tmp_path, "checkout", "-q", "--detach")            # a line in the log, not a move
-    assert (stub_mod.runtime_commit(), stub_mod.previous_commit()) == (second, first)
-    _git(tmp_path, "reset", "-q", "--hard", first)          # a rollback
-    assert (stub_mod.runtime_commit(), stub_mod.previous_commit()) == (first, second)
+    assert now() == (bad, good)
+    _git(tmp_path, "reset", "-q", "--hard", good)           # the rollback: a host with only ``bad`` runs no loop
+    assert now() == (good, first)
+    fixed = deploy("Z")
+    assert now() == (fixed, good)
+    log = tmp_path / ".git" / "logs" / "HEAD"
+    log.write_text(log.read_text(encoding="utf-8").splitlines(keepends=True)[0], encoding="utf-8")
+    assert now() == (fixed, None)                           # the log does not name HEAD: nothing to go by
+    log.unlink()
+    assert now() == (fixed, None)
 
 
 def test_the_stub_for_a_host_one_behind_is_that_commits_own(tmp_path):

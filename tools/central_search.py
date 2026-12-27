@@ -38,6 +38,8 @@ WAIT_S = 10.0
 _FAILED = (AttributeError, OSError, HTTPException, KeyError, TypeError, ValueError)
 #: No word of any language. A row that does hold it (a transcript of this file) is missed by ``exact_query``.
 _NO_WORD = "zq7notaword4xk"
+_CUT = ("This computer's own sessions filled the central copy's answer: matches in sessions of other computers may be "
+        "missing. A narrower query can show them.")
 
 
 def exact_query(units: Iterable[str]) -> Optional[str]:
@@ -83,7 +85,7 @@ class CentralSearch:
         self._config, self._own_last = profile_config, cache(own_last)
         self._newest: dict[str, float] = {}
         self._end: Optional[float] = None
-        self._said, self._closed = "", False
+        self._said, self._closed, self._cut = "", False, False
         self._doors: set[str] = set()
         self._pulled: dict[str, tuple[str, list[dict[str, Any]]]] = {}
         self._left_out: set[tuple[str, Optional[float]]] = set()
@@ -114,7 +116,9 @@ class CentralSearch:
         if len(answers) < len(found):
             self.close(f"none reachable within {WAIT_S:g} s")
             return None
-        self._said = next(filter(None, map(_age_line, answers)), "")
+        self._cut = self._cut or any(one.cut for one in found)      # a later, wider search does not make up for it
+        said = [next(filter(None, map(_age_line, answers)), ""), _CUT if self._cut else ""]
+        self._said = " ".join(filter(None, said))
         self._doors = {answer.door for answer in answers}
         return found
 
@@ -151,9 +155,12 @@ class CentralSearch:
         key_id, key = next(iter(json.loads(Path(doors["keys"]).expanduser().read_text(encoding="utf-8-sig")).items()),
                            ("", ""))
         reads = central_reads(self._config, doors["receiver"], doors.get("copies") or (), key_id, bytes.fromhex(key),
-                              self._held, call=self._call)
+                              self._held, call=self._call, left=self._left)
         assert reads is not None    # central_search() read the same switch
         return reads
+
+    def _left(self) -> float:
+        return (self._end or 0.0) - time.monotonic()
 
     def in_own_store(self, session_id: str) -> bool:
         return self._own_last(session_id) is not None
@@ -169,7 +176,7 @@ class CentralSearch:
               timeout_s: float = 60.0) -> Any:
         """``service.call`` that ends with this tool call's time. On a thread of its own: a socket timeout bounds one
         read, not a name lookup and not a door that sends its answer slowly."""
-        left = min(timeout_s, (self._end or 0.0) - time.monotonic())
+        left = min(timeout_s, self._left())
         if left <= 0:
             raise TimeoutError(f"{WAIT_S:g} s are over")
         answer: Future[Any] = Future()

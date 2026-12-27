@@ -18,7 +18,9 @@ has refused it, or none has taken it ``kanban.loop_host_fallback_minutes`` after
 a loop on this host, and its run says why (:data:`FALLBACK`).
 
 Whatever asked for it, a loop goes to a host only if it can log in to its provider there
-(:func:`hermes_cli.kanban_loop_stub.login_url`): after the loop has said hello nothing brings the card back here.
+(:func:`hermes_cli.kanban_loop_stub.login_url`): after the loop has said hello nothing brings the card back here. A
+provider behind a loopback relay door is there only on the hosts the table says that door answers on: every green host
+for the door in ``Relay door asked``, the named ones for a door with an ``Also answers`` line (t_82e60f3c).
 
 A host loop passes the agent start line (``studio_load``), which protects this host from full loops. With the switch on,
 that exemption ends at ``kanban.worker_loop_max_stubs`` running stubs of the board: past it a start asks the line like
@@ -48,6 +50,7 @@ _HOLDS = re.compile(r"^\| ([^ |]+) \| ok\b", re.MULTILINE)      # the first colu
 _BEHIND = re.compile(r"^Green one deploy behind, at ([0-9a-f]{40}): (.*)$", re.MULTILINE)
 _COMMIT = re.compile(r"^Dispatcher commit: ([0-9a-f]{40})$", re.MULTILINE)
 _DOOR = re.compile(r"^Relay door asked: (\d+)\b", re.MULTILINE)
+_ALSO = re.compile(r"^Also answers: (\d+) \([^)\n]*\) on (.*)$", re.MULTILINE)     # one line per further door
 
 
 def _default_is_host() -> bool:
@@ -188,13 +191,20 @@ def wanted(body: Optional[str], host: Any) -> bool:
     return bool(fit) if isinstance(host, str) else name in fit
 
 
-def _served_there(url: Optional[str]) -> bool:
-    """Whether a pool host serves the provider at ``url``. A loopback one is a relay door each host runs itself, and
-    the readiness table names the only door it asked for."""
+def _also_answers() -> dict[int, frozenset[str]]:
+    """Port of each further relay door the readiness table asked for -> the hosts it answered on."""
+    return {int(port): frozenset(hosts.split(", ")) - {"none"} for port, hosts in _ALSO.findall(_readiness())}
+
+
+def _door_hosts(url: Optional[str]) -> Optional[frozenset[str]]:
+    """The pool hosts that serve the provider at ``url``; None is all of them. A loopback one is a relay door each host
+    runs itself: green covers the door every green host was asked for, and another door only where it answered."""
     if not url:
-        return False
+        return frozenset()
     parts, door = urlsplit(url), _DOOR.search(_readiness())
-    return parts.hostname not in ("127.0.0.1", "localhost", "::1") or door is None or parts.port == int(door[1])
+    if parts.hostname not in ("127.0.0.1", "localhost", "::1") or door is None or parts.port == int(door[1]):
+        return None
+    return _also_answers().get(parts.port or 0, frozenset())
 
 
 def loops_on_host(conn: sqlite3.Connection, task: Any, host: Any) -> bool:
@@ -204,9 +214,15 @@ def loops_on_host(conn: sqlite3.Connection, task: Any, host: Any) -> bool:
         return False
     from hermes_cli.kanban_delegations_board import conn_is_delegations
     from hermes_cli.kanban_loop_stub import login_url, opted_in
+
+    def among(hosts: frozenset[str]) -> bool:
+        return bool(hosts) if isinstance(host, str) else host.name in hosts
+
     left = fit_hosts(task.body) - refused_by(conn, task.id)
-    return (bool(left) if isinstance(host, str) else host.name in left) and (
-        overdue(conn, task.id) is None and not conn_is_delegations(conn) and opted_in(task) and _served_there(login_url(task)))
+    if not among(left) or overdue(conn, task.id) is not None or conn_is_delegations(conn) or not opted_in(task):
+        return False
+    served = _door_hosts(login_url(task))
+    return served is None or among(left & served)
 
 
 def start_note(conn: sqlite3.Connection, task: Any, host: Any) -> tuple[Optional[str], dict]:
@@ -294,13 +310,19 @@ def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: A
                     force_host: Optional[str], studio_loop: bool, cache: dict, conn: sqlite3.Connection,
                     board: Optional[str]) -> Any:
     """The hosts the allocator is asked for: the card's routed hosts ``only`` (None = every pool host), and once one has
-    refused its loop, the :func:`loop_hosts` of them until it is :func:`overdue`. For ``kanban admit --host any``, while :func:`start_hold` holds:
+    refused its loop, the :func:`loop_hosts` of them until it is :func:`overdue`. A green host without the relay door
+    this card's loop calls is left out while another host can run it. For ``kanban admit --host any``, while :func:`start_hold` holds:
     those that ``host_loop`` passes, so that a pick is a start. With none, ``only`` as it was: a loop on this host, which
     a hold refuses with :func:`held_reason`. A pin or an admit to one host is left alone. ``how``: assignee, fallback."""
     if route != "portable" or force_host not in (None, ADMIT_ANY):
         return only
     if fit_hosts(row["body"]) and refused_by(conn, row["id"]) and overdue(conn, row["id"]) is None:
         only = loop_hosts(conn, row, only, plan, how[0], board, cache) or only
+    doorless = green_hosts() - frozenset.intersection(*(_also_answers().values() or [green_hosts()]))
+    if doorless and host_loop(row, route, *how):
+        names = {str(h).lower() for h in (plan.hosts if only is None else only)}
+        only = [n for n, host in plan.hosts.items()
+                if n.lower() in names and (n not in doorless or host_loop(row, host, *how))] or only
     if force_host is None or start_hold(True, studio_loop, cache) is None:
         return only
     names = {str(h).lower() for h in (plan.hosts if only is None else only)}
