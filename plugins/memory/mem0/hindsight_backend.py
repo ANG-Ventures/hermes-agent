@@ -82,8 +82,12 @@ class Closed(RuntimeError):
     """The store refused a retain: a fact of its document was deleted, and that document takes no text any more."""
 
 
-def _way_out(saves: str) -> str:
-    """What the agent that reads a refusal can do about the open save behind it. ``saves``: its state, or several."""
+def _way_out(saves: str, queued: str = "") -> str:
+    """What the agent that reads a refusal can do about the open save behind it. ``saves``: its state, or several. ``queued``: the
+    document of one that waits on this machine. Nothing sends a captured turn while capture is off, so waiting may not end it."""
+    if queued:
+        return (f"ask again later; if it still waits, mem0_delete by id {queued} alone (no delete_linked, no confirm_token) "
+                "drops it and deletes every fact saved with it")
     if "failed" in saves or "cancelled" in saves:
         return "that save does not end by itself: mem0_delete by this id alone (no delete_linked, no confirm_token) deletes this memory and drops that save"
     return "that save ends by itself: ask again later"
@@ -94,8 +98,8 @@ class KeptLive(RuntimeError):
 
     kept = rejected = True
 
-    def __init__(self, saves: str = ""):
-        super().__init__(f"left alone: a save of it is {saves}; {_way_out(saves)}" if saves else "left alone: it is live, so nothing replaced it for good")
+    def __init__(self, saves: str = "", queued: str = ""):
+        super().__init__(f"left alone: a save of it is {saves}; {_way_out(saves, queued)}" if saves else "left alone: it is live, so nothing replaced it for good")
 
 
 class Changed(RuntimeError):
@@ -105,10 +109,10 @@ class Changed(RuntimeError):
     rejected = True
     shown = 300   # how much of the message a reply shows: the way out comes last
 
-    def __init__(self, saves: str = ""):
+    def __init__(self, saves: str = "", queued: str = ""):
         super().__init__("refused (HTTP 409): " + (f"a save of this memory is {saves}" if saves else
                          "this memory changed since the delete was confirmed") + ", so it was not deleted"
-                         + (f"; {_way_out(saves)}" if saves else ""))
+                         + (f"; {_way_out(saves, queued)}" if saves else ""))
 
 
 class FactGone(RuntimeError):
@@ -560,7 +564,7 @@ class HindsightClient(_DirectRestMem0Client):
         confirmed: it is not taken out, and the memory is left alone."""
         self._require_writable()
         if terms and self.has_queued(doc):
-            raise (KeptLive if terms.get("linked") else Changed)("queued on this machine")
+            raise (KeptLive if terms.get("linked") else Changed)("queued on this machine", doc)
         held = 0.0 if terms else self._hold_queued(doc, erase=erase)
         if held is None:
             return False

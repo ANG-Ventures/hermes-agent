@@ -127,7 +127,8 @@ def test_a_delete_confirmed_in_one_version_leaves_a_save_that_waits_for_the_dele
 
 
 @pytest.mark.parametrize("state, way_out", [
-    *((s, "ends by itself: ask again later") for s in ("pending", "processing", "queued on this machine")),
+    *((s, "ends by itself: ask again later") for s in ("pending", "processing")),
+    ("queued on this machine", "mem0_delete by id turn alone (no delete_linked, no confirm_token) drops it and deletes every fact saved with it"),
     *((s, "(no delete_linked, no confirm_token) deletes this memory and drops that save")
       for s in ("failed", "cancelled", "cancelled, failed, pending, processing"))])
 @pytest.mark.parametrize("how", ["linked", "confirmed", "filter"])
@@ -146,6 +147,24 @@ def test_a_delete_under_terms_leaves_an_open_save_and_says_its_state_and_the_way
     assert row["outcome"] == ("kept_live" if linked else "fail") and f"a save of {'it' if linked else 'this memory'} is {state}" in str(row)
     assert (row["note"] if linked else row["error"]).endswith(way_out)
     assert "queued_save_dropped" not in row and hs.live("turn") == ["one"] and (not here or left() == 1)
+
+
+def test_the_way_out_works_for_a_turn_that_waits_here_while_capture_is_off(stores, make):
+    _, hs, _ = stores
+    p, doc = make("hindsight", hindsight_curate=True, capture="off"), "d" * 64   # as long as a real one: the reply cuts an error
+    hs.retain({"document_id": doc, "content": "the door code is 1\nanother fact"})
+    queue = CaptureQueue(cp.default_queue_path())
+    assert queue.enqueue(doc, {"text": "text"}, kind="turn", target=p._get_client()._target)
+    asked = {"filter": "door code"}
+    token = _call(p, "mem0_delete", **asked)["confirm_token"]
+    row, = _call(p, "mem0_delete", **asked, confirm_token=token)["results"]
+    assert row["id"].startswith("fact:") and row["outcome"] == "fail" and "ends by itself" not in row["error"]
+    assert f"mem0_delete by id {doc} alone" in row["error"] and row["error"].endswith("deletes every fact saved with it")
+    _drain(p._get_capture_pipeline())
+    assert queue.counts()["pending"] == 1 and len(hs.live(doc)) == 2   # waiting did not end it
+    out = _call(p, "mem0_delete", memory_id=doc)
+    assert out["deleted"] == 1 and out["results"][0]["queued_save_dropped"] is True
+    assert queue.counts().get("pending", 0) == 0 and doc not in hs.docs
 
 
 @pytest.mark.parametrize("step", ["GET", "PATCH"])
