@@ -53,8 +53,7 @@ def test_tagged_or_vendor_row_key_is_found_behind_a_route_prefix(home, key, mode
     _rows(home, {key: {"tier": "flagship"}})
     with pytest.raises(CronFlagshipRefused):
         admit("j", model, None)
-    if key.endswith(":free"):  # the untagged sibling is another id
-        assert mp.flagship_model_match(NEW, {}) is None
+    assert mp.flagship_model_match(NEW, {}) == "tier: flagship"  # a tag is a price plan, not another model
 
 
 @pytest.mark.parametrize("key, model, provider", [
@@ -77,11 +76,17 @@ def test_the_id_a_provider_turns_the_name_into_is_checked(home, key, model, prov
 @pytest.mark.parametrize("model", [
     "anthropic/claude-nova-9-1:free", "anthropic/claude-nova-9.1:free", "anthropic/claude-nova-9-1-20270101:free",
     "custom:anthropic/claude-nova-9-1-20270101:free", "openrouter/anthropic/claude-nova-9.1-20270101:free",
+    "claude-nova-9-1", "claude-nova-9.1", "claude-nova-9-1-20261227", "anthropic/claude-nova-9.1",
+    "claude-nova-9.1:beta",
 ])
-def test_vendor_and_tag_row_covers_dotted_and_dated_spellings(home, key, model):
-    _rows(home, {key: {"tier": "flagship"}})
+def test_vendor_and_tag_row_covers_every_spelling_tagged_or_not(home, key, model):
+    _rows(home, {key: {"tier": "flagship"}, "claude-nova-9-1": {"tier": "standard"}})
     with pytest.raises(CronFlagshipRefused):
         admit("j", model, None)
+    with pytest.raises(ValueError, match="orchestrator-only"):
+        mp.validate_worker_model(model, config={})
+    for other in (f"{NEW}:free", "claude-nova-9-2:free", "claude-nova-9-2", "free"):
+        assert mp.flagship_model_match(other, {}) is None
 
 
 @pytest.mark.parametrize("key, model", [
@@ -146,13 +151,40 @@ def test_configured_list_is_the_whole_ban_for_workers_but_not_for_crons(home, wo
 
 
 @pytest.mark.parametrize("text", ["{torn", "[]", '{"models": {"gpt-9-nova": {"tier": 3}}}', None])
-def test_unreadable_view_leaves_the_word_test(home, text):
+def test_view_never_read_well_leaves_the_word_test(home, text):
     path = home / "config" / "model-meta.json"
     path.unlink()
     if text is not None:
         path.write_text(text)
     assert mp.flagship_model_match(NEW, {}) is None
     assert mp.flagship_model_match("claude-fable-5-2", {}) == "fable"
+
+
+@pytest.mark.parametrize("text", [
+    "{torn", "[]", "{}", '{"models": []}', '{"models": {}}', '{"models": {"gpt-9-nova": 3}}', None,
+    *(json.dumps({"models": {NEW: {"tier": tier}}}) for tier in (3, None, "", ["flagship"])),
+])
+def test_bad_registry_keeps_the_last_good_tiers(home, text):
+    from hermes_cli.model_registry import registry_context_length
+
+    path = home / "config" / "model-meta.json"
+    assert registry_context_length("gpt-9-sol") == 1000  # any reader of the view primes the tiers
+    for _ in range(2):  # a second bad read does not lose them either
+        path.unlink(missing_ok=True)
+        if text is not None:
+            path.write_text(text)
+        assert mp.flagship_model_match(NEW, {}) == "tier: flagship"
+        with pytest.raises(CronFlagshipRefused):
+            admit("j", NEW, None)
+        assert mp.flagship_model_match("gpt-9-sol", {}) is None
+    _rows(home, {NEW: {"context": 1000}})  # a good registry without the tier lifts the ban
+    assert mp.flagship_model_match(NEW, {}) is None
+
+
+def test_one_bad_row_leaves_the_other_rows_as_written(home):
+    assert mp.flagship_model_match(NEW, {})
+    _rows(home, {NEW: {"tier": 3}, "gpt-9-sol": {"tier": "flagship"}, "claude-nova-9-1": {}})
+    assert [bool(mp.flagship_model_match(m, {})) for m in (NEW, "gpt-9-sol", "claude-nova-9-1")] == [True, True, False]
 
 
 def test_profile_allowance_covers_a_tier_flagship_default(home):

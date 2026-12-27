@@ -520,8 +520,35 @@ def slot_store_note(requested: Optional[str], stored: Optional[str],
             f" ({keep} keeps the literal id)") if slot else None
 
 
+#: ``home root -> {row key: tier}``, the last tiers read well. Unlike ``_view_memo`` a missing or misshapen file
+#: leaves it: a bad registry must not lift a ban (t_e2ff2e1c).
+_tier_memo: dict[str, dict[str, str]] = {}
+
+
+def _remember_tiers(table: Any) -> None:
+    """Record the tier of each row in ``_tier_memo``. A row whose tier cannot be read keeps its last one; a
+    ``table`` with no rows changes nothing."""
+    from hermes_constants import get_default_hermes_root
+
+    if not isinstance(table, dict) or not table:
+        return
+    root = str(get_default_hermes_root())
+    last, tiers = _tier_memo.get(root, {}), {}
+    for key, row in table.items():
+        key = key.strip().lower()
+        if isinstance(row, dict) and "tier" not in row:
+            continue
+        tier = row["tier"] if isinstance(row, dict) else None
+        if isinstance(tier, str) and tier.strip():
+            tiers[key] = tier.strip().lower()
+        elif key in last:
+            tiers[key] = last[key]
+    _tier_memo[root] = tiers
+
+
 def _parse_meta_view(data: Any) -> dict[str, dict]:
     table = data.get("models") if isinstance(data, dict) else None
+    _remember_tiers(table)
     if not isinstance(table, dict):
         return {}
     return {k.strip().lower(): v for k, v in table.items() if isinstance(k, str) and isinstance(v, dict)}
@@ -656,7 +683,7 @@ def _provider_spellings(model: str, provider: Optional[str]) -> list[str]:
 
 def _tier_names(model: str, provider: Optional[str]) -> list[str]:
     """Every row key ``model`` may be listed under, the most specific first. A ``:`` splits off a provider only
-    where ``/model`` does, else it starts the id's tag; a tag is never an id of its own."""
+    where ``/model`` does, else it starts the id's tag. Only the id is looked up, with and without it."""
     from agent.model_identity import _spellings
     from agent.model_metadata import strip_codex_context_variant_suffix
     from hermes_cli.models import parse_model_input
@@ -679,19 +706,24 @@ def registry_tier(model: Optional[str], provider: Optional[str] = None) -> Optio
 
     Unlike the facts above, a BUILT-IN id's row counts: no built-in table holds a tier, so skipping the
     row would lift the ban on the day the id gets a built-in price. A slot resolves first; a ``lane/`` or
-    ``provider:`` prefix and a ``:tag`` may be there or not; the declared spellings of an id (dotted, dated,
-    ``-900k``) and the id ``provider`` turns it into (any provider when None) read its row."""
+    ``provider:`` prefix may be there or not; the declared spellings of an id (dotted, dated, ``-900k``) and
+    the id ``provider`` turns it into (any provider when None) read its row. A ``:tag`` is a price plan of the
+    same model, so it counts neither in ``model`` nor in a row key; when rows disagree, ``flagship`` wins.
+    A view gone bad keeps the last tiers this process read (``_tier_memo``)."""
     from agent.model_identity import _CLAUDE_DOTTED_RE
+    from hermes_constants import get_default_hermes_root
 
     def undotted(name: str) -> str:  # a row key may be the dotted spelling too
         return _CLAUDE_DOTTED_RE.sub(r"\1-\2", name) if "claude-" in name else name
 
-    tiers = {undotted(key): row["tier"].strip().lower() for key, row in model_meta_view().items()
-             if isinstance(row.get("tier"), str) and row["tier"].strip()}
-    if not tiers or not isinstance(model, str) or not model.strip():
+    model_meta_view()  # reads the file when it changed, which updates the memo
+    rows = _tier_memo.get(str(get_default_hermes_root()))
+    if not rows or not isinstance(model, str) or not model.strip():
         return None
-    names = _tier_names(str(slot_resolve(model)[0]).strip().lower(), provider)
-    return next((tiers[name] for name in map(undotted, names) if name in tiers), None)
+    names = set(map(undotted, _tier_names(str(slot_resolve(model)[0]).strip().lower(), provider)))
+    found = [tier for key, tier in rows.items()
+             if not names.isdisjoint((undotted(key), undotted(re.sub(r":[^/]*$", "", key))))]
+    return "flagship" if "flagship" in found else next(iter(found), None)
 
 
 __all__ = [
