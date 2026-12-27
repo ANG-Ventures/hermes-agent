@@ -30,6 +30,7 @@ def test_unknown_write_is_never_credited_or_hidden(content):
 @pytest.mark.parametrize("result", ["read receipt", DANGLING_NOTICES[0], "[Command interrupted]",
                                      '{"status":"cancelled"}', '{"exit_code":124}', None])
 async def test_progress_not_empty_recovery_renews_once(tmp_path, monkeypatch, mode, result):
+    (tmp_path / "config.yaml").write_text("agent:\n  auto_resume_max_attempts_per_turn: 1\n", encoding="utf-8")  # one credit per checkpoint
     monkeypatch.setenv("HERMES_RESUME_INTERRUPTED_TURNS", mode)
     first, _, db = _runner(tmp_path, monkeypatch)
     entry = _entry(first)
