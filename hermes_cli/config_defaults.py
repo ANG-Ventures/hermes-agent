@@ -321,14 +321,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "restart_loop_window_secs": 300,
         # How many consecutive boot auto-resumes of the SAME session may be
         # scheduled before the gateway stops resuming it and clears the marker.
-        # The other two knobs above bound a session that keeps KILLING the
-        # gateway; this one bounds a session that merely keeps being replayed —
-        # on 2026-09-20 one dead Discord session replayed its full ~450k-char
-        # history across ten overnight boots (~4.5M tokens) because nothing
-        # counted resumes per session across boots. Forward progress on a
-        # resumed turn resets the counter, so only fruitless resumes accumulate.
+        # The two knobs above bound a session that keeps KILLING the gateway; this
+        # one bounds a session that merely keeps being replayed. Forward progress
+        # on a resumed turn resets the counter.
         # Clamped to [0, 100]; 0 disables the cap.
         "auto_resume_max_attempts": 3,
+        # How many times resume_interrupted_turns: always continues ONE turn that is
+        # cut again before it completes a tool call; then prompt. Clamped to [1, 100].
+        "auto_resume_max_attempts_per_turn": 3,
         # Clear resume_pending flags that remain stale for at least one day
         # (or six auto-continue freshness windows). The routing entry and
         # transcript remain available; only the dead recovery marker clears.
@@ -337,11 +337,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # "prompt" preserves the transcript and asks before continuing (safe
         # default). "auto" continues once when the persisted tail is mechanically
         # safe; ambiguous/mutating tails still fail closed to prompt. "always"
-        # continues once even past an incomplete/unclassified tool call at the
-        # tail (operator policy: an interrupted sibling turn resumes unattended);
-        # the structural guards (messaging surfaces only, stable rowid, once-ever
-        # per turn, finished-work skip) still apply. Read once at gateway
-        # startup, so changing it takes effect after a gateway restart.
+        # continues even past an incomplete/unclassified tool call at the tail
+        # (operator policy: an interrupted sibling turn resumes unattended), up to
+        # auto_resume_max_attempts_per_turn times without progress; the structural
+        # guards (messaging surfaces only, stable rowid, finished-work skip) still
+        # apply. Read once at startup: a change takes effect after a gateway restart.
         "resume_interrupted_turns": "prompt",
         # Stored reasoning is replayed to every provider that can read it by default. This flag
         # only adds the must-echo " " pad on reasoning-less tool-call turns, which DeepSeek,

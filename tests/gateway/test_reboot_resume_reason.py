@@ -35,11 +35,11 @@ from datetime import datetime, timedelta
 
 import pytest
 
+from gateway.auto_resume import _resume_reason_phrase
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.run import (
     _AGENT_PENDING_SENTINEL,
     GatewayRunner,
-    _resume_reason_phrase,
 )
 from gateway.session import SessionSource, SessionStore
 from tests.gateway.restart_test_helpers import make_restart_runner
