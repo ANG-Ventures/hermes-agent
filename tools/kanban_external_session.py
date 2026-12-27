@@ -15,6 +15,11 @@ import re
 import uuid
 from typing import Any, Optional
 
+from hermes_cli import kanban_coordinator
+from hermes_cli.config import load_config_readonly
+from hermes_cli.kanban_db import OPERATOR_HOME_SESSION
+from hermes_cli.kanban_identity import worker_ancestor_profile
+
 HARNESSES = ("claude-code", "codex", "agy", "grok", "pi", "opencode")
 
 BOARD_TOOLS = (
@@ -53,9 +58,7 @@ def in_worker_session() -> bool:
     """
     if any(os.environ.get(name) for name in _WORKER_MARKERS):
         return True
-    import psutil
-
-    from hermes_cli.kanban_identity import worker_ancestor_profile
+    import psutil  # health: allow PLC0415 -- not installed on Android, and only this server asks
 
     for parent in psutil.Process().parents():
         try:
@@ -69,16 +72,11 @@ def in_worker_session() -> bool:
 
 def enabled() -> bool:
     """The kill switch, read on every call so it also stops a session that is already open."""
-    from hermes_cli.config import load_config_readonly
-
     return (load_config_readonly().get("kanban") or {}).get("external_sessions", True) is not False
 
 
 def start(harness: str) -> str:
     """Give this process its session id. An inherited Hermes chat identity is dropped: it is not this session's."""
-    from hermes_cli import kanban_coordinator
-    from hermes_cli.kanban_db import OPERATOR_HOME_SESSION
-
     for name in [n for n in os.environ if n.startswith("HERMES_SESSION_")]:
         del os.environ[name]
     session_id = f"mcp-{harness}-{uuid.uuid4().hex[:12]}"
@@ -92,6 +90,4 @@ def with_home(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
     """A create that names no home is homed to the operator; a homed parent still wins."""
     if tool_name != "kanban_create" or args.get("unhomed"):
         return args
-    from hermes_cli.kanban_db import OPERATOR_HOME_SESSION
-
     return {**args, "session_id": OPERATOR_HOME_SESSION}

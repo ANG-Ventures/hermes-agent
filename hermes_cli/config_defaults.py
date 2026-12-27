@@ -2700,12 +2700,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Minutes an unclaimed review card may sit before it is reported
         # stale. Non-positive/invalid values fall back to 30.
         "review_stale_minutes": 30,
-        # Cross-session card mutation guard: "refuse" (default) blocks
-        # mutating a card homed in another session; "warn" lets it proceed
-        # with one stderr line. Any other value means "refuse".
+        # Mutating another session's card: "refuse" (also any unknown value), or "warn": allowed, one stderr line.
         "home_guard": "refuse",
-        # Sessions in other harnesses (Claude Code, Codex, ...) on the board through
-        # ``hermes_tools_mcp_server --kanban-only``. False stops them at their next call.
+        # Claude Code, Codex, ... on the board (``hermes_tools_mcp_server --kanban-only``); False stops them.
         "external_sessions": True,
         # create / edit --body refuse a body whose Done/close line waits on a green main CI run or train
         # (hermes_cli/kanban_close_on_main.py, t_8236e5d7). "off" = the kill switch.
