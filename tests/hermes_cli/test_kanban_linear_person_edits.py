@@ -14,7 +14,7 @@ from tests.hermes_cli.linear_fake import ME, OTHER_TEAM, PERSON, TOO_MANY, Clock
 from tests.hermes_cli.test_kanban_linear_b2 import _id, _linear_home
 from tests.hermes_cli.test_kanban_linear_comment_attribution import ATTR
 from tests.hermes_cli.test_kanban_linear_large_enrollment import LARGE_SOURCE
-from tests.hermes_cli.test_kanban_linear_masked_texts import BODY as SECRET_BODY, VALUE
+from tests.hermes_cli.test_kanban_linear_masked_texts import BODY as SECRET_BODY, LINE, VALUE
 from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE, _board as _native_board, _candidate, _native
 from tests.hermes_cli.test_kanban_linear_panel import PANEL
 from tests.hermes_cli.test_kanban_linear_split_index import _board as _split_board, _cold
@@ -30,10 +30,11 @@ HOLD = "On hold: "
 class Board:
     """One card, confirmed in Linear at priority 75 (bucket 2). ``split``: the profile the real boards have."""
 
-    def __init__(self, tmp_path, monkeypatch, *, split=False, on=True, send="deferred"):
+    def __init__(self, tmp_path, monkeypatch, *, split=False, on=True, send="deferred", comments=1, extra=""):
         self.tmp_path, self.monkeypatch, self.split = tmp_path, monkeypatch, split
         if split:
-            self.fake = _split_board(tmp_path, monkeypatch, [1], extra=KEY if on else "", authors=("lane-a",))
+            self.fake = _split_board(tmp_path, monkeypatch, [comments], extra=(KEY if on else "") + extra,
+                                     authors=("lane-a",))
             self.card = "t_00000000"
         else:
             self.fake = FakeLinear()
@@ -747,6 +748,29 @@ def test_a_text_the_board_refuses_is_held_not_dropped(b):
     assert (b.local[0], b.issue[0]) == (OLD, HUMAN)
 
 
+def test_a_persons_title_the_send_filter_refuses_is_held_and_its_correction_merges(b):
+    """Taken into the card, it would keep the agent's description from ever leaving, with no hold that says so."""
+    title = LINE if b.split else "Quarterly plan for Dana"
+    b.edit("--body", "alpha step")
+    b.fake.person_edit(b.iid, title=title)
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] and b.state == lo.CONFLICT
+    assert (b.local[:2], b.issue[:2]) == ((OLD, "alpha step"), (title, "alpha note"))
+    (said,) = b.said()
+    assert "linear-release" in said and title not in said
+    b.fake.person_edit(b.iid, title=HUMAN)                          # the person takes the refused words out
+    assert b.run("linear-release", b.card, "--stands", "person")["exit"] == 0 and b.sync()["exit"] == 0
+    assert b.local[:2] == b.issue[:2] == (HUMAN, "alpha step") and b.state == lo.CONFIRMED
+
+
+def test_a_title_the_send_filter_refuses_beside_a_priority_edit_is_taken(b):
+    """No text of ours is unsent, so none is sent and the filter has nothing to refuse."""
+    title = LINE if b.split else "Quarterly plan for Dana"
+    b.edit("--priority", "40")
+    b.fake.person_edit(b.iid, title=title)
+    step = b.sync()
+    assert b.held == [] and b.local[0] == b.issue[0] == title, step
+
+
 def test_the_claim_door_merges_too(b):
     b.edit("--body", "alpha step")
     b.fake.person_edit(b.iid, title=HUMAN)
@@ -830,7 +854,7 @@ def test_a_hold_is_said_once_on_the_issue_with_the_way_out(b):
     for _ in range(3):
         assert b.sync()["exit"] == 3
     (said,) = b.said()
-    assert "the title changed" in said.lower() and AGENT in said
+    assert "The title here in Linear and on the kanban board are not the same" in said and AGENT in said
     for stands in ("person", "agent"):
         assert f"`hermes kanban linear-release {b.card} --stands {stands}`" in said
     assert b.notes() == []                                         # our own words never come back as a person's

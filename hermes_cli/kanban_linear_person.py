@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_out as lo
-from hermes_cli import linear_client as lc
+from hermes_cli import kanban_linear_parts as pt, linear_client as lc
 from hermes_cli.kanban_linear_unarchive import ISSUE_ID_OPS
 
 MOVED = "newer_write"                     # the card changed on the board while a person's edit was being taken
@@ -28,6 +28,8 @@ REFUSED = "linear_comment_put_back_refused"   # the event of :func:`give_up`
 _UNSAID = "unsaid:"                       # + the id of a hold's comment Linear has not confirmed (+ ":" + the digest of
                                           # the text it refused)
 _SHOWN = 6000                             # characters of a board text shown in a hold's comment
+_PLACES = ("query CommentPlaces($comments: [ID!], $n: Int!) { comments(first: $n, includeArchived: true, filter: { id: {"
+           " in: $comments } }) { nodes { id archivedAt issue { id archivedAt } } } }")
 _ACK = {"title": ("title_hash", 0), "body": ("body_hash", 1), "status": ("status", 2), "priority": ("priority", 3)}
 
 
@@ -36,6 +38,9 @@ class CommentChanges:
     """What a read of an issue shows of its known comments."""
     withdrawn: tuple = ()   # Linear ids of people's comments that are gone
     ours: tuple = ()        # (local id, what Linear holds) of comments of ours that no longer hold what we sent
+
+    def __bool__(self) -> bool:
+        return bool(self.withdrawn or self.ours)
 
 
 # --- fields -----------------------------------------------------------------------------------------------------------
@@ -186,6 +191,7 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
     ``(rev, remote, (status, reason))`` to stop. What only a person changed is taken into the card, and so is their
     priority; what both sides now agree on becomes the confirmed baseline. A field both changed stays as it is on both
     sides, for the caller to hold."""
+    from hermes_cli.kanban_linear_transport import LinearError, TransportRefused
     same = rev, remote, None
     found, mine = lo._guarded(remote), lo._guarded(rev.payload)
     if rev.kind != "card" or not remote or found is None or mine is None or lo._matches(remote, rev.payload) \
@@ -210,9 +216,12 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
             return same   # a mark was changed: which hidden line ends the person's text keeps is not known, so it is held
         live = {**live, **lo._text_values({f: take.get(f, found[f]) for f in lo.GUARDED}, state["body"], remote=True)}
         try:
+            if any(theirs[f] != ours[f] for f in lo.TEXT_FIELDS if f not in take) \
+                    and transport.refused_texts("card", rev.key, {**state, **take}, True):
+                return same   # held: once taken, a text the send filter refuses keeps the agent's from ever leaving
             if not _take(conn, rev.key, state, take, getattr(transport, "editors", {}).get(rev.remote_id, "unknown")):
                 return rev, remote, (lo.PENDING, MOVED)
-        except ValueError:
+        except (ValueError, TransportRefused):
             return same   # the board may not hold this text: both stay where they are, held
     settled = {f: live[f] for f in lo.GUARDED if f not in clash and (f in person or f in lo.TEXT_FIELDS)}
     with kb.write_txn(conn):
@@ -230,7 +239,6 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
     refused = lo._refusal(conn, transport, rev)   # a person's text goes into our record: judged like any other
     if refused:
         return rev, remote, (lo.PENDING, refused)
-    from hermes_cli.kanban_linear_transport import LinearError
     try:
         return rev, transport.read(rev.kind, rev.remote_id), None   # the same reply, against the card as it is now
     except (LinearError, OSError):
@@ -272,8 +280,8 @@ def _hold_text(conn: sqlite3.Connection, transport: Any, card: str, rid: str, re
     fields = [f for f in lo.TEXT_FIELDS if f in reason.split()]
     names = {"title": "title", "body": "description"}
     if fields:
-        what = (f"The {' and the '.join(names[f] for f in fields)} changed here in Linear and on the kanban board at the "
-                "same time, to different text.")
+        what = (f"The {' and the '.join(names[f] for f in fields)} here in Linear and on the kanban board are not the same, "
+                "and both sides were edited since they last were.")
     else:
         what = "The text of this issue is not the text the kanban board sent."
     text = (f"On hold: {what} Nothing was overwritten: this issue keeps its text and the board keeps its own. Until the "
@@ -368,7 +376,8 @@ def note_changes(conn: sqlite3.Connection, enr: Any, it: Any, card: str, report:
     changed = [(c.comment_id, c.author, _digest(c.body), f"Edited in Linear: {c.body}") for c in it.comments
                if c.comment_id in seen and seen[c.comment_id][2] != _digest(c.body)]
     changed += [(cid, (seen[cid][1] or "unknown").removeprefix("linear:"), "withdrawn",
-                 f"Withdrawn in Linear: comment {seen[cid][0]}") for cid in it.comment_changes.withdrawn if cid in seen]
+                 f"Withdrawn in Linear: comment {seen[cid][0]}") for cid in it.comment_changes.withdrawn
+                if cid in seen and seen[cid][2] != "withdrawn"]   # each issue of the card may say so
     for cid, author, now, text in changed:
         try:
             note = li.RemoteComment(f"{cid}:{seen[cid][3] + 1}:{now}", author, text)
@@ -469,6 +478,8 @@ class PersonEdits:
         return True   # also when it was there already: an earlier send whose reply was lost
 
     def _comment_changes(self: Any, n: dict, card: str, rid: str, meta: dict, listed: list) -> CommentChanges:
+        """``meta``: the record on issue ``n`` that indexes our comments there. ``rid``: the card's remote id when ``n`` is
+        its own issue, '' for a further part: who changed that did not change the card."""
         from hermes_cli.kanban_linear_transport import COMMENT_EXACT_V1, _comment_digest
         people = [h for h in (n.get("history") or {}).get("nodes") or []
                   if (h.get("actor") or {}).get("id") not in (None, self.me)]
@@ -483,15 +494,31 @@ class PersonEdits:
             if digest and (c.get("user") or {}).get("id") == self.me and digest != _comment_digest(c.get("body") or ""):
                 ours.append((key, c.get("body") or ""))
         there = {c["id"] for c in listed}
-        gone = tuple(cid for cid, (*_, last, _n) in _last_seen(self.conn, card).items()
-                     if cid not in there and last != "withdrawn")
-        return CommentChanges(gone, tuple(ours))
+        gone = [cid for cid, (*_, last, _n) in _last_seen(self.conn, card).items() if cid not in there and last != "withdrawn"]
+        return CommentChanges(tuple(self._not_elsewhere(card, gone)), tuple(ours))
+
+    def _not_elsewhere(self: Any, card: str, missing: list) -> list:
+        """Of people's comments that an issue of ``card`` does not list, those on none of its issues. The board does not know
+        which part (kanban_linear_parts) a person wrote on, so a card with parts asks Linear for them by id."""
+        from hermes_cli.kanban_linear_transport import PAGE, LinearError
+        if not missing or pt.last_part(self.conn, card) == 1:
+            return missing
+        there: set = set()
+        for at in range(0, len(missing), PAGE):
+            ids = missing[at:at + PAGE]
+            data, err, _ = self._request("CommentPlaces", _PLACES, {"comments": ids, "n": len(ids)})
+            nodes = (data.get("comments") or {}).get("nodes")
+            if err or not isinstance(nodes, list):
+                raise LinearError("CommentPlaces: read failed")
+            # An archived comment is gone, unless its issue is archived too: Linear does that to a done part by itself.
+            there |= {c["id"] for c in nodes if not c.get("archivedAt") or (c.get("issue") or {}).get("archivedAt")}
+        return [cid for cid in missing if cid not in there]
 
     def _comment_edited(self: Any, node: dict, key: str, cid: str, card: str, body: str) -> bool:
         """``node``, our comment, held exactly ``body`` once (its index entry is written on that proof alone)."""
         from hermes_cli.kanban_linear_transport import TransportRefused
         try:
-            index = self._comment_binding(node["issue"], card).get("comments")
+            index = self._home_index(node["issue"], self._comment_home(card, key)[0])
         except TransportRefused:
             return False
         return self._entry_holds(index.get(key) if isinstance(index, dict) else None, cid, body)
@@ -519,7 +546,7 @@ class PersonEdits:
         st = rev.payload["state"]
         body = self._comment_body(rev.key, st["body"])
         try:
-            issue = self._issue(self._card_iid(st["task_id"]))
+            issue = self._issue(self._comment_home(st["task_id"], rev.key)[1])
         except TransportRefused:
             return False
         return issue is not None and self._comment_edited({"issue": issue}, rev.key, linear_id(rev.remote_id), st["task_id"], body)

@@ -79,6 +79,10 @@ def _last(conn: sqlite3.Connection, card: str) -> tuple[int, bool, bool]:
     return (int(row[0]), bool(row[1]), bool(row[2])) if row else (1, False, True)
 
 
+def last_part(conn: sqlite3.Connection, card: str) -> int:
+    return _last(conn, card)[0]
+
+
 def is_made(conn: sqlite3.Connection, card: str, part: int) -> bool:
     """This enrolment saw a comment of ours in that part: it is not made again, whatever a read says now."""
     row = conn.execute(f"SELECT made FROM {PARTS} WHERE card = ? AND part = ?", (card, part)).fetchone()

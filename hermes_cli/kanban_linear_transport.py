@@ -1836,8 +1836,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             body = self._comment_body(key, local.get("body"))
             home, iid = self._comment_home(card, key)
             issue = self._verify_comment(node, cid, iid, body)
-            index = (self._comment_binding(issue, card) if home == card else self._part_record(issue, home) or {}
-                     ).get("comments", {})
+            index = self._home_index(issue, home)
             if isinstance(index, dict) and (key not in index or not self._part_listed(card, key)):
                 return {"comment_index_missing": True}  # not confirmation; try repairing the index
             if not isinstance(index, dict):
@@ -2170,7 +2169,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         if not edited and not li.text_moved(self.conn, task, title, description, (local or {}).get("body")):
             title = description = None
         if (not native and not edited and title is None and not comments and not kept and not request
-                and not (changes and (changes.withdrawn or changes.ours))):
+                and not changes):
             return None  # a native record also rechecks its staged admission and local identity
         if kept or (self.live_panel and not by_other):
             actor = next((h["actor"]["id"] for h in sorted(history, key=lambda h: h.get("createdAt") or "",

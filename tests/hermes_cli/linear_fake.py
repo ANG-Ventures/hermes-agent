@@ -264,6 +264,12 @@ class FakeLinear:
                     for cid in v["comments"] or [] for c in [self.comments.get(cid)] if c]
         return {"issues": {"nodes": issues[:v["ni"]]}, "comments": {"nodes": comments[:v["nc"]]}}, None
 
+    def _CommentPlaces(self, v):
+        """t_5ec46d74: which of a card's comments are still somewhere; one that does not exist is simply absent."""
+        return {"comments": {"nodes": [{"id": c["id"], "archivedAt": c.get("archivedAt"), "issue": {
+            "id": c["issue"], "archivedAt": self.issues[c["issue"]].get("archivedAt")}}
+            for cid in v["comments"] for c in [self.comments.get(cid)] if c][:v["n"]]}}, None
+
     def _PanelIssues(self, v):
         """t_3fe03113: the live panel's read. An issue that is gone or in another team is absent, not an error."""
         return {"issues": {"nodes": [{"id": i, "team": {"id": v["team"]}} for i in v["ids"]
