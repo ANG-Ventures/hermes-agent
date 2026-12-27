@@ -1231,7 +1231,13 @@ class WebSocketRelayTransport:
             return
         from gateway.session_ingress_context import relay_callback
         event = _event_from_wire(frame.get("event", {}))
-        setattr(event, "_relay_link", self._ws)  # what a RedeliveryNeeded names
+        buffer_id = frame.get("bufferId")
+        link = self._ws if buffer_id else None  # what a RedeliveryNeeded names
+        if buffer_id and link is self._dropped_link:
+            # The close of this link is on its way, and the connector gives this frame again on the next, behind
+            # the ones it has no ACK for: admitted now, it would run before them.
+            return
+        setattr(event, "_relay_link", link)
         try:
             with relay_callback(self, event):
                 admitting = await self._inbound(event)
@@ -1242,8 +1248,12 @@ class WebSocketRelayTransport:
             return
         # A replayed buffered delivery carries a bufferId; ack AFTER the handler
         # has taken it so the connector advances its cursor (no dup).
-        buffer_id = frame.get("bufferId")
         if admitting is not None:
+            if buffer_id and link is self._dropped_link:
+                # The link was dropped while the handler prepared this frame (its media): the same as above, and
+                # the admission, which has not run a step yet, never does.
+                admitting.cancel()
+                return
             # Admitted off this reader (plugin hooks may await a send only this reader answers).
             admitting.add_done_callback(lambda done: self._ack_admitted(done, buffer_id, event.source))
         elif buffer_id:

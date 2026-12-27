@@ -14,14 +14,28 @@
 The secret both sides share is ``GATEWAY_RELAY_SECRET`` in ``.env``. The ``holder`` block and the secret do nothing
 while ``connection`` is not ``holder``. A switch that cannot work (a value missing, another relay in use) is logged
 as an error and the connection stays local: a mistyped key must not leave the bot deaf.
+
+Settings that cannot be read just now are another matter: a gateway behind a holder that connected by itself would
+put the bot online twice. So a failed read changes nothing. The asker gets the last answer the settings gave: this
+process's, or the one ``discord_holder.json`` in the home keeps from the process before it (the gateway writes it,
+off its loop, at its start and after each reconcile's load: :func:`remember`). The gateway asks again on its next
+watcher ticks, then less and less often, until a read works (``gateway.run_platform_reconcile``). A config.yaml that named a holder and is now
+empty or gone counts as such a read (half a write), so going back is ``connection: local``, written out. Only a
+home's first read ever has no last answer: when that one fails, the gateway connects by itself until the next
+tick's read works. When the kept answer is there and cannot be read either (too many open files takes both),
+nobody knows who has the connection, and that load opens none (:data:`NOT_KNOWN`). A home with no kept answer
+never named a holder, and connects by itself whatever fails.
 """
 
 from __future__ import annotations
 
+import copy
+import json
 import logging
 import os
 import re
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from hermes_cli.urllib_security import require_tls_or_loopback
@@ -30,8 +44,10 @@ logger = logging.getLogger("gateway.relay")
 
 #: Set by the loader in Discord's ``extra`` when a holder is in effect.
 THROUGH_HOLDER = "_through_holder"
+#: The file in a home that keeps the holder its settings last named, for the next process: absent for ``local``.
+LAST_ANSWER_FILE = "discord_holder.json"
 #: Per home: what :func:`discord_holder` answered, the reason it gave when the switch has no effect (``[]`` once
-#: logged), and what that was read from. One send asks several times, and an answer costs three reads of config.yaml.
+#: logged), and what that was read from. One send asks several times, and an answer costs a read of config.yaml.
 #: Only an answer the settings gave is kept: one from a read that failed says nothing about them.
 _answers: dict[str, tuple[Any, Optional["Holder"], list[str]]] = {}
 
@@ -41,6 +57,10 @@ class Holder:
     url: str
     bot_id: str
     gateway_id: str
+
+
+#: The holder of a load that could read neither config.yaml nor the answer the home keeps.
+NOT_KNOWN = Holder("", "", "")
 
 
 def parse_holder(discord: Mapping[str, Any]) -> Optional[Holder]:
@@ -89,39 +109,130 @@ def discord_holder(*, log: bool = False) -> Optional[Holder]:
     process environment (the relay variables, and any ``${VAR}`` the YAML names), the secret scope in force (inside
     one a ``${VAR}`` takes the scope's value), or whether a routed profile asks.
 
-    A config.yaml that cannot be read just now (too many open files, half a write) changes nothing: the same asker
-    keeps the last answer the settings gave, so a gateway behind a holder does not open a second connection for
-    the same bot, and the next call reads again. With no such answer yet (the first read of a process) it is None,
-    as for a config.yaml the gateway loader itself drops: the loader then enables no relay either, and a bot with
-    no connection at all would be deaf."""
-    from agent.secret_scope import current_secret_scope, override_names_routed_home
+    A read that fails (too many open files, half a write, a managed config.yaml that cannot be read, a config.yaml
+    that named a holder and is now empty) changes nothing: see the module's text. Its answer is not kept, so the
+    next call reads again."""
+    from gateway.config_loader import read_yaml_layers, with_yaml_fallback
     from hermes_constants import get_hermes_home
 
     home = get_hermes_home()
+    asker, read_from = asked(home)
+    known = _answers.get(str(home))
+    if read_from is not None and known is not None and known[0] == read_from:
+        holder, why_not = known[1], known[2]
+    else:
+        last = _last_answer(home, asker)
+        answer = with_yaml_fallback(
+            home, lambda: _decide(home, read_yaml_layers(home, strict_managed=True), last), lambda: None)
+        holder, why_not, _was_read = _keep(home, read_from, answer, last)
+    _say(why_not, log)
+    return None if holder is NOT_KNOWN else holder
+
+
+def loaded_holder(home: Any, cfg: Optional[dict], asked: tuple) -> tuple[Optional[Holder], bool]:
+    """``(holder, was read)`` for the gateway loader, from its own read of *home*'s YAML (*cfg*; None when it could
+    not read all of it), so that a load and its holder cannot come from two reads that disagree. *asked* is
+    :func:`asked` from before that read. The answer is the one :func:`discord_holder` gives from now on. The holder
+    is :data:`NOT_KNOWN` when *cfg* is None and the kept answer cannot be read either."""
+    from gateway.config_loader import with_yaml_fallback
+
+    asker, read_from = asked
+    last = _last_answer(home, asker)
+    answer = None if cfg is None else with_yaml_fallback(
+        home, lambda: _decide(home, copy.deepcopy(cfg), last), lambda: None)
+    known = _answers.get(str(home))
+    if answer is not None and known is not None and read_from is not None and known[:2] == (read_from, answer[0]):
+        answer = answer[0], known[2]  # the same settings and answer: why it has no effect is said once
+    holder, why_not, was_read = _keep(home, read_from, answer, last)
+    _say(why_not, True)
+    return holder, was_read
+
+
+def asked(home: Any) -> tuple[tuple, Optional[tuple]]:
+    """``(asker, read from)``: who asks (the secret scope in force, whether for a routed profile), and the change
+    signature of everything the answer is read from; that is None when the environment could not be copied."""
+    from agent.secret_scope import current_secret_scope, override_names_routed_home
+
     scope = current_secret_scope()
     asker = (frozenset(scope.items()) if scope is not None else None, override_names_routed_home())
     try:
-        read_from: Optional[tuple] = (_yaml_version(home), frozenset(os.environ.items()), *asker)
+        return asker, (_yaml_version(home), frozenset(os.environ.items()), *asker)
     except (KeyError, RuntimeError):
         # Another thread took a variable out while the environment was copied, here or in the config backend's
         # first use: this ask is answered from the settings, without the kept answer.
-        read_from = None
+        return asker, None
+
+
+def _last_answer(home: Any, asker: tuple) -> Optional[Holder]:
+    """The holder the settings last named to *asker*: in this process, else (not for a routed profile, which can
+    use none) in the one before it."""
     known = _answers.get(str(home))
-    if read_from is None or known is None or known[0] != read_from:
-        holder, why_not, was_read = _read_holder(home)
-        if not was_read:
-            return known[1] if known is not None and known[0][2:] == asker else None
-        known = (read_from, holder, why_not)
-        if read_from is not None:
-            _answers[str(home)] = known
-    if log and known[2]:
+    if known is not None and known[0][2:] == asker:
+        return known[1]
+    return None if asker[1] else _read_last_answer(Path(home) / LAST_ANSWER_FILE)
+
+
+def _keep(home: Any, read_from: Optional[tuple], answer: Optional[tuple[Optional[Holder], list[str]]],
+          last: Optional[Holder]) -> tuple[Optional[Holder], list[str], bool]:
+    """``(holder, why not, was read)``. *answer* is what the settings say now, kept for the next ask; None when
+    they could not be read, and the holder is then *last*, the one they last named."""
+    if answer is None:
+        return last, [], False
+    holder, why_not = answer
+    if read_from is not None:
+        _answers[str(home)] = (read_from, holder, why_not)
+    return holder, why_not, True
+
+
+def remember(home: Any, loaded: Optional[tuple[Optional[Holder], bool]]) -> None:
+    """Blocking. Keeps in *home* the holder a load's own read named (*loaded*, ``GatewayConfig.discord_holder``) for
+    the process after this one; no file for none. A load that read nothing says nothing, and the file stays."""
+    if loaded is None or not loaded[1]:
+        return
+    path = Path(home) / LAST_ANSWER_FILE
+    if loaded[0] != _read_last_answer(path):
+        _write_last_answer(path, loaded[0])
+
+
+def _read_last_answer(path: Path) -> Optional[Holder]:
+    """The holder *path* keeps; None when it keeps none; :data:`NOT_KNOWN` when it is there and cannot be read."""
+    try:
+        return Holder(**json.loads(path.read_text(encoding="utf-8-sig")))
+    except (FileNotFoundError, ValueError, TypeError):
+        return None
+    except OSError as exc:
+        # Too many open files fails the open of a file that is not there as well. Whether it is there takes no
+        # descriptor to ask, and a home that never named a holder keeps none: it connects by itself, as ever.
         try:
-            why_not = known[2].pop()
-        except IndexError:  # another thread logged it between the two lines
-            return known[1]
-        logger.error("platforms.discord.connection has no effect, this gateway connects to Discord itself: %s",
-                     why_not)
-    return known[1]
+            path.stat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            pass
+        logger.warning("could not read the Discord holder answer kept in %s: %s", path, exc)
+        return NOT_KNOWN
+
+
+def _write_last_answer(path: Path, holder: Optional[Holder]) -> None:
+    from utils.files import atomic_json_write
+
+    try:
+        if holder is None:
+            path.unlink(missing_ok=True)
+        else:
+            atomic_json_write(path, asdict(holder))
+    except OSError as exc:
+        logger.warning("could not keep the Discord holder answer in %s: %s", path, exc)
+
+
+def _say(why_not: list[str], log: bool) -> None:
+    if not (log and why_not):
+        return
+    try:
+        reason = why_not.pop()
+    except IndexError:  # another thread logged it between the two lines
+        return
+    logger.error("platforms.discord.connection has no effect, this gateway connects to Discord itself: %s", reason)
 
 
 def _yaml_version(home: Any) -> tuple:
@@ -135,31 +246,25 @@ def _yaml_version(home: Any) -> tuple:
             config_version_or_none(managed / "config.yaml") if managed is not None else None)
 
 
-def _read_holder(home: Any) -> tuple[Optional[Holder], list[str], bool]:
-    """``(holder, why not, was read)`` from *home*'s settings as they are now; *was read* is False when
-    config.yaml could not be read or processed, and the answer is then the one for no config.yaml."""
+def _decide(home: Any, cfg: Any, last: Optional[Holder]) -> tuple[Optional[Holder], list[str]]:
+    """``(holder, why not)`` as *cfg*, one read of *home*'s YAML, says. Raises when *cfg* is no answer: a block the
+    loader cannot process, or a config.yaml that named a holder (*last*) and is now empty, which is a write that
+    has not finished, not the order to connect to Discord from here."""
     from gateway.config import PlatformConfig
-    from gateway.config_loader import with_yaml_fallback
 
-    def read() -> tuple[dict, Optional[PlatformConfig]]:
-        cfg, block = platform_blocks(home, "discord")
-        return cfg, PlatformConfig.from_dict(block)
-
-    def unread() -> tuple[dict, Optional[PlatformConfig]]:
-        return {}, None
-
-    cfg, config = with_yaml_fallback(home, read, unread)
-    if config is None:
-        return None, [], False
-    if "connection" not in config.extra or (config.extra.get("_enabled_explicit") and not config.enabled):
-        return None, [], True
+    cfg = cfg if isinstance(cfg, dict) else {}
+    config = PlatformConfig.from_dict(_block(cfg, "discord"))
+    if config.extra.get("_enabled_explicit") and not config.enabled:
+        return None, []
+    if "connection" not in config.extra:
+        if last is not None and not _user_settings(home):
+            raise ValueError("config.yaml named a Discord holder and is empty or gone now")
+        return None, []
     try:
         holder = parse_holder(config.extra)
         if holder is None:
-            return None, [], True
+            return None, []
         gateway: Any = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
-        # The relay's settings from the same read as Discord's: a second read that fails (too many open files)
-        # reads as "no relay settings", and the holder a ``platforms.relay.enabled: false`` forbids would be kept.
         relay = PlatformConfig.from_dict(_block(cfg, "relay"))
         if os.environ.get("GATEWAY_RELAY_URL", "").strip() or gateway.get("relay_url") or relay.extra.get("relay_url"):
             raise ValueError("a relay URL is set, and a gateway has one relay link")
@@ -170,9 +275,17 @@ def _read_holder(home: Any) -> tuple[Optional[Holder], list[str], bool]:
         from agent.secret_scope import override_names_routed_home
         if override_names_routed_home():
             raise ValueError("only the profile the gateway was started for can use a holder")
-        return holder, [], True
+        return holder, []
     except ValueError as exc:
-        return None, [str(exc)], True
+        return None, [str(exc)]
+
+
+def _user_settings(home: Any) -> Any:
+    """*home*'s own config.yaml, without the managed one; falsy when it is absent or empty."""
+    from hermes_cli.config_backend import config_exists, read_config_doc
+
+    path = Path(home) / "config.yaml"
+    return read_config_doc(path) if config_exists(path) else None
 
 
 def connects_elsewhere(config: Any) -> bool:

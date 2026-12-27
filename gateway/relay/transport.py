@@ -36,7 +36,7 @@ class RelayCredentialsMissing(ConnectionError):
 class RedeliveryNeeded(TimeoutError):
     """An inbound frame's admission gave up on *link*, the transport's own handle of the connection the frame came
     on. The frame stays unacknowledged, and a connector gives such a frame again only on a new connection, so the
-    transport drops *link* when it is still the one in use."""
+    transport drops *link* when it is still the one in use, and takes no frame from it after."""
 
     def __init__(self, message: str, link: Any = None) -> None:
         super().__init__(message)
