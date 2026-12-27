@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import time
@@ -30,6 +31,7 @@ from .fts_index import (
     _drop_fts_table,
     _drop_fts_triggers,
     _fts_needs_rebuild_structural,
+    _fts_stale_triggers,
     get_existing_table_names,
     get_fts_shadow_table_names,
     quote_sql_identifier,
@@ -58,16 +60,28 @@ def rebuild_beside(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, repla
     delete_leftovers(conn, spec)
     if not rebuild_was_started(conn, spec):
         _require_space(conn, spec, os.path.getsize(_database_path_for_connection(conn)) * _FREE_SHARE_OF_DB)
-    _paced(conn, lambda: _start(conn, spec))
-    while not _paced(conn, lambda: _index_next_rows(conn, spec, replaced)):
-        try:
+    replaced_index = _paced(conn, lambda: _start(conn, spec))
+    try:
+        while not _paced(conn, lambda: _index_next_rows(conn, spec, replaced)):
             _require_space(conn, spec, 0)
-        except sqlite3.OperationalError:
-            _paced(conn, lambda: _forget(conn, spec))
-            delete_leftovers(conn, spec)
-            raise
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", sqlite3.SQLITE_FULL) == sqlite3.SQLITE_FULL:  # _require_space sets no code
+            _give_up(conn, spec)
+        raise
+    if _live_index(conn, spec) == replaced_index:
+        raise sqlite3.OperationalError(
+            f"another process gave up the rebuild of '{spec.table_name}'; the old index is kept")
     logger.warning("LCM FTS '%s' rebuilt in %.1fs", spec.table_name, time.monotonic() - began)
     delete_leftovers(conn, spec)
+
+
+def _give_up(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
+    """The disk is full: free the new index. If even that fails, a later engine start goes on with it."""
+    try:
+        _paced(conn, lambda: _forget(conn, spec))
+        delete_leftovers(conn, spec)
+    except sqlite3.Error as exc:
+        logger.warning("LCM could not remove the unfinished index for '%s': %s", spec.table_name, exc)
 
 
 def rebuild_was_started(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
@@ -88,17 +102,22 @@ def rebuild_is_running(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -
 
 def rebuild_was_interrupted(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
     """A rebuild left a new or an old index behind and nobody is working on it."""
-    left = get_existing_table_names(conn, [_side(spec)]) or _retired_tables(conn, spec)
+    left = _new_index_is_left(conn, spec) or _retired_tables(conn, spec)
     return bool(left) and not rebuild_is_running(conn, spec)
+
+
+def _new_index_is_left(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
+    """The cursor tells it from a table of somebody else's: both are made, and go, in one transaction."""
+    return bool(get_existing_table_names(conn, [_side(spec)])) and _cursor(conn, spec) is not None
 
 
 def delete_leftovers(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
     """Free the pages of replaced indexes, and of a new one that cannot be filled further."""
     conn.execute("PRAGMA temp_store = MEMORY")
     conn.execute("PRAGMA legacy_alter_table = ON")  # a rename must not parse the triggers of a damaged index
-    started = rebuild_was_started(conn, spec)
-    if not started and get_existing_table_names(conn, [_side(spec)]):
-        _paced(conn, lambda: _forget(conn, spec))
+    if _new_index_is_left(conn, spec) and not rebuild_was_started(conn, spec):
+        # Look again under the lock: another process may have started one since.
+        _paced(conn, lambda: rebuild_was_started(conn, spec) or _forget(conn, spec))
     for table in _retired_tables(conn, spec):
         try:
             if table.endswith("_data"):  # nearly all of the index; one DROP would hold the lock while it reads it all
@@ -112,8 +131,9 @@ def delete_leftovers(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> 
             logger.warning("LCM cannot delete the replaced index table '%s' (%s); it stays as '%s'", table, exc, kept)
             _paced(conn, lambda table=table, kept=kept: conn.execute(
                 f"ALTER TABLE {quote_sql_identifier(table)} RENAME TO {quote_sql_identifier(kept)}"))
-    if not started:
-        _paced(conn, lambda: conn.execute("DELETE FROM metadata WHERE key = ?", (_stamp_key(spec),)))
+    _paced(conn, lambda: conn.execute(
+        "DELETE FROM metadata WHERE key = ? AND NOT EXISTS (SELECT 1 FROM metadata WHERE key = ?)",
+        (_stamp_key(spec), _cursor_key(spec))))
 
 
 def _side(spec: ExternalContentFtsSpec) -> str:
@@ -156,12 +176,20 @@ def _side_triggers(spec: ExternalContentFtsSpec) -> list[str]:
     ]
 
 
-def _start(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
+def _live_index(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> int | None:
+    """Which index has the name: the first page of its data. The new index has another one than the old."""
+    row = conn.execute("SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = ?",
+                       (f"{spec.table_name}_data",)).fetchone()
+    return None if row is None else int(row[0])
+
+
+def _start(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> int | None:
+    """Create the new index unless there is one to go on with. Returns the index that it will replace."""
     if rebuild_was_started(conn, spec):
-        return
+        return _live_index(conn, spec)
     _forget(conn, spec)
-    if _fts_needs_rebuild_structural(conn, spec):
-        _drop_live_triggers(conn, spec)  # they cannot write the damaged index, so every save fails
+    if _fts_needs_rebuild_structural(conn, spec) or _fts_stale_triggers(conn, spec):
+        _drop_live_triggers(conn, spec)  # a damaged index or an outdated trigger makes every save fail
     rowid, table = quote_sql_identifier(spec.content_rowid), quote_sql_identifier(spec.content_table)
     conn.execute(f"CREATE VIRTUAL TABLE {quote_sql_identifier(_side(spec))} USING fts5("
                  f"{quote_sql_identifier(spec.indexed_column)}, content={table}, content_rowid={rowid})")
@@ -169,12 +197,13 @@ def _start(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
         conn.execute(sql)
     _put(conn, _cursor_key(spec), conn.execute(f"SELECT COALESCE(MIN({rowid}), 1) - 1 FROM {table}").fetchone()[0])
     _put(conn, _stamp_key(spec), time.time())
+    return _live_index(conn, spec)
 
 
 def _index_next_rows(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, replaced: Callable[[], None]) -> bool:
     """One batch; True once the new index is in place."""
     cursor = _cursor(conn, spec)
-    if cursor is None:  # another process put it in place
+    if cursor is None:  # another process put it in place, or gave up
         return True
     side, table = quote_sql_identifier(_side(spec)), quote_sql_identifier(spec.content_table)
     rowid, column = quote_sql_identifier(spec.content_rowid), quote_sql_identifier(spec.indexed_column)
@@ -232,8 +261,10 @@ def _retired_prefix(spec: ExternalContentFtsSpec) -> str:
 
 
 def _retired_tables(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> list[str]:
+    """Only names that ``_retire`` makes: anything else with that prefix is not ours to delete."""
+    ours = re.compile(re.escape(_retired_prefix(spec)) + r"\d+_(data|idx|docsize|config)")
     return [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB ?",
-                                           (_retired_prefix(spec) + "*",))]
+                                           (_retired_prefix(spec) + "*",)) if ours.fullmatch(row[0])]
 
 
 def _delete_blocks(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, table: str) -> bool:

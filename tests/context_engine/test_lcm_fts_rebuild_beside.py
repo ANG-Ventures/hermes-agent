@@ -7,6 +7,7 @@ import random
 import sqlite3
 import threading
 import time
+from contextlib import closing
 
 import pytest
 
@@ -217,6 +218,121 @@ def test_a_filling_disk_ends_the_rebuild_and_keeps_the_old_index(db, monkeypatch
     assert "messages_fts" in names and not [n for n in names if "_rebuild" in n or "_retired_" in n]
     assert store.search("common")
     store.append("s", {"role": "user", "content": "still saves"})
+
+
+def test_an_outdated_trigger_does_not_refuse_saves_during_the_rebuild(db, monkeypatch):
+    store = _store(db)
+    _lose_a_row(store._conn)
+    store._conn.execute("DROP TRIGGER msg_fts_insert")
+    store._conn.execute("CREATE TRIGGER msg_fts_insert AFTER INSERT ON messages BEGIN "
+                        "INSERT INTO messages_fts(rowid, content) VALUES (new.store_id, new.content); END")
+    store._conn.commit()
+    saved, refused = [], []
+
+    def save():
+        with closing(sqlite3.connect(db, timeout=0)) as other:
+            if len(saved) == 10 or not fts_rebuild.rebuild_was_started(other, SPEC):
+                return
+            try:
+                other.execute("INSERT INTO messages(session_id, role, content, timestamp) "
+                              "VALUES('o', 'user', 'zebra', 1)")
+                other.commit()
+                saved.append(1)
+            except sqlite3.Error as exc:
+                refused.append(str(exc))
+
+    _before_each_transaction(monkeypatch, save)
+    assert B.repair_external_content_fts(store._conn, SPEC)["rebuilt"] is True
+    assert (len(saved), refused) == (10, [])
+    assert len(store.search("zebra", limit=50)) == 10
+    _assert_sound(db)
+
+
+def test_an_engine_start_leaves_tables_alone_that_no_rebuild_made(db, monkeypatch):
+    names = ("messages_fts_retired_backup", "messages_fts_retired_data", "messages_fts_rebuild")
+    store = _store(db)
+    for name in names:
+        store._conn.execute(f"CREATE TABLE {name}(x)")
+        store._conn.execute(f"INSERT INTO {name} VALUES(1)")
+    store._conn.commit()
+    store.close()
+    monkeypatch.setattr(fts_rebuild, "STALE_S", 0.0)
+    MessageStore(db).close()
+    B.join_background_integrity_scans(30)
+    with sqlite3.connect(db) as conn:
+        assert [conn.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in names] == [1, 1, 1]
+    conn.close()
+
+
+def test_a_cleanup_keeps_the_rebuild_that_another_process_starts_meanwhile(db, monkeypatch):
+    store = _store(db)
+    conn, other = B._open_background_connection(str(db)), B._open_background_connection(str(db))
+    fts_rebuild._start(conn, SPEC)
+    conn.execute("DROP TRIGGER messages_fts_rebuild_insert")
+    conn.commit()
+    real, started = fts_rebuild._paced, []
+
+    def paced(on, step):
+        if not started:  # the other process is faster
+            started.append(1)
+            real(other, lambda: fts_rebuild._start(other, SPEC))
+            real(other, lambda: fts_rebuild._index_next_rows(other, SPEC, lambda: None))
+        return real(on, step)
+
+    monkeypatch.setattr(fts_rebuild, "_paced", paced)
+    fts_rebuild.delete_leftovers(conn, SPEC)
+    assert fts_rebuild.rebuild_was_started(conn, SPEC) and fts_rebuild._cursor(conn, SPEC) > 0
+    assert fts_rebuild.rebuild_is_running(conn, SPEC)
+    for each in (conn, other, store):
+        each.close()
+
+
+def test_a_rebuild_that_another_process_gave_up_is_no_success(db, monkeypatch):
+    store = _store(db)
+    _lose_a_row(store._conn)
+    real, seen = fts_rebuild._index_next_rows, []
+
+    def next_rows(*args):
+        seen.append(1)
+        if len(seen) == 3:
+            fts_rebuild._forget(args[0], SPEC)  # as the other process does it
+        return real(*args)
+
+    monkeypatch.setattr(fts_rebuild, "_index_next_rows", next_rows)
+    with pytest.raises(sqlite3.OperationalError, match="gave up.*old index is kept"):
+        B.repair_external_content_fts(store._conn, SPEC)
+    assert B.external_content_fts_needs_repair(store._conn, SPEC)
+
+
+def test_a_batch_that_finds_the_disk_full_removes_the_new_index(db, monkeypatch):
+    store = _store(db)
+    _lose_a_row(store._conn)
+    real, seen = fts_rebuild._index_next_rows, []
+
+    def next_rows(conn, *args):
+        seen.append(1)
+        if len(seen) == 3:  # SQLite's own error, with its code
+            conn.execute(f"PRAGMA max_page_count = {conn.execute('PRAGMA page_count').fetchone()[0]}")
+            try:
+                conn.execute("CREATE TABLE filler AS SELECT zeroblob(1000000) AS x")
+            finally:
+                conn.execute("PRAGMA max_page_count = 1000000")
+        return real(conn, *args)
+
+    monkeypatch.setattr(fts_rebuild, "_index_next_rows", next_rows)
+    with pytest.raises(sqlite3.OperationalError, match="full"):
+        B.repair_external_content_fts(store._conn, SPEC)
+    names = {row[0] for row in store._conn.execute("SELECT name FROM sqlite_master")}
+    assert "messages_fts" in names and not [n for n in names if "_rebuild" in n or "_retired_" in n]
+    assert store.search("common")
+
+
+def test_an_engine_start_that_saw_the_damage_too_late_keeps_the_new_triggers(db):
+    store = _store(db)  # sound again: another process has just swapped
+    B._mark_structural_rebuild_pending(store._conn, SPEC, now=time.time())
+    assert not B._fts_missing_triggers(store._conn, SPEC)
+    assert B.load_integrity_failed(store._conn, SPEC) is None
+    store.close()
 
 
 def test_repair_apply_is_not_part_of_another_threads_open_ingest(db, monkeypatch):

@@ -241,3 +241,43 @@ def _drop_fts_triggers(conn: sqlite3.Connection, trigger_sqls: Sequence[str]) ->
         trigger_name = _extract_trigger_name(trigger_sql)
         if trigger_name:
             conn.execute(f"DROP TRIGGER IF EXISTS {quote_sql_identifier(trigger_name)}")
+
+
+def _normalize_trigger_sql(sql: str) -> str:
+    """Canonicalize a CREATE TRIGGER statement for content comparison.
+
+    SQLite stores triggers with ``IF NOT EXISTS`` stripped and the trailing
+    ``;`` removed, so a byte compare against the spec's source SQL always
+    mismatches. Normalize both sides (drop ``IF NOT EXISTS``, collapse
+    whitespace, strip the terminator, lowercase) so the only differences that
+    survive are real ones — e.g. a trigger body that still references a renamed
+    column.
+    """
+    text = sql or ""
+    text = re.sub(r"(?i)\bIF\s+NOT\s+EXISTS\s+", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text.rstrip(";").strip().lower()
+
+
+def _fts_stale_triggers(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
+    """True if a trigger exists by name but its body has drifted from the spec.
+
+    ``_fts_missing_triggers`` only checks existence by name, so a trigger left
+    over from an older schema (e.g. one that still inserts a since-renamed
+    column) passes that check while aborting every write at runtime. Compare the
+    stored trigger body against the canonical spec SQL to catch that drift.
+    """
+    for trigger_sql in spec.trigger_sqls:
+        name = _extract_trigger_name(trigger_sql)
+        if not name:
+            continue
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name = ?",
+            (name,),
+        ).fetchone()
+        if row is None or row[0] is None:
+            # Missing entirely — handled by _fts_missing_triggers; not "stale".
+            continue
+        if _normalize_trigger_sql(str(row[0])) != _normalize_trigger_sql(trigger_sql):
+            return True
+    return False
