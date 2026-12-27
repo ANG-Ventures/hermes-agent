@@ -128,7 +128,7 @@ def search_enabled() -> bool:
 def _in_kanban_worker() -> bool:
     """This process runs one kanban card, delegate children included. The index is about 245 MB of such a process and
     few runs search, so a worker holds none until its first ``skill_search`` (t_445a5b79)."""
-    return bool(os.environ.get("HERMES_KANBAN_TASK"))
+    return os.environ.get("HERMES_KANBAN_TASK", "") != ""
 
 
 def suggestions_enabled() -> bool:
