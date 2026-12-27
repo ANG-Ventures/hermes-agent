@@ -285,7 +285,7 @@ def test_new_store_starts_empty(live, monkeypatch, mode, definitions_only, raw):
 
 @pytest.mark.parametrize("mode", ["only", "both"])
 def test_last_oneshot_finishing_leaves_an_empty_store(live, monkeypatch, mode):
-    """It keeps no record, and the runtime mirror still lists it until the next flush."""
+    """It keeps no definition, and the runtime mirror still lists it until the next flush."""
     _mode(monkeypatch, mode)
     _write(live)
     cj.save_jobs([_definition(J, schedule={"kind": "once"}, enabled=False, state="completed",
@@ -372,7 +372,128 @@ def test_repair_of_a_file_without_a_known_job_stops(live, monkeypatch, definitio
     with pytest.raises(RuntimeError, match=rf"job\(s\) {K} exist and are neither"):
         cj.save_jobs([_definition(J)], replace=True)
     assert _snapshot(live) == before
-    _write(live, _definition(J))  # a whole file that lists fewer jobs was edited on purpose
+    _write(live, _definition(J))  # nor does a whole file that lists fewer jobs, until K's removal is on record
+    with pytest.raises(RuntimeError, match=rf"no longer defines job\(s\) {K};"):
+        cj.load_jobs()
+    _retire(live, (K, "2026-12-25T10:00:00Z"))
+    assert [j["id"] for j in cj.load_jobs()] == [J]
+
+
+def _bytes(live):
+    """Every file of the store, without opening the database. Not the lock, and not what any reader of a WAL
+    database leaves when no other process has it open: its shared memory and an empty log."""
+    files = {f.name: f.read_bytes() for f in live.parent.iterdir() if f.is_file()}
+    return {name: data for name, data in files.items()
+            if not name.endswith((".lock", "-shm")) and (data or not name.endswith("-wal"))}
+
+
+def _seed_database(live, kind):
+    """A database that knows K, last closed by another process. ``old``: from before the records existed."""
+    import sqlite3
+    with sqlite3.connect(rs.db_path(live.parent)) as conn:
+        if kind == "wal":
+            conn.execute("PRAGMA journal_mode=WAL")
+        if kind != "old":
+            conn.executescript(rs._SCHEMA)
+        else:
+            conn.executescript("CREATE TABLE job_runtime(job_id TEXT PRIMARY KEY, fields TEXT NOT NULL,"
+                               " fire_claim_owner TEXT, run_claim_owner TEXT, updated_at REAL NOT NULL);"
+                               "CREATE TABLE pending_runtime(gen TEXT, job_id TEXT, fields TEXT, PRIMARY KEY(gen, job_id));")
+        if kind == "pending":  # a save jobs.json names, killed before its rows were applied
+            conn.execute("INSERT INTO pending_runtime(gen, job_id, fields, staged_at) VALUES ('g', ?, '{}', 1)", (K,))
+        else:
+            conn.execute("INSERT INTO job_runtime VALUES (?, '{}', NULL, NULL, 1)", (K,))
+    conn.close()
+
+
+@pytest.mark.parametrize("mode,definitions_only", [("only", "1"), ("both", "0")])
+@pytest.mark.parametrize("database", [None, "current", "wal", "old", "pending", "garbage"])
+@pytest.mark.parametrize("raw", [[_definition(J)], [_definition(J), _definition(J)], [_definition(J), {}], [], None, "{"])
+def test_refusal_names_every_lost_job_and_touches_no_file(live, monkeypatch, mode, definitions_only, database, raw):
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    _mode(monkeypatch, mode)
+    if raw == "{":
+        live.write_text(raw)
+    elif raw is None:
+        live.unlink()
+    else:
+        live.write_text(json.dumps({"jobs": raw, "runtime_gen": "g"}))
+    named = {"mirror-only"}
+    cj._runtime_mirror_file().write_text(json.dumps({"jobs": [_definition(J), _definition("mirror-only")]}))
+    if database == "garbage":
+        rs.db_path(live.parent).write_bytes(b"not a database" * 30)
+    elif database:
+        _seed_database(live, database)
+        if database != "pending" or isinstance(raw, list):  # else nothing says that save was committed
+            named.add(K)
+    before = _bytes(live)
+    for call in (cj.load_jobs, lambda: cj.save_jobs([_definition(J)]), lambda: cj.remove_job(J),
+                 lambda: cj.save_jobs([_definition(J)], replace=True)):
+        with pytest.raises(RuntimeError) as refused:
+            call()
+        assert all(jid in str(refused.value) for jid in named)
+        assert _bytes(live) == before
+
+
+@pytest.mark.parametrize("mirror", ["{", {"jobs": {K: _definition(K)}}, [_definition(K)]])
+def test_whole_file_beside_a_mirror_that_is_no_job_list(live, mirror):
+    """A job it still names is not dropped; one that says nothing does not stop the scheduler."""
+    cj._runtime_mirror_file().write_text(mirror if mirror == "{" else json.dumps(mirror))
+    if mirror == "{":
+        assert [j["id"] for j in cj.load_jobs()] == [J]
+        return
+    with pytest.raises(RuntimeError, match=K):
+        cj.load_jobs()
+
+
+@pytest.mark.parametrize("name", [[], {"a": 1}, 5, None])
+@pytest.mark.parametrize("mode", ["0", "only", "both"])
+def test_remove_job_whose_name_is_no_text(live, monkeypatch, mode, name):
+    _mode(monkeypatch, mode)
+    _write(live, _definition(J, name=name), _definition(K))
+    assert cj.remove_job(J)
+    assert [j["id"] for j in cj.load_jobs()] == [K]
+    if mode != "0":
+        assert cj.clear_retired_job(J, by="ace", why="w") and cj.get_job(J)["prompt"] == "do it"
+
+
+@pytest.mark.parametrize("mode", ["0", "only", "both"])
+def test_replace_that_omits_a_job(live, monkeypatch, mode):
+    """Records on: refused by name. Off: the omission is the removal, as it always was."""
+    _mode(monkeypatch, mode)
+    _write(live, _definition(J), _definition(K))
+    if mode == "0":
+        cj.save_jobs([_definition(J)], replace=True)
+        assert [j["id"] for j in cj.load_jobs()] == [J]
+        return
+    with pytest.raises(RuntimeError, match=rf"job\(s\) {K} exist and are neither"):
+        cj.save_jobs([_definition(J)], replace=True)
+    assert [j["id"] for j in cj.load_jobs()] == [J, K]
+
+
+def test_clear_refuses_a_job_nothing_defines(live):
+    """Cleared, it would be a known job without a definition, and every load would refuse."""
+    _retire(live, (K, "2026-12-25T10:00:00Z"))
+    assert [j["id"] for j in cj.load_jobs()] == [J]
+    with pytest.raises(RuntimeError, match=f"no definition of job {K} is left"):
+        cj.clear_retired_job(K, by="ace", why="w")
+    _write(live, _definition(J), _definition(K))
+    assert cj.clear_retired_job(K, by="ace", why="w") and cj.get_job(K)
+
+
+def test_kill_after_a_oneshot_finished_does_not_stop_the_next_load(live, monkeypatch):
+    """Its record is committed; its row, the mirror entry and the journal line are not settled yet."""
+    cj.save_jobs([_definition(J), _definition(K, schedule={"kind": "once"}, enabled=False, state="completed",
+                                              repeat={"times": 1, "completed": 1}, last_run_at="2020-01-01T00:00:00Z")])
+    cj.maybe_flush_runtime_mirror(force=True)
+
+    def die(*args, **kwargs):
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(cj, "_save_split_unlocked", die)
+        m.setattr(rs, "restore_records", lambda *a: None)
+        cj.get_due_jobs()
+    assert K in rs.read_all(live.parent)
     assert [j["id"] for j in cj.load_jobs()] == [J]
 
 
@@ -842,7 +963,7 @@ def test_finished_oneshot_keeps_no_definition(live, monkeypatch, local, wedged):
     assert not cj.load_jobs()
     with rs.connect(live.parent) as conn:
         assert not conn.execute("SELECT * FROM job_local").fetchall()
-        assert conn.execute("SELECT reason FROM job_retired").fetchall() == ([] if local else [("finished",)])
+        assert conn.execute("SELECT reason FROM job_retired").fetchall() == [("finished",)]
         assert not rs.read_row(conn, J)
     assert bool(json.loads(live.read_text())["jobs"]) != local
 

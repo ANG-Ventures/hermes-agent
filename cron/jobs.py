@@ -32,6 +32,7 @@ except ImportError:  # pragma: no cover - non-Windows
 # ``datetime.timezone`` is deliberately NOT imported: the per-job ``timezone`` parameter
 # (compute_next_run/create_job) would shadow it, and everything here uses ``UTC`` instead.
 from datetime import datetime, timedelta, UTC
+from functools import lru_cache
 from pathlib import Path
 from agent.deadline import poll_until
 from hermes_constants import get_hermes_home
@@ -1771,7 +1772,7 @@ def load_jobs() -> list[dict[str, Any]]:
     pre_read_stamp = _jobs_file_stamp(jobs_file)
     missing = not jobs_file.exists()
     if missing and not _effective_disk_jobs([]) and (
-            _record_mode() == "0" or not (_retired_entries() or _unlisted_job_ids())):  # else no new store
+            _record_mode() == "0" or not (_retired_entries() or _lost_job_ids({}, []))):  # else no new store
         _record_load_stamp(None)
         _record_load_baseline([])
         return []
@@ -1780,10 +1781,10 @@ def load_jobs() -> list[dict[str, Any]]:
         data, _strict_retry = (dict[str, Any](jobs=[]), False) if missing else _parse_jobs_file(jobs_file)
     except OSError as e:
         logger.error("IOError reading jobs.json: %s", e)
-        raise RuntimeError(f"Failed to read cron database: {e}") from e
+        raise RuntimeError(f"Failed to read cron database: {e}{_known_jobs_note()}") from e
     except Exception as e:
         logger.error("Failed to auto-repair jobs.json: %s", e)
-        raise RuntimeError(f"Cron database corrupted and unrepairable: {e}") from e
+        raise RuntimeError(f"Cron database corrupted and unrepairable: {e}{_known_jobs_note()}") from e
 
     # Accept the canonical dict, or a bare list (auto-repair); any other top-level shape is
     # corruption. Repair details are logged only by the locked pass (an unlocked pass re-runs
@@ -1813,7 +1814,7 @@ def load_jobs() -> list[dict[str, Any]]:
         repair = "bare list wrapped as dict"
     else:
         raise RuntimeError(
-            f"Cron database corrupted: expected {{'jobs': [...]}}, got {type(data).__name__}")
+            f"Cron database corrupted: expected {{'jobs': [...]}}, got {type(data).__name__}{_known_jobs_note()}")
     junk = [j for j in jobs if not isinstance(j, dict)]
     if junk:
         # Every reader and the due scan index records as dicts: one junk entry would crash the
@@ -1868,7 +1869,7 @@ def load_jobs() -> list[dict[str, Any]]:
             with _jobs_lock():
                 return load_jobs()
         jobs, pre_read_stamp, repair, new = _effective_view(jobs, pre_read_stamp, repair, data)
-        rows = _read_runtime_rows(file_gen)
+        rows = {} if new else _read_runtime_rows(file_gen)  # that creates the database; the locked load may refuse
         adopt = [j for j in jobs if str(j.get("id") or "") and str(j.get("id")) not in rows
                  and _rs.has_runtime(j)]
         # t_3c8fa4d6: a definitions-only jobs.json carries no runtime, so the untracked merged
@@ -2039,11 +2040,29 @@ def _record_mode() -> str:
     return mode
 
 
+@contextlib.contextmanager
+def _look(*, settle: bool = False, file_gen: Optional[str] = None):
+    """The database (None: there is none) for a read. With records on it changes no store file, so whatever is
+    decided from it can still refuse (``_rs.reading``), and a database that cannot be read names the known jobs."""
+    cron_dir = _current_cron_store().cron_dir
+    if _rs.overrides_mode() == "0":
+        with _rs.connect(cron_dir, create=False) as conn:
+            yield conn
+        return
+    try:
+        with _rs.reading(cron_dir, settle=settle, file_gen=file_gen) as conn:
+            yield conn
+    except sqlite3.DatabaseError as exc:
+        if type(exc) is not sqlite3.DatabaseError:  # busy, no space: not a property of the file
+            raise
+        raise RuntimeError(f"Cron database corrupted: {_rs.DB_NAME} cannot be read ({exc}){_known_jobs_note()}") from exc
+
+
 def _stored_records(mode: str) -> Optional[_rs.Records]:
     """The records to apply. None: no database, or mode ``0``."""
     if mode == "0":
         return None
-    with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
+    with _look() as conn:
         if conn is None:
             return None
         conn.execute("BEGIN")
@@ -2057,14 +2076,12 @@ def _effective_disk_jobs(disk):
 
 def _effective_view(jobs, stamp, repair, data):
     """load_jobs' *jobs*, stamp and repair with the records applied, then whether an unlocked load must take the
-    lock to record a new retirement. A locked load that hides a file job gets no stamp: a save then merges its
+    lock, to record a new retirement or to judge a damaged file. A locked load that hides a file job gets no stamp: a save then merges its
     definition back from disk. *repair* comes back None when it must stay in memory; one that would lose a job
     raises (*data*: the parsed file)."""
     mode, locked = _record_mode(), bool(getattr(_jobs_lock_state, "depth", 0))
     if mode == "0":
         return jobs, stamp, repair, False
-    if locked:
-        _recover_pending_now()  # a replacement jobs.json already names finishes its records first
     listed = data.get("jobs", []) if isinstance(data, dict) else data
     jobs = [j for j in jobs if j]  # a blank entry names no job and must never run as one
     nameless = isinstance(listed, list) and len(listed) != len(jobs)
@@ -2074,6 +2091,8 @@ def _effective_view(jobs, stamp, repair, data):
     if not locked and (repair or _lost_job_ids(data, jobs)):
         return jobs, stamp, repair, True
     _refuse_lossy_repair(data, jobs)
+    if locked:
+        _recover_pending_now()  # a replacement jobs.json already names finishes its records first
     if copies:
         logger.warning("jobs.json lists job(s) %s more than once; kept the first entry of each, the one a lookup by "
                        "id finds", copies)
@@ -2102,14 +2121,48 @@ def _new_retirements(records: Optional[_rs.Records]) -> list[dict[str, Any]]:
 
 def _lost_job_ids(data, jobs: list[dict[str, Any]]) -> set[str]:
     """The jobs the database or jobs.runtime.json knows, only the file can define, and *jobs* (what is usable of
-    *data*, the parsed file) lacks. Asked only of a file that is damaged: not ``{"jobs": [...]}``, empty, or with
-    an entry that is not one more job (blank, no object, no id, a duplicate) and may have been the missing one.
-    A new store has no such id; a whole file that merely lists fewer jobs was edited on purpose."""
+    *data*, the parsed file) lacks. A new store has none; a removal is recorded or listed in ``retired.json``, so
+    a whole file that merely lists fewer jobs has lost them too.
+    When *data* is damaged (not ``{"jobs": [...]}``, empty, or with an entry that is not one more job) a record or
+    mirror that cannot be read may be about the missing job: such an id counts, and such a mirror raises. Beside a
+    whole file they hide nothing it should list: the id is logged (``_rs.read_records``), the mirror rewritten."""
     ids = {str(j["id"]) for j in jobs if j.get("id")}
     listed = data.get("jobs") if isinstance(data, dict) else None
-    if ids and isinstance(listed, list) and len(ids) == len(listed):
-        return set()
-    return _unlisted_job_ids() - ids
+    whole = bool(ids) and isinstance(listed, list) and len(ids) == len(listed)
+    if not whole and not _mirror_job_ids()[1] and _runtime_mirror_file().exists():
+        raise RuntimeError(f"Cron database corrupted: neither {_current_cron_store().jobs_file} nor "
+                           f"{_rs.RUNTIME_MIRROR_NAME} says which jobs there are. "
+                           f"Repair one of them first{_known_jobs_note()}")
+    file_gen = data.get("runtime_gen") if isinstance(data, dict) else None
+    with _look(settle=True, file_gen=file_gen if isinstance(file_gen, str) else None) as conn:
+        known, records = _known_jobs(conn, ids)
+    if not whole:
+        known |= records.unreadable - ids
+    return known - set(records.local)
+
+
+def _known_jobs(conn, present: Collection[str] = ()) -> tuple[set[str], _rs.Records]:
+    """The jobs the database (*conn*, None: none) and jobs.runtime.json know beyond *present*, less the removed
+    ones, and the records. The mirror trails the store: a job only it knows does not count once its removal is
+    journaled."""
+    from cron.lifecycle_journal import last_removed
+    stored, records = (set(), _rs.Records()) if conn is None else _rs.known_job_ids(conn)
+    trailing = _mirror_job_ids()[0] - stored - records.standing - set(present)
+    known = (stored - set(present)) | (trailing - last_removed(trailing))
+    return known - {e["id"] for e in _new_retirements(records)}, records
+
+
+def _known_jobs_note() -> str:
+    """The end of an error that keeps every job from loading: which jobs those are. Empty with records off."""
+    if _rs.overrides_mode() == "0" or not _split_store():
+        return ""
+    try:
+        with _rs.reading(_current_cron_store().cron_dir, settle=True) as conn:
+            known, records = _known_jobs(conn)
+            known |= records.unreadable
+    except sqlite3.Error:
+        known = _known_jobs(None)[0]
+    return f"; nothing was written. Known job(s): {', '.join(sorted(known)) or '(none by id)'}"
 
 
 def _refuse_lossy_repair(data, jobs: list[dict[str, Any]]) -> None:
@@ -2122,6 +2175,16 @@ def _refuse_lossy_repair(data, jobs: list[dict[str, Any]]) -> None:
             f"Cron database corrupted: {_current_cron_store().jobs_file} no longer defines job(s) "
             f"{', '.join(sorted(lost)) or '(none known by id)'}; nothing was written. Restore the file's job list "
             f"({_rs.RUNTIME_MIRROR_NAME} may still have it), or list jobs that are gone on purpose in {_rs.RETIRED_NAME}")
+
+
+def _refuse_lossy_save() -> None:
+    """Raise, before a save spends or writes anything, over a jobs.json a load would refuse: the save would
+    write the file without the lost jobs."""
+    disk = _peek_jobs_unlocked()
+    if disk is None:
+        raise RuntimeError(f"Cron database corrupted; refusing to overwrite {_current_cron_store().jobs_file}"
+                           f"{_known_jobs_note()}")
+    _refuse_lossy_repair({"jobs": disk, "runtime_gen": _file_runtime_gen()}, [j for j in disk if isinstance(j, dict)])
 
 
 def _blank_entries(listed: dict[str, Any]) -> set[str]:
@@ -2142,34 +2205,26 @@ def _one_per_id(jobs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[
     return kept, sorted(set(copies))
 
 
-def _mirror_job_ids() -> Optional[set[str]]:
-    """The jobs jobs.runtime.json lists; None when it is missing or no job list."""
+def _mirror_job_ids() -> tuple[set[str], bool]:
+    """The jobs jobs.runtime.json names, and whether it is a job list (False too when it is missing)."""
+    path = _runtime_mirror_file()
+    stamp = _jobs_file_stamp(path)
+    if stamp is None:
+        return set(), False
     try:
-        listed = _parse_jobs_file(_runtime_mirror_file())[0]["jobs"]
-        if not isinstance(listed, list):
-            return None
-        return {str(j["id"]) for j in listed if isinstance(j, dict) and j.get("id")}
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
+        return _parsed_mirror_job_ids(path, stamp)
+    except (OSError, ValueError):
+        return set(), False
 
 
-def _unlisted_job_ids() -> set[str]:
-    """The jobs only jobs.json can define, as the database and the runtime mirror know them: not local, not
-    retired. The mirror trails the store, so a job only it knows does not count once its removal is journaled.
-    Raises when the mirror is there but unreadable: it may hold the last definition of a job nothing else names."""
-    from cron.lifecycle_journal import last_removed
-    mirrored = _mirror_job_ids()
-    if mirrored is None:
-        if _runtime_mirror_file().exists():
-            raise RuntimeError(f"Cron database corrupted: neither {_current_cron_store().jobs_file} nor "
-                               f"{_rs.RUNTIME_MIRROR_NAME} says which jobs there are; nothing was written. "
-                               "Repair one of them first")
-        mirrored = set()
-    with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
-        stored = set() if conn is None else _rs.file_job_ids(conn, ())
-        known = mirrored if conn is None else _rs.file_job_ids(conn, mirrored)
-    known -= last_removed(known - stored)
-    return known - {e["id"] for e in _new_retirements(_stored_records(_record_mode()))}
+@lru_cache(maxsize=8)
+def _parsed_mirror_job_ids(path: Path, stamp) -> tuple[set[str], bool]:
+    data = _parse_jobs_file(path)[0]
+    listed = data.get("jobs") if isinstance(data, dict) else data
+    entries = listed.items() if isinstance(listed, dict) else (
+        (None, j) for j in (listed if isinstance(listed, list) else ()))
+    ids = {str(j.get("id") or key) for key, j in entries if isinstance(j, dict) and (j.get("id") or key)}
+    return ids, isinstance(data, dict) and isinstance(listed, list)
 
 
 def _persist_repair(jobs, file_jobs, read_stamp, repair: str, *, replace: bool) -> None:
@@ -2206,21 +2261,20 @@ def _replace_with_records(jobs: list[dict[str, Any]], *, removed_ids: Optional[C
     _refuse_write_if_degraded(_rs.DB_NAME)
     if not _destructive_ok():
         raise RuntimeError("cron records require the jobs lock")
-    _recover_pending_now()
     jobs = [{k: v for k, v in j.items() if k != _rs.STALE_KEY} if isinstance(j, dict) else j for j in jobs]
     if copies := _one_per_id([j for j in jobs if isinstance(j, dict)])[1]:
         raise RuntimeError(f"cannot replace the cron store: job(s) {', '.join(copies)} are supplied more than once; "
                            "nothing was written")
     defs = {str(j["id"]): _rs.strip_runtime(j) for j in jobs if isinstance(j, dict) and j.get("id")}
     removed = {str(i) for i in removed_ids or () if i}
-    known_records = _stored_records(_record_mode()) or _rs.Records()
-    in_file, existing = _existing_jobs(known_records)
+    known_records, in_file, existing = _existing_jobs()
     if both := removed & set(defs):
         raise RuntimeError(f"cannot replace the cron store: job(s) {', '.join(sorted(both))} are both supplied and "
                            "in removed_ids; nothing was written")
     if lost := existing - set(defs) - removed:
         raise RuntimeError(f"cannot replace the cron store: job(s) {', '.join(sorted(lost))} exist and are neither "
                            "supplied nor in removed_ids; nothing was written")
+    _recover_pending_now()
     last = {**known_records.local, **_mirror_definitions(removed), **in_file}
     gone = {jid: last.get(jid) for jid in sorted(removed & existing)}
     if unreadable := [jid for jid, definition in gone.items() if definition is None]:
@@ -2236,10 +2290,10 @@ def _replace_with_records(jobs: list[dict[str, Any]], *, removed_ids: Optional[C
     _save_split_unlocked(jobs, removed_ids=removed, replace=True, prune_runtime=prune_runtime, records=plan)
 
 
-def _existing_jobs(records: _rs.Records) -> tuple[dict[str, dict[str, Any]], set[str]]:
-    """``(definitions jobs.json still holds, ids of every job that is not retired)``. A damaged or empty file
-    does not name them all: then the database and the runtime mirror do too. Raises when the file cannot be read
-    and there is no readable mirror: the database alone does not know a job that never ran."""
+def _existing_jobs() -> tuple[_rs.Records, dict[str, dict[str, Any]], set[str]]:
+    """``(records, definitions jobs.json still holds, ids of every job that is not retired)``: those the file, the
+    database or the runtime mirror knows. Raises when the file cannot be read and there is no readable mirror: the
+    database alone does not know a job that never ran."""
     try:
         data = _parse_jobs_file(_current_cron_store().jobs_file)[0]
     except FileNotFoundError:
@@ -2247,22 +2301,25 @@ def _existing_jobs(records: _rs.Records) -> tuple[dict[str, dict[str, Any]], set
     except ValueError:
         data = None
     listed = data.get("jobs", []) if isinstance(data, dict) else data
-    if not isinstance(listed, (dict, list)) and _mirror_job_ids() is None:
+    if not isinstance(listed, (dict, list)) and not _mirror_job_ids()[1]:
         raise RuntimeError(
             f"cannot replace the cron store: {_current_cron_store().jobs_file} cannot be read and there is no readable "
-            f"{_rs.RUNTIME_MIRROR_NAME} to say which jobs it defined; nothing was written. Repair it first, or move "
-            "it away: then only the jobs the database knows have to be supplied or removed")
+            f"{_rs.RUNTIME_MIRROR_NAME} to say which jobs it defined. Repair it first, or move it away: then only the "
+            f"jobs the database knows have to be supplied or removed{_known_jobs_note()}")
     ids: set[str] = set()
     if isinstance(listed, dict):
         ids = _blank_entries(listed)
         listed = [{**v, "id": v.get("id") or k} for k, v in listed.items() if str(k) not in ids]
     usable = [j for j in listed if isinstance(j, dict) and j] if isinstance(listed, list) else []
     in_file = {str(j["id"]): _rs.strip_runtime(j) for j in _one_per_id(usable)[0] if j.get("id")}
-    with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
+    file_gen = data.get("runtime_gen") if isinstance(data, dict) else None
+    records = _rs.Records()
+    with _look(settle=True, file_gen=file_gen if isinstance(file_gen, str) else None) as conn:
         if conn is not None:
+            records = _rs.read_records(conn, isolate=True)
             ids |= {r[0] for r in conn.execute("SELECT job_id FROM job_local")}
     ids |= set(in_file) | _lost_job_ids(data, list(in_file.values()))
-    return in_file, ids - records.standing - {e["id"] for e in _new_retirements(records)}
+    return records, in_file, ids - records.standing - {e["id"] for e in _new_retirements(records)}
 
 
 _RETIRED_FILE_CACHE: dict[str, tuple[Any, list[dict[str, Any]]]] = {}
@@ -2353,7 +2410,7 @@ def clear_retired_job(job_id: str, *, by: str, why: str) -> list[str]:
         if not _destructive_ok():
             raise CronLockDegraded("clearing a retirement needs the cross-process cron jobs lock; nothing written")
         load_jobs()  # takes new retired.json entries in first, so what is listed now is cleared too
-        with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
+        with _look() as conn:
             if conn is None or job_id not in _rs.read_records(conn, isolate=True).standing:
                 return []
             row = conn.execute("SELECT definition_json FROM job_local WHERE job_id=?", (job_id,)).fetchone()
@@ -2365,6 +2422,8 @@ def clear_retired_job(job_id: str, *, by: str, why: str) -> list[str]:
         if kept is not None and kept.get("id") != job_id:
             raise ValueError(f"job_local {job_id!r} does not match its definition id; nothing written")
         listed = [j for j in disk if isinstance(j, dict) and str(j.get("id")) == job_id]
+        if kept is None and not listed:  # cleared, it would be a job nothing defines: every load would refuse
+            raise RuntimeError(f"no definition of job {job_id} is left: put it back in jobs.json first; nothing cleared")
         if kept is not None and any(_rs.strip_runtime(j) != kept for j in listed):
             _write_shown_file([kept if isinstance(j, dict) and str(j.get("id")) == job_id else j for j in disk])
         with _runtime_txn() as conn:
@@ -2498,8 +2557,8 @@ def _read_runtime_rows(file_gen: Optional[str] = None) -> dict[str, dict[str, An
 def _runtime_pending() -> bool:
     if not _runtime_db_path().exists():
         return False
-    with _rs.connect(_current_cron_store().cron_dir) as conn:
-        return bool(_rs.pending_gens(conn))
+    with _look() as conn:
+        return conn is not None and bool(_rs.pending_gens(conn))
 
 
 _DEGRADED_FOLD_WARNED: set[str] = set()
@@ -2791,7 +2850,7 @@ def maybe_flush_runtime_mirror(*, force: bool = False) -> bool:
     store = _current_cron_store()
     if not _rs.db_path(store.cron_dir).exists() or not _runtime_write_allowed():
         return False
-    with _rs.connect(store.cron_dir, create=False) as conn:
+    with _look() as conn:
         if conn is None:
             return False
         since = _rs.dirty_since(conn)
@@ -2826,7 +2885,7 @@ _mirror_flush_gate = threading.Lock()
 
 def _flush_runtime_mirror_locked(store) -> bool:
     with _jobs_lock():
-        with _rs.connect(store.cron_dir, create=False) as conn:
+        with _look() as conn:
             if conn is None:
                 return False
             seq = _rs.mirror_seq(conn)  # BEFORE the rows are read: a later write stays dirty
@@ -4286,7 +4345,8 @@ def save_jobs(
     (shrink-merge guard against concurrent-create clobber, #80624). ``prune_runtime`` (sqlite
     mode, only with ``replace=True``) also deletes the runtime rows of ids absent from *jobs*:
     pass it only for an intentional wholesale replace (definition import, CLI), never a repair.
-    With cron records on, a replace must account for every existing job: supplied, or in ``removed_ids``.
+    With cron records on, a replace must account for every existing job: supplied, or in ``removed_ids``. With
+    them off it drops an omitted job without a word, as it always has.
     """
     # Fire the test-context guard BEFORE acquiring _jobs_lock() (which calls
     # ensure_dirs() and touches the advisory .jobs.lock). This keeps a blocked
@@ -4304,6 +4364,8 @@ def save_jobs(
         return
     with _jobs_lock():
         mode = _record_mode()
+        if mode != "0" and not replace:
+            _refuse_lossy_save()
         if removed_ids and not (mode != "0" and replace):  # that one spends the keys itself, once it cannot refuse
             from cron.job_definition import retire_paused_drafts
             _refuse_write_if_degraded(_current_cron_store().jobs_file.name)
