@@ -54,24 +54,59 @@ def _recorded_platforms(platform: str) -> tuple[str, ...]:
     return _LOCAL_ROUTE_SURFACES if platform == "local" else (platform,)
 
 
-def _rollup_reads(platform: str) -> list[tuple[str, dict[str, str]]]:
-    """``(platform, extra filter)`` of each store read that covers the chat's spend.
+def _is_delegated_here(record: dict, platform: str) -> bool:
+    """Whether *record* is a ``delegate_task`` child of the current ``local`` chat.
 
-    A delegated child records platform ``subagent`` and its parent's session key. On the
-    ``local`` route that key picks this chat's children: the chat id alone would also match
-    those of a messaging chat that shares it.
+    A child records platform ``subagent`` and its parent's session key. The chat id alone
+    would also match the children of a messaging chat that shares it.
     """
-    reads: list[tuple[str, dict[str, str]]] = [(p, {}) for p in _recorded_platforms(platform)]
-    if platform == "local" and (key := _session_value("HERMES_SESSION_KEY")):
-        reads.append(("subagent", {"parent_key": key}))
-    return reads
+    key = _session_value("HERMES_SESSION_KEY")
+    return (
+        platform == "local"
+        and bool(key)
+        and record.get("platform") == "subagent"
+        and record.get("parent_turn_id") == key
+    )
 
 
-def _session_rollup(platform: str, chat_id: str) -> dict:
-    """The chat's rollup over every surface it ran on and its delegated turns (newest 50 of each)."""
+def _delegated_rollup(platform: str, chat_id: str) -> dict:
+    """Rollup of a ``local`` chat's newest 50 delegated turns; empty on every other route."""
+    key = _session_value("HERMES_SESSION_KEY")
+    if platform != "local" or not key:
+        return {}
+    with store._connect() as conn:  # ty: ignore[missing-union-attribute]
+        rows = conn.execute(
+            """
+            SELECT turn_id, cost_usd, cost_receipts_json, model
+            FROM turns
+            WHERE platform = 'subagent' AND chat_id = ? AND parent_turn_id = ?
+            ORDER BY ts_end DESC
+            LIMIT 50
+            """,
+            (chat_id, key),
+        ).fetchall()
+    turns = [dict(row) for row in rows]
+    priced = [turn for turn in turns if turn["cost_usd"] is not None]
+    total = sum(turn["cost_usd"] for turn in priced)
+    return {
+        "count": len(turns),
+        "total_usd": total,
+        "subagent_count": len(turns),
+        "subagent_usd": total,
+        "derived_count": sum(has_derived(turn["cost_receipts_json"]) for turn in priced),
+        "max_turn": max(priced, key=lambda turn: turn["cost_usd"], default=None),
+        "unpriced": len(turns) - len(priced),
+        "models": [turn["model"] for turn in turns if turn["model"]],
+    }
+
+
+def _session_rollup(platform: str, chat_id: str, delegated: dict) -> dict:
+    """The chat's rollup over every surface it ran on (newest 50 turns of each) and *delegated*."""
     # handle_cost refuses before any handler runs when the store is missing.
     rollup = store.session_rollup  # ty: ignore[missing-union-attribute]
-    parts = [rollup(p, chat_id, limit=50, **only) or {} for p, only in _rollup_reads(platform)]
+    parts = [rollup(p, chat_id, limit=50) or {} for p in _recorded_platforms(platform)]
+    if delegated:
+        parts.append(delegated)
     if len(parts) == 1:
         return parts[0]
     merged: dict[str, Any] = {
@@ -128,14 +163,13 @@ def _handle_latest() -> str:
 
 
 def _same_channel(record: dict, platform: str, chat_id: str) -> bool:
-    recorded = str(record.get("platform") or "")
     return (
         bool(platform)
         and bool(chat_id)
         and str(record.get("chat_id") or "") == chat_id
-        and any(
-            recorded == p and only.get("parent_key") in (None, record.get("parent_turn_id"))
-            for p, only in _rollup_reads(platform)
+        and (
+            str(record.get("platform") or "") in _recorded_platforms(platform)
+            or _is_delegated_here(record, platform)
         )
     )
 
@@ -183,7 +217,8 @@ def _handle_session() -> str:
     if not platform or not chat_id:
         return _NO_TURNS
 
-    rollup = _session_rollup(platform, chat_id)
+    delegated = _delegated_rollup(platform, chat_id)
+    rollup = _session_rollup(platform, chat_id, delegated)
     count = int(rollup.get("count") or 0)
     total = _fmt_usd(rollup.get("total_usd"))
     avg = _fmt_usd(rollup.get("avg_usd"))
@@ -205,7 +240,8 @@ def _handle_session() -> str:
     sub_count = int(rollup.get("subagent_count") or 0)
     if sub_count:
         subagents = store.subagent_rollup  # ty: ignore[missing-union-attribute]
-        subs = [subagents(p, chat_id, limit=200, **only) or {} for p, only in _rollup_reads(platform)]
+        subs = [subagents(p, chat_id, limit=200) or {} for p in _recorded_platforms(platform)]
+        subs.append(delegated)
         sub_usd = _fmt_usd(rollup.get("subagent_usd"))
         unpriced = sum(int(sub.get("unpriced") or 0) for sub in subs)
         unpriced_note = f", +{unpriced} unpriced" if unpriced else ""

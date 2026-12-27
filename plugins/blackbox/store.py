@@ -2101,17 +2101,17 @@ def get_last_turn(platform: str, chat_id: str) -> dict[str, Any] | None:
     return _row_to_dict(row)
 
 
-def session_rollup(platform: str, chat_id: str, limit: int = 50, parent_key: str | None = None) -> dict[str, Any]:
+def session_rollup(platform: str, chat_id: str, limit: int = 50) -> dict[str, Any]:
     with _connect() as conn:
         rows = conn.execute(
             """
             SELECT turn_id, cost_usd, is_subagent, cost_receipts_json
             FROM turns
-            WHERE platform = ? AND chat_id = ? AND parent_turn_id IS COALESCE(?, parent_turn_id)
+            WHERE platform = ? AND chat_id = ?
             ORDER BY ts_end DESC
             LIMIT ?
             """,
-            (platform or "", chat_id or "", parent_key, int(limit)),
+            (platform or "", chat_id or "", int(limit)),
         ).fetchall()
     costs = [float(row["cost_usd"] or 0.0) for row in rows]
     total = sum(costs)
@@ -2181,7 +2181,7 @@ def top_turns(n: int = 5, since_days: int = 30) -> list[dict[str, Any]]:
     return [_row_to_dict(row) for row in rows]
 
 
-def subagent_rollup(platform: str, chat_id: str, limit: int = 200, parent_key: str | None = None) -> dict[str, Any]:
+def subagent_rollup(platform: str, chat_id: str, limit: int = 200) -> dict[str, Any]:
     """Aggregate subagent turns spawned within a channel (platform + chat_id).
 
     Subagent turns are recorded as their own rows with ``is_subagent = 1`` and
@@ -2204,11 +2204,11 @@ def subagent_rollup(platform: str, chat_id: str, limit: int = 200, parent_key: s
             """
             SELECT cost_usd, input_tokens, output_tokens, cache_read, model
             FROM turns
-            WHERE is_subagent = 1 AND platform = ? AND chat_id = ? AND parent_turn_id IS COALESCE(?, parent_turn_id)
+            WHERE is_subagent = 1 AND platform = ? AND chat_id = ?
             ORDER BY ts_end DESC
             LIMIT ?
             """,
-            (platform or "", chat_id or "", parent_key, int(limit)),
+            (platform or "", chat_id or "", int(limit)),
         ).fetchall()
     total = 0.0
     unpriced = 0
