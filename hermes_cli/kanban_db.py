@@ -10126,8 +10126,6 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
                 resume_status = _resume_status_from_events(conn, task_id)
                 if resume_status == "ready" and is_human_reviewer(row["assignee"]):
                     continue
-                if resume_status == "review":
-                    _krv.record_resume(conn, task_id)
                 if cur_status == "blocked":
                     # At the breaker limit, no auto-recovery (else block ->
                     # recover -> respawn -> exhaust -> block forever). The
@@ -10153,6 +10151,8 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
                     conn, task_id, "promoted",
                     {"status": resume_status} if resume_status != "ready" else None,
                 )
+                if resume_status == "review":
+                    _krv.record_resume(conn, task_id)
                 promoted += 1
     return promoted
 
@@ -17417,8 +17417,6 @@ def unblock_task(
             if landing_status == "ready" and resume_status == "review"
             else landing_status
         )
-        if new_status == "review":
-            _krv.record_resume(conn, task_id)
         # ``block_kind``/``block_recurrences`` deliberately survive the unblock:
         # resetting them is the amnesia that let cron-unblock <-> re-block loop
         # unbounded; only complete_task clears them. ``consecutive_failures``
@@ -17451,6 +17449,8 @@ def unblock_task(
                 else None
             ),
         )
+        if new_status == "review":
+            _krv.record_resume(conn, task_id)
         return True
 
 

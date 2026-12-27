@@ -1,10 +1,13 @@
 """Persistent entry guards for lifecycle states with mandatory exit data."""
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 import weakref
 from typing import Optional
+
+_log = logging.getLogger(__name__)
 
 
 def has_event_gate(body: str | None) -> bool:
@@ -31,31 +34,46 @@ def install(conn: sqlite3.Connection) -> None:
 
 
 def install_session(conn: sqlite3.Connection) -> None:
-    """Per connection, unless ``records.reviews`` is off as it opens: a hand-off that ``tasks_review_handoff*`` made up
-    opens the card's review cycle, with no implementer (ontology D1 A2). A TEMP trigger, because in the file it would
-    break every writer without the function. It names no record table and the function never raises in ``shadow``, so
-    a cycle that cannot be written does not fail the status write."""
+    """Per connection, unless ``records.reviews`` is off as it opens: tell the review records of a card that a plain
+    status write moved into or out of review (ontology D1 A2). TEMP triggers, because in the file they would break every
+    writer without the function. They name no record table, and nothing the function meets leaves it: an exception there
+    would fail the status write."""
     from hermes_cli import record_switch
 
     if record_switch.mode("reviews") == "off":
         return
-    from hermes_cli.kanban_records_reviews import record_entry
+    from hermes_cli.kanban_records_reviews import record_entry, record_exit
 
     own = weakref.ref(conn)   # the connection owns the function: no cycle that keeps it open
 
-    def entered(task_id: str, event_id: int, reviewer: Optional[str], at: int) -> None:
-        caller = own()
-        if caller is not None:
-            record_entry(caller, task_id, event_id, reviewer, at)
+    def moved(task_id: str, event_id: Optional[int], reviewer: Optional[str], at: int) -> None:
+        try:
+            caller = own()
+            if caller is None:
+                return
+            if event_id is None:
+                record_exit(caller, task_id, at)
+            else:
+                record_entry(caller, task_id, event_id, reviewer, at)
+        except BaseException as exc:
+            _log.warning("kanban records: a move of %s is not recorded (%s: %s)", task_id, type(exc).__name__, exc)
 
-    conn.create_function("kanban_review_entry", 4, entered)
+    conn.create_function("kanban_review_moved", 4, moved)
     conn.execute("""
         CREATE TEMP TRIGGER IF NOT EXISTS kanban_review_cycle_entry
         AFTER INSERT ON main.task_events
         WHEN CASE WHEN NEW.kind = 'review_requested' AND json_valid(NEW.payload)
                   THEN json_extract(NEW.payload, '$.source') = 'lifecycle_entry_repair' ELSE 0 END
         BEGIN
-            SELECT kanban_review_entry(NEW.task_id, NEW.id, json_extract(NEW.payload, '$.reviewer'), NEW.created_at);
+            SELECT kanban_review_moved(NEW.task_id, NEW.id, json_extract(NEW.payload, '$.reviewer'), NEW.created_at);
+        END
+    """)
+    conn.execute("""
+        CREATE TEMP TRIGGER IF NOT EXISTS kanban_review_cycle_exit
+        AFTER INSERT ON main.task_status_audit
+        WHEN NEW.new_status IN ('done', 'archived', 'blocked', 'ready') AND NEW.old_status IS NOT NEW.new_status
+        BEGIN
+            SELECT kanban_review_moved(NEW.task_id, NULL, NULL, NEW.changed_at);
         END
     """)
 
