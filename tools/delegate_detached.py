@@ -25,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -913,9 +914,12 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--job", required=True)
     args = parser.parse_args(argv)
     _boot_dependencies()
+    from agent.execution import enter_process, from_process_env
     from tools.delegation_code_pin import pin_code
 
-    return _child_main(Path(args.job), code_moved=pin_code())
+    code_moved = pin_code()
+    enter_process(replace(from_process_env(), kind="delegation_unit"))  # after the pin: it loads the CLI, which enters
+    return _child_main(Path(args.job), code_moved=code_moved)
 
 
 if __name__ == "__main__":

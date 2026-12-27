@@ -101,6 +101,31 @@ def test_a_worker_process_owns_its_card_and_a_hermes_started_from_it_does_not(cl
     assert reports == [[kind, True, "t_1"], ["nested", False, "t_1"]], done.stderr[-3000:]
 
 
+def _state(start: str, **card: str) -> str:
+    """The report of a process that runs *start*, given *card*'s variables and nothing else of a card."""
+    done = subprocess.run([sys.executable, "-c", f"{_REPORT}\nsys.argv = ['x', 'nested']\n{start}"], cwd=_REPO_ROOT,
+                          env={**os.environ, **card}, capture_output=True, text=True, encoding="utf-8", timeout=120,
+                          check=False)
+    found = [line for line in done.stdout.splitlines() if line.startswith("REPORT ")]
+    return found[0] if found else done.stdout + done.stderr[-3000:]
+
+
+@pytest.mark.parametrize("start", [
+    pytest.param("from agent.transports import hermes_tools_mcp_server as m; m._build_server = report; m.main()",
+                 id="codex-tools-server"),  # codex_app_server hands the card to this process alone
+    pytest.param("from agent import legacy_cli as m; m.main(['-q', 'x'], run=report)", id="hermes-agent"),
+])
+def test_a_process_given_a_card_without_an_owner_stamp_owns_it(clean, start):
+    assert _state(start, HERMES_KANBAN_TASK="t_1") == 'REPORT ["dispatched_worker", true, "t_1"]'
+
+
+def test_a_detached_delegation_is_a_delegation_unit_and_owns_no_card(clean, tmp_path):
+    """``spawn_child`` seals the environment: a card its starter was given arrives with the starter's pid as owner."""
+    start = f"from tools import delegate_detached as m; m._child_main = report; m.main(['--job', {str(tmp_path)!r}])"
+    assert _state(start, HERMES_KANBAN_TASK="t_1", **{dc.KANBAN_OWNER_PID_ENV: "1"}) == \
+        'REPORT ["delegation_unit", false, "t_1"]'
+
+
 @pytest.mark.parametrize("source", ["kanban", "tui"])
 def test_a_gateway_managed_worker_keeps_the_card_it_is_given(clean, tmp_path, source):
     """``bind_worker_context`` puts a card in a process that no dispatcher started: the turn it runs owns that card."""

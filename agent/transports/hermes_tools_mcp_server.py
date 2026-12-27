@@ -181,6 +181,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     # Keep Hermes' own banners off stdout (the MCP wire).
     os.environ.setdefault("HERMES_QUIET", "1")
     os.environ.setdefault("HERMES_REDACT_SECRETS", "true")
+    from agent.execution import enter_process, from_process_env
+    enter_process(from_process_env())  # a Codex worker hands its card to this process (codex_app_server)
 
     try:
         server = _build_server()
