@@ -18,7 +18,8 @@ from typing import Any, Callable, Generator, Iterator, Optional
 from persistence.core.admin import SessionRecoveryError, SessionRecoverySafetyError, SessionRecoverySourceError
 
 from .._holder import StoreHolder
-from .._schema_ddl import FTS_STORAGE_VERSION, SCHEMA_VERSION
+from . import session_blocks
+from .._schema_ddl import FTS_STORAGE_VERSION, SCHEMA_VERSION, add_session_file_home, has_session_file_home
 from ..conversation._store.rules import EPOCH_MAX, EPOCH_MIN
 from ..gateway._delivery_ledger import _ensure_obligations_table
 from ..gateway._routes import apply_telegram_topic_migration
@@ -31,6 +32,9 @@ _CANONICAL_TABLES = (
     "async_delegations",
 )
 _TOPIC_TABLES = ("telegram_dm_topic_mode", "telegram_dm_topic_bindings")
+# Copied and counted when the source has them; a store older than the table is complete without it. The message-id
+# blocks handed to session files: a recovered store without them would hand the same range out a second time.
+_OPTIONAL_TABLES = ("session_id_blocks",)
 
 
 # state.db tables created lazily by a gateway module (the base schema never creates them on a fresh
@@ -47,7 +51,7 @@ _AUXILIARY_TABLES = tuple(_AUXILIARY_TABLE_SCHEMAS)
 # ordinary full backup/restore instead preserves the complete ledger for startup
 # reconciliation (started -> unknown; never blindly replay started work).
 _RUNTIME_TABLES = ("runtime_epoch", "session_admissions", "worker_executions", "worker_receipts")
-_INVENTORY_TABLES = (*_CANONICAL_TABLES, "state_meta", *_TOPIC_TABLES, *_AUXILIARY_TABLES, *_RUNTIME_TABLES)
+_INVENTORY_TABLES = (*_CANONICAL_TABLES, "state_meta", *_TOPIC_TABLES, *_AUXILIARY_TABLES, *_OPTIONAL_TABLES, *_RUNTIME_TABLES)
 
 # Derived-index / optional-schema markers: a fresh destination regenerates these, never copies them.
 _GENERATED_META_KEYS = frozenset({
@@ -354,11 +358,14 @@ def inspect_session_database(source_path: Path, *, work_dir: Optional[Path] = No
         temp_dir.cleanup()
 
 
-def _fresh_destination(output: Path, *, topic_tables: bool = False) -> sqlite3.Connection:
-    """Initialize a current-schema database at ``output`` and open it with foreign keys off."""
+def _fresh_destination(output: Path, *, topic_tables: bool = False, session_files: bool = False) -> sqlite3.Connection:
+    """Initialize a current-schema database at ``output`` and open it with foreign keys off. With ``session_files``
+    it gets the home-file pieces of ``sqlite-sessions``, as the source has them."""
     with StoreHolder(output) as destination_db:
         if topic_tables:
             apply_telegram_topic_migration(destination_db)
+        if session_files:
+            destination_db._execute_write(add_session_file_home)
     conn = _connect(output)
     conn.execute("PRAGMA foreign_keys=OFF")
     return conn
@@ -855,7 +862,7 @@ def _verify_row_counts(
             verification["errors"].append(message)
     counts = {table: _count_rows(conn, table) for table in _INVENTORY_TABLES if _table_columns(conn, table)}
     verification["table_counts"] = counts
-    for table in ("sessions", "messages", *_AUXILIARY_TABLES):
+    for table in ("sessions", "messages", *_AUXILIARY_TABLES, *_OPTIONAL_TABLES):
         expected = expected_counts.get(table)
         if expected is not None and counts.get(table) != expected:
             flag(f"{table} count is {counts.get(table)}, expected {expected}", soft=allow_partial)
@@ -891,6 +898,21 @@ def _verify_row_counts(
             )
 
 
+def _flag_sessions_in_files(conn: sqlite3.Connection, verification: dict[str, Any]) -> None:
+    """A session whose registry row says its turn data is in a file of its own (``sqlite-sessions``): recovery copies
+    ``state.db`` and not that file, so what the file was given after the heat is not in the output. Never complete."""
+    if "file_state" not in _table_columns(conn, "sessions"):
+        return
+    in_files = [row[0] for row in conn.execute("SELECT id FROM sessions WHERE file_state IS NOT NULL ORDER BY id")]
+    if in_files:
+        verification["sessions_in_files"] = in_files
+        verification["loss_detected"] = True
+        verification["warnings"].append(
+            f"{len(in_files)} session(s) keep their rows in a file of their own under sessions/, which was not "
+            f"copied: the output holds only what state.db had of them ({', '.join(in_files[:20])}"
+            f"{', ...' if len(in_files) > 20 else ''})")
+
+
 def _verify_recovered_database(
     output: Path, *, expected_counts: dict[str, Optional[int]],
     copy_report: dict[str, dict[str, Any]], allow_partial: bool = False, orphan_cleanup: Optional[dict[str, Any]] = None,
@@ -908,6 +930,7 @@ def _verify_recovered_database(
             orphan_cleanup=orphan_cleanup,
         )
         _verify_fts_indexes(conn, verification)
+        _flag_sessions_in_files(conn, verification)
     except sqlite3.DatabaseError as exc:
         verification["errors"].append(f"verification query failed: {exc}")
     finally:
@@ -1242,9 +1265,10 @@ def _recover_session_database_output(
         try:
             destination_conn = _fresh_destination(
                 output, topic_tables=any(inspection["tables"][table].get("available") for table in _TOPIC_TABLES),
+                session_files=has_session_file_home(source_conn),
             )
             copy_report: dict[str, dict[str, Any]] = {}
-            for table in (*_CANONICAL_TABLES, "state_meta", *_TOPIC_TABLES, *_AUXILIARY_TABLES):
+            for table in (*_CANONICAL_TABLES, "state_meta", *_TOPIC_TABLES, *_AUXILIARY_TABLES, *_OPTIONAL_TABLES):
                 if table not in _CANONICAL_TABLES and not inspection["tables"][table].get("available"):
                     copy_report[table] = {"status": "missing", "copied_rows": 0}
                     continue
@@ -1255,6 +1279,9 @@ def _recover_session_database_output(
                     progress_cb=progress_cb, source_rows=inspection["tables"][table].get("rows"),
                 )
             orphan_cleanup = _cleanup_partial_orphans(destination_conn) if allow_partial else None
+            if copy_report["session_id_blocks"]["status"] != "missing":
+                with _immediate_transaction(destination_conn):
+                    session_blocks.keep_counter_above(destination_conn)
             derived_metadata = _finalize_derived_metadata(destination_conn)
         finally:
             source_conn.close()
@@ -1262,7 +1289,7 @@ def _recover_session_database_output(
                 destination_conn.close()
         expected_counts = {
             table: inspection["tables"][table].get("rows")
-            for table in (*_CANONICAL_TABLES, *_AUXILIARY_TABLES)
+            for table in (*_CANONICAL_TABLES, *_AUXILIARY_TABLES, *_OPTIONAL_TABLES)
             if table in _CANONICAL_TABLES or inspection["tables"].get(table, {}).get("available")
         }
         verification = _verify_recovered_database(
