@@ -1436,7 +1436,7 @@ class MessageRepository(Protocol):
         ...
 
     def knows_platform_message_id(self, platform_message_id: str, *, unless_flag: str, transport_profile: Optional[str] = None) -> bool:
-        """``has_platform_message_id`` over every session of the store, without the sessions that name another ``transport_profile`` than the given one. Only for a platform whose message ids are unique across its chats."""
+        """``has_platform_message_id`` over every session of the store, or only over those that name the given ``transport_profile`` (one that names none does not count then). Only for a platform whose message ids are unique across its chats."""
         ...
 
     def active_user_row_by_message_uid(self, session_id: SessionId, message_uid: str) -> Optional[tuple[MessageId, JsonValue, Optional[str]]]:

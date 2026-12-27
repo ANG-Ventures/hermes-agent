@@ -467,7 +467,7 @@ class MessageReadsMixin(MessageBase):
         sessions = self._sessions(scope)
         return any(self.has_platform_message_id(SessionId(sid), platform_message_id, unless_flag)
                    for sid in self._ns(scope)["transcripts"]
-                   if transport_profile is None or sessions.get(sid, {}).get("transport_profile") in (None, transport_profile))
+                   if transport_profile is None or sessions.get(sid, {}).get("transport_profile") == transport_profile)
 
     def _active_users(self, session_id: SessionId) -> list[_StoredRow]:
         transcript = self._transcript(self._backend.scope, session_id)

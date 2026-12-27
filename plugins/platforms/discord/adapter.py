@@ -416,8 +416,7 @@ except ImportError:
     from ffmpeg_utils import resolve_ffmpeg_executable
 
 from plugins.platforms.discord.restart_backfill_window import (
-    ConnectionOutageState, DiscordOutageMixin, already_taken, anchor_epoch, own_source, read_missed_window,
-    warn_uncovered_span)
+    ConnectionOutageState, DiscordOutageMixin, already_taken, anchor_epoch, read_missed_window, warn_uncovered_span)
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 
 from gateway.config import Platform, PlatformConfig, discord_channel_id_from_link
@@ -6108,9 +6107,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             unread_channels = 0
             scanned_channels = 0
 
-            store = getattr(self, "_session_store", None)
-            own = own_source(self)
-
             for channel_id in channel_ids:
                 # Per-channel fail-open: one bad channel never aborts the sweep
                 # or startup (INV-3 / ops).
@@ -6152,7 +6148,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
                         # Transcript authority check with the INV-9 answerability
                         # gate: recover ONLY on a positive "absent" answer.
-                        answered, present = already_taken(store, session_id, msg_id, own)
+                        answered, present = already_taken(self, session_id, msg_id)
                         if not answered:
                             # Unanswerable authority: fail toward no-dup — skip THIS channel's recovery
                             # for the sweep (INV-9). Do not recover anything we cannot confirm is absent.
