@@ -28,13 +28,11 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_graph
-from hermes_cli import kanban_headroom
 from hermes_cli import kanban_loop_host as loop_host
 from hermes_cli import kanban_loop_remote as loop_remote
 from hermes_cli import kanban_loop_stub as stub_mod
 from hermes_cli import kanban_pause_hold
 from hermes_cli import studio_agent_pause
-from hermes_cli.fleet_placement.placement import PlacementError
 from hermes_cli.kanban_worker_pool import PoolHost
 
 from tests.hermes_cli.test_agent_start_line import _starts, load  # noqa: F401  (fixture)
@@ -1740,21 +1738,10 @@ def _hold_studio(root, monkeypatch):
         "end": {"kind": "time", "until": now + 3600}}), encoding="utf-8")
 
 
-def _pause_kind(root, monkeypatch, exc=None):
-    def paused():
-        if exc is not None:
-            raise exc
-        return "kind_paused:kanban@all p1"
-    monkeypatch.setattr(kanban_headroom, "local_kind_pause", paused)
-
-
 _OTHER_HOLDS = [
     pytest.param(lambda r, m: _pause_agents(r, m, "recording"), "studio_agent_pause (by ace: filming)", id="recording"),
     pytest.param(lambda r, m: _pause_agents(r, m, "manual"), "studio_agent_pause (by ace: filming)", id="agent-pause"),
     pytest.param(_hold_studio, "pause_hold (studio-x:fwa:pause:h1 ", id="fwa-hold"),
-    pytest.param(_pause_kind, "kind_paused:kanban@all p1", id="kind-pause"),
-    pytest.param(lambda r, m: _pause_kind(r, m, PlacementError("bad json")), "kind pause unreadable: bad json",
-                 id="kind-pause-unreadable"),
 ]
 
 

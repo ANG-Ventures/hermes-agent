@@ -41,10 +41,12 @@ decide. A dry run never consults allocd.
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import json
 import logging
 import math
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -423,20 +425,6 @@ def ledger_root() -> Path:
     """THE root of the shared reservation ledger (Prism 681e7446f5d8): the fleet root every other consumer reads
     (allocd, Prism, test-gate, LoadGate.shared_leases), never the board home. Booking, renewal and release all use it."""
     return placement.fleet_root()
-
-
-def local_kind_pause(root: Optional[Path] = None, now: Optional[float] = None) -> Optional[str]:
-    """Prism b9b45a76cc17: the ``kind_paused:kanban@<scope> <id>`` reason when a live state/fleet-pause/kinds.json row
-    pauses kanban work on THIS host (scope = this host or ``all``), else None. The pool path closes the same hosts in
-    placement.choose(); a LOCAL start (LoadGate, then book_local) must refuse too. No table / no ``local`` host = None
-    (nothing to resolve the scope against). An unreadable or malformed kinds.json raises ExclusionsError: fail closed."""
-    root = Path(root) if root is not None else ledger_root()
-    table = load_table(root)
-    hid = table.resolve(LOCAL_HOST_ALIAS) if table is not None else None
-    if hid is None:
-        return None
-    return placement.kind_exclusions(table, CONSUMER, root / placement.KINDS_REL,
-                                     now=time.time() if now is None else float(now), root=root).get(hid)
 
 
 def book_local(job_id: Optional[str], job: Optional[placement.Job] = None, *, root: Optional[Path] = None,
@@ -917,6 +905,31 @@ def record_replacement(conn, task_id: str, old: str, new: str) -> bool:
 def reservation_for_run(conn, task_id: str, run_id: Optional[int]) -> Optional[str]:
     """The headroom reservation id the run's ``worker_placed`` event carries."""
     return run_reservation(conn, task_id, run_id)[0]
+
+
+def report_started(conn, task_id: str, run_id: Optional[int], door: Optional[Mapping] = None) -> None:
+    """Tell allocd the run's worker has a pid (D6-18): its row then reads ``started`` with ``<task>:<run>``. Call it
+    outside the board's write transaction. The request runs on its own thread, so a dead allocator never holds the
+    tick; that thread is not a daemon, so a one-shot ``kanban`` command still sends it (the client's 1 s limit bounds
+    the exit). ``door`` = the run's door receipt, if it has one: that row belongs to kanban@<host>, and
+    :func:`run_reservation` leaves it to the door. Never raises: a failure is one debug line, the worker runs."""
+    from hermes_cli.fleet_placement import alloc_client
+    ref = f"{task_id}:{run_id}"
+    try:
+        if door is not None:
+            rid, owner = door["reservation_id"], door["consumer"]
+        else:
+            rid, owner = run_reservation(conn, task_id, run_id)[0], CONSUMER
+        if rid is None:
+            return
+
+        def tell() -> None:
+            if not alloc_client.started(rid, ref, consumer=owner):
+                _log.debug("kanban: allocd did not record %s as started (reservation %s)", ref, rid)
+
+        threading.Thread(target=contextvars.copy_context().run, args=(tell,), name=f"alloc-started-{ref}").start()
+    except Exception:  # health: allow BLE001 -- a report must never fail the start it reports
+        _log.debug("kanban: start of %s not reported to allocd", ref, exc_info=True)
 
 
 def release_run_reservation(conn, task_id: str, run_id: int, rid: str, via: Optional[str],

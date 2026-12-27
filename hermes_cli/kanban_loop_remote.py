@@ -273,6 +273,9 @@ def main() -> None:
     os.environ.update(HERMES_HOME=str(home), HERMES_KANBAN_OWNER_PID=str(os.getpid()), HERMES_KANBAN_DB=NO_BOARD,
                       HERMES_KANBAN_EXIT_FILE="forwarded-to-the-stub",
                       HERMES_USAGE_REGISTRY=str(home.parents[1] / "config" / REGISTRY))
+    from agent.redact_home_files import take_masks
+    from hermes_constants import hermes_home_key
+    take_masks(hermes_home_key(home), start.get("masks"), {name: start["env"][name] for name in start["secret_names"]})
     os.chdir(os.environ["HERMES_KANBAN_WORKSPACE"])
     link.watch()
     link.request("hello", home=str(home), transcript=str(home / "state.db"))
