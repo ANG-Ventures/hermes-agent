@@ -1643,7 +1643,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # A kanban-eligible unit whose card cannot spawn: "detached" runs it as a detached child process
         # (survives a restart; never a gateway thread). "in_process" is the kill switch (t_49e02567).
         "background_kanban_fallback": "detached",
-        "unit_store": "home",  # a kanban unit's session store; "own" = a file per unit, which nothing imports back yet
+        "unit_store": "home",  # a kanban unit's session store; "own" = a file per unit, which the gateway imports when it ends
         # Where a delegate_task child's terminal/file/execute_code commands run (tools/delegate_pool_placement.py):
         #   "off"     - on this host; a task's placement="pool" is not honoured (kill switch).
         #   "opt_in"  - on this host, unless the task says placement="pool": a fleet pool host leased from the
