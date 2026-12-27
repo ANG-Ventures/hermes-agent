@@ -954,6 +954,38 @@ def test_the_dashboard_shows_and_writes_the_board_on_its_home(hosts):
     assert kb.read_board_metadata("imported")["name"] == "renamed on a"
 
 
+def test_the_event_stream_asks_the_boards_home_which_boards_are_live(hosts, monkeypatch):
+    """Prism f48d78eb5129: the socket checked a named board against the copy the board left behind, so it closed a
+    board made on the home after the move as a stale tab (1008: the page stops), and let one removed there through."""
+    from starlette.websockets import WebSocketDisconnect
+    plugin, client = _dashboard(REPO / "plugins" / "kanban" / "dashboard" / "plugin_api.py")
+    monkeypatch.setattr(plugin, "_ws_upgrade_authorized", lambda ws: True)
+    monkeypatch.setattr(plugin, "_AWAY_POLL_SECONDS", 0.05)
+    a = hosts("a")
+    kb.create_board("left-behind", name="Only in the copy on a")
+    kco.write_pointer(a, kco.Pointer(kco.AWAY, "b-host", "b", REMOTE_CMD, 1))
+    hosts("b")
+    kb.create_board("made-after", name="Made on b after the move")
+    with kbc.connect_closing(board="made-after") as conn:
+        task = kb.create_task(conn, title="on the new board", assignee="alpha")
+    live = {slug: plugin._ws_board_live(slug) for slug in ("made-after", "left-behind", "default")}
+    assert live == {"made-after": "made-after", "left-behind": None, "default": "default"}
+
+    def closed(slug: str) -> int:
+        with pytest.raises(WebSocketDisconnect) as gone, client.websocket_connect(
+                f"/api/plugins/kanban/events?board={slug}&since=0") as ws:
+            ws.receive_json()
+        return gone.value.code
+    hosts("a")
+    assert {slug: plugin._ws_board_live(slug) for slug in live} == live     # the home's answer, not the copy's
+    with client.websocket_connect("/api/plugins/kanban/events?board=made-after&since=0") as ws:
+        assert task in {e["task_id"] for e in ws.receive_json()["events"]}
+    assert closed("left-behind") == 1008
+    assert not (a / "kanban" / "boards" / "made-after").exists()            # asked, never made here
+    kco.write_pointer(a, kco.Pointer(kco.AWAY, "b-host", "b", "false", 1))      # a home that does not answer
+    assert closed("made-after") == 1013                                     # no answer: the page tries again
+
+
 def test_a_home_the_board_moved_to_starts_no_card_on_itself(hosts, monkeypatch):
     import socket
     a = hosts("a")
