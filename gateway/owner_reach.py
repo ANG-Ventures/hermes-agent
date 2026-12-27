@@ -406,9 +406,11 @@ class OwnerReach:
 
     async def _text_code(self, q: _Question) -> str:
         """The id with which he can answer by text, or ``""``: then the text says to answer in the chat. Only for one
-        question (a text names only the first of several) that waits in the chat (it has a ``ref``) and needs no typed
-        answer there."""
+        question (a text names only the first of several) that waits in the chat (it has a ``ref``), needs no typed
+        answer there and that his text shows whole. approve.py judges the whole question, as it was asked."""
         if not q.chat or len(q.asks) != 1 or not q.asks[0].get("ref") or q.asks[0].get("irreversible"):
+            return ""
+        if len(" ".join(q.text.split())) > MAX_CHARS["text"]:
             return ""
         ask, saved = q.asks[0], None
         q.choices = [str(choice) for choice in ask["choices"]]
@@ -417,7 +419,7 @@ class OwnerReach:
                 kept = {k: v for k, v in ask.items() if k != "unsaved"}
                 saved = await asyncio.to_thread(ask_store.save_texted, self.asks_dir, kept, session_key=q.session_key)
             out = await self._approve(
-                "question", "--key", q.key, "--question", _one_line(q.text, 300), "--origin", q.chat, "--session-key",
+                "question", "--key", q.key, "--question", q.text, "--origin", q.chat, "--session-key",
                 q.session_key, "--profile", self.profile, "--asked-at", str(q.since), "--link", q.link,
                 "--ref", str(ask["ref"]), *(f"--choice={choice}" for choice in q.choices), cap=CODE_CAP_S)
         except (OSError, RuntimeError):

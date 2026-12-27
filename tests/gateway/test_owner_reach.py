@@ -773,6 +773,17 @@ async def test_the_text_carries_the_code_and_the_choices_to_answer_by_text(fleet
     assert text[-4:] == ["--code", "A47", "--choice=Yes", "--choice=-- Wait"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("length", [340, 400, 401])
+async def test_a_question_is_judged_whole_and_gets_no_code_when_his_text_cuts_it(fleet, monkeypatch, length):
+    """A condition at its end decides whether a yes by text may release anything."""
+    end = '\nBut do it only if "Argus" is idle.'
+    question = "Restart my own gateway now? " + "x" * (length - 28 - len(end)) + end
+    registered, (text,) = await _texted(fleet, monkeypatch, [{**REPLACEABLE, "question": question}])
+    assert [given[given.index("--question") + 1] for given in registered] == ([question] if length <= 400 else [])
+    assert ("--code" in text) == (length <= 400) and len(text[text.index("--question") + 1]) == min(length, 400)
+
+
 TELEGRAM_DM = SessionSource(platform=Platform.TELEGRAM, chat_id="7", user_id=OWNER)
 PLAIN = {k: v for k, v in REPLACEABLE.items() if k != "ref"} | {"prefix": ""}  # as clarify makes it without buttons or list
 
