@@ -77,7 +77,7 @@ def read_offloaded_record(path: Path, record: dict[str, Any]) -> dict[str, Any] 
     return full if isinstance(full, dict) else None
 
 
-_PREVIEW_END = re.compile(r"\.\.\. \[(\d+) chars offloaded\]\Z")
+_PREVIEW_END = re.compile(r"\.\.\. \[(\d{1,12}) chars offloaded\]\Z")
 
 
 def preview(value: Any) -> Any:

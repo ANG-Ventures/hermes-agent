@@ -275,6 +275,12 @@ def test_a_preview_cut_again_keeps_the_count_of_the_original_text():
     assert sidecars.preview(longer) == once
 
 
+def test_a_text_that_ends_in_a_huge_count_is_cut_like_any_other():
+    """``int`` raises over 4,300 digits, and an offload that fails blocks every later admission."""
+    text = ("... [" + "9" * 4301 + " chars offloaded]").rjust(33_000, "x")
+    assert sidecars.preview(text) == "x" * 300 + "... [32700 chars offloaded]"
+
+
 def test_a_full_disk_leaves_the_result_for_the_next_tick(home, tmp_path, short_waits, completions, monkeypatch):
     _spill("d", _in_process("d", tmp_path), monkeypatch)
     real = store._write

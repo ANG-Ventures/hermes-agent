@@ -516,7 +516,7 @@ def test_a_command_that_ran_is_not_run_again(lost, monkeypatch, tmp_path):
         def wait(self, timeout=None):
             out = started(self, timeout)
             if not hits and sys._getframe(2).f_locals["self"].name.startswith("deadline-terminal.wait"):
-                assert deadline.poll_until(receipt.exists, 30, 0.01)
+                assert deadline.poll_until(lambda: receipt.exists() and receipt.read_text() == "line\n", 30, 0.01)
                 hits.append(1)
                 raise RecursionError("maximum recursion depth exceeded")
             return out
