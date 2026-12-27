@@ -832,8 +832,7 @@ def _json_object(text: Any, what: str) -> Dict[str, Any]:
 
 
 def mirror_overrides_mode(mirror_file: Path) -> Optional[str]:
-    """Value of ``_overrides`` in jobs.runtime.json (written right after the mirror mark, so
-    a short prefix is enough), or None."""
+    """``_overrides`` of jobs.runtime.json (right after the mirror mark: a short prefix is enough), or None."""
     try:
         with open(mirror_file, encoding="utf-8-sig") as fh:
             head = fh.read(512)
@@ -959,8 +958,7 @@ def effective_jobs(file_jobs: Optional[List[Any]], records: Records) -> tuple:
 
 
 class RecordPlan:
-    """The records one save writes. ``file_defs`` (mode ``only``): what jobs.json must hold, and
-    whether that differs from what it holds."""
+    """The records one save writes. ``file_defs`` (mode ``only``): what jobs.json must hold."""
 
     def __init__(self) -> None:
         self.overrides: Dict[tuple, Dict[str, Any]] = {}  # (job_id, group) -> row
@@ -1088,8 +1086,6 @@ def restore_records(conn: sqlite3.Connection, snap: Dict[str, Dict[str, List[tup
 
 def mark_records_changed(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT OR REPLACE INTO mirror_state(k, v) VALUES ('overrides_live', 1)")
-    conn.execute("INSERT INTO mirror_state(k, v) VALUES ('overrides_rev', 1) "
-                 "ON CONFLICT(k) DO UPDATE SET v = v + 1")
     mark_due(conn)
 
 

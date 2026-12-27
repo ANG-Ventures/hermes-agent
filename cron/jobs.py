@@ -1776,7 +1776,7 @@ def load_jobs() -> list[dict[str, Any]]:
         return []
 
     try:
-        data, _strict_retry = ({"jobs": []}, False) if missing else _parse_jobs_file(jobs_file)
+        data, _strict_retry = (dict[str, Any](jobs=[]), False) if missing else _parse_jobs_file(jobs_file)
     except OSError as e:
         logger.error("IOError reading jobs.json: %s", e)
         raise RuntimeError(f"Failed to read cron database: {e}") from e
@@ -1835,7 +1835,7 @@ def load_jobs() -> list[dict[str, Any]]:
                 rep["completed"] = 0
             repair = repair or "invalid repeat.completed normalized"
     locked = bool(getattr(_jobs_lock_state, "depth", 0))
-    split, hidden = _rs.enabled(), False
+    split = _rs.enabled()
     if not split and _runtime_db_path().exists() and not _kill_switch_orphans_only():
         # Kill switch: fold the rows back BEFORE any repair save, and from the RAW file: the
         # export validates the payload itself and refuses (raises) on a missing or jobless store,
@@ -1865,9 +1865,7 @@ def load_jobs() -> list[dict[str, Any]]:
         if (repair or _runtime_pending()) and not locked:
             with _jobs_lock():
                 return load_jobs()
-        shown = _effective_disk_jobs(jobs)
-        hidden = shown is not jobs and not {str(j.get("id")) for j in jobs} <= {str(j.get("id")) for j in shown}
-        jobs = shown
+        jobs, pre_read_stamp, repair = _effective_view(jobs, pre_read_stamp, repair)
         rows = _read_runtime_rows(file_gen)
         adopt = [j for j in jobs if str(j.get("id") or "") and str(j.get("id")) not in rows
                  and _rs.has_runtime(j)]
@@ -1901,10 +1899,6 @@ def load_jobs() -> list[dict[str, Any]]:
             # dropped the database between our two reads): retry consistently under the lock.
             with _jobs_lock():
                 return load_jobs()
-    if repair and _record_mode() != "0":
-        # t_89c7c0b8: the repair below would write the records' view into jobs.json.
-        logger.warning("jobs.json %s; repaired in memory only while cron records are on", repair)
-        repair = None
     # Persist even an empty result, or an all-junk store repeats the repair on every tick.
     if repair:
         if not locked:
@@ -1923,8 +1917,7 @@ def load_jobs() -> list[dict[str, Any]]:
             pre_read_stamp = None
         except OSError as exc:  # repaired in memory; the next load retries the persist
             store_health.note_unwritable(exc, f"jobs.json repair ({repair}) not persisted", "load")
-    # A job a record hides is not in *jobs*: no stamp, so a save merges its definition back from disk.
-    _record_load_stamp(None if hidden else pre_read_stamp)
+    _record_load_stamp(pre_read_stamp)
     _record_load_baseline(jobs)
     return jobs
 
@@ -2055,6 +2048,23 @@ def _effective_disk_jobs(disk):
         return _rs.effective_jobs(disk, _rs.read_records(conn, isolate=True))[0]
 
 
+def _effective_view(jobs, stamp, repair):
+    """load_jobs' *jobs*, stamp and repair with the records applied. A locked load that hides a file job gets no
+    stamp: a save then merges its definition back from disk. No repair is persisted (t_89c7c0b8)."""
+    if _record_mode() == "0":
+        return jobs, stamp, repair
+    if repair:
+        logger.warning("jobs.json %s; repaired in memory only while cron records are on", repair)
+    shown = _effective_disk_jobs(jobs)
+    hides = not {str(j.get("id")) for j in jobs} <= {str(j.get("id")) for j in shown}
+    return shown, None if hides and getattr(_jobs_lock_state, "depth", 0) else stamp, None
+
+
+def _refuse_export_of_records(conn) -> None:
+    if _rs.has_records(conn):
+        raise RuntimeRetireRefused("cannot export cron definition records")
+
+
 def _save_with_records(jobs: list[dict[str, Any]], mode: str, *, removed_ids: Optional[Collection[str]],
                        finished: bool) -> None:
     """``both``/``only`` save (caller holds ``_jobs_lock``): what changed since the load goes to the
@@ -2068,7 +2078,7 @@ def _save_with_records(jobs: list[dict[str, Any]], mode: str, *, removed_ids: Op
     if disk is None:
         raise RuntimeError(f"Cron database corrupted; refusing to overwrite {_current_cron_store().jobs_file}")
     with _rs.connect(_current_cron_store().cron_dir) as conn:
-        records = _rs.read_records(conn, isolate=True)
+        records = _rs.read_records(conn, isolate=True)  # ty: ignore[invalid-argument-type]
     baseline = getattr(_jobs_lock_state, "load_baseline", None)
     plan = _rs.plan_records(
         [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in disk], records,
@@ -2080,7 +2090,6 @@ def _save_with_records(jobs: list[dict[str, Any]], mode: str, *, removed_ids: Op
     before = None
     if plan.ids():
         from cron.lifecycle_journal import _default_actor
-
         if _destructive_ok():
             with _runtime_txn(lands=False) as conn:
                 before = _rs.snapshot_records(conn, plan.ids())
@@ -2588,7 +2597,8 @@ def _strip_runtime_list(payload: list[Any]) -> list[Any]:
               if isinstance(j, dict) and j.get("id") and _rs.has_runtime(j)}
     if pulled and _record_mode() == "only":
         with _rs.connect(_current_cron_store().cron_dir) as conn:
-            for jid, in conn.execute("SELECT job_id FROM job_retired WHERE cleared_at IS NULL"):
+            for jid, in conn.execute(  # ty: ignore[missing-union-attribute]
+                    "SELECT job_id FROM job_retired WHERE cleared_at IS NULL"):
                 pulled.pop(jid, None)
     if pulled:
         with _runtime_txn() as conn:
@@ -2776,8 +2786,7 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
         # no record to fold into, and dropping the database would delete it unread.
         with _rs.connect(cron_dir) as conn:
             conn.execute("BEGIN")  # one snapshot: the parsed rows AND the texts retire compares
-            if _rs.has_records(conn):
-                raise RuntimeRetireRefused("cannot export cron definition records")
+            _refuse_export_of_records(conn)
             rows, unreadable = _rs._rows_and_unreadable(conn)
             texts = _rs.row_texts(conn)
             conn.execute("COMMIT")
@@ -2848,8 +2857,7 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
             # and, under R4, a contended one refuses before writing. The txn only gives the check
             # a consistent read.
             with _runtime_txn() as conn:
-                if _rs.has_records(conn):
-                    raise RuntimeRetireRefused("cron records appeared during export")
+                _refuse_export_of_records(conn)
                 left = [r[0] for r in conn.execute("SELECT job_id FROM job_runtime").fetchall()]
             if left:
                 msg = (f"{len(left)} runtime row(s) appeared while exporting "
