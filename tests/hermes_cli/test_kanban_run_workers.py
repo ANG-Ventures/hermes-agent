@@ -24,6 +24,7 @@ from hermes_cli import kanban_linear_intake as intake
 from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_records as kr
 from hermes_cli import kanban_run_workers as krw
+from hermes_cli.kanban_db_connect import on_commit
 from hermes_cli.kanban_worker_exit import exit_file, write_exit_status
 
 POOL = "pool-a"
@@ -58,6 +59,8 @@ def worker():
         proc.kill()
         proc.wait()
         proc.stdin.close()
+        kb._worker_processes.pop(proc.pid, None)
+        kb._worker_identities.pop(proc.pid, None)
 
 
 def _claimed(conn, host=POOL):
@@ -82,10 +85,19 @@ def _age(conn, run_id):
         conn.execute("UPDATE task_runs SET ended_at = ended_at - 600 WHERE id = ?", (run_id,))
 
 
+def _stamp(conn, tid, run_id, proc):
+    """What a launch does: ``_default_spawn`` retains the child, then the board gets its pid."""
+    with kb._worker_processes_lock:
+        kb._recent_worker_exits.pop(proc.pid, None)
+        kb._worker_processes[proc.pid] = proc
+    kb._register_worker_identity(proc.pid, tid, run_id, 0.0)
+    return kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+
+
 def _exit(proc):
     proc.stdin.close()
-    code = proc.wait()
-    kb._record_worker_returncode(proc.pid, code)   # what ``reap_worker_zombies`` does for a retained child
+    proc.wait()
+    kbd.reap_worker_zombies()
 
 
 def _receipt(tid, run_id, code):
@@ -114,7 +126,7 @@ def test_after_the_reaper_the_run_still_names_its_process_and_its_exit(home, con
     rec.switch(home, run_workers=mode)
     tid, run_id = _claimed(conn)
     proc = worker(3)
-    assert kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+    assert _stamp(conn, tid, run_id, proc)
     _finish(conn, tid, run_id)
     _exit(proc)
     kbd.reap_terminal_workers(conn)
@@ -132,9 +144,7 @@ def test_a_worker_the_reaper_kills_keeps_the_status_it_died_with(conn, worker, m
     """Prism 57cec5e69f53: the child is polled before its row ends. ``late``: that poll had no answer yet."""
     tid, run_id = _claimed(conn, host=None)
     proc = worker()
-    monkeypatch.setitem(kb._worker_processes, proc.pid, proc)
-    kbd.reap_worker_zombies()
-    assert kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+    assert _stamp(conn, tid, run_id, proc)
     _finish(conn, tid, run_id)
 
     def kill(pid, sig):
@@ -171,8 +181,7 @@ def test_a_signal_after_the_signed_receipt_is_how_the_worker_ended(conn, monkeyp
     proc = subprocess.Popen([sys.executable, "-c", script, str(handler)], stdout=subprocess.PIPE,
                             env=env, start_new_session=True)
     try:
-        monkeypatch.setitem(kb._worker_processes, proc.pid, proc)
-        assert kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+        assert _stamp(conn, tid, run_id, proc)
         assert proc.stdout.readline() == b"signed\n"
         _finish(conn, tid, run_id)
 
@@ -193,7 +202,8 @@ def test_a_signal_after_the_signed_receipt_is_how_the_worker_ended(conn, monkeyp
 def test_a_dead_worker_s_row_ends_as_the_sweep_books_it(conn, worker, caplog, sweep, code, reason):
     tid, run_id = _claimed(conn)
     proc = worker(code or 0)
-    assert kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+    stamp = kbd._set_worker_pid if code is None else None
+    assert stamp(conn, tid, proc.pid, run_id=run_id) if stamp else _stamp(conn, tid, run_id, proc)
     if code is None:   # nobody saw this one exit
         proc.kill()
         proc.wait()
@@ -236,7 +246,7 @@ def test_a_late_spawn_has_a_row_that_ends_once_the_process_is_gone(conn, worker)
     tid, run_id = _claimed(conn)
     proc = worker(5)
     _finish(conn, tid, run_id)
-    assert not kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+    assert not _stamp(conn, tid, run_id, proc)
     (row,) = krw.for_run(conn, run_id)
     assert (row.pid, row.claim_lost, row.state) == (proc.pid, 1, "live")
     kbd.reap_terminal_workers(conn)
@@ -342,26 +352,44 @@ def test_a_signed_receipt_goes_to_the_process_that_signed_it(home, conn, tmp_pat
     for proc in reversed(procs):   # the first one signs last
         proc.stdin.close()
         assert proc.wait() == 0
-    krw._LAUNCHED.clear()
     kbd.reap_terminal_workers(conn)
     assert _exits(conn, run_id) == [(procs[0].pid, "ended", "nonzero", 5), (procs[1].pid, "ended", "lost", None)]
 
 
+@pytest.mark.parametrize("stamped", [False, True])
 @SWEEPS
-def test_the_exit_of_a_process_that_reused_the_pid_is_not_the_old_worker_s(conn, monkeypatch, sweep):
-    pid, (tid, run_id), (tid2, run2) = 98765432, _claimed(conn), _claimed(conn)
-    for card, run, start in ((tid, run_id, 1000), (tid2, run2, 99999)):
-        monkeypatch.setattr(kbd, "_process_fingerprint", lambda pid, start=start: f"boot|{start}")
-        assert kbd._set_worker_pid(conn, card, pid, run_id=run)
-    kb._record_worker_returncode(pid, 44)
+def test_the_exit_of_a_process_that_reused_the_pid_is_not_the_old_worker_s(conn, worker, monkeypatch, sweep, stamped):
+    """Send-back of e001fc4a42f, reader item 3. ``stamped``: the replacement reached the board before it exited."""
+    (tid, run_id), (tid2, run2), proc = _claimed(conn), _claimed(conn), worker(44)
+    with monkeypatch.context() as earlier:   # the old worker held the replacement's pid
+        earlier.setattr(kbd, "_process_fingerprint", lambda pid: "boot|1000")
+        assert kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+    if stamped:
+        assert _stamp(conn, tid2, run2, proc)
+    else:
+        with monkeypatch.context() as launch:   # as far as the launch got: spawned, not stamped
+            launch.setattr(kbd, "_set_worker_pid", lambda *a, **kw: True)
+            assert _stamp(conn, tid2, run2, proc)
+    _exit(proc)
     if sweep is None:
         _finish(conn, tid, run_id)
         _finish(conn, tid2, run2)
         kbd.reap_terminal_workers(conn)
     else:
         sweep(conn)
-    assert _exits(conn, run_id) == [(pid, "ended", "lost", None)]
-    assert _exits(conn, run2) == [(pid, "ended", "nonzero", 44)]
+    assert _exits(conn, run_id) == [(proc.pid, "ended", "lost", None)]
+    assert _exits(conn, run2) == ([(proc.pid, "ended", "nonzero", 44)] if stamped else [])
+
+
+def test_a_worker_whose_pid_was_reused_keeps_its_own_exit(conn, worker):
+    tid, run_id = _claimed(conn)
+    proc = worker(5)
+    assert _stamp(conn, tid, run_id, proc)
+    _finish(conn, tid, run_id)
+    _exit(proc)
+    kb._recent_worker_exits[proc.pid] = (44, 0.0, None)   # the replacement's, at the same pid
+    kbd.reap_terminal_workers(conn)
+    assert _exits(conn, run_id) == [(proc.pid, "ended", "nonzero", 5)]
 
 
 def test_an_exit_seen_while_a_stranger_holds_the_pid_is_unknown(conn, monkeypatch):
@@ -459,7 +487,7 @@ def test_a_full_board_file_costs_the_row_and_no_pid_stamp(home, conn, worker, mo
 def test_a_full_board_file_does_not_stop_the_reaper(home, conn, worker, mode):
     tid, run_id = _claimed(conn)
     proc = worker(7)
-    assert kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+    assert _stamp(conn, tid, run_id, proc)
     _finish(conn, tid, run_id)
     _exit(proc)
     _fill(conn)
@@ -472,20 +500,91 @@ def test_a_full_board_file_does_not_stop_the_reaper(home, conn, worker, mode):
     assert _pids(conn, tid, run_id) == (None, None)
 
 
-def test_a_damaged_page_costs_one_write_and_then_no_row_is_tried(conn, worker, monkeypatch):
-    calls = []
+def _spawn(conn, tid, run_id, proc):
+    assert _stamp(conn, tid, run_id, proc)
 
-    def damaged(*a, **kw):
-        calls.append(1)
-        exc = sqlite3.DatabaseError("database disk image is malformed")
-        exc.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
-        raise exc
-    monkeypatch.setattr(krw, "record", damaged)
-    monkeypatch.setattr(krw, "_DAMAGED", set())
-    for _ in range(2):
+
+def _adopt(conn, tid, run_id, proc):
+    assert kbd.adopt_worker_pid(conn, tid, run_id, proc.pid)
+
+
+def _late_spawn(conn, tid, run_id, proc):
+    _finish(conn, tid, run_id)
+    assert not _stamp(conn, tid, run_id, proc)
+
+
+def _lost_run(conn, tid, run_id, proc):
+    _finish(conn, tid, run_id)
+    assert not kbd.adopt_worker_pid(conn, tid, run_id, proc.pid)
+
+
+def _reap(conn, tid, run_id, proc):
+    _finish(conn, tid, run_id)
+    _exit(proc)
+    kbd.reap_terminal_workers(conn)
+
+
+def _crash(conn, tid, run_id, proc):
+    _exit(proc)
+    kbd.detect_crashed_workers(conn)
+
+
+def _reclaim(conn, tid, run_id, proc):
+    _exit(proc)
+    kbd._reclaim_dead_workers(conn)
+
+
+MOMENTS = pytest.mark.parametrize("moment", [_spawn, _adopt, _late_spawn, _lost_run, _reap, _crash, _reclaim])
+STAMPED = (_reap, _crash, _reclaim)
+
+
+@MOMENTS
+def test_a_denied_row_that_ends_its_transaction_costs_the_board_nothing(home, conn, worker, caplog, moment):
+    """Send-back of e001fc4a42f, reader item 2: no savepoint survives ``RAISE(ROLLBACK)``."""
+    def board(mode):
+        rec.switch(home, run_workers=mode)
         tid, run_id = _claimed(conn)
-        kbd._set_worker_pid(conn, tid, worker().pid, run_id=run_id)
-    assert len(calls) == 1
+        proc = worker(7)
+        if moment in STAMPED:
+            _spawn(conn, tid, run_id, proc)
+        if mode == "shadow":
+            for verb in ("INSERT", "UPDATE"):
+                conn.execute(f"CREATE TRIGGER deny_{verb} BEFORE {verb} ON run_workers "
+                             "BEGIN SELECT RAISE(ROLLBACK, 'denied'); END")
+        moment(conn, tid, run_id, proc)
+        return ([pid and pid == proc.pid for pid in _pids(conn, tid, run_id)], kb.get_task(conn, tid).status,
+                [k for (k,) in conn.execute("SELECT kind FROM task_events WHERE task_id = ? ORDER BY id", (tid,))])
+    assert board("shadow") == board("off")
+    assert "denied" in caplog.text
+
+
+@MOMENTS
+def test_shadow_does_not_touch_the_table_inside_a_board_write(conn, worker, moment):
+    """The same for every fault at once, a read's too: an I/O error on any page of it ends the transaction it is in."""
+    tid, run_id = _claimed(conn)
+    proc = worker(7)
+    if moment in STAMPED:
+        _spawn(conn, tid, run_id, proc)
+    said = []
+    conn.set_trace_callback(said.append)
+    moment(conn, tid, run_id, proc)
+    conn.set_trace_callback(None)
+    writes = [w.split("COMMIT")[0] for w in "\n".join(said).split("BEGIN IMMEDIATE")[1:]]
+    ours = [w for w in writes if "run_workers" in w]
+    assert ours and not [w for w in ours if "task_events (" in w or "UPDATE task" in w]
+
+
+def test_a_row_waits_briefly_for_the_lock_and_leaves_the_connection_as_it_was(conn, worker, caplog, monkeypatch):
+    monkeypatch.setattr(krw, "_LOCK_WAIT_MS", 1)
+    tid, run_id = _claimed(conn)
+    waits = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    with kb.connect_closing() as other:
+        with kb.write_txn(conn):   # another writer takes the lock as soon as the board's write is in
+            on_commit(conn, lambda: other.execute("BEGIN IMMEDIATE"))
+            krw.started(conn, tid, run_id, krw.start_facts(worker().pid, "boot|1"), recorded_by="launcher")
+        other.execute("ROLLBACK")
+    assert "database is locked" in caplog.text and krw.for_run(conn, run_id) == []
+    assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == waits
 
 
 @pytest.mark.parametrize("fault, left", [("UPDATE run_workers SET fingerprint = x'FF'", ("ended", "nonzero", 7)),
@@ -493,7 +592,7 @@ def test_a_damaged_page_costs_one_write_and_then_no_row_is_tried(conn, worker, m
 def test_a_reap_warns_once(conn, worker, caplog, fault, left):
     tid, run_id = _claimed(conn)
     proc = worker(7)
-    assert kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+    assert _stamp(conn, tid, run_id, proc)
     _finish(conn, tid, run_id)
     _exit(proc)
     conn.execute(fault)
@@ -549,7 +648,7 @@ def test_a_refused_end_leaves_no_line_of_the_sweep_in_the_journal(home, conn, wo
     for _ in range(2):   # the first card's event is written before the second card's row fails
         tid, run_id = _claimed(conn)
         proc = worker(7)
-        assert kbd._set_worker_pid(conn, tid, proc.pid, run_id=run_id)
+        assert _stamp(conn, tid, run_id, proc)
         _exit(proc)
     real, calls = krw._close, []
 
@@ -587,7 +686,7 @@ def test_a_linear_backed_board_gets_the_same_rows_and_a_rebuilt_one_reads_none(h
     a, transport, _enr = board("a.db")
     tid, run_id = _claimed(a)
     proc = worker(3)
-    assert kbd._set_worker_pid(a, tid, proc.pid, run_id=run_id)
+    assert _stamp(a, tid, run_id, proc)
     _finish(a, tid, run_id)
     _exit(proc)
     kbd.reap_terminal_workers(a)
