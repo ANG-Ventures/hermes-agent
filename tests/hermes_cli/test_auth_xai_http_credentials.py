@@ -294,3 +294,28 @@ def test_suppression_is_scoped_to_its_provider(tmp_path, monkeypatch):
     monkeypatch.setenv("XAI_API_KEY", "dead-key")
     assert resolve_provider_secret("ELEVENLABS_API_KEY", "elevenlabs") == "el-key"
     assert resolve_provider_secret("XAI_API_KEY", "xai") == ""
+
+
+def test_an_availability_probe_never_writes_the_auth_store(tmp_path, monkeypatch):
+    """Every process probes x_search, STT, TTS and image generation every 30 s; a counted pick rewrote the whole
+    store under the cross-process lock each time, and starved delegation units of it (t_93afc6de)."""
+    import json
+
+    from plugins.web.xai.x_search import check_x_search_requirements
+    from hermes_cli import auth
+    from hermes_cli.auth_xai import resolve_xai_http_credentials
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
+    row = {"id": "row1", "label": "a", "auth_type": "oauth", "priority": 0, "source": "manual:device_code",
+           "access_token": "oauth-token-x1", "refresh_token": "refresh-x1", "base_url": "https://api.x.ai/v1"}
+    store = tmp_path / "auth.json"
+    store.write_text(json.dumps({"version": 1, "providers": {}, "credential_pool": {"xai-oauth": [row]}}))
+    assert resolve_xai_http_credentials()["api_key"] == "oauth-token-x1"  # settles the loaded row, counts one use
+    before = store.read_bytes()
+    assert json.loads(before)["credential_pool"]["xai-oauth"][0]["request_count"] == 1
+
+    saves = []
+    monkeypatch.setattr(auth, "_save_auth_store", lambda *a, **kw: saves.append(a))
+    assert check_x_search_requirements() is True
+    assert saves == [] and store.read_bytes() == before

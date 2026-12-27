@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 
+from agent.subagents.auth_lock_retry import with_auth_lock_retry
 from tools.async_delegation_store import _carries_credential, persistable_fallback_chain
 
 _ROUTING_FILTERS = frozenset({"providers_allowed", "providers_ignored", "providers_order", "provider_sort",
@@ -93,11 +94,14 @@ def recover_route_parent(parent, route, *, credential_ref=None, delegation_cfg=N
         if (not isinstance(endpoint, str) or not route.get("base_url")
                 or endpoint.rstrip("/") != route["base_url"].rstrip("/")):
             raise ValueError("boomerang routing-unavailable: selected endpoint credentials could not be resolved")
-        runtime = _resolve_delegation_credentials({**cfg, "model": route["model"]}, parent)
+        runtime = with_auth_lock_retry(
+            lambda: _resolve_delegation_credentials({**cfg, "model": route["model"]}, parent), parent=parent)
         # The current config owns this key only for its configured endpoint. Do not
         # borrow an arbitrary provider key, even when that provider has the same URL.
     else:
-        runtime = _resolve_runtime_agent_kwargs_for_provider(route["provider"], target_model=route["model"])
+        runtime = with_auth_lock_retry(
+            lambda: _resolve_runtime_agent_kwargs_for_provider(route["provider"], target_model=route["model"]),
+            parent=parent)
     if not runtime.get("api_key") or not runtime.get("base_url"):
         raise ValueError("boomerang routing-unavailable: credentials could not be resolved")
     if route.get("base_url") and route["base_url"].rstrip("/") != runtime["base_url"].rstrip("/"):
