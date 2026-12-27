@@ -17,7 +17,7 @@ import random
 import re
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Callable, Literal, Optional, Protocol, runtime_checkable
 
@@ -157,8 +157,10 @@ def _raw_flood_wait(text: str) -> Optional[float]:
         return None
 
 
-def is_flood_error(error: Any) -> bool:
-    """A flood refusal: the adapters' ``flood_control:<seconds>`` result, or the platform's own flood wording."""
+def is_flood_error(error: Any, error_kind: Optional[str] = None, retry_after: Optional[float] = None) -> bool:
+    """A cooldown may arrive as a kind, a Retry-After alone (Slack), or flood text."""
+    if error_kind == "rate_limited" or (retry_after is not None and retry_after >= 0):
+        return True
     text = str(error or "").strip().lower()
     return text.startswith(_FLOOD_ERROR_PREFIX) or _raw_flood_wait(text) is not None
 
@@ -178,12 +180,16 @@ def _flood_wait_seconds(error: Any) -> float:
     return wait if wait > 0 else _FLOOD_RETRY_DEFAULT_SECONDS
 
 
-def flood_not_before(updated_at: Any, last_error: Any) -> float:
+def flood_not_before(updated_at: Any, last_error: Any, error_kind: Optional[str] = None,
+                     retry_after: Optional[float] = None) -> float:
     """The earliest resend of a flood-refused row: its ``updated_at`` plus the platform's wait."""
     try:
         stamp = float(updated_at or 0.0)
     except (TypeError, ValueError):
         stamp = 0.0
+    if retry_after is not None and retry_after >= 0:
+        # Never shorten a legacy flood penalty, including its unreadable-delay fallback.
+        return stamp + max(retry_after, _flood_wait_seconds(last_error) if is_flood_error(last_error) else 0)
     return stamp + _flood_wait_seconds(last_error)
 
 
@@ -475,6 +481,9 @@ class FailedObligationRow:
     last_error: Optional[str]
     attempts: int
     created_at: float
+    error_kind: Optional[str] = None
+    retry_after: Optional[float] = None
+    obligation_id: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -485,6 +494,8 @@ class RetryCandidate:
     updated_at: float
     last_error: Optional[str]
     attempts: int
+    error_kind: Optional[str] = None
+    retry_after: Optional[float] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -496,6 +507,8 @@ class RetryDue:
     last_error: Optional[str]
     attempts: int
     not_before: float
+    error_kind: Optional[str] = None
+    retry_after: Optional[float] = None
 
 
 @runtime_checkable
@@ -649,7 +662,8 @@ class CoordinationRepository(SubagentLedger, UndeliveredChatReads, Protocol):
         """State ``delivered``, ``updated_at`` now, error cleared."""
         ...
 
-    def mark_obligation_failed(self, *, obligation_id: str, error: str = '') -> None:
+    def mark_obligation_failed(self, *, obligation_id: str, error: str = "",
+                               error_kind: Optional[str] = None, retry_after: Optional[float] = None) -> None:
         """State ``failed``, ``updated_at`` now, ``last_error`` ``error[:500]`` or NULL."""
         ...
 
