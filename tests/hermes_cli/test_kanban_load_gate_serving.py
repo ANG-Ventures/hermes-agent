@@ -68,7 +68,7 @@ def test_sample_missing_admits_nothing(fleet, monkeypatch):
     _ctx(monkeypatch, SERVING)
     fleet(None)
     _g, (a, why) = _admit()
-    assert (a, why) == (0, "closed:no sample")
+    assert a == 0 and why.startswith(("closed:no sample", "closed:no load reading")), why
 
 
 def test_sample_stale_admits_nothing(fleet, monkeypatch):

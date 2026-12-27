@@ -175,8 +175,11 @@ async def test_process_message_unwraps_ephemeral_before_send():
 
     sleeps: list[float] = []
 
+    _real_sleep = asyncio.sleep   # the patch below replaces it for this test's own pump as well
+
     async def _fake_sleep(duration):
         sleeps.append(duration)
+        await _real_sleep(0)
 
     event = _make_event()
     session_key = "agent:main:telegram:private:42"
@@ -186,7 +189,7 @@ async def test_process_message_unwraps_ephemeral_before_send():
         await adapter._process_message_background(event, session_key)
         # Pump until the detached delete task completes.
         for _ in range(10):
-            await asyncio.sleep(0)
+            await _real_sleep(0)
 
     # Sent text is the unwrapped string, NOT repr(EphemeralReply(...))
     adapter._send_with_retry.assert_called_once()
@@ -219,12 +222,13 @@ async def test_process_message_incapable_platform_does_not_schedule_delete():
 
     event = _make_event()
     session_key = "agent:main:telegram:private:42"
+    _real_sleep = asyncio.sleep
     with patch("gateway.platforms.base.asyncio.sleep", AsyncMock()), patch.object(
         adapter, "_keep_typing", new=AsyncMock()
     ):
         await adapter._process_message_background(event, session_key)
         for _ in range(10):
-            await asyncio.sleep(0)
+            await _real_sleep(0)
 
     # Send happened with the unwrapped text...
     adapter._send_with_retry.assert_called_once()

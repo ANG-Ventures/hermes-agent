@@ -5,7 +5,8 @@ queue, and the board only records ``allocation_wait`` rows. ``priority_starved``
 line after 2 h, only for a card that lower-priority work overtook, and the owner-wake does not read that event. On
 2026-12-24 t_12d5e882 waited 02:21 to 05:15 and its home session got no turn.
 
-Rule: a READY, assigned card held by the start line without a break for the configured minutes gets one
+Rule: a READY, assigned card held by the start line (``studio_load``, or ``no_loop_host``: the line holds and no host
+that runs its loop is open) without a break for the configured minutes gets one
 ``mechanical_wake`` event (source :data:`WAKE_SOURCE`), and another at most every :data:`REPEAT_S` while it is still held. The gateway
 owner-wake makes that a turn in the home session (all cards due for one session in a tick share a turn), never a
 boomerang child per card: a child is one more agent on the host that is refusing starts.
@@ -47,6 +48,7 @@ def _hold_start(events) -> Optional[int]:
     its window passes."""
     from hermes_cli import kanban_placement_reasons as _pr
     from hermes_cli.fleet_placement.admission import START_CODE
+    from hermes_cli.kanban_loop_host import NO_LOOP_HOST
     waits = _pr.kind_names(_pr.PLACEMENT_WAIT_EVENT)
     first = None
     for i in range(len(events) - 1, -1, -1):
@@ -57,7 +59,7 @@ def _hold_start(events) -> Optional[int]:
             continue
         p = e.payload or {}
         code, detail = _pr.split_reason(p.get("reason"))
-        if START_CODE not in (detail.split("|") if code == _pr.FLAPPING and detail else (code,)):
+        if not {START_CODE, NO_LOOP_HOST}.intersection(detail.split("|") if code == _pr.FLAPPING and detail else (code,)):
             break
         first = i
     return first
@@ -102,7 +104,7 @@ def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, bo
     """Write the wakes due this tick for ``waits`` (``{task id: wait reason}``). Returns the ids woken. The dispatcher's
     ``routed`` says whether a host the card is routed to can still run its loop, and its pin (``kanban_loop_host``)."""
     from hermes_cli import kanban_db as _kb
-    from hermes_cli.kanban_loop_host import no_door, overdue
+    from hermes_cli.kanban_loop_host import NO_LOOP_HOST, no_door, overdue
     from hermes_cli.studio_agent_pause import is_load_wait
     after = after_seconds(kcfg)
     if after is None:
@@ -110,7 +112,7 @@ def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, bo
     now = int(time.time()) if now is None else int(now)
     woke = []
     for tid, reason in (waits or {}).items():
-        if not is_load_wait(reason):
+        if not (is_load_wait(reason) or str(reason).startswith(NO_LOOP_HOST + " ")):    # the line holds for both
             continue
         try:
             task = _kb.get_task(conn, tid)
