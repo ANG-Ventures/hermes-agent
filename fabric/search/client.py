@@ -11,8 +11,9 @@ its own store.
 """
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from http.client import HTTPException
 from itertools import islice, zip_longest
 from typing import Any, Optional, TypeVar
@@ -88,11 +89,12 @@ def _lcm_row(hit: Mapping[str, Any]) -> dict[str, Any]:
 
 class CentralReads:
     """The receiver at *receiver* and its fallback copies in the order they are asked. *held* says whether this
-    computer holds a session's lease."""
+    computer holds a session's lease, *left* how many seconds the caller still has for every call it makes."""
 
     def __init__(self, receiver: str, copies: Sequence[str], key_id: str, key: bytes, held: Callable[[str], bool],
-                 *, call: Callable[..., Any] = service.call) -> None:
+                 *, call: Callable[..., Any] = service.call, left: Callable[[], float] = lambda: 60.0) -> None:
         self._doors, self._key, self._held, self._call = (receiver, *copies), (key_id, key), held, call
+        self._left = left
 
     def read(self, name: str, args: Mapping[str, Any]) -> Answer:
         """The first door's answer to call *name*. A door that refuses the call (a 4xx) has answered, and that raises;
@@ -118,6 +120,18 @@ class CentralReads:
         except Unreachable:
             return None
 
+    def _asked_again(self, first: Answer, args: Mapping[str, Any], end: float) -> Optional[Answer]:
+        """The longer page from the door that gave *first*: a hit's session is pulled from the door that gave the hit,
+        so another door's page would be of no use. None when it did not come by *end*, or the door refused it."""
+        left = end - time.monotonic()
+        if left <= 0:
+            return None
+        try:
+            return replace(first, value=self._call(first.door, "search", {**args, "limit": MAX_HITS, "fields": _BARE},
+                                                   *self._key, timeout_s=left))
+        except (OSError, HTTPException):
+            return None
+
     def _merged(self, central: Optional[Answer], page: int, args: Mapping[str, Any], local: Sequence[Hit],
                 shape: Callable[[Mapping[str, Any]], Hit], session: Callable[[Hit], str],
                 at: Callable[[Hit], float]) -> Found:
@@ -137,11 +151,14 @@ class CentralReads:
     def _found(self, asks: Sequence[tuple[Mapping[str, Any], Sequence[Hit]]], *shape: Any) -> list[Found]:
         """One ``Found`` per (arguments, local hits). The door does not know what is held here, so it cuts its page
         before those hits are dropped; an answer cut short by that is asked for once more, ``MAX_HITS`` long and its
-        hits without ``context``."""
+        hits without ``context``. When that fails the first answer stands. All these second asks together get half of
+        the time left: the caller must still pull the sessions of the hits it has."""
         answers = [(self._asked(args), args["limit"]) for args, _ in asks]
+        end = time.monotonic() + self._left() / 2
         for n, (args, local) in enumerate(asks):
-            if args["limit"] < MAX_HITS and self._merged(*answers[n], args, local, *shape).cut:
-                more = self._asked({**args, "limit": MAX_HITS, "fields": _BARE})
+            first, page = answers[n]
+            if first and page < MAX_HITS and self._merged(first, page, args, local, *shape).cut:
+                more = self._asked_again(first, args, end)
                 answers[n] = (more, MAX_HITS) if more else answers[n]
         return [self._merged(*answer, args, local, *shape) for answer, (args, local) in zip(answers, asks)]
 

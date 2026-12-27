@@ -20,7 +20,7 @@ from fabric.contracts import wire
 from fabric.receiver import CentralStore, call, service
 from fabric.search import CentralReads, FallbackCopy, SearchableStore, central_reads, door, listen
 from fabric.search.__main__ import check
-from fabric.search.client import merge
+from fabric.search.client import Answer, Found, merge
 from persistence import ProfileScope
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.search import SearchHit, SearchSort
@@ -322,10 +322,10 @@ def test_a_held_session_answers_from_the_own_store_and_any_other_from_the_centra
     assert merged("relevance", 3) == ["newest row", "as it went on", "only here"]
 
 
-def _crowded(central, held_rows):
-    """A session held here with *held_rows* hits that rank above the one hit of a session held elsewhere."""
+def _crowded(central, held_rows, far="a walnut " + "and many other words " * 40):
+    """A session held here with *held_rows* hits that rank above the one hit, *far*, of a session held elsewhere."""
     for session, rows in (("s-held", [("walnut", n) for n in range(held_rows)]),
-                          ("s-far", [("a walnut " + "and many other words " * 40, 0)])):
+                          ("s-far", [(far, 0)])):
         host = Host("gpu-box", 7, session=session)
         for text, n in rows:
             host.write(f"{session}-{n}", text, timestamp=AT + n)
@@ -758,15 +758,19 @@ def test_lcm_grep_counts_and_reaches_what_lies_past_the_limit(own, engine, centr
         assert _grep(engine, query="walnut", sort="relevance", limit=1)["total_results"] == 4
 
 
-def test_both_tools_say_when_own_sessions_crowd_the_central_answer(own, engine, central, monkeypatch):
-    """Own sessions with more hits than the central copy gives in one answer: the tools find what lies behind them, or
-    say that something may."""
-    _crowded(central, 400)
+def _asks_of_a_crowded_store(own, engine, central, **crowded):
+    _crowded(central, 400, **crowded)
     seed_session(own, "s-held", "cli")
     rows = [{"role": "user", "content": "walnut", "timestamp": AT + n} for n in range(400)]
     seed_messages(own, "s-held", *rows)
     engine._store.append_batch("s-held", rows)
-    asks = [lambda: _search(own, query="walnut"), lambda: _grep(engine, query="walnut", sort="relevance")]
+    return [lambda: _search(own, query="walnut"), lambda: _grep(engine, query="walnut", sort="relevance")]
+
+
+def test_both_tools_say_when_own_sessions_crowd_the_central_answer(own, engine, central, monkeypatch):
+    """Own sessions with more hits than the central copy gives in one answer: the tools find what lies behind them, or
+    say that something may."""
+    asks = _asks_of_a_crowded_store(own, engine, central)
     with _served(central) as url:
         _config(url)
         for ask in asks:
@@ -776,6 +780,46 @@ def test_both_tools_say_when_own_sessions_crowd_the_central_answer(own, engine, 
         for ask in asks:
             answer = ask()
             assert _sessions(answer) == {"s-held"} and "may be missing" in answer["central_copy"]
+
+
+@pytest.mark.parametrize("second_ask", ["hangs", "is refused", "is dropped"])
+def test_a_failed_second_ask_costs_no_hit_of_the_first(tmp_path, own, engine, central, monkeypatch, second_ask):
+    """Prism 08daa1ecdbbb: the first page's hit is still shown, which takes a pull of its session in the same time and
+    from the same door."""
+    asks = _asks_of_a_crowded_store(own, engine, central, far="walnut walnut walnut")
+    copy = _copy_of(central, tmp_path / "copy", T0)
+    real, over, failed = service.call, threading.Event(), []
+    if second_ask == "hangs":
+        monkeypatch.setattr(central_search, "WAIT_S", 4.0)
+    with _served(central) as receiver, _served(copy) as fallback:
+        _config(receiver, fallback)
+
+        def failing(at, name, args, *key, **options):
+            if name == "search" and args["limit"] == door.MAX_HITS and at == receiver:
+                failed.append(name)
+                if second_ask == "hangs":
+                    over.wait(30)
+                raise urllib.error.HTTPError(at, 400, "fields: unknown argument", None, None) \
+                    if second_ask == "is refused" else OSError("gone")
+            return real(at, name, args, *key, **options)
+        monkeypatch.setattr(service, "call", failing)
+        try:
+            for n, ask in enumerate(asks, start=1):
+                answer = ask()
+                assert len(failed) == n and _sessions(answer) == {"s-held", "s-far"}
+                assert "may be missing" in answer["central_copy"] and "left out" not in answer["central_copy"]
+        finally:
+            over.set()
+
+
+def test_a_later_search_of_the_same_call_does_not_unsay_that_hits_may_be_missing(own, central):
+    with _served(central) as url:
+        _config(url)
+        asked = central_search.central_search({"placement": {"sessions": "fabric"}, "fabric": {"central_copy": {
+            "receiver": url, "keys": str(get_hermes_home() / "keys.json")}}}, lambda session: None)
+        for cut in (True, False):       # all of the words, then any of them
+            asked.ask(lambda reads: [Found((), (), Answer({}, url, False, 0), cut)])
+            assert "may be missing" in asked.line
 
 
 def test_an_own_row_past_the_limit_takes_the_place_of_a_session_that_moved(own, engine, central, source):
