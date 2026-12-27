@@ -586,6 +586,16 @@ class TestCreateAutoModelE2E:
         stored = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m"))
         assert stored["success"] is True and not stored["job"].get("model"), stored  # still follows the default
 
+    def test_a_pin_is_checked_as_it_will_be_stored(self):
+        from hermes_constants import get_hermes_home
+
+        get_hermes_home().joinpath("config.yaml").write_text(
+            "cron: {model: claude-fable-5-2}\nmodel: {default: claude-opus-5-5}\n")
+        locked = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m", pinned=True))
+        assert locked["success"] is True and locked["job"]["model"] == "claude-opus-5-5", locked
+        released = json.loads(ct.cronjob(action="update", job_id=locked["job_id"], pinned=False))
+        assert released["success"] is False and "crons never run on a flagship model" in released["error"]
+
     def test_update_to_a_flagship_with_no_other_model_is_refused(self):
         created = json.loads(ct.cronjob(action="create", prompt="Check", schedule="10m"))
         assert created["success"] is True, created

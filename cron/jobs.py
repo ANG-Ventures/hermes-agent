@@ -39,7 +39,7 @@ from cron.constants import CLAIM_TTL_INACTIVITY_HEADROOM, FIRE_CLAIM_SKEW_SECOND
 from cron.env_settings import cron_env_setting
 from cron.jobs_invariants import _validate_job_mode_invariants, validate_pause_options, validate_schedule_knobs
 from cron.jobs_tristate import normalize_catch_up as _normalize_catch_up, normalize_wrap_response
-from cron.jobs_model_pin import _main_model_pin
+from cron.jobs_model_pin import _apply_pin_update, _main_model_pin
 from cron.jobs_normalize import (
     _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
 )
@@ -4798,22 +4798,6 @@ def _reject_terminal_activation(job: dict[str, Any], updated: dict[str, Any], jo
         raise ValueError(
             f"Cannot activate terminal cron job '{job.get('name', job_id)}' "
             "through update_job; use cron resume --run-now or --at.")
-
-
-def _apply_pin_update(job: dict[str, Any], updates: dict[str, Any]) -> None:
-    """``pinned`` is not stored; it rewrites the per-job pin. ``True`` with no explicit model locks
-    the main agent's current provider+model onto the job, ``False`` releases both so the job follows
-    the main model again (an explicit ``model`` in the same update wins over either)."""
-    if "pinned" not in updates:
-        return
-    pinned = bool(updates.pop("pinned"))
-    if "model" in updates:
-        return
-    if pinned:
-        if not _normalize_job_optional_text(job.get("model")):
-            updates["provider"], updates["model"] = _main_model_pin()
-    else:
-        updates["provider"], updates["model"] = None, None
 
 
 def _normalize_job_updates(job: dict[str, Any], updates: dict[str, Any]) -> None:

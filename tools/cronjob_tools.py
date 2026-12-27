@@ -227,6 +227,7 @@ from cron.job_args import (
     _validate_cron_base_url,
     _validate_cron_script_path)
 from cron.fork_ext.fable_refusal import admission_error as flagship_admission_error
+from cron.jobs_model_pin import job_as_stored
 from cron.inbox import default_deliver as _inbox_default_deliver, script_job_error as _inbox_script_job_error
 from cron import scheduler_preflight, scheduler_provider
 from agent.subagents.config import _get_max_async_children
@@ -1242,12 +1243,11 @@ def _action_create(a: dict[str, Any]) -> str:
     # model/provider pair (Rule #20b, dead on arrival with HTTP 400), deliver=origin on a
     # sub-hourly recurring job (Rule #5 I1), a bare platform deliver on a recurring job (Rule #4a).
     # Preview from the same inputs create_job() will use so the gate reads the real parsed shape.
-    _admission_error = _creation_admission_error({
+    _admission_error = _creation_admission_error(job_as_stored({
         "deliver": deliver, "enabled": True, "schedule": parse_schedule(a["schedule"]),
         "origin": _origin_from_env(a["schedule"]),
-        "model": _normalize_optional_job_value(a["model"]),
-        "provider": _normalize_optional_job_value(a["provider"]), "no_agent": _no_agent,
-    })
+        "model": _normalize_optional_job_value(a["model"]), "no_agent": _no_agent,
+        "provider": _normalize_optional_job_value(a["provider"])}, {"pinned": True} if a["pinned"] else {}))
     if _admission_error:
         return tool_error(_admission_error, success=False)
 
@@ -1608,7 +1608,7 @@ def _action_update(job: dict[str, Any], a: dict[str, Any]) -> str:
     # supply only `model` or only `provider`, so the cross-vendor check must run against the merged
     # pair, and an update that flips deliver->origin, tightens the cadence or re-enables a paused
     # job can introduce the sub-hourly-origin shape. Refuse here, not after a failed fire.
-    _admission_error = _creation_admission_error({**job, **updates})
+    _admission_error = _creation_admission_error(job_as_stored(job, updates))
     if _admission_error:
         return tool_error(_admission_error, success=False)
     if a.get("force_model") and {"model", "provider", "fallback"}.intersection(updates):
