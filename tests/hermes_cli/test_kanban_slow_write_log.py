@@ -145,4 +145,5 @@ def test_the_checkpoint_runs_after_the_hold_and_still_runs(board, caplog, monkey
     assert busy == 0 and log == done > 0
     found = _detail(caplog)
     assert float(found["checkpoint_s"]) >= 1.2 and 1.1 <= float(found["hold_s"]) < 2.2
+    assert float(found["statements_s"]) < 1 <= float(found["code_s"])      # the checkpoint is booked once
     assert conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 1

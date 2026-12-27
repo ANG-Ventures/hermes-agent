@@ -25,6 +25,7 @@ or such a series sibling.
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import re
 import sqlite3
 from typing import Iterable, Optional
@@ -59,7 +60,7 @@ TIME_GATE_REFUSAL = (
 OPEN_DUP_TITLE_THRESHOLD = 0.6
 OPEN_DUP_TITLE_CHARS = 80
 OPEN_DUP_MIN_TOKENS = 3
-_OPEN_STATUSES = tuple(sorted(set(VALID_STATUSES) - {"done", "archived"}))
+_OPEN_STATUSES = json.dumps(sorted(set(VALID_STATUSES) - {"done", "archived"}))
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _MOMUS_RE = re.compile(
     r"^Momus pass (\d+)\b.*?:\s*(.+?)(?:\bspec\b|—|\(|$)", re.IGNORECASE,
@@ -152,8 +153,8 @@ def find_open_duplicates(
     rows = conn.execute(
         "SELECT id, title, status, assignee FROM tasks "
         # Named, so that the status index finds them; ``NOT IN`` read every card under the write lock (t_0413fb9d).
-        f"WHERE status IN ({','.join('?' * len(_OPEN_STATUSES))}) AND +tenant IS ?",
-        (*_OPEN_STATUSES, tenant),
+        "WHERE status IN (SELECT value FROM json_each(?)) AND +tenant IS ?",
+        (_OPEN_STATUSES, tenant),
     ).fetchall()
     hits: list[dict] = []
     for row in rows:

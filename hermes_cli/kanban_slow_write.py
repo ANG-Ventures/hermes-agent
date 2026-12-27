@@ -61,13 +61,17 @@ class TxnClock:
             self._spent[name] += self._last_end - start
 
     def released(self) -> None:
-        """COMMIT has returned: the write lock is free."""
+        """COMMIT has returned: the write lock is free. What runs on the connection from here is not part of the hold."""
         self._released = time.monotonic()
+        self._detach()
+
+    def _detach(self) -> None:
+        if self._conn is not None:
+            self._conn.txn_clock = None
 
     def ended(self) -> None:
         now = time.monotonic()
-        if self._conn is not None:
-            self._conn.txn_clock = None
+        self._detach()
         wait_s = (self._begun or now) - self._asked
         free = self._released or now
         hold_s = free - self._begun if self._begun else 0.0
@@ -86,7 +90,7 @@ class TxnClock:
         if self._conn is None:
             return ""
         code_s = max(0.0, hold_s - sum(self._spent.values()))
-        return (f" board={_board(self._conn)} "
+        return (f" board={_board_name(self._conn)} "
                 + " ".join(f"{name}_s={spent:.1f}" for name, spent in self._spent.items())
                 + f" code_s={code_s:.1f} checkpoint_s={checkpoint_s:.1f}"
                 + f" longest_pause_s={self._gap:.1f} after={self._gap_after!r}")
@@ -113,7 +117,7 @@ def journal_step(conn: sqlite3.Connection) -> Iterator[None]:
         yield
 
 
-def _board(conn: sqlite3.Connection) -> str:
+def _board_name(conn: sqlite3.Connection) -> str:
     """The board's name from its file: ``<home>/kanban.db`` is ``default``, others are ``boards/<name>/kanban.db``."""
     from hermes_cli.kanban_db_connect import _main_db_file
     path = Path(_main_db_file(conn) or "?")
