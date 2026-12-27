@@ -2111,8 +2111,9 @@ def _import_retirements(entries: list[dict[str, Any]], file_jobs: list[dict[str,
                         records: _rs.Records) -> _rs.Records:
     """Record new ``retired.json`` *entries* (caller holds ``_jobs_lock``); the records after that. A section
     that may not write records nothing, but the jobs do not run in it either."""
-    # The PR that retires a job also takes it out of jobs.json: the runtime mirror still has its definition.
-    present = {**_mirror_definitions({e["id"] for e in entries}), **records.local,
+    # The PR that retires a job also takes it out of jobs.json: the runtime mirror still has its definition, and a
+    # newer one than job_local when jobs.json listed the job (the file wins; its edits never reach job_local).
+    present = {**records.local, **_mirror_definitions({e["id"] for e in entries}),
                **{str(j["id"]): _rs.strip_runtime(j) for j in file_jobs if j.get("id")}}
     if _destructive_ok() and _runtime_write_allowed():
         try:

@@ -476,6 +476,24 @@ def test_clear_after_a_pr_took_the_definition_out(live):
     assert rs.strip_runtime(cj.get_job(J)) == _definition(J)
 
 
+@pytest.mark.parametrize("cleared", [False, True])
+def test_retirement_keeps_the_file_definition_over_an_older_local_one(live, cleared):
+    """186bff7fc533 at 4fbf3c56044f: job_local is left by an earlier clear, or by a job created here."""
+    if cleared:
+        _retire(live, (K, "2026-12-25T10:00:00Z"))
+        _write(live, _definition(J), _definition(K))
+        assert cj.clear_retired_job(K, by="ace", why="w")
+    else:
+        cj.save_jobs([_definition(J), _definition(K)])
+    assert len(_table(live, "job_local")) == 1
+    _write(live, _definition(J), _definition(K, prompt="newer"))
+    cj.maybe_flush_runtime_mirror(force=True)
+    _write(live, _definition(J))
+    _retire(live, (K, "2026-12-26T10:00:00Z"))
+    assert cj.get_job(K) is None and cj.clear_retired_job(K, by="ace", why="w")
+    assert cj.get_job(K)["prompt"] == "newer"
+
+
 def test_clear_refuses_a_kept_definition_of_another_job(live):
     """b724a2c3eb0b"""
     _write(live, _definition(J), _definition(K))
