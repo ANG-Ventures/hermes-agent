@@ -254,6 +254,12 @@ def unenrolled(conn: sqlite3.Connection) -> None:
         conn.execute(f"UPDATE {PARTS} SET made = (part = 1), full = 0, pointer = CASE WHEN full = 1 THEN '' END")
 
 
+def further(conn: sqlite3.Connection) -> dict[str, str]:
+    """``{home: remote id}`` of every part after a card's first, in Linear or about to be."""
+    return {home(c, p): rid for c, p, rid in conn.execute(f"SELECT card, part, remote_id FROM {PARTS} WHERE part > 1")} \
+        if exists(conn) else {}
+
+
 def cards_with_parts(conn: sqlite3.Connection) -> int:
     """How many cards have a second part, in Linear or about to be."""
     return conn.execute(f"SELECT COUNT(*) FROM {PARTS} WHERE part = 2").fetchone()[0] if exists(conn) else 0

@@ -11,7 +11,7 @@ from fabric.lease import STOP_AFTER_S, LeaseClient
 from fabric.session import host as session_host
 from fabric.session.host import Fence, SessionHost
 from fabric.session.stub import SessionHosts
-from fabric.sync import granted
+from fabric.sync import acked, granted
 from gateway import fabric_turn, host_pin
 from gateway.config import GatewayConfig, Platform
 from gateway.relay.holder_link import HolderLink, framed
@@ -149,8 +149,9 @@ def holder(tmp_path):
     return hosts
 
 
-def waiting(hosts, turn):
-    hosts._turns[turn] = {"done": asyncio.get_running_loop().create_future(), "reply": "", "process": None}
+def waiting(hosts, turn, host="host-a", session_id=SID):
+    hosts._turns[turn] = {"done": asyncio.get_running_loop().create_future(), "reply": "", "process": None,
+                          "host": host, "session_id": session_id}
     return hosts._turns[turn]
 
 
@@ -165,7 +166,7 @@ def test_the_reply_is_the_frame_the_holder_let_through_and_a_frame_after_the_mov
 
         shown = await b.hold(grant("host-b", 2))
         assert shown["success"] and shown["held"][SID] == ""
-        late = waiting(hosts, "turn-2")
+        late = waiting(hosts, "turn-2", host="host-b")
         refused = await a.reply("turn-2", "host-a, after the session moved")
         assert not refused["success"] and refused["code"] == "fenced" and late["reply"] == ""
         assert (await b.reply("turn-2", "from host-b"))["success"] and late["reply"] == "from host-b"
@@ -277,6 +278,7 @@ def test_a_copy_another_computer_pushed_does_not_say_this_computers_rows_are_cop
     monkeypatch.setattr(here, "_central", lambda _name, _sid: position)
     assert not here._copied(SID)
     position.update(host="host-a", epoch=2)
+    acked(here.home, SID, 10 ** 9)
     assert here._copied(SID)
 
 
@@ -313,6 +315,9 @@ class Runner:
         self.session_store, self._fabric_session_hosts, self._choice = store, hosts, model_choice
         self._channel = channel
 
+    def _get_system_prompt_for_channel(self, *_where, **_more):
+        return getattr(self._channel, "system_prompt", "") or ""
+
     def _serving_channel_config(self, _source):
         return self._channel
 
@@ -342,7 +347,8 @@ class Placed:
         return {"host": "host-a", "epoch": 1, **self.result}
 
 
-def off_host(tmp_path, monkeypatch, placed, history=(), model_choice=None, channel=None, config=None):
+def off_host(tmp_path, monkeypatch, placed, history=(), model_choice=None, channel=None, config=None, pin="host-a",
+             **turn):
     import gateway.run
     monkeypatch.setattr(gateway.run, "_load_gateway_config", lambda: {"placement": {"sessions": "fabric"}, **(config or {})})
     monkeypatch.setattr(gateway.run, "_get_channel_override", lambda found, *_a, **_k: found)
@@ -352,11 +358,11 @@ def off_host(tmp_path, monkeypatch, placed, history=(), model_choice=None, chann
         store = SessionStore(config=GatewayConfig(), sessions_dir=tmp_path)
         store._db = None
         key = store.get_or_create_session(ALICE).session_key
-        assert host_pin.set_session_pin(store, key, "host-a")
+        assert not pin or host_pin.set_session_pin(store, key, pin)
         return key, await fabric_turn.run_off_host(
             Runner(store, placed, model_choice, channel), history=list(history), event_message_id=None,
-            scheduled_heartbeat=False, message="hello", context_prompt="", source=ALICE, session_id=SID,
-            session_key=key, run_generation=1)
+            scheduled_heartbeat=False, message="hello", source=ALICE, session_id=SID,
+            session_key=key, run_generation=1, **{"context_prompt": "", **turn})
     return asyncio.run(run())
 
 
@@ -445,6 +451,7 @@ def test_a_session_whose_rows_are_not_in_the_copy_keeps_its_lease_when_it_leaves
     assert here.leave(SID, wait_s=0.0) == {"session_id": SID, "released": False, "copied": False}
     assert posted == [] and here.lease.grant(SID) is not None
     position.update(host="host-a", epoch=2)
+    acked(here.home, SID, 10 ** 9)
     assert here.leave(SID, wait_s=0.0) == {"session_id": SID, "released": True, "copied": True}
     assert here.leave("never-ran-here", wait_s=0.0)["copied"] is True      # no grant: nothing of it is missing
 
@@ -534,6 +541,75 @@ def test_a_cleared_pin_ends_the_session_on_its_computer_and_it_is_not_placed_aga
     asyncio.run(run())
 
 
+def test_a_switch_to_local_runs_nothing_here_until_the_pool_computer_confirms_it_stopped(tmp_path, monkeypatch):
+    """7b537d986aa8: with the pool computer silent or behind, the turn ran here and the route was dropped, so one
+    conversation could run on two computers."""
+    from fabric.session import stub
+
+    async def run():
+        hosts, connection = holder(tmp_path), Connection()
+        waiting = asyncio.ensure_future(pinned(tmp_path, monkeypatch, hosts, "host-a", connection)())
+        await async_wait_until(lambda: connection.sent)
+        hosts._processes[str(tmp_path), "host-a"] = connection
+        hosts._ended(connection)                                    # the connection drops mid-turn
+        assert (await waiting)["failed"] is True
+        local = pinned(tmp_path, monkeypatch, hosts, "", connection)
+        for _message in range(2):                                   # every message asks again; none runs here
+            with pytest.raises(stub.HostUnavailable, match="has not confirmed that it stopped") as refused:
+                await local()
+            assert "Nothing ran" in str(refused.value) and "`/host clear --force`" in str(refused.value)
+            assert hosts.where(SID) == "host-a" and stub.was_placed(tmp_path)[SID] == "host-a"
+
+        back = hosts._processes[str(tmp_path), "host-a"] = Connection()
+        behind = asyncio.ensure_future(local())
+        await async_wait_until(lambda: back.sent)
+        hosts._released("host-a", {"session_id": SID, "released": False, "copied": False})
+        with pytest.raises(stub.HostUnavailable, match="has not confirmed that it stopped"):
+            await behind
+        assert hosts.where(SID) == "host-a"
+
+        confirmed = asyncio.ensure_future(local())
+        await async_wait_until(lambda: len(back.sent) == 2)
+        assert back.sent == [{"op": "end", "session_id": SID}] * 2
+        hosts._released("host-a", {"session_id": SID, "released": True, "copied": True})
+        assert await confirmed is None                              # it left: this message runs here
+        assert hosts.where(SID) is None and stub.was_placed(tmp_path)[SID] == stub.RAN_HERE
+    asyncio.run(run())
+
+
+def test_a_forced_local_run_waits_until_the_pool_computer_was_quiet_for_as_long_as_its_lease_lets_it_work(
+        tmp_path, monkeypatch):
+    """7b537d986aa8: only `/host clear --force` runs a chat here that its pool computer did not give back, and
+    not before that computer has stopped itself."""
+    from fabric.session import stub
+    from gateway import slash_host
+
+    async def run():
+        hosts, quiet = holder(tmp_path), [STOP_AFTER_S - 5]
+        monkeypatch.setattr(hosts, "quiet_s", lambda _session_id, _host: quiet[0])
+        store = SessionStore(config=GatewayConfig(), sessions_dir=tmp_path)
+        store._db = None
+        key = store.get_or_create_session(ALICE).session_key
+        force = lambda _key: hosts.force_local(SID)     # what the gateway's handler passes
+        said = slash_host.run("clear --force", store=store, session_key=key, force=force)
+        assert "nothing to force" in said and SID not in hosts._forced      # it is on no pool computer
+        hosts._where[SID] = (str(tmp_path), "host-a")   # it ran on host-a, whose connection is gone
+        stub.note_placed(tmp_path, SID, "host-a")
+        local = pinned(tmp_path, monkeypatch, hosts, "", Connection())
+        quiet[0] = STOP_AFTER_S + 60
+        with pytest.raises(stub.HostUnavailable, match="has not confirmed"):     # quiet, and nobody forced it
+            await local()
+        quiet[0] = STOP_AFTER_S - 5
+        assert "host-a" in slash_host.run("clear --force", store=store, session_key=key, force=force)
+        with pytest.raises(stub.HostUnavailable, match="again in 5 s"):         # forced, and heard 40 s ago
+            await local()
+        assert hosts.where(SID) == "host-a"
+        quiet[0] = STOP_AFTER_S
+        assert await local() is None and hosts.where(SID) is None
+        assert stub.was_placed(tmp_path)[SID] == stub.RAN_HERE and SID not in hosts._forced
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("how", ["the run is no longer current", "the wait is cancelled"])
 def test_a_turn_the_user_stops_is_stopped_on_its_computer(tmp_path, monkeypatch, how):
     """The operator's list, 1a: /stop ended the gateway's wait and the far turn went on."""
@@ -603,3 +679,343 @@ def test_a_channel_with_a_model_of_its_own_and_a_profile_that_rotates_session_id
     assert placed.asked == [] and "compression.in_place" in result["final_response"]
     _key, result = off_host(tmp_path, monkeypatch, placed, config={"compression": {"in_place": True}})
     assert len(placed.asked) == 1 and result["final_response"] == "ok"
+
+
+# ---- the findings left open on hermes-agent#1688 (card t_e9af36c8)
+
+
+def home_store(here):
+    from persistence_assembly import open_persistence, profile_scope
+    return open_persistence(profile_scope(home=here.home))
+
+
+def test_a_profile_with_hooks_of_its_own_is_refused(tmp_path, monkeypatch):
+    """e40193ab0855: the session process runs behind the pool host's gate only."""
+    placed = Placed({"final_response": "ok"})
+    hooks = {"hooks": {"pre_tool_call": [{"command": "/usr/local/bin/guard", "fail_closed": True}]}}
+    _key, result = off_host(tmp_path, monkeypatch, placed, config=hooks)
+    assert placed.asked == [] and "`hooks`" in result["final_response"] and "`/host clear`" in result["final_response"]
+    _key, result = off_host(tmp_path, monkeypatch, placed, config={"terminal": {"backend": "local"}, "hooks": {}})
+    assert len(placed.asked) == 1 and result["final_response"] == "ok"
+
+
+@pytest.mark.parametrize("terminal, named", [
+    ({"backend": "docker"}, "`docker`"),
+    ({"env_type": "docker"}, "`docker`"),           # the legacy key, read when `backend` is absent
+    ({"backend": "LOCAL "}, None),                  # the tool lowers and strips it too
+    ({"backend": "podmanx"}, "`podmanx`"),          # a name no backend has is not the local shell
+    ({"backend": ""}, "``"),
+    ({"backend": ["docker"]}, "['docker']")])
+def test_a_backend_named_in_the_profiles_config_is_refused_unless_it_is_local(tmp_path, monkeypatch, terminal, named):
+    """f06bf3a95349, 9ac40c68f9a5: the session process runs its shell as the pool login, in no sandbox."""
+    monkeypatch.delenv("TERMINAL_ENV", raising=False)
+    placed = Placed({"final_response": "ok"})
+    _key, result = off_host(tmp_path, monkeypatch, placed, config={"terminal": terminal})
+    if named is None:
+        assert len(placed.asked) == 1 and result["final_response"] == "ok"
+    else:
+        assert placed.asked == [] and named in result["final_response"] and "`/host clear`" in result["final_response"]
+
+
+def test_a_backend_named_only_in_the_gateways_environment_is_refused(tmp_path, monkeypatch):
+    """9ac40c68f9a5: with no terminal scope bound the tool reads TERMINAL_ENV of the process (the profile's `.env`,
+    systemd, a launcher), and the config names nothing."""
+    monkeypatch.setenv("TERMINAL_ENV", "ssh")
+    placed = Placed({"final_response": "ok"})
+    _key, result = off_host(tmp_path, monkeypatch, placed)
+    assert placed.asked == [] and "`ssh`" in result["final_response"]
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    assert off_host(tmp_path, monkeypatch, placed)[1]["final_response"] == "ok"
+
+
+def scoped_profile(tmp_path, config_yaml="", dotenv=""):
+    home = tmp_path / "profiles" / "work"
+    home.mkdir(parents=True)
+    if config_yaml:
+        (home / "config.yaml").write_text(config_yaml, encoding="utf-8")
+    if dotenv:
+        (home / ".env").write_text(dotenv, encoding="utf-8")
+    return home
+
+
+@pytest.mark.parametrize("way, named", [
+    ("nothing", None),
+    ("dotenv", "`docker`"), ("launch_env", "`ssh`"), ("config_backend", "`modal`"), ("config_env_type", "`daytona`"),
+    ("managed", "`docker`"), ("unreadable", "cannot be read")])
+def test_each_way_a_bound_terminal_policy_gets_its_backend_is_refused(tmp_path, monkeypatch, way, named):
+    """9ac40c68f9a5: a gateway that serves several profiles binds each turn's terminal policy
+    (``build_profile_terminal_scope``): the code default, the profile's `.env`, the launch environment, the profile's
+    config (`backend`, else `env_type`), then the managed config. A policy that cannot be read is no local shell."""
+    from terminal_backends import terminal_scope
+    from hermes_cli import managed_scope
+    monkeypatch.setenv("TERMINAL_ENV", "local")     # a bound policy never reads the process's
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(tmp_path / "managed"))
+    (tmp_path / "managed").mkdir()
+    if way == "managed":
+        (tmp_path / "managed" / "config.yaml").write_text("terminal:\n  backend: docker\n", encoding="utf-8")
+    managed_scope.invalidate_managed_cache()
+    home = scoped_profile(
+        tmp_path, dotenv="TERMINAL_ENV=docker\n" if way == "dotenv" else "",
+        config_yaml={"config_backend": "terminal:\n  backend: modal\n", "config_env_type": "terminal:\n  env_type: daytona\n",
+                     "unreadable": "terminal: [unclosed\n"}.get(way, ""))
+    policy = terminal_scope.prepare_profile_terminal_scope(
+        home, env_overlay={"TERMINAL_ENV": "ssh"} if way == "launch_env" else None)
+    token = terminal_scope.set_terminal_scope(policy)
+    placed = Placed({"final_response": "ok"})
+    try:
+        _key, result = off_host(tmp_path, monkeypatch, placed)
+    finally:
+        terminal_scope.reset_terminal_scope(token)
+        managed_scope.invalidate_managed_cache()
+    if named is None:
+        assert len(placed.asked) == 1 and result["final_response"] == "ok"
+    else:
+        assert placed.asked == [] and named in result["final_response"] and "`/host clear`" in result["final_response"]
+
+
+def test_a_pin_set_after_the_gateway_looked_does_not_place_the_turn_unchecked(tmp_path, monkeypatch):
+    """b363e8b41d78: the gateway checked the profile against its own reading of the pin and the stub read the pin
+    again; a pin set between the two placed a turn that no check had seen."""
+    import gateway.run
+    monkeypatch.setattr(gateway.run, "_load_gateway_config", lambda: {"placement": {"sessions": "fabric"}})
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    async def run():
+        store = SessionStore(config=GatewayConfig(), sessions_dir=tmp_path)
+        store._db = None
+        key = store.get_or_create_session(ALICE).session_key
+        hosts = holder(tmp_path)
+        real = host_pin.resolve
+
+        def resolve(*found):
+            answer = real(*found)
+            host_pin.set_session_pin(store, key, "host-a")      # `/host host-a` lands right after the gateway looked
+            return answer
+        monkeypatch.setattr(host_pin, "resolve", resolve)
+        monkeypatch.setattr(host_pin, "place", lambda *_a, **_k: pytest.fail("the turn was placed"))
+        return await fabric_turn.run_off_host(
+            Runner(store, hosts), history=[], event_message_id=None, scheduled_heartbeat=False, message="hello",
+            source=ALICE, session_id=SID, session_key=key, run_generation=1, context_prompt="")
+    assert asyncio.run(run()) is None
+
+
+def test_a_refusal_by_the_provider_on_the_pool_computer_is_a_refusal_here_too(tmp_path, monkeypatch):
+    """9a3c55174287: the gateway's own record of the turn is written by what the result says; without the reason
+    the refused message became an active row here, replayed to the model after `/host clear`."""
+    placed = Placed({"final_response": "I can't help with that.", "failed": True, "completed": False,
+                     "failure_reason": "content_policy_blocked"})
+    _key, result = off_host(tmp_path, monkeypatch, placed)
+    assert result["failure_reason"] == "content_policy_blocked" and result["agent_persisted"] is False
+    assert "failure_reason" not in off_host(tmp_path, monkeypatch, Placed({"final_response": "ok"}))[1]
+
+
+class NotPlaced:
+    def __init__(self):
+        self.asked = []
+
+    async def run(self, config, _store, _key, **turn):
+        self.asked.append(config)
+
+
+def test_a_turn_that_runs_here_while_the_switch_is_off_is_known_when_the_switch_is_on_again(tmp_path, monkeypatch):
+    """e8619d4f130d: `placement: {sessions: local}` and back, with the pin still set, resumed on the pool computer
+    without the turns the gateway ran meanwhile."""
+    from fabric.session import stub
+    local = {"placement": {"sessions": "local"}}
+    asked = NotPlaced()
+    assert off_host(tmp_path, monkeypatch, asked, config=local)[1] is None
+    assert asked.asked == [], "a profile that never placed a chat asks nothing while the switch is off"
+    stub.note_placed(tmp_path, SID, "host-a")
+    assert off_host(tmp_path, monkeypatch, asked, config=local)[1] is None and len(asked.asked) == 1
+
+    async def run():
+        hosts, left = holder(tmp_path), []
+        hosts._where[SID] = (str(tmp_path), "host-a")
+
+        async def leave(session_id):
+            left.append(session_id)
+            return "left"
+        monkeypatch.setattr(hosts, "_leave", leave)
+        store = SessionStore(config=GatewayConfig(), sessions_dir=tmp_path)
+        store._db = None
+        key = store.get_or_create_session(ALICE).session_key
+        host_pin.set_session_pin(store, key, "host-a")
+        turn = dict(home=tmp_path, profile="default", session_id=SID, message="hello", chat=CHAT)
+        assert await hosts.run(local, store, key, **turn) is None
+        assert left == [SID] and hosts.where(SID) is None and stub.was_placed(tmp_path)[SID] == stub.RAN_HERE
+        fabric = {"placement": {"sessions": "fabric"}, "fabric": {"coordinator": {"url": "http://127.0.0.1:9"}}}
+        with pytest.raises(stub.HostUnavailable, match="ran in the gateway since"):
+            await hosts.run(fabric, store, key, **turn)
+    asyncio.run(run())
+
+
+def test_the_channels_system_instructions_reach_a_placed_turn(tmp_path, monkeypatch):
+    """eeac28b5a3f0: the placed turn got the platform context only."""
+    placed = Placed({"final_response": "ok"})
+    off_host(tmp_path, monkeypatch, placed, channel=SimpleNamespace(model="", provider="", system_prompt="the channel's own"),
+             context_prompt="platform context", channel_prompt=" the yaml hint ")
+    assert placed.asked[0]["context_prompt"] == "platform context\n\nthe yaml hint\n\nthe channel's own"
+    off_host(tmp_path, monkeypatch, placed, context_prompt="platform context")
+    assert placed.asked[1]["context_prompt"] == "platform context"
+
+
+def test_a_computer_whose_connection_dropped_did_not_leave_it_is_silent(tmp_path, monkeypatch):
+    """62b49898744b: its last messages may be missing, and the reply did not say so."""
+    async def run():
+        hosts, connection = holder(tmp_path), Connection()
+        assert await hosts._leave(SID) == "left"                    # this gateway never ran it anywhere
+        hosts._where[SID] = (str(tmp_path), "host-a")               # it ran on host-a, whose process is gone
+        assert await hosts._leave(SID) == "silent"
+        waiting = asyncio.ensure_future(pinned(tmp_path, monkeypatch, hosts, "host-b", connection)())
+        await async_wait_until(lambda: connection.sent)
+        hosts._done({"turn": connection.sent[0]["turn"], "result": {}})
+        assert (await waiting)["left_silent"] == "host-a"
+    asyncio.run(run())
+
+
+def test_a_session_that_wrote_no_row_here_can_leave(tmp_path, monkeypatch):
+    """cbed17af2c92: a first turn that failed before it wrote left a lease no move could take back."""
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+    here = process(tmp_path)
+    here.lease._post = lambda _path, _body: {"released": [SID]}
+    here.lease.adopt(grant("host-a", 1), here.lease.now())
+    monkeypatch.setattr(here, "_central", lambda _name, _sid: None)
+    assert here._copied(SID)
+    seed_session(home_store(here), SID, "cli")
+    seed_messages(home_store(here), SID, {"role": "user", "content": "written here, in no copy"})
+    assert not here._copied(SID)
+    assert here.leave(SID, wait_s=0.0) == {"session_id": SID, "released": False, "copied": False}
+
+
+def test_rows_the_loop_has_not_acknowledged_with_their_summary_tree_are_not_copied(tmp_path, monkeypatch):
+    """c737c90b5a9a: the receiver's position counts rows; the loop withholds its acknowledgement while the tree is
+    owed (tests/fabric/test_sync_loop.py), and a session does not leave before it."""
+    here = process(tmp_path)
+    here.lease.adopt(grant("host-a", 2), here.lease.now())
+    monkeypatch.setattr(here, "_central", lambda _name, _sid: {"host": "host-a", "epoch": 2, "version": 7})
+    assert not here._copied(SID)
+    acked(here.home, SID, 7)
+    assert here._copied(SID)
+
+
+def test_a_chat_with_messages_only_the_gateway_has_is_not_placed(tmp_path, monkeypatch):
+    """982b1970ddee: a copy that lags the gateway's own messages passed for the conversation. Nothing copies a
+    gateway-run chat yet, so one that was never placed and has messages is refused."""
+    from fabric.session.stub import HostUnavailable
+
+    async def run():
+        hosts, connection = holder(tmp_path), Connection()
+        with pytest.raises(HostUnavailable, match="before it was pinned"):
+            await pinned(tmp_path, monkeypatch, hosts, "host-a", connection)(has_history=True)
+        assert connection.sent == []
+        waiting = asyncio.ensure_future(pinned(tmp_path, monkeypatch, hosts, "host-a", connection)())
+        await async_wait_until(lambda: connection.sent)
+        hosts._done({"turn": connection.sent[0]["turn"], "result": {}})
+        await waiting
+        again = asyncio.ensure_future(pinned(tmp_path, monkeypatch, hosts, "host-a", connection)(has_history=True))
+        await async_wait_until(lambda: len(connection.sent) == 2)     # placed before: its messages are in the copy
+        hosts._done({"turn": connection.sent[1]["turn"], "result": {}})
+        await again
+    asyncio.run(run())
+
+
+def test_two_chats_placed_in_the_same_instant_are_both_noted(tmp_path, monkeypatch):
+    """36c6f5f86068: read, then replace, from two threads."""
+    import threading
+    from fabric.session import stub
+    read, second = stub.was_placed, []
+
+    def slow_read(home):
+        held = read(home)
+        if not second:
+            second.append(threading.Thread(target=stub.note_placed, args=(tmp_path, "the-other", "host-b")))
+            second[0].start()
+            second[0].join(0.5)      # without the lock it writes now, and the write below loses it
+        return held
+    monkeypatch.setattr(stub, "was_placed", slow_read)
+    stub.note_placed(tmp_path, SID, "host-a")
+    second[0].join(30)
+    assert read(tmp_path) == {SID: "host-a", "the-other": "host-b"}
+
+
+def test_a_frame_is_the_reply_of_its_own_sessions_turn_on_its_own_computer_only(tmp_path):
+    """e45251ce1919: the turn id alone bound a frame to the turn that waits."""
+    async def run():
+        hosts = holder(tmp_path)
+        a = Far(hosts, "host-a")
+        await a.hold(grant("host-a", 1))
+        other = waiting(hosts, "turn-of-another", session_id="another-session")
+        refused = await a.reply("turn-of-another", "not this session's")
+        assert not refused["success"] and other["reply"] == ""
+        action = {"op": "send", "session_id": SID, "message_uid": "turn-of-another", "part": 0, "chat_id": "123"}
+        forged = {**framed(a, action), "session_id": "another-session", "content": "under another session's name"}
+        refused = await hosts.offer("host-a", "api_server", forged)
+        assert not refused["success"] and refused["code"] == "fenced" and other["reply"] == ""
+        elsewhere = waiting(hosts, "turn-on-host-b", host="host-b")
+        assert not (await a.reply("turn-on-host-b", "from the wrong computer"))["success"] and elsewhere["reply"] == ""
+        mine = waiting(hosts, "turn-1")
+        assert (await a.reply("turn-1", "its own"))["success"] and mine["reply"] == "its own"
+    asyncio.run(run())
+
+
+def test_a_model_call_no_lease_here_covers_stops_the_agent_that_makes_it(monkeypatch):
+    """7aca01fa82e0: a delegate child that outlived its turn made model calls after every lease here was released;
+    with a lease of another session here that ran out, only that session's turn was looked for."""
+    from agent.subagents import registry
+    here, orphan = Computer(), Agent()
+    orphan.session_id = "a-child"
+    monkeypatch.setitem(registry._active_subagents, "sub-1", {"subagent_id": "sub-1", "agent": orphan})
+    here.fence.before_model_call(session_id="a-child")
+    assert orphan.interrupts and orphan.interrupts[0][1] is True, "no lease is held here and the call went on"
+    del orphan.interrupts[:]
+    here.lease.adopt(grant("host-a", 1, "another"), here.lease.now())
+    here.fence.before_model_call(session_id="a-child")
+    assert orphan.interrupts == []                          # every lease held here allows work
+    here.lease.stop("another", "the session leaves this computer")
+    here.fence.before_model_call(session_id="a-child")
+    assert orphan.interrupts
+
+
+def test_a_turn_the_provider_refused_is_taken_out_of_what_the_next_turn_sends(tmp_path, monkeypatch):
+    """fa7f57c5be47: the agent wrote the user row before the refusal, the owner of the transcript takes the turn
+    out again, and the session process did not: every later turn on the computer was refused with it."""
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+    here = process(tmp_path)
+    store = home_store(here)
+    seed_session(store, SID, "cli")
+    seed_messages(store, SID, {"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"})
+
+    class Refused:
+        def run_conversation(self, user_message, conversation_history):
+            row = seed_messages(store, SID, {"role": "user", "content": user_message})[0]
+            return {"final_response": "I can't help with that.", "failed": True, "completed": False,
+                    "failure_reason": "content_policy_blocked", "refused_turn_boundary_row_id": row}
+    monkeypatch.setattr(session_host, "arrive", lambda *_a, **_k: False)
+    monkeypatch.setattr(here, "_agent", lambda *_a: Refused())
+    here.link.request = lambda op, **fields: here.link.asked.append((op, fields)) or {"success": True, "held": {SID: ""}}
+    here.turn({"session_id": SID, "grant": grant("host-a", 1), "turn": "t1", "message": "the refused message"})
+    asked = dict(here.link.asked)
+    assert asked["frame"]["action"]["content"] == "I can't help with that." and asked["done"]["result"]["failed"] is True
+    assert [row["content"] for row in here._history(SID)] == ["u1", "a1"]
+    assert asked["done"]["result"]["failure_reason"] == "content_policy_blocked"     # 9a3c55174287
+
+
+@pytest.mark.parametrize("boundary", [None, 10 ** 9])
+def test_a_refused_turn_whose_row_was_never_written_takes_no_earlier_turn_out(tmp_path, monkeypatch, boundary):
+    """6cb9a31469d7, 8c7099803ad2: the turn's first write can fail and the model is still asked. With no row of
+    the refused turn the newest user turn is an earlier, answered one, and it was rewound."""
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+    here = process(tmp_path)
+    store = home_store(here)
+    seed_session(store, SID, "cli")
+    seed_messages(store, SID, {"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"})
+
+    class Refused:
+        def run_conversation(self, user_message, conversation_history):
+            return {"final_response": "I can't help with that.", "failed": True, "completed": False,
+                    "failure_reason": "content_policy_blocked", "refused_turn_boundary_row_id": boundary}
+    monkeypatch.setattr(session_host, "arrive", lambda *_a, **_k: False)
+    monkeypatch.setattr(here, "_agent", lambda *_a: Refused())
+    here.link.request = lambda op, **fields: here.link.asked.append((op, fields)) or {"success": True, "held": {SID: ""}}
+    here.turn({"session_id": SID, "grant": grant("host-a", 1), "turn": "t1", "message": "the refused message"})
+    assert [row["content"] for row in here._history(SID)] == ["u1", "a1"]

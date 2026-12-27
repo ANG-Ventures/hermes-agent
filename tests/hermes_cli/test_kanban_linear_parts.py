@@ -12,7 +12,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_linear_comment_index as ci
 from hermes_cli import kanban_linear_mask as km, kanban_linear_out as lo, kanban_linear_part_wire as pw
-from hermes_cli import kanban_linear_parts as pt
+from hermes_cli import kanban_linear_drift as drift, kanban_linear_parts as pt
 from hermes_cli import kanban_linear_transport as lt, linear_client as lc
 from tests.hermes_cli import linear_fake as lf
 from tests.hermes_cli.test_kanban_linear_comment_attribution import ATTR
@@ -653,6 +653,7 @@ def test_the_drift_check_finds_a_deleted_part_by_its_comments(tmp_path, monkeypa
         step = _run()
         assert step["exit"] == 3 and f"comment_part_missing:{HOT}/part-2" in step["stdout"], step
         assert "checkpoint: confirmed" not in step["stdout"] and set(_parts(fake)) == {1}
+        assert "drift:" not in step["stdout"] and drift.COMMENT_DELETED not in step["stdout"], step   # not "sent again"
     names = [arg for key, _ in sorted(_local().items())[5:] for arg in ("--name", f"comment:{key}")]
     assert cli("linear-unenrol", *names)["exit"] == 0
     assert _quiet()
@@ -671,18 +672,123 @@ def test_a_deleted_card_issue_is_made_again_and_keeps_its_parts(tmp_path, monkey
     assert _quiet()
 
 
-@pytest.mark.parametrize("trash", [False, True])
-def test_a_part_archived_with_its_comments_is_no_finding(tmp_path, monkeypatch, all_assignees_spawnable, small, trash):
-    """Linear archives done issues by itself; whether it marks their comments too is not known."""
+def _archived_comments_are_left_out(monkeypatch, fake):
+    """Linear shows an archived comment to the drift check alone, and takes a create under its id. Assumed: not read live."""
+    def without(real):
+        def call(*args):
+            kept, fake.comments = fake.comments, {k: c for k, c in fake.comments.items() if not c.get("archivedAt")}
+            before = set(fake.comments)
+            try:
+                return real(*args)
+            finally:
+                fake.comments = {**kept, **{k: c for k, c in fake.comments.items() if k not in before}}
+        return call
+    for name in ("_comment_page", "_ReadBatch", "_Comment", "_CommentCreate"):
+        monkeypatch.setattr(fake, name, without(getattr(fake, name)))
+
+
+def _archived(fake, *comments):
+    for comment in comments:
+        fake.comments[comment["id"]]["archivedAt"] = "2026-01-01T00:00:00Z"
+
+
+def _said(step):
+    return [ln for ln in step["stdout"].splitlines() if ln.startswith(("pending ", "conflict ", "drift: "))]
+
+
+PART_2 = f"conflict {HOT}: comment_part_archived:{HOT}/part-2"
+
+
+@pytest.mark.parametrize("part", [1, 2])
+def test_a_comment_archived_by_itself_is_sent_again_whatever_part_it_is_on(
+        tmp_path, monkeypatch, all_assignees_spawnable, small, part):
+    fake = _drift_board(tmp_path, monkeypatch, 8)
+    _archived_comments_are_left_out(monkeypatch, fake)
+    before = set(fake.comments)
+    lost = _ours(fake, _parts(fake)[part])[0]
+    _archived(fake, lost)
+    step = _run()
+    assert step["exit"] == 3 and f"pending {HOT}: {drift.COMMENT_DELETED}" in _said(step), step
+    assert "checkpoint: confirmed" in step["stdout"] and set(fake.comments) == before
+    assert not fake.comments[lost["id"]].get("archivedAt")
+    _complete(fake, {1: 5, 2: 3})
+    assert _quiet()
+    rebuilt, (view,), _ = _cold(tmp_path, monkeypatch, HOT)
+    assert "matched-to-checkpoint" in rebuilt["stdout"] and _shown(view) == _local(), rebuilt
+
+
+@pytest.mark.parametrize("marked", [False, True], ids=["", "its comments too"])
+@pytest.mark.parametrize("trash", [False, True], ids=["archived", "trashed"])
+def test_an_archived_part_is_named_and_left_alone_until_it_is_restored(
+        tmp_path, monkeypatch, all_assignees_spawnable, small, trash, marked):
+    """Whether Linear marks the comments of an issue it archives is not known: they are never sent again for that."""
     fake = _drift_board(tmp_path, monkeypatch, 8)
     part = _parts(fake)[2]
     assert fake._IssueArchive({"id": part["id"], "trash": trash})[1] is None
-    for comment in _ours(fake, part):
-        fake.comments[comment["id"]]["archivedAt"] = "2026-01-01T00:00:00Z"
-    writes = len(fake.comments)
-    assert _quiet() and _quiet() and len(fake.comments) == writes
+    _archived(fake, *_ours(fake, part) * marked)
+    before = json.dumps([fake.issues, fake.comments], sort_keys=True)
+    for _ in range(2):
+        start = len(fake.http)
+        step = _run()
+        assert step["exit"] == 3 and _said(step) == [PART_2, f"drift: {HOT}: {drift.SENTENCES[drift.PART_ARCHIVED]}"], step
+        assert "checkpoint: confirmed" in step["stdout"] and fake.http[start:] == ["Viewer", "Issues", "TeamSettings"]
+    assert json.dumps([fake.issues, fake.comments], sort_keys=True) == before
+    assert f"HELD comment_part_archived:{HOT}/part-2: " in cli("list")["stdout"]
+    with contextlib.closing(kb.connect()) as conn:   # its card goes on
+        assert lo.drift_stop(conn, HOT) is None and lo.card_state(conn, HOT) == lo.CONFIRMED
+    keep = fake.issues, fake.comments
+    fake.issues, fake.comments = json.loads(before)
+    fake._IssueUnarchive({"id": part["id"]})
+    for comment in fake.comments.values():
+        comment.pop("archivedAt", None)
+    assert _quiet() and "HELD" not in cli("list")["stdout"]
+    fake.issues, fake.comments = keep
+    assert _run()["exit"] == 3
     rebuilt, (view,), _ = _cold(tmp_path, monkeypatch, HOT)
     assert "matched-to-checkpoint" in rebuilt["stdout"] and _shown(view) == _local(), rebuilt
+
+
+@pytest.mark.parametrize("trash", [False, True], ids=["archived", "trashed"])
+def test_a_comment_deleted_on_an_archived_part_is_said_to_be_sent_only_when_it_is(
+        tmp_path, monkeypatch, all_assignees_spawnable, small, trash):
+    fake = _drift_board(tmp_path, monkeypatch, 8)
+    part = _parts(fake)[2]
+    lost = _ours(fake, part)[0]["id"]
+    del fake.comments[lost]
+    assert fake._IssueArchive({"id": part["id"], "trash": trash})[1] is None
+    step = _run()
+    assert step["exit"] == 3 and PART_2 in _said(step), step
+    again = f"pending {HOT}: {drift.COMMENT_DELETED}" in _said(step)
+    assert again == (lost in fake.comments) == (not trash), step
+    assert (f"comment_part_trashed:{HOT}/part-2" in step["stdout"]) == trash
+
+
+def test_many_parts_are_asked_about_in_turns(tmp_path, monkeypatch, all_assignees_spawnable, small):
+    monkeypatch.setattr(drift, "WINDOW", 8)   # two of the three further parts in a run
+    fake = _drift_board(tmp_path, monkeypatch, 18)
+    assert fake._IssueArchive({"id": _parts(fake)[4]["id"]})[1] is None
+    start = len(fake.requests)
+    said = [ln for _ in range(2) for ln in _said(_run())]
+    assert said.count(f"conflict {HOT}: comment_part_archived:{HOT}/part-4") == 1, said
+    asked = [v["driftIssues"] for op, v in fake.requests[start:] if op == "Issues"]
+    assert all(len(ids) <= 8 for ids in asked) and {i["id"] for i in fake.issues.values()} <= {i for ids in asked for i in ids}
+
+
+@pytest.mark.parametrize("off", [PARTS, DRIFT], ids=["comment_parts", "drift_check"])
+def test_without_either_switch_a_part_is_not_asked_about(tmp_path, monkeypatch, all_assignees_spawnable, small, off):
+    """On a board that has parts: one of the two switches was turned off after they were made."""
+    fake = _drift_board(tmp_path, monkeypatch, 8)
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text().replace(off, ""))
+    part = _parts(fake)[2]
+    _archived(fake, _ours(fake, part)[0])
+    assert _quiet()
+    assert fake._IssueArchive({"id": part["id"]})[1] is None
+    start = len(fake.requests)
+    assert _quiet()
+    asked = [v.get("driftIssues", []) for op, v in fake.requests[start:] if op == "Issues"]
+    assert asked == [[_parts(fake)[1]["id"]] if off == PARTS else []]
+    assert not _sql("SELECT 1 FROM sqlite_master WHERE name LIKE 'kanban_linear_out_drift%'")
 
 
 # --- the board's own rows -----------------------------------------------------------------------------------------

@@ -39,8 +39,10 @@ from agent.daemon_pool import DaemonThreadPoolExecutor
 from tools.registry import tool_error
 
 from .temporal_parse import created_at_in_window, parse_temporal_window
+from . import conclude_gate
 from . import gbrain_recall
 from . import history_hint
+from . import owner_rule
 from . import save_text
 from .rerank_guard import (
     RERANK_BUILTIN,
@@ -406,6 +408,7 @@ def _load_config() -> dict:
         "mode": _scoped_env("MEM0_MODE") or "platform",
         "host": _scoped_env("MEM0_HOST"),
         "admin_api_key": get_secret("MEM0_ADMIN_API_KEY", ""),
+        "hindsight_api_key": get_secret("MEM0_HINDSIGHT_API_KEY", ""),
         "ca_bundle": _scoped_env("MEM0_CA_BUNDLE"),
         "agent_id": _scoped_env("MEM0_AGENT_ID") or "hermes",
         # Default-off safety gate for single-user fleets that want one shared
@@ -1910,6 +1913,7 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def remember(self, fact: str, *, supersedes: str = "") -> Dict[str, Any]:
         """Write one reviewer fact through the ladder; returns ``{"result", "verdict", ...}``."""
+        supersedes = owner_rule.unlabelled(supersedes or "")
         if self._read_only:
             return {"error": "Memory is read-only for this profile. Nothing was stored.", "verdict": "refused"}
         if not str((self._config or {}).get("user_id") or "").strip():
@@ -1935,6 +1939,9 @@ class Mem0MemoryProvider(MemoryProvider):
                              "that part, worded as a lasting fact."
                              + (" The older fact named in supersedes is still stored." if supersedes else ""),
                     "verdict": "refused_status"}
+        if self._replay_at is None and (refused := owner_rule.refusal(fact)):
+            self._bgr_ledger({"fact": fact, "verdict": "refused_uncited", "supersedes": supersedes or None})
+            return {"error": refused, "verdict": "refused_uncited"}
         if (held := self._hold("mem0_remember", {"fact": fact, "supersedes": supersedes})) is not None:
             held["verdict"] = "error" if "error" in held else "held"
             self._bgr_ledger({"fact": fact, "verdict": held["verdict"], "supersedes": supersedes or None})
@@ -1967,7 +1974,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 else:
                     filters = self._write_filters(write_kind="deliberate")
                     meta = filters["metadata"]
-                    meta.update(write_origin="background_review", dedup_hash=norm_hash)
+                    meta.update(write_origin="background_review", dedup_hash=norm_hash, **owner_rule.metadata(fact))
                     if self._replay_at is not None:
                         meta["source_turn_at"] = _iso_utc(self._replay_at)
                     content = fact
@@ -2043,7 +2050,7 @@ class Mem0MemoryProvider(MemoryProvider):
         filters = self._write_filters(write_kind="deliberate")
         metadata = dict(filters["metadata"])
         metadata["dedup_hash"] = self._bgr_norm_hash(conclusion)
-        self._conclude_metadata(metadata)
+        self._conclude_metadata(metadata, conclusion)
         if self._backend == "hindsight":  # it ranks by date: the day it was said, not the day it lands
             metadata["source_turn_at"] = _iso_utc(time.time())
         return {"text": conclusion, "user_id": filters["user_id"],
@@ -2470,7 +2477,7 @@ class Mem0MemoryProvider(MemoryProvider):
         # EXPLICIT like Gate A does — never rely on _prefetch_result being pre-cleared
         # by a preceding prefetch() (a double queue_prefetch could otherwise leave a
         # prior query's stale block; Greptile #212 P2).
-        lines = [r.get("memory", "") for r in results if r.get("memory")] if results else []
+        lines = [owner_rule.line(r, self._config) for r in results if r.get("memory")] if results else []
         text = "\n".join(f"- {l}" for l in lines)
         _injected = len(lines)
         # Final "what recall actually injected this turn" line — fires on EVERY
@@ -2837,8 +2844,10 @@ class Mem0MemoryProvider(MemoryProvider):
             prov["source_session_id"] = str(sid)
         return prov
 
-    def _conclude_metadata(self, metadata: Dict[str, Any]) -> Dict[str, Any]:
-        """mem0_conclude writes gain only source_session_id, when the switch is on and it is known."""
+    def _conclude_metadata(self, metadata: Dict[str, Any], conclusion: str) -> Dict[str, Any]:
+        """mem0_conclude writes gain source_session_id, when the switch is on and it is known, and the message an
+        owner rule cites."""
+        metadata.update(owner_rule.metadata(conclusion))
         if self._capture_provenance and self._session_id:
             metadata["source_session_id"] = self._session_id
         return metadata
@@ -2924,17 +2933,8 @@ class Mem0MemoryProvider(MemoryProvider):
         # Not offered, but still routable (the manager indexes the tools before initialize() too).
         if self._read_only and tool_name not in ("mem0_profile", "mem0_search"):
             return tool_error(f"{tool_name}: memory is read-only for this profile. Nothing was changed.")
-        if tool_name == "mem0_conclude" and args.get("conclusion") and self._backend != "hindsight":
-            # Maintenance window (PRD-studio-cutover I2b): refuse + journal for replay. Checked
-            # before the breaker and the client so a down store never drops the fact.
-            from . import window
-            refused = window.refuse_conclude(self._user_id, self._agent_id, args["conclusion"])
-            if refused is not None:
-                return refused
-        if tool_name == "mem0_conclude" and args.get("conclusion") and self._window_open():
-            held = self._hold(tool_name, self._conclude_payload(args["conclusion"]))
-            if held is not None:
-                return json.dumps(held)
+        if tool_name == "mem0_conclude" and (reply := conclude_gate.reply(self, args.get("conclusion"))):
+            return reply
 
         side = self._recall_side() if tool_name == "mem0_search" else self
         if side._is_breaker_open() and not (tool_name in ("mem0_forget", "mem0_delete") and self._window_open()) and not (
@@ -2964,7 +2964,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._record_success()
                 if not memories:
                     return json.dumps({"result": "No memories stored yet."})
-                lines = [m.get("memory", "") for m in memories if m.get("memory")]
+                lines = [owner_rule.line(m, self._config) for m in memories if m.get("memory")]
                 return json.dumps({"result": "\n".join(lines), "count": len(lines)})
             except Exception as e:
                 self._record_failure()
@@ -3080,7 +3080,7 @@ class Mem0MemoryProvider(MemoryProvider):
             try:
                 filters = self._write_filters(write_kind="deliberate")
                 filters["metadata"]["dedup_hash"] = self._bgr_norm_hash(conclusion)
-                self._conclude_metadata(filters["metadata"])
+                self._conclude_metadata(filters["metadata"], conclusion)
                 client.add([{"role": "user", "content": conclusion}], **filters, infer=False)
                 self._record_success()
                 return json.dumps({"result": "Fact stored."})
@@ -3129,15 +3129,13 @@ class Mem0MemoryProvider(MemoryProvider):
             logger.debug("mem0: the queue could not be read: %s", e)
             return False
 
-    @classmethod
-    def _search_item(cls, r: dict) -> dict:
+    def _search_item(self, r: dict) -> dict:
         """One mem0_search result. A row that lists its facts one by one (Hindsight, ``hindsight_curate``)
         is shown by its best fact, whose id names that fact alone; the others that matched follow."""
-        facts = r.get("facts")
-        if not facts:
-            return {"id": cls._mem_id(r), "memory": r.get("memory", ""), "score": r.get("score", 0)}
-        return {**facts[0], "score": r.get("score", 0), "document_id": cls._mem_id(r),
-                **({"same_document": facts[1:]} if facts[1:] else {})}
+        shown = r.get("facts") or [{"id": self._mem_id(r), "memory": r.get("memory", "")}]
+        best, *others = (owner_rule.noted(f, r.get("metadata"), self._config) for f in shown)
+        return {**best, "score": r.get("score", 0), **({"document_id": self._mem_id(r)} if r.get("facts") else {}),
+                **({"same_document": others} if others else {})}
 
     @staticmethod
     def _part_of(m: dict) -> dict:

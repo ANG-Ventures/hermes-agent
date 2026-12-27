@@ -371,7 +371,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
         return _dispatch_boards(args)
 
     # `locate` reads every board read-only; it must not initialise (or depend on) any one board.
-    if action == "locate":
+    if action in ("locate", "linear-watch"):   # linear-watch: the same, for every Linear board
         return _dispatch_verb(action, args)
 
     # A records verb with nothing to write (its switch is off, or the branch names no card) needs no board.
@@ -565,8 +565,8 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 # --- Linear backend (kanban.backend.boards.<slug>: linear) ---
 
 def _dispatch_verb(action: str, args: argparse.Namespace) -> int:
-    """THE one place a ``_HANDLERS`` subcommand runs: every one goes through :func:`_run_linear_verb` (no verb list)."""
-    return _run_linear_verb(action, args, _HANDLERS[action])
+    """THE one place a ``_HANDLERS`` verb runs: all but ``linear-watch``, which writes no board, through :func:`_run_linear_verb`."""
+    return _HANDLERS[action](args) if action == "linear-watch" else _run_linear_verb(action, args, _HANDLERS[action])
 
 
 def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
@@ -5880,6 +5880,7 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
                               - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set()) - {kbs.PARTS_KEY}
+                              - {kbs.PERSON_RELATIONS_KEY}
                               - {kbs.PERSON_MOVES_KEY, kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY, kbs.AS_OF_KEY,
                                  kbs.REENROL_KEY, kbs.DRIFT_CHECK_KEY, kbs.MASKED_TEXTS_KEY, *kbs.HISTORY_KEYS})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
@@ -5893,9 +5894,9 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
             enr = kbs._linear_entry(section, board)
             if enr is None:
                 return _err(f"kanban: refused: kanban.linear.boards.{board} requires non-empty {', '.join(keys)}", 2)
-        refused = kbs.person_moves_refusal(board)   # an enrolled board too: never read as an empty or absent list
+        refused = kbs.person_lists_refusal(board)   # an enrolled board too: never read as an empty or absent list
         if refused:
-            return _err(f"kanban: refused: kanban.linear.boards.{board}.{kbs.PERSON_MOVES_KEY} {refused}", 2)
+            return _err(f"kanban: refused: kanban.linear.boards.{board}.{refused}", 2)
         try:   # every poll, enrol and flush below takes the board sync lock
             if dry_run:
                 return _linear_dry_run(conn, board, enr, args, post=post, token_source=token_source)
@@ -5981,7 +5982,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
     from hermes_cli import kanban_backend_setting as kbs, kanban_linear_drift as drift
     from hermes_cli import kanban_linear_history as history, kanban_linear_moves as moves
-    from hermes_cli import kanban_linear_panel as panel, kanban_linear_quota as lq, kanban_linear_say as say
+    from hermes_cli import kanban_linear_panel as panel, kanban_linear_quota as lq
+    from hermes_cli import kanban_linear_relations as relations, kanban_linear_say as say
     from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
     from hermes_cli.kanban_linear_request import QuotaPaced
 
@@ -6030,14 +6032,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
             if "local changes" in str(exc):
                 print("checkpoint: bootstrap never syncs; run an ordinary linear-sync first, then bootstrap again")
             return 3, tr
-        if got["already_clean"]:
-            print(f"checkpoint: confirmed generation={got['generation']}; already clean, nothing read")
-        else:
-            print(f"checkpoint: bootstrapped generation={got['generation']} cards={got['cards']} "
-                  f"comments={got['comments']} links={got['links']} receipts={got['receipts']} "
-                  f"excluded={got['excluded']} withheld={got['withheld']} unscoped_issues={got['unscoped']}"
-                  f"{say.withheld_texts_note(got[checkpoint.TEXTS])}; "
-                  "projected records only")
+        print(say.bootstrapped(got))
         return 0, tr
     if getattr(args, "attribution_upgrade", False):
         return _linear_attribution_upgrade(conn, board, enr, capture, tr, checkpoint_on), tr
@@ -6050,7 +6045,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                                                   if kbs.MORATORIUM_INTAKE_KEY in enr else None))
     held, paced, polled = 0, None, int(time.time())   # before the first read: this poll may miss a later change in Linear
     tr.reserve = 0.0 if dry_run else lq.SYNC_RESERVE   # a dry run counts the whole board, or says that it did not
-    found, tr.drift = drift.Found(), drift.window(conn) if enr.get(kbs.DRIFT_CHECK_KEY) else None
+    found, tr.drift = drift.Found(), drift.window(conn, tr.comment_parts) if enr.get(kbs.DRIFT_CHECK_KEY) else None
     try:
         rep = li.poll(conn, inbound, tr)
         found = drift.check(conn, tr)
@@ -6070,6 +6065,9 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     lines, failed = say.intake_report(conn, rep, tr.native_skipped)
     held += failed
     sys.stdout.write(lines + drift.report(found))
+    lines, failed = relations.settle(conn, tr, enr, polled, dry_run=dry_run)   # t_51c4e13b: before the links go out
+    held += failed
+    sys.stdout.write(lines)
     lo.refresh_scope(conn, tr)   # P2: reopened or newly linked cards are in before the cards to send are listed
     sys.stdout.write(f"{lo.disposition_text(conn)}{lo.left_behind_text(conn)}\n{tr.parts_warning()}")
     cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
@@ -6090,14 +6088,16 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     if tr.reserve and lo.enrolling(conn, todo):
         tr.reserve = lq.ENROL_RESERVE
     outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
-    tr.send_pointers()   # the run's last write to the issues, so before the read that lets the checkpoint go on
+    tr.send_pointers()   # before the read that lets the checkpoint go on; history links and the live panel write later
     polled = polled if drift.settle(conn, tr) else None
     lines, failed, unsent = say.flush_report(outs, todo)
+    held += failed
+    gone, failed = relations.remove(conn, tr, enr, polled, dry_run=dry_run)   # the answered ones: their comment is there
     held += failed
     quota_lines, failed = say.quota_report(tr.quota, enr["namespace"], tr.quota_paced or paced,
                                            any(o.sent for o in outs.values()))
     held += failed or (dry_run and bool(tr.quota_paced or paced))
-    sys.stdout.write(lines + lo.past_cap_text(conn) + say.secret_texts_note(tr.secret_texts))
+    sys.stdout.write(lines + gone + lo.past_cap_text(conn) + say.secret_texts_note(tr.secret_texts))
     # publish refuses for ``refused`` and drops an older clean witness. With withheld_texts on it also decides whether
     # what is unsent is only refused texts, and with checkpoint_as_of on it names whatever is, at the time of the poll:
     # without one it can only end the older witness.
@@ -6303,6 +6303,7 @@ _HANDLERS = {
     "gc": _cmd_gc, "home-lint": _cmd_home_lint, "obligation": _cmd_obligation,
     "reclaim-workspaces": _cmd_reclaim_workspaces, "linear-sync": _cmd_linear_sync,
     "linear-unenrol": _cmd_linear_unenrol, "linear-release": _cmd_linear_release,
+    "linear-watch": _lazy_handler("hermes_cli.kanban_linear_watch", "verb"),
     "linear-secrets": _cmd_linear_secrets, "linear-release-secret": _cmd_linear_release_secret,
     "records": _cmd_records,
 }
@@ -6337,9 +6338,8 @@ Read-only commands are safe while an agent is running.\
 
 # Verbs a chat surface may not run (Apollo ruling, t_af2197c9): the board-wide dispatch pause and the board-wide
 # Linear operator verbs (t_87c7b92b) run from a shell, or from chat only by a sender on the gateway's admin list.
-_CHAT_ADMIN_ONLY_ACTIONS = frozenset({"dispatch-pause", "dispatch-resume",
-                                      "linear-sync", "linear-unenrol", "linear-release",
-                                      "linear-secrets", "linear-release-secret", "records"})
+_CHAT_ADMIN_ONLY_ACTIONS = frozenset({"dispatch-pause", "dispatch-resume", "linear-sync", "linear-watch", "records",
+                                      "linear-unenrol", "linear-release", "linear-secrets", "linear-release-secret"})
 
 
 def chat_admin_refusal(action: str, admin_key: Optional[str] = "allow_admin_from") -> str:

@@ -35,6 +35,9 @@ CLEARED = ""
 #: Owner ruling: a pinned computer that is down or full is waited for this long, then the message fails.
 PIN_WAIT_S = 600.0
 _RETRY_FIRST_S, _RETRY_MAX_S = 2.0, 15.0
+#: In the profile home: session id -> the computer it was placed on, or "" once a turn of it ran in the gateway
+#: after that (``fabric.session.stub``). Not capped: one short entry per session that was ever placed.
+PLACED_FILE = "fabric-placed.json"
 
 
 class Pin(NamedTuple):

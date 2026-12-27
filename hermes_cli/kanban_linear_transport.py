@@ -70,6 +70,7 @@ from hermes_cli.kanban_linear_attribution import AttributionUpgrade
 from hermes_cli.kanban_linear_drift import DriftRead
 from hermes_cli.kanban_linear_mask_wire import MaskWire
 from hermes_cli.kanban_linear_part_wire import PartWire, is_record, size
+from hermes_cli.kanban_linear_relations import NativeBlock, NativeObservation
 from hermes_cli.kanban_linear_request import LinearError, Requests
 from hermes_cli.kanban_linear_split_wire import SplitWire
 from hermes_cli.kanban_linear_unarchive import ISSUE_ARCHIVED, ISSUE_ID_OPS, RestoreArchived
@@ -337,7 +338,8 @@ class Unbound:
             real_text=bool(e.get("real_text")), intake="intake_creators" in e,
             large=large, attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
             verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact, split_index=split,
-            as_of=bool(e.get(settings.AS_OF_KEY)), waits=self.waits, live_panel=li.goes_by_text(conn, e),
+            as_of=bool(e.get(settings.AS_OF_KEY)), relations=settings.PERSON_RELATIONS_KEY in e, waits=self.waits,
+            live_panel=li.goes_by_text(conn, e),
             masking=bool(e.get(settings.MASKED_TEXTS_KEY)), comment_parts=bool(e.get(settings.PARTS_KEY)))
 
     def _large(self) -> bool:
@@ -479,32 +481,6 @@ def comment_record(card: str, cid: int, remote_id: str, body: str, attr: Optiona
 
 
 @dataclass(frozen=True)
-class NativeBlock:
-    """One native ``blocks`` relation INTO the observed issue: ``blocker_id`` blocks ``blocked_id`` (the observed
-    issue). Directed as Linear holds it: the relation's ``issue`` is the blocker, its ``relatedIssue`` the blocked."""
-    relation_id: str
-    blocker_id: str
-    blocker_team_id: str
-    blocked_id: str
-    completed: bool = False
-
-
-@dataclass(frozen=True)
-class NativeObservation:
-    """What :meth:`LinearTransport.observe_native` saw, nothing decided. ``complete`` False: ``reason`` names why and
-    ``blocked_by`` is None; a private workflow-only read can still retain the validated state name.
-    ``complete`` True: ``blocked_by`` is the full set of incoming native blocks (empty only when Linear reported
-    none on a single, untruncated page)."""
-    issue_id: str
-    complete: bool
-    reason: str = ""
-    team_id: Optional[str] = None
-    state_id: Optional[str] = None
-    state_name: Optional[str] = None
-    blocked_by: Optional[tuple] = None
-
-
-@dataclass(frozen=True)
 class StatusMove:
     """What :meth:`LinearTransport.status_moves` read of one held card, nothing decided."""
     state: Optional[str]    # Linear's state now
@@ -530,8 +506,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
                  real_text: bool = False, intake: bool = False, large: bool = False,
                  attribution: bool = False, verify_creator: bool = False, compact_index: bool = False,
-                 split_index: bool = False, as_of: bool = False, waits: bool = True, live_panel: bool = False,
-                 masking: bool = False, comment_parts: bool = False) -> None:
+                 split_index: bool = False, as_of: bool = False, relations: bool = False, waits: bool = True,
+                 live_panel: bool = False, masking: bool = False, comment_parts: bool = False) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
@@ -547,6 +523,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         self._init_split(split_index)
         self.real_text = real_text   # the board's real_text approval: egress judges text by caps + secret patterns
         self.as_of = as_of   # t_721ce4c3: checkpoint_as_of approved: a card's receipt covers its status and priority too
+        self.relations = relations   # t_51c4e13b: the board owner set person_relations: a claim reads which blocker is archived
         self.masking = masking and real_text   # t_1e895c38: masked_texts approved: new masks are made
         self._masked_ahead: set = set()   # the cards :meth:`_mask_ahead` has been through
         self.attribution = attribution   # t_d94d416c: comment_attribution approval (index entries carry a/t)
@@ -1994,7 +1971,9 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         if not valid:
             raise TransportRefused("native_observation:issue_id_invalid")
         issue_id = issue_id.lower()
-        data, err, _ = self._request(NATIVE_OBSERVATION_OP, _NATIVE_OBSERVATION, {"id": issue_id})
+        doc = (_NATIVE_OBSERVATION.replace("state { type }", "state { type name }") if self.relations
+               else _NATIVE_OBSERVATION)
+        data, err, _ = self._request(NATIVE_OBSERVATION_OP, doc, {"id": issue_id})
 
         def incomplete(reason: str) -> NativeObservation:
             return NativeObservation(issue_id, False, reason)
@@ -2058,8 +2037,9 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                 return incomplete("relation_ambiguous")
             parents.add(src_id)
             workflow = src.get("state")
-            completed = isinstance(workflow, dict) and workflow.get("type") == "completed"
-            blocks.append(NativeBlock(rel["id"], src_id, self.team_id, issue_id, completed))
+            workflow = workflow if isinstance(workflow, dict) else {}
+            blocks.append(NativeBlock(rel["id"], src_id, self.team_id, issue_id, workflow.get("type") == "completed",
+                                      self.relations and workflow.get("name") == "Archived"))
         return NativeObservation(issue_id, True, "", node["team"]["id"], state["id"], state["name"], tuple(blocks))
 
     # --- kanban_linear_in.Transport --------------------------------------------------------------------------
@@ -2079,7 +2059,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         conn_ = data.get("issues")
         if err or not isinstance(conn_, dict) or not isinstance(conn_.get("nodes"), list):
             raise LinearError("Issues: read failed")
-        top, out = c["max"], []
+        top, out, seen = c["max"], [], []
         for n in conn_["nodes"]:
             revision = n.get("updatedAt")
             if isinstance(revision, str) and (not self.intake or intake.valid_revision(revision)):
@@ -2088,12 +2068,14 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                 it = self._remote(self._scoped(n))
             except TransportRefused:
                 continue  # outside the pinned team (now or on a continuation page): skipped
+            if isinstance(revision, str):
+                seen.append((n["id"], revision))
             if it is not None:
                 out.append(it)
         page = conn_.get("pageInfo") or {}
         more = bool(page.get("hasNextPage")) and bool(page.get("endCursor"))
         nxt = {"since": c["since"] if more else top, "after": page["endCursor"] if more else None, "max": top}
-        return li.Page(tuple(out), json.dumps(nxt, sort_keys=True), more)
+        return li.Page(tuple(out), json.dumps(nxt, sort_keys=True), more, tuple(seen))
 
     def _remote(self, n: dict) -> Optional[li.RemoteIssue]:
         state = n.get("state") if isinstance(n.get("state"), dict) else {}
