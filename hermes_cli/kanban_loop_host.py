@@ -18,7 +18,9 @@ a loop on this host, and its run says why (:data:`FALLBACK`).
 Whatever asked for it, a loop goes to a host only if it can log in to its provider there
 (:func:`hermes_cli.kanban_loop_stub.login_url`): after the loop has said hello nothing brings the card back here. A
 provider behind a loopback relay door is there only on the hosts the table says that door answers on: every green host
-for the door in ``Relay door asked``, the named ones for a door with an ``Also answers`` line (t_82e60f3c).
+for the door in ``Relay door asked``, the named ones for a door with an ``Also answers`` line (t_82e60f3c). The file
+``state/loop-host-doors.off`` turns those lines off. A card whose provider no pool host serves hears it when it is made
+and in its wake (:func:`no_door`).
 
 A host loop passes the agent start line (``studio_load``), which protects this host from full loops. With the switch on,
 that exemption ends at ``kanban.worker_loop_max_stubs`` running stubs of the board: past it a start asks the line like
@@ -32,6 +34,7 @@ host, whatever the card's line, the switch and the readiness table say, and coun
 
 from __future__ import annotations
 
+import copy
 import re
 import sqlite3
 import time
@@ -41,6 +44,7 @@ from urllib.parse import urlsplit
 from hermes_cli.kanban_dispatch_defaults import ADMIT_ANY
 
 READINESS_FILE = "loop-host-readiness.txt"
+DOORS_OFF_FILE = "loop-host-doors.off"  # in the same state dir: the "Also answers" lines count for nothing
 ADMIT_FULL_LOOP = "admit_full_loop"  # placement_waits prefix: `kanban admit` of a loop that would run here, during a hold
 BOOKED = "loop_host_booked"         # on the run, written right before its stub starts
 FALLBACK = "loop_host_fallback"     # on the run instead: a loop on this host after a refusal, with the reason
@@ -181,6 +185,9 @@ def wanted(body: Optional[str], host: Any) -> bool:
 
 def _also_answers() -> dict[int, frozenset[str]]:
     """Port of each further relay door the readiness table asked for -> the hosts it answered on."""
+    from hermes_cli.kanban_db import kanban_home
+    if (kanban_home() / "state" / DOORS_OFF_FILE).exists():
+        return {}
     return {int(port): frozenset(hosts.split(", ")) - {"none"} for port, hosts in _ALSO.findall(_readiness())}
 
 
@@ -213,6 +220,26 @@ def loops_on_host(conn: sqlite3.Connection, task: Any, host: Any) -> bool:
         return False
     served = _door_hosts(login_url(task))
     return served is None or among(left & served)
+
+
+def no_door(task: Any, lane: Any) -> Optional[str]:
+    """Why no green pool host can run ``task``'s loop whatever its load: its provider has no door there, or no login that
+    can be sent. None when one can, for a card whose loop is not for a pool host, and while the table names no green host
+    (it says nothing about doors then). ``task`` is judged on the route ``lane`` (``kb.get_lane_model_override``, or None)
+    gives it, and not changed."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_loop_stub import login_url, opted_in
+    from hermes_cli.kanban_provider_health import effective_provider
+    hosts = fit_hosts(task.body)
+    if not hosts or not opted_in(task):
+        return None
+    task = copy.copy(task)
+    kb.apply_lane_model_override(task, lane)
+    url = login_url(task)
+    served = _door_hosts(url)
+    if served is None or hosts & served:
+        return None
+    return f"its provider {effective_provider(task)} has no {'door on' if url else 'login that can be sent to'} any pool host"
 
 
 def start_note(conn: sqlite3.Connection, task: Any, host: Any) -> tuple[Optional[str], dict]:
